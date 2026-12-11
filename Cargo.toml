@@ -30,6 +30,10 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 # The daily reset is a local hour of the server region's time zone (nw-content `resets`); the
 # zones are built in at compile time, so no system time zone files are needed.
 jiff = { version = "0.2.43", default-features = false, features = ["std", "static"] }
+# Windows launcher only: the launcher token in the Windows Credential Manager (the store API
+# and its Windows store, without the umbrella crate's Linux and macOS stores).
+keyring-core = { version = "1.1.0", default-features = false }
+windows-native-keyring-store = { version = "1.1.0", default-features = false }
 async-nats = { version = "0.50.0", default-features = false, features = ["ring"] }
 bcdec_rs = { version = "0.2.0", default-features = false }
 bevy_ecs = { version = "0.20.0", default-features = false, features = ["std"] }

@@ -8,11 +8,12 @@
 //! `https://game.<domain>/s/<session>/prod/game/...`. Every route checks the session. The Steam
 //! tickets in the request bodies are never stored or trusted.
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, State};
 use axum::http::request::Parts;
 use axum::http::{Method, Uri};
 use axum::routing::{delete, get, post};
@@ -32,6 +33,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::config::{EdgeConfig, QUEUE_LIMIT_WINDOW_SECONDS, WorldConfig};
+use crate::contact_keys::ContactKeys;
 use crate::error::{ApiError, parse_json};
 use crate::keys::{is_game_session_key, new_random_token};
 use crate::look;
@@ -92,6 +94,8 @@ pub struct GameState<G, C, R, Q> {
     pub queue: Q,
     /// Entry ticket signing key.
     pub signing_key: SigningKey,
+    /// The machine's contact key: makes the ban key of the client address.
+    pub contact_keys: ContactKeys,
 }
 
 /// The session parameter of a session route; the other path parameters are ignored here.
@@ -118,9 +122,9 @@ struct WorldPath {
     world_id: String,
 }
 
-/// The account of the live game session named in the path (`/s/{session}/...`). Handlers take it
-/// before the body, so a request without a valid session is refused before its body is read
-/// (review minor m5).
+/// The account of the live game session named in the path (`/s/{session}/...`), checked against
+/// the bans of the client address. Handlers take it before the body, so a request without a
+/// valid session is refused before its body is read (review minor m5).
 struct SessionAccount(Uuid);
 
 impl<G, C, R, Q> FromRequestParts<GameState<G, C, R, Q>> for SessionAccount
@@ -139,7 +143,12 @@ where
         let Path(path) = Path::<SessionPath>::from_request_parts(parts, state)
             .await
             .map_err(|_| ApiError::NoSession)?;
-        session_account(state, &path.session).await.map(Self)
+        let ConnectInfo(peer) = ConnectInfo::<SocketAddr>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| ApiError::Unavailable)?;
+        session_account(state, &path.session, peer.ip())
+            .await
+            .map(Self)
     }
 }
 
@@ -213,13 +222,15 @@ where
         .with_state(state)
 }
 
-/// The account of a live game session; extends the session. The session of a banned account
-/// ends here (the admin tool bans in the global database, which has no list of its sessions):
-/// its next call, the channel document, a queue refresh included, is refused, so a banned
-/// player in the queue is never admitted.
+/// The account of a live game session; extends the session. The session of a banned account,
+/// or of a request from a banned address or of an account whose Discord email or user is
+/// banned, ends here (the admin tool bans in the global database, which has no list of its
+/// sessions): its next call, the channel document, a queue refresh included, is refused, so a
+/// banned player in the queue is never admitted.
 async fn session_account<G: GameSessionStore, C: CharacterStore, R, Q>(
     state: &GameState<G, C, R, Q>,
     session: &str,
+    ip: IpAddr,
 ) -> Result<Uuid, ApiError> {
     if !is_game_session_key(session) {
         return Err(ApiError::NoSession);
@@ -229,7 +240,8 @@ async fn session_account<G: GameSessionStore, C: CharacterStore, R, Q>(
         .resolve(session, state.config.auth.game_session_ttl_seconds)
         .await?
         .ok_or(ApiError::NoSession)?;
-    if state.characters.account_banned(account).await? {
+    let address = state.contact_keys.address_ban_key(ip);
+    if state.characters.login_refused(account, &address).await? {
         state.game_sessions.revoke(session).await?;
         tracing::info!(%account, "game session of a banned account ended");
         return Err(ApiError::Banned);
@@ -283,6 +295,7 @@ pub fn channel_document(config: &EdgeConfig, session: &str) -> ChannelDocument {
 
 async fn channel<G, C, R, Q>(
     State(state): State<GameState<G, C, R, Q>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(file): Path<String>,
     method: Method,
     uri: Uri,
@@ -295,7 +308,7 @@ where
         return Err(unknown_route(method, uri).await);
     };
     let session = channel_session_key(key).ok_or(ApiError::NoSession)?;
-    session_account(&state, session).await?;
+    session_account(&state, session, peer.ip()).await?;
     Ok(Json(channel_document(&state.config, session)))
 }
 
@@ -768,6 +781,7 @@ pub async fn unknown_route(method: Method, uri: Uri) -> ApiError {
 #[cfg(test)]
 pub(crate) mod tests {
     use axum::body::Bytes;
+    use axum::extract::connect_info::MockConnectInfo;
     use axum::http::StatusCode;
     use nw_db::NewCharacter;
 
@@ -830,6 +844,7 @@ pub(crate) mod tests {
             limits: MemoryRateLimiter::default(),
             queue: MemoryQueue::default(),
             signing_key: SigningKey::from_hex(KEY_HEX).expect("key"),
+            contact_keys: crate::test_support::test_contact_keys(),
         };
         // The director reports free player slots for every world.
         for world in &world_ids {
@@ -849,6 +864,19 @@ pub(crate) mod tests {
 
     pub(crate) async fn fixture() -> Fixture {
         fixture_with(valid()).await
+    }
+
+    /// The client address of the test requests.
+    const PEER: ([u8; 4], u16) = ([192, 0, 2, 9], 50_000);
+
+    /// The game routes of `fixture`, with the client address [`PEER`].
+    fn routes(fixture: &Fixture) -> Router {
+        game_router(fixture.state.clone()).layer(MockConnectInfo(SocketAddr::from(PEER)))
+    }
+
+    /// The channel route of `fixture`, with the client address [`PEER`].
+    fn channel_routes(fixture: &Fixture) -> Router {
+        channel_router(fixture.state.clone()).layer(MockConnectInfo(SocketAddr::from(PEER)))
     }
 
     fn game_path(session: &str, rest: &str) -> String {
@@ -990,7 +1018,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn wrong_methods_are_logged_as_unknown_routes() {
         let fixture = fixture().await;
-        let app = game_router(fixture.state.clone());
+        let app = routes(&fixture);
         let logs = LogCapture::start();
         let steam = game_path(
             &fixture.session,
@@ -1009,7 +1037,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn channel_requests_that_are_not_json_are_logged() {
         let fixture = fixture().await;
-        let app = channel_router(fixture.state.clone());
+        let app = channel_routes(&fixture);
         let logs = LogCapture::start();
         let (status, body) = call(&app, "GET", "/favicon.ico").await;
         assert_eq!(
@@ -1022,7 +1050,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn channel_route_needs_a_live_session() {
         let fixture = fixture().await;
-        let app = channel_router(fixture.state.clone());
+        let app = channel_routes(&fixture);
         let (status, body) = call(&app, "GET", &format!("/{}.json", fixture.session)).await;
         assert_eq!(status, StatusCode::OK);
         let document: ChannelDocument = serde_json::from_slice(&body).expect("document");
@@ -1039,7 +1067,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn steam_calls_need_a_session() {
         let fixture = fixture().await;
-        let app = game_router(fixture.state.clone());
+        let app = routes(&fixture);
         let steam = format!("{AUTH_STACK_STAGE}{STEAM_AUTH_PATH}");
         let (status, body) = call(&app, "POST", &game_path(&fixture.session, &steam)).await;
         assert_eq!(status, StatusCode::OK);
@@ -1075,7 +1103,7 @@ pub(crate) mod tests {
             )
             .await
             .expect("create");
-        let app = game_router(fixture.state.clone());
+        let app = routes(&fixture);
         let path = game_path(
             &fixture.session,
             &format!("{GATEWAY_STAGE}{GET_LOGIN_INFO_PATH}"),
@@ -1136,7 +1164,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn world_list_shows_selectable_worlds() {
         let fixture = fixture().await;
-        let app = game_router(fixture.state.clone());
+        let app = routes(&fixture);
         let path = game_path(
             &fixture.session,
             &format!("{GATEWAY_STAGE}{LIST_WORLDS_PATH}"),
@@ -1173,7 +1201,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_banned_account_loses_its_session_and_its_queue() {
         let fixture = fixture().await;
-        let app = game_router(fixture.state.clone());
+        let app = routes(&fixture);
         let path = game_path(
             &fixture.session,
             &format!("{GATEWAY_STAGE}{LIST_WORLDS_PATH}"),
@@ -1205,9 +1233,38 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_banned_address_loses_the_session() {
+        let fixture = fixture().await;
+        let app = routes(&fixture);
+        let path = game_path(
+            &fixture.session,
+            &format!("{GATEWAY_STAGE}{LIST_WORLDS_PATH}"),
+        );
+        let (status, _) = call(&app, "POST", &path).await;
+        assert_eq!(status, StatusCode::OK);
+        let keys = crate::test_support::test_contact_keys();
+        fixture
+            .state
+            .characters
+            .ban_address(keys.address_ban_key(SocketAddr::from(PEER).ip()));
+        let (status, body) = call(&app, "POST", &path).await;
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (StatusCode::FORBIDDEN, "banned")
+        );
+        let (status, _) = call(
+            &channel_routes(&fixture),
+            "GET",
+            &format!("/{}.json", fixture.session),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "the session key is gone");
+    }
+
+    #[tokio::test]
     async fn unknown_game_routes_get_404() {
         let fixture = fixture().await;
-        let app = game_router(fixture.state.clone());
+        let app = routes(&fixture);
         let (status, body) = call(&app, "GET", &game_path(&fixture.session, "/prod/other")).await;
         assert_eq!(
             (status, error_code(&body).as_str()),
@@ -1219,7 +1276,7 @@ pub(crate) mod tests {
     async fn characters_are_created_once_per_name() {
         let fixture = fixture().await;
         let world = fixture.state.config.worlds[0].id;
-        let app = game_router(fixture.state.clone());
+        let app = routes(&fixture);
         let path = character_path(&fixture.session, &world.to_string(), CHARACTERS_SEGMENT);
         let (status, body) = post(&app, &path, &create_body(NAME)).await;
         assert_eq!(status, StatusCode::OK);
@@ -1255,7 +1312,7 @@ pub(crate) mod tests {
     async fn a_character_is_deleted_by_its_own_account_only() {
         let fixture = fixture().await;
         let world = fixture.state.config.worlds[0].id;
-        let app = game_router(fixture.state.clone());
+        let app = routes(&fixture);
         let own = character_of(&fixture.state, fixture.account, NAME).await;
         let (_, other_account) = new_session(&fixture.state).await;
         let foreign = character_of(&fixture.state, other_account, "Other").await;
@@ -1306,7 +1363,7 @@ pub(crate) mod tests {
         let fixture = fixture().await;
         let world = &fixture.state.config.worlds[0];
         assert_eq!(world.max_characters_per_account, TEST_CHARACTER_LIMIT);
-        let app = game_router(fixture.state.clone());
+        let app = routes(&fixture);
         let path = character_path(&fixture.session, &world.id.to_string(), CHARACTERS_SEGMENT);
         for name in [NAME, SECOND_NAME] {
             let (status, _) = post(&app, &path, &create_body(name)).await;
@@ -1323,7 +1380,7 @@ pub(crate) mod tests {
     async fn character_routes_check_session_world_and_size() {
         let fixture = fixture().await;
         let world = fixture.state.config.worlds[0].id.to_string();
-        let app = game_router(fixture.state.clone());
+        let app = routes(&fixture);
         for segment in [CHARACTERS_SEGMENT, VALIDATOR_SEGMENT] {
             let path = character_path(OTHER_KEY, &world, segment);
             let (status, _) = post(&app, &path, &create_body(NAME)).await;
@@ -1348,7 +1405,7 @@ pub(crate) mod tests {
     async fn the_session_is_checked_before_the_body_is_read() {
         let fixture = fixture().await;
         let world = fixture.state.config.worlds[0].id.to_string();
-        let app = game_router(fixture.state.clone());
+        let app = routes(&fixture);
         let huge = "x".repeat(GAME_BODY_LIMIT_BYTES + 1);
         let paths = [
             character_path(OTHER_KEY, &world, CHARACTERS_SEGMENT),
@@ -1369,7 +1426,7 @@ pub(crate) mod tests {
     async fn validator_reports_free_taken_and_bad_names() {
         let fixture = fixture().await;
         let world = fixture.state.config.worlds[0].id.to_string();
-        let app = game_router(fixture.state.clone());
+        let app = routes(&fixture);
         let validator = character_path(&fixture.session, &world, VALIDATOR_SEGMENT);
         let (status, body) = post(&app, &validator, &validate_body(NAME)).await;
         assert_eq!((status, &body[..]), (StatusCode::OK, &b"{}"[..]));
@@ -1443,7 +1500,7 @@ pub(crate) mod tests {
         let fixture = fixture().await;
         let world = fixture.state.config.worlds[0].id;
         let character = character_of(&fixture.state, fixture.account, NAME).await;
-        let app = game_router(fixture.state.clone());
+        let app = routes(&fixture);
         let (status, body) = post(
             &app,
             &queue_path(&fixture.session, None),
@@ -1487,7 +1544,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn each_world_admits_to_its_own_rep_gateway() {
         let fixture = fixture_with(valid_two_worlds()).await;
-        let app = game_router(fixture.state.clone());
+        let app = routes(&fixture);
         let worlds = fixture.state.config.worlds.clone();
         for (world, name) in worlds.iter().zip([NAME, SECOND_NAME]) {
             let character = character_in(&fixture.state, world.id, fixture.account, name).await;
@@ -1511,7 +1568,7 @@ pub(crate) mod tests {
         config.worlds[0].capacity = ONE_SLOT;
         let fixture = fixture_with(config).await;
         let world = fixture.state.config.worlds[0].id;
-        let app = game_router(fixture.state.clone());
+        let app = routes(&fixture);
         let first = character_of(&fixture.state, fixture.account, NAME).await;
         let (status, _) = post(
             &app,
@@ -1547,7 +1604,7 @@ pub(crate) mod tests {
     async fn queue_joins_need_an_own_character() {
         let fixture = fixture().await;
         let world = fixture.state.config.worlds[0].id;
-        let app = game_router(fixture.state.clone());
+        let app = routes(&fixture);
         let (_, other_account) = new_session(&fixture.state).await;
         let foreign = character_of(&fixture.state, other_account, NAME).await;
         let join = queue_path(&fixture.session, None);
@@ -1583,7 +1640,7 @@ pub(crate) mod tests {
         let character = character_of(&fixture.state, fixture.account, NAME).await;
         let (_, other_account) = new_session(&fixture.state).await;
         let foreign = character_of(&fixture.state, other_account, SECOND_NAME).await;
-        let app = game_router(fixture.state.clone());
+        let app = routes(&fixture);
         let join = queue_path(&fixture.session, None);
         let empty_world = empty_world_queue_body(character);
         let no_world = serde_json::json!({"LoginQueueRequest": {
@@ -1611,7 +1668,7 @@ pub(crate) mod tests {
         let fixture = fixture_with(config).await;
         let world = fixture.state.config.worlds[0].id;
         let character = character_of(&fixture.state, fixture.account, NAME).await;
-        let app = game_router(fixture.state.clone());
+        let app = routes(&fixture);
         let join = queue_path(&fixture.session, None);
         for _ in 0..FEW_REQUESTS {
             let (status, _) = post(&app, &join, &queue_body(world, character)).await;

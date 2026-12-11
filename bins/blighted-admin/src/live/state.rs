@@ -939,6 +939,7 @@ mod tests {
                 rows: 1,
                 sims: vec![slot("sim-a"), slot("sim-b")],
                 owners: vec![Some(0), Some(1)],
+                maintenance_left_ms: None,
             },
             NOW,
         );
@@ -968,6 +969,7 @@ mod tests {
             rows: 1,
             sims: Vec::new(),
             owners: vec![None, None],
+            maintenance_left_ms: None,
         };
         state.table(table.clone(), NOW);
         state.table(table, NOW);

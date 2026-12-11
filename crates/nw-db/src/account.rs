@@ -5,6 +5,7 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::contact::Sealed;
 use crate::error::{DbError, is_unique_violation};
 use crate::{Account, DiscordProfile};
 
@@ -82,24 +83,30 @@ pub async fn password_login(
 }
 
 /// Finds the account of a Discord user, or creates it with the display name of `profile`. Each
-/// login writes the Discord username, email and server role ids of `profile` again, so staff see
+/// login writes the Discord username, the sealed email (`email`, the sealed form of
+/// `profile.email`; the plain email is never stored) and the server role ids again, so staff see
 /// the newest ones and a Play is checked against the newest roles.
-pub async fn discord_account(pool: &PgPool, profile: &DiscordProfile) -> Result<Account, DbError> {
+pub async fn discord_account(
+    pool: &PgPool,
+    profile: &DiscordProfile,
+    email: Option<&Sealed>,
+) -> Result<Account, DbError> {
     if let Some(account) = account_by_discord(pool, &profile.user_id).await? {
-        update_discord_contact(pool, profile).await?;
+        update_discord_contact(pool, profile, email).await?;
         return Ok(account);
     }
     let mut transaction = pool.begin().await?;
     let account = insert_account(&mut transaction, &profile.display_name).await?;
     let inserted = sqlx::query(
         "INSERT INTO discord_login \
-         (discord_user_id, account_id, discord_username, email, email_verified, guild_role_ids, \
-         last_login_at) VALUES ($1, $2, $3, $4, $5, $6, now())",
+         (discord_user_id, account_id, discord_username, email_sealed, email_key, \
+         email_verified, guild_role_ids, last_login_at) VALUES ($1, $2, $3, $4, $5, $6, $7, now())",
     )
     .bind(&profile.user_id)
     .bind(account.id)
     .bind(&profile.username)
-    .bind(&profile.email)
+    .bind(email.map(|sealed| &sealed.sealed))
+    .bind(email.map(|sealed| &sealed.key))
     .bind(profile.email_verified)
     .bind(&profile.guild_role_ids)
     .execute(&mut *transaction)
@@ -115,21 +122,27 @@ pub async fn discord_account(pool: &PgPool, profile: &DiscordProfile) -> Result<
             let account = account_by_discord(pool, &profile.user_id)
                 .await?
                 .ok_or(DbError::Database(Box::new(error)))?;
-            update_discord_contact(pool, profile).await?;
+            update_discord_contact(pool, profile, email).await?;
             Ok(account)
         }
         Err(error) => Err(error.into()),
     }
 }
 
-async fn update_discord_contact(pool: &PgPool, profile: &DiscordProfile) -> Result<(), DbError> {
+async fn update_discord_contact(
+    pool: &PgPool,
+    profile: &DiscordProfile,
+    email: Option<&Sealed>,
+) -> Result<(), DbError> {
     sqlx::query(
-        "UPDATE discord_login SET discord_username = $2, email = $3, email_verified = $4, \
-         guild_role_ids = $5, last_login_at = now() WHERE discord_user_id = $1",
+        "UPDATE discord_login SET discord_username = $2, email_sealed = $3, email_key = $4, \
+         email_verified = $5, guild_role_ids = $6, last_login_at = now() \
+         WHERE discord_user_id = $1",
     )
     .bind(&profile.user_id)
     .bind(&profile.username)
-    .bind(&profile.email)
+    .bind(email.map(|sealed| &sealed.sealed))
+    .bind(email.map(|sealed| &sealed.key))
     .bind(profile.email_verified)
     .bind(&profile.guild_role_ids)
     .execute(pool)
@@ -139,8 +152,8 @@ async fn update_discord_contact(pool: &PgPool, profile: &DiscordProfile) -> Resu
 
 /// Points the Discord user `discord_user_id` at `account_id`, so its next Discord login opens
 /// that account and its characters. A Discord login of another account moves over; the caller
-/// checks first that the other account has nothing to lose. The Discord username and email are
-/// written at the next login.
+/// checks first that the other account has nothing to lose. The Discord username and sealed
+/// email are written at the next login.
 pub async fn link_discord_login(
     pool: &PgPool,
     discord_user_id: &str,
@@ -273,6 +286,9 @@ mod tests {
     const DISCORD_NAME: &str = "Nelly";
     const DISCORD_USERNAME: &str = "nelly";
     const DISCORD_EMAIL: &str = "nelly@example.org";
+    /// Made-up sealed bytes and look-up key of [`DISCORD_EMAIL`].
+    const SEALED_EMAIL: &[u8] = b"sealed email";
+    const EMAIL_KEY: &[u8] = b"email key";
     /// A Discord role id of the user in the login server (a made-up snowflake).
     const DISCORD_ROLE: &str = "1000000000000000001";
 
@@ -312,7 +328,9 @@ mod tests {
             let password = create_password_account(pool, USERNAME, HASH)
                 .await
                 .expect("password");
-            let discord = discord_account(pool, &profile).await.expect("discord");
+            let discord = discord_account(pool, &profile, None)
+                .await
+                .expect("discord");
             let found = async |name: &str| {
                 account_by_login_name(pool, name)
                     .await
@@ -352,14 +370,22 @@ mod tests {
             guild_role_ids: vec![DISCORD_ROLE.to_owned()],
             ..first_login.clone()
         };
+        let sealed_email = Sealed {
+            sealed: SEALED_EMAIL.to_vec(),
+            key: EMAIL_KEY.to_vec(),
+        };
         let (first, second, contact, rank, login) = with_test_schema(async |pool| {
             GLOBAL_MIGRATOR.run(pool).await.expect("migrate");
-            let first = discord_account(pool, &first_login).await.expect("first");
-            let second = discord_account(pool, &second_login).await.expect("second");
+            let first = discord_account(pool, &first_login, None)
+                .await
+                .expect("first");
+            let second = discord_account(pool, &second_login, Some(&sealed_email))
+                .await
+                .expect("second");
             let rank = crate::admin_rank(pool, first.id).await.expect("rank");
             let login = discord_login(pool, first.id).await.expect("login");
-            let contact: (String, Option<String>, bool, bool) = sqlx::query_as(
-                "SELECT discord_username, email, email_verified, last_login_at IS NOT NULL \
+            let contact: (String, Option<Vec<u8>>, bool, bool) = sqlx::query_as(
+                "SELECT discord_username, email_sealed, email_verified, last_login_at IS NOT NULL \
                  FROM discord_login WHERE discord_user_id = $1",
             )
             .bind(DISCORD_ID)
@@ -384,7 +410,7 @@ mod tests {
             contact,
             (
                 "nelly_new".to_owned(),
-                Some(DISCORD_EMAIL.to_owned()),
+                Some(sealed_email.sealed.clone()),
                 true,
                 true
             )
@@ -406,12 +432,14 @@ mod tests {
             let local = create_password_account(pool, USERNAME, HASH)
                 .await
                 .expect("create");
-            let first_discord = discord_account(pool, &profile).await.expect("new account");
+            let first_discord = discord_account(pool, &profile, None)
+                .await
+                .expect("new account");
             link_discord_login(pool, DISCORD_ID, local.id)
                 .await
                 .expect("link");
             let linked = account_by_discord(pool, DISCORD_ID).await.expect("linked");
-            let login = discord_account(pool, &profile).await.expect("login");
+            let login = discord_account(pool, &profile, None).await.expect("login");
             let other_user = link_discord_login(pool, "175928847299117063", local.id).await;
             (local, first_discord, linked, login, other_user)
         })

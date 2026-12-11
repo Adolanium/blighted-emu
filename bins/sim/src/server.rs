@@ -22,8 +22,8 @@ use nw_bus::{
     AdminAction, AdminCommand, AdminReply, Admit, AdmitReply, Bus, BusError, BusId, CarriedItem,
     CellTable, ConnectionRef, GatewayOutput, Ghost, Ghosts, HandoffMessage, HandoffReply,
     Heartbeat, Hit, Incoming, InputBatch, ItemPlace, OutputBatch, PlayerInventory,
-    PlayerProgression, PlayerQuests, Point, Publisher, ScriptLog, SimHeartbeat, SimInput, SimSlot,
-    SimSnapshot, snapshot_parts, split_batches, subject,
+    PlayerProgression, PlayerQuests, Point, Publisher, Release, ReleaseReply, ScriptLog,
+    SimHeartbeat, SimInput, SimSlot, SimSnapshot, snapshot_parts, split_batches, subject,
 };
 use nw_bus::{CoinTransfer, LeaveReason, SocialBatch, SocialDeliveries, SocialInput};
 use nw_bus::{GhostAssembly, ghost_parts};
@@ -85,6 +85,7 @@ use crate::gateways::GatewayTracker;
 use crate::instance_link::InstanceLink;
 use crate::login::WorldIds;
 use crate::loop_clock::{LoopClock, LoopPart};
+use crate::maintenance::{CANCELLED_LINE, Maintenance, notice_line, seconds_left};
 use crate::mob_ai::SpawnAi;
 use crate::mobs::{MobChanges, spawn_index};
 use crate::player_content::PlayerContent;
@@ -166,6 +167,12 @@ impl BeatClock {
 }
 /// Longest wait at shutdown for the last saves.
 pub const SHUTDOWN_SAVE_WAIT: Duration = Duration::from_secs(10);
+/// A maintenance countdown in the director's table whose close lies more than this from the
+/// sim's own close is a new one, which the sim starts again: a table reaches the sim a little
+/// after the director sent it, by the bus and the sim's tick.
+const MAINTENANCE_RESYNC_MS: u64 = 5_000;
+/// The answer to a handoff offer during a maintenance.
+const MAINTENANCE_REFUSAL: &str = "maintenance";
 /// Buckets of the handoff and tick time histograms, in seconds (M5 spec section 7.6).
 pub const LATENCY_BUCKETS_SECONDS: [f64; 9] = [
     0.001,
@@ -306,6 +313,8 @@ pub struct LoopSettings {
     pub design: Arc<LevelDesign>,
     /// The leaderboard rotations, as the config layers give them to the client.
     pub leaderboard_calendar: RotationCalendar,
+    /// The seconds before a maintenance close at which the players hear the time left.
+    pub maintenance_marks_s: Vec<u64>,
 }
 
 /// The databases of the loop.
@@ -451,6 +460,8 @@ struct Inbox {
     tables: nw_bus::Subscription<CellTable>,
     beats: nw_bus::Subscription<Heartbeat>,
     admin: nw_bus::Subscription<AdminCommand>,
+    /// The director's requests to end and save a character's old session before its login.
+    releases: nw_bus::Subscription<Release>,
     /// The social service's messages for this sim's players.
     social: nw_bus::Subscription<SocialDeliveries>,
     /// The social service's coin moves (company treasury).
@@ -480,6 +491,7 @@ impl Inbox {
                 .subscribe(subject::all_gateway_heartbeats(world_id))
                 .await?,
             admin: bus.subscribe(subject::sim_admin(world_id, sim)).await?,
+            releases: bus.subscribe(subject::sim_release(world_id, sim)).await?,
             social: bus.subscribe(subject::sim_social(world_id, sim)).await?,
             coins: bus.subscribe(subject::sim_coins(world_id, sim)).await?,
             report_proofs: bus
@@ -563,6 +575,12 @@ struct Loop {
     handoff_results: mpsc::Sender<HandoffResult>,
     started: Instant,
     started_at_ms: u64,
+    /// The maintenance countdown the director's table carries, from its start until a cancel or
+    /// the sim's stop.
+    maintenance: Option<Maintenance>,
+    /// The director's releases whose character still has a save waiting here; each is answered
+    /// when the last one ends.
+    releases: Vec<Incoming<Release>>,
 }
 
 /// Serves admits, inputs, handoffs, ghosts, the cell table, ticks, saves and heartbeats on the
@@ -654,6 +672,8 @@ pub async fn serve(
         handoff_results,
         started: Instant::now(),
         started_at_ms,
+        maintenance: None,
+        releases: Vec::new(),
     };
     state.world.set_mob_ai(mob_ai);
     state.world.set_mob_ground(mob_ground);
@@ -709,6 +729,10 @@ pub async fn serve(
             Some(command) = inbox.admin.next() => times.time(LoopPart::Rest, || match command {
                 Ok(command) => state.admin(command),
                 Err(error) => tracing::warn!(%error, "bad admin command"),
+            }),
+            Some(release) = inbox.releases.next() => times.time(LoopPart::Admits, || match release {
+                Ok(release) => state.release(release),
+                Err(error) => tracing::warn!(%error, "bad release request"),
             }),
             Some(batch) = inbox.inputs.next() => times.time(LoopPart::Inputs, || match batch {
                 Ok(batch) => state.inputs(batch.message),
@@ -861,25 +885,73 @@ impl Loop {
     }
 
     /// A login of a character whose player is still here on another connection takes the
-    /// player over: the old session is saved and removed, its client gets the retail kick and
-    /// its gateway closes it, as a GM kick does ([`Removal::Kick`]). The user's rule
-    /// (2026-11-30); the retail rule is Unknown. Without it a client that crashed was refused
-    /// ([`WorldError::CharacterInWorld`]) until its old connection timed out (VM 2026-11-30
-    /// 08:07Z kill, refused at 08:09:10Z, in at 08:10:09Z). The save goes first, so the admit
-    /// takes the old session's newest position, items, quests and progression.
+    /// player over ([`Self::end_session_for_login`]). The director asks for it before the login
+    /// ([`Self::release`]); this covers a login whose release this sim did not answer in time.
+    /// The save goes first, so the admit takes the old session's newest position, items, quests
+    /// and progression.
     fn take_over(&mut self, arrival: &Admit) {
-        if !arrival.login {
-            return;
+        if arrival.login {
+            self.end_session_for_login(arrival.character, &arrival.connection);
         }
-        let Some(entity) = self.world.number_of_character(arrival.character) else {
-            return;
+    }
+
+    /// Ends the session of `character` here when it is on another connection than `login`'s:
+    /// the old session is saved and removed, its client gets the retail kick and its gateway
+    /// closes it, as a GM kick does ([`Removal::Kick`]). Returns whether a session ended. The
+    /// user's rule (2026-11-30); the retail message to the old client is Unknown (no retail
+    /// capture holds a second login; the client knows 271 reason 1,
+    /// `Errors::kicked_duplicate_session`, and 1630 reason 2, `Errors::aoi_duplicate_connection`,
+    /// `FUN_146447430`, `FUN_146455c70`, `FUN_1410037c0`). Without it a client that crashed was
+    /// refused ([`WorldError::CharacterInWorld`]) until its old connection timed out (VM
+    /// 2026-11-30 08:07Z kill, refused at 08:09:10Z, in at 08:10:09Z).
+    fn end_session_for_login(&mut self, character: Uuid, login: &ConnectionRef) -> bool {
+        let Some(entity) = self.world.number_of_character(character) else {
+            return false;
         };
-        if self.world.connection_of(entity).as_ref() == Some(&arrival.connection) {
-            return;
+        if self.world.connection_of(entity).as_ref() == Some(login) {
+            return false;
         }
-        tracing::info!(character = %arrival.character, "a login takes over the character's session");
+        tracing::info!(%character, "a login takes over the character's session");
         self.remove_player(entity, Removal::Kick);
-        self.social_left(arrival.character);
+        self.social_left(character);
+        true
+    }
+
+    /// The director's release before a login of the character: a session of it here on another
+    /// connection ends and is saved ([`Self::end_session_for_login`]), and the answer goes once
+    /// no save of the character waits here ([`Self::answer_releases`]).
+    fn release(&mut self, release: Incoming<Release>) {
+        let Release {
+            character,
+            connection,
+        } = &release.message;
+        let ended = self.end_session_for_login(*character, connection);
+        if ended || self.saves_waiting(*character) {
+            self.releases.push(release);
+            self.answer_releases();
+        } else {
+            self.reply(release, ReleaseReply::NotHere);
+        }
+    }
+
+    /// Answers each waiting release whose character has no save waiting any more.
+    fn answer_releases(&mut self) {
+        let (done, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.releases)
+            .into_iter()
+            .partition(|release| !self.saves_waiting(release.message.character));
+        self.releases = waiting;
+        for release in done {
+            tracing::info!(character = %release.message.character, "the old session is saved; the login goes on");
+            self.reply(release, ReleaseReply::Saved);
+        }
+    }
+
+    /// Whether a position, item, quest or progression save of `character` runs or waits here.
+    fn saves_waiting(&self, character: Uuid) -> bool {
+        self.queue.latest(character).is_some()
+            || self.item_queue.latest(character).is_some()
+            || self.quest_queue.latest(character).is_some()
+            || self.progression_queue.latest(character).is_some()
     }
 
     /// Answers a request from its own task, so a slow NATS link never stops the tick.
@@ -1632,6 +1704,12 @@ impl Loop {
     fn handoff(&mut self, handoff: Incoming<HandoffMessage>) {
         let started = Instant::now();
         let reply = match &handoff.message {
+            HandoffMessage::Offer(offer) if self.maintenance.is_some() => {
+                tracing::info!(character = %offer.character, "handoff refused: maintenance");
+                Some(HandoffReply::Refused {
+                    reason: MAINTENANCE_REFUSAL.to_owned(),
+                })
+            }
             HandoffMessage::Offer(offer) => {
                 Some(match self.world.take(offer, self.now_ms(), server_time()) {
                     Ok(level_change) => {
@@ -1740,6 +1818,7 @@ impl Loop {
     /// A new cell table. A table without this sim makes its players leave without `Close`: the
     /// gateways resume them on other sims (M5 spec section 3.6).
     fn table(&mut self, table: &CellTable) {
+        self.follow_maintenance(table.maintenance_left_ms);
         let result = self.world.set_table(table);
         let mobs = self.world.take_mob_changes();
         if mobs != MobChanges::default() {
@@ -1781,24 +1860,103 @@ impl Loop {
         self.remove_player(entity, Removal::Kick)
     }
 
-    /// Takes player `entity` out of the world: its client gets the message of `removal`, the
-    /// player is saved and its connection closes.
+    /// Takes player `entity` out of the world: its client gets the message of `removal`, if
+    /// any, the player is saved and its connection ends as `removal` says.
     fn remove_player(&mut self, entity: u64, removal: Removal) -> AdminReply {
         let Some(connection) = self.world.connection_of(entity) else {
             return AdminReply::NotMine;
         };
-        self.send_messages(&connection, &[removal.message()]);
+        if let Some(message) = removal.message() {
+            self.send_messages(&connection, &[message]);
+        }
         if let Some(departure) = self.world.leave(&connection) {
             self.save(&departure);
         }
         self.publish(
             &connection.gateway,
-            GatewayOutput::Close {
-                connection: connection.connection,
-            },
+            removal.connection_end(connection.connection),
         );
         self.count_players();
         AdminReply::Done
+    }
+
+    /// Follows the maintenance countdown of the director's table ([`crate::maintenance`]): a
+    /// new one starts (also on a sim that starts during it), one that moved by more than
+    /// [`MAINTENANCE_RESYNC_MS`] starts again (a GM gave a new countdown), and a table without
+    /// one cancels it.
+    fn follow_maintenance(&mut self, left_ms: Option<u64>) {
+        let now_ms = self.now_ms();
+        match (left_ms, &self.maintenance) {
+            (Some(left_ms), None) => self.start_maintenance(now_ms, left_ms),
+            (Some(left_ms), Some(running))
+                if running
+                    .close_at_ms()
+                    .abs_diff(now_ms.saturating_add(left_ms))
+                    > MAINTENANCE_RESYNC_MS =>
+            {
+                self.start_maintenance(now_ms, left_ms);
+            }
+            (None, Some(_)) => self.cancel_maintenance(),
+            _ => {}
+        }
+    }
+
+    /// Starts this sim's maintenance countdown of `left_ms` at `now_ms` and tells every player
+    /// the time left.
+    fn start_maintenance(&mut self, now_ms: u64, left_ms: u64) {
+        tracing::warn!(
+            left_ms,
+            players = self.world.players(),
+            "maintenance countdown starts; handoffs are refused"
+        );
+        self.maintenance = Some(Maintenance::start(
+            now_ms,
+            left_ms,
+            &self.settings.maintenance_marks_s,
+        ));
+        self.world
+            .tell_every_player(vec![notice_line(seconds_left(left_ms))]);
+    }
+
+    /// Stops this sim's maintenance countdown; the players hear it while the close is not done.
+    fn cancel_maintenance(&mut self) {
+        let Some(maintenance) = self.maintenance.take() else {
+            return;
+        };
+        tracing::warn!("maintenance cancelled; handoffs are open again");
+        if !maintenance.is_closed() {
+            self.world
+                .tell_every_player(vec![CANCELLED_LINE.to_owned()]);
+        }
+    }
+
+    /// The step of the maintenance countdown at `now_ms`: the time left at a mark, or the
+    /// close.
+    fn maintenance_step(&mut self, now_ms: u64) {
+        let Some(maintenance) = self.maintenance.as_mut() else {
+            return;
+        };
+        if maintenance.take_close(now_ms) {
+            self.close_for_maintenance();
+        } else if let Some(mark_s) = maintenance.take_due_mark(now_ms) {
+            self.world.tell_every_player(vec![notice_line(mark_s)]);
+        }
+    }
+
+    /// The maintenance close: each player is saved and its connection ends as at a stop of the
+    /// servers ([`Removal::Maintenance`]), and the social service hears that it left. No player
+    /// comes later: the director refuses every join and resume and this sim every handoff until
+    /// a cancel.
+    fn close_for_maintenance(&mut self) {
+        let players = self.world.numbers_and_characters();
+        tracing::warn!(
+            players = players.len(),
+            "maintenance: every player is saved and its connection ends as at a server stop"
+        );
+        for (entity, character) in players {
+            self.remove_player(entity, Removal::Maintenance);
+            self.social_left(character);
+        }
     }
 
     /// Kicks every player of account `account` on this sim (a ban, [`Self::kick`] each):
@@ -1979,6 +2137,7 @@ impl Loop {
         for start in output.handoffs {
             self.offer(start);
         }
+        self.maintenance_step(now_ms);
         self.flush();
         // One round for every receiver: its parts each fit one bus message (OPEN D3).
         self.ghost_round = self.ghost_round.wrapping_add(1);
@@ -2560,6 +2719,9 @@ impl Loop {
             }
             SaveKind::Look => {}
         }
+        if !self.releases.is_empty() {
+            self.answer_releases();
+        }
     }
 
     /// Tells every client that the world closes (1630), sends what waits, saves every player
@@ -3018,16 +3180,35 @@ enum Removal {
     /// (`FUN_146455c70`, `lyshineui/popup/uierrors.luac`). A kick 271 cannot give that error
     /// (`FUN_146447430`).
     Afk,
+    /// The maintenance close: no message, and the gateway forgets the connection with no word,
+    /// as at a stop of the servers (the gateway stops at once on its stop signal and sends
+    /// nothing more). The client then does what it does at a server stop: its disconnect popup,
+    /// OK to the character select, or its own reconnect when the servers are back (Observed:
+    /// owner, live). The retail rejection 1630 reason 14 is not sent: the client gives it the
+    /// error `kicked_maintenence` (`FUN_146455c70`, `FUN_1410037c0`) and keeps that error as
+    /// not retryable (`FUN_145a87eb0`), so it may end the reconnect (Inferred).
+    Maintenance,
 }
 
 impl Removal {
-    /// The message the client gets.
-    fn message(self) -> ServerMessage {
+    /// The message the client gets, if any.
+    fn message(self) -> Option<ServerMessage> {
         match self {
-            Self::Kick => ServerMessage::KickClient(KickClientMsg {
+            Self::Kick => Some(ServerMessage::KickClient(KickClientMsg {
                 reason: RETAIL_KICK_REASON,
-            }),
-            Self::Afk => ServerMessage::PlayerManagerRejected(PlayerManagerRejectedMsg::afk()),
+            })),
+            Self::Afk => Some(ServerMessage::PlayerManagerRejected(
+                PlayerManagerRejectedMsg::afk(),
+            )),
+            Self::Maintenance => None,
+        }
+    }
+
+    /// How the gateway ends the connection: a close, or for a maintenance no word at all.
+    const fn connection_end(self, connection: u64) -> GatewayOutput {
+        match self {
+            Self::Kick | Self::Afk => GatewayOutput::Close { connection },
+            Self::Maintenance => GatewayOutput::Forget { connection },
         }
     }
 }
@@ -3087,20 +3268,43 @@ mod removal_tests {
 
     use super::*;
 
+    const CONNECTION: u64 = 7;
+
     #[test]
     fn an_afk_removal_is_the_afk_rejection_and_a_kick_the_retail_kick() {
         assert_eq!(
             Removal::Afk.message(),
-            ServerMessage::PlayerManagerRejected(PlayerManagerRejectedMsg {
-                reason: AFK_REJECTION,
-                text: nw_messages::kick::AFK_REJECTION_TEXT.as_bytes().to_vec(),
-            })
+            Some(ServerMessage::PlayerManagerRejected(
+                PlayerManagerRejectedMsg {
+                    reason: AFK_REJECTION,
+                    text: nw_messages::kick::AFK_REJECTION_TEXT.as_bytes().to_vec(),
+                }
+            ))
         );
         assert_eq!(
             Removal::Kick.message(),
-            ServerMessage::KickClient(KickClientMsg {
+            Some(ServerMessage::KickClient(KickClientMsg {
                 reason: RETAIL_KICK_REASON
-            })
+            }))
+        );
+        for removal in [Removal::Afk, Removal::Kick] {
+            assert_eq!(
+                removal.connection_end(CONNECTION),
+                GatewayOutput::Close {
+                    connection: CONNECTION
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_maintenance_removal_sends_nothing_and_ends_the_connection_with_no_word() {
+        assert_eq!(Removal::Maintenance.message(), None);
+        assert_eq!(
+            Removal::Maintenance.connection_end(CONNECTION),
+            GatewayOutput::Forget {
+                connection: CONNECTION
+            }
         );
     }
 }
@@ -3334,6 +3538,7 @@ mod tests {
             mob_ai: Arc::from([]),
             design: Arc::default(),
             leaderboard_calendar: config.leaderboard_calendar().expect("calendar"),
+            maintenance_marks_s: config.maintenance_marks_s.clone(),
         }
     }
 
@@ -3675,18 +3880,24 @@ mod tests {
             .collect()
     }
 
-    /// The column stripes of `slots`, published every heartbeat like the director does.
-    fn publish_tables(bus: &Bus, world_id: Uuid, slots: Vec<SimSlot>) -> JoinHandle<()> {
+    /// The table of `slots` in column stripes, with no maintenance.
+    fn column_table(slots: Vec<SimSlot>) -> CellTable {
         let grid = CellGrid::new(LEVEL_M, LEVEL_M, CELL_M).expect("grid");
         let indexes: Vec<u16> = (0..).take(slots.len()).collect();
-        let table = CellTable {
+        CellTable {
             version: 1,
             cell_size_m: CELL_M,
             columns: grid.columns(),
             rows: grid.rows(),
             owners: CellOwners::columns(grid, &indexes).cells().to_vec(),
+            maintenance_left_ms: None,
             sims: slots,
-        };
+        }
+    }
+
+    /// The column stripes of `slots`, published every heartbeat like the director does.
+    fn publish_tables(bus: &Bus, world_id: Uuid, slots: Vec<SimSlot>) -> JoinHandle<()> {
+        let table = column_table(slots);
         let bus = bus.clone();
         tokio::spawn(async move {
             loop {
@@ -4206,6 +4417,54 @@ mod tests {
         .await;
     }
 
+    /// Sends `release` to `sim` and waits for its answer.
+    async fn release(bus: &Bus, world_id: Uuid, sim: &BusId, release: &Release) -> ReleaseReply {
+        bus.request(subject::sim_release(world_id, sim), release, WAIT)
+            .await
+            .expect("release reply")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_release_ends_and_saves_the_old_session_before_it_answers() {
+        with_databases(async |db| {
+            let ada = character(db).await;
+            let bus = test_bus().await;
+            let world_id = Uuid::new_v4();
+            let mut gateway = TestGateway::start(&bus, world_id, true).await;
+            let sim = Running::start(&bus, settings(world_id, "sim"), db).await;
+            let first = admit_at(gateway.connection(CONNECTION), ada, BORDER_X);
+            admit(&bus, world_id, sim.id(), &first).await;
+            gateway.bundle_from(sim.id(), CONNECTION).await;
+            let login = Release {
+                character: ada.1,
+                connection: gateway.connection(CONNECTION + 1),
+            };
+            assert_eq!(
+                release(&bus, world_id, sim.id(), &login).await,
+                ReleaseReply::Saved
+            );
+            let saved = character_position(db, ada.1)
+                .await
+                .expect("load")
+                .expect("saved before the answer");
+            assert!((saved.x - f64::from(BORDER_X)).abs() < SAVE_TOLERANCE_M);
+            let closed = gateway
+                .until(|output| match output {
+                    GatewayOutput::Close { connection } => Some(connection),
+                    _ => None,
+                })
+                .await;
+            assert_eq!(closed, CONNECTION, "the old session closes");
+            assert_eq!(
+                release(&bus, world_id, sim.id(), &login).await,
+                ReleaseReply::NotHere,
+                "nothing of the character is left here"
+            );
+            sim.stop().await;
+        })
+        .await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_silent_gateway_loses_its_players_and_hears_close() {
         with_databases(async |db| {
@@ -4224,6 +4483,185 @@ mod tests {
                 .await;
             assert_eq!(closed, CONNECTION);
             saved_position(db, ada.1).await;
+            sim.stop().await;
+        })
+        .await;
+    }
+
+    /// The text of each system chat line in `envelopes`.
+    fn system_lines(envelopes: &[Vec<u8>]) -> Vec<String> {
+        use nw_messages::social::{ChatChannel, ChatPush, SocialPush};
+        envelopes
+            .iter()
+            .filter_map(|bytes| {
+                let envelope = Envelope::decode(bytes).ok()?;
+                match SocialPush::decode(envelope.type_index()?, &envelope.body)? {
+                    Ok((_, SocialPush::Chat(ChatPush::Batch(lines)))) => Some(lines),
+                    _ => None,
+                }
+            })
+            .flatten()
+            .filter(|line| line.channel == ChatChannel::System.wire())
+            .map(|line| line.body)
+            .collect()
+    }
+
+    /// The rejection 1630 in `envelopes`, if any.
+    fn rejection_in(envelopes: &[Vec<u8>]) -> Option<PlayerManagerRejectedMsg> {
+        envelopes.iter().find_map(|bytes| {
+            let envelope = Envelope::decode(bytes).ok()?;
+            match ServerMessage::from_envelope(&envelope)? {
+                Ok(ServerMessage::PlayerManagerRejected(rejected)) => Some(rejected),
+                _ => None,
+            }
+        })
+    }
+
+    /// The table of one sim of `slot` that owns every cell, with `maintenance_left_ms`.
+    fn one_sim_table(slot: SimSlot, maintenance_left_ms: Option<u64>) -> CellTable {
+        CellTable {
+            maintenance_left_ms,
+            ..column_table(vec![slot])
+        }
+    }
+
+    /// Publishes `table` once, as the director does.
+    async fn publish_table(bus: &Bus, world_id: Uuid, table: &CellTable) {
+        bus.publish(subject::director_table(world_id), table)
+            .await
+            .expect("table");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_maintenance_from_the_table_tells_the_time_left_then_saves_each_player_and_ends_its_connection_with_no_word()
+     {
+        /// The countdown of the test.
+        const COUNTDOWN_MS: u64 = 2_000;
+        /// Its one mark, in seconds before the close.
+        const MARK_S: u64 = 1;
+        with_databases(async |db| {
+            let ada = character(db).await;
+            let bus = test_bus().await;
+            let world_id = Uuid::new_v4();
+            let mut gateway = TestGateway::start(&bus, world_id, true).await;
+            let settings = LoopSettings {
+                maintenance_marks_s: vec![MARK_S],
+                ..settings(world_id, "sim")
+            };
+            let sim = Running::start(&bus, settings, db).await;
+            let player = admit_at(gateway.connection(CONNECTION), ada, BORDER_X);
+            admit(&bus, world_id, sim.id(), &player).await;
+            let slot = slots(&bus, world_id, &[sim.id()]).await.remove(0);
+            publish_table(&bus, world_id, &one_sim_table(slot, Some(COUNTDOWN_MS))).await;
+            let mut lines = Vec::new();
+            let mut rejections = Vec::new();
+            let forgotten = gateway
+                .until(|output| match output {
+                    GatewayOutput::ServerMessages {
+                        connection: CONNECTION,
+                        envelopes,
+                        ..
+                    } => {
+                        lines.extend(system_lines(&envelopes));
+                        rejections.extend(rejection_in(&envelopes));
+                        None
+                    }
+                    GatewayOutput::Close { connection } => {
+                        panic!("connection {connection} closed with a word")
+                    }
+                    GatewayOutput::Forget { connection } => Some(connection),
+                    _ => None,
+                })
+                .await;
+            assert_eq!(
+                lines,
+                vec![notice_line(seconds_left(COUNTDOWN_MS)), notice_line(MARK_S)]
+            );
+            assert!(rejections.is_empty(), "no rejection 1630: {rejections:?}");
+            assert_eq!(
+                forgotten, CONNECTION,
+                "the connection ends as at a server stop"
+            );
+            saved_position(db, ada.1).await;
+            sim.stop().await;
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_without_the_countdown_cancels_it_and_keeps_the_players() {
+        /// A countdown far longer than the test.
+        const COUNTDOWN_MS: u64 = 3_600_000;
+        with_databases(async |db| {
+            let ada = character(db).await;
+            let bus = test_bus().await;
+            let world_id = Uuid::new_v4();
+            let mut gateway = TestGateway::start(&bus, world_id, true).await;
+            let sim = Running::start(&bus, settings(world_id, "sim"), db).await;
+            let player = admit_at(gateway.connection(CONNECTION), ada, BORDER_X);
+            admit(&bus, world_id, sim.id(), &player).await;
+            let slot = slots(&bus, world_id, &[sim.id()]).await.remove(0);
+            let heard = |line: String| {
+                move |output: GatewayOutput| match output {
+                    GatewayOutput::ServerMessages {
+                        connection: CONNECTION,
+                        envelopes,
+                        ..
+                    } => system_lines(&envelopes).contains(&line).then_some(()),
+                    _ => None,
+                }
+            };
+            let running = one_sim_table(slot.clone(), Some(COUNTDOWN_MS));
+            publish_table(&bus, world_id, &running).await;
+            gateway
+                .until(heard(notice_line(seconds_left(COUNTDOWN_MS))))
+                .await;
+            publish_table(&bus, world_id, &one_sim_table(slot, None)).await;
+            // `until` fails when the line does not come in time.
+            gateway.until(heard(CANCELLED_LINE.to_owned())).await;
+            assert_eq!(
+                gateway.bundle_from(sim.id(), CONNECTION).await,
+                vec![CONNECTION],
+                "the player plays on"
+            );
+            sim.stop().await;
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sim_that_starts_during_a_maintenance_takes_it_from_its_first_table_and_refuses_handoffs()
+     {
+        /// A countdown far longer than the test.
+        const COUNTDOWN_MS: u64 = 3_600_000;
+        with_databases(async |db| {
+            let bus = test_bus().await;
+            let world_id = Uuid::new_v4();
+            let gateway = TestGateway::start(&bus, world_id, true).await;
+            let sim = Running::start(&bus, settings(world_id, "sim"), db).await;
+            let id = sim.id().clone();
+            let slot = slots(&bus, world_id, &[&id]).await.remove(0);
+            let (account, character) = character(db).await;
+            let offer = test_offer(gateway.connection(CONNECTION), account, character);
+            publish_table(
+                &bus,
+                world_id,
+                &one_sim_table(slot.clone(), Some(COUNTDOWN_MS)),
+            )
+            .await;
+            let refused = HandoffReply::Refused {
+                reason: MAINTENANCE_REFUSAL.to_owned(),
+            };
+            assert_eq!(
+                offer_until(&bus, world_id, &id, &offer, &refused).await,
+                refused
+            );
+            publish_table(&bus, world_id, &one_sim_table(slot, None)).await;
+            assert_eq!(
+                offer_until(&bus, world_id, &id, &offer, &HandoffReply::Accepted).await,
+                HandoffReply::Accepted,
+                "a cancel opens the handoffs"
+            );
             sim.stop().await;
         })
         .await;
@@ -4865,6 +5303,76 @@ mod tests {
         .await;
     }
 
+    /// A first handoff offer of the player of `character` on `connection`, at the border.
+    fn test_offer(connection: ConnectionRef, account: Uuid, character: Uuid) -> HandoffOffer {
+        HandoffOffer {
+            connection,
+            character,
+            account,
+            name: CHARACTER_NAME.to_owned(),
+            entity: CONNECTION,
+            gde_ref: nw_messages::raw_id_of_entity(CONNECTION),
+            position: at(BORDER_X),
+            move_age_ms: 0,
+            budget_m: 0.0,
+            bundles_sent: 0,
+            slots: Vec::new(),
+            pending_stops: Vec::new(),
+            time_synch_age_ms: 0,
+            handoffs: FIRST_HANDOFF,
+            health: TEST_PLAYER_HEALTH,
+            look: None,
+            backstory: None,
+            phasing_sequence: 0,
+            client_context: 1,
+            enter_level: false,
+            items: None,
+            inventory: PlayerInventory::default(),
+            drawn_weapon: None,
+            active_weapon: None,
+            mastery_versions: (0, 0),
+            attribute_version: 0,
+            fishing_sequence: 0,
+            game_master: false,
+            account_in_probation: false,
+            entitlements: Vec::new(),
+            balances: nw_bus::AccountBalances::default(),
+            quests: PlayerQuests::default(),
+            progression: PlayerProgression::default(),
+            achievement_version: 0,
+            pvp_flagged: false,
+            pvp_flag_left_ms: None,
+            auto_pin: true,
+            holds: nw_bus::StaffHolds::default(),
+        }
+    }
+
+    /// Offers `offer` to sim `id` until it gives `wanted` or the tries end; the last answer.
+    async fn offer_until(
+        bus: &Bus,
+        world_id: Uuid,
+        id: &BusId,
+        offer: &HandoffOffer,
+        wanted: &HandoffReply,
+    ) -> HandoffReply {
+        let subject = subject::sim_handoff(world_id, id);
+        let mut reply: Result<HandoffReply, BusError> = Err(BusError::NoReplySubject);
+        for _ in 0..TRIES {
+            reply = bus
+                .request(
+                    subject.clone(),
+                    &HandoffMessage::Offer(Box::new(offer.clone())),
+                    WAIT,
+                )
+                .await;
+            if reply.as_ref().is_ok_and(|answer| answer == wanted) {
+                break;
+            }
+            tokio::time::sleep(PAUSE).await;
+        }
+        reply.expect("offer reply")
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_cancel_after_a_take_removes_the_player() {
         with_databases(async |db| {
@@ -4874,68 +5382,19 @@ mod tests {
             let taker = Running::start(&bus, settings(world_id, "sim"), db).await;
             let id = taker.id().clone();
             let (account, character) = character(db).await;
-            let offer = HandoffOffer {
-                connection: gateway.connection(CONNECTION),
-                character,
-                account,
-                name: CHARACTER_NAME.to_owned(),
-                entity: CONNECTION,
-                gde_ref: nw_messages::raw_id_of_entity(CONNECTION),
-                position: at(BORDER_X),
-                move_age_ms: 0,
-                budget_m: 0.0,
-                bundles_sent: 0,
-                slots: Vec::new(),
-                pending_stops: Vec::new(),
-                time_synch_age_ms: 0,
-                handoffs: FIRST_HANDOFF,
-                health: TEST_PLAYER_HEALTH,
-                look: None,
-                backstory: None,
-                phasing_sequence: 0,
-                client_context: 1,
-                enter_level: false,
-                items: None,
-                inventory: PlayerInventory::default(),
-                drawn_weapon: None,
-                active_weapon: None,
-                mastery_versions: (0, 0),
-                attribute_version: 0,
-                fishing_sequence: 0,
-                game_master: false,
-                account_in_probation: false,
-                entitlements: Vec::new(),
-                balances: nw_bus::AccountBalances::default(),
-                quests: PlayerQuests::default(),
-                progression: PlayerProgression::default(),
-                achievement_version: 0,
-                pvp_flagged: false,
-                pvp_flag_left_ms: None,
-                auto_pin: true,
-                holds: nw_bus::StaffHolds::default(),
-            };
-            let subject = subject::sim_handoff(world_id, &id);
-            let mut reply: Result<HandoffReply, BusError> = Err(BusError::NoReplySubject);
-            for _ in 0..TRIES {
-                reply = bus
-                    .request(
-                        subject.clone(),
-                        &HandoffMessage::Offer(Box::new(offer.clone())),
-                        WAIT,
-                    )
-                    .await;
-                if reply.is_ok() {
-                    break;
-                }
-                tokio::time::sleep(PAUSE).await;
-            }
-            assert_eq!(reply.expect("offer reply"), HandoffReply::Accepted);
+            let offer = test_offer(gateway.connection(CONNECTION), account, character);
+            assert_eq!(
+                offer_until(&bus, world_id, &id, &offer, &HandoffReply::Accepted).await,
+                HandoffReply::Accepted
+            );
             own_x_from(&mut gateway, &id).await;
             let cancel = HandoffMessage::Cancel {
                 connection: offer.connection.clone(),
                 handoffs: FIRST_HANDOFF,
             };
-            bus.publish(subject, &cancel).await.expect("cancel");
+            bus.publish(subject::sim_handoff(world_id, &id), &cancel)
+                .await
+                .expect("cancel");
             tokio::time::sleep(QUIET).await;
             gateway.drain().await;
             let bundle = tokio::time::timeout(QUIET, own_x_from(&mut gateway, &id)).await;

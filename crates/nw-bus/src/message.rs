@@ -72,6 +72,35 @@ pub enum JoinReply {
     },
 }
 
+/// Gateway to director: the login of `connection` ends before its answer (the client went away,
+/// or the gateway stopped waiting). A login that still waits for the old session's save is
+/// refused; one that a sim already took ends as any lost connection does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinCancel {
+    /// The connection of the login.
+    pub connection: ConnectionRef,
+}
+
+/// Director to every sim, request/reply, before a login: a session of `character` on another
+/// connection than `connection` is saved and ends, and the sim answers once no save of the
+/// character waits there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Release {
+    /// The character that logs in.
+    pub character: Uuid,
+    /// The connection of the login.
+    pub connection: ConnectionRef,
+}
+
+/// The answer to [`Release`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReleaseReply {
+    /// The sim had the character's session or a save of it; every save of it is done.
+    Saved,
+    /// The sim had neither.
+    NotHere,
+}
+
 /// Gateway to sim, after a join.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SimInput {
@@ -105,6 +134,13 @@ pub enum GatewayOutput {
     },
     /// Close the connection.
     Close {
+        /// The connection id inside the gateway.
+        connection: u64,
+    },
+    /// Forget the connection with no word to the client: the gateway drops its peer and sends
+    /// nothing more, as a gateway that stops does. The client hears silence, as at a stop of
+    /// the servers.
+    Forget {
         /// The connection id inside the gateway.
         connection: u64,
     },
@@ -289,6 +325,10 @@ pub struct CellTable {
     pub sims: Vec<SimSlot>,
     /// The owner of every cell, row by row, as an index into `sims`.
     pub owners: Vec<Option<u16>>,
+    /// Milliseconds to the close of a running maintenance countdown, measured when the director
+    /// sent the table (0 once the close is due); `None` when no maintenance runs.
+    #[serde(default)]
+    pub maintenance_left_ms: Option<u64>,
 }
 
 /// Where a carried item is.
@@ -1490,7 +1530,7 @@ impl GatewayOutput {
     pub fn size_bytes(&self) -> usize {
         let envelopes = match self {
             Self::ServerMessages { envelopes, .. } => envelopes.iter().map(Vec::len).sum(),
-            Self::Close { .. } | Self::Route { .. } => 0,
+            Self::Close { .. } | Self::Forget { .. } | Self::Route { .. } => 0,
         };
         envelopes + ITEM_OVERHEAD_BYTES
     }
@@ -1633,6 +1673,15 @@ mod tests {
         round_trip(JoinReply::Refused {
             reason: "no position".to_owned(),
         });
+        round_trip(JoinCancel {
+            connection: connection(),
+        });
+        round_trip(Release {
+            character: Uuid::new_v4(),
+            connection: connection(),
+        });
+        round_trip(ReleaseReply::Saved);
+        round_trip(ReleaseReply::NotHere);
         round_trip(SimInput::ClientMessage {
             connection: connection(),
             envelope: vec![1, 2, 3],
@@ -1647,6 +1696,9 @@ mod tests {
             envelopes: vec![vec![4], vec![5, 6]],
         });
         round_trip(GatewayOutput::Close {
+            connection: CONNECTION,
+        });
+        round_trip(GatewayOutput::Forget {
             connection: CONNECTION,
         });
         round_trip(GatewayOutput::Route {
@@ -1942,6 +1994,7 @@ mod tests {
                 generation: STARTED_AT_MS,
             }],
             owners: vec![Some(0), None],
+            maintenance_left_ms: Some(300_000),
         });
         let offer = HandoffOffer {
             connection: connection(),

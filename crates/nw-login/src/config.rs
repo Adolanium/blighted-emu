@@ -164,6 +164,15 @@ pub struct AuthConfig {
     pub login_fail_window_seconds: u64,
     /// Lifetime of a game session after each use.
     pub game_session_ttl_seconds: u64,
+    /// The machine's contact key file ([`crate::contact_keys`]): it seals the stored emails,
+    /// addresses and authenticator secrets. Each machine makes its own with `edge-http
+    /// make-contact-key`; the admin site of the machine reads the same file.
+    pub contact_key_file: PathBuf,
+    /// Authenticator logins (RFC 6238 codes) for accounts that turn them on in the launcher.
+    /// Off by default: no account is asked for a code and the authenticator routes answer
+    /// `totp_off`.
+    #[serde(default)]
+    pub totp_enabled: bool,
 }
 
 /// `[discord]`.
@@ -716,6 +725,7 @@ argon2_parallel = 0
 login_fail_limit = 10
 login_fail_window_seconds = 600
 game_session_ttl_seconds = 7200
+contact_key_file = "local-data/secrets/contact.key"
 
 [global_database]
 url = "postgres://nw@127.0.0.1:5432/nw_global"
@@ -827,6 +837,31 @@ max_connections = 5
         assert_eq!(config.game_authority(), "game.example.org");
         assert_eq!(config.worlds.len(), 1);
         assert_eq!(config.auth.mode, AuthMode::Password);
+        assert!(
+            !config.auth.totp_enabled,
+            "authenticator logins are off by default"
+        );
+        assert_eq!(
+            config.auth.contact_key_file,
+            PathBuf::from("local-data/secrets/contact.key")
+        );
+        assert!(
+            load(&VALID.replace(
+                "[global_database]",
+                "totp_enabled = true\n\n[global_database]"
+            ))
+            .expect("on")
+            .auth
+            .totp_enabled
+        );
+        assert!(
+            load(&VALID.replace(
+                "contact_key_file = \"local-data/secrets/contact.key\"\n",
+                ""
+            ))
+            .is_err(),
+            "the contact key file is required"
+        );
         assert_eq!(
             config.launch_arguments(),
             [

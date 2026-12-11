@@ -38,6 +38,12 @@ cell_size_m = 2048.0
 # The longest wait, in milliseconds, for a sim to take a player who logs in. Keep it below
 # join_timeout_ms of config/rep-gateway.toml.
 admit_timeout_ms = 3000
+# The longest wait, in milliseconds, of a login while the sims end and save the character's old
+# session (the same character logs in again while it is still in the world, on any sim). After
+# the wait the login goes on: a sim that did not answer in time (stopped or stuck) is passed.
+# Default 800. 0 is refused. Keep takeover_timeout_ms + admit_timeout_ms + about 1100 (the
+# account reads) below join_timeout_ms of config/rep-gateway.toml.
+takeover_timeout_ms = 800
 # How often, in milliseconds, the sims say that they are alive. Use the same value as
 # heartbeat_interval_ms of config/sim.toml.
 heartbeat_interval_ms = 1000

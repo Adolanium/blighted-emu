@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The launcher API on `login.<domain>` (M2 spec sections 5 and 6).
 
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -10,16 +10,21 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use nw_db::Account;
+use data_encoding::BASE32_NOPAD;
+use nw_db::{Account, BanKey};
 use nw_protocol::aws_mirror::AwsMirror;
 use nw_protocol::launcher_api::{
-    AuthMode, DISCORD_POLL_PATH, DISCORD_START_PATH, DiscordPoll, DiscordPollReply, DiscordStart,
-    INFO_PATH, LOGIN_PATH, LOGOUT_PATH, LauncherInfo, LauncherSession, NEWS_SOURCE_PATH,
-    NewsSource, PLAY_PATH, PasswordCredentials, PlayReply, REGISTER_PATH,
+    AuthMode, DISCORD_CODE_PATH, DISCORD_POLL_PATH, DISCORD_START_PATH, DiscordCode, DiscordPoll,
+    DiscordPollReply, DiscordStart, INFO_PATH, LOGIN_PATH, LOGOUT_PATH, LauncherInfo,
+    LauncherSession, NEWS_SOURCE_PATH, NewsSource, PLAY_PATH, PasswordCredentials, PlayReply,
+    REGISTER_PATH, RecoveryCodes, TOTP_BEGIN_PATH, TOTP_CONFIRM_PATH, TOTP_OFF_PATH, TOTP_PATH,
+    TotpCode, TotpSetup, TotpStatus,
 };
 use serde::Deserialize;
+use uuid::Uuid;
 
 use crate::config::{AuthConfig, EdgeConfig};
+use crate::contact_keys::{ContactField, ContactKeys, discord_ban_key};
 use crate::discord::{DISCORD_CALLBACK_PATH, DiscordApi, authorize_url, login_scope};
 use crate::error::{ApiError, parse_json};
 use crate::keys::{is_launcher_token, new_game_session_key, new_random_token, token_hash};
@@ -27,6 +32,9 @@ use crate::names::{check_password, normalize_username};
 use crate::password::PasswordHasher;
 use crate::store::{
     AccountStore, DiscordAttempt, DiscordStateStore, GameSessionStore, RateLimiter,
+};
+use crate::totp::{
+    matching_step, new_recovery_codes, new_secret, normal_recovery_code, otpauth_uri, secret_text,
 };
 use nw_common::time::unix_seconds;
 
@@ -42,6 +50,8 @@ const LOGIN_IP_LIMIT_PREFIX: &str = "login-ip:";
 const LOGIN_USER_LIMIT_PREFIX: &str = "login-user:";
 const REGISTER_IP_LIMIT_PREFIX: &str = "register-ip:";
 const DISCORD_START_IP_LIMIT_PREFIX: &str = "discord-start-ip:";
+/// Rate-limit key prefix of the authenticator code tries of one account.
+const TOTP_LIMIT_PREFIX: &str = "totp-account:";
 const CALLBACK_DONE: &str = "Login finished. Return to the launcher.";
 const CALLBACK_EXPIRED: &str = "This login expired. Start again in the launcher.";
 const CALLBACK_FAILED: &str = "Discord login failed. Start again in the launcher.";
@@ -70,6 +80,9 @@ pub struct LauncherState<A, G, R, D, X> {
     pub hasher: PasswordHasher,
     /// The certificate this server shows for the `[aws_mirror]` hosts, as PEM.
     pub aws_mirror_certificate_pem: Arc<str>,
+    /// The machine's contact key: seals the stored emails, addresses and authenticator
+    /// secrets, and makes the ban and rate-limit keys.
+    pub contact_keys: ContactKeys,
 }
 
 /// The launcher routes.
@@ -94,6 +107,11 @@ where
             get(discord_callback::<A, G, R, D, X>),
         )
         .route(DISCORD_POLL_PATH, post(discord_poll::<A, G, R, D, X>))
+        .route(DISCORD_CODE_PATH, post(discord_code::<A, G, R, D, X>))
+        .route(TOTP_PATH, get(totp_status::<A, G, R, D, X>))
+        .route(TOTP_BEGIN_PATH, post(totp_begin::<A, G, R, D, X>))
+        .route(TOTP_CONFIRM_PATH, post(totp_confirm::<A, G, R, D, X>))
+        .route(TOTP_OFF_PATH, post(totp_off::<A, G, R, D, X>))
         .with_state(state)
 }
 
@@ -117,30 +135,6 @@ fn bearer_token(headers: &HeaderMap) -> Result<&str, ApiError> {
         .ok_or(ApiError::NoSession)
 }
 
-/// IPv6 segments that name one network block (/64); one home or server usually has a whole block.
-const IPV6_NETWORK_SEGMENTS: usize = 4;
-/// Prefix length written after an IPv6 block in a limit key.
-const IPV6_BLOCK_SUFFIX: &str = "/64";
-
-/// The address a per-IP limit counts: the IPv4 address, or the /64 block of an IPv6 address, so a
-/// client cannot get around the limit by changing the low bits of its IPv6 address.
-fn limit_address(ip: IpAddr) -> String {
-    match ip {
-        IpAddr::V4(v4) => v4.to_string(),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => v4.to_string(),
-            None => {
-                let mut segments = v6.segments();
-                segments
-                    .iter_mut()
-                    .skip(IPV6_NETWORK_SEGMENTS)
-                    .for_each(|segment| *segment = 0);
-                format!("{}{IPV6_BLOCK_SUFFIX}", Ipv6Addr::from(segments))
-            }
-        },
-    }
-}
-
 /// Counts one attempt on `key` and refuses it when the count goes above the login limit.
 async fn reserve_attempt<R: RateLimiter>(
     limits: &R,
@@ -157,23 +151,145 @@ async fn reserve_attempt<R: RateLimiter>(
     }
 }
 
-/// Starts a launcher session for an account that may log in.
-async fn new_launcher_session<A: AccountStore>(
+/// The answer of a value that cannot be sealed or opened with the contact key.
+fn contact_key_failed(error: &crate::contact_keys::ContactKeyError) -> ApiError {
+    tracing::error!(%error, "contact key");
+    ApiError::Unavailable
+}
+
+/// Refuses a login that a login ban refuses: one of `keys`, or with `account`, the account's
+/// stored Discord email and user ([`AccountStore::login_ban`]).
+async fn refuse_banned<A: AccountStore>(
     accounts: &A,
+    account: Option<Uuid>,
+    keys: &[BanKey],
+) -> Result<(), ApiError> {
+    match accounts.login_ban(account, keys).await? {
+        Some(kind) => {
+            tracing::info!(kind = kind.as_str(), "login refused by a login ban");
+            Err(ApiError::Banned)
+        }
+        None => Ok(()),
+    }
+}
+
+/// Refuses `account` when it is banned, or a login ban refuses the address `ip` or the
+/// account's Discord email or user.
+async fn admit<A: AccountStore>(
+    accounts: &A,
+    keys: &ContactKeys,
     account: &Account,
-) -> Result<LauncherSession, ApiError> {
+    ip: IpAddr,
+) -> Result<(), ApiError> {
     if account.banned {
         return Err(ApiError::Banned);
     }
+    refuse_banned(accounts, Some(account.id), &[keys.address_ban_key(ip)]).await
+}
+
+/// Stores the sealed address `ip` as the account's newest login address.
+async fn record_address<A: AccountStore>(
+    accounts: &A,
+    keys: &ContactKeys,
+    account: Uuid,
+    ip: IpAddr,
+) -> Result<(), ApiError> {
+    let sealed = keys
+        .address(ip)
+        .map_err(|error| contact_key_failed(&error))?;
+    accounts.record_login_address(account, &sealed).await?;
+    Ok(())
+}
+
+/// Starts a launcher session for an account that [`admit`] let in, and stores its address.
+async fn new_launcher_session<A: AccountStore>(
+    accounts: &A,
+    keys: &ContactKeys,
+    account: Uuid,
+    ip: IpAddr,
+) -> Result<LauncherSession, ApiError> {
+    record_address(accounts, keys, account, ip).await?;
     let token = new_random_token().map_err(|_| ApiError::Unavailable)?;
     let expires_at = unix_seconds() + LAUNCHER_SESSION_SECONDS;
     accounts
-        .create_launcher_session(token_hash(&token), account.id, expires_at)
+        .create_launcher_session(token_hash(&token), account, expires_at)
         .await?;
     Ok(LauncherSession {
         launcher_token: token,
         expires_at,
     })
+}
+
+/// True when logins of `account` need an authenticator code: the server has authenticator
+/// logins on and the account confirmed its authenticator.
+async fn needs_code<A: AccountStore>(
+    accounts: &A,
+    auth: &AuthConfig,
+    account: Uuid,
+) -> Result<bool, ApiError> {
+    if !auth.totp_enabled {
+        return Ok(false);
+    }
+    Ok(accounts
+        .totp(account)
+        .await?
+        .is_some_and(|totp| totp.confirmed))
+}
+
+/// The authenticator secret in a sealed value.
+fn open_secret(keys: &ContactKeys, sealed: &[u8]) -> Result<Vec<u8>, ApiError> {
+    let text = keys
+        .open(ContactField::TotpSecret, sealed)
+        .map_err(|error| contact_key_failed(&error))?;
+    BASE32_NOPAD.decode(text.as_bytes()).map_err(|_| {
+        tracing::error!("a stored authenticator secret is not base32");
+        ApiError::Unavailable
+    })
+}
+
+/// The step of a good authenticator code of `secret` now.
+fn code_step(secret: &[u8], code: &str) -> Result<Option<i64>, ApiError> {
+    matching_step(secret, code, unix_seconds()).map_err(|error| {
+        tracing::error!(%error, "authenticator code check");
+        ApiError::Unavailable
+    })
+}
+
+/// Checks the authenticator code or recovery code `code` of the confirmed authenticator of
+/// `account`; each code works once. Every wrong try counts against the account's login limit.
+async fn check_code<A: AccountStore, R: RateLimiter>(
+    accounts: &A,
+    limits: &R,
+    auth: &AuthConfig,
+    keys: &ContactKeys,
+    account: Uuid,
+    code: &str,
+) -> Result<(), ApiError> {
+    let limit_key = format!("{TOTP_LIMIT_PREFIX}{account}");
+    reserve_attempt(limits, auth, &limit_key).await?;
+    let totp = accounts
+        .totp(account)
+        .await?
+        .filter(|totp| totp.confirmed)
+        .ok_or(ApiError::TotpNotStarted)?;
+    let secret = open_secret(keys, &totp.secret_sealed)?;
+    let good = match code_step(&secret, code)? {
+        Some(step) => accounts.use_totp_step(account, step).await?,
+        None => match normal_recovery_code(code) {
+            Some(normal) => {
+                accounts
+                    .use_recovery_code(account, &keys.lookup(ContactField::RecoveryCode, &normal))
+                    .await?
+            }
+            None => false,
+        },
+    };
+    if good {
+        limits.release(&limit_key).await?;
+        Ok(())
+    } else {
+        Err(ApiError::TotpWrong)
+    }
 }
 
 async fn info<A, G, R, D, X>(
@@ -222,7 +338,16 @@ where
     reserve_attempt(
         &state.limits,
         &state.config.auth,
-        &format!("{REGISTER_IP_LIMIT_PREFIX}{}", limit_address(peer.ip())),
+        &format!(
+            "{REGISTER_IP_LIMIT_PREFIX}{}",
+            state.contact_keys.limit_address(peer.ip())
+        ),
+    )
+    .await?;
+    refuse_banned(
+        &state.accounts,
+        None,
+        &[state.contact_keys.address_ban_key(peer.ip())],
     )
     .await?;
     let credentials: PasswordCredentials = parse_json(&body)?;
@@ -237,7 +362,9 @@ where
         .accounts
         .create_password_account(&username, &hash)
         .await?;
-    Ok(Json(new_launcher_session(&state.accounts, &account).await?))
+    Ok(Json(
+        new_launcher_session(&state.accounts, &state.contact_keys, account.id, peer.ip()).await?,
+    ))
 }
 
 async fn login<A, G, R, D, X>(
@@ -254,7 +381,7 @@ where
     let username = normalize_username(&credentials.username).ok();
     let mut limit_keys = vec![format!(
         "{LOGIN_IP_LIMIT_PREFIX}{}",
-        limit_address(peer.ip())
+        state.contact_keys.limit_address(peer.ip())
     )];
     limit_keys.extend(
         username
@@ -284,28 +411,47 @@ where
             for key in &limit_keys {
                 state.limits.release(key).await?;
             }
-            Ok(Json(new_launcher_session(&state.accounts, &account).await?))
+            admit(&state.accounts, &state.contact_keys, &account, peer.ip()).await?;
+            if needs_code(&state.accounts, &state.config.auth, account.id).await? {
+                let code = credentials
+                    .totp_code
+                    .as_deref()
+                    .ok_or(ApiError::TotpRequired)?;
+                check_code(
+                    &state.accounts,
+                    &state.limits,
+                    &state.config.auth,
+                    &state.contact_keys,
+                    account.id,
+                    code,
+                )
+                .await?;
+            }
+            Ok(Json(
+                new_launcher_session(&state.accounts, &state.contact_keys, account.id, peer.ip())
+                    .await?,
+            ))
         }
         _ => Err(ApiError::InvalidCredentials),
     }
 }
 
-/// The account of the request's launcher session. Like a ban, a Discord user off the allow list
-/// (`discord.allow_list`) is refused here, though its session was made before; its server roles
-/// are those of its last login.
+/// The account of the request's launcher session. Like a ban or a login ban of the request's
+/// address `ip`, a Discord user off the allow list (`discord.allow_list`) is refused here,
+/// though its session was made before; its server roles are those of its last login.
 async fn session_account<A: AccountStore>(
     accounts: &A,
     config: &EdgeConfig,
+    keys: &ContactKeys,
     headers: &HeaderMap,
+    ip: IpAddr,
 ) -> Result<Account, ApiError> {
     let token = bearer_token(headers)?;
     let account = accounts
         .launcher_session_account(token_hash(token))
         .await?
         .ok_or(ApiError::NoSession)?;
-    if account.banned {
-        return Err(ApiError::Banned);
-    }
+    admit(accounts, keys, &account, ip).await?;
     if config.auth.mode == AuthMode::Discord && config.discord.allow_list {
         let login = accounts.discord_login(account.id).await?;
         if !login.is_some_and(|login| config.discord.allows(&login.user_id, &login.guild_role_ids))
@@ -318,13 +464,22 @@ async fn session_account<A: AccountStore>(
 
 async fn play<A, G, R, D, X>(
     State(state): State<LauncherState<A, G, R, D, X>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Result<Json<PlayReply>, ApiError>
 where
     A: AccountStore,
     G: GameSessionStore,
 {
-    let account = session_account(&state.accounts, &state.config, &headers).await?;
+    let account = session_account(
+        &state.accounts,
+        &state.config,
+        &state.contact_keys,
+        &headers,
+        peer.ip(),
+    )
+    .await?;
+    record_address(&state.accounts, &state.contact_keys, account.id, peer.ip()).await?;
     let key = new_game_session_key().map_err(|_| ApiError::Unavailable)?;
     state
         .game_sessions
@@ -362,6 +517,7 @@ async fn discord_start<A, G, R, D, X>(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
 ) -> Result<Json<DiscordStart>, ApiError>
 where
+    A: AccountStore,
     R: RateLimiter,
     D: DiscordStateStore,
 {
@@ -371,8 +527,14 @@ where
         &state.config.auth,
         &format!(
             "{DISCORD_START_IP_LIMIT_PREFIX}{}",
-            limit_address(peer.ip())
+            state.contact_keys.limit_address(peer.ip())
         ),
+    )
+    .await?;
+    refuse_banned(
+        &state.accounts,
+        None,
+        &[state.contact_keys.address_ban_key(peer.ip())],
     )
     .await?;
     let login_state = new_random_token().map_err(|_| ApiError::Unavailable)?;
@@ -404,6 +566,7 @@ struct CallbackQuery {
 
 async fn discord_callback<A, G, R, D, X>(
     State(state): State<LauncherState<A, G, R, D, X>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Query(query): Query<CallbackQuery>,
 ) -> impl IntoResponse
 where
@@ -411,7 +574,7 @@ where
     D: DiscordStateStore,
     X: DiscordApi,
 {
-    match finish_discord_login(&state, query).await {
+    match finish_discord_login(&state, query, peer.ip()).await {
         Ok(()) => (StatusCode::OK, CALLBACK_DONE),
         Err(ApiError::Banned) => (StatusCode::FORBIDDEN, CALLBACK_BANNED),
         Err(ApiError::NotGuildMember) => (StatusCode::FORBIDDEN, CALLBACK_NOT_MEMBER),
@@ -423,9 +586,13 @@ where
     }
 }
 
+/// Finishes a Discord login whose browser came back from `ip`. Bans of the Discord user, its
+/// email and `ip` refuse it before an account is made; an account with the authenticator on
+/// waits for its code ([`discord_code`]).
 async fn finish_discord_login<A, G, R, D, X>(
     state: &LauncherState<A, G, R, D, X>,
     query: CallbackQuery,
+    ip: IpAddr,
 ) -> Result<(), ApiError>
 where
     A: AccountStore,
@@ -464,8 +631,34 @@ where
     {
         return Err(ApiError::NotAllowed);
     }
-    let account = state.accounts.discord_account(&user.profile).await?;
-    let session = new_launcher_session(&state.accounts, &account).await?;
+    let keys = &state.contact_keys;
+    let profile = &user.profile;
+    let mut ban_keys = vec![discord_ban_key(&profile.user_id), keys.address_ban_key(ip)];
+    ban_keys.extend(
+        profile
+            .email
+            .as_deref()
+            .map(|email| keys.email_ban_key(email)),
+    );
+    refuse_banned(&state.accounts, None, &ban_keys).await?;
+    let email = profile
+        .email
+        .as_deref()
+        .map(|email| keys.email(email))
+        .transpose()
+        .map_err(|error| contact_key_failed(&error))?;
+    let account = state
+        .accounts
+        .discord_account(profile, email.as_ref())
+        .await?;
+    admit(&state.accounts, keys, &account, ip).await?;
+    if needs_code(&state.accounts, &state.config.auth, account.id).await? {
+        return Ok(state
+            .discord_states
+            .need_code(&login_state, account.id, DISCORD_LOGIN_SECONDS)
+            .await?);
+    }
+    let session = new_launcher_session(&state.accounts, keys, account.id, ip).await?;
     state
         .discord_states
         .complete(&login_state, &session, DISCORD_LOGIN_SECONDS)
@@ -486,7 +679,194 @@ where
         DiscordAttempt::Unknown => Err(ApiError::UnknownLogin),
         DiscordAttempt::Pending => Ok(Json(DiscordPollReply::Pending)),
         DiscordAttempt::Ready(session) => Ok(Json(DiscordPollReply::Ready(session))),
+        DiscordAttempt::CodeNeeded => Ok(Json(DiscordPollReply::CodeNeeded)),
     }
+}
+
+/// `POST /launcher/discord/code`: the authenticator code of a Discord login that waits for it.
+async fn discord_code<A, G, R, D, X>(
+    State(state): State<LauncherState<A, G, R, D, X>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    body: Bytes,
+) -> Result<Json<LauncherSession>, ApiError>
+where
+    A: AccountStore,
+    R: RateLimiter,
+    D: DiscordStateStore,
+{
+    require_mode(&state, AuthMode::Discord)?;
+    let request: DiscordCode = parse_json(&body)?;
+    let account_id = state
+        .discord_states
+        .code_account(&request.state)
+        .await?
+        .ok_or(ApiError::UnknownLogin)?;
+    let account = state
+        .accounts
+        .account(account_id)
+        .await?
+        .ok_or(ApiError::UnknownLogin)?;
+    admit(&state.accounts, &state.contact_keys, &account, peer.ip()).await?;
+    if needs_code(&state.accounts, &state.config.auth, account.id).await? {
+        check_code(
+            &state.accounts,
+            &state.limits,
+            &state.config.auth,
+            &state.contact_keys,
+            account.id,
+            &request.code,
+        )
+        .await?;
+    }
+    let session =
+        new_launcher_session(&state.accounts, &state.contact_keys, account.id, peer.ip()).await?;
+    state.discord_states.end_attempt(&request.state).await?;
+    Ok(Json(session))
+}
+
+/// Refuses the authenticator routes while authenticator logins are off.
+fn require_totp<A, G, R, D, X>(state: &LauncherState<A, G, R, D, X>) -> Result<(), ApiError> {
+    if state.config.auth.totp_enabled {
+        Ok(())
+    } else {
+        Err(ApiError::TotpOff)
+    }
+}
+
+/// The account of an authenticator route: the server has authenticator logins on and the
+/// request has a live launcher session.
+async fn totp_account<A: AccountStore, G, R, D, X>(
+    state: &LauncherState<A, G, R, D, X>,
+    headers: &HeaderMap,
+    ip: IpAddr,
+) -> Result<Account, ApiError> {
+    require_totp(state)?;
+    session_account(
+        &state.accounts,
+        &state.config,
+        &state.contact_keys,
+        headers,
+        ip,
+    )
+    .await
+}
+
+/// `GET /launcher/totp`: whether the account has the authenticator on.
+async fn totp_status<A, G, R, D, X>(
+    State(state): State<LauncherState<A, G, R, D, X>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<TotpStatus>, ApiError>
+where
+    A: AccountStore,
+{
+    let account = totp_account(&state, &headers, peer.ip()).await?;
+    let active = needs_code(&state.accounts, &state.config.auth, account.id).await?;
+    let recovery_codes_left = if active {
+        state.accounts.recovery_codes_left(account.id).await?
+    } else {
+        0
+    };
+    Ok(Json(TotpStatus {
+        active,
+        recovery_codes_left,
+    }))
+}
+
+/// `POST /launcher/totp/begin`: a new secret, stored sealed until the first good code confirms
+/// it. An account with the authenticator on gets [`ApiError::TotpActive`].
+async fn totp_begin<A, G, R, D, X>(
+    State(state): State<LauncherState<A, G, R, D, X>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<TotpSetup>, ApiError>
+where
+    A: AccountStore,
+{
+    let account = totp_account(&state, &headers, peer.ip()).await?;
+    let secret = new_secret().map_err(|_| ApiError::Unavailable)?;
+    let text = secret_text(&secret);
+    let sealed = state
+        .contact_keys
+        .seal(ContactField::TotpSecret, &text)
+        .map_err(|error| contact_key_failed(&error))?;
+    if !state.accounts.begin_totp(account.id, &sealed).await? {
+        return Err(ApiError::TotpActive);
+    }
+    Ok(Json(TotpSetup {
+        otpauth_uri: otpauth_uri(&state.config.server_name, &account.display_name, &secret),
+        secret: text,
+    }))
+}
+
+/// `POST /launcher/totp/confirm`: the first good code turns the authenticator on; the reply
+/// holds the recovery codes, which the server keeps only as keyed hashes.
+async fn totp_confirm<A, G, R, D, X>(
+    State(state): State<LauncherState<A, G, R, D, X>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<RecoveryCodes>, ApiError>
+where
+    A: AccountStore,
+    R: RateLimiter,
+{
+    let account = totp_account(&state, &headers, peer.ip()).await?;
+    let request: TotpCode = parse_json(&body)?;
+    let limit_key = format!("{TOTP_LIMIT_PREFIX}{}", account.id);
+    reserve_attempt(&state.limits, &state.config.auth, &limit_key).await?;
+    let totp = match state.accounts.totp(account.id).await? {
+        None => return Err(ApiError::TotpNotStarted),
+        Some(totp) if totp.confirmed => return Err(ApiError::TotpActive),
+        Some(totp) => totp,
+    };
+    let secret = open_secret(&state.contact_keys, &totp.secret_sealed)?;
+    let step = code_step(&secret, &request.code)?.ok_or(ApiError::TotpWrong)?;
+    let codes = new_recovery_codes().map_err(|_| ApiError::Unavailable)?;
+    let code_keys: Vec<Vec<u8>> = codes
+        .iter()
+        .filter_map(|code| normal_recovery_code(code))
+        .map(|normal| {
+            state
+                .contact_keys
+                .lookup(ContactField::RecoveryCode, &normal)
+        })
+        .collect();
+    if !state
+        .accounts
+        .confirm_totp(account.id, step, &code_keys)
+        .await?
+    {
+        return Err(ApiError::TotpNotStarted);
+    }
+    state.limits.release(&limit_key).await?;
+    Ok(Json(RecoveryCodes { codes }))
+}
+
+/// `POST /launcher/totp/off`: a good code or recovery code turns the authenticator off.
+async fn totp_off<A, G, R, D, X>(
+    State(state): State<LauncherState<A, G, R, D, X>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError>
+where
+    A: AccountStore,
+    R: RateLimiter,
+{
+    let account = totp_account(&state, &headers, peer.ip()).await?;
+    let request: TotpCode = parse_json(&body)?;
+    check_code(
+        &state.accounts,
+        &state.limits,
+        &state.config.auth,
+        &state.contact_keys,
+        account.id,
+        &request.code,
+    )
+    .await?;
+    state.accounts.clear_totp(account.id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
@@ -506,6 +886,7 @@ pub(crate) mod tests {
     };
     use crate::test_http::{self, error_code};
     use crate::test_support::TEST_AWS_MIRROR_CERTIFICATE_PEM;
+    use crate::test_support::test_contact_keys as test_keys;
 
     const PEER: ([u8; 4], u16) = ([192, 0, 2, 7], 50_000);
     const USERNAME: &str = "Ada";
@@ -537,6 +918,7 @@ pub(crate) mod tests {
             discord: (mode == AuthMode::Discord).then_some(FakeDiscord),
             hasher: PasswordHasher::new(ONE_HASH_AT_A_TIME).expect("hasher"),
             aws_mirror_certificate_pem: TEST_AWS_MIRROR_CERTIFICATE_PEM.into(),
+            contact_keys: test_keys(),
         }
     }
 
@@ -560,9 +942,14 @@ pub(crate) mod tests {
     }
 
     fn credentials(username: &str, password: &str) -> String {
+        credentials_with_code(username, password, None)
+    }
+
+    fn credentials_with_code(username: &str, password: &str, code: Option<&str>) -> String {
         serde_json::to_string(&PasswordCredentials {
             username: username.to_owned(),
             password: password.to_owned(),
+            totp_code: code.map(str::to_owned),
         })
         .expect("json")
     }
@@ -578,21 +965,6 @@ pub(crate) mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         serde_json::from_slice(&body).expect("session")
-    }
-
-    #[test]
-    fn ipv6_limits_count_per_network_block() {
-        let address = |text: &str| text.parse::<std::net::IpAddr>().expect("address");
-        assert_eq!(limit_address(address("192.0.2.7")), "192.0.2.7");
-        assert_eq!(limit_address(address("::ffff:192.0.2.7")), "192.0.2.7");
-        assert_eq!(
-            limit_address(address("2001:db8:1:2:aaaa::1")),
-            limit_address(address("2001:db8:1:2:bbbb::2"))
-        );
-        assert_ne!(
-            limit_address(address("2001:db8:1:2::1")),
-            limit_address(address("2001:db8:1:3::1"))
-        );
     }
 
     #[tokio::test]
@@ -909,17 +1281,22 @@ pub(crate) mod tests {
         };
         let (status, _) = send(&app, "POST", PLAY_PATH, Some(&session.launcher_token), "").await;
         assert_eq!(status, StatusCode::OK);
-        let stored = accounts
+        let (stored, email) = accounts
             .discord_profile(FAKE_USER_ID)
             .expect("stored profile");
         assert_eq!(
-            (
-                stored.username.as_str(),
-                stored.email.as_deref(),
-                stored.email_verified
-            ),
-            (FAKE_USERNAME, Some(FAKE_EMAIL), true)
+            (stored.username.as_str(), stored.email_verified),
+            (FAKE_USERNAME, true)
         );
+        let email = email.expect("sealed email");
+        assert_eq!(
+            test_keys()
+                .open(ContactField::Email, &email.sealed)
+                .expect("open"),
+            FAKE_EMAIL,
+            "the email is stored sealed"
+        );
+        assert_eq!(email.key, test_keys().email_ban_key(FAKE_EMAIL).key);
         let (status, body) = send(&app, "POST", DISCORD_POLL_PATH, None, &poll).await;
         assert_eq!(
             (status, error_code(&body).as_str()),
@@ -954,14 +1331,17 @@ pub(crate) mod tests {
             (StatusCode::NOT_FOUND, CALLBACK_EXPIRED.as_bytes())
         );
         let account = accounts
-            .discord_account(&nw_db::DiscordProfile {
-                user_id: FAKE_USER_ID.to_owned(),
-                username: FAKE_USERNAME.to_owned(),
-                display_name: "Nelly".to_owned(),
-                email: None,
-                email_verified: false,
-                guild_role_ids: Vec::new(),
-            })
+            .discord_account(
+                &nw_db::DiscordProfile {
+                    user_id: FAKE_USER_ID.to_owned(),
+                    username: FAKE_USERNAME.to_owned(),
+                    display_name: "Nelly".to_owned(),
+                    email: None,
+                    email_verified: false,
+                    guild_role_ids: Vec::new(),
+                },
+                None,
+            )
             .await
             .expect("account");
         accounts.set_banned(account.id, true);
@@ -1111,7 +1491,7 @@ pub(crate) mod tests {
         assert_eq!(
             accounts
                 .discord_profile(FAKE_USER_ID)
-                .map(|profile| profile.guild_role_ids),
+                .map(|(profile, _)| profile.guild_role_ids),
             Some(vec![FAKE_ROLE_ID.to_owned()]),
             "the login stores the server roles"
         );
@@ -1128,6 +1508,353 @@ pub(crate) mod tests {
             (status, error_code(&body).as_str()),
             (StatusCode::FORBIDDEN, "not_allowed"),
             "a role taken off the list cannot play on the older session"
+        );
+    }
+
+    /// The address of [`PEER`].
+    fn peer_ip() -> IpAddr {
+        SocketAddr::from(PEER).ip()
+    }
+
+    #[tokio::test]
+    async fn a_banned_address_refuses_sign_up_login_discord_start_and_play() {
+        let state = state(AuthMode::Password);
+        let accounts = state.accounts.clone();
+        let site = app(state);
+        let session = register_ok(&site).await;
+        let (account, _) = accounts
+            .password_login("ada")
+            .await
+            .expect("store")
+            .expect("account");
+        let stored = accounts.login_address(account.id).expect("address");
+        assert_eq!(
+            test_keys()
+                .open(ContactField::Address, &stored.sealed)
+                .expect("open"),
+            peer_ip().to_string(),
+            "the login address is stored sealed"
+        );
+        accounts.ban_login(test_keys().address_ban_key(peer_ip()));
+        let (status, body) = send(
+            &site,
+            "POST",
+            LOGIN_PATH,
+            None,
+            &credentials(USERNAME, PASSWORD),
+        )
+        .await;
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (StatusCode::FORBIDDEN, "banned")
+        );
+        let (status, body) = send(
+            &site,
+            "POST",
+            REGISTER_PATH,
+            None,
+            &credentials("bob", PASSWORD),
+        )
+        .await;
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (StatusCode::FORBIDDEN, "banned")
+        );
+        assert_eq!(
+            accounts.password_login("bob").await.expect("store"),
+            None,
+            "no account is made"
+        );
+        let (status, body) =
+            send(&site, "POST", PLAY_PATH, Some(&session.launcher_token), "").await;
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (StatusCode::FORBIDDEN, "banned"),
+            "an older session cannot play from the banned address"
+        );
+        let discord_state = state_with(AuthMode::Discord, |_| {});
+        discord_state
+            .accounts
+            .ban_login(test_keys().address_ban_key(peer_ip()));
+        let (status, body) = send(&app(discord_state), "POST", DISCORD_START_PATH, None, "").await;
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (StatusCode::FORBIDDEN, "banned")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_banned_email_or_discord_user_cannot_log_in_or_make_an_account() {
+        for ban in [
+            test_keys().email_ban_key(" NELLY@example.org "),
+            crate::contact_keys::discord_ban_key(FAKE_USER_ID),
+        ] {
+            let state = state(AuthMode::Discord);
+            let accounts = state.accounts.clone();
+            accounts.ban_login(ban.clone());
+            let (_, status, body) = callback_login(&app(state)).await;
+            assert_eq!(
+                (status, &body[..]),
+                (StatusCode::FORBIDDEN, CALLBACK_BANNED.as_bytes()),
+                "{:?}",
+                ban.kind
+            );
+            assert_eq!(
+                accounts.discord_profile(FAKE_USER_ID),
+                None,
+                "no account for a banned {:?}",
+                ban.kind
+            );
+        }
+        let state = state(AuthMode::Discord);
+        let accounts = state.accounts.clone();
+        let app = app(state);
+        let session = discord_session(&app).await;
+        accounts.ban_login(test_keys().email_ban_key(FAKE_EMAIL));
+        let (status, body) = send(&app, "POST", PLAY_PATH, Some(&session.launcher_token), "").await;
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (StatusCode::FORBIDDEN, "banned"),
+            "a ban of the stored email ends the older session"
+        );
+    }
+
+    /// A state of `mode` whose `[auth]` is changed by `change`.
+    fn state_with(mode: AuthMode, change: impl FnOnce(&mut AuthConfig)) -> TestState {
+        let mut state = state(mode);
+        let mut config = (*state.config).clone();
+        change(&mut config.auth);
+        state.config = Arc::new(config);
+        state
+    }
+
+    /// Logs in with Discord through the callback and the poll.
+    async fn discord_session(app: &Router) -> LauncherSession {
+        let (start, status, _) = callback_login(app).await;
+        assert_eq!(status, StatusCode::OK);
+        let poll = serde_json::to_string(&DiscordPoll { state: start.state }).expect("poll");
+        let (_, body) = send(app, "POST", DISCORD_POLL_PATH, None, &poll).await;
+        let DiscordPollReply::Ready(session) = serde_json::from_slice(&body).expect("ready") else {
+            panic!("expected a finished login");
+        };
+        session
+    }
+
+    /// The code of `secret` (base32) at the time step `offset` steps from now.
+    fn code_of(secret: &str, offset: i64) -> String {
+        let secret = BASE32_NOPAD.decode(secret.as_bytes()).expect("base32");
+        let step = crate::totp::totp_step(unix_seconds()) + offset;
+        let digits = crate::totp::TOTP_DIGITS;
+        let value =
+            crate::totp::hotp(&secret, u64::try_from(step).expect("step"), digits).expect("hotp");
+        format!("{value:0width$}", width = digits as usize)
+    }
+
+    async fn post_json<T: serde::Serialize>(
+        app: &Router,
+        path: &str,
+        token: &str,
+        body: &T,
+    ) -> (StatusCode, Bytes) {
+        let body = serde_json::to_string(body).expect("json");
+        send(app, "POST", path, Some(token), &body).await
+    }
+
+    fn code(text: &str) -> TotpCode {
+        TotpCode {
+            code: text.to_owned(),
+        }
+    }
+
+    /// Turns the authenticator on for the session `token`; returns the secret and the
+    /// recovery codes.
+    async fn turn_totp_on(app: &Router, token: &str) -> (String, Vec<String>) {
+        let (status, body) = send(app, "POST", TOTP_BEGIN_PATH, Some(token), "").await;
+        assert_eq!(status, StatusCode::OK);
+        let setup: TotpSetup = serde_json::from_slice(&body).expect("setup");
+        assert!(
+            setup
+                .otpauth_uri
+                .starts_with("otpauth://totp/Test%20server:")
+        );
+        assert!(
+            setup
+                .otpauth_uri
+                .contains(&format!("secret={}", setup.secret))
+        );
+        let (status, body) = post_json(app, TOTP_CONFIRM_PATH, token, &code("000000x")).await;
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (StatusCode::UNAUTHORIZED, "totp_wrong")
+        );
+        let (status, body) = post_json(
+            app,
+            TOTP_CONFIRM_PATH,
+            token,
+            &code(&code_of(&setup.secret, 0)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let codes: RecoveryCodes = serde_json::from_slice(&body).expect("codes");
+        (setup.secret, codes.codes)
+    }
+
+    #[tokio::test]
+    async fn the_authenticator_routes_answer_totp_off_while_the_switch_is_off() {
+        let app = app(state(AuthMode::Password));
+        let session = register_ok(&app).await;
+        let token = session.launcher_token.as_str();
+        for (method, path) in [
+            ("GET", TOTP_PATH),
+            ("POST", TOTP_BEGIN_PATH),
+            ("POST", TOTP_CONFIRM_PATH),
+            ("POST", TOTP_OFF_PATH),
+        ] {
+            let (status, body) = send(&app, method, path, Some(token), "").await;
+            assert_eq!(
+                (status, error_code(&body).as_str()),
+                (StatusCode::NOT_FOUND, "totp_off"),
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_password_login_with_the_authenticator_on_needs_a_code_and_each_code_works_once() {
+        let state = state_with(AuthMode::Password, |auth| auth.totp_enabled = true);
+        let app = app(state);
+        let session = register_ok(&app).await;
+        let token = session.launcher_token.as_str();
+        let (_, body) = send(&app, "GET", TOTP_PATH, Some(token), "").await;
+        assert_eq!(
+            serde_json::from_slice::<TotpStatus>(&body).expect("status"),
+            TotpStatus {
+                active: false,
+                recovery_codes_left: 0,
+            }
+        );
+        let (status, body) = post_json(&app, TOTP_CONFIRM_PATH, token, &code("123456")).await;
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (StatusCode::CONFLICT, "totp_not_started")
+        );
+        let (secret, recovery) = turn_totp_on(&app, token).await;
+        assert_eq!(recovery.len(), crate::totp::RECOVERY_CODE_COUNT);
+        let (status, body) = send(&app, "POST", TOTP_BEGIN_PATH, Some(token), "").await;
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (StatusCode::CONFLICT, "totp_active")
+        );
+        let (_, body) = send(&app, "GET", TOTP_PATH, Some(token), "").await;
+        assert_eq!(
+            serde_json::from_slice::<TotpStatus>(&body).expect("status"),
+            TotpStatus {
+                active: true,
+                recovery_codes_left: u32::try_from(crate::totp::RECOVERY_CODE_COUNT)
+                    .expect("count"),
+            }
+        );
+        let login = async |code: Option<&str>| {
+            let body = credentials_with_code(USERNAME, PASSWORD, code);
+            let (status, reply) = send(&app, "POST", LOGIN_PATH, None, &body).await;
+            let code = if status == StatusCode::OK {
+                String::new()
+            } else {
+                error_code(&reply)
+            };
+            (status, code)
+        };
+        assert_eq!(
+            login(None).await,
+            (StatusCode::UNAUTHORIZED, "totp_required".to_owned())
+        );
+        assert_eq!(
+            login(Some(&code_of(&secret, 0))).await,
+            (StatusCode::UNAUTHORIZED, "totp_wrong".to_owned()),
+            "the confirm used this step"
+        );
+        let next = code_of(&secret, 1);
+        assert_eq!(login(Some(&next)).await, (StatusCode::OK, String::new()));
+        assert_eq!(
+            login(Some(&next)).await,
+            (StatusCode::UNAUTHORIZED, "totp_wrong".to_owned()),
+            "a code works once"
+        );
+        assert_eq!(
+            login(Some(&recovery[0].to_lowercase())).await,
+            (StatusCode::OK, String::new())
+        );
+        assert_eq!(
+            login(Some(&recovery[0])).await,
+            (StatusCode::UNAUTHORIZED, "totp_wrong".to_owned()),
+            "a recovery code works once"
+        );
+        let (status, _) = post_json(&app, TOTP_OFF_PATH, token, &code(&recovery[1])).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(login(None).await, (StatusCode::OK, String::new()));
+    }
+
+    #[tokio::test]
+    async fn wrong_authenticator_codes_are_rate_limited() {
+        let state = state_with(AuthMode::Password, |auth| auth.totp_enabled = true);
+        let app = app(state);
+        let session = register_ok(&app).await;
+        let (secret, _) = turn_totp_on(&app, &session.launcher_token).await;
+        // The setup counted one wrong code already.
+        const WRONG_SETUP_CODES: u32 = 1;
+        for _ in WRONG_SETUP_CODES..valid().auth.login_fail_limit {
+            let body = credentials_with_code(USERNAME, PASSWORD, Some("ZZZZ"));
+            let (status, _) = send(&app, "POST", LOGIN_PATH, None, &body).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let body = credentials_with_code(USERNAME, PASSWORD, Some(&code_of(&secret, 1)));
+        let (status, reply) = send(&app, "POST", LOGIN_PATH, None, &body).await;
+        assert_eq!(
+            (status, error_code(&reply).as_str()),
+            (StatusCode::TOO_MANY_REQUESTS, "rate_limited")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_discord_login_with_the_authenticator_on_waits_for_the_code() {
+        let state = state_with(AuthMode::Discord, |auth| auth.totp_enabled = true);
+        let app = app(state);
+        let first = discord_session(&app).await;
+        let (secret, _) = turn_totp_on(&app, &first.launcher_token).await;
+        let (start, status, _) = callback_login(&app).await;
+        assert_eq!(status, StatusCode::OK);
+        let poll = serde_json::to_string(&DiscordPoll {
+            state: start.state.clone(),
+        })
+        .expect("poll");
+        for _ in 0..2 {
+            let (_, body) = send(&app, "POST", DISCORD_POLL_PATH, None, &poll).await;
+            assert_eq!(
+                serde_json::from_slice::<DiscordPollReply>(&body).expect("reply"),
+                DiscordPollReply::CodeNeeded
+            );
+        }
+        let attempt = |code: String| DiscordCode {
+            state: start.state.clone(),
+            code,
+        };
+        let wrong = serde_json::to_string(&attempt("000000".to_owned())).expect("json");
+        let (status, body) = send(&app, "POST", DISCORD_CODE_PATH, None, &wrong).await;
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (StatusCode::UNAUTHORIZED, "totp_wrong")
+        );
+        let good = serde_json::to_string(&attempt(code_of(&secret, 1))).expect("json");
+        let (status, body) = send(&app, "POST", DISCORD_CODE_PATH, None, &good).await;
+        assert_eq!(status, StatusCode::OK);
+        let session: LauncherSession = serde_json::from_slice(&body).expect("session");
+        let (status, _) = send(&app, "POST", PLAY_PATH, Some(&session.launcher_token), "").await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = send(&app, "POST", DISCORD_CODE_PATH, None, &good).await;
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (StatusCode::NOT_FOUND, "unknown_login"),
+            "the attempt ended"
         );
     }
 }

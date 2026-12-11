@@ -17,22 +17,25 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use client_bot::pair::{
-    INPUT_CHANNEL, PairSettings, SEND_INTERVAL, horizontal_distance, run_pair, session,
+    INPUT_CHANNEL, PairSettings, RecordWalk, SEND_INTERVAL, horizontal_distance, run_pair, session,
     session_with,
 };
 use client_bot::route::Route;
 use nw_bus::test_support::test_bus;
 use nw_bus::{BusId, CellTable, GatewayOutput, OutputBatch, SimHeartbeat, subject};
-use nw_common::time::unix_ms;
+use nw_common::time::{unix_ms, unix_seconds};
 use nw_db::test_db::with_test_schema;
-use nw_db::{GLOBAL_MIGRATOR, PgPool, SavedPosition, WORLD_MIGRATOR, save_character_position};
+use nw_db::{
+    GLOBAL_MIGRATOR, NewCharacter, PgPool, SavedPosition, WORLD_MIGRATOR, character_position,
+    insert_character, save_character_position,
+};
 use nw_login::config::load_edge_config;
 use nw_login::install_crypto_provider;
-use nw_login::queue::QueueStore;
+use nw_login::queue::{EntryRecord, QueueStore};
 use nw_login::test_support::{edge_app, test_valkey_url};
 use nw_login::valkey::Valkey;
-use nw_messages::WorldPosition;
 use nw_messages::{BodyCodec, ClientInputMsg, InputPosition, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX};
+use nw_messages::{InputDevice, WorldPosition};
 use nw_reflect::{REGISTRATION_STATUS_AUTHORIZED, REGISTRATION_STATUS_REFUSED};
 use nw_rep_client::login::{CHARACTER_CREATION_PARAMS, WalkSettings, login_token, walk};
 use nw_rep_client::udp::{Hold, run_rep};
@@ -46,10 +49,13 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 use world_director::server::{DirectorSettings, serve as serve_director};
 
+use crate::events::EventReceiver;
+use crate::registration::{Admission, Refusal};
 use crate::server::tests::{
     HOLD, LIMITS, VERSION, WAIT, accepting, client, spawn_gateway, spawn_workers,
 };
-use crate::world::{BusWorld, WorldLinkSettings};
+use crate::workers::worker_of;
+use crate::world::{BusWorld, World, WorldEvent, WorldLinkSettings};
 
 const EDGE_CONFIG: &str = "../../config/edge.toml";
 const LOOPBACK: &str = "127.0.0.1:0";
@@ -76,6 +82,10 @@ const START: Position = Position {
 };
 /// Below the gateway's join timeout.
 const ADMIT_TIMEOUT: Duration = Duration::from_secs(1);
+/// With the admit timeout, below the gateway's join timeout.
+const TAKEOVER_TIMEOUT: Duration = Duration::from_millis(500);
+/// No account of these tests waits for global and trade chat.
+const NO_CHAT_PROBATION_HOURS: u32 = 0;
 /// A saved position away from the start, inside the interest radius.
 const SAVED_OFFSET_M: f32 = 25.0;
 const SAVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -83,6 +93,9 @@ const HEARTBEAT: Duration = Duration::from_millis(200);
 const HEARTBEAT_MISSES: u32 = 3;
 const JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 const SIM_NAMES: [&str; 2] = ["sim-a", "sim-b"];
+/// The `mob_id_block` of the first sim; each next sim takes the next block, as the director
+/// gives cells only to the first of two open-map sims with one block.
+const FIRST_MOB_ID_BLOCK: u16 = 1;
 /// Gateway workers of the end-to-end stack (M5 load spec section 3).
 const GATEWAY_WORKERS: usize = 2;
 /// Resumes in flight of the end-to-end gateway.
@@ -232,16 +245,17 @@ fn sim_config() -> SimConfig {
     load_sim_config(&path).expect("sim config")
 }
 
-/// The world of an end-to-end test: the director, two sims in two stripes (west "sim-a", east
-/// "sim-b") and the gateway behind the edge routes.
-struct Stack {
-    edge: Edge,
-    gateway: SocketAddr,
+/// The servers of an end-to-end world: the director and two sims in two stripes (west "sim-a",
+/// east "sim-b"), and the world link of a gateway with `GATEWAY_WORKERS` workers.
+struct Servers {
     sims: Vec<JoinHandle<()>>,
     routes: nw_bus::Subscription<OutputBatch>,
+    world: BusWorld,
+    events: Vec<EventReceiver>,
+    world_id: Uuid,
 }
 
-impl Stack {
+impl Servers {
     async fn start(global: &PgPool, world_pool: &PgPool) -> Self {
         let world_id = Uuid::new_v4();
         let unique = Uuid::new_v4().simple().to_string();
@@ -262,6 +276,8 @@ impl Stack {
             starts: vec![START],
             grid: CellGrid::new(LEVEL_M, LEVEL_M, CELL_M).expect("grid"),
             admit_timeout: ADMIT_TIMEOUT,
+            takeover_timeout: TAKEOVER_TIMEOUT,
+            chat_probation_hours: NO_CHAT_PROBATION_HOURS,
             heartbeat_interval: HEARTBEAT,
             heartbeat_misses: HEARTBEAT_MISSES,
             instances: None,
@@ -275,9 +291,9 @@ impl Stack {
             std::future::pending(),
         ));
         let mut sims = Vec::new();
-        for name in SIM_NAMES {
+        for (name, mob_id_block) in SIM_NAMES.into_iter().zip(FIRST_MOB_ID_BLOCK..) {
             let sim_id = BusId::try_from(format!("{name}-{unique}")).expect("id");
-            sims.push(start_sim(world_id, sim_id, global, world_pool).await);
+            sims.push(start_sim(world_id, sim_id, mob_id_block, global, world_pool).await);
         }
         let both = async {
             loop {
@@ -303,14 +319,42 @@ impl Stack {
         )
         .await
         .expect("world link");
+        Self {
+            sims,
+            routes,
+            world,
+            events,
+            world_id,
+        }
+    }
+}
+
+/// The world of an end-to-end test: [`Servers`] and the gateway behind the edge routes.
+struct Stack {
+    edge: Edge,
+    gateway: SocketAddr,
+    sims: Vec<JoinHandle<()>>,
+    routes: nw_bus::Subscription<OutputBatch>,
+}
+
+impl Stack {
+    async fn start(global: &PgPool, world_pool: &PgPool) -> Self {
+        let servers = Servers::start(global, world_pool).await;
         let valkey = valkey().await;
-        let gateway = spawn_workers(valkey.clone(), world_id, LIMITS, world, events).await;
-        let edge = Edge::start(global, world_pool, valkey, world_id, gateway).await;
+        let gateway = spawn_workers(
+            valkey.clone(),
+            servers.world_id,
+            LIMITS,
+            servers.world,
+            servers.events,
+        )
+        .await;
+        let edge = Edge::start(global, world_pool, valkey, servers.world_id, gateway).await;
         Self {
             edge,
             gateway,
-            sims,
-            routes,
+            sims: servers.sims,
+            routes: servers.routes,
         }
     }
 
@@ -343,11 +387,12 @@ impl Stack {
     }
 }
 
-/// Starts a sim for `world_id` on the global and world databases and waits for its first
-/// heartbeat; the handle stops it as a crash would, with no last save.
+/// Starts a sim for `world_id` with its own `mob_id_block` on the global and world databases and
+/// waits for its first heartbeat; the handle stops it as a crash would, with no last save.
 async fn start_sim(
     world_id: Uuid,
     sim_id: BusId,
+    mob_id_block: u16,
     global: &PgPool,
     world_pool: &PgPool,
 ) -> JoinHandle<()> {
@@ -357,7 +402,10 @@ async fn start_sim(
         .await
         .expect("subscribe");
     bus.flush().await.expect("flush");
-    let config = sim_config();
+    let config = SimConfig {
+        mob_id_block,
+        ..sim_config()
+    };
     let bounds = CellGrid::new(LEVEL_M, LEVEL_M, CELL_M)
         .expect("grid")
         .bounds();
@@ -388,6 +436,7 @@ async fn start_sim(
         mob_ai: Arc::from([]),
         design: Arc::default(),
         leaderboard_calendar: config.leaderboard_calendar().expect("calendar"),
+        maintenance_marks_s: config.maintenance_marks_s.clone(),
     };
     let databases = Databases {
         world: world_pool.clone(),
@@ -429,7 +478,9 @@ async fn two_clients_see_each_other_across_the_border_and_a_saved_position_retur
         let report = run_pair(
             &stack.edge.http,
             &settings,
-            None,
+            &RecordWalk {
+                device: InputDevice::Keys,
+            },
             |token| Ok(client(token)),
             |_| {},
         )
@@ -522,6 +573,207 @@ async fn a_player_of_a_stopped_sim_continues_on_the_other() {
             stack.sends_from(SIM_NAMES[1]).await,
             "bundles come from the other sim"
         );
+    })
+    .await;
+}
+
+/// The connection of a character's first login.
+const FIRST_CONNECTION: u64 = 1;
+/// The connection of its second login, while the first session still plays.
+const SECOND_CONNECTION: u64 = 2;
+/// How much older than the session the saved place of the takeover tests is: a save round that
+/// ran before the player's last move.
+const STALE_SAVE_MS: u64 = 60_000;
+/// A place in the east stripe ("sim-b").
+const EAST: Position = Position {
+    x: BORDER_X + 2.0 * CELL_M,
+    y: START.y,
+    z: START.z,
+};
+/// A place in the west stripe ("sim-a") away from the start.
+const WEST_OF_START: Position = Position {
+    x: START.x - SAVED_OFFSET_M,
+    y: START.y,
+    z: START.z,
+};
+/// Seconds an entry record of the takeover tests stays good.
+const ENTRY_LIFE_S: i64 = 600;
+
+/// What became of a character's first session after its second login.
+struct Takeover {
+    /// The first session's connection was closed.
+    closed: bool,
+    /// The sim that sends to the second session.
+    sender: Option<BusId>,
+}
+
+impl Servers {
+    /// Logs in `character` of `account` on `connection`, as the gateway does with a checked
+    /// ticket.
+    async fn login(
+        &self,
+        connection: u64,
+        account: Uuid,
+        character: Uuid,
+    ) -> Result<Admission, Refusal> {
+        let record = EntryRecord {
+            ticket_id: Uuid::new_v4().to_string(),
+            account_id: account,
+            world_id: self.world_id,
+            character_id: character,
+            expires_at: unix_seconds() + ENTRY_LIFE_S,
+        };
+        self.world.join(connection, &record).await
+    }
+
+    /// The sim that sends to `connection` first.
+    async fn sender_to(&mut self, connection: u64) -> BusId {
+        let events = &mut self.events[worker_of(connection)];
+        let found = async {
+            loop {
+                if let Some(WorldEvent::Messages {
+                    sim,
+                    connection: to,
+                    ..
+                }) = events.recv().await
+                    && to == connection
+                {
+                    return sim;
+                }
+            }
+        };
+        tokio::time::timeout(WAIT, found)
+            .await
+            .expect("messages in time")
+    }
+
+    /// Waits at most [`WAIT`] for the close of `old` and the first sim that sends to `new`
+    /// (both of one worker).
+    async fn takeover(&mut self, old: u64, new: u64) -> Takeover {
+        let worker = worker_of(old);
+        assert_eq!(worker, worker_of(new), "one worker");
+        let events = &mut self.events[worker];
+        let mut takeover = Takeover {
+            closed: false,
+            sender: None,
+        };
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while !(takeover.closed && takeover.sender.is_some()) {
+            match tokio::time::timeout_at(deadline, events.recv()).await {
+                Ok(Some(WorldEvent::Close { connection })) if connection == old => {
+                    takeover.closed = true;
+                }
+                Ok(Some(WorldEvent::Messages {
+                    sim, connection, ..
+                })) if connection == new && takeover.sender.is_none() => {
+                    takeover.sender = Some(sim);
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        takeover
+    }
+}
+
+/// A character of a new account in the world database: (account, character).
+async fn new_character(world_pool: &PgPool, name: &str) -> (Uuid, Uuid) {
+    let account = Uuid::new_v4();
+    let character = insert_character(
+        world_pool,
+        &NewCharacter {
+            id: Uuid::new_v4(),
+            account_id: account,
+            name: name.to_owned(),
+            appearance: Default::default(),
+        },
+    )
+    .await
+    .expect("character");
+    (account, character.id)
+}
+
+/// Saves `place` for `character` as a save round older than its session wrote it.
+async fn save_stale_place(world_pool: &PgPool, character: Uuid, place: Position) {
+    let stale = SavedPosition {
+        level: LEVEL.to_owned(),
+        x: f64::from(place.x),
+        y: f64::from(place.y),
+        z: f64::from(place.z),
+        yaw: NO_YAW,
+        saved_at_ms: unix_ms() - STALE_SAVE_MS,
+    };
+    save_character_position(world_pool, character, &stale)
+        .await
+        .expect("save");
+}
+
+/// The saved place of `character` is `place`, on the ground.
+async fn saved_at(world_pool: &PgPool, character: Uuid, place: Position) {
+    let saved = character_position(world_pool, character)
+        .await
+        .expect("read")
+        .expect("saved");
+    let off_x = (saved.x - f64::from(place.x)).abs();
+    let off_y = (saved.y - f64::from(place.y)).abs();
+    assert!(
+        off_x <= f64::from(TOLERANCE_M) && off_y <= f64::from(TOLERANCE_M),
+        "saved at {saved:?}, wanted {place:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_login_waits_for_the_save_of_the_session_on_the_other_sim() {
+    with_schemas(async |global, world_pool| {
+        let mut servers = Servers::start(global, world_pool).await;
+        let (account, character) = new_character(world_pool, FIRST_CHARACTER_NAME).await;
+        servers
+            .login(FIRST_CONNECTION, account, character)
+            .await
+            .expect("first login");
+        let first = servers.sender_to(FIRST_CONNECTION).await;
+        assert!(
+            first.as_str().starts_with(SIM_NAMES[0]),
+            "the start is west"
+        );
+        // The database still holds a place of the east sim from before the player's last move.
+        save_stale_place(world_pool, character, EAST).await;
+        servers
+            .login(SECOND_CONNECTION, account, character)
+            .await
+            .expect("second login");
+        saved_at(world_pool, character, START).await;
+        let takeover = servers.takeover(FIRST_CONNECTION, SECOND_CONNECTION).await;
+        assert!(takeover.closed, "the first session ends");
+        let sender = takeover.sender.expect("the second session plays");
+        assert!(
+            sender.as_str().starts_with(SIM_NAMES[0]),
+            "the second login starts from the first session's save, on the west sim: {sender}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_login_waits_for_the_save_of_the_session_on_the_same_sim() {
+    with_schemas(async |global, world_pool| {
+        let mut servers = Servers::start(global, world_pool).await;
+        let (account, character) = new_character(world_pool, SECOND_CHARACTER_NAME).await;
+        servers
+            .login(FIRST_CONNECTION, account, character)
+            .await
+            .expect("first login");
+        servers.sender_to(FIRST_CONNECTION).await;
+        save_stale_place(world_pool, character, WEST_OF_START).await;
+        servers
+            .login(SECOND_CONNECTION, account, character)
+            .await
+            .expect("second login");
+        saved_at(world_pool, character, START).await;
+        let takeover = servers.takeover(FIRST_CONNECTION, SECOND_CONNECTION).await;
+        assert!(takeover.closed, "the first session ends");
+        let sender = takeover.sender.expect("the second session plays");
+        assert!(sender.as_str().starts_with(SIM_NAMES[0]), "{sender}");
     })
     .await;
 }

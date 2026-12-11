@@ -3,9 +3,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  MAX_BAN_HOURS, MAX_HOLD_MINUTES, MAX_ROLLBACK_ROWS, MAX_TEXT_CHARS, banRequest, characterId, charactersUrl,
-  closeRequest, coinsText, economyChange, economyUrl, holdRequest, kickRequest, mayDo, moveOfflineRequest, reportsUrl,
-  rollbackRequest, warnRequest, worldAuditUrl,
+  MAX_BAN_HOURS, MAX_HOLD_MINUTES, MAX_ROLLBACK_ROWS, MAX_TEXT_CHARS, accountRequest, banRequest, characterId,
+  charactersUrl, closeRequest, coinsText, contactUrl, economyChange, economyUrl, holdRequest, kickRequest,
+  loginBanRequest, mayDo, moveOfflineRequest, removeLoginBanRequest, reportsUrl, rollbackRequest, warnRequest,
+  worldAuditUrl,
 } from './staff.js';
 
 const CHARACTER = '0B1C2D3E-0000-4000-8000-000000000001';
@@ -84,4 +85,30 @@ test('the character list takes a part of a name, and an offline move needs a pla
   assert.deepEqual(moveOfflineRequest(CHARACTER, [' 7131.7', '2392.6', '80.7 '], ' stuck at a spot '), {
     request: { character: CHARACTER.toLowerCase(), reason: 'stuck at a spot', x: 7131.7, y: 2392.6, z: 80.7 },
   });
+});
+
+test('a login ban takes the typed value or the character of the act form', () => {
+  assert.deepEqual(loginBanRequest('address', ' 203.0.113.9 ', '', ' spam '), {
+    request: { kind: 'address', value: '203.0.113.9', reason: 'spam' },
+  });
+  assert.deepEqual(loginBanRequest('email', '', CHARACTER, 'spam'), {
+    request: { kind: 'email', character: CHARACTER.toLowerCase(), reason: 'spam' },
+  });
+  assert.match(loginBanRequest('email', '', '', 'spam').error, /character id/);
+  assert.match(loginBanRequest('address', '203.0.113.9', '', ' ').error, /reason/);
+  assert.match(loginBanRequest('name', 'x', '', 'spam').error, /kind/);
+});
+
+test('a login ban is removed by its kind and key', () => {
+  const ban = { kind: 'email', key: 'ab01', value: 'nelly@example.org' };
+  assert.deepEqual(removeLoginBanRequest(ban, ' lifted '), { request: { kind: 'email', key: 'ab01', reason: 'lifted' } });
+  assert.match(removeLoginBanRequest(ban, '').error, /reason/);
+});
+
+test('the contact read and the authenticator clear name a character', () => {
+  assert.equal(contactUrl(CHARACTER), `/api/staff/contact?character=${CHARACTER}`);
+  assert.deepEqual(accountRequest(CHARACTER, 'lost phone'), {
+    request: { character: CHARACTER.toLowerCase(), reason: 'lost phone' },
+  });
+  assert.match(accountRequest('', 'lost phone').error, /character id/);
 });

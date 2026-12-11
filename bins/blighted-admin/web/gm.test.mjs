@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  MAX_SPAWN, PLACE_KINDS, bringAllRequests, coinsRequest, eventStartRequest, eventStopRequest, experienceRequest, itemRequest, levelRequest, masteryName,
+  MAX_SPAWN, PLACE_KINDS, bringAllRequests, coinsRequest, eventStartRequest, eventStopRequest, experienceRequest, itemRequest, levelRequest, maintenanceRequest, masteryName,
   mapDistance, masteryRankRequest, masteryRequest, placeGroups, placeKindCounts, placeTeleportRequest, questRequest,
   spawnRequest, teleportRequest,
 } from './gm.js';
@@ -14,6 +14,14 @@ const PLACES = [
   { kind: 'shrine', name: 'Church of the Courts', region: 'Nighthaven', x: 3991, y: 5604, z: 119 },
   { kind: 'expedition', name: 'Amrine Excavation', region: 'Windsward', x: 9306, y: 3214, z: 89 },
 ];
+
+test('a maintenance takes whole minutes from 0', () => {
+  assert.deepEqual(maintenanceRequest(' 15 '), { request: { minutes: 15 } });
+  assert.deepEqual(maintenanceRequest('0'), { request: { minutes: 0 } }, '0 closes at once');
+  for (const bad of ['', '-1', '2.5', 'soon']) {
+    assert.ok(maintenanceRequest(bad).error, bad);
+  }
+});
 
 test('places count by kind, with every kind listed', () => {
   const counts = placeKindCounts(PLACES);

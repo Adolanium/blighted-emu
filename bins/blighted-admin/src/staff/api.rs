@@ -9,6 +9,11 @@
 //! rollback ([`AdminAction::TakeGoods`]). A rollback of an offline character takes from its
 //! saved coins and bag ([`nw_db::take_saved_goods`]); what a rollback gives back is owed as a
 //! delivery, which the character's sim gives it ([`nw_db::owe_deliveries`]).
+//!
+//! A login ban refuses an address, an email or a Discord user at every login path of
+//! `edge-http`. Staff type the value or take it from a character's account; the audit row
+//! never holds the plain value, only its kind and keyed hash. A read of an account's opened
+//! email and address is audited.
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -17,7 +22,11 @@ use axum::routing::{get, post};
 use axum::{Extension, Router};
 use nw_bus::{AdminAction, StaffHolds};
 use nw_common::time::unix_ms;
-use nw_db::{AccountHold, AccountHolds, SavedTake, WorldAuditKind, WorldAuditQuery};
+use nw_db::{
+    AccountContact, AccountHold, AccountHolds, BanKey, BanKind, SavedTake, WorldAuditKind,
+    WorldAuditQuery,
+};
+use nw_login::contact_keys::{ContactField, ContactKeyError, ContactKeys};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -26,9 +35,9 @@ use crate::gm::api::{Gm, gm, kick_account, send_to_every_sim};
 use crate::live::lock;
 use crate::server::AppState;
 use crate::staff::{
-    ACTION_ROLES, ActionRole, JAIL, KICK, MOVE_OFFLINE, MUTE, PERM_BAN, REPORTS, ROLLBACK,
-    ReportFilter, ReportStateFilter, Staff, TEMP_BAN, WARN, WORLD_AUDIT, role_name,
-    rollback_change,
+    ACTION_ROLES, ActionRole, CLEAR_TOTP, CONTACT, JAIL, KICK, LOGIN_BANS, MOVE_OFFLINE, MUTE,
+    PERM_BAN, REPORTS, ROLLBACK, ReportFilter, ReportStateFilter, Staff, TEMP_BAN, WARN,
+    WORLD_AUDIT, role_name, rollback_change,
 };
 
 /// `GET`: the reports queue.
@@ -61,6 +70,16 @@ pub const ROLLBACK_ROUTE: &str = "/api/staff/rollback";
 pub const CHARACTERS_ROUTE: &str = "/api/staff/characters";
 /// `POST`: moves a character that is not in the game to another place.
 pub const MOVE_OFFLINE_ROUTE: &str = "/api/staff/move-offline";
+/// `GET`: every login ban with its opened value.
+pub const LOGIN_BANS_ROUTE: &str = "/api/staff/login-bans";
+/// `POST`: adds a login ban.
+pub const ADD_LOGIN_BAN_ROUTE: &str = "/api/staff/login-bans/add";
+/// `POST`: removes a login ban.
+pub const REMOVE_LOGIN_BAN_ROUTE: &str = "/api/staff/login-bans/remove";
+/// `GET`: the opened email and last address of a character's account (audited).
+pub const CONTACT_ROUTE: &str = "/api/staff/contact";
+/// `POST`: clears the authenticator of a character's account.
+pub const CLEAR_TOTP_ROUTE: &str = "/api/staff/clear-totp";
 
 /// Rows a list gives by default, and at most.
 const DEFAULT_ROWS: i64 = 100;
@@ -96,6 +115,11 @@ pub fn staff_routes() -> Router<AppState> {
         .route(ROLLBACK_ROUTE, post(rollback))
         .route(CHARACTERS_ROUTE, get(characters))
         .route(MOVE_OFFLINE_ROUTE, post(move_offline))
+        .route(LOGIN_BANS_ROUTE, get(login_bans))
+        .route(ADD_LOGIN_BAN_ROUTE, post(add_login_ban))
+        .route(REMOVE_LOGIN_BAN_ROUTE, post(remove_login_ban))
+        .route(CONTACT_ROUTE, get(contact))
+        .route(CLEAR_TOTP_ROUTE, post(clear_totp))
 }
 
 /// The query of the reports queue.
@@ -240,6 +264,82 @@ pub struct StaffBanRequest {
     pub hours: Option<u32>,
     /// Why, for the audit log.
     pub reason: String,
+}
+
+/// A new login ban: the typed `value`, or the value of the account of `character` (its last
+/// address, its Discord email or its Discord user).
+#[derive(Debug, Clone, Deserialize)]
+pub struct LoginBanRequest {
+    /// What the ban refuses.
+    pub kind: BanKind,
+    /// An address, an email or a Discord user id.
+    #[serde(default)]
+    pub value: Option<String>,
+    /// A character whose account gives the value.
+    #[serde(default)]
+    pub character: Option<Uuid>,
+    /// Why, for the audit log.
+    pub reason: String,
+}
+
+/// The audit detail of a new login ban: never the plain value.
+#[derive(Debug, Serialize)]
+struct LoginBanAudit {
+    kind: BanKind,
+    typed: bool,
+    character: Option<Uuid>,
+    reason: String,
+}
+
+/// The removal of a login ban, named by its kind and keyed hash (hex) from the list.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoveLoginBanRequest {
+    /// What the ban refuses.
+    pub kind: BanKind,
+    /// The keyed hash of the value, hex.
+    pub key: String,
+    /// Why, for the audit log.
+    pub reason: String,
+}
+
+/// An action on the account of a character with a reason (the authenticator clear).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountActionRequest {
+    /// The character.
+    pub character: Uuid,
+    /// Why, for the audit log.
+    pub reason: String,
+}
+
+/// The query of the contact read.
+#[derive(Debug, Serialize, Deserialize)]
+struct ContactParams {
+    character: Uuid,
+}
+
+/// A login ban as the page shows it.
+#[derive(Debug, Serialize)]
+struct LoginBanView {
+    kind: BanKind,
+    /// The keyed hash, hex: the name of the ban for its removal.
+    key: String,
+    /// The opened value; `None` when it does not open with this machine's contact key.
+    value: Option<String>,
+    reason: String,
+    banned_by: Option<Uuid>,
+    banned_at_unix_ms: i64,
+}
+
+/// The opened contact data of an account.
+#[derive(Debug, Serialize)]
+struct ContactView {
+    account: Uuid,
+    discord_user_id: Option<String>,
+    discord_username: Option<String>,
+    email: Option<String>,
+    email_verified: bool,
+    last_address: Option<String>,
+    last_address_at_unix_ms: Option<i64>,
 }
 
 /// A rollback of economy rows of a character.
@@ -871,6 +971,290 @@ async fn ban(
     (status, result).into_response()
 }
 
+async fn login_bans(State(state): State<AppState>, Extension(actor): Extension<Actor>) -> Response {
+    if let Some(refused) = read_refused(&actor, LOGIN_BANS) {
+        return refused;
+    }
+    let Some(staff) = &state.staff else {
+        return no_staff();
+    };
+    match staff.login_bans().await {
+        Ok(rows) => {
+            let keys = staff.contact_keys();
+            let views: Vec<LoginBanView> = rows
+                .into_iter()
+                .map(|row| LoginBanView {
+                    kind: row.kind,
+                    key: hex::encode(&row.value_key),
+                    value: keys
+                        .open(ContactField::of_ban(row.kind), &row.value_sealed)
+                        .ok(),
+                    reason: row.reason,
+                    banned_by: row.banned_by,
+                    banned_at_unix_ms: row.banned_at_unix_ms,
+                })
+                .collect();
+            Json(views).into_response()
+        }
+        Err(error) => failed(&error),
+    }
+}
+
+/// The opened value of `kind` of `contact`, or `None` when the account has none.
+fn contact_value(
+    keys: &ContactKeys,
+    contact: &AccountContact,
+    kind: BanKind,
+) -> Result<Option<String>, ContactKeyError> {
+    let open = |field, sealed: &Option<Vec<u8>>| {
+        sealed
+            .as_deref()
+            .map(|sealed| keys.open(field, sealed))
+            .transpose()
+    };
+    match kind {
+        BanKind::Address => open(ContactField::Address, &contact.last_address_sealed),
+        BanKind::Email => open(ContactField::Email, &contact.email_sealed),
+        BanKind::Discord => Ok(contact.discord_user_id.clone()),
+    }
+}
+
+/// The audit target of a login ban of `kind`.
+fn login_ban_target(kind: BanKind) -> String {
+    format!("login ban {}", kind.as_str())
+}
+
+/// The value of a new login ban: the typed one, or the one of the character's account.
+async fn login_ban_value(
+    gm: &Gm<'_>,
+    staff: &Staff,
+    request: &LoginBanRequest,
+) -> Result<String, Response> {
+    let character = match (&request.value, request.character) {
+        (Some(value), None) => return Ok(value.clone()),
+        (None, Some(character)) => character,
+        _ => {
+            return Err(bad_request(gm, "give a value or a character, not both".to_owned()).await);
+        }
+    };
+    let not_found = async |result: String| {
+        gm.audit(&result).await;
+        (StatusCode::NOT_FOUND, result).into_response()
+    };
+    let contact = match staff.account_of(character).await {
+        Ok(Some(account)) => staff.account_contact(account).await,
+        Ok(None) => return Err(not_found("the world has no such character".to_owned()).await),
+        Err(error) => Err(error),
+    };
+    let contact = match contact {
+        Ok(Some(contact)) => contact,
+        Ok(None) => {
+            return Err(not_found("the global database has no such account".to_owned()).await);
+        }
+        Err(error) => return Err(server_failed(gm, &error.to_string()).await),
+    };
+    match contact_value(staff.contact_keys(), &contact, request.kind) {
+        Ok(Some(value)) => Ok(value),
+        Ok(None) => Err(not_found(format!(
+            "the account has no stored {}",
+            request.kind.as_str()
+        ))
+        .await),
+        Err(error) => Err(server_failed(gm, &error.to_string()).await),
+    }
+}
+
+/// 500 with `problem`, and its audit row.
+async fn server_failed(gm: &Gm<'_>, problem: &str) -> Response {
+    let result = format!("failed: {problem}");
+    gm.audit(&result).await;
+    (StatusCode::INTERNAL_SERVER_ERROR, result).into_response()
+}
+
+async fn add_login_ban(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Json(request): Json<LoginBanRequest>,
+) -> Response {
+    let gm = gm(
+        &state,
+        &actor,
+        LOGIN_BANS.action,
+        login_ban_target(request.kind),
+        LoginBanAudit {
+            kind: request.kind,
+            typed: request.value.is_some(),
+            character: request.character,
+            reason: request.reason.clone(),
+        },
+    );
+    let staff = match checked_staff(&gm, &state, LOGIN_BANS, &request.reason).await {
+        Ok(staff) => staff,
+        Err(response) => return response,
+    };
+    let value = match login_ban_value(&gm, staff, &request).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let (key, sealed) = match staff.contact_keys().login_ban(request.kind, &value) {
+        Ok(ban) => ban,
+        Err(error @ ContactKeyError::BanValue(_)) => {
+            return bad_request(&gm, error.to_string()).await;
+        }
+        Err(error) => return server_failed(&gm, &error.to_string()).await,
+    };
+    let key_text = hex::encode(&key.key);
+    let (status, result) = match staff
+        .add_login_ban(&key, &sealed, request.reason.trim(), actor.account)
+        .await
+    {
+        Ok(true) => (StatusCode::OK, format!("banned {key_text}")),
+        Ok(false) => (StatusCode::CONFLICT, format!("banned before {key_text}")),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed: {error}"),
+        ),
+    };
+    gm.audit(&result).await;
+    (status, result).into_response()
+}
+
+async fn remove_login_ban(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Json(request): Json<RemoveLoginBanRequest>,
+) -> Response {
+    let gm = gm(
+        &state,
+        &actor,
+        LOGIN_BANS.action,
+        login_ban_target(request.kind),
+        &request,
+    );
+    let staff = match checked_staff(&gm, &state, LOGIN_BANS, &request.reason).await {
+        Ok(staff) => staff,
+        Err(response) => return response,
+    };
+    let Ok(key) = hex::decode(request.key.trim()) else {
+        return bad_request(&gm, "the key is not hex".to_owned()).await;
+    };
+    let ban = BanKey {
+        kind: request.kind,
+        key,
+    };
+    let (status, result) = match staff.remove_login_ban(&ban).await {
+        Ok(true) => (StatusCode::OK, "removed".to_owned()),
+        Ok(false) => (StatusCode::NOT_FOUND, "no such login ban".to_owned()),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed: {error}"),
+        ),
+    };
+    gm.audit(&result).await;
+    (status, result).into_response()
+}
+
+/// The checks of an action that names no character: the role, the reason and the staff
+/// pages. The staff pages, or the answer (with its audit row).
+async fn checked_staff<'a>(
+    gm: &Gm<'_>,
+    state: &'a AppState,
+    role: ActionRole,
+    reason: &str,
+) -> Result<&'a Staff, Response> {
+    if let Some(refused) = gm.refused(role.rank).await {
+        return Err(refused);
+    }
+    if let Some(problem) = text_problem("the reason", reason) {
+        return Err(bad_request(gm, problem).await);
+    }
+    state.staff.as_ref().ok_or_else(no_staff)
+}
+
+async fn contact(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Query(params): Query<ContactParams>,
+) -> Response {
+    let gm = gm(
+        &state,
+        &actor,
+        CONTACT.action,
+        character_target(params.character),
+        &params,
+    );
+    if let Some(refused) = gm.refused(CONTACT.rank).await {
+        return refused;
+    }
+    let Some(staff) = &state.staff else {
+        return no_staff();
+    };
+    let account = match staff.account_of(params.character).await {
+        Ok(Some(account)) => account,
+        Ok(None) => {
+            let result = "the world has no such character".to_owned();
+            gm.audit(&result).await;
+            return (StatusCode::NOT_FOUND, result).into_response();
+        }
+        Err(error) => return server_failed(&gm, &error.to_string()).await,
+    };
+    let contact = match staff.account_contact(account).await {
+        Ok(contact) => contact.unwrap_or_default(),
+        Err(error) => return server_failed(&gm, &error.to_string()).await,
+    };
+    let keys = staff.contact_keys();
+    let opened = contact_value(keys, &contact, BanKind::Email).and_then(|email| {
+        contact_value(keys, &contact, BanKind::Address).map(|address| (email, address))
+    });
+    let (email, last_address) = match opened {
+        Ok(opened) => opened,
+        Err(error) => return server_failed(&gm, &error.to_string()).await,
+    };
+    gm.audit("shown").await;
+    Json(ContactView {
+        account,
+        discord_user_id: contact.discord_user_id,
+        discord_username: contact.discord_username,
+        email,
+        email_verified: contact.email_verified,
+        last_address,
+        last_address_at_unix_ms: contact.last_address_at_unix_ms,
+    })
+    .into_response()
+}
+
+async fn clear_totp(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Json(request): Json<AccountActionRequest>,
+) -> Response {
+    let gm = gm(
+        &state,
+        &actor,
+        CLEAR_TOTP.action,
+        character_target(request.character),
+        &request,
+    );
+    let (staff, account) =
+        match target(&gm, &state, CLEAR_TOTP, request.character, &request.reason).await {
+            Ok(found) => found,
+            Err(response) => return response,
+        };
+    let (status, result) = match staff.clear_totp(account).await {
+        Ok(true) => (StatusCode::OK, "authenticator cleared".to_owned()),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            "the account has no authenticator".to_owned(),
+        ),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed: {error}"),
+        ),
+    };
+    gm.audit(&result).await;
+    (status, result).into_response()
+}
+
 async fn rollback(
     State(state): State<AppState>,
     Extension(actor): Extension<Actor>,
@@ -1050,7 +1434,8 @@ mod tests {
     use crate::guard::{ADMIN_HEADER, ADMIN_HEADER_VALUE};
     use crate::server::router;
     use crate::staff::memory::{AccountState, MemoryStaff, SavedGoods, lock};
-    use crate::staff::{GAME_MASTER, MODERATOR, StaffStore};
+    use crate::staff::{ADMIN, GAME_MASTER, MODERATOR, StaffStore};
+    use nw_login::test_support::test_contact_keys;
 
     const CHARACTER: Uuid = Uuid::from_u128(0x100);
     const ACCOUNT: Uuid = Uuid::from_u128(0x200);
@@ -1144,10 +1529,11 @@ mod tests {
         );
         let staff = Arc::new(Mutex::new(memory));
         let mut fixture = fixture();
-        fixture.state = fixture
-            .state
-            .clone()
-            .with_staff(Staff::new(Uuid::nil(), StaffStore::Memory(staff.clone())));
+        fixture.state = fixture.state.clone().with_staff(Staff::new(
+            Uuid::nil(),
+            StaffStore::Memory(staff.clone()),
+            test_contact_keys(),
+        ));
         Staffed { fixture, staff }
     }
 
@@ -1649,5 +2035,193 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    const ADDRESS: &str = "203.0.113.9";
+    const EMAIL: &str = "Nelly@Example.org";
+    const DISCORD_USER: &str = "123456789012345678";
+
+    /// Gives the account of [`CHARACTER`] a sealed email, address and Discord user, and an
+    /// authenticator.
+    fn with_contact(staffed: &Staffed) {
+        let keys = test_contact_keys();
+        let mut memory = lock(&staffed.staff);
+        memory.contacts.insert(
+            ACCOUNT,
+            AccountContact {
+                discord_user_id: Some(DISCORD_USER.to_owned()),
+                discord_username: Some("nelly".to_owned()),
+                email_sealed: Some(keys.email(EMAIL).expect("email").sealed),
+                email_verified: true,
+                last_address_sealed: Some(
+                    keys.address(ADDRESS.parse().expect("ip"))
+                        .expect("address")
+                        .sealed,
+                ),
+                last_address_at_unix_ms: Some(1),
+            },
+        );
+        memory.totp.insert(ACCOUNT);
+    }
+
+    /// Every audit detail and result, as one text.
+    fn audit_text(staffed: &Staffed) -> String {
+        lock_store(&staffed.fixture.store)
+            .audit
+            .iter()
+            .map(|entry| format!("{} {} {}", entry.target, entry.detail, entry.result))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn login_bans_are_added_from_a_value_or_a_character_listed_and_removed() {
+        let staffed = staffed();
+        with_contact(&staffed);
+        let typed = json!({ "kind": "address", "value": ADDRESS, "reason": REASON });
+        let (status, _) = send(&staffed, post(ADD_LOGIN_BAN_ROUTE, &typed)).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = send(&staffed, post(ADD_LOGIN_BAN_ROUTE, &typed)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "one ban per value");
+        for kind in ["email", "discord"] {
+            let from_character = json!({ "kind": kind, "character": CHARACTER, "reason": REASON });
+            let (status, _) = send(&staffed, post(ADD_LOGIN_BAN_ROUTE, &from_character)).await;
+            assert_eq!(status, StatusCode::OK, "{kind}");
+        }
+        let (status, list) = send(&staffed, get(LOGIN_BANS_ROUTE)).await;
+        assert_eq!(status, StatusCode::OK);
+        let list = json_of(&list);
+        let values: Vec<(&str, &str)> = list
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|row| {
+                (
+                    row["kind"].as_str().expect("kind"),
+                    row["value"].as_str().expect("value"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            values,
+            [
+                ("discord", DISCORD_USER),
+                ("email", "nelly@example.org"),
+                ("address", ADDRESS)
+            ],
+            "newest first, opened for staff"
+        );
+        let keys = test_contact_keys();
+        assert_eq!(
+            list[2]["key"],
+            hex::encode(keys.address_ban_key(ADDRESS.parse().expect("ip")).key)
+        );
+        let audit = audit_text(&staffed);
+        for plain in [ADDRESS, "nelly@example.org", EMAIL, DISCORD_USER] {
+            assert!(!audit.contains(plain), "the audit log never holds {plain}");
+        }
+        let remove = json!({ "kind": "address", "key": list[2]["key"], "reason": REASON });
+        let (status, _) = send(&staffed, post(REMOVE_LOGIN_BAN_ROUTE, &remove)).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = send(&staffed, post(REMOVE_LOGIN_BAN_ROUTE, &remove)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(lock(&staffed.staff).login_bans.len(), 2);
+        let commands: Vec<String> = lock_store(&staffed.fixture.store)
+            .audit
+            .iter()
+            .map(|entry| entry.command.clone())
+            .collect();
+        assert!(commands.iter().all(|command| command == LOGIN_BANS.action));
+        assert_eq!(commands.len(), 6, "every add and remove is audited");
+    }
+
+    #[tokio::test]
+    async fn a_bad_login_ban_is_refused() {
+        let staffed = staffed();
+        for body in [
+            json!({ "kind": "address", "value": "not an address", "reason": REASON }),
+            json!({ "kind": "discord", "value": "nelly", "reason": REASON }),
+            json!({ "kind": "email", "reason": REASON }),
+            json!({ "kind": "email", "value": EMAIL, "character": CHARACTER, "reason": REASON }),
+            json!({ "kind": "email", "value": EMAIL, "reason": " " }),
+        ] {
+            let (status, _) = send(&staffed, post(ADD_LOGIN_BAN_ROUTE, &body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+        let no_email = json!({ "kind": "email", "character": CHARACTER, "reason": REASON });
+        let (status, text) = send(&staffed, post(ADD_LOGIN_BAN_ROUTE, &no_email)).await;
+        assert_eq!(
+            (status, text.as_str()),
+            (StatusCode::NOT_FOUND, "the account has no stored email")
+        );
+        let bad_key = json!({ "kind": "email", "key": "zz", "reason": REASON });
+        let (status, _) = send(&staffed, post(REMOVE_LOGIN_BAN_ROUTE, &bad_key)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(lock(&staffed.staff).login_bans.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_admin_reads_the_opened_contact_and_each_read_is_audited() {
+        let staffed = staffed();
+        with_contact(&staffed);
+        let uri = format!("{CONTACT_ROUTE}?character={CHARACTER}");
+        let (status, body) = send(&staffed, get(&uri)).await;
+        assert_eq!(status, StatusCode::OK);
+        let contact = json_of(&body);
+        assert_eq!(
+            (
+                contact["email"].as_str(),
+                contact["last_address"].as_str(),
+                contact["discord_user_id"].as_str()
+            ),
+            (Some(EMAIL), Some(ADDRESS), Some(DISCORD_USER))
+        );
+        let audit = lock_store(&staffed.fixture.store).audit.clone();
+        assert_eq!(
+            audit
+                .iter()
+                .map(|entry| (entry.command.as_str(), entry.result.as_str()))
+                .collect::<Vec<_>>(),
+            [(CONTACT.action, "shown")]
+        );
+        assert!(!audit_text(&staffed).contains(ADDRESS));
+        assert_eq!(
+            send_as(&staffed, GAME_MASTER, get(&uri)).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(send_as(&staffed, ADMIN, get(&uri)).await, StatusCode::OK);
+        assert_eq!(
+            send_as(&staffed, MODERATOR, get(LOGIN_BANS_ROUTE)).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send_as(&staffed, GAME_MASTER, get(LOGIN_BANS_ROUTE)).await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn an_admin_clears_an_authenticator_once() {
+        let staffed = staffed();
+        with_contact(&staffed);
+        let clear = json!({ "character": CHARACTER, "reason": REASON });
+        assert_eq!(
+            send_as(&staffed, GAME_MASTER, post(CLEAR_TOTP_ROUTE, &clear)).await,
+            StatusCode::FORBIDDEN
+        );
+        assert!(lock(&staffed.staff).totp.contains(&ACCOUNT));
+        let (status, _) = send(&staffed, post(CLEAR_TOTP_ROUTE, &clear)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(lock(&staffed.staff).totp.is_empty());
+        let (status, _) = send(&staffed, post(CLEAR_TOTP_ROUTE, &clear)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            results(&staffed.fixture),
+            [
+                "refused: rank",
+                "authenticator cleared",
+                "the account has no authenticator"
+            ]
+        );
     }
 }

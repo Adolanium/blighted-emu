@@ -7938,6 +7938,7 @@ mod tests {
             rows: grid().rows(),
             sims: names.iter().map(|name| slot(name)).collect(),
             owners: owners.cells().to_vec(),
+            maintenance_left_ms: None,
         }
     }
 

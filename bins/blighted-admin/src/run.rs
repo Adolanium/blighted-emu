@@ -13,6 +13,7 @@ use axum_server::Handle;
 use axum_server::tls_rustls::RustlsConfig;
 use nw_db::{AdminRank, PgPool};
 use nw_login::config::TlsConfig;
+use nw_login::contact_keys::ContactKeys;
 use nw_login::discord::DiscordHttp;
 use nw_login::install_crypto_provider;
 use nw_login::password::PasswordHasher;
@@ -82,6 +83,9 @@ pub enum RunError {
     /// The world database of `[staff]` cannot be reached or is not migrated.
     #[error("world database: {0}")]
     WorldDatabase(String),
+    /// The contact key file of `[staff]` cannot be read.
+    #[error(transparent)]
+    ContactKey(#[from] nw_login::contact_keys::ContactKeyError),
     /// The password hasher cannot start.
     #[error(transparent)]
     Password(#[from] nw_login::password::PasswordError),
@@ -392,6 +396,7 @@ async fn staff_of(config: &AdminConfig, access: &Access) -> Result<Option<Staff>
     else {
         return Ok(None);
     };
+    let contact_keys = ContactKeys::load(&staff.contact_key_file)?;
     let password = std::env::var(&staff.world_database_password_env)
         .map_err(|_| RunError::MissingWorldSecret(staff.world_database_password_env.clone()))?;
     let world = nw_db::connect(&staff.world_database, &password)
@@ -406,6 +411,7 @@ async fn staff_of(config: &AdminConfig, access: &Access) -> Result<Option<Staff>
             global: global.clone(),
             world,
         },
+        contact_keys,
     )))
 }
 

@@ -23,6 +23,8 @@ pub const MIN_MTU: u32 = 576;
 pub const MAX_MTU: u32 = 1500;
 /// Most workers: the worker number is a `u16`.
 pub const MAX_WORKERS: usize = u16::MAX as usize;
+/// `limits.max_connections_per_ip` of no limit.
+pub const NO_CONNECTION_LIMIT_PER_IP: usize = 0;
 
 /// The whole `rep-gateway` configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -80,6 +82,9 @@ pub struct GatewayLimits {
     pub max_handshakes: usize,
     /// New connections per IP address (IPv6: per /64) per second.
     pub handshakes_per_ip_per_second: u32,
+    /// Open connections per IP address (IPv6: per /64) on this gateway process, over all its
+    /// workers; [`NO_CONNECTION_LIMIT_PER_IP`] is no limit. Another gateway keeps its own count.
+    pub max_connections_per_ip: usize,
     /// Time from the first datagram to the registration response.
     pub registration_timeout_ms: u64,
     /// Time without a datagram before a connection is dropped.
@@ -193,8 +198,9 @@ impl GatewayConfig {
         }
     }
 
-    /// The limits of one worker: the handshakes in progress shared out. The connection limit is
-    /// one count for every worker ([`ConnectionCount`](crate::workers::ConnectionCount)).
+    /// The limits of one worker: the handshakes in progress shared out. The connection limits
+    /// are one count for every worker ([`ConnectionCount`](crate::workers::ConnectionCount),
+    /// [`AddressCount`](crate::workers::AddressCount)).
     pub const fn worker_limits(&self) -> GatewayLimits {
         GatewayLimits {
             max_handshakes: share(self.limits.max_handshakes, self.workers),
@@ -253,6 +259,22 @@ pub(crate) mod tests {
             many.worker_limits().max_connections,
             config.limits.max_connections
         );
+    }
+
+    /// Bot runs open hundreds of connections from one address, so the committed file sets no
+    /// limit per address; one count serves every worker, so the workers do not share it out.
+    #[test]
+    fn the_committed_config_has_no_limit_per_address_and_the_workers_keep_it_whole() {
+        const LIMIT_PER_IP: usize = 3;
+        let mut config = committed();
+        assert_eq!(
+            config.limits.max_connections_per_ip,
+            NO_CONNECTION_LIMIT_PER_IP
+        );
+        config.limits.max_connections_per_ip = LIMIT_PER_IP;
+        config.workers = 4;
+        assert!(config.validate().is_ok());
+        assert_eq!(config.worker_limits().max_connections_per_ip, LIMIT_PER_IP);
     }
 
     #[test]

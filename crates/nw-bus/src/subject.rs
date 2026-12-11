@@ -35,9 +35,20 @@ pub fn all_gateway_heartbeats(world: Uuid) -> String {
     format!("nw.{world}.gateway.*.heartbeat")
 }
 
+/// Admin tool to the director, request/reply: a GM command for the whole world (the
+/// maintenance countdown).
+pub fn director_admin(world: Uuid) -> String {
+    format!("nw.{world}.director.admin")
+}
+
 /// Gateway to director, request/reply: a player joins or resumes.
 pub fn director_join(world: Uuid) -> String {
     format!("nw.{world}.director.join")
+}
+
+/// Gateway to director: a login ends before its answer ([`crate::JoinCancel`]).
+pub fn director_join_cancel(world: Uuid) -> String {
+    format!("nw.{world}.director.join_cancel")
 }
 
 /// Director, every heartbeat and on change: the cell table.
@@ -48,6 +59,12 @@ pub fn director_table(world: Uuid) -> String {
 /// Director to sim, request/reply: take a player.
 pub fn sim_admit(world: Uuid, sim: &BusId) -> String {
     format!("nw.{world}.sim.{sim}.admit")
+}
+
+/// Director to sim, request/reply: end and save a character's old session before its login
+/// ([`crate::Release`]).
+pub fn sim_release(world: Uuid, sim: &BusId) -> String {
+    format!("nw.{world}.sim.{sim}.release")
 }
 
 /// Sim to director, request/reply: open or find a group's instance.
@@ -177,8 +194,17 @@ mod tests {
             format!("{prefix}.gateway.*.heartbeat")
         );
         assert_eq!(director_join(world), format!("{prefix}.director.join"));
+        assert_eq!(director_admin(world), format!("{prefix}.director.admin"));
         assert_eq!(director_table(world), format!("{prefix}.director.table"));
+        assert_eq!(
+            director_join_cancel(world),
+            format!("{prefix}.director.join_cancel")
+        );
         assert_eq!(sim_admit(world, &sim), format!("{prefix}.sim.sim-1.admit"));
+        assert_eq!(
+            sim_release(world, &sim),
+            format!("{prefix}.sim.sim-1.release")
+        );
         assert_eq!(
             sim_handoff(world, &sim),
             format!("{prefix}.sim.sim-1.handoff")

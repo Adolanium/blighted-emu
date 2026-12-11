@@ -5,9 +5,11 @@
 use std::time::Duration;
 
 use nw_protocol::launcher_api::{
-    DISCORD_AUTHORIZE_URL, DISCORD_POLL_PATH, DISCORD_START_PATH, DiscordPoll, DiscordPollReply,
-    DiscordStart, ErrorBody, INFO_PATH, LOGIN_PATH, LOGOUT_PATH, LauncherInfo, LauncherSession,
-    NEWS_SOURCE_PATH, NewsSource, PLAY_PATH, PasswordCredentials, PlayReply, REGISTER_PATH,
+    DISCORD_AUTHORIZE_URL, DISCORD_CODE_PATH, DISCORD_POLL_PATH, DISCORD_START_PATH, DiscordCode,
+    DiscordPoll, DiscordPollReply, DiscordStart, ErrorBody, INFO_PATH, LOGIN_PATH, LOGOUT_PATH,
+    LauncherInfo, LauncherSession, NEWS_SOURCE_PATH, NewsSource, PLAY_PATH, PasswordCredentials,
+    PlayReply, REGISTER_PATH, RecoveryCodes, TOTP_BEGIN_PATH, TOTP_CONFIRM_PATH, TOTP_OFF_PATH,
+    TOTP_PATH, TotpCode, TotpSetup, TotpStatus,
 };
 use reqwest::blocking::{Client, RequestBuilder};
 use reqwest::{StatusCode, Url};
@@ -157,6 +159,63 @@ impl LauncherApi {
         self.call(self.client.post(self.url(DISCORD_POLL_PATH)).json(&body))
     }
 
+    /// Ends a Discord login that waits for the authenticator code (`code_needed`).
+    pub fn discord_code(&self, state: &str, code: &str) -> Result<LauncherSession, ApiError> {
+        let body = DiscordCode {
+            state: state.to_owned(),
+            code: code.to_owned(),
+        };
+        self.call(self.client.post(self.url(DISCORD_CODE_PATH)).json(&body))
+    }
+
+    /// Whether the account has an authenticator, and its recovery codes left.
+    pub fn totp_status(&self, launcher_token: &str) -> Result<TotpStatus, ApiError> {
+        self.call(
+            self.client
+                .get(self.url(TOTP_PATH))
+                .bearer_auth(launcher_token),
+        )
+    }
+
+    /// Makes a new authenticator secret, for the app.
+    pub fn totp_begin(&self, launcher_token: &str) -> Result<TotpSetup, ApiError> {
+        self.call(
+            self.client
+                .post(self.url(TOTP_BEGIN_PATH))
+                .bearer_auth(launcher_token),
+        )
+    }
+
+    /// Turns the authenticator on with a code of the app; gives the recovery codes.
+    pub fn totp_confirm(
+        &self,
+        launcher_token: &str,
+        code: &str,
+    ) -> Result<RecoveryCodes, ApiError> {
+        self.call(
+            self.client
+                .post(self.url(TOTP_CONFIRM_PATH))
+                .bearer_auth(launcher_token)
+                .json(&TotpCode {
+                    code: code.to_owned(),
+                }),
+        )
+    }
+
+    /// Turns the authenticator off with a code of the app or a recovery code.
+    pub fn totp_off(&self, launcher_token: &str, code: &str) -> Result<(), ApiError> {
+        let response = self
+            .client
+            .post(self.url(TOTP_OFF_PATH))
+            .bearer_auth(launcher_token)
+            .json(&TotpCode {
+                code: code.to_owned(),
+            })
+            .send()
+            .map_err(ApiError::Unreachable)?;
+        check_status(response).map(drop)
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base)
     }
@@ -261,6 +320,7 @@ mod tests {
         let credentials = PasswordCredentials {
             username: "ada".to_owned(),
             password: "password-ok".to_owned(),
+            totp_code: None,
         };
         assert_eq!(api.login(&credentials).expect("login"), session());
         assert_eq!(api.play(TOKEN).expect("play").game_session_key, KEY);
@@ -270,6 +330,98 @@ mod tests {
             }
             other => panic!("expected a server error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_authenticator_calls_send_the_token_and_the_code() {
+        crate::install_crypto_provider();
+        const SECRET: &str = "JBSWY3DPEHPK3PXP";
+        const GOOD_CODE: &str = "123456";
+        let checked = |headers: &HeaderMap| {
+            headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                == Some(format!("Bearer {TOKEN}").as_str())
+        };
+        let wrong = || {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(ErrorBody {
+                    code: "totp_wrong".to_owned(),
+                    message: "wrong code".to_owned(),
+                }),
+            )
+        };
+        let base = serve(
+            Router::new()
+                .route(
+                    TOTP_PATH,
+                    get(move |headers: HeaderMap| async move {
+                        Json(TotpStatus {
+                            active: checked(&headers),
+                            recovery_codes_left: 3,
+                        })
+                    }),
+                )
+                .route(
+                    TOTP_BEGIN_PATH,
+                    post(|| async {
+                        Json(TotpSetup {
+                            secret: SECRET.to_owned(),
+                            otpauth_uri: format!("otpauth://totp/x?secret={SECRET}"),
+                        })
+                    }),
+                )
+                .route(
+                    TOTP_CONFIRM_PATH,
+                    post(move |Json(body): Json<TotpCode>| async move {
+                        if body.code == GOOD_CODE {
+                            Ok(Json(RecoveryCodes {
+                                codes: vec!["AAAA-BBBB-CCCC-DDDD".to_owned()],
+                            }))
+                        } else {
+                            Err(wrong())
+                        }
+                    }),
+                )
+                .route(TOTP_OFF_PATH, post(|| async { StatusCode::NO_CONTENT }))
+                .route(
+                    DISCORD_CODE_PATH,
+                    post(move |Json(body): Json<DiscordCode>| async move {
+                        if body.state == "attempt" && body.code == GOOD_CODE {
+                            Ok(Json(session()))
+                        } else {
+                            Err(wrong())
+                        }
+                    }),
+                ),
+        );
+        let api = LauncherApi::new(base).expect("client");
+        assert_eq!(
+            api.totp_status(TOKEN).expect("status"),
+            TotpStatus {
+                active: true,
+                recovery_codes_left: 3,
+            }
+        );
+        assert_eq!(api.totp_begin(TOKEN).expect("begin").secret, SECRET);
+        assert_eq!(
+            api.totp_confirm(TOKEN, GOOD_CODE)
+                .expect("confirm")
+                .codes
+                .len(),
+            1
+        );
+        assert!(matches!(
+            api.totp_confirm(TOKEN, "000000"),
+            Err(ApiError::Server { code, .. }) if code == "totp_wrong"
+        ));
+        api.totp_off(TOKEN, GOOD_CODE).expect("off");
+        assert_eq!(
+            api.discord_code("attempt", GOOD_CODE).expect("session"),
+            session()
+        );
+        assert!(api.discord_code("attempt", "000000").is_err());
     }
 
     #[test]

@@ -8,4 +8,7 @@ mod layers;
 mod run;
 mod tls;
 
-pub use run::{RunError, delete_account, link_discord, make_mirror_certificate, migrate, serve};
+pub use run::{
+    RunError, delete_account, link_discord, make_contact_key, make_mirror_certificate, migrate,
+    serve,
+};

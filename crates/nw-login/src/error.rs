@@ -7,7 +7,7 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use nw_protocol::launcher_api::ErrorBody;
+use nw_protocol::launcher_api::{ErrorBody, TOTP_OFF_CODE, TOTP_REQUIRED_CODE, TOTP_WRONG_CODE};
 use serde::de::DeserializeOwned;
 
 use crate::names::NameError;
@@ -28,9 +28,26 @@ pub enum ApiError {
     /// No valid launcher session.
     #[error("log in again")]
     NoSession,
-    /// The account is banned.
+    /// The account is banned, or a login ban refuses its address, email or Discord user. The
+    /// game routes answer it as a bare status: the retail text the client shows for it is
+    /// Unknown.
     #[error("this account is banned")]
     Banned,
+    /// The account has the authenticator on and the login gave no code.
+    #[error("enter the code of your authenticator app")]
+    TotpRequired,
+    /// The authenticator code or recovery code is wrong or was used.
+    #[error("the authenticator code is wrong or was used")]
+    TotpWrong,
+    /// Authenticator logins are off on this server.
+    #[error("this server does not use authenticator logins")]
+    TotpOff,
+    /// The account has the authenticator on already.
+    #[error("the authenticator is on already")]
+    TotpActive,
+    /// The account has no authenticator to confirm or to turn off.
+    #[error("set up the authenticator first")]
+    TotpNotStarted,
     /// Password sign-up is closed on this server.
     #[error("sign-up is closed on this server")]
     RegistrationClosed,
@@ -86,7 +103,9 @@ impl ApiError {
     pub fn status(&self) -> StatusCode {
         match self {
             Self::BadRequest | Self::InvalidName(_) => StatusCode::BAD_REQUEST,
-            Self::InvalidCredentials | Self::NoSession => StatusCode::UNAUTHORIZED,
+            Self::InvalidCredentials | Self::NoSession | Self::TotpRequired | Self::TotpWrong => {
+                StatusCode::UNAUTHORIZED
+            }
             Self::Banned | Self::RegistrationClosed | Self::NotGuildMember | Self::NotAllowed => {
                 StatusCode::FORBIDDEN
             }
@@ -95,10 +114,13 @@ impl ApiError {
             | Self::UnknownWorld
             | Self::UnknownCharacter
             | Self::UnknownTicket
-            | Self::UnknownRoute => StatusCode::NOT_FOUND,
-            Self::UsernameTaken | Self::CharacterNameTaken | Self::CharacterLimit => {
-                StatusCode::CONFLICT
-            }
+            | Self::UnknownRoute
+            | Self::TotpOff => StatusCode::NOT_FOUND,
+            Self::UsernameTaken
+            | Self::CharacterNameTaken
+            | Self::CharacterLimit
+            | Self::TotpActive
+            | Self::TotpNotStarted => StatusCode::CONFLICT,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::UnknownHost => StatusCode::MISDIRECTED_REQUEST,
             Self::Discord => StatusCode::BAD_GATEWAY,
@@ -116,6 +138,11 @@ impl ApiError {
             Self::InvalidCredentials => "invalid_credentials",
             Self::NoSession => "no_session",
             Self::Banned => "banned",
+            Self::TotpRequired => TOTP_REQUIRED_CODE,
+            Self::TotpWrong => TOTP_WRONG_CODE,
+            Self::TotpOff => TOTP_OFF_CODE,
+            Self::TotpActive => "totp_active",
+            Self::TotpNotStarted => "totp_not_started",
             Self::RegistrationClosed => "registration_closed",
             Self::WrongMode => "wrong_mode",
             Self::UsernameTaken => "username_taken",
@@ -193,6 +220,11 @@ mod tests {
             ApiError::NotGuildMember,
             ApiError::NotAllowed,
             ApiError::Unavailable,
+            ApiError::TotpRequired,
+            ApiError::TotpWrong,
+            ApiError::TotpOff,
+            ApiError::TotpActive,
+            ApiError::TotpNotStarted,
         ];
         let codes: std::collections::HashSet<&str> = errors.iter().map(ApiError::code).collect();
         assert_eq!(codes.len(), errors.len());

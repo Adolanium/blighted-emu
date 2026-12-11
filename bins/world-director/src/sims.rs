@@ -236,6 +236,11 @@ impl SimRegistry {
             .map(|(id, live)| slot_of(id, live))
     }
 
+    /// Every live sim, by bus id.
+    pub fn ids(&self) -> Vec<BusId> {
+        self.sims.keys().cloned().collect()
+    }
+
     /// Live sims of every level.
     pub fn count(&self) -> usize {
         self.sims.len()
@@ -327,6 +332,7 @@ impl Assignment {
             rows: grid.rows(),
             sims: self.sims.clone(),
             owners: self.owners.cells().to_vec(),
+            maintenance_left_ms: None,
         }
     }
 

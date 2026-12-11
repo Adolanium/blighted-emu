@@ -62,6 +62,8 @@
             <button type="button" data-action="staff_jail" id="jail">Jail</button>
             <input type="text" id="act-ban-hours" aria-label="ban hours" placeholder="hours, empty for good">
             <button type="button" data-action="staff_temp_ban" class="danger" id="ban">Ban</button>
+            <button type="button" data-action="staff_contact" id="contact">Show email and address</button>
+            <button type="button" data-action="staff_clear_totp" class="danger" id="clear-totp">Clear the authenticator</button>
           </form>
         </section>
         <section class="game-panel" aria-label="Roles">
@@ -102,6 +104,26 @@
             <table class="grid">
               <thead><tr><th>Time</th><th>Kind</th><th>Sim</th><th>Command</th><th>Target</th><th>Result</th></tr></thead>
               <tbody id="world-audit"></tbody>
+            </table>
+          </div>
+        </section>
+        <section class="game-panel" aria-label="Login bans" id="login-bans-block">
+          <h2>Login bans <span class="status" id="login-ban-count"></span></h2>
+          <p class="hint">A login ban refuses an address (an IPv6 address bans its /64 block), an email (Discord logins) or a Discord user at every login, and ends the game sessions it matches. Type the value, or leave it empty to take it from the account of the character in the act form. The reason is the one of the act form. The audit log keeps the kind and a keyed hash, never the value.</p>
+          <form class="gm" id="login-ban-form">
+            <select id="login-ban-kind" aria-label="ban kind">
+              <option value="address">Address</option>
+              <option value="email">Email</option>
+              <option value="discord">Discord user id</option>
+            </select>
+            <input type="text" id="login-ban-value" aria-label="value" placeholder="value, empty for the character's" class="wide">
+            <button type="submit" class="danger" data-action="staff_login_bans" id="login-ban-add">Add the ban</button>
+            <button type="button" data-action="staff_login_bans" id="login-bans-load">Show the bans</button>
+          </form>
+          <div class="table-scroll">
+            <table class="grid">
+              <thead><tr><th>Time</th><th>Kind</th><th>Value</th><th>Reason</th><th>By</th><th></th></tr></thead>
+              <tbody id="login-bans"></tbody>
             </table>
           </div>
         </section>

@@ -137,4 +137,9 @@ mode = "local"
 #   [staff]
 #   world_database = { url = "postgres://nw@127.0.0.1:5432/nw_world_1", max_connections = 2 }
 #   world_database_password_env = "NW_SECRET_WORLD_1_DATABASE_PASSWORD"
+#   contact_key_file = "local-data/secrets/contact.key"
 # Use the world_database of config/sim.toml. The public website never reads these databases.
+# contact_key_file is this machine's contact key, the same file as [auth] contact_key_file of
+# config/edge.toml (`edge-http make-contact-key` makes it, mode 600; never copy it to a tracked
+# file). With it the staff page lists and adds login bans (address, email, Discord user), shows
+# the opened email and last address of an account, and clears an authenticator.

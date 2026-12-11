@@ -22,6 +22,7 @@ use nw_protocol::gm_text::{
     COMPANY_IN_COMPANY, COMPANY_NAME_TAKEN, DONE, FACTION_UNCHANGED, SHEET_ATTRIBUTES, SHEET_LINE,
     SHEET_POINTS, SHEET_STORAGE, company_made,
 };
+use uuid::Uuid;
 
 use super::anti_cheat::{ACCEPTED, NOT_READ, Suspect};
 use super::land_claims::{NO_SUCH_CLAIM, OwnerChange};
@@ -1127,6 +1128,24 @@ impl SimWorld {
             return;
         };
         tracing::info!(?lines, "GM chat answer");
+        self.queue_system_lines(vec![character], lines);
+    }
+
+    /// Queues `lines` for every player of this sim as system chat lines.
+    pub fn tell_every_player(&mut self, lines: Vec<String>) {
+        let characters: Vec<Uuid> = self
+            .by_connection
+            .values()
+            .filter_map(|entity| self.world.get::<Player>(*entity))
+            .map(|player| player.character)
+            .collect();
+        if !characters.is_empty() {
+            self.queue_system_lines(characters, lines);
+        }
+    }
+
+    /// Queues `lines` for the players of `recipients` as system chat lines.
+    fn queue_system_lines(&mut self, recipients: Vec<Uuid>, lines: Vec<String>) {
         let push = SocialPush::Chat(ChatPush::Batch(
             lines
                 .into_iter()
@@ -1136,12 +1155,12 @@ impl SimWorld {
         let args = match push.encode_args() {
             Ok(args) => args,
             Err(error) => {
-                tracing::warn!(%error, "GM chat answer not sent");
+                tracing::warn!(%error, "system chat lines not sent");
                 return;
             }
         };
         let delivery = SocialDelivery {
-            recipients: vec![character],
+            recipients,
             header: SocialHeader::Facet(SocialFacetKind::Chat),
             type_index: push.type_index(),
             args,
@@ -1502,6 +1521,19 @@ pub(super) mod tests {
                 .find(|departure| departure.connection == connection(number))
                 .and_then(|departure| departure.progression.clone())
         })
+    }
+
+    #[test]
+    fn a_line_to_every_player_reaches_each_player_of_the_sim_as_a_system_line() {
+        const LINE: &str = "A line for every player.";
+        let mut world = world();
+        for number in [GM, PLAYER] {
+            world.tell_every_player(vec![LINE.to_owned()]);
+            assert_eq!(
+                answers(&mut world, number),
+                vec![ChatMessage::system(ChatChannel::System, LINE.to_owned())]
+            );
+        }
     }
 
     #[test]

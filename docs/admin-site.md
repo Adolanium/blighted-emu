@@ -93,6 +93,16 @@ bushes, the sea, and the players and mobs near the camera.
   - Only players who are online can be moved.
 - Ban an account: by login name, Discord user id or Discord username. A banned account cannot log
   in.
+- Maintenance (game master): type the minutes and press Start. The notice goes to the world
+  director. From then until Cancel or the stop of the servers, the director refuses every login
+  and resume and gives the login queue no free place, as when the servers are not there, and
+  each sim refuses every handoff. Each cell table carries the time left, so every sim follows
+  the countdown, also a sim that starts during it. The players get a system chat line with the
+  time left at the start and at each mark of `maintenance_marks_s` (`config/sim.toml`). At the
+  end each sim saves each player and ends its connection with no message, as at a stop of the
+  servers: the client keeps its own reconnect. Cancel stops the countdown, the players get a
+  line that says so, and logins open again. A new Start replaces a running countdown. A restart
+  of the director during a countdown ends the countdown.
 - Admin ranks (head admin only): who may use the site. A CSR (the moderator role) may kick, and
   on the Staff page see the reports, warn and mute. A game master may do every other GM command,
   bans and jails. A head admin (the admin role) may also set ranks and roll back coins and items.
@@ -101,7 +111,8 @@ bushes, the sea, and the players and mobs near the camera.
 ### Staff
 
 The player reports, the world audit log and the staff actions. It needs `[staff]` in the
-configuration (the world database of the `[live]` world) and the global database of `[access]`.
+configuration (the world database of the `[live]` world and this machine's contact key file,
+the one of `[auth] contact_key_file` of `edge-http`) and the global database of `[access]`.
 
 - Reports: the reports players made, newest first. Show the open ones, the closed ones or all,
   by reason value or by the reported character. Pick one to see its proof (what the servers
@@ -120,6 +131,17 @@ configuration (the world database of the `[live]` world) and the global database
   - Ban: for some hours, or for good with no hours. The account's players leave the game and
     the account cannot log in until the ban ends. The GM page's Unban ends both kinds.
   - A mute, a jail and a ban stay over a log out: the servers read them at each join.
+  - Show email and address (admin): the Discord email and the last login address of the
+    account, opened with the contact key. The database keeps both sealed. Each read writes an
+    audit row; the row never holds the values.
+  - Clear the authenticator (admin): for a player who lost the app and the recovery codes. The
+    next login needs no code.
+- Login bans (game master): a ban of an address (an IPv6 address bans its /64 block), an email
+  (Discord logins) or a Discord user id. Type the value, or leave it empty to take it from the
+  account of the character in the act form. `edge-http` refuses a banned value at sign-up,
+  login, the Discord login and Play, and ends the game sessions it matches. The list shows the
+  opened values; Remove ends a ban. The audit row keeps the kind and a keyed hash, never the
+  value.
 - World audit log (game master): the GM commands the sims ran and the players they flagged. Pick
   a row to see its values.
 - Coins and items (game master to see, admin to roll back): the coin and item changes of the

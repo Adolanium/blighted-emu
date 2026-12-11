@@ -72,6 +72,17 @@ login_fail_limit = 10
 login_fail_window_seconds = 600
 # A game session ends when it is not used for this many seconds.
 game_session_ttl_seconds = 7200
+# The contact key file of this machine. It seals the emails, addresses and authenticator secrets
+# that the global database stores, and makes their look-up keys. Each machine makes its own
+# file once: edge-http --config <this file> make-contact-key (it writes 32 random bytes as hex
+# with mode 600 and never replaces a file). The admin site of the same machine names the same
+# file in [staff] contact_key_file. Never copy the file to another machine or into git. When it
+# is lost, the stored emails, addresses and authenticator secrets cannot be read again.
+contact_key_file = "local-data/secrets/contact.key"
+# Authenticator logins: true lets players turn on a 6-digit authenticator code (RFC 6238) in the
+# launcher, and an account that has it must give the code at each launcher login. false (the
+# default) asks no account for a code.
+totp_enabled = false
 
 # Discord login. edge-http uses this section only when [auth] mode = "discord". Every new account
 # is a normal player. Give staff ranks on the admin site.

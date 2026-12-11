@@ -10,16 +10,23 @@
 //! The site reads the world rows (reports, world audit, economy audit) from the world database
 //! of `[staff]`, configured like the global database of `[access]`. The public website never
 //! reads them.
+//!
+//! The login bans (an address, an email, a Discord user), the contact data of an account and
+//! the authenticator clear use the global database and the machine's contact key of `[staff]`
+//! (the same key file as `[auth] contact_key_file` of `edge-http`): the database holds the
+//! emails and addresses sealed, and only this site opens them for staff.
 
 pub mod api;
 
 use std::collections::BTreeMap;
 
 use nw_db::{
-    AccountHold, AccountHolds, AdminRank, DbError, Delivery, DeliveryNotice, EconomyRow, PgPool,
-    PlayerReportRow, ReportQuery, ReportReview, ReportState, SaveOutcome, SavedCharacter,
-    SavedItemRolls, SavedPosition, SavedTake, WorldAuditQuery, WorldAuditRow,
+    AccountContact, AccountHold, AccountHolds, AdminRank, BanKey, DbError, Delivery,
+    DeliveryNotice, EconomyRow, LoginBanRow, PgPool, PlayerReportRow, ReportQuery, ReportReview,
+    ReportState, SaveOutcome, SavedCharacter, SavedItemRolls, SavedPosition, SavedTake,
+    WorldAuditQuery, WorldAuditRow,
 };
+use nw_login::contact_keys::ContactKeys;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -99,8 +106,23 @@ pub const MOVE_OFFLINE: ActionRole = ActionRole {
     action: "staff_move_offline",
     rank: GAME_MASTER,
 };
+/// List, add and remove login bans of an address, an email or a Discord user.
+pub const LOGIN_BANS: ActionRole = ActionRole {
+    action: "staff_login_bans",
+    rank: GAME_MASTER,
+};
+/// Read the opened email and last address of an account (each read is audited).
+pub const CONTACT: ActionRole = ActionRole {
+    action: "staff_contact",
+    rank: ADMIN,
+};
+/// Clear the authenticator of an account (a player who lost it and its recovery codes).
+pub const CLEAR_TOTP: ActionRole = ActionRole {
+    action: "staff_clear_totp",
+    rank: ADMIN,
+};
 /// Every staff action, for the page.
-pub const ACTION_ROLES: [ActionRole; 10] = [
+pub const ACTION_ROLES: [ActionRole; 13] = [
     REPORTS,
     WARN,
     MUTE,
@@ -111,6 +133,9 @@ pub const ACTION_ROLES: [ActionRole; 10] = [
     PERM_BAN,
     ROLLBACK,
     MOVE_OFFLINE,
+    LOGIN_BANS,
+    CONTACT,
+    CLEAR_TOTP,
 ];
 
 /// A report with its staff state.
@@ -283,17 +308,28 @@ pub fn rollback_change(rows: &[EconomyRow], character: Uuid) -> Result<GoodsChan
     Ok(change)
 }
 
-/// The staff pages of one world: its id and where its rows are.
+/// The staff pages of one world: its id, where its rows are and the machine's contact key.
 #[derive(Debug, Clone)]
 pub struct Staff {
     world: Uuid,
     store: StaffStore,
+    contact_keys: ContactKeys,
 }
 
 impl Staff {
-    /// The staff pages of world `world` with the rows of `store`.
-    pub fn new(world: Uuid, store: StaffStore) -> Self {
-        Self { world, store }
+    /// The staff pages of world `world` with the rows of `store`; `contact_keys` opens the
+    /// sealed contact data.
+    pub fn new(world: Uuid, store: StaffStore, contact_keys: ContactKeys) -> Self {
+        Self {
+            world,
+            store,
+            contact_keys,
+        }
+    }
+
+    /// The machine's contact key.
+    pub fn contact_keys(&self) -> &ContactKeys {
+        &self.contact_keys
     }
 }
 
@@ -589,6 +625,82 @@ impl Staff {
         }
     }
 
+    /// Every login ban, newest first.
+    pub async fn login_bans(&self) -> Result<Vec<LoginBanRow>, DbError> {
+        match &self.store {
+            StaffStore::Postgres { global, .. } => nw_db::login_bans(global).await,
+            #[cfg(test)]
+            StaffStore::Memory(memory) => Ok(memory::lock(memory)
+                .login_bans
+                .iter()
+                .rev()
+                .cloned()
+                .collect()),
+        }
+    }
+
+    /// Adds a login ban; false when the value is banned already.
+    pub async fn add_login_ban(
+        &self,
+        key: &BanKey,
+        value_sealed: &[u8],
+        reason: &str,
+        by: Option<Uuid>,
+    ) -> Result<bool, DbError> {
+        match &self.store {
+            StaffStore::Postgres { global, .. } => {
+                nw_db::add_login_ban(global, key, value_sealed, reason, by).await
+            }
+            #[cfg(test)]
+            StaffStore::Memory(memory) => {
+                Ok(memory::lock(memory).add_login_ban(key, value_sealed, reason, by))
+            }
+        }
+    }
+
+    /// Removes a login ban; false when there was none.
+    pub async fn remove_login_ban(&self, key: &BanKey) -> Result<bool, DbError> {
+        match &self.store {
+            StaffStore::Postgres { global, .. } => nw_db::remove_login_ban(global, key).await,
+            #[cfg(test)]
+            StaffStore::Memory(memory) => {
+                let mut store = memory::lock(memory);
+                let before = store.login_bans.len();
+                store
+                    .login_bans
+                    .retain(|row| row.kind != key.kind || row.value_key != key.key);
+                Ok(store.login_bans.len() < before)
+            }
+        }
+    }
+
+    /// The sealed contact data of `account`; `None` for an unknown account.
+    pub async fn account_contact(&self, account: Uuid) -> Result<Option<AccountContact>, DbError> {
+        match &self.store {
+            StaffStore::Postgres { global, .. } => nw_db::account_contact(global, account).await,
+            #[cfg(test)]
+            StaffStore::Memory(memory) => {
+                // As the database: a known account without contact data has an empty one.
+                let store = memory::lock(memory);
+                Ok(store.contacts.get(&account).cloned().or_else(|| {
+                    store
+                        .accounts
+                        .contains_key(&account)
+                        .then(AccountContact::default)
+                }))
+            }
+        }
+    }
+
+    /// Clears the authenticator and the recovery codes of `account`; false when it had none.
+    pub async fn clear_totp(&self, account: Uuid) -> Result<bool, DbError> {
+        match &self.store {
+            StaffStore::Postgres { global, .. } => nw_db::clear_totp(global, account).await,
+            #[cfg(test)]
+            StaffStore::Memory(memory) => Ok(memory::lock(memory).totp.remove(&account)),
+        }
+    }
+
     /// Takes coins and items from `character` while it is offline ([`nw_db::take_saved_goods`]).
     pub async fn take_saved(
         &self,
@@ -689,9 +801,40 @@ pub mod memory {
         pub owed: Vec<Delivery>,
         /// The world's characters with their saved positions.
         pub places: Vec<SavedCharacter>,
+        /// The login bans, oldest first.
+        pub login_bans: Vec<LoginBanRow>,
+        /// The sealed contact data of each account.
+        pub contacts: HashMap<Uuid, AccountContact>,
+        /// The accounts with an authenticator.
+        pub totp: HashSet<Uuid>,
     }
 
     impl MemoryStaff {
+        pub(super) fn add_login_ban(
+            &mut self,
+            key: &BanKey,
+            value_sealed: &[u8],
+            reason: &str,
+            by: Option<Uuid>,
+        ) -> bool {
+            if self
+                .login_bans
+                .iter()
+                .any(|row| row.kind == key.kind && row.value_key == key.key)
+            {
+                return false;
+            }
+            self.login_bans.push(LoginBanRow {
+                kind: key.kind,
+                value_key: key.key.clone(),
+                value_sealed: value_sealed.to_vec(),
+                reason: reason.to_owned(),
+                banned_by: by,
+                banned_at_unix_ms: 0,
+            });
+            true
+        }
+
         pub(super) fn characters_named(&self, search: &str, limit: i64) -> Vec<SavedCharacter> {
             let wanted = search.to_lowercase();
             let mut found: Vec<SavedCharacter> = self

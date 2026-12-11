@@ -50,6 +50,7 @@
       <form id="password-login" hidden>
         <input class="field" id="username" placeholder="Username" autocomplete="username" spellcheck="false">
         <input class="field" id="password" type="password" placeholder="Password" autocomplete="current-password">
+        <input class="field" id="login-code" placeholder="Authenticator code, if you set one" autocomplete="one-time-code" inputmode="text" spellcheck="false">
         <div class="row">
           <button type="submit" class="button primary" id="log-in">Log In</button>
           <button type="button" class="button" id="make-account">Make Account</button>
@@ -58,6 +59,10 @@
       <div id="discord-login" hidden>
         <p class="hint">Your browser opens Discord's login page.</p>
         <button type="button" class="button primary wide" id="discord-log-in">Log In with Discord</button>
+        <form id="discord-code-form" hidden>
+          <input class="field" id="discord-code" placeholder="Authenticator or recovery code" autocomplete="one-time-code" spellcheck="false">
+          <button type="submit" class="button primary wide" id="discord-code-send">Send the code</button>
+        </form>
       </div>
       <div id="logged-in" hidden>
         <button type="button" class="play" id="play">PLAY</button>
@@ -109,6 +114,27 @@
       </div>
       <div class="field-label">Saved in</div>
       <p class="mono meta" id="settings-file"></p>
+      <div id="authenticator" hidden>
+        <div class="field-label">Authenticator</div>
+        <p class="hint" id="authenticator-state"></p>
+        <div class="row">
+          <button type="button" class="button" id="authenticator-read">Show the state</button>
+          <button type="button" class="button" id="authenticator-begin" hidden>Set up an authenticator</button>
+        </div>
+        <div id="authenticator-setup" hidden>
+          <p class="hint">Type this secret into your authenticator app (time-based, 6 digits), or open the link with it.</p>
+          <p class="mono" id="authenticator-secret"></p>
+          <p class="mono meta" id="authenticator-link"></p>
+        </div>
+        <div id="recovery-codes" hidden>
+          <p class="hint">Save these recovery codes now. Each works once in place of a code. The launcher does not show them again.</p>
+          <ul class="mono" id="recovery-code-list"></ul>
+        </div>
+        <form class="row" id="authenticator-code-form" hidden>
+          <input class="field" id="authenticator-code" placeholder="Code" autocomplete="one-time-code" spellcheck="false">
+          <button type="submit" class="button primary" id="authenticator-code-send"></button>
+        </form>
+      </div>
     </section>
   </main>
 

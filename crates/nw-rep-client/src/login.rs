@@ -113,6 +113,7 @@ pub async fn walk(
     let credentials = PasswordCredentials {
         username: settings.account.clone(),
         password: settings.password.clone(),
+        totp_code: None,
     };
     // The login goes first: a right password takes its attempt back, while every register
     // counts against the address's limit (`nw-login` `register`: 429 after `login_fail_limit`

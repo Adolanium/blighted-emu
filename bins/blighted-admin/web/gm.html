@@ -46,6 +46,15 @@
             <button type="button" id="unban">Unban</button>
           </form>
         </section>
+        <section class="game-panel" aria-label="Maintenance">
+          <h2>Maintenance</h2>
+          <p class="hint">The director counts down and refuses every login until Cancel or the stop of the servers. The players hear the time left at the start and at the marks of maintenance_marks_s in config/sim.toml. At the end each player is saved and its connection ends as at a stop of the servers. 0 minutes: at once.</p>
+          <form class="gm" id="maintenance">
+            <input type="text" id="maintenance-minutes" inputmode="numeric" aria-label="minutes" placeholder="minutes">
+            <button type="submit" class="danger">Start</button>
+            <button type="button" id="maintenance-cancel">Cancel</button>
+          </form>
+        </section>
         <section class="game-panel" aria-label="Ranks" id="ranks-block" hidden>
           <h2>Admin ranks</h2>
           <p class="hint">Who may open this site. A CSR is a moderator: it may kick, and on the Staff page see the reports, warn and mute. A game master may also move, heal, give, set levels, jail and ban. A head admin is an admin: it may also set ranks and roll back coins and items.</p>

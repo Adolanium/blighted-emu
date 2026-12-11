@@ -81,7 +81,8 @@ function renderAccount() {
   element("password-login").hidden = !connected || view.loggedIn || view.authMode !== "password";
   element("discord-login").hidden = !connected || view.loggedIn || view.authMode !== "discord";
   element("make-account").hidden = !view.allowRegistration;
-  for (const id of ["log-in", "make-account", "discord-log-in", "log-out"]) {
+  element("discord-code-form").hidden = !view.codeNeeded;
+  for (const id of ["log-in", "make-account", "discord-log-in", "discord-code-send", "log-out"]) {
     element(id).disabled = view.busy;
   }
   element("play").disabled = view.busy || view.gameRunning || view.updating;
@@ -185,6 +186,38 @@ function renderSettings() {
     button.setAttribute("aria-pressed", String(button.dataset.themeChoice === view.theme));
   });
   element("settings-file").textContent = view.settingsFile;
+  renderAuthenticator();
+}
+
+/** The authenticator block of the settings page, for a logged-in account. */
+function renderAuthenticator() {
+  const shown = view.authenticator;
+  element("authenticator").hidden = !view.loggedIn;
+  const setup = shown?.setupSecret ?? null;
+  const codes = shown?.recoveryCodes ?? [];
+  let state = "Press Show the state.";
+  if (shown && !shown.available) state = "This server has authenticator logins off.";
+  else if (shown?.active) state = `On. Recovery codes left: ${shown.recoveryCodesLeft}.`;
+  else if (shown) state = "Off.";
+  element("authenticator-state").textContent = state;
+  element("authenticator-begin").hidden = !shown?.available || shown.active || setup !== null;
+  element("authenticator-setup").hidden = setup === null;
+  element("authenticator-secret").textContent = setup ?? "";
+  element("authenticator-link").textContent = shown?.setupLink ?? "";
+  element("recovery-codes").hidden = codes.length === 0;
+  element("recovery-code-list").replaceChildren(
+    ...codes.map((code) => {
+      const item = document.createElement("li");
+      item.textContent = code;
+      return item;
+    }),
+  );
+  const asksCode = Boolean(shown?.available) && (setup !== null || shown.active);
+  element("authenticator-code-form").hidden = !asksCode;
+  element("authenticator-code-send").textContent = setup !== null ? "Turn on" : "Turn off";
+  for (const id of ["authenticator-read", "authenticator-begin", "authenticator-code-send"]) {
+    element(id).disabled = view.busy;
+  }
 }
 
 function render(next) {
@@ -223,18 +256,35 @@ element("server-input").addEventListener("keydown", (event) => {
 element("server-input").addEventListener("input", renderServers);
 element("saved-name").addEventListener("change", (event) => call("rename_server", { name: event.target.value }));
 element("remove-server").addEventListener("click", () => call("remove_server"));
+/** Logs in (or makes the account) with the typed fields; the password and the code are cleared. */
+function logIn(register) {
+  const password = element("password");
+  const code = element("login-code");
+  call("log_in", { username: element("username").value, password: password.value, code: code.value, register });
+  password.value = "";
+  code.value = "";
+}
 element("password-login").addEventListener("submit", (event) => {
   event.preventDefault();
-  const password = element("password");
-  call("log_in", { username: element("username").value, password: password.value, register: false });
-  password.value = "";
+  logIn(false);
 });
-element("make-account").addEventListener("click", () => {
-  const password = element("password");
-  call("log_in", { username: element("username").value, password: password.value, register: true });
-  password.value = "";
-});
+element("make-account").addEventListener("click", () => logIn(true));
 element("discord-log-in").addEventListener("click", () => call("discord_log_in"));
+element("discord-code-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const code = element("discord-code");
+  call("discord_code", { code: code.value });
+  code.value = "";
+});
+element("authenticator-read").addEventListener("click", () => call("authenticator_status"));
+element("authenticator-begin").addEventListener("click", () => call("authenticator_begin"));
+element("authenticator-code-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const code = element("authenticator-code");
+  const command = view.authenticator?.setupSecret ? "authenticator_confirm" : "authenticator_off";
+  call(command, { code: code.value });
+  code.value = "";
+});
 element("play").addEventListener("click", () => call("play"));
 element("log-out").addEventListener("click", () => call("log_out"));
 element("proton-pick").addEventListener("change", (event) => saveOptions({ proton: event.target.value }));

@@ -186,6 +186,14 @@
               "proof": "tests"
             },
             {
+              "check": "The launcher makes the patched client copy itself before each play, with no Python (tests only, 2026-12-11): it applies the same exe changes as `scripts/patch-client.py` (the certificate bypass, exit to desktop, offline Steam ticket, typed chat and the Amazon account link changes, and the AWS proxy on Windows) from the official `NewWorld.exe`. It first checks the exe's SHA-256 against build 25810808 and refuses a client of another build with a clear message. On the real client its copy is byte for byte the copy that the Python tool makes. Not yet played live from a copy that the launcher made; the Lua pop-up patch is still done by the Python tool only.",
+              "proof": "tests"
+            },
+            {
+              "check": "On Windows the launcher keeps each saved server's login token in the Windows Credential Manager, not in its settings file (code, 2026-12-11): the settings code that moves the tokens to a separate store, and the move of an older file's token, have tests on Linux; the Windows store itself has not run.",
+              "proof": "code"
+            },
+            {
               "check": "New launcher window (tests only, 2026-11-12): the window is a web page in the website's look (Tauri), with the same login, Play, saved servers, options and news as before. The settings file stays where it was, so saved servers and logins carry over. Not seen on Windows yet.",
               "proof": "tests"
             },

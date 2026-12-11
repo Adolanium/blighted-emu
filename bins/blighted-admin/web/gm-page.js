@@ -3,7 +3,7 @@
 // admin) and the audit log.
 
 import { playerEntity, selectionRows } from '/web/entity.js';
-import { RANK_NAMES, sendGmAndSay } from '/web/gm.js';
+import { RANK_NAMES, maintenanceRequest, sendGmAndSay } from '/web/gm.js';
 import { mountPlayerControls } from '/web/gm-player.js';
 
 const ME_URL = '/api/auth/me';
@@ -160,6 +160,17 @@ document.getElementById('ban').addEventListener('submit', (event) => {
   run('ban', { username: banName(), banned: true });
 });
 document.getElementById('unban').addEventListener('click', () => run('ban', { username: banName(), banned: false }));
+
+document.getElementById('maintenance').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const { request, error } = maintenanceRequest(document.getElementById('maintenance-minutes').value);
+  if (error) {
+    say(error);
+  } else {
+    run('maintenance', request);
+  }
+});
+document.getElementById('maintenance-cancel').addEventListener('click', () => run('maintenance-cancel', {}));
 
 document.getElementById('rank').addEventListener('submit', (event) => {
   event.preventDefault();

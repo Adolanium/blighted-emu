@@ -9,6 +9,7 @@
 
 mod account;
 mod account_delete;
+mod account_totp;
 mod admin;
 mod analytics;
 mod arena;
@@ -17,6 +18,7 @@ mod character_save;
 mod conflicts;
 mod connect;
 mod consumable_cooldowns;
+mod contact;
 mod control_points;
 mod economy_check;
 mod entitlements;
@@ -27,6 +29,7 @@ mod gather_nodes;
 mod invasions;
 mod items;
 mod log_out_state;
+mod login_ban;
 mod meta_achievements;
 mod migrate;
 mod mounts;
@@ -66,6 +69,10 @@ pub use account::{
 pub use account_delete::{
     RemovedFromWorld, WORLD_ACCOUNT_TABLES, delete_account_from_global, delete_account_from_world,
 };
+pub use account_totp::{
+    AccountTotp, account_totp, begin_totp, clear_totp, confirm_totp, recovery_codes_left,
+    use_recovery_code, use_totp_step,
+};
 pub use admin::{
     AdminRank, AuditEntry, AuditRow, RankRow, admin_rank, admin_ranks, audit_rows, insert_audit,
     remove_admin_rank, set_admin_rank,
@@ -85,6 +92,10 @@ pub use conflicts::{
 };
 pub use connect::{DatabaseConfig, GlobalDatabase, connect, connect_lazy, connect_options};
 pub use consumable_cooldowns::SavedConsumableCooldown;
+pub use contact::{
+    AccountContact, SEALED_CONTACTS_MIGRATION, Sealed, account_contact, migrate_global,
+    record_login_address,
+};
 pub use control_points::{
     ControlPoint, FIRST_TOWER_POINT, FORT_EXPERIENCE_BONUS_PERCENT, FORT_LOCK_MS, FORT_POINTS,
     RACE_WINDOW_MS, TOWER_BONUS_PERCENT, TOWER_INFLUENCE_POINTS, TOWERS_PER_TERRITORY,
@@ -114,6 +125,10 @@ pub use items::{
     save_character_items,
 };
 pub use log_out_state::{SavedAbilityCooldown, SavedLogOutState, SavedVitals};
+pub use login_ban::{
+    BanKey, BanKind, LoginBanRow, account_login_refused, add_login_ban, login_ban_hit, login_bans,
+    remove_login_ban,
+};
 pub use meta_achievements::SavedSlot;
 pub use migrate::{GLOBAL_MIGRATOR, WORLD_MIGRATOR, check_schema};
 pub use mounts::{DYE_LEN, SavedMount, SavedMounts};
