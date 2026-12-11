@@ -74,9 +74,9 @@ pub enum ToolError {
     /// The store table cannot be written.
     #[error(transparent)]
     StoreTable(#[from] StoreTableError),
-    /// The leaderboard table cannot be written.
+    /// A service table (the leaderboard table, the territory names) cannot be written.
     #[error(transparent)]
-    LeaderboardTable(#[from] nw_content::leaderboard_table::LeaderboardTableError),
+    ServiceTable(#[from] nw_content::service_table::ServiceTableError),
     /// A water file cannot be built, written or read back.
     #[error(transparent)]
     Water(#[from] WaterError),
@@ -224,5 +224,11 @@ pub enum ToolError {
     CaptureFailures {
         /// Failures found.
         count: usize,
+    },
+    /// `check-tables` found errors in the content tables.
+    #[error("check-tables found {errors} errors")]
+    TableCheck {
+        /// Errors found.
+        errors: usize,
     },
 }

@@ -507,6 +507,7 @@ mod tests {
             max_players: 1,
             level: MAP.to_owned(),
             instance: None,
+            mob_id_block: 1,
         }
     }
 

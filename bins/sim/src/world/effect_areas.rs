@@ -45,6 +45,7 @@ use bevy_ecs::entity::Entity;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_sim_core::Position;
 use nw_world::collision::Affine;
+use nw_world::collision_index::{Bounds, BoxGrid};
 use nw_world::effect_areas::{AreaRules, EffectArea};
 
 /// The world origin: the place of the level and stage areas, whose volumes are in the world.
@@ -55,6 +56,7 @@ const ORIGIN: Position = Position {
 };
 
 use super::{Body, Player, SimWorld, Vitals};
+use crate::player_content::PlayerContent;
 
 /// The potency of an area's effects.
 const AREA_POTENCY: f64 = 1.0;
@@ -111,11 +113,35 @@ struct OpenSlice {
     runs: Vec<Vec<Inside<Entity>>>,
 }
 
+/// The boxes of the level areas of one content and their grid, made once: the level areas
+/// never move.
+#[derive(Debug, Clone)]
+struct LevelBoxes {
+    /// The content they were made from.
+    content: Arc<PlayerContent>,
+    /// By level area, in the file's order.
+    bounds: Vec<Bounds>,
+    grid: BoxGrid,
+}
+
+impl LevelBoxes {
+    fn of(content: &Arc<PlayerContent>, level: &[&EffectArea]) -> Self {
+        let bounds: Vec<Bounds> = level.iter().map(|area| area.bounds()).collect();
+        Self {
+            content: Arc::clone(content),
+            grid: BoxGrid::of(&bounds, |bounds| bounds),
+            bounds,
+        }
+    }
+}
+
 /// The players in each effect area.
 #[derive(Debug, Clone, Default)]
 pub(super) struct EffectAreaRuns {
     /// By level area, in the file's order.
     level: Vec<Vec<Inside<Entity>>>,
+    /// The boxes of the level areas, made at the first tick of each content.
+    level_boxes: Option<LevelBoxes>,
     /// By open spell area, then by area of its slice.
     spells: Vec<(SpellKey, Vec<Vec<Inside<Entity>>>)>,
     /// The open stage areas, in the order they opened.
@@ -202,8 +228,7 @@ impl SimWorld {
             .collect();
         // The box first: a load run with 110 players spent a seventh of the sim's time in the
         // mesh test of every level area for every player (profile, 2026-11-15).
-        let within = |area: &EffectArea, centre: Position| -> Vec<Entity> {
-            let bounds = area.bounds();
+        let within = |area: &EffectArea, bounds: &Bounds, centre: Position| -> Vec<Entity> {
             players
                 .iter()
                 .map(|(entity, at)| (entity, [at.x - centre.x, at.y - centre.y, at.z - centre.z]))
@@ -213,8 +238,32 @@ impl SimWorld {
         };
         let level: Vec<&EffectArea> = areas.levels.values().flatten().collect();
         self.effect_area_runs.level.resize(level.len(), Vec::new());
-        for (index, area) in level.into_iter().enumerate() {
-            let present = within(area, ORIGIN);
+        let boxes = self
+            .effect_area_runs
+            .level_boxes
+            .take()
+            .filter(|boxes| Arc::ptr_eq(&boxes.content, &content))
+            .unwrap_or_else(|| LevelBoxes::of(&content, &level));
+        // An area with no player in its box and none from before gives and takes nothing: only
+        // the areas near a player and the areas that hold one run, in the file's order.
+        let mut due: Vec<usize> = players
+            .iter()
+            .flat_map(|(_, at)| boxes.grid.at(at.x, at.y))
+            .map(|&index| index as usize)
+            .chain(
+                self.effect_area_runs
+                    .level
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, run)| !run.is_empty())
+                    .map(|(index, _)| index),
+            )
+            .collect();
+        due.sort_unstable();
+        due.dedup();
+        for index in due {
+            let area = level[index];
+            let present = within(area, &boxes.bounds[index], ORIGIN);
             let done = step(
                 &mut self.effect_area_runs.level[index],
                 &present,
@@ -223,10 +272,11 @@ impl SimWorld {
             );
             self.run_effect_area(area, LEVEL_AREA_SOURCE, &done, now_ms);
         }
+        self.effect_area_runs.level_boxes = Some(boxes);
         let mut stages = std::mem::take(&mut self.effect_area_runs.stages);
         for open in &mut stages {
             for (area, run) in open.areas.iter().zip(&mut open.runs) {
-                let present = within(area, ORIGIN);
+                let present = within(area, &area.bounds(), ORIGIN);
                 let done = step(run, &present, area.rules, now_ms);
                 self.run_effect_area(area, LEVEL_AREA_SOURCE, &done, now_ms);
             }
@@ -235,7 +285,7 @@ impl SimWorld {
         let mut slices = std::mem::take(&mut self.effect_area_runs.slices);
         for open in &mut slices {
             for (area, run) in open.areas.iter().zip(&mut open.runs) {
-                let present = within(area, ORIGIN);
+                let present = within(area, &area.bounds(), ORIGIN);
                 let done = step(run, &present, area.rules, now_ms);
                 self.run_effect_area(area, LEVEL_AREA_SOURCE, &done, now_ms);
             }
@@ -283,7 +333,7 @@ impl SimWorld {
                 }
             };
             for (slot, area) in slice_areas.iter().enumerate() {
-                let present = within(area, centre);
+                let present = within(area, &area.bounds(), centre);
                 let done = step(
                     &mut self.effect_area_runs.spells[index].1[slot],
                     &present,
@@ -706,5 +756,169 @@ mod tests {
             step(&mut inside, &[], delayed, 100),
             done(&[], &[], &[(PLAYER, 0)])
         );
+    }
+
+    /// One tick of the level areas as before the box grid: every level area, in the file's
+    /// order, with its box made again.
+    fn tick_level_areas_by_scan(world: &mut SimWorld) {
+        let content = Arc::clone(&world.content);
+        let level: Vec<&EffectArea> = content.effect_areas.levels.values().flatten().collect();
+        let players: Vec<(Entity, Position)> = world
+            .world
+            .query::<(Entity, &Player, &Body, &Vitals)>()
+            .iter(&world.world)
+            .filter(|(_, _, _, vitals)| !vitals.health.is_dead())
+            .map(|(entity, _, body, _)| (entity, body.motion.position()))
+            .collect();
+        world.effect_area_runs.level.resize(level.len(), Vec::new());
+        let now_ms = world.server_ms;
+        for (index, area) in level.into_iter().enumerate() {
+            let bounds = area.bounds();
+            let present: Vec<Entity> = players
+                .iter()
+                .filter(|(_, at)| {
+                    let point = [at.x, at.y, at.z];
+                    bounds.holds(point) && area.contains(point)
+                })
+                .map(|(entity, _)| *entity)
+                .collect();
+            let done = step(
+                &mut world.effect_area_runs.level[index],
+                &present,
+                area.rules,
+                now_ms,
+            );
+            world.run_effect_area(area, LEVEL_AREA_SOURCE, &done, now_ms);
+        }
+    }
+
+    #[test]
+    fn the_box_grid_runs_the_level_areas_as_a_full_scan_does() {
+        use nw_world::collision::{Geometry, IDENTITY_AFFINE};
+        use nw_world::dungeon_scripts::Detector;
+
+        use crate::world::afflictions::tests::effect_row;
+        use crate::world::tests::{NOW, SERVER_TIME, admit_at, world_with_spawns};
+        const GAS_EFFECT: &str = "ApplyPoisonL2";
+        const AREAS: usize = 30;
+        const AREA_GAP_M: f32 = 23.0;
+        const ROW_Y: f32 = 10.0;
+        const FEET_Z: f32 = 50.0;
+        const RADIUS_M: f32 = 9.0;
+        const PLAYERS: u64 = crate::world::tests::MAX_PLAYERS as u64;
+        const PLAYER_GAP_M: f32 = 41.0;
+        const WALK_M: f32 = 4.5;
+        const TICKS: u64 = 200;
+        const TICK_MS: u64 = 100;
+        const FAR_M: f32 = 90_000.0;
+        /// Sphere, box and empty mesh, in turn.
+        const SHAPE_KINDS: usize = 3;
+        /// Corruption and gas, in turn.
+        const RULE_KINDS: usize = 2;
+        /// The rows the players walk along, in turn.
+        const WALK_ROWS: u64 = 4;
+        /// Every so many ticks the last player stands far away for a tick.
+        const FAR_EVERY_TICKS: u64 = 50;
+        let area = |index: usize| {
+            let mut place = IDENTITY_AFFINE;
+            place[0][3] = index as f32 * AREA_GAP_M;
+            place[1][3] = ROW_Y + (index % SHAPE_KINDS) as f32 * RADIUS_M;
+            place[2][3] = FEET_Z;
+            let shape = match index % SHAPE_KINDS {
+                0 => Geometry::Sphere { radius: RADIUS_M },
+                1 => Geometry::Box {
+                    half_extents: [RADIUS_M; 3],
+                },
+                _ => Geometry::Mesh {
+                    points: Vec::new(),
+                    triangles: Vec::new(),
+                },
+            };
+            let (effect, rules) = if index.is_multiple_of(RULE_KINDS) {
+                (CORRUPTION_EFFECT, CORRUPTION)
+            } else {
+                (GAS_EFFECT, GAS)
+            };
+            EffectArea {
+                effects: vec![effect.to_owned()],
+                removes: vec![GAS_EFFECT.to_owned()],
+                volume: Detector { shape, place },
+                rules,
+            }
+        };
+        let make = || {
+            let mut world = world_with_spawns(Vec::new());
+            let content = Arc::make_mut(&mut world.content);
+            content.status_effects =
+                nw_content::status_effects::StatusEffectRules::from_tables(&nw_content::Tables {
+                    status_effect_data: vec![nw_content::table::Table {
+                        source_path: String::new(),
+                        unique_id: String::new(),
+                        rows: vec![
+                            effect_row(CORRUPTION_EFFECT, -1.0),
+                            effect_row(GAS_EFFECT, -1.0),
+                        ],
+                    }],
+                    ..nw_content::Tables::default()
+                });
+            content
+                .effect_areas
+                .levels
+                .insert(String::new(), (0..AREAS).map(area).collect());
+            for number in 1..=PLAYERS {
+                world
+                    .admit(
+                        &admit_at(number, -(number as f32) * PLAYER_GAP_M, true),
+                        NOW,
+                        SERVER_TIME,
+                    )
+                    .expect("admit");
+            }
+            world
+        };
+        let (mut by_grid, mut by_scan) = (make(), make());
+        let effects = [CORRUPTION_EFFECT, GAS_EFFECT].map(lowercase_crc32);
+        let entities = |world: &mut SimWorld| -> Vec<Entity> {
+            (1..=PLAYERS)
+                .map(|number| world.player_by_number(number).expect("player"))
+                .collect()
+        };
+        let (grid_players, scan_players) = (entities(&mut by_grid), entities(&mut by_scan));
+        let state = |world: &SimWorld, players: &[Entity]| -> Vec<Option<u8>> {
+            players
+                .iter()
+                .flat_map(|&entity| {
+                    let player = world.world.get::<Player>(entity).expect("player");
+                    effects.map(|effect| player.status_effects.applications(effect))
+                })
+                .collect()
+        };
+        let mut given = 0;
+        for tick in 0..TICKS {
+            for (world, players) in [(&mut by_grid, &grid_players), (&mut by_scan, &scan_players)] {
+                world.server_ms = tick * TICK_MS;
+                for (number, &entity) in (1..=PLAYERS).zip(players) {
+                    let limits = world.settings.limits;
+                    let mut body = world.world.get_mut::<Body>(entity).expect("body");
+                    let mut at = body.motion.position();
+                    at.x += WALK_M * number as f32 / RULE_KINDS as f32;
+                    at.y = ROW_Y + (tick % WALK_ROWS) as f32 * RADIUS_M / WALK_ROWS as f32;
+                    if number == PLAYERS && (tick + 1).is_multiple_of(FAR_EVERY_TICKS) {
+                        at.x = FAR_M;
+                    }
+                    body.motion = crate::world::Motion::new(at, NOW, &limits);
+                }
+            }
+            by_grid.tick_effect_areas();
+            tick_level_areas_by_scan(&mut by_scan);
+            assert_eq!(
+                by_grid.effect_area_runs.level, by_scan.effect_area_runs.level,
+                "tick {tick}"
+            );
+            let now = state(&by_grid, &grid_players);
+            assert_eq!(now, state(&by_scan, &scan_players), "tick {tick}");
+            given += now.iter().flatten().count();
+        }
+        assert!(given > 0, "the players met areas");
     }
 }

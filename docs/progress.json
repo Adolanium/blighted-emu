@@ -102,6 +102,10 @@
             {
               "check": "Open world encounter slices (barrels, carts at quest places) have no solid at their spawner place: not done; no live record proves the client shows them solid.",
               "proof": "none"
+            },
+            {
+              "check": "The player's body stops at a mob's body as the client's does (2026-12-10, tests only). The whole step is tested against the player's radius (0.41 m) plus the creature's own radius from the game data (0.5 m for most, up to 1.5 m for big ones). Before, a walk past a mob's side went 0.65 m into it, and every mob had a 0.5 m body; the client stopped at the mob and was pulled to the server's place. Retail captures (21 main-story recordings, 2,560 mobs): the nearest a player stood was most often 0.40 to 0.45 m past the creature's own radius.",
+              "proof": "tests"
             }
           ]
         },
@@ -358,6 +362,54 @@
             {
               "check": "The sim takes every waiting input batch each loop round, up to 64 (2026-11-30, tests only). Bug: it took one batch a round, and with ticks over 33 ms (half the ticks of the VM bot run of 2026-11-30) that was about one batch a tick, while the gateways send one each 10 ms. The inputs waited up to 30 minutes: a bot's records were still read 30 minutes after its program ended, GM lines got no answer, and a leave waited behind the old records, so the next login of the character was refused as \"already in the world\". An input record costs about 10 us of one core on the real open world (100 players: 98,569 records a second), so the input path itself is not the limit.",
               "proof": "tests"
+            },
+            {
+              "check": "The sim loop timer (2026-12-10, tests only): the metrics `sim_loop_busy_microseconds_total{part}` and `sim_loop_calls_total{part}` time each part of the sim's loop (inputs, handoffs, ghosts, hits, admits, tick, half tick, saves, jobs, rest), and `sim_loop_thread_cpu_microseconds_total` gives the loop thread's own CPU time.",
+              "proof": "tests"
+            },
+            {
+              "check": "The late tick trace (2026-12-10, tests only): with `NW_SIM_TAIL_TRACE` set to a file, the sim writes one line for each late tick (and one in 100 for compare) with the loop parts before the tick, the mob tick parts, the gameplay groups and the thread waits. The metrics `sim_mob_tick_part_seconds`, `sim_gameplay_group_seconds` and `sim_tick_join_wait_seconds` time the same parts.",
+              "proof": "tests"
+            },
+            {
+              "check": "Numbers by loop part (2026-12-10, bots: 30 hunt bots and a player on the PC stack with four open world sims, 14 minutes): the busiest sim (22 players) was busy 35 % of the time; player input took 19.6 % (0.52 ms per input, 379 inputs a second), the tick 14 % (4.7 ms a tick, 8 late ticks), the half tick 1.4 %; handoffs, ghosts, saves and jobs stayed under 0.1 %. With one sim and 31 players: busy 41.5 %, input 21.8 % (0.59 ms per input). Inferred: at about 0.5 ms an input, input alone fills the loop near 110 players on a sim.",
+              "proof": "bots"
+            },
+            {
+              "check": "The body search of each player input reads a grid of the mob places near the player, not every awake mob; the grid takes each changed mob's new place before it answers, and a test proves it finds what the full scan found after wakes, knockbacks, moves, deaths, burials, ticks and cell changes.",
+              "proof": "tests"
+            },
+            {
+              "check": "Input part timers (`sim_input_part_seconds`, the late tick trace) and a record counter. Bots (2026-12-10, 250 bots on four sims): one input record costs 0.38 to 0.66 ms on the loop thread; the action lists take 0.31 to 0.47 ms of it, the body physics 0.01 to 0.02 ms.",
+              "proof": "bots"
+            },
+            {
+              "check": "One input record step fast enough for a full sim of players (the action list step is the cost).",
+              "proof": "none"
+            },
+            {
+              "check": "Status effect areas of the level: each area's box is made once and kept in a grid of the ground, and each tick runs only the areas near a player and the areas that hold one; a test proves the same players, effects and order as the full scan over 200 ticks. Bots (2026-12-10, 250 bots on four sims): the tick group that holds the areas fell from 1.3 to 1.6 ms to 0.1 to 0.3 ms a traced tick, and the area work left the CPU profile (13 to 21 % before).",
+              "proof": "bots"
+            },
+            {
+              "check": "Action step of an input record: the action list runner (0.15 to 0.19 ms) and three level probes (0.12 to 0.15 ms: floor under the feet, body fit, traversal ahead) cost far more than the body physics (0.01 ms). Waits for the player movement rework.",
+              "proof": "none"
+            },
+            {
+              "check": "Saves at a 250-player login: the world database used at most 15 % of one core, and the sims' saves ran off the loop thread (a few microseconds a call); a failed save waits in memory and runs again.",
+              "proof": "bots"
+            },
+            {
+              "check": "The bundle step adds a helper thread for every 8 players (it was 64), and a test proves one thread and four threads send the same bundles. Bots (2026-12-10, servers and bots on separate cores, 250 bots): at 59 players the tick waited 1.4 ms for the bundles, not 2.2 ms; at 76 to 84 players 1.2 ms, not 2.2 ms.",
+              "proof": "bots"
+            },
+            {
+              "check": "The mob trees and the bundles share one kept thread pool, so no tick starts a thread. Bots (2026-12-10, servers and bots on separate cores, 250 bots): at 59 players the tick waited 1.2 ms for the bundles (1.4 ms before) and 2 ticks were late in two minutes (14 before).",
+              "proof": "bots"
+            },
+            {
+              "check": "Two sims never give one number to two mobs (2026-12-10, tests only). Each open world sim takes the numbers of its summoned, event and GM mobs from its own block (`mob_id_block` in `config/sim.toml`). The world director gives no map part and no players to a second sim with a block that a running sim already holds, and logs an error. Before, every sim of a level started these numbers at the same place, so two sims could give one number to two different mobs.",
+              "proof": "tests"
             }
           ]
         },
@@ -521,6 +573,10 @@
             },
             {
               "check": "A GM teleport to a point under the terrain lands on the ground (2026-12-08, tests). Bug: the admin place list's Prydwen point lies 7 m under the terrain; the player stood under the map and was put back there every second.",
+              "proof": "tests"
+            },
+            {
+              "check": "`!stats [on|off|<seconds>]` (2026-12-10, tests only): a game master sees the build's commit, the sim's time up, its place, the tick times of the last minute (median, p99, worst, late ticks) and their parts, the players and mobs, and its own messages in and out; `on` repeats it.",
               "proof": "tests"
             }
           ]
@@ -774,6 +830,14 @@
             {
               "check": "The live stack notices a program that stops after the start.",
               "proof": "none"
+            },
+            {
+              "check": "`content-tool check-tables` (2026-12-10, tests only): reads every JSON table of the content folder and reports a file that is missing or is no JSON, a loader error, a missing or repeated id, a link to a row or level that is not there, a place off the map, a changed size since the manifest, and with `--pack` a pack row that a merge lost. It writes nothing.",
+              "proof": "tests"
+            },
+            {
+              "check": "`content-tool dungeon-trace <ledger>` (2026-12-10, tests only): prints the cards, places, deaths, member states, objectives and messages of a capture ledger as lines, with the same bundle reader as the AI trace.",
+              "proof": "tests"
             }
           ]
         }
@@ -1732,6 +1796,10 @@
             {
               "check": "Open (live 2026-12-10, client trace): with the great sword the server starts the charged attack's lunge while the client still plays the second and third charge (14 records early); the client lunges later, and the next correction pulls it back up to 1.8 m. Not fixed yet.",
               "proof": "none"
+            },
+            {
+              "check": "A light swing after a walk up to a mob's side hits it (2026-12-10, tests only). Before, the server's body had walked through the side of the mob and the swing missed: the mob could not be hit but went on fighting.",
+              "proof": "tests"
             }
           ]
         },
@@ -2975,6 +3043,14 @@
             {
               "check": "Not done: with the walk map one starved ghost misses a path point, and a rat and a javelineer take other ways than retail mobs of their kind, because the walk map closes places on and under some objects where retail mobs stand (2026-12-07 test).",
               "proof": "none"
+            },
+            {
+              "check": "A patrol mob whose spawner's path points sit over the floor ends its walk home and takes hits again (2026-12-10, bots): the mob kept its home and path points at the spawner's height, and a wolf 3.55 m under its point never came within the reset's 0.5 m (the height counts beyond 2 m), so its reset started again every 2.4 s for minutes and hits on it did not count. The home and every path point now stand on the floor. A real-level test shows the loop before the fix; in a hunt run of 30 bots the resets fell from 1,131 (top mob 334) to 144 (top mob 12).",
+              "proof": "bots"
+            },
+            {
+              "check": "A mob that stops just past 0.5 m from its route point walks in and ends its reset. The walk home now stops at the walk node's own distance (0.2 m), not the 0.5 m of its movement config; with 0.5 m a ghost and a wolf counted every pick as reached, never moved, and started their reset again 18 and 14 times at one spot. Hunt run with 30 bots 2026-12-10: no mob reset twice at one spot.",
+              "proof": "bots"
             }
           ]
         },
@@ -5533,6 +5609,14 @@
             {
               "check": "A player placed on a war or invasion roster after its instance opened may enter it (2026-11-30, tests only). Bug: the director gave the instance the roster of the moment it opened; the invasion roster placed the second player 11 s later, and the instance sim refused that player's move once a second for 10 minutes (\"not a member of this sim's instance\"). Now each read of the wars adds the new roster players to the open instance. Inferred: retail lets roster changes before the start in.",
               "proof": "tests"
+            },
+            {
+              "check": "System chat lines of the territories (2026-12-10, tests only): a drawn war lottery sends every online player the retail war line (attacker, territory name, defender), and the players in a territory get the line of its influence race start and end, with the owner's faction. The territory names come from the new content table `services/territory-names.json`.",
+              "proof": "tests"
+            },
+            {
+              "check": "The war and race chat lines seen in the game client.",
+              "proof": "none"
             }
           ]
         },
@@ -5809,6 +5893,7 @@
     }
   ],
   "nextSteps": [
+    "**Speed:** the effect area fix is in. Next: the action step of each input record (the action list runner and its three level probes) after the player movement rework; then batched saves and slower thinking for unseen mobs at a real load.",
     "**Live check of the 2026-12-10 fixes (tests only):** bow hip clicks (no twitch, one sound per shot) and held heavies of the hatchet, great sword and war hammer (no pull back in the charge). Play with the client trace v8: it also logs why a dodge with no key ends on the idle 500 ms in (Unknown) and the bow click's upper layer.",
     "**Live check of the 2026-12-09 late fixes (tests only):** bow hip shots (one shot per click), great sword heavies with the key held (no rollback at the second and third charge). Then play with the client trace v7 and read its `COND kind=move` lines: most town take-overs (sprint start against strafe after a sprint jump, stop against idle while aiming) wait on what the client's `MoveSpeed` test reads (Unknown: the asked-for move or the measured move).",
     "**Client bot: faults of the first activity run (2026-12-09, tests only).** Most faults of the run were the bot's, not the server's:\n\n- Harvest and inn walked kilometres in retail mode: their setup teleport was in the step of the first call. The teleport is now a setup step of its own.\n- Shrine: the azoth line came after the first call and was refused as help. It is now the first step.\n- Unstuck: the bot judged the first own state after the request as the landing and as the move. Retail moves the body 10 s after the accept (a shared retail capture: accept after 29 ms, end after 10.13 s). The bot now waits for the state that moves the body. Our server sent both answers in time: no server change.\n- Mount: the run did not play the mount quest first. A run with the quest then broke at the torch: the bot died on its long walk and sent the gather from the respawn point, which the server refused as out of reach. The bot now drops that gather and walks again once up.\n- A later look at the runs found four more bot faults, now fixed: the bot played on with a character that had no bag (no gear, no weapon), so it now stops; its respawn ask named no point, so it now asks like retail for the nearest retail respawn point; a walking bot did not fight back, so it now fights a mob that hits it; and the mount ran after its quest broke, so it is now skipped.\n- A run with a starter kit character stood stuck in a hill. The server let a walking or falling body go on under a rock's overhang lower than the body. A step now needs head room. The next bot run played the mount quest and the mount to the end, with no finding and no death. The bot still walks the same line again after an unstuck.\n- Open: the bot respawned at 7243.7 5439.6 and stood stuck there; a bot of 2026-11-30 stood stuck at the same place. Whether the respawn place or the bot's walk is at fault is Unknown.\n- Open: the shrine sends its territory entry while the body is far away; why the long walk stuck is Unknown.",
@@ -5923,6 +6008,8 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "Two fixes from players' reports on another server (2026-12-10, tests): a player's body no longer walks into a mob's side, so the next swing hits; and two sims no longer give one number to two summoned or event mobs.",
+    "Fork import, batch 1 (2026-12-10, tests): the sim loop timer, the late tick trace, `!stats` with the build's commit, the territory chat lines, `content-tool check-tables` and `content-tool dungeon-trace`.",
     "Held heavy and bow hip fire (2026-12-09, tests): held great sword heavies step to the next charge in retail's records, and a bow hip shot starts its aim pose in retail's record, so the client keeps its own state.",
     "No camera body (2026-12-09, tests): the sim no longer has a body from the camera, no switch and no test mode. The camera gives only the look direction (key-relative moves and the aim). Removed: the camera check's boom solve, the follow, the camera floors, the aim camera hold, the boom keys and the pull log's camera estimate. The config key `player_body_from_camera` is refused: the sim does not start with it, so the VM's `sim.toml` must lose the key with the new binary. The tutorial replay guard is now keys-only 1 s windows (walk 0.19 and 0.27 m off at the median, 0.95 and 1.47 m at 90 %); the whole-run replay by the keys alone drifts (27.8 m median) and is gone.",
     "Mounted movement guard by the keys (2026-12-09, tests): the retail ride replay runs the keys alone from retail's own place in 1 s windows, and the mount's dash comes from the dash key and the mount stamina by the server's own code. The ride is 0.43 m off (median) and 1.23 m (90 %).",

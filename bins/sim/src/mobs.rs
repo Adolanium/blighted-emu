@@ -48,6 +48,11 @@ use crate::mob_ai::{
     SpawnAi, SpellCast, Strike, Summon, Surroundings, TaggedMob, TreeMind,
 };
 use crate::objectives::KillTypes;
+use crate::tail_trace::{JoinSite, MobPart, PartClock};
+use live::LiveMobs;
+pub use live::NEAR_REACH_M;
+
+mod live;
 use nw_sim_core::way_search::{PathPool, floor_line, height_after_move, stand_after_move};
 
 /// How far apart the points a knockback checks on its way are (our choice: a lunge's floor step).
@@ -103,6 +108,50 @@ const AGGRO_GRID_DRIFT_M: f32 = 10.0;
 pub const ROW_CARRIES_ATTACK: f64 = 1.0;
 /// The multiple of a mob's base hit before any mutation changes it.
 const PLAIN_DAMAGE_MOD: f64 = 1.0;
+
+/// The first index of the mobs a sim makes beside its level spawns (summons, personal, event and
+/// GM mobs): above the spawns of every level (our engineering limit; the open world has about
+/// 100,000), so that the level spawns keep the same index on every sim.
+pub const EXTRA_FIRST_INDEX: u32 = 1 << 24;
+/// The indexes of one `mob_id_block` (our engineering limit: a million mobs made before the
+/// first index of the block comes back).
+const EXTRA_BLOCK_LEN: u32 = 1 << 20;
+/// The blocks above [`EXTRA_FIRST_INDEX`] that fit an index: `mob_id_block` is below this.
+#[allow(clippy::cast_possible_truncation, reason = "4,080 blocks")]
+pub const MOB_ID_BLOCKS: u16 = ((u32::MAX - EXTRA_FIRST_INDEX) / EXTRA_BLOCK_LEN + 1) as u16;
+
+/// The indexes of the mobs a sim makes beside its level spawns: the block of its own
+/// `mob_id_block`, so that two sims never give one entity number to two mobs (a sim keeps the
+/// card id of each number, its own mobs' and the border ghosts' of the other sims, in one
+/// table). Before, every sim of a level started at the end of the same spawn list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExtraIndexes {
+    first: u32,
+    last: u32,
+    /// The index the next mob takes when it is free.
+    next: u32,
+}
+
+impl ExtraIndexes {
+    /// The indexes of block `block` (below [`MOB_ID_BLOCKS`]).
+    const fn of_block(block: u16) -> Self {
+        let first = EXTRA_FIRST_INDEX + block as u32 * EXTRA_BLOCK_LEN;
+        Self {
+            first,
+            last: first + (EXTRA_BLOCK_LEN - 1),
+            next: first,
+        }
+    }
+
+    /// The index after `index` in the block; the first one after the last.
+    const fn after(&self, index: u32) -> u32 {
+        if index >= self.last {
+            self.first
+        } else {
+            index + 1
+        }
+    }
+}
 
 /// The entity number of the mob of spawn `index`.
 pub const fn mob_entity(index: u32) -> u64 {
@@ -168,8 +217,7 @@ impl Mob {
     /// Puts it on the floor of `ground` under its spawn place once ([`Mob::grounded`]).
     fn land(&mut self, ground: &dyn Ground) {
         if !self.grounded {
-            let at = self.position;
-            self.position.z = ground.floor_at(at.x, at.y, at.z).unwrap_or(at.z);
+            self.position = crate::mob_ai::on_floor(ground, self.position);
             self.grounded = true;
         }
     }
@@ -278,13 +326,48 @@ pub struct Capsule {
     pub height_m: f32,
 }
 
-/// The body of a mob without a measured capsule: the legionnaire's, risen's and swarmer's
-/// `CharacterComponent` capsule (collision note, section 2). The capsules of other slices are not
-/// in the AI data (their `CharacterComponent` is not read): Unknown.
+/// The body of a mob whose creature the creature table has no capsule of: the legionnaire's,
+/// risen's and swarmer's `CharacterComponent` capsule (collision note, section 2); its height
+/// for every mob (the creature table keeps the radius only).
 pub const DEFAULT_MOB_CAPSULE: Capsule = Capsule {
     radius_m: 0.5,
     height_m: 1.8,
 };
+
+/// The radius of each creature's capsule ([`nw_content::creature_animations::CreatureAnimation::collider_radius_m`]:
+/// the `AICharacterCollider` capsule of its slice), by the slice asset a mob shows and by the
+/// vitals id of a mob that shows its vitals id's own look. Observed in the build's creature
+/// slices: 0.5 m for most, 0.7 m for an Ancient Guardian, 1.0 m and 1.5 m for the big ones.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MobBodies {
+    by_asset: FxHashMap<[u8; ASSET_ID_LEN], f32>,
+    by_vitals: FxHashMap<u32, f32>,
+}
+
+impl MobBodies {
+    /// The radii of the creatures `by_asset` and of the vitals ids `by_vitals`.
+    pub fn new(
+        by_asset: impl IntoIterator<Item = ([u8; ASSET_ID_LEN], f32)>,
+        by_vitals: impl IntoIterator<Item = (u32, f32)>,
+    ) -> Self {
+        Self {
+            by_asset: by_asset.into_iter().collect(),
+            by_vitals: by_vitals.into_iter().collect(),
+        }
+    }
+
+    /// The capsule of a mob of vitals id `vitals_id` that shows slice asset `asset`: the
+    /// creature's radius, else [`DEFAULT_MOB_CAPSULE`]'s.
+    fn capsule(&self, vitals_id: Option<u32>, asset: Option<[u8; ASSET_ID_LEN]>) -> Capsule {
+        asset
+            .and_then(|asset| self.by_asset.get(&asset))
+            .or_else(|| self.by_vitals.get(&vitals_id?))
+            .map_or(DEFAULT_MOB_CAPSULE, |radius_m| Capsule {
+                radius_m: *radius_m,
+                ..DEFAULT_MOB_CAPSULE
+            })
+    }
+}
 
 /// How far a structure box's spawn place may be from the level's vitals spawn it belongs to
 /// (Observed: the two Demon Storm veils stand 0.00 m from their spawn groups' capitals).
@@ -582,9 +665,9 @@ struct Personal {
 /// The mobs of one sim.
 pub struct Mobs {
     spawns: Arc<[VitalsSpawn]>,
-    /// Personal mobs by index; their indexes follow the spawn list.
+    /// Personal mobs by index; their indexes are of this sim's block ([`ExtraIndexes`]).
     personal: FxHashMap<u32, Personal>,
-    /// GM mobs by index, with their spawns; their indexes follow the spawn list too.
+    /// GM mobs by index, with their spawns; their indexes are of this sim's block too.
     gm: BTreeMap<u32, VitalsSpawn>,
     /// The design overrides of the GM mobs that have any, by spawn index.
     gm_ai: BTreeMap<u32, SpawnAi>,
@@ -595,18 +678,22 @@ pub struct Mobs {
     area_groups: Vec<Position>,
     /// The vitals ids of the objects of the area spawn groups ([`Mobs::set_area_groups`]).
     area_group_vitals: Vec<u32>,
-    /// Mobs a tree spawned (`ExecuteSpawn`) by index; their indexes follow the spawn list too.
+    /// Mobs a tree spawned (`ExecuteSpawn`) by index; their indexes are of this sim's block
+    /// ([`ExtraIndexes`]).
     summoned: FxHashMap<u32, Summoned>,
     /// The design overrides of each spawn of the spawn list (empty: none).
     overrides: Arc<[Option<SpawnAi>]>,
-    next_personal: u32,
+    /// The creatures' capsules ([`Mobs::capsule`]).
+    bodies: Arc<MobBodies>,
+    /// The indexes of the personal, GM and summoned mobs.
+    extra: ExtraIndexes,
     data: Arc<CombatData>,
     ai: Arc<MobAi>,
     wake_radius_m: f32,
     sleep_after_ms: u64,
     respawn_ms: u64,
     /// Looked up many times per awake mob on every tick, so with a fast hash.
-    live: FxHashMap<u32, Mob>,
+    live: LiveMobs,
     owned: FxHashSet<u32>,
     awake: BTreeSet<u32>,
     spawn_grid: Option<SpatialGrid<u32>>,
@@ -933,7 +1020,6 @@ impl TickView<'_> {
 impl Mobs {
     /// No mob yet; the spawns of the cells come with [`Mobs::set_cells`].
     pub fn new(spawns: Arc<[VitalsSpawn]>, combat: &CombatSettings) -> Self {
-        let next_personal = u32::try_from(spawns.len()).unwrap_or(u32::MAX);
         Self {
             spawns,
             personal: FxHashMap::default(),
@@ -944,13 +1030,14 @@ impl Mobs {
             area_group_vitals: Vec::new(),
             summoned: FxHashMap::default(),
             overrides: Arc::from([]),
-            next_personal,
+            bodies: Arc::default(),
+            extra: ExtraIndexes::of_block(combat.mob_id_block),
             data: Arc::clone(&combat.data),
             ai: Arc::clone(&combat.ai),
             wake_radius_m: combat.wake_radius_m,
             sleep_after_ms: combat.sleep_after_ms,
             respawn_ms: combat.mob_respawn_ms,
-            live: FxHashMap::default(),
+            live: LiveMobs::new(),
             owned: FxHashSet::default(),
             awake: BTreeSet::new(),
             spawn_grid: None,
@@ -1069,6 +1156,7 @@ impl Mobs {
         let Some(paths) = &self.paths else {
             return;
         };
+        let mut given = 0_u64;
         for answer in paths.answers() {
             let Some(mob) = spawn_index(answer.mob).and_then(|index| self.live.get_mut(&index))
             else {
@@ -1076,8 +1164,10 @@ impl Mobs {
             };
             if let Mind::Tree(mind) = &mut mob.mind {
                 mind.path_answered(&self.ai, answer);
+                given += 1;
             }
         }
+        crate::tail_trace::paths_applied(given);
     }
 
     /// The shared AI.
@@ -1216,7 +1306,7 @@ impl Mobs {
         asset: Option<[u8; ASSET_ID_LEN]>,
         now_ms: u64,
     ) -> Option<u64> {
-        let index = self.next_personal;
+        let index = self.free_extra_index()?;
         let mut mob = self.make(index, &spawn, asset)?;
         let leash_m = self.leash_of(&spawn, asset);
         if let Some(pace) = pace {
@@ -1228,7 +1318,7 @@ impl Mobs {
             mob.mind = Mind::Chase(Box::new(brain));
         }
         let swing_gap_ms = pace.map_or(0, |pace| pace.swing_gap_ms.0);
-        self.next_personal = index.checked_add(1)?;
+        self.extra.next = self.extra.after(index);
         self.live.insert(index, mob);
         self.wake_index(index);
         self.personal.insert(
@@ -1252,6 +1342,11 @@ impl Mobs {
     /// The design overrides of the spawn list, in spawn order; set before the first cells.
     pub fn set_ai(&mut self, overrides: Arc<[Option<SpawnAi>]>) {
         self.overrides = overrides;
+    }
+
+    /// Sets the creatures' capsules ([`Mobs::capsule`]).
+    pub fn set_bodies(&mut self, bodies: Arc<MobBodies>) {
+        self.bodies = bodies;
     }
 
     /// The capitals of the area spawn groups whose objects the world keeps standing at the
@@ -1299,7 +1394,7 @@ impl Mobs {
         ai: Option<SpawnAi>,
         asset: Option<[u8; ASSET_ID_LEN]>,
     ) -> Option<u64> {
-        let index = self.next_personal;
+        let index = self.free_extra_index()?;
         if let Some(ai) = ai {
             self.gm_ai.insert(index, ai);
         }
@@ -1307,7 +1402,7 @@ impl Mobs {
             self.gm_ai.remove(&index);
             return None;
         };
-        self.next_personal = index.checked_add(1)?;
+        self.extra.next = self.extra.after(index);
         if let Some(asset) = asset {
             self.gm_assets.insert(index, asset);
         }
@@ -1315,6 +1410,23 @@ impl Mobs {
         self.wake_index(index);
         self.gm.insert(index, spawn);
         Some(mob_entity(index))
+    }
+
+    /// The next index of this sim's block ([`ExtraIndexes`]) that no mob holds; `None` when
+    /// every index of the block is held.
+    fn free_extra_index(&self) -> Option<u32> {
+        let mut index = self.extra.next;
+        for _ in 0..EXTRA_BLOCK_LEN {
+            let held = self.live.contains_key(&index)
+                || self.personal.contains_key(&index)
+                || self.gm.contains_key(&index)
+                || self.summoned.contains_key(&index);
+            if !held {
+                return Some(index);
+            }
+            index = self.extra.after(index);
+        }
+        None
     }
 
     /// Removes the GM mob `entity`; `false` when it is not one.
@@ -1490,11 +1602,19 @@ impl Mobs {
         personal.pace?.phase_two.filter(|_| personal.in_phase_two)
     }
 
-    /// The body of mob `entity`: its pace's, else [`DEFAULT_MOB_CAPSULE`].
+    /// The body of mob `entity`, here or a ghost of a level spawn: its pace's, else its
+    /// creature's ([`MobBodies`]), else [`DEFAULT_MOB_CAPSULE`]. The player's body stops at it,
+    /// the player's swings and the mob's own swings reach from it.
     pub fn capsule(&self, entity: u64) -> Capsule {
         spawn_index(entity)
             .and_then(|index| self.personal.get(&index)?.pace)
-            .map_or(DEFAULT_MOB_CAPSULE, |pace| pace.capsule)
+            .map_or_else(
+                || {
+                    self.bodies
+                        .capsule(self.vitals_of(entity), self.asset(entity))
+                },
+                |pace| pace.capsule,
+            )
     }
 
     /// How the swing of mob `entity` reaches, when its pace says.
@@ -1720,14 +1840,17 @@ impl Mobs {
                 position: [x, y, at.z],
                 ..VitalsSpawn::default()
             };
-            let index = self.next_personal;
+            let Some(index) = self.free_extra_index() else {
+                tracing::warn!(
+                    owner = mob_entity(owner),
+                    "no free mob index in this sim's block"
+                );
+                return;
+            };
             let Some(mob) = self.make(index, &spawn, Some(summon.asset)) else {
                 return;
             };
-            let Some(next) = index.checked_add(1) else {
-                return;
-            };
-            self.next_personal = next;
+            self.extra.next = self.extra.after(index);
             self.live.insert(index, mob);
             self.wake_index(index);
             self.summoned.insert(
@@ -1863,14 +1986,19 @@ impl Mobs {
         for player in players {
             player_grid.insert(player.entity, player.position);
         }
+        let mut clock = PartClock::new();
         self.respawn_due(now_ms);
+        clock.mob(MobPart::Respawn);
         self.wake_near(players);
+        crate::tail_trace::awake(self.awake.len());
+        clock.mob(MobPart::Wake);
         self.take_path_answers();
+        clock.mob(MobPart::Answers);
         let tagged = self.tagged_mobs();
         let mut chasers: Vec<u32> = Vec::new();
         let steps: Vec<Step> = {
             let mut trees: Vec<(u32, &mut Mob)> = Vec::new();
-            for (index, mob) in &mut self.live {
+            for (index, mob) in self.live.awake_mut() {
                 if !mob.awake || mob.dead_since_ms.is_some() || mob.health.is_dead() {
                     continue;
                 }
@@ -1912,36 +2040,17 @@ impl Mobs {
                 paths: self.paths.as_ref(),
             };
             let threads = threads.min(trees.len() / MIN_MOBS_PER_THREAD).max(1);
-            if threads == 1 {
-                trees
-                    .into_iter()
-                    .map(|(index, mob)| view.think(index, mob))
-                    .collect()
-            } else {
-                let chunk = trees.len().div_ceil(threads);
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = trees
-                        .chunks_mut(chunk)
-                        .map(|part| {
-                            let view = &view;
-                            scope.spawn(move || {
-                                part.iter_mut()
-                                    .map(|(index, mob)| view.think(*index, mob))
-                                    .collect::<Vec<Step>>()
-                            })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .flat_map(|handle| {
-                            handle
-                                .join()
-                                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                        })
-                        .collect()
-                })
-            }
+            clock.mob(MobPart::Select);
+            crate::tick_pool::map_parts(&mut trees, threads, JoinSite::Think, |part| {
+                part.iter_mut()
+                    .map(|(index, mob)| view.think(*index, mob))
+                    .collect::<Vec<Step>>()
+            })
+            .into_iter()
+            .flatten()
+            .collect()
         };
+        clock.mob(MobPart::Think);
         let mut intents = Vec::new();
         let mut acquired = Vec::new();
         for step in steps {
@@ -1983,10 +2092,13 @@ impl Mobs {
                 self.sleep_if_alone(step.index, now_ms);
             }
         }
+        clock.mob(MobPart::Apply);
         self.share_aggro(&acquired, now_ms);
+        clock.mob(MobPart::Aggro);
         for index in chasers {
             intents.extend(self.chase(index, &player_grid, wake_m, now_ms, ground));
         }
+        clock.mob(MobPart::Chase);
         intents
     }
 
@@ -2537,6 +2649,27 @@ impl Mobs {
         })
     }
 
+    /// The living mobs of [`Self::awake_states`] near `at`, by entity number with their place,
+    /// in its order: every one within [`NEAR_REACH_M`] of `at` on the map, and some farther ones.
+    /// It reads the place grid, not every awake mob.
+    pub fn living_awake_near(&mut self, at: Position) -> Vec<(u64, Position)> {
+        let awake = &self.awake;
+        let mut near: Vec<u32> = self
+            .live
+            .near(at)
+            .filter(|index| awake.contains(index))
+            .collect();
+        // The order of `awake_states`: by spawn index.
+        near.sort_unstable();
+        near.into_iter()
+            .filter_map(|index| {
+                let mob = self.live.get(&index).filter(|mob| !mob.buried)?;
+                self.spawn_of(index)?;
+                (mob.health.current() > 0).then_some((mob_entity(index), mob.position))
+            })
+            .collect()
+    }
+
     /// The mob with entity number `entity`.
     pub fn get_mut(&mut self, entity: u64) -> Option<&mut Mob> {
         self.live.get_mut(&spawn_index(entity)?)
@@ -3073,6 +3206,90 @@ mod tests {
         assert_eq!(at(&mobs, 0).z, HEIGHT);
     }
 
+    /// The living awake mobs within [`NEAR_REACH_M`] of `at`, from the full list of
+    /// [`Mobs::awake_states`] (the search before the place grid).
+    fn living_awake_within_by_scan(mobs: &Mobs, at: Position) -> Vec<(u64, Position)> {
+        mobs.awake_states()
+            .filter(|(_, place, state)| {
+                state.health > 0 && place.horizontal_distance(at) <= NEAR_REACH_M
+            })
+            .map(|(mob, place, _)| (mob, place))
+            .collect()
+    }
+
+    /// Asserts that the place grid finds what the full scan finds near each of `points`.
+    fn assert_grid_finds_what_a_scan_finds(mobs: &mut Mobs, points: &[Position], step: &str) {
+        for &at in points {
+            let by_grid: Vec<(u64, Position)> = mobs
+                .living_awake_near(at)
+                .into_iter()
+                .filter(|(_, place)| place.horizontal_distance(at) <= NEAR_REACH_M)
+                .collect();
+            assert_eq!(
+                by_grid,
+                living_awake_within_by_scan(mobs, at),
+                "{step} at {at:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_place_grid_finds_the_awake_mobs_a_full_scan_finds_after_every_change() {
+        const MOBS: u32 = 40;
+        const ASLEEP_EVERY: u32 = 7;
+        const STEP_X_M: f32 = 3.7;
+        const ROWS: u32 = 5;
+        const ROW_GAP_M: f32 = 4.0;
+        const KNOCKBACK_M: f32 = 12.0;
+        const MOVED_M: f32 = 40.0;
+        const KEPT_X_M: f32 = 90.0;
+        let spawns = (0..MOBS)
+            .map(|index| {
+                let mut spawn = spawn_at(SPAWN_X + index as f32 * STEP_X_M, TEST_MOB, TEST_LEVEL);
+                spawn.position[1] = ROW_Y + (index % ROWS) as f32 * ROW_GAP_M;
+                spawn
+            })
+            .collect();
+        let mut mobs = mobs(spawns);
+        mobs.set_cells(every);
+        for index in (0..MOBS).filter(|index| index % ASLEEP_EVERY != 0) {
+            mobs.wake(mob_entity(index));
+        }
+        let points: Vec<Position> = (0..=MOBS / 4)
+            .map(|step| Position {
+                x: SPAWN_X + step as f32 * STEP_X_M * 4.0,
+                y: ROW_Y + ROW_GAP_M,
+                z: HEIGHT,
+            })
+            .collect();
+        assert!(
+            points
+                .iter()
+                .any(|at| !living_awake_within_by_scan(&mobs, *at).is_empty()),
+            "the points meet mobs"
+        );
+        assert_grid_finds_what_a_scan_finds(&mut mobs, &points, "awake");
+        let west = player_at(SPAWN_X - 1.0).position;
+        mobs.knock_back(mob_entity(3), west, KNOCKBACK_M, &Flat)
+            .expect("knocked back");
+        assert_grid_finds_what_a_scan_finds(&mut mobs, &points, "knocked back");
+        mobs.get_mut(mob_entity(5)).expect("mob").position.x += MOVED_M;
+        assert_grid_finds_what_a_scan_finds(&mut mobs, &points, "moved");
+        let dead = mob_entity(8);
+        let mob = mobs.get_mut(dead).expect("mob");
+        mob.health.take(mob.health.max());
+        mobs.died(dead, 1);
+        assert_grid_finds_what_a_scan_finds(&mut mobs, &points, "died");
+        mobs.bury(dead);
+        assert_grid_finds_what_a_scan_finds(&mut mobs, &points, "buried");
+        run(&mut mobs, &[player_at(SPAWN_X + 30.0)], 0, TICK_MS * 30);
+        assert_grid_finds_what_a_scan_finds(&mut mobs, &points, "ticked");
+        mobs.set_cells(|at| at.x < SPAWN_X + KEPT_X_M);
+        assert_grid_finds_what_a_scan_finds(&mut mobs, &points, "cells left");
+        mobs.set_cells(every);
+        assert_grid_finds_what_a_scan_finds(&mut mobs, &points, "cells back");
+    }
+
     #[test]
     fn a_buried_corpse_is_not_shown_until_its_respawn() {
         let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
@@ -3135,7 +3352,7 @@ mod tests {
                 mobs.spawn_of(index).map(|spawn| spawn.level),
                 Some(TEST_LEVEL)
             );
-            let at = mobs.live[&index].position;
+            let at = mobs.live.get(&index).expect("live mob").position;
             assert!(
                 (at.x - SPAWN_X).abs() <= SPAWN_SPACING_M * ADDS as f32,
                 "beside it"
@@ -3889,6 +4106,86 @@ mod tests {
         assert!(mobs.gm_mobs().is_empty());
     }
 
+    /// Two sims with their own `mob_id_block` never give one entity number to two mobs: each
+    /// one's GM and personal mobs take numbers of its own block, above every level spawn.
+    /// Before, every sim of a level gave its first extra mob the number after its spawn list.
+    #[test]
+    fn two_sims_with_their_own_blocks_never_share_a_mob_number() {
+        const FIRST_SIM_BLOCK: u16 = 1;
+        const SECOND_SIM_BLOCK: u16 = 2;
+        const MOBS_EACH: usize = 3;
+        const GM_X: f32 = 10.0;
+        let sim = |block| {
+            let mut combat = test_combat();
+            combat.mob_id_block = block;
+            Mobs::new(
+                vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)].into(),
+                &combat,
+            )
+        };
+        let numbers = |mobs: &mut Mobs| -> Vec<u64> {
+            let mut made: Vec<u64> = (0..MOBS_EACH)
+                .map(|_| {
+                    mobs.spawn_gm(spawn_at(GM_X, TEST_MOB, TEST_LEVEL), None, None)
+                        .expect("gm mob")
+                })
+                .collect();
+            made.push(
+                mobs.spawn_personal(
+                    spawn_at(GM_X, TEST_MOB, TEST_LEVEL),
+                    PLAYER,
+                    false,
+                    None,
+                    None,
+                    0,
+                )
+                .expect("personal mob"),
+            );
+            made
+        };
+        let first = numbers(&mut sim(FIRST_SIM_BLOCK));
+        let second = numbers(&mut sim(SECOND_SIM_BLOCK));
+        assert!(
+            first.iter().all(|number| !second.contains(number)),
+            "{first:?} {second:?}"
+        );
+        assert_eq!(
+            first[0],
+            mob_entity(ExtraIndexes::of_block(FIRST_SIM_BLOCK).first)
+        );
+        assert!(
+            first
+                .iter()
+                .chain(&second)
+                .all(|number| spawn_index(*number).is_some_and(|index| index >= EXTRA_FIRST_INDEX)),
+            "above every level spawn"
+        );
+    }
+
+    /// The last block fits a mob index, and the numbers of a block come round again past its
+    /// end, but never onto a mob that still holds one.
+    #[test]
+    fn a_block_comes_round_past_its_end_and_skips_held_numbers() {
+        let last = ExtraIndexes::of_block(MOB_ID_BLOCKS - 1);
+        assert_eq!(last.last, u32::MAX, "the last block ends at the last index");
+        let block = ExtraIndexes::of_block(0);
+        assert_eq!(block.after(block.last), block.first);
+        let mut mobs = mobs(Vec::new());
+        let held = mobs
+            .spawn_gm(spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL), None, None)
+            .expect("gm mob");
+        // The next number is the held one again, as after a million mobs.
+        mobs.extra.next = spawn_index(held).expect("a mob");
+        let next = mobs
+            .spawn_gm(spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL), None, None)
+            .expect("gm mob");
+        assert_ne!(next, held, "a held number is skipped");
+        assert_eq!(
+            spawn_index(next),
+            Some(spawn_index(held).expect("a mob") + 1)
+        );
+    }
+
     #[test]
     fn a_gm_mob_without_rows_is_refused() {
         let mut mobs = mobs(Vec::new());
@@ -4501,6 +4798,16 @@ mod retail_tests {
 
     /// Mobs of the vitals ids `kinds`, each shown with its slice asset, on the retail trees.
     fn retail_mobs(spawns: Vec<VitalsSpawn>, kinds: &[(&str, [u8; ASSET_ID_LEN])]) -> Mobs {
+        designed_retail_mobs(spawns, kinds, Arc::default())
+    }
+
+    /// [`retail_mobs`] with the design AI `design_ai` of their level spawns, set before the mobs
+    /// are made, as the live sim sets it (`SimWorld::set_mob_ai`).
+    fn designed_retail_mobs(
+        spawns: Vec<VitalsSpawn>,
+        kinds: &[(&str, [u8; ASSET_ID_LEN])],
+        design_ai: Arc<[Option<SpawnAi>]>,
+    ) -> Mobs {
         let looks: LookAssets = kinds
             .iter()
             .map(|(id, asset)| (lowercase_crc32(id), *asset))
@@ -4515,6 +4822,7 @@ mod retail_tests {
         combat.data = Arc::new(CombatData::build(source, &CombatRows::default()).expect("rows"));
         combat.ai = Arc::new(MobAi::new(retail_data(), AiRates::default(), looks));
         let mut mobs = Mobs::new(spawns.into(), &combat);
+        mobs.set_ai(design_ai);
         mobs.set_cells(every);
         mobs
     }
@@ -5550,8 +5858,6 @@ mod retail_tests {
         // Live 2026-10-29: First Mate Janszoon took a combat stance next to the player and never
         // swung (retail newchar: `Attack_Far_2H_Axe_01`, `Attack_Close_2H_Axe_04`). His slice's
         // `DifficultyTier` picks his attack tree; his weapon's database holds the hits.
-        const JANSZOON_ID: &str = "Corrupted_Sailor_StarterBeach_Named_00";
-        const JANSZOON: &str = "7214ec6831b058f2a3b60f9b5c285e6c";
         const FIGHT_MS: u64 = 20_000;
         let mut mobs = retail_mobs(
             vec![spawn_at(SPAWN_X, JANSZOON_ID, TEST_LEVEL)],
@@ -5595,8 +5901,6 @@ mod retail_tests {
         // 813217 ms, `Officer_AnchorSlam` at 819480 ms. Before the client's keep rule (a
         // UtilitySelector keeps its last pick only while it is in the executing plan), one
         // random pick of `Attack_Close_2H_Axe_04` came back for minutes.
-        const JANSZOON_ID: &str = "Corrupted_Sailor_StarterBeach_Named_00";
-        const JANSZOON: &str = "7214ec6831b058f2a3b60f9b5c285e6c";
         const FIGHT_MS: u64 = 180_000;
         const SLAM: &str = "Officer_AnchorSlam";
         const HEAVY: &str = "Attack_Close_2H_Axe_02";
@@ -5645,8 +5949,6 @@ mod retail_tests {
         // `nw_sim_core::steering::StrafeFacing::Converge`, and 23 of 23 with the config's turn
         // cap, so at a walk the facing rule does not decide it; at the default speed of 5.5 m/s
         // both land 6 of 18 (Unknown: the retail rate against a player that fast).
-        const JANSZOON_ID: &str = "Corrupted_Sailor_StarterBeach_Named_00";
-        const JANSZOON: &str = "7214ec6831b058f2a3b60f9b5c285e6c";
         const FIGHT_MS: u64 = 120_000;
         const CIRCLE_M: f32 = 2.5;
         const CLOSE_PREFIX: &str = "Attack_Close_";
@@ -5790,8 +6092,6 @@ mod retail_tests {
         // 1.35 to 1.72 m backward over 7 moving starts, of the lost fencers 2.03 and 2.22 m); the
         // sim's first mate moved 0 m in 3 of 3 (live 2026-11-26 01:46 to 01:47 UTC). No retail
         // ledger holds a `Dodge_B` of the first mate: his move is his animation's root.
-        const JANSZOON_ID: &str = "Corrupted_Sailor_StarterBeach_Named_00";
-        const JANSZOON: &str = "7214ec6831b058f2a3b60f9b5c285e6c";
         const FIGHT_MS: u64 = 240_000;
         const DODGE: &str = "Dodge_B";
         let mut mobs = retail_mobs(
@@ -5866,7 +6166,7 @@ mod retail_tests {
         )
         .expect("the creature table");
         let creature = table.get(&asset(slice)).expect("the slice's creature row");
-        let (mut mobs, ground) = mob_on_real_ground(vitals_id, slice, place);
+        let (mut mobs, ground) = mob_on_real_ground(vitals_id, slice, place, Arc::default());
         let mut serial = None;
         let mut runs = Vec::new();
         for now in (0..FIGHT_MS).step_by(TICK_MS as usize) {
@@ -5954,7 +6254,8 @@ mod retail_tests {
             FIGHT_MS,
             "Dodge_B",
         );
-        let (mut mobs, ground) = mob_on_real_ground(JAVELINEER_ID, JAVELINEER, JAVELINEER_SPAWN);
+        let (mut mobs, ground) =
+            mob_on_real_ground(JAVELINEER_ID, JAVELINEER, JAVELINEER_SPAWN, Arc::default());
         let player = Seen {
             entity: PLAYER,
             position: Position {
@@ -5988,8 +6289,6 @@ mod retail_tests {
     #[test]
     fn janszoon_walks_home_after_the_player_leaves() {
         // Live 2026-10-29: after the player got away, Janszoon stayed where the fight ended.
-        const JANSZOON_ID: &str = "Corrupted_Sailor_StarterBeach_Named_00";
-        const JANSZOON: &str = "7214ec6831b058f2a3b60f9b5c285e6c";
         const AGGRO_MS: u64 = 3_000;
         const FIGHT_MS: u64 = 10_000;
         const AWAY_MS: u64 = 40_000;
@@ -6039,8 +6338,6 @@ mod retail_tests {
     fn janszoon_leashes_home_past_his_combat_leash() {
         // Live 2026-10-29: Janszoon chased the player 51 m from his spawn (his
         // `CombatLeashDistance` is 45 m) and stayed there.
-        const JANSZOON_ID: &str = "Corrupted_Sailor_StarterBeach_Named_00";
-        const JANSZOON: &str = "7214ec6831b058f2a3b60f9b5c285e6c";
         const AGGRO_MS: u64 = 3_000;
         const RUN_MS: u64 = 60_000;
         /// Past his 45 m leash.
@@ -6093,8 +6390,6 @@ mod retail_tests {
     fn janszoon_walks_home_after_a_chase_past_his_leash() {
         // Live 2026-10-29 (run 6): Janszoon chased the running player to 46.8 m from his spawn
         // (his `CombatLeashDistance` is 45 m), the player got away, and he stood there 5 minutes.
-        const JANSZOON_ID: &str = "Corrupted_Sailor_StarterBeach_Named_00";
-        const JANSZOON: &str = "7214ec6831b058f2a3b60f9b5c285e6c";
         const AGGRO_MS: u64 = 3_000;
         /// The player runs away at about the run speed until this time, then is gone.
         const RUN_UNTIL_MS: u64 = 16_000;
@@ -6161,11 +6456,14 @@ mod retail_tests {
     /// test passes with the map off and with it on).
     const WALK_MAP_VARIABLE: &str = "NW_TEST_WALK_MAP";
 
+    /// Janszoon's vitals id.
+    const JANSZOON_ID: &str = "Corrupted_Sailor_StarterBeach_Named_00";
+    /// Janszoon's slice asset.
+    const JANSZOON: &str = "7214ec6831b058f2a3b60f9b5c285e6c";
+
     /// Janszoon at his beach spawn and the real ground of his level.
     fn janszoon_on_real_ground() -> (Mobs, RealGround) {
-        const JANSZOON_ID: &str = "Corrupted_Sailor_StarterBeach_Named_00";
-        const JANSZOON: &str = "7214ec6831b058f2a3b60f9b5c285e6c";
-        mob_on_real_ground(JANSZOON_ID, JANSZOON, JANSZOON_SPAWN)
+        mob_on_real_ground(JANSZOON_ID, JANSZOON, JANSZOON_SPAWN, Arc::default())
     }
 
     /// The real ground of the open world.
@@ -6197,8 +6495,14 @@ mod retail_tests {
     }
 
     /// The mob of vitals id `vitals_id`, shown with slice asset `slice`, at `position` of the
-    /// open world, and the real ground of that level.
-    fn mob_on_real_ground(vitals_id: &str, slice: &str, position: [f32; 3]) -> (Mobs, RealGround) {
+    /// open world with the design AI `design_ai` of its level spawn, and the real ground of that
+    /// level.
+    fn mob_on_real_ground(
+        vitals_id: &str,
+        slice: &str,
+        position: [f32; 3],
+        design_ai: Arc<[Option<SpawnAi>]>,
+    ) -> (Mobs, RealGround) {
         let spawn = VitalsSpawn {
             vitals_id: lowercase_crc32(vitals_id),
             level: TEST_LEVEL,
@@ -6206,7 +6510,7 @@ mod retail_tests {
             ..VitalsSpawn::default()
         };
         (
-            retail_mobs(vec![spawn], &[(vitals_id, asset(slice))]),
+            designed_retail_mobs(vec![spawn], &[(vitals_id, asset(slice))], design_ai),
             real_ground(),
         )
     }
@@ -6280,7 +6584,6 @@ mod retail_tests {
         const WALK_MPS: f32 = 2.0;
         const OUT_M: f32 = 30.0;
         const HOLD_MS: u64 = 10_000;
-        let (mut mobs, ground) = janszoon_on_real_ground();
         // His spawn's route of the real level: three points by his spawn, 41.9 to 42.5 m high.
         let mut world =
             nw_world::WorldFile::load(&nw_content::layout::repo_layout(), "newworld_vitaeeterna")
@@ -6296,7 +6599,12 @@ mod retail_tests {
             .expect("his spawn");
         world.vitals_ai = vec![world.vitals_ai[spawn].clone()];
         let ai = MobAi::new(retail_data(), AiRates::default(), LookAssets::default());
-        mobs.set_ai(crate::mob_ai::resolve_ai(&world, &ai));
+        let (mut mobs, ground) = mob_on_real_ground(
+            JANSZOON_ID,
+            JANSZOON,
+            JANSZOON_SPAWN,
+            crate::mob_ai::resolve_ai(&world, &ai),
+        );
         let route = world.vitals_ai[0]
             .path
             .as_ref()
@@ -6388,15 +6696,16 @@ mod retail_tests {
             .expect("its spawn");
         let position = world.vitals[spawn].position;
         world.vitals_ai = vec![world.vitals_ai[spawn].clone()];
+        let ai = MobAi::new(retail_data(), AiRates::default(), LookAssets::default());
+        let design_ai = crate::mob_ai::resolve_ai(&world, &ai);
         let mut stuck = Vec::new();
         for (stay, step) in [false, true]
             .into_iter()
             .flat_map(|stay| (0..BEARINGS).map(move |step| (stay, step)))
         {
             let bearing = std::f32::consts::TAU * f32::from(step) / f32::from(BEARINGS);
-            let (mut mobs, ground) = mob_on_real_ground(SAILOR_ID, SAILOR, position);
-            let ai = MobAi::new(retail_data(), AiRates::default(), LookAssets::default());
-            mobs.set_ai(crate::mob_ai::resolve_ai(&world, &ai));
+            let (mut mobs, ground) =
+                mob_on_real_ground(SAILOR_ID, SAILOR, position, Arc::clone(&design_ai));
             let home = at(&mobs, 0);
             let mut trace = (None, Vec::new());
             let close = in_front_of_janszoon(&mobs, &ground, JANSZOON_IN_FACE_M);
@@ -6506,10 +6815,174 @@ mod retail_tests {
     /// where it stands.
     fn mob_at_spawn(id: &str, asset: &str, spawn_xy: [f32; 2]) -> (Mobs, RealGround, Position) {
         let (position, design_ai) = open_world_spawn(id, spawn_xy);
-        let (mut mobs, ground) = mob_on_real_ground(id, asset, position);
-        mobs.set_ai(design_ai);
+        let (mobs, ground) = mob_on_real_ground(id, asset, position, design_ai);
         let home = at(&mobs, 0);
         (mobs, ground, home)
+    }
+
+    #[test]
+    fn a_patrol_wolf_below_its_route_point_ends_its_reset_and_takes_hits_again() {
+        // Live 2026-12-10 (sim-3, 14:45:07 to 14:47:12): this wolf chased a player east, lost
+        // him, and walked back to its route point p0 (7499, 3654). It stood 0.39 m from the
+        // point and 3.55 m below the point's 107.03 m: its `ResetToHome` started again every
+        // 2.4 s for minutes, and a player beside it never hit it.
+        const ID: &str = "Wolf_Timber_12MB10c";
+        const ASSET: &str = "788f1837bcd758efaa07bd0362374253";
+        const SPAWN_XY: [f32; 2] = [7504.0, 3658.0];
+        chase_then_lose_ends_the_reset(ID, ASSET, SPAWN_XY);
+    }
+
+    #[test]
+    fn a_patrol_wolf_that_stops_short_of_its_route_point_ends_its_reset() {
+        // Live 2026-12-10 (21:30:49 to 21:31:11 and on): after a fight with a hunt bot this
+        // wolf walked home to its route point p0 (10754.63, 7128.30) and stood 0.53 m from it.
+        // `ResetToHome` enters beyond 0.5 m and its walk arrives within 0.2 m: the reset
+        // started again every 2.4 s.
+        const ID: &str = "Wolf_Elemental_Earth_51";
+        const ASSET: &str = "f0c23b85f7125005a8aae7f73ac214ff";
+        const SPAWN_XY: [f32; 2] = [10755.843, 7123.447];
+        chase_then_lose_ends_the_reset(ID, ASSET, SPAWN_XY);
+    }
+
+    #[test]
+    fn a_ghost_beside_its_route_point_ends_its_reset() {
+        // Live 2026-12-10 (21:59:26 to 22:00:13): this ghost walked home after a fight with a
+        // hunt bot and stood at `STOOD`, 0.51 m from its route point p4. Its `ResetToHome`
+        // (node 162) enters beyond 0.5 m and picks up to 0.5 m from the point toward the mob;
+        // with the 0.5 m arrival of its `RunToTarget` config every pick was reached at once,
+        // the ghost never moved, and its reset started again 18 times. The node's own arrival
+        // is 0.2 m.
+        const ID: &str = "Ghost";
+        const ASSET: &str = "ff3e23b0ae8c5f5bb8dd0129511ae5b6";
+        const SPAWN_XY: [f32; 2] = [9997.439, 3229.8333];
+        /// Its route point p4, where it walked home to.
+        const POINT: usize = 4;
+        const STOOD: Position = Position {
+            x: 9997.896,
+            y: 3221.591,
+            z: 165.878,
+        };
+        /// The player it fights, and then forgets (a player who leaves the sim).
+        const LEAVES_MS: u64 = 300;
+        /// A player who keeps it awake, far out of its fight.
+        const WATCHER_M: f32 = 60.0;
+        const WATCHER: u64 = PLAYER + 1;
+        const RUN_MS: u64 = 20_000;
+        /// One reset, and at most one more after a pick that its 0.2 m reaches at once.
+        const MAX_RESETS: u32 = 2;
+        let (position, design_ai) = open_world_spawn(ID, SPAWN_XY);
+        let mut spawn_ai = design_ai[0].clone().expect("its design AI");
+        let mut route = (*spawn_ai.route.clone().expect("its route")).clone();
+        // It walks to p4 first, as it did then.
+        route.points.rotate_left(POINT);
+        spawn_ai.route = Some(Arc::new(route));
+        let (mut mobs, ground) =
+            mob_on_real_ground(ID, ASSET, position, Arc::from(vec![Some(spawn_ai)]));
+        let ghost = mob_entity(0);
+        mobs.live.get_mut(&0).expect("the ghost").position = STOOD;
+        let beside = Seen {
+            entity: PLAYER,
+            position: Position {
+                x: STOOD.x + 1.0,
+                ..STOOD
+            },
+        };
+        let watcher = Seen {
+            entity: WATCHER,
+            position: Position {
+                x: STOOD.x + WATCHER_M,
+                ..STOOD
+            },
+        };
+        let mut resets = 0;
+        let mut was_returning = false;
+        for now in (0..RUN_MS).step_by(TICK_MS as usize) {
+            if now == 0 {
+                mobs.provoke(ghost, PLAYER, now);
+            }
+            if now == LEAVES_MS {
+                mobs.forget(PLAYER);
+            }
+            let seen = if now < LEAVES_MS {
+                vec![beside, watcher]
+            } else {
+                vec![watcher]
+            };
+            mobs.tick(&seen, now, &ground, 1);
+            let returning = mobs
+                .awake_states()
+                .find(|(entity, _, _)| *entity == ghost)
+                .is_some_and(|(_, _, state)| state.returning);
+            if returning && !was_returning {
+                resets += 1;
+            }
+            was_returning = returning;
+        }
+        assert!(
+            resets <= MAX_RESETS && !was_returning,
+            "{resets} resets, still returning {was_returning}; it stands at {:?}",
+            at(&mobs, 0)
+        );
+    }
+
+    /// The open world's mob of vitals id `id` whose spawn is at `spawn_xy` (slice asset
+    /// `asset`, the design AI of its spawn) chases a player who runs east out of its reach. Its
+    /// reset is over long before the run ends, and a hit then counts.
+    fn chase_then_lose_ends_the_reset(id: &str, asset: &str, spawn_xy: [f32; 2]) {
+        const PLAYER_START_M: f32 = 3.0;
+        const PLAYER_SPEED_MPS: f32 = 6.0;
+        const RUN_UNTIL_MS: u64 = 12_000;
+        const AFTER_MS: u64 = 60_000;
+        /// The last part of the run, when its walk home and its reset are long over.
+        const SETTLED_MS: u64 = 20_000;
+        let (mut mobs, ground, home) = mob_at_spawn(id, asset, spawn_xy);
+        let mob = mob_entity(0);
+        let player_at = |now: u64| {
+            // Metres of a test run.
+            #[allow(clippy::cast_precision_loss)]
+            let x = home.x + PLAYER_START_M + PLAYER_SPEED_MPS * now as f32 / 1_000.0;
+            Seen {
+                entity: PLAYER,
+                position: Position {
+                    x,
+                    y: home.y,
+                    z: ground.height_at(x, home.y).unwrap_or(home.z),
+                },
+            }
+        };
+        mobs.provoke(mob, PLAYER, 0);
+        let mut chased = false;
+        let mut returning_ms = 0;
+        let mut fragments = Vec::new();
+        let mut serial = None;
+        let end_ms = RUN_UNTIL_MS + AFTER_MS;
+        for now in (0..end_ms).step_by(TICK_MS as usize) {
+            let seen: &[Seen] = if now < RUN_UNTIL_MS {
+                &[player_at(now)]
+            } else {
+                &[]
+            };
+            mobs.tick(seen, now, &ground, 1);
+            chased |= mobs.target(mob) == Some(PLAYER);
+            let returning = mobs
+                .awake_states()
+                .find(|(entity, _, _)| *entity == mob)
+                .is_some_and(|(_, _, state)| state.returning);
+            if returning && now >= end_ms - SETTLED_MS {
+                returning_ms += TICK_MS;
+            }
+            played(&mobs, mob, &mut serial, &mut fragments);
+        }
+        let stands = at(&mobs, 0);
+        assert!(chased, "it fought the player; {fragments:?}");
+        assert_eq!(
+            returning_ms, 0,
+            "no reset in the last {SETTLED_MS} ms: it stands at {stands:?}; {fragments:?}"
+        );
+        assert!(
+            mobs.hurt(mob, PLAYER, stands, 1, end_ms),
+            "a hit counts; it stands at {stands:?}"
+        );
     }
 
     /// The level spawn of the open world's mob of vitals id `id` whose spawn is at `spawn_xy`:

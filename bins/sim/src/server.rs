@@ -84,6 +84,7 @@ use crate::forward::{Forward, ForwardTable};
 use crate::gateways::GatewayTracker;
 use crate::instance_link::InstanceLink;
 use crate::login::WorldIds;
+use crate::loop_clock::{LoopClock, LoopPart};
 use crate::mob_ai::SpawnAi;
 use crate::mobs::{MobChanges, spawn_index};
 use crate::player_content::PlayerContent;
@@ -92,6 +93,10 @@ use crate::social::{
     guilds_answers, player_data_answer, requested_characters, stored_view, titles_answer,
 };
 use crate::stats::stat_updates;
+use crate::tail_trace::{
+    BundleEntity, BundlePart, InputPart, InsideTick, JoinSite, MobPart, PlayGroup, TailTrace,
+    TickFacts, input_part,
+};
 use crate::world::economy::{EconomyResult, run_job};
 use crate::world::send_now;
 use crate::world::{
@@ -239,6 +244,21 @@ pub const METRIC_SNAPSHOT_SECONDS: &str = "sim_snapshot_seconds";
 pub const METRIC_BUNDLE_MEMBERS: &str = "sim_bundle_members_total";
 /// Metric: time of each part of a tick, by `part`.
 pub const METRIC_TICK_PART_SECONDS: &str = "sim_tick_part_seconds";
+/// Metric: seconds of each step of the mob tick, by `part` ([`MobPart`]).
+pub const METRIC_MOB_PART_SECONDS: &str = "sim_mob_tick_part_seconds";
+/// Metric: seconds of each group of the gameplay part, by `part` ([`PlayGroup`]).
+pub const METRIC_PLAY_GROUP_SECONDS: &str = "sim_gameplay_group_seconds";
+/// Metric: seconds of each part of the player inputs between two ticks, by `part`
+/// ([`InputPart`]).
+pub const METRIC_INPUT_PART_SECONDS: &str = "sim_input_part_seconds";
+/// Metric: thread seconds of the bundle parts, by `part` ([`BundlePart`]).
+pub const METRIC_BUNDLE_PART_SECONDS: &str = "sim_bundle_part_seconds";
+/// Metric: thread seconds of the entity kinds of the bundles, by `kind` ([`BundleEntity`]).
+pub const METRIC_BUNDLE_ENTITY_SECONDS: &str = "sim_bundle_entity_seconds";
+/// Metric: input records the player bodies stepped.
+pub const METRIC_INPUT_RECORDS: &str = "sim_input_records_total";
+/// Metric: seconds the loop thread waited for the tick threads, by `part` ([`JoinSite`]).
+pub const METRIC_JOIN_WAIT_SECONDS: &str = "sim_tick_join_wait_seconds";
 /// Label of a tick part.
 const PART_LABEL: &str = "part";
 /// Label of a mob's state.
@@ -278,6 +298,8 @@ pub struct LoopSettings {
     pub content: Arc<PlayerContent>,
     /// Time between two admin snapshots on the bus; `None` is off.
     pub snapshot_interval: Option<Duration>,
+    /// The late tick trace file; `None` is off.
+    pub tail_trace: Option<std::path::PathBuf>,
     /// The design AI of the level's spawns, in spawn order.
     pub mob_ai: Arc<[Option<SpawnAi>]>,
     /// The scripts and events of the level.
@@ -345,6 +367,51 @@ struct ArrivedHandoff {
 /// Takes the handoff messages off the bus in a task of their own and notes each one's arrival,
 /// so the loop can take them before its other work ([`waiting`]) and the time they waited for
 /// the loop is known ([`HANDOFF_PART_WAIT`]). The task ends with the subscription or the loop.
+/// Microseconds of `seconds`.
+fn micros_of(seconds: f64) -> u64 {
+    const MICROS_PER_SECOND: f64 = 1_000_000.0;
+    // A tick part is never negative and far below u64::MAX microseconds.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a tick part time, never negative"
+    )]
+    let micros = (seconds * MICROS_PER_SECOND) as u64;
+    micros
+}
+
+/// The metrics of the parts inside one tick.
+fn record_inside(inside: &InsideTick) {
+    const SECONDS_PER_MICRO: f64 = 1e-6;
+    #[allow(clippy::cast_precision_loss, reason = "a tick part time")]
+    let seconds = |micros: u64| micros as f64 * SECONDS_PER_MICRO;
+    for part in MobPart::ALL {
+        metrics::histogram!(METRIC_MOB_PART_SECONDS, PART_LABEL => part.label())
+            .record(seconds(inside.mob_us[part.index()]));
+    }
+    for group in PlayGroup::ALL {
+        metrics::histogram!(METRIC_PLAY_GROUP_SECONDS, PART_LABEL => group.label())
+            .record(seconds(inside.play_us[group.index()]));
+    }
+    for site in JoinSite::ALL {
+        metrics::histogram!(METRIC_JOIN_WAIT_SECONDS, PART_LABEL => site.label())
+            .record(seconds(inside.join_us[site.index()]));
+    }
+    for part in InputPart::ALL {
+        metrics::histogram!(METRIC_INPUT_PART_SECONDS, PART_LABEL => part.label())
+            .record(seconds(inside.input_us[part.index()]));
+    }
+    metrics::counter!(METRIC_INPUT_RECORDS).increment(inside.records);
+    for part in BundlePart::ALL {
+        metrics::histogram!(METRIC_BUNDLE_PART_SECONDS, PART_LABEL => part.label())
+            .record(seconds(inside.bundle_us[part.index()]));
+    }
+    for kind in BundleEntity::ALL {
+        metrics::histogram!(METRIC_BUNDLE_ENTITY_SECONDS, KIND_LABEL => kind.label())
+            .record(seconds(inside.entity_us[kind.index()]));
+    }
+}
+
 fn arrivals(mut handoffs: nw_bus::Subscription<HandoffMessage>) -> mpsc::Receiver<ArrivedHandoff> {
     let (arrived, queue) = mpsc::channel(HANDOFF_QUEUE);
     tokio::spawn(async move {
@@ -601,123 +668,131 @@ pub async fn serve(
         state.settings.content.trading_post.delivery_poll_ms,
     ));
     tokio::pin!(shutdown);
+    let mut times = LoopClock::new();
+    let mut tail = TailTrace::new(state.settings.tail_trace.as_deref());
     loop {
+        tail.round();
         if beats.take(Instant::now()) {
-            state.heartbeat();
+            times.time(LoopPart::Rest, || state.heartbeat());
+            times.sample_thread_cpu();
         }
         // Handoffs go before the other work. The branches of `select!` take turns at random,
         // and at a busy border the input, ghost and hit branches are ready every round, so an
         // offer waited several rounds of them (2026-11-23, 340 bots: 3 % of the offers took
         // 50 to 250 ms, with every tick within 50 ms). Asked here, an offer waits for one
         // round at most. The burst limit keeps the tick's turn.
-        for arrived in waiting(&mut inbox.handoffs, HANDOFF_BURST) {
-            state.handoff_arrived(arrived);
-        }
-        for answer in waiting(&mut answers, HANDOFF_BURST) {
-            state.handoff_done(answer);
-        }
-        for batch in waiting_inputs(&mut inbox.inputs) {
-            match batch {
-                Ok(batch) => state.inputs(batch.message),
-                Err(error) => tracing::warn!(%error, "bad input batch"),
+        times.time(LoopPart::Handoffs, || {
+            for arrived in waiting(&mut inbox.handoffs, HANDOFF_BURST) {
+                state.handoff_arrived(arrived);
             }
-        }
+            for answer in waiting(&mut answers, HANDOFF_BURST) {
+                state.handoff_done(answer);
+            }
+        });
+        times.time(LoopPart::Inputs, || {
+            for batch in waiting_inputs(&mut inbox.inputs) {
+                match batch {
+                    Ok(batch) => state.inputs(batch.message),
+                    Err(error) => tracing::warn!(%error, "bad input batch"),
+                }
+            }
+        });
         tokio::select! {
             () = &mut shutdown => break,
-            Some(admit) = inbox.admits.next() => match admit {
+            Some(admit) = inbox.admits.next() => times.time(LoopPart::Admits, || match admit {
                 Ok(admit) => state.admit(admit),
                 Err(error) => tracing::warn!(%error, "bad admit message"),
-            },
-            Some(command) = inbox.admin.next() => match command {
+            }),
+            Some(command) = inbox.admin.next() => times.time(LoopPart::Rest, || match command {
                 Ok(command) => state.admin(command),
                 Err(error) => tracing::warn!(%error, "bad admin command"),
-            },
-            Some(batch) = inbox.inputs.next() => match batch {
+            }),
+            Some(batch) = inbox.inputs.next() => times.time(LoopPart::Inputs, || match batch {
                 Ok(batch) => state.inputs(batch.message),
                 Err(error) => tracing::warn!(%error, "bad input batch"),
-            },
-            Some(arrived) = inbox.handoffs.recv() => state.handoff_arrived(arrived),
-            Some(ghosts) = inbox.ghosts.next() => match ghosts {
+            }),
+            Some(arrived) = inbox.handoffs.recv() => times.time(LoopPart::Handoffs, || state.handoff_arrived(arrived)),
+            Some(ghosts) = inbox.ghosts.next() => times.time(LoopPart::Ghosts, || match ghosts {
                 Ok(ghosts) => state.ghosts_in(ghosts.message),
                 Err(error) => tracing::warn!(%error, "bad ghost message"),
-            },
-            Some(hit) = inbox.hits.next() => match hit {
+            }),
+            Some(hit) = inbox.hits.next() => times.time(LoopPart::Hits, || match hit {
                 Ok(hit) => state.hit_in(&hit.message),
                 Err(error) => tracing::warn!(%error, "bad hit message"),
-            },
-            Some(table) = inbox.tables.next() => match table {
+            }),
+            Some(table) = inbox.tables.next() => times.time(LoopPart::Rest, || match table {
                 Ok(table) => state.table(&table.message),
                 Err(error) => tracing::warn!(%error, "bad cell table"),
-            },
-            Some(beat) = inbox.beats.next() => match beat {
+            }),
+            Some(beat) = inbox.beats.next() => times.time(LoopPart::Rest, || match beat {
                 Ok(beat) => state.gateway_beat(&beat.message),
                 Err(error) => tracing::warn!(%error, "bad heartbeat"),
-            },
-            Some(deliveries) = inbox.social.next() => match deliveries {
+            }),
+            Some(deliveries) = inbox.social.next() => times.time(LoopPart::Rest, || match deliveries {
                 Ok(deliveries) => state.social_deliveries(&deliveries.message),
                 Err(error) => tracing::warn!(%error, "bad social deliveries"),
-            },
-            Some(transfer) = inbox.coins.next() => match transfer {
+            }),
+            Some(transfer) = inbox.coins.next() => times.time(LoopPart::Rest, || match transfer {
                 Ok(transfer) => state.move_coins(transfer),
                 Err(error) => tracing::warn!(%error, "bad coin move"),
-            },
-            Some(query) = inbox.report_proofs.next() => match query {
+            }),
+            Some(query) = inbox.report_proofs.next() => times.time(LoopPart::Rest, || match query {
                 Ok(query) => state.answer_report_proof(query),
                 Err(error) => tracing::warn!(%error, "bad report proof query"),
-            },
-            Some(answer) = answers.recv() => state.handoff_done(answer),
-            Some(saved) = state.saves.join_next() => state.saved(saved),
-            Some(saved) = state.node_saves.join_next() => state.node_saved(saved),
-            Some(answer) = state.lookups.join_next() => state.looked_up(answer),
-            Some(done) = state.economy_jobs.join_next() => state.economy_done(done),
-            Some(done) = state.skin_jobs.join_next() => state.skins_done(done),
-            Some(done) = state.store_grants.join_next() => state.store_granted(done),
-            Some(done) = state.clock_jobs.join_next() => match done {
+            }),
+            Some(answer) = answers.recv() => times.time(LoopPart::Handoffs, || state.handoff_done(answer)),
+            Some(saved) = state.saves.join_next() => times.time(LoopPart::Saves, || state.saved(saved)),
+            Some(saved) = state.node_saves.join_next() => times.time(LoopPart::Saves, || state.node_saved(saved)),
+            Some(answer) = state.lookups.join_next() => times.time(LoopPart::Jobs, || state.looked_up(answer)),
+            Some(done) = state.economy_jobs.join_next() => times.time(LoopPart::Jobs, || state.economy_done(done)),
+            Some(done) = state.skin_jobs.join_next() => times.time(LoopPart::Jobs, || state.skins_done(done)),
+            Some(done) = state.store_grants.join_next() => times.time(LoopPart::Jobs, || state.store_granted(done)),
+            Some(done) = state.clock_jobs.join_next() => times.time(LoopPart::Jobs, || match done {
                 Ok(done) => state.world.clock_done(done),
                 Err(error) => {
                     tracing::error!(%error, "world clock job task failed");
                     state.world.clock_job_lost();
                 }
-            },
-            Some(done) = state.company_reads.join_next() => match done {
+            }),
+            Some(done) = state.company_reads.join_next() => times.time(LoopPart::Jobs, || match done {
                 Ok(Ok(listings)) => state.world.companies_read(&listings),
                 Ok(Err(error)) => tracing::warn!(%error, "company read failed"),
                 Err(error) => tracing::error!(%error, "company read task failed"),
-            },
-            Some(done) = state.territory_jobs.join_next() => match done {
+            }),
+            Some(done) = state.territory_jobs.join_next() => times.time(LoopPart::Jobs, || match done {
                 Ok(done) => state.world.territories_done(done),
                 Err(error) => {
                     tracing::error!(%error, "territory job task failed");
                     state.world.territory_job_lost();
                 }
-            },
-            _ = delivery_timer.tick() => state.world.economy_round(),
-            Some(command) = inbox.instance.next() => match command {
+            }),
+            _ = delivery_timer.tick() => times.time(LoopPart::Jobs, || state.world.economy_round()),
+            Some(command) = inbox.instance.next() => times.time(LoopPart::Jobs, || match command {
                 Ok(command) => {
                     let now_ms = state.now_ms();
                     crate::instance_link::command(&mut state.world, &state.bus, command, now_ms);
                 }
                 Err(error) => tracing::warn!(%error, "bad instance command"),
-            },
-            Some((connection, reply)) = state.instance_link.next() => {
+            }),
+            Some((connection, reply)) = state.instance_link.next() => times.time(LoopPart::Jobs, || {
                 state.world.instance_reply(&connection, reply);
-            }
-            Some(news) = inbox.queue.next() => match news {
+            }),
+            Some(news) = inbox.queue.next() => times.time(LoopPart::Jobs, || match news {
                 Ok(news) => state.world.queue_news(news.message),
                 Err(error) => tracing::warn!(%error, "bad queue news"),
-            },
-            Some(news) = inbox.war_instances.next() => match news {
+            }),
+            Some(news) = inbox.war_instances.next() => times.time(LoopPart::Jobs, || match news {
                 Ok(news) => state.world.war_instance_news(news.message),
                 Err(error) => tracing::warn!(%error, "bad war instance news"),
-            },
-            Some(news) = inbox.entrance_runs.next() => match news {
+            }),
+            Some(news) = inbox.entrance_runs.next() => times.time(LoopPart::Jobs, || match news {
                 Ok(news) => state.world.entrance_news(news.message),
                 Err(error) => tracing::warn!(%error, "bad entrance run news"),
-            },
-            _ = poll.tick() => state.tick(&mut clock),
-            _ = save_timer.tick() => state.save_all(),
+            }),
+            _ = poll.tick() => state.tick(&mut clock, &mut times, &mut tail),
+            _ = save_timer.tick() => times.time(LoopPart::Saves, || state.save_all()),
             () = tokio::time::sleep_until(tokio::time::Instant::from_std(beats.due())) => {}
-            () = next_snapshot(snapshot_timer.as_mut()) => state.snapshot(),
+            () = next_snapshot(snapshot_timer.as_mut()) => times.time(LoopPart::Rest, || state.snapshot()),
         }
     }
     state.finish().await;
@@ -884,13 +959,18 @@ impl Loop {
             SimInput::ClientMessage {
                 connection,
                 envelope,
-            } => self.client_message(&connection, &envelope),
+            } => {
+                self.world.note_received(&connection, envelope.len());
+                self.client_message(&connection, &envelope);
+            }
             SimInput::Left { connection } => {
+                let started = Instant::now();
                 if let Some(departure) = self.world.leave(&connection) {
                     self.save(&departure);
                     self.social_left(departure.character);
                 }
                 self.count_players();
+                input_part(InputPart::Leave, started);
             }
         }
     }
@@ -908,6 +988,10 @@ impl Loop {
         if says_in_game(envelope.type_index()) {
             self.world.heard_from(connection);
         }
+        // An input times its own parts ([`SimWorld::client_input`]); every other message is
+        // [`InputPart::Other`].
+        let started = Instant::now();
+        let is_input = envelope.type_index() == Some(RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX);
         match envelope.type_index() {
             Some(RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX) => {
                 self.client_input(connection, &envelope.body);
@@ -1189,13 +1273,16 @@ impl Loop {
                 }
             }
             Some(index) if let Some(facet) = ClientFacetMsg::decode(index, &envelope.body) => {
-                let Ok(facet) = facet else {
-                    metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
-                    return;
-                };
-                tracing::debug!(?facet, "client facet call");
-                if let Err(error) = self.world.facet_message(connection, facet, self.now_ms()) {
-                    tracing::warn!(%error, "facet answer not sent");
+                match facet {
+                    Ok(facet) => {
+                        tracing::debug!(?facet, "client facet call");
+                        if let Err(error) =
+                            self.world.facet_message(connection, facet, self.now_ms())
+                        {
+                            tracing::warn!(%error, "facet answer not sent");
+                        }
+                    }
+                    Err(_) => metrics::counter!(METRIC_BAD_MESSAGES).increment(1),
                 }
             }
             _ => {
@@ -1206,6 +1293,9 @@ impl Loop {
                 );
                 metrics::counter!(METRIC_IGNORED_MESSAGES).increment(1);
             }
+        }
+        if !is_input {
+            input_part(InputPart::Other, started);
         }
     }
 
@@ -1220,9 +1310,11 @@ impl Loop {
         if let Some((result, next)) = outcome.moved {
             count_move(result, next);
         }
+        let started = Instant::now();
         for result in outcome.attacks {
             self.attack_result(result);
         }
+        input_part(InputPart::Attack, started);
     }
 
     /// Answers a title call (4143 → 4147, 4144): the titles the player earned now are stored
@@ -1737,7 +1829,8 @@ impl Loop {
 
     /// Runs the world once when ticks are due. The world changes only on admits, inputs, ghosts
     /// and departures, so a late call sends the current state once instead of every missed tick.
-    fn tick(&mut self, clock: &mut TickClock) {
+    /// The due tick or half tick, timed by loop part; a tick's line goes to the late tick trace.
+    fn tick(&mut self, clock: &mut TickClock, times: &mut LoopClock, tail: &mut TailTrace) {
         let now_ms = self.now_ms();
         let now_us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let due = clock.due(now_us);
@@ -1748,9 +1841,11 @@ impl Loop {
                 .half_deadline_us()
                 .filter(|half| now_us >= *half && self.half_tick_sent_us != Some(*half));
             if let Some(half) = half {
-                self.half_tick_sent_us = Some(half);
-                let states = self.world.states_now(now_ms);
-                self.send_between_ticks(states);
+                times.time(LoopPart::Half, || {
+                    self.half_tick_sent_us = Some(half);
+                    let states = self.world.states_now(now_ms);
+                    self.send_between_ticks(states);
+                });
             }
             return;
         }
@@ -1759,18 +1854,45 @@ impl Loop {
             metrics::counter!(METRIC_LATE_TICKS).increment(missed);
             tracing::warn!(missed, "ticks ran late");
         }
+        let mark = tail.tick_start(now_ms, due.late_us, missed, times.take_since_tick());
+        let facts = times.time(LoopPart::Tick, || self.run_tick(now_ms, missed));
+        if let (Some(mark), Some(facts)) = (mark, facts) {
+            tail.tick_end(mark, facts);
+        }
+    }
+
+    /// One world tick at `now_ms` and what the loop does with its output; what the late tick
+    /// trace needs of it, `None` when the tick failed.
+    fn run_tick(&mut self, now_ms: u64, missed: u64) -> Option<TickFacts> {
         let started = Instant::now();
         let output = match self.world.tick(now_ms, server_time()) {
             Ok(output) => output,
             Err(error) => {
                 tracing::error!(%error, "tick failed");
-                return;
+                return None;
             }
         };
-        metrics::histogram!(METRIC_TICK_SECONDS).record(started.elapsed().as_secs_f64());
+        let world_took = started.elapsed();
+        metrics::histogram!(METRIC_TICK_SECONDS).record(world_took.as_secs_f64());
         for (part, seconds) in output.parts.labelled() {
             metrics::histogram!(METRIC_TICK_PART_SECONDS, PART_LABEL => part).record(seconds);
         }
+        let inside = crate::tail_trace::take_inside();
+        record_inside(&inside);
+        self.world
+            .note_tick(now_ms, missed, world_took, &output.parts);
+        let facts = TickFacts {
+            world_us: micros_of(world_took.as_secs_f64()),
+            parts_us: output
+                .parts
+                .labelled()
+                .map(|(_, seconds)| micros_of(seconds)),
+            inside,
+            players: u64::try_from(self.world.players()).unwrap_or(u64::MAX),
+            messages: u64::try_from(output.messages.len()).unwrap_or(u64::MAX),
+            members: output.bundle_members,
+            handoffs_out: u64::try_from(output.handoffs.len()).unwrap_or(u64::MAX),
+        };
         metrics::counter!(METRIC_BUNDLE_MEMBERS).increment(output.bundle_members);
         let timeout = Duration::from_millis(self.settings.world.instance_request_timeout_ms);
         for (connection, request) in self.world.take_instance_requests() {
@@ -1851,6 +1973,7 @@ impl Loop {
                 }
             }
         }
+        Some(facts)
     }
 
     /// Adds the leaderboard values of what the players did since the last call, in a task. The
@@ -2018,6 +2141,7 @@ impl Loop {
             max_players: self.settings.world.max_players,
             level: self.settings.level.clone(),
             instance: self.world.instance_beat(now_ms),
+            mob_id_block: self.settings.combat.mob_id_block,
         };
         let subject = subject::sim_heartbeat(self.settings.world_id, &self.settings.sim_id);
         if !self.beats.send(subject, beat) {
@@ -2046,6 +2170,8 @@ impl Loop {
     }
 
     fn send(&mut self, outgoing: Outgoing) {
+        self.world
+            .note_sent(&outgoing.connection, &outgoing.envelopes);
         self.publish(
             &outgoing.connection.gateway,
             GatewayOutput::ServerMessages {
@@ -3186,6 +3312,7 @@ mod tests {
             combat: test_combat(),
             content: Arc::default(),
             snapshot_interval: None,
+            tail_trace: None,
             mob_ai: Arc::from([]),
             design: Arc::default(),
             leaderboard_calendar: config.leaderboard_calendar().expect("calendar"),

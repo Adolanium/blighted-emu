@@ -11,7 +11,8 @@ use std::time::Duration;
 use nw_common::logging::{LoggingError, init_logging};
 use nw_common::shutdown::stop_signal;
 use nw_common::time::{unix_seconds, unix_seconds_of_date_time};
-use nw_content::leaderboard_table::{LeaderboardTable, LeaderboardTableError};
+use nw_content::leaderboard_table::LeaderboardTable;
+use nw_content::service_table::ServiceTableError;
 use nw_db::connect_lazy;
 use nw_login::install_crypto_provider;
 use reqwest::{Client, StatusCode};
@@ -52,7 +53,7 @@ pub enum RunError {
     ClientBuild(#[source] nw_common::config::ConfigError),
     /// The leaderboard table cannot be read (`content-tool leaderboards` writes it).
     #[error(transparent)]
-    LeaderboardTable(#[from] LeaderboardTableError),
+    LeaderboardTable(#[from] ServiceTableError),
     /// The content folder does not open (its manifest names another build).
     #[error(transparent)]
     Content(#[from] nw_content::layout::LayoutError),

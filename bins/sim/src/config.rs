@@ -172,6 +172,11 @@ impl CombatConfig {
 pub struct SimConfig {
     /// This sim's id in bus subjects; unique in the world.
     pub sim_id: BusId,
+    /// The block of entity numbers of the mobs this sim makes beside its level spawns (summons,
+    /// personal, event and GM mobs); unique among the open-map sims of a level, below
+    /// [`crate::mobs::MOB_ID_BLOCKS`]. The world director gives no cells to a second sim with a
+    /// block that a live sim holds.
+    pub mob_id_block: u16,
     /// The world, the same `[[world]] id` as in `config/edge.toml`.
     pub world_id: Uuid,
     /// NATS, internal only.
@@ -235,6 +240,10 @@ pub struct SimConfig {
     pub metrics_listen: SocketAddr,
     /// `tracing` filter, for example `info`.
     pub log_filter: String,
+    /// The late tick trace file (`crate::tail_trace`): a line for each late tick and one in 100
+    /// ticks. Unset is off. A load test tool, not for normal play.
+    #[serde(default)]
+    pub tail_trace: Option<PathBuf>,
     /// Mobs and combat.
     #[serde(default)]
     pub combat: CombatConfig,
@@ -485,6 +494,9 @@ impl SimConfig {
         if self.level.is_empty() {
             return invalid("level", "must not be empty");
         }
+        if self.mob_id_block >= crate::mobs::MOB_ID_BLOCKS {
+            return invalid("mob_id_block", "must be below 4080");
+        }
         // Ghosts go in as many bus messages as they need (`nw_bus::ghost_parts`).
         if self.max_players == 0 {
             return invalid("max_players", "must be above 0");
@@ -681,10 +693,12 @@ impl SimConfig {
             seed: combat.seed.unwrap_or_else(random_seed),
             asset_sub_id: combat.asset_sub_id,
             loot_drop_multiplier: combat.loot_drop_multiplier,
+            mob_id_block: self.mob_id_block,
         }
     }
 
-    /// Threads of the bundle step: `tick_threads`, or every core when it is 0.
+    /// Threads of the kept tick pool (mob trees and bundles): `tick_threads`, or every core when it
+    /// is 0.
     pub fn tick_threads(&self) -> usize {
         if self.tick_threads == ALL_CORES {
             std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
@@ -764,6 +778,28 @@ pub(crate) mod tests {
     }
 
     /// The content folder comes from `NW_CONTENT_DIR` now; the old key is refused.
+    #[test]
+    fn the_tail_trace_key_is_off_by_default_and_loads_a_file() {
+        assert_eq!(committed().tail_trace, None);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(COMMITTED_CONFIG);
+        let committed_text = std::fs::read_to_string(path).expect("committed config");
+        let dir = std::env::temp_dir().join(format!("sim-config-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let traced = dir.join("sim.toml");
+        let trace_file = "load test/sim-1.trace";
+        std::fs::write(
+            &traced,
+            format!("tail_trace = \"{trace_file}\"\n{committed_text}"),
+        )
+        .expect("write");
+        let loaded = load_sim_config(&traced);
+        std::fs::remove_dir_all(&dir).expect("clean");
+        assert_eq!(
+            loaded.expect("loads").tail_trace,
+            Some(PathBuf::from(trace_file))
+        );
+    }
+
     #[test]
     fn an_old_content_dir_key_is_refused() {
         assert_old_key_refused("content_dir = \"local-data/content\"");
@@ -940,6 +976,21 @@ pub(crate) mod tests {
             let mut config = committed();
             config.admin.snapshot_interval_ms = interval;
             assert_eq!(config.validate().is_ok(), ok, "{interval} ms");
+        }
+    }
+
+    #[test]
+    fn a_mob_id_block_past_the_last_is_refused() {
+        let last = crate::mobs::MOB_ID_BLOCKS - 1;
+        for (block, ok) in [
+            (0, true),
+            (last, true),
+            (last + 1, false),
+            (u16::MAX, false),
+        ] {
+            let mut config = committed();
+            config.mob_id_block = block;
+            assert_eq!(config.validate().is_ok(), ok, "block {block}");
         }
     }
 

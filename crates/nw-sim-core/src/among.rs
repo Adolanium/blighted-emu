@@ -2,9 +2,11 @@
 //! The ground with the characters standing on it: each creature's body is a capsule
 //! (`AICharacterCollider_*` filters, which block the player's: `default.collisionfilters`;
 //! [`nw_content::creature_animations::CreatureAnimation::collider_radius_m`]), and the player's
-//! capsule does not walk or attack through one. A wall test that ends inside a capsule and goes
-//! into it meets the capsule; one that starts inside leaves freely.
+//! capsule does not walk or attack through one. A step meets a body where the player's capsule
+//! along the whole step first touches the body's capsule; a step that starts in a body leaves
+//! it freely and goes no deeper in.
 
+use crate::character::PLAYER_RADIUS_M;
 use crate::movement::{Ground, Position};
 
 /// One character's body on the ground plane: the centre of its capsule and its radius.
@@ -28,16 +30,54 @@ pub struct AmongCharacters<'a, G: ?Sized> {
 }
 
 impl<G: Ground + ?Sized> AmongCharacters<'_, G> {
-    /// The outward unit normal of the first character's capsule that the line from `from` to
-    /// `to` ends in and goes into.
+    /// The outward unit normal at the first touch of the player's capsule with a character's
+    /// capsule on the line from `from` to `to`, a wall test with the capsule's
+    /// [`PLAYER_RADIUS_M`] ahead of the step (`crate::character::wall_between`): the step itself
+    /// ends a radius short of `to`, and the capsules touch where the step's line comes within
+    /// both radii of the body's centre. The first character met on the step counts. A step
+    /// that starts in a body meets it only where it goes deeper in.
+    ///
+    /// Before, only the end of the line counted, inside the body's own radius: a step that
+    /// passed a body's side within both radii, or went past it whole, went through. Observed
+    /// (retail, 22 own ledgers of the main story, 2026-12-10): the own place of a player stood a
+    /// median 0.47 m off the capsule of the nearest standing mob, with most of the near ones
+    /// from 0.40 to 0.45 m: the player's capsule stops at the mob's.
     fn character_wall(&self, from: Position, to: Position) -> Option<[f32; 2]> {
-        self.characters.iter().find_map(|body| {
-            let (to_x, to_y) = (to.x - body.x, to.y - body.y);
-            let to_m = to_x.hypot(to_y);
-            let from_m = (from.x - body.x).hypot(from.y - body.y);
-            (to_m < body.radius_m && to_m < from_m && to_m > f32::EPSILON)
-                .then(|| [to_x / to_m, to_y / to_m])
-        })
+        let line = [to.x - from.x, to.y - from.y];
+        let line_m = line[0].hypot(line[1]);
+        if line_m <= f32::EPSILON {
+            return None;
+        }
+        let way = [line[0] / line_m, line[1] / line_m];
+        let step_m = (line_m - PLAYER_RADIUS_M).max(0.0);
+        self.characters
+            .iter()
+            .filter_map(|body| {
+                let touch_m = body.radius_m + PLAYER_RADIUS_M;
+                let off = [from.x - body.x, from.y - body.y];
+                let from_m = off[0].hypot(off[1]);
+                let point = |along_m: f32| [off[0] + way[0] * along_m, off[1] + way[1] * along_m];
+                // The line's point nearest the body's centre, and the step's.
+                let foot_m = -(off[0] * way[0] + off[1] * way[1]);
+                let nearest = point(foot_m.clamp(0.0, step_m));
+                let closest_m = nearest[0].hypot(nearest[1]);
+                if from_m < touch_m {
+                    // In the body: only a step deeper in meets it.
+                    return (closest_m + f32::EPSILON < from_m && from_m > f32::EPSILON)
+                        .then(|| (0.0, [off[0] / from_m, off[1] / from_m]));
+                }
+                if closest_m >= touch_m {
+                    return None;
+                }
+                // The first touch: the line's point at `touch_m` from the centre.
+                let foot = point(foot_m);
+                let side_m = foot[0].hypot(foot[1]);
+                let along_m = foot_m - (touch_m * touch_m - side_m * side_m).sqrt();
+                let at = point(along_m);
+                Some((along_m, [at[0] / touch_m, at[1] / touch_m]))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, normal)| normal)
     }
 }
 
@@ -99,25 +139,77 @@ mod tests {
         Position { x, y, z: 0.0 }
     }
 
-    #[test]
-    fn a_line_into_a_character_meets_its_capsule_and_one_out_of_it_leaves() {
-        let characters = [CharacterBody {
-            x: 2.0,
-            y: 0.0,
-            radius_m: 0.5,
-        }];
+    const BODY: CharacterBody = CharacterBody {
+        x: 2.0,
+        y: 0.0,
+        radius_m: 0.5,
+    };
+
+    /// A wall test of a step from `from` to `to`, with the capsule's radius ahead of it as
+    /// `crate::character::wall_between` asks.
+    fn step_wall(from: Position, to: Position) -> Option<[f32; 2]> {
+        let characters = [BODY];
         let ground = AmongCharacters {
             ground: &Flat,
             characters: &characters,
         };
-        assert_eq!(ground.wall(AT, to(1.8, 0.0)), Some([-1.0, 0.0]));
-        assert_eq!(ground.wall(AT, to(1.0, 0.0)), None, "short of it");
-        assert_eq!(ground.wall(AT, to(0.0, 1.0)), None, "beside it");
-        assert_eq!(
-            ground.wall(to(1.9, 0.0), to(1.6, 0.0)),
-            None,
-            "out of it from inside"
+        let (dx, dy) = (to.x - from.x, to.y - from.y);
+        let length = dx.hypot(dy);
+        let reach = (length + PLAYER_RADIUS_M) / length;
+        ground.wall(
+            from,
+            Position {
+                x: from.x + dx * reach,
+                y: from.y + dy * reach,
+                z: to.z,
+            },
+        )
+    }
+
+    /// The normal points out of the body: `expected` within a rounding.
+    fn assert_normal(normal: Option<[f32; 2]>, expected: [f32; 2]) {
+        let normal = normal.expect("a wall");
+        assert!(
+            (normal[0] - expected[0]).abs() < 1e-4 && (normal[1] - expected[1]).abs() < 1e-4,
+            "{normal:?}"
         );
+    }
+
+    #[test]
+    fn a_step_into_a_character_meets_its_capsule_at_both_radii() {
+        // The capsules touch 0.91 m from the body's centre: at x 1.09.
+        assert_normal(step_wall(AT, to(1.2, 0.0)), [-1.0, 0.0]);
+        assert_eq!(step_wall(AT, to(1.0, 0.0)), None, "short of it");
+        assert_eq!(step_wall(AT, to(0.0, 1.0)), None, "beside it");
+        let characters = [BODY];
+        let ground = AmongCharacters {
+            ground: &Flat,
+            characters: &characters,
+        };
         assert_eq!(ground.height_at(5.0, 5.0), Some(0.0), "the level's ground");
+    }
+
+    /// Before, only the step's end counted, inside the body's own radius: these steps went
+    /// through.
+    #[test]
+    fn a_step_past_a_character_s_side_or_through_it_whole_meets_its_capsule() {
+        const SIDE_M: f32 = 0.7;
+        let side = step_wall(to(0.0, SIDE_M), to(4.0, SIDE_M)).expect("a wall");
+        assert!(
+            side[0] < 0.0 && side[1] > 0.0,
+            "out of the body toward the step: {side:?}"
+        );
+        assert_eq!(
+            step_wall(to(0.0, 1.0), to(4.0, 1.0)),
+            None,
+            "past it, the capsules apart"
+        );
+        assert_normal(step_wall(AT, to(4.0, 0.0)), [-1.0, 0.0]);
+    }
+
+    #[test]
+    fn a_step_in_a_character_leaves_it_freely_and_goes_no_deeper() {
+        assert_eq!(step_wall(to(1.9, 0.0), to(1.0, 0.0)), None, "out of it");
+        assert_normal(step_wall(to(1.3, 0.0), to(1.6, 0.0)), [-1.0, 0.0]);
     }
 }

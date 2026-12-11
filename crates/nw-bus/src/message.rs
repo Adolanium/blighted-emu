@@ -1454,6 +1454,10 @@ pub struct SimHeartbeat {
     /// on it), with the instance it runs.
     #[serde(default)]
     pub instance: Option<crate::instance::InstanceBeat>,
+    /// The block of entity numbers its summoned, personal, event and GM mobs take (the sim's
+    /// `mob_id_block`). Two open-map sims of one level with the same block could give one number
+    /// to two mobs: the director gives cells to the first of them only.
+    pub mob_id_block: u16,
 }
 
 /// Largest batch, in envelope bytes: well below [`MAX_BUS_MESSAGE_BYTES`] (M5 load spec
@@ -2042,6 +2046,7 @@ mod tests {
             max_players: 2000,
             level: "newworld_vitaeeterna".to_owned(),
             instance: None,
+            mob_id_block: 1,
         });
         round_trip(SimHeartbeat {
             id: sim(),
@@ -2063,6 +2068,7 @@ mod tests {
                     war: None,
                 }),
             }),
+            mob_id_block: 2,
         });
     }
 

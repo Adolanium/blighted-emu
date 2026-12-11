@@ -53,6 +53,9 @@ pub struct SocialRules {
     pub voice: Option<VoiceService>,
     /// The company rules.
     pub companies: CompanyRules,
+    /// The name key of each territory (the content table `territory-names`), for the territory
+    /// lines of the system chat ([`crate::territory_news`]).
+    pub territory_names: BTreeMap<u16, String>,
 }
 
 /// What the service loaded at start.
@@ -806,6 +809,7 @@ pub(crate) mod tests {
                 world_id: Uuid::from_u128(77),
                 voice: None,
                 companies: crate::companies::tests::RULES,
+                territory_names: BTreeMap::new(),
             },
             ProfanityFilter::of_lists(["_bad_\n".as_bytes()]),
             Loaded {

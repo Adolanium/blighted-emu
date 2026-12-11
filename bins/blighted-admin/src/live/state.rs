@@ -657,6 +657,7 @@ mod tests {
             max_players: 1000,
             level: "newworld_vitaeeterna".to_owned(),
             instance: None,
+            mob_id_block: 1,
         }
     }
 

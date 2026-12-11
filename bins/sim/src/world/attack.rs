@@ -143,6 +143,8 @@ const NO_BLOCK_STABILITY: f64 = 0.0;
 /// input message moves the body by at most eight records, under 2 m at a sprint, and the widest
 /// mob capsules are a few metres; our choice with room to spare).
 const CHARACTER_SEARCH_M: f32 = 10.0;
+// The search reads the mobs' place grid, which gives every mob within its reach.
+const _: () = assert!(CHARACTER_SEARCH_M <= crate::mobs::NEAR_REACH_M);
 
 /// A basic attack a player's client plays: when it started and its dodge cancel windows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3805,12 +3807,19 @@ impl SimWorld {
     /// the live run of 2026-11-12 (16:52:28 to 16:52:35) the server's body went through the
     /// standing pistoleer to 0.14 m of its centre and stayed 0.5 m beyond it, so the light
     /// swings along the client's view swept the air behind the mob.
-    pub(super) fn character_bodies_near(&self, at: Position) -> Vec<CharacterBody> {
-        self.mob_states()
-            .filter(|(_, place, state)| {
-                state.health > 0 && place.horizontal_distance(at) < CHARACTER_SEARCH_M
-            })
-            .map(|(mob, place, _)| CharacterBody {
+    pub(super) fn character_bodies_near(&mut self, at: Position) -> Vec<CharacterBody> {
+        // The mobs of [`Self::mob_states`] in its order: the ghosts, then the awake mobs near
+        // `at` from the place grid (not every awake mob).
+        let mut living: Vec<(u64, Position)> = self
+            .ghost_mob_states()
+            .filter(|(_, _, state)| state.health > 0)
+            .map(|(mob, place, _)| (mob, place))
+            .collect();
+        living.extend(self.mobs.living_awake_near(at));
+        living
+            .into_iter()
+            .filter(|(_, place)| place.horizontal_distance(at) < CHARACTER_SEARCH_M)
+            .map(|(mob, place)| CharacterBody {
                 x: place.x,
                 y: place.y,
                 radius_m: self.mobs.capsule(mob).radius_m,
@@ -5285,9 +5294,10 @@ mod tests {
     use crate::mobs::{VitalsSpawn, mob_entity};
     use crate::world::gear::{self, Gear, HandMove};
     use crate::world::tests::{
-        BORDER_X, CELL_M, MANY, MAX_PLAYERS, NOW, SERVER_TIME, admit_at, camera_record, connection,
-        join, messages_to, replace_combat, replace_combat_data, settings, slot, standing, table,
-        test_spawn, tick, world_with_spawns, world_with_spawns_in,
+        BORDER_X, CELL_M, MANY, MAX_PLAYERS, NOW, RUN_DONE_MS, SERVER_TIME, admit_at,
+        camera_record, connection, join, messages_to, replace_combat, replace_combat_data,
+        run_at_a_mob, settings, slot, standing, table, test_spawn, tick, world_for_a_run,
+        world_with_spawns, world_with_spawns_in,
     };
     use crate::world::{MAX_INPUT_FRAME_S, MoveError, WorldSettings};
     use nw_bus::{Ghost, MobGhost, Point};
@@ -6475,6 +6485,29 @@ mod tests {
         assert_eq!(world.player_swings.len(), 2, "the step starts");
         let step = world.player_swings.last().expect("second swing");
         assert_eq!(step.started_ms, frame_start_ms(read_ms));
+    }
+
+    /// A player who runs up to a mob's side and stops there, as a client stops at the mob's
+    /// capsule, hits it with a light swing along its view. The players' report of the warp: after
+    /// the body slipped through a mob's side, the mob took no hit and went on fighting.
+    #[test]
+    fn a_light_swing_after_a_run_at_a_mob_s_side_hits_it() {
+        const SIDE_M: f32 = 0.6;
+        /// About the client's run to the mob's capsule.
+        const RECORDS: u16 = 25;
+        let mut world = world_for_a_run(SIDE_M);
+        let (closest, gap) = run_at_a_mob(&mut world, RECORDS);
+        let landed = swing(
+            &mut world,
+            1,
+            facing(FACING_WEST),
+            AttackKind::Light,
+            RUN_DONE_MS,
+        );
+        assert!(
+            matches!(landed.as_slice(), [Ok(AttackOutcome::Hit { target, .. })] if *target == mob()),
+            "closest {closest} m, gap {gap} m: {landed:?}"
+        );
     }
 
     /// An ability's hit (a flail's Trip, `1h_Flail_Ability_Trip`) sweeps as a swing of its own,

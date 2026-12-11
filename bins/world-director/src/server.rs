@@ -415,6 +415,7 @@ mod tests {
                 max_players: MAX_PLAYERS,
                 level: LEVEL.to_owned(),
                 instance: None,
+                mob_id_block: 1,
             };
             let beats = tokio::spawn(async move {
                 loop {

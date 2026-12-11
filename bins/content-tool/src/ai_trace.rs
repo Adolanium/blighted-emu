@@ -58,6 +58,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{BufWriter, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use nw_capture::{Decoder, SERVER_TO_CLIENT, ledger_records};
@@ -82,7 +83,7 @@ pub const DEFAULT_TRACE_PATH: &str =
 /// The low 16 bits of a group integer are the interest id (bundle note).
 const INTEREST_MASK: u64 = 0xFFFF;
 /// The component of the own player's ALC state (payload note: always 16 in the captures).
-const OWN_ALC_COMPONENT: u64 = 16;
+pub(crate) const OWN_ALC_COMPONENT: u64 = 16;
 /// ALC slot-0 child `idRel`: the low byte of the state number.
 const ID_REL_CHILD: usize = 0;
 /// ALC slot-0 child `rotation`: the facing quat.
@@ -326,9 +327,18 @@ pub struct TraceStats {
 
 /// One group of a payload: its interest and the members that were read.
 #[derive(Debug, Clone, PartialEq)]
-struct ReadGroup {
-    interest: u16,
-    members: Vec<BundleMember>,
+pub(crate) struct ReadGroup {
+    pub(crate) interest: u16,
+    pub(crate) members: Vec<BundleMember>,
+}
+
+/// What the walk of [`payload_groups`] does with a member that only [`extra_members`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExtraMembers {
+    /// Passes it.
+    Skip,
+    /// Keeps it in its group as a recorded state (its class and body bytes).
+    Keep,
 }
 
 /// A group whose members go on at a payload offset: its interest and the members still unread.
@@ -352,10 +362,16 @@ struct Pass {
 }
 
 /// The groups of `payload`. The walk starts at the payload start; a member whose class
-/// `nw-messages` cannot read is passed with [`extra_members::read_body`]; when that fails too,
-/// the walk looks for the next group one byte at a time ([`resync_pass`]).
-fn payload_groups(payload: &[u8], stats: &mut TraceStats) -> Vec<ReadGroup> {
-    let mut groups = Vec::new();
+/// `nw-messages` cannot read is read with [`extra_members::read_body`] and passed or kept
+/// (`extra`); when that fails too, the walk looks for the next group one byte at a time
+/// ([`resync_pass`]). With [`ExtraMembers::Keep`] the members of one group stay in one
+/// [`ReadGroup`] around a kept member.
+pub(crate) fn payload_groups(
+    payload: &[u8],
+    extra: ExtraMembers,
+    stats: &mut TraceStats,
+) -> Vec<ReadGroup> {
+    let mut groups: Vec<ReadGroup> = Vec::new();
     let mut at = 0;
     let mut open = None;
     let mut in_chain = true;
@@ -372,7 +388,20 @@ fn payload_groups(payload: &[u8], stats: &mut TraceStats) -> Vec<ReadGroup> {
             (at, open, in_chain) = (at + 1, None, false);
             continue;
         };
-        groups.extend(pass.groups);
+        let continued = open.map(|group| group.interest);
+        for (index, group) in pass.groups.into_iter().enumerate() {
+            match groups.last_mut() {
+                Some(last)
+                    if extra == ExtraMembers::Keep
+                        && index == 0
+                        && continued == Some(group.interest)
+                        && last.interest == group.interest =>
+                {
+                    last.members.extend(group.members);
+                }
+                _ => groups.push(group),
+            }
+        }
         at = pass.end;
         open = pass.open;
         in_chain = true;
@@ -383,9 +412,25 @@ fn payload_groups(payload: &[u8], stats: &mut TraceStats) -> Vec<ReadGroup> {
             }
             continue;
         };
-        match pass_extra_member(payload, at) {
-            Some(next) => {
-                at = next;
+        match extra_member(payload, at) {
+            Some((component, class, body)) => {
+                if extra == ExtraMembers::Keep {
+                    let member = BundleMember {
+                        component,
+                        state: MemberState::Recorded {
+                            class,
+                            body: payload[body.clone()].to_vec(),
+                        },
+                    };
+                    match groups.last_mut() {
+                        Some(last) if last.interest == group.interest => last.members.push(member),
+                        _ => groups.push(ReadGroup {
+                            interest: group.interest,
+                            members: vec![member],
+                        }),
+                    }
+                }
+                at = body.end;
                 group.left -= 1;
                 open = (group.left > 0).then_some(group);
             }
@@ -398,12 +443,18 @@ fn payload_groups(payload: &[u8], stats: &mut TraceStats) -> Vec<ReadGroup> {
     groups
 }
 
-/// The payload offset after the member at `at`, when [`extra_members`] reads its class.
-fn pass_extra_member(payload: &[u8], at: usize) -> Option<usize> {
+/// The member at `at`, when [`extra_members`] reads its class: its component, its class and
+/// the payload range of its body (the member ends where the body ends).
+fn extra_member(payload: &[u8], at: usize) -> Option<(u64, u64, Range<usize>)> {
     let mut reader = Reader::new(payload.get(at..)?);
-    let (_, class) = extra_members::read_member_header(&mut reader)?;
+    let (component, class) = extra_members::read_member_header(&mut reader)?;
+    let body_start = payload.len() - reader.remaining();
     extra_members::read_body(class, &mut reader)?;
-    Some(payload.len() - reader.remaining())
+    Some((
+        component,
+        class,
+        body_start..payload.len() - reader.remaining(),
+    ))
 }
 
 /// A pass from `at`, inside `open` when the members of that group go on there (a group header
@@ -570,9 +621,9 @@ fn name_of(names: &[String], number: u16) -> Option<String> {
     names.get(usize::from(number).checked_sub(1)?).cloned()
 }
 
-/// The delta-compressed ALC values of one mob.
+/// The delta-compressed ALC values of one mob (or of the own player).
 #[derive(Debug, Default)]
-struct AlcTrack {
+pub(crate) struct AlcTrack {
     id_abs: Option<u8>,
     id_rel: Option<u8>,
     pos10: Option<InputPosition>,
@@ -642,7 +693,7 @@ impl<'a> Tracer<'a> {
                 self.end_gatherable((context, *interest), time_ms);
             }
         }
-        for group in payload_groups(&bundle.payload, &mut self.trace.stats) {
+        for group in payload_groups(&bundle.payload, ExtraMembers::Skip, &mut self.trace.stats) {
             self.trace.stats.groups += 1;
             self.group(context, time_ms, &group);
         }
@@ -904,7 +955,7 @@ impl<'a> Tracer<'a> {
 impl AlcTrack {
     /// Applies one state (`card_state` when it came with the card), its slot-0 `children` and
     /// its `pos10`, and gives its sample.
-    fn apply(
+    pub(crate) fn apply(
         &mut self,
         time_ms: u64,
         card_state: bool,
@@ -1076,7 +1127,7 @@ pub fn write_trace(path: &Path, trace: &AiTrace) -> Result<(), AiTraceError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use nw_capture::test_support::{envelope, record_at, server_datagram_at};
@@ -1092,37 +1143,37 @@ mod tests {
     use super::*;
 
     const CLIENT_CONTEXT: u8 = 2;
-    const MOB_INTEREST: u16 = 6;
-    const LONE_CARD_INTEREST: u16 = 7;
+    pub(crate) const MOB_INTEREST: u16 = 6;
+    pub(crate) const LONE_CARD_INTEREST: u16 = 7;
     const GATHERABLE_INTEREST: u16 = 8;
     const GATHERABLE_COMPONENT: u64 = 14;
     const GATHERABLE_NUMBER: u64 = 0x2122_2324_2526_2728;
     const NEXT_GATHERABLE_NUMBER: u64 = 0x3132_3334_3536_3738;
     const ALC_COMPONENT: u64 = 5;
     const VITALS_COMPONENT: u64 = 9;
-    const EXTRA_COMPONENT: u64 = 12;
+    pub(crate) const EXTRA_COMPONENT: u64 = 12;
     const UNREAD_COMPONENT: u64 = 13;
     /// A class with no reader here or in `extra_members`. 3451 is the group data state.
     const UNREAD_CLASS: u64 = 65_000;
     /// Body bytes of the unread member.
     const UNREAD_BODY: [u8; 4] = [0; 4];
     /// A loot drop body: slot 0, child 0, a `u32`.
-    const LOOT_DROP_BODY: [u8; 6] = [0x01, 0x01, 0x00, 0x00, 0x00, 0x07];
+    pub(crate) const LOOT_DROP_BODY: [u8; 6] = [0x01, 0x01, 0x00, 0x00, 0x00, 0x07];
     const MOB_NUMBER: u64 = 0x0102_0304_0506_0708;
     const PLAYER_NUMBER: u64 = 0x1112_1314_1516_1718;
     const MOB_ASSET: [u8; GDE_REF_LEN] = [0xe3; GDE_REF_LEN];
     const SUB_ID: u32 = 2;
-    const MOB_VITALS_ID: u32 = 0x8869_82c9;
+    pub(crate) const MOB_VITALS_ID: u32 = 0x8869_82c9;
     const HEALTH: u32 = 100;
     const CATEGORY_ID: u32 = 1;
-    const LEVEL: u32 = 3;
+    pub(crate) const LEVEL: u32 = 3;
     const ANCHOR_US: u64 = 1_000_000;
     const FIRST_ID: u16 = 0x0102;
     const AT: [f32; AXES] = [484.0, 848.0, 91.0];
     const MOVED: [f32; AXES] = [485.0, 847.5, 91.0];
     const YAW: f32 = 1.2;
     const FACING_GAP: f32 = 0.5;
-    const PLAYER_AT: [f32; AXES] = [490.0, 850.0, 92.0];
+    pub(crate) const PLAYER_AT: [f32; AXES] = [490.0, 850.0, 92.0];
     const ATTACKER_AT: [f32; AXES] = [484.5, 848.5, 91.0];
     const DAMAGE: f32 = 13.0;
     const PLAYER_MAX_HEALTH: f32 = 200.0;
@@ -1130,13 +1181,13 @@ mod tests {
     const ARMOR_SCALE: f32 = 0.6;
     /// The first record: the trace's times count from it.
     const START_MS: u64 = 0;
-    const CARD_MS: u64 = 100;
-    const MOVE_MS: u64 = 200;
+    pub(crate) const CARD_MS: u64 = 100;
+    pub(crate) const MOVE_MS: u64 = 200;
     const RESYNC_MS: u64 = 250;
     const ATTACK_MS: u64 = 300;
     const SAME_MS: u64 = 350;
-    const HIT_MS: u64 = 400;
-    const STOP_MS: u64 = 500;
+    pub(crate) const HIT_MS: u64 = 400;
+    pub(crate) const STOP_MS: u64 = 500;
     const AFTER_STOP_MS: u64 = 600;
     /// Fragment and action numbers of the two animations.
     const IDLE: (u16, u16) = (2, 3);
@@ -1311,7 +1362,7 @@ mod tests {
         }
     }
 
-    fn ledger() -> Vec<u8> {
+    pub(crate) fn ledger() -> Vec<u8> {
         let mut ledger = Ledger {
             bytes: Vec::new(),
             sequence: 1,

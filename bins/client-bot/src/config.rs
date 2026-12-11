@@ -17,7 +17,7 @@ use crate::gather::{GatherNode, GatherSettings};
 use crate::hunt::{HuntSettings, MAX_BOTS_PER_START};
 use crate::route::{Route, RouteError};
 use crate::swarm::SwarmSettings;
-use crate::walk::{CHARACTER_CREATION_PARAMS, host_overrides};
+use crate::walk::host_overrides;
 
 /// Environment prefix of overrides.
 pub const BOT_ENV_PREFIX: &str = "NW_BOT_";
@@ -121,6 +121,8 @@ pub struct HuntConfig {
     pub character_prefix: String,
     /// New bots per second.
     pub bots_per_second: u32,
+    /// The archetype pick of a new bot character (`Archetype_Soldier`): its starter kit.
+    pub backstory: String,
     /// The hunt starts, east and north, in metres.
     pub starts_m: Vec<[f32; 2]>,
     /// A bot attacks a mob within this distance, in metres.
@@ -154,6 +156,8 @@ pub struct SwarmConfig {
     pub character_prefix: String,
     /// New bots per second.
     pub bots_per_second: u32,
+    /// The archetype pick of a new bot character (`Archetype_Soldier`): its starter kit.
+    pub backstory: String,
     /// Lanes are spread this far north and south of the start, in metres.
     pub lane_spread_m: f32,
     /// Bots walk this far east and west of the start line, in metres.
@@ -228,7 +232,7 @@ impl BotConfig {
                 bots_per_second: swarm.bots_per_second,
                 duration_seconds: swarm.duration_seconds,
                 metrics_urls: &swarm.metrics_urls,
-                creation_params: CHARACTER_CREATION_PARAMS.to_owned(),
+                creation_params: archetype_pick(&swarm.backstory)?,
             },
             password,
         )?;
@@ -278,7 +282,7 @@ impl BotConfig {
                 bots_per_second: hunt.bots_per_second,
                 duration_seconds: hunt.duration_seconds,
                 metrics_urls: &hunt.metrics_urls,
-                creation_params: CHARACTER_CREATION_PARAMS.to_owned(),
+                creation_params: archetype_pick(&hunt.backstory)?,
             },
             password,
         )?;
@@ -321,12 +325,10 @@ impl BotConfig {
         {
             return invalid(
                 "account_prefix",
-                "the gather needs its own accounts: their characters pick an archetype",
+                "the gather needs its own accounts: swarm and hunt runs move their bots",
             );
         }
-        let Some(creation_params) = bot_creation_params(&gather.backstory) else {
-            return invalid("backstory", "the creation settings do not write");
-        };
+        let creation_params = archetype_pick(&gather.backstory)?;
         let fleet = self.fleet_settings(
             Fleet {
                 bots: gather.bots,
@@ -423,6 +425,16 @@ fn invalid<T>(key: &'static str, reason: &'static str) -> Result<T, ScenarioConf
     Err(ScenarioConfigError { key, reason })
 }
 
+/// The creation settings of a new bot character that picks the archetype `backstory`: it starts
+/// with that archetype's starter kit, as a player does. Without a pick the sim gives no kit
+/// (`Gear::starter`), and the bot fights with bare fists in white clothes.
+fn archetype_pick(backstory: &str) -> Result<String, ScenarioConfigError> {
+    bot_creation_params(backstory).map_or_else(
+        || invalid("backstory", "the creation settings do not write"),
+        Ok,
+    )
+}
+
 fn positive(value: f32) -> bool {
     value.is_finite() && value > 0.0
 }
@@ -448,6 +460,7 @@ pub fn load_bot_config(path: &Path) -> Result<BotConfig, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::walk::CHARACTER_CREATION_PARAMS;
 
     const COMMITTED_CONFIG: &str = "../../config/client-bot.toml";
     const HOLD_SECONDS: u64 = 60;
@@ -566,6 +579,25 @@ mod tests {
     }
 
     #[test]
+    fn swarm_and_hunt_bots_pick_an_archetype() {
+        // Live 2026-12-10: hunt and swarm bots made with no pick fought with bare fists in white
+        // clothes; the sim gives no starter kit without one.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(COMMITTED_CONFIG);
+        let config = load_bot_config(&path).expect("config");
+        let swarm = config.swarm_settings(String::new()).expect("swarm");
+        let hunt = config.hunt_settings(String::new()).expect("hunt");
+        for (fleet, picked) in [
+            ("swarm", swarm.fleet.creation_params),
+            ("hunt", hunt.fleet.creation_params),
+        ] {
+            assert_ne!(
+                picked, CHARACTER_CREATION_PARAMS,
+                "a {fleet} bot picks an archetype"
+            );
+        }
+    }
+
+    #[test]
     fn gather_bots_pick_an_archetype_and_bad_values_are_refused() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(COMMITTED_CONFIG);
         let config = load_bot_config(&path).expect("config");
@@ -595,21 +627,23 @@ mod tests {
     fn bad_hunt_values_are_refused() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(COMMITTED_CONFIG);
         let config = load_bot_config(&path).expect("config");
-        let refused = |change: fn(&mut HuntConfig)| {
+        let refused = |change: fn(&mut BotConfig)| {
             let mut bad = config.clone();
-            change(&mut bad.hunt);
+            change(&mut bad);
             bad.hunt_settings(String::new()).is_err()
         };
-        assert!(refused(|hunt| hunt.bots = 0));
-        assert!(refused(|hunt| hunt.bots_per_second = 0));
-        assert!(refused(|hunt| hunt.starts_m.clear()));
-        assert!(refused(|hunt| hunt.reach_m = 0.0));
-        assert!(refused(|hunt| hunt.attack_interval_ms = 0));
-        assert!(refused(|hunt| hunt.respawn_wait_ms = 0));
-        assert!(refused(|hunt| hunt.character_prefix = "Hunt1".to_owned()));
-        assert!(refused(|hunt| hunt.account_prefix = "bot".to_owned()));
+        assert!(refused(|bad| bad.hunt.bots = 0));
+        assert!(refused(|bad| bad.hunt.bots_per_second = 0));
+        assert!(refused(|bad| bad.hunt.starts_m.clear()));
+        assert!(refused(|bad| bad.hunt.reach_m = 0.0));
+        assert!(refused(|bad| bad.hunt.attack_interval_ms = 0));
+        assert!(refused(|bad| bad.hunt.respawn_wait_ms = 0));
+        assert!(refused(|bad| bad.hunt.character_prefix = "Hunt1".to_owned()));
+        assert!(refused(
+            |bad| bad.hunt.account_prefix = bad.swarm.account_prefix.clone()
+        ));
         assert!(
-            refused(|hunt| hunt.bots = MAX_BOTS_PER_START + 1),
+            refused(|bad| bad.hunt.bots = MAX_BOTS_PER_START + 1),
             "a crowd at one start sees only bots"
         );
     }

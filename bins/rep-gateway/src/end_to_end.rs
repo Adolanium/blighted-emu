@@ -384,6 +384,7 @@ async fn start_sim(
         ),
         content: Arc::default(),
         snapshot_interval: None,
+        tail_trace: None,
         mob_ai: Arc::from([]),
         design: Arc::default(),
         leaderboard_calendar: config.leaderboard_calendar().expect("calendar"),

@@ -30,6 +30,15 @@ struct Live {
     beats: u64,
     /// `Some` for a sim with the instance role, with the instance it runs.
     instance: Option<InstanceBeat>,
+    /// The block of entity numbers of its own mobs ([`SimHeartbeat::mob_id_block`]).
+    mob_id_block: u16,
+}
+
+impl Live {
+    /// Whether it owns cells of its level's open map: an open-map sim, not an instance sim.
+    const fn open_map(&self) -> bool {
+        self.instance.is_none()
+    }
 }
 
 /// The sims that beat in time.
@@ -79,9 +88,45 @@ impl SimRegistry {
             last_seen: now,
             beats,
             instance: beat.instance.clone(),
+            mob_id_block: beat.mob_id_block,
         };
         let before = self.sims.insert(beat.id.clone(), live);
-        before.is_none_or(|known| known.generation != beat.started_at_ms)
+        let changed = before.is_none_or(|known| known.generation != beat.started_at_ms);
+        if changed && let Some(holder) = self.block_holder_of(&beat.id) {
+            tracing::error!(
+                sim = %beat.id,
+                %holder,
+                mob_id_block = beat.mob_id_block,
+                "two open-map sims of one level have the same mob_id_block; this sim gets no \
+                 cells and no logins until its block is its own"
+            );
+        }
+        changed
+    }
+
+    /// The live open-map sim of the same level and the same `mob_id_block` as the live sim `id`
+    /// that keeps the block: the one that started first, the first by id on a tie. `None` when
+    /// `id` keeps its block. Two sims with one block would give one entity number to two mobs
+    /// (summons, event and GM mobs), and a sim keeps the card id of each number, its own mobs'
+    /// and the border ghosts' of the other sims, in one table.
+    fn block_holder_of(&self, id: &BusId) -> Option<&BusId> {
+        let live = self.sims.get(id).filter(|live| live.open_map())?;
+        self.sims
+            .iter()
+            .filter(|(other, known)| {
+                *other != id
+                    && known.open_map()
+                    && known.level == live.level
+                    && known.mob_id_block == live.mob_id_block
+            })
+            .find(|(other, known)| (known.generation, *other) < (live.generation, id))
+            .map(|(other, _)| other)
+    }
+
+    /// Whether the live sim `id` shares its `mob_id_block` with an open-map sim that keeps it
+    /// ([`Self::block_holder_of`]).
+    fn lost_its_block(&self, id: &BusId) -> bool {
+        self.block_holder_of(id).is_some()
     }
 
     /// Removes the sims silent for longer than the limit at `now`, and returns them. While every
@@ -108,8 +153,13 @@ impl SimRegistry {
 
     /// The live open-map sims of `level`, by id: the instance sims of an instanced open-world
     /// area run the same level and own no cells.
+    /// A sim whose `mob_id_block` another one keeps ([`Self::block_holder_of`]) is left out.
     pub fn slots(&self, level: &str) -> Vec<SimSlot> {
-        self.slots_where(|live| live.level == level && live.instance.is_none())
+        self.sims
+            .iter()
+            .filter(|(id, live)| live.level == level && live.open_map() && !self.lost_its_block(id))
+            .map(|(id, live)| slot_of(id, live))
+            .collect()
     }
 
     /// The live sims that own no cells of `level` (the tutorial and instance sims), by id.
@@ -174,11 +224,14 @@ impl SimRegistry {
     }
 
     /// The live sim of `level` with the most free player slots (admits in flight counted), the
-    /// first by id on a tie; `None` when no sim of `level` has a free slot.
+    /// first by id on a tie; `None` when no sim of `level` has a free slot. A sim that lost its
+    /// `mob_id_block` ([`Self::block_holder_of`]) takes no player.
     pub fn least_loaded(&self, level: &str) -> Option<SimSlot> {
         self.sims
             .iter()
-            .filter(|(_, live)| live.level == level && free_of(live) > 0)
+            .filter(|(id, live)| {
+                live.level == level && free_of(live) > 0 && !self.lost_its_block(id)
+            })
             .min_by_key(|(_, live)| std::cmp::Reverse(free_of(live)))
             .map(|(id, live)| slot_of(id, live))
     }
@@ -318,6 +371,8 @@ mod tests {
         BusId::try_from(name.to_owned()).expect("id")
     }
 
+    /// The beat of sim `name`; its `mob_id_block` is the number after the name's last `-`
+    /// (`sim-2`: 2).
     fn beat(name: &str, started_at_ms: u64, players: u32) -> SimHeartbeat {
         SimHeartbeat {
             id: id(name),
@@ -326,6 +381,11 @@ mod tests {
             max_players: MAX_PLAYERS,
             level: LEVEL.to_owned(),
             instance: None,
+            mob_id_block: name
+                .rsplit('-')
+                .next()
+                .and_then(|number| number.parse().ok())
+                .expect("a sim name that ends in its block number"),
         }
     }
 
@@ -498,6 +558,53 @@ mod tests {
         );
         assert_eq!(sims.least_loaded("no_such_level"), None);
         assert_eq!(sims.other_slots(LEVEL), vec![slot("tut-1"), slot("tut-2")]);
+    }
+
+    #[test]
+    fn a_second_open_sim_with_the_same_mob_id_block_gets_no_cells_and_no_logins() {
+        let mut sims = SimRegistry::new(INTERVAL, MISSES);
+        let now = Instant::now();
+        sims.beat(&beat("sim-1", STARTED_AT_MS, 0), now);
+        let clash = SimHeartbeat {
+            mob_id_block: 1,
+            ..beat("sim-2", STARTED_AT_MS + 1, 0)
+        };
+        sims.beat(&clash, now);
+        assert_eq!(
+            sims.slots(LEVEL),
+            vec![slot("sim-1")],
+            "the later sim keeps no block"
+        );
+        assert_eq!(
+            sims.least_loaded(LEVEL),
+            Some(slot("sim-1")),
+            "the later sim takes no player"
+        );
+        // A tutorial sim and an instance sim with the same block run apart from the open map.
+        sims.beat(
+            &SimHeartbeat {
+                level: nw_sim_core::TUTORIAL_FOLDER.to_owned(),
+                mob_id_block: 1,
+                ..beat("tut-1", STARTED_AT_MS, 0)
+            },
+            now,
+        );
+        assert_eq!(
+            sims.least_loaded(nw_sim_core::TUTORIAL_FOLDER),
+            Some(slot("tut-1"))
+        );
+        sims.beat(&beat("sim-2", STARTED_AT_MS + 1, 0), now);
+        assert_eq!(
+            sims.slots(LEVEL),
+            vec![
+                slot("sim-1"),
+                SimSlot {
+                    generation: STARTED_AT_MS + 1,
+                    ..slot("sim-2")
+                }
+            ],
+            "with a block of its own it gets cells"
+        );
     }
 
     #[test]

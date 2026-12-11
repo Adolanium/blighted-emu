@@ -95,6 +95,15 @@ pub enum RunError {
     /// The profanity lists cannot be read.
     #[error("profanity lists: {0}")]
     Lists(#[from] PakError),
+    /// The pinned client build cannot be read.
+    #[error("client build: {0}")]
+    ClientBuild(#[source] nw_common::config::ConfigError),
+    /// The content folder does not open (its manifest names another build).
+    #[error(transparent)]
+    Content(#[from] nw_content::layout::LayoutError),
+    /// The territory names cannot be read (`content-tool territory-names` writes them).
+    #[error(transparent)]
+    TerritoryNames(#[from] nw_content::service_table::ServiceTableError),
     /// NATS cannot be reached.
     #[error(transparent)]
     Bus(#[from] BusError),
@@ -119,6 +128,8 @@ enum Outcome {
     Declared(u64, Option<nw_db::Declaration>),
     /// The war lotteries the database drew.
     Draws(Vec<nw_db::LotteryDraw>),
+    /// The race lines due.
+    Races(Vec<nw_social::RaceLine>),
     /// What the database did with a town project start; `None` when it failed.
     ProjectStarted(u64, Option<nw_db::ProjectStarted>),
     /// Whether the database cancelled a town project; `None` when it failed.
@@ -190,6 +201,8 @@ pub fn serve(config_path: &Path) -> Result<(), RunError> {
     let _log_flush = init_logging(&config.log_filter)?;
     let filter = profanity_filter(&config.game_dir)?;
     tracing::info!(words = filter.len(), "profanity lists read");
+    let territory_names = territory_names(&config.client_build_config)?;
+    tracing::info!(territories = territory_names.len(), "territory names read");
     let rules = SocialRules {
         world_id: config.world_id,
         voice,
@@ -201,6 +214,7 @@ pub fn serve(config_path: &Path) -> Result<(), RunError> {
             join_required_level: config.companies.join_required_level,
             treasury_max: config.companies.treasury_max,
         },
+        territory_names,
     };
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -277,6 +291,7 @@ async fn claim_count_task(db: PgPool, outcomes: mpsc::UnboundedSender<Outcome>) 
 /// done again at the next.
 async fn conflict_task(db: PgPool, outcomes: mpsc::UnboundedSender<Outcome>) {
     let mut tick = tokio::time::interval(CONFLICT_STEP);
+    let mut news = nw_social::RaceNews::default();
     loop {
         tick.tick().await;
         // Each entry has the same chance: the random bits of a new UUID, below the count.
@@ -290,7 +305,41 @@ async fn conflict_task(db: PgPool, outcomes: mpsc::UnboundedSender<Outcome>) {
             }
             Err(error) => tracing::warn!(%error, "territory conflicts not moved on; next try soon"),
         }
+        let now_ms = unix_ms();
+        match (
+            nw_db::territory_conflicts(&db, now_ms).await,
+            nw_db::territory_owners(&db).await,
+        ) {
+            (Ok(conflicts), Ok(owners)) => {
+                let owners: Vec<(u16, u8)> = owners
+                    .iter()
+                    .map(|owner| (owner.territory, owner.faction))
+                    .collect();
+                let lines = news.step(&conflicts, &owners, now_ms);
+                if !lines.is_empty() && outcomes.send(Outcome::Races(lines)).is_err() {
+                    return;
+                }
+            }
+            (Err(error), _) | (_, Err(error)) => {
+                tracing::warn!(%error, "territory races not read; next try soon");
+            }
+        }
     }
+}
+
+/// The name key of each territory, from the content folder of the pinned client build in
+/// `client_build_config`.
+fn territory_names(client_build_config: &Path) -> Result<BTreeMap<u16, String>, RunError> {
+    let build = nw_content::client_build::load_client_build(client_build_config)
+        .map_err(RunError::ClientBuild)?;
+    let layout =
+        nw_content::layout::ContentLayout::open(nw_content::layout::content_dir(), &build)?;
+    let names = nw_content::territory_names::TerritoryNames::load(&layout)?;
+    Ok(names
+        .names
+        .into_iter()
+        .map(|name| (name.territory, name.key))
+        .collect())
 }
 
 /// Reads the privacy settings that changed since the last read, every `interval`, and sends them
@@ -447,6 +496,7 @@ async fn serve_loop(
                         state.world.war_declared(ticket, declaration, unix_ms())
                     }
                     Outcome::Draws(draws) => state.world.lotteries_drawn(draws, unix_ms()),
+                    Outcome::Races(lines) => state.world.race_lines(lines),
                     Outcome::ProjectStarted(ticket, started) => {
                         state.world.town_project_started(ticket, started, unix_ms())
                     }
@@ -954,6 +1004,7 @@ mod tests {
                     join_required_level: 0,
                     treasury_max: 0,
                 },
+                territory_names: BTreeMap::new(),
             },
             ProfanityFilter::of_lists(std::iter::empty::<&[u8]>()),
             Loaded {

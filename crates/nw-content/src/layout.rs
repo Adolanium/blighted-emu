@@ -404,6 +404,8 @@ content_files! {
     STORE: BuildFile = "store", Services, "store.json", Scope::Build, Derived;
     /// Every board of a world with its English name and group (status-reporter).
     LEADERBOARDS: BuildFile = "leaderboards", Services, "leaderboards.json", Scope::Build, Derived;
+    /// The name key of every territory (social).
+    TERRITORY_NAMES: BuildFile = "territory-names", Services, "territory-names.json", Scope::Build, Derived;
 }
 
 /// A content file of a step: one file per build, or the step's levels of a level file.
@@ -487,6 +489,8 @@ pub enum Step {
     Store,
     /// `leaderboards`.
     Leaderboards,
+    /// `territory-names`.
+    TerritoryNames,
     /// `creature-animations`.
     CreatureAnimations,
     /// `catacomb-tiles`.
@@ -585,7 +589,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 29] = [
+pub const STEPS: [StepSpec; 30] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -768,6 +772,15 @@ pub const STEPS: [StepSpec; 29] = [
         command: "leaderboards",
         levels: StepLevels::None,
         outputs: &[StepFile::Build(LEADERBOARDS)],
+        inputs: &[StepFile::Build(BUNDLE)],
+        needs_game_dir: false,
+        needs_server_pak: false,
+    },
+    StepSpec {
+        step: Step::TerritoryNames,
+        command: "territory-names",
+        levels: StepLevels::None,
+        outputs: &[StepFile::Build(TERRITORY_NAMES)],
         inputs: &[StepFile::Build(BUNDLE)],
         needs_game_dir: false,
         needs_server_pak: false,
@@ -1459,7 +1472,12 @@ mod tests {
         let keys = |file: &FileRef| file.input_keys(&layout).unwrap();
         assert_eq!(
             keys(&collision),
-            ["world/ftue_v2", "water/ftue_v2", "town-props", "town-stations"]
+            [
+                "world/ftue_v2",
+                "water/ftue_v2",
+                "town-props",
+                "town-stations"
+            ]
         );
         let catacombs = FileRef::level(COLLISION, CATACOMB_LEVEL);
         assert_eq!(keys(&catacombs), ["mob-prefabs", "bundle"]);

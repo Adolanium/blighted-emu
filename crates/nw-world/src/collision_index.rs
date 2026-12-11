@@ -37,6 +37,8 @@ const LEAF_TRIANGLES: usize = 4;
 const BOX_CORNERS: u32 = 8;
 /// Axes of space.
 const AXES: usize = 3;
+/// Axes of the ground plane (x, y).
+const GROUND_AXES: usize = 2;
 /// The index of the up axis.
 const UP: usize = 2;
 /// Sides of the ring that stands for a round shape (sphere, capsule, cylinder) in the triangles
@@ -86,6 +88,15 @@ impl Bounds {
     #[must_use]
     pub fn holds(&self, point: Vec3) -> bool {
         (0..AXES).all(|axis| point[axis] >= self.min[axis] && point[axis] <= self.max[axis])
+    }
+
+    /// Whether the box covers a finite part of the ground plane (an empty box covers none).
+    fn spans_ground(&self) -> bool {
+        (0..GROUND_AXES).all(|axis| {
+            self.min[axis].is_finite()
+                && self.max[axis].is_finite()
+                && self.min[axis] <= self.max[axis]
+        })
     }
 
     fn grow(&mut self, point: Vec3) {
@@ -198,18 +209,97 @@ struct PlacedBody {
     source: u32,
 }
 
-/// The grid of the bodies' ground-plane bounds.
+/// The first and last cell of a box along one axis of a [`BoxGrid`].
+type CellRange = (usize, usize);
+
+/// A grid of boxes over the ground plane: each cell holds the boxes that reach it, by their
+/// index in the list it was made from.
 #[derive(Debug, Clone, Default)]
-struct Grid {
+pub struct BoxGrid {
     origin: [f32; 2],
     columns: usize,
     rows: usize,
-    /// For each cell, where its bodies start in `items` (one more entry than cells).
+    /// For each cell, where its boxes start in `items` (one more entry than cells).
     starts: Vec<u32>,
     items: Vec<u32>,
 }
 
-impl Grid {
+impl BoxGrid {
+    /// The grid of the boxes of `items`; an item whose box covers no part of the ground plane
+    /// is in no cell.
+    pub fn of<T>(items: &[T], bounds_of: impl Fn(&T) -> &Bounds) -> Self {
+        let boxes = || {
+            items
+                .iter()
+                .map(&bounds_of)
+                .enumerate()
+                .filter(|(_, bounds)| bounds.spans_ground())
+        };
+        let mut all = Bounds::EMPTY;
+        for (_, bounds) in boxes() {
+            all = all.join(bounds);
+        }
+        if !all.spans_ground() {
+            return Self::default();
+        }
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "cells of a level of a few thousand metres"
+        )]
+        let cells = |low: f32, high: f32| (((high - low) / CELL_M).floor() as usize) + 1;
+        let mut grid = Self {
+            origin: [all.min[0], all.min[1]],
+            columns: cells(all.min[0], all.max[0]),
+            rows: cells(all.min[1], all.max[1]),
+            starts: Vec::new(),
+            items: Vec::new(),
+        };
+        let cell_count = grid.columns * grid.rows;
+        let ranges: Vec<(usize, CellRange, CellRange)> = boxes()
+            .map(|(index, bounds)| {
+                (
+                    index,
+                    grid.cell_range(bounds.min[0], bounds.max[0], grid.origin[0], grid.columns),
+                    grid.cell_range(bounds.min[1], bounds.max[1], grid.origin[1], grid.rows),
+                )
+            })
+            .collect();
+        let mut counts = vec![0_u32; cell_count + 1];
+        for (_, (first_column, last_column), (first_row, last_row)) in &ranges {
+            for row in *first_row..=*last_row {
+                for column in *first_column..=*last_column {
+                    counts[row * grid.columns + column + 1] += 1;
+                }
+            }
+        }
+        for cell in 0..cell_count {
+            counts[cell + 1] += counts[cell];
+        }
+        let mut next = counts.clone();
+        let mut cell_items = vec![0_u32; counts[cell_count] as usize];
+        for (index, (first_column, last_column), (first_row, last_row)) in &ranges {
+            for row in *first_row..=*last_row {
+                for column in *first_column..=*last_column {
+                    let cell = row * grid.columns + column;
+                    cell_items[next[cell] as usize] = small_index(*index);
+                    next[cell] += 1;
+                }
+            }
+        }
+        grid.starts = counts;
+        grid.items = cell_items;
+        grid
+    }
+
+    /// The boxes that reach the cell of the ground point (`x`, `y`), by index: every box that
+    /// holds a point above or below it is there; none when the point is outside the grid.
+    #[must_use]
+    pub fn at(&self, x: f32, y: f32) -> &[u32] {
+        self.cell_of(x, y)
+            .map_or(&[], |(column, row)| self.bodies_in(column, row))
+    }
+
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -225,7 +315,7 @@ impl Grid {
             .then_some((column as usize, row as usize))
     }
 
-    fn cell_range(&self, low: f32, high: f32, origin: f32, cells: usize) -> (usize, usize) {
+    fn cell_range(&self, low: f32, high: f32, origin: f32, cells: usize) -> CellRange {
         #[allow(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
@@ -277,7 +367,7 @@ pub struct WorldTriangles {
 pub struct CollisionIndex {
     shapes: Arc<Shapes>,
     bodies: Vec<PlacedBody>,
-    grid: Grid,
+    grid: BoxGrid,
 }
 
 impl CollisionIndex {
@@ -383,7 +473,7 @@ impl CollisionIndex {
                 })
             })
             .collect();
-        let grid = build_grid(&bodies);
+        let grid = BoxGrid::of(&bodies, |placed| &placed.bounds);
         Self {
             shapes,
             bodies,
@@ -1441,81 +1531,45 @@ const fn small_index(value: usize) -> u32 {
     value as u32
 }
 
-/// The grid over the ground-plane bounds of `bodies`.
-fn build_grid(bodies: &[PlacedBody]) -> Grid {
-    let mut all = Bounds::EMPTY;
-    for placed in bodies {
-        all = all.join(&placed.bounds);
-    }
-    if bodies.is_empty() {
-        return Grid::default();
-    }
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "cells of a level of a few thousand metres"
-    )]
-    let cells = |low: f32, high: f32| (((high - low) / CELL_M).floor() as usize) + 1;
-    let mut grid = Grid {
-        origin: [all.min[0], all.min[1]],
-        columns: cells(all.min[0], all.max[0]),
-        rows: cells(all.min[1], all.max[1]),
-        starts: Vec::new(),
-        items: Vec::new(),
-    };
-    let cell_count = grid.columns * grid.rows;
-    let ranges: Vec<((usize, usize), (usize, usize))> = bodies
-        .iter()
-        .map(|placed| {
-            (
-                grid.cell_range(
-                    placed.bounds.min[0],
-                    placed.bounds.max[0],
-                    grid.origin[0],
-                    grid.columns,
-                ),
-                grid.cell_range(
-                    placed.bounds.min[1],
-                    placed.bounds.max[1],
-                    grid.origin[1],
-                    grid.rows,
-                ),
-            )
-        })
-        .collect();
-    let mut counts = vec![0_u32; cell_count + 1];
-    for ((first_column, last_column), (first_row, last_row)) in &ranges {
-        for row in *first_row..=*last_row {
-            for column in *first_column..=*last_column {
-                counts[row * grid.columns + column + 1] += 1;
-            }
-        }
-    }
-    for cell in 0..cell_count {
-        counts[cell + 1] += counts[cell];
-    }
-    let mut next = counts.clone();
-    let mut items = vec![0_u32; counts[cell_count] as usize];
-    for (index, ((first_column, last_column), (first_row, last_row))) in ranges.iter().enumerate() {
-        for row in *first_row..=*last_row {
-            for column in *first_column..=*last_column {
-                let cell = row * grid.columns + column;
-                items[next[cell] as usize] = small_index(index);
-                next[cell] += 1;
-            }
-        }
-    }
-    grid.starts = counts;
-    grid.items = items;
-    grid
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::collision::{IDENTITY_AFFINE, place_of};
 
     const TOLERANCE: f32 = 1e-4;
+
+    #[test]
+    fn a_box_grid_finds_each_box_in_the_cells_it_reaches_and_leaves_out_an_empty_box() {
+        const NEAR: usize = 0;
+        const FAR: usize = 2;
+        let boxes = [
+            Bounds {
+                min: [0.0, 0.0, 0.0],
+                max: [CELL_M * 1.5, 1.0, 1.0],
+            },
+            Bounds::EMPTY,
+            Bounds {
+                min: [CELL_M * 4.0, CELL_M * 4.0, 0.0],
+                max: [CELL_M * 4.5, CELL_M * 4.5, 1.0],
+            },
+        ];
+        let grid = BoxGrid::of(&boxes, |bounds| bounds);
+        assert_eq!(grid.at(1.0, 0.5), [small_index(NEAR)]);
+        assert_eq!(
+            grid.at(CELL_M * 1.2, 0.5),
+            [small_index(NEAR)],
+            "the box reaches its second cell"
+        );
+        assert_eq!(grid.at(CELL_M * 4.2, CELL_M * 4.2), [small_index(FAR)]);
+        assert!(grid.at(CELL_M * 3.0, CELL_M * 3.0).is_empty());
+        assert!(grid.at(-1.0, 0.5).is_empty(), "outside the grid");
+        assert!(grid.at(f32::NAN, 0.5).is_empty());
+        assert!(
+            BoxGrid::of(&[Bounds::EMPTY], |bounds| bounds)
+                .at(0.0, 0.0)
+                .is_empty()
+        );
+    }
 
     /// A deck of two triangles 10 m square at height 0 (facing up) and its underside 0.35 m
     /// lower (facing down), like the tutorial galleon's deck slab.

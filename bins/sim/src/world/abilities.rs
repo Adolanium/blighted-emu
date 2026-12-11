@@ -6109,6 +6109,50 @@ mod tests {
                 }
             }
 
+            /// A forward dodge roll at a mob stops at its capsule, as the client's
+            /// (`AICharacterCollider_*` filters block the player's), and does not go past it.
+            #[test]
+            fn a_dodge_roll_into_a_mob_stops_at_its_capsule() {
+                const ROLL_RECORDS: usize = 30;
+                /// How far the push-out may leave the capsules overlapped, m.
+                const OVERLAP_SLACK_M: f32 = 0.05;
+                const DODGE_ROLL: &str = "Dodge:Dodge_Roll[";
+                let mut driven = Driven::facing_mob(RETAIL, &[Armed::of(SWORD, &[])]);
+                let mob = crate::mobs::mob_entity(0);
+                let mob_at = driven.world.mobs.get(mob).expect("the mob").position;
+                let touching = driven.world.mobs.capsule(mob).radius_m
+                    + nw_sim_core::character::PLAYER_RADIUS_M;
+                driven.hold(ClientKey::Forward);
+                driven.read(&[ClientKey::Dodge]);
+                assert!(
+                    driven
+                        .running()
+                        .iter()
+                        .any(|own| own.starts_with(DODGE_ROLL)),
+                    "{:?}",
+                    driven.running()
+                );
+                let place = |driven: &Driven| {
+                    driven
+                        .world
+                        .world
+                        .get::<Body>(driven.entity)
+                        .expect("body")
+                        .motion
+                        .position()
+                };
+                let mut closest = f32::INFINITY;
+                for _ in 0..ROLL_RECORDS {
+                    driven.read(&[]);
+                    closest = closest.min(place(&driven).horizontal_distance(mob_at));
+                }
+                assert!(
+                    closest > touching - OVERLAP_SLACK_M,
+                    "closest {closest} m, touching {touching} m"
+                );
+                assert!(place(&driven).x > mob_at.x, "not past the mob");
+            }
+
             /// A running jump plays a `JumpV2` sequence in the jump state 13, forward, back and
             /// diagonal, with keyboard and controller. Live 2026-12-08 11:41 UTC (records 3065 to
             /// 3079, strafe lock on): the client played `JumpV2_2H_Melee_ForwardNav` (807) in 13;

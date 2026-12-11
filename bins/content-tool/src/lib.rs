@@ -24,6 +24,7 @@ pub mod creature_animations;
 pub mod distribution;
 pub mod dungeon_gates;
 pub mod dungeon_scripts;
+pub mod dungeon_trace;
 pub mod effect_areas;
 pub mod error;
 pub mod extra_members;
@@ -53,6 +54,8 @@ pub mod source;
 pub mod stand_in_trees;
 pub mod store;
 pub mod structure_boxes;
+pub mod table_check;
+pub mod territory_names;
 pub mod water;
 pub mod world;
 

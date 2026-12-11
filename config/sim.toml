@@ -16,6 +16,11 @@
 # The name of this sim. Every sim of a world needs its own name. The world director uses it to
 # give the sim its part of the map.
 sim_id = "sim-1"
+# The block of entity numbers for the mobs this sim makes besides its level spawns (summons,
+# personal, event and GM mobs). Every open-map sim of a level needs its own block, so that two
+# sims never give one number to two mobs. 0 to 4079. The world director gives no map part and no
+# players to a second sim with a block that a live sim already has, and logs an error.
+mob_id_block = 1
 # The id of the world this sim belongs to. It must be the id of a [[world]] in config/edge.toml.
 world_id = "8d0f4c2e-0000-4000-8000-000000000001"
 # The NATS message bus that links the servers. Keep it on an address that only your servers
@@ -111,6 +116,10 @@ metrics_listen = "127.0.0.1:9102"
 # How much the sim logs: "error", "warn", "info", "debug" or "trace", or a filter per module,
 # for example "info,sim::world=debug".
 log_filter = "info"
+# The late tick trace file: a line for each late tick and one in 100 ticks, with the loop parts.
+# Unset (the default) is off; leave it off in normal play. A load test gives each sim its own
+# file, for example NW_SIM_TAIL_TRACE=local-data/logs/sim-1.trace.
+# tail_trace = "local-data/logs/sim-1.trace"
 
 # The world database: characters, items and the saved world. Write the address without the
 # password; the password comes from world_database_password_env. max_connections is the size of

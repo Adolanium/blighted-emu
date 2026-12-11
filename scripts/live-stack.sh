@@ -181,7 +181,8 @@ start_world() {
   local index
   for ((index = 0; index < sims; index++)); do
     local sim_id="sim-$((index + 1))"
-    start_server "$sim_id" env NW_SIM_SIM_ID="$sim_id" NW_SIM_WORLD_ID="$WORLD_ID" \
+    start_server "$sim_id" env NW_SIM_SIM_ID="$sim_id" NW_SIM_MOB_ID_BLOCK="$((index + 1))" \
+      NW_SIM_WORLD_ID="$WORLD_ID" \
       NW_SIM_EDGE_CONFIG="$edge_config" \
       NW_SIM_METRICS_LISTEN="127.0.0.1:${SIM_METRICS_PORTS[index]}" \
       NW_SIM_TICK_THREADS="$sim_tick_threads" NW_SIM_MAX_PLAYERS="$SIM_MAX_PLAYERS" \

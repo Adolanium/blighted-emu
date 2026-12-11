@@ -211,6 +211,7 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `activities/quick-courses.json` | install | `content-tool quick-courses` | No course can be ridden |
 | `services/store.json` | derived | `content-tool store` (reads the merged bundle; for `edge-http`) | The game's store sells nothing (the sims build the same table from the bundle themselves) |
 | `services/leaderboards.json` | derived | `content-tool leaderboards` (reads the merged bundle; for `status-reporter`) | `status-reporter` does not start |
+| `services/territory-names.json` | derived | `content-tool territory-names` (reads the merged bundle; for `social`) | `social` does not start |
 
 `content-tool` (`cargo run --release -p content-tool -- <command>`) writes each file at its path in the build folder and records it in the manifest; `just content` runs the commands of the table in this order. The tools that take a bundle read the merged bundle, so run `just design` first. The tools that read ledgers (`mob-prefabs`, `ftue-entities`) use a lot of memory. Run them under a limit, for example `ulimit -v 4000000`. `cargo run -p content-tool -- --help` lists every subcommand.
 
@@ -450,7 +451,7 @@ The director serves Prometheus metrics on `metrics_listen` (`director_*`). Each 
 
 ### Social service
 
-`social` runs once per world. It keeps the social state of the world (chat, friends, blocks, groups, companies, voice setup). It takes the social calls and the presence that the sims send, and it sends each sim the messages for its players. It reads `config/social.toml`: `world_id`, `nats_url`, the world database, and `game_dir`. `game_dir` is the game install, because the profanity lists come from its paks. It serves metrics on `metrics_listen` (`127.0.0.1:9111`).
+`social` runs once per world. It keeps the social state of the world (chat, friends, blocks, groups, companies, voice setup). It takes the social calls and the presence that the sims send, and it sends each sim the messages for its players. It reads `config/social.toml`: `world_id`, `nats_url`, the world database, `game_dir` and `client_build_config`. `game_dir` is the game install, because the profanity lists come from its paks. `client_build_config` names the pinned build, whose `services/territory-names.json` (`content-tool territory-names`) gives the territory names of the system chat lines: a war declared (to every online player) and the start and end of an influence race (to the players in that territory). It serves metrics on `metrics_listen` (`127.0.0.1:9111`).
 
 ```bash
 NW_SOCIAL_GAME_DIR="$NW_GAME_DIR" cargo run -p social

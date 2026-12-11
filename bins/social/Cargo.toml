@@ -13,6 +13,7 @@ metrics.workspace = true
 metrics-exporter-prometheus = { workspace = true, features = ["http-listener"] }
 nw-bus.workspace = true
 nw-common.workspace = true
+nw-content.workspace = true
 nw-db.workspace = true
 nw-formats.workspace = true
 nw-login.workspace = true

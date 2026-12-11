@@ -1243,6 +1243,7 @@ pub(crate) mod tests {
                     max_players: 1,
                     level: "lv".to_owned(),
                     instance: None,
+                    mob_id_block: 1,
                 },
                 1,
             );

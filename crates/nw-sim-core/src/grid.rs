@@ -51,6 +51,27 @@ impl<Id: Copy> SpatialGrid<Id> {
             .copied()
     }
 
+    /// Takes `id` out of the bucket of `position`, the place it was inserted at; nothing when it
+    /// is not there.
+    pub fn remove(&mut self, id: Id, position: Position)
+    where
+        Id: PartialEq,
+    {
+        if !(position.x.is_finite() && position.y.is_finite()) {
+            return;
+        }
+        let bucket = self.bucket_of(position);
+        let Some(entries) = self.buckets.get_mut(&bucket) else {
+            return;
+        };
+        if let Some(at) = entries.iter().position(|(entry, _)| *entry == id) {
+            entries.swap_remove(at);
+        }
+        if entries.is_empty() {
+            self.buckets.remove(&bucket);
+        }
+    }
+
     fn bucket_of(&self, position: Position) -> (i32, i32) {
         // The cast saturates for far values; such a point only meets its own far bucket.
         let line = |value: f32| (value / self.bucket_m).floor() as i32;
@@ -99,6 +120,23 @@ mod tests {
                 .collect();
             prop_assert_eq!(within(&grid, point), full);
         }
+    }
+
+    #[test]
+    fn a_removed_entity_is_found_no_more_and_the_others_stay() {
+        let mut grid = SpatialGrid::new(RADIUS).expect("grid");
+        grid.insert(1, at(10.0, 10.0));
+        grid.insert(2, at(20.0, 10.0));
+        grid.remove(1, at(10.0, 10.0));
+        assert_eq!(within(&grid, at(0.0, 0.0)), BTreeSet::from([2]));
+        // Not at that place, not in the grid, or not a finite place: nothing changes.
+        grid.remove(2, at(RADIUS * 5.0, 0.0));
+        grid.remove(3, at(20.0, 10.0));
+        grid.remove(2, at(f32::NAN, 10.0));
+        assert_eq!(within(&grid, at(0.0, 0.0)), BTreeSet::from([2]));
+        grid.remove(2, at(20.0, 10.0));
+        assert!(within(&grid, at(0.0, 0.0)).is_empty());
+        assert!(grid.buckets.is_empty(), "an empty bucket goes");
     }
 
     #[test]

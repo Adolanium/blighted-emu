@@ -826,6 +826,26 @@ impl MobLooks {
         (looks, skipped)
     }
 
+    /// The capsules of the creatures of `creatures`, and of each vitals id's own look
+    /// ([`MobLooks::look`] without an asset).
+    pub fn bodies(&self, creatures: &CreatureAnimations) -> crate::mobs::MobBodies {
+        let radius = |asset: &[u8; ASSET_ID_LEN]| creatures.get(asset)?.collider_radius_m();
+        let vitals_ids: std::collections::BTreeSet<u32> = self
+            .by_key
+            .keys()
+            .map(|(vitals_id, _)| *vitals_id)
+            .chain(self.spawned.keys().copied())
+            .collect();
+        crate::mobs::MobBodies::new(
+            creatures
+                .iter()
+                .filter_map(|(asset, _)| Some((*asset, radius(asset)?))),
+            vitals_ids.into_iter().filter_map(|vitals_id| {
+                Some((vitals_id, radius(&self.look(vitals_id, None)?.asset.id)?))
+            }),
+        )
+    }
+
     /// The look of vitals id `vitals_id` with slice asset `asset`; without an asset, or when the
     /// table has no prefab of it, the vitals id's most seen look.
     pub fn look(&self, vitals_id: u32, asset: Option<[u8; ASSET_ID_LEN]>) -> Option<&MobLook> {

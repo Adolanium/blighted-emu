@@ -19,6 +19,11 @@ world_database_password_env = "NW_SECRET_WORLD_1_DATABASE_PASSWORD"
 # The folder of the New World game install. The social service reads the chat word filter
 # lists from its game files.
 game_dir = "/opt/new-world"
+# The file that pins the client build. Its build names the content folder whose
+# services/territory-names.json gives the territory names of the war and influence race lines in
+# the system chat (content-tool territory-names writes that file). The service does not start
+# without it.
+client_build_config = "config/client-build.toml"
 # How often, in milliseconds, the sims say that they are alive. Use the same value as
 # heartbeat_interval_ms of config/sim.toml.
 heartbeat_interval_ms = 1000

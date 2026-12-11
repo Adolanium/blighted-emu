@@ -65,13 +65,17 @@ starts_m = [[11132.5, 7305.9]]
 # The receive and send buffer of each bot socket, in bytes. Linux caps it at net.core.rmem_max
 # and net.core.wmem_max.
 udp_buffer_bytes = 4194304
-# The bot names: accounts bot00000, bot00001, ... and characters Swarmaaa, Swarmaab, ...
+# The bot names: accounts walker00000, walker00001, ... and characters Walkeraaa, Walkeraab, ...
 # Character names may hold letters only. The bots make their accounts on the first run, one
 # login each, so raise login_fail_limit of config/edge.toml for that run.
-account_prefix = "bot"
-character_prefix = "Swarm"
+account_prefix = "walker"
+character_prefix = "Walker"
 # How many new bots start each second.
 bots_per_second = 50
+# The archetype that each new bot character picks. It gives the starter kit. The pick is made
+# only when the character is made: a bot character made without it keeps no kit, so give the
+# bots new names to get new characters.
+backstory = "Archetype_Soldier"
 # The lanes spread this many metres north and south of the start.
 lane_spread_m = 150.0
 # Each bot walks this many metres east and west of the start line.
@@ -111,10 +115,14 @@ level = "newworld_vitaeeterna"
 bots = 30
 # The bot names. Use other names than [swarm], because a swarm run leaves its bots in another
 # place.
-account_prefix = "hunter"
-character_prefix = "Hunter"
+account_prefix = "fighter"
+character_prefix = "Fighter"
 # How many new bots start each second.
 bots_per_second = 10
+# The archetype that each new bot character picks. It gives the starter kit. The pick is made
+# only when the character is made: a bot character made without it keeps no kit, so give the
+# bots new names to get new characters.
+backstory = "Archetype_Soldier"
 # The hunt starts, in metres east and north. While it sees no mob, bot n waits on a ring of 8 m
 # around start number n (counting round the list).
 starts_m = [[11132.5, 7305.9]]
@@ -144,7 +152,8 @@ metrics_urls = ["http://127.0.0.1:9102/metrics"]
 [gather]
 # How many bots run.
 bots = 30
-# The bot names. Use other names than [swarm] and [hunt]: these characters pick an archetype.
+# The bot names. Use other names than [swarm] and [hunt], because their runs leave their bots
+# in other places.
 account_prefix = "gatherer"
 character_prefix = "Gatherer"
 # How many new bots start each second.

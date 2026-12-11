@@ -35,6 +35,7 @@ use super::gathering::CageGather;
 use super::gear::{Gear, HandMove, unix_ns};
 use super::hit_reaction::GRIT_MAX;
 use crate::player_content::PlayerContent;
+use crate::tail_trace::{InputPart, PartClock};
 
 /// Hundredths of a metre in one metre (`MoveSpeed` compares hundredths of a metre a second).
 const CENTI_PER_UNIT: f32 = 100.0;
@@ -164,7 +165,11 @@ impl CageWorld for CageEngine<'_> {
 fn animation_fragment<'c>(content: &'c PlayerContent, record: &InputRecord) -> Option<&'c str> {
     let request = record.bit_8.as_ref()?.interaction()?;
     (request.kind == PLAY_INTERACTION_ANIMATION_KIND)
-        .then(|| content.interaction_animations.fragment_of(request.target_entity))
+        .then(|| {
+            content
+                .interaction_animations
+                .fragment_of(request.target_entity)
+        })
         .flatten()
 }
 
@@ -224,6 +229,7 @@ pub(super) fn step(
     ground: &dyn Ground,
     (now_ms, server_ms): (u64, u64),
 ) -> (Vec<LayerPlay>, HandMove) {
+    let mut parts = PartClock::new();
     let item = player
         .gear
         .as_ref()
@@ -249,13 +255,22 @@ pub(super) fn step(
     } else {
         0.0
     };
+    parts.input(InputPart::ActionFacts);
+    let height_to_ground_m = height_to_ground(player, ground);
+    let controller_fits = ControllerFits::at(ground, player.tracked.position());
+    let traversal = TraversalFacts::ahead(
+        ground,
+        player.tracked.position(),
+        player.tracked.traversal_way(),
+    );
+    parts.input(InputPart::ActionGround);
     let body = BodyFacts {
         // A speed of a few metres a second.
         centi_mps: (right.hypot(forward) * CENTI_PER_UNIT).round() as i32,
         control: player.status_effects.control(&content.status_effects),
         mounted: player.tracked.is_mounted(),
         overburdened: equip_load == EquipLoad::Overburdened,
-        height_to_ground_m: height_to_ground(player, ground),
+        height_to_ground_m,
         swimming: player.tracked.is_swimming(),
         health_share: health.share,
         dead: health.dead,
@@ -298,12 +313,8 @@ pub(super) fn step(
         } else {
             SpellSpawnState::None
         },
-        controller_fits: ControllerFits::at(ground, player.tracked.position()),
-        traversal: TraversalFacts::ahead(
-            ground,
-            player.tracked.position(),
-            player.tracked.traversal_way(),
-        ),
+        controller_fits,
+        traversal,
         interaction_request: player.interaction,
     };
     let gather = health.gather.unwrap_or_default();
@@ -345,12 +356,15 @@ pub(super) fn step(
                 .collect(),
             engine: &engine,
         };
+        parts.input(InputPart::ActionFacts);
         let plays =
             player
                 .slayer
                 .cage_step(runner, &frame, record.slayer_input(), (counter, frame_s));
+        parts.input(InputPart::ActionRunner);
         let markers =
             MoveMarkers::read(|marker| runner.marker(player.slayer.cage_state(), &frame, marker));
+        parts.input(InputPart::ActionMarkers);
         (plays, markers)
     };
     let hand_move = player
@@ -400,6 +414,7 @@ pub(super) fn step(
             ),
         }
     }
+    parts.input(InputPart::ActionEffects);
     (plays, hand_move)
 }
 
@@ -467,12 +482,12 @@ mod tests {
             animation_fragment(&content, &record(PLAY_INTERACTION_ANIMATION_KIND, BED)),
             Some(BED_FRAGMENT)
         );
+        assert_eq!(animation_fragment(&content, &record(LORE_KIND, BED)), None);
         assert_eq!(
-            animation_fragment(&content, &record(LORE_KIND, BED)),
-            None
-        );
-        assert_eq!(
-            animation_fragment(&content, &record(PLAY_INTERACTION_ANIMATION_KIND, OTHER_OBJECT)),
+            animation_fragment(
+                &content,
+                &record(PLAY_INTERACTION_ANIMATION_KIND, OTHER_OBJECT)
+            ),
             None
         );
         assert_eq!(animation_fragment(&content, &InputRecord::default()), None);

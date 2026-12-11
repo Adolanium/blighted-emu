@@ -32,6 +32,9 @@ pub struct SocialConfig {
     pub world_database_password_env: String,
     /// The game install whose paks hold the profanity lists (`dictionary/*/profanity.csv`).
     pub game_dir: PathBuf,
+    /// The pinned client build file: it names the content folder of the territory names
+    /// (`services/territory-names.json`, `content-tool territory-names`).
+    pub client_build_config: PathBuf,
     /// Time between checks of the sim heartbeats; sims beat at this interval.
     pub heartbeat_interval_ms: u64,
     /// Missed sim heartbeats before its players count as offline.

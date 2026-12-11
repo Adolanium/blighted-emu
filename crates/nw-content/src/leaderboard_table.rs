@@ -10,15 +10,16 @@
 //! not in the table, and so is a board that ranks no character, company or group.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::Tables;
 use crate::bundle::english;
 use crate::generated::LeaderboardData;
-use crate::layout::{ContentLayout, LEADERBOARDS, write_atomic};
+use crate::layout::{ContentLayout, LEADERBOARDS};
 use crate::leaderboards::{Rotation, board_name};
+use crate::service_table::{self, ServiceTableError};
 
 /// A world id and a rotation name that fill a template, to check it.
 const PROBE_WORLD: &str = "world";
@@ -104,29 +105,6 @@ pub struct LeaderboardTable {
     pub boards: Vec<TableBoard>,
 }
 
-/// The leaderboard table cannot be read or written.
-#[derive(Debug, thiserror::Error)]
-pub enum LeaderboardTableError {
-    /// The file cannot be read or written.
-    #[error("cannot read or write the leaderboard table {}: {source}", .path.display())]
-    Io {
-        /// The file.
-        path: PathBuf,
-        /// The I/O error.
-        #[source]
-        source: std::io::Error,
-    },
-    /// The file is no leaderboard table.
-    #[error("the leaderboard table {} is not valid: {source}", .path.display())]
-    Json {
-        /// The file.
-        path: PathBuf,
-        /// The JSON error.
-        #[source]
-        source: serde_json::Error,
-    },
-}
-
 /// `text` without UI markup tags, trimmed.
 fn plain_text(text: &str) -> String {
     let mut plain = String::with_capacity(text.len());
@@ -206,34 +184,18 @@ impl LeaderboardTable {
     ///
     /// # Errors
     ///
-    /// Returns [`LeaderboardTableError`] when the file cannot be read or is no leaderboard table.
-    pub fn load(layout: &ContentLayout) -> Result<Self, LeaderboardTableError> {
-        let path = &layout.file(LEADERBOARDS);
-        let bytes = std::fs::read(path).map_err(|source| LeaderboardTableError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        serde_json::from_slice(&bytes).map_err(|source| LeaderboardTableError::Json {
-            path: path.to_path_buf(),
-            source,
-        })
+    /// Returns [`ServiceTableError`] when the file cannot be read or is no leaderboard table.
+    pub fn load(layout: &ContentLayout) -> Result<Self, ServiceTableError> {
+        service_table::load(layout, LEADERBOARDS)
     }
 
     /// Writes the table to `path`, creating parent folders.
     ///
     /// # Errors
     ///
-    /// Returns [`LeaderboardTableError`] when the file cannot be written.
-    pub fn write(&self, path: &Path) -> Result<(), LeaderboardTableError> {
-        let bytes =
-            serde_json::to_vec_pretty(self).map_err(|source| LeaderboardTableError::Json {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        write_atomic(path, &bytes).map_err(|source| LeaderboardTableError::Io {
-            path: path.to_path_buf(),
-            source,
-        })
+    /// Returns [`ServiceTableError`] when the file cannot be written.
+    pub fn write(&self, path: &Path) -> Result<(), ServiceTableError> {
+        service_table::write(self, path)
     }
 }
 
@@ -386,7 +348,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         assert!(matches!(
             LeaderboardTable::load(&ContentLayout::new(dir.path(), BUILD)),
-            Err(LeaderboardTableError::Io { .. })
+            Err(ServiceTableError::Io { .. })
         ));
     }
 }

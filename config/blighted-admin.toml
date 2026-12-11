@@ -68,7 +68,7 @@ bot_account_prefix = "adminbot"
 bot_character_prefix = "Adminbot"
 # The start of the character names of bots that run outside this panel. The panel marks players
 # with these names, and with bot_character_prefix, as bots.
-other_bot_prefixes = ["Swarm", "Mobsb"]
+other_bot_prefixes = ["Swarm", "Mobsb", "Walker", "Fighter"]
 # The most bots the panel may run.
 max_bots = 10000
 # A sim that is silent for heartbeat_interval_ms x heartbeat_misses has stopped. Use the same

@@ -1760,20 +1760,36 @@ pub(crate) fn on_map_near(ground: &dyn Ground, at: Position) -> Position {
         .unwrap_or(at)
 }
 
+/// `at` on the floor of `ground` under it, or at its own height where the level has no floor
+/// there. A level spawn and the route points of its spawner keep the spawner's height, and the
+/// mob's body stands on the floor under it ([`crate::mobs`]' `Mob::land`).
+pub(crate) fn on_floor(ground: &dyn Ground, at: Position) -> Position {
+    Position {
+        z: ground.floor_at(at.x, at.y, at.z).unwrap_or(at.z),
+        ..at
+    }
+}
+
 impl MindState {
-    /// Fits its home and the points of its route to the walk map, once ([`on_map_near`]).
+    /// Puts its home and the points of its route on the floor ([`on_floor`]) and fits them to
+    /// the walk map ([`on_map_near`]), once. The trees' distance checks count the height of a
+    /// point more than their `VerticalThreshold` over the mob: a point at its spawner's height
+    /// far over the floor is never reached. Observed (live 2026-12-10, sim-3): a timber wolf of
+    /// a three point spawner stood 0.39 m from its route point and 3.55 m under it, and its
+    /// `ResetToHome` (Waypoint_Pos over 0.5 m, threshold 2 m) started again every 2.4 s for
+    /// minutes, and a mob in its reset takes no hits (`Mobs::hurt`).
     fn fit_to_map(&mut self, ground: &dyn Ground) {
         if self.fitted {
             return;
         }
         self.fitted = true;
-        self.spawn = on_map_near(ground, self.spawn);
+        self.spawn = on_map_near(ground, on_floor(ground, self.spawn));
         if let Some(walk) = &mut self.route {
             let fitted: Vec<Position> = walk
                 .route
                 .points
                 .iter()
-                .map(|point| on_map_near(ground, *point))
+                .map(|point| on_map_near(ground, on_floor(ground, *point)))
                 .collect();
             if fitted != walk.route.points {
                 walk.route = Arc::new(Route {
@@ -2913,15 +2929,24 @@ impl MindState {
                 *at = stand_after_move(ground, on_floor);
                 self.keep_trail(ai, *at);
                 // A step that the floor turned aside did not take the mob where its steering
-                // arrived: a move to its route's point arrives there only at a closed goal or
-                // where its search finds no step nearer the point, and walks on otherwise (the
-                // way the search found). Without it the rat of the four point spawner at
-                // (8838.90, 1034.53) arrived 0.75 to 0.85 m from its p1, a ledge of the walk
-                // map, and its tree sent it to the point again, for good (real level test
-                // 2026-12-07).
+                // arrived, or near the point where its steering went: a move to its route's
+                // point arrives there only at a closed goal or where its search finds no step
+                // nearer the point, and walks on otherwise (the way the search found). Without
+                // it the rat of the four point spawner at (8838.90, 1034.53) arrived 0.75 to
+                // 0.85 m from its p1, a ledge of the walk map, and its tree sent it to the point
+                // again, for good (real level test 2026-12-07); with the 0.1 m arrival of its
+                // `PatrolMove` its steering came 0.12 to 0.35 m near the point, each step was
+                // turned back 0.75 m out, and it walked in place for good.
+                let steered_near = |goal: Position| {
+                    matches!(outcome, Some(MotionOutcome::Arrived))
+                        || mover.position.horizontal_distance(goal) <= GOAL_REACH_M
+                };
                 match (outcome, goal) {
-                    (Some(MotionOutcome::Arrived), Some(goal))
-                        if motion.to_waypoint && !short_of_point && !straight =>
+                    (_, Some(goal))
+                        if motion.to_waypoint
+                            && !short_of_point
+                            && !straight
+                            && steered_near(goal) =>
                     {
                         short_of_point = at_closed_goal(*at)
                             || (self.plan_way(ai, around, *at, goal)
@@ -2971,6 +2996,25 @@ impl MindState {
         self.speed_mps = mover.speed_mps;
         match outcome {
             Some(outcome) => {
+                if let MotionKind::To(goal) = motion.kind
+                    && at.horizontal_distance(goal) > motion.steering.arrival_m
+                {
+                    tracing::debug!(
+                        mob = around.entity,
+                        ?outcome,
+                        short_of_point,
+                        to_waypoint = motion.to_waypoint,
+                        off_map,
+                        narrow,
+                        from_goal_m = at.horizontal_distance(goal),
+                        goal_rise_m = goal.z - at.z,
+                        arrival_m = motion.steering.arrival_m,
+                        x = at.x,
+                        y = at.y,
+                        z = at.z,
+                        "mob move ended short of its goal"
+                    );
+                }
                 if outcome == MotionOutcome::Arrived {
                     for window in &mut self.windows {
                         if window.at_ms == ON_CONTACT_MS {
@@ -4112,7 +4156,13 @@ impl TreeMind {
             .map_or(0.0, |value| value as f32)
     }
 
-    /// The steering of a navigation config of the archetype, or of the node's own fields.
+    /// The steering of a navigation config of the archetype, or of the node's own fields. The
+    /// node's own `ArrivalThreshold` is its arrival also under a config: under one config the
+    /// trees set it per node, from 0.1 to 8 m (`MoveToTarget` 2, 2.5, 4, 6 and 8 m with the
+    /// `RunToTarget` config). With the config's 0.5 m a ghost 0.51 m from its route point
+    /// reached every `ResetToHome` pick (up to 0.5 m from the point toward it) at once, never
+    /// moved, and its reset started again for good (live 2026-12-10, 18 resets at one spot); the
+    /// node's 0.2 m walks it in.
     fn steering(
         &self,
         ai: &MobAi,
@@ -4121,6 +4171,23 @@ impl TreeMind {
         view: &View<'_>,
     ) -> Steering {
         let scale = self.state.scale;
+        let resolved = |param: &Param| {
+            self.brain
+                .resolve(&ai.runtime, view, param)
+                .and_then(Value::as_number)
+                // Node fields of metres and seconds.
+                .map(|value| value as f32)
+        };
+        let number = |param: &Param| resolved(param).unwrap_or(0.0);
+        let own = match &ai.data().node(node).kind {
+            NodeKind::Navigation(nav) => Some((&nav.motion, &nav.turn_rate)),
+            // Inferred: `DirectionChangeRateDegs` (360 on every strafe node) is the turn rate of a
+            // strafe without a config; its facing converges by `FacingConvergenceRate`, a time
+            // in seconds ([`StrafeFacing`]).
+            NodeKind::Strafe(strafe) => Some((&strafe.motion, &strafe.direction_change_rate)),
+            _ => None,
+        };
+        let own_arrival_m = own.and_then(|(motion, _)| resolved(&motion.arrival_threshold));
         if let Some(config) = config {
             let run = Some(config.kind) == ai.names.run_config;
             return Steering {
@@ -4133,23 +4200,11 @@ impl TreeMind {
                 acceleration_mps2: config.linear_acceleration * scale,
                 deceleration_mps2: config.linear_deceleration * scale,
                 turn_rate_deg_s: config.turn_rate_deg,
-                arrival_m: config.arrival_threshold,
+                arrival_m: own_arrival_m.unwrap_or(config.arrival_threshold),
             };
         }
-        let number = |param: &Param| {
-            self.brain
-                .resolve(&ai.runtime, view, param)
-                .and_then(Value::as_number)
-                // Node fields of metres and seconds.
-                .map_or(0.0, |value| value as f32)
-        };
-        let (motion, turn_rate) = match &ai.data().node(node).kind {
-            NodeKind::Navigation(nav) => (&nav.motion, &nav.turn_rate),
-            // Inferred: `DirectionChangeRateDegs` (360 on every strafe node) is the turn rate of a
-            // strafe without a config; its facing converges by `FacingConvergenceRate`, a time
-            // in seconds ([`StrafeFacing`]).
-            NodeKind::Strafe(strafe) => (&strafe.motion, &strafe.direction_change_rate),
-            _ => return STANDING,
+        let Some((motion, turn_rate)) = own else {
+            return STANDING;
         };
         Steering {
             max_speed_mps: number(&motion.max_speed) * scale,
@@ -4157,7 +4212,7 @@ impl TreeMind {
             acceleration_mps2: number(&motion.linear_acceleration) * scale,
             deceleration_mps2: number(&motion.linear_deceleration) * scale,
             turn_rate_deg_s: number(turn_rate),
-            arrival_m: number(&motion.arrival_threshold),
+            arrival_m: own_arrival_m.unwrap_or(0.0),
         }
     }
 
@@ -4373,7 +4428,7 @@ impl TreeMind {
                     node,
                 } => {
                     self.status_effect(ai, effect, apply, thought);
-                    self.log_reset(ai, effect, apply, node, at, now_ms);
+                    self.log_reset(ai, others.entity, (effect, apply), node, at, now_ms);
                 }
                 Command::LockTarget(locked) => self.state.locked = locked,
                 Command::ManualTarget(point) => self.state.manual = point.map(position_of),
@@ -4521,13 +4576,14 @@ impl TreeMind {
         }
     }
 
-    /// Logs the start of a leash reset by tree node `node` (the live check of the leash): what
-    /// the tree's leash conditions read then.
+    /// Logs the start of a leash reset of mob `entity` by tree node `node` (the live check of the
+    /// leash): what the tree's leash conditions read then. `tree_waypoint` is the
+    /// `Waypoint_Pos` the tree reads: the point, or where the mob's move to it ended short.
     fn log_reset(
         &self,
         ai: &MobAi,
-        effect: NameId,
-        apply: bool,
+        entity: u64,
+        (effect, apply): (NameId, bool),
         node: NodeId,
         at: Position,
         now_ms: u64,
@@ -4536,12 +4592,16 @@ impl TreeMind {
             return;
         }
         let state = &self.state;
+        let tree_waypoint = state.route.as_ref().and_then(RouteWalk::waypoint_pos);
         tracing::debug!(
+            mob = entity,
             archetype = state.archetype,
             node,
             since_reachable_ms = ?state.reachable_ms.map(|at_ms| now_ms.saturating_sub(at_ms)),
             from_spawn_m = at.horizontal_distance(state.spawn),
             from_waypoint_m = ?state.route.as_ref().and_then(RouteWalk::point).map(|point| at.horizontal_distance(point)),
+            from_tree_waypoint_m = ?tree_waypoint.map(|point| at.horizontal_distance(point)),
+            tree_waypoint_rise_m = ?tree_waypoint.map(|point| point.z - at.z),
             target_at = ?state.target_at,
             x = at.x,
             y = at.y,

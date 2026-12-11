@@ -173,6 +173,9 @@ pub struct CombatSettings {
     pub asset_sub_id: u32,
     /// Times a mob type's `LootDropChance` ([`crate::config::CombatConfig::loot_drop_multiplier`]).
     pub loot_drop_multiplier: f64,
+    /// The block of entity numbers of the mobs this sim makes beside its level spawns
+    /// ([`crate::config::SimConfig::mob_id_block`]).
+    pub mob_id_block: u16,
 }
 
 /// Hand-made combat rows for tests (feature `test-util`).

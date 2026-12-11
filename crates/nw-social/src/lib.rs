@@ -17,6 +17,7 @@ pub mod privacy;
 pub mod profanity;
 mod raids;
 mod reports;
+mod territory_news;
 pub mod throttle;
 mod town_projects;
 mod treasury;
@@ -31,5 +32,6 @@ pub use companies::{
 pub use effects::{Effect, StoreOp, TreasuryOutcome};
 pub use profanity::ProfanityFilter;
 pub use reports::{CHAT_LINES_KEPT, PendingReport};
+pub use territory_news::{RaceLine, RaceNews};
 pub use voice::VoiceService;
 pub use world::{Loaded, SocialRules, SocialWorld};

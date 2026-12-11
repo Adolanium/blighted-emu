@@ -18,7 +18,6 @@ use content_tool::ai_trace::{
 use content_tool::breach_tiers::build_breach_tiers;
 use content_tool::build::run_build;
 use content_tool::camp_slices::build_camp_slices;
-use content_tool::interaction_animations::build_interaction_animations;
 use content_tool::capture::CaptureReport;
 use content_tool::catacomb_tiles::build_catacomb_tiles;
 use content_tool::catacombs::{
@@ -39,6 +38,7 @@ use content_tool::dungeon_scripts::{DungeonScriptsReport, build_dungeon_scripts}
 use content_tool::effect_areas::{EffectAreasReport, build_effect_areas};
 use content_tool::error::ToolError;
 use content_tool::ftue_entities::{FtueScan, Timeline, read_ledger, write_table};
+use content_tool::interaction_animations::build_interaction_animations;
 use content_tool::leaderboards::write_leaderboard_table;
 use content_tool::level_doors::{LevelDoorsReport, build_level_doors};
 use content_tool::map_tiles::{MapTilesReport, YIndex, run_map_tiles};
@@ -62,6 +62,8 @@ use content_tool::slayer_recipes::{SlayerRecipesReport, build_recipes, recipes_t
 use content_tool::source::GameSource;
 use content_tool::store::write_store_table;
 use content_tool::structure_boxes::build_structure_boxes;
+use content_tool::table_check::{Severity, check_tables};
+use content_tool::territory_names::write_territory_names;
 use content_tool::water::build_level_water;
 use content_tool::world::{LevelReport, UnmatchedIds, run_world, world_totals};
 use nw_capture::{CLIENT_TO_SERVER, CaptureError, SERVER_TO_CLIENT, TypeNames};
@@ -72,14 +74,13 @@ use nw_content::combat::{CombatData, CombatRows};
 use nw_content::creature_animations::write_rows;
 use nw_content::layout::{
     ABILITY_INSTANCES, AI_DATA, BREACH_TIERS, CAMP_SLICES, CATACOMB_LEVEL, CATACOMB_TILES,
-    INTERACTION_ANIMATIONS,
     CLAIM_PLOTS, COLLISION, COLLISION_LEVELS, CONTENT_DIR_ENV, CREATURE_ANIMATIONS, ContentLayout,
     DEFAULT_CONTENT_DIR, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS, FTUE_ENTITIES, FileRef,
-    LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS, LevelFile, MOB_PREFABS, MUSIC_CHARTS,
-    OPEN_WORLD_LEVEL, PLAYER_ABILITIES, PLAYER_ATTACKS, PLAYER_CAGE, PLAYER_SLAYER, QUEST_VOLUMES,
-    QUEST_VOLUMES_LEVELS, QUICK_COURSES, RETAIL_BUNDLE, RETAIL_WORLD, ROADS, ROADS_LEVELS,
-    SEASONAL_SPAWNS, SLAYER_RECIPES, STEPS, STORE, STRUCTURE_BOXES, Step, StepLevels, StepSpec,
-    WATER, WATER_LEVELS, write_atomic,
+    INTERACTION_ANIMATIONS, LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS, LevelFile, MOB_PREFABS,
+    MUSIC_CHARTS, OPEN_WORLD_LEVEL, PLAYER_ABILITIES, PLAYER_ATTACKS, PLAYER_CAGE, PLAYER_SLAYER,
+    QUEST_VOLUMES, QUEST_VOLUMES_LEVELS, QUICK_COURSES, RETAIL_BUNDLE, RETAIL_WORLD, ROADS,
+    ROADS_LEVELS, SEASONAL_SPAWNS, SLAYER_RECIPES, STEPS, STORE, STRUCTURE_BOXES, Step, StepLevels,
+    StepSpec, TERRITORY_NAMES, WATER, WATER_LEVELS, write_atomic,
 };
 use nw_content::manifest::{record, record_made_from};
 use nw_content::mob_prefabs::MobPrefabs;
@@ -241,6 +242,13 @@ enum Command {
         /// The `ledger.bin` file.
         ledger: PathBuf,
     },
+    /// Prints the level entity traffic of a capture ledger (cards, places, deaths, states of
+    /// entities that are no mob, objectives, messages) as TSV lines, to put a retail dungeon run
+    /// beside the server's dungeon script. Reads no content file.
+    DungeonTrace {
+        /// The `ledger.bin` file.
+        ledger: PathBuf,
+    },
     /// Builds the creature animation table from the game paks, for the creatures of the mob
     /// prefab table.
     CreatureAnimations,
@@ -358,6 +366,17 @@ enum Command {
     /// its English name and group, from the merged content bundle, for `status-reporter`. Needs
     /// no game install.
     Leaderboards,
+    /// Writes the territory names (`services/territory-names.json`): the name key of every
+    /// territory, from the merged content bundle, for the social service. Needs no game install.
+    TerritoryNames,
+    /// Checks every JSON table of the content folder: JSON, loaders, unique ids, links,
+    /// positions, manifest sizes and, with --pack, the pack rows. Prints a report and fails when
+    /// it found an error. Writes nothing.
+    CheckTables {
+        /// A realm pack zip: each of its rows must still be in the folder's tables.
+        #[arg(long)]
+        pack: Option<PathBuf>,
+    },
     /// Makes or installs the realm data pack: the capture-made tables, scrubbed of player data
     /// (README, "Content data").
     RealmPack {
@@ -387,6 +406,8 @@ impl Command {
                 | Self::CaptureCheck { .. }
                 | Self::MapTiles { .. }
                 | Self::MobPrefabsLedger { .. }
+                | Self::CheckTables { .. }
+                | Self::DungeonTrace { .. }
         )
     }
 }
@@ -850,6 +871,15 @@ fn run_step(
             println!("{}: {} leaderboards", report.path.display(), report.boards);
             vec![FileRef::build(LEADERBOARDS)]
         }
+        Step::TerritoryNames => {
+            let report = write_territory_names(layout)?;
+            println!(
+                "{}: {} territories",
+                report.path.display(),
+                report.territories
+            );
+            vec![FileRef::build(TERRITORY_NAMES)]
+        }
         Step::CreatureAnimations => {
             let out = layout.file(CREATURE_ANIMATIONS);
             let tables = ContentBundle::load(layout)?.tables;
@@ -939,7 +969,8 @@ fn run_design_step(
 fn run(cli: Cli) -> Result<(), ToolError> {
     let client_build = load_client_build(&cli.client_build_config)?;
     // A command that reads no content file does not read the manifest either, so a bad one
-    // stops only the commands that need it.
+    // stops only the commands that need it. `check-tables` reads the manifest itself and reports
+    // a bad one.
     let layout = if cli.command.reads_content() {
         ContentLayout::open(&cli.content_dir, &client_build)?
     } else {
@@ -1002,6 +1033,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::QuickCourses => with_build_levels(Step::QuickCourses)?,
         Command::Store => with_build_levels(Step::Store)?,
         Command::Leaderboards => with_build_levels(Step::Leaderboards)?,
+        Command::TerritoryNames => with_build_levels(Step::TerritoryNames)?,
         Command::CaptureCheck { ledgers, names } => {
             let names = match names {
                 Some(names) => TypeNames::load(
@@ -1060,6 +1092,11 @@ fn run(cli: Cli) -> Result<(), ToolError> {
             record(&layout, &[FileRef::build(FTUE_ENTITIES)], MADE_BY)?;
             print_ftue_entities(&scan, &out);
         }
+        Command::DungeonTrace { ledger } => {
+            for line in content_tool::dungeon_trace::dungeon_trace(&read_ledger(&ledger)?) {
+                println!("{line}");
+            }
+        }
         Command::AiTrace { ledger, out } => {
             let creatures = read_creatures(&layout.file(CREATURE_ANIMATIONS))?;
             let trace = trace_ledger(&read_ledger(&ledger)?, &creatures);
@@ -1087,6 +1124,16 @@ fn run(cli: Cli) -> Result<(), ToolError> {
             println!("{}: {} breach places", path.display(), tiers.tiers.len());
         }
         Command::RealmPack { action } => run_realm_pack(action, &layout)?,
+        Command::CheckTables { pack } => {
+            let report = check_tables(&layout, pack.as_deref());
+            for line in report.lines() {
+                println!("{line}");
+            }
+            let errors = report.count(Severity::Error);
+            if errors > 0 {
+                return Err(ToolError::TableCheck { errors });
+            }
+        }
         Command::MobPrefabsLedger { ledger, entry } => {
             let tally = scan_ledger(
                 &LedgerSource {

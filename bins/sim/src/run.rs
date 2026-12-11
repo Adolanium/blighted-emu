@@ -121,6 +121,9 @@ pub enum RunError {
     /// The loop failed.
     #[error(transparent)]
     Serve(#[from] ServeError),
+    /// The kept thread pool of the tick could not start.
+    #[error("tick thread pool: {0}")]
+    TickPool(#[source] rayon::ThreadPoolBuildError),
     /// The Prometheus listener could not start.
     #[error("metrics listener failed: {0}")]
     Metrics(String),
@@ -143,6 +146,7 @@ pub fn serve(config_path: &Path) -> Result<(), RunError> {
         global: secret(&config.global_database_password_env)?,
     };
     let _log_flush = init_logging(&config.log_filter)?;
+    crate::tick_pool::start(config.tick_threads()).map_err(RunError::TickPool)?;
     let level = load_level(&config, &nw_content::layout::content_dir())?;
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1055,6 +1059,7 @@ async fn serve_async(
         content: level.content,
         snapshot_interval: (config.admin.snapshot_interval_ms != 0)
             .then(|| std::time::Duration::from_millis(config.admin.snapshot_interval_ms)),
+        tail_trace: config.tail_trace.clone(),
     };
     let shutdown = async {
         // A failed signal handler means sim runs until killed.

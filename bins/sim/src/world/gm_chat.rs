@@ -90,7 +90,7 @@ struct Verb {
 }
 
 /// Every command, in the order of `!help`.
-const VERBS: [Verb; 37] = [
+const VERBS: [Verb; 38] = [
     Verb {
         name: "help",
         usage: "!help",
@@ -502,6 +502,11 @@ const VERBS: [Verb; 37] = [
         },
     },
     Verb {
+        name: "stats",
+        usage: super::live_stats::USAGE,
+        read: |words| super::live_stats::read(words).map(Command::Stats),
+    },
+    Verb {
         name: "schedule",
         usage: "!schedule <schedule id> <hours>",
         read: |words| match words {
@@ -623,6 +628,7 @@ enum Command {
         schedule: String,
         hours: u64,
     },
+    Stats(super::live_stats::StatsCommand),
 }
 
 /// A command that changes one player: an admin action of that player.
@@ -1286,6 +1292,7 @@ impl SimWorld {
             Command::Schedule { schedule, hours } => {
                 vec![self.open_schedule(&schedule, hours, self.unix_now_ms())]
             }
+            Command::Stats(command) => self.stats_command(sender, command, now_ms),
             Command::Time {
                 set: Some((hour, minute)),
             } => {
@@ -1454,7 +1461,7 @@ pub(super) mod tests {
         .expect("line")
     }
 
-    fn chat(world: &mut SimWorld, number: u64, line: &str) -> Option<GmChat> {
+    pub(in crate::world) fn chat(world: &mut SimWorld, number: u64, line: &str) -> Option<GmChat> {
         world.gm_chat(
             &connection(number),
             SEND_CHAT_MESSAGE_TYPE_INDEX,

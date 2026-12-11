@@ -31,8 +31,8 @@ use nw_content::recipe_cooldowns::{CooldownCount, RecipeCooldownCounts};
 use nw_formats::mannequin_motion::Traversal;
 use nw_messages::client_input::{
     CRAFTING_STATION_KIND, GATHER_KIND, LOOT_KIND, LORE_KIND, PLAY_CINEMATIC_VIDEO_KIND,
-    PLAY_INTERACTION_ANIMATION_KIND, REVIVE_PLAYER_KIND, TALK_KIND, TOWN_BOARD_KIND,
-    TRIGGER_KIND, WAR_BOARD_KIND, WATER_GATHER_KIND,
+    PLAY_INTERACTION_ANIMATION_KIND, REVIVE_PLAYER_KIND, TALK_KIND, TOWN_BOARD_KIND, TRIGGER_KIND,
+    WAR_BOARD_KIND, WATER_GATHER_KIND,
 };
 use nw_messages::entity_ids::IdHolder;
 use nw_messages::items::{FIRST_VERSION, FullList};
@@ -125,6 +125,7 @@ mod level_boards;
 mod level_doors;
 mod level_flow;
 mod linked_bosses;
+mod live_stats;
 pub mod locked_doors;
 mod loot_bag;
 mod members;
@@ -248,6 +249,9 @@ use crate::player_content::{
     MobLooks, PlayerContent, QuestDef, QuestObjects, TUTORIAL_OBJECTIVE, TUTORIAL_SWORD,
 };
 use crate::stats::StatEvent;
+use crate::tail_trace::{
+    BundleEntity, BundlePart, EntityClock, InputPart, JoinSite, PartClock, PlayGroup, input_part,
+};
 use nw_content::creature_animations::CreatureAnimations;
 use nw_content::ftue_entities::{self, FACET_LEN, FtueLevel};
 use nw_content::mob_prefabs::{ASSET_ID_LEN, PrefabPlace};
@@ -644,9 +648,11 @@ pub struct WorldSettings {
     pub start_beach: Option<StartBeach>,
 }
 
-/// Fewest players for which the bundle step uses more than one thread; below that, starting
-/// threads costs more than it saves.
-pub const MIN_PLAYERS_PER_THREAD: usize = 64;
+/// Players for each thread of the bundle step: one more thread for every this many players, at
+/// most `tick_threads`. It caps no players. Observed (250-bot runs of 2026-12-10): a player's
+/// bundle took about 76 us of thread time at 55 players in sight, and starting the tick threads
+/// 12 to 25 us a tick.
+pub const PLAYERS_PER_BUNDLE_THREAD: usize = 8;
 
 /// What one input message of a player did ([`SimWorld::client_input`]).
 #[derive(Debug)]
@@ -1578,6 +1584,8 @@ pub struct SimWorld {
     /// The flag scores of the players and the world audit rows not written yet
     /// ([`SimWorld::take_audit_rows`]).
     anti_cheat: anti_cheat::AntiCheat,
+    /// The tick ring and the watchers of `!stats`.
+    live_stats: live_stats::LiveStats,
     /// The trading post calls, deliveries and player trades of this sim's players.
     economy: economy::Economy,
     /// The status effects of the mobs that have any, by entity number.
@@ -1732,6 +1740,9 @@ impl SimWorld {
         level_doors::add_to(&mut stations, &content.level_doors);
         let mut mobs = Mobs::new(Arc::clone(&combat.spawns), &combat);
         mobs.set_structure_boxes(&content.structure_boxes);
+        mobs.set_bodies(Arc::new(
+            content.mob_looks.bodies(&content.creature_animations),
+        ));
         level_boards::add_to(&mut stations, &content.war_boards, &content.town_boards);
         // Only an instance sim names the levels of the game modes.
         let (instance_levels, war_levels) = if settings.instance_role {
@@ -1815,6 +1826,7 @@ impl SimWorld {
             scripted_swings: Vec::new(),
             stat_events: Vec::new(),
             anti_cheat: anti_cheat::AntiCheat::default(),
+            live_stats: live_stats::LiveStats::default(),
             economy: economy::Economy::default(),
             mob_effects: HashMap::new(),
             server_ms: 0,
@@ -2437,14 +2449,19 @@ impl SimWorld {
         input: &ClientInputMsg,
         now_ms: u64,
     ) -> InputOutcome {
+        let mut parts = PartClock::new();
         let filled = input.filled_records();
         let records = filled.as_slice();
         // The records of the input read its interaction request as they run the lists.
         let request = input.interaction();
         let ended = self.ask_interaction(connection, request.as_ref().map(|request| request.kind));
+        parts.input(InputPart::Interaction);
         self.travel_input(connection, records);
+        parts.input(InputPart::Travel);
         self.mount_input(connection, records, now_ms);
+        parts.input(InputPart::Mount);
         let moved = self.move_from_input(connection, records, now_ms);
+        parts.input(InputPart::Move);
         match request {
             Some(request) => {
                 self.note_summoning_choice(connection, input.interaction_action());
@@ -2453,16 +2470,20 @@ impl SimWorld {
             None if ended => self.interaction_over(connection, now_ms),
             None => {}
         }
+        parts.input(InputPart::Interaction);
         self.swing_at_quest_objects(connection, records, now_ms);
+        parts.input(InputPart::QuestSwings);
         // With the fishing pole out the attack key casts and reels, and while performing it
         // plays notes: no swing.
         self.fishing_input(connection, records, now_ms);
+        parts.input(InputPart::Fishing);
         let attacks =
             if self.fishing_holds_attack(connection) || self.music_holds_attack(connection) {
                 Vec::new()
             } else {
                 self.attack_input(connection, records, now_ms)
             };
+        parts.input(InputPart::Attack);
         InputOutcome { moved, attacks }
     }
 
@@ -2488,7 +2509,9 @@ impl SimWorld {
         let server_at = self.world.get::<Body>(entity)?.motion.position();
         let views = crate::camera::record_views(records);
         let combat = Arc::clone(&self.combat.data);
+        let bodies_started = Instant::now();
         let characters = self.character_bodies_near(server_at);
+        input_part(InputPart::Bodies, bodies_started);
         // The player script runner's world facts ([`cage::step`]).
         let war = self.war_kind_of(entity);
         // A field borrow: the facts hold the open gather while the player is changed below.
@@ -2679,6 +2702,7 @@ impl SimWorld {
             // record ([`Gear::take_hands`]). Retail (1,221 ledgers): the own state of the key's
             // record showed the new weapon for 967 of 1,274 first weapon keys, 837 of 1,276
             // second weapon keys and 328 of 508 swap weapon keys pressed out of a hit reaction.
+            let actions_started = Instant::now();
             let (plays, hand_move) = cage::step(
                 &self.cage_runner,
                 (&combat, &self.content),
@@ -2692,6 +2716,8 @@ impl SimWorld {
                 level,
                 (now_ms, self.server_ms),
             );
+            input_part(InputPart::MoveActions, actions_started);
+            let checks_started = Instant::now();
             if hand_move != HandMove::Kept {
                 weapon = player
                     .gear
@@ -2781,11 +2807,15 @@ impl SimWorld {
                 effect_no_sprint || player.abilities.strafes() || force_walk || ability_aims;
             player.tracked.set_no_sprint(no_sprint);
             player.tracked.set_force_walk(force_walk);
+            input_part(InputPart::MoveChecks, checks_started);
+            let body_started = Instant::now();
             let stepped = (!held).then(|| {
+                crate::tail_trace::input_record();
                 player
                     .tracked
                     .record(input, &ground, self.settings.ocean_level_m)
             });
+            input_part(InputPart::MoveBody, body_started);
             let Some(tracked) = stepped else {
                 // The inventory camera swings round to the front of the body: its view is not
                 // the player's look. Its look in the next own state turned the player at once,
@@ -2905,12 +2935,14 @@ impl SimWorld {
         {
             vitals.set_lock_target(Some(target));
         }
+        let place_started = Instant::now();
         let result = self.move_to(connection, next, now_ms);
         if let Some(footing) = self.footing_of(entity)
             && let Some(mut player) = self.world.get_mut::<Player>(entity)
         {
             player.footing = footing;
         }
+        input_part(InputPart::MovePlace, place_started);
         Some((result, next))
     }
 
@@ -3297,11 +3329,15 @@ impl SimWorld {
     /// Every awake mob of this sim and every mob ghost: entity number, position and state. An
     /// asleep mob has no player within its wake radius, so it is in no player's view or reach.
     pub(super) fn mob_states(&self) -> impl Iterator<Item = (u64, Position, MobGhost)> + '_ {
+        self.ghost_mob_states().chain(self.mobs.awake_states())
+    }
+
+    /// The mob ghosts of the other sims: entity number, position and state.
+    fn ghost_mob_states(&self) -> impl Iterator<Item = (u64, Position, MobGhost)> + '_ {
         self.ghosts
             .values()
             .flat_map(|ghosts| &ghosts.entities)
             .filter_map(|ghost| ghost.mob.map(|state| (ghost.entity, ghost.position, state)))
-            .chain(self.mobs.awake_states())
     }
 
     /// What the cell tables did to the mobs since the last call.
@@ -3404,26 +3440,33 @@ impl SimWorld {
         mob_hits.extend(self.tick_gimmick_spawns(now_ms));
         let mob_seconds = mobs_started.elapsed().as_secs_f64();
         let gameplay_started = Instant::now();
+        let mut groups = PartClock::new();
         let places: Vec<(u64, Position)> =
             self.mob_states().map(|(mob, at, _)| (mob, at)).collect();
         self.mob_trails.record(now_ms, places.into_iter());
+        groups.play(PlayGroup::Trails);
         let mut player_attacks = self.player_swings_due(now_ms);
+        groups.play(PlayGroup::Swings);
         self.tick_tutorials(now_ms);
         self.tick_quests(now_ms);
         self.detect_quest_objects(now_ms);
         self.tick_events(now_ms);
+        groups.play(PlayGroup::Quests);
         self.tick_boss_fights(now_ms);
         self.tick_linked_bosses(now_ms);
         self.tick_boss_phases();
+        groups.play(PlayGroup::Bosses);
         self.tick_dungeon_script(now_ms);
         self.solve_puzzles_due(now_ms);
         self.tick_scripts(now_ms);
+        groups.play(PlayGroup::Dungeon);
         self.drink_due(now_ms, server_time);
         self.tick_item_effects(server_time);
         self.tick_stamina(now_ms);
         self.server_ms = server_time;
         self.hold_jailed(now_ms);
         self.tick_day_phase();
+        groups.play(PlayGroup::Effects);
         self.tick_pvp_flags(now_ms);
         self.tick_duels();
         self.tick_arena();
@@ -3438,6 +3481,7 @@ impl SimWorld {
         self.tick_invasion();
         player_attacks.extend(self.tick_turrets(now_ms));
         self.tick_queue();
+        groups.play(PlayGroup::Modes);
         self.tick_afk(now_ms);
         self.tick_max_health();
         self.tick_status_effects(now_ms);
@@ -3447,6 +3491,7 @@ impl SimWorld {
         self.tick_quick_courses(now_ms);
         self.tick_hands(now_ms, server_time);
         self.tick_pushes(now_ms);
+        groups.play(PlayGroup::Players);
         self.gathers_due(now_ms);
         self.bury_corpses(now_ms);
         self.bags.tick(now_ms);
@@ -3454,12 +3499,15 @@ impl SimWorld {
         self.crafts_due(now_ms);
         self.tick_fishing(now_ms);
         self.tick_music(now_ms);
+        groups.play(PlayGroup::Gathering);
         player_attacks.extend(self.tick_abilities(now_ms));
         mob_hits.extend(self.take_spell_area_mob_hits());
+        groups.play(PlayGroup::Abilities);
         self.tick_meta_achievements();
         self.tick_seasons();
         self.tick_travel(now_ms);
         self.tick_phasing();
+        groups.play(PlayGroup::Misc);
         let gameplay_seconds = gameplay_started.elapsed().as_secs_f64();
         let bundles_started = Instant::now();
         let mut messages = self.take_messages();
@@ -5790,30 +5838,10 @@ impl SimWorld {
         let threads = self
             .settings
             .tick_threads
-            .min(players.len() / MIN_PLAYERS_PER_THREAD)
+            .min(players.len() / PLAYERS_PER_BUNDLE_THREAD)
             .max(1);
-        if threads == 1 {
-            let bundled = near.bundles_of(&mut players).map(|bundled| Bundled {
-                cards_seconds,
-                ..bundled
-            });
-            self.tick_replicas = near.replicas;
-            return bundled;
-        }
-        let chunk = players.len().div_ceil(threads);
-        let parts: Vec<Result<Bundled, MessageError>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = players
-                .chunks_mut(chunk)
-                .map(|part| scope.spawn(|| near.bundles_of(part)))
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                })
-                .collect()
+        let parts = crate::tick_pool::map_parts(&mut players, threads, JoinSite::Bundles, |part| {
+            near.bundles_of(part)
         });
         let mut bundled = Bundled {
             cards_seconds,
@@ -6516,6 +6544,7 @@ impl Neighbourhood<'_> {
             if player.frozen {
                 continue;
             }
+            let mut parts = PartClock::new();
             let own = player.number;
             let own_position = body.motion.position();
             let viewer = self.replicas.get(&own);
@@ -6530,6 +6559,7 @@ impl Neighbourhood<'_> {
                     (number, position, pinned)
                 });
             let seen = player.interest.update(own_position, others);
+            parts.bundle(BundlePart::Interest);
             // Until the client has spawned, other entities share the offline cache with the
             // own player (local-player-check note). After the time-sync they still wait
             // [`OTHER_ENTITY_SETTLE_MS`] so the first InGame bundle is only the own group
@@ -6619,6 +6649,7 @@ impl Neighbourhood<'_> {
             let step = player.bundled_ticks;
             let shown_players: HashSet<u64> =
                 player.remote_plan.pick(step, &remote).into_iter().collect();
+            parts.bundle(BundlePart::Numbers);
             // Until its client spawned the player, the client keeps the own states in its
             // offline portrayal cache and merges every later record of the slot into the cached
             // one; such a merge crashes it (player-component note, crashes 2 and 3). So until
@@ -7095,6 +7126,7 @@ impl Neighbourhood<'_> {
                     envelopes: vec![level_info.envelope()?],
                 });
             }
+            parts.bundle(BundlePart::Own);
             let statics_ids = player.flow.phase_id().map(|phase_id| {
                 let player_gde_ref = raw_id_of_entity(own);
                 let mut player_facet = [0; FACET_LEN];
@@ -7106,9 +7138,11 @@ impl Neighbourhood<'_> {
                     phase_id,
                 }
             });
+            let mut kinds = EntityClock::new();
             for number in numbers {
                 if (music::PERFORMANCE_ENTITY_BASE..crafting::STATION_ENTITY_BASE).contains(&number)
                 {
+                    kinds.at(BundleEntity::Performances);
                     if let Some(slot) = player.slots.slot(number) {
                         let player = &mut **player;
                         groups.extend(self.performances.group(
@@ -7124,6 +7158,7 @@ impl Neighbourhood<'_> {
                 if (social_states::GROUP_ENTITY_BASE..music::PERFORMANCE_ENTITY_BASE)
                     .contains(&number)
                 {
+                    kinds.at(BundleEntity::Social);
                     let player = &mut **player;
                     if let Some(slot) = player.slots.slot(number) {
                         groups.extend(player.social.entity_group(number, slot));
@@ -7131,6 +7166,7 @@ impl Neighbourhood<'_> {
                     continue;
                 }
                 if (crafting::STATION_ENTITY_BASE..loot_bag::BAG_ENTITY_BASE).contains(&number) {
+                    kinds.at(BundleEntity::Stations);
                     let Some(slot) = player.slots.slot(number) else {
                         continue;
                     };
@@ -7160,6 +7196,7 @@ impl Neighbourhood<'_> {
                     continue;
                 }
                 if (loot_bag::BAG_ENTITY_BASE..GATHERABLE_ENTITY_BASE).contains(&number) {
+                    kinds.at(BundleEntity::Bags);
                     if let Some(slot) = player.slots.slot(number) {
                         let player = &mut **player;
                         groups.extend(self.bags.group(number, slot, &mut player.bag_versions));
@@ -7167,6 +7204,7 @@ impl Neighbourhood<'_> {
                     continue;
                 }
                 if (GATHERABLE_ENTITY_BASE..STATIC_ENTITY_BASE).contains(&number) {
+                    kinds.at(BundleEntity::Nodes);
                     if let Some(slot) = player.slots.slot(number) {
                         let player = &mut **player;
                         groups.extend(self.nodes.group(number, slot, &mut player.node_versions));
@@ -7174,6 +7212,7 @@ impl Neighbourhood<'_> {
                     continue;
                 }
                 if number >= locked_doors::LOCKED_DOOR_ENTITY_BASE {
+                    kinds.at(BundleEntity::Doors);
                     groups.extend(
                         player
                             .slots
@@ -7183,6 +7222,7 @@ impl Neighbourhood<'_> {
                     continue;
                 }
                 if number >= governance::DESK_ENTITY_BASE {
+                    kinds.at(BundleEntity::Desks);
                     if let Some(slot) = player.slots.slot(number) {
                         groups.extend(player.desk.group(
                             number,
@@ -7195,6 +7235,7 @@ impl Neighbourhood<'_> {
                     continue;
                 }
                 if number >= encounter_roots::ENCOUNTER_OBJECT_ENTITY_BASE {
+                    kinds.at(BundleEntity::EncounterObjects);
                     if let Some(slot) = player.slots.slot(number) {
                         let player = &mut **player;
                         groups.extend(self.encounter_objects.group(
@@ -7206,6 +7247,7 @@ impl Neighbourhood<'_> {
                     continue;
                 }
                 if number >= encounter_roots::ENCOUNTER_ROOT_ENTITY_BASE {
+                    kinds.at(BundleEntity::EncounterRoots);
                     if let Some(slot) = player.slots.slot(number) {
                         let player = &mut **player;
                         groups.extend(self.encounter_roots.group(
@@ -7217,6 +7259,7 @@ impl Neighbourhood<'_> {
                     continue;
                 }
                 if number >= quest_objects::QUEST_OBJECT_ENTITY_BASE {
+                    kinds.at(BundleEntity::QuestObjects);
                     groups.extend(
                         player.slots.slot(number).and_then(|slot| {
                             quest_objects::group(self.quest_objects, number, slot)
@@ -7225,6 +7268,7 @@ impl Neighbourhood<'_> {
                     continue;
                 }
                 if number >= STATIC_ENTITY_BASE {
+                    kinds.at(BundleEntity::Statics);
                     let (Some(ids), Some(slot)) = (statics_ids, player.slots.slot(number)) else {
                         continue;
                     };
@@ -7242,6 +7286,11 @@ impl Neighbourhood<'_> {
                     (None, Some(position)) => Err(*position),
                     (None, None) => continue,
                 };
+                kinds.at(if seen.is_ok() {
+                    BundleEntity::Mobs
+                } else {
+                    BundleEntity::Players
+                });
                 // Every slot in use: the entity is not sent until one is free.
                 let Some(slot) = player.slots.slot(number) else {
                     continue;
@@ -7302,6 +7351,8 @@ impl Neighbourhood<'_> {
                     },
                 });
             }
+            kinds.finish();
+            parts.bundle(BundlePart::Entities);
             groups.append(&mut slot_2_groups);
             counted += groups
                 .iter()
@@ -7343,6 +7394,7 @@ impl Neighbourhood<'_> {
                     ],
                 });
             }
+            parts.bundle(BundlePart::Encode);
         }
         Ok(Bundled {
             outgoing,
@@ -15638,22 +15690,36 @@ mod tests {
         assert!((20..=21).contains(&paid), "{paid} frames of 1 s kept");
     }
 
-    #[test]
-    fn a_player_running_into_a_mob_stops_at_its_capsule() {
-        // Live 2026-11-12 16:52:28: the server's body ran through a standing pistoleer to
-        // 0.14 m of its centre and stayed beyond it. Retail (443 melee hits of four ledgers,
-        // `swingaim`): the own place stood 0.88 m or more from the mob in 95% of them.
-        const MOB_X: f32 = CELL_M / 2.0;
+    /// The x of the test mob of [`run_at_a_mob`].
+    const RUN_MOB_X: f32 = CELL_M / 2.0;
+    /// How far the push-out may leave the capsules of a run at a mob overlapped, m.
+    const OVERLAP_SLACK_M: f32 = 0.05;
+    /// The input records of a run past a mob: 3.5 m and more.
+    const RUN_PAST_RECORDS: u16 = 40;
+    /// A time after every record of a run at a mob ([`run_at_a_mob`]).
+    pub(super) const RUN_DONE_MS: u64 = NOW + 10 * ONE_SECOND_MS;
+
+    /// The test world of a run at a mob: one test mob at [`RUN_MOB_X`], `north_m` north of the
+    /// line that player 1 runs along ([`run_at_a_mob`]).
+    pub(super) fn world_for_a_run(north_m: f32) -> SimWorld {
+        let mut spawn = test_spawn(RUN_MOB_X);
+        spawn.position[1] += north_m;
+        let mut world = world_with_spawns(vec![spawn]);
+        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        world
+    }
+
+    /// Player 1 joins 3 m east of the mob of `world` ([`world_for_a_run`]) and runs west for
+    /// `records` input records, as a client whose camera follows its own run and that nothing
+    /// stops. The nearest the server's body came to the mob's centre, and the gap there between
+    /// the capsules of the two bodies (below 0: overlapped).
+    pub(super) fn run_at_a_mob(world: &mut SimWorld, records: u16) -> (f32, f32) {
         const WEST: LookDir = LookDir {
             yaw: std::f32::consts::FRAC_PI_2,
             pitch: 0.2,
         };
-        /// Records of a run of 3.5 m and more: through the mob and past it.
-        const RECORDS: u16 = 40;
-        let mut world = world_with_spawns(vec![test_spawn(MOB_X)]);
-        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
-        join(&mut world, 1, MOB_X + 3.0);
-        tick(&mut world, NOW);
+        join(world, 1, RUN_MOB_X + 3.0);
+        tick(world, NOW);
         let a = connection(1);
         let entity = world.by_connection[&a];
         let mob = crate::mobs::mob_entity(0);
@@ -15664,10 +15730,9 @@ mod tests {
             .expect("body")
             .motion
             .position();
-        // The client runs west as if nothing stood there; its camera follows its own run.
         let mut client = nw_sim_core::Character::new(start);
         let mut closest = f32::INFINITY;
-        for counter in 1..=RECORDS {
+        for counter in 1..=records {
             client.step(
                 nw_sim_core::CharacterInput {
                     intent: nw_sim_core::Intent::of_keys(true, false, false, false),
@@ -15697,17 +15762,55 @@ mod tests {
                 .position();
             closest = closest.min(body.horizontal_distance(mob_at));
         }
-        assert!(
-            client.position().x < mob_at.x,
-            "the client ran past the mob"
-        );
-        /// How far the push-out may leave the capsules overlapped, m.
-        const OVERLAP_SLACK_M: f32 = 0.05;
         let touching = world.mobs.capsule(mob).radius_m + nw_sim_core::character::PLAYER_RADIUS_M;
-        assert!(
-            closest > touching - OVERLAP_SLACK_M,
-            "the body stops at the capsules' touch ({touching} m), closest {closest} m"
+        (closest, closest - touching)
+    }
+
+    #[test]
+    fn a_player_running_into_a_mob_stops_at_its_capsule() {
+        // Live 2026-11-12 16:52:28: the server's body ran through a standing pistoleer to
+        // 0.14 m of its centre and stayed beyond it. Retail (443 melee hits of four ledgers,
+        // `swingaim`): the own place stood 0.88 m or more from the mob in 95% of them.
+        let (closest, gap) = run_at_a_mob(&mut world_for_a_run(0.0), RUN_PAST_RECORDS);
+        assert!(gap > -OVERLAP_SLACK_M, "closest {closest} m, gap {gap} m");
+    }
+
+    /// A run that passes a mob's side within both radii: the player's capsule meets the mob's
+    /// and slides round it, as the client's (`AICharacterCollider_*` filters block the
+    /// player's). Before, only the end of each step counted, inside the mob's own radius: the
+    /// body walked through the side of the mob to 0.6 m of its centre, the client stopped at
+    /// the touch and was pulled to the server's place (the warp of the players' reports).
+    #[test]
+    fn a_player_running_past_a_mob_s_side_stops_at_its_capsule() {
+        for north_m in [0.3, 0.6, 0.8] {
+            let (closest, gap) = run_at_a_mob(&mut world_for_a_run(north_m), RUN_PAST_RECORDS);
+            assert!(
+                gap > -OVERLAP_SLACK_M,
+                "{north_m} m off: closest {closest} m, gap {gap} m"
+            );
+        }
+    }
+
+    /// A creature's own capsule stops the player: a big one far out. Before, every mob had the
+    /// 0.5 m body of [`crate::mobs::DEFAULT_MOB_CAPSULE`], and the player stood a metre inside a
+    /// 1.5 m one (retail creature slices: 1.5 m for a large Angry Earth, an invasion brute).
+    #[test]
+    fn a_player_running_into_a_big_creature_stops_at_its_capsule() {
+        const BIG_RADIUS_M: f32 = 1.5;
+        let mut world = world_for_a_run(0.0);
+        world.mobs.set_bodies(Arc::new(crate::mobs::MobBodies::new(
+            [],
+            [(
+                nw_formats::objectstream::lowercase_crc32(TEST_MOB),
+                BIG_RADIUS_M,
+            )],
+        )));
+        assert_eq!(
+            world.mobs.capsule(crate::mobs::mob_entity(0)).radius_m,
+            BIG_RADIUS_M
         );
+        let (closest, gap) = run_at_a_mob(&mut world, RUN_PAST_RECORDS);
+        assert!(gap > -OVERLAP_SLACK_M, "closest {closest} m, gap {gap} m");
     }
 
     #[test]
@@ -16549,27 +16652,33 @@ mod tests {
 
     #[test]
     fn the_bundle_step_on_many_threads_gives_the_same_bundles() {
-        const PLAYERS: u64 = 300;
+        /// A crowd of a large world, and one the old rule (64 players a thread) kept on one
+        /// thread.
+        const CROWDS: [u64; 2] = [300, 40];
+        const THREADS: usize = 4;
         /// Each player sees its neighbours within the radius on both sides (four or five), so
         /// every bundle differs; a closer spacing only makes the cards of a debug build slow.
         const SPACING_M: f32 = 40.0;
-        let crowd = |threads| {
+        let crowd = |players: u64, threads| {
             let mut world = world_of(
                 "sim-a",
                 WorldSettings {
                     tick_threads: threads,
-                    ..settings(MANY, PLAYERS as u32)
+                    ..settings(MANY, players as u32)
                 },
             );
-            for number in 1..=PLAYERS {
+            for number in 1..=players {
                 join(&mut world, number, number as f32 * SPACING_M);
             }
             let messages = tick(&mut world, NOW).messages;
             seen_by_all(&world, &messages)
         };
-        let one = crowd(1);
-        assert_eq!(one.len(), PLAYERS as usize);
-        assert_eq!(crowd(4), one);
+        for players in CROWDS {
+            assert!(players as usize / PLAYERS_PER_BUNDLE_THREAD >= THREADS);
+            let one = crowd(players, 1);
+            assert_eq!(one.len(), players as usize);
+            assert_eq!(crowd(players, THREADS), one, "{players} players");
+        }
     }
 
     #[test]
