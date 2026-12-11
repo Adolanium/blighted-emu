@@ -434,6 +434,14 @@
             {
               "check": "Two sims never give one number to two mobs (2026-12-10, tests only). Each open world sim takes the numbers of its summoned, event and GM mobs from its own block (`mob_id_block` in `config/sim.toml`). The world director gives no map part and no players to a second sim with a block that a running sim already holds, and logs an error. Before, every sim of a level started these numbers at the same place, so two sims could give one number to two different mobs.",
               "proof": "tests"
+            },
+            {
+              "check": "A player's own lists go on after a sim crossing (2026-12-11, tests): the quest, item, mount, fishing, house, home and war board lists of the new sim start above the versions the client has. Before, each sim started them over, and the client dropped every list that was not newer (live: the map marks were gone after a crossing).",
+              "proof": "tests"
+            },
+            {
+              "check": "The border swarm bots ask to respawn after the retail wait (2.5 s) and walk on from the respawn place, and the run checks that each bot began near its start line (2026-12-11, tests). A 30-bot border run with real clients is next.",
+              "proof": "tests"
             }
           ]
         },
@@ -609,6 +617,10 @@
             },
             {
               "check": "A maintenance countdown from the admin site (2026-12-11, tests): while it runs the director refuses new logins, the sims tell the players the time left at set marks, and at the close each sim saves every player and closes the connection with no word, so the client's own auto-reconnect keeps trying. A cancel ends it. The retail warning is Unknown, so the lines and marks are our own. Not yet run live.",
+              "proof": "tests"
+            },
+            {
+              "check": "God mode stays on across a sim crossing, an instance exit and a teleport, and ends only at logout or when the player turns it off; a player in god mode takes no fall damage and no damage over time (2026-12-11, tests).",
               "proof": "tests"
             }
           ]
@@ -4395,6 +4407,10 @@
             {
               "check": "Inn beds and chairs (2026-12-09, tests): hold E lies down or sits with the object's own animation and a move key gets up; before, the server did not answer the request and the client rubber banded in a stuck animation.",
               "proof": "tests"
+            },
+            {
+              "check": "An unstuck lands on the player's own trail also when mobs are near, as retail: 7 of 18 retail landings had mobs within 30 m, the nearest 4.9 m away (checked 2026-12-11; the owner keeps the retail rule).",
+              "proof": "tests"
             }
           ]
         },
@@ -4948,6 +4964,10 @@
             },
             {
               "check": "Dead world mobs of an expedition stay dead as retail (2026-12-11, tests): in 46 retail expedition ledgers no world mob came back on its own timer; only waves, boss summons and one scripted group did.",
+              "proof": "tests"
+            },
+            {
+              "check": "Each expedition rank change sends a newer rank list, so the client keeps it (2026-12-11, tests).",
               "proof": "tests"
             }
           ]
@@ -6017,6 +6037,7 @@
     }
   ],
   "nextSteps": [
+    "**Live check of the 2026-12-11 sim border fixes (tests only):** cross a sim border and check the map marks, the quest tracker, the bag and the mount list on the new sim; turn on god mode and cross a border and fall from a height; then run the 30-bot border swarm.",
     "**Live check of the 2026-12-11 fixes (tests only):** shield animations, the fall after a sprint, the second and third mount summon, the great sword burst, the void and ice gauntlet attacks, and the musket's chained shots. Play with the `runner layers` log on: it now gives the body's turn and its facing entry for the back roll fault (Unknown on live). The client trace v8 is still needed for the move speed test and the height to ground.",
     "**Live check of the 2026-12-11 retail fixes (tests only):** log in a character with 9 or more running quests (no black screen, at most 8 tracked; the journal auto pin changed, so check it again), turn in a main story quest (+50 Azoth or more), and move an item to another town's storage from the storage screen.",
     "**Live check of the 2026-12-11 login work (tests only):** a maintenance countdown from the admin site (the lines, no new login, the client's reconnect after the close), a login ban, a launcher Play from the launcher's own patched client copy on Linux and Windows, and the login token in the Windows Credential Manager.",
@@ -6135,6 +6156,7 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "Sim border fixes from the live test of 2026-12-11 (tests): a player's own lists go on above the client's versions after a crossing, god mode stays on until logout or the player turns it off, a god player takes no fall or damage over time, expedition rank lists always move up, and the border swarm bots respawn as retail.",
     "Three retail fixes from the fork's bug leads (2026-12-11, tests): the tracked quest list stays within the client's limit of 8, quest turn-ins pay their Azoth, and items move to another town's storage seen from afar while a near storage is open; each was checked against retail first.",
     "Login and launcher safety (2026-12-11, tests): sealed emails and addresses with a key per machine, login bans, authenticator codes (off by default), a maintenance countdown that keeps the client's auto-reconnect, a wait for an old session's save at a new login, a per-address connection cap on the gateway, and the launcher's own patched client copy and Windows token store.",
     "Movement and combat fixes from the live test of 2026-12-10 (2026-12-11, tests): shield animations, the forward fall after a sprint, the second mount summon, one motion source per record, the sprint turn from its own animation data, the own state twice a tick, and the void and ice gauntlet attacks.",
@@ -6455,5 +6477,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-11",
-  "lastCommit": "15061356"
+  "lastCommit": "dd8759f8"
 }
