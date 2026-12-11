@@ -3453,6 +3453,10 @@
             {
               "check": "The quest walk of 2026-11-29: 17,892 quests end, 56 do not (354 before the night's fixes): season content that is not in the client build, missions whose mob or place the data lacks, and quests that need a capture.",
               "proof": "tests"
+            },
+            {
+              "check": "The tracked quest list holds at most 8 entries and at most 6 side quest pins, as the client's own list and auto-pin code (Inferred from the client code, 2026-12-11, tests): a character with 9 or more running quests no longer gets a list the client cannot read; main story pins are kept first.",
+              "proof": "tests"
             }
           ]
         },
@@ -3664,6 +3668,10 @@
             },
             {
               "check": "Valoth, Tempest High Priest (the Demon Storm boss of the starting beach), fights as a retail capture of a solo fight and the quest captures show (2026-11-30, tests only). Bug: nothing set his boss phase, so his `Sub-Phase_01` never opened a portal while he lived. Now he enters phase 1 below 95 % health (retail: at 93.7 % and 92.1 %, never at 96.1 %) and phase 3 at his death; his portals open 0, 15 and 25 s later at their retail places with two Priest's Swarmers each (level 5, 156 health). A portal's swarmers come back together once both are dead, not alone 3 to 8 s after a death (retail: none came back within 12 to 15 s). Not done: retail shows each swarmer 1.7 to 2.0 s (the second 1.3 s later) after its portal; ours come with the portal.",
+              "proof": "tests"
+            },
+            {
+              "check": "A quest turn-in pays the Azoth of its game event as retail (2026-12-11, tests): the reward rounded down when the event's chance is above 0 (main story success rows give 50 to 150), up to the wallet cap of 2500, as the retail quest captures showed. Kills and turn-ins use one chance rule. An event with a reward but an empty or 0 chance pays nothing: Unknown.",
               "proof": "tests"
             }
           ]
@@ -4278,6 +4286,10 @@
             {
               "check": "Storage put and take by a bot (2026-11-23).",
               "proof": "bots"
+            },
+            {
+              "check": "Items move to and from another town's storage seen from afar while a storage opened near is still open, as the retail storage capture (2026-12-11, tests): each such move checks again that the player still stands at the chest it opened, else the move is refused and the session ends. A view from afar with no storage open near still moves nothing.",
+              "proof": "tests"
             }
           ]
         },
@@ -6006,6 +6018,7 @@
   ],
   "nextSteps": [
     "**Live check of the 2026-12-11 fixes (tests only):** shield animations, the fall after a sprint, the second and third mount summon, the great sword burst, the void and ice gauntlet attacks, and the musket's chained shots. Play with the `runner layers` log on: it now gives the body's turn and its facing entry for the back roll fault (Unknown on live). The client trace v8 is still needed for the move speed test and the height to ground.",
+    "**Live check of the 2026-12-11 retail fixes (tests only):** log in a character with 9 or more running quests (no black screen, at most 8 tracked; the journal auto pin changed, so check it again), turn in a main story quest (+50 Azoth or more), and move an item to another town's storage from the storage screen.",
     "**Live check of the 2026-12-11 login work (tests only):** a maintenance countdown from the admin site (the lines, no new login, the client's reconnect after the close), a login ban, a launcher Play from the launcher's own patched client copy on Linux and Windows, and the login token in the Windows Credential Manager.",
     "**Speed:** the effect area fix is in. Next: the action step of each input record (the action list runner and its three level probes) after the player movement rework; then batched saves and slower thinking for unseen mobs at a real load.",
     "**Live check of the 2026-12-10 fixes (tests only):** bow hip clicks (no twitch, one sound per shot) and held heavies of the hatchet, great sword and war hammer (no pull back in the charge). Play with the client trace v8: it also logs why a dodge with no key ends on the idle 500 ms in (Unknown) and the bow click's upper layer.",
@@ -6122,6 +6135,7 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "Three retail fixes from the fork's bug leads (2026-12-11, tests): the tracked quest list stays within the client's limit of 8, quest turn-ins pay their Azoth, and items move to another town's storage seen from afar while a near storage is open; each was checked against retail first.",
     "Login and launcher safety (2026-12-11, tests): sealed emails and addresses with a key per machine, login bans, authenticator codes (off by default), a maintenance countdown that keeps the client's auto-reconnect, a wait for an old session's save at a new login, a per-address connection cap on the gateway, and the launcher's own patched client copy and Windows token store.",
     "Movement and combat fixes from the live test of 2026-12-10 (2026-12-11, tests): shield animations, the forward fall after a sprint, the second mount summon, one motion source per record, the sprint turn from its own animation data, the own state twice a tick, and the void and ice gauntlet attacks.",
     "Fork import, batch 7 and leads (2026-12-11, tests): bag carry weight, mobs no longer sleep in their reset, expedition mobs stay dead, the arena war board and arena leaderboard stats, closable trial groups, character experience from gathers, skinning after a respawn, case-free loot ids and gathering passives; each checked against retail captures first.",
@@ -6441,5 +6455,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-11",
-  "lastCommit": "4a6f12ba"
+  "lastCommit": "15061356"
 }
