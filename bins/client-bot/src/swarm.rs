@@ -5,6 +5,8 @@
 //! of itself, and the handoffs, refused moves and tick times from the metrics of every sim. With
 //! `block_toggle`, each bot also changes its block that often, and every bot times how fast it sees
 //! the others' changes ([`crate::sync`]): the action-to-visible delay of the player replication.
+//! A bot must appear near its start line: new characters appear at the world director's start
+//! positions. A bot that dies asks to respawn after the retail wait and walks back to its lane.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,14 +24,18 @@ use crate::fleet::{
 };
 use crate::hunt::send_input;
 use crate::pair::Check;
+use crate::pair::INPUT_CHANNEL;
 use crate::record_walk::{Mover, WalkGround};
 use crate::rep::RepClient;
+use crate::respawn::{RETAIL_RESPAWN_WAIT, respawn_request};
 use crate::route::{MAX_ROUTE_DURATION, Route, RouteError};
 use crate::sync::{SyncProbe, SyncTrack, quantile};
 use crate::udp::RepOutcome;
 use crate::view::SyncView;
 use tokio::sync::watch;
 
+/// Check: every bot appeared within [`SwarmSettings::start_range_m`] of a start.
+pub const BOTS_NEAR_LINE: &str = "every bot began near a start line";
 /// Check: every bot crossed the start line at least `min_crossings` times.
 pub const BOTS_CROSSED: &str = "every bot crossed the sim border often enough";
 /// Check: every bot kept its health, its running quest steps and its group over each sim
@@ -77,6 +83,14 @@ pub struct SwarmSettings {
     pub max_sync_latency: Duration,
 }
 
+impl SwarmSettings {
+    /// How near a start a bot must appear: the farthest point of a route from its start, so the
+    /// walk to its lane is short.
+    pub fn start_range_m(&self) -> f32 {
+        self.lane_spread_m + self.swing_m
+    }
+}
+
 /// What one bot saw.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BotReport {
@@ -84,6 +98,8 @@ pub struct BotReport {
     pub registered: bool,
     /// The server closed the connection.
     pub closed: bool,
+    /// How far from its start line it first saw itself, in metres.
+    pub start_distance_m: Option<f32>,
     /// Crossings of the start line.
     pub crossings: u32,
     /// Longest gap between two own bundles.
@@ -100,6 +116,8 @@ pub struct BotReport {
     pub crossings_checked: u32,
     /// The differences of its own state over its crossings, in words.
     pub state_changes: Vec<String>,
+    /// Its respawn requests.
+    pub respawns: u32,
     /// Why the bot could not run, if it could not.
     pub error: Option<String>,
 }
@@ -117,6 +135,13 @@ impl SwarmReport {
             Check {
                 name: BOTS_REGISTERED,
                 passed: self.bots.len() == settings.fleet.bots && all(&|bot| bot.registered),
+            },
+            Check {
+                name: BOTS_NEAR_LINE,
+                passed: all(&|bot| {
+                    bot.start_distance_m
+                        .is_some_and(|distance| distance <= settings.start_range_m())
+                }),
             },
             Check {
                 name: BOTS_CROSSED,
@@ -196,6 +221,12 @@ impl SwarmReport {
             .map(|bot| ratio(bot.bundles_received as f64, bot.bundles_expected as f64))
             .fold(1.0, f64::min);
         let fewest = self.bots.iter().map(|bot| bot.crossings).min();
+        let farthest = self
+            .bots
+            .iter()
+            .filter_map(|bot| bot.start_distance_m)
+            .fold(0.0, f32::max);
+        let respawns: u32 = self.bots.iter().map(|bot| bot.respawns).sum();
         let errors = self.bots.iter().filter(|bot| bot.error.is_some()).count();
         let checked: u32 = self.bots.iter().map(|bot| bot.crossings_checked).sum();
         let changes: Vec<&str> = self
@@ -206,7 +237,8 @@ impl SwarmReport {
         let delays = self.sync_delays();
         let millis = |share| quantile(&delays, share).unwrap_or_default().as_millis();
         format!(
-            "bots {}, failed to start {errors}, fewest crossings {}, worst bundle gap {} ms, \
+            "bots {}, failed to start {errors}, farthest from a start {farthest:.0} m, respawns \
+             {respawns}, fewest crossings {}, worst bundle gap {} ms, \
              fewest bundles {worst_share:.4}, handoffs {} (failed {}), within one tick: handoffs \
              {:.4}, ticks {:.4}, action-to-visible p50 {} ms p99 {} ms ({} samples), \
              crossings state-checked {checked}, state changes {} {:?}",
@@ -328,6 +360,11 @@ impl BotTrack {
         self.east_of_start = Some(east);
     }
 
+    /// The server moved the bot (a respawn): the move is no crossing.
+    pub const fn moved_by_server(&mut self) {
+        self.east_of_start = None;
+    }
+
     /// When the own bundles came.
     pub const fn clock(&self) -> &BundleClock {
         &self.clock
@@ -353,13 +390,57 @@ struct Bot {
     next_toggle: Option<Duration>,
     /// Its own state over its crossings.
     state: CrossingCheck,
+    life: Revival,
+    /// How far from its start line it first saw itself, in metres.
+    start_distance_m: Option<f32>,
+}
+
+/// What a bot does about its own death in a tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LifeStep {
+    /// It lives: it walks.
+    Alive,
+    /// It is dead and waits.
+    Dead,
+    /// It is dead and asks to respawn now.
+    AskRespawn,
+    /// It lives again after a death: it walks to its lane from where the server put it.
+    LivesAgain,
+}
+
+/// A bot's deaths: it asks to respawn [`RETAIL_RESPAWN_WAIT`] after it saw itself dead, and
+/// again after each further wait while no respawn comes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Revival {
+    /// When it saw itself dead, or last asked to respawn.
+    dead_since: Option<Duration>,
+    respawns: u32,
+}
+
+impl Revival {
+    /// The step of a bot that is `dead` (or not) `since` the registration.
+    fn step(&mut self, dead: bool, since: Duration) -> LifeStep {
+        if !dead {
+            return match self.dead_since.take() {
+                Some(_) => LifeStep::LivesAgain,
+                None => LifeStep::Alive,
+            };
+        }
+        let died = *self.dead_since.get_or_insert(since);
+        if since.saturating_sub(died) < RETAIL_RESPAWN_WAIT {
+            return LifeStep::Dead;
+        }
+        self.dead_since = Some(since);
+        self.respawns += 1;
+        LifeStep::AskRespawn
+    }
 }
 
 impl Bot {
     /// The walk of a bot that first sees itself at `first` at `since`: its route from the start
     /// nearest to it; `None` with no start.
     fn first_walk(
-        &self,
+        &mut self,
         first: WorldPosition,
         since: Duration,
     ) -> Result<Option<Walk>, RouteError> {
@@ -367,6 +448,7 @@ impl Bot {
         let Some(start) = nearest_start(&settings.starts, first) else {
             return Ok(None);
         };
+        self.start_distance_m = Some((first.x - start[0]).hypot(first.y - start[1]));
         let route = route_from(settings, self.n, [first.x - start[0], first.y - start[1]])?;
         Ok(Some(Walk {
             route,
@@ -423,6 +505,21 @@ impl Walk {
         self.started = since;
         Ok(Duration::ZERO)
     }
+
+    /// The server put the bot at `at` (east, north) `since` the registration: a new route from
+    /// there to its lane.
+    fn moved_by_server(
+        &mut self,
+        settings: &SwarmSettings,
+        n: usize,
+        at: [f32; 2],
+        since: Duration,
+    ) -> Result<(), RouteError> {
+        self.route = route_from(settings, n, [at[0] - self.start[0], at[1] - self.start[1]])?;
+        self.started = since;
+        self.track.moved_by_server();
+        Ok(())
+    }
 }
 
 /// The route of bot `n` from `from` (east and north of its start) for the run duration, or for
@@ -478,6 +575,24 @@ impl FleetBot for Bot {
         if self.walk.is_none() {
             return Ok(());
         }
+        match self.life.step(self.view.own_dead(), since) {
+            LifeStep::Alive => {}
+            LifeStep::Dead => return Ok(()),
+            LifeStep::AskRespawn => {
+                self.mover.halt();
+                if let Some(own) = self.view.own_number() {
+                    let died_at = self.mover.place().map(|at| [at.x, at.y, at.z]);
+                    let (type_index, body) = respawn_request(own, died_at)?;
+                    client.send_message(INPUT_CHANNEL, true, type_index, body)?;
+                }
+                return Ok(());
+            }
+            LifeStep::LivesAgain => {
+                if let (Some(walk), Some(at)) = (&mut self.walk, self.mover.place()) {
+                    walk.moved_by_server(&self.settings, self.n, [at.x, at.y], since)?;
+                }
+            }
+        }
         let blocking = self.block_at(since);
         self.mover
             .hold(if blocking { &[ClientKey::Block] } else { &[] });
@@ -522,6 +637,8 @@ impl FleetBot for Bot {
             sync_delays: self.sync.samples().to_vec(),
             crossings_checked,
             state_changes,
+            respawns: self.life.respawns,
+            start_distance_m: self.start_distance_m,
             error: None,
         }
     }
@@ -557,6 +674,8 @@ pub async fn run_swarm(
         blocking: false,
         next_toggle: None,
         state: CrossingCheck::default(),
+        life: Revival::default(),
+        start_distance_m: None,
     });
     run_fleet(http, fleet, new_client, new_bot, stop, report).await
 }
@@ -748,6 +867,8 @@ mod tests {
             sync_delays: vec![Duration::from_millis(40), Duration::from_millis(70)],
             crossings_checked: MIN_CROSSINGS,
             state_changes: Vec::new(),
+            respawns: 0,
+            start_distance_m: Some(12.0),
             error: None,
         }
     }
@@ -774,8 +895,14 @@ mod tests {
     fn the_swarm_checks_fail_on_each_fault() {
         let settings = settings();
         assert!(good_report().passed(&settings));
-        let faults: [Fault; 13] = [
+        let faults: [Fault; 15] = [
             (BOTS_REGISTERED, |report| report.bots[0].registered = false),
+            (BOTS_NEAR_LINE, |report| {
+                report.bots[1].start_distance_m = Some(SPREAD_M + SWING_M + 1.0);
+            }),
+            (BOTS_NEAR_LINE, |report| {
+                report.bots[0].start_distance_m = None
+            }),
             (BOTS_CROSSED, |report| report.bots[1].crossings = 1),
             (BOTS_KEPT_STATE, |report| {
                 report.bots[1].state_changes = vec!["crossing 2: health 1000 -> 900".to_owned()];
@@ -838,6 +965,56 @@ mod tests {
         let kinds: Vec<(&str, usize)> = report.error_kinds().into_iter().collect();
         assert_eq!(kinds, vec![(QUEUE, 1), (REFUSED, 2)]);
         assert!(good_report().error_kinds().is_empty());
+    }
+
+    #[test]
+    fn a_dead_bot_asks_to_respawn_after_the_retail_wait_and_walks_on_when_it_lives() {
+        let died = Duration::from_secs(10);
+        let mut life = Revival::default();
+        assert_eq!(life.step(false, died - TICK), LifeStep::Alive);
+        assert_eq!(life.step(true, died), LifeStep::Dead);
+        assert_eq!(
+            life.step(true, died + RETAIL_RESPAWN_WAIT - TICK),
+            LifeStep::Dead
+        );
+        let asked = died + RETAIL_RESPAWN_WAIT;
+        assert_eq!(life.step(true, asked), LifeStep::AskRespawn);
+        assert_eq!(
+            life.step(true, asked + TICK),
+            LifeStep::Dead,
+            "one request a wait"
+        );
+        assert_eq!(
+            life.step(true, asked + RETAIL_RESPAWN_WAIT),
+            LifeStep::AskRespawn,
+            "no answer: it asks again"
+        );
+        assert_eq!(life.step(false, asked * 2), LifeStep::LivesAgain);
+        assert_eq!(life.step(false, asked * 2 + TICK), LifeStep::Alive);
+        assert_eq!(life.respawns, 2);
+    }
+
+    #[test]
+    fn a_respawned_bot_walks_from_its_respawn_point_and_the_move_is_no_crossing() {
+        /// Retail moved open-world deaths 305 to 541 m.
+        const RESPAWN_EAST_M: f32 = 400.0;
+        let mut walk = Walk {
+            route: lanes(0),
+            start: [ORIGIN, ORIGIN],
+            track: BotTrack::new([ORIGIN, ORIGIN]),
+            started: Duration::ZERO,
+            height: GROUND_HEIGHT,
+        };
+        // On its way to its lane, on the start line: west of it for the crossing count.
+        walk.track.stood_at(&walk.route, [ORIGIN, ORIGIN - 1.0]);
+        let respawned = [ORIGIN + RESPAWN_EAST_M, ORIGIN];
+        walk.moved_by_server(&settings(), 0, respawned, DURATION)
+            .expect("route");
+        assert_eq!(walk.started, DURATION);
+        assert_eq!(walk.route.offset_at(Duration::ZERO), [RESPAWN_EAST_M, 0.0]);
+        walk.track.stood_at(&walk.route, respawned);
+        assert_eq!(walk.track.crossings, 0, "the respawn move is no crossing");
+        assert!(walk.track.worst_off_route_m < 0.01);
     }
 
     #[test]

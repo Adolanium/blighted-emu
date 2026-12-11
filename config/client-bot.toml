@@ -60,7 +60,9 @@ path_tolerance_m = 1.0
 # How many bots run, at most 17576.
 bots = 1000
 # The start_positions of config/world-director.toml, in metres east and north. Each bot crosses
-# the x of the start nearest to where it appears.
+# the x of the start nearest to where it appears. Put each start on a sim border. New characters
+# appear at the director's starts, so run the director with these starts and use new swarm
+# names: a bot that appears farther than lane_spread_m + swing_m from every start fails the run.
 starts_m = [[11132.5, 7305.9]]
 # The receive and send buffer of each bot socket, in bytes. Linux caps it at net.core.rmem_max
 # and net.core.wmem_max.

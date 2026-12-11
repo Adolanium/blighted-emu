@@ -17,6 +17,10 @@ use nw_messages::{BodyCodec, REQUEST_RESPAWN_TYPE_INDEX, RequestRespawnMsg};
 /// The digit after the point's brackets in both retail requests above (its meaning: Unknown).
 const POINT_DIGIT: char = '0';
 
+/// How long a dead bot waits before it asks to respawn: retail clients asked 2.42 to 2.65 s
+/// after the death message.
+pub const RETAIL_RESPAWN_WAIT: std::time::Duration = std::time::Duration::from_millis(2500);
+
 /// The 1938 call of the bot of entity number `own` that died at `died_at` (east, north, height):
 /// its type index and body. With no place (`None`) it names no point: the payload is empty.
 ///

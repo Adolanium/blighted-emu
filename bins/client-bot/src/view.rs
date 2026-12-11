@@ -253,6 +253,8 @@ impl OwnView {
 pub struct SyncView {
     own: OwnView,
     slots: EntitySlots,
+    /// The bot's own newest vitals said it is dead: no health left, or the dead block.
+    own_dead: bool,
 }
 
 /// One message as a [`SyncView`] read it.
@@ -281,13 +283,16 @@ impl SyncView {
             for gone in self.slots.resolve(bundle) {
                 release_raw_id(self.own.holder, gone);
             }
-            own_states.extend(
-                bundle
-                    .updates
-                    .iter()
-                    .filter(|update| update.is_local_player())
-                    .flat_map(|update| update.members.iter().map(|member| member.state.clone())),
-            );
+            for update in bundle
+                .updates
+                .iter()
+                .filter(|update| update.is_local_player())
+            {
+                if let Some(dead) = vitals_dead(update) {
+                    self.own_dead = dead;
+                }
+                own_states.extend(update.members.iter().map(|member| member.state.clone()));
+            }
             for update in &bundle.updates {
                 let Some(entity) = update.entity.filter(|entity| !self.own.is_own(*entity)) else {
                     continue;
@@ -320,6 +325,11 @@ impl SyncView {
     /// The own number when the first time sync request is due ([`OwnView::time_sync_due`]).
     pub fn time_sync_due(&mut self) -> Option<u64> {
         self.own.time_sync_due()
+    }
+
+    /// Whether the bot's own newest vitals said it is dead; a bundle without them keeps it.
+    pub const fn own_dead(&self) -> bool {
+        self.own_dead
     }
 }
 
@@ -1846,6 +1856,18 @@ mod tests {
         view.read(&own_vitals(2, MAX_HEALTH)).expect("read");
         assert!(!view.own_dead(), "respawned at full health");
         assert_eq!(view.deaths(), 0, "no 4299");
+        let mut sync = SyncView::default();
+        for message in login() {
+            sync.read(&message).expect("read");
+        }
+        assert!(!sync.own_dead(), "no vitals yet");
+        sync.read(&own_vitals(0, 0)).expect("read");
+        assert!(sync.own_dead(), "the swarm view sees the death too");
+        sync.read(&mob_bundle(1, Vec::new(), Vec::new()))
+            .expect("read");
+        assert!(sync.own_dead(), "a bundle without own vitals keeps it");
+        sync.read(&own_vitals(2, MAX_HEALTH)).expect("read");
+        assert!(!sync.own_dead(), "respawned at full health");
     }
 
     #[test]
