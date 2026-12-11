@@ -2790,6 +2790,7 @@ mod tests {
         use super::*;
         use crate::player_content::PlayerContent;
         use crate::world::level_flow::AchievementRules;
+        use nw_bus::HandoffOffer;
 
         const PLAYER: u64 = 1;
         const HORSE: &str = "Mount_Horse_1";
@@ -2831,6 +2832,8 @@ mod tests {
             before: ClientControls,
             /// The sequences of the rider's own states, in order.
             sent: Vec<u64>,
+            /// The slot-0 children of the rider's own state after each record.
+            states: Vec<Vec<(usize, Vec<u8>)>>,
             /// The mount actions the runner ran after each record.
             ran: Vec<&'static str>,
         }
@@ -2860,19 +2863,19 @@ mod tests {
                     view: VIEW,
                     before: ClientControls::new(device),
                     sent: Vec::new(),
+                    states: Vec::new(),
                     ran: Vec::new(),
                 }
             }
 
-            /// The rider of `giver` handed over to a new sim of the same tables: the offer the
-            /// giver's handoff sends, which the new sim takes; its client's records go on.
-            fn handed_over(giver: &Self) -> Self {
+            /// The offer `giver`'s handoff sends now.
+            fn offer(giver: &Self) -> HandoffOffer {
                 let player = giver
                     .world
                     .world
                     .get::<Player>(giver.entity)
                     .expect("player");
-                let offer = super::super::super::handoff_offer(
+                super::super::super::handoff_offer(
                     player,
                     giver.world.world.get::<Body>(giver.entity).expect("body"),
                     giver
@@ -2884,9 +2887,14 @@ mod tests {
                     None,
                     nw_bus::PlayerQuests::default(),
                     false,
-                );
+                )
+            }
+
+            /// The rider of `giver` handed over to a new sim of the same tables by `offer`, which
+            /// the new sim takes; its client's records go on.
+            fn handed_over(giver: &Self, offer: &HandoffOffer) -> Self {
                 let (mut world, _) = Self::sim();
-                world.take(&offer, giver.now_ms, SERVER_TIME).expect("take");
+                world.take(offer, giver.now_ms, SERVER_TIME).expect("take");
                 let entity = world.player_by_number(PLAYER).expect("player");
                 Self {
                     world,
@@ -2897,6 +2905,7 @@ mod tests {
                     view: giver.view,
                     before: giver.before.clone(),
                     sent: Vec::new(),
+                    states: Vec::new(),
                     ran: Vec::new(),
                 }
             }
@@ -2956,14 +2965,16 @@ mod tests {
                 self.counter += 1;
                 self.now_ms += FRAME_MS;
                 let out = tick(&mut self.world, self.now_ms);
+                let children = alc_children(&states_of(&self.world, &out.messages, &a, PLAYER));
                 self.sent.extend(
-                    alc_children(&states_of(&self.world, &out.messages, &a, PLAYER))
-                        .into_iter()
+                    children
+                        .iter()
                         .filter(|(child, _)| *child == SEQUENCE_CHILD)
                         .filter_map(|(_, value)| {
-                            nw_messages::wire::Reader::new(&value).prefixed().ok()
+                            nw_messages::wire::Reader::new(value).prefixed().ok()
                         }),
                 );
+                self.states.push(children);
                 let player = self.world.world.get::<Player>(self.entity).expect("player");
                 let state = player.slayer.cage_state();
                 self.ran.extend(
@@ -3278,6 +3289,19 @@ mod tests {
             }
         }
 
+        /// The move key or the stick held forward with the dash key (the dodge key on a
+        /// mount).
+        fn dash_ahead(device: InputDevice) -> ClientControls {
+            match device {
+                InputDevice::Keys => {
+                    ClientControls::new(device).with_keys(&[ClientKey::Forward, ClientKey::Dodge])
+                }
+                InputDevice::Pad => ClientControls::new(device)
+                    .with_stick([0.0, 1.0])
+                    .with_keys(&[ClientKey::Dodge]),
+            }
+        }
+
         /// The body's velocity on the ground plane, m/s.
         fn velocity(rider: &Rider) -> [f32; 2] {
             rider
@@ -3294,7 +3318,9 @@ mod tests {
         /// [`ON_RECORDS`]: each record after the giver's newest moves the body, which keeps its
         /// speed, and the runner starts no mount-up.
         fn assert_goes_on(giver: &Rider, ahead: &ClientControls, what: &str) -> Rider {
-            let mut taker = Rider::handed_over(giver);
+            let offer = Rider::offer(giver);
+            assert_carries_the_own_stream(giver, &offer, what);
+            let mut taker = Rider::handed_over(giver, &offer);
             let given = giver
                 .world
                 .world
@@ -3353,7 +3379,160 @@ mod tests {
                 taker.ran,
                 taker.sent
             );
+            assert_migrates(giver, &taker, what);
             taker
+        }
+
+        /// ALC children of the own state (slayer, rotation and replication notes).
+        const ID_REL_CHILD: usize = 0;
+        const ID_ABS_CHILD: usize = 25;
+        const POS_REL_CHILD: usize = 10;
+        const ROTATION_CHILD: usize = 11;
+        const LOOK_DIR_CHILD: usize = 12;
+        const STATE_CHILD: usize = 13;
+        const STARTED_CHILD: usize = 14;
+        const TELEPORT_CHILD: usize = 31;
+        const POSTURE_CHILD: usize = 43;
+        /// The sequence time and slayer slot children: none in the state of a sim change.
+        const SLAYER_CHILDREN: [std::ops::RangeInclusive<usize>; 2] = [2..=9, 13..=24];
+        /// The relative place of an own state that sends a new `pos10`: at it.
+        const AT_ANCHOR: [u8; 3] = [0xff; 3];
+
+        /// Child `number` of the own state `state`.
+        fn own_child(state: &[(usize, Vec<u8>)], number: usize) -> Option<&[u8]> {
+            state
+                .iter()
+                .find(|(child, _)| *child == number)
+                .map(|(_, value)| value.as_slice())
+        }
+
+        /// The number of the own state `state` (children 25 and 0).
+        fn number_of(state: &[(usize, Vec<u8>)]) -> u16 {
+            let byte = |child| own_child(state, child).and_then(|value| value.first().copied());
+            u16::from_be_bytes([
+                byte(ID_ABS_CHILD).expect("the number's high byte"),
+                byte(ID_REL_CHILD).expect("the number's low byte"),
+            ])
+        }
+
+        /// The giver's offer carries its client's own state stream: the own clock's start, the
+        /// newest state number, the teleport and sim change counts and the view.
+        fn assert_carries_the_own_stream(giver: &Rider, offer: &HandoffOffer, what: &str) {
+            let player = giver
+                .world
+                .world
+                .get::<Player>(giver.entity)
+                .expect("player");
+            let own = offer
+                .motion
+                .as_ref()
+                .and_then(|motion| motion.own)
+                .expect("the own stream");
+            assert_eq!(
+                Some(own.spawn_ms),
+                player.own_spawned_ms,
+                "{what}: the clock"
+            );
+            assert_eq!(
+                own.number,
+                player
+                    .state_number
+                    .map(|state| (state.number, state.since_ms)),
+                "{what}: the newest state number"
+            );
+            assert_eq!(
+                (own.teleports, own.migrations),
+                (player.teleports, player.migrations),
+                "{what}: the counts"
+            );
+            assert_eq!(
+                own.view,
+                Some([giver.view.yaw, giver.view.pitch]),
+                "{what}: the view"
+            );
+        }
+
+        /// The taker's first own state is the state of a sim change on the giver's own clock:
+        /// the next state number, the migration number one on with the teleport number kept,
+        /// the giver's facing and look, a new `pos10`, the rider's posture, and no slayer slot.
+        /// Its next state sends the first slot again with the record it started in on the giver.
+        /// Live 2026-12-11 (sim-2 to sim-3 at 21:36:40.54): a full spawn state with the spawn's
+        /// facing, teleport number 1 and the runner's `MountNavWalk` turned the client and pulled it
+        /// back.
+        fn assert_migrates(giver: &Rider, taker: &Rider, what: &str) {
+            let given = giver
+                .world
+                .world
+                .get::<Player>(giver.entity)
+                .expect("player");
+            let taken = taker
+                .world
+                .world
+                .get::<Player>(taker.entity)
+                .expect("player");
+            assert_eq!(
+                taken.own_spawned_ms, given.own_spawned_ms,
+                "{what}: the own clock"
+            );
+            let newest = giver.states.last().expect("the giver's newest own state");
+            let first = taker.states.first().expect("the taker's first own state");
+            assert_eq!(
+                number_of(first),
+                number_of(newest).wrapping_add(1),
+                "{what}: the next state number"
+            );
+            assert_eq!(
+                own_child(first, TELEPORT_CHILD),
+                Some(
+                    &[nw_messages::teleport_and_migration_id(
+                        given.teleports,
+                        given.migrations.wrapping_add(1),
+                    )][..]
+                ),
+                "{what}: the migration number one on, the teleport number kept"
+            );
+            assert_eq!(
+                own_child(first, ROTATION_CHILD),
+                Some(nw_messages::alc::rotation_bytes(giver.view.yaw).as_slice()),
+                "{what}: the giver's facing"
+            );
+            assert_eq!(
+                own_child(first, LOOK_DIR_CHILD),
+                Some(giver.view.bytes().as_slice()),
+                "{what}: the giver's look"
+            );
+            assert_eq!(
+                own_child(first, POS_REL_CHILD),
+                Some(&AT_ANCHOR[..]),
+                "{what}: a new pos10"
+            );
+            let posture = if giver.rides() {
+                nw_messages::AlcPosture::Riding
+            } else {
+                nw_messages::AlcPosture::Stand
+            };
+            assert_eq!(
+                own_child(first, POSTURE_CHILD),
+                Some(&[posture.byte()][..]),
+                "{what}: the posture"
+            );
+            assert!(
+                first
+                    .iter()
+                    .all(|(child, _)| SLAYER_CHILDREN.iter().all(|range| !range.contains(child))),
+                "{what}: no slayer slot: {first:?}"
+            );
+            let started = given.slayer.carried().started[0];
+            let again = &taker.states[1];
+            assert!(
+                own_child(again, STATE_CHILD).is_some(),
+                "{what}: the next state names the first slot's state: {again:?}"
+            );
+            assert_eq!(
+                own_child(again, STARTED_CHILD),
+                Some(&started.to_be_bytes()[..]),
+                "{what}: the first slot's start record on the giver"
+            );
         }
 
         /// A rider handed over to the next sim on the horse's run, with the keyboard and with
@@ -3363,9 +3542,16 @@ mod tests {
         /// 0.7 s.
         #[test]
         fn a_rider_handed_over_mid_ride_rides_on_at_its_speed_and_facing() {
-            for device in [InputDevice::Keys, InputDevice::Pad] {
-                let what = format!("{device:?} ride");
-                let ahead = ahead(device);
+            let rides = [InputDevice::Keys, InputDevice::Pad]
+                .into_iter()
+                .flat_map(|device| [(device, false), (device, true)]);
+            for (device, dash) in rides {
+                let what = format!("{device:?} ride, dash {dash}");
+                let ahead = if dash {
+                    dash_ahead(device)
+                } else {
+                    ahead(device)
+                };
                 let mut giver = Rider::new(device, None);
                 giver.rest(STAND_RECORDS);
                 giver.summon(&what);

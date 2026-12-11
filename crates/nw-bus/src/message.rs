@@ -576,6 +576,29 @@ pub struct HandoffMotion {
     pub runner: RunnerMotion,
     /// The mount's stamina and dash.
     pub mount: MountMotion,
+    /// The client's own state stream; `None` when the giver sent its client no own state yet.
+    pub own: Option<OwnStream>,
+}
+
+/// The own ALC states of a player at a handoff: the taker's states go on from them, so the client
+/// takes the handoff as a sim change and keeps its own records. Observed (`FUN_14486e790`, the
+/// own player's state handler): a new migration number only re-times the client's records, a
+/// new teleport number resets them to the server's place; retail's state at a sim change
+/// (`Playthrough_Part_21`, 695,389 ms) went on with the next state number and the same time.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OwnStream {
+    /// The server time of the client's first own state (ms since 2000-01-01): the own clock
+    /// starts there.
+    pub spawn_ms: u64,
+    /// The number of the newest own state and the server time of the first state with it, when
+    /// the client numbers its input records.
+    pub number: Option<(u16, u64)>,
+    /// Moves of the player by the server so far.
+    pub teleports: u8,
+    /// Sim changes of the player so far, this one not included.
+    pub migrations: u8,
+    /// The view angles of the client's newest input (yaw, pitch; radians), when it sent one.
+    pub view: Option<[f32; 2]>,
 }
 
 /// The player's script runner at a handoff: the taker's runner goes on from it, with the
@@ -2208,6 +2231,13 @@ mod tests {
                     slow_walk: true,
                     counter: Some(25_951),
                 },
+                own: Some(OwnStream {
+                    spawn_ms: 850_000_000_000,
+                    number: Some((25_951, 850_000_060_000)),
+                    teleports: 3,
+                    migrations: 17,
+                    view: Some([-1.5, 0.2]),
+                }),
             }),
         };
         round_trip(HandoffMessage::Offer(Box::new(offer.clone())));
