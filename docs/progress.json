@@ -446,6 +446,14 @@
             {
               "check": "A player who crosses a sim border mounted or running rides or runs on at the same speed and facing: the new sim goes on from the old sim's action state, body and mount dash, with no new mount-up and no record read twice (2026-12-11, tests with keyboard and controller). Live 2026-12-11: each mounted crossing snapped the player back about 0.5 m and held the mount still for 0.7 s.",
               "proof": "tests"
+            },
+            {
+              "check": "The new sim's first own state at a border crossing is retail's state of a sim change (2026-12-11, tests on foot, riding and riding with the dash, keyboard and controller; the state's children match a retail mounted crossing): the old sim's own clock goes on with the next state number, the migration number goes one on and the teleport number stays, so the client keeps its own moves; the state carries the old facing and look, the place as a new anchor, the rider's posture and no action slot, and the next state sends the action again with the record it started in. Live 2026-12-11 (sim-2 to sim-3): the full spawn state sent before turned the client to the spawn facing, pulled it 0.7 m back and played the wrong mount list.",
+              "proof": "tests"
+            },
+            {
+              "check": "Open (outside report 2026-12-11): group members do not see each other on the map. Retail facts: plain open-world groups never send member places in the group entity (73,600 group bodies of two playthroughs), and other players stay in view only to about 108 m, as ours (100 m); open-world raids send every member's place, the viewer's own too, about every 0.8 s while they move. The server rule for member places and the map marker's source for members out of view are Unknown; a two-client check near and far is next.",
+              "proof": "none"
             }
           ]
         },
@@ -6105,6 +6113,7 @@
     }
   ],
   "nextSteps": [
+    "**Live check of the 2026-12-11 border crossing state (tests only):** cross a sim border on foot, sprinting and mounted with the dash, with keyboard and controller: no turn, no pull back, the mount idle or run goes on. Then two clients in one group: look at the map near (under 100 m) and far, on one sim and on two sims.",
     "**Full recheck after the 2026-12-11 PC play:** player movement and actions, mob bodies and the mob walk map, every mob, terrain height and level collision, sim border crossings (a mounted crossing turned the player round) and every quest, each against the client's own rules, the game data and the retail captures. Many pull-backs at mob bodies (the client lets the player into a mob, the server pushes out), on stairs, roofs and rocks, and at a corrupted spot.",
     "**Live check of the flail block and the horse jump (tests only):** draw a life staff, swap straight to a flail with a shield and block (the shield block, no pull-back); jump a horse from rest and while riding on level ground. Use keyboard and controller. Keep the client trace v8 on.",
     "**Open from the 2026-12-11 VM play:** the sprint U-turn played on the server and not on the client (1.4 m); a blocking pistoleer's health bar froze (not seen again on the PC). Whirlwind, the ice gauntlet heavy and the bison trample are fixed (tests).",
