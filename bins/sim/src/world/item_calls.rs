@@ -272,8 +272,8 @@ impl SimWorld {
                     gear.unequip_to_storage(slot, instance)
                 });
             }
-            // A storage seen from afar moves no item ([`Gear::open_storage`]); only a chest that
-            // exists shows.
+            // A storage seen from afar moves items only in a session opened near
+            // ([`Gear::open_storage`]); only a chest that exists shows.
             ItemCallMsg::UpdateStorageSession { storage, .. }
                 if self.storage_exists(entity, &storage) =>
             {
@@ -1110,6 +1110,13 @@ mod tests {
             0x6b, 0xbf, 0x90, 0xec, 0x53, 0xd9, 0xf3, 0x5f, 0, 0, 0, 0, 0, 0, 0, 0,
         ];
         const STORAGE_NAME: &[u8] = b"@StorageT2_Outpost";
+        /// Another town's storage chest (the retail id of the second view from afar,
+        /// `storage_open_deposit_withdraw_transfer` 92.4 s), far from [`STORAGE`].
+        const FAR_STORAGE: [u8; RAW_ID_LEN] = [
+            0x03, 0xb1, 0x1a, 0x87, 0x64, 0x92, 0x64, 0xb4, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        /// Where the other town's capital stands, east.
+        const FAR_TOWN_X: f32 = 5_000.0;
 
         fn rules() -> ItemRules {
             ItemRules::build(ItemRuleSource {
@@ -1153,15 +1160,22 @@ mod tests {
         }
 
         /// [`world`] with `content` besides the test kit and the item rules.
-        /// The settlement whose storage is [`STORAGE`]: its capital where player 1 joins.
+        /// The settlements whose storages are [`STORAGE`], its capital where player 1 joins, and
+        /// [`FAR_STORAGE`].
         fn storage_settlement() -> crate::trading_post::Settlements {
-            let mut wire = [0; size_of::<u64>()];
-            wire.copy_from_slice(&STORAGE[..size_of::<u64>()]);
-            crate::trading_post::Settlements::of(vec![crate::trading_post::Settlement {
-                id: u64::from_be_bytes(wire),
-                x: 0.0,
-                y: 10.0,
-            }])
+            let settlement = |storage: &[u8; RAW_ID_LEN], x| {
+                let mut wire = [0; size_of::<u64>()];
+                wire.copy_from_slice(&storage[..size_of::<u64>()]);
+                crate::trading_post::Settlement {
+                    id: u64::from_be_bytes(wire),
+                    x,
+                    y: 10.0,
+                }
+            };
+            crate::trading_post::Settlements::of(vec![
+                settlement(&STORAGE, 0.0),
+                settlement(&FAR_STORAGE, FAR_TOWN_X),
+            ])
         }
 
         fn world_of(content: PlayerContent) -> SimWorld {
@@ -1777,18 +1791,42 @@ mod tests {
             );
         }
 
-        #[test]
-        fn a_storage_seen_from_afar_moves_no_item() {
-            let mut world = world_with_flint_rules();
-            walk_to(&mut world, crate::trading_post::STORAGE_REACH_M * 10.0);
+        /// Player 1 views storage chest `storage` from afar (1512).
+        fn view_from_afar(world: &mut SimWorld, storage: [u8; RAW_ID_LEN]) {
             world.item_call(
                 &connection(1),
                 ItemCallMsg::UpdateStorageSession {
                     header: header(),
-                    storage: STORAGE,
+                    storage,
                 },
                 NOW,
             );
+        }
+
+        /// Retail `storage_open_deposit_withdraw_transfer`: the storage opened near at 14.6 s
+        /// (3743) and no close came; after the 1512 to another town's storage at 92.4 s, the take
+        /// at 94.7 s took that storage's stack (its instance in the 92.5 s view) into the bag.
+        #[test]
+        fn a_storage_seen_from_afar_moves_items_while_one_is_open_near() {
+            let mut world = world_with_flint_rules();
+            open_storage(&mut world);
+            view_from_afar(&mut world, FAR_STORAGE);
+            deposit_flint(&mut world);
+            assert_eq!(gear_of(&world).bag_count(FLINT), 0);
+            let stored = |storage| {
+                gear_of(&world)
+                    .stored_items(storage)
+                    .map_or(0, |items| items.len())
+            };
+            assert_eq!(stored(&FAR_STORAGE), 1, "into the storage seen from afar");
+            assert_eq!(stored(&STORAGE), 0, "not into the one near");
+        }
+
+        #[test]
+        fn a_storage_seen_from_afar_with_none_open_near_moves_no_item() {
+            let mut world = world_with_flint_rules();
+            walk_to(&mut world, crate::trading_post::STORAGE_REACH_M * 10.0);
+            view_from_afar(&mut world, STORAGE);
             deposit_flint(&mut world);
             assert_eq!(gear_of(&world).bag_count(FLINT), FLINTS);
         }
