@@ -6372,7 +6372,12 @@ mod tests {
             /// Observed (live 2026-12-08 10:41:54 UTC, strafe lock on, records 371 to 382): the
             /// right key up for four records (`Nav_Stop` from 371), the left key down at 375,
             /// the client's `Sprint_RightToLeft_180` at 376; ours played `Nav_Stop` to 378 and
-            /// `Sprint_Start` at 379 (its `IfVelocityDirection` had no answer).
+            /// `Sprint_Start` at 379 (its `IfVelocityDirection` had no answer). The body takes the
+            /// turn clip's slide from the record after the new side's key, drawn after four stop
+            /// records and sheathed (keys) after one to four (live 2026-12-11 sim-3 with the client
+            /// trace, sheathed: key and slide records 62898/62899 after one stop record,
+            /// 62993/62994 after two, 31876/31877 after three; the server slid one or two
+            /// records late, gaps up to 1.08 m).
             #[test]
             fn a_side_sprint_reversed_after_a_short_stop_plays_the_180_turn_with_keyboard_and_controller()
              {
@@ -6381,6 +6386,8 @@ mod tests {
                 const SPRINT_RECORDS: usize = 30;
                 /// The records with no key between the two sides (live records 371 to 374).
                 const STOP_RECORDS: usize = 4;
+                /// The fewest records with no key before a sheathed turn (live 62897).
+                const SHEATHED_MIN_STOP_RECORDS: usize = 1;
                 /// The records from the new side's key to its turn (live 375 to 376).
                 const TURN_RECORDS: usize = 2;
                 const SPRINT_START: &str = "Sprint_Start";
@@ -6405,9 +6412,40 @@ mod tests {
                         "Sprint_LeftToRight_180",
                     ),
                 ];
-                for device in [InputDevice::Keys, InputDevice::Pad] {
+                // A sheathed pad's stick runs where it points (`stick_strafes` off): it turns
+                // round, with no side sprint and no turn clip.
+                let cases = |device: InputDevice| {
+                    let sheathed = (device == InputDevice::Keys)
+                        .then_some(SHEATHED_MIN_STOP_RECORDS..=STOP_RECORDS)
+                        .into_iter()
+                        .flatten()
+                        .map(|stops| (false, stops));
+                    std::iter::once((true, STOP_RECORDS)).chain(sheathed)
+                };
+                let place = |driven: &Driven| {
+                    driven
+                        .world
+                        .world
+                        .get::<Body>(driven.entity)
+                        .expect("body")
+                        .motion
+                        .position()
+                };
+                for (device, (drawn, stop_records)) in [InputDevice::Keys, InputDevice::Pad]
+                    .into_iter()
+                    .flat_map(|device| cases(device).map(move |case| (device, case)))
+                {
                     for (from_key, from_stick, to_key, to_stick, turn) in sides {
                         let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
+                        if !drawn {
+                            let mut player = driven
+                                .world
+                                .world
+                                .get_mut::<Player>(driven.entity)
+                                .expect("player");
+                            let gear = player.gear.as_mut().expect("gear");
+                            assert!(gear.put_away(unix_ns(SERVER_TIME)), "sheathed");
+                        }
                         driven
                             .world
                             .world
@@ -6430,26 +6468,47 @@ mod tests {
                             }
                         };
                         side(&mut driven, Some(from_key), from_stick);
+                        let mut sprinted = place(&driven);
+                        let mut sprint_step_m = 0.0;
                         for _ in 0..SPRINT_RECORDS {
+                            sprinted = place(&driven);
                             driven.read(&[]);
+                            sprint_step_m = sprinted.horizontal_distance(place(&driven));
                         }
+                        let last_sprint = place(&driven);
+                        let old_way = [last_sprint.x - sprinted.x, last_sprint.y - sprinted.y];
                         assert!(
                             driven.runs(SPRINT_START) || driven.runs("Sprint"),
                             "{device:?} {turn}: {:?}",
                             driven.running()
                         );
                         side(&mut driven, None, from_stick);
-                        for _ in 0..STOP_RECORDS {
+                        for _ in 0..stop_records {
                             driven.read(&[]);
                         }
                         side(&mut driven, Some(to_key), to_stick);
                         let mut plays = Vec::new();
+                        let mut old_way_steps_m = Vec::new();
                         for _ in 0..TURN_RECORDS {
+                            let before = place(&driven);
                             driven.read(&[]);
                             plays.push(driven.running());
+                            let now = place(&driven);
+                            old_way_steps_m.push(
+                                ((now.x - before.x) * old_way[0] + (now.y - before.y) * old_way[1])
+                                    / sprint_step_m,
+                            );
                         }
-                        assert!(driven.runs(turn), "{device:?} {turn}: {plays:?}");
-                        assert!(!driven.runs(SPRINT_START), "{device:?} {turn}: {plays:?}");
+                        let case = format!("{device:?} {turn} drawn {drawn}, {stop_records} stops");
+                        assert!(driven.runs(turn), "{case}: {plays:?}");
+                        assert!(!driven.runs(SPRINT_START), "{case}: {plays:?}");
+                        // The key's record brakes; the next takes the slide's first record,
+                        // faster along the old way than the sprint (7.16 against 5.5 m/s).
+                        assert!(
+                            old_way_steps_m[0] < sprint_step_m
+                                && old_way_steps_m[1] > sprint_step_m,
+                            "{case}: old-way steps {old_way_steps_m:?} m, sprint {sprint_step_m} m"
+                        );
                     }
                 }
             }

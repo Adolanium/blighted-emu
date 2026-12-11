@@ -23,6 +23,7 @@
 //! The sequence time of a layer is the sum of the input records' frame times since the record
 //! that started its fragment, that record's own included ([`SequenceClock`] has the wire form).
 
+use nw_bus::RunnerMotion;
 use nw_content::player_sequences::CLIENT_SEQUENCE_OFFSET;
 use nw_messages::{
     AlcPosture, RemoteUpper, RemoteUpperClocks, SPAWN_MOVEMENT, SequenceClock, SequenceTime,
@@ -375,6 +376,45 @@ impl SlayerTrack {
             body_s,
             ..cage
         };
+    }
+
+    /// The player's script runner as a handoff carries it to the next sim
+    /// ([`Self::go_on_from`]).
+    pub(super) fn carried(&self) -> RunnerMotion {
+        RunnerMotion {
+            state: self.cage.state.clone(),
+            plays: self.cage.plays.clone(),
+            started: self.cage.started.to_vec(),
+            body_s: self.cage.body_s,
+            body_start_s: self.cage.body_start_s,
+            newest_frame_s: self.newest_frame_s,
+            settings: self.cage.settings,
+        }
+    }
+
+    /// The player's script runner goes on from `motion`, which a handoff carried from the sim
+    /// before, after that sim's newest record `counter`: with the actions it runs and the layers
+    /// it plays, not from a stand. The own spawn state of this sim then sends the layers it
+    /// plays ([`Self::spawned`]), each with the record it started in.
+    pub(super) fn go_on_from(&mut self, motion: RunnerMotion, counter: Option<u16>) {
+        let mut started = [0; CAGE_LAYERS];
+        for (layer, start) in started.iter_mut().zip(motion.started) {
+            *layer = start;
+        }
+        self.cage = CageDrive {
+            state: motion.state,
+            plays: motion.plays,
+            started,
+            sent: Default::default(),
+            cleared: [false; CAGE_LAYERS],
+            body_s: motion.body_s,
+            body_start_s: motion.body_start_s,
+            settings: motion.settings,
+        };
+        if let Some(counter) = counter {
+            self.newest_counter = counter;
+        }
+        self.newest_frame_s = motion.newest_frame_s;
     }
 
     /// The player's settings mask (message 2515; [`UNCHANGED_CLIENT_SETTINGS`] before one came).

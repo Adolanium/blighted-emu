@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use nw_messages::{LOOK_CHOICES, RAW_ID_LEN};
-use nw_sim_core::Position;
+use nw_sim_core::cage_runner::{LayerPlay, RunnerState};
+use nw_sim_core::{Character, Position};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -555,6 +556,71 @@ pub struct HandoffOffer {
     /// The account's staff holds, as in [`Admit::holds`].
     #[serde(default)]
     pub holds: StaffHolds,
+    /// How the player moves at the handoff: the taker goes on from it. `None` for a player that
+    /// enters a new level. Live 2026-12-11 (sim log and client trace, mounted
+    /// crossings): a taker that started the body standing and its script runner fresh played
+    /// `MountMountUp` (wire 2374) again from the giver's records and held the mount still.
+    #[serde(default)]
+    pub motion: Option<HandoffMotion>,
+}
+
+/// How a player moves at a handoff ([`HandoffOffer::motion`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HandoffMotion {
+    /// The counter of the newest input record the giver moved the body by: the taker moves it
+    /// only by newer ones.
+    pub counter: Option<u16>,
+    /// The body: its speed, facing, jump, dodge, climb and mount pace.
+    pub body: Character,
+    /// The player's script runner.
+    pub runner: RunnerMotion,
+    /// The mount's stamina and dash.
+    pub mount: MountMotion,
+}
+
+/// The player's script runner at a handoff: the taker's runner goes on from it, with the
+/// actions it runs and the layers it plays.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunnerMotion {
+    /// The runner's own state.
+    pub state: RunnerState,
+    /// The layers it played after the newest record.
+    pub plays: Vec<LayerPlay>,
+    /// The record counter in which each layer's fragment started, first layer first.
+    pub started: Vec<u16>,
+    /// Seconds into the first slot's sequence; `None` before the runner played one.
+    pub body_s: Option<f32>,
+    /// The frame time of the record that started the first slot's fragment, s.
+    pub body_start_s: f32,
+    /// The frame time of the newest record, s.
+    pub newest_frame_s: f32,
+    /// The player's settings mask (message 2515).
+    pub settings: u32,
+}
+
+/// A player's mount stamina and dash at a handoff, with the mount settings its client sent.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MountMotion {
+    /// The stamina.
+    pub stamina: f32,
+    /// Seconds left before the stamina regenerates.
+    pub regen_delay_s: f32,
+    /// The dash key toggles the dash (6268).
+    pub dash_toggle: bool,
+    /// The dash is toggled on.
+    pub auto_dash: bool,
+    /// The dash key in the newest record.
+    pub dash_held: bool,
+    /// The jump key in the newest record.
+    pub jump_held: bool,
+    /// The mount dashes.
+    pub dashing: bool,
+    /// The body moved in the last tick.
+    pub moving: bool,
+    /// The walk key gives the slow walk (6271).
+    pub slow_walk: bool,
+    /// The counter of the newest input record the mount read.
+    pub counter: Option<u16>,
 }
 
 /// The auto-pin setting of a login: on until the client turns it off.
@@ -2118,8 +2184,37 @@ mod tests {
                 done: vec!["01_SoleSurvivor2".to_owned()],
                 tracker_version: 7,
             },
+            motion: Some(HandoffMotion {
+                counter: Some(25_951),
+                body: Character::new(Position::from(POINT)),
+                runner: RunnerMotion {
+                    state: RunnerState::standing(),
+                    plays: Vec::new(),
+                    started: vec![25_950, 25_940],
+                    body_s: Some(0.4),
+                    body_start_s: 0.033,
+                    newest_frame_s: 0.034,
+                    settings: 2,
+                },
+                mount: MountMotion {
+                    stamina: 80.0,
+                    regen_delay_s: 1.5,
+                    dash_toggle: true,
+                    auto_dash: true,
+                    dash_held: false,
+                    jump_held: false,
+                    dashing: true,
+                    moving: true,
+                    slow_walk: true,
+                    counter: Some(25_951),
+                },
+            }),
         };
-        round_trip(HandoffMessage::Offer(Box::new(offer)));
+        round_trip(HandoffMessage::Offer(Box::new(offer.clone())));
+        round_trip(HandoffMessage::Offer(Box::new(HandoffOffer {
+            motion: None,
+            ..offer
+        })));
         round_trip(HandoffMessage::Cancel {
             connection: connection(),
             handoffs: 2,

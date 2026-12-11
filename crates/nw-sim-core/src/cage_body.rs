@@ -771,7 +771,7 @@ impl GritLevel {
 /// `IfDamagedByPowerLevel`, `IfDamagedByAngle`). It stays until an action's `ClearDamaged` takes
 /// it or a newer hit takes its place (Inferred from the lists: each action that a hit starts picks
 /// its fragment and then clears the hit, as their comments say).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Damage {
     /// The hit's power level.
     pub power_level: u32,

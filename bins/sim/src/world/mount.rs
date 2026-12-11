@@ -20,7 +20,7 @@
 //! `MountMovementData` row its riding rank picks.
 
 use bevy_ecs::entity::Entity;
-use nw_bus::{CarriedMount, ConnectionRef, GhostMount, MOUNT_DYE_LEN, PlayerMounts};
+use nw_bus::{CarriedMount, ConnectionRef, GhostMount, MOUNT_DYE_LEN, MountMotion, PlayerMounts};
 use nw_content::mounts::{MountRule, MountRules, MountStaminaRules, MountTypeRule};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::items::{FIRST_VERSION, FullList};
@@ -568,6 +568,40 @@ impl PlayerMount {
         self.change.summon_authorization = Some(authorization);
     }
 
+    /// Its stamina and dash, with the mount settings its client sent, as a handoff carries them
+    /// to the next sim ([`Self::go_on_from`]).
+    pub(super) const fn carried_motion(&self) -> MountMotion {
+        let dash = &self.dash;
+        MountMotion {
+            stamina: dash.stamina,
+            regen_delay_s: dash.regen_delay_s,
+            dash_toggle: dash.dash_toggle,
+            auto_dash: dash.auto_dash,
+            dash_held: dash.dash_held,
+            jump_held: dash.jump_held,
+            dashing: dash.dashing,
+            moving: dash.moving,
+            slow_walk: self.slow_walk,
+            counter: self.last_counter,
+        }
+    }
+
+    /// It goes on with the stamina, dash and settings of `motion`, which a handoff carried from
+    /// the sim before: after that sim's newest record, its keys read there are not read again.
+    pub(super) const fn go_on_from(&mut self, motion: MountMotion) {
+        let dash = &mut self.dash;
+        dash.stamina = motion.stamina;
+        dash.regen_delay_s = motion.regen_delay_s;
+        dash.dash_toggle = motion.dash_toggle;
+        dash.auto_dash = motion.auto_dash;
+        dash.dash_held = motion.dash_held;
+        dash.jump_held = motion.jump_held;
+        dash.dashing = motion.dashing;
+        dash.moving = motion.moving;
+        self.slow_walk = motion.slow_walk;
+        self.last_counter = motion.counter;
+    }
+
     /// It gets on the mount of the summon with the stamina `rules` of its movement row, whose
     /// fastest speed is `top_speed_mps`.
     fn mount_up(&mut self, mount_id: u32, rules: MountStaminaRules, top_speed_mps: f32) {
@@ -828,12 +862,32 @@ impl SimWorld {
         match due {
             Due::Cancel(reason) => self.cancel_summon(entity, reason, now_ms),
             Due::Dismount(reason) => self.dismount(entity, reason, true, now_ms),
-            Due::Ride(mount_id) => {
-                if !self.ride(entity, mount_id) {
-                    self.dismount(entity, DismountReason::Disabled, true, now_ms);
-                }
-            }
+            Due::Ride(mount_id) => self.ride_or_get_off(entity, mount_id, now_ms),
             Due::Nothing => {}
+        }
+    }
+
+    /// Player `entity`, handed over from another sim, rides on at once when it rode there: its
+    /// body takes the mount before its first record here, so that record moves it at the
+    /// mount's speeds ([`Self::tick_mount`] gives the mount at the next tick otherwise).
+    pub(super) fn ride_on_after_handoff(&mut self, entity: Entity, now_ms: u64) {
+        let riding = self
+            .world
+            .get::<Player>(entity)
+            .and_then(|player| match player.mount.phase {
+                Phase::Mounted { mount_id } if !player.tracked.is_mounted() => Some(mount_id),
+                Phase::Idle | Phase::Summoning { .. } | Phase::Mounted { .. } => None,
+            });
+        if let Some(mount_id) = riding {
+            self.ride_or_get_off(entity, mount_id, now_ms);
+        }
+    }
+
+    /// Player `entity` rides `mount_id` ([`Self::ride`]), or gets off when the content has no
+    /// movement for it.
+    fn ride_or_get_off(&mut self, entity: Entity, mount_id: u32, now_ms: u64) {
+        if !self.ride(entity, mount_id) {
+            self.dismount(entity, DismountReason::Disabled, true, now_ms);
         }
     }
 
@@ -1782,6 +1836,7 @@ mod tests {
                 deceleration: 9.0,
                 walk_acceleration: 15.0,
                 walk_deceleration: 12.0,
+                ..SurfaceSpeeds::default()
             };
             MountMovement {
                 surfaces: [speeds; 5],
@@ -2771,6 +2826,8 @@ mod tests {
             device: InputDevice,
             counter: u16,
             now_ms: u64,
+            /// The camera's look in the next records.
+            view: LookDir,
             before: ClientControls,
             /// The sequences of the rider's own states, in order.
             sent: Vec<u64>,
@@ -2783,6 +2840,70 @@ mod tests {
             /// installed runner tables, with a player who owns the horse; `riding` is the ride
             /// a handoff carries.
             fn new(device: InputDevice, riding: Option<u32>) -> Self {
+                let (mut world, bits) = Self::sim();
+                let mut admit = admit_at(PLAYER, 0.0, riding.is_none());
+                admit.progression.achievements = bits;
+                admit.progression.mounts.riding = riding;
+                world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+                let entity = world.player_by_number(PLAYER).expect("player");
+                world
+                    .world
+                    .get_mut::<Vitals>(entity)
+                    .expect("vitals")
+                    .spawned = true;
+                Self {
+                    world,
+                    entity,
+                    device,
+                    counter: 1,
+                    now_ms: NOW,
+                    view: VIEW,
+                    before: ClientControls::new(device),
+                    sent: Vec::new(),
+                    ran: Vec::new(),
+                }
+            }
+
+            /// The rider of `giver` handed over to a new sim of the same tables: the offer the
+            /// giver's handoff sends, which the new sim takes; its client's records go on.
+            fn handed_over(giver: &Self) -> Self {
+                let player = giver
+                    .world
+                    .world
+                    .get::<Player>(giver.entity)
+                    .expect("player");
+                let offer = super::super::super::handoff_offer(
+                    player,
+                    giver.world.world.get::<Body>(giver.entity).expect("body"),
+                    giver
+                        .world
+                        .world
+                        .get::<Vitals>(giver.entity)
+                        .expect("vitals"),
+                    giver.now_ms,
+                    None,
+                    nw_bus::PlayerQuests::default(),
+                    false,
+                );
+                let (mut world, _) = Self::sim();
+                world.take(&offer, giver.now_ms, SERVER_TIME).expect("take");
+                let entity = world.player_by_number(PLAYER).expect("player");
+                Self {
+                    world,
+                    entity,
+                    device: giver.device,
+                    counter: giver.counter,
+                    now_ms: giver.now_ms,
+                    view: giver.view,
+                    before: giver.before.clone(),
+                    sent: Vec::new(),
+                    ran: Vec::new(),
+                }
+            }
+
+            /// A sim over the game's mount, achievement and progression tables and the
+            /// installed runner tables, and the achievements that give the horse.
+            fn sim() -> (SimWorld, Vec<u32>) {
                 let bundle = nw_content::ContentBundle::load(&nw_content::layout::repo_layout())
                     .expect("bundle");
                 let tables = &bundle.tables;
@@ -2806,26 +2927,7 @@ mod tests {
                     progression: Progression::of_tables(tables),
                     ..PlayerContent::default()
                 });
-                let mut admit = admit_at(PLAYER, 0.0, riding.is_none());
-                admit.progression.achievements = bits.to_vec();
-                admit.progression.mounts.riding = riding;
-                world.admit(&admit, NOW, SERVER_TIME).expect("admit");
-                let entity = world.player_by_number(PLAYER).expect("player");
-                world
-                    .world
-                    .get_mut::<Vitals>(entity)
-                    .expect("vitals")
-                    .spawned = true;
-                Self {
-                    world,
-                    entity,
-                    device,
-                    counter: 1,
-                    now_ms: NOW,
-                    before: ClientControls::new(device),
-                    sent: Vec::new(),
-                    ran: Vec::new(),
-                }
+                (world, bits.to_vec())
             }
 
             /// One record of `controls`, then the sim's tick.
@@ -2838,8 +2940,14 @@ mod tests {
                     .expect("body")
                     .motion
                     .position();
-                let record =
-                    camera_record(self.counter, at, VIEW, [0.0; 2], &controls, &self.before);
+                let record = camera_record(
+                    self.counter,
+                    at,
+                    self.view,
+                    [0.0; 2],
+                    &controls,
+                    &self.before,
+                );
                 self.before = controls;
                 // In the order of the client's input ([`SimWorld::client_input`]).
                 let records = [record];
@@ -2982,6 +3090,112 @@ mod tests {
             }
         }
 
+        /// The horse's run with the move key or the stick held forward, then the camera turned
+        /// a right angle to the west: the game's `MountNav` turns the rider at the horse's turn
+        /// rate of the game's table for its speed (the keys' rates with the keyboard, the game
+        /// pad's with the pad), as the client does, and the body runs where it faces. Live
+        /// 2026-12-11 (sim-2, client trace `ownaction-body-20261211a`, 12:34:00.7 to 12:34:01.4
+        /// UTC, records 29376 to 29396): the client's horse turned toward the camera by the
+        /// table's share each record while the server's body took the camera's way at once,
+        /// and its corrections pulled the client back up to 1.0 m.
+        #[test]
+        fn a_rider_turns_toward_the_camera_at_the_horse_s_turn_rate() {
+            const RUN_RECORDS: usize = 60;
+            const TURN_RECORDS: usize = 20;
+            const TURN_RAD: f32 = std::f32::consts::FRAC_PI_2;
+            /// The heading follows the body's yaw by the body's velocity blend.
+            const CLOSE_RAD: f32 = 0.02;
+            const MOUNT_NAV_ACTION: &str = "MountNav";
+            /// The exponential turn rates count in 1/30 s (`_DAT_14808c56c`).
+            const TURN_FRAME_RATE: f32 = 30.000_028;
+            let bundle = nw_content::ContentBundle::load(&nw_content::layout::repo_layout())
+                .expect("bundle");
+            let mounts = MountRules::from_tables(&bundle.tables);
+            let horse = mounts.mount(lowercase_crc32(HORSE)).expect("the horse");
+            let movement = mounts
+                .movement(mounts.mount_type(horse).expect("the type"), 0)
+                .expect("the rank 0 movement");
+            let road = movement.on(nw_content::mounts::MountSurface::OnRoad);
+            let off_road = movement.on(nw_content::mounts::MountSurface::OffRoad);
+            assert_eq!(
+                road.turn, off_road.turn,
+                "one turn table on and off the road"
+            );
+            assert_eq!(road.turn_gamepad, off_road.turn_gamepad);
+            for device in [InputDevice::Keys, InputDevice::Pad] {
+                let what = format!("{device:?}");
+                let (ahead, turns) = match device {
+                    InputDevice::Keys => (
+                        ClientControls::new(device).with_keys(&[ClientKey::Forward]),
+                        road.turn,
+                    ),
+                    InputDevice::Pad => (
+                        ClientControls::new(device).with_stick([0.0, 1.0]),
+                        road.turn_gamepad,
+                    ),
+                };
+                // The table's rate at `speed`, linear between its speeds.
+                let rate_at = |speed: f32| {
+                    let speed = f64::from(speed);
+                    let [min, mid, max] = turns.speeds;
+                    let [at_min, at_mid, at_max] = turns.rates;
+                    let rate = if speed >= max {
+                        at_max
+                    } else if speed >= mid {
+                        at_mid + (at_max - at_mid) * (speed - mid) / (max - mid)
+                    } else {
+                        at_min + (at_mid - at_min) * (speed - min) / (mid - min)
+                    };
+                    rate as f32
+                };
+                let heading = |rider: &Rider| {
+                    let player = rider
+                        .world
+                        .world
+                        .get::<Player>(rider.entity)
+                        .expect("player");
+                    let [x, y] = player.tracked.velocity();
+                    ((-x).atan2(y), x.hypot(y))
+                };
+                let mut rider = Rider::new(device, None);
+                rider.rest(STAND_RECORDS);
+                rider.summon(&what);
+                rider.rest(RIDE_RECORDS);
+                for _ in 0..RUN_RECORDS {
+                    rider.record(ahead.clone());
+                }
+                let (mut yaw, _) = heading(&rider);
+                rider.view = LookDir {
+                    yaw: VIEW.yaw + TURN_RAD,
+                    pitch: VIEW.pitch,
+                };
+                for record in 0..TURN_RECORDS {
+                    let (_, speed) = heading(&rider);
+                    let share = 1.0
+                        - (1.0 - rate_at(speed)).powf(FRAME_MS as f32 / 1_000.0 * TURN_FRAME_RATE);
+                    yaw += share * (VIEW.yaw + TURN_RAD - yaw);
+                    rider.record(ahead.clone());
+                    let player = rider
+                        .world
+                        .world
+                        .get::<Player>(rider.entity)
+                        .expect("player");
+                    assert!(
+                        rider
+                            .world
+                            .cage_runner
+                            .runs(player.slayer.cage_state(), MOUNT_NAV_ACTION),
+                        "{what}: the runner runs `MountNav`"
+                    );
+                    let (moved, _) = heading(&rider);
+                    assert!(
+                        (moved - yaw).abs() < CLOSE_RAD,
+                        "{what} record {record}: runs at {moved}, the horse's turn {yaw}"
+                    );
+                }
+            }
+        }
+
         /// A rider a handoff brings in on the horse gets on as the sim's first tick runs its
         /// mounts, and plays the mount-up and the idle at rest.
         #[test]
@@ -2990,6 +3204,154 @@ mod tests {
                 let mut rider = Rider::new(device, Some(lowercase_crc32(HORSE)));
                 rider.rest(RIDE_RECORDS);
                 rider.assert_rides_at_rest(&format!("{device:?} handoff"), (0, 0));
+            }
+        }
+
+        /// Records the giver ran before the handoff, and records the taker reads after it.
+        const RUN_RECORDS: usize = 60;
+        const ON_RECORDS: usize = 10;
+        /// The least share of the giver's speed the taker's first records keep: a body that
+        /// started standing there was at 0 m/s.
+        const KEPT_SPEED_SHARE: f32 = 0.9;
+        const MOUNT_NAV_ACTION: &str = "MountNav";
+
+        /// The move key or the stick held forward.
+        fn ahead(device: InputDevice) -> ClientControls {
+            match device {
+                InputDevice::Keys => ClientControls::new(device).with_keys(&[ClientKey::Forward]),
+                InputDevice::Pad => ClientControls::new(device).with_stick([0.0, 1.0]),
+            }
+        }
+
+        /// The body's velocity on the ground plane, m/s.
+        fn velocity(rider: &Rider) -> [f32; 2] {
+            rider
+                .world
+                .world
+                .get::<Player>(rider.entity)
+                .expect("player")
+                .tracked
+                .velocity()
+        }
+
+        /// The taker of `giver`'s player goes on as the giver left it: the same input record,
+        /// script runner state, velocity and mount stamina and dash. Then `ahead` goes on for
+        /// [`ON_RECORDS`]: each record after the giver's newest moves the body, which keeps its
+        /// speed, and the runner starts no mount-up.
+        fn assert_goes_on(giver: &Rider, ahead: &ClientControls, what: &str) -> Rider {
+            let mut taker = Rider::handed_over(giver);
+            let given = giver
+                .world
+                .world
+                .get::<Player>(giver.entity)
+                .expect("player");
+            let taken = taker
+                .world
+                .world
+                .get::<Player>(taker.entity)
+                .expect("player");
+            assert_eq!(taken.input_counter, given.input_counter, "{what}: counter");
+            assert_eq!(
+                taken.slayer.cage_state(),
+                given.slayer.cage_state(),
+                "{what}: the runner goes on"
+            );
+            assert_eq!(
+                velocity(&taker),
+                velocity(giver),
+                "{what}: speed and facing"
+            );
+            assert_eq!(
+                taken.mount.carried_motion(),
+                given.mount.carried_motion(),
+                "{what}: stamina and dash"
+            );
+            assert_eq!(
+                taken.tracked.is_mounted(),
+                given.tracked.is_mounted(),
+                "{what}"
+            );
+            let [vx, vy] = velocity(giver);
+            let speed = vx.hypot(vy);
+            for record in 0..ON_RECORDS {
+                taker.record(ahead.clone());
+                let player = taker
+                    .world
+                    .world
+                    .get::<Player>(taker.entity)
+                    .expect("player");
+                assert_eq!(
+                    player.input_counter,
+                    Some(taker.counter - 1),
+                    "{what} record {record}: the record after the giver's newest moves the body"
+                );
+                let [vx, vy] = velocity(&taker);
+                assert!(
+                    vx.hypot(vy) >= speed * KEPT_SPEED_SHARE,
+                    "{what} record {record}: {} m/s after {speed} m/s",
+                    vx.hypot(vy)
+                );
+            }
+            assert!(
+                !taker.ran.contains(&MOUNT_UP_ACTION) && !taker.sent.contains(&HORSE_MOUNT_UP),
+                "{what}: no mount-up: {:?} {:?}",
+                taker.ran,
+                taker.sent
+            );
+            taker
+        }
+
+        /// A rider handed over to the next sim on the horse's run, with the keyboard and with
+        /// the pad, rides on there at its speed and facing in `MountNav`. Live 2026-12-11 (sim
+        /// log and client trace, each mounted crossing): the taker read the giver's last two
+        /// records again, played `MountMountUp` (2374) from them and held the horse still for
+        /// 0.7 s.
+        #[test]
+        fn a_rider_handed_over_mid_ride_rides_on_at_its_speed_and_facing() {
+            for device in [InputDevice::Keys, InputDevice::Pad] {
+                let what = format!("{device:?} ride");
+                let ahead = ahead(device);
+                let mut giver = Rider::new(device, None);
+                giver.rest(STAND_RECORDS);
+                giver.summon(&what);
+                giver.rest(RIDE_RECORDS);
+                for _ in 0..RUN_RECORDS {
+                    giver.record(ahead.clone());
+                }
+                assert!(giver.rides(), "{what}: the giver's rider rides");
+                let taker = assert_goes_on(&giver, &ahead, &what);
+                let player = taker
+                    .world
+                    .world
+                    .get::<Player>(taker.entity)
+                    .expect("player");
+                assert!(taker.rides(), "{what}: the taker's rider rides");
+                assert!(
+                    taker
+                        .world
+                        .cage_runner
+                        .runs(player.slayer.cage_state(), MOUNT_NAV_ACTION),
+                    "{what}: the runner runs `MountNav`"
+                );
+            }
+        }
+
+        /// A player handed over to the next sim on its run on foot, with the keyboard and with
+        /// the pad, runs on there at its speed and facing with the same actions.
+        #[test]
+        fn a_runner_handed_over_mid_run_runs_on_at_its_speed_and_facing() {
+            for device in [InputDevice::Keys, InputDevice::Pad] {
+                let what = format!("{device:?} run");
+                let ahead = ahead(device);
+                let mut giver = Rider::new(device, None);
+                giver.rest(STAND_RECORDS);
+                for _ in 0..RUN_RECORDS {
+                    giver.record(ahead.clone());
+                }
+                let [vx, vy] = velocity(&giver);
+                assert!(vx.hypot(vy) > 0.0, "{what}: the giver's body runs");
+                let taker = assert_goes_on(&giver, &ahead, &what);
+                assert!(!taker.rides(), "{what}: on foot");
             }
         }
     }

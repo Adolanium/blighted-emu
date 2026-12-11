@@ -13,6 +13,7 @@ nw-content.workspace = true
 nw-formats.workspace = true
 nw-messages.workspace = true
 nw-world.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

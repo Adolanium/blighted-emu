@@ -11,6 +11,7 @@ publish.workspace = true
 getrandom.workspace = true
 nw-reflect.workspace = true
 rustc-hash.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

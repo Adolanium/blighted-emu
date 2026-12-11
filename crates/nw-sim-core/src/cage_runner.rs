@@ -65,7 +65,7 @@ use crate::cage_body::{CAN_SPRINT_TEST, Damage, SpellSpawnState};
 use crate::cage_sources::{
     ACTIVE_MAIN_HAND, MAIN_HAND_OPTIONS, OFF_HAND, PAPERDOLL_SOURCE, slot_key,
 };
-use crate::character::{ActionMotion, BodyFacing, DrivenStep, FacingAim};
+use crate::character::{ActionMotion, BodyFacing, DrivenStep, FacingAim, MountFacing};
 
 /// The canonical paperdoll slot key for sheathe/active-weapon tracking: resolves
 /// `ACTIVE_MAIN_HAND_WEAPON` through the active weapon option (`SetActiveWeapon`) or the player's
@@ -362,6 +362,12 @@ const US_PER_MS_F32: f32 = 1_000.0;
 /// The smallest stick tilt that takes the place of the move keys in a facing entry
 /// (`DAT_147f41070`, Observed).
 const STICK_DEADZONE: f32 = 1e-7;
+/// `UseMountTurnRate` 1: the entry turns at its mount's rate (`FUN_142b27320` reads the mount's
+/// rates from 1 on, Observed).
+const MOUNT_TURN_RATE_ON: i32 = 1;
+/// `UseMountTurnRate` 2: as 1, and with `IsBackwardsMountMovement` the target is the input way
+/// turned round (`FUN_142b277d0`, Observed).
+const MOUNT_TURN_RATE_REVERSIBLE: i32 = 2;
 /// The direction tag of a back roll (the dodge's `NavDirection` group).
 const BACK_NAV_TAG: &str = "BackNav";
 /// The fragment of a side sprint's turn the other way (`playeractions_sprint.actionlist`).
@@ -413,7 +419,7 @@ pub struct ActionRef {
 
 /// The client's active ability move (`IfActiveAbilityMoveName`): the newest press of an ability
 /// key whose slot holds an ability.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct ActiveMove {
     /// The key: 0, 1 or 2.
     key: usize,
@@ -527,7 +533,7 @@ pub const fn hit_start_ms(record_ms: u64, fragment_elapsed_ms: u64) -> u64 {
 /// presses with the weapon drawn changed the first slot in the press record (two at rest:
 /// 2026-06-14 00:12:17.510 UTC, record 2756, idle `31/4042` to `31/1081`; 2026-07-08
 /// 17:22:47.530 UTC, record 954, run `26/2035` to `26/3050`).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 struct FrameTagsOut {
     /// The frame's tags the taken-out tags are of.
     of: Vec<String>,
@@ -567,7 +573,7 @@ impl FrameTagsOut {
 }
 
 /// An activity that is on: the case it took and when its start change is due.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct On<C> {
     /// The case it took as it came on (`None`: no case, no change).
     case: Option<C>,
@@ -645,7 +651,7 @@ struct Clips {
 }
 
 /// An action that runs.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Running {
     /// Its place in [`CageRunner::order`].
     entry: usize,
@@ -678,6 +684,7 @@ struct Running {
     layer_start_us: u64,
     /// How its fragment's end is read: a hit reaction's (`SetReactionFragment`) reaches it,
     /// every other passes it ([`FragmentEnd`]).
+    #[serde(with = "fragment_end_form")]
     fragment_end: FragmentEnd,
     /// The fragment row it played in the record before, by its place in its list's fragments;
     /// `None` in the record of its install or of a fragment switch ([`CageRunner::row_index`]).
@@ -721,12 +728,35 @@ struct Running {
 }
 
 /// A step that waits for its buffered clip's exit ([`BUFFERED_EXIT_RECORDS`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct BufferedExit {
     /// The transition, by its index in the fragment row.
     transition: usize,
     /// The records left before it starts, this one counted.
     records_left: u8,
+}
+
+/// The carried form of a [`FragmentEnd`] (a handoff carries the runner state): whether the
+/// time reaches the end ([`FragmentEnd::Reached`]) or passes it ([`FragmentEnd::Passed`]).
+mod fragment_end_form {
+    use nw_content::player_abilities::FragmentEnd;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[allow(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "the signature `serde(with)` asks for"
+    )]
+    pub(super) fn serialize<S: Serializer>(end: &FragmentEnd, to: S) -> Result<S::Ok, S::Error> {
+        matches!(end, FragmentEnd::Reached).serialize(to)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<FragmentEnd, D::Error> {
+        Ok(if bool::deserialize(from)? {
+            FragmentEnd::Reached
+        } else {
+            FragmentEnd::Passed
+        })
+    }
 }
 
 impl Running {
@@ -785,7 +815,7 @@ enum Reinstall {
 }
 
 /// What a player's runner holds from record to record.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RunnerState {
     /// The runner clock, microseconds: the sum of the records' frame times, the one clock of the
     /// runner. The fractions add up: a client's frame of 33.3 ms read as 33 ms puts a 633 ms
@@ -889,7 +919,10 @@ pub struct RunnerState {
     records: u64,
     /// The active ability move.
     active_move: Option<ActiveMove>,
-    /// The ability effects of the actions since the last drain, in order.
+    /// The ability effects of the actions since the last drain, in order. A handoff carries
+    /// none: the sim drains them after each record (`world::cage`), and a handoff goes between
+    /// records.
+    #[serde(skip)]
     ability_effects: Vec<AbilityEffect>,
     /// The entries that a transition clip of an ability step asked for in this record, each with
     /// the step's entry.
@@ -930,7 +963,7 @@ pub struct RunnerState {
 /// conditions and the later records (the landing, the sprint) read them as before. The reset
 /// activities of a reinstall in place earlier in the record are exits of the stopped action
 /// too: the live grid reinstalls `Sprint` in each record (`Sprint -> *` `Always`).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 struct InterruptedExit {
     /// The action that installed (of a reset: the action reinstalled).
     installer: usize,
@@ -962,7 +995,7 @@ impl InterruptedExit {
 
 /// What a fall right after a jump shows on the full-body layer
 /// ([`CageRunner::hold_jump_through_fall`]).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 enum JumpHold {
     /// No jump came right before.
     #[default]
@@ -988,7 +1021,7 @@ enum JumpHold {
 /// state 32 in the click record, and the client took over. Inferred: the client reads a key
 /// event in its controller update, after the record's action update, and a virtual input or an
 /// ability move before it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct TransitionAsk {
     /// The asking action.
     asker: usize,
@@ -1008,7 +1041,7 @@ struct TransitionAsk {
 }
 
 /// A status effect change a running action asks of the character (`ModifyStatusEffects`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectChange {
     /// The effect (`StatusID`) goes on.
     Apply(String),
@@ -1024,7 +1057,7 @@ pub enum EffectChange {
 }
 
 /// The main hand of a player: the active main-hand option and whether its weapon is out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MainHand {
     /// The active main-hand option index (`0` = `MAIN_HAND_OPTION_1`, `1` =
     /// `MAIN_HAND_OPTION_2`, `2` = `MAIN_HAND_OPTION_3`).
@@ -1268,7 +1301,7 @@ pub struct CageFrame<'a> {
 }
 
 /// The sequence one layer plays after a record.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LayerPlay {
     /// The Slayer layer (0 to 3).
     pub layer: u8,
@@ -1675,10 +1708,11 @@ impl CageRunner {
     /// `InputRelativeFacing` or `CameraRelativeFacing` entry. An `InputRelativeFacing` reads
     /// its inputs now: each named input is 1 when it is on (a virtual input when its condition
     /// holds), and the stick of `AnalogInputOverride="LeftAnalog"` takes their place when it is
-    /// tilted (`FUN_142b29fd0`, Observed). Not read: a mount's entry (`UseMountTurnRate`; the
-    /// mounted body turns by its mount, [`crate::character::MountPace`]), the closest target
-    /// (`UseClosestTarget`, which no player facing entry sets) and the right stick (the record
-    /// has none).
+    /// tilted (`FUN_142b29fd0`, Observed). A mount's entry (`UseMountTurnRate` 1 or 2) turns at
+    /// the mount's rate, its game pad's rates while the record's game pad flag is on
+    /// ([`crate::character::MountFacing`], `FUN_142b27320`, Observed). Not read: the closest
+    /// target (`UseClosestTarget`, which no player facing entry sets) and the right stick (the
+    /// record has none).
     fn facing_of(
         &self,
         state: &RunnerState,
@@ -1699,7 +1733,7 @@ impl CageRunner {
         let running = &state.running[index];
         let (at, (turn_rate, exponential, aim)) =
             self.motion_entry(state, frame, index, |entry| match entry {
-                BodyMotion::InputFacing(facing) if facing.mount_turn_rate < 1 => {
+                BodyMotion::InputFacing(facing) => {
                     let keys = [
                         on(&facing.inputs.right) - on(&facing.inputs.left),
                         on(&facing.inputs.forward) - on(&facing.inputs.backward),
@@ -1722,6 +1756,14 @@ impl CageRunner {
                         },
                         repeat_initial_input: facing.repeat_initial_input,
                         force_left_above_deg: facing.force_left_turn_above_deg,
+                        turn_away_tolerance_deg: facing.turn_away_from_camera_tolerance_deg,
+                        mount: (facing.mount_turn_rate >= MOUNT_TURN_RATE_ON).then(|| {
+                            MountFacing {
+                                gamepad: world.record_flag(GAMEPAD_FLAG_BIT),
+                                reversed: facing.mount_turn_rate == MOUNT_TURN_RATE_REVERSIBLE
+                                    && facing.backwards_mount,
+                            }
+                        }),
                     };
                     Some((facing.turn_rate, facing.exponential, aim))
                 }

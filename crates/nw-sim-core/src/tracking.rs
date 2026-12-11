@@ -785,6 +785,22 @@ impl TrackedBody {
         self.taken.clear();
     }
 
+    /// The body as a handoff carries it to the next sim: its motion, facing, jump, dodge, climb
+    /// and mount pace go on there ([`Self::go_on_as`]).
+    pub const fn carried(&self) -> Character {
+        self.character
+    }
+
+    /// It goes on at `at` as `character`, the body a handoff carried from the sim before
+    /// ([`Self::carried`]): with its speed and facing, not standing as after a server move
+    /// ([`Self::stand_at`]). The attack the sim before followed and its records stay there.
+    pub fn go_on_as(&mut self, mut character: Character, at: Position) {
+        character.go_on_at(at);
+        self.character = character;
+        self.attack = None;
+        self.taken.clear();
+    }
+
     /// The server puts it at `at` in the air (a teleport, a respawn): it falls from there to the
     /// floor it finds.
     pub fn drop_at(&mut self, at: Position) {

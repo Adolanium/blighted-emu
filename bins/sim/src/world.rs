@@ -24,9 +24,9 @@ use bevy_ecs::query::Has;
 use bevy_ecs::world::World;
 use nw_bus::{
     AccountBalances, Admit, BusId, CarriedItem, CellTable, ConnectionRef, Ghost, GhostName,
-    HandoffOffer, ItemPlace, ListVersions, MOB_STATES, MissionTake, MobGhost, PlayerGhost,
-    PlayerInventory, PlayerProgression, PlayerQuests, Point, QuestRun, ScriptLogLine, SimSlot,
-    SnapMob, SnapPlayer,
+    HandoffMotion, HandoffOffer, ItemPlace, ListVersions, MOB_STATES, MissionTake, MobGhost,
+    PlayerGhost, PlayerInventory, PlayerProgression, PlayerQuests, Point, QuestRun, ScriptLogLine,
+    SimSlot, SnapMob, SnapPlayer,
 };
 use nw_content::mutations::MutationCatalog;
 use nw_content::recipe_cooldowns::{CooldownCount, RecipeCooldownCounts};
@@ -2247,6 +2247,9 @@ impl SimWorld {
             offer.handoffs,
             retry_at,
         );
+        if !enters && let Some(motion) = &offer.motion {
+            self.go_on_after_handoff(offer.entity, motion, arrival_position, now_ms);
+        }
         self.arena_arrived(offer.entity);
         self.transmog_arrived(offer.entity, false);
         if enters {
@@ -2286,6 +2289,35 @@ impl SimWorld {
             self.update_quest_tracker(offer.entity);
         }
         Ok(level_change)
+    }
+
+    /// Player `number`, handed over at `at`, goes on as `motion` left it at the sim before: its
+    /// input after that sim's newest record, its script runner with the actions it ran, its
+    /// mount ridden at once with its stamina and dash, and its body with its speed and facing.
+    /// Live 2026-12-11 (sim log and client trace, each mounted crossing): a taker that started
+    /// all four afresh read the giver's last two records again, played `MountMountUp` (wire
+    /// 2374) again from them and held the mount still for 0.7 s.
+    fn go_on_after_handoff(
+        &mut self,
+        number: u64,
+        motion: &HandoffMotion,
+        at: Position,
+        now_ms: u64,
+    ) {
+        let Some(entity) = self.player_by_number(number) else {
+            return;
+        };
+        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            player.input_counter = motion.counter;
+            player
+                .slayer
+                .go_on_from(motion.runner.clone(), motion.counter);
+            player.mount.go_on_from(motion.mount);
+        }
+        self.ride_on_after_handoff(entity, now_ms);
+        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            player.tracked.go_on_as(motion.body, at);
+        }
     }
 
     /// Notes that the client of `connection` is in the game: it sent its first time sync
@@ -7560,6 +7592,13 @@ fn handoff_offer(
         pvp_flag_left_ms: player.pvp_wait.left_ms(now_ms),
         auto_pin: player.auto_pin,
         holds: player.holds,
+        // A player that enters another level spawns there standing, as at a login.
+        motion: (!enters).then(|| HandoffMotion {
+            counter: player.input_counter,
+            body: player.tracked.carried(),
+            runner: player.slayer.carried(),
+            mount: player.mount.carried_motion(),
+        }),
     }
 }
 

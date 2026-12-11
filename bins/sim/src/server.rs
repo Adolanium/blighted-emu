@@ -5346,6 +5346,7 @@ mod tests {
             pvp_flag_left_ms: None,
             auto_pin: true,
             holds: nw_bus::StaffHolds::default(),
+            motion: None,
         }
     }
 

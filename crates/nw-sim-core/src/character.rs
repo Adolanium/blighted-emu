@@ -46,7 +46,7 @@
 
 use nw_world::collision_index::{FLOOR_SEARCH_ABOVE_M, MAX_WALKABLE_SLOPE_DEG};
 
-use nw_content::mounts::{MountMovement, MountSurface, SurfaceSpeeds};
+use nw_content::mounts::{MountMovement, MountSurface, SurfaceSpeeds, TurnRates};
 use nw_formats::mannequin_motion::Traversal;
 
 use crate::equip_load::EquipLoad;
@@ -655,7 +655,7 @@ pub struct CharacterInput {
 
 /// How the body holds itself (`playeractions_postureinput.actionlist`: the mannequin tags
 /// `Stand`, `Crouch` and `Prone`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum Posture {
     /// Standing.
     #[default]
@@ -763,8 +763,8 @@ impl Pace {
 
 /// A mount's speeds on one surface (a `MountMovementData` row's `<Surface>MaxSpeed`,
 /// `WalkSpeed`, `SlowWalkSpeed`, `Accel`, `Decel`, `WalkAccel` and `WalkDecel`; mounts study,
-/// run 15).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+/// run 15) and its turn rates (`<Surface>TurnRate*` and `WalkTurnRate`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MountPace {
     /// The run, m/s.
     pub run_mps: f32,
@@ -780,10 +780,62 @@ pub struct MountPace {
     pub walk_acceleration_mps2: f32,
     /// How fast the walk's speed falls, m/s².
     pub walk_deceleration_mps2: f32,
+    /// The turn rates with keys and mouse.
+    pub turn: MountTurn,
+    /// The turn rates with a game pad.
+    pub turn_gamepad: MountTurn,
+    /// The turn rate of the walk.
+    pub walk_turn_rate: f32,
+}
+
+/// A mount's turn rates on one surface for one input device: the share of the angle left to the
+/// facing target that each 1/30 s turns, by the mount's speed ([`MountTurn::rate_at`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MountTurn {
+    /// `TurnRateMinSpeed`, `TurnRateMidSpeed` and `TurnRateMaxSpeed`, m/s.
+    pub speeds_mps: [f32; 3],
+    /// `TurnRateAtMinSpeed`, `TurnRateAtMidSpeed` and `TurnRateAtMaxSpeed`.
+    pub rates: [f32; 3],
+}
+
+impl MountTurn {
+    /// The turn rates of one device's `rates`.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "turn speeds of a few metres per second and shares under 1"
+    )]
+    const fn of(rates: TurnRates) -> Self {
+        let [min, mid, max] = rates.speeds;
+        let [at_min, at_mid, at_max] = rates.rates;
+        Self {
+            speeds_mps: [min as f32, mid as f32, max as f32],
+            rates: [at_min as f32, at_mid as f32, at_max as f32],
+        }
+    }
+
+    /// The turn rate at the mount's speed `speed_mps` (`FUN_142b27320`, Observed): the rate at
+    /// the min speed below it, the rate at the max speed from it, else linear between the rates
+    /// of the min and mid speeds or of the mid and max speeds.
+    pub fn rate_at(&self, speed_mps: f32) -> f32 {
+        let [min, mid, max] = self.speeds_mps;
+        let [at_min, at_mid, at_max] = self.rates;
+        let between = |from: f32, to: f32, rate_from: f32, rate_to: f32| {
+            (rate_to - rate_from) * ((speed_mps - from) / (to - from)) + rate_from
+        };
+        if speed_mps >= max {
+            at_max
+        } else if speed_mps >= mid {
+            between(mid, max, at_mid, at_max)
+        } else if speed_mps >= min {
+            between(min, mid, at_min, at_mid)
+        } else {
+            at_min
+        }
+    }
 }
 
 /// A mount's speeds on each surface (client enum `MountMovementSurfaces`) and its dash.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MountPaces {
     /// On a road.
     pub on_road: MountPace,
@@ -816,6 +868,29 @@ impl MountPace {
             deceleration_mps2: speeds.deceleration as f32,
             walk_acceleration_mps2: speeds.walk_acceleration as f32,
             walk_deceleration_mps2: speeds.walk_deceleration as f32,
+            turn: MountTurn::of(speeds.turn),
+            turn_gamepad: MountTurn::of(speeds.turn_gamepad),
+            walk_turn_rate: speeds.walk_turn_rate as f32,
+        }
+    }
+
+    /// The share of the angle left that its rider's body turns in 1/30 s at the mount's speed
+    /// `speed_mps` (`FUN_142b27320`, Observed: the client's turn rate of an
+    /// `InputRelativeFacing` with `UseMountTurnRate`): the walk's rate while it walks (Inferred:
+    /// the mount's walking state, which `MountWalk`'s `MountSetWalking` sets with the walk key),
+    /// else the game pad's rates while `gamepad` (bit 26 of the client's input state), else the
+    /// keys' rates. Live 2026-12-11 (sim-2 to sim-4, client trace `ownaction-body-20261211a`,
+    /// 11,690 mounted records in `MountNavWalk`): the client's yaw after each record was this
+    /// rule's within 0.02 degrees (median; 99th percentile 0.33 degrees). The speed is the body's
+    /// on the ground plane; the client's is its velocity's length (Inferred: the same on level
+    /// ground).
+    pub fn turn_rate(&self, speed_mps: f32, gamepad: bool, walking: bool) -> f32 {
+        if walking {
+            self.walk_turn_rate
+        } else if gamepad {
+            self.turn_gamepad.rate_at(speed_mps)
+        } else {
+            self.turn.rate_at(speed_mps)
         }
     }
 }
@@ -853,7 +928,7 @@ impl MountPaces {
 
 /// A body on a mount: the mount's speeds, the surface under it, and the rider's dash and slow
 /// walk.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Mounted {
     paces: MountPaces,
     /// The speeds of the surface under the mount now.
@@ -915,7 +990,7 @@ fn clip_length_s(keys: &[(u8, f32)]) -> f32 {
 
 /// A jump's step-up under way (`StepUp`): the clip's root and the speed it keeps move the body
 /// along the way it pressed, onto the obstacle's top.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 struct StepUp {
     /// The jump's step-up, or a mantle.
     climb: Climb,
@@ -932,7 +1007,8 @@ struct StepUp {
 }
 
 /// What a traversal climbs with.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "ClimbForm", into = "ClimbForm")]
 enum Climb {
     /// The jump's step-up (`StepUp`): its clip's root and the speed it keeps.
     StepUp,
@@ -949,12 +1025,142 @@ enum Climb {
     Vault { xy_s: f32, z_s: f32, reach_m: f32 },
 }
 
+/// The carried form of a [`Climb`] (a handoff carries the body): a mantle by the clip whose
+/// roots it reads ([`TraversalClip::mantle_roots`]).
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+enum ClimbForm {
+    StepUp,
+    Mantle(TraversalClip),
+    Vault { xy_s: f32, z_s: f32, reach_m: f32 },
+}
+
+impl From<Climb> for ClimbForm {
+    fn from(climb: Climb) -> Self {
+        match climb {
+            Climb::StepUp => Self::StepUp,
+            Climb::Mantle { forward, .. } => {
+                let (high_forward, _) = TraversalClip::MantleHigh.mantle_roots();
+                Self::Mantle(if std::ptr::eq(forward, high_forward) {
+                    TraversalClip::MantleHigh
+                } else {
+                    TraversalClip::MantleLow
+                })
+            }
+            Climb::Vault { xy_s, z_s, reach_m } => Self::Vault { xy_s, z_s, reach_m },
+        }
+    }
+}
+
+impl From<ClimbForm> for Climb {
+    fn from(form: ClimbForm) -> Self {
+        match form {
+            ClimbForm::StepUp => Self::StepUp,
+            ClimbForm::Mantle(clip) => {
+                let (forward, lift) = clip.mantle_roots();
+                Self::Mantle { forward, lift }
+            }
+            ClimbForm::Vault { xy_s, z_s, reach_m } => Self::Vault { xy_s, z_s, reach_m },
+        }
+    }
+}
+
+/// The carried form of a body's place (a handoff carries the body): x, y, z in metres.
+mod position_form {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use crate::movement::Position;
+
+    #[allow(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "the signature `serde(with)` asks for"
+    )]
+    pub(super) fn serialize<S: Serializer>(at: &Position, to: S) -> Result<S::Ok, S::Error> {
+        [at.x, at.y, at.z].serialize(to)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Position, D::Error> {
+        let [x, y, z] = <[f32; 3]>::deserialize(from)?;
+        Ok(Position { x, y, z })
+    }
+}
+
+/// The carried form of a [`Traversal`] (a handoff carries the body; the type is
+/// `nw-formats`'s): its `TraversalTypes` number.
+mod traversal_form {
+    use nw_formats::mannequin_motion::Traversal;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::TraversalClip;
+
+    const STEP_UP: u8 = 0;
+    const VAULT: u8 = 1;
+    const MANTLE: u8 = 2;
+    const INVALID: u8 = 3;
+
+    const fn number(traversal: Traversal) -> u8 {
+        match traversal {
+            Traversal::StepUp => STEP_UP,
+            Traversal::Vault => VAULT,
+            Traversal::Mantle => MANTLE,
+            Traversal::Invalid => INVALID,
+        }
+    }
+
+    const fn of(number: u8) -> Traversal {
+        match number {
+            STEP_UP => Traversal::StepUp,
+            VAULT => Traversal::Vault,
+            MANTLE => Traversal::Mantle,
+            _ => Traversal::Invalid,
+        }
+    }
+
+    #[allow(clippy::ref_option, reason = "the signature `serde(with)` asks for")]
+    pub(super) fn serialize<S: Serializer>(
+        traversal: &Option<Traversal>,
+        to: S,
+    ) -> Result<S::Ok, S::Error> {
+        traversal.map(number).serialize(to)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        from: D,
+    ) -> Result<Option<Traversal>, D::Error> {
+        Ok(Option::<u8>::deserialize(from)?.map(of))
+    }
+
+    /// A started traversal and its clip.
+    pub(super) mod start {
+        use nw_formats::mannequin_motion::Traversal;
+        use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+        use super::{TraversalClip, number, of};
+
+        #[allow(clippy::ref_option, reason = "the signature `serde(with)` asks for")]
+        pub(in super::super) fn serialize<S: Serializer>(
+            start: &Option<(Traversal, TraversalClip)>,
+            to: S,
+        ) -> Result<S::Ok, S::Error> {
+            start
+                .map(|(traversal, clip)| (number(traversal), clip))
+                .serialize(to)
+        }
+
+        pub(in super::super) fn deserialize<'de, D: Deserializer<'de>>(
+            from: D,
+        ) -> Result<Option<(Traversal, TraversalClip)>, D::Error> {
+            Ok(Option::<(u8, TraversalClip)>::deserialize(from)?
+                .map(|(traversal, clip)| (of(traversal), clip)))
+        }
+    }
+}
+
 /// The clip the runner plays for its vault or mantle (`Vault` and `Mantle`
 /// `ChangeActionFragment`): it sets the climb's times. The runner, not the body, picks it, so the
 /// body climbs in the time of the clip the client plays (live 2026-12-08, client trace: a 2.37 m
 /// wall that the runner and the client both climbed with `Mantle_Low`, the body in the high
 /// clip's time by its own height rule).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TraversalClip {
     /// `Vault_Low`, the vault action's own fragment.
     #[default]
@@ -1009,7 +1215,7 @@ impl TraversalClip {
 
 /// A sprint landing under way (`Land_Sprint`): the root of its clip moves the body along the
 /// way it landed.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Landing {
     /// The direction of the landing (a unit vector in the ground plane).
     direction: [f32; 2],
@@ -1019,7 +1225,7 @@ struct Landing {
 
 /// A land dodge under way: the player's script runner's dodge action moves the body by its
 /// clip's root ([`DrivenStep`]) and turns it by its facing entries ([`BodyFacing`]).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Dodge {
     /// It plays a back clip (`BackNav`), whose way into a forward sprint resets the speed after
     /// one `25 m/s²` frame.
@@ -1029,7 +1235,7 @@ struct Dodge {
 }
 
 /// Where the character is between the floors.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Vertical {
     /// On a floor.
     Grounded,
@@ -1043,8 +1249,9 @@ enum Vertical {
 }
 
 /// A player's character as the server moves it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Character {
+    #[serde(with = "position_form")]
     position: Position,
     speed_mps: f32,
     /// The direction of its motion (a unit vector in the ground plane).
@@ -1069,8 +1276,10 @@ pub struct Character {
     /// The jump's step-up under way.
     step_up: Option<StepUp>,
     /// The traversal action its runner runs (`Vault`, `Mantle`, `StepUp`).
+    #[serde(with = "traversal_form")]
     traversal: Option<Traversal>,
     /// A traversal action its runner started that the body did not take up yet.
+    #[serde(with = "traversal_form::start")]
     traversal_start: Option<(Traversal, TraversalClip)>,
     /// It swims: it ended the record before at the swim depth.
     swimming: bool,
@@ -1084,7 +1293,9 @@ pub struct Character {
     sprint_s: f32,
     /// Seconds left of a posture change ([`POSTURE_CHANGE_S`]).
     posture_change_s: f32,
-    /// Its equip load category.
+    /// Its equip load category. A handoff does not carry it: the sim sets it from the gear
+    /// before each record.
+    #[serde(skip)]
     equip_load: EquipLoad,
     /// A held status effect keeps it from sprinting (`NoSprint`).
     no_sprint: bool,
@@ -1132,6 +1343,8 @@ pub struct Character {
     /// its first record.
     body_yaw: Option<f32>,
     /// What the player's script runner gave for the record; `None` for a body with no runner.
+    /// A handoff does not carry it: the runner gives it again with each record.
+    #[serde(skip)]
     action_motion: Option<ActionMotion>,
     /// The start ([`DrivenStep::fragment_start_us`]) of the root-only fragment during which an
     /// attack's motion moved the body: the attack took that clip's root.
@@ -1152,9 +1365,8 @@ pub struct Character {
     /// Remaining ticks (2 -> 1 -> 0) of `Sprint_180` root-motion push-off (`3.35 -> 5.50 m/s`,
     /// live 2026-12-05 `live-20261205b` c=609..611, c=658..660, c=708..710).
     sprint_180_exit: u8,
-    /// Ticks remaining before a sheathed brief-stop side reversal enters its [`Sprint180Root`]
-    /// slide at `T0+4` (`live-20261205h` c=854..858: `Nav_Stop` + `Strafe` holds 4 ticks from
-    /// `T0`, then `Sprint_*_180` starts its slide at `-7.10 -> -6.50 -> -5.39 m/s`).
+    /// Ticks remaining before a brief-stop side reversal enters its [`Sprint180Root`] slide: the
+    /// record after the new side's key when sheathed, `T0+5` after a drawn 1-record stop.
     sheathed_180_wait: Option<u8>,
     /// Consecutive key-release stop ticks on the ground (0 while moving).
     stop_ticks: u8,
@@ -1219,7 +1431,7 @@ const MS_PER_SECOND: f32 = 1_000.0;
 /// the root gives `-7.16, -6.57, -5.43, -3.76, -2.41, -1.81, -1.29, -0.86, -0.51, 0.05` m/s, and
 /// the client's records of the 2026-12-10 VM test fit it as they fit the live 2026-12-05 speeds
 /// (129 records: 31.0% within 0.01 m, 99.2% within 0.3 m, worst 0.305 m for both).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Sprint180Root {
     /// The speeds, m/s; the first `records` hold.
     speeds_mps: [f32; SPRINT_180_SLIDE_MAX_RECORDS],
@@ -1269,6 +1481,9 @@ pub fn yaw_axes(yaw: f32) -> ([f32; 2], [f32; 2]) {
 
 /// Degrees to radians as the client's facing activities turn them (`DAT_147f41094`, Observed).
 const FACING_DEG_TO_RAD: f32 = 0.017_453_3;
+/// Degrees to radians as `InputRelativeFacing` turns its `ForceTurnAwayFromCameraAngleTolerance`
+/// (`DAT_147f41098`, Observed).
+const TURN_AWAY_DEG_TO_RAD: f32 = 0.017_453_294;
 /// The frame rate an exponential `TurnRate` counts in: the share turns in each 1/30 s
 /// (`_DAT_14808c56c` 30.0000286, Observed).
 const EXPONENTIAL_TURN_FRAME_RATE: f32 = 30.000_028;
@@ -1311,6 +1526,12 @@ pub enum FacingAim {
         /// `ForceLeftTurnWhenAngleGreaterThan`, degrees: a target on the right more than this
         /// far away turns the body left.
         force_left_above_deg: f32,
+        /// `ForceTurnAwayFromCameraAngleTolerance`, degrees (0: none): a body turned more than
+        /// a right angle and less than a right angle and this from the camera's way turns
+        /// toward the camera's side.
+        turn_away_tolerance_deg: f32,
+        /// `UseMountTurnRate` 1 or 2: the mount's turn rate takes the entry's.
+        mount: Option<MountFacing>,
     },
     /// `CameraRelativeFacing`: the camera's way.
     Camera {
@@ -1321,9 +1542,20 @@ pub enum FacingAim {
     },
 }
 
+/// An `InputRelativeFacing` entry with `UseMountTurnRate` (`playeractions_mount.actionlist`
+/// `MountNav` and `MountNavBack`): the body turns at its mount's rate ([`MountPace::turn_rate`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MountFacing {
+    /// The record's game pad flag: the mount's game pad rates.
+    pub gamepad: bool,
+    /// `IsBackwardsMountMovement` with `UseMountTurnRate` 2: the target is the input way turned
+    /// round (`FUN_142b277d0` times it by -1, `DAT_147f41510`, Observed).
+    pub reversed: bool,
+}
+
 /// What a facing activity's `OnEnter` saved: the activity and the input way and the camera's
 /// way then ([`FacingAim`]).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 struct FacingEnter {
     activity: (usize, u64, usize),
     way: [f32; 2],
@@ -1368,9 +1600,12 @@ pub struct ActionMotion {
 ///   250) gives the client a negative base, whose result is Unknown: here it turns the whole
 ///   angle (Inferred).
 /// - Input: the target is the input way turned by the camera yaw of this frame (with
-///   `RepeatInitialInput` too); no input turns nothing. The step is at most the angle. A target
-///   on the right turns the body right unless it is more than `ForceLeftTurnWhenAngleGreaterThan`
-///   away, which turns it left.
+///   `RepeatInitialInput` too), turned round for a backwards mount ([`MountFacing::reversed`]);
+///   no input turns nothing. The step is at most the angle. A target on the right turns the
+///   body right unless it is more than `ForceLeftTurnWhenAngleGreaterThan` away, which turns it
+///   left. With a `ForceTurnAwayFromCameraAngleTolerance` the force-left rule is not read, and a
+///   body more than a right angle and at most a right angle and the tolerance from the camera's
+///   way turns toward the camera's side (right when the camera's way is on its right).
 /// - Camera: the target is the camera's way (`FaceTheCamera`: back toward the camera), or the
 ///   camera's way at `OnEnter` with `UseCameraDirOnEnterState`; the step is at most the angle,
 ///   and with `UseCameraDirOnEnterState` a step under 0.01 rad is not taken.
@@ -1387,13 +1622,19 @@ fn facing_step(
         FacingAim::Input {
             way,
             repeat_initial_input,
+            mount,
             ..
         } => {
             let [right, ahead] = if repeat_initial_input { enter.way } else { way };
-            [
+            let toward = [
                 camera_right[0] * right + camera_forward[0] * ahead,
                 camera_right[1] * right + camera_forward[1] * ahead,
-            ]
+            ];
+            if mount.is_some_and(|mount| mount.reversed) {
+                [-toward[0], -toward[1]]
+            } else {
+                toward
+            }
         }
         FacingAim::Camera { on_enter: true, .. } => enter.camera_forward,
         FacingAim::Camera {
@@ -1425,10 +1666,23 @@ fn facing_step(
     match facing.aim {
         FacingAim::Input {
             force_left_above_deg,
+            turn_away_tolerance_deg,
             ..
         } => {
             let step = step.clamp(0.0, angle);
-            let turns_right = on_right && angle <= force_left_above_deg * FACING_DEG_TO_RAD;
+            let turns_right = if turn_away_tolerance_deg > 0.0 {
+                let camera_dot = forward[0] * camera_forward[0] + forward[1] * camera_forward[1];
+                let band_edge = (turn_away_tolerance_deg * TURN_AWAY_DEG_TO_RAD
+                    + std::f32::consts::FRAC_PI_2)
+                    .cos();
+                if camera_dot < 0.0 && camera_dot >= band_edge {
+                    forward[1] * camera_forward[0] - forward[0] * camera_forward[1] > 0.0
+                } else {
+                    on_right
+                }
+            } else {
+                on_right && angle <= force_left_above_deg * FACING_DEG_TO_RAD
+            };
             wrap_angle(if turns_right { yaw - step } else { yaw + step })
         }
         FacingAim::Camera { on_enter, .. } => {
@@ -1988,18 +2242,30 @@ impl Character {
     /// runner's facing entry turns it ([`facing_step`]: the entries read the camera's yaw, and
     /// the stick in the camera's frame); no facing entry leaves it; a body with no runner faces
     /// the record's yaw. The facing activity's `OnEnter` saves the input way and the camera's
-    /// way.
-    fn turn_body(&mut self, (yaw, camera_yaw): (f32, f32), dt_s: f32) {
+    /// way. A mount's facing entry turns at the mount's rate for its speed now
+    /// ([`MountPace::turn_rate`], the walk's while `walking`); with no mount it does not turn
+    /// (`FUN_142b27320` gives 0, Observed).
+    fn turn_body(&mut self, (yaw, camera_yaw): (f32, f32), walking: bool, dt_s: f32) {
         let Some(motion) = self.action_motion else {
             self.body_yaw = Some(yaw);
             return;
         };
         let yaw = self.body_yaw.unwrap_or(yaw);
-        let Some(facing) = motion.facing else {
+        let Some(mut facing) = motion.facing else {
             self.facing_enter = None;
             self.body_yaw = Some(yaw);
             return;
         };
+        if let FacingAim::Input {
+            mount: Some(mount), ..
+        } = facing.aim
+        {
+            facing.turn_rate = self.mount.map_or(0.0, |mounted| {
+                mounted
+                    .pace
+                    .turn_rate(self.speed_mps, mount.gamepad, walking)
+            });
+        }
         let enter = match self.facing_enter {
             Some(enter) if enter.activity == facing.activity => enter,
             _ => FacingEnter {
@@ -2110,6 +2376,12 @@ impl Character {
         self.vertical = Vertical::Grounded;
     }
 
+    /// Puts it at `at` with all its motion kept: the place a handoff's giver gave for the body
+    /// it carried ([`crate::TrackedBody::go_on_as`]).
+    pub const fn go_on_at(&mut self, at: Position) {
+        self.position = at;
+    }
+
     /// Puts it at `at` standing on its floor (a server move: a spawn, a teleport, a push).
     pub const fn stand_at(&mut self, at: Position) {
         self.position = at;
@@ -2171,7 +2443,7 @@ impl Character {
         } else {
             intent
         };
-        self.turn_body((yaw, yaw + intent.stick_turn_rad), dt_s);
+        self.turn_body((yaw, yaw + intent.stick_turn_rad), intent.walk, dt_s);
         if let Some((traversal, clip)) = self.traversal_start.take() {
             self.start_traversal(traversal, clip, intent, ground);
         }
@@ -2814,12 +3086,13 @@ impl Character {
             // ([`Sprint180Root`], sliding `0.98 m` over 9 ticks then pushing off
             // `0.07 -> 3.33 -> 5.48 m/s`; live 2026-12-05 `live-20261205d` c=754, 834, 2304).
             // A side reversal across a brief `Nav_Stop` (`stop_ticks` in `1..=6`,
-            // `speed_mps >= 1.0`) brakes through `Nav_Stop` + `Strafe` and starts
-            // its [`Sprint180Root`] slide at `T0+4` when sheathed (`live-20261205h` c=854..858) and
-            // `T0+5` when drawn (`live-20261205j` c=6219..6224, c=1845..1850).
+            // `speed_mps >= 1.0`) brakes in the record of the new side's key and starts its
+            // [`Sprint180Root`] slide in the next record when sheathed, and at `T0+5` when drawn
+            // (`live-20261205j` c=6219..6224, c=1845..1850). A pad's stick to the side is the
+            // side key: its intent keeps the stick only while the stick strafes, and the runner
+            // plays the turn for it as for the keys.
             let pure_side = standing_free
                 && self.may_sprint()
-                && intent.stick.is_none()
                 && intent.forward == 0
                 && intent.right != 0
                 && !just_dodged
@@ -2839,26 +3112,24 @@ impl Character {
                     let wait = 5_u8.saturating_sub(self.stop_ticks);
                     self.sheathed_180_wait = Some(wait - 1);
                     false
-                } else if self.faces_camera
-                    && (4..=6).contains(&self.stop_ticks)
-                    && self.speed_mps >= 1.0
+                } else if (if self.faces_camera {
+                    (4..=6).contains(&self.stop_ticks)
+                } else {
+                    (1..=6).contains(&self.stop_ticks)
+                }) && self.speed_mps >= 1.0
                 {
                     // Drawn 4..6-tick stop (`Nav_Stop` past `100 ms` `CanTransition`): client plays
                     // 1 tick of `Strafe` then enters `Sprint_*_180` (`live-20261206a` c=7506->7507
                     // `v=1.8 -> 7.1 -> 6.5`, c=7553->7554; matches `SlayerTrack` `TURN_180_STOP_MAX_RECORDS=6`).
+                    // Sheathed, after any stop of 1..6 records: the runner starts the turn's
+                    // fragment in the record of the new side's key (the client's layer start
+                    // counter is that record), and the clip's root moves the body from the next
+                    // record (live 2026-12-11 sim-3 with the client trace: key and slide records
+                    // 59145/59146, 62851/62852, 62898/62899, 62993/62994 at 12:50-12:52 UTC and
+                    // 31854/31855, 31876/31877 at 13:11 UTC, after 5, 2, 1, 2, 1 and 3 stop
+                    // records).
                     self.sheathed_180_wait = Some(0);
                     false
-                } else if !self.faces_camera
-                    && (1..=6).contains(&self.stop_ticks)
-                    && self.speed_mps >= 1.0
-                {
-                    let wait = 4_u8.saturating_sub(self.stop_ticks);
-                    if wait == 0 {
-                        true
-                    } else {
-                        self.sheathed_180_wait = Some(wait - 1);
-                        false
-                    }
                 } else {
                     false
                 }
@@ -3637,6 +3908,13 @@ mod tests {
     const DT: f32 = 1.0 / 30.0;
     const SEA: f32 = -100.0;
     const CLOSE: f32 = 1e-4;
+    /// `ConfigMountRiding_0` (`javelindata_mount_movement`), each surface: `TurnRateMinSpeed`,
+    /// `TurnRateMidSpeed` and `TurnRateMaxSpeed` (the same with a game pad), and the rates at
+    /// them with keys and with a game pad, and `WalkTurnRate`.
+    const RIDING_TURN_SPEEDS_MPS: [f32; 3] = [0.0, 5.0, 15.0];
+    const RIDING_TURN_RATES: [f32; 3] = [0.11, 0.1, 0.09];
+    const RIDING_TURN_RATES_GAMEPAD: [f32; 3] = [0.09, 0.08, 0.065];
+    const RIDING_WALK_TURN_RATE: f32 = 0.1;
 
     /// Flat ground at height 0.
     struct Flat;
@@ -6505,7 +6783,7 @@ mod tests {
     }
 
     /// `ConfigMountRiding_0` (`javelindata_mount_movement`): the run and walk of each surface,
-    /// the slow walk, the rates and the dash scalers.
+    /// the slow walk, the rates, the turn rates of the road and the dash scalers.
     fn riding_paces() -> MountPaces {
         let pace = |run_mps, walk_mps| MountPace {
             run_mps,
@@ -6515,6 +6793,15 @@ mod tests {
             deceleration_mps2: 9.0,
             walk_acceleration_mps2: 13.5,
             walk_deceleration_mps2: 12.0,
+            turn: MountTurn {
+                speeds_mps: RIDING_TURN_SPEEDS_MPS,
+                rates: RIDING_TURN_RATES,
+            },
+            turn_gamepad: MountTurn {
+                speeds_mps: RIDING_TURN_SPEEDS_MPS,
+                rates: RIDING_TURN_RATES_GAMEPAD,
+            },
+            walk_turn_rate: RIDING_WALK_TURN_RATE,
         };
         MountPaces {
             on_road: pace(9.25, 6.3),
@@ -6552,6 +6839,194 @@ mod tests {
                 sea_level_m,
             );
         }
+    }
+
+    /// `MountNav`'s facing entry (`playeractions_mount.actionlist`: `UseMountTurnRate` 2,
+    /// exponential, `ForceTurnAwayFromCameraAngleTolerance` 10) toward the input way `way`, read
+    /// on a game pad when `gamepad`.
+    fn mount_facing(way: [f32; 2], gamepad: bool, reversed: bool) -> BodyFacing {
+        BodyFacing {
+            turn_rate: 0.0,
+            exponential: true,
+            aim: FacingAim::Input {
+                way,
+                repeat_initial_input: false,
+                force_left_above_deg: FORCE_LEFT_DEG,
+                turn_away_tolerance_deg: MOUNT_NAV_TURN_AWAY_DEG,
+                mount: Some(MountFacing { gamepad, reversed }),
+            },
+            activity: (0, 0, 0),
+        }
+    }
+
+    /// `MountNav`'s `ForceTurnAwayFromCameraAngleTolerance`, degrees.
+    const MOUNT_NAV_TURN_AWAY_DEG: f32 = 10.0;
+    /// The share of the angle left that a turn rate turns in one record of [`DT`].
+    fn record_share(rate: f32) -> f32 {
+        1.0 - (1.0 - rate).powf(DT * EXPONENTIAL_TURN_FRAME_RATE)
+    }
+
+    /// The rate of `rates` at `speed_mps` between the mid and max speeds of the riding row.
+    fn rate_between_mid_and_max(rates: [f32; 3], speed_mps: f32) -> f32 {
+        let [_, mid, max] = RIDING_TURN_SPEEDS_MPS;
+        rates[1] + (rates[2] - rates[1]) * (speed_mps - mid) / (max - mid)
+    }
+
+    /// A rider at its run turns toward the camera's way at its mount's rate for its speed, the
+    /// keys' rates with keys and the game pad's with a pad, and runs where it faces. Live
+    /// 2026-12-11 (sim-2, client trace `ownaction-body-20261211a`, record 29380): at 8.8 m/s the
+    /// client's horse turned 4.2 degrees of a 44.9 degree gap in one record; the server's body
+    /// took the camera's way at once and pulled the client back up to 1.25 m.
+    #[test]
+    fn a_rider_turns_at_its_mount_s_rate_with_keys_and_with_a_pad() {
+        const CAMERA_YAW: f32 = std::f32::consts::FRAC_PI_2;
+        const TURN_RECORDS: usize = 150;
+        const CLOSE_RAD: f32 = 1e-3;
+        for (gamepad, rates) in [
+            (false, RIDING_TURN_RATES),
+            (true, RIDING_TURN_RATES_GAMEPAD),
+        ] {
+            let what = if gamepad { "pad" } else { "keys" };
+            let forward = Intent {
+                forward: 1,
+                ..Intent::default()
+            };
+            let keys = if gamepad {
+                forward.with_stick(Some(KEY_FORWARD))
+            } else {
+                forward
+            };
+            let mut rider = Character::new(origin());
+            rider.mount(riding_paces());
+            rider.set_action_motion(facing(mount_facing(KEY_FORWARD, gamepad, false)));
+            ride(&mut rider, keys, &WholeRoad, SEA);
+            let speed = rider.velocity()[1];
+            assert!(
+                speed > RIDING_TURN_SPEEDS_MPS[1],
+                "{what}: at its run, {speed}"
+            );
+            let (turned_keys, yaw) = keys.toward_stick(CAMERA_YAW);
+            let turned = CharacterInput {
+                intent: turned_keys,
+                yaw,
+                dt_s: DT,
+            };
+            rider.step(turned, &WholeRoad, SEA);
+            let expected = CAMERA_YAW * record_share(rate_between_mid_and_max(rates, speed));
+            let first = rider.body_yaw.expect("a yaw");
+            assert!(
+                (first - expected).abs() < CLOSE_RAD,
+                "{what}: one record turns {first}, the mount's rate {expected}"
+            );
+            for _ in 0..TURN_RECORDS {
+                rider.step(turned, &WholeRoad, SEA);
+            }
+            let settled = rider.body_yaw.expect("a yaw");
+            let [x, y] = rider.velocity();
+            assert!(
+                (settled - CAMERA_YAW).abs() < CLOSE_RAD,
+                "{what}: it faces the camera's way, {settled}"
+            );
+            assert!(
+                ((-x).atan2(y) - CAMERA_YAW).abs() < CLOSE_RAD,
+                "{what}: it runs where it faces"
+            );
+        }
+    }
+
+    /// A body on foot with a mount's facing entry does not turn (`FUN_142b27320` gives 0 with no
+    /// mount), and the walk turns at the walk's rate.
+    #[test]
+    fn a_mount_facing_turns_nothing_on_foot_and_the_walk_s_rate_on_the_walk() {
+        const CAMERA_YAW: f32 = 1.0;
+        let forward = CharacterInput {
+            yaw: CAMERA_YAW,
+            ..input(1, 0)
+        };
+        let mut walker = Character::new(origin());
+        walker.set_action_motion(facing(mount_facing(KEY_FORWARD, false, false)));
+        walker.step(input(1, 0), &Flat, SEA);
+        walker.step(forward, &Flat, SEA);
+        assert!(walker.body_yaw.expect("a yaw").abs() < CLOSE, "on foot");
+        let mut rider = Character::new(origin());
+        rider.mount(riding_paces());
+        rider.set_action_motion(facing(mount_facing(KEY_FORWARD, false, false)));
+        let walking = CharacterInput {
+            intent: Intent {
+                walk: true,
+                ..forward.intent
+            },
+            ..forward
+        };
+        rider.step(input(1, 0), &WholeRoad, SEA);
+        rider.step(walking, &WholeRoad, SEA);
+        let yaw = rider.body_yaw.expect("a yaw");
+        let expected = CAMERA_YAW * record_share(RIDING_WALK_TURN_RATE);
+        assert!((yaw - expected).abs() < CLOSE, "walk: {yaw}, {expected}");
+    }
+
+    /// `MountNavBack` (`IsBackwardsMountMovement` with `UseMountTurnRate` 2) turns the body away
+    /// from the back key's way: toward the camera's way, not round to face the camera.
+    #[test]
+    fn a_backwards_mount_faces_away_from_its_back_way() {
+        const CAMERA_YAW: f32 = 0.5;
+        const BACK: [f32; 2] = [0.0, -1.0];
+        let enter = FacingEnter {
+            activity: (0, 0, 0),
+            way: BACK,
+            camera_forward: yaw_axes(CAMERA_YAW).0,
+        };
+        let mut reversed = mount_facing(BACK, false, true);
+        reversed.turn_rate = RIDING_TURN_RATES[0];
+        let yaw = facing_step(0.0, &reversed, CAMERA_YAW, &enter, DT);
+        let expected = CAMERA_YAW * record_share(RIDING_TURN_RATES[0]);
+        assert!(
+            (yaw - expected).abs() < CLOSE,
+            "reversed: {yaw}, {expected}"
+        );
+        let mut forward = mount_facing(BACK, false, false);
+        forward.turn_rate = RIDING_TURN_RATES[0];
+        let toward_back = facing_step(0.0, &forward, CAMERA_YAW, &enter, DT);
+        assert!(
+            toward_back < 0.0,
+            "not reversed: toward the back way, {toward_back}"
+        );
+    }
+
+    /// `ForceTurnAwayFromCameraAngleTolerance`: a body more than a right angle and at most the
+    /// tolerance past it from the camera's way turns toward the camera's side, even where the
+    /// target lies the other way round; outside that band the target's side turns it.
+    #[test]
+    fn a_mount_past_a_right_angle_from_the_camera_turns_toward_its_side() {
+        const BACK: [f32; 2] = [0.0, -1.0];
+        let in_band = -95_f32.to_radians();
+        let past_band = -120_f32.to_radians();
+        let enter = FacingEnter {
+            activity: (0, 0, 0),
+            way: BACK,
+            camera_forward: KEY_FORWARD,
+        };
+        let mut facing = mount_facing(BACK, false, false);
+        facing.turn_rate = RIDING_TURN_RATES[0];
+        let banded = facing_step(in_band, &facing, 0.0, &enter, DT);
+        assert!(
+            banded > in_band,
+            "in the band: toward the camera's side, {banded}"
+        );
+        let free = facing_step(past_band, &facing, 0.0, &enter, DT);
+        assert!(free < past_band, "past the band: toward the target, {free}");
+        if let FacingAim::Input {
+            ref mut turn_away_tolerance_deg,
+            ..
+        } = facing.aim
+        {
+            *turn_away_tolerance_deg = 0.0;
+        }
+        let no_band = facing_step(in_band, &facing, 0.0, &enter, DT);
+        assert!(
+            no_band < in_band,
+            "no tolerance: toward the target, {no_band}"
+        );
     }
 
     #[test]
@@ -6755,6 +7230,8 @@ mod tests {
                 way,
                 repeat_initial_input,
                 force_left_above_deg: FORCE_LEFT_DEG,
+                turn_away_tolerance_deg: 0.0,
+                mount: None,
             },
             activity: (0, 0, 0),
         }
@@ -7462,34 +7939,51 @@ mod tests {
     }
 
     #[test]
-    fn sheathed_brief_stop_side_reversal_fires_sprint_180_curve_at_t4() {
-        // Live 2026-12-05 (`live-20261205h` c=852..867): sheathed side sprint right, 2-tick
-        // `Nav_Stop` (`c=854..855`), then left (`c=856..867`) brakes through `T0+3` (`c=857`) and
-        // enters its slide (`7.10 -> 6.50 -> 5.39 m/s` along old heading) at `T0+4`
-        // (`c=858`), matching the client (`7.12 -> 6.51 -> 5.38 m/s`).
-        let mut character = side_sprinter();
-        character.set_faces_camera(false);
-        // Sprint right for 20 ticks to reach full 5.5 m/s.
-        for _ in 0..20 {
-            character.step(input(0, 1), &Flat, SEA);
+    fn a_sheathed_side_sprint_reversed_after_a_short_stop_slides_from_the_record_after_its_key() {
+        // Live 2026-12-11 sim-3 with the client trace (sheathed, keys): the runner starts
+        // `Sprint_*_180` in the record of the new side's key, and the client's body takes the
+        // clip's first slide record in the next one, after 1 stop record (62898/62899,
+        // 31854/31855), 2 (62851/62852, 62993/62994), 3 (31876/31877) and 5 (59145/59146). The
+        // old wait (`4 - stop records`) slid 1 or 2 records late: gaps up to 1.08 m.
+        const SPRINT_RECORDS: usize = 20;
+        const MAX_STOP_RECORDS: usize = 5;
+        const SLIDE_TOLERANCE_MPS: f32 = 0.25;
+        let first_slide_mps = -turn_clip_root()
+            .speed_at(0)
+            .expect("the slide's first record");
+        let keys = |right: i8| input(0, right);
+        let pad = |right: i8| CharacterInput {
+            intent: Intent::default().with_stick((right != 0).then_some([f32::from(right), 0.0])),
+            ..input(0, 0)
+        };
+        for (device, way) in [("keys", keys as fn(i8) -> CharacterInput), ("pad", pad)] {
+            for stop_records in 1..=MAX_STOP_RECORDS {
+                let mut character = side_sprinter();
+                character.set_faces_camera(false);
+                for _ in 0..SPRINT_RECORDS {
+                    character.step(way(1), &Flat, SEA);
+                }
+                for _ in 0..stop_records {
+                    character.step(way(0), &Flat, SEA);
+                }
+                let at_key = character.position();
+                character.step(way(-1), &Flat, SEA);
+                let after_key = character.position();
+                character.step(way(-1), &Flat, SEA);
+                let key_mps = (after_key.x - at_key.x) / DT;
+                let slide_mps = (character.position().x - after_key.x) / DT;
+                assert!(
+                    key_mps < first_slide_mps - SLIDE_TOLERANCE_MPS,
+                    "{device}, {stop_records} stop records: the key's record still brakes, got \
+                     {key_mps:.2} m/s"
+                );
+                assert!(
+                    (slide_mps - first_slide_mps).abs() < SLIDE_TOLERANCE_MPS,
+                    "{device}, {stop_records} stop records: the next record takes the slide's \
+                     {first_slide_mps:.2} m/s along the old way, got {slide_mps:.2}"
+                );
+            }
         }
-        // 2 ticks of `Nav_Stop` (`T0`, `T0+1`).
-        character.step(input(0, 0), &Flat, SEA);
-        character.step(input(0, 0), &Flat, SEA);
-        // Reverse left on `T0+2` and `T0+3`: keeps braking (< 5.0 m/s), does not jump yet.
-        let p_before = character.position();
-        character.step(input(0, -1), &Flat, SEA);
-        character.step(input(0, -1), &Flat, SEA);
-        let p_t3 = character.position();
-        assert!(p_t3.x > p_before.x, "still sliding right during T0+2..T0+3");
-        // `T0+4`: enters the slide's first record (~7.16 m/s along old +x heading).
-        character.step(input(0, -1), &Flat, SEA);
-        let p_t4 = character.position();
-        let spd_t4 = (p_t4.x - p_t3.x) / DT;
-        assert!(
-            (spd_t4 - 7.10).abs() < 0.25,
-            "sheathed brief-stop reversal must fire the slide's first record (~7.16 m/s) at T0+4, got {spd_t4:.2}"
-        );
     }
 
     #[test]
