@@ -245,10 +245,11 @@ impl SimWorld {
         }
     }
 
-    /// Player `number` gets the categorical progression and the achievement of game event
-    /// `event` once: the part of a quest's success event that its reward does not hold (Observed,
-    /// content bundle 25810808: `9401_BefriendHorse_Success`, the mount quest's success event,
-    /// gives `Riding` 500).
+    /// Player `number` gets the categorical progression, the azoth and the achievement of game
+    /// event `event` once: the part of a quest's success event that its reward does not hold
+    /// (Observed, content bundle 25810808: `9401_BefriendHorse_Success`, the mount quest's
+    /// success event, gives `Riding` 500; `99B_MSQ_01_searchwalsham_success` gives azoth 50, up
+    /// to the wallet's cap). A kill pays its azoth from its own event, never through this.
     pub(super) fn grant_event_progression(&mut self, number: u64, event: &str, now_ms: u64) {
         let content = Arc::clone(&self.content);
         let Some(event_grant) = content.event_grants.get(event) else {
@@ -256,6 +257,10 @@ impl SimWorld {
         };
         if let Some((id, reward)) = &event_grant.progression {
             self.gain_categorical(number, event, id, kind_of(id), *reward, ONE_FIRING);
+        }
+        if event_grant.azoth > 0.0 {
+            let (kind, points) = (GainKind::Azoth, event_grant.azoth);
+            self.gain_categorical(number, event, AZOTH_CURRENCY, kind, points, ONE_FIRING);
         }
         self.gain_faction(number, event, event_grant, ONE_FIRING);
         if let Some(achievement) = &event_grant.achievement {
@@ -483,6 +488,9 @@ mod tests {
     use crate::world::tests::{NOW, SERVER_TIME, admit_at, world_with_spawns};
 
     const PLAYER: u64 = 3;
+    /// The azoth wallet's cap (`Azoth_Currency` rank 0 `MaximumInfluence`, content bundle
+    /// 25810808).
+    const AZOTH_CAP: u32 = 2_500;
     const RATION_EVENT: &str = "Craft_CookingT1";
     /// Retail Windsward: territory 6, standing multiplier 3.
     const WINDSWARD: u16 = 6;
@@ -784,6 +792,87 @@ mod tests {
         let player = world.world.get::<Player>(entity).expect("player");
         assert_eq!(player.masteries.experience(&riding), 500);
         assert!(player.flow.has_achievement(&world.achievement_rules, MARK));
+    }
+
+    /// A world whose content holds the `Azoth_Currency` wallet (rank 0 `MaximumInfluence`
+    /// 2,500, content bundle 25810808) and story success event `event` of azoth `azoth`, with
+    /// the player admitted at azoth `start`.
+    fn world_with_azoth_event(event: &str, azoth: u32, start: u32) -> SimWorld {
+        let mut world = world_with_spawns(Vec::new());
+        world.content = Arc::new(PlayerContent {
+            progression: Progression::default().with_progressions([ProgressionSource {
+                id: AZOTH_CURRENCY.to_owned(),
+                max_level: 0,
+                auto_rank_up: false,
+                ranks: vec![(0, i64::from(AZOTH_CAP))],
+            }]),
+            event_grants: EventGrants::build([(
+                event.to_owned(),
+                EventGrant {
+                    azoth: f64::from(azoth),
+                    ..EventGrant::default()
+                },
+            )]),
+            ..PlayerContent::default()
+        });
+        world
+            .admit(&admit_at(PLAYER, 0.0, true), NOW, SERVER_TIME)
+            .expect("admit");
+        set_azoth_of(&mut world, start);
+        world
+    }
+
+    fn azoth_wallet(world: &SimWorld) -> Mastery {
+        world
+            .content
+            .progression
+            .categorical(AZOTH_CURRENCY)
+            .cloned()
+            .expect("azoth")
+    }
+
+    fn set_azoth_of(world: &mut SimWorld, azoth: u32) {
+        let wallet = azoth_wallet(world);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .masteries
+            .set(&wallet, azoth);
+    }
+
+    fn azoth_of(world: &mut SimWorld) -> u32 {
+        let wallet = azoth_wallet(world);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        world
+            .world
+            .get::<Player>(entity)
+            .expect("player")
+            .masteries
+            .experience(&wallet)
+    }
+
+    #[test]
+    fn a_story_turn_in_pays_its_azoth() {
+        // Datasheet row `99B_MSQ_01_searchwalsham_success`: `AzothReward` 50, chance 1.
+        const EVENT: &str = "99B_MSQ_01_searchwalsham_success";
+        const AZOTH_REWARD: u32 = 50;
+        const START: u32 = 100;
+        let mut world = world_with_azoth_event(EVENT, AZOTH_REWARD, START);
+        world.grant_event_progression(PLAYER, EVENT, NOW);
+        assert_eq!(azoth_of(&mut world), START + AZOTH_REWARD);
+    }
+
+    #[test]
+    fn a_turn_in_s_azoth_stops_at_the_wallet_cap() {
+        // Run 15 quest captures: side quest turn-ins at the cap gained nothing above 2,500.
+        const EVENT: &str = "99B_MSQ_09_killumberto_success";
+        const AZOTH_REWARD: u32 = 50;
+        const NEAR_CAP: u32 = 2_480;
+        let mut world = world_with_azoth_event(EVENT, AZOTH_REWARD, NEAR_CAP);
+        world.grant_event_progression(PLAYER, EVENT, NOW);
+        assert_eq!(azoth_of(&mut world), AZOTH_CAP);
     }
 
     #[test]

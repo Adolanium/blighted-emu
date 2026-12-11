@@ -166,12 +166,34 @@ pub struct EventGrant {
     /// success events, 50 for `PVPFaction-V2_*`, 100 for `PVPFactionV2_*`, 200 for
     /// `PVPFaction+V2_*`, each of `FactionInfluenceSrc` `Missions`). 0 for an event without one.
     pub faction_influence: u64,
+    /// `AzothReward` rounded down, paid once on each firing when `AzothRewardChance` is above
+    /// 0; 0 otherwise.
+    pub azoth: f64,
 }
 
 impl EventGrant {
     /// Its coins, with `below(n)` a random number below `n`.
     pub fn coins_rolled(&self, below: &mut impl FnMut(u32) -> u32) -> u64 {
         rolled_coins(self.coins, below)
+    }
+}
+
+/// The `AzothRewardChance` of an event that pays no azoth.
+const NO_AZOTH_CHANCE: f64 = 0.0;
+/// The azoth of an event that pays none.
+const NO_AZOTH: f64 = 0.0;
+
+/// The azoth an event pays from its `AzothReward` cell `reward` and `AzothRewardChance`
+/// `chance`: the reward rounded down when the chance is above 0, else 0 (Observed, run 15 quest
+/// captures: `Azoth_Currency` rose by the floor of `AzothReward`, 37 for 37.5, up to its cap;
+/// datasheet rows `99B_MSQ_01_searchwalsham_success`: 50 with chance 1, and
+/// `9901_MSQ_TheHermit_success`: 12.5 with chance 0). Unknown: whether a chance below 1 rolls
+/// (every row with a reward above 0 has chance 1, 0 or none, content bundle 25810808).
+fn azoth_of(reward: Option<&str>, chance: Option<f64>) -> f64 {
+    if chance.unwrap_or(NO_AZOTH_CHANCE) > NO_AZOTH_CHANCE {
+        number_of::<f64>(reward).floor()
+    } else {
+        NO_AZOTH
     }
 }
 
@@ -245,6 +267,7 @@ impl EventGrants {
                                 .faction_influence_amount
                                 .and_then(|amount| u64::try_from(amount).ok())
                                 .unwrap_or_default(),
+                            azoth: azoth_of(row.azoth_reward.as_deref(), row.azoth_reward_chance),
                         },
                     )
                 }),
@@ -427,6 +450,15 @@ mod tests {
         assert_eq!(bag.territory_standing, 1.0);
         assert_eq!(mining.territory_standing, 0.0);
         assert!(grants.get("other").is_none());
+    }
+
+    #[test]
+    fn an_event_pays_its_azoth_rounded_down_only_with_a_chance() {
+        assert_eq!(azoth_of(Some("50"), Some(1.0)), 50.0);
+        assert_eq!(azoth_of(Some("37.5"), Some(1.0)), 37.0);
+        assert_eq!(azoth_of(Some("12.5"), Some(0.0)), 0.0);
+        assert_eq!(azoth_of(Some("25"), None), 0.0);
+        assert_eq!(azoth_of(None, Some(1.0)), 0.0);
     }
 
     #[test]
