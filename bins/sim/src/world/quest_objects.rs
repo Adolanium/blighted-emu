@@ -304,6 +304,9 @@ impl SimWorld {
             .rewards
             .rolled(event, &mut |below| dice.below(below))
             .unwrap_or_default();
+        if let Some(whisper) = &reward.whisper {
+            self.start_whisper(number, whisper);
+        }
         if let Some(entity) = self.player_by_number(number)
             && let Some(mut player) = self.world.get_mut::<Player>(entity)
         {
@@ -313,13 +316,6 @@ impl SimWorld {
                 game_mode: event.to_owned(),
                 value: ONE_COMPLETION,
             });
-            if let Some(whisper) = &reward.whisper {
-                let start = ServerMessage::StartWhisper(StartWhisperMsg::to(
-                    number,
-                    lowercase_crc32(whisper),
-                ));
-                send_now(&mut self.combat_messages, &player.connection, &[start]);
-            }
             grant(
                 &mut player,
                 (&reward, CoinReason::GameEvent),
@@ -335,6 +331,18 @@ impl SimWorld {
             now_ms,
         );
         self.quest_event(number, Event::GameEvent(event), now_ms);
+    }
+
+    /// Player `number`'s client plays whisper `whisper` (5070 `StartWhisper`, the whisper's
+    /// lowercase CRC32; retail 2026-09-18: `01_IsabellasFirstWhisper_Isabella_01`). A player
+    /// not in the world hears nothing.
+    pub(super) fn start_whisper(&mut self, number: u64, whisper: &str) {
+        let Some(connection) = self.connection_of(number) else {
+            return;
+        };
+        let start =
+            ServerMessage::StartWhisper(StartWhisperMsg::to(number, lowercase_crc32(whisper)));
+        send_now(&mut self.combat_messages, &connection, &[start]);
     }
 
     /// The player of `connection` sent the input `records` (newest first) at `now_ms`: a new

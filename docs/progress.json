@@ -3611,6 +3611,10 @@
               "proof": "bots"
             },
             {
+              "check": "A gather, craft, salvage or consumable game event gives its item reward into the bag and names it in the event's log entry, and plays its whisper, as retail (2026-12-11, tests): the vista easels give their paintings, the Dunwood lost memories give the soul fragments of their quests, and the main story crystal caves play their whispers. Before, only quest turn-ins and quest objects gave an event's item.",
+              "proof": "tests"
+            },
+            {
               "check": "Two side quest steps have no source on this server: no object fires the encounter success event of `04A_Side02_02`, and nothing gives `04aSide04_06_Flowers` (`04A_Side04_06`): not done.",
               "proof": "none"
             },
