@@ -692,6 +692,8 @@ pub struct Mobs {
     wake_radius_m: f32,
     sleep_after_ms: u64,
     respawn_ms: u64,
+    /// Whether a dead world mob comes back ([`CombatSettings::world_mobs_respawn`]).
+    world_mobs_respawn: bool,
     /// Looked up many times per awake mob on every tick, so with a fast hash.
     live: LiveMobs,
     owned: FxHashSet<u32>,
@@ -1037,6 +1039,7 @@ impl Mobs {
             wake_radius_m: combat.wake_radius_m,
             sleep_after_ms: combat.sleep_after_ms,
             respawn_ms: combat.mob_respawn_ms,
+            world_mobs_respawn: combat.world_mobs_respawn,
             live: LiveMobs::new(),
             owned: FxHashSet::default(),
             awake: BTreeSet::new(),
@@ -2172,7 +2175,8 @@ impl Mobs {
         std::mem::take(&mut self.casts)
     }
 
-    /// Respawns the dead world and GM mobs whose respawn time came.
+    /// Respawns the dead world and GM mobs whose respawn time came; on a sim whose world mobs do
+    /// not respawn ([`CombatSettings::world_mobs_respawn`]) the GM mobs only.
     fn respawn_due(&mut self, now_ms: u64) {
         let due: Vec<u32> = self
             .live
@@ -2180,6 +2184,7 @@ impl Mobs {
             .filter(|(index, mob)| {
                 !self.personal.contains_key(index)
                     && !self.summoned.contains_key(index)
+                    && (self.world_mobs_respawn || self.gm.contains_key(index))
                     && mob.dead_since_ms.is_some_and(|since| {
                         now_ms.saturating_sub(since) >= self.respawn_ms_of(**index)
                     })
@@ -2248,7 +2253,11 @@ impl Mobs {
     /// time since a player was last near it; personal and patrolling mobs and GM mobs with
     /// design overrides of their own never sleep, and a living mob stays awake while it is more
     /// than [`AWAY_FROM_HOME_M`] from its spawn, so its tree walks it home; one that is still
-    /// away after [`STRANDED_MS`] is made anew at its spawn, asleep.
+    /// away after [`STRANDED_MS`] is made anew at its spawn, asleep. A mob still in its reset at
+    /// its sleep time is made anew at its spawn, asleep: a sleep in the reset would keep it
+    /// untouchable when a player comes back (patrol sweep 2026-12-11, walk map on: 320 of 21,764
+    /// mobs asleep in their reset within 10 m of home). Inferred: the end of a reset is the mob
+    /// at home with full health, so the new mob is what the reset would end in.
     fn sleep_if_alone(&mut self, index: u32, now_ms: u64) {
         if self.personal.contains_key(&index)
             || self.gm_ai.contains_key(&index)
@@ -2266,9 +2275,17 @@ impl Mobs {
             self.home_if_stranded(index, now_ms);
             return;
         }
-        if let Some(mob) = self.live.get_mut(&index)
-            && now_ms.saturating_sub(mob.near_ms) >= self.sleep_after_ms
-        {
+        let Some(mob) = self.live.get(&index) else {
+            return;
+        };
+        if now_ms.saturating_sub(mob.near_ms) < self.sleep_after_ms {
+            return;
+        }
+        if mob.returning(&self.ai) {
+            self.make_anew_at_home(index);
+            return;
+        }
+        if let Some(mob) = self.live.get_mut(&index) {
             mob.awake = false;
             self.awake.remove(&index);
             self.slept.push(mob_entity(index));
@@ -2283,17 +2300,18 @@ impl Mobs {
             .live
             .get(&index)
             .is_some_and(|mob| now_ms.saturating_sub(mob.near_ms) >= STRANDED_MS);
-        if !stranded {
-            return;
+        if stranded {
+            self.make_anew_at_home(index);
         }
+    }
+
+    /// Makes mob `index` anew at its spawn, asleep.
+    fn make_anew_at_home(&mut self, index: u32) {
         let Some(spawn) = self.spawn_of(index).cloned() else {
             return;
         };
         if let Some(mob) = self.make(index, &spawn, None) {
-            tracing::debug!(
-                mob = mob_entity(index),
-                "stranded mob made anew at its spawn"
-            );
+            tracing::debug!(mob = mob_entity(index), "mob made anew at its spawn");
             self.live.insert(index, mob);
             self.awake.remove(&index);
             self.respawned.push(mob_entity(index));
@@ -2492,6 +2510,13 @@ impl Mobs {
             let died_ms = mob.dead_since_ms.filter(|_| !mob.buried)?;
             (!self.personal.contains_key(index)).then(|| (mob_entity(*index), died_ms))
         })
+    }
+
+    /// The server ms when mob `entity` died, while it is dead.
+    pub fn died_ms(&self, entity: u64) -> Option<u64> {
+        self.live
+            .get(&spawn_index(entity)?)
+            .and_then(|mob| mob.dead_since_ms)
     }
 
     /// The corpse of dead mob `entity` goes: it is not shown again until its respawn.
@@ -4214,6 +4239,25 @@ mod tests {
         assert_eq!(mob.health.current(), mob.health.max());
     }
 
+    /// An expedition's instance sim: a dead world mob stays dead
+    /// ([`CombatSettings::world_mobs_respawn`]).
+    #[test]
+    fn a_dead_world_mob_of_an_expedition_stays_dead() {
+        let mut combat = test_combat();
+        combat.world_mobs_respawn = false;
+        let spawns: Arc<[VitalsSpawn]> = Arc::from(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        let mut mobs = Mobs::new(spawns, &combat);
+        mobs.set_cells(every);
+        let entity = mob_entity(0);
+        let mob = mobs.get_mut(entity).expect("mob");
+        mob.health.take(mob.health.max());
+        mobs.died(entity, 0);
+        let long_after_ms = 10 * combat.mob_respawn_ms;
+        tick(&mut mobs, &[], long_after_ms);
+        assert!(mobs.take_respawned().is_empty());
+        assert_eq!(mobs.state(entity), Some(MobState::Dead));
+    }
+
     #[test]
     fn mobs_of_owned_cells_spawn_and_lost_cells_remove_them() {
         let mut mobs = mobs(vec![
@@ -4344,6 +4388,44 @@ mod tests {
         run(&mut mobs, &nobody, TICK_MS, next_tick_ms + TICK_MS);
         assert_eq!(mobs.state(mob_entity(0)), Some(MobState::Asleep), "at home");
         assert_ne!(mobs.state(mob_entity(1)), Some(MobState::Asleep), "away");
+    }
+
+    /// Patrol sweep 2026-12-11 (walk map on): 320 of 21,764 mobs fell asleep in their reset
+    /// within 10 m of home (some 3 to 7 m below it) and kept the reset status: no hit landed on
+    /// them when a player came back.
+    #[test]
+    fn a_mob_that_cannot_end_its_reset_near_home_does_not_sleep_in_it() {
+        const NEAR_HOME_M: f32 = 9.0;
+        const STEP_MS: u64 = 1_000;
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.set_cells(every);
+        let entity = mob_entity(0);
+        mobs.get_mut(entity).expect("mob").position.x += TEST_LEASH_M + 5.0;
+        let nobody = [player_at(FAR_M * 4.0)];
+        // A player past the leash wakes it; then the player leaves.
+        tick(&mut mobs, &[player_at(SPAWN_X + 2.0 * TEST_LEASH_M)], 0);
+        assert_eq!(mobs.state(entity), Some(MobState::Return));
+        let returning = |mobs: &Mobs| mobs.get(entity).is_some_and(|mob| mob.returning(&mobs.ai));
+        let mut now_ms = STEP_MS;
+        while now_ms <= STRANDED_MS + STEP_MS {
+            // Something holds the mob near its home: it cannot end its walk.
+            if returning(&mobs) {
+                mobs.get_mut(entity).expect("mob").position.x = SPAWN_X + NEAR_HOME_M;
+            }
+            tick(&mut mobs, &nobody, now_ms);
+            assert!(
+                !(mobs.state(entity) == Some(MobState::Asleep) && returning(&mobs)),
+                "asleep in its reset at {now_ms} ms"
+            );
+            now_ms += STEP_MS;
+        }
+        assert!(!returning(&mobs), "made anew at home at its sleep time");
+        let near = player_at(SPAWN_X + 1.0);
+        tick(&mut mobs, std::slice::from_ref(&near), now_ms);
+        assert!(
+            mobs.hurt(entity, PLAYER, near.position, 1, now_ms + TICK_MS),
+            "a player's hit lands again"
+        );
     }
 
     /// Game VM 2026-11-28: 287 mobs away from their spawns stayed awake with no player online.
@@ -6922,6 +7004,160 @@ mod retail_tests {
             resets <= MAX_RESETS && !was_returning,
             "{resets} resets, still returning {was_returning}; it stands at {:?}",
             at(&mobs, 0)
+        );
+    }
+
+    #[test]
+    #[ignore = "sweep of every patrol mob; run on purpose with --ignored"]
+    fn zz_sweep_patrol_resets() {
+        let started = Instant::now();
+        let layout = nw_content::layout::repo_layout();
+        let world = nw_world::WorldFile::load(&layout, OPEN_WORLD_LEVEL).expect("world file");
+        let bundle = nw_content::ContentBundle::load(&layout).expect("the content bundle");
+        let prefabs = nw_content::mob_prefabs::MobPrefabs::load(&layout).expect("prefabs");
+        let looks: LookAssets = prefabs.default_assets().collect();
+        let ai = Arc::new(MobAi::new(retail_data(), AiRates::default(), looks));
+        let resolved = crate::mob_ai::resolve_ai(&world, &ai);
+        let picked: Vec<usize> = (0..world.vitals.len())
+            .filter(|index| {
+                !world.vitals[*index].is_encounter
+                    && resolved[*index]
+                        .as_ref()
+                        .is_some_and(|spawn| spawn.route.is_some())
+            })
+            .collect();
+        let env_number = |name: &str, default: usize| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(default)
+        };
+        let (parts, part) = (env_number("SWEEP_PARTS", 1), env_number("SWEEP_PART", 0));
+        let picked: Vec<usize> = picked.into_iter().skip(part).step_by(parts).collect();
+        eprintln!("SWEEP part {part} of {parts}");
+        let spawns: Vec<VitalsSpawn> = picked
+            .iter()
+            .map(|index| world.vitals[*index].clone())
+            .collect();
+        let design: Arc<[Option<SpawnAi>]> = picked
+            .iter()
+            .map(|index| resolved[*index].clone())
+            .collect();
+        let config = crate::config::tests::committed();
+        let data =
+            Arc::new(CombatData::from_tables(&bundle.tables, &config.combat.rows()).expect("rows"));
+        let combat = config.combat_settings(data, spawns.clone().into(), ai);
+        let mut mobs = Mobs::new(spawns.clone().into(), &combat);
+        mobs.set_ai(design);
+        mobs.set_cells(every);
+        const BASE: u64 = 1_000_000;
+        const RUN_UNTIL_MS: u64 = 12_000;
+        const AFTER_MS: u64 = 60_000;
+        const SETTLED_MS: u64 = 20_000;
+        const SWEEP_THREADS: usize = 16;
+        const SEARCH_PROBES: usize = 40;
+        const SEARCH_AHEAD_M: f32 = 12.0;
+        const PROBE_RADIUS_M: f32 = 0.5;
+        let ground = Arc::new(real_ground());
+        // the live sim searches mob ways off the tick (`SimWorld::search_paths_off_tick`)
+        mobs.search_paths_off_tick(
+            Arc::clone(&ground) as Arc<dyn Ground + Send + Sync>,
+            SWEEP_THREADS,
+        )
+        .expect("the path pool");
+        eprintln!(
+            "SWEEP {} patrol spawns, setup {:?}",
+            picked.len(),
+            started.elapsed()
+        );
+        let mut search_ms: Vec<f64> = Vec::new();
+        for home in (0..picked.len().min(SEARCH_PROBES)).map(|i| at(&mobs, i as u32)) {
+            let to = Position {
+                x: home.x + SEARCH_AHEAD_M,
+                ..home
+            };
+            let one = Instant::now();
+            let _ =
+                nw_sim_core::way_search::find_path(&*ground, home, to, None, PROBE_RADIUS_M, false);
+            search_ms.push(one.elapsed().as_secs_f64() * 1_000.0);
+        }
+        search_ms.sort_by(f64::total_cmp);
+        if let (Some(first), Some(last)) = (search_ms.first(), search_ms.last()) {
+            eprintln!(
+                "SWEEP search ms: {} searches, min {first:.1} median {:.1} max {last:.1}",
+                search_ms.len(),
+                search_ms[search_ms.len() / 2]
+            );
+        }
+        let homes: Vec<Position> = (0..spawns.len()).map(|i| at(&mobs, i as u32)).collect();
+        for (i, _) in homes.iter().enumerate() {
+            mobs.provoke(mob_entity(i as u32), BASE + i as u64, 0);
+        }
+        let end_ms = RUN_UNTIL_MS + AFTER_MS;
+        let mut chased = vec![false; homes.len()];
+        let mut stuck_ms = vec![0u64; homes.len()];
+        // real time, as live: the path pool answers in wall time
+        let run_started = Instant::now();
+        for now in (0..end_ms).step_by(TICK_MS as usize) {
+            if let Some(wait) =
+                std::time::Duration::from_millis(now).checked_sub(run_started.elapsed())
+            {
+                std::thread::sleep(wait);
+            }
+            let seen: Vec<Seen> = if now < RUN_UNTIL_MS {
+                homes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, home)| {
+                        let x = home.x + 3.0 + 6.0 * now as f32 / 1_000.0;
+                        Seen {
+                            entity: BASE + i as u64,
+                            position: Position {
+                                x,
+                                y: home.y,
+                                z: ground.height_at(x, home.y).unwrap_or(home.z),
+                            },
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            mobs.tick(&seen, now, &*ground, SWEEP_THREADS);
+            if now % 6_000 < TICK_MS {
+                eprintln!("SWEEP at {now} ms, {:?}", started.elapsed());
+            }
+            for (entity, _, state) in mobs.awake_states() {
+                let Some(i) = spawn_index(entity) else {
+                    continue;
+                };
+                let i = i as usize;
+                if i >= homes.len() {
+                    continue;
+                }
+                chased[i] |= mobs.target(entity).is_some();
+                if state.returning && now >= end_ms - SETTLED_MS {
+                    stuck_ms[i] += TICK_MS;
+                }
+            }
+        }
+        let mut bad = 0;
+        for i in 0..homes.len() {
+            let stands = at(&mobs, i as u32);
+            let hurt = mobs.hurt(mob_entity(i as u32), BASE, stands, 1, end_ms);
+            if stuck_ms[i] > 0 || !hurt {
+                bad += 1;
+                eprintln!(
+                    "SWEEP BAD spawn {} vitals {} chased {} stuck_ms {} hurt {hurt} home {:?} stands {:?}",
+                    picked[i], spawns[i].vitals_id, chased[i], stuck_ms[i], homes[i], stands
+                );
+            }
+        }
+        eprintln!(
+            "SWEEP done: {} mobs, {} chased, {bad} bad, {:?}",
+            homes.len(),
+            chased.iter().filter(|c| **c).count(),
+            started.elapsed()
         );
     }
 

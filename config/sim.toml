@@ -48,8 +48,10 @@ role = "openmap"
 # Keep it longer than the director's waits, and longer than start_wait_ms of
 # [instances.launch] in config/world-director.toml.
 instance_request_timeout_ms = 65000
-# Queued game modes that stay closed on this server. A player who joins one gets the answer
-# "not run here". Allowed names: "arena", "outpost_rush", "capture_the_flag", "catacombs".
+# Game modes that stay closed on this server. A player who joins the queue of one gets the
+# answer "not run here"; a player at the door of a closed trial gets "not available now".
+# Allowed names: "arena", "outpost_rush", "capture_the_flag", "catacombs" (queues) and
+# "raid_trials", "season_trials", "elite_trials", "soul_trials" (doors). Expeditions stay open.
 # Left out, every mode is open.
 # closed_queues = ["catacombs"]
 # Whether the mobs walk on the walk map: a mob then takes no step onto a place where its body

@@ -46,6 +46,13 @@ use crate::Tables;
 /// The suffixes of a table's quantity and threshold rows.
 const QUANTITY_SUFFIX: &str = "_Qty";
 const THRESHOLD_SUFFIX: &str = "_Probs";
+
+/// The key of a loot table or bucket id: ids match in any case (Observed, retail datasheets of
+/// build 25810808: the cattail gatherables name `CatTailSmall`, their loot table is
+/// `CattailSmall`, and retail cattails drop bulrush).
+fn id_key(id: &str) -> String {
+    id.to_ascii_lowercase()
+}
 /// An entry that rolls another loot table (and an item reward of a game event that rolls one).
 pub const TABLE_PREFIX: &str = "[LTID]";
 /// An entry that drops items of a loot bucket.
@@ -531,7 +538,7 @@ impl LootTables {
         settings: impl IntoIterator<Item = (String, RollBonusSetting)>,
     ) -> Self {
         for (id, setting) in settings {
-            if let Some(table) = self.tables.get_mut(&id) {
+            if let Some(table) = self.tables.get_mut(&id_key(&id)) {
                 table.bonus_setting = Some(setting);
             }
         }
@@ -540,17 +547,19 @@ impl LootTables {
 
     /// The loot tables and buckets of `source`.
     pub fn build(source: LootSource) -> Self {
-        let rows: HashMap<&str, &LootRow> = source
+        let rows: HashMap<String, &LootRow> = source
             .rows
             .iter()
-            .map(|row| (row.id.as_str(), row))
+            .map(|row| (id_key(&row.id), row))
             .collect();
+        let quantity_suffix = id_key(QUANTITY_SUFFIX);
+        let threshold_suffix = id_key(THRESHOLD_SUFFIX);
         let tables = rows
             .iter()
-            .filter(|(id, _)| !id.ends_with(QUANTITY_SUFFIX) && !id.ends_with(THRESHOLD_SUFFIX))
+            .filter(|(id, _)| !id.ends_with(&quantity_suffix) && !id.ends_with(&threshold_suffix))
             .map(|(id, row)| {
-                let quantities = rows.get(format!("{id}{QUANTITY_SUFFIX}").as_str());
-                let thresholds = rows.get(format!("{id}{THRESHOLD_SUFFIX}").as_str());
+                let quantities = rows.get(&format!("{id}{quantity_suffix}"));
+                let thresholds = rows.get(&format!("{id}{threshold_suffix}"));
                 let cell = |row: Option<&&LootRow>, index: &u32| row?.cells.get(index).cloned();
                 let entries = row
                     .cells
@@ -594,7 +603,7 @@ impl LootTables {
                     }
                 }
                 (
-                    (*id).to_owned(),
+                    id.clone(),
                     LootTable {
                         and: row.and_or.as_deref() == Some(AND),
                         roll,
@@ -624,14 +633,14 @@ impl LootTables {
                 match_one: item.match_one,
                 item: item.item,
             };
-            buckets.entry(item.bucket).or_default().push(entry);
+            buckets.entry(id_key(&item.bucket)).or_default().push(entry);
         }
         Self { tables, buckets }
     }
 
     /// Whether table `id` exists.
     pub fn contains(&self, id: &str) -> bool {
-        self.tables.contains_key(id)
+        self.tables.contains_key(&id_key(id))
     }
 
     /// Whether a table or a bucket names item `item` (any case) as a drop.
@@ -659,14 +668,14 @@ impl LootTables {
         if depth > MAX_DEPTH {
             return false;
         }
-        let Some(rows) = self.tables.get(table) else {
+        let Some(rows) = self.tables.get(&id_key(table)) else {
             return false;
         };
         rows.entries.iter().any(|entry| {
             if let Some(inner) = entry.item.strip_prefix(TABLE_PREFIX) {
                 self.drops_within(inner, item, depth + 1)
             } else if let Some(bucket) = entry.item.strip_prefix(BUCKET_PREFIX) {
-                self.buckets.get(bucket).is_some_and(|entries| {
+                self.buckets.get(&id_key(bucket)).is_some_and(|entries| {
                     entries
                         .iter()
                         .any(|entry| entry.item.eq_ignore_ascii_case(item))
@@ -787,15 +796,16 @@ struct Walk<'a, 'b, F> {
 
 impl<F: FnMut(u32) -> u32> Walk<'_, '_, F> {
     fn table(&mut self, tables: &LootTables, id: &str) {
+        let key = id_key(id);
         let Some(table) = tables
             .tables
-            .get(id)
+            .get(&key)
             .filter(|_| self.path.len() < usize::from(MAX_DEPTH) && self.steps < MAX_ROLL_STEPS)
         else {
             return;
         };
         self.steps += 1;
-        self.path.push(id.to_lowercase());
+        self.path.push(key);
         let holds = Holds {
             context: self.context,
             salvage: self.salvage,
@@ -907,7 +917,7 @@ impl<F: FnMut(u32) -> u32> Walk<'_, '_, F> {
         };
         let items: Vec<&BucketEntry> = tables
             .buckets
-            .get(bucket)
+            .get(&id_key(bucket))
             .map_or(&[][..], Vec::as_slice)
             .iter()
             .filter(|entry| holds.bucket_entry(entry))
@@ -1798,6 +1808,90 @@ mod tests {
                 "{variant}"
             );
             assert!(loot.of(lowercase_crc32(variant)).is_some(), "{variant}");
+        }
+    }
+
+    #[test]
+    fn every_gatherable_finds_its_loot_table_in_any_case() {
+        // Observed (retail datasheets, build 25810808): the cattails name `CatTailSmall`,
+        // `CatTailMedium` and `CatTailLarge`; their loot tables are `CattailSmall`,
+        // `CattailMedium` and `CattailLarge`. Retail cattails drop bulrush.
+        const CATTAIL: &str = "CatTailSmall";
+        const BULRUSH: &str = "BulrushCobT1";
+        let bundle = crate::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
+        let tables = LootTables::from_tables(&bundle.tables);
+        let known: std::collections::HashSet<String> = LootSource::from_tables(&bundle.tables)
+            .rows
+            .iter()
+            .map(|row| row.id.to_lowercase())
+            .collect();
+        let missing: Vec<&str> = bundle
+            .tables
+            .gatherable_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .filter_map(|row| row.final_loot_table.as_deref())
+            .filter(|table| known.contains(&table.to_lowercase()) && !tables.contains(table))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "gatherable loot tables not found: {missing:?}"
+        );
+        assert!(tables.table_drops(CATTAIL, BULRUSH));
+        let mut lowest = |_: u32| 0;
+        let items = tables.roll(CATTAIL, LEVELS, &mut lowest).items;
+        assert!(
+            items.iter().any(|(item, _)| item == BULRUSH),
+            "a cattail gives no bulrush: {items:?}"
+        );
+    }
+
+    #[test]
+    fn every_content_loot_table_keeps_its_first_item_and_flint_drops_it() {
+        const FIRST_COLUMN: u32 = 1;
+        // Observed (retail `javelindata_loottables.datasheet`, build 25810808): these rows have
+        // no `Item1` cell in the game's own data; their entries start at `Item2` or `Item3`.
+        const RETAIL_WITHOUT_FIRST: [&str; 5] = [
+            "BeetleResources",
+            "CorruptedResources",
+            "ElkCorruptedResources",
+            "LostResources",
+            "WolfCorruptedResources",
+        ];
+        const ROLLS: u32 = 100;
+        const PRIME: u32 = 7_919;
+        let bundle = crate::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
+        let source = LootSource::from_tables(&bundle.tables);
+        let item_rows: Vec<&LootRow> = source
+            .rows
+            .iter()
+            .filter(|row| {
+                !row.id.ends_with(QUANTITY_SUFFIX)
+                    && !row.id.ends_with(THRESHOLD_SUFFIX)
+                    && !row.cells.is_empty()
+            })
+            .collect();
+        assert!(!item_rows.is_empty(), "no loot table was read");
+        let mut without_first: Vec<&str> = item_rows
+            .iter()
+            .filter(|row| !row.cells.contains_key(&FIRST_COLUMN))
+            .map(|row| row.id.as_str())
+            .collect();
+        without_first.sort_unstable();
+        assert_eq!(
+            without_first,
+            RETAIL_WITHOUT_FIRST,
+            "of {} tables, only the retail rows with no `Item1` lack a first item",
+            item_rows.len()
+        );
+        let tables = LootTables::from_tables(&bundle.tables);
+        for seed in 0..ROLLS {
+            let mut below = |n: u32| seed.wrapping_mul(PRIME) % n;
+            let items = tables.roll("SingleStone", LEVELS, &mut below).items;
+            assert!(
+                items.contains(&("FlintT1".to_owned(), 1)),
+                "seed {seed}: {items:?}"
+            );
         }
     }
 

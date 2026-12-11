@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use nw_bus::{CarriedItem, ItemPlace};
 use nw_content::artifacts::ArtifactKind;
+use nw_content::carry_bonus::CarryBonuses;
 use nw_content::starter::{EquipSlot, KitItem, StarterKits};
 
 use crate::config::StartTool;
@@ -260,6 +261,9 @@ pub(super) struct Gear {
     /// The states last sent whole or changed: the next change goes out as the children that
     /// differ from them ([`PlayerGear::changes`]).
     sent: Option<PlayerGear>,
+    /// The weight carried above the base encumbrance limit, as last set
+    /// ([`Gear::set_carry_bonus`]).
+    carry_bonus: u32,
 }
 
 impl Gear {
@@ -292,6 +296,7 @@ impl Gear {
             tool_in_hand: None,
             holdings: Holdings::default(),
             sent: None,
+            carry_bonus: 0,
         };
         for item in kit {
             if let Some(kind) = item.slot {
@@ -351,6 +356,7 @@ impl Gear {
             tool_in_hand: None,
             holdings: Holdings::default(),
             sent: None,
+            carry_bonus: 0,
         };
         for carried in items {
             let Some(item) = kits.item(&carried.item_id) else {
@@ -1090,6 +1096,28 @@ impl Gear {
         }
         self.sent = Some(self.states());
         Some(change)
+    }
+
+    /// The carry weight the worn items add ([`CarryBonuses::of_item`]).
+    pub(super) fn carry_weight(&self, bonuses: &CarryBonuses) -> u32 {
+        self.worn_stacks()
+            .map(|(_, stack)| {
+                bonuses.of_item(
+                    &stack.item_id,
+                    stack.item.gear_score,
+                    stack.perks.iter().map(String::as_str),
+                )
+            })
+            .fold(0, u32::saturating_add)
+    }
+
+    /// Sets the weight carried above the base encumbrance limit; a new value goes out with the
+    /// next change of the states.
+    pub(super) fn set_carry_bonus(&mut self, bonus: u32) {
+        if self.carry_bonus != bonus {
+            self.carry_bonus = bonus;
+            self.changed = true;
+        }
     }
 
     /// The whole states for the first own state: the client knows the hands and the items from
@@ -2176,6 +2204,75 @@ pub(crate) mod tests {
             vec![slot::CHEST, slot::MAIN_HAND_OPTION_1]
         );
         assert_eq!(owned_keys(&states), [0, 1]);
+    }
+
+    /// A worn bag and its weight perk raise the bag state's carry bonus (retail values of
+    /// `BagAT4` at 525 with `PerkID_Bags_WeightAdd`: 2,750 + 886).
+    #[test]
+    fn a_worn_bag_and_its_weight_perk_raise_the_carry_bonus() {
+        use nw_content::generated::{
+            AffixStatData, ArmorItemDefinitions, MasterItemDefinitions, PerkData, Tables,
+        };
+        use nw_content::table::Table;
+
+        const BAG: &str = "BagAT4";
+        const WEIGHT_ADD: &str = "PerkID_Bags_WeightAdd";
+        const BAG_GEAR_SCORE: u32 = 525;
+        const RETAIL_BAG_CARRY: u32 = 2_750 + 886;
+        /// Any worn slot: the carry weight does not depend on the slot.
+        const WORN_SLOT: u32 = slot::CHEST;
+        fn table<T>(rows: Vec<T>) -> Vec<Table<T>> {
+            vec![Table {
+                source_path: String::new(),
+                unique_id: String::new(),
+                rows,
+            }]
+        }
+        fn row<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> T {
+            serde_json::from_value(value).expect("row")
+        }
+        let tables = Tables {
+            master_item_definitions: table(vec![row::<MasterItemDefinitions>(
+                serde_json::json!({"item_id": BAG, "item_stats_ref": BAG, "min_gear_score": 400}),
+            )]),
+            armor_item_definitions: table(vec![row::<ArmorItemDefinitions>(
+                serde_json::json!({"weapon_id": BAG, "encumbrance": 2250, "encumbrance_per_gs": 4}),
+            )]),
+            affix_stat_data: table(vec![row::<AffixStatData>(
+                serde_json::json!({"status_id": "Affix_Bags_WeightAdd", "encumbrance": 500.0}),
+            )]),
+            perk_data: table(vec![row::<PerkData>(serde_json::json!({
+                "perk_id": WEIGHT_ADD,
+                "affix": "Affix_Bags_WeightAdd",
+                "scaling_per_gear_score": "0.00181818181818182",
+                "channel": 0,
+                "condition_event": "",
+                "perk_type": "Generated",
+            }))]),
+            ..Tables::default()
+        };
+        let bonuses = CarryBonuses::from_tables(&tables);
+        let kits = kits_with(&[(BAG, "Equippable+Bag")]);
+        let bag = CarriedItem {
+            item_id: BAG.to_owned(),
+            quantity: 1,
+            place: ItemPlace::Worn(WORN_SLOT),
+            state: nw_bus::ItemState {
+                gear_score: Some(BAG_GEAR_SCORE),
+                perks: Some(vec![WEIGHT_ADD.to_owned()]),
+                ..nw_bus::ItemState::default()
+            },
+        };
+        let mut gear = Gear::carried_in(&kits, CHARACTER, &[bag], None, None);
+        let first = gear.first_states();
+        assert_eq!(first.bag.bonus_max_encumbrance, Some(0));
+        let carry = gear.carry_weight(&bonuses);
+        assert_eq!(carry, RETAIL_BAG_CARRY);
+        gear.set_carry_bonus(carry);
+        let change = gear.take_change().expect("the bonus changed");
+        assert_eq!(change.bag.bonus_max_encumbrance, Some(RETAIL_BAG_CARRY));
+        gear.set_carry_bonus(carry);
+        assert_eq!(gear.take_change(), None, "the same bonus sends nothing");
     }
 
     #[test]

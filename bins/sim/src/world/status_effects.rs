@@ -1610,6 +1610,7 @@ impl SimWorld {
         }
         self.run_applied_passives(now_ms);
         self.tick_mob_effects(now_ms);
+        self.refresh_carry_bonuses();
     }
 
     /// Applies the change `tick` of an effect of player `number` (`entity`) at `now_ms`: a heal

@@ -259,6 +259,10 @@ pub struct GearExtras {
     /// (slot, hidden). Retail `Hive_Transmog`: a hide of slot 2 sent the entry `2, 1`, the
     /// show again `2, 0`.
     pub hidden_skins: Vec<(u32, bool)>,
+    /// The weight the player carries above the base encumbrance limit: worn bags and their
+    /// perks, held effects and attribute thresholds (Observed: retail's own bag state carries it
+    /// as `bonusMaxEncumbrance`, 11,862 for three worn bags).
+    pub bag_carry_bonus: u32,
 }
 
 /// The weapon a player holds and the ammo of its first two main-hand options (client-gates
@@ -500,7 +504,7 @@ impl PlayerGear {
             paperdoll,
             bag: ContainerState {
                 items: Some(list(version, bag_records(bag, &extras.bag_reasons))),
-                bonus_max_encumbrance: Some(0),
+                bonus_max_encumbrance: Some(extras.bag_carry_bonus),
                 was_emptied: Some(bag.iter().all(Option::is_none)),
                 ..ContainerState::default()
             },

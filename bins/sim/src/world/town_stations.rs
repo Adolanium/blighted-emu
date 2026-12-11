@@ -24,7 +24,9 @@ use std::sync::Arc;
 
 use nw_content::town_props::TownProps;
 use nw_content::town_stations::{TownStationSlot, TownStations, station_tier};
-use nw_messages::{BundleMember, DYNAMIC_SLICE_SUB_ID, MemberState, PositionInTheWorldReplicatedState};
+use nw_messages::{
+    BundleMember, DYNAMIC_SLICE_SUB_ID, MemberState, PositionInTheWorldReplicatedState,
+};
 use nw_world::collision::{Affine, Body, IDENTITY_AFFINE, compose, place_of};
 use nw_world::collision_index::CollisionIndex;
 
@@ -66,9 +68,7 @@ pub(super) struct TownStationsShown {
 /// Two are equal when they show the same slices: the index only places their solids.
 impl PartialEq for TownStationsShown {
     fn eq(&self, other: &Self) -> bool {
-        self.shown == other.shown
-            && self.bodies == other.bodies
-            && self.standing == other.standing
+        self.shown == other.shown && self.bodies == other.bodies && self.standing == other.standing
     }
 }
 
@@ -169,12 +169,12 @@ fn props_solids(props: &TownProps, solids: &SliceSolids) -> Vec<Body> {
 pub(super) fn place_state<'a>(
     members: impl IntoIterator<Item = &'a [u8]>,
 ) -> Option<PositionInTheWorldReplicatedState> {
-    members.into_iter().find_map(|bytes| {
-        match BundleMember::read_from(bytes).ok()?.0.state {
+    members
+        .into_iter()
+        .find_map(|bytes| match BundleMember::read_from(bytes).ok()?.0.state {
             MemberState::Position(place) => Some(place),
             _ => None,
-        }
-    })
+        })
 }
 
 /// The solids of the dynamic slice `asset` that a card places as its place state `place` says:
@@ -189,8 +189,12 @@ pub(super) fn card_solids(
     let Some(at) = place.position else {
         return Vec::new();
     };
-    let turn = place.rotation.map_or(NO_TURN, |rotation| rotation.quaternion());
-    let factors = place.scale.map_or([UNIT_SCALE; AXES], |scale| scale.factors());
+    let turn = place
+        .rotation
+        .map_or(NO_TURN, |rotation| rotation.quaternion());
+    let factors = place
+        .scale
+        .map_or([UNIT_SCALE; AXES], |scale| scale.factors());
     let card = compose(
         &place_of(turn, UNIT_SCALE, [at.x, at.y, at.z()]),
         &scaled(factors),

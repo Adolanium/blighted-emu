@@ -2979,6 +2979,10 @@
             {
               "check": "The walk map's body size of each mob kind is measured again on that ground, over 1,223 retail captures (2026-12-07, tests): 182 kinds keep a wider body than the plain one, each at the widest size where 99 % or more of its retail places stay on the map. Patrol mobs, the sim tests and the offline replays gave the same results as with the old sizes.",
               "proof": "tests"
+            },
+            {
+              "check": "A mob with no player near that is still walking home at its sleep time is made anew at its spawn, so no mob sleeps in the middle of its reset and takes no hits (2026-12-11, tests). Open: some mobs stay stuck far from home (a path fault).",
+              "proof": "tests"
             }
           ]
         },
@@ -3744,6 +3748,10 @@
             {
               "check": "An equip the server refuses is answered with the retail equip fail message and its slot.",
               "proof": "tests"
+            },
+            {
+              "check": "A worn bag and its weight perks raise the carry limit as retail (2026-12-11, tests): the bag adds its weight for its gear score, each weight perk adds 500 scaled by gear score, as the retail bag counts of 106 ledgers (11,862 for three bags and their perks).",
+              "proof": "tests"
             }
           ]
         },
@@ -3931,6 +3939,14 @@
             },
             {
               "check": "A gather or a station window that puts the drawn weapon away keeps its own animation, with no sheathe or stand sent over it (2026-12-03, tests only): before, a loot crate cancelled its gather again and again and a campfire opened its window three times.",
+              "proof": "tests"
+            },
+            {
+              "check": "A gather gives character experience as retail (2026-12-11, tests): its game event's experience through the character gain and the rested pool, as a new character's retail gathers showed (+29 for a harvest, +6 for a skinning, half of each from the rested pool).",
+              "proof": "tests"
+            },
+            {
+              "check": "A spawn's next corpse can be skinned again after an earlier corpse of it was skinned, and it stays its full time (2026-12-11, tests): the skinned mark of the old corpse no longer counts.",
               "proof": "tests"
             }
           ]
@@ -4845,6 +4861,10 @@
             {
               "check": "Open: at the Lost Legacy trial door retail answered the entry in 12 ms; ours waited 5.7 s for a free instance sim (2026-12-08), and the client then cancelled its entry. The client's time limit for that answer is **Unknown**. A live try of the 2026-12-08 door fixes is open.",
               "proof": "none"
+            },
+            {
+              "check": "Dead world mobs of an expedition stay dead as retail (2026-12-11, tests): in 46 retail expedition ledgers no world mob came back on its own timer; only waves, boss summons and one scripted group did.",
+              "proof": "tests"
             }
           ]
         },
@@ -5025,7 +5045,11 @@
               "proof": "tests"
             },
             {
-              "check": "Not made: the arena hazards' damage and the score board stats (839); no arena match with the real game client yet.",
+              "check": "Arena war board (839, 3530, 2968) as retail (2026-12-11, tests): the Outpost Rush board code with the arena stat table; the manifest and every in-game stat at 0 at entry, the changes once a second; damage, deaths, kills and healing counted; the board goes on after the match's end and sends no end-game stats. The three retail arena ledgers with a board read with the same layout and show the same five stats.",
+              "proof": "tests"
+            },
+            {
+              "check": "Not made: the arena hazards' damage; no arena match with the real game client yet.",
               "proof": "none"
             },
             {
@@ -5235,6 +5259,10 @@
             {
               "check": "Open: what retail does with a second login of a character that is still in the world is Unknown (no capture of one); the sim refuses it. The refusals of the VM run of 2026-11-30 came from leaves that waited behind old inputs (the input fix of 2026-11-30, M5).",
               "proof": "none"
+            },
+            {
+              "check": "An operator can close raids, season trials, elite trials and soul trials in the sim config, as the queued modes (2026-12-11, tests); a closed door answers \"not available now\" (our choice: retail's answer for a closed mode is not known).",
+              "proof": "tests"
             }
           ]
         },
@@ -5737,7 +5765,11 @@
               "proof": "tests"
             },
             {
-              "check": "Live check of the leaderboard screen. Only HercyneRaid_Reward boards count so far (docs/re/2026-09-18-leaderboards-and-analytics.md).",
+              "check": "Arena boards count (2026-12-11, tests), besides the HercyneRaid_Reward boards: wins, losses, kills and deaths, and a match's damage, allied heals and takedowns from the war board at its end (our reading of the stat names: no capture shows the service writes).",
+              "proof": "tests"
+            },
+            {
+              "check": "Live check of the leaderboard screen.",
               "proof": "none"
             }
           ]
@@ -6016,6 +6048,7 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "Fork import, batch 7 and leads (2026-12-11, tests): bag carry weight, mobs no longer sleep in their reset, expedition mobs stay dead, the arena war board and arena leaderboard stats, closable trial groups, character experience from gathers, skinning after a respawn, case-free loot ids and gathering passives; each checked against retail captures first.",
     "Two fixes from players' reports on another server (2026-12-10, tests): a player's body no longer walks into a mob's side, so the next swing hits; and two sims no longer give one number to two summoned or event mobs.",
     "Fork import, batch 1 (2026-12-10, tests): the sim loop timer, the late tick trace, `!stats` with the build's commit, the territory chat lines, `content-tool check-tables` and `content-tool dungeon-trace`.",
     "Held heavy and bow hip fire (2026-12-09, tests): held great sword heavies step to the next charge in retail's records, and a bow hip shot starts its aim pose in retail's record, so the client keeps its own state.",
@@ -6332,5 +6365,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-11",
-  "lastCommit": "463285e3"
+  "lastCommit": "51f2d6a9"
 }

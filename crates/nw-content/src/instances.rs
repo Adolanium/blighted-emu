@@ -126,6 +126,34 @@ const MIN_BUCKETS: usize = 1;
 /// expedition, raid and catacombs capture), and of a row past the last index a byte holds.
 pub const NO_INDEX: u8 = 0xff;
 
+/// The group of a raid or group trial ([`InstanceKind::RaidTrial`]), from its game mode row:
+/// build 25810808 has 2 `IsPUGRaidTrial` modes, 2 `IsSeasonTrial` modes and 1 with neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrialGroup {
+    /// A raid (`IsPUGRaidTrial`).
+    Raid,
+    /// A season trial (`IsSeasonTrial`).
+    Season,
+    /// Any other group trial: an elite trial.
+    Elite,
+}
+
+impl TrialGroup {
+    /// The group of game mode row `row`; `None` for a row that is no raid or group trial.
+    fn of(row: &GameModeData) -> Option<Self> {
+        if !row.is_raid_trial.unwrap_or_default() || row.is_solo_trial.unwrap_or_default() {
+            return None;
+        }
+        Some(if row.is_season_trial.unwrap_or_default() {
+            Self::Season
+        } else if row.is_pug_raid_trial.unwrap_or_default() {
+            Self::Raid
+        } else {
+            Self::Elite
+        })
+    }
+}
+
 /// The kind of an instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstanceKind {
@@ -322,6 +350,8 @@ pub struct InstanceCatalog {
     /// The `ItemClass` entries (lower case) of each item (lower-case id) that has a class an
     /// instance names (`ItemClassesToRemoveOnExit`, `RequiredConsumableItemClasses`).
     item_classes: HashMap<String, Vec<String>>,
+    /// The group of each raid or group trial mode, by its CRC-32.
+    trial_groups: HashMap<u32, TrialGroup>,
 }
 
 impl InstanceCatalog {
@@ -378,8 +408,16 @@ impl InstanceCatalog {
                 (!classes.is_empty()).then(|| (row.item_id.to_lowercase(), classes))
             })
             .collect();
+        let trial_groups = rows
+            .iter()
+            .filter_map(|row| {
+                let crc = lowercase_crc32(&row.game_mode_id);
+                Some((crc, TrialGroup::of(row)?)).filter(|_| modes.contains_key(&crc))
+            })
+            .collect();
         Self {
             item_classes,
+            trial_groups,
             ..Self::build(modes.into_values())
         }
     }
@@ -389,7 +427,22 @@ impl InstanceCatalog {
         Self {
             modes: modes.into_iter().map(|mode| (mode.crc, mode)).collect(),
             item_classes: HashMap::new(),
+            trial_groups: HashMap::new(),
         }
+    }
+
+    /// This catalog with the raid or group trial mode of CRC-32 `crc` in `group`, as
+    /// [`Self::from_tables`] takes it from the game mode row, for a catalog made of modes alone
+    /// ([`Self::build`]).
+    #[must_use]
+    pub fn with_trial_group(mut self, crc: u32, group: TrialGroup) -> Self {
+        self.trial_groups.insert(crc, group);
+        self
+    }
+
+    /// The group of the raid or group trial mode of CRC-32 `crc`; `None` for any other mode.
+    pub fn trial_group(&self, crc: u32) -> Option<TrialGroup> {
+        self.trial_groups.get(&crc).copied()
     }
 
     /// This catalog with item `item_id` of the `ItemClass` entries `classes` (any case), as
@@ -1208,5 +1261,31 @@ mod tests {
         assert!(catalog.item_has_class("or_wood", &["outpostrushonly".to_owned()]));
         assert!(!catalog.item_has_class("or_wood", &["DungeonItem".to_owned()]));
         assert!(!catalog.item_has_class("other", &["OutpostRushOnly".to_owned()]));
+    }
+
+    /// Build 25810808: 2 raids (`IsPUGRaidTrial`), 2 season trials (`IsSeasonTrial`) and 1
+    /// elite trial among the group trials; a soul trial or an expedition is in no group.
+    #[test]
+    fn the_game_tables_put_each_group_trial_in_its_group() {
+        const RAIDS: usize = 2;
+        const SEASON_TRIALS: usize = 2;
+        const ELITE_TRIALS: usize = 1;
+        let bundle = crate::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
+        let catalog = InstanceCatalog::from_tables(&bundle.tables);
+        let count = |group| {
+            catalog
+                .modes()
+                .filter(|mode| catalog.trial_group(mode.crc) == Some(group))
+                .count()
+        };
+        assert_eq!(count(TrialGroup::Raid), RAIDS);
+        assert_eq!(count(TrialGroup::Season), SEASON_TRIALS);
+        assert_eq!(count(TrialGroup::Elite), ELITE_TRIALS);
+        assert!(
+            catalog
+                .modes()
+                .filter(|mode| mode.kind != InstanceKind::RaidTrial)
+                .all(|mode| catalog.trial_group(mode.crc).is_none())
+        );
     }
 }

@@ -68,6 +68,7 @@ use nw_content::chest_lockouts::CONTAINER_LOCKOUT_MS;
 use nw_content::corpse_times::{DEFAULT_CORPSE_MS, SKINNED_CORPSE_MS, corpse_ms};
 use nw_content::gathering::{Gatherable, InstancedObject, ONE_GATHERER};
 use nw_content::loot::{LootContext, LootRoll, TABLE_PREFIX, loot_level};
+use nw_content::passive_abilities::Trigger;
 use nw_content::resets::ResetCycle;
 use nw_content::tradeskill_xp::NEUTRAL_MODIFIER;
 use nw_formats::objectstream::lowercase_crc32;
@@ -86,6 +87,8 @@ use super::crafting::unowned;
 use super::gates::timeline_member;
 use super::gear::ItemReason;
 use super::loot_bag::{EntryRange, LimitsSent};
+use super::passives::EventCause;
+use super::quest_objects::gain_experience;
 use super::slots::Slot;
 use super::statics::{
     GatherCounters, GatherRun, gather_ended, gather_started, gatherers_changed, interactor_target,
@@ -1130,10 +1133,24 @@ impl SimWorld {
         );
     }
 
+    /// The server ms of the skinning of the corpse of `mob` that died at `died_ms`; `None` when
+    /// that corpse was not skinned. A spawn keeps its mob number over its respawns, so a
+    /// skinning of an earlier corpse does not count (lead: skinning refused after a respawn).
+    fn skinned_ms(&self, mob: u64, died_ms: u64) -> Option<u64> {
+        self.skinned
+            .get(&mob)
+            .copied()
+            .filter(|skinned_ms| *skinned_ms >= died_ms)
+    }
+
     /// Player `number` starts to skin `mob`: only a dead mob that nobody skinned or skins.
     fn start_skinning(&self, mob: u64, number: u64) -> Result<(), ()> {
         let dead = self.mobs.health(mob) == Some(0);
-        let taken = self.skinned.contains_key(&mob)
+        let taken = self
+            .mobs
+            .died_ms(mob)
+            .and_then(|died_ms| self.skinned_ms(mob, died_ms))
+            .is_some()
             || self
                 .open_gathers
                 .iter()
@@ -1275,7 +1292,7 @@ impl SimWorld {
             .mobs
             .corpses()
             .filter(|&(mob, died_ms)| {
-                let gone_at_ms = if let Some(&skinned_ms) = self.skinned.get(&mob) {
+                let gone_at_ms = if let Some(skinned_ms) = self.skinned_ms(mob, died_ms) {
                     Some(skinned_ms + SKINNED_CORPSE_MS)
                 } else {
                     let creature = self
@@ -1295,6 +1312,7 @@ impl SimWorld {
             .collect();
         for mob in due {
             self.mobs.bury(mob);
+            self.skinned.remove(&mob);
         }
     }
 
@@ -1448,9 +1466,17 @@ impl SimWorld {
             }
         }
         self.wear_tool(entity, &gather.gatherable);
+        // Inferred: every gather that ends with its harvest is a complete gathering (the
+        // `OnGatheringComplete` row has no condition that names a kind of gather).
+        self.run_own_passives(
+            entity,
+            (Trigger::GatheringComplete, EventCause::default()),
+            now_ms,
+        );
         if let Some(event) = &gather.gatherable.game_event {
             let scale = self.gather_scale(gather);
             self.grant_scaled_event(gather.number, event, ONE_GATHER, scale, now_ms);
+            self.gather_experience(entity, event);
             self.quest_event(gather.number, Event::GameEvent(event), now_ms);
         }
         self.puzzle_gathered(gather.number, &gather.gatherable.id, now_ms);
@@ -1622,6 +1648,22 @@ impl SimWorld {
             .of_interaction(facet, gatherable)
             .first()
             .map_or(NO_TRACKED_TAG, |tag| lowercase_crc32(tag))
+    }
+
+    /// Player `entity` gets the character experience of one firing of gather event `event`: its
+    /// `UniversalExpAmount` through [`gain_experience`] (the character multiplier, the territory
+    /// share and the rested pool). Observed (retail `Playthrough_Part_02`, a level 25 character):
+    /// a gather with no rank up raises the experience by itself (`Gather_HarvestingT4` +29 and
+    /// `Gather_SkinningT1` +6, each half from the rested pool), as kills and `Chart_Location` do.
+    fn gather_experience(&mut self, entity: Entity, event: &str) {
+        let content = Arc::clone(&self.content);
+        let points = content.rewards.experience(event);
+        if points == 0 {
+            return;
+        }
+        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            gain_experience(&mut player, points, &content.gameplay.xp);
+        }
     }
 
     /// How the game event of `gather` scales: a skinned corpse by the `GatherableLevelModifier`
@@ -3334,6 +3376,144 @@ pub(crate) mod tests {
                 .as_ref()
                 .and_then(|gear| gear.worn_item(MINING_SLOT)),
             Some(PICK)
+        );
+    }
+
+    /// `AbilityData.OnGatheringComplete` (build 25810808: `Global_Tools_HasteOnGather`, the
+    /// ability of the tool perk `PerkID_Tools_HasteOnGather`): the end of a gather with its
+    /// harvest fires the gatherer's passives of that trigger; its start does not.
+    /// A spawn keeps its mob number over its respawns: its new corpse can be skinned again and
+    /// stays its full time, though an earlier corpse of the spawn was skinned; a skinned corpse
+    /// refuses a second skinning and goes after its time.
+    #[test]
+    fn a_respawned_mob_that_was_skinned_before_can_be_skinned_again() {
+        const FIRST_DEATH_MS: u64 = 1_000;
+        const SKINNED_MS: u64 = 3_000;
+        const SECOND_DEATH_MS: u64 = 900_000;
+        const MOB_X: f32 = 1024.0;
+        const PLAYER_EAST_M: f32 = 5.0;
+        let mut world = world_with_spawns(vec![crate::world::tests::test_spawn(MOB_X)]);
+        world
+            .set_table(&crate::world::tests::table(&["sim-a", "sim-b"]))
+            .expect("table");
+        crate::world::tests::join(&mut world, NUMBER, MOB_X + PLAYER_EAST_M);
+        let mob = crate::mobs::mob_entity(0);
+        let kill = |world: &mut SimWorld, at_ms: u64| {
+            let body = world.mobs.get_mut(mob).expect("the mob");
+            body.health.take(body.health.max());
+            world.mobs.died(mob, at_ms);
+        };
+        let shown = |world: &SimWorld| world.mobs.corpses().any(|(dead, _)| dead == mob);
+        kill(&mut world, FIRST_DEATH_MS);
+        assert!(world.start_skinning(mob, NUMBER).is_ok(), "a fresh corpse");
+        world.skinned.insert(mob, SKINNED_MS);
+        assert!(
+            world.start_skinning(mob, NUMBER).is_err(),
+            "a skinned corpse"
+        );
+        // Its respawn and its next death, before the skinned corpse went.
+        kill(&mut world, SECOND_DEATH_MS);
+        assert!(world.start_skinning(mob, NUMBER).is_ok(), "the new corpse");
+        world.bury_corpses(SECOND_DEATH_MS + SKINNED_CORPSE_MS);
+        assert!(shown(&world), "the new corpse stays until it is skinned");
+        world.skinned.insert(mob, SECOND_DEATH_MS);
+        world.bury_corpses(SECOND_DEATH_MS + SKINNED_CORPSE_MS);
+        assert!(!shown(&world), "a skinned corpse goes after its time");
+        assert!(
+            world.skinned.is_empty(),
+            "the buried corpse's skinning goes"
+        );
+    }
+
+    /// Retail `Playthrough_Part_02`: a gather with no rank up gives character experience (its
+    /// event's `UniversalExpAmount` through the character gain).
+    #[test]
+    fn a_gather_end_gives_the_character_experience_of_its_event() {
+        use nw_content::rewards::{Reward, Rewards};
+        /// `Gather_HarvestingT4`'s 13.4, whole.
+        const EVENT_EXPERIENCE: u32 = 13;
+        let (mut world, entity) = admitted();
+        let mut content = (*world.content).clone();
+        content.rewards = Rewards::build([(
+            MINING_EVENT.to_owned(),
+            Reward {
+                experience: EVENT_EXPERIENCE,
+                ..Reward::default()
+            },
+        )]);
+        world.content = Arc::new(content);
+        let experience = |world: &SimWorld| {
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .experience
+        };
+        let before = experience(&world);
+        world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
+        assert_eq!(experience(&world), before, "the start gives none");
+        let end_ms = world.open_gathers.first().expect("a gather runs").end_ms;
+        world.gathers_due(end_ms);
+        let share = world
+            .world
+            .get::<Player>(entity)
+            .expect("player")
+            .territory_experience_share;
+        let gain = world
+            .content
+            .gameplay
+            .xp
+            .character_gain(EVENT_EXPERIENCE, share);
+        assert!(gain > 0);
+        assert_eq!(experience(&world), before + gain);
+    }
+
+    #[test]
+    fn a_gather_end_fires_the_gathering_complete_passives() {
+        use nw_content::attribute_bonuses::AttributeBonuses;
+        use nw_content::passive_abilities::PassiveAbilities;
+        const PASSIVE: &str = "Passive_Test_on_gathering_complete";
+        const STAMINA_POINTS: i64 = 10;
+        const STAMINA_SPENT: f32 = 30.0;
+        let row: nw_content::generated::AbilityData = serde_json::from_value(serde_json::json!({
+            "ability_id": PASSIVE,
+            "on_gathering_complete": true,
+            "stamina": STAMINA_POINTS
+        }))
+        .expect("row");
+        let (mut world, entity) = admitted();
+        let mut content = (*world.content).clone();
+        content.attribute_bonuses = AttributeBonuses::build([(0, 0, PASSIVE.to_owned())], []);
+        content.passive_abilities = PassiveAbilities::build(&[row], []);
+        world.content = Arc::new(content);
+        let stamina = |world: &SimWorld| {
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .stamina
+                .current()
+        };
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .stamina
+            .blocked_hit(STAMINA_SPENT);
+        let spent = stamina(&world);
+        world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
+        assert!(
+            (stamina(&world) - spent).abs() < 1e-3,
+            "the start fires none"
+        );
+        let end_ms = world.open_gathers.first().expect("a gather runs").end_ms;
+        world.gathers_due(end_ms);
+        #[allow(clippy::cast_precision_loss, reason = "ten points")]
+        let back = STAMINA_POINTS as f32;
+        assert!(
+            (stamina(&world) - spent - back).abs() < 1e-3,
+            "{spent} then {}",
+            stamina(&world)
         );
     }
 

@@ -869,18 +869,45 @@ impl SimWorld {
     }
 
     /// The encumbrance limit of player `entity`: the player container's `EncumbranceBaseMax`
-    /// plus the `Encumbrance` of its held effects and of the effects of its attribute thresholds
-    /// (the Strength 50 bonus "+25 encumbrance": `ATB_Str_Bonus_50_2_Effect` 250; Inferred: added
-    /// to the base limit, the units of both are a tenth of the shown weight). `None` without the
-    /// player row of `EncumbranceData`.
+    /// plus its carry bonus ([`Self::carry_bonus`]). `None` without the player row of
+    /// `EncumbranceData`.
     fn encumbrance_limit(&self, entity: Entity) -> Option<f64> {
         let base = self.content.travel.encumbrance_max?;
+        Some(base + self.carry_bonus(entity))
+    }
+
+    /// The weight player `entity` carries above the base limit: the `Encumbrance` of its held
+    /// effects and of the effects of its attribute thresholds (the Strength 50 bonus "+25
+    /// encumbrance": `ATB_Str_Bonus_50_2_Effect` 250; Inferred: the units are a tenth of the
+    /// shown weight), and the carry weight of its worn bags and their perks
+    /// ([`nw_content::carry_bonus`]; Observed: retail's own bag state holds the sum).
+    fn carry_bonus(&self, entity: Entity) -> f64 {
         let rules = &self.content.status_effects;
-        let effects = self
-            .world
-            .get::<Player>(entity)
-            .map_or(0.0, |player| player.status_effects.encumbrance(rules));
-        Some(base + effects + self.attribute_effect_sum(entity, |rule| rule.encumbrance))
+        let (effects, worn) = self.world.get::<Player>(entity).map_or((0.0, 0), |player| {
+            (
+                player.status_effects.encumbrance(rules),
+                player
+                    .gear
+                    .as_ref()
+                    .map_or(0, |gear| gear.carry_weight(&self.content.carry_bonuses)),
+            )
+        });
+        effects + self.attribute_effect_sum(entity, |rule| rule.encumbrance) + f64::from(worn)
+    }
+
+    /// Sets the carry bonus of every player's gear, which its own bag state shows.
+    pub(super) fn refresh_carry_bonuses(&mut self) {
+        let players: Vec<Entity> = self.by_connection.values().copied().collect();
+        for entity in players {
+            // Weights of a few thousand, never below 0 (no effect takes encumbrance away).
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let bonus = self.carry_bonus(entity).max(0.0).floor() as u32;
+            if let Some(mut player) = self.world.get_mut::<Player>(entity)
+                && let Some(gear) = player.gear.as_mut()
+            {
+                gear.set_carry_bonus(bonus);
+            }
+        }
     }
 
     /// Whether the bag of `entity` weighs more than the player's encumbrance limit

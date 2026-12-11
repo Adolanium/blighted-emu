@@ -677,6 +677,16 @@ impl SimWorld {
             self.answer_activation(entity, number, ActivateResponse::EntranceActivationFailure);
             return;
         }
+        // A trial group the operator closed (`closed_queues`). Inferred: the client's answer for
+        // a mode that does not run now; retail's answer for a closed mode is Unknown.
+        if self
+            .settings
+            .closed_queues
+            .holds(mode.kind, content.instances.trial_group(mode.crc))
+        {
+            self.answer_activation(entity, number, ActivateResponse::ScheduledNotAvailable);
+            return;
+        }
         let shown_level = content
             .progression
             .level_of(player.experience)
@@ -1670,6 +1680,31 @@ pub(super) mod tests {
         );
     }
 
+    /// Only the instance sim of an expedition keeps its dead world mobs dead; the open map and a
+    /// trial's sim keep the respawn.
+    #[test]
+    fn only_an_expedition_instance_sim_keeps_its_dead_world_mobs_dead() {
+        let own_crc = |mode: InstanceMode| InstanceMode {
+            crc: nw_formats::objectstream::lowercase_crc32(&mode.id),
+            ..mode
+        };
+        let catalog = InstanceCatalog::build([
+            own_crc(mode(
+                "ExpeditionMode",
+                "ExpeditionMap",
+                InstanceKind::Expedition,
+            )),
+            own_crc(mode("TrialMode", "TrialMap", InstanceKind::RaidTrial)),
+        ]);
+        let mut config = crate::config::tests::committed();
+        assert!(config.world_mobs_respawn(&catalog), "the open map");
+        config.role = crate::config::SimRole::Instance;
+        config.level = "expeditionmap".to_owned();
+        assert!(!config.world_mobs_respawn(&catalog), "an expedition");
+        config.level = "trialmap".to_owned();
+        assert!(config.world_mobs_respawn(&catalog), "a trial");
+    }
+
     /// The solo trial of the end-to-end test: one player, its level and teleport spot.
     pub(in crate::world) fn trial() -> InstanceMode {
         InstanceMode {
@@ -1996,6 +2031,31 @@ pub(super) mod tests {
             .clone()
             .expect("stay");
         assert_eq!(stay.instance, DOOR_INSTANCE);
+    }
+
+    /// A door of a trial group the operator closed answers `ScheduledNotAvailable` and asks the
+    /// director for nothing; the open door of the same world asks as before.
+    #[test]
+    fn a_closed_trial_group_answers_not_available_at_its_door() {
+        use crate::world::tests::NOW;
+        let mut closed = world_with_door();
+        closed.settings.closed_queues =
+            crate::config::ClosedQueues::of(&[crate::config::ClosableMode::SoulTrials]);
+        press_enter(&mut closed);
+        assert!(closed.take_instance_requests().is_empty());
+        assert!(
+            arena_messages(&mut closed, NOW).contains(&ServerMessage::Arena(
+                ArenaServerMsg::ActivateResult {
+                    header: SimWorld::arena_header(PLAYER),
+                    response: ActivateResponse::ScheduledNotAvailable,
+                }
+            ))
+        );
+        let mut open = world_with_door();
+        open.settings.closed_queues =
+            crate::config::ClosedQueues::of(&[crate::config::ClosableMode::RaidTrials]);
+        press_enter(&mut open);
+        assert_eq!(open.take_instance_requests().len(), 1);
     }
 
     /// A reservation of an instance that ends before the player went in goes with it: the

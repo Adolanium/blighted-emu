@@ -6,6 +6,7 @@ use nw_bus::MISSION_BOARD_ID_LEN;
 use nw_content::attribute_bonuses::AttributeBonuses;
 use nw_content::attribute_damage::AttributeDamage;
 use nw_content::camps::CampRules;
+use nw_content::carry_bonus::CarryBonuses;
 use nw_content::charms::ItemNames;
 use nw_content::chest_lockouts::EliteChests;
 use nw_content::crafting::{Recipes, StructureCosts};
@@ -1180,6 +1181,8 @@ pub struct PlayerContent {
     pub outpost_blueprints: nw_content::outpost_structures::OutpostBlueprints,
     /// The stats of the Outpost Rush war board ([`nw_content::warboard_stats`]).
     pub outpost_rush_board: nw_content::warboard_stats::BoardStats,
+    /// The stats of the 3v3 arena war board.
+    pub arena_board: nw_content::warboard_stats::BoardStats,
     /// The slice each spell spawns; empty until the sim loads the spell slice file.
     pub spell_slices: nw_content::spell_slices::SpellSlices,
     /// The status effect areas of the sim's level and of the spell slices
@@ -1257,6 +1260,8 @@ pub struct PlayerContent {
     pub ffa_conversions: HashMap<String, String>,
     /// The status effects worn perks hold ([`nw_content::perk_effects`]).
     pub perk_effects: PerkEffects,
+    /// The carry weight that worn bags and their perks add ([`nw_content::carry_bonus`]).
+    pub carry_bonuses: CarryBonuses,
     /// The abilities attribute values hold and their mana and cooldown shares
     /// ([`nw_content::attribute_bonuses`]).
     pub attribute_bonuses: AttributeBonuses,
@@ -2041,6 +2046,10 @@ impl PlayerContent {
                 tables,
                 nw_content::warboard_stats::OUTPOST_RUSH_TABLE,
             ),
+            arena_board: nw_content::warboard_stats::BoardStats::from_tables(
+                tables,
+                nw_content::warboard_stats::ARENA_TABLE,
+            ),
             spell_slices: nw_content::spell_slices::SpellSlices::default(),
             effect_areas: nw_world::effect_areas::EffectAreas::default(),
             ability_instances: nw_content::ability_instances::AbilityInstanceTable::default(),
@@ -2105,6 +2114,7 @@ impl PlayerContent {
                 })
                 .collect(),
             perk_effects: PerkEffects::from_tables(tables),
+            carry_bonuses: CarryBonuses::from_tables(tables),
             attribute_bonuses: AttributeBonuses::from_tables(tables),
             cooldown_abilities: tables
                 .cooldown_data

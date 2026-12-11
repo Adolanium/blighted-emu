@@ -14,6 +14,24 @@ use uuid::Uuid;
 pub const GAME_EVENT_STAT: &str = "GameEvent";
 /// One game event counts once (Inferred: the boards it feeds count completions).
 pub const ONE_COMPLETION: f64 = 1.0;
+/// The `LeaderboardStatData` stat types of a match's end and of its kills (the `Arena3v3`
+/// boards: `MonthPvpArenaWins`, `MonthPvpArenaLosses`, `MonthPvpArenaKills`,
+/// `MonthPvpArenaDeaths` and their season boards, each summed).
+pub const WINS_STAT: &str = "Wins";
+/// See [`WINS_STAT`].
+pub const LOSSES_STAT: &str = "Losses";
+/// See [`WINS_STAT`].
+pub const PLAYER_KILLS_STAT: &str = "PlayerKills";
+/// See [`WINS_STAT`].
+pub const DEATHS_STAT: &str = "Deaths";
+/// The `LeaderboardStatData` stat types of a player's totals at a match's end (the `Arena3v3`
+/// boards `MonthPvpArenaDamageDealt`, `MonthPvpArenaHeals`, `MonthPvpMaxArenaKills` and their
+/// season boards, each the greatest).
+pub const FINAL_DAMAGE_STAT: &str = "GameModeFinalDamageDealt";
+/// See [`FINAL_DAMAGE_STAT`].
+pub const FINAL_HEALS_STAT: &str = "GameModeFinalAlliedHeals";
+/// See [`FINAL_DAMAGE_STAT`].
+pub const FINAL_TAKEDOWNS_STAT: &str = "GameModeFinalPlayerTakedowns";
 /// The scope of a character's own boards; boards of companies, groups and factions need values
 /// this server does not have yet.
 const CHARACTER_SCOPE: &str = "Character";

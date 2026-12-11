@@ -249,7 +249,7 @@ impl SimWorld {
             CATACOMBS_ACTIVITY => InstanceKind::Catacombs,
             _ => return None,
         };
-        if self.instance_sim || self.settings.closed_queues.holds(kind) {
+        if self.instance_sim || self.settings.closed_queues.holds(kind, None) {
             return None;
         }
         self.content
@@ -309,7 +309,6 @@ impl SimWorld {
         let supported = activity_type == RANDOM_DUNGEON_ACTIVITY_TYPE
             && difficulty == RANDOM_DUNGEON_REGULAR_DIFFICULTY
             && !self.instance_sim
-            && !self.settings.closed_queues.holds(InstanceKind::Expedition)
             && self.content.instances.modes().any(in_random_pool);
         let mut player = self.world.get_mut::<Player>(entity)?;
         let barred = player

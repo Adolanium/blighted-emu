@@ -929,8 +929,9 @@ pub fn world_parts(config: &SimConfig, level: &LoadedLevel) -> Result<WorldParts
         world_file.level.ocean_level,
         &level.content.instances,
     )?;
-    let combat =
+    let mut combat =
         config.combat_settings(Arc::clone(&level.combat), spawns, Arc::clone(&level.mob_ai));
+    combat.world_mobs_respawn = config.world_mobs_respawn(&level.content.instances);
     Ok((world, combat, spawn_ai))
 }
 
