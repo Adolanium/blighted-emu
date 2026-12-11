@@ -39,6 +39,7 @@ use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
+use nw_common::logging::PLAY_TARGET;
 use nw_content::fishing::{
     Behavior, DayPhase, FISHING_DATA, FISHING_TRADESKILL, FishStateMultipliers, FishingStats, Pole,
     Range, RollModifiers, WaitRanges, WaterType,
@@ -334,9 +335,9 @@ impl Default for Steps {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct PlayerFishing {
     phase: Phase,
-    steps: Steps,
     /// The newest state entered: what the action lists' `IfFishingIsInState` reads.
     state: FishingState,
+    steps: Steps,
     /// The counter of the newest input record read.
     last_counter: Option<u16>,
     /// The attack key is held.
@@ -353,8 +354,8 @@ impl Default for PlayerFishing {
     fn default() -> Self {
         Self {
             phase: Phase::Unequipped,
-            steps: Steps::default(),
             state: FishingState::FishingUnequipped,
+            steps: Steps::default(),
             last_counter: None,
             held: false,
             bait: None,
@@ -404,14 +405,14 @@ impl PlayerFishing {
         self.hooked_bait.as_deref()
     }
 
-    fn enter(&mut self, state: FishingState) {
     /// The newest state entered.
     pub(super) const fn state(&self) -> FishingState {
         self.state
     }
 
-        self.steps.unacknowledged.push(StateTransition {
+    fn enter(&mut self, state: FishingState) {
         self.state = state;
+        self.steps.unacknowledged.push(StateTransition {
             sequence: self.steps.next,
             state,
         });
@@ -1523,7 +1524,7 @@ impl SimWorld {
             );
             gain_progression(&mut player, &content, mastery, gain);
         }
-        tracing::debug!(player = number, item = %fight.item, "fish caught");
+        tracing::info!(target: PLAY_TARGET, player = number, item = %fight.item, "fish caught");
         self.give_loot(
             number,
             vec![(fight.item.clone(), ONCE)],

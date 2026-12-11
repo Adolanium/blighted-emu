@@ -9,7 +9,7 @@ use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
 use nw_ai::AiData;
 use nw_bus::{Bus, BusError};
 use nw_common::config::ConfigError;
-use nw_common::logging::{LoggingError, init_logging};
+use nw_common::logging::{LoggingError, PlayLog, init_logging_with_play_log};
 use nw_content::ContentBundle;
 use nw_content::client_build::load_client_build;
 use nw_content::combat::{CombatData, CombatDataError};
@@ -145,7 +145,13 @@ pub fn serve(config_path: &Path) -> Result<(), RunError> {
         world: secret(&config.world_database_password_env)?,
         global: secret(&config.global_database_password_env)?,
     };
-    let _log_flush = init_logging(&config.log_filter)?;
+    let _log_flush = init_logging_with_play_log(
+        &config.log_filter,
+        config.play_log_dir.clone().map(|folder| PlayLog {
+            folder,
+            name: config.sim_id.as_str().to_owned(),
+        }),
+    )?;
     crate::tick_pool::start(config.tick_threads()).map_err(RunError::TickPool)?;
     let level = load_level(&config, &nw_content::layout::content_dir())?;
     tokio::runtime::Builder::new_multi_thread()

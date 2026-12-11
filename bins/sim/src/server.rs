@@ -13,6 +13,8 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use nw_common::logging::PLAY_TARGET;
+
 use crate::world::day_night::ClockDone;
 use crate::world::land_claims::TerritoryDone;
 use crate::world::store_purchase::{GrantAnswer, StoreGrant};
@@ -853,7 +855,10 @@ impl Loop {
             Ok(login) => {
                 metrics::counter!(METRIC_ADMITS, RESULT_LABEL => ADMITTED).increment(1);
                 tracing::info!(
+                    target: PLAY_TARGET,
                     character = %message.character,
+                    player = message.entity,
+                    connection = ?message.connection,
                     resumed = !message.login,
                     game_master = message.game_master,
                     "joined"
@@ -1383,7 +1388,7 @@ impl Loop {
         };
         let outcome = self.world.client_input(connection, &input, self.now_ms());
         if let Some((result, next)) = outcome.moved {
-            count_move(result, next);
+            count_move(connection, result, next);
         }
         let started = Instant::now();
         for result in outcome.attacks {
@@ -1679,7 +1684,14 @@ impl Loop {
         let point = request.respawn_point();
         let result = match self.world.request_respawn(connection, point, self.now_ms()) {
             Ok(at) => {
-                tracing::info!(?point, x = at.x, y = at.y, z = at.z, "respawned");
+                tracing::info!(
+                    target: PLAY_TARGET,
+                    ?point,
+                    x = at.x,
+                    y = at.y,
+                    z = at.z,
+                    "respawned"
+                );
                 RESPAWNED
             }
             Err(refusal) => {
@@ -2421,6 +2433,16 @@ impl Loop {
     /// The save round: every position, and the items that changed.
     fn save_all(&mut self) {
         let departures = self.world.positions();
+        for departure in &departures {
+            tracing::info!(
+                target: PLAY_TARGET,
+                character = %departure.character,
+                x = departure.position.x,
+                y = departure.position.y,
+                z = departure.position.z,
+                "place"
+            );
+        }
         self.save_round(&departures);
         let players = self.world.social_players(&self.settings.sim_id);
         self.pending_social
@@ -2760,9 +2782,10 @@ impl Loop {
     }
 }
 
-/// Counts the move of an input message at `next`: a place with no ground, a frozen player, a
-/// refused move (logged with its reason) and a dead player each have their counter.
-fn count_move(result: Result<GroundCheck, MoveError>, next: Position) {
+/// Counts the move of an input message of `connection` at `next`: a place with no ground, a
+/// frozen player, a refused move (in the play log, with its reason) and a dead player each have
+/// their counter.
+fn count_move(connection: &ConnectionRef, result: Result<GroundCheck, MoveError>, next: Position) {
     if result.is_ok() {
         tracing::trace!(x = next.x, y = next.y, z = next.z, "client move");
     }
@@ -2773,7 +2796,9 @@ fn count_move(result: Result<GroundCheck, MoveError>, next: Position) {
         }
         Err(MoveError::Frozen) => metrics::counter!(METRIC_FROZEN_MOVES).increment(1),
         Err(MoveError::Refused(refusal)) => {
-            tracing::debug!(
+            tracing::info!(
+                target: PLAY_TARGET,
+                ?connection,
                 reason = refusal.reason(),
                 x = next.x,
                 y = next.y,
@@ -4306,6 +4331,38 @@ mod tests {
             sim.stop().await;
             let saved = character_position(db, ada.1).await.expect("load");
             assert!(saved.is_some(), "the shutdown save is missing");
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_ends_the_players_with_no_word_so_their_clients_reconnect() {
+        with_databases(async |db| {
+            let ada = character(db).await;
+            let bus = test_bus().await;
+            let world_id = Uuid::new_v4();
+            let mut gateway = TestGateway::start(&bus, world_id, true).await;
+            let sim = Running::start(&bus, settings(world_id, "sim"), db).await;
+            let player = admit_at(gateway.connection(CONNECTION), ada, BORDER_X);
+            admit(&bus, world_id, sim.id(), &player).await;
+            gateway.bundle_from(sim.id(), CONNECTION).await;
+            sim.stop().await;
+            let rejection = tokio::time::timeout(
+                QUIET,
+                gateway.until(|output| match output {
+                    GatewayOutput::ServerMessages {
+                        connection: CONNECTION,
+                        envelopes,
+                        ..
+                    } => rejection_in(&envelopes),
+                    _ => None,
+                }),
+            )
+            .await;
+            assert!(
+                rejection.is_err(),
+                "a stop sends no rejection 1630: the client keeps its reconnect loop"
+            );
         })
         .await;
     }

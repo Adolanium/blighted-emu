@@ -240,6 +240,11 @@ pub struct SimConfig {
     pub metrics_listen: SocketAddr,
     /// `tracing` filter, for example `info`.
     pub log_filter: String,
+    /// The play log's folder: what players do (logins, quest steps, interactions, attacks,
+    /// deaths, corrections, places) goes there too, one file a day named by the sim's id
+    /// ([`nw_common::logging::PlayLog`]). Unset is off.
+    #[serde(default)]
+    pub play_log_dir: Option<PathBuf>,
     /// The late tick trace file (`crate::tail_trace`): a line for each late tick and one in 100
     /// ticks. Unset is off. A load test tool, not for normal play.
     #[serde(default)]
@@ -804,6 +809,16 @@ pub(crate) mod tests {
 
     /// The fixed dice seed of the tests.
     const TEST_SEED: u64 = 1;
+
+    /// The play log is on in the committed config, in the stack's log folder.
+    #[test]
+    fn the_committed_config_writes_the_play_log() {
+        const PLAY_LOG_DIR: &str = "local-data/logs/play";
+        assert_eq!(
+            committed().play_log_dir.as_deref(),
+            Some(Path::new(PLAY_LOG_DIR))
+        );
+    }
 
     /// Asserts that the committed config with the old key line `old_line` before it does not
     /// load, and that the committed config alone does.

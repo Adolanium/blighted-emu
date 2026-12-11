@@ -24,6 +24,7 @@
 use bevy_ecs::component::Component;
 use bevy_ecs::entity::Entity;
 use nw_bus::{BusId, ConnectionRef, Hit};
+use nw_common::logging::PLAY_TARGET;
 use std::sync::Arc;
 
 use nw_content::character_points::ATTRIBUTE_COUNT;
@@ -3558,7 +3559,8 @@ impl SimWorld {
             cut_ms: None,
             start,
         };
-        tracing::debug!(
+        tracing::info!(
+            target: PLAY_TARGET,
             player = player.number,
             action = swing.attack.action,
             damage_row = swing.attack.damage_row,
@@ -4523,6 +4525,18 @@ impl SimWorld {
         connection: ConnectionRef,
     ) {
         self.mobs.forget(target);
+        if let Some(player) = self.world.get::<Player>(entity) {
+            let at = player.tracked.position();
+            tracing::info!(
+                target: PLAY_TARGET,
+                player = target,
+                attacker,
+                x = at.x,
+                y = at.y,
+                z = at.z,
+                "died"
+            );
+        }
         self.meta_event(entity, super::meta_achievements::MetaEvent::Died);
         let now_ms = self.last_now_ms;
         self.quest_event(target, crate::objectives::Event::Died, now_ms);

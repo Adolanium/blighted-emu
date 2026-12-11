@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use nw_bus::ItemState;
+use nw_common::logging::PLAY_TARGET;
 use nw_content::item_rolls::RolledItem;
 use nw_content::loot::DropGearScore;
 
@@ -125,7 +126,7 @@ impl SimWorld {
             self.drop_items(entity, number, left, now_ms);
         }
         for (item, quantity) in &gained {
-            tracing::debug!(player = number, item = %item, quantity, "items gained");
+            tracing::info!(target: PLAY_TARGET, player = number, item = %item, quantity, "items gained");
             self.quest_event(
                 number,
                 Event::ItemGained {

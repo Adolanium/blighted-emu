@@ -3158,11 +3158,12 @@ impl ObjectiveRun {
         effects
     }
 
-    /// The debug line of an owned run's task `index` that `change` ("active", "done").
+    /// The play log line of an owned run's task `index` that `change` ("active", "done").
     fn log_task(&self, index: usize, change: &str) {
         if let Some(owner) = &self.owner {
             let task = &self.tree.tasks[index];
-            tracing::debug!(
+            tracing::info!(
+                target: nw_common::logging::PLAY_TARGET,
                 player = owner.player,
                 quest = %owner.quest,
                 task = %task.id,

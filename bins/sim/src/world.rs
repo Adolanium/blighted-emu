@@ -28,6 +28,7 @@ use nw_bus::{
     PlayerGhost, PlayerInventory, PlayerProgression, PlayerQuests, Point, QuestRun, ScriptLogLine,
     SimSlot, SnapMob, SnapPlayer,
 };
+use nw_common::logging::PLAY_TARGET;
 use nw_content::mutations::MutationCatalog;
 use nw_content::recipe_cooldowns::{CooldownCount, RecipeCooldownCounts};
 use nw_formats::mannequin_motion::Traversal;
@@ -381,8 +382,8 @@ const TRAVERSAL_ACTIONS: [(&str, Traversal); 4] = [
     ("Vault", Traversal::Vault),
     ("Mantle", Traversal::Mantle),
     ("StepUp", Traversal::StepUp),
-];
     ("StepUp_Automatic", Traversal::StepUp),
+];
 
 /// The weapon in a player's hand as one record of its moves reads it: whether it is out (the attack key changes that from its own record on, before the hand
 /// does; the player's actions change the hand itself: [`Gear::take_hands`]).
@@ -3073,6 +3074,17 @@ impl SimWorld {
     /// Removes a player.
     pub fn leave(&mut self, connection: &ConnectionRef) -> Option<Departure> {
         let entity = *self.by_connection.get(connection)?;
+        if let Some(player) = self.world.get::<Player>(entity) {
+            let at = player.tracked.position();
+            tracing::info!(
+                target: PLAY_TARGET,
+                player = player.number,
+                x = at.x,
+                y = at.y,
+                z = at.z,
+                "left"
+            );
+        }
         // A leave of a running arena match bars the queue: the saved departure holds it.
         self.arena_left_sim(entity);
         // An expedition keeps the player's place offline until it comes again.
@@ -4005,7 +4017,12 @@ impl SimWorld {
                     .rolled(event, &mut |below| dice.below(below))
             })
             .unwrap_or_default();
-        tracing::info!(player = number, objective = %quest.def.id, "quest done");
+        tracing::info!(
+            target: PLAY_TARGET,
+            player = number,
+            objective = %quest.def.id,
+            "quest done"
+        );
         self.scripts.push(scripts::ScriptEvent::QuestDone {
             player: number,
             objective: quest.def.id.clone(),
@@ -4839,11 +4856,13 @@ impl SimWorld {
         else {
             return;
         };
-        tracing::debug!(
+        tracing::info!(
+            target: PLAY_TARGET,
             player = number,
             kind = request.kind,
             interaction = request.interaction,
-            target = ?request.target,
+            name = %String::from_utf8_lossy(name),
+            object = ?request.target,
             "interaction request"
         );
         self.stow_for_interaction(connection, &request);

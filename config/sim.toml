@@ -125,6 +125,10 @@ metrics_listen = "127.0.0.1:9102"
 # How much the sim logs: "error", "warn", "info", "debug" or "trace", or a filter per module,
 # for example "info,sim::world=debug".
 log_filter = "info"
+# The play log: what players do (logins, quest steps, interactions, attacks, deaths, corrections
+# and a place now and then) also goes to one small file a day in this folder, named by the sim's
+# id, whatever log_filter says. The stack's log keeper keeps these files 30 days. Unset is off.
+play_log_dir = "local-data/logs/play"
 # The late tick trace file: a line for each late tick and one in 100 ticks, with the loop parts.
 # Unset (the default) is off; leave it off in normal play. A load test gives each sim its own
 # file, for example NW_SIM_TAIL_TRACE=local-data/logs/sim-1.trace.

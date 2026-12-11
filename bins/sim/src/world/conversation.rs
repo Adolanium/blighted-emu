@@ -6,6 +6,7 @@
 //! (794).
 
 use bevy_ecs::entity::Entity;
+use nw_common::logging::PLAY_TARGET;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::{
     ConversationClientMsg, GameModeSchedulerRefreshedMsg, InteractionRequest, ServerMessage,
@@ -77,7 +78,12 @@ impl SimWorld {
             return;
         }
         match self.accept_quest(number, &def.id, None, now_ms) {
-            Ok(()) => tracing::info!(player = number, quest = %def.id, "quest accepted"),
+            Ok(()) => tracing::info!(
+                target: PLAY_TARGET,
+                player = number,
+                quest = %def.id,
+                "quest accepted"
+            ),
             Err(refusal) => {
                 tracing::debug!(player = number, quest = %def.id, %refusal, "accept refused");
             }

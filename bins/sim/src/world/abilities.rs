@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_bus::{ConnectionRef, PlayerAbilityCooldown};
+use nw_common::logging::PLAY_TARGET;
 use nw_content::attribute_bonuses::AbilityStats;
 use nw_content::character_points::FOCUS;
 use nw_content::combat::CombatData;
@@ -187,6 +188,8 @@ pub(super) struct FiredShot {
 /// One input record of a player as its ability state reads it ([`AbilityRun::apply`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct AbilityRecord {
+    /// The player's number.
+    pub(super) player: u64,
     /// What the player's abilities that are on add to its mana and cooldowns.
     pub(super) stats: AbilityStats,
     /// The key (0, 1 or 2) of the newest ability press (`RunnerState::ability_key`; 0 before
@@ -711,6 +714,7 @@ impl AbilityRun {
     /// at the record's times.
     fn start_cooldown(&mut self, runner: &CageRunner, id: &str, record: &AbilityRecord) {
         let AbilityRecord {
+            player,
             stats,
             key,
             now_ms,
@@ -728,13 +732,16 @@ impl AbilityRun {
         )]
         let time_ms = (table_ms as f64 * (1.0 + stats.cooldown).max(0.0)).round() as u64;
         let ability = lowercase_crc32(id);
-        tracing::debug!(
+        // An ability's cooldown starts with its use: the play log's line of the use.
+        tracing::info!(
+            target: PLAY_TARGET,
+            player,
             ability = id,
             key,
             table_ms,
             share = stats.cooldown,
             time_ms,
-            "ability cooldown"
+            "ability used"
         );
         self.cooldowns
             .retain(|cooldown| cooldown.ability != ability && cooldown.end_ms > now_ms);
@@ -1961,6 +1968,8 @@ mod tests {
     const FOLLOW_UP: ActionRef = ActionRef { list: 0, action: 1 };
     /// The key of the test press.
     const KEY: usize = 1;
+    /// The number of the test player.
+    const PLAYER: u64 = 1;
     /// The own state number of the test record.
     const COUNTER: u16 = 7_700;
     /// A mana clip's cost (the flame thrower's cost id).
@@ -2051,6 +2060,7 @@ mod tests {
     /// The test record at sim time `now_ms` with the ability stats `stats`.
     fn record(stats: AbilityStats, now_ms: u64) -> AbilityRecord {
         AbilityRecord {
+            player: PLAYER,
             stats,
             key: KEY,
             counter: COUNTER,

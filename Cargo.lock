@@ -3479,6 +3479,7 @@ dependencies = [
 name = "nw-common"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "figment",
  "rustls",
  "serde",

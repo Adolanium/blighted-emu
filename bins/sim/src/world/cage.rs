@@ -391,6 +391,7 @@ pub(super) fn step(
         });
     let effects = player.slayer.take_cage_ability_effects();
     let ability_record = AbilityRecord {
+        player: player.number,
         stats,
         key: player.slayer.cage_state().ability_key().unwrap_or_default(),
         counter,
@@ -701,7 +702,6 @@ mod tests {
         }
     }
 
-    /// A player climbed the town wall of Monarch's Bluffs live (2026-12-08 18:32:05 UTC, record
     /// A tester's report (live VM 2026-12-11, 15:11 UTC): with the fishing pole out, the attack
     /// key swung the flail in the hand at each cast and reel. The server's runner never started
     /// `Fishing_SubState`: it answered no to `HasTool` and read only `FishingUnequipped` from
@@ -821,6 +821,7 @@ mod tests {
         );
     }
 
+    /// A player climbed the town wall of Monarch's Bluffs live (2026-12-08 18:32:05 UTC, record
     /// 2138): the client played `Mantle_High` (2264) from the ground. The top's standing space
     /// moves into the wall's face (Observed: `FUN_14415f540` gives `FUN_144168a60` the face's
     /// normal, negated); along the body's own way one side sample fell in a 3.5 cm crack of the
