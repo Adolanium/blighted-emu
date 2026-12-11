@@ -212,6 +212,18 @@
             {
               "check": "A second login of a character that is still in the world takes the old session over (tests only, 2026-11-30): the old session is saved, its client gets the kick and its connection closes, and the new login plays. Before, the server refused the login until the old connection timed out (some 2 minutes after a client crash). The retail rule is Unknown.",
               "proof": "tests"
+            },
+            {
+              "check": "Emails and login addresses are sealed in the global database (2026-12-11, tests): each machine makes its own contact key file once (`edge-http make-contact-key`), the database keeps only sealed values and their look-up keys, and `edge-http migrate` seals the old plain emails before the plain column goes.",
+              "proof": "tests"
+            },
+            {
+              "check": "Authenticator codes, off by default (2026-12-11, tests): with `[auth] totp_enabled = true` a player can turn on a 6-digit code (RFC 6238) with recovery codes in the launcher, and each launcher login of that account then asks for the code. Not yet used live.",
+              "proof": "tests"
+            },
+            {
+              "check": "A login of a character that is still in the world waits up to `takeover_timeout_ms` (800 ms) while the sims end and save its old session, then goes on past a sim that did not answer (2026-12-11, tests).",
+              "proof": "tests"
             }
           ]
         },
@@ -252,6 +264,10 @@
             {
               "check": "Not done: a link of 400 ms each way with 8 % loss still fails (cause Unknown).",
               "proof": "none"
+            },
+            {
+              "check": "The gateway can cap the open connections from one IP address (one /64 network for IPv6) with `limits.max_connections_per_ip` (2026-12-11, tests). 0 is no limit, the default, because a bot run opens many connections from one address.",
+              "proof": "tests"
             }
           ]
         },
@@ -585,6 +601,14 @@
             },
             {
               "check": "`!stats [on|off|<seconds>]` (2026-12-10, tests only): a game master sees the build's commit, the sim's time up, its place, the tick times of the last minute (median, p99, worst, late ticks) and their parts, the players and mobs, and its own messages in and out; `on` repeats it.",
+              "proof": "tests"
+            },
+            {
+              "check": "Login bans by address, email or Discord user on the staff page (2026-12-11, tests): the login server refuses a banned login. The page needs the machine's contact key file in `[staff] contact_key_file`.",
+              "proof": "tests"
+            },
+            {
+              "check": "A maintenance countdown from the admin site (2026-12-11, tests): while it runs the director refuses new logins, the sims tell the players the time left at set marks, and at the close each sim saves every player and closes the connection with no word, so the client's own auto-reconnect keeps trying. A cancel ends it. The retail warning is Unknown, so the lines and marks are our own. Not yet run live.",
               "proof": "tests"
             }
           ]
@@ -5982,6 +6006,7 @@
   ],
   "nextSteps": [
     "**Live check of the 2026-12-11 fixes (tests only):** shield animations, the fall after a sprint, the second and third mount summon, the great sword burst, the void and ice gauntlet attacks, and the musket's chained shots. Play with the `runner layers` log on: it now gives the body's turn and its facing entry for the back roll fault (Unknown on live). The client trace v8 is still needed for the move speed test and the height to ground.",
+    "**Live check of the 2026-12-11 login work (tests only):** a maintenance countdown from the admin site (the lines, no new login, the client's reconnect after the close), a login ban, a launcher Play from the launcher's own patched client copy on Linux and Windows, and the login token in the Windows Credential Manager.",
     "**Speed:** the effect area fix is in. Next: the action step of each input record (the action list runner and its three level probes) after the player movement rework; then batched saves and slower thinking for unseen mobs at a real load.",
     "**Live check of the 2026-12-10 fixes (tests only):** bow hip clicks (no twitch, one sound per shot) and held heavies of the hatchet, great sword and war hammer (no pull back in the charge). Play with the client trace v8: it also logs why a dodge with no key ends on the idle 500 ms in (Unknown) and the bow click's upper layer.",
     "**Live check of the 2026-12-09 late fixes (tests only):** bow hip shots (one shot per click), great sword heavies with the key held (no rollback at the second and third charge). Then play with the client trace v7 and read its `COND kind=move` lines: most town take-overs (sprint start against strafe after a sprint jump, stop against idle while aiming) wait on what the client's `MoveSpeed` test reads (Unknown: the asked-for move or the measured move).",
@@ -6097,6 +6122,7 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "Login and launcher safety (2026-12-11, tests): sealed emails and addresses with a key per machine, login bans, authenticator codes (off by default), a maintenance countdown that keeps the client's auto-reconnect, a wait for an old session's save at a new login, a per-address connection cap on the gateway, and the launcher's own patched client copy and Windows token store.",
     "Movement and combat fixes from the live test of 2026-12-10 (2026-12-11, tests): shield animations, the forward fall after a sprint, the second mount summon, one motion source per record, the sprint turn from its own animation data, the own state twice a tick, and the void and ice gauntlet attacks.",
     "Fork import, batch 7 and leads (2026-12-11, tests): bag carry weight, mobs no longer sleep in their reset, expedition mobs stay dead, the arena war board and arena leaderboard stats, closable trial groups, character experience from gathers, skinning after a respawn, case-free loot ids and gathering passives; each checked against retail captures first.",
     "Two fixes from players' reports on another server (2026-12-10, tests): a player's body no longer walks into a mob's side, so the next swing hits; and two sims no longer give one number to two summoned or event mobs.",
@@ -6415,5 +6441,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-11",
-  "lastCommit": "331050b8"
+  "lastCommit": "4a6f12ba"
 }
