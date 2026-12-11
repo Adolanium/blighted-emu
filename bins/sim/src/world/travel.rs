@@ -15,7 +15,8 @@
 //! - An unstuck (388) is accepted at once (3980, the wait in nanoseconds) and moves the player
 //!   after the wait (2190) to the oldest of its breadcrumbs (Inferred: 31 retail landings were on
 //!   the player's own trail, 39 to 264 m back), [`UNSTUCK_LIFT_M`] over it, from where it falls
-//!   onto the floor. A breadcrumb is a place where the body stood on the level's floor
+//!   onto the floor. Retail does not skip a trail place near mobs (Observed: 7 of 18 retail
+//!   landings had mobs within 30 m, the nearest a live one 4.9 m away). A breadcrumb is a place where the body stood on the level's floor
 //!   ([`on_floor`]), not one in the air over it. It is denied (2774) while dead, while one runs, on
 //!   cooldown, or without breadcrumbs, with the cooldown left. A failed move ends the cooldown
 //!   (retail asked again 54 s after one and was accepted). The player kneels while it waits and
@@ -62,7 +63,8 @@ use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_bus::{
-    ConnectionRef, HomeRecord, HousingItem, OwnedHome, PlacedCamp, PlayerTravel, Point, StoredPoint,
+    ConnectionRef, HomeRecord, HousingItem, ListVersions, OwnedHome, PlacedCamp, PlayerTravel,
+    Point, StoredPoint,
 };
 use nw_content::camps::default_camp;
 use nw_content::progression::{AZOTH_PROGRESSION, CAMPING_PROGRESSION};
@@ -347,14 +349,24 @@ impl TravelState {
         self.saved.inn
     }
 
-    pub(super) fn of(saved: PlayerTravel) -> Self {
+    /// The client's house and home point lists go on above `versions` (0 for none).
+    pub(super) fn of(saved: PlayerTravel, versions: ListVersions) -> Self {
         Self {
             waypoint_due: saved.waypoint.is_some(),
             saved,
             due: StatesDue::ALL,
-            houses_version: FIRST_VERSION,
-            homes_version: FIRST_VERSION,
+            houses_version: versions.houses.max(FIRST_VERSION),
+            homes_version: versions.homes.max(FIRST_VERSION),
             ..Self::default()
+        }
+    }
+
+    /// The versions of the newest house and home point lists the client has, for the next sim.
+    pub(super) fn list_versions(&self) -> ListVersions {
+        ListVersions {
+            houses: self.houses_version,
+            homes: self.homes_version,
+            ..ListVersions::default()
         }
     }
 
@@ -4141,10 +4153,47 @@ mod tests {
             inn: Some(INN),
             ..PlayerTravel::default()
         };
-        let state = TravelState::of(saved.clone());
+        let state = TravelState::of(saved.clone(), ListVersions::default());
         assert!(state.waypoint_due);
         assert_eq!(state.carried(), saved);
-        assert!(!TravelState::of(PlayerTravel::default()).waypoint_due);
+        assert!(!TravelState::of(PlayerTravel::default(), ListVersions::default()).waypoint_due);
+    }
+
+    #[test]
+    fn the_lists_of_a_taken_player_go_on_above_the_versions_of_the_sim_before() {
+        let carried = ListVersions {
+            houses: 7,
+            homes: 11,
+            ..ListVersions::default()
+        };
+        let mut world = world();
+        let entity = entity(&mut world);
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.travel = TravelState::of(PlayerTravel::default(), carried);
+            player.own_card_sent = true;
+        }
+        world.tick_travel(NOW + 1);
+        let sent = world
+            .world
+            .get::<Player>(entity)
+            .expect("player")
+            .travel
+            .list_versions();
+        assert!(
+            sent.houses > carried.houses && sent.homes > carried.homes,
+            "the client drops a list that is not newer than its own: {sent:?}"
+        );
+        let joined = TravelState::of(PlayerTravel::default(), ListVersions::default());
+        assert_eq!(
+            joined.list_versions(),
+            ListVersions {
+                houses: FIRST_VERSION,
+                homes: FIRST_VERSION,
+                ..ListVersions::default()
+            },
+            "a login starts at the first version"
+        );
     }
 
     #[test]
@@ -4204,10 +4253,13 @@ mod tests {
 
     #[test]
     fn a_visited_town_is_a_town_home_point() {
-        let state = TravelState::of(PlayerTravel {
-            visited_towns: vec![MOUNTAINHOME],
-            ..PlayerTravel::default()
-        });
+        let state = TravelState::of(
+            PlayerTravel {
+                visited_towns: vec![MOUNTAINHOME],
+                ..PlayerTravel::default()
+            },
+            ListVersions::default(),
+        );
         let points = home_state(&state, &town_rules(), &[])
             .home_points
             .expect("list")

@@ -362,17 +362,23 @@ impl Default for PlayerFishing {
 }
 
 impl PlayerFishing {
-    /// The fishing of a player whose client expects step `next_sequence` next (a handoff's;
-    /// 0 for a join).
-    pub(super) fn continuing(next_sequence: u16, bait: Option<String>) -> Self {
+    /// The fishing of a player whose client expects step `next_sequence` next and has the step
+    /// list of version `list_version` (a handoff's; 0 and 0 for a join): the steps go on above.
+    pub(super) fn continuing(next_sequence: u16, list_version: u64, bait: Option<String>) -> Self {
         Self {
             steps: Steps {
                 next: next_sequence,
+                version: list_version.max(FIRST_VERSION),
                 ..Steps::default()
             },
             bait,
             ..Self::default()
         }
+    }
+
+    /// The version of the newest step list sent.
+    pub(super) const fn list_version(&self) -> u64 {
+        self.steps.version
     }
 
     /// The sequence of the next step.

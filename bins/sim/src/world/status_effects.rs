@@ -1632,6 +1632,7 @@ impl SimWorld {
         };
         // Health values of a few thousand.
         let amount = tick.health.abs().round() as u32;
+        let god = self.is_god(entity);
         // The max health after a damage that does not kill; `None` for a kill.
         let survived = {
             let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) else {
@@ -1645,6 +1646,10 @@ impl SimWorld {
                 let healed = vitals.health.heal(amount).saturating_sub(before);
                 self.outpost_rush_healed(tick.source, number, healed);
                 self.healed_passives((tick.source, number), healed, now_ms);
+                return;
+            }
+            // A player in god mode takes no damage over time.
+            if god {
                 return;
             }
             (amount < vitals.health.current()).then(|| {
@@ -1879,6 +1884,39 @@ mod tests {
 
     /// `Sprint_Delay_Timer` (build 25810808, `BaseDuration` 0.85), which the sprint lists test
     /// (`playeractions_sprint.actionlist`), holds for its time and stops at its end.
+    #[test]
+    fn a_player_in_god_mode_takes_no_damage_over_time() {
+        use crate::world::admin::GodMode;
+        use crate::world::tests::{NOW, join, world_with_spawns};
+        const PLAYER: u64 = 41;
+        const SOURCE: u64 = 7;
+        const BURN: f64 = -50.0;
+        let mut world = world_with_spawns(Vec::new());
+        join(&mut world, PLAYER, 0.0);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let health = |world: &SimWorld| {
+            world
+                .world
+                .get::<Vitals>(entity)
+                .expect("vitals")
+                .health
+                .current()
+        };
+        let burn = VitalsTick {
+            source: SOURCE,
+            health: BURN,
+            stamina: 0.0,
+            damage_type: None,
+        };
+        let full = health(&world);
+        world.world.entity_mut(entity).insert(GodMode);
+        world.player_vitals_tick(entity, PLAYER, burn, NOW);
+        assert_eq!(health(&world), full, "god mode takes no damage over time");
+        world.world.entity_mut(entity).remove::<GodMode>();
+        world.player_vitals_tick(entity, PLAYER, burn, NOW);
+        assert!(health(&world) < full, "without it the effect hurts");
+    }
+
     #[test]
     fn the_sprint_delay_holds_for_its_time() {
         const DELAY_MS: u64 = 850;

@@ -20,11 +20,13 @@ use std::time::Instant;
 use bevy_ecs::change_detection::Mut;
 use bevy_ecs::component::Component;
 use bevy_ecs::entity::Entity;
+use bevy_ecs::query::Has;
 use bevy_ecs::world::World;
 use nw_bus::{
     AccountBalances, Admit, BusId, CarriedItem, CellTable, ConnectionRef, Ghost, GhostName,
-    HandoffOffer, ItemPlace, MOB_STATES, MissionTake, MobGhost, PlayerGhost, PlayerInventory,
-    PlayerProgression, PlayerQuests, Point, QuestRun, ScriptLogLine, SimSlot, SnapMob, SnapPlayer,
+    HandoffOffer, ItemPlace, ListVersions, MOB_STATES, MissionTake, MobGhost, PlayerGhost,
+    PlayerInventory, PlayerProgression, PlayerQuests, Point, QuestRun, ScriptLogLine, SimSlot,
+    SnapMob, SnapPlayer,
 };
 use nw_content::mutations::MutationCatalog;
 use nw_content::recipe_cooldowns::{CooldownCount, RecipeCooldownCounts};
@@ -1317,6 +1319,18 @@ impl Player {
         Some(progression)
     }
 
+    /// The versions of the newest own lists its client has, for the next sim.
+    fn list_versions(&self) -> ListVersions {
+        ListVersions {
+            lists: self.list_version,
+            board: self.board_version,
+            items: self.gear.as_ref().map_or(0, Gear::version),
+            mount: self.mount.list_version(),
+            fishing: self.fishing.list_version(),
+            ..self.travel.list_versions()
+        }
+    }
+
     /// The version of the newest quest tracker lists its client has: its tracker's, or what the
     /// sim before sent.
     fn tracker_shown(&self) -> u64 {
@@ -1689,10 +1703,14 @@ struct Arrival {
     mastery_versions: (u64, u64),
     /// The version of the newest 129 lists its client has (0 for none).
     attribute_version: u64,
+    /// The versions of the newest house and home point lists its client has (0 for none).
+    list_versions: ListVersions,
     /// The sequence of the next fishing step its client expects (0 for a join).
     fishing_sequence: u16,
     /// Whether its account has the game master rank.
     game_master: bool,
+    /// Whether a game master turned its god mode on (only a handoff carries it).
+    god_mode: bool,
     /// Whether its account is in probation.
     account_in_probation: bool,
     /// Its account.
@@ -1990,8 +2008,10 @@ impl SimWorld {
             saved: true,
             mastery_versions: (0, 0),
             attribute_version: 0,
+            list_versions: ListVersions::default(),
             fishing_sequence: 0,
             game_master: admit.game_master,
+            god_mode: false,
             account_in_probation: admit.account_in_probation,
             account: admit.account,
             entitlements: admit.entitlements.iter().cloned().collect(),
@@ -2155,8 +2175,10 @@ impl SimWorld {
             saved: false,
             mastery_versions: offer.mastery_versions,
             attribute_version: offer.attribute_version,
+            list_versions: offer.list_versions,
             fishing_sequence: offer.fishing_sequence,
             game_master: offer.game_master,
+            god_mode: offer.god_mode,
             account_in_probation: offer.account_in_probation,
             account: offer.account,
             entitlements: offer.entitlements.iter().cloned().collect(),
@@ -5275,8 +5297,10 @@ impl SimWorld {
         };
         let margin = self.settings.handoff_margin_m;
         let quests = &self.quests;
-        let mut query = self.world.query::<(&mut Player, &Body, &Vitals)>();
-        for (mut player, body, vitals) in query.iter_mut(&mut self.world) {
+        let mut query = self
+            .world
+            .query::<(&mut Player, &Body, &Vitals, Has<admin::GodMode>)>();
+        for (mut player, body, vitals, god_mode) in query.iter_mut(&mut self.world) {
             // A dead player stays until its respawn: the next sim could not revive it.
             if player.frozen
                 || now_ms < player.no_handoff_before_ms
@@ -5297,7 +5321,7 @@ impl SimWorld {
             let carried = quests_of(quests, now_ms, &player);
             starts.push(HandoffStart {
                 target: target.clone(),
-                offer: handoff_offer(&player, body, vitals, now_ms, None, carried),
+                offer: handoff_offer(&player, body, vitals, now_ms, None, carried, god_mode),
             });
         }
         starts
@@ -5322,9 +5346,11 @@ impl SimWorld {
         let tutorials = &self.tutorials;
         let kits = &self.content.kits;
         let time_ns = unix_ns(self.server_ms);
-        let mut query = self.world.query::<(&mut Player, &Body, &Vitals)>();
+        let mut query = self
+            .world
+            .query::<(&mut Player, &Body, &Vitals, Has<admin::GodMode>)>();
         let mut starts = Vec::new();
-        for (mut player, body, vitals) in query.iter_mut(&mut self.world) {
+        for (mut player, body, vitals, god_mode) in query.iter_mut(&mut self.world) {
             // With the quest running, the client asks to leave after the last video; without
             // it, the exit area ends the tutorial.
             let at_exit =
@@ -5407,6 +5433,7 @@ impl SimWorld {
                         tracker_version: player.tracker_shown(),
                         ..PlayerQuests::default()
                     },
+                    god_mode,
                 ),
             });
         }
@@ -5934,7 +5961,8 @@ impl SimWorld {
                                 items,
                                 arrival.drawn_weapon,
                                 arrival.active_weapon,
-                            );
+                            )
+                            .above(arrival.list_versions.items);
                             gear.restore_inventory(&self.content.kits, &arrival.inventory);
                             if !arrival.saved {
                                 gear.mark_unsaved();
@@ -6091,12 +6119,15 @@ impl SimWorld {
                     last_interaction: None,
                     open_interaction: None,
                     open_board: None,
-                    board_version: 0,
+                    board_version: arrival.list_versions.board,
                     faction_offers: None,
                     interaction: None,
                     territories: Vec::new(),
                     last_zone: None,
-                    travel: travel::TravelState::of(arrival.progression.travel.clone()),
+                    travel: travel::TravelState::of(
+                        arrival.progression.travel.clone(),
+                        arrival.list_versions,
+                    ),
                     strikes: quest_objects::Strikes::default(),
                     detected: HashSet::new(),
                     // The client gets the running ones with the first bundles.
@@ -6132,9 +6163,11 @@ impl SimWorld {
                         &arrival.progression.mounts,
                         self.last_now_ms,
                         self.server_ms,
-                    ),
+                    )
+                    .above(arrival.list_versions.mount),
                     fishing: fishing::PlayerFishing::continuing(
                         arrival.fishing_sequence,
+                        arrival.list_versions.fishing,
                         arrival.progression.fishing_bait.clone(),
                     ),
                     music: music::PlayerMusicState::of(&arrival.progression.music),
@@ -6142,7 +6175,7 @@ impl SimWorld {
                         &arrival.progression.notifications,
                     ),
                     combat: CombatTimer::default(),
-                    list_version: FIRST_VERSION,
+                    list_version: arrival.list_versions.lists.max(FIRST_VERSION),
                     extra_members: Vec::new(),
                     game_events: game_event_log::GameEventLog::default(),
                     social: social_states::PlayerSocial::default(),
@@ -6176,6 +6209,9 @@ impl SimWorld {
                 vitals,
             ))
             .id();
+        if arrival.god_mode {
+            self.world.entity_mut(entity).insert(admin::GodMode);
+        }
         self.by_connection.insert(arrival.connection, entity);
         self.camp_arrived(entity);
         self.restore_consumable_effects(entity, &kept_effects);
@@ -7462,6 +7498,7 @@ fn handoff_offer(
     now_ms: u64,
     enter_at: Option<Position>,
     quests: PlayerQuests,
+    god_mode: bool,
 ) -> HandoffOffer {
     let state = body.motion.export(now_ms);
     let enters = enter_at.is_some();
@@ -7508,8 +7545,10 @@ fn handoff_offer(
         active_weapon: player.gear.as_ref().map(Gear::active),
         mastery_versions: player.masteries.versions(),
         attribute_version: player.attributes.version(),
+        list_versions: player.list_versions(),
         fishing_sequence: player.fishing.next_sequence(),
         game_master: player.game_master,
+        god_mode,
         account_in_probation: player.account_in_probation,
         account: player.account,
         entitlements: player.entitlements.iter().cloned().collect(),
@@ -11045,7 +11084,15 @@ mod tests {
         let player = world.world.get::<Player>(entity).expect("player");
         let body = world.world.get::<Body>(entity).expect("body");
         let vitals = world.world.get::<Vitals>(entity).expect("vitals");
-        let offer = handoff_offer(player, body, vitals, later, None, PlayerQuests::default());
+        let offer = handoff_offer(
+            player,
+            body,
+            vitals,
+            later,
+            None,
+            PlayerQuests::default(),
+            false,
+        );
         assert_eq!(offer.progression.coins, 375, "a handoff carries them");
     }
 
@@ -15337,6 +15384,94 @@ mod tests {
                 && !shown.is_empty(),
             "the client drops lists below the ones it has: {shown:?}"
         );
+    }
+
+    #[test]
+    fn a_taken_players_own_lists_go_on_above_those_of_the_sim_before() {
+        const TICK_MS: u64 = 33;
+        let (mut old, _, _) = border_world();
+        tick(&mut old, NOW);
+        tick(&mut old, NOW + TICK_MS);
+        let mut offer = tick_offer(&mut old);
+        assert!(
+            offer.list_versions.homes >= FIRST_VERSION
+                && offer.list_versions.houses >= FIRST_VERSION
+                && offer.list_versions.lists >= FIRST_VERSION,
+            "the offer carries the sender's versions: {:?}",
+            offer.list_versions
+        );
+        // Versions a client holds after a while on the sim before.
+        let carried = ListVersions {
+            houses: 20,
+            homes: 24,
+            lists: 300,
+            board: 12,
+            items: 45,
+            mount: 7,
+            fishing: 30,
+        };
+        offer.list_versions = carried;
+        let mut new = world_of("sim-b", settings(MANY, MAX_PLAYERS));
+        new.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        new.take(&offer, NOW, SERVER_TIME).expect("take");
+        let held: Vec<ListVersions> = new
+            .world
+            .query::<&Player>()
+            .iter(&new.world)
+            .map(Player::list_versions)
+            .collect();
+        // A list sent as it is must be newer now; a list whose send adds one may equal it. This
+        // player has no items: `gear::tests` proves the item states.
+        assert!(
+            !held.is_empty()
+                && held.iter().all(|versions| versions.mount > carried.mount
+                    && versions.lists >= carried.lists
+                    && versions.board >= carried.board
+                    && versions.fishing >= carried.fishing),
+            "the client drops a list that is not newer than its own: {held:?}"
+        );
+        for step in 1..=3 {
+            tick(&mut new, NOW + step * TICK_MS);
+        }
+        let sent: Vec<ListVersions> = new
+            .world
+            .query::<&Player>()
+            .iter(&new.world)
+            .map(Player::list_versions)
+            .collect();
+        assert!(
+            sent.iter()
+                .all(|versions| versions.homes > carried.homes && versions.houses > carried.houses),
+            "the client drops a home point list that is not newer than its own: {sent:?}"
+        );
+    }
+
+    #[test]
+    fn a_taken_player_keeps_its_god_mode() {
+        let (mut old, _, _) = border_world();
+        let players: Vec<Entity> = old
+            .world
+            .query_filtered::<Entity, bevy_ecs::query::With<Player>>()
+            .iter(&old.world)
+            .collect();
+        for entity in players {
+            old.world.entity_mut(entity).insert(admin::GodMode);
+        }
+        tick(&mut old, NOW);
+        let offer = tick_offer(&mut old);
+        assert!(offer.god_mode, "the offer carries god mode");
+        let mut new = world_of("sim-b", settings(MANY, MAX_PLAYERS));
+        new.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        new.take(&offer, NOW, SERVER_TIME).expect("take");
+        let gods = new
+            .world
+            .query_filtered::<Entity, (
+                bevy_ecs::query::With<Player>,
+                bevy_ecs::query::With<admin::GodMode>,
+            )>()
+            .iter(&new.world)
+            .count();
+        assert_eq!(gods, 1, "god mode ends only at a logout or when turned off");
     }
 
     #[test]

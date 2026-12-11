@@ -98,8 +98,11 @@ impl SimWorld {
 
     /// Player `number` (`entity`) landed a fall that takes `share` of its max health at
     /// `now_ms`: the fall 3601, a rider's dismount, the fall 2071; a fall that takes the last
-    /// health is a hit that runs the death.
+    /// health is a hit that runs the death. A player in god mode takes no fall.
     fn fall_hurts(&mut self, entity: Entity, number: u64, share: f64, now_ms: u64) {
+        if self.is_god(entity) {
+            return;
+        }
         let Some(connection) = self
             .world
             .get::<Player>(entity)
@@ -182,6 +185,31 @@ mod tests {
             "water ends it"
         );
         assert_eq!(track.step(GROUND_Z, true, false), None);
+    }
+
+    #[test]
+    fn a_player_in_god_mode_takes_no_fall() {
+        use crate::world::admin::GodMode;
+        use crate::world::tests::{NOW, join, world_with_spawns};
+        const PLAYER: u64 = 41;
+        let mut world = world_with_spawns(Vec::new());
+        join(&mut world, PLAYER, 0.0);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let health = |world: &SimWorld| {
+            world
+                .world
+                .get::<Vitals>(entity)
+                .expect("vitals")
+                .health
+                .current()
+        };
+        let full = health(&world);
+        world.world.entity_mut(entity).insert(GodMode);
+        world.fall_hurts(entity, PLAYER, FALL_MAX_SHARE, NOW);
+        assert_eq!(health(&world), full, "god mode takes no fall");
+        world.world.entity_mut(entity).remove::<GodMode>();
+        world.fall_hurts(entity, PLAYER, FALL_MAX_SHARE, NOW);
+        assert!(health(&world) < full, "without it the fall hurts");
     }
 
     #[test]

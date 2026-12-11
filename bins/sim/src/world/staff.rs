@@ -266,6 +266,7 @@ mod tests {
             NOW,
             None,
             nw_bus::PlayerQuests::default(),
+            false,
         );
         assert_eq!(offer.holds, holds);
         let other = command(AdminAction::SetHolds {

@@ -503,6 +503,10 @@ pub struct HandoffOffer {
     /// full lists go on above it.
     #[serde(default)]
     pub attribute_version: u64,
+    /// The versions of the newest lists of the player's own entity that the client has; the
+    /// taker's lists go on above them.
+    #[serde(default)]
+    pub list_versions: ListVersions,
     /// The sequence of the next fishing step (type 5338): the client takes only steps from the
     /// one it expects, so the taker's steps go on from it.
     #[serde(default)]
@@ -510,6 +514,10 @@ pub struct HandoffOffer {
     /// Whether the account has the game master rank, as in [`Admit::game_master`].
     #[serde(default)]
     pub game_master: bool,
+    /// Whether a game master turned the player's god mode on: it stays on over every sim
+    /// change and ends only at a logout or when it is turned off.
+    #[serde(default)]
+    pub god_mode: bool,
     /// Whether the account is in probation, as in [`Admit::account_in_probation`].
     #[serde(default)]
     pub account_in_probation: bool,
@@ -835,6 +843,37 @@ impl StoredPoint {
     pub const fn bits(self) -> [u32; 3] {
         self.0
     }
+}
+
+/// The versions of the newest lists of a player's own entity that its client has, as a handoff
+/// carries them (0 for none). Retail's list versions only rise, and the client drops a list that
+/// is not newer than its own (Observed for the quest tracker lists, live 2026-09-18). Inferred
+/// for these lists: after a sim change no new fast travel point showed on the map (live
+/// 2026-12-11), and the sims kept the client's entity, so each new sim's lists go on above these.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListVersions {
+    /// The owned house list's version (2768).
+    #[serde(default)]
+    pub houses: u64,
+    /// The home point list's version (3652).
+    #[serde(default)]
+    pub homes: u64,
+    /// The version the sim gives the player's other own lists: status effects, cooldowns,
+    /// entitlements, game events, the loot tracker, storage and recipe cooldowns.
+    #[serde(default)]
+    pub lists: u64,
+    /// The mission board list's version.
+    #[serde(default)]
+    pub board: u64,
+    /// The version of the item states (paperdoll and bag).
+    #[serde(default)]
+    pub items: u64,
+    /// The mount customization list's version.
+    #[serde(default)]
+    pub mount: u64,
+    /// The fishing step list's version (5338).
+    #[serde(default)]
+    pub fishing: u64,
 }
 
 /// A player's travel and housing state (world migration 0010), as a join, a handoff and a save
@@ -2020,8 +2059,18 @@ mod tests {
             progression: progression(),
             mastery_versions: (12, 7),
             attribute_version: 9,
+            list_versions: ListVersions {
+                houses: 5,
+                homes: 11,
+                lists: 40,
+                board: 2,
+                items: 17,
+                mount: 6,
+                fishing: 9,
+            },
             fishing_sequence: 4,
             game_master: true,
+            god_mode: true,
             account_in_probation: true,
             entitlements: vec!["Ent_Mount_MTX_1_wolf".to_owned()],
             balances: AccountBalances {

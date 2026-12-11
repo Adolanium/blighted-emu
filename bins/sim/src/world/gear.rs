@@ -972,6 +972,18 @@ impl Gear {
         true
     }
 
+    /// The version of the newest item states its own client has.
+    pub(super) const fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// The gear of a player whose client has item states of version `client_version` (a
+    /// handoff's; 0 for a join): its states go on above them.
+    pub(super) fn above(mut self, client_version: u64) -> Self {
+        self.version = self.version.max(client_version.saturating_add(1));
+        self
+    }
+
     /// The version of the items other players see: the version of the states with the changes
     /// not yet taken. A new one is a change of the items other players must see; they see a
     /// change of the hands by the hands ([`Gear::hands`]).
@@ -2273,6 +2285,31 @@ pub(crate) mod tests {
         assert_eq!(change.bag.bonus_max_encumbrance, Some(RETAIL_BAG_CARRY));
         gear.set_carry_bonus(carry);
         assert_eq!(gear.take_change(), None, "the same bonus sends nothing");
+    }
+
+    #[test]
+    fn a_taken_players_item_states_go_on_above_its_clients() {
+        /// The item states version a client holds after a while on the sim before.
+        const CLIENT_VERSION: u64 = 45;
+        let kits = kits();
+        let gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
+        let carried = gear.carried();
+        let joined = Gear::carried_in(&kits, CHARACTER, &carried, None, None).above(0);
+        assert_eq!(
+            joined.version(),
+            FIRST_GEAR_VERSION,
+            "a login starts at the retail value"
+        );
+        let mut taken =
+            Gear::carried_in(&kits, CHARACTER, &carried, None, None).above(CLIENT_VERSION);
+        assert!(
+            taken.version() > CLIENT_VERSION,
+            "the client drops item states that are not newer than its own"
+        );
+        let first = taken.version();
+        taken.add(&kits.bag(BACKSTORY)[0], 1, ItemReason::GmGive);
+        taken.take_change().expect("a change");
+        assert!(taken.version() > first);
     }
 
     #[test]

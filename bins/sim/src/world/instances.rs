@@ -18,6 +18,7 @@
 //!    cell of that spot.
 
 use bevy_ecs::entity::Entity;
+use bevy_ecs::query::Has;
 use std::collections::HashMap;
 
 use nw_bus::{
@@ -211,7 +212,7 @@ impl ArenaPlayer {
             dungeon_cooldown_since_2000_ns: non_zero(record.dungeon_cooldown_since_2000_ns),
             solo_trial_cooldown_since_2000_ns: non_zero(record.solo_trial_cooldown_since_2000_ns),
             dungeon_ranks: (!record.ranks.is_empty()).then(|| FullList {
-                version: Some(FIRST_VERSION),
+                version: Some(ranks_version(&record.ranks)),
                 elements: record.ranks.clone(),
             }),
             last_dungeon: record.last_dungeon,
@@ -244,6 +245,15 @@ impl ArenaPlayer {
         self.shown = Some(now);
         (first || !change.is_empty()).then_some(change)
     }
+}
+
+/// The version of the rank list `ranks`. The client keeps the list it has for a list of the same
+/// version (Observed for the war board lists, live 2026-11-15). Ranks only rise and slots are
+/// only added ([`ArenaPlayer::raise_rank`]), so the sum of the ranks and the slot count rises
+/// with each change, on every sim and over every handoff.
+fn ranks_version(ranks: &[u8]) -> u64 {
+    let rank_sum: u64 = ranks.iter().map(|&rank| u64::from(rank)).sum();
+    FIRST_VERSION + ranks.len() as u64 + rank_sum
 }
 
 /// `change` with the children that `shown` had and `now` has not, as their end values: the
@@ -1006,9 +1016,11 @@ impl SimWorld {
     pub(super) fn instance_transfers(&mut self, now_ms: u64) -> Vec<HandoffStart> {
         let table = self.applied_table.clone();
         let quests = &self.quests;
-        let mut query = self.world.query::<(&mut Player, &Body, &Vitals)>();
+        let mut query = self
+            .world
+            .query::<(&mut Player, &Body, &Vitals, Has<super::admin::GodMode>)>();
         let mut starts = Vec::new();
-        for (mut player, body, vitals) in query.iter_mut(&mut self.world) {
+        for (mut player, body, vitals, god_mode) in query.iter_mut(&mut self.world) {
             if player.frozen || now_ms < player.no_handoff_before_ms || vitals.health.is_dead() {
                 continue;
             }
@@ -1050,6 +1062,7 @@ impl SimWorld {
                     now_ms,
                     Some(transfer.position),
                     carried,
+                    god_mode,
                 ),
             });
         }
@@ -1562,6 +1575,35 @@ pub(super) mod tests {
     /// Tuesday 2026-10-27 04:00 UTC (05:00 CET: European summer time ended on 2026-10-25),
     /// Unix seconds.
     const NEXT_WEEKLY_S: u64 = 1_793_073_600;
+
+    #[test]
+    fn each_rank_change_sends_a_newer_rank_list() {
+        const SLOT: usize = 2;
+        let version = |arena: &mut ArenaPlayer| {
+            arena
+                .change(None)
+                .and_then(|state| state.dungeon_ranks)
+                .and_then(|ranks| ranks.version)
+        };
+        let mut arena = ArenaPlayer::default();
+        arena.raise_rank(SLOT, FIRST_RANK);
+        let first = version(&mut arena).expect("the first ranks");
+        arena.raise_rank(SLOT, FIRST_RANK + 1);
+        let raised = version(&mut arena).expect("the raised ranks");
+        assert!(
+            raised > first,
+            "the client keeps a list of the same version"
+        );
+        arena.raise_rank(SLOT + 1, FIRST_RANK);
+        let last = version(&mut arena).expect("a new slot");
+        assert!(last > raised);
+        let mut taken = ArenaPlayer::of(arena.carried());
+        assert_eq!(
+            version(&mut taken),
+            Some(last),
+            "the next sim's list is as new as the last one sent, never older"
+        );
+    }
 
     #[test]
     fn a_new_record_gets_its_refresh_times_and_an_old_one_starts_again() {

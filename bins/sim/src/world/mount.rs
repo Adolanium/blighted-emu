@@ -463,6 +463,18 @@ impl PlayerMount {
             .map_or([0; MOUNT_DYE_LEN], |mount| mount.dye)
     }
 
+    /// The version of the newest persistent list the client has.
+    pub(super) const fn list_version(&self) -> u64 {
+        self.list_version
+    }
+
+    /// The mount of a player whose client has the persistent list of version `client_version`
+    /// (a handoff's; 0 for a join): the card's list goes on above it.
+    pub(super) fn above(mut self, client_version: u64) -> Self {
+        self.list_version = self.list_version.max(client_version.saturating_add(1));
+        self
+    }
+
     /// The persistent list with its version.
     fn persistent(&self) -> FullList<MountCustomization> {
         FullList {
