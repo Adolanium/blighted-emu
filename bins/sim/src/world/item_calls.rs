@@ -240,7 +240,9 @@ impl SimWorld {
                 quantity,
                 ..
             } => {
-                if !self.outpost_rush_shed_give(entity, &container.id, instance, quantity) {
+                if !self.outpost_rush_shed_give(entity, &container.id, instance, quantity)
+                    && self.storage_session_in_reach(entity)
+                {
                     self.refused(entity, "deposit", |gear| gear.deposit(instance, quantity));
                 }
             }
@@ -262,18 +264,22 @@ impl SimWorld {
                 quantity,
                 ..
             } => {
-                self.refused(entity, "equip from storage", |gear| {
-                    gear.equip_from_storage(slot, instance, quantity)
-                        .map(|_| ())
-                });
+                if self.storage_session_in_reach(entity) {
+                    self.refused(entity, "equip from storage", |gear| {
+                        gear.equip_from_storage(slot, instance, quantity)
+                            .map(|_| ())
+                    });
+                }
             }
             ItemCallMsg::TradeUnequipItem { slot, instance, .. } => {
-                self.refused(entity, "unequip to storage", |gear| {
-                    gear.unequip_to_storage(slot, instance)
-                });
+                if self.storage_session_in_reach(entity) {
+                    self.refused(entity, "unequip to storage", |gear| {
+                        gear.unequip_to_storage(slot, instance)
+                    });
+                }
             }
-            // A storage seen from afar moves no item ([`Gear::open_storage`]); only a chest that
-            // exists shows.
+            // A storage seen from afar moves items only in a session opened near
+            // ([`Gear::open_storage`]); only a chest that exists shows.
             ItemCallMsg::UpdateStorageSession { storage, .. }
                 if self.storage_exists(entity, &storage) =>
             {
@@ -379,6 +385,9 @@ impl SimWorld {
                 self.drop_items(entity, number, dropped.unwrap_or_default(), now_ms);
             }
             ItemCallMsg::GiveItemsByClass { class, .. } => {
+                if !self.storage_session_in_reach(entity) {
+                    return;
+                }
                 let content = Arc::clone(&self.content);
                 let stored = self.with_gear(entity, |gear, _| {
                     gear.bag_stacks()
@@ -713,6 +722,16 @@ impl SimWorld {
         } else {
             request.target
         };
+        self.storage_in_reach(entity, named)
+    }
+
+    /// Storage chest `named` when player `entity` may use it where it stands, by the rule of
+    /// [`SimWorld::storage_to_open`]; else the refusal of the flag score.
+    fn storage_in_reach(
+        &self,
+        entity: Entity,
+        named: [u8; RAW_ID_LEN],
+    ) -> Result<[u8; RAW_ID_LEN], Suspect> {
         let settlements = &self.content.settlements;
         let here = self
             .world
@@ -731,6 +750,36 @@ impl SimWorld {
             };
         }
         Err(Suspect::UnknownStorage)
+    }
+
+    /// Whether player `entity` may move items through the storage it shows: always, unless it
+    /// shows a storage seen from afar in a session opened at a chest it no longer stands at
+    /// ([`SimWorld::storage_in_reach`]). Such a move is refused, counted as the near open counts
+    /// a chest out of reach, and the session ends. Observed (`storage_open_deposit_withdraw_transfer`):
+    /// retail's own place stayed at the outpost of the near open (7727.0, 7193.7) from that open
+    /// at 14.6 s through the view from afar at 92.4 s, the take at 94.7 s and the deposit at
+    /// 98.1 s.
+    fn storage_session_in_reach(&mut self, entity: Entity) -> bool {
+        let Some(opened_at) = self
+            .world
+            .get::<Player>(entity)
+            .and_then(|player| player.gear.as_ref())
+            .and_then(super::gear::Gear::far_view_opened_at)
+        else {
+            return true;
+        };
+        let Err(suspect) = self.storage_in_reach(entity, opened_at) else {
+            return true;
+        };
+        tracing::info!(target = ?opened_at, ?suspect, "move through a storage seen from afar refused");
+        self.note_suspect(
+            entity,
+            suspect,
+            || serde_json::json!({ "target": opened_at, "view_from_afar": true }),
+            self.anti_cheat_ms(),
+        );
+        self.with_gear(entity, |gear, _| gear.close_container());
+        false
     }
 
     /// Whether storage chest `storage` exists for player `entity`: the chest of a settlement of
@@ -880,7 +929,11 @@ impl SimWorld {
                     .unzip();
                 self.take_from_bag(entity, number, bag, &items, &values);
             }
-            _ => self.refused(entity, "withdraw", |gear| gear.withdraw(instance, quantity)),
+            _ => {
+                if self.storage_session_in_reach(entity) {
+                    self.refused(entity, "withdraw", |gear| gear.withdraw(instance, quantity));
+                }
+            }
         }
     }
 
@@ -1110,6 +1163,13 @@ mod tests {
             0x6b, 0xbf, 0x90, 0xec, 0x53, 0xd9, 0xf3, 0x5f, 0, 0, 0, 0, 0, 0, 0, 0,
         ];
         const STORAGE_NAME: &[u8] = b"@StorageT2_Outpost";
+        /// Another town's storage chest (the retail id of the second view from afar,
+        /// `storage_open_deposit_withdraw_transfer` 92.4 s), far from [`STORAGE`].
+        const FAR_STORAGE: [u8; RAW_ID_LEN] = [
+            0x03, 0xb1, 0x1a, 0x87, 0x64, 0x92, 0x64, 0xb4, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        /// Where the other town's capital stands, east.
+        const FAR_TOWN_X: f32 = 5_000.0;
 
         fn rules() -> ItemRules {
             ItemRules::build(ItemRuleSource {
@@ -1153,15 +1213,22 @@ mod tests {
         }
 
         /// [`world`] with `content` besides the test kit and the item rules.
-        /// The settlement whose storage is [`STORAGE`]: its capital where player 1 joins.
+        /// The settlements whose storages are [`STORAGE`], its capital where player 1 joins, and
+        /// [`FAR_STORAGE`].
         fn storage_settlement() -> crate::trading_post::Settlements {
-            let mut wire = [0; size_of::<u64>()];
-            wire.copy_from_slice(&STORAGE[..size_of::<u64>()]);
-            crate::trading_post::Settlements::of(vec![crate::trading_post::Settlement {
-                id: u64::from_be_bytes(wire),
-                x: 0.0,
-                y: 10.0,
-            }])
+            let settlement = |storage: &[u8; RAW_ID_LEN], x| {
+                let mut wire = [0; size_of::<u64>()];
+                wire.copy_from_slice(&storage[..size_of::<u64>()]);
+                crate::trading_post::Settlement {
+                    id: u64::from_be_bytes(wire),
+                    x,
+                    y: 10.0,
+                }
+            };
+            crate::trading_post::Settlements::of(vec![
+                settlement(&STORAGE, 0.0),
+                settlement(&FAR_STORAGE, FAR_TOWN_X),
+            ])
         }
 
         fn world_of(content: PlayerContent) -> SimWorld {
@@ -1777,18 +1844,67 @@ mod tests {
             );
         }
 
-        #[test]
-        fn a_storage_seen_from_afar_moves_no_item() {
-            let mut world = world_with_flint_rules();
-            walk_to(&mut world, crate::trading_post::STORAGE_REACH_M * 10.0);
+        /// Player 1 views storage chest `storage` from afar (1512).
+        fn view_from_afar(world: &mut SimWorld, storage: [u8; RAW_ID_LEN]) {
             world.item_call(
                 &connection(1),
                 ItemCallMsg::UpdateStorageSession {
                     header: header(),
-                    storage: STORAGE,
+                    storage,
                 },
                 NOW,
             );
+        }
+
+        /// Retail `storage_open_deposit_withdraw_transfer`: the storage opened near at 14.6 s
+        /// (3743) and no close came; after the 1512 to another town's storage at 92.4 s, the take
+        /// at 94.7 s took that storage's stack (its instance in the 92.5 s view) into the bag. The
+        /// player stood at the near chest's outpost all the time, as player 1 does here.
+        #[test]
+        fn a_storage_seen_from_afar_moves_items_while_one_is_open_near() {
+            let mut world = world_with_flint_rules();
+            open_storage(&mut world);
+            view_from_afar(&mut world, FAR_STORAGE);
+            deposit_flint(&mut world);
+            assert_eq!(gear_of(&world).bag_count(FLINT), 0);
+            let stored = |storage| {
+                gear_of(&world)
+                    .stored_items(storage)
+                    .map_or(0, |items| items.len())
+            };
+            assert_eq!(stored(&FAR_STORAGE), 1, "into the storage seen from afar");
+            assert_eq!(stored(&STORAGE), 0, "not into the one near");
+        }
+
+        #[test]
+        fn a_move_through_a_far_view_after_leaving_the_near_chest_is_refused_and_ends_it() {
+            let mut world = world_with_flint_rules();
+            open_storage(&mut world);
+            view_from_afar(&mut world, FAR_STORAGE);
+            walk_to(&mut world, crate::trading_post::STORAGE_REACH_M + 1.0);
+            deposit_flint(&mut world);
+            assert_eq!(gear_of(&world).bag_count(FLINT), FLINTS, "nothing stored");
+            assert_eq!(gear_of(&world).open_storage_id(), None, "the session ended");
+            let entity = world.by_connection[&connection(1)];
+            let character = world.world.get::<Player>(entity).expect("player").character;
+            let refusals: Vec<_> = world
+                .report_proof(character)
+                .refusals
+                .into_iter()
+                .map(|refusal| (refusal.source, refusal.reason))
+                .collect();
+            assert_eq!(
+                refusals,
+                [("storage".to_owned(), "out_of_reach".to_owned())],
+                "noted as the near open notes a chest out of reach"
+            );
+        }
+
+        #[test]
+        fn a_storage_seen_from_afar_with_none_open_near_moves_no_item() {
+            let mut world = world_with_flint_rules();
+            walk_to(&mut world, crate::trading_post::STORAGE_REACH_M * 10.0);
+            view_from_afar(&mut world, STORAGE);
             deposit_flint(&mut world);
             assert_eq!(gear_of(&world).bag_count(FLINT), FLINTS);
         }

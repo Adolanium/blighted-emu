@@ -82,10 +82,12 @@ struct SavedSet {
 /// What the second container shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Opened {
-    /// A storage chest, and whether the player stands at it.
+    /// A storage chest, whether the player stands at it, and the chest the session opened at,
+    /// where the player stood: items move only with one.
     Storage {
         storage: [u8; RAW_ID_LEN],
         near: bool,
+        opened_near: Option<[u8; RAW_ID_LEN]>,
     },
     /// A bag of dropped items and what it holds.
     Dropped {
@@ -440,7 +442,7 @@ impl Gear {
                 empty_reason,
             };
         Some(match self.holdings.opened.as_ref()? {
-            Opened::Storage { storage, near } => {
+            Opened::Storage { storage, near, .. } => {
                 let slots = self
                     .holdings
                     .storages
@@ -789,21 +791,51 @@ impl Gear {
     }
 
     /// The player uses storage chest `storage`: its items show in the second container, near
-    /// (interaction 26) or seen from afar (1512).
+    /// (interaction 26) or seen from afar (1512). A view from afar keeps the session of a
+    /// storage opened near, so its items move; with none open near it only shows them.
     pub(in crate::world) fn open_storage(&mut self, storage: [u8; RAW_ID_LEN], near: bool) {
+        let opened_near = if near {
+            Some(storage)
+        } else {
+            match self.holdings.opened {
+                Some(Opened::Storage { opened_near, .. }) => opened_near,
+                _ => None,
+            }
+        };
         self.holdings.storages.entry(storage).or_default();
-        self.holdings.opened = Some(Opened::Storage { storage, near });
+        self.holdings.opened = Some(Opened::Storage {
+            storage,
+            near,
+            opened_near,
+        });
         self.changed = true;
     }
 
-    /// The storage the player uses where it stands, when it uses one; a storage seen from afar
-    /// (1512) is none: it moves no item (retail: its 7 views from afar moved none).
+    /// The storage whose items move: the one the player shows in a session it opened at a chest
+    /// where it stood, near or seen from afar (Observed, `storage_open_deposit_withdraw_transfer`:
+    /// opened near at 14.6 s, no close, a 1512 to another town's storage at 92.4 s, and the
+    /// take at 94.7 s took that storage's stack into the bag). None for a view from afar with no
+    /// storage opened near.
     pub(in crate::world) fn open_storage_id(&self) -> Option<[u8; RAW_ID_LEN]> {
         match self.holdings.opened {
             Some(Opened::Storage {
                 storage,
-                near: true,
+                opened_near: Some(_),
+                ..
             }) => Some(storage),
+            _ => None,
+        }
+    }
+
+    /// The chest a session that shows a storage seen from afar opened at, where the player stood;
+    /// `None` when the storage shown is near or none shows.
+    pub(in crate::world) fn far_view_opened_at(&self) -> Option<[u8; RAW_ID_LEN]> {
+        match self.holdings.opened {
+            Some(Opened::Storage {
+                near: false,
+                opened_near,
+                ..
+            }) => opened_near,
             _ => None,
         }
     }

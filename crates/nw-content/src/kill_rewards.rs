@@ -43,8 +43,8 @@
 //! - Territory standing: the creature type's `TerritoryStanding` (`Solo` 5, `Solo+` 15, `Solo-`
 //!   2), before the territory's multiplier (the standing rose by 15 for 5 under multiplier 3).
 //! - Azoth: `RewardData.KillAzoth` times the creature type's `Azoth` (10 at level 25, 15 at level
-//!   66) for an event row with an `AzothRewardChance` (`KillEvent`); 0 for one without
-//!   (`CatacombsKillEvent_*`, every catacombs ledger). Inferred: it is given, as the coins and the
+//!   66) for an event row whose `AzothRewardChance` pays ([`crate::rewards::pays_azoth`]:
+//!   `KillEvent` 0.07); 0 for one without (`CatacombsKillEvent_*`, every catacombs ledger). Inferred: it is given, as the coins and the
 //!   standing are (no ledger shows the azoth wallet move: the players stood at its cap).
 //! - The event row's `UmbralCurrency` and `ItemReward` (`CatacombsKillEvent_Fodder` 4 souls).
 //! - A mob of `NoExpNoCoin` fires the event with nothing (Inferred from the 7 empty `KillEvent`
@@ -68,6 +68,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use nw_formats::objectstream::lowercase_crc32;
 
 use crate::Tables;
+use crate::rewards::pays_azoth;
 
 /// The share of a kill's raw experience that the worn weapon which did not make the kill gains.
 /// Fitted to retail (Observed): 19 kills of newchar 2026-09-18 and levelling_weapon_up (raw 5.5,
@@ -155,7 +156,8 @@ pub struct KillEventRow {
     pub item: Option<(String, u32)>,
     /// `UmbralCurrency`.
     pub umbral: f64,
-    /// Whether it has an `AzothRewardChance` (the kill's azoth goes only with one).
+    /// Whether its `AzothRewardChance` pays azoth ([`crate::rewards::pays_azoth`]): the kill's
+    /// azoth goes only with one that does.
     pub azoth: bool,
 }
 
@@ -301,7 +303,7 @@ impl KillRewards {
                 let event = KillEventRow {
                     item,
                     umbral: row.umbral_currency.map_or(0.0, amount),
-                    azoth: row.azoth_reward_chance.is_some(),
+                    azoth: pays_azoth(row.azoth_reward_chance),
                 };
                 (row.event_id.as_str(), event)
             });

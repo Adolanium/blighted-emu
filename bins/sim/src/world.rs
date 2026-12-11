@@ -1613,6 +1613,8 @@ fn record_of(def: &QuestDef, take: Option<MissionTake>) -> JournalRecord {
     JournalRecord {
         mission: def.mission.unwrap_or_default(),
         take,
+        main_story: def.limit_group
+            == Some(nw_content::objective_limits::ObjectiveLimitGroup::MainStory),
         ..JournalRecord::of(&def.wire_objective)
     }
 }

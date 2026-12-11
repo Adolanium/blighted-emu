@@ -166,12 +166,44 @@ pub struct EventGrant {
     /// success events, 50 for `PVPFaction-V2_*`, 100 for `PVPFactionV2_*`, 200 for
     /// `PVPFaction+V2_*`, each of `FactionInfluenceSrc` `Missions`). 0 for an event without one.
     pub faction_influence: u64,
+    /// `AzothReward` rounded down, paid once on each firing when `AzothRewardChance` is above
+    /// 0; 0 otherwise.
+    pub azoth: f64,
 }
 
 impl EventGrant {
     /// Its coins, with `below(n)` a random number below `n`.
     pub fn coins_rolled(&self, below: &mut impl FnMut(u32) -> u32) -> u64 {
         rolled_coins(self.coins, below)
+    }
+}
+
+/// The `AzothRewardChance` at or below which an event pays no azoth.
+const NO_AZOTH_CHANCE: f64 = 0.0;
+/// The azoth of an event that pays none.
+const NO_AZOTH: f64 = 0.0;
+
+/// Whether a `GameEventData` row pays azoth, by its `AzothRewardChance` `chance`: a chance
+/// above 0 does, an empty cell or 0 does not. The chance is a gate, not a roll: the `KillEvent`
+/// entry (chance 0.07) of the kill of retail `CTF01` 82.1 s listed azoth 15 (Observed). Every
+/// quest gain of the run 15 quest captures came from a row of chance 1 (Observed; 37.5 gave 37
+/// in 3 cases). Inferred: an empty cell pays none (no catacombs kill, `CatacombsKillEvent_*`
+/// with an empty cell, showed azoth). Unknown: no retail capture holds a turn-in of a row with an
+/// empty cell and a reward (the faction `S_*quest*_success` rows, `Mission_Success_*_T1`) or of
+/// chance 0 (`9901_MSQ_TheHermit_success`, 12.5).
+pub fn pays_azoth(chance: Option<f64>) -> bool {
+    chance.is_some_and(|chance| chance > NO_AZOTH_CHANCE)
+}
+
+/// The azoth an event pays from its `AzothReward` cell `reward` and `AzothRewardChance`
+/// `chance`: the reward rounded down when it pays ([`pays_azoth`]), up to the wallet's cap
+/// (Observed, run 15 quest captures: `Azoth_Currency` rose by the floor of `AzothReward`, 37 for
+/// 37.5; datasheet row `99B_MSQ_01_searchwalsham_success`: 50 with chance 1).
+fn azoth_of(reward: Option<&str>, chance: Option<f64>) -> f64 {
+    if pays_azoth(chance) {
+        number_of::<f64>(reward).floor()
+    } else {
+        NO_AZOTH
     }
 }
 
@@ -245,6 +277,7 @@ impl EventGrants {
                                 .faction_influence_amount
                                 .and_then(|amount| u64::try_from(amount).ok())
                                 .unwrap_or_default(),
+                            azoth: azoth_of(row.azoth_reward.as_deref(), row.azoth_reward_chance),
                         },
                     )
                 }),
@@ -427,6 +460,25 @@ mod tests {
         assert_eq!(bag.territory_standing, 1.0);
         assert_eq!(mining.territory_standing, 0.0);
         assert!(grants.get("other").is_none());
+    }
+
+    #[test]
+    fn a_chance_above_0_pays_azoth_and_an_empty_or_0_chance_does_not() {
+        // `KillEvent` 0.07 listed azoth (retail `CTF01` 82.1 s); chance 1 quest rows paid (run 15).
+        assert!(pays_azoth(Some(0.07)));
+        assert!(pays_azoth(Some(1.0)));
+        // `CatacombsKillEvent_*` (empty, Inferred); `9901_MSQ_TheHermit_success` (0, Unknown).
+        assert!(!pays_azoth(None));
+        assert!(!pays_azoth(Some(0.0)));
+    }
+
+    #[test]
+    fn an_event_pays_its_azoth_rounded_down_only_with_a_chance() {
+        assert_eq!(azoth_of(Some("50"), Some(1.0)), 50.0);
+        assert_eq!(azoth_of(Some("37.5"), Some(1.0)), 37.0);
+        assert_eq!(azoth_of(Some("12.5"), Some(0.0)), 0.0);
+        assert_eq!(azoth_of(Some("25"), None), 0.0);
+        assert_eq!(azoth_of(None, Some(1.0)), 0.0);
     }
 
     #[test]
