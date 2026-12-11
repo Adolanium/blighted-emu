@@ -287,6 +287,10 @@ pub struct SimConfig {
     /// out, each character gets a random one.
     #[serde(default)]
     pub start_beach: StartBeachChoice,
+    /// The seconds before a maintenance close at which the players hear the time left
+    /// ([`crate::maintenance`]), each above 0. Left out: [`DEFAULT_MAINTENANCE_MARKS_S`].
+    #[serde(default = "default_maintenance_marks_s")]
+    pub maintenance_marks_s: Vec<u64>,
 }
 
 /// The beach a new character goes to after the tutorial (`start_beach`).
@@ -402,6 +406,14 @@ const DEFAULT_MOB_WALK_MAP: bool = true;
 
 const fn default_mob_walk_map() -> bool {
     DEFAULT_MOB_WALK_MAP
+}
+
+/// The maintenance marks when the file does not say. Our choice (the retail warning is Unknown,
+/// [`crate::maintenance`]): half an hour, then closer marks as the close comes near.
+pub const DEFAULT_MAINTENANCE_MARKS_S: [u64; 8] = [1800, 900, 600, 300, 120, 60, 30, 10];
+
+fn default_maintenance_marks_s() -> Vec<u64> {
+    DEFAULT_MAINTENANCE_MARKS_S.to_vec()
 }
 
 impl SimConfig {
@@ -558,6 +570,12 @@ impl SimConfig {
         }
         if self.heartbeat_misses == 0 {
             return invalid("heartbeat_misses", "must be above 0");
+        }
+        if self.maintenance_marks_s.contains(&0) {
+            return invalid(
+                "maintenance_marks_s",
+                "each mark must be above 0 (0 is the close itself)",
+            );
         }
         self.move_limits()
             .map_err(|error| SimConfigError::Invalid {
@@ -1047,6 +1065,34 @@ pub(crate) mod tests {
         let mut config = committed();
         config.leaderboards.weekly_reset_hour = 24;
         assert!(config.validate().is_err(), "past the day");
+        let mut config = committed();
+        config.maintenance_marks_s = vec![60, 0];
+        assert!(matches!(
+            config.validate(),
+            Err(SimConfigError::Invalid {
+                key: "maintenance_marks_s",
+                ..
+            })
+        ));
+        let mut config = committed();
+        config.maintenance_marks_s.clear();
+        assert!(
+            config.validate().is_ok(),
+            "no mark: only the line at the start"
+        );
+    }
+
+    /// The committed file names the default marks; a file without the key gets them too.
+    #[test]
+    fn the_maintenance_marks_are_the_default_ones() {
+        assert_eq!(
+            committed().maintenance_marks_s,
+            DEFAULT_MAINTENANCE_MARKS_S.to_vec()
+        );
+        assert_eq!(
+            default_maintenance_marks_s(),
+            DEFAULT_MAINTENANCE_MARKS_S.to_vec()
+        );
     }
 
     #[test]

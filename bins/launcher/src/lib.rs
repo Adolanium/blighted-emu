@@ -9,6 +9,8 @@ pub mod api;
 /// with `--aws-proxy`. It sends the game's Amazon calls to the server's own ports.
 pub mod aws_proxy;
 pub mod commands;
+#[cfg(windows)]
+pub mod credential_vault;
 pub mod game;
 pub mod mirror;
 pub mod news;

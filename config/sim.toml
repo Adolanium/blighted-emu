@@ -63,6 +63,13 @@ own_state_lead = 0
 # tutorial sim reads it. Left out (or "random"), each new character gets one of the two with
 # the same chance.
 # start_beach = "monarchs_bluffs"
+# The maintenance countdown (started on the GM page of the admin site; the director counts down
+# and each sim follows it from the cell table): the seconds before the close at which the sim
+# tells its players the time left, as a system chat line. The players also hear it at the start.
+# At the close the sim saves each player and ends its connection as at a stop of the servers.
+# Each mark must be above 0. An empty list: only the line at the start. Left out, these marks.
+# Our own choice: the retail warning is Unknown.
+maintenance_marks_s = [1800, 900, 600, 300, 120, 60, 30, 10]
 # The most players this sim takes. The world director puts the free places into the login
 # queue.
 max_players = 2000

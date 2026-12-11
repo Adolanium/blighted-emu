@@ -290,6 +290,7 @@ mod infra_tests {
                     email_verified: false,
                     guild_role_ids: Vec::new(),
                 },
+                None,
             )
             .await
             .expect("discord account");

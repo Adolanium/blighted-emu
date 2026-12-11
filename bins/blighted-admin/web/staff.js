@@ -124,6 +124,42 @@ export function worldAuditUrl({ kind, character, before }) {
   return withQuery(`${STAFF_PREFIX}world-audit`, { kind, character, before });
 }
 
+/** The kinds of a login ban, as the server names them. */
+export const LOGIN_BAN_KINDS = Object.freeze(['address', 'email', 'discord']);
+
+/**
+ * The request of a new login ban of `kind`: the typed value, or the value of the account of
+ * the character when the value is empty; or an error text.
+ */
+export function loginBanRequest(kind, valueText, characterText, reasonText) {
+  if (!LOGIN_BAN_KINDS.includes(kind)) return { error: 'Pick the kind of the ban.' };
+  const error = textError('a reason', reasonText);
+  if (error) return { error };
+  const reason = String(reasonText).trim();
+  const value = String(valueText).trim();
+  if (value !== '') return { request: { kind, value, reason } };
+  const character = characterId(characterText);
+  if (!character) return { error: 'Type the value, or type or pick a character id.' };
+  return { request: { kind, character, reason } };
+}
+
+/** The request that removes the login ban `ban` (a row of the list), or an error text. */
+export function removeLoginBanRequest(ban, reasonText) {
+  const error = textError('a reason', reasonText);
+  return error ? { error } : { request: { kind: ban.kind, key: ban.key, reason: String(reasonText).trim() } };
+}
+
+/** The request of an action on the account of a character with a reason, or an error text. */
+export function accountRequest(characterText, reasonText) {
+  const checked = target(characterText, reasonText);
+  return checked.error ? checked : { request: checked };
+}
+
+/** The address of the opened contact data of the account of a character. */
+export function contactUrl(character) {
+  return withQuery(`${STAFF_PREFIX}contact`, { character });
+}
+
 /** The address of the economy rows of a character. */
 export function economyUrl(character) {
   return withQuery(`${STAFF_PREFIX}economy`, { character });

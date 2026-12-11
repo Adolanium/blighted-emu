@@ -20,8 +20,8 @@ use std::collections::BTreeMap;
 
 use nw_bus::{
     Bus, BusError, BusId, CellTable, ConnectionRef, GatewayOutput, Heartbeat, InputBatch, Join,
-    JoinReply, MAX_BATCH_BYTES, OutputBatch, Publisher, ResumeOf, SimInput, Subscription,
-    split_batches, subject,
+    JoinCancel, JoinReply, MAX_BATCH_BYTES, OutputBatch, Publisher, ResumeOf, SimInput,
+    Subscription, split_batches, subject,
 };
 use nw_common::time::unix_ms;
 use nw_login::queue::EntryRecord;
@@ -83,6 +83,11 @@ pub enum WorldEvent {
         /// The connection id.
         connection: u64,
     },
+    /// Drop the connection with no word to the client ([`GatewayOutput::Forget`]).
+    Forget {
+        /// The connection id.
+        connection: u64,
+    },
 }
 
 /// The world as the server loop sees it.
@@ -105,6 +110,10 @@ pub trait World: Clone + Send + Sync + 'static {
 
     /// Tells the world that a connection is gone, without waiting.
     fn left(&self, connection: u64);
+
+    /// Tells the world that the login of `connection` ends before its answer (the client went
+    /// away while [`World::join`] waited), without waiting.
+    fn join_cancelled(&self, connection: u64);
 
     /// `sim` sent messages for a connection this gateway does not have (for example after a
     /// join that timed out); it hears that the connection left.
@@ -427,6 +436,7 @@ impl BusWorld {
                 (connection, event)
             }
             GatewayOutput::Close { connection } => (connection, WorldEvent::Close { connection }),
+            GatewayOutput::Forget { connection } => (connection, WorldEvent::Forget { connection }),
             GatewayOutput::Route {
                 connection,
                 sim,
@@ -541,7 +551,8 @@ impl World for BusWorld {
                 Err(Refusal::WorldRefused)
             }
             Err(error) => {
-                tracing::warn!(%error, "world join failed");
+                tracing::warn!(%error, "world join failed; the login is cancelled");
+                self.join_cancelled(connection);
                 Err(Refusal::WorldUnavailable)
             }
         }
@@ -590,6 +601,21 @@ impl World for BusWorld {
         self.routes().left(connection);
         self.send_left(connection, sim);
     }
+
+    fn join_cancelled(&self, connection: u64) {
+        let (bus, subject) = (
+            self.bus.clone(),
+            subject::director_join_cancel(self.settings.world_id),
+        );
+        let cancel = JoinCancel {
+            connection: self.connection(connection),
+        };
+        tokio::spawn(async move {
+            if let Err(error) = bus.publish(subject, &cancel).await {
+                tracing::warn!(%error, "join cancel not sent");
+            }
+        });
+    }
 }
 
 /// Queues this gateway's heartbeat every interval. Ends when every worker is gone.
@@ -631,13 +657,16 @@ pub(crate) mod tests {
     pub(crate) enum Sent {
         ClientMessage(u64, Vec<u8>),
         Left(u64),
+        JoinCancelled(u64),
     }
 
-    /// A world in memory: it accepts or refuses every join, sends `login` to each joined
-    /// connection before it answers (as `sim` does), and records what the gateway sends.
+    /// A world in memory: it accepts or refuses every join (or, holding, never answers), sends
+    /// `login` to each joined connection before it answers (as `sim` does), and records what
+    /// the gateway sends.
     #[derive(Clone)]
     pub(crate) struct TestWorld {
         refuse: bool,
+        hold: bool,
         login: Vec<Vec<u8>>,
         events: EventSender,
         pub(crate) joins: Arc<Mutex<Vec<u64>>>,
@@ -650,12 +679,25 @@ pub(crate) mod tests {
             let (events, receiver) = event_queue(EVENT_QUEUE);
             let world = Self {
                 refuse,
+                hold: false,
                 login,
                 events,
                 joins: Arc::default(),
                 sent: Arc::default(),
             };
             (world, receiver)
+        }
+
+        /// A world whose joins never answer.
+        pub(crate) fn holding() -> (Self, EventReceiver) {
+            let (world, receiver) = Self::new(false, Vec::new());
+            (
+                Self {
+                    hold: true,
+                    ..world
+                },
+                receiver,
+            )
         }
 
         /// Sends `event` to the gateway loop.
@@ -671,6 +713,9 @@ pub(crate) mod tests {
     impl World for TestWorld {
         async fn join(&self, connection: u64, _: &EntryRecord) -> Result<Admission, Refusal> {
             self.joins.lock().expect("lock").push(connection);
+            if self.hold {
+                std::future::pending::<()>().await;
+            }
             if self.refuse {
                 return Err(Refusal::WorldRefused);
             }
@@ -697,6 +742,13 @@ pub(crate) mod tests {
 
         fn unknown(&self, connection: u64, _: &BusId) {
             self.sent.lock().expect("lock").push(Sent::Left(connection));
+        }
+
+        fn join_cancelled(&self, connection: u64) {
+            self.sent
+                .lock()
+                .expect("lock")
+                .push(Sent::JoinCancelled(connection));
         }
     }
 
@@ -972,7 +1024,46 @@ mod bus_tests {
                 })
                 .collect(),
             owners: Vec::new(),
+            maintenance_left_ms: None,
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_join_without_an_answer_is_cancelled_at_the_director() {
+        let bus = test_bus().await;
+        let settings = settings();
+        let mut cancels = bus
+            .subscribe::<JoinCancel>(subject::director_join_cancel(settings.world_id))
+            .await
+            .expect("subscribe");
+        let mut joins = bus
+            .subscribe::<Join>(subject::director_join(settings.world_id))
+            .await
+            .expect("subscribe");
+        bus.flush().await.expect("flush");
+        let (world, _events) = start_one(&bus, settings.clone()).await;
+        assert_eq!(
+            world.join(CONNECTION, &record()).await,
+            Err(Refusal::WorldUnavailable)
+        );
+        let asked = tokio::time::timeout(WAIT, joins.next())
+            .await
+            .expect("join in time")
+            .expect("open")
+            .expect("decode");
+        let cancel = tokio::time::timeout(WAIT, cancels.next())
+            .await
+            .expect("cancel in time")
+            .expect("open")
+            .expect("decode");
+        assert_eq!(cancel.message.connection, asked.message.connection);
+        assert_eq!(
+            cancel.message.connection,
+            ConnectionRef {
+                gateway: settings.gateway_id,
+                connection: CONNECTION,
+            }
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

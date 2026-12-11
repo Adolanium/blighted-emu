@@ -17,7 +17,7 @@ use nw_login::valkey::Valkey;
 use crate::config::{GatewayConfig, GatewayConfigError, load_gateway_config};
 use crate::ledger::ClientLedgers;
 use crate::server::{Gateway, serve as serve_udp, with_round_trip_buckets};
-use crate::workers::{ConnectionCount, bind_workers};
+use crate::workers::{AddressCount, ConnectionCount, bind_workers};
 use crate::world::BusWorld;
 
 /// Common name of a generated gateway certificate.
@@ -153,6 +153,7 @@ async fn serve_async(config: GatewayConfig, key: SigningKey) -> Result<(), RunEr
         peer_settings: config.peer_settings(),
         limits: config.worker_limits(),
         connections: ConnectionCount::new(config.limits.max_connections),
+        addresses: AddressCount::new(config.limits.max_connections_per_ip),
         world,
         client_ledgers,
     };

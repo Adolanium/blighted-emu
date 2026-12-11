@@ -1060,6 +1060,7 @@ async fn serve_async(
         snapshot_interval: (config.admin.snapshot_interval_ms != 0)
             .then(|| std::time::Duration::from_millis(config.admin.snapshot_interval_ms)),
         tail_trace: config.tail_trace.clone(),
+        maintenance_marks_s: config.maintenance_marks_s.clone(),
     };
     let shutdown = async {
         // A failed signal handler means sim runs until killed.

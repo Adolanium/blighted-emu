@@ -37,7 +37,8 @@ pub(super) struct GodMode;
 
 impl SimWorld {
     /// Carries out `command` at `now_ms`. A target this sim does not own gives
-    /// [`AdminReply::NotMine`]. `Kick` is the server's: here it is refused.
+    /// [`AdminReply::NotMine`]. The kicks are the server's and the maintenance is the
+    /// director's: here they are refused.
     pub fn admin(&mut self, command: &AdminCommand, now_ms: u64) -> AdminReply {
         self.admin_action(&command.action, now_ms)
     }
@@ -131,6 +132,11 @@ impl SimWorld {
             AdminAction::Kick { .. } | AdminAction::KickAccount { .. } => AdminReply::Failed {
                 reason: "a kick is the server loop's".to_owned(),
             },
+            AdminAction::StartMaintenance { .. } | AdminAction::CancelMaintenance => {
+                AdminReply::Failed {
+                    reason: "a maintenance is the director's".to_owned(),
+                }
+            }
         }
     }
 
@@ -141,6 +147,15 @@ impl SimWorld {
             .iter(&self.world)
             .filter(|player| player.account == account)
             .map(|player| player.number)
+            .collect()
+    }
+
+    /// The entity number and the character of every player on this sim.
+    pub fn numbers_and_characters(&mut self) -> Vec<(u64, uuid::Uuid)> {
+        self.world
+            .query::<&Player>()
+            .iter(&self.world)
+            .map(|player| (player.number, player.character))
             .collect()
     }
 

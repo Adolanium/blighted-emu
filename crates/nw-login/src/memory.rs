@@ -2,13 +2,14 @@
 //! In-memory stores for tests. They follow the same contract as the PostgreSQL and Valkey
 //! stores; [`contract`] checks both.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use nw_db::{
-    Account, AccountConsumable, AccountEntitlement, AnalyticsRecord, BoardEntry, BoardOrder,
-    BoardPage, Character, DiscordProfile, NewCharacter, PrivacySetting, StatValues, Wallet,
+    Account, AccountConsumable, AccountEntitlement, AccountTotp, AnalyticsRecord, BanKey, BanKind,
+    BoardEntry, BoardOrder, BoardPage, Character, DiscordProfile, NewCharacter, PrivacySetting,
+    Sealed, StatValues, Wallet,
 };
 use nw_protocol::launcher_api::LauncherSession;
 use uuid::Uuid;
@@ -33,12 +34,38 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The Discord login of an account: the account, the newest profile and its sealed email.
+type DiscordRecord = (Uuid, DiscordProfile, Option<Sealed>);
+
 #[derive(Default)]
 struct Accounts {
     accounts: HashMap<Uuid, Account>,
     passwords: HashMap<String, (Uuid, String)>,
-    discord: HashMap<String, (Uuid, DiscordProfile)>,
+    discord: HashMap<String, DiscordRecord>,
     sessions: HashMap<[u8; 32], (Uuid, i64)>,
+    login_bans: HashSet<BanKey>,
+    addresses: HashMap<Uuid, Sealed>,
+    totp: HashMap<Uuid, AccountTotp>,
+    /// The keyed hashes of each account's recovery codes, with whether each was used.
+    recovery_codes: HashMap<Uuid, Vec<(Vec<u8>, bool)>>,
+}
+
+impl Accounts {
+    /// The ban keys of the stored Discord email and user of `account`.
+    fn discord_ban_keys(&self, account: Uuid) -> Vec<BanKey> {
+        self.discord
+            .iter()
+            .filter(|(_, (id, _, _))| *id == account)
+            .flat_map(|(user_id, (_, _, email))| {
+                let user = crate::contact_keys::discord_ban_key(user_id);
+                let email = email.as_ref().map(|sealed| BanKey {
+                    kind: BanKind::Email,
+                    key: sealed.key.clone(),
+                });
+                std::iter::once(user).chain(email)
+            })
+            .collect()
+    }
 }
 
 /// Accounts in memory.
@@ -53,12 +80,25 @@ impl MemoryAccounts {
         }
     }
 
-    /// The newest Discord profile stored for a Discord user id.
-    pub(crate) fn discord_profile(&self, discord_user_id: &str) -> Option<DiscordProfile> {
+    /// The newest Discord profile and sealed email stored for a Discord user id.
+    pub(crate) fn discord_profile(
+        &self,
+        discord_user_id: &str,
+    ) -> Option<(DiscordProfile, Option<Sealed>)> {
         lock(&self.0)
             .discord
             .get(discord_user_id)
-            .map(|(_, profile)| profile.clone())
+            .map(|(_, profile, email)| (profile.clone(), email.clone()))
+    }
+
+    /// Adds a login ban.
+    pub(crate) fn ban_login(&self, key: BanKey) {
+        lock(&self.0).login_bans.insert(key);
+    }
+
+    /// The sealed address of the newest login of an account.
+    pub(crate) fn login_address(&self, account_id: Uuid) -> Option<Sealed> {
+        lock(&self.0).addresses.get(&account_id).cloned()
     }
 }
 
@@ -103,18 +143,150 @@ impl AccountStore for MemoryAccounts {
         }))
     }
 
-    async fn discord_account(&self, profile: &DiscordProfile) -> Result<Account, StoreError> {
+    async fn discord_account(
+        &self,
+        profile: &DiscordProfile,
+        email: Option<&Sealed>,
+    ) -> Result<Account, StoreError> {
         let mut accounts = lock(&self.0);
         let known = accounts
             .discord
             .get(&profile.user_id)
-            .and_then(|(id, _)| accounts.accounts.get(id))
+            .and_then(|(id, _, _)| accounts.accounts.get(id))
             .cloned();
         let account = known.unwrap_or_else(|| new_account(&mut accounts, &profile.display_name));
-        accounts
-            .discord
-            .insert(profile.user_id.clone(), (account.id, profile.clone()));
+        accounts.discord.insert(
+            profile.user_id.clone(),
+            (account.id, profile.clone(), email.cloned()),
+        );
         Ok(account)
+    }
+
+    async fn account(&self, account_id: Uuid) -> Result<Option<Account>, StoreError> {
+        Ok(lock(&self.0).accounts.get(&account_id).cloned())
+    }
+
+    async fn login_ban(
+        &self,
+        account: Option<Uuid>,
+        keys: &[BanKey],
+    ) -> Result<Option<BanKind>, StoreError> {
+        let accounts = lock(&self.0);
+        let stored = account
+            .map(|account| accounts.discord_ban_keys(account))
+            .unwrap_or_default();
+        Ok(keys
+            .iter()
+            .chain(&stored)
+            .filter(|key| accounts.login_bans.contains(*key))
+            .map(|key| key.kind)
+            .min_by_key(|kind| kind.as_str()))
+    }
+
+    async fn record_login_address(
+        &self,
+        account_id: Uuid,
+        address: &Sealed,
+    ) -> Result<(), StoreError> {
+        let mut accounts = lock(&self.0);
+        if accounts.accounts.contains_key(&account_id) {
+            accounts.addresses.insert(account_id, address.clone());
+        }
+        Ok(())
+    }
+
+    async fn totp(&self, account_id: Uuid) -> Result<Option<AccountTotp>, StoreError> {
+        Ok(lock(&self.0).totp.get(&account_id).cloned())
+    }
+
+    async fn begin_totp(&self, account_id: Uuid, secret_sealed: &[u8]) -> Result<bool, StoreError> {
+        let mut accounts = lock(&self.0);
+        if accounts
+            .totp
+            .get(&account_id)
+            .is_some_and(|totp| totp.confirmed)
+        {
+            return Ok(false);
+        }
+        accounts.totp.insert(
+            account_id,
+            AccountTotp {
+                secret_sealed: secret_sealed.to_vec(),
+                confirmed: false,
+                last_step: None,
+            },
+        );
+        Ok(true)
+    }
+
+    async fn confirm_totp(
+        &self,
+        account_id: Uuid,
+        step: i64,
+        recovery_code_keys: &[Vec<u8>],
+    ) -> Result<bool, StoreError> {
+        let mut accounts = lock(&self.0);
+        let Some(totp) = accounts
+            .totp
+            .get_mut(&account_id)
+            .filter(|totp| !totp.confirmed)
+        else {
+            return Ok(false);
+        };
+        totp.confirmed = true;
+        totp.last_step = Some(step);
+        accounts.recovery_codes.insert(
+            account_id,
+            recovery_code_keys
+                .iter()
+                .map(|key| (key.clone(), false))
+                .collect(),
+        );
+        Ok(true)
+    }
+
+    async fn use_totp_step(&self, account_id: Uuid, step: i64) -> Result<bool, StoreError> {
+        let mut accounts = lock(&self.0);
+        let Some(totp) = accounts
+            .totp
+            .get_mut(&account_id)
+            .filter(|totp| totp.confirmed && totp.last_step.is_none_or(|last| last < step))
+        else {
+            return Ok(false);
+        };
+        totp.last_step = Some(step);
+        Ok(true)
+    }
+
+    async fn use_recovery_code(
+        &self,
+        account_id: Uuid,
+        code_key: &[u8],
+    ) -> Result<bool, StoreError> {
+        let mut accounts = lock(&self.0);
+        let found = accounts
+            .recovery_codes
+            .get_mut(&account_id)
+            .and_then(|codes| {
+                codes
+                    .iter_mut()
+                    .find(|(key, used)| key == code_key && !*used)
+            });
+        Ok(found.map(|(_, used)| *used = true).is_some())
+    }
+
+    async fn recovery_codes_left(&self, account_id: Uuid) -> Result<u32, StoreError> {
+        let left = lock(&self.0)
+            .recovery_codes
+            .get(&account_id)
+            .map_or(0, |codes| codes.iter().filter(|(_, used)| !used).count());
+        u32::try_from(left).map_err(StoreError::unavailable)
+    }
+
+    async fn clear_totp(&self, account_id: Uuid) -> Result<bool, StoreError> {
+        let mut accounts = lock(&self.0);
+        accounts.recovery_codes.remove(&account_id);
+        Ok(accounts.totp.remove(&account_id).is_some())
     }
 
     async fn discord_login(
@@ -124,8 +296,8 @@ impl AccountStore for MemoryAccounts {
         Ok(lock(&self.0)
             .discord
             .iter()
-            .find(|(_, (id, _))| *id == account_id)
-            .map(|(user_id, (_, profile))| nw_db::DiscordLogin {
+            .find(|(_, (id, _, _))| *id == account_id)
+            .map(|(user_id, (_, profile, _))| nw_db::DiscordLogin {
                 user_id: user_id.clone(),
                 guild_role_ids: profile.guild_role_ids.clone(),
             }))
@@ -216,7 +388,8 @@ impl GameSessionStore for MemoryGameSessions {
 struct Characters {
     worlds: HashMap<Uuid, Vec<Character>>,
     names: HashMap<String, Uuid>,
-    banned: std::collections::HashSet<Uuid>,
+    banned: HashSet<Uuid>,
+    banned_addresses: HashSet<BanKey>,
 }
 
 /// Characters and names in memory.
@@ -229,14 +402,18 @@ impl MemoryCharacters {
         let worlds = world_ids.iter().map(|id| (*id, Vec::new())).collect();
         Self(Arc::new(Mutex::new(Characters {
             worlds,
-            names: HashMap::new(),
-            banned: std::collections::HashSet::new(),
+            ..Characters::default()
         })))
     }
 
     /// Bans `account`.
     pub(crate) fn ban(&self, account: Uuid) {
         lock(&self.0).banned.insert(account);
+    }
+
+    /// Bans the address of the ban key `address`.
+    pub(crate) fn ban_address(&self, address: BanKey) {
+        lock(&self.0).banned_addresses.insert(address);
     }
 }
 
@@ -278,8 +455,9 @@ impl CharacterStore for MemoryCharacters {
         Ok(lock(&self.0).names.contains_key(&name.to_lowercase()))
     }
 
-    async fn account_banned(&self, account: Uuid) -> Result<bool, StoreError> {
-        Ok(lock(&self.0).banned.contains(&account))
+    async fn login_refused(&self, account: Uuid, address: &BanKey) -> Result<bool, StoreError> {
+        let characters = lock(&self.0);
+        Ok(characters.banned.contains(&account) || characters.banned_addresses.contains(address))
     }
 
     async fn create(&self, world_id: Uuid, new: &NewCharacter) -> Result<Character, StoreError> {
@@ -362,6 +540,7 @@ impl RateLimiter for MemoryRateLimiter {
 struct DiscordStates {
     verifiers: HashMap<String, Expiring<String>>,
     results: HashMap<String, Expiring<LauncherSession>>,
+    codes: HashMap<String, Expiring<Uuid>>,
 }
 
 /// Discord login attempts in memory.
@@ -404,6 +583,9 @@ impl DiscordStateStore for MemoryDiscordStates {
             states.verifiers.remove(state);
             return Ok(DiscordAttempt::Ready(result.value));
         }
+        if states.codes.get(state).is_some_and(|entry| entry.live()) {
+            return Ok(DiscordAttempt::CodeNeeded);
+        }
         if states
             .verifiers
             .get(state)
@@ -413,6 +595,33 @@ impl DiscordStateStore for MemoryDiscordStates {
         } else {
             Ok(DiscordAttempt::Unknown)
         }
+    }
+
+    async fn need_code(
+        &self,
+        state: &str,
+        account_id: Uuid,
+        ttl_seconds: u64,
+    ) -> Result<(), StoreError> {
+        lock(&self.0)
+            .codes
+            .insert(state.to_owned(), Expiring::new(account_id, ttl_seconds));
+        Ok(())
+    }
+
+    async fn code_account(&self, state: &str) -> Result<Option<Uuid>, StoreError> {
+        Ok(lock(&self.0)
+            .codes
+            .get(state)
+            .filter(|entry| entry.live())
+            .map(|entry| entry.value))
+    }
+
+    async fn end_attempt(&self, state: &str) -> Result<(), StoreError> {
+        let mut states = lock(&self.0);
+        states.codes.remove(state);
+        states.verifiers.remove(state);
+        Ok(())
     }
 }
 
@@ -842,8 +1051,117 @@ pub(crate) mod contract {
         format!("{prefix}{}", Uuid::new_v4().simple())
     }
 
+    /// Checks the login bans and the stored address of an [`AccountStore`]: `account` logged in
+    /// with Discord `profile` and the sealed `email`. Each ban is added through `nw_db` for
+    /// PostgreSQL and through [`MemoryAccounts::ban_login`] in memory, by [`BanLogin`].
+    async fn login_bans<S: AccountStore + BanLogin>(
+        store: &S,
+        account: &Account,
+        profile: &DiscordProfile,
+        email: &Sealed,
+    ) {
+        let address = BanKey {
+            kind: BanKind::Address,
+            key: unique("a").into_bytes(),
+        };
+        let email_key = BanKey {
+            kind: BanKind::Email,
+            key: email.key.clone(),
+        };
+        let user = crate::contact_keys::discord_ban_key(&profile.user_id);
+        assert_eq!(
+            store
+                .login_ban(Some(account.id), std::slice::from_ref(&address))
+                .await
+                .expect("clean"),
+            None
+        );
+        store
+            .record_login_address(account.id, email)
+            .await
+            .expect("address");
+        for key in [address.clone(), email_key.clone(), user.clone()] {
+            let ban = unique("b");
+            store.ban(&key, &ban).await;
+            let by_key = store
+                .login_ban(None, std::slice::from_ref(&key))
+                .await
+                .expect("by key");
+            assert_eq!(by_key, Some(key.kind), "a login that gives the {ban}");
+            let by_account = store
+                .login_ban(Some(account.id), &[])
+                .await
+                .expect("by account");
+            let stored = key.kind != BanKind::Address;
+            assert_eq!(
+                by_account,
+                stored.then_some(key.kind),
+                "the stored email and user of the account"
+            );
+            store.unban(&key).await;
+        }
+    }
+
+    /// Checks the authenticator rows of an [`AccountStore`] for `account`.
+    async fn authenticator<S: AccountStore>(store: &S, account: Uuid) {
+        const STEP: i64 = 58_000_000;
+        let codes = vec![unique("c").into_bytes(), unique("c").into_bytes()];
+        assert_eq!(store.totp(account).await.expect("none"), None);
+        assert!(store.begin_totp(account, b"first").await.expect("begin"));
+        assert!(store.begin_totp(account, b"second").await.expect("again"));
+        assert!(!store.use_totp_step(account, STEP).await.expect("early"));
+        assert!(
+            store
+                .confirm_totp(account, STEP, &codes)
+                .await
+                .expect("confirm")
+        );
+        assert!(
+            !store
+                .confirm_totp(account, STEP, &codes)
+                .await
+                .expect("again")
+        );
+        assert_eq!(
+            store.totp(account).await.expect("row"),
+            Some(AccountTotp {
+                secret_sealed: b"second".to_vec(),
+                confirmed: true,
+                last_step: Some(STEP),
+            })
+        );
+        assert!(!store.begin_totp(account, b"third").await.expect("kept"));
+        assert!(!store.use_totp_step(account, STEP).await.expect("used"));
+        assert!(store.use_totp_step(account, STEP + 1).await.expect("next"));
+        assert_eq!(store.recovery_codes_left(account).await.expect("left"), 2);
+        assert!(
+            store
+                .use_recovery_code(account, &codes[0])
+                .await
+                .expect("code")
+        );
+        assert!(
+            !store
+                .use_recovery_code(account, &codes[0])
+                .await
+                .expect("used")
+        );
+        assert_eq!(store.recovery_codes_left(account).await.expect("left"), 1);
+        assert!(store.clear_totp(account).await.expect("clear"));
+        assert!(!store.clear_totp(account).await.expect("again"));
+        assert_eq!(store.recovery_codes_left(account).await.expect("left"), 0);
+    }
+
+    /// Adds and removes a login ban in the store under test.
+    pub(crate) trait BanLogin {
+        /// Adds a ban of `key` with `reason`.
+        async fn ban(&self, key: &BanKey, reason: &str);
+        /// Removes the ban of `key`.
+        async fn unban(&self, key: &BanKey);
+    }
+
     /// Checks an [`AccountStore`].
-    pub(crate) async fn accounts(store: impl AccountStore) {
+    pub(crate) async fn accounts(store: impl AccountStore + BanLogin) {
         let username = unique("u");
         let account = store
             .create_password_account(&username, HASH)
@@ -870,13 +1188,30 @@ pub(crate) mod contract {
             email_verified: true,
             guild_role_ids: Vec::new(),
         };
-        let first = store.discord_account(&profile).await.expect("discord");
+        let email = Sealed {
+            sealed: b"sealed email".to_vec(),
+            key: unique("e").into_bytes(),
+        };
+        let first = store
+            .discord_account(&profile, Some(&email))
+            .await
+            .expect("discord");
         let renamed = DiscordProfile {
             display_name: "Renamed".to_owned(),
-            ..profile
+            ..profile.clone()
         };
-        let again = store.discord_account(&renamed).await.expect("again");
+        let again = store
+            .discord_account(&renamed, Some(&email))
+            .await
+            .expect("again");
         assert_eq!(first, again);
+        assert_eq!(
+            store.account(first.id).await.expect("account"),
+            Some(first.clone())
+        );
+        assert_eq!(store.account(Uuid::new_v4()).await.expect("none"), None);
+        login_bans(&store, &first, &profile, &email).await;
+        authenticator(&store, account.id).await;
 
         let live = crate::keys::token_hash(&unique("t"));
         let old = crate::keys::token_hash(&unique("t"));
@@ -1346,12 +1681,52 @@ pub(crate) mod contract {
             store.poll(&state).await.expect("taken"),
             DiscordAttempt::Unknown
         );
+
+        let coded = unique("s");
+        let account = Uuid::new_v4();
+        store
+            .begin(&coded, "verifier", LONG_SECONDS)
+            .await
+            .expect("begin");
+        store.take_verifier(&coded).await.expect("verifier");
+        assert_eq!(store.code_account(&coded).await.expect("none"), None);
+        store
+            .need_code(&coded, account, LONG_SECONDS)
+            .await
+            .expect("need code");
+        for _ in 0..2 {
+            assert_eq!(
+                store.poll(&coded).await.expect("code needed"),
+                DiscordAttempt::CodeNeeded,
+                "a poll does not take the wait for the code"
+            );
+        }
+        assert_eq!(
+            store.code_account(&coded).await.expect("account"),
+            Some(account)
+        );
+        store.end_attempt(&coded).await.expect("end");
+        assert_eq!(store.code_account(&coded).await.expect("ended"), None);
+        assert_eq!(
+            store.poll(&coded).await.expect("ended"),
+            DiscordAttempt::Unknown
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl contract::BanLogin for MemoryAccounts {
+        async fn ban(&self, key: &BanKey, _reason: &str) {
+            self.ban_login(key.clone());
+        }
+
+        async fn unban(&self, key: &BanKey) {
+            lock(&self.0).login_bans.remove(key);
+        }
+    }
 
     #[tokio::test]
     async fn memory_accounts_follow_the_contract() {

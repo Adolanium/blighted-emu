@@ -23,6 +23,25 @@ pub const NEWS_SOURCE_PATH: &str = "/launcher/news-source";
 pub const DISCORD_START_PATH: &str = "/launcher/discord/start";
 /// `POST` ask whether a Discord login finished.
 pub const DISCORD_POLL_PATH: &str = "/launcher/discord/poll";
+/// `POST` the authenticator code of a Discord login whose poll answered
+/// [`DiscordPollReply::CodeNeeded`] ([`DiscordCode`]); the reply is a [`LauncherSession`].
+pub const DISCORD_CODE_PATH: &str = "/launcher/discord/code";
+/// `GET` the authenticator state of the session's account ([`TotpStatus`]). A server with the
+/// authenticator off answers `404` with the code `totp_off`; an older server `404` too.
+pub const TOTP_PATH: &str = "/launcher/totp";
+/// `POST` a new authenticator secret for the session's account ([`TotpSetup`]).
+pub const TOTP_BEGIN_PATH: &str = "/launcher/totp/begin";
+/// `POST` the first code of the new secret ([`TotpCode`]); turns the authenticator on and
+/// answers the recovery codes, once ([`RecoveryCodes`]).
+pub const TOTP_CONFIRM_PATH: &str = "/launcher/totp/confirm";
+/// `POST` a code or a recovery code ([`TotpCode`]); turns the authenticator off.
+pub const TOTP_OFF_PATH: &str = "/launcher/totp/off";
+/// Error code of a login that needs the authenticator code.
+pub const TOTP_REQUIRED_CODE: &str = "totp_required";
+/// Error code of a wrong or used authenticator code or recovery code.
+pub const TOTP_WRONG_CODE: &str = "totp_wrong";
+/// Error code of a server with the authenticator off.
+pub const TOTP_OFF_CODE: &str = "totp_off";
 
 /// Discord login page. The server builds its login links on it; the launcher opens only links
 /// to this page.
@@ -84,6 +103,10 @@ pub struct PasswordCredentials {
     pub username: String,
     /// Password.
     pub password: String,
+    /// The authenticator code or a recovery code, for an account with the authenticator on.
+    /// Sent only when the player typed one, so older servers take the body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_code: Option<String>,
 }
 
 /// Reply of a successful login: a launcher session.
@@ -130,6 +153,54 @@ pub enum DiscordPollReply {
     Pending,
     /// Login finished.
     Ready(LauncherSession),
+    /// Discord login finished; the account needs its authenticator code ([`DISCORD_CODE_PATH`]).
+    CodeNeeded,
+}
+
+/// Body of `POST /launcher/discord/code`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscordCode {
+    /// Login attempt id from [`DiscordStart`].
+    pub state: String,
+    /// The authenticator code or a recovery code.
+    pub code: String,
+}
+
+/// Reply of `GET /launcher/totp`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TotpStatus {
+    /// Logins of the account need an authenticator code.
+    pub active: bool,
+    /// Recovery codes that were not used.
+    pub recovery_codes_left: u32,
+}
+
+/// Reply of `POST /launcher/totp/begin`: the new secret, for the authenticator app.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TotpSetup {
+    /// The secret as base32, to type into the app.
+    pub secret: String,
+    /// The `otpauth://totp/...` link of the secret.
+    pub otpauth_uri: String,
+}
+
+/// Body of `POST /launcher/totp/confirm` and `POST /launcher/totp/off`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TotpCode {
+    /// The authenticator code; for `off` a recovery code works too.
+    pub code: String,
+}
+
+/// Reply of `POST /launcher/totp/confirm`: the recovery codes, shown once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryCodes {
+    /// Each works once in place of an authenticator code.
+    pub codes: Vec<String>,
 }
 
 /// Reply of `GET /launcher/news-source`: the site feed the launcher reads its news from. It is a
@@ -246,6 +317,10 @@ mod tests {
             serde_json::json!({"status": "pending"})
         );
         assert_eq!(
+            json(&DiscordPollReply::CodeNeeded),
+            serde_json::json!({"status": "code_needed"})
+        );
+        assert_eq!(
             serde_json::from_value::<DiscordPollReply>(value).expect("parse"),
             ready
         );
@@ -255,6 +330,51 @@ mod tests {
     fn unknown_keys_are_refused() {
         let text = r#"{"username":"ada","password":"secret-1","extra":1}"#;
         assert!(serde_json::from_str::<PasswordCredentials>(text).is_err());
+    }
+
+    #[test]
+    fn credentials_carry_a_code_only_when_one_was_typed() {
+        let mut credentials = PasswordCredentials {
+            username: "ada".to_owned(),
+            password: "secret-1".to_owned(),
+            totp_code: None,
+        };
+        assert_eq!(keys(&json(&credentials)), ["password", "username"]);
+        let old: PasswordCredentials =
+            serde_json::from_str(r#"{"username":"ada","password":"secret-1"}"#).expect("old");
+        assert_eq!(old, credentials);
+        credentials.totp_code = Some("123456".to_owned());
+        assert_eq!(
+            keys(&json(&credentials)),
+            ["password", "totp_code", "username"]
+        );
+    }
+
+    #[test]
+    fn authenticator_bodies_have_the_documented_keys() {
+        let status = TotpStatus {
+            active: true,
+            recovery_codes_left: 9,
+        };
+        assert_eq!(keys(&json(&status)), ["active", "recovery_codes_left"]);
+        let setup = TotpSetup {
+            secret: "GEZDGNBV".to_owned(),
+            otpauth_uri: "otpauth://totp/x".to_owned(),
+        };
+        assert_eq!(keys(&json(&setup)), ["otpauth_uri", "secret"]);
+        let code = TotpCode {
+            code: "123456".to_owned(),
+        };
+        assert_eq!(keys(&json(&code)), ["code"]);
+        let codes = RecoveryCodes {
+            codes: vec!["AAAA-BBBB-CCCC-DDDD".to_owned()],
+        };
+        assert_eq!(keys(&json(&codes)), ["codes"]);
+        let discord = DiscordCode {
+            state: "state".to_owned(),
+            code: "123456".to_owned(),
+        };
+        assert_eq!(keys(&json(&discord)), ["code", "state"]);
     }
 
     #[test]

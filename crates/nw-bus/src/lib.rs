@@ -36,14 +36,15 @@ pub use message::{
     DYE_CHANNELS, EffectRepeat, GHOST_VISIBLE_ITEMS, GatewayOutput, Ghost, GhostItem, GhostMount,
     GhostName, GhostPosture, GhostPvpFlags, GhostSlayer, GhostSlotChange, GhostUpperSlots, Ghosts,
     HandoffMessage, HandoffOffer, HandoffReply, Heartbeat, Hit, HomeRecord, HousingItem,
-    InputBatch, ItemLookState, ItemPlace, ItemState, Join, JoinReply, LootLimitCount,
+    InputBatch, ItemLookState, ItemPlace, ItemState, Join, JoinCancel, JoinReply, LootLimitCount,
     MAX_BATCH_BYTES, MAX_BUS_MESSAGE_BYTES, MAX_GHOST_BYTES, MISSION_BOARD_ID_LEN, MOB_ENTITY_BASE,
     MOUNT_DYE_LEN, MissionTake, MobGhost, OutputBatch, OwnedHome, PlacedCamp,
     PlayerAbilityCooldown, PlayerActivityCard, PlayerConsumableCooldown, PlayerFaction,
     PlayerGhost, PlayerInventory, PlayerMounts, PlayerMusic, PlayerProgression, PlayerQuests,
     PlayerSeason, PlayerStatusEffect, PlayerTravel, Point, QuestRun, QuestTask,
-    RecipeCooldownCount, ResumeOf, SavedLoadout, SimHeartbeat, SimInput, SimSlot, StaffHolds,
-    StoredItem, StoredPoint, VitalsAtSave, decode, encode, heartbeat_silence, split_batches,
+    RecipeCooldownCount, Release, ReleaseReply, ResumeOf, SavedLoadout, SimHeartbeat, SimInput,
+    SimSlot, StaffHolds, StoredItem, StoredPoint, VitalsAtSave, decode, encode, heartbeat_silence,
+    split_batches,
 };
 pub use publisher::Publisher;
 pub use snapshot::{

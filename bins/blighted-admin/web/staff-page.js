@@ -3,8 +3,9 @@
 // character, and the staff actions (warn, kick, mute, jail, ban, roll back).
 
 import {
-  banRequest, closeRequest, economyChange, economyUrl, holdRequest, kickRequest, mayDo, reportsUrl,
-  rollbackRequest, sendStaff, warnRequest, worldAuditUrl,
+  accountRequest, banRequest, characterId, closeRequest, contactUrl, economyChange, economyUrl, holdRequest,
+  kickRequest, loginBanRequest, mayDo, removeLoginBanRequest, reportsUrl, rollbackRequest, sendStaff, warnRequest,
+  worldAuditUrl,
 } from '/web/staff.js';
 import { RANK_NAMES } from '/web/gm.js';
 
@@ -13,6 +14,8 @@ const LOGOUT_URL = '/api/auth/logout';
 const ROLES_URL = '/api/staff/roles';
 const ADMIN_HEADERS = Object.freeze({ 'X-Blighted-Admin': '1' });
 const WORLD_AUDIT_ACTION = 'staff_world_audit';
+const LOGIN_BANS_ACTION = 'staff_login_bans';
+const LOGIN_BANS_URL = '/api/staff/login-bans';
 /** The columns of the world audit and the economy tables. */
 const TABLE_COLUMNS = 6;
 const status = document.getElementById('status');
@@ -198,6 +201,63 @@ async function act(path, built) {
   }
 }
 
+async function loadLoginBans() {
+  const body = field('login-bans');
+  const response = await fetch(LOGIN_BANS_URL);
+  if (!response.ok) {
+    body.replaceChildren(emptyRow(`The login bans cannot be read: ${response.status}.`));
+    return;
+  }
+  const bans = await response.json();
+  field('login-ban-count').textContent = `${bans.length} bans`;
+  if (bans.length === 0) {
+    body.replaceChildren(emptyRow('No login ban.'));
+    return;
+  }
+  body.replaceChildren(...bans.map((ban) => {
+    const tr = document.createElement('tr');
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.textContent = 'Remove';
+    remove.addEventListener('click', async () => {
+      await act('login-bans/remove', removeLoginBanRequest(ban, reason()));
+      await loadLoginBans();
+    });
+    const removeCell = document.createElement('td');
+    removeCell.append(remove);
+    tr.append(
+      cell(when(ban.banned_at_unix_ms)),
+      cell(ban.kind),
+      cell(ban.value ?? 'does not open with this contact key'),
+      cell(ban.reason),
+      cell(ban.banned_by ?? ''),
+      removeCell,
+    );
+    return tr;
+  }));
+}
+
+async function showContact() {
+  const picked = characterId(character());
+  if (!picked) {
+    say('Type or pick a character id first.');
+    return;
+  }
+  const response = await fetch(contactUrl(picked));
+  if (!response.ok) {
+    say(`Contact: ${response.status} ${await response.text()}`);
+    return;
+  }
+  const contact = await response.json();
+  const address = contact.last_address === null ? 'none' : `${contact.last_address} at ${when(contact.last_address_at_unix_ms)}`;
+  showPicked(
+    `Contact of account ${contact.account}`,
+    `email ${contact.email ?? 'none'}${contact.email_verified ? ' (verified)' : ''} · last address ${address} · Discord ${contact.discord_username ?? 'none'} ${contact.discord_user_id ?? ''}`,
+    contact,
+    null,
+  );
+}
+
 const character = () => field('act-character').value;
 const reason = () => field('act-reason').value;
 
@@ -207,6 +267,15 @@ field('mute').addEventListener('click', () => act('mute', holdRequest(character(
 field('jail').addEventListener('click', () => act('jail', holdRequest(character(), field('act-jail-minutes').value, reason())));
 field('ban').addEventListener('click', () => act('ban', banRequest(character(), field('act-ban-hours').value, reason())));
 field('economy-load').addEventListener('click', loadEconomy);
+field('contact').addEventListener('click', showContact);
+field('clear-totp').addEventListener('click', () => act('clear-totp', accountRequest(character(), reason())));
+field('login-bans-load').addEventListener('click', loadLoginBans);
+field('login-ban-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const built = loginBanRequest(field('login-ban-kind').value, field('login-ban-value').value, character(), reason());
+  await act('login-bans/add', built);
+  await loadLoginBans();
+});
 field('economy-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   const ids = [...field('economy').querySelectorAll('input:checked')].map((tick) => Number(tick.value));
@@ -246,6 +315,7 @@ function showRoles() {
   const auditAllowed = mayDo(myRank, WORLD_AUDIT_ACTION, roles);
   field('world-audit-block').hidden = !auditAllowed;
   field('economy-block').hidden = !auditAllowed;
+  field('login-bans-block').hidden = !mayDo(myRank, LOGIN_BANS_ACTION, roles);
 }
 
 const meResponse = await fetch(ME_URL);
@@ -261,4 +331,7 @@ showRoles();
 await loadReports(false);
 if (mayDo(myRank, WORLD_AUDIT_ACTION, roles)) {
   await loadWorldAudit();
+}
+if (mayDo(myRank, LOGIN_BANS_ACTION, roles)) {
+  await loadLoginBans();
 }

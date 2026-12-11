@@ -22,6 +22,9 @@ const RATE_LIMIT_PREFIX: &str = "nw:rl:";
 const DISCORD_VERIFIER_PREFIX: &str = "nw:dv:";
 /// Key prefix of finished Discord logins.
 const DISCORD_RESULT_PREFIX: &str = "nw:dr:";
+/// Key prefix of a Discord login that waits for its authenticator code; the value is the
+/// account id.
+const DISCORD_CODE_PREFIX: &str = "nw:dc:";
 /// Queue order of a world (`<prefix><world>`).
 const QUEUE_ORDER_PREFIX: &str = "nw:q:";
 /// Last refresh of waiting entries of a world.
@@ -209,6 +212,9 @@ impl DiscordStateStore for Valkey {
             let session = serde_json::from_str(&text).map_err(StoreError::unavailable)?;
             return Ok(DiscordAttempt::Ready(session));
         }
+        if self.code_account(state).await?.is_some() {
+            return Ok(DiscordAttempt::CodeNeeded);
+        }
         let started: bool = self
             .query(redis::cmd("EXISTS").arg(format!("{DISCORD_VERIFIER_PREFIX}{state}")))
             .await?;
@@ -217,6 +223,40 @@ impl DiscordStateStore for Valkey {
         } else {
             DiscordAttempt::Unknown
         })
+    }
+
+    async fn need_code(
+        &self,
+        state: &str,
+        account_id: Uuid,
+        ttl_seconds: u64,
+    ) -> Result<(), StoreError> {
+        self.query::<()>(
+            redis::cmd("SET")
+                .arg(format!("{DISCORD_CODE_PREFIX}{state}"))
+                .arg(account_id.to_string())
+                .arg("EX")
+                .arg(ttl_seconds),
+        )
+        .await
+    }
+
+    async fn code_account(&self, state: &str) -> Result<Option<Uuid>, StoreError> {
+        let account: Option<String> = self
+            .query(redis::cmd("GET").arg(format!("{DISCORD_CODE_PREFIX}{state}")))
+            .await?;
+        account
+            .map(|text| Uuid::parse_str(&text).map_err(StoreError::unavailable))
+            .transpose()
+    }
+
+    async fn end_attempt(&self, state: &str) -> Result<(), StoreError> {
+        self.query::<()>(
+            redis::cmd("DEL")
+                .arg(format!("{DISCORD_CODE_PREFIX}{state}"))
+                .arg(format!("{DISCORD_VERIFIER_PREFIX}{state}")),
+        )
+        .await
     }
 }
 

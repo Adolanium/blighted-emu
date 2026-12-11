@@ -41,8 +41,9 @@ gateway_id = "gw-1"
 # can reach.
 nats_url = "nats://127.0.0.1:4222"
 # The longest wait, in milliseconds, for the world director to place a player on a sim. Keep it
-# above admit_timeout_ms of config/world-director.toml and below
-# limits.registration_timeout_ms.
+# above admit_timeout_ms + takeover_timeout_ms of config/world-director.toml and below
+# limits.registration_timeout_ms. When the wait runs out, the gateway cancels the login at the
+# director.
 join_timeout_ms = 5000
 # How often, in milliseconds, the gateway tells the other servers that it is alive.
 heartbeat_interval_ms = 1000
@@ -71,6 +72,11 @@ max_connections = 2000
 max_handshakes = 256
 # The most new connections a second from one IP address (for IPv6, from one /64 network).
 handshakes_per_ip_per_second = 5
+# The most open connections from one IP address (for IPv6, from one /64 network) on this
+# gateway, over all its workers. 0 means no limit (the default here: a bot run opens up to 250
+# connections from one address). Each gateway counts only its own connections: with more than
+# one gateway, set the limit of each one.
+max_connections_per_ip = 0
 # The longest time, in milliseconds, from a client's first packet to its finished login. A
 # client that is slower than this is dropped.
 registration_timeout_ms = 10000

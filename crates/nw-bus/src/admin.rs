@@ -226,6 +226,19 @@ pub enum AdminAction {
         /// The paperdoll slot id.
         slot: u32,
     },
+    /// The maintenance notice, sent to the director ([`crate::subject::director_admin`]): it
+    /// starts a countdown of `countdown_s` from the time it gets the notice (a new notice
+    /// replaces a running countdown) and refuses every join until a cancel or its stop. Each sim
+    /// follows it from the cell table: it tells its players the time left at its marks, refuses
+    /// every handoff, then saves each player and closes as a stop of the servers does.
+    /// [`AdminReply::Done`].
+    StartMaintenance {
+        /// Seconds from the notice to the close; 0 closes at once.
+        countdown_s: u64,
+    },
+    /// Ends the director's maintenance: [`AdminReply::Done`] when one ran,
+    /// [`AdminReply::NotMine`] when none did.
+    CancelMaintenance,
 }
 
 /// One running event of a sim.
@@ -361,6 +374,8 @@ mod tests {
                 coins: 1_000,
                 items: vec![("OreT1".to_owned(), 4)],
             },
+            AdminAction::StartMaintenance { countdown_s: 300 },
+            AdminAction::CancelMaintenance,
         ] {
             let command = AdminCommand {
                 action,

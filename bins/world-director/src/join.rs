@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! One join (M5 spec section 3.1): check the account, load the position, the items, the quests
-//! and the progression, read the account's admin rank, take an entity number, and ask the owner
-//! of the cell to take the player.
+//! One join (M5 spec section 3.1): for a login, end and save the character's old session on
+//! every sim ([`release_old_session`]); then check the account, load the position, the items, the
+//! quests and the progression, read the account's admin rank, take an entity number, and ask the
+//! owner of the cell to take the player.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nw_bus::{
-    AccountBalances, Admit, AdmitReply, Bus, CarriedItem, CarriedMount, HomeRecord, HousingItem,
-    InstanceStay, ItemLookState, ItemPlace, ItemState, Join, LootLimitCount, MOB_ENTITY_BASE,
-    OwnedHome, PlacedCamp, PlayerArena, PlayerInventory, PlayerMounts, PlayerProgression,
-    PlayerQuests, PlayerTravel, Point, QuestRun, SavedLoadout, SimSlot, StaffHolds, StoredItem,
-    StoredPoint, subject,
+    AccountBalances, Admit, AdmitReply, Bus, BusId, CarriedItem, CarriedMount, HomeRecord,
+    HousingItem, InstanceStay, ItemLookState, ItemPlace, ItemState, Join, LootLimitCount,
+    MOB_ENTITY_BASE, OwnedHome, PlacedCamp, PlayerArena, PlayerInventory, PlayerMounts,
+    PlayerProgression, PlayerQuests, PlayerTravel, Point, QuestRun, Release, ReleaseReply,
+    SavedLoadout, SimSlot, StaffHolds, StoredItem, StoredPoint, subject,
 };
 use nw_db::{
     AdminRank, PgPool, SEASON_PASS_PROGRESSION, SavedAccountSeason, SavedArena, SavedInventory,
@@ -22,6 +23,7 @@ use nw_db::{
 };
 use nw_login::look::{saved_backstory, saved_look};
 use nw_sim_core::{Position, TUTORIAL_FOLDER, TUTORIAL_START};
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::instances::InstanceTable;
@@ -30,8 +32,8 @@ use crate::sims::Assignment;
 /// Longest wait for one read of an account's admin rank, age and store entitlements.
 const RANK_READ_TIMEOUT: Duration = Duration::from_millis(300);
 /// Reads of the account before the join is refused, and the pause between two. Inferred: three
-/// reads and two pauses take at most 1.1 s, so with the admit timeout (3 s,
-/// `config/world-director.toml`) the join stays below the gateway's 5 s
+/// reads and two pauses take at most 1.1 s, so with the takeover wait (0.8 s) and the admit
+/// timeout (3 s, `config/world-director.toml`) the join stays below the gateway's 5 s
 /// (`config/rep-gateway.toml` `join_timeout_ms`).
 const ACCOUNT_READ_ATTEMPTS: u32 = 3;
 const ACCOUNT_READ_PAUSE: Duration = Duration::from_millis(100);
@@ -51,6 +53,8 @@ pub struct JoinContext {
     pub starts: Vec<Position>,
     /// Longest wait for the sim.
     pub admit_timeout: Duration,
+    /// Longest wait of a login for the sims to end and save the character's old session.
+    pub takeover_timeout: Duration,
     /// Hours a new account is in probation ([`in_probation`]); 0 is never.
     pub chat_probation_hours: u32,
     /// The world database.
@@ -96,6 +100,9 @@ pub enum JoinRefusal {
     /// `edge-http`, and an entry ticket it got before the ban enters no world.
     #[error("the account is banned")]
     Banned,
+    /// The gateway cancelled the login before a sim took the player ([`nw_bus::JoinCancel`]).
+    #[error("the login was cancelled")]
+    Cancelled,
 }
 
 impl JoinRefusal {
@@ -112,6 +119,7 @@ impl JoinRefusal {
             Self::EntityRange(_) => "entity_range",
             Self::AccountUnavailable(_) => "account_unavailable",
             Self::Banned => "banned",
+            Self::Cancelled => "cancelled",
         }
     }
 }
@@ -190,21 +198,73 @@ pub fn stay_route(
         .then(|| StayRoute::Return(Position::from(stay.return_position.point())))
 }
 
-/// Routes `join`: a new player to the tutorial sim `tutorial` (when one is live) at the tutorial
+/// What the sims did with a character's old session before its login.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Released {
+    /// The sims that had the session or a save of it, and saved it.
+    pub saved: Vec<BusId>,
+    /// The sims that did not answer within the takeover timeout (stopped or stuck).
+    pub silent: Vec<BusId>,
+}
+
+/// Before the login `join`: each of `sims` ends a session of the character on another connection
+/// (its client gets the kick of a takeover), saves it, and answers once no save of the character
+/// waits there ([`Release`]). The sims answer side by side; one that does not answer within the
+/// takeover timeout is passed, so a stopped sim never holds a login: what it had not saved is
+/// lost, and a stuck sim's late save loses to the newer saves of the new session (each save
+/// keeps the newer state). Inferred: retail's way is Unknown; this keeps the character in one
+/// place and its newest save under the new login.
+pub async fn release_old_session(context: &JoinContext, sims: &[BusId], join: &Join) -> Released {
+    let release = Release {
+        character: join.character,
+        connection: join.connection.clone(),
+    };
+    let mut asks = JoinSet::new();
+    for sim in sims {
+        let (bus, release, sim) = (context.bus.clone(), release.clone(), sim.clone());
+        let (subject, timeout) = (
+            subject::sim_release(context.world_id, &sim),
+            context.takeover_timeout,
+        );
+        asks.spawn(async move {
+            let answer = bus
+                .request::<Release, ReleaseReply>(subject, &release, timeout)
+                .await;
+            (sim, answer)
+        });
+    }
+    let mut released = Released::default();
+    while let Some(asked) = asks.join_next().await {
+        let Ok((sim, answer)) = asked else {
+            continue;
+        };
+        match answer {
+            Ok(ReleaseReply::Saved) => released.saved.push(sim),
+            Ok(ReleaseReply::NotHere) => {}
+            Err(error) => {
+                tracing::warn!(%sim, %error, character = %join.character, "the sim did not end the old session in time; the login goes on");
+                released.silent.push(sim);
+            }
+        }
+    }
+    released
+}
+
+/// Places `join`: a new player to the tutorial sim `tutorial` (when one is live) at the tutorial
 /// start, a player with an instance stay back into its open instance (`instances`) or to its
-/// return spot, every other player to the owner of its cell in `assignment`. Returns the sim,
-/// the entity number (a new one, or the resumed one) and whether the account is a game master.
+/// return spot, every other player to the owner of its cell in `assignment`. Returns the sim and
+/// the admit for it, with the entity number (a new one, or the resumed one).
 ///
 /// # Errors
 ///
 /// Returns the [`JoinRefusal`] of the first step that fails.
-pub async fn route_join(
+pub async fn place_join(
     context: &JoinContext,
     assignment: &Assignment,
     instances: &InstanceTable,
     tutorial: Option<&SimSlot>,
     join: &Join,
-) -> Result<(SimSlot, u64, bool), JoinRefusal> {
+) -> Result<(SimSlot, Admit), JoinRefusal> {
     let database = |error: nw_db::DbError| JoinRefusal::Database(error.to_string());
     let character = character_by_id(&context.db, join.character)
         .await
@@ -335,17 +395,31 @@ pub async fn route_join(
         balances: standing.balances,
         holds: standing.holds,
     };
+    Ok((sim, admit))
+}
+
+/// Asks `sim` to take the player of `admit`. Returns the sim, the entity number and whether the
+/// account is a game master.
+///
+/// # Errors
+///
+/// Returns [`JoinRefusal::SimSilent`] or [`JoinRefusal::SimRefused`].
+pub async fn admit_join(
+    context: &JoinContext,
+    sim: SimSlot,
+    admit: &Admit,
+) -> Result<(SimSlot, u64, bool), JoinRefusal> {
     let reply = context
         .bus
         .request::<Admit, AdmitReply>(
             subject::sim_admit(context.world_id, &sim.id),
-            &admit,
+            admit,
             context.admit_timeout,
         )
         .await
         .map_err(|error| JoinRefusal::SimSilent(error.to_string()))?;
     match reply {
-        AdmitReply::Admitted => Ok((sim, entity, game_master)),
+        AdmitReply::Admitted => Ok((sim, admit.entity, admit.game_master)),
         AdmitReply::Refused { reason } => Err(JoinRefusal::SimRefused(reason)),
     }
 }

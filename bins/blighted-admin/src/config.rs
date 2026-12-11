@@ -56,6 +56,10 @@ pub struct StaffConfig {
     pub world_database: DatabaseConfig,
     /// Name of the variable that holds the world database password.
     pub world_database_password_env: String,
+    /// This machine's contact key file, the one of `[auth] contact_key_file` of `edge-http`
+    /// (made by `edge-http make-contact-key`, mode 600): it opens the sealed emails and
+    /// addresses and keys the login bans.
+    pub contact_key_file: PathBuf,
 }
 
 /// The access part of the configuration (admin studio spec sections 4 and 9).
@@ -691,7 +695,7 @@ mod tests {
     }
 
     /// The `[staff]` section of the tests.
-    const STAFF: &str = "\n[staff]\nworld_database_password_env = \"NW_SECRET_WORLD_DATABASE_PASSWORD\"\nworld_database = { url = \"postgres://nw@127.0.0.1:5432/nw_world\", max_connections = 2 }\n";
+    const STAFF: &str = "\n[staff]\nworld_database_password_env = \"NW_SECRET_WORLD_DATABASE_PASSWORD\"\ncontact_key_file = \"local-data/secrets/contact.key\"\nworld_database = { url = \"postgres://nw@127.0.0.1:5432/nw_world\", max_connections = 2 }\n";
     /// A local-mode `[access]` with the global database of the tests.
     const LOCAL_ACCESS_WITH_DATABASE: &str = "mode = \"local\"\nglobal_database_password_env = \"NW_SECRET_GLOBAL_DATABASE_PASSWORD\"\nglobal_database = { url = \"postgres://nw@127.0.0.1:5432/nw_global\", max_connections = 2 }\n";
 
@@ -707,9 +711,22 @@ mod tests {
             committed().replace("mode = \"local\"\n", LOCAL_ACCESS_WITH_DATABASE)
         );
         let config = load_text(&with).expect("staff config");
+        let staff = config.staff.expect("staff");
         assert_eq!(
-            config.staff.expect("staff").world_database_password_env,
+            staff.world_database_password_env,
             "NW_SECRET_WORLD_DATABASE_PASSWORD"
+        );
+        assert_eq!(
+            staff.contact_key_file,
+            PathBuf::from("local-data/secrets/contact.key")
+        );
+        let no_key = with.replace(
+            "contact_key_file = \"local-data/secrets/contact.key\"\n",
+            "",
+        );
+        assert!(
+            load_text(&no_key).is_err(),
+            "the contact key file is needed"
         );
     }
 

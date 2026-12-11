@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::time::{Duration, Instant};
 
-use nw_protocol::launcher_api::{AuthMode, DiscordPollReply, LauncherInfo, PasswordCredentials};
+use nw_protocol::launcher_api::{
+    AuthMode, DiscordPollReply, LauncherInfo, PasswordCredentials, TOTP_OFF_CODE, TotpSetup,
+    TotpStatus,
+};
 use serde::Serialize;
 
 use crate::api::{ApiError, LauncherApi, discord_login_page};
@@ -23,7 +26,7 @@ use crate::game::{checked_windows_launch, start_game_windows};
 #[cfg(not(windows))]
 use crate::mirror::{NETWORK_DIR, write_network_files};
 use crate::options::{DEFAULT_PREFIX_DIR, LaunchOptions, ProtonSwitch};
-use crate::patch_client::apply_shadow_patch;
+use crate::patch_client::ensure_patched;
 use crate::server::api_base_url;
 use crate::settings::{Settings, ThemeChoice, same_server};
 use crate::steam::{self, Found};
@@ -35,6 +38,8 @@ pub const DISCORD_POLL_INTERVAL: Duration = Duration::from_secs(2);
 pub const DISCORD_POLL_LIMIT: Duration = Duration::from_secs(300);
 /// Error code of an expired launcher session.
 const NO_SESSION_CODE: &str = "no_session";
+/// Error code of a Discord login attempt the server no longer knows.
+const UNKNOWN_LOGIN_CODE: &str = "unknown_login";
 /// Whether the Proton options apply: the game runs under Proton on every system but Windows.
 const USES_PROTON: bool = cfg!(not(windows));
 /// The launcher version, shown at the bottom of the page.
@@ -143,6 +148,16 @@ pub enum Event {
     LoggedOut,
     /// The server no longer knows the launcher token.
     SessionExpired,
+    /// The Discord login of this attempt id finished and waits for the authenticator code.
+    CodeNeeded(String),
+    /// The server no longer knows the Discord login attempt (it timed out); log in again.
+    DiscordAttemptEnded(String),
+    /// The authenticator state of the account; `None` when the server has authenticators off.
+    Authenticator(Option<TotpStatus>),
+    /// A new authenticator secret to put into the app.
+    AuthenticatorSetup(TotpSetup),
+    /// The authenticator is on; the recovery codes to save, shown once.
+    RecoveryCodes(Vec<String>),
     /// The call failed, with the text to show.
     Failed(String),
 }
@@ -178,7 +193,7 @@ fn windows_play_job(
             Ok(launch) => launch,
             Err(error) => return Event::Failed(error.to_string()),
         };
-        if let Err(error) = apply_shadow_patch(&launch.exe) {
+        if let Err(error) = ensure_patched(&launch.exe) {
             return Event::Failed(error.to_string());
         }
         let environment = match options.environment(false) {
@@ -219,7 +234,7 @@ fn linux_play_job(
             Ok(launch) => launch,
             Err(error) => return Event::Failed(error.to_string()),
         };
-        if let Err(error) = apply_shadow_patch(&launch.exe) {
+        if let Err(error) = ensure_patched(&launch.exe) {
             return Event::Failed(error.to_string());
         }
         let environment = match options.environment(true) {
@@ -254,10 +269,38 @@ fn wait_for_discord(api: &LauncherApi, state: &str) -> Event {
         match api.discord_poll(state) {
             Ok(DiscordPollReply::Ready(session)) => return Event::LoggedIn(session.launcher_token),
             Ok(DiscordPollReply::Pending) => std::thread::sleep(DISCORD_POLL_INTERVAL),
+            Ok(DiscordPollReply::CodeNeeded) => return Event::CodeNeeded(state.to_owned()),
             Err(error) => return failure(&error),
         }
     }
     Event::Failed("Discord login timed out".to_owned())
+}
+
+/// The event of a failed authenticator call: the switch of the server is off, the session
+/// expired, or the server's text.
+fn authenticator_failure(error: &ApiError) -> Event {
+    match error {
+        ApiError::Server { code, .. } if code == TOTP_OFF_CODE => Event::Authenticator(None),
+        other => failure(other),
+    }
+}
+
+/// The authenticator part of the page, for the logged-in account.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthenticatorView {
+    /// The server has authenticator logins on.
+    pub available: bool,
+    /// Logins of the account need an authenticator code.
+    pub active: bool,
+    /// Recovery codes that were not used.
+    pub recovery_codes_left: u32,
+    /// The secret of a setup that waits for its first code, as base32.
+    pub setup_secret: Option<String>,
+    /// The `otpauth://` link of that secret.
+    pub setup_link: Option<String>,
+    /// The recovery codes of a setup that just ended; shown once, gone at the next read.
+    pub recovery_codes: Vec<String>,
 }
 
 fn folder_of(path: &Path) -> PathBuf {
@@ -350,6 +393,10 @@ pub struct View {
     pub allow_registration: bool,
     /// Whether the selected server has a launcher token.
     pub logged_in: bool,
+    /// A Discord login waits for the authenticator code.
+    pub code_needed: bool,
+    /// The authenticator of the logged-in account, once read.
+    pub authenticator: Option<AuthenticatorView>,
     /// The launch options.
     pub options: LaunchOptions,
     /// The path options in page order, with their states.
@@ -389,6 +436,10 @@ pub struct Session {
     game_running: bool,
     /// A launcher update downloads and installs; the launcher restarts after it.
     updating: bool,
+    /// The Discord login attempt that waits for the authenticator code.
+    discord_code_state: Option<String>,
+    /// The authenticator of the logged-in account, once read.
+    authenticator: Option<AuthenticatorView>,
 }
 
 impl Session {
@@ -409,6 +460,8 @@ impl Session {
             proxy: None,
             game_running: false,
             updating: false,
+            discord_code_state: None,
+            authenticator: None,
         }
     }
 
@@ -469,6 +522,8 @@ impl Session {
             }
         };
         self.connection = None;
+        self.discord_code_state = None;
+        self.authenticator = None;
         let server = self.server_input.clone();
         let status = Status::new(Tone::Busy, "connecting", format!("Connecting to {base}."));
         Some(self.begin(status, move || {
@@ -479,13 +534,25 @@ impl Session {
         }))
     }
 
-    /// Logs in, or makes the account first when `register` is set.
-    pub fn log_in(&mut self, username: String, password: String, register: bool) -> Option<Job> {
+    /// Logs in, or makes the account first when `register` is set. `code` is the
+    /// authenticator code (or a recovery code) of an account that has one; empty for none.
+    pub fn log_in(
+        &mut self,
+        username: String,
+        password: String,
+        code: &str,
+        register: bool,
+    ) -> Option<Job> {
         if self.busy {
             return None;
         }
         let (api, _) = self.connection.clone()?;
-        let credentials = PasswordCredentials { username, password };
+        let code = code.trim();
+        let credentials = PasswordCredentials {
+            username,
+            password,
+            totp_code: (!code.is_empty()).then(|| code.to_owned()),
+        };
         let detail = if register {
             "Making the account."
         } else {
@@ -511,6 +578,7 @@ impl Session {
             return None;
         }
         let (api, _) = self.connection.clone()?;
+        self.discord_code_state = None;
         let status = Status::new(
             Tone::Busy,
             "logging in",
@@ -530,6 +598,87 @@ impl Session {
             }
             wait_for_discord(&api, &start.state)
         }))
+    }
+
+    /// Ends the Discord login that waits for the authenticator `code` (or a recovery code).
+    pub fn discord_code(&mut self, code: &str) -> Option<Job> {
+        if self.busy {
+            return None;
+        }
+        let (api, _) = self.connection.clone()?;
+        let state = self.discord_code_state.clone()?;
+        let code = code.trim().to_owned();
+        let status = Status::new(Tone::Busy, "logging in", "Checking the code.");
+        Some(
+            self.begin(status, move || match api.discord_code(&state, &code) {
+                Ok(session) => Event::LoggedIn(session.launcher_token),
+                Err(ApiError::Server { code, .. }) if code == UNKNOWN_LOGIN_CODE => {
+                    Event::DiscordAttemptEnded(state)
+                }
+                Err(error) => failure(&error),
+            }),
+        )
+    }
+
+    /// Reads the authenticator state of the logged-in account; it also hides recovery codes
+    /// shown before.
+    pub fn authenticator_status(&mut self) -> Option<Job> {
+        self.authenticator_job("Reading the authenticator.", |api, token| {
+            match api.totp_status(&token) {
+                Ok(status) => Event::Authenticator(Some(status)),
+                Err(error) => authenticator_failure(&error),
+            }
+        })
+    }
+
+    /// Asks for a new authenticator secret, for the app.
+    pub fn authenticator_begin(&mut self) -> Option<Job> {
+        self.authenticator_job("Making an authenticator secret.", |api, token| {
+            match api.totp_begin(&token) {
+                Ok(setup) => Event::AuthenticatorSetup(setup),
+                Err(error) => authenticator_failure(&error),
+            }
+        })
+    }
+
+    /// Turns the authenticator on with the first `code` of the app.
+    pub fn authenticator_confirm(&mut self, code: &str) -> Option<Job> {
+        let code = code.trim().to_owned();
+        self.authenticator_job("Checking the code.", move |api, token| {
+            match api.totp_confirm(&token, &code) {
+                Ok(codes) => Event::RecoveryCodes(codes.codes),
+                Err(error) => authenticator_failure(&error),
+            }
+        })
+    }
+
+    /// Turns the authenticator off with a `code` of the app or a recovery code.
+    pub fn authenticator_off(&mut self, code: &str) -> Option<Job> {
+        let code = code.trim().to_owned();
+        self.authenticator_job(
+            "Turning the authenticator off.",
+            move |api, token| match api
+                .totp_off(&token, &code)
+                .and_then(|()| api.totp_status(&token))
+            {
+                Ok(status) => Event::Authenticator(Some(status)),
+                Err(error) => authenticator_failure(&error),
+            },
+        )
+    }
+
+    /// A job of the authenticator calls, with the API and the token of the logged-in account.
+    fn authenticator_job(
+        &mut self,
+        detail: &'static str,
+        call: impl FnOnce(LauncherApi, String) -> Event + Send + 'static,
+    ) -> Option<Job> {
+        if self.busy {
+            return None;
+        }
+        let (api, _, token) = self.logged_in_connection()?;
+        let status = Status::new(Tone::Busy, "authenticator", detail);
+        Some(self.begin(status, move || call(api, token)))
     }
 
     /// Starts the loopback proxy, then returns the job that checks the launch, gets a game
@@ -601,6 +750,8 @@ impl Session {
         };
         self.settings.remove(&server);
         self.connection = None;
+        self.discord_code_state = None;
+        self.authenticator = None;
         self.server_input.clear();
         self.status = Status::not_connected();
         self.save();
@@ -646,8 +797,69 @@ impl Session {
             Event::LoggedIn(token) => {
                 self.status =
                     Status::new(Tone::Ready, "logged in", "Press Play to start the game.");
+                self.discord_code_state = None;
+                self.authenticator = None;
                 self.settings.set_token(Some(token));
                 self.save();
+                None
+            }
+            Event::CodeNeeded(state) => {
+                self.status = Status::new(
+                    Tone::Idle,
+                    "code needed",
+                    "Type the code of your authenticator app, or a recovery code.",
+                );
+                self.discord_code_state = Some(state);
+                None
+            }
+            Event::DiscordAttemptEnded(state) => {
+                if self.discord_code_state.as_deref() == Some(state.as_str()) {
+                    self.discord_code_state = None;
+                }
+                self.status = Status::error("The login timed out. Log in with Discord again.");
+                None
+            }
+            Event::Authenticator(status) => {
+                self.status =
+                    Status::new(Tone::Ready, "logged in", "Press Play to start the game.");
+                self.authenticator =
+                    Some(status.map_or_else(AuthenticatorView::default, |status| {
+                        AuthenticatorView {
+                            available: true,
+                            active: status.active,
+                            recovery_codes_left: status.recovery_codes_left,
+                            ..AuthenticatorView::default()
+                        }
+                    }));
+                None
+            }
+            Event::AuthenticatorSetup(setup) => {
+                self.status = Status::new(
+                    Tone::Idle,
+                    "authenticator",
+                    "Put the secret into your authenticator app, then type its code.",
+                );
+                self.authenticator = Some(AuthenticatorView {
+                    available: true,
+                    setup_secret: Some(setup.secret),
+                    setup_link: Some(setup.otpauth_uri),
+                    ..AuthenticatorView::default()
+                });
+                None
+            }
+            Event::RecoveryCodes(codes) => {
+                self.status = Status::new(
+                    Tone::Ready,
+                    "authenticator on",
+                    "Save the recovery codes now: the launcher shows them once.",
+                );
+                self.authenticator = Some(AuthenticatorView {
+                    available: true,
+                    active: true,
+                    recovery_codes_left: u32::try_from(codes.len()).unwrap_or(u32::MAX),
+                    recovery_codes: codes,
+                    ..AuthenticatorView::default()
+                });
                 None
             }
             Event::GameStarted(child) => {
@@ -657,6 +869,7 @@ impl Session {
             }
             Event::LoggedOut => {
                 self.status = Status::new(Tone::Idle, "logged out", "Log in to play.");
+                self.authenticator = None;
                 self.settings.set_token(None);
                 self.save();
                 None
@@ -667,6 +880,7 @@ impl Session {
                     "login expired",
                     "Your login expired. Log in again.",
                 );
+                self.authenticator = None;
                 self.settings.set_token(None);
                 self.save();
                 None
@@ -807,6 +1021,11 @@ impl Session {
             auth_mode: info.map(|info| info.auth_mode),
             allow_registration: info.is_some_and(|info| info.allow_registration),
             logged_in: self.settings.token().is_some(),
+            code_needed: self.discord_code_state.is_some(),
+            authenticator: self
+                .authenticator
+                .clone()
+                .filter(|_| self.settings.token().is_some()),
             options: self.settings.options.clone(),
             paths: self.path_views(),
             proton_builds: self
@@ -1012,9 +1231,86 @@ mod tests {
         assert!(session.play().is_none() && session.log_out().is_none());
         assert!(
             session
-                .log_in("a".to_owned(), "b".to_owned(), false)
+                .log_in("a".to_owned(), "b".to_owned(), "", false)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn a_discord_login_that_needs_a_code_waits_for_it() {
+        let (_dir, mut session) = session();
+        assert!(session.discord_code("123456").is_none(), "no login waits");
+        session.apply(Event::Connected("example.org".to_owned(), api(), info()));
+        session.apply(Event::CodeNeeded("attempt".to_owned()));
+        assert_eq!(session.status().word, "code needed");
+        assert!(session.view().code_needed);
+        assert!(session.discord_code("123456").is_some());
+        session.apply(Event::Failed("wrong code".to_owned()));
+        assert!(
+            session.view().code_needed,
+            "a wrong code can be typed again"
+        );
+        session.apply(Event::DiscordAttemptEnded("attempt".to_owned()));
+        assert!(!session.view().code_needed);
+        session.apply(Event::CodeNeeded("attempt".to_owned()));
+        session.apply(Event::LoggedIn("token".to_owned()));
+        assert!(!session.view().code_needed && session.view().logged_in);
+    }
+
+    #[test]
+    fn the_authenticator_setup_shows_the_recovery_codes_once() {
+        let (_dir, mut session) = session();
+        assert!(
+            session.authenticator_status().is_none(),
+            "the authenticator needs a login"
+        );
+        session.apply(Event::Connected("example.org".to_owned(), api(), info()));
+        session.apply(Event::LoggedIn("token".to_owned()));
+        assert_eq!(session.view().authenticator, None, "not read yet");
+        assert!(session.authenticator_status().is_some());
+        session.apply(Event::Authenticator(None));
+        assert_eq!(
+            session.view().authenticator,
+            Some(AuthenticatorView::default()),
+            "the server has authenticators off"
+        );
+        session.apply(Event::AuthenticatorSetup(TotpSetup {
+            secret: "JBSWY3DPEHPK3PXP".to_owned(),
+            otpauth_uri: "otpauth://totp/x".to_owned(),
+        }));
+        let shown = session.view().authenticator.expect("shown");
+        assert_eq!(shown.setup_secret.as_deref(), Some("JBSWY3DPEHPK3PXP"));
+        assert!(!shown.active);
+        let codes = vec!["AAAA-BBBB-CCCC-DDDD".to_owned(); 2];
+        session.apply(Event::RecoveryCodes(codes.clone()));
+        let shown = session.view().authenticator.expect("shown");
+        assert_eq!(
+            (
+                shown.active,
+                shown.recovery_codes_left,
+                &shown.recovery_codes
+            ),
+            (true, 2, &codes)
+        );
+        assert_eq!(
+            shown.setup_secret, None,
+            "the secret is gone after the setup"
+        );
+        session.apply(Event::Authenticator(Some(TotpStatus {
+            active: true,
+            recovery_codes_left: 2,
+        })));
+        assert!(
+            session
+                .view()
+                .authenticator
+                .expect("shown")
+                .recovery_codes
+                .is_empty(),
+            "the codes are shown once"
+        );
+        session.apply(Event::LoggedOut);
+        assert_eq!(session.view().authenticator, None);
     }
 
     #[test]
@@ -1027,6 +1323,7 @@ mod tests {
             "settingsFile",
             "serverInput",
             "protonSwitches",
+            "codeNeeded",
         ] {
             assert!(json.get(key).is_some(), "{key}");
         }

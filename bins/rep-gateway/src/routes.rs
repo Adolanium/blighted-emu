@@ -271,6 +271,7 @@ mod tests {
                 })
                 .collect(),
             owners: Vec::new(),
+            maintenance_left_ms: None,
         }
     }
 

@@ -220,6 +220,11 @@ impl Peer {
         self.phase == Phase::Registered
     }
 
+    /// Whether the ticket is being checked: the world may still be placing the character.
+    pub fn is_checking(&self) -> bool {
+        self.phase == Phase::Checking
+    }
+
     /// Whether DTLS is done (the handshake no longer counts against the handshake limit).
     pub fn is_established(&self) -> bool {
         self.dtls.is_established()

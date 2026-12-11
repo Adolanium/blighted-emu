@@ -20,10 +20,12 @@ use nw_content::layout::{ContentLayout, STORE, content_dir};
 use nw_db::{
     AuditEntry, DbError, GLOBAL_MIGRATOR, WORLD_MIGRATOR, account_by_discord,
     account_by_login_name, characters_for_account, check_schema, delete_account_from_global,
-    delete_account_from_world, insert_audit, link_discord_login, password_login, set_banned,
+    delete_account_from_world, insert_audit, link_discord_login, migrate_global, password_login,
+    set_banned,
 };
 use nw_login::cms::{CmsError, CmsObjects};
 use nw_login::config::{EdgeConfig, EdgeConfigError, load_edge_config};
+use nw_login::contact_keys::{ContactKeyError, ContactKeys, write_new_key_file};
 use nw_login::discord::{DiscordError, DiscordHttp, is_discord_id};
 use nw_login::game::GameState;
 use nw_login::host::{ServiceRouters, edge_router};
@@ -61,6 +63,12 @@ pub enum RunError {
     /// A secret is missing or not valid.
     #[error(transparent)]
     Secret(#[from] SecretError),
+    /// The contact key file cannot be made or read.
+    #[error(transparent)]
+    ContactKey(#[from] ContactKeyError),
+    /// The folder of a new contact key file cannot be made.
+    #[error("folder {0} cannot be made")]
+    KeyFolder(String, #[source] std::io::Error),
     /// Logging could not start.
     #[error(transparent)]
     Logging(#[from] LoggingError),
@@ -154,10 +162,12 @@ fn runtime() -> Result<tokio::runtime::Runtime, RunError> {
 }
 
 /// Creates missing databases, then applies the migrations of the global and every world
-/// database.
+/// database. The plain Discord emails of an older global database are sealed with the contact
+/// key on the way ([`migrate_global`]).
 pub fn migrate(config_path: &Path) -> Result<(), RunError> {
     let config = load_edge_config(config_path)?;
     let passwords = load_database_passwords(&config, env_lookup)?;
+    let keys = ContactKeys::load(&config.auth.contact_key_file)?;
     let _log_flush = init_logging(&config.log_filter)?;
     runtime()?.block_on(async {
         ensure_database(&config.global_database, &passwords.global).await?;
@@ -167,7 +177,10 @@ pub fn migrate(config_path: &Path) -> Result<(), RunError> {
         let (global, worlds) = connect_all(&config, &passwords)
             .await
             .map_err(RunError::Database)?;
-        GLOBAL_MIGRATOR.run(&global).await.map_err(DbError::from)?;
+        let sealed = migrate_global(&global, |email| Ok(keys.email(email)?)).await?;
+        if sealed > 0 {
+            tracing::info!(sealed, "plain emails sealed");
+        }
         for world in &worlds {
             WORLD_MIGRATOR.run(world).await.map_err(DbError::from)?;
         }
@@ -305,6 +318,23 @@ fn check_discord_user_id(discord_user_id: &str) -> Result<(), RunError> {
     }
 }
 
+/// Makes the contact key file of `[auth] contact_key_file` (`make-contact-key`): 32 random
+/// bytes as hex, mode 600. Never replaces a file and never prints the key.
+pub fn make_contact_key(config_path: &Path) -> Result<(), RunError> {
+    let config = load_edge_config(config_path)?;
+    let path = &config.auth.contact_key_file;
+    if let Some(folder) = path
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(folder)
+            .map_err(|error| RunError::KeyFolder(folder.display().to_string(), error))?;
+    }
+    write_new_key_file(path)?;
+    println!("contact key file written: {}", path.display());
+    Ok(())
+}
+
 /// Makes the self-signed certificate of the `[aws_mirror]` hosts (`aws-mirror-certificate`).
 pub fn make_mirror_certificate(config_path: &Path) -> Result<(), RunError> {
     let config = load_edge_config(config_path)?;
@@ -316,12 +346,17 @@ pub fn make_mirror_certificate(config_path: &Path) -> Result<(), RunError> {
 pub fn serve(config_path: &Path) -> Result<(), RunError> {
     let config = load_edge_config(config_path)?;
     let secrets = load_secrets(&config, env_lookup)?;
+    let contact_keys = ContactKeys::load(&config.auth.contact_key_file)?;
     let _log_flush = init_logging(&config.log_filter)?;
     install_crypto_provider();
-    runtime()?.block_on(serve_async(config, secrets))
+    runtime()?.block_on(serve_async(config, secrets, contact_keys))
 }
 
-async fn serve_async(config: EdgeConfig, secrets: Secrets) -> Result<(), RunError> {
+async fn serve_async(
+    config: EdgeConfig,
+    secrets: Secrets,
+    contact_keys: ContactKeys,
+) -> Result<(), RunError> {
     let remote_config = RemoteConfigSets::load(&config)?;
     let cms = CmsObjects::load(&config)?;
     if let Some(website) = &config.website {
@@ -372,6 +407,7 @@ async fn serve_async(config: EdgeConfig, secrets: Secrets) -> Result<(), RunErro
         discord,
         hasher: PasswordHasher::new(config.auth.argon2_parallel)?,
         aws_mirror_certificate_pem,
+        contact_keys: contact_keys.clone(),
     };
     let services = ServiceRouters::on_postgres(
         &global,
@@ -389,6 +425,7 @@ async fn serve_async(config: EdgeConfig, secrets: Secrets) -> Result<(), RunErro
         limits: valkey.clone(),
         queue: valkey,
         signing_key: secrets.signing_key,
+        contact_keys,
     };
     let app = with_limits(
         edge_router(launcher, game, services),

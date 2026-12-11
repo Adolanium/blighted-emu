@@ -172,16 +172,53 @@ pub fn remove_server(app: AppHandle, state: State<'_, AppState>) {
     send_view(&app);
 }
 
-/// Logs in with a username and password, or makes the account first.
+/// Logs in with a username, a password and the authenticator code (empty for none), or makes
+/// the account first.
 #[tauri::command]
 pub fn log_in(
     app: AppHandle,
     state: State<'_, AppState>,
     username: String,
     password: String,
+    code: String,
     register: bool,
 ) {
-    let job = lock(&state.session).log_in(username, password, register);
+    let job = lock(&state.session).log_in(username, password, &code, register);
+    run_job(&app, job);
+}
+
+/// Ends a Discord login that waits for the authenticator code.
+#[tauri::command]
+pub fn discord_code(app: AppHandle, state: State<'_, AppState>, code: String) {
+    let job = lock(&state.session).discord_code(&code);
+    run_job(&app, job);
+}
+
+/// Reads the authenticator of the logged-in account.
+#[tauri::command]
+pub fn authenticator_status(app: AppHandle, state: State<'_, AppState>) {
+    let job = lock(&state.session).authenticator_status();
+    run_job(&app, job);
+}
+
+/// Makes a new authenticator secret.
+#[tauri::command]
+pub fn authenticator_begin(app: AppHandle, state: State<'_, AppState>) {
+    let job = lock(&state.session).authenticator_begin();
+    run_job(&app, job);
+}
+
+/// Turns the authenticator on with the first code of the app.
+#[tauri::command]
+pub fn authenticator_confirm(app: AppHandle, state: State<'_, AppState>, code: String) {
+    let job = lock(&state.session).authenticator_confirm(&code);
+    run_job(&app, job);
+}
+
+/// Turns the authenticator off with a code of the app or a recovery code.
+#[tauri::command]
+pub fn authenticator_off(app: AppHandle, state: State<'_, AppState>, code: String) {
+    let job = lock(&state.session).authenticator_off(&code);
     run_job(&app, job);
 }
 

@@ -70,6 +70,11 @@ pub const SET_MASTERY_RANK_ROUTE: &str = "/api/gm/set-mastery-rank";
 pub const SET_COINS_ROUTE: &str = "/api/gm/set-coins";
 /// `GET`: the weapon mastery ids, the top level and the top rank, for the page.
 pub const PROGRESSION_ROUTE: &str = "/api/gm/progression";
+/// `POST`: the maintenance notice to the director: a countdown with no new login, then each
+/// player is saved and its connection ends as at a stop of the servers.
+pub const MAINTENANCE_ROUTE: &str = "/api/gm/maintenance";
+/// `POST`: stops the maintenance countdown; logins open again.
+pub const MAINTENANCE_CANCEL_ROUTE: &str = "/api/gm/maintenance-cancel";
 
 /// Lowest rank of a kick: the moderator role.
 pub const KICK_RANK: AdminRank = crate::staff::MODERATOR;
@@ -80,6 +85,8 @@ pub const RANKS_RANK: AdminRank = crate::staff::ADMIN;
 /// Audit rows a page gets by default, and at most.
 const AUDIT_DEFAULT_ROWS: i64 = 100;
 const AUDIT_MAX_ROWS: i64 = 1000;
+/// Seconds per minute, for the countdown of a maintenance.
+const SECONDS_PER_MINUTE: u64 = 60;
 
 /// The GM routes.
 pub fn gm_routes() -> Router<AppState> {
@@ -107,6 +114,8 @@ pub fn gm_routes() -> Router<AppState> {
         .route(SET_MASTERY_RANK_ROUTE, post(set_mastery_rank))
         .route(SET_COINS_ROUTE, post(set_coins))
         .route(PROGRESSION_ROUTE, get(progression))
+        .route(MAINTENANCE_ROUTE, post(maintenance))
+        .route(MAINTENANCE_CANCEL_ROUTE, post(cancel_maintenance))
 }
 
 /// A player to move to a point.
@@ -129,6 +138,13 @@ pub struct TeleportToPlayerRequest {
     pub entity: u64,
     /// The player to move it to.
     pub to_entity: u64,
+}
+
+/// A maintenance countdown.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct MaintenanceRequest {
+    /// Minutes from now to the close; 0 closes at once.
+    pub minutes: u32,
 }
 
 /// A command on one player.
@@ -368,12 +384,25 @@ impl Gm<'_> {
         sim: &BusId,
         action: AdminAction,
     ) -> Result<AdminReply, SendError> {
-        let command = AdminCommand {
+        commands.send(sim, &self.command(action)).await
+    }
+
+    /// Sends `action` to the director as the actor's command and waits for the answer.
+    pub(crate) async fn send_to_director(
+        &self,
+        commands: &Commands,
+        action: AdminAction,
+    ) -> Result<AdminReply, SendError> {
+        commands.send_to_director(&self.command(action)).await
+    }
+
+    /// `action` as the actor's command, with a new request id.
+    fn command(&self, action: AdminAction) -> AdminCommand {
+        AdminCommand {
             request: Uuid::new_v4(),
             actor: self.actor.account,
             action,
-        };
-        commands.send(sim, &command).await
+        }
     }
 }
 
@@ -1069,6 +1098,74 @@ pub(crate) async fn kick_account(
     }
 }
 
+/// Sends the maintenance notice of `request` to the director.
+async fn maintenance(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Json(request): Json<MaintenanceRequest>,
+) -> Response {
+    let gm = gm(
+        &state,
+        &actor,
+        "maintenance",
+        format!("the world, in {} minutes", request.minutes),
+        request,
+    );
+    if let Some(refused) = gm.refused(GM_RANK).await {
+        return refused;
+    }
+    let action = AdminAction::StartMaintenance {
+        countdown_s: u64::from(request.minutes) * SECONDS_PER_MINUTE,
+    };
+    let (status, result) = director_answer(&state, &gm, action, "countdown started").await;
+    gm.audit(&result).await;
+    (status, result).into_response()
+}
+
+/// Stops the maintenance countdown at the director.
+async fn cancel_maintenance(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+) -> Response {
+    let gm = gm(
+        &state,
+        &actor,
+        "maintenance_cancel",
+        "the world".to_owned(),
+        Value::Null,
+    );
+    if let Some(refused) = gm.refused(GM_RANK).await {
+        return refused;
+    }
+    let (status, result) = director_answer(
+        &state,
+        &gm,
+        AdminAction::CancelMaintenance,
+        "countdown cancelled",
+    )
+    .await;
+    gm.audit(&result).await;
+    (status, result).into_response()
+}
+
+/// Sends maintenance `action` of `gm` to the director: `done` when it carried it out, `404` when
+/// no countdown ran or there is no bus, else the director's answer.
+async fn director_answer(
+    state: &AppState,
+    gm: &Gm<'_>,
+    action: AdminAction,
+    done: &str,
+) -> (StatusCode, String) {
+    let Some(commands) = &state.commands else {
+        return (StatusCode::NOT_FOUND, "no link to the director".to_owned());
+    };
+    match gm.send_to_director(commands, action).await {
+        Ok(AdminReply::Done) => (StatusCode::OK, done.to_owned()),
+        Ok(AdminReply::NotMine) => (StatusCode::NOT_FOUND, "no countdown ran".to_owned()),
+        other => answer(other),
+    }
+}
+
 async fn ranks(State(state): State<AppState>, Extension(actor): Extension<Actor>) -> Response {
     if actor.rank < RANKS_RANK {
         return StatusCode::FORBIDDEN.into_response();
@@ -1151,7 +1248,7 @@ pub(crate) mod tests {
     use crate::access::store::{LoginRecord, Store};
     use crate::access::{Access, AccessMode};
     use crate::captures::Captures;
-    use crate::gm::fake::{FakeSims, commands};
+    use crate::gm::fake::{FakeSims, Target, commands};
     use crate::guard::{ADMIN_HEADER, ADMIN_HEADER_VALUE, AdminOrigin};
     use crate::live::bots::idle_bots;
     use crate::live::{Live, shared};
@@ -1232,6 +1329,7 @@ pub(crate) mod tests {
                         generation: 1,
                     }],
                     owners: vec![Some(0)],
+                    maintenance_left_ms: None,
                 },
                 1,
             );
@@ -1307,15 +1405,23 @@ pub(crate) mod tests {
         fixture.sims.lock().expect("sims").answers.push_back(reply);
     }
 
-    /// The actions sent to the fake sim, in order.
+    /// The actions sent to the fake sim and the fake director, in order.
     pub(crate) fn sent(fixture: &Fixture) -> Vec<AdminAction> {
+        sent_to(fixture)
+            .into_iter()
+            .map(|(_, action)| action)
+            .collect()
+    }
+
+    /// The actions sent, in order, each with where it went.
+    fn sent_to(fixture: &Fixture) -> Vec<(Target, AdminAction)> {
         fixture
             .sims
             .lock()
             .expect("sims")
             .sent
             .iter()
-            .map(|(_, command)| command.action.clone())
+            .map(|(target, command)| (target.clone(), command.action.clone()))
             .collect()
     }
 
@@ -1607,6 +1713,63 @@ pub(crate) mod tests {
         let fixture = fixture();
         let request = post(TELEPORT_ROUTE, &teleport_body(PLAYER + 100));
         assert_eq!(status(&fixture, request).await, StatusCode::NOT_FOUND);
+        assert!(sent(&fixture).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_maintenance_notice_and_its_cancel_go_to_the_director_and_are_audited() {
+        const MINUTES: u32 = 5;
+        const COUNTDOWN_S: u64 = 300;
+        let fixture = fixture();
+        answer_next(&fixture, Some(AdminReply::Done));
+        let notice = post(
+            MAINTENANCE_ROUTE,
+            &serde_json::json!({ "minutes": MINUTES }),
+        );
+        assert_eq!(status(&fixture, notice).await, StatusCode::OK);
+        answer_next(&fixture, Some(AdminReply::NotMine));
+        let none_ran = post(MAINTENANCE_CANCEL_ROUTE, &serde_json::json!({}));
+        assert_eq!(status(&fixture, none_ran).await, StatusCode::NOT_FOUND);
+        answer_next(&fixture, None);
+        let silent = post(MAINTENANCE_CANCEL_ROUTE, &serde_json::json!({}));
+        assert_eq!(status(&fixture, silent).await, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(
+            sent_to(&fixture),
+            [
+                (
+                    Target::Director,
+                    AdminAction::StartMaintenance {
+                        countdown_s: COUNTDOWN_S
+                    }
+                ),
+                (Target::Director, AdminAction::CancelMaintenance),
+                (Target::Director, AdminAction::CancelMaintenance),
+            ]
+        );
+        assert_eq!(
+            results(&fixture),
+            ["countdown started", "no countdown ran", "timeout"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_csr_may_not_start_a_maintenance() {
+        let fixture = fixture();
+        let csr = Actor {
+            account: Some(Uuid::from_u128(9)),
+            username: "csr".to_owned(),
+            rank: AdminRank::Csr,
+        };
+        let refused = gm_routes()
+            .layer(Extension(csr))
+            .with_state(fixture.state.clone())
+            .oneshot(post(
+                MAINTENANCE_ROUTE,
+                &serde_json::json!({ "minutes": 1 }),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
         assert!(sent(&fixture).is_empty());
     }
 }

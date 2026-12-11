@@ -69,6 +69,12 @@ export function masteryRankRequest(entity, mastery, rankText, maxRank) {
     : { request: { entity, mastery: mastery === '' ? null : mastery, rank } };
 }
 
+/** The maintenance request for a minutes text (0 closes at once), or an error text. */
+export function maintenanceRequest(minutesText) {
+  const minutes = wholeNumber(minutesText, 0, MAX_AMOUNT);
+  return minutes === null ? { error: 'The minutes must be a whole number of 0 or more.' } : { request: { minutes } };
+}
+
 /** The set-coins request for a player and a coins text, or an error text. */
 export function coinsRequest(entity, coinsText) {
   const coins = wholeNumber(coinsText, 0, Number.MAX_SAFE_INTEGER);

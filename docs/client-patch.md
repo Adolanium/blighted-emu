@@ -212,10 +212,15 @@ tool finds each site by its variable creation shape (`LEA RDX,[name]` / `LEA RCX
 `CALL` / `MOV R8B,imm8` or `MOV R8D,imm32` / `LEA RDX,[RBP+var]`), with the name's one copy in
 `.rdata` as the anchor, as for the typed chat.
 
-The launcher also applies the fifth change itself before each play, on Windows and on Linux
-(`bins/launcher/src/patch_client.rs`, `apply_shadow_patch`), so a copy that an older tool made
-still has the pop-up off. Keep its signature bytes the same as `SHADOW_ACCOUNT_CHECK` in the
-tool.
+The launcher makes the patched copy itself before each play, on Windows and on Linux
+(`bins/launcher/src/patch_client.rs`, `ensure_patched`), with no Python. It applies the same
+six exe-side changes, and the seventh (AWS proxy) on Windows only, from the official
+`NewWorld.exe` next to the Game option. Before it patches, it checks the official exe's SHA-256
+against build `25810808` and refuses with a clear message when they do not match. It skips the
+rebuild when a marker next to the copy shows the official and patched files are unchanged. Keep
+the signatures and offsets in `patch_client.rs` the same as in `scripts/patch-client.py`. The
+Python tool stays the source of truth for the signatures and still makes the copy by hand; it
+also runs the Lua pop-up patch, which the launcher does not (its Oodle helper is Linux only).
 
 ## Lua pop-up patch
 
@@ -571,7 +576,8 @@ You need a Windows PC with Steam and New World installed, and the project launch
 - `scripts/patch-client.test.sh`: tests the tool on a synthetic exe (`just test-scripts`).
 - `scripts/patch-client-lua.py`: makes, checks and reverts the Lua pop-up patch of the client's
   pak; `scripts/patch-client-lua.test.sh` tests it on a synthetic pak (`just test-scripts`).
-- `bins/launcher/src/patch_client.rs`: the fifth change, applied by the launcher before each play.
+- `bins/launcher/src/patch_client.rs`: makes the patched copy in the launcher before each play
+  (all six exe-side changes, plus the AWS proxy on Windows), with a build-25810808 SHA-256 check.
 - `bins/launcher/src/aws_proxy.rs`: the loopback proxy (Windows, and Linux with a client patched
   with `--aws-proxy`).
 - `bins/launcher/testdata/proxy-tls.crt` and `proxy-tls-key.pem`: the proxy's own

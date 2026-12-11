@@ -26,7 +26,7 @@ use crate::events::EventReceiver;
 use crate::ledger::ClientLedgers;
 use crate::peer::{Peer, PeerError, PeerEvent, PeerSettings};
 use crate::registration::{Admission, Refusal, TicketClaims, check_ticket};
-use crate::workers::{ConnectionCount, first_connection};
+use crate::workers::{AddressCount, ConnectionCount, first_connection};
 use crate::world::{World, WorldEvent};
 
 /// Time between polls of every peer.
@@ -102,6 +102,8 @@ const RECEIVE: &str = "receive";
 const DTLS: &str = "dtls";
 /// Drop reason: the gateway has `max_connections` connections.
 const MAX_CONNECTIONS: &str = "max_connections";
+/// Drop reason: the address has `max_connections_per_ip` connections on this gateway.
+const MAX_CONNECTIONS_PER_IP: &str = "max_connections_per_ip";
 
 /// What the loop needs besides the socket and the world events; each worker has a copy.
 #[derive(Clone)]
@@ -122,6 +124,8 @@ pub struct Gateway<Q, W> {
     pub limits: GatewayLimits,
     /// The open connections of every worker, below the gateway-wide limit.
     pub connections: ConnectionCount,
+    /// The open connections of each address over every worker, below the limit per address.
+    pub addresses: AddressCount,
     /// The world the players join.
     pub world: W,
     /// The client ledgers, when the switch is on.
@@ -271,10 +275,15 @@ impl<Q: QueueStore, W: World> Loop<Q, W> {
             metrics::counter!(METRIC_DROPPED, REASON_LABEL => MAX_CONNECTIONS).increment(1);
             return;
         }
+        if !self.gateway.addresses.try_add(rate_key(address.ip())) {
+            self.gateway.connections.remove();
+            metrics::counter!(METRIC_DROPPED, REASON_LABEL => MAX_CONNECTIONS_PER_IP).increment(1);
+            return;
+        }
         let session = match hello.start(&self.gateway.dtls, mtu) {
             Ok(session) => session,
             Err(error) => {
-                self.gateway.connections.remove();
+                self.give_places_back(address);
                 tracing::debug!(%error, %address, "handshake refused");
                 metrics::counter!(METRIC_DROPPED, REASON_LABEL => DTLS).increment(1);
                 return;
@@ -434,15 +443,24 @@ impl<Q: QueueStore, W: World> Loop<Q, W> {
         self.remove_peer(address);
     }
 
-    /// Removes a peer; the world hears that a registered player left.
+    /// Removes a peer; the world hears that a registered player left, or that the login of a
+    /// peer whose ticket was being checked ends.
     fn remove_peer(&mut self, address: SocketAddr) {
         if let Some(peer) = self.peers.remove(&address) {
-            self.gateway.connections.remove();
+            self.give_places_back(address);
             self.connections.remove(&peer.id());
             if peer.is_registered() {
                 self.gateway.world.left(peer.id());
+            } else if peer.is_checking() {
+                self.gateway.world.join_cancelled(peer.id());
             }
         }
+    }
+
+    /// Gives back the gateway-wide and the per-address place of a connection from `address`.
+    fn give_places_back(&self, address: SocketAddr) {
+        self.gateway.connections.remove();
+        self.gateway.addresses.remove(rate_key(address.ip()));
     }
 
     async fn world_event(&mut self, event: WorldEvent) {
@@ -468,6 +486,12 @@ impl<Q: QueueStore, W: World> Loop<Q, W> {
             }
             WorldEvent::Close { connection } => {
                 self.apply(connection, Peer::close).await;
+            }
+            WorldEvent::Forget { connection } => {
+                if let Some(&address) = self.connections.get(&connection) {
+                    tracing::info!(connection, %address, "connection forgotten with no word");
+                    self.remove_peer(address);
+                }
             }
         }
     }
@@ -611,6 +635,7 @@ pub(crate) mod tests {
         max_connections: 16,
         max_handshakes: 16,
         handshakes_per_ip_per_second: 16,
+        max_connections_per_ip: crate::config::NO_CONNECTION_LIMIT_PER_IP,
         registration_timeout_ms: 10_000,
         silence_timeout_ms: 10_000,
         datagrams_per_connection_per_second: 400,
@@ -668,6 +693,7 @@ pub(crate) mod tests {
                 datagrams_per_second: limits.datagrams_per_connection_per_second,
             },
             connections: ConnectionCount::new(limits.max_connections),
+            addresses: AddressCount::new(limits.max_connections_per_ip),
             limits,
             world,
             client_ledgers,
@@ -856,6 +882,40 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn the_connection_limit_per_address_refuses_new_peers_until_a_place_is_free() {
+        let one = GatewayLimits {
+            max_connections_per_ip: 1,
+            ..LIMITS
+        };
+        let (gateway, token) = start(one).await;
+        let first = tokio::spawn(run_rep(
+            gateway,
+            client(token.clone()),
+            Hold::For(HOLD_FIRST),
+            WAIT,
+        ));
+        tokio::time::sleep(SETTLE).await;
+        let second = run_rep(
+            gateway,
+            client(token.clone()),
+            Hold::For(HOLD),
+            REFUSED_WAIT,
+        )
+        .await
+        .expect("second");
+        assert_eq!(second, RepOutcome::default(), "one connection per address");
+        let first = first.await.expect("join").expect("first");
+        assert_eq!(first.status, Some(REGISTRATION_STATUS_AUTHORIZED));
+        // The first connection is over: its place is free again. The ticket was used, so the
+        // gateway answers with a refusal, which needs a connection.
+        tokio::time::sleep(SETTLE).await;
+        let third = run_rep(gateway, client(token), Hold::For(HOLD), WAIT)
+            .await
+            .expect("third");
+        assert_eq!(third.status, Some(REGISTRATION_STATUS_REFUSED));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn the_handshake_rate_per_address_refuses_new_peers() {
         let one = GatewayLimits {
             handshakes_per_ip_per_second: 1,
@@ -931,6 +991,19 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_that_leaves_while_its_join_waits_cancels_the_login() {
+        let (world, events) = TestWorld::holding();
+        let (gateway, token) = start_with(LIMITS, (world.clone(), events)).await;
+        let outcome = run_rep(gateway, client(token), Hold::For(HOLD), REFUSED_WAIT)
+            .await
+            .expect("run");
+        assert_eq!(outcome.status, None, "no answer while the world places it");
+        let connection = first_join(&world).await;
+        wait_for(|| sent(&world).contains(&Sent::JoinCancelled(connection))).await;
+        assert_eq!(sent(&world), vec![Sent::JoinCancelled(connection)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_world_close_ends_the_connection_and_unknown_connections_are_left() {
         let (world, events) = TestWorld::new(false, Vec::new());
         let (gateway, token) = start_with(LIMITS, (world.clone(), events)).await;
@@ -950,6 +1023,20 @@ pub(crate) mod tests {
             envelopes: vec![login_envelope()],
         });
         wait_for(|| sent(&world).contains(&Sent::Left(UNKNOWN_CONNECTION))).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_world_forget_drops_the_peer_with_no_word_to_the_client() {
+        let (world, events) = TestWorld::new(false, Vec::new());
+        let (gateway, token) = start_with(LIMITS, (world.clone(), events)).await;
+        let run = tokio::spawn(run_rep(gateway, client(token), Hold::For(HOLD_FIRST), WAIT));
+        let connection = first_join(&world).await;
+        tokio::time::sleep(SETTLE).await;
+        world.emit(WorldEvent::Forget { connection });
+        wait_for(|| sent(&world).contains(&Sent::Left(connection))).await;
+        let outcome = run.await.expect("join").expect("run");
+        assert_eq!(outcome.status, Some(REGISTRATION_STATUS_AUTHORIZED));
+        assert!(!outcome.closed_by_server);
     }
 
     #[test]

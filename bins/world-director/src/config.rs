@@ -46,6 +46,10 @@ pub struct DirectorConfig {
     pub cell_size_m: f32,
     /// Longest wait for a sim to take a player.
     pub admit_timeout_ms: u64,
+    /// Longest wait of a login for the sims to end and save the character's old session (a
+    /// second login of a character that is still in the world). Must be above 0.
+    #[serde(default = "default_takeover_timeout_ms")]
+    pub takeover_timeout_ms: u64,
     /// Time between table publications and free-slot reports; sims beat at the same interval.
     pub heartbeat_interval_ms: u64,
     /// Missed sim heartbeats before its cells go to the other sims.
@@ -135,6 +139,15 @@ pub const DEFAULT_CAPTURE_THE_FLAG_MATCH_SIZE: u32 =
 /// How long the players have to accept a capture the flag match by default (Inferred: the
 /// `CaptureTheFlag` row's `RaidInviteDurationSec` 90, as the arena's window is its row's 45).
 pub const DEFAULT_CAPTURE_THE_FLAG_ACCEPT_TIMEOUT_MS: u64 = 90_000;
+/// How long a login waits by default for the sims to end and save the character's old session.
+/// Inferred: a save takes milliseconds; with the account reads (at most 1.1 s) and
+/// `admit_timeout_ms` (3 s) the join stays below the gateway's `join_timeout_ms` (5 s).
+pub const DEFAULT_TAKEOVER_TIMEOUT_MS: u64 = 800;
+
+const fn default_takeover_timeout_ms() -> u64 {
+    DEFAULT_TAKEOVER_TIMEOUT_MS
+}
+
 /// The teams of a match: the match size is a multiple of it.
 const MATCH_TEAMS: u32 = 2;
 
@@ -289,7 +302,10 @@ impl DirectorConfig {
         if !(self.cell_size_m.is_finite() && self.cell_size_m > 0.0) {
             return invalid("cell_size_m", "must be a finite number above 0");
         }
-        if self.admit_timeout_ms == 0 || self.heartbeat_interval_ms == 0 {
+        if self.admit_timeout_ms == 0
+            || self.takeover_timeout_ms == 0
+            || self.heartbeat_interval_ms == 0
+        {
             return invalid("timeouts", "must be above 0");
         }
         if self.heartbeat_misses == 0 {
@@ -400,6 +416,7 @@ mod tests {
         assert_eq!(starts[0].x, config.start_positions[0].x);
         assert!(config.starts(&Nothing).is_err());
         assert!(config.admit_timeout_ms > 0);
+        assert_eq!(config.takeover_timeout_ms, DEFAULT_TAKEOVER_TIMEOUT_MS);
         assert_eq!(
             config.chat_probation_hours, 0,
             "the chat wait is off by default"
@@ -425,6 +442,9 @@ mod tests {
         assert!(config.validate().is_err());
         let mut config = committed();
         config.admit_timeout_ms = 0;
+        assert!(config.validate().is_err());
+        let mut config = committed();
+        config.takeover_timeout_ms = 0;
         assert!(config.validate().is_err());
         let mut config = committed();
         config.level = String::new();
