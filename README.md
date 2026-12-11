@@ -397,6 +397,8 @@ When no `sim` heartbeat reaches the director for a whole silence window, the dir
 
 NATS carries the messages between the gateway, the director and the `sim` processes. NATS has no login in this setup, so keep it on an internal address.
 
+Keep every `sim`, the director, the gateway, NATS and the database of one world in one data center: on one machine, or on several machines on the same fast local network. The `sim` processes talk to each other all the time (handoffs, ghosts near a border, hits across a border), and each of these waits for the network between them. Inside one data center that takes well under 1 ms; between two regions it takes tens of milliseconds, and the players feel it at every sim border. Never put the `sim` processes of one world in two regions or two data centers. Players can be far away: only the gateway talks to them.
+
 Set up once:
 
 1. Build the content files from your install: `just content` (or `just bundle`, then `just world`, then `just design`). The director reads the ground height for `start_positions`. Each `sim` reads it for the move checks.
