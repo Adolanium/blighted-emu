@@ -82,12 +82,12 @@ struct SavedSet {
 /// What the second container shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Opened {
-    /// A storage chest, whether the player stands at it, and whether items move: the session
-    /// began at a chest the player stood at.
+    /// A storage chest, whether the player stands at it, and the chest the session opened at,
+    /// where the player stood: items move only with one.
     Storage {
         storage: [u8; RAW_ID_LEN],
         near: bool,
-        opened_near: bool,
+        opened_near: Option<[u8; RAW_ID_LEN]>,
     },
     /// A bag of dropped items and what it holds.
     Dropped {
@@ -794,14 +794,14 @@ impl Gear {
     /// (interaction 26) or seen from afar (1512). A view from afar keeps the session of a
     /// storage opened near, so its items move; with none open near it only shows them.
     pub(in crate::world) fn open_storage(&mut self, storage: [u8; RAW_ID_LEN], near: bool) {
-        let opened_near = near
-            || matches!(
-                self.holdings.opened,
-                Some(Opened::Storage {
-                    opened_near: true,
-                    ..
-                })
-            );
+        let opened_near = if near {
+            Some(storage)
+        } else {
+            match self.holdings.opened {
+                Some(Opened::Storage { opened_near, .. }) => opened_near,
+                _ => None,
+            }
+        };
         self.holdings.storages.entry(storage).or_default();
         self.holdings.opened = Some(Opened::Storage {
             storage,
@@ -820,9 +820,22 @@ impl Gear {
         match self.holdings.opened {
             Some(Opened::Storage {
                 storage,
-                opened_near: true,
+                opened_near: Some(_),
                 ..
             }) => Some(storage),
+            _ => None,
+        }
+    }
+
+    /// The chest a session that shows a storage seen from afar opened at, where the player stood;
+    /// `None` when the storage shown is near or none shows.
+    pub(in crate::world) fn far_view_opened_at(&self) -> Option<[u8; RAW_ID_LEN]> {
+        match self.holdings.opened {
+            Some(Opened::Storage {
+                near: false,
+                opened_near,
+                ..
+            }) => opened_near,
             _ => None,
         }
     }
