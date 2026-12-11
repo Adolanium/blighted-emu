@@ -837,7 +837,12 @@ impl SimWorld {
         }
         let entity = running.entity;
         self.change_game_mode_state(entity, change);
-        self.board_player_death(target, attacker, killer, nw_content::warboard_stats::PLAYER_KILLS);
+        self.board_player_death(
+            target,
+            attacker,
+            killer,
+            nw_content::warboard_stats::PLAYER_KILLS,
+        );
         if let Some((team, true)) = won {
             self.end_outpost_rush(Some(team));
         }
@@ -1258,11 +1263,7 @@ impl SimWorld {
         if ruined.is_some()
             && let Some(number) = number
         {
-            self.note_board_stat(
-                number,
-                nw_content::warboard_stats::DAMAGE_TO_OTHER,
-                amount,
-            );
+            self.note_board_stat(number, nw_content::warboard_stats::DAMAGE_TO_OTHER, amount);
         }
         let running = self.arena_matches.outpost_rush.as_mut()?;
         running.structures = set;
@@ -2386,10 +2387,7 @@ pub(super) mod tests {
         assert_eq!(board.value(FIRST, PLAYER_KILLS), 1);
         assert_eq!(board.value(SECOND, DEATHS), 1);
         assert!(board.score_of(FIRST) >= 50, "the kill's 50 points");
-        assert!(
-            world.board_enabled(FIRST),
-            "a 3206 gets the full pair"
-        );
+        assert!(world.board_enabled(FIRST), "a 3206 gets the full pair");
         assert!(
             !world.board_enabled(FIRST + SECOND + 1),
             "not a participant"
