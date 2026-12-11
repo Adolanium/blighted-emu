@@ -178,19 +178,29 @@ impl EventGrant {
     }
 }
 
-/// The `AzothRewardChance` of an event that pays no azoth.
+/// The `AzothRewardChance` at or below which an event pays no azoth.
 const NO_AZOTH_CHANCE: f64 = 0.0;
 /// The azoth of an event that pays none.
 const NO_AZOTH: f64 = 0.0;
 
+/// Whether a `GameEventData` row pays azoth, by its `AzothRewardChance` `chance`: a chance
+/// above 0 does, an empty cell or 0 does not. The chance is a gate, not a roll: the `KillEvent`
+/// entry (chance 0.07) of the kill of retail `CTF01` 82.1 s listed azoth 15 (Observed). Every
+/// quest gain of the run 15 quest captures came from a row of chance 1 (Observed; 37.5 gave 37
+/// in 3 cases). Inferred: an empty cell pays none (no catacombs kill, `CatacombsKillEvent_*`
+/// with an empty cell, showed azoth). Unknown: no retail capture holds a turn-in of a row with an
+/// empty cell and a reward (the faction `S_*quest*_success` rows, `Mission_Success_*_T1`) or of
+/// chance 0 (`9901_MSQ_TheHermit_success`, 12.5).
+pub fn pays_azoth(chance: Option<f64>) -> bool {
+    chance.is_some_and(|chance| chance > NO_AZOTH_CHANCE)
+}
+
 /// The azoth an event pays from its `AzothReward` cell `reward` and `AzothRewardChance`
-/// `chance`: the reward rounded down when the chance is above 0, else 0 (Observed, run 15 quest
-/// captures: `Azoth_Currency` rose by the floor of `AzothReward`, 37 for 37.5, up to its cap;
-/// datasheet rows `99B_MSQ_01_searchwalsham_success`: 50 with chance 1, and
-/// `9901_MSQ_TheHermit_success`: 12.5 with chance 0). Unknown: whether a chance below 1 rolls
-/// (every row with a reward above 0 has chance 1, 0 or none, content bundle 25810808).
+/// `chance`: the reward rounded down when it pays ([`pays_azoth`]), up to the wallet's cap
+/// (Observed, run 15 quest captures: `Azoth_Currency` rose by the floor of `AzothReward`, 37 for
+/// 37.5; datasheet row `99B_MSQ_01_searchwalsham_success`: 50 with chance 1).
 fn azoth_of(reward: Option<&str>, chance: Option<f64>) -> f64 {
-    if chance.unwrap_or(NO_AZOTH_CHANCE) > NO_AZOTH_CHANCE {
+    if pays_azoth(chance) {
         number_of::<f64>(reward).floor()
     } else {
         NO_AZOTH
@@ -450,6 +460,16 @@ mod tests {
         assert_eq!(bag.territory_standing, 1.0);
         assert_eq!(mining.territory_standing, 0.0);
         assert!(grants.get("other").is_none());
+    }
+
+    #[test]
+    fn a_chance_above_0_pays_azoth_and_an_empty_or_0_chance_does_not() {
+        // `KillEvent` 0.07 listed azoth (retail `CTF01` 82.1 s); chance 1 quest rows paid (run 15).
+        assert!(pays_azoth(Some(0.07)));
+        assert!(pays_azoth(Some(1.0)));
+        // `CatacombsKillEvent_*` (empty, Inferred); `9901_MSQ_TheHermit_success` (0, Unknown).
+        assert!(!pays_azoth(None));
+        assert!(!pays_azoth(Some(0.0)));
     }
 
     #[test]
