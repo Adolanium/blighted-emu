@@ -400,6 +400,7 @@ impl Gear {
             })
             .collect();
         GearExtras {
+            bag_carry_bonus: self.carry_bonus,
             listed,
             loadouts,
             loadout_panel_open: self.holdings.panel_open,

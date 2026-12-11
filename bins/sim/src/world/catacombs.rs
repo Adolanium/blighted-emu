@@ -1957,7 +1957,7 @@ pub(in crate::world) mod tests {
         let mut world = world_with_spawns(Vec::new());
         world.content = std::sync::Arc::new(content());
         world.settings.closed_queues =
-            crate::config::ClosedQueues::of(&[crate::config::QueuedMode::Catacombs]);
+            crate::config::ClosedQueues::of(&[crate::config::ClosableMode::Catacombs]);
         join(&mut world, PLAYER, 100.0);
         let header = participant_header(PLAYER);
         assert_eq!(

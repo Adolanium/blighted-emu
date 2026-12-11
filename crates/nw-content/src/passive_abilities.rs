@@ -5,9 +5,10 @@
 //! passives and upgrades, item, gem, artifact and set perks, attribute thresholds), and since
 //! 2026-11-29 `OnHitTakenWhileInvulnerable` (32 rows: the dodge success perks),
 //! `OnCritTaken` (12), `OnUsedConsumable` (21: the earring potion perks) and `OnWeaponSwap`
-//! (5). Not read (Unknown or no event the server runs): `OnStatusEffectApplied`, `OnHealed`,
+//! (5), and `OnGatheringComplete` (the tool perk `Global_Tools_HasteOnGather`). Not read
+//! (Unknown or no event the server runs): `OnStatusEffectApplied`, `OnHealed`,
 //! `OnDismount`, `OnExecuted`, `OnTargetSet`, `OnHasDied`, `OnProjPassedThrough`,
-//! `OnHealthChanged`, `OnDeath`, `OnGatheringComplete`, the `AbilityTrigger` cell (`OnPerform`,
+//! `OnHealthChanged`, `OnDeath`, the `AbilityTrigger` cell (`OnPerform`,
 //! `AfterPerform`) and the rows of 1 or 2.
 //!
 //! A row is a trigger, the conditions of the event it needs and the effects it has. The engine
@@ -130,6 +131,10 @@ pub enum Trigger {
     /// `DamageCausedDeath`) 7,983 of 9,253 times, a median 139 ms after it. Unknown: how it
     /// differs from `OnKill`.
     Executed,
+    /// The holder's gather ended with its harvest (`OnGatheringComplete`; build 25810808:
+    /// `Global_Tools_HasteOnGather`, the `EquipAbility` of `PerkID_Tools_HasteOnGather`,
+    /// self-applies `Status_Perk_Tool_HasteOnGather`).
+    GatheringComplete,
 }
 
 impl Trigger {
@@ -471,6 +476,7 @@ impl PassiveAbility {
             (row.on_status_effect_applied, Trigger::StatusEffectApplied),
             (row.on_healed, Trigger::Healed),
             (row.on_executed, Trigger::Executed),
+            (row.on_gathering_complete, Trigger::GatheringComplete),
         ]
         .into_iter()
         .filter(|(set, _)| *set == Some(true))
@@ -1037,7 +1043,7 @@ mod tests {
     /// Build 25810808: 32 rows set `OnHitTakenWhileInvulnerable`, 12 `OnCritTaken`, 21
     /// `OnUsedConsumable` and 5 `OnWeaponSwap` (probe `abilitycols`, 2026-11-29).
     #[test]
-    fn the_dodge_crit_taken_consumable_and_swap_columns_fire_their_rows() {
+    fn the_dodge_crit_taken_consumable_swap_and_gather_columns_fire_their_rows() {
         for (column, trigger) in [
             (
                 "on_hit_taken_while_invulnerable",
@@ -1046,6 +1052,7 @@ mod tests {
             ("on_crit_taken", Trigger::CritTaken),
             ("on_used_consumable", Trigger::UsedConsumable),
             ("on_weapon_swap", Trigger::WeaponSwap),
+            ("on_gathering_complete", Trigger::GatheringComplete),
         ] {
             let ability = PassiveAbility::of_row(&row(serde_json::json!({
                 "ability_id": "Test_Event",

@@ -30,6 +30,8 @@ use crate::generated::WarboardStatDefinitions;
 
 /// The war board table of Outpost Rush (its game mode row's `WarBoardStatDefinitions`).
 pub const OUTPOST_RUSH_TABLE: &str = "ORWarboardStatDefinitions";
+/// The war board table of the 3v3 arena (its game mode row's `WarBoardStatDefinitions`).
+pub const ARENA_TABLE: &str = "PvPArenaWarboardStatDefinitions";
 /// The count of stat slots (`NumStats`).
 pub const STAT_SLOTS: u8 = 58;
 
@@ -45,6 +47,9 @@ pub const KILLS: u8 = 3;
 pub const HEALING_DONE: u8 = 4;
 /// The player's deaths.
 pub const DEATHS: u8 = 6;
+/// The kills of foe players with a weapon (the arena board's kills; Observed: retail arena
+/// ledger `20261010-125035-658`, the killer's slot 11 rises by 1 at each death of its foe).
+pub const KILLS_WITH_WEAPONS: u8 = 0x0b;
 /// The damage to players of the other team.
 pub const DAMAGE_TO_PLAYERS: u8 = 7;
 /// The damage to the creatures of the match.
@@ -102,7 +107,7 @@ pub const STAT_TYPES: [(&str, u8); NAMED_STATS] = [
     ("DamageWithSiegeWeapons", DAMAGE_WITH_SIEGE_WEAPONS),
     ("DamageFromWeapons", 0x0d),
     ("DamageFromSiegeWeapons", 0x0e),
-    ("KillsWithWeapons", 0x0b),
+    ("KillsWithWeapons", KILLS_WITH_WEAPONS),
     ("KillsWithSiegeWeapons", 0x0c),
     ("SiegeWeaponsDestroyed", 0x0f),
     ("HealingDoneToSelf", HEALING_DONE_TO_SELF),
@@ -323,6 +328,23 @@ mod tests {
         slots.sort_unstable();
         let expected: Vec<u8> = (0..STAT_SLOTS).filter(|slot| *slot != UNNAMED).collect();
         assert_eq!(slots, expected, "every slot once");
+    }
+
+    #[test]
+    fn the_arena_board_shows_the_retail_slots_during_a_match() {
+        let bundle = crate::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
+        let board = BoardStats::from_tables(&bundle.tables, ARENA_TABLE);
+        // Observed: the first 839 of every retail arena ledger (3 ledgers) names these slots.
+        assert_eq!(
+            board.in_game_slots().collect::<Vec<_>>(),
+            vec![
+                TOTAL_DAMAGE_DEALT,
+                DEATHS,
+                KILLS_WITH_WEAPONS,
+                HEALING_DONE_TO_SELF,
+                HEALING_DONE_TO_ALLIES
+            ]
+        );
     }
 
     #[test]

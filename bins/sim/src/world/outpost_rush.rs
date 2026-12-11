@@ -153,7 +153,7 @@ const OUTPOST_CAPTURE_COUNTS: [u32; 3] = [0x89f1_06dc, 0xf590_2307, 0x689f_c271]
 /// ([`super::outpost_rush_structures::OutpostStructures::statuses`]).
 const OUTPOST_STRUCTURE_STATUSES: [u32; 3] = [0xe691_e6e4, 0x7f98_b75e, 0x089f_87c8];
 /// The value of no team in an outpost status (Observed `ff`).
-mod board;
+pub(super) mod board;
 mod capture_points;
 mod storage_shed;
 
@@ -683,7 +683,7 @@ impl SimWorld {
                 &content.outpost_rush_board,
             )
         });
-        self.send_outpost_rush_board(board.unwrap_or_default());
+        self.send_board(board.unwrap_or_default());
         tracing::info!(
             player = number,
             team = seat.team,
@@ -837,7 +837,7 @@ impl SimWorld {
         }
         let entity = running.entity;
         self.change_game_mode_state(entity, change);
-        self.board_player_death(target, attacker, killer);
+        self.board_player_death(target, attacker, killer, nw_content::warboard_stats::PLAYER_KILLS);
         if let Some((team, true)) = won {
             self.end_outpost_rush(Some(team));
         }
@@ -916,7 +916,7 @@ impl SimWorld {
                 .outpost_rush
                 .as_mut()
                 .map(|running| running.board.flush(now_ms, &content.outpost_rush_board));
-            self.send_outpost_rush_board(pushes.unwrap_or_default());
+            self.send_board(pushes.unwrap_or_default());
         }
         match state {
             PREGAME if now_ms >= ends_ms => self.start_outpost_rush(),
@@ -1258,7 +1258,7 @@ impl SimWorld {
         if ruined.is_some()
             && let Some(number) = number
         {
-            self.note_outpost_rush_stat(
+            self.note_board_stat(
                 number,
                 nw_content::warboard_stats::DAMAGE_TO_OTHER,
                 amount,
@@ -1323,7 +1323,7 @@ impl SimWorld {
             return;
         };
         let board = running.board.close(&content.outpost_rush_board);
-        self.send_outpost_rush_board(board);
+        self.send_board(board);
         let Some(running) = self.arena_matches.outpost_rush.as_mut() else {
             return;
         };
@@ -2387,11 +2387,11 @@ pub(super) mod tests {
         assert_eq!(board.value(SECOND, DEATHS), 1);
         assert!(board.score_of(FIRST) >= 50, "the kill's 50 points");
         assert!(
-            world.outpost_rush_board_enabled(FIRST),
+            world.board_enabled(FIRST),
             "a 3206 gets the full pair"
         );
         assert!(
-            !world.outpost_rush_board_enabled(FIRST + SECOND + 1),
+            !world.board_enabled(FIRST + SECOND + 1),
             "not a participant"
         );
     }

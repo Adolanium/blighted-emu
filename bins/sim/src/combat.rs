@@ -159,6 +159,10 @@ pub struct CombatSettings {
     pub attack_reach_m: f32,
     /// Time from a mob's death to its respawn.
     pub mob_respawn_ms: u64,
+    /// Whether a dead world mob comes back after its respawn time: `true` from the config, set
+    /// to `false` for an expedition's instance sim at its start
+    /// ([`crate::config::SimConfig::world_mobs_respawn`]).
+    pub world_mobs_respawn: bool,
     /// Share of a player's damage that mob armor takes off.
     pub armor_share: f64,
     /// Extra reach allowed for lag.

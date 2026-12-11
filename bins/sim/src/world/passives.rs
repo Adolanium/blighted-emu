@@ -5,7 +5,8 @@
 //! player (`OnHitTaken`; `OnCritTaken` too for a crit of another player), its block
 //! (`OnBlockedHitTaken`), its guard break (`OnBlockBreak`) and a hit that its dodge's
 //! invulnerable time took (`OnHitTakenWhileInvulnerable`); and the player's own events with no
-//! other side: a consumable's use (`OnUsedConsumable`) and a weapon swap (`OnWeaponSwap`).
+//! other side: a consumable's use (`OnUsedConsumable`), a weapon swap (`OnWeaponSwap`) and the
+//! end of a gather with its harvest (`OnGatheringComplete`).
 //!
 //! A player holds the abilities of its mastery points, worn perks and attribute thresholds
 //! ([`super::abilities::held_abilities`]), and the helpers of those
@@ -762,7 +763,7 @@ impl SimWorld {
 
     /// Runs the passives of player `entity` that `trigger`, an event of its own with no other
     /// side, fires at `now_ms`: a consumable's use (`OnUsedConsumable`), a weapon swap
-    /// (`OnWeaponSwap`).
+    /// (`OnWeaponSwap`), a gather's end (`OnGatheringComplete`).
     pub(super) fn run_own_passives(
         &mut self,
         entity: Entity,

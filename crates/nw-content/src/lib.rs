@@ -11,6 +11,7 @@ pub mod attribute_damage;
 pub mod breach_tiers;
 pub mod bundle;
 pub mod camps;
+pub mod carry_bonus;
 pub mod catacombs;
 pub mod character_points;
 pub mod charms;

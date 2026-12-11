@@ -466,7 +466,12 @@ mod tests {
         assert_eq!(collision.made_by, MADE_BY);
         assert_eq!(
             collision.inputs,
-            ["world/ftue_v2", "water/ftue_v2", "town-props", "town-stations"]
+            [
+                "world/ftue_v2",
+                "water/ftue_v2",
+                "town-props",
+                "town-stations"
+            ]
         );
         assert!(collision.made_at.ends_with('Z'), "{}", collision.made_at);
         assert!(collision.made_at_time().is_some());

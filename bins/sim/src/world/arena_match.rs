@@ -63,12 +63,32 @@ use super::game_mode_entity::{
     participant_lists, team_affiliations,
 };
 use super::outpost_rush::OutpostRushMatch;
+use super::outpost_rush::board::Board;
 use super::queue::team_spot;
 use super::{MESSAGE_CHANNEL, Outgoing, Placement, Player, SimWorld, unix_ns};
+use crate::stats::{
+    DEATHS_STAT, FINAL_DAMAGE_STAT, FINAL_HEALS_STAT, FINAL_TAKEDOWNS_STAT, LOSSES_STAT,
+    ONE_COMPLETION, PLAYER_KILLS_STAT, StatEvent, WINS_STAT,
+};
 
 /// The game mode names of the matches of an instance sim (`IfInGameMode GameModeName` of the
 /// action lists: `Arena3v3`, `OutpostRush`; the capture the flag queue entry `CaptureTheFlag`).
 const ARENA_GAME_MODE: &str = "Arena3v3";
+/// The leaderboard stat of each war board total a match's end counts ([`crate::stats`]).
+const MATCH_FINAL_STATS: [(&str, u8); 3] = [
+    (
+        FINAL_DAMAGE_STAT,
+        nw_content::warboard_stats::TOTAL_DAMAGE_DEALT,
+    ),
+    (
+        FINAL_HEALS_STAT,
+        nw_content::warboard_stats::HEALING_DONE_TO_ALLIES,
+    ),
+    (
+        FINAL_TAKEDOWNS_STAT,
+        nw_content::warboard_stats::PLAYER_TAKEDOWNS,
+    ),
+];
 const OUTPOST_RUSH_GAME_MODE: &str = "OutpostRush";
 const CAPTURE_THE_FLAG_GAME_MODE: &str = "CaptureTheFlag";
 /// The script states (Observed).
@@ -270,6 +290,8 @@ pub(super) struct ArenaMatch {
     hazards: Vec<u64>,
     /// Both teams had a participant here: from then on a team with none loses.
     both_teams_seen: bool,
+    /// The war board ([`super::outpost_rush::board`]).
+    board: Board,
 }
 
 /// The matches of this instance sim: the running arena match, how many ran, and the running
@@ -304,6 +326,18 @@ impl ArenaMatches {
 }
 
 impl ArenaMatches {
+    /// The war board of the running arena match.
+    pub(super) fn arena_board_mut(&mut self) -> Option<&mut Board> {
+        self.running.as_mut().map(|running| &mut running.board)
+    }
+
+    /// The team of participant `number` of the running arena match.
+    pub(super) fn arena_team_of(&self, number: u64) -> Option<u8> {
+        self.running
+            .as_ref()
+            .and_then(|running| running.team_of(number))
+    }
+
     /// The game mode name of the match that seats player `number` on this sim (`Arena3v3`,
     /// `OutpostRush`, `CaptureTheFlag`: the `GameModeName` values of the action lists and the
     /// queue entry names); `None` for a player in none.
@@ -337,6 +371,11 @@ impl ArenaMatch {
         self.participants
             .iter()
             .find(|participant| participant.number == number)
+    }
+
+    /// The team of participant `number`.
+    fn team_of(&self, number: u64) -> Option<u8> {
+        self.of(number).map(|participant| participant.team)
     }
 
     /// The team raid id and the team place of player `number`.
@@ -513,6 +552,18 @@ impl SimWorld {
             server_ms,
         );
         self.put_affiliations(entity, list_version, team_affiliations(seat.team));
+        let content = std::sync::Arc::clone(&self.content);
+        let board = self.arena_matches.running.as_mut().map(|running| {
+            running.board.join(
+                number,
+                entity,
+                character,
+                seat.team,
+                server_ms,
+                &content.arena_board,
+            )
+        });
+        self.send_board(board.unwrap_or_default());
         tracing::info!(
             player = number,
             team = seat.team,
@@ -561,6 +612,7 @@ impl SimWorld {
             swapped: false,
             hazards: Vec::new(),
             both_teams_seen: false,
+            board: Board::new(&[0; RAW_ID_LEN]),
         };
         let version = running.version;
         let state = GameModeState {
@@ -589,6 +641,7 @@ impl SimWorld {
         let (entity, gde_ref) = self.place_game_mode_entity(MATCH_NAMESPACE, None, middle, state);
         running.entity = entity;
         running.gde_ref = gde_ref;
+        running.board = Board::new(&gde_ref);
         tracing::info!(game_mode = %mode.id, level = %running.map.folder, "arena match opened");
         self.arena_matches.running = Some(running);
         true
@@ -663,6 +716,10 @@ impl SimWorld {
         };
         running.participants[index].status = DEAD_STATUS;
         let dead = running.participants[index].clone();
+        let foe = running
+            .of(attacker)
+            .filter(|killer| killer.team != dead.team)
+            .map(|killer| (killer.entity, killer.team));
         let killer = running
             .of(attacker)
             .map_or(dead.character, |killer| killer.character);
@@ -693,8 +750,38 @@ impl SimWorld {
         for watcher in watchers {
             self.send_to(watcher, std::slice::from_ref(&recap));
         }
+        self.count_arena_stat(dead.entity, DEATHS_STAT, ONE_COMPLETION);
+        if let Some((foe, _)) = foe {
+            self.count_arena_stat(foe, PLAYER_KILLS_STAT, ONE_COMPLETION);
+        }
+        self.board_player_death(
+            dead.number,
+            attacker,
+            foe.map(|(_, team)| team),
+            nw_content::warboard_stats::KILLS_WITH_WEAPONS,
+        );
         if lost {
             self.end_arena_round(1 - dead.team.min(1));
+        }
+    }
+
+    /// Counts `value` of `stat_type` on the arena boards of player `entity` (the game data's
+    /// `LeaderboardStatData` rows of game mode `Arena3v3`). Inferred: a win, a loss, a kill of a
+    /// foe and a death each count one, and a match's final damage, allied heals and takedowns
+    /// are the player's war board totals at its end; the leaderboard writes reach the service,
+    /// which no capture shows.
+    fn count_arena_stat(&mut self, entity: Entity, stat_type: &'static str, value: f64) {
+        if let Some(character) = self
+            .world
+            .get::<Player>(entity)
+            .map(|player| player.character)
+        {
+            self.stat_events.push(StatEvent {
+                character,
+                stat_type,
+                game_mode: ARENA_GAME_MODE.to_owned(),
+                value,
+            });
         }
     }
 
@@ -754,6 +841,13 @@ impl SimWorld {
             return;
         }
         let now_ms = self.server_ms;
+        let content = std::sync::Arc::clone(&self.content);
+        let pushes = self
+            .arena_matches
+            .running
+            .as_mut()
+            .map(|running| running.board.flush(now_ms, &content.arena_board));
+        self.send_board(pushes.unwrap_or_default());
         let Some(running) = self.arena_matches.running.as_ref() else {
             return;
         };
@@ -1011,6 +1105,19 @@ impl SimWorld {
                 )
             })
             .collect();
+        let mut counts: Vec<(Entity, &'static str, f64)> = Vec::new();
+        for participant in &running.participants {
+            let result = if participant.team == winner {
+                WINS_STAT
+            } else {
+                LOSSES_STAT
+            };
+            counts.push((participant.entity, result, ONE_COMPLETION));
+            counts.extend(MATCH_FINAL_STATS.iter().map(|(stat_type, slot)| {
+                let total = running.board.value(participant.number, *slot);
+                (participant.entity, *stat_type, f64::from(total))
+            }));
+        }
         self.change_game_mode_state(entity, change);
         for hazard in hazards {
             self.stations.remove_camp(hazard);
@@ -1021,6 +1128,9 @@ impl SimWorld {
         self.put_flags(&players, MATCH_FLAGS);
         for (player, number, event) in events {
             self.give_mode_event(player, number, event);
+        }
+        for (player, stat_type, value) in counts {
+            self.count_arena_stat(player, stat_type, value);
         }
         tracing::info!(winner, "arena match ended");
     }
@@ -1117,6 +1227,7 @@ impl SimWorld {
             return;
         };
         let participant = running.participants.remove(index);
+        running.board.leave(participant.number);
         let running_match = running.state != ENDED;
         let crc = running.crc;
         running.list_version += 1;
@@ -1394,6 +1505,7 @@ pub(super) mod tests {
             crate::combat::tests::test_combat(),
             std::sync::Arc::new(crate::player_content::PlayerContent {
                 instances: InstanceCatalog::build([mode.clone()]),
+                arena_board: arena_board_rules(),
                 ..crate::player_content::PlayerContent::default()
             }),
         );
@@ -1443,6 +1555,125 @@ pub(super) mod tests {
     /// Ticks the sim at server time `server_ms`.
     fn tick_at(world: &mut SimWorld, server_ms: u64) {
         world.tick(NOW, server_ms).expect("tick");
+    }
+
+    /// The in-game rows of `PvPArenaWarboardStatDefinitions` the tests use (client build
+    /// 25810808).
+    fn arena_board_rules() -> nw_content::warboard_stats::BoardStats {
+        use nw_content::warboard_stats::{self as stat, BoardStats, StatRule};
+        let rule = |slot: u8, score: f64, sums: &[u8]| StatRule {
+            slot,
+            in_game: true,
+            end_game: true,
+            score,
+            bonus_range_m: 0.0,
+            in_range_multiplier: 1.0,
+            sums: sums.to_vec(),
+        };
+        BoardStats::build([
+            rule(stat::DEATHS, 0.0, &[]),
+            rule(stat::KILLS_WITH_WEAPONS, 50.0, &[stat::PLAYER_TAKEDOWNS]),
+            rule(stat::HEALING_DONE_TO_SELF, 0.0, &[]),
+        ])
+    }
+
+    #[test]
+    fn the_arena_board_counts_a_death_and_a_kill_and_goes_on_after_the_end() {
+        use nw_content::warboard_stats as stat;
+        let mut world = arena_sim();
+        world.arena_ready(FIRST, true);
+        let now_ms = START_MS + PREGAME_MS;
+        tick_at(&mut world, now_ms);
+        world.arena_death(SECOND, FIRST);
+        let value = |world: &SimWorld, number: u64, slot: u8| {
+            world
+                .arena_matches
+                .running
+                .as_ref()
+                .expect("the match")
+                .board
+                .value(number, slot)
+        };
+        assert_eq!(value(&world, SECOND, stat::DEATHS), 1);
+        assert_eq!(value(&world, FIRST, stat::KILLS_WITH_WEAPONS), 1);
+        assert_eq!(value(&world, FIRST, stat::DEATHS), 0);
+        world.end_arena_match(0);
+        const HEALED: u32 = 100;
+        /// Past the board's next 839.
+        const PUSH_WAIT_MS: u64 = 2_000;
+        world.outpost_rush_healed(FIRST, FIRST, HEALED);
+        assert_eq!(
+            value(&world, FIRST, stat::HEALING_DONE_TO_SELF),
+            HEALED,
+            "the arena board counts after the end"
+        );
+        let mut board = world
+            .arena_matches
+            .running
+            .as_ref()
+            .expect("the match")
+            .board
+            .clone();
+        let pushes = board.flush(now_ms + PUSH_WAIT_MS, &arena_board_rules());
+        assert!(!pushes.is_empty(), "an 839 after the end");
+    }
+
+    #[test]
+    fn a_death_a_kill_a_win_and_a_loss_count_on_the_arena_boards() {
+        let mut world = arena_sim();
+        world.arena_ready(FIRST, true);
+        tick_at(&mut world, START_MS + PREGAME_MS);
+        world.take_stat_events();
+        let character = |world: &mut SimWorld, number: u64| {
+            let entity = world.player_by_number(number).expect("the player");
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("a player")
+                .character
+        };
+        let (first, second) = (character(&mut world, FIRST), character(&mut world, SECOND));
+        world.arena_death(SECOND, FIRST);
+        world.end_arena_match(0);
+        let counted: Vec<(Uuid, &str, f64)> = world
+            .take_stat_events()
+            .into_iter()
+            .inspect(|event| assert_eq!(event.game_mode, ARENA_GAME_MODE))
+            .map(|event| (event.character, event.stat_type, event.value))
+            .collect();
+        let is_final = |stat_type: &str| {
+            MATCH_FINAL_STATS
+                .iter()
+                .any(|(final_stat, _)| *final_stat == stat_type)
+        };
+        let results: Vec<(Uuid, &str, f64)> = counted
+            .iter()
+            .copied()
+            .filter(|(_, stat_type, _)| !is_final(stat_type))
+            .collect();
+        assert_eq!(
+            results,
+            [
+                (second, DEATHS_STAT, ONE_COMPLETION),
+                (first, PLAYER_KILLS_STAT, ONE_COMPLETION),
+                (first, WINS_STAT, ONE_COMPLETION),
+                (second, LOSSES_STAT, ONE_COMPLETION),
+            ]
+        );
+        let final_of = |character: Uuid, stat_type: &str| {
+            counted
+                .iter()
+                .find(|(who, kind, _)| *who == character && *kind == stat_type)
+                .map(|(_, _, value)| *value)
+        };
+        assert_eq!(
+            final_of(first, FINAL_TAKEDOWNS_STAT),
+            Some(ONE_COMPLETION),
+            "its kill"
+        );
+        assert_eq!(final_of(second, FINAL_TAKEDOWNS_STAT), Some(0.0));
+        assert_eq!(final_of(first, FINAL_DAMAGE_STAT), Some(0.0));
+        assert_eq!(final_of(second, FINAL_HEALS_STAT), Some(0.0));
     }
 
     #[test]

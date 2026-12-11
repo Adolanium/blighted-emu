@@ -1,7 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The war board of an Outpost Rush match: the manifests 3530 and 2968 and the stats 839 of two
-//! team lists ([`nw_messages::warboard_stats::TeamsWarboardStats`]), with the stats of
-//! `ORWarboardStatDefinitions` ([`nw_content::warboard_stats`]).
+//! The war board of an Outpost Rush match and of a 3v3 arena match: the manifests 3530 and 2968
+//! and the stats 839 of two team lists ([`nw_messages::warboard_stats::TeamsWarboardStats`]),
+//! with the stats of the game mode's table (`ORWarboardStatDefinitions`,
+//! `PvPArenaWarboardStatDefinitions`; [`nw_content::warboard_stats`]).
+//!
+//! Observed for the arena (the three retail arena ledgers with a board,
+//! `20261010-125035-658`, `3v3_arena_group_2` and `Hive 3v3 group`: 70 pushes, each read to its
+//! end with the two-team layout): the 3530 and an 839 with every in-game slot at 0 at entry; then
+//! an 839 about every second with the changes. The in-game slots are `TotalDamageDealt`,
+//! `Deaths`, `KillsWithWeapons`, `HealingDoneToSelf` and `HealingDoneToAllies`; at a death the
+//! dead player's `Deaths` and its killer's `KillsWithWeapons` rise by 1. The 839s go on after the
+//! match's end (`20261010-125035-658`: a healing count rises at 962 to 968 s, the end at 960.6 s)
+//! and no push carries end-game slots, so the arena board does not close.
+//!
+//! Outpost Rush:
 //!
 //! Observed (all 12 retail Outpost Rush ledgers of `local-data/capture-index.tsv`, 13,129 board
 //! pushes; seconds from each ledger's first record):
@@ -142,11 +154,11 @@ struct Member {
 }
 
 /// The pushes for each player: its entity and the messages.
-pub(super) type BoardPushes = Vec<(Entity, Vec<WarServerMsg>)>;
+pub(in crate::world) type BoardPushes = Vec<(Entity, Vec<WarServerMsg>)>;
 
 /// The board of one match.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct Board {
+pub(in crate::world) struct Board {
     header: FacetHeader,
     members: Vec<Member>,
     sync: u16,
@@ -161,7 +173,7 @@ pub(super) struct Board {
 
 impl Board {
     /// The empty board of the game mode entity `gde_ref`.
-    pub(super) fn new(gde_ref: &[u8; RAW_ID_LEN]) -> Self {
+    pub(in crate::world) fn new(gde_ref: &[u8; RAW_ID_LEN]) -> Self {
         Self {
             header: board_header(gde_ref),
             members: Vec::new(),
@@ -184,7 +196,7 @@ impl Board {
     }
 
     /// The value of `slot` of player `number`.
-    pub(super) fn value(&self, number: u64, slot: u8) -> u32 {
+    pub(in crate::world) fn value(&self, number: u64, slot: u8) -> u32 {
         self.member(number)
             .and_then(|member| member.values.get(usize::from(slot)).copied())
             .unwrap_or_default()
@@ -313,7 +325,7 @@ impl Board {
 
     /// Player `number` (`entity`, `character`) of `team` joins at `now_ms`: the joiner gets the
     /// full pair, the others the 2968 of the joiner.
-    pub(super) fn join(
+    pub(in crate::world) fn join(
         &mut self,
         number: u64,
         entity: Entity,
@@ -373,7 +385,7 @@ impl Board {
     }
 
     /// Player `number` left the board.
-    pub(super) fn leave(&mut self, number: u64) {
+    pub(in crate::world) fn leave(&mut self, number: u64) {
         if let Some(member) = self.member_mut(number) {
             member.left = true;
         }
@@ -456,7 +468,7 @@ impl Board {
     }
 
     /// The 839s due at `now_ms` (and the full resend when due).
-    pub(super) fn flush(&mut self, now_ms: u64, rules: &BoardStats) -> BoardPushes {
+    pub(in crate::world) fn flush(&mut self, now_ms: u64, rules: &BoardStats) -> BoardPushes {
         if self.closed || self.next_push_ms == 0 || now_ms < self.next_push_ms {
             return Vec::new();
         }
@@ -567,7 +579,7 @@ pub(super) fn outpost_index_at(outposts: &[Outpost], at: Position) -> Option<usi
 
 impl SimWorld {
     /// Sends `pushes` to their players.
-    pub(super) fn send_outpost_rush_board(&mut self, pushes: BoardPushes) {
+    pub(in crate::world) fn send_board(&mut self, pushes: BoardPushes) {
         for (entity, messages) in pushes {
             let messages: Vec<ServerMessage> =
                 messages.into_iter().map(ServerMessage::War).collect();
@@ -575,69 +587,96 @@ impl SimWorld {
         }
     }
 
+    /// The board of the match of this sim (Outpost Rush, else the arena) and the stat table of
+    /// its game mode.
+    fn running_board(&mut self) -> Option<(&mut Board, &BoardStats)> {
+        let content = &self.content;
+        let matches = &mut self.arena_matches;
+        if matches.outpost_rush.is_some() {
+            matches
+                .outpost_rush
+                .as_mut()
+                .map(|running| (&mut running.board, &content.outpost_rush_board))
+        } else {
+            matches
+                .arena_board_mut()
+                .map(|board| (board, &content.arena_board))
+        }
+    }
+
+    /// The team of participant `number` in the match of this sim with a board.
+    fn board_team_of(&self, number: u64) -> Option<u8> {
+        match self.arena_matches.outpost_rush.as_ref() {
+            Some(running) => running.team_of(number),
+            None => self.arena_matches.arena_team_of(number),
+        }
+    }
+
     /// `amount` of stat `slot` for participant `number` of the match ([`Board::note`]), with
-    /// the stat's range bonus when it stands near an outpost.
-    pub(super) fn note_outpost_rush_stat(&mut self, number: u64, slot: u8, amount: u32) {
-        let content = std::sync::Arc::clone(&self.content);
-        let rules = &content.outpost_rush_board;
-        let range_m = rules.rule(slot).map_or(0.0, |rule| rule.bonus_range_m);
+    /// the stat's range bonus when it stands near an outpost. An Outpost Rush board counts
+    /// nothing after its match ended; an arena board goes on (module text).
+    pub(in crate::world) fn note_board_stat(&mut self, number: u64, slot: u8, amount: u32) {
         let at = self
             .player_by_number(number)
             .and_then(|entity| self.world.get::<Body>(entity))
             .map(|body| body.motion.position());
-        let Some(running) = self.arena_matches.outpost_rush.as_mut() else {
-            return;
+        let in_range = match self.arena_matches.outpost_rush.as_ref() {
+            Some(running) if running.state == ENDED => return,
+            Some(running) => {
+                let range_m = self
+                    .content
+                    .outpost_rush_board
+                    .rule(slot)
+                    .map_or(0.0, |rule| rule.bonus_range_m);
+                range_m > 0.0 && at.is_some_and(|at| near_outpost(&running.outposts, at, range_m))
+            }
+            None => false,
         };
-        if running.state == ENDED {
-            return;
+        if let Some((board, rules)) = self.running_board() {
+            board.note(number, slot, amount, in_range, rules);
         }
-        let in_range =
-            range_m > 0.0 && at.is_some_and(|at| near_outpost(&running.outposts, at, range_m));
-        running.board.note(number, slot, amount, in_range, rules);
     }
 
-    /// A hit of `amount` by `attacker` on `target` (a player or a creature of this sim): the
-    /// board counts the damage of a participant to a foe participant (`DamageToPlayers`) or to a
-    /// creature (`DamageToAI`), and the hit for an assist.
+    /// A hit of `amount` by `attacker` on `target` (a player or a creature of this sim) in an
+    /// Outpost Rush or arena match: the board counts the damage of a participant to a foe
+    /// participant (`DamageToPlayers`) or to a creature (`DamageToAI`), and the hit for an
+    /// assist.
     pub(in crate::world) fn outpost_rush_hit(&mut self, target: u64, attacker: u64, amount: u32) {
         let now_ms = self.server_ms;
-        let Some(running) = self.arena_matches.outpost_rush.as_mut() else {
+        let Some(team) = self.board_team_of(attacker) else {
             return;
         };
-        let Some(team) = running.team_of(attacker) else {
-            return;
-        };
-        let slot = match running.team_of(target) {
+        let slot = match self.board_team_of(target) {
             Some(target_team) if target_team != team => stat::DAMAGE_TO_PLAYERS,
             Some(_) => return,
             None if self.mobs.get(target).is_some() => stat::DAMAGE_TO_AI,
             None => return,
         };
-        running.board.note_hit(attacker, target, now_ms);
-        self.note_outpost_rush_stat(attacker, slot, amount);
+        if let Some((board, _)) = self.running_board() {
+            board.note_hit(attacker, target, now_ms);
+        }
+        self.note_board_stat(attacker, slot, amount);
     }
 
-    /// A heal of `amount` by `healer` on `target`: `HealingDoneToSelf` or, for a team mate,
-    /// `HealingDoneToAllies`.
+    /// A heal of `amount` by `healer` on `target` in an Outpost Rush or arena match:
+    /// `HealingDoneToSelf` or, for a team mate, `HealingDoneToAllies`.
     pub(in crate::world) fn outpost_rush_healed(&mut self, healer: u64, target: u64, amount: u32) {
-        let Some(running) = self.arena_matches.outpost_rush.as_ref() else {
+        let team = self.board_team_of(healer);
+        let slot = if team.is_none() {
             return;
-        };
-        let slot = if healer == target {
+        } else if healer == target {
             stat::HEALING_DONE_TO_SELF
-        } else if running.team_of(healer).is_some()
-            && running.team_of(healer) == running.team_of(target)
-        {
+        } else if team == self.board_team_of(target) {
             stat::HEALING_DONE_TO_ALLIES
         } else {
             return;
         };
-        self.note_outpost_rush_stat(healer, slot, amount);
+        self.note_board_stat(healer, slot, amount);
     }
 
     /// A block of participant `blocker` stopped `amount` of damage.
     pub(in crate::world) fn outpost_rush_blocked(&mut self, blocker: u64, amount: u32) {
-        self.note_outpost_rush_stat(blocker, stat::DAMAGE_BLOCKED, amount);
+        self.note_board_stat(blocker, stat::DAMAGE_BLOCKED, amount);
     }
 
     /// Participant `number` gathered `quantity` of resource `item`.
@@ -651,7 +690,7 @@ impl SimWorld {
             .iter()
             .find(|(id, _, _)| id.eq_ignore_ascii_case(item))
         {
-            self.note_outpost_rush_stat(number, *gathered, quantity);
+            self.note_board_stat(number, *gathered, quantity);
         }
     }
 
@@ -661,30 +700,35 @@ impl SimWorld {
             .iter()
             .find(|(id, _, _)| id.eq_ignore_ascii_case(item))
         {
-            self.note_outpost_rush_stat(number, *deposited, quantity);
+            self.note_board_stat(number, *deposited, quantity);
         }
     }
 
     /// The death of participant `target` by `killer` (`killer_team`: the killer's team when it is
-    /// a foe participant): its `Deaths`, the killer's `PlayerKills` and the assisters'
-    /// `PlayerAssists`.
-    pub(super) fn board_player_death(&mut self, target: u64, killer: u64, killer_team: Option<u8>) {
+    /// a foe participant): its `Deaths`, the killer's `kill_slot` (`PlayerKills` in Outpost
+    /// Rush, `KillsWithWeapons` in the arena) and the assisters' `PlayerAssists`.
+    pub(in crate::world) fn board_player_death(
+        &mut self,
+        target: u64,
+        killer: u64,
+        killer_team: Option<u8>,
+        kill_slot: u8,
+    ) {
         let now_ms = self.server_ms;
-        self.note_outpost_rush_stat(target, stat::DEATHS, 1);
-        let Some(running) = self.arena_matches.outpost_rush.as_mut() else {
-            return;
-        };
-        let assisters: Vec<u64> = running
-            .board
-            .take_assisters(target, killer, now_ms)
+        self.note_board_stat(target, stat::DEATHS, 1);
+        let hitters = self
+            .running_board()
+            .map(|(board, _)| board.take_assisters(target, killer, now_ms))
+            .unwrap_or_default();
+        let assisters: Vec<u64> = hitters
             .into_iter()
-            .filter(|number| killer_team.is_some() && running.team_of(*number) == killer_team)
+            .filter(|number| killer_team.is_some() && self.board_team_of(*number) == killer_team)
             .collect();
         if killer_team.is_some() {
-            self.note_outpost_rush_stat(killer, stat::PLAYER_KILLS, 1);
+            self.note_board_stat(killer, kill_slot, 1);
         }
         for assister in assisters {
-            self.note_outpost_rush_stat(assister, stat::PLAYER_ASSISTS, 1);
+            self.note_board_stat(assister, stat::PLAYER_ASSISTS, 1);
         }
     }
 
@@ -696,25 +740,22 @@ impl SimWorld {
             return;
         };
         let assisters = running.board.take_assisters(mob, killer, now_ms);
-        self.note_outpost_rush_stat(killer, stat::AI_KILLS, 1);
+        self.note_board_stat(killer, stat::AI_KILLS, 1);
         for assister in assisters {
-            self.note_outpost_rush_stat(assister, stat::AI_ASSISTS, 1);
+            self.note_board_stat(assister, stat::AI_ASSISTS, 1);
         }
     }
 
-    /// Player `entity` (`number`) asked for the board (3206): the full pair; `false` when it
-    /// plays no Outpost Rush match here.
-    pub(in crate::world) fn outpost_rush_board_enabled(&mut self, number: u64) -> bool {
-        let content = std::sync::Arc::clone(&self.content);
+    /// Player `number` asked for the board (3206): the full pair; `false` when it plays no
+    /// Outpost Rush or arena match here.
+    pub(in crate::world) fn board_enabled(&mut self, number: u64) -> bool {
         let Some(pair) = self
-            .arena_matches
-            .outpost_rush
-            .as_ref()
-            .and_then(|running| running.board.full_for(number, &content.outpost_rush_board))
+            .running_board()
+            .and_then(|(board, rules)| board.full_for(number, rules))
         else {
             return false;
         };
-        self.send_outpost_rush_board(vec![pair]);
+        self.send_board(vec![pair]);
         true
     }
 
@@ -726,7 +767,7 @@ impl SimWorld {
         };
         let inside = running.capture_points.inside.clone();
         for number in inside {
-            self.note_outpost_rush_stat(
+            self.note_board_stat(
                 number,
                 stat::CAPTURE_POINT_CONTESTS,
                 CONTESTS_PER_SCORE_TICK.saturating_mul(ticks),

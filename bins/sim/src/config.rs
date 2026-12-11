@@ -12,7 +12,7 @@ use nw_db::DatabaseConfig;
 use std::sync::Arc;
 
 use nw_content::combat::{CombatData, CombatRows};
-use nw_content::instances::{InstanceCatalog, InstanceKind};
+use nw_content::instances::{InstanceCatalog, InstanceKind, TrialGroup};
 use nw_content::leaderboards::{RotationCalendar, RotationSettings};
 use nw_content::resets::ResetClock;
 use nw_messages::LevelSpec;
@@ -267,11 +267,12 @@ pub struct SimConfig {
     /// character no tool). Empty in every world players use.
     #[serde(default)]
     pub start_tools: Vec<StartTool>,
-    /// The queued game modes this sim keeps closed: a join of one gets the answer of a mode that
-    /// does not run here (1234). An operator closes a mode whose run is not complete on this
-    /// build. Empty by default: every queued mode of the catalog is open.
+    /// The game modes this sim keeps closed: a queue join of one gets the answer of a mode that
+    /// does not run here (1234), an entrance of a closed trial group the answer
+    /// `ScheduledNotAvailable`. An operator closes a mode whose run is not complete on this
+    /// build. Empty by default: every mode of the catalog is open.
     #[serde(default)]
-    pub closed_queues: Vec<QueuedMode>,
+    pub closed_queues: Vec<ClosableMode>,
     /// Whether the mobs walk on the walk map (`nw_sim_core::walk_map`): a mob then takes no step
     /// onto a place where its body does not stand. On by default since 2026-11-27 (the project
     /// owner's order after two days of live play with it on: off by default, no operator
@@ -313,51 +314,65 @@ impl StartBeachChoice {
     }
 }
 
-/// A game mode that players enter by the matchmaking queue (`closed_queues`).
+/// A game mode, or a group of trials, that an operator may close (`closed_queues`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum QueuedMode {
-    /// The 3v3 arena.
+pub enum ClosableMode {
+    /// The 3v3 arena (queue).
     Arena,
-    /// Outpost Rush.
+    /// Outpost Rush (queue).
     OutpostRush,
-    /// Capture the flag.
+    /// Capture the flag (queue).
     CaptureTheFlag,
-    /// The catacombs.
+    /// The catacombs (queue).
     Catacombs,
+    /// The raids ([`TrialGroup::Raid`], entrance).
+    RaidTrials,
+    /// The season trials ([`TrialGroup::Season`], entrance).
+    SeasonTrials,
+    /// The elite trials ([`TrialGroup::Elite`], entrance).
+    EliteTrials,
+    /// The solo soul trials ([`InstanceKind::SoloTrial`], entrance).
+    SoulTrials,
 }
 
-impl QueuedMode {
+impl ClosableMode {
     /// Its bit in [`ClosedQueues`].
     const fn bit(self) -> u8 {
         1 << self as u8
     }
 
-    /// The mode of a queued instance kind; `None` for a kind entered by an entrance.
-    const fn of(kind: InstanceKind) -> Option<Self> {
-        match kind {
-            InstanceKind::Arena => Some(Self::Arena),
-            InstanceKind::OutpostRush => Some(Self::OutpostRush),
-            InstanceKind::CaptureTheFlag => Some(Self::CaptureTheFlag),
-            InstanceKind::Catacombs => Some(Self::Catacombs),
-            InstanceKind::Expedition | InstanceKind::RaidTrial | InstanceKind::SoloTrial => None,
+    /// The closable mode of instance kind `kind` of trial group `group`; `None` for an
+    /// expedition (it stays open).
+    const fn of(kind: InstanceKind, group: Option<TrialGroup>) -> Option<Self> {
+        match (kind, group) {
+            (InstanceKind::Arena, _) => Some(Self::Arena),
+            (InstanceKind::OutpostRush, _) => Some(Self::OutpostRush),
+            (InstanceKind::CaptureTheFlag, _) => Some(Self::CaptureTheFlag),
+            (InstanceKind::Catacombs, _) => Some(Self::Catacombs),
+            (InstanceKind::SoloTrial, _) => Some(Self::SoulTrials),
+            (InstanceKind::RaidTrial, Some(TrialGroup::Raid)) => Some(Self::RaidTrials),
+            (InstanceKind::RaidTrial, Some(TrialGroup::Season)) => Some(Self::SeasonTrials),
+            (InstanceKind::RaidTrial, Some(TrialGroup::Elite)) => Some(Self::EliteTrials),
+            (InstanceKind::RaidTrial, None) | (InstanceKind::Expedition, _) => None,
         }
     }
 }
 
-/// The set of closed queued modes ([`SimConfig::closed_queues`]).
+/// The set of closed modes ([`SimConfig::closed_queues`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ClosedQueues(u8);
 
 impl ClosedQueues {
     /// The set of `modes`.
-    pub fn of(modes: &[QueuedMode]) -> Self {
+    pub fn of(modes: &[ClosableMode]) -> Self {
         Self(modes.iter().fold(0, |bits, mode| bits | mode.bit()))
     }
 
-    /// Whether the queue of instance kind `kind` is closed.
-    pub const fn holds(self, kind: InstanceKind) -> bool {
-        match QueuedMode::of(kind) {
+    /// Whether the mode of instance kind `kind` (of trial group `group`, from
+    /// [`InstanceCatalog::trial_group`]) is closed.
+    pub const fn holds(self, kind: InstanceKind, group: Option<TrialGroup>) -> bool {
+        match ClosableMode::of(kind, group) {
             Some(mode) => self.0 & mode.bit() != 0,
             None => false,
         }
@@ -669,6 +684,18 @@ impl SimConfig {
         }
     }
 
+    /// Whether the dead world mobs of this sim come back after their respawn time: not on the
+    /// instance sim of an expedition. Observed (46 retail expedition ledgers, `respawngaps`): no
+    /// mob came back at its place on a timer of its own; every comeback was a boss's summon, a
+    /// wave of the run's script, one group of 14 that came back at one moment (`EXP-The-Depths`
+    /// 646.4 s, deaths 345.7 to 364.4 s), or a mob that came into view again.
+    pub fn world_mobs_respawn(&self, instances: &InstanceCatalog) -> bool {
+        self.role != SimRole::Instance
+            || !instances
+                .of_level(&self.level)
+                .any(|mode| mode.kind == InstanceKind::Expedition)
+    }
+
     /// The combat settings on the rows of `data` with the vitals `spawns` of the level and the
     /// mob AI `ai`.
     pub fn combat_settings(
@@ -686,6 +713,7 @@ impl SimConfig {
             sleep_after_ms: combat.sleep_after_ms,
             attack_reach_m: combat.attack_reach_m,
             mob_respawn_ms: combat.mob_respawn_ms,
+            world_mobs_respawn: true,
             armor_share: combat.armor_share,
             reach_margin_m: combat.reach_margin_m,
             min_attack_interval_ms: combat.min_attack_interval_ms,
@@ -866,8 +894,8 @@ pub(crate) mod tests {
         assert_eq!(config.own_state_lead_records(), 7);
     }
 
-    /// The committed config keeps every queued mode open (the catacombs run is complete from
-    /// its queue to its end and rewards); an entrance kind is never a closed queue.
+    /// The committed config keeps every mode open (the catacombs run is complete from its queue
+    /// to its end and rewards).
     #[test]
     fn the_committed_config_keeps_every_queue_open() {
         let closed = ClosedQueues::of(&committed().closed_queues);
@@ -877,8 +905,15 @@ pub(crate) mod tests {
             InstanceKind::OutpostRush,
             InstanceKind::CaptureTheFlag,
             InstanceKind::Expedition,
+            InstanceKind::SoloTrial,
         ] {
-            assert!(!closed.holds(open), "{open:?}");
+            assert!(!closed.holds(open, None), "{open:?}");
+        }
+        for group in [TrialGroup::Raid, TrialGroup::Season, TrialGroup::Elite] {
+            assert!(
+                !closed.holds(InstanceKind::RaidTrial, Some(group)),
+                "{group:?}"
+            );
         }
         // An operator can still close a queue: the committed config with the catacombs closed.
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(COMMITTED_CONFIG);
@@ -893,8 +928,34 @@ pub(crate) mod tests {
         let loaded = load_sim_config(&closed_path);
         std::fs::remove_file(&closed_path).expect("remove the closed config");
         let closed = ClosedQueues::of(&loaded.expect("closed config").closed_queues);
-        assert!(closed.holds(InstanceKind::Catacombs));
-        assert!(!closed.holds(InstanceKind::Arena));
+        assert!(closed.holds(InstanceKind::Catacombs, None));
+        assert!(!closed.holds(InstanceKind::Arena, None));
+    }
+
+    /// Each trial group closes alone; an expedition never closes.
+    #[test]
+    fn a_closed_trial_group_closes_only_its_own_trials() {
+        let closed = ClosedQueues::of(&[ClosableMode::SeasonTrials, ClosableMode::SoulTrials]);
+        assert!(closed.holds(InstanceKind::RaidTrial, Some(TrialGroup::Season)));
+        assert!(!closed.holds(InstanceKind::RaidTrial, Some(TrialGroup::Raid)));
+        assert!(!closed.holds(InstanceKind::RaidTrial, Some(TrialGroup::Elite)));
+        assert!(closed.holds(InstanceKind::SoloTrial, None));
+        assert!(!closed.holds(InstanceKind::Expedition, None));
+        let every = ClosedQueues::of(&[
+            ClosableMode::Arena,
+            ClosableMode::OutpostRush,
+            ClosableMode::CaptureTheFlag,
+            ClosableMode::Catacombs,
+            ClosableMode::RaidTrials,
+            ClosableMode::SeasonTrials,
+            ClosableMode::EliteTrials,
+            ClosableMode::SoulTrials,
+        ]);
+        assert!(!every.holds(InstanceKind::Expedition, None));
+        assert!(
+            !every.holds(InstanceKind::RaidTrial, None),
+            "a trial with no group row"
+        );
     }
 
     #[test]
