@@ -35,6 +35,13 @@ const EMPTY_REPEATS: usize = 3;
 /// How many bundles in a row carry the lists without a dropped objective (retail faction
 /// missions: 6, all at one version, for each of 4 drops).
 const ABANDON_REPEATS: usize = 6;
+/// The most objectives the client's tracked list holds (Inferred, `FUN_143a07c30`: a count above
+/// 8 is refused; `FUN_143a64690` adds a pin only below 8).
+const MAX_TRACKED: usize = 8;
+/// The most tracked objectives that are not main story (Inferred, `FUN_143a64690`: before an
+/// auto-pin, with 6 or more such pins tracked, the client unpins the oldest tracked objective
+/// whose type is not 13, `MainStoryQuest`).
+const MAX_SIDE_TRACKED: usize = 6;
 /// Names the objective instance ids this server makes.
 const INSTANCE_NAMESPACE: u64 = 0x6f62_6a65_6374_6976;
 
@@ -56,6 +63,8 @@ pub(super) struct JournalRecord {
     pub mission: u32,
     /// The mission's take.
     pub take: Option<MissionTake>,
+    /// The objective is main story (`Type` `MainStoryQuest`, the client's type 13).
+    pub main_story: bool,
 }
 
 impl JournalRecord {
@@ -161,6 +170,27 @@ impl QuestTracker {
             .collect()
     }
 
+    /// The objective at `position`, not tracked yet, takes a pin as the client's auto-pin does
+    /// ([`MAX_SIDE_TRACKED`], [`MAX_TRACKED`]): one not of the main story unpins the oldest
+    /// tracked side objective when the side pins are full. One of the main story unpins it when
+    /// the list is full (Inferred: the main story stays first). It gets no pin on a list still
+    /// full.
+    fn pin(&mut self, position: usize) {
+        let is_side = |entry: &Entry| entry.tracked && !entry.record.main_story;
+        let tracked = self.entries.iter().filter(|entry| entry.tracked).count();
+        let side = self.entries.iter().filter(|entry| is_side(entry)).count();
+        let full = if self.entries[position].record.main_story {
+            tracked >= MAX_TRACKED
+        } else {
+            side >= MAX_SIDE_TRACKED
+        };
+        if full && let Some(oldest) = self.entries.iter_mut().find(|entry| is_side(entry)) {
+            oldest.tracked = false;
+        }
+        self.entries[position].tracked =
+            self.entries.iter().filter(|entry| entry.tracked).count() < MAX_TRACKED;
+    }
+
     fn records(&self) -> Vec<ObjectiveRecord> {
         self.entries
             .iter()
@@ -256,7 +286,8 @@ impl QuestTracker {
     }
 
     /// Objective `objective` (its id), with record `record`, goes on from another sim or a save
-    /// with the task list `tasks`, tracked; the first own card sends it.
+    /// with the task list `tasks`, tracked when the client's pin rule lets it ([`Self::pin`]);
+    /// the first own card sends it.
     pub(super) fn resume(
         &mut self,
         objective: &str,
@@ -271,38 +302,47 @@ impl QuestTracker {
             record,
             instance: instance_of(objective, self.player),
             tasks,
-            tracked: true,
+            tracked: false,
         });
+        self.pin(self.entries.len() - 1);
     }
 
     /// The player accepted objective `objective` (its id), whose task list is `tasks`: the client
     /// learns it is tracked and active, with its tasks, in [`ACCEPT_REPEATS`] bundles at one new
     /// version (retail reply to a 3772; without the active record the journal shows nothing,
     /// live 2026-09-18). A client that turned every auto-pin flag off gets it active and not
-    /// tracked. A repeatable objective that ran before leaves the completed list while it runs.
+    /// tracked, and one past the client's pin rule ([`Self::pin`]) too. A repeatable objective
+    /// that ran before leaves the completed list while it runs.
     pub(super) fn accept(
         &mut self,
         objective: &str,
         record: JournalRecord,
         tasks: Vec<TaskProgress>,
     ) {
-        let tracked = self.auto_pin;
         let crc = lowercase_crc32(objective);
         let instance = instance_of(objective, self.player);
         self.completed.retain(|done| *done != instance);
-        match self.entries.iter_mut().find(|entry| entry.key == crc) {
-            Some(entry) => {
+        let position = match self.entries.iter().position(|entry| entry.key == crc) {
+            Some(position) => {
+                let entry = &mut self.entries[position];
                 entry.record = record;
                 entry.tasks = tasks;
-                entry.tracked = tracked;
+                entry.tracked = false;
+                position
             }
-            None => self.entries.push(Entry {
-                key: crc,
-                record,
-                instance,
-                tasks,
-                tracked,
-            }),
+            None => {
+                self.entries.push(Entry {
+                    key: crc,
+                    record,
+                    instance,
+                    tasks,
+                    tracked: false,
+                });
+                self.entries.len() - 1
+            }
+        };
+        if self.auto_pin {
+            self.pin(position);
         }
         self.version += 1;
         let state = self.running_state();
@@ -328,9 +368,11 @@ impl QuestTracker {
                     record: JournalRecord::of(objective),
                     instance,
                     tasks: Vec::new(),
-                    tracked: true,
+                    tracked: false,
                 });
-                self.entries.len() - 1
+                let position = self.entries.len() - 1;
+                self.pin(position);
+                position
             }
         };
         if tasks != self.entries[position].tasks {
@@ -417,6 +459,89 @@ mod tests {
 
     fn instance(objective: &str) -> u64 {
         instance_of(objective, PLAYER)
+    }
+
+    fn side_quest(number: usize) -> String {
+        format!("test_side_{number}")
+    }
+
+    fn main_story(number: usize) -> String {
+        format!("test_msq_{number}")
+    }
+
+    fn story_record(objective: &str) -> JournalRecord {
+        JournalRecord {
+            main_story: true,
+            ..JournalRecord::of(objective)
+        }
+    }
+
+    #[test]
+    fn nine_and_more_resumed_quests_track_at_most_eight_and_keep_the_main_story() {
+        const SIDE_QUESTS: usize = 7;
+        const MAIN_STORY: usize = 3;
+        let mut tracker = QuestTracker::new(PLAYER);
+        for number in 0..SIDE_QUESTS {
+            let id = side_quest(number);
+            tracker.resume(&id, JournalRecord::of(&id), vec![task(0, 0, false)]);
+        }
+        for number in 0..MAIN_STORY {
+            let id = main_story(number);
+            tracker.resume(&id, story_record(&id), vec![task(0, 0, false)]);
+        }
+        let tracked = tracker.first_state().tracked.expect("tracked").elements;
+        assert_eq!(tracked.len(), MAX_TRACKED);
+        for number in 0..MAIN_STORY {
+            assert!(
+                tracked.contains(&instance(&main_story(number))),
+                "main story {number}"
+            );
+        }
+        let side = (0..SIDE_QUESTS)
+            .filter(|number| tracked.contains(&instance(&side_quest(*number))))
+            .count();
+        assert_eq!(side, MAX_TRACKED - MAIN_STORY);
+        assert!(
+            !tracked.contains(&instance(&side_quest(0))),
+            "the oldest side quest goes first"
+        );
+        assert_eq!(
+            tracker.first_state().active.map(|list| list.elements.len()),
+            Some(SIDE_QUESTS + MAIN_STORY),
+            "every quest stays active"
+        );
+    }
+
+    #[test]
+    fn an_accept_past_six_side_pins_unpins_the_oldest_side_quest() {
+        const ACCEPTS: usize = MAX_SIDE_TRACKED + 1;
+        let mut tracker = QuestTracker::new(PLAYER);
+        let id = main_story(0);
+        tracker.accept(&id, story_record(&id), vec![task(0, 0, false)]);
+        for number in 0..ACCEPTS {
+            let id = side_quest(number);
+            tracker.accept(&id, JournalRecord::of(&id), vec![task(0, 0, false)]);
+        }
+        let tracked = tracker.first_state().tracked.expect("tracked").elements;
+        assert_eq!(tracked.len(), MAX_SIDE_TRACKED + 1);
+        assert!(tracked.contains(&instance(&main_story(0))));
+        assert!(!tracked.contains(&instance(&side_quest(0))));
+        assert!(tracked.contains(&instance(&side_quest(ACCEPTS - 1))));
+    }
+
+    #[test]
+    fn a_full_list_of_main_story_takes_no_more_pins() {
+        let mut tracker = QuestTracker::new(PLAYER);
+        for number in 0..=MAX_TRACKED {
+            let id = main_story(number);
+            tracker.resume(&id, story_record(&id), vec![task(0, 0, false)]);
+        }
+        let id = side_quest(0);
+        tracker.accept(&id, JournalRecord::of(&id), vec![task(0, 0, false)]);
+        let tracked = tracker.first_state().tracked.expect("tracked").elements;
+        assert_eq!(tracked.len(), MAX_TRACKED);
+        assert!(!tracked.contains(&instance(&main_story(MAX_TRACKED))));
+        assert!(!tracked.contains(&instance(&side_quest(0))));
     }
 
     #[test]
