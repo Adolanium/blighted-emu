@@ -136,6 +136,35 @@ impl FishingState {
     pub const fn value(self) -> u32 {
         self as u32
     }
+
+    /// Its name in the client enum, as the action lists' `IfFishingIsInState StateToCheck`
+    /// writes it (`playeractions_fishing.actionlist`: `Failed_CastHitLand`,
+    /// `Succeeded_FishCaught`).
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::FishingDisabled => "FishingDisabled",
+            Self::FishingUnequipped => "FishingUnequipped",
+            Self::StartedEquippingFishing => "StartedEquippingFishing",
+            Self::FishingEquipped => "FishingEquipped",
+            Self::ApplyingBait => "ApplyingBait",
+            Self::CastStart => "CastStart",
+            Self::CastEnd => "CastEnd",
+            Self::CastHitWater => "CastHitWater",
+            Self::FishingStarted => "FishingStarted",
+            Self::FishNibbleWindowOpen => "FishNibbleWindowOpen",
+            Self::FishBiteWindowOpen => "FishBiteWindowOpen",
+            Self::HookHit => "HookHit",
+            Self::ReelingActive => "ReelingActive",
+            Self::ReelingRecover => "ReelingRecover",
+            Self::FailedCastHitLand => "Failed_CastHitLand",
+            Self::FailedHookMissedTooEarly => "Failed_HookMissedTooEarly",
+            Self::FailedHookMissedTooLate => "Failed_HookMissedTooLate",
+            Self::FailedLineBreak => "Failed_LineBreak",
+            Self::FailedFishSwamAway => "Failed_FishSwamAway",
+            Self::SucceededFishCaught => "Succeeded_FishCaught",
+            Self::FishingEnded => "FishingEnded",
+        }
+    }
 }
 
 /// One step of the state machine: its sequence and the state entered.

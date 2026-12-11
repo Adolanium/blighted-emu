@@ -335,6 +335,8 @@ impl Default for Steps {
 pub(super) struct PlayerFishing {
     phase: Phase,
     steps: Steps,
+    /// The newest state entered: what the action lists' `IfFishingIsInState` reads.
+    state: FishingState,
     /// The counter of the newest input record read.
     last_counter: Option<u16>,
     /// The attack key is held.
@@ -352,6 +354,7 @@ impl Default for PlayerFishing {
         Self {
             phase: Phase::Unequipped,
             steps: Steps::default(),
+            state: FishingState::FishingUnequipped,
             last_counter: None,
             held: false,
             bait: None,
@@ -402,7 +405,13 @@ impl PlayerFishing {
     }
 
     fn enter(&mut self, state: FishingState) {
+    /// The newest state entered.
+    pub(super) const fn state(&self) -> FishingState {
+        self.state
+    }
+
         self.steps.unacknowledged.push(StateTransition {
+        self.state = state;
             sequence: self.steps.next,
             state,
         });

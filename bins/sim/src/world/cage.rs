@@ -19,7 +19,7 @@ use nw_messages::paperdoll::slot;
 use nw_messages::{InputRecord, MAX_MAPPED_SLOTS};
 use nw_sim_core::EquipLoad;
 use nw_sim_core::cage_body::{
-    Belonging, BodyFacts, ControllerFits, GritLevel, MountFacts, SpellSpawnState,
+    Belonging, BodyFacts, ControllerFits, FishingFacts, GritLevel, MountFacts, SpellSpawnState,
 };
 use nw_sim_core::cage_runner::{CageFrame, CageRunner, EffectChange, LayerPlay, frame_us};
 use nw_sim_core::cage_sources::{Interacting, source_tags, weapon_tags};
@@ -31,6 +31,7 @@ use super::abilities::{
     AbilityRecord, AbilityRun, CLIENT_SETTINGS_ON, HolderWorld, MoveMarkers, OWN_EFFECT_POTENCY,
     PlayerHolder,
 };
+use super::fishing::FISHING_SLOT;
 use super::gathering::CageGather;
 use super::gear::{Gear, HandMove, unix_ns};
 use super::hit_reaction::GRIT_MAX;
@@ -316,6 +317,13 @@ pub(super) fn step(
         controller_fits,
         traversal,
         interaction_request: player.interaction,
+        fishing: FishingFacts {
+            state: player.fishing.state(),
+            pole: player
+                .gear
+                .as_ref()
+                .is_some_and(|gear| gear.worn_item(FISHING_SLOT).is_some()),
+        },
     };
     let gather = health.gather.unwrap_or_default();
     let tags: Vec<String> = gather_hand_tags(data, player.gear.as_ref(), gather.tool_slot)
@@ -694,6 +702,125 @@ mod tests {
     }
 
     /// A player climbed the town wall of Monarch's Bluffs live (2026-12-08 18:32:05 UTC, record
+    /// A tester's report (live VM 2026-12-11, 15:11 UTC): with the fishing pole out, the attack
+    /// key swung the flail in the hand at each cast and reel. The server's runner never started
+    /// `Fishing_SubState`: it answered no to `HasTool` and read only `FishingUnequipped` from
+    /// `IfFishingIsInState`, so the attack key started `Attack_Start_Charge` (its log shows the
+    /// flail's `AttackAction` tags in the cast's records). With a pole worn the fishing key starts
+    /// the fishing action, whose `FishingPole` tag keeps the attack lists off, and the attack key,
+    /// held and let go, casts with no attack action.
+    #[test]
+    fn the_attack_key_with_the_pole_out_casts_and_starts_no_attack() {
+        use nw_content::fishing::FishingRules;
+        use nw_content::generated::{FishingPolesData, MasterItemDefinitions, Tables};
+        use nw_content::table::Table;
+        use nw_messages::fishing::FishingState;
+
+        use super::super::fishing::FISHING_SLOT;
+        use super::super::gear::ItemReason;
+        const POLE: &str = "2hFishingPoleT1";
+        const FISHING_ACTION: &str = "Fishing_SubState";
+        const ATTACK_START_ACTION: &str = "Attack_Start_Charge";
+        const FISHING_POLE_TAG: &str = "FishingPole";
+        const JOIN_X: f32 = 5.0;
+        /// The record of the fishing key; the pole is out 534 ms (16 records) later.
+        const FISHING_PRESS: u16 = 2;
+        /// The attack key is held from this record to the one before its release.
+        const ATTACK_PRESS: u16 = 30;
+        const ATTACK_RELEASE: u16 = 45;
+        const RECORDS: u16 = 50;
+        const VIEW: LookDir = LookDir {
+            yaw: 0.0,
+            pitch: 0.0,
+        };
+        fn table<T>(rows: Vec<T>) -> Table<T> {
+            Table {
+                source_path: String::new(),
+                unique_id: String::new(),
+                rows,
+            }
+        }
+        let pole_row: FishingPolesData = serde_json::from_value(serde_json::json!({
+            "id": POLE, "cast_distance_range": "5-20", "fish_rarity_roll_modifier": 1.0,
+            "fish_size_roll_modifier": 0, "summer_fish_rarity_roll_modifier": 0.0,
+            "fish_reel_time_seconds": 8, "line_tension_gain_per_second": 12.5,
+            "line_tension_recover_per_second": 47.0,
+        }))
+        .expect("pole row");
+        let pole_item: MasterItemDefinitions = serde_json::from_value(serde_json::json!({
+            "item_id": POLE, "item_class": "EquippableTool+FishingPole", "item_stats_ref": POLE,
+        }))
+        .expect("item row");
+        let mut world = runner_world();
+        let mut content = (*world.content).clone();
+        content.kits = gear::tests::kits_with(&[(POLE, "EquippableTool+FishingPole")]);
+        content.fishing = FishingRules::from_tables(&Tables {
+            fishing_poles_data: vec![table(vec![pole_row])],
+            master_item_definitions: vec![table(vec![pole_item])],
+            ..Tables::default()
+        });
+        world.content = std::sync::Arc::new(content);
+        join(&mut world, 1, JOIN_X);
+        let entity = world.by_connection[&connection(1)];
+        let pole = world.content.kits.item(POLE).cloned().expect("pole");
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            let mut worn = gear::tests::starter_gear();
+            worn.as_mut()
+                .expect("gear")
+                .renew(&pole, (1, FISHING_SLOT), 0, ItemReason::GmGive);
+            player.gear = worn;
+        }
+        tick(&mut world, NOW);
+        let body = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        let rest = ClientControls::new(InputDevice::Keys);
+        let mut before = rest.clone();
+        let mut states = Vec::new();
+        for counter in 1..=RECORDS {
+            let controls = match counter {
+                FISHING_PRESS => rest.clone().with_keys(&[ClientKey::Fishing]),
+                ATTACK_PRESS..ATTACK_RELEASE => rest.clone().with_keys(&[ClientKey::Attack]),
+                _ => rest.clone(),
+            };
+            let record = camera_record(counter, body, VIEW, [0.0; 2], &controls, &before);
+            before = controls;
+            let at = NOW + u64::from(counter) * u64::from(INPUT_RECORD_MS);
+            let _ = world.move_from_input(&connection(1), std::slice::from_ref(&record), at);
+            world.fishing_input(&connection(1), &[record], at);
+            world.tick_fishing(at);
+            let player = world.world.get::<Player>(entity).expect("player");
+            let runner = player.slayer.cage_state();
+            assert!(
+                !world.cage_runner.runs(runner, ATTACK_START_ACTION),
+                "record {counter}: no attack starts with the pole out"
+            );
+            if counter > FISHING_PRESS {
+                assert!(
+                    world.cage_runner.runs(runner, FISHING_ACTION),
+                    "record {counter}: the fishing action runs"
+                );
+                assert!(
+                    player
+                        .slayer
+                        .cage_tags()
+                        .iter()
+                        .any(|tag| tag == FISHING_POLE_TAG),
+                    "record {counter}: its tag keeps the attack lists off"
+                );
+            }
+            states.push(player.fishing.state());
+        }
+        assert!(
+            states.contains(&FishingState::CastStart) && states.contains(&FishingState::CastEnd),
+            "the held key charged the cast and its release cast: {states:?}"
+        );
+    }
+
     /// 2138): the client played `Mantle_High` (2264) from the ground. The top's standing space
     /// moves into the wall's face (Observed: `FUN_14415f540` gives `FUN_144168a60` the face's
     /// normal, negated); along the body's own way one side sample fell in a 3.5 cm crack of the

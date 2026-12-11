@@ -5575,7 +5575,7 @@ mod tests {
             Some(BodyMotion::CameraFacing(facing)) => facing.turn_rate,
             Some(BodyMotion::InputFacing(facing)) => facing.turn_rate,
             Some(BodyMotion::Driven(row)) => row.motion_multiplier,
-            Some(BodyMotion::Keys) | None => f32::NAN,
+            Some(BodyMotion::Keys(_)) | None => f32::NAN,
         };
         assert!((rate(camera.default.as_ref()) - 0.6).abs() < f32::EPSILON);
         assert_eq!(camera.cases.len(), 1);

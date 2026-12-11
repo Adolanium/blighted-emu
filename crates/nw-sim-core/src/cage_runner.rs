@@ -57,7 +57,7 @@ use nw_formats::mannequin::{
     InputTest, ManaCompare, MoveClear, ReactionRow, RuleTransition, ScopeBehavior, SlotTest,
     StateCase, StatusTest, TagCase, TagChange, TagGroup, TimeTest, ValueCompare,
 };
-use nw_formats::mannequin_motion::{AnalogStick, AnimationMotion, BodyMotion};
+use nw_formats::mannequin_motion::{AnalogStick, AnimationMotion, BodyMotion, KeyMotion};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::client_input::GAMEPAD_FLAG_BIT;
 
@@ -1647,7 +1647,9 @@ impl CageRunner {
     /// ([`ActionMotion`]): the facing entry of the last started running action whose facing
     /// activity holds ([`CageRunner::facing_of`]), and the clip motion in the record of the last
     /// started one whose `AnimationDrivenMotion` holds and whose fragment entry has a root
-    /// ([`CageRunner::driven_step_of`]). Inferred: the client runs the `OnUpdate` of each
+    /// ([`CageRunner::driven_step_of`]), and the brake of the last started one whose key motion
+    /// entry holds that gives the keys no speed ([`KeyMotion::holds`]). Inferred: the client
+    /// runs the `OnUpdate` of each
     /// installed facing activity, in an order that cannot be read (the activities tick
     /// `FUN_142a689f0`); the last started stands for it. The player lists hold one facing
     /// activity in each branch of an action.
@@ -1657,6 +1659,16 @@ impl CageRunner {
         ActionMotion {
             facing: latest_first().find_map(|index| self.facing_of(state, frame, index)),
             driven: latest_first().find_map(|index| self.driven_step_of(state, frame, index)),
+            key_hold_brake_mps2: latest_first()
+                .find_map(|index| {
+                    self.motion_entry(state, frame, index, |entry| match entry {
+                        BodyMotion::Keys(keys) => Some(*keys),
+                        _ => None,
+                    })
+                })
+                .map(|(_, keys)| keys)
+                .filter(KeyMotion::holds)
+                .map(|keys| keys.brake_mps2()),
         }
     }
 
@@ -1802,7 +1814,7 @@ impl CageRunner {
         })?;
         let keys = self
             .motion_entry(state, frame, index, |entry| {
-                matches!(entry, BodyMotion::Keys).then_some(())
+                matches!(entry, BodyMotion::Keys(_)).then_some(())
             })
             .is_some();
         let root_only = !(keys || row.inherit_velocity || row.inherit_xy_only);

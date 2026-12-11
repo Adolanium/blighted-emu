@@ -9,6 +9,7 @@ use crate::traversal::{TRAVERSAL_TEST, TraversalFacts};
 use nw_content::status_effects::Control;
 use nw_formats::mannequin::{EngineTest, ValueCompare};
 use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::fishing::FishingState;
 
 /// The control tests. Observed: each test function (`FUN_142bfc7d0`, `FUN_142bfc7a0`,
 /// `FUN_142bfc730`, `FUN_142bfc700`, `FUN_142c68640`, `FUN_142c68670`) reads one bit of the
@@ -317,9 +318,19 @@ const ANGLE_TOLERANCE_ATTRIBUTE: &str = "AngleTolerance";
 const MUSICAL_STATE_TEST: &str = "IfMusicalPerformanceState";
 const STATE_TO_CHECK_ATTRIBUTE: &str = "StateToCheck";
 const MUSICAL_UNKNOWN_STATE: &str = "Unknown";
-/// `IfFishingIsInState StateToCheck`: fishing state (`FishingUnequipped` when not fishing).
+/// `IfFishingIsInState StateToCheck`: the newest state of the fishing machine
+/// ([`FishingFacts::state`]).
 const FISHING_STATE_TEST: &str = "IfFishingIsInState";
-const FISHING_UNEQUIPPED_STATE: &str = "FishingUnequipped";
+/// `HasTool GatheringType`: a tool of the gathering type is in its paperdoll slot. Observed: the
+/// fishing list's `Fishing_SubState` is the only player action list test of it, always with
+/// `GatheringType="Fishing"`; another type holds for none. Inferred from the test's name and its
+/// `GatheringType` attribute (`FUN_142be6730`); the test body is Unknown. Observed (live VM
+/// 2026-12-11 15:11:03 UTC, a tester's report of the same day): with no answer the server's
+/// `Fishing_SubState` never started, the attack key started the flail's `Attack_Start_Charge`
+/// in each cast and reel, and the tester saw a swing in place of the cast.
+const HAS_TOOL_TEST: &str = "HasTool";
+const GATHERING_TYPE_ATTRIBUTE: &str = "GatheringType";
+const FISHING_GATHERING_TYPE: &str = "Fishing";
 /// `IfForcingMountWalk IsForced`: whether mount walk is currently forced (`False` normally).
 const FORCING_MOUNT_WALK_TEST: &str = "IfForcingMountWalk";
 const IS_FORCED_ATTRIBUTE: &str = "IsForced";
@@ -412,6 +423,27 @@ pub struct BodyFacts {
     /// The `InteractionUIActions` kind of the interaction request in its newest input; `None`
     /// with no request (`IsRequestingInteraction`).
     pub interaction_request: Option<u8>,
+    /// Its fishing.
+    pub fishing: FishingFacts,
+}
+
+/// The fishing facts of a player for its fishing tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FishingFacts {
+    /// The newest state of its fishing machine (`IfFishingIsInState`).
+    pub state: FishingState,
+    /// A fishing pole is in its fishing slot (`HasTool GatheringType="Fishing"`).
+    pub pole: bool,
+}
+
+impl Default for FishingFacts {
+    /// No pole out and none worn: `FishingUnequipped`, the state of a player who does not fish.
+    fn default() -> Self {
+        Self {
+            state: FishingState::FishingUnequipped,
+            pole: false,
+        }
+    }
 }
 
 /// The character controller capsule sizes that fit where a body stands: the status bits 4-7 of
@@ -632,7 +664,13 @@ impl BodyFacts {
                 .is_some_and(|state| state.eq_ignore_ascii_case(MUSICAL_UNKNOWN_STATE)),
             FISHING_STATE_TEST => test
                 .attribute(STATE_TO_CHECK_ATTRIBUTE)
-                .is_some_and(|state| state.eq_ignore_ascii_case(FISHING_UNEQUIPPED_STATE)),
+                .is_some_and(|state| state.eq_ignore_ascii_case(self.fishing.state.name())),
+            HAS_TOOL_TEST => {
+                self.fishing.pole
+                    && test
+                        .attribute(GATHERING_TYPE_ATTRIBUTE)
+                        .is_some_and(|kind| kind.eq_ignore_ascii_case(FISHING_GATHERING_TYPE))
+            }
             FORCING_MOUNT_WALK_TEST => test
                 .attribute(IS_FORCED_ATTRIBUTE)
                 .is_some_and(|value| value.eq_ignore_ascii_case(FALSE_TEXT)),

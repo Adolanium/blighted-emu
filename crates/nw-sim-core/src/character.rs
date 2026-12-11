@@ -1588,6 +1588,12 @@ pub struct ActionMotion {
     pub facing: Option<BodyFacing>,
     /// The clip-driven motion of the running action that has one.
     pub driven: Option<DrivenStep>,
+    /// The brake, m/s², of the last started running action whose key motion entry gives the
+    /// keys no speed ([`nw_formats::mannequin_motion::KeyMotion::holds`]): the keys do not move
+    /// the body while it runs. Live 2026-12-11 (client trace, records 59164 to 59168): through
+    /// `Land_Normal` the client body stood (0, 0, 0, 0.21 m/s) with forward and left held; its
+    /// `CharacterRelativeMovement` has `Speed` 0 and `Decel` 100.
+    pub key_hold_brake_mps2: Option<f32>,
 }
 
 /// The body's yaw after `dt_s` of facing `facing` from yaw `yaw`, with the camera at
@@ -2555,16 +2561,26 @@ impl Character {
                 && driven.is_none()
                 && self.dodge.is_none()
         });
+        // A running action whose key motion gives no speed holds a grounded body: held move keys
+        // do not move it, and it brakes at that entry's rate. With no move key the body stops
+        // as any stop does (`Nav_Stop` also has no speed).
+        let key_hold = self
+            .action_motion
+            .and_then(|motion| motion.key_hold_brake_mps2)
+            .filter(|_| intent.moves() && self.vertical == Vertical::Grounded && !self.swimming);
         let by_keys = matches!(
-            (driven, self.dodge, root_step, self.landing),
-            (None, None, None, None)
+            (driven, self.dodge, root_step, self.landing, key_hold),
+            (None, None, None, None, None)
         );
         let distance = match (driven, self.dodge.zip(dodge_step), root_step, self.landing) {
             (Some(motion), _, _, _) => self.driven_step(motion, dt_s),
             (None, Some((dodge, step)), _, _) => self.dodge_step(dodge, step, dt_s),
             (None, None, Some(step), _) => self.driven_step(self.body_way(step), dt_s),
             (None, None, None, Some(landing)) => self.landing_step(landing, dt_s),
-            (None, None, None, None) => self.key_step(intent, yaw, dt_s, dashing, wading),
+            (None, None, None, None) => match key_hold {
+                Some(brake_mps2) => self.held_step(brake_mps2, dt_s),
+                None => self.key_step(intent, yaw, dt_s, dashing, wading),
+            },
         };
         self.keys_moved = by_keys;
         if !by_keys {
@@ -2699,6 +2715,14 @@ impl Character {
     /// One record of the sprint landing `landing`: the clip's root times its share in the
     /// record, along the way it landed; at the clip's end the keys move the body on from its
     /// speed (`Land_Sprint` gives `SkipSprintStartTimer`: the sprint goes on without its start).
+    /// A record held by a running action's key motion ([`ActionMotion::key_hold_brake_mps2`]):
+    /// the body brakes at `brake_mps2` along its heading; gives the distance it goes.
+    fn held_step(&mut self, brake_mps2: f32, dt_s: f32) -> f32 {
+        let start_mps = self.speed_mps;
+        self.speed_mps = (start_mps - brake_mps2 * dt_s).max(0.0);
+        (start_mps + self.speed_mps) / 2.0 * dt_s
+    }
+
     fn landing_step(&mut self, landing: Landing, dt_s: f32) -> f32 {
         let end_s = landing.at_s + dt_s;
         let distance = (clip_root(&LAND_SPRINT_ROOT, end_s)
@@ -4625,6 +4649,7 @@ mod tests {
     fn rolling(local: [f32; 2], step_m: f32) -> ActionMotion {
         ActionMotion {
             facing: None,
+            key_hold_brake_mps2: None,
             driven: Some(DrivenStep {
                 local_m: [local[0] * step_m, local[1] * step_m],
                 back: local[1] < 0.0,
@@ -4710,6 +4735,7 @@ mod tests {
         const ACTION_RECORDS: usize = 30;
         let root_only = ActionMotion {
             facing: None,
+            key_hold_brake_mps2: None,
             driven: Some(DrivenStep {
                 local_m: [0.0, ROOT_STEP_M],
                 back: false,
@@ -4773,6 +4799,7 @@ mod tests {
         const NEXT_FRAGMENT_US: u64 = 2_000;
         let root_only = |fragment_start_us| ActionMotion {
             facing: None,
+            key_hold_brake_mps2: None,
             driven: Some(DrivenStep {
                 local_m: [0.0, ROOT_STEP_M],
                 back: false,
@@ -5279,6 +5306,49 @@ mod tests {
         seconds
     }
 
+    /// Live 2026-12-11 (client trace records 59115 to 59124): in `StepUp_Automatic`, the step-up
+    /// of a walk with no jump key, the client climbed along its way onto the top while a side key
+    /// was held; ours walked by the keys and did not rise. The sim gives that action the body's
+    /// step-up climb (`world::TRAVERSAL_ACTIONS`): onto the top along its way, and the side key
+    /// does not steer it off that way.
+    #[test]
+    fn the_walk_s_automatic_step_up_climbs_along_its_way_with_keyboard_and_controller() {
+        /// A top inside `StepUp_Automatic`'s `MaxHeight` 0.65 m.
+        const STEP_M: f32 = 0.4;
+        /// Side drift a climb may show, m.
+        const SIDE_DRIFT_M: f32 = 0.05;
+        let ground = BlockAhead::endless(STEP_M);
+        for (run_keys, side_keys) in devices(0, 1, |_| ())
+            .into_iter()
+            .zip(devices(1, 0, |_| ()))
+        {
+            let mut character = Character::new(origin());
+            run_to_box(&mut character, run_keys, &ground);
+            let start = character.position();
+            character.set_traversal(Some(Traversal::StepUp), TraversalClip::default());
+            character.step(side_keys, &ground, SEA);
+            assert!(character.is_stepping_up(), "the step-up starts");
+            while character.is_stepping_up() {
+                assert!(
+                    (character.position().y - start.y).abs() < SIDE_DRIFT_M,
+                    "the side key does not steer the climb: {:?}",
+                    character.position()
+                );
+                character.step(side_keys, &ground, SEA);
+            }
+            assert!(
+                character.position().x > BlockAhead::FACE_X,
+                "over the face: {:?}",
+                character.position()
+            );
+            assert!(
+                (character.position().z - STEP_M).abs() < CLOSE,
+                "on the top: {:?}",
+                character.position()
+            );
+        }
+    }
+
     #[test]
     fn the_runner_s_step_up_climbs_a_high_obstacle_with_keyboard_and_controller() {
         // Retail `12a_msq_15_defeatnavigator` 164.93 s: a jump at a 1.14 m box stood on its top
@@ -5616,6 +5686,62 @@ mod tests {
             character.step(input(0, 0), &Flat, SEA);
         }
         assert!(character.is_resting());
+    }
+
+    /// Live 2026-12-11 (client trace, records 59164 to 59168): through `Land_Normal` the client
+    /// body stood with forward and left held; the land actions' `CharacterRelativeMovement` has
+    /// `Speed` 0 and `Decel` 100 (`playeractions_fall.actionlist`). While such an action runs the
+    /// body brakes at its decel and the keys, or a pad's stick, move it no more; after it the keys
+    /// move it again.
+    #[test]
+    fn a_key_hold_action_brakes_the_body_to_a_stand_with_keyboard_and_controller() {
+        /// The land actions' `Decel`, m/s².
+        const LAND_BRAKE_MPS2: f32 = 100.0;
+        /// Records of the hold.
+        const HOLD_RECORDS: usize = 5;
+        let hold = ActionMotion {
+            key_hold_brake_mps2: Some(LAND_BRAKE_MPS2),
+            ..ActionMotion::default()
+        };
+        let (stick, stick_yaw) = Intent::default()
+            .with_stick(Some([-1.0, 1.0]))
+            .toward_stick(0.0);
+        let stick = CharacterInput {
+            intent: stick,
+            yaw: stick_yaw,
+            dt_s: DT,
+        };
+        let flat = |from: Position, to: Position| (to.x - from.x).hypot(to.y - from.y);
+        for (device, held) in [("keyboard", input(1, -1)), ("pad", stick)] {
+            let mut character = Character::new(origin());
+            let running_mps = settle(&mut character, held);
+            assert!(running_mps > 0.0, "{device}: it runs first");
+            character.set_action_motion(hold);
+            let before = character.position();
+            character.step(held, &Flat, SEA);
+            let braked_mps = speed(&character);
+            assert!(
+                (braked_mps - (running_mps - LAND_BRAKE_MPS2 * DT).max(0.0)).abs() < CLOSE,
+                "{device}: the hold brakes at its decel: {braked_mps}"
+            );
+            for _ in 1..HOLD_RECORDS {
+                character.step(held, &Flat, SEA);
+            }
+            let stood = character.position();
+            assert!(speed(&character) < CLOSE, "{device}: it stands");
+            character.step(held, &Flat, SEA);
+            assert!(
+                flat(stood, character.position()) < CLOSE,
+                "{device}: the held keys move it no more"
+            );
+            assert!(
+                flat(before, stood) < running_mps * DT,
+                "{device}: it stopped within a record's run"
+            );
+            character.set_action_motion(ActionMotion::default());
+            character.step(held, &Flat, SEA);
+            assert!(speed(&character) > 0.0, "{device}: after the hold the keys move it");
+        }
     }
 
     #[test]
@@ -7241,7 +7367,7 @@ mod tests {
     fn facing(facing: BodyFacing) -> ActionMotion {
         ActionMotion {
             facing: Some(facing),
-            driven: None,
+            ..ActionMotion::default()
         }
     }
 

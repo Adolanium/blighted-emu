@@ -372,13 +372,17 @@ const KNEEL_ACTION: &str = "Unstuck_Teleport";
 /// and in none of the others.
 const IDLE_ACTION: &str = "Idle";
 /// The traversal actions of `playeractions_traversal.actionlist` that climb the body, and their
-/// types. `StepUp_Automatic` is the walk's own step-up ([`nw_sim_core::Character`]'s automatic
-/// step-up), not a climb.
-const TRAVERSAL_ACTIONS: [(&str, Traversal); 3] = [
+/// types. `StepUp_Automatic` (the step-up of a walk, with no jump key and a top up to 0.65 m) has
+/// the activities of `StepUp`: `ClearMotion`, `AnimationDrivenMotion` with `RotationMultiplier` 0
+/// and `TraversalFixUp` `FixupZ`. Observed (live 2026-12-11, client trace records 59115 to 59124):
+/// the client climbed in it along its yaw by the `StepUp_Low` root, 0.2 m up, the side key held;
+/// ours played the same fragment but walked the body by the keys and did not rise.
+const TRAVERSAL_ACTIONS: [(&str, Traversal); 4] = [
     ("Vault", Traversal::Vault),
     ("Mantle", Traversal::Mantle),
     ("StepUp", Traversal::StepUp),
 ];
+    ("StepUp_Automatic", Traversal::StepUp),
 
 /// The weapon in a player's hand as one record of its moves reads it: whether it is out (the attack key changes that from its own record on, before the hand
 /// does; the player's actions change the hand itself: [`Gear::take_hands`]).

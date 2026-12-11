@@ -159,6 +159,9 @@ const ALIGN_FACING_BLEND_DEFAULT_S: f32 = 0.2;
 const ALIGN_POSITION_SPEED_DEFAULT: f32 = 10.0;
 
 /// One entry's attributes, read the client's way.
+/// The `Speed` attribute of a speed ramp ([`SpeedRamp`]).
+const SPEED_ATTRIBUTE: &str = "Speed";
+
 struct Entry<'a>(&'a Node);
 
 impl Entry<'_> {
@@ -312,7 +315,7 @@ pub struct SpeedRamp {
 impl SpeedRamp {
     fn of(entry: &Entry<'_>) -> Option<Self> {
         Some(Self {
-            speed_mps: entry.vector("Speed", [0.0; VECTOR_PARTS])?,
+            speed_mps: entry.vector(SPEED_ATTRIBUTE, [0.0; VECTOR_PARTS])?,
             accel_mps2: entry.vector("Accel", [0.0; VECTOR_PARTS])?,
             decel_mps2: entry.vector("Decel", [0.0; VECTOR_PARTS])?,
             min_speed_mps: entry.vector("MinSpeed", [0.0; VECTOR_PARTS])?,
@@ -1040,7 +1043,45 @@ pub enum BodyMotion {
     /// `AnimationDrivenMotion`.
     Driven(AnimationMotion),
     /// `CameraRelativeMotion` or `CharacterRelativeMovement`: the keys move the body.
-    Keys,
+    Keys(KeyMotion),
+}
+
+/// The speeds of a `CameraRelativeMotion` or `CharacterRelativeMovement` entry
+/// ([`SpeedRamp`]).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct KeyMotion {
+    /// `Speed`, m/s; `None` where the entry writes none (the mount's `MountNav` entries take
+    /// their speed from the mount's movement table: `UseMountMovement`).
+    pub speed_mps: Option<Vec3>,
+    /// `Decel`, m/s².
+    pub decel_mps2: Vec3,
+}
+
+impl KeyMotion {
+    fn of(entry: &Node, ramp: &SpeedRamp) -> Self {
+        Self {
+            speed_mps: entry
+                .attribute_any_case(SPEED_ATTRIBUTE)
+                .map(|_| ramp.speed_mps),
+            decel_mps2: ramp.decel_mps2,
+        }
+    }
+
+    /// The entry gives the keys no speed: it writes a `Speed` whose every part is 0 (the
+    /// landings of `playeractions_fall.actionlist`: `Land_Normal`, `Land_Soft`, `Land_Hard`).
+    /// An entry that writes no `Speed` holds nothing.
+    #[must_use]
+    pub fn holds(&self) -> bool {
+        self.speed_mps
+            .is_some_and(|speed| speed.iter().all(|part| *part == 0.0))
+    }
+
+    /// How fast the entry brakes the body, m/s²: the largest part of its `Decel`. Every landing
+    /// entry has three equal parts; which part the client takes is Unknown.
+    #[must_use]
+    pub fn brake_mps2(&self) -> f32 {
+        self.decel_mps2.iter().copied().fold(0.0, f32::max)
+    }
 }
 
 /// The [`BodyMotion`] of one `<Default>` or `<Conditional>` `entry` of an activity `kind` (one
@@ -1051,8 +1092,11 @@ pub fn body_motion(kind: &str, entry: &Node) -> Option<BodyMotion> {
         MotionSetting::CameraRelativeFacing(facing) => Some(BodyMotion::CameraFacing(facing)),
         MotionSetting::InputRelativeFacing(facing) => Some(BodyMotion::InputFacing(facing)),
         MotionSetting::AnimationDrivenMotion(motion) => Some(BodyMotion::Driven(motion)),
-        MotionSetting::CameraRelativeMotion(_) | MotionSetting::CharacterRelativeMovement(_) => {
-            Some(BodyMotion::Keys)
+        MotionSetting::CameraRelativeMotion(motion) => {
+            Some(BodyMotion::Keys(KeyMotion::of(entry, &motion.ramp)))
+        }
+        MotionSetting::CharacterRelativeMovement(movement) => {
+            Some(BodyMotion::Keys(KeyMotion::of(entry, &movement.ramp)))
         }
         _ => None,
     }
@@ -1071,10 +1115,33 @@ mod tests {
     /// so its clip's root is not the body's only motion (`DrivenStep::root_only` of the sim).
     #[test]
     fn the_key_motion_activities_read_as_key_body_motion() {
+        const NAV_SPEED_MPS: Vec3 = [4.0; 3];
+        const LAND_DECEL_MPS2: Vec3 = [100.0; 3];
         let entry = parse_tree("<Default Speed=\"4.0,4.0,4.0\"/>").expect("entry xml");
+        let land = parse_tree("<Default Speed=\"0.0,0.0,0.0\" Decel=\"100.0,100.0,100.0\"/>")
+            .expect("entry xml");
+        // `MountNav`'s entry writes no speed: the mount's movement table gives it.
+        let mount = parse_tree("<Default UseMountMovement=\"3\" ForwardInput=\"ForwardNav\"/>")
+            .expect("entry xml");
         for kind in [CAMERA_RELATIVE_MOTION, CHARACTER_RELATIVE_MOVEMENT] {
             assert!(BODY_MOTION_ELEMENTS.contains(&kind), "{kind}");
-            assert_eq!(body_motion(kind, &entry), Some(BodyMotion::Keys), "{kind}");
+            let Some(BodyMotion::Keys(nav)) = body_motion(kind, &entry) else {
+                panic!("{kind}: key motion");
+            };
+            assert_eq!(nav.speed_mps, Some(NAV_SPEED_MPS), "{kind}");
+            assert!(!nav.holds(), "{kind}: a speed moves the body");
+            let Some(BodyMotion::Keys(land)) = body_motion(kind, &land) else {
+                panic!("{kind}: key motion");
+            };
+            assert!(land.holds(), "{kind}: no speed holds the body");
+            assert!((land.brake_mps2() - LAND_DECEL_MPS2[0]).abs() < f32::EPSILON);
+            let Some(BodyMotion::Keys(mount)) = body_motion(kind, &mount) else {
+                panic!("{kind}: key motion");
+            };
+            assert!(
+                !mount.holds(),
+                "{kind}: an entry with no speed holds nothing"
+            );
         }
         assert_eq!(body_motion(SLOPE_RELATIVE_MOTION, &entry), None);
     }
