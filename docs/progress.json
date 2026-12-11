@@ -1393,7 +1393,43 @@
               "proof": "none"
             },
             {
-              "check": "The fall after a sprint off an edge plays the forward fall; the sprint after a climb plays the sprint, not its start: not done.",
+              "check": "The sprint after a climb plays the sprint, not its start; and from the second record of a fall after a sprint the client keeps its forward fall where ours plays the plain one: not done. The client trace v8 must log what its move speed test reads at a climb's end.",
+              "proof": "none"
+            },
+            {
+              "check": "A fall that stops a sprint, a sprint start or a forward strafe plays the forward fall in its first record, as the client did in 8 of 8 live falls (2026-12-11, tests with keyboard and controller). The new action picks its animation before the stopped action's exit takes its tags off.",
+              "proof": "tests"
+            },
+            {
+              "check": "A player with a shield plays the shield's own draw, strafe, sprint and charge animations (2026-12-11, tests with a sword and a flail, keyboard and controller). Live 2026-12-10: the server never had the shield tag and the client snapped back to the plain animations; now the server's animation numbers match the client's.",
+              "proof": "tests"
+            },
+            {
+              "check": "One source moves the body in each record: an attack, a dodge, a jump or a sprint landing holds it, and the animation's own motion moves it only when nothing else does (2026-12-11, tests). The great sword's burst no longer slides with the back key.",
+              "proof": "tests"
+            },
+            {
+              "check": "A player whose inventory just closed moves with its client at once (2026-12-11, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "The sprint turn of 180 degrees slides by its own animation's motion from the game data, not by a typed curve (2026-12-11, tests with keyboard and controller; same fit to the live records).",
+              "proof": "tests"
+            },
+            {
+              "check": "The player's own state goes twice each tick, as retail (49 to 60 a second in 10 retail ledgers), and the input throttle bit goes when it changes (2026-12-11, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "Open (live 2026-12-10): about 56 pull-backs in sprints, charged attacks and sprint turns wait on one client fact: where the client adds its kept speed to the body's move. The client stores and slows that speed each frame (found), but the code that reads it has no C text in the sweep.",
+              "proof": "none"
+            },
+            {
+              "check": "Open (live 2026-12-10): the fall starts 3 to 7 records before the client's when a player walks off an edge. The client's height test was found; how the client measures the height to the ground and its support state is Unknown.",
+              "proof": "none"
+            },
+            {
+              "check": "Open (live 2026-12-10): after a sprint stop the client strafes for a record before the sprint start where ours sprints at once; a mount-up, step-up and dodge start some records early; a fire staff speed loop stands after 500 ms where the client goes on.",
               "proof": "none"
             }
           ]
@@ -2360,6 +2396,14 @@
             {
               "check": "Open (live 2026-12-10, client trace): at each bow click during a hip shot the client's own upper layer goes to state 44 with no animation for three records; the cause is Unknown. The next client trace (v8) logs it.",
               "proof": "none"
+            },
+            {
+              "check": "The void gauntlet's and the ice gauntlet's basic attacks cast their own shots from the game data, a tap casts its light once and a held key casts the heavy that plays (2026-12-11, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A musket's buffered next step starts in the first record of its clip, as retail (2026-12-11, tests on the real tables, keyboard and controller). Open: 128 other buffered steps to a new animation (dodge chains, bow, dagger, staff) now start a record earlier too; no retail proof for them yet.",
+              "proof": "tests"
             }
           ]
         },
@@ -4427,6 +4471,10 @@
             {
               "check": "A bought store mount is chosen and ridden once the character has unlocked riding (the first mount quest), whatever its mount type: a bought lion needs no lion quest (2026-11-26, tests only). Before, the server also asked for the unlock of the mount's own type and a bought lion did not equip. A quest mount still needs the unlock of its type. A refused mount choice is written to the server log with its reason. No retail capture shows a bought mount of a type the character did not unlock; the rule is from the project owner's account of retail.",
               "proof": "tests"
+            },
+            {
+              "check": "A second and a third summon at rest play the mount-up and then the mount's idle, as the first (2026-12-11, tests on the real tables with keyboard and controller). Live 2026-12-10: after the first ride the rider stayed in the foot idle.",
+              "proof": "tests"
             }
           ]
         },
@@ -5925,6 +5973,7 @@
     }
   ],
   "nextSteps": [
+    "**Live check of the 2026-12-11 fixes (tests only):** shield animations, the fall after a sprint, the second and third mount summon, the great sword burst, the void and ice gauntlet attacks, and the musket's chained shots. Play with the `runner layers` log on: it now gives the body's turn and its facing entry for the back roll fault (Unknown on live). The client trace v8 is still needed for the move speed test and the height to ground.",
     "**Speed:** the effect area fix is in. Next: the action step of each input record (the action list runner and its three level probes) after the player movement rework; then batched saves and slower thinking for unseen mobs at a real load.",
     "**Live check of the 2026-12-10 fixes (tests only):** bow hip clicks (no twitch, one sound per shot) and held heavies of the hatchet, great sword and war hammer (no pull back in the charge). Play with the client trace v8: it also logs why a dodge with no key ends on the idle 500 ms in (Unknown) and the bow click's upper layer.",
     "**Live check of the 2026-12-09 late fixes (tests only):** bow hip shots (one shot per click), great sword heavies with the key held (no rollback at the second and third charge). Then play with the client trace v7 and read its `COND kind=move` lines: most town take-overs (sprint start against strafe after a sprint jump, stop against idle while aiming) wait on what the client's `MoveSpeed` test reads (Unknown: the asked-for move or the measured move).",
@@ -6040,6 +6089,7 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "Movement and combat fixes from the live test of 2026-12-10 (2026-12-11, tests): shield animations, the forward fall after a sprint, the second mount summon, one motion source per record, the sprint turn from its own animation data, the own state twice a tick, and the void and ice gauntlet attacks.",
     "Fork import, batch 7 and leads (2026-12-11, tests): bag carry weight, mobs no longer sleep in their reset, expedition mobs stay dead, the arena war board and arena leaderboard stats, closable trial groups, character experience from gathers, skinning after a respawn, case-free loot ids and gathering passives; each checked against retail captures first.",
     "Two fixes from players' reports on another server (2026-12-10, tests): a player's body no longer walks into a mob's side, so the next swing hits; and two sims no longer give one number to two summoned or event mobs.",
     "Fork import, batch 1 (2026-12-10, tests): the sim loop timer, the late tick trace, `!stats` with the build's commit, the territory chat lines, `content-tool check-tables` and `content-tool dungeon-trace`.",
@@ -6357,5 +6407,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-11",
-  "lastCommit": "51f2d6a9"
+  "lastCommit": "331050b8"
 }
