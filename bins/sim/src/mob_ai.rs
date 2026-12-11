@@ -60,6 +60,7 @@ use nw_content::container::ContainerError;
 use nw_content::layout::ContentLayout;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_content::status_effects::Control;
+use nw_sim_core::character::PLAYER_RADIUS_M;
 use nw_sim_core::steering::StrafeFacing;
 use nw_sim_core::walk_map::{MOB_BODY, OffMap, SizedGround};
 use nw_sim_core::way_search::{
@@ -72,7 +73,7 @@ use nw_world::records::{AiBehaviour, AiProfile, PathMode, PatrolPath};
 use serde::Deserialize;
 
 use crate::mob_homing::{self, Body, HOMING_CLIP, HomingClip, HomingRun, PARAM_TRUE, RootRun};
-use crate::mobs::MobReach;
+use crate::mobs::{DEFAULT_MOB_BODY, MobBody, MobReach, body_centre};
 
 /// A mob that sees notices a player this near at any bearing: the perception profile's
 /// `m_radiusOfImmediateVicinity` (Inferred value, mobs note 2026-10-31: three beach sailors
@@ -106,17 +107,6 @@ const CLOSE_TARGET_M: f32 = IMMEDIATE_VICINITY_M;
 const MAX_STEP_MS: u64 = 1_000;
 /// A smaller step of a root motion is no move (our engineering limit).
 const ROOT_STEP_EPSILON_M: f32 = 1e-4;
-/// A mob's root motion and its moves take it no nearer its target than this, and never through
-/// it ([`short_of_target`]). Observed: over 699 retail attack starts within 3 m of the own player
-/// (13 ledgers, 2026-11-26), the least distance between the mob and the player in the attack was
-/// p1 0.67, p5 0.79, p10 0.82 and p50 1.01 m (the sailors' collider radius is 0.41 m, the
-/// player's 0.41 m); the undead officer's `Attack_Close_2H_Axe_04`, whose root goes 2.19 m
-/// forward, moved 0.05 to 0.73 m in 9 starts 1.05 to 1.94 m from the player; the beach boars of
-/// two retail ledgers (newchar 2026-09-18, Windsward 2026-11-30) played 312 `Attack_Gore`
-/// samples 1.60 m or more from the player. Live 2026-11-30 16:55:54 to 16:56:03: our beach boar
-/// ended its charge 0.04 m from the player, went on 5 m past it and gored from 0.21 and 0.34 m.
-/// Inferred: the bodies stop the root and the move; the value is p5.
-pub(crate) const TARGET_STOP_M: f32 = 0.79;
 /// The turns, nearest first, a mob tries when its straight way meets a wall, a climb or an edge:
 /// it walks around the solid (Inferred: retail mobs follow the level's navigation mesh around
 /// rocks and crates; ours has none, live 2026-10-29: Janszoon stood blocked by a rock 2 m from
@@ -259,6 +249,8 @@ const MS_PER_SECOND_F32: f32 = 1_000.0;
 /// The procedural clips of a fragment and their parameters (Observed in `npc_boar_anims.adb`).
 const DAMAGE_CLIP: &str = "CAGE-Damage";
 const DAMAGE_ROW_PARAM: &str = "DamageTableRow";
+/// The `CAGE-Damage` parameter that names a clip's hit: the clips of one key are one hit.
+const DAMAGE_KEY_PARAM: &str = "DamageKey";
 const SHAPE_RADIUS_PARAM: &str = "MeleeAttackShapeRadius";
 const SHAPE_HALF_HEIGHT_PARAM: &str = "MeleeAttackCapsuleHalfHeight";
 /// A ranged attack clip and its parameters (Observed: Janszoon's `Officer_AnchorToss` in
@@ -279,8 +271,9 @@ const PROJECTILE_SPEED_PARAM: &str = "ProjectileSpeed";
 const RUN_CONFIG: &str = "RunToTarget";
 /// The navigation config of a flight (Observed: the prey trees' `FleeFromTarget`,
 /// `FleeAnyTowardHome`, `FleeAnyDirection` and `FleeFromDamage` name `Flee`; no slice has a
-/// navigation config of that kind). A flight without a picked point runs from its target
-/// ([`MotionKind::Away`]).
+/// navigation config of that kind for the turkey; the bison's slice has one, which picks its
+/// point). A flight with the config's picked point runs to it ([`MotionKind::Flight`]); one
+/// without runs from its target ([`MotionKind::Away`]).
 const FLEE_CONFIG: &str = "Flee";
 /// How far ahead of a fleeing mob it steers, straight away from what it flees (our engineering
 /// limit: the first leg of a way around a solid).
@@ -399,6 +392,7 @@ struct Names {
     damage_clip: Option<NameId>,
     homing_clip: Option<NameId>,
     damage_row: Option<NameId>,
+    damage_key: Option<NameId>,
     shape_radius: Option<NameId>,
     shape_half_height: Option<NameId>,
     ranged_clip: Option<NameId>,
@@ -469,6 +463,7 @@ impl MobAi {
             damage_clip: name(DAMAGE_CLIP),
             homing_clip: name(HOMING_CLIP),
             damage_row: name(DAMAGE_ROW_PARAM),
+            damage_key: name(DAMAGE_KEY_PARAM),
             shape_radius: name(SHAPE_RADIUS_PARAM),
             shape_half_height: name(SHAPE_HALF_HEIGHT_PARAM),
             ranged_clip: name(RANGED_CLIP),
@@ -1032,10 +1027,10 @@ fn route_of(path: &PatrolPath, ai: &MobAi) -> Route {
 }
 
 /// The end of a mob's step from `from` to `to` with its target at `target`: `to`, unless the
-/// step comes nearer the target than [`TARGET_STOP_M`] (on the ground plane) and nearer than
-/// `from` is; then the first place of the step at that distance, or `from` when it already
-/// stands nearer. A step away from the target, or past it out of reach, is kept.
-fn short_of_target(from: Position, to: Position, target: Position) -> Position {
+/// step comes nearer the target than `stop_m` (on the ground plane) and nearer than `from` is;
+/// then the first place of the step at that distance, or `from` when it already stands nearer.
+/// A step away from the target, or past it out of reach, is kept.
+fn short_of_target(from: Position, to: Position, target: Position, stop_m: f32) -> Position {
     let (dx, dy) = (to.x - from.x, to.y - from.y);
     let (fx, fy) = (from.x - target.x, from.y - target.y);
     let length_sq = dx * dx + dy * dy;
@@ -1045,16 +1040,16 @@ fn short_of_target(from: Position, to: Position, target: Position) -> Position {
     let nearest_share = (-(fx * dx + fy * dy) / length_sq).clamp(0.0, 1.0);
     let nearest_m = (fx + dx * nearest_share).hypot(fy + dy * nearest_share);
     let from_m = fx.hypot(fy);
-    if nearest_m >= TARGET_STOP_M || nearest_m >= from_m {
+    if nearest_m >= stop_m || nearest_m >= from_m {
         return to;
     }
-    if from_m <= TARGET_STOP_M {
+    if from_m <= stop_m {
         return from;
     }
     // The first share of the step at the stop distance: the smaller root of
     // |from - target + share * step|² = stop².
     let half_b = fx * dx + fy * dy;
-    let c = from_m * from_m - TARGET_STOP_M * TARGET_STOP_M;
+    let c = from_m * from_m - stop_m * stop_m;
     let share = (-half_b - (half_b * half_b - length_sq * c).max(0.0).sqrt()) / length_sq;
     let share = share.clamp(0.0, 1.0);
     Position {
@@ -1214,12 +1209,25 @@ enum MotionKind {
         facing: StrafeFacing,
     },
     /// Away from its target, else from where it was last hit, until that point lies beyond the
-    /// distance of its ambient vision: a `Flee` navigation without a picked point (Observed:
+    /// distance of its ambient vision: a `Flee` navigation without a picked point (of the 59
+    /// archetypes with a `Flee` navigation only the stag's slice has no `Flee` config with a pick;
+    /// the turkeys' slices do, [`Self::Flight`]) (Observed:
     /// MSQ13-lv56 ledger, 1,388,400 to 1,694,300 ms: nine retail turkeys ran `Move_Combat` from
     /// a player 3.4 to 15.3 m away, for 8.5 to 53.5 m at 1.7 to 4.2 m/s, six of them within 70
     /// degrees of straight away, and eight ended with the player beyond the turkey's 15 m
     /// ambient vision; Inferred: the end rule, as the engine's rule is Unknown).
     Away,
+    /// To the point that `around` picks once around the target (`goal`): a `Flee` navigation
+    /// whose slice config has `m_selectPositionParams` (Observed: the bison's `Flee` config,
+    /// origin itself, anchor its target, toward the anchor 330 to 30 degrees, 40 to 50 m; in
+    /// 1,221 retail ledgers bison ran `Move_Combat` legs of 37 to 46 m one after the other,
+    /// with `Combat_Turn_ToNav` and `Combat_Run_Start` between them, often past the player:
+    /// Playthrough_Part_19 bison 95 went from 15.3 to 34.2 m of the player in a 44.4 m leg).
+    /// Without the pick, the bison's 0 m ambient vision ended its flight at once and it stood.
+    Flight {
+        goal: Option<Position>,
+        around: Around,
+    },
 }
 
 /// Whose `m_selectPositionParams` pick the point around the target that a mob runs to.
@@ -1283,6 +1291,8 @@ enum WindowAct {
         ranged: Option<RangedWindow>,
         /// How long the clip stays open after its start, ms (0: a clip with no end).
         open_ms: u64,
+        /// The swing it belongs to ([`MindState::swings`]) and its clip's `DamageKey`.
+        hit: Option<(u32, NameId)>,
     },
     /// It casts its spell.
     Cast(CastWindow),
@@ -1356,6 +1366,24 @@ pub struct Strike {
     /// Until when (sim ms) its damage window is open: a swing that does not reach its target
     /// yet is judged again until then (`SimWorld::mob_hits`). `None`: it is judged once.
     pub open_until_ms: Option<u64>,
+    /// The hit its clip belongs to: the damage windows of one swing with one `DamageKey` are
+    /// one hit, and a target takes it once (`SimWorld::mob_hits`). `None`: a clip without a key.
+    pub hit: Option<SwingHit>,
+}
+
+/// The hit of a damage window: the swing it belongs to and its clip's `DamageKey`, in lower case
+/// (the player's rule, `nw_content::player_attacks::MeleeShape::same_hit`: the databases write
+/// `atk1` and `Atk1` for one key). Observed: each stab of the thunderous phantom
+/// (`ghost_shipwrecked`, `Attack_Stab_R` and `Attack_Stab_L`) holds two `CAGE-Damage` clips of
+/// key `atk1` with the same times and row, one capsule each along the arm; both landed, so each
+/// stab hit twice in one tick (live 2026-12-11 21:35); retail gave one hit per swing (findings
+/// table of the mob recheck).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SwingHit {
+    /// The mob's swing number.
+    pub swing: u32,
+    /// The `DamageKey`, lower case.
+    pub key: String,
 }
 
 /// A hit of a damage window on the mob's target.
@@ -1517,6 +1545,8 @@ struct MindState {
     /// The turn of a facing task: its start, its end and its start yaw.
     turn: Option<(u64, u64, f32)>,
     windows: Vec<Window>,
+    /// How many actions opened damage windows: the number of the swing of its windows.
+    swings: u32,
     /// The `Homing` clips of the attack it plays.
     homing: Vec<HomingRun>,
     /// The root motion of the CAGE action it plays, when the action's animation moves it.
@@ -1553,6 +1583,8 @@ struct MindState {
     stall: Option<(Position, u64)>,
     /// The size of its model against the slice's own ([`TreeMind::set_scale`]).
     scale: f32,
+    /// Its creature's body at the slice's size ([`TreeMind::set_body`]).
+    body: MobBody,
     /// Where and when it last placed each player within [`HEARING_M`] ([`Self::hears`]).
     heard: Vec<(u64, Position, u64)>,
     reach: Option<ReachCheck>,
@@ -2119,7 +2151,7 @@ impl MindState {
     ///
     /// The root moves the mob in the steps that no homing clip moves it, by the same floor rule
     /// (`floor_line` on its ground: no solid, no ledge, no place the walk map closes); a step the
-    /// floor stops ends the root motion, and a step stops [`TARGET_STOP_M`] short of its target
+    /// floor stops ends the root motion, and a step stops where its body meets its target's
     /// ([`short_of_target`]). Inferred from the retail knife attacks of the chaplain
     /// (`Playthrough_Part_01`, `Attack_Close_1H_Knife_01`): in 3 of its 5 starts the body went
     /// 1.06 to 2.08 m in its homing clip's move (from 0.15 s, over 0.33 to 0.5 s), then drifted
@@ -2158,7 +2190,9 @@ impl MindState {
                 y: body.position.y + north,
                 z: body.position.z,
             };
-            let goal = target.map_or(step, |target| short_of_target(body.position, step, target));
+            let goal = target.map_or(step, |target| {
+                self.short_of(body.position, step, target, body.yaw)
+            });
             let moves = goal.horizontal_distance(body.position) > ROOT_STEP_EPSILON_M;
             if !rooted && !homed && moves {
                 match floor(body.position, goal) {
@@ -2179,10 +2213,33 @@ impl MindState {
         }
     }
 
+    /// The end of its step from `from` to `to`, facing `yaw` after it, with its target at
+    /// `target`: its body stops where it meets the target's ([`short_of_target`] of its body's
+    /// middle, [`body_centre`], at its body's radius at its model's scale plus the player's).
+    /// Observed: over 699 retail attack starts within 3 m of the own player (13 ledgers,
+    /// 2026-11-26), the least distance between the mob and the player in the attack was p1 0.67,
+    /// p5 0.79, p10 0.82 and p50 1.01 m (the sailors' collider radius is 0.41 m, the player's
+    /// 0.41 m); in 1,221 retail ledgers the own player stood 0.35 to 0.43 m (p1) beyond the
+    /// body of the wolf, the stag and the alligators at their scale (findings 2026-12-11, mob
+    /// recheck); live 2026-12-11 (section 18) an alligator of 1 m came to 0.79 m of the player's
+    /// middle, inside its body. Live 2026-11-30 16:55:54 to 16:56:03: our beach boar ended its
+    /// charge 0.04 m from the player, went on 5 m past it and gored from 0.21 and 0.34 m.
+    fn short_of(&self, from: Position, to: Position, target: Position, yaw: f32) -> Position {
+        let scale = self.scale;
+        let middle_to_place = self.body.offset_m.map(|metres| -metres * scale);
+        short_of_target(
+            from,
+            to,
+            body_centre(target, yaw, middle_to_place),
+            self.body.radius_m * scale + PLAYER_RADIUS_M,
+        )
+    }
+
     fn motion_goal(&self) -> Option<Position> {
         match self.motion?.kind {
             MotionKind::To(goal) => Some(goal),
             MotionKind::Follow { goal, .. } => goal.map(|(point, _)| point),
+            MotionKind::Flight { goal, .. } => goal,
             MotionKind::Strafe { .. } | MotionKind::Away => None,
         }
     }
@@ -2499,6 +2556,7 @@ impl MindState {
                     reach,
                     ranged,
                     open_ms,
+                    hit,
                 } => {
                     // With no target of its own, its structure attack strikes its objective.
                     let struck = target.or(self.attack_objective);
@@ -2531,6 +2589,10 @@ impl MindState {
                                 speed_mps: ranged.speed_mps,
                             }),
                             open_until_ms: (open_ms > 0).then(|| now_ms.saturating_add(open_ms)),
+                            hit: hit.map(|(swing, key)| SwingHit {
+                                swing,
+                                key: ai.name(key).to_lowercase(),
+                            }),
                         },
                     });
                 }
@@ -2658,6 +2720,8 @@ impl MindState {
             .map(|clip| HomingRun::new(*clip, now_ms, ends_ms))
             .collect();
         let homing = clips.first();
+        self.swings = self.swings.wrapping_add(1);
+        let swing = self.swings;
         for window in once_each(windows).filter(is_damage) {
             let Some(row) = param_of(window, ai.names.damage_row) else {
                 continue;
@@ -2693,6 +2757,7 @@ impl MindState {
                     ),
                     ranged: None,
                     open_ms,
+                    hit: param_of(window, ai.names.damage_key).map(|key| (swing, key)),
                 },
             });
         }
@@ -2737,6 +2802,7 @@ impl MindState {
                             .filter(|speed| *speed > 0.0),
                     }),
                     open_ms: 0,
+                    hit: None,
                 },
             });
         }
@@ -2882,6 +2948,26 @@ impl MindState {
                     None
                 }
             },
+            MotionKind::Flight {
+                goal,
+                around: picker,
+            } => match target {
+                None => Some(MotionOutcome::Failed),
+                Some(target) => {
+                    if goal.is_none() {
+                        *goal = picker.params(ai, self.archetype).and_then(|params| {
+                            self.pick_around(ai, *at, target.position, params, around.ground)
+                        });
+                    }
+                    match *goal {
+                        None => Some(MotionOutcome::Failed),
+                        Some(point) => {
+                            steer_along(&mut self.path, &mut mover, point, &motion.steering, dt_s)
+                                .then_some(MotionOutcome::Arrived)
+                        }
+                    }
+                }
+            },
             MotionKind::Away => match (target, self.last_damage) {
                 (None, None) => Some(MotionOutcome::Failed),
                 _ => match flight {
@@ -2897,7 +2983,7 @@ impl MindState {
         // arrives there.
         let outcome = match (motion.kind, target) {
             (MotionKind::To(_) | MotionKind::Follow { .. }, Some(target)) => {
-                let stop = short_of_target(*at, mover.position, target.position);
+                let stop = self.short_of(*at, mover.position, target.position, mover.yaw);
                 if stop == mover.position {
                     outcome
                 } else {
@@ -2914,6 +3000,7 @@ impl MindState {
         let goal = match motion.kind {
             MotionKind::To(goal) => Some(goal),
             MotionKind::Follow { goal, .. } => goal.map(|(point, _)| point),
+            MotionKind::Flight { goal, .. } => goal,
             MotionKind::Strafe { .. } => None,
             MotionKind::Away => flight,
         };
@@ -3017,7 +3104,9 @@ impl MindState {
                 }
                 // A run away from its target never gets to it: its contact hits lapse (live
                 // 2026-12-11: a bison's ended flight trampled the player beside it each tick).
-                if motion.kind == MotionKind::Away {
+                // Inferred for a flight to its picked point: in 1,221 retail ledgers a bison hit
+                // a player once.
+                if matches!(motion.kind, MotionKind::Away | MotionKind::Flight { .. }) {
                     self.windows.retain(|window| window.at_ms != ON_CONTACT_MS);
                 } else if outcome == MotionOutcome::Arrived {
                     for window in &mut self.windows {
@@ -3144,6 +3233,7 @@ impl TreeMind {
                 task_slot: None,
                 turn: None,
                 windows: Vec::new(),
+                swings: 0,
                 homing: Vec::new(),
                 root: None,
                 path: None,
@@ -3164,6 +3254,7 @@ impl TreeMind {
                 off_map: false,
                 stall: None,
                 scale: PLAIN_SCALE,
+                body: DEFAULT_MOB_BODY,
                 heard: Vec::new(),
                 reach: None,
                 // The slice's `m_initialStatusEffects` (`AI_Enable_Stagger`); the cards do
@@ -3233,10 +3324,21 @@ impl TreeMind {
     /// dashed back 4.53 m in retail, its clip gives 4.14 m (4.76 scaled; one case). Inferred for
     /// the reach (the same body): the first mate's slam sphere of radius 1.5 reaches 2.4 m between
     /// the bodies' middles unscaled and 3.1 m scaled, and the tree he takes the slam from picks
-    /// it up to 3.0 m. Not scaled (Unknown): the capsule's radius, the homing clips' distances,
-    /// a spawn's measured run speed.
+    /// it up to 3.0 m. For the body: [`crate::mobs::Mobs::capsule`]. Not scaled (Unknown): the
+    /// homing clips' distances, a spawn's measured run speed.
     pub fn set_scale(&mut self, scale: f32) {
         self.state.scale = scale;
+    }
+
+    /// The scale of its model ([`Self::set_scale`]).
+    pub fn scale(&self) -> f32 {
+        self.state.scale
+    }
+
+    /// Its creature's body at the slice's size: its moves and root motions stop where its body
+    /// meets its target's ([`MindState::short_of`]).
+    pub fn set_body(&mut self, body: MobBody) {
+        self.state.body = body;
     }
 
     /// It can block with guard `guard` (its mob type's): its stamina starts at the guard's
@@ -4330,7 +4432,13 @@ impl TreeMind {
                             }
                         }
                         (Destination::Point(point), _) => MotionKind::To(position_of(point)),
-                        (Destination::Target, _) if flees => MotionKind::Away,
+                        (Destination::Target, _) if flees => match config_index.map(Around::Config)
+                        {
+                            Some(around) if around.params(ai, self.state.archetype).is_some() => {
+                                MotionKind::Flight { goal: None, around }
+                            }
+                            _ => MotionKind::Away,
+                        },
                         (Destination::Target, _) => MotionKind::Follow {
                             goal: None,
                             repath_m,
@@ -5984,6 +6092,9 @@ mod tests {
         assert!((north.y - START.y - ROOT_M).abs() < 1e-3, "{north:?}");
     }
 
+    /// Where the test mob's body (the default one, plain scale) meets the player's.
+    const TEST_STOP_M: f32 = crate::mobs::DEFAULT_MOB_CAPSULE.radius_m + PLAYER_RADIUS_M;
+
     #[test]
     fn a_root_motion_stops_short_of_its_target() {
         // The target stands 1.5 m ahead: the 2 m root stops at the bodies' distance.
@@ -5994,7 +6105,7 @@ mod tests {
         let stopped = after_root(&FlatGround(GROUND_Z), (START, 0.0), 1.0, Some(target));
         let left = stopped.horizontal_distance(target);
         assert!(
-            (TARGET_STOP_M - 0.1..=TARGET_STOP_M + 0.1).contains(&left),
+            (TEST_STOP_M - 0.1..=TEST_STOP_M + 0.1).contains(&left),
             "{left}"
         );
     }
@@ -6019,8 +6130,42 @@ mod tests {
             .home_in(&ai, &mut at, Some(target), &ground, ONE_STEP_MS, false);
         assert!(at.y < target.y, "in front of it: {at:?}");
         assert!(
-            (at.horizontal_distance(target) - TARGET_STOP_M).abs() < 1e-3,
+            (at.horizontal_distance(target) - TEST_STOP_M).abs() < 1e-3,
             "at the stop distance: {at:?}"
+        );
+    }
+
+    /// A mob's step stops where its body meets the player's: its body's middle (its offset at its
+    /// scale, ahead of it) stays its radius at its scale plus the player's from the player (the
+    /// young alligator's 1 m body at `CharacterScale` 0.4; live 2026-12-11, section 18: an
+    /// alligator came to 0.79 m of the player's middle).
+    #[test]
+    fn a_step_stops_where_its_scaled_body_meets_the_player() {
+        const RADIUS_M: f32 = 1.0;
+        const AHEAD_M: f32 = 0.5;
+        const SCALE: f32 = 0.4;
+        let ai = test_ai(&[]);
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        mind.set_scale(SCALE);
+        mind.set_body(MobBody {
+            radius_m: RADIUS_M,
+            offset_m: [0.0, AHEAD_M],
+        });
+        let target = Position {
+            y: START.y + 3.0,
+            ..START
+        };
+        let through = Position {
+            y: START.y + 5.0,
+            ..START
+        };
+        // Facing north, toward the target.
+        let stop = mind.state.short_of(START, through, target, 0.0);
+        let middle = body_centre(stop, 0.0, [0.0, AHEAD_M * SCALE]);
+        assert!(
+            (middle.horizontal_distance(target) - (RADIUS_M * SCALE + PLAYER_RADIUS_M)).abs()
+                < 1e-3,
+            "{stop:?}"
         );
     }
 
@@ -6034,9 +6179,9 @@ mod tests {
             y: START.y + 4.0,
             ..START
         };
-        let stop = short_of_target(START, through, target);
+        let stop = short_of_target(START, through, target, TEST_STOP_M);
         assert!(
-            (stop.horizontal_distance(target) - TARGET_STOP_M).abs() < 1e-3,
+            (stop.horizontal_distance(target) - TEST_STOP_M).abs() < 1e-3,
             "{stop:?}"
         );
         assert!(stop.y < target.y, "{stop:?}");
@@ -6044,23 +6189,27 @@ mod tests {
             y: START.y - 1.0,
             ..START
         };
-        assert_eq!(short_of_target(START, away, target), away, "a step away");
+        assert_eq!(
+            short_of_target(START, away, target, TEST_STOP_M),
+            away,
+            "a step away"
+        );
         let beside = Position {
-            x: START.x + 2.0,
+            x: START.x + 3.0,
             y: START.y + 4.0,
             ..START
         };
         assert_eq!(
-            short_of_target(START, beside, target),
+            short_of_target(START, beside, target, TEST_STOP_M),
             beside,
             "a step past it out of reach"
         );
         let inside = Position {
-            y: target.y - TARGET_STOP_M / 2.0,
+            y: target.y - TEST_STOP_M / 2.0,
             ..START
         };
         assert_eq!(
-            short_of_target(inside, through, target),
+            short_of_target(inside, through, target, TEST_STOP_M),
             inside,
             "a body already nearer stays"
         );
@@ -8416,6 +8565,62 @@ mod tests {
         assert!(
             at.x < START.x && (at.y - START.y).abs() < 1.0,
             "straight away: {at:?}"
+        );
+    }
+
+    /// A `Flee` navigation whose slice config picks a point runs to that point, past the target
+    /// it runs toward, not away from it past its sight (the bison's `Flee` config; retail legs
+    /// of 37 to 46 m, [`MotionKind::Flight`]). Live 2026-12-11, section 9b: the bison stood
+    /// still after one run.
+    #[test]
+    fn a_flight_with_a_config_pick_runs_to_the_picked_point() {
+        const STEP_MS: u64 = 33;
+        const UNTIL_MS: u64 = 15_000;
+        const PLAYER_M: f32 = 5.0;
+        const RANGE: (f32, f32) = (40.0, 50.0);
+        const SPAN_DEG: (f32, f32) = (330.0, 30.0);
+        use super::test_support::TEST_SIGHT_M;
+        const REACH_M: f32 = 1.0;
+        let mut data = flee_data(TEST_SIGHT_M, |_| Vec::new());
+        let kind = data.name_id(FLEE_CONFIG).expect("the config kind");
+        let value = |metres: f32| Param::literal(Value::Float(metres));
+        data.archetypes[0].nav_configs.push(NavConfig {
+            select_position: Some(SelectPositionParams {
+                origin: PositionType::Own,
+                anchor: PositionType::Target,
+                start_angle: value(SPAN_DEG.0),
+                stop_angle: value(SPAN_DEG.1),
+                range_min: value(RANGE.0),
+                range_max: value(RANGE.1),
+                ..test_support::exact_pick()
+            }),
+            ..nw_ai::build::run_config(kind)
+        });
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let ground = FlatGround(GROUND_Z);
+        let player = east(PLAYER_M);
+        let seen = [Seen {
+            entity: 7,
+            position: player,
+        }];
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let mut at = START;
+        let mut farthest = START;
+        for now_ms in (0..UNTIL_MS).step_by(STEP_MS as usize) {
+            mind.step(&ai, &mut at, &alone_with(now_ms, &seen, &ground));
+            if at.horizontal_distance(START) > farthest.horizontal_distance(START) {
+                farthest = at;
+            }
+        }
+        let leg_m = farthest.horizontal_distance(START);
+        assert!(
+            (RANGE.0 - REACH_M..=RANGE.1 + REACH_M).contains(&leg_m),
+            "a leg within the config's range: {leg_m}"
+        );
+        assert!(farthest.x > player.x, "past the player: {farthest:?}");
+        assert!(
+            at.horizontal_distance(farthest) > REACH_M,
+            "the next leg runs on: {at:?}"
         );
     }
 

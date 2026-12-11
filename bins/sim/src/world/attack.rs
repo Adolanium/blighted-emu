@@ -1416,6 +1416,33 @@ pub(super) struct OpenMobSwing {
     since_ms: u64,
 }
 
+/// The damage keys of a mob's last swing that hit, with the target each hit
+/// ([`crate::mob_ai::SwingHit`]).
+#[derive(Debug, Clone, Default)]
+pub(super) struct SwingHits {
+    swing: u32,
+    struck: Vec<(String, u64)>,
+}
+
+impl SwingHits {
+    /// Whether `hit` may land on `target`: not when a window of the same swing and key hit it
+    /// already. A landing hit is kept; a new swing forgets the old one's.
+    fn first(&mut self, hit: &crate::mob_ai::SwingHit, target: u64) -> bool {
+        if self.swing != hit.swing {
+            self.swing = hit.swing;
+            self.struck.clear();
+        }
+        let known = self
+            .struck
+            .iter()
+            .any(|(key, struck)| *struck == target && *key == hit.key);
+        if !known {
+            self.struck.push((hit.key.clone(), target));
+        }
+        !known
+    }
+}
+
 /// Where a player aims an attack.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Aim {
@@ -3934,7 +3961,8 @@ impl SimWorld {
     }
 
     /// The capsules of the living mobs (here or ghosts) within [`CHARACTER_SEARCH_M`] of `at`
-    /// on the ground plane: the player's body does not walk, lunge or follow its camera through
+    /// on the ground plane, each around its body's middle ([`crate::mobs::Mobs::body_centre`]):
+    /// the player's body does not walk, lunge or follow its camera through
     /// one ([`nw_sim_core::AmongCharacters`]). Observed: the client's capsule stops at a mob's
     /// (`AICharacterCollider_*` filters block the player's, `default.collisionfilters`), and in
     /// the live run of 2026-11-12 (16:52:28 to 16:52:35) the server's body went through the
@@ -3952,10 +3980,13 @@ impl SimWorld {
         living
             .into_iter()
             .filter(|(_, place)| place.horizontal_distance(at) < CHARACTER_SEARCH_M)
-            .map(|(mob, place)| CharacterBody {
-                x: place.x,
-                y: place.y,
-                radius_m: self.mobs.capsule(mob).radius_m,
+            .map(|(mob, place)| {
+                let centre = self.mobs.body_centre(mob, place);
+                CharacterBody {
+                    x: centre.x,
+                    y: centre.y,
+                    radius_m: self.mobs.capsule(mob).radius_m,
+                }
             })
             .collect()
     }
@@ -5217,6 +5248,9 @@ impl SimWorld {
         intents: Vec<(MobAttackIntent, Option<MoveHit>)>,
         now_ms: u64,
     ) -> Vec<AttackOutcome> {
+        let mobs = &self.mobs;
+        self.swing_hits
+            .retain(|mob, _| mobs.health(*mob).is_some_and(|health| health > 0));
         // A mob that died or reeled since its first miss does not hit any more.
         let waiting: Vec<_> = std::mem::take(&mut self.open_swings)
             .into_iter()
@@ -5287,6 +5321,20 @@ impl SimWorld {
                         );
                         return None;
                     }
+                }
+                // The other windows of a key that hit already are the same hit.
+                let first = intent
+                    .strike
+                    .as_ref()
+                    .and_then(|strike| strike.hit.as_ref())
+                    .is_none_or(|hit| {
+                        self.swing_hits
+                            .entry(intent.mob)
+                            .or_default()
+                            .first(hit, intent.target)
+                    });
+                if !first {
+                    return None;
                 }
                 self.land_mob_hit(intent.target, intent.mob, amount, style, now_ms)
             })
@@ -10979,6 +11027,7 @@ mod tests {
             },
             ranged: None,
             open_until_ms: None,
+            hit: None,
         }
     }
 
@@ -11010,6 +11059,53 @@ mod tests {
                 .len(),
             1,
             "2 m away"
+        );
+    }
+
+    /// The damage windows of one swing with one `DamageKey` are one hit: the two `atk1` capsules
+    /// of a thunderous phantom's stab hit a player once (live 2026-12-11 21:35: twice in one
+    /// tick). Another key of the swing hits again, and so does the next swing.
+    #[test]
+    fn a_swing_lands_one_hit_per_damage_key_on_a_target() {
+        let mut world = fight();
+        let window = |swing, key: &str| MobAttackIntent {
+            mob: mob(),
+            target: 1,
+            target_at: Position {
+                x: MOB_X + 2.0,
+                y: 10.0,
+                z: 50.0,
+            },
+            mob_move: None,
+            strike: Some(crate::mob_ai::Strike {
+                hit: Some(crate::mob_ai::SwingHit {
+                    swing,
+                    key: key.to_owned(),
+                }),
+                ..test_strike()
+            }),
+        };
+        let both = vec![(window(1, "atk1"), None), (window(1, "atk1"), None)];
+        assert_eq!(
+            world.mob_hits(both, NOW).len(),
+            1,
+            "the two windows hit once"
+        );
+        assert!(
+            world
+                .mob_hits(vec![(window(1, "atk1"), None)], NOW)
+                .is_empty(),
+            "nor later in the swing"
+        );
+        assert_eq!(
+            world.mob_hits(vec![(window(1, "atk2"), None)], NOW).len(),
+            1,
+            "another key"
+        );
+        assert_eq!(
+            world.mob_hits(vec![(window(2, "atk1"), None)], NOW).len(),
+            1,
+            "the next swing"
         );
     }
 

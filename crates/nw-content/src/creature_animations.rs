@@ -85,6 +85,10 @@ pub struct CreatureRow {
     /// `default.collisionfilters`); `None` when its slice has none, or the table is older.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collider_radius_mm: Option<u32>,
+    /// The ground-plane offset of that capsule from the creature's place, mm (right, forward):
+    /// the component's own `m_shapeOffset`; `None` without one, or in an older table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collider_offset_mm: Option<[i32; 2]>,
     /// Its corpse can be skinned: it stays until it is skinned, then
     /// [`crate::corpse_times::SKINNED_CORPSE_MS`]; else it goes after its corpse time
     /// ([`crate::corpse_times::corpse_ms`]). `false` in a table from before this field.
@@ -130,6 +134,7 @@ pub struct CreatureAnimation {
     fragment_ticks: BTreeMap<String, Vec<Option<u32>>>,
     reaction_paces: BTreeMap<String, Vec<Option<ReactionPace>>>,
     collider_radius_mm: Option<u32>,
+    collider_offset_mm: Option<[i32; 2]>,
     skinnable: bool,
     skin_gatherable: Option<String>,
 }
@@ -156,6 +161,16 @@ impl CreatureAnimation {
         // A radius of a few metres in millimetres is exact in an f32.
         #[allow(clippy::cast_precision_loss)]
         self.collider_radius_mm.map(|mm| mm as f32 / MM_PER_M)
+    }
+
+    /// The ground-plane offset of that capsule from its place, m (right, forward;
+    /// [`CreatureRow::collider_offset_mm`]): zero without one.
+    pub fn collider_offset_m(&self) -> [f32; 2] {
+        // An offset of a few metres in millimetres is exact in an f32.
+        #[allow(clippy::cast_precision_loss)]
+        self.collider_offset_mm
+            .unwrap_or_default()
+            .map(|mm| mm as f32 / MM_PER_M)
     }
 
     /// The number of fragment `name` (its index + 1 in the controller definitions).
@@ -280,6 +295,7 @@ impl CreatureAnimations {
                         fragment_ticks: row.fragment_ticks,
                         reaction_paces: row.reaction_paces,
                         collider_radius_mm: row.collider_radius_mm,
+                        collider_offset_mm: row.collider_offset_mm,
                         skinnable: row.skinnable,
                         skin_gatherable: row.skin_gatherable,
                     },
@@ -371,6 +387,8 @@ mod tests {
         length_us: 833_333,
         hit_stun_us: 187_147,
     };
+    /// A body capsule 0.2 m ahead of the creature's place (the stag's).
+    const BOAR_BODY_OFFSET_MM: [i32; 2] = [0, 200];
 
     fn boar_row() -> CreatureRow {
         CreatureRow {
@@ -394,6 +412,7 @@ mod tests {
             ]),
             reaction_paces: BTreeMap::from([("r_R2_F".to_owned(), vec![Some(BOAR_R2_PACE)])]),
             collider_radius_mm: Some(500),
+            collider_offset_mm: Some(BOAR_BODY_OFFSET_MM),
             skinnable: true,
             skin_gatherable: Some("Boar".to_owned()),
             spawned_vitals: vec!["Boar_Spawned_12".to_owned()],
@@ -430,6 +449,7 @@ mod tests {
         assert_eq!(boar.fragment_ticks("Alert", 4), Some(73));
         assert_eq!(boar.fragment_ticks("Alert", 0x8f), None, "a looping option");
         assert_eq!(boar.collider_radius_m(), Some(0.5));
+        assert_eq!(boar.collider_offset_m(), [0.0, 0.2]);
         assert_eq!(boar.reaction_pace("r_R2_F", 0x20), Some(BOAR_R2_PACE));
         assert_eq!(boar.reaction_pace("Alert", 0), None, "no stun clip");
     }
@@ -442,6 +462,7 @@ mod tests {
         let row = table.get(&asset).expect("row");
         assert_eq!(row.fragment_ticks("r_Death", 0), None);
         assert_eq!(row.collider_radius_m(), None, "no collider radius either");
+        assert_eq!(row.collider_offset_m(), [0.0, 0.0], "nor an offset");
     }
 
     #[test]

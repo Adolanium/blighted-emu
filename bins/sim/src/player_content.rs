@@ -827,10 +827,16 @@ impl MobLooks {
         (looks, skipped)
     }
 
-    /// The capsules of the creatures of `creatures`, and of each vitals id's own look
+    /// The bodies of the creatures of `creatures`, and of each vitals id's own look
     /// ([`MobLooks::look`] without an asset).
     pub fn bodies(&self, creatures: &CreatureAnimations) -> crate::mobs::MobBodies {
-        let radius = |asset: &[u8; ASSET_ID_LEN]| creatures.get(asset)?.collider_radius_m();
+        let radius = |asset: &[u8; ASSET_ID_LEN]| {
+            let creature = creatures.get(asset)?;
+            Some(crate::mobs::MobBody {
+                radius_m: creature.collider_radius_m()?,
+                offset_m: creature.collider_offset_m(),
+            })
+        };
         let vitals_ids: std::collections::BTreeSet<u32> = self
             .by_key
             .keys()

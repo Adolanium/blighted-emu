@@ -618,6 +618,7 @@ impl SimWorld {
                 reach: AREA_REACH,
                 ranged: None,
                 open_until_ms: None,
+                hit: None,
             }),
         };
         let defender = self.player_by_number(target);
@@ -724,6 +725,7 @@ mod tests {
                     speed_mps: Some(TEST_SHOT_SPEED_MPS),
                 }),
                 open_until_ms: None,
+                hit: None,
             }),
         }
     }

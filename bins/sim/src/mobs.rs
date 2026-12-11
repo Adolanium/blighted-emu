@@ -33,7 +33,7 @@ use std::sync::Arc;
 use nw_ai::data::SliceTriggerRef;
 use nw_ai::value::NameId;
 use nw_bus::{MOB_ENTITY_BASE, MOB_STATES, MobGhost, SnapMob};
-use nw_content::combat::{CombatData, MobGuard};
+use nw_content::combat::{CombatData, MobGuard, PLAIN_SCALE};
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_sim_core::{
     BrainAction, ChaseBrain, ChaseSettings, Dice, Gait, Ground, Health, MobAttack, MobState,
@@ -334,21 +334,56 @@ pub const DEFAULT_MOB_CAPSULE: Capsule = Capsule {
     height_m: 1.8,
 };
 
-/// The radius of each creature's capsule ([`nw_content::creature_animations::CreatureAnimation::collider_radius_m`]:
-/// the `AICharacterCollider` capsule of its slice), by the slice asset a mob shows and by the
-/// vitals id of a mob that shows its vitals id's own look. Observed in the build's creature
-/// slices: 0.5 m for most, 0.7 m for an Ancient Guardian, 1.0 m and 1.5 m for the big ones.
+/// The body of one creature on the ground plane: its capsule's radius, and the offset of the
+/// capsule's middle from the creature's place (right, forward: the slice's `m_shapeOffset`;
+/// [`body_centre`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MobBody {
+    /// Its capsule's radius.
+    pub radius_m: f32,
+    /// Its capsule's middle from its place: right, forward.
+    pub offset_m: [f32; 2],
+}
+
+/// The body of a creature without one in the creature table: [`DEFAULT_MOB_CAPSULE`]'s radius at
+/// its place.
+pub const DEFAULT_MOB_BODY: MobBody = MobBody {
+    radius_m: DEFAULT_MOB_CAPSULE.radius_m,
+    offset_m: [0.0; 2],
+};
+
+/// The middle of the body of a creature at `place` facing `yaw`, whose capsule sits `offset_m`
+/// (right, forward) from its place. Observed: the client's capsule of a creature is its
+/// `CharacterComponent` shape moved by the component's `m_shapeOffset` (0.55 m forward for the
+/// bear, 0.2 m for the stag); in 1,221 retail ledgers the own player stood outside the circle
+/// of the capsule's radius around that middle (findings 2026-12-11, mob recheck: wolf p1 0.35
+/// m, stag p1 0.42 m beyond the radius).
+pub fn body_centre(place: Position, yaw: f32, offset_m: [f32; 2]) -> Position {
+    let (sin, cos) = yaw.sin_cos();
+    let [right, forward] = offset_m;
+    Position {
+        x: place.x + cos * right - sin * forward,
+        y: place.y + sin * right + cos * forward,
+        z: place.z,
+    }
+}
+
+/// The body of each creature ([`nw_content::creature_animations::CreatureAnimation::collider_radius_m`]
+/// and `collider_offset_m`: the `AICharacterCollider` capsule of its slice), by the slice asset
+/// a mob shows and by the vitals id of a mob that shows its vitals id's own look. Observed in
+/// the build's creature slices: 0.5 m for most, 0.7 m for an Ancient Guardian, 1.0 m and 1.5 m
+/// for the big ones.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MobBodies {
-    by_asset: FxHashMap<[u8; ASSET_ID_LEN], f32>,
-    by_vitals: FxHashMap<u32, f32>,
+    by_asset: FxHashMap<[u8; ASSET_ID_LEN], MobBody>,
+    by_vitals: FxHashMap<u32, MobBody>,
 }
 
 impl MobBodies {
-    /// The radii of the creatures `by_asset` and of the vitals ids `by_vitals`.
+    /// The bodies of the creatures `by_asset` and of the vitals ids `by_vitals`.
     pub fn new(
-        by_asset: impl IntoIterator<Item = ([u8; ASSET_ID_LEN], f32)>,
-        by_vitals: impl IntoIterator<Item = (u32, f32)>,
+        by_asset: impl IntoIterator<Item = ([u8; ASSET_ID_LEN], MobBody)>,
+        by_vitals: impl IntoIterator<Item = (u32, MobBody)>,
     ) -> Self {
         Self {
             by_asset: by_asset.into_iter().collect(),
@@ -356,16 +391,23 @@ impl MobBodies {
         }
     }
 
-    /// The capsule of a mob of vitals id `vitals_id` that shows slice asset `asset`: the
-    /// creature's radius, else [`DEFAULT_MOB_CAPSULE`]'s.
-    fn capsule(&self, vitals_id: Option<u32>, asset: Option<[u8; ASSET_ID_LEN]>) -> Capsule {
+    /// The body of a mob of vitals id `vitals_id` that shows slice asset `asset`: the
+    /// creature's, else [`DEFAULT_MOB_CAPSULE`]'s radius at its place.
+    fn body(&self, vitals_id: Option<u32>, asset: Option<[u8; ASSET_ID_LEN]>) -> MobBody {
         asset
             .and_then(|asset| self.by_asset.get(&asset))
             .or_else(|| self.by_vitals.get(&vitals_id?))
-            .map_or(DEFAULT_MOB_CAPSULE, |radius_m| Capsule {
-                radius_m: *radius_m,
-                ..DEFAULT_MOB_CAPSULE
-            })
+            .copied()
+            .unwrap_or(DEFAULT_MOB_BODY)
+    }
+
+    /// The capsule of a mob of vitals id `vitals_id` that shows slice asset `asset`: the
+    /// creature's radius, else [`DEFAULT_MOB_CAPSULE`]'s.
+    fn capsule(&self, vitals_id: Option<u32>, asset: Option<[u8; ASSET_ID_LEN]>) -> Capsule {
+        Capsule {
+            radius_m: self.body(vitals_id, asset).radius_m,
+            ..DEFAULT_MOB_CAPSULE
+        }
     }
 }
 
@@ -1265,6 +1307,7 @@ impl Mobs {
             })
             .map_or(Mind::Still, |mut mind| {
                 mind.set_scale(kind.scale);
+                mind.set_body(self.bodies.body(Some(spawn.vitals_id), asset));
                 if let Some(guard) = kind.guard {
                     mind.set_guard(guard);
                 }
@@ -1606,18 +1649,49 @@ impl Mobs {
     }
 
     /// The body of mob `entity`, here or a ghost of a level spawn: its pace's, else its
-    /// creature's ([`MobBodies`]), else [`DEFAULT_MOB_CAPSULE`]. The player's body stops at it,
-    /// the player's swings and the mob's own swings reach from it.
+    /// creature's ([`MobBodies`]) at its model's scale, else [`DEFAULT_MOB_CAPSULE`]. The player's
+    /// body stops at it, the player's swings and the mob's own swings reach from it. Observed for
+    /// the scale: in 1,221 retail ledgers the own player stood inside the circle of the young
+    /// alligator's 1 m capsule in 6.5% of the samples near it, and inside the circle of the
+    /// capsule at its `CharacterScale` (0.4) in 0.3%, 0.43 m beyond it at p1 (findings
+    /// 2026-12-11, mob recheck).
     pub fn capsule(&self, entity: u64) -> Capsule {
         spawn_index(entity)
             .and_then(|index| self.personal.get(&index)?.pace)
             .map_or_else(
                 || {
-                    self.bodies
-                        .capsule(self.vitals_of(entity), self.asset(entity))
+                    let capsule = self
+                        .bodies
+                        .capsule(self.vitals_of(entity), self.asset(entity));
+                    Capsule {
+                        radius_m: capsule.radius_m * self.model_scale(entity),
+                        ..capsule
+                    }
                 },
                 |pace| pace.capsule,
             )
+    }
+
+    /// The scale of the model of mob `entity` ([`TreeMind::set_scale`]); [`PLAIN_SCALE`] for a
+    /// mob without a tree.
+    fn model_scale(&self, entity: u64) -> f32 {
+        self.tree(entity).map_or(PLAIN_SCALE, TreeMind::scale)
+    }
+
+    /// The middle of the body of mob `entity` at `place` on the ground plane: its creature's
+    /// offset at its model's scale, turned by its facing ([`body_centre`]); `place` for a mob
+    /// whose facing is Unknown (a ghost of another sim).
+    pub fn body_centre(&self, entity: u64, place: Position) -> Position {
+        let Some(yaw) = self.facing(entity) else {
+            return place;
+        };
+        let scale = self.model_scale(entity);
+        let offset_m = self
+            .bodies
+            .body(self.vitals_of(entity), self.asset(entity))
+            .offset_m
+            .map(|metres| metres * scale);
+        body_centre(place, yaw, offset_m)
     }
 
     /// How the swing of mob `entity` reaches, when its pace says.
@@ -5868,6 +5942,63 @@ mod retail_tests {
         assert_eq!(mobs.respawn_ms_of(index), 10_000);
     }
 
+    /// A body's middle sits its offset (right, forward) from its place, turned by its facing.
+    #[test]
+    fn a_body_middle_turns_with_its_facing() {
+        let place = Position {
+            x: 10.0,
+            y: 20.0,
+            z: 5.0,
+        };
+        let offset_m = [0.1, 0.55];
+        let north = body_centre(place, 0.0, offset_m);
+        assert!((north.x - 10.1).abs() < 1e-5 && (north.y - 20.55).abs() < 1e-5);
+        // Facing west (a quarter turn left): ahead is west, right is north.
+        let west = body_centre(place, std::f32::consts::FRAC_PI_2, offset_m);
+        assert!(
+            (west.x - 9.45).abs() < 1e-5 && (west.y - 20.1).abs() < 1e-5,
+            "{west:?}"
+        );
+        assert_eq!(west.z, place.z);
+    }
+
+    /// A creature's body is its creature's capsule at its model's scale, around the middle its
+    /// offset gives (the young alligator: 1 m at `CharacterScale` 0.4, findings 2026-12-11).
+    #[test]
+    fn a_mob_body_takes_its_scale_and_its_offset() {
+        const ID: &str = "Boar_Named_00";
+        const ASSET: &str = "60c339cf008e57d0822fa82fd9472955";
+        const RADIUS_M: f32 = 1.0;
+        const AHEAD_M: f32 = 0.5;
+        let mut mobs = retail_mobs(
+            vec![spawn_at(SPAWN_X, ID, TEST_LEVEL)],
+            &[(ID, asset(ASSET))],
+        );
+        mobs.set_bodies(Arc::new(MobBodies::new(
+            [(
+                asset(ASSET),
+                MobBody {
+                    radius_m: RADIUS_M,
+                    offset_m: [0.0, AHEAD_M],
+                },
+            )],
+            [],
+        )));
+        mobs.set_cells(every);
+        tick(&mut mobs, &[], 0);
+        let mob = mob_entity(0);
+        let scale = mobs.model_scale(mob);
+        assert!((mobs.capsule(mob).radius_m - RADIUS_M * scale).abs() < 1e-5);
+        let place = at(&mobs, 0);
+        let yaw = mobs.facing(mob).expect("a tree");
+        let middle = mobs.body_centre(mob, place);
+        assert!(
+            (middle.horizontal_distance(place) - AHEAD_M * scale).abs() < 1e-4,
+            "{middle:?}"
+        );
+        assert_eq!(middle, body_centre(place, yaw, [0.0, AHEAD_M * scale]));
+    }
+
     #[test]
     fn a_charging_and_goring_boar_stops_in_front_of_its_player() {
         // Live 2026-11-30 16:55:54 to 16:56:03 (a player blocking): a beach boar ended its charge
@@ -5894,7 +6025,7 @@ mod retail_tests {
             .collect();
         let mut mobs = retail_mobs(spawns, &[(ID, asset(ASSET))]);
         let homes: Vec<Position> = (0..BOARS).map(|boar| at(&mobs, boar)).collect();
-        let stop_m = crate::mob_ai::TARGET_STOP_M;
+        let stop_m = mobs.capsule(mob_entity(0)).radius_m + nw_sim_core::character::PLAYER_RADIUS_M;
         let mut nearest = f32::INFINITY;
         let mut beyond = Vec::new();
         let mut struck = 0;

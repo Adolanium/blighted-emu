@@ -63,11 +63,14 @@ const MOUTH_SLOT: u32 = 21;
 /// The separator of a `MannequinTag` cell (retail `1H_Melee,Club`).
 const MANNEQUIN_TAG_SEPARATOR: char = ',';
 /// A creature's body collider component's fields: the filter and the radius by name (their CRCs
-/// are those of these names), the shape list by CRC (name Unknown, CRC Observed in every such
-/// component).
+/// are those of these names), the shape list `m_shape` by its CRC.
 const FILTER_FIELD: &str = "m_strFilter";
 const SHAPES_FIELD_CRC: u32 = 0x91c7_40bc;
 const RADIUS_FIELD: &str = "m_radius";
+/// The offset of a shape from the entity's place (x right, y forward, z up).
+const SHAPE_OFFSET_FIELD: &str = "m_shapeOffset";
+/// The component's collider configs; each holds a shape and an offset as the component does.
+const COLLIDER_CONFIGS_FIELD: &str = "m_characterColliderConfigs";
 /// The prefix of the body collider filters (`AICharacterCollider_Lost`, ...).
 const CHARACTER_COLLIDER_FILTER: &str = "AICharacterCollider";
 /// Millimetres per metre.
@@ -237,6 +240,8 @@ pub struct SliceMannequin {
     pub off_hand: Option<String>,
     /// The radius of its body's capsule, mm ([`collider_radius_mm`]).
     pub collider_radius_mm: Option<u32>,
+    /// The ground-plane offset of its body's capsule, mm ([`collider_offset_mm`]).
+    pub collider_offset_mm: Option<[i32; 2]>,
     /// Its corpse can be skinned ([`skinnable`]).
     pub skinnable: bool,
     /// The gatherable of its skinnable corpse ([`skin_gatherable`]).
@@ -300,6 +305,7 @@ pub fn slice_mannequin(bytes: &[u8]) -> Option<SliceMannequin> {
         main_hand: hand_item_in(&all, MAIN_HAND_SLOT),
         off_hand: hand_item_in(&all, OFF_HAND_SLOT),
         collider_radius_mm: collider_radius_mm(&all),
+        collider_offset_mm: collider_offset_mm(&all),
         skinnable: skinnable(&all),
         skin_gatherable: skin_gatherable(&all),
     })
@@ -338,22 +344,14 @@ fn skinnable(all: &[&Element]) -> bool {
 }
 
 /// The radius of the body's capsule among the slice elements `all`, mm: the capsule query shape
-/// of the component whose filter is an `AICharacterCollider` one (Observed in the build's
+/// of the body ([`body_shape`]) of the component whose filter is an `AICharacterCollider` one
+/// (Observed in the build's
 /// creature slices: one such component each, a capsule of 0.5 m for the Lost, 0.7 m for an
 /// Ancient Guardian, 1.5 m for a large Angry Earth; the filters block the player's,
 /// `default.collisionfilters`).
 fn collider_radius_mm(all: &[&Element]) -> Option<u32> {
-    let filter_crc = lowercase_crc32(FILTER_FIELD);
     let radius_crc = lowercase_crc32(RADIUS_FIELD);
-    let component = all.iter().find(|element| {
-        element.children.iter().any(|child| {
-            child.name_crc == Some(filter_crc)
-                && child
-                    .as_string()
-                    .is_ok_and(|filter| filter.starts_with(CHARACTER_COLLIDER_FILTER))
-        })
-    })?;
-    let radius = component
+    let radius = body_shape(all)?
         .children
         .iter()
         .filter(|child| child.name_crc == Some(SHAPES_FIELD_CRC))
@@ -366,6 +364,61 @@ fn collider_radius_mm(all: &[&Element]) -> Option<u32> {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let mm = (radius * MM_PER_M).round().max(0.0) as u32;
     Some(mm)
+}
+
+/// The body collider component among the slice elements `all`: the one whose filter is an
+/// `AICharacterCollider` one.
+fn body_collider<'a>(all: &[&'a Element]) -> Option<&'a Element> {
+    let filter_crc = lowercase_crc32(FILTER_FIELD);
+    all.iter().copied().find(|element| {
+        element.children.iter().any(|child| {
+            child.name_crc == Some(filter_crc)
+                && child
+                    .as_string()
+                    .is_ok_and(|filter| filter.starts_with(CHARACTER_COLLIDER_FILTER))
+        })
+    })
+}
+
+/// The element that holds the shape and offset of the body among the slice elements `all`: the
+/// first of the body collider's configs, else the component itself. Observed: the client takes
+/// the config at the component's config index when it has configs, else the component's own
+/// shape (`FUN_141713140`: `+0x258 != +0x260` picks `configs[+0x278]`, 0x70 bytes each, shape
+/// at +0x38; else the shape at +0x188), and in 1,221 retail ledgers the own player stood outside
+/// the bear's one config (`Biped`, 1 m at its place) in every action, its quadruped ones too,
+/// while it stood inside the component's own capsule (0.55 m ahead) in 50 to 82% of the samples
+/// of its biped swipes (findings 2026-12-11, mob recheck). Inferred: the index stays 0; the
+/// bears' `ChangeCharacterCollider` clips name `Default`, which no config is.
+fn body_shape<'a>(all: &[&'a Element]) -> Option<&'a Element> {
+    let component = body_collider(all)?;
+    let configs_crc = lowercase_crc32(COLLIDER_CONFIGS_FIELD);
+    Some(
+        component
+            .children
+            .iter()
+            .find(|field| field.name_crc == Some(configs_crc))
+            .and_then(|configs| configs.children.first())
+            .unwrap_or(component),
+    )
+}
+
+/// The ground-plane offset of the body's capsule from the creature's place among the slice
+/// elements `all`, mm (right, forward): the `m_shapeOffset` beside its shape ([`body_shape`];
+/// Observed in the build's creature slices: 0.2 m forward for the stag, 0.1 m for the grey wolf,
+/// -0.2 m for the lion; 185 slices set one). `None` without a body collider or without an
+/// offset on the ground plane.
+fn collider_offset_mm(all: &[&Element]) -> Option<[i32; 2]> {
+    let offset_crc = lowercase_crc32(SHAPE_OFFSET_FIELD);
+    let [right, forward, _] = body_shape(all)?
+        .children
+        .iter()
+        .find(|field| field.name_crc == Some(offset_crc))?
+        .as_vec3()
+        .ok()?;
+    // An offset of a few metres.
+    #[allow(clippy::cast_possible_truncation)]
+    let mm = [right, forward].map(|metres| (metres * MM_PER_M).round() as i32);
+    (mm != [0, 0]).then_some(mm)
 }
 
 /// The `AssetPath` (lowercase) below the asset field `field`.
@@ -846,6 +899,7 @@ pub fn build_rows(
             fragment_ticks,
             reaction_paces,
             collider_radius_mm: mannequin.collider_radius_mm,
+            collider_offset_mm: mannequin.collider_offset_mm,
             skinnable: mannequin.skinnable,
             skin_gatherable: mannequin.skin_gatherable.clone(),
             spawned_vitals: spawned.get(asset).cloned().unwrap_or_default(),
@@ -884,8 +938,36 @@ mod tests {
         Element::with_value(GRID_FIELD_CRC, value)
     }
 
-    /// A collider component of filter `filter` whose shape is a capsule of `radius` m.
-    fn collider(filter: &str, radius: f32) -> Element {
+    /// A body collider with a collider config takes the config's shape and offset, not its own
+    /// (the bear's: its own capsule 0.55 m ahead, its `Biped` config 1 m at its place).
+    #[test]
+    fn a_body_collider_with_a_config_is_its_first_config() {
+        const OWN_RADIUS_M: f32 = 1.0;
+        const OWN_AHEAD_M: f32 = 0.55;
+        const CONFIG_RADIUS_M: f32 = 0.8;
+        const CONFIG_AHEAD_M: f32 = -0.2;
+        let own = collider(CHARACTER_COLLIDER_FILTER, OWN_RADIUS_M, OWN_AHEAD_M);
+        assert_eq!(collider_radius_mm(&[&own]), Some(1_000));
+        assert_eq!(collider_offset_mm(&[&own]), Some([0, 550]));
+        let mut configured = own.clone();
+        configured.children.push(Element::with_children(
+            lowercase_crc32(COLLIDER_CONFIGS_FIELD),
+            vec![
+                collider("Biped", CONFIG_RADIUS_M, CONFIG_AHEAD_M),
+                collider("Second", OWN_RADIUS_M, OWN_AHEAD_M),
+            ],
+        ));
+        assert_eq!(collider_radius_mm(&[&configured]), Some(800));
+        assert_eq!(collider_offset_mm(&[&configured]), Some([0, -200]));
+    }
+
+    /// The body collider's offset ahead of the place, and the hit volume's.
+    const BODY_AHEAD_M: f32 = 0.3;
+    const HIT_VOLUME_AHEAD_M: f32 = 0.9;
+
+    /// A collider component of filter `filter` whose shape is a capsule of `radius` m, `ahead`
+    /// m in front of the entity's place.
+    fn collider(filter: &str, radius: f32, ahead: f32) -> Element {
         let capsule = Element {
             type_id: QUERY_SHAPE_CAPSULE,
             ..named(
@@ -901,6 +983,13 @@ mod tests {
             vec![
                 text(FILTER_FIELD, filter),
                 Element::with_children(SHAPES_FIELD_CRC, vec![capsule]),
+                Element::with_value(
+                    lowercase_crc32(SHAPE_OFFSET_FIELD),
+                    [0.0, ahead, 0.0]
+                        .iter()
+                        .flat_map(|metres: &f32| metres.to_be_bytes())
+                        .collect(),
+                ),
             ],
         )
     }
@@ -939,8 +1028,8 @@ mod tests {
                 component,
                 database,
                 item,
-                collider("HitVolume", 0.1),
-                collider("AICharacterCollider_Predator", 0.6),
+                collider("HitVolume", 0.1, HIT_VOLUME_AHEAD_M),
+                collider("AICharacterCollider_Predator", 0.6, BODY_AHEAD_M),
                 text(ENTITY_NAME_FIELD, GATHERABLE_STATES_ENTITY),
                 gatherable_remains(),
                 Element::with_value(
@@ -1155,6 +1244,11 @@ mod tests {
             mannequin.collider_radius_mm,
             Some(600),
             "the body, not the hit volume"
+        );
+        assert_eq!(
+            mannequin.collider_offset_mm,
+            Some([0, 300]),
+            "the body's own offset"
         );
         assert_eq!(
             mannequin.animation_database.as_deref(),
