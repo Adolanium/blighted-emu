@@ -2124,6 +2124,34 @@ impl AlcState {
         )
     }
 
+    /// The first own state of a player that a sim takes at a border ([`Self::spawn`]'s slots and
+    /// children): its client is in the world already, so the state carries what the player plays
+    /// now (`movement`, children 13 and 15), how its body holds itself (`posture`, child 43) and
+    /// the input unthrottled ([`DATA_BITS_ACTIVE`]). Observed (live 2026-12-11, border x 7168):
+    /// with the spawn's stand and throttle bit, the client acked the throttle (998 `01`) in the
+    /// take's first 40 ms, sent one 20 Hz record, and its camera jumped while it ran on. Retail
+    /// sends no own card after the spawn (its servers hand a player over without one), so these
+    /// values are the ones the client already has.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when a prefix value cannot be encoded.
+    pub fn taken_spawn(
+        place: CardPlace,
+        stamp: AlcStamp,
+        movement: (u64, u64),
+        posture: AlcPosture,
+    ) -> Result<Self, MessageError> {
+        Self::first_state(
+            place,
+            stamp,
+            FirstStateSlots::OwnerAndPublic,
+            movement,
+            posture,
+            DATA_BITS_ACTIVE,
+        )
+    }
+
     /// The first state of an entity at `place` that a client sees but does not control (another
     /// player, a mob): the slot-0 children and values of [`Self::spawn`] without slot 1. Slot 1
     /// (`distGround`, `waterDepth` and the rest) is the controlling client's own: retail sends it
@@ -3343,6 +3371,74 @@ mod tests {
         let slot1_at = state.bytes.len() - SLOT1_BODY_LEN;
         let mut slot1 = Reader::new(&state.bytes[slot1_at..]);
         assert_eq!(slot1.wide_prefixed().expect("slot 1"), RETAIL_FIRST_SLOT1);
+    }
+
+    /// A taken player's first own state is the spawn state with its input unthrottled and, in
+    /// slot 0, what it plays.
+    #[test]
+    fn a_taken_player_s_first_state_is_the_spawn_with_its_movement_and_no_throttle() {
+        /// A run (made up) that is not the spawn's stand.
+        const RUN_MOVEMENT: (u64, u64) = (26, 3_050);
+        let place = CardPlace {
+            anchor: None,
+            at: InputPosition {
+                x: POS10_X,
+                y: POS10_Y,
+                z_raw: POS10_Z_RAW,
+            },
+        };
+        let stamp = AlcStamp {
+            id: SPAWN_STATE_ID,
+            anchor_us: 0x0003_01af_d01e_e5a5,
+            offset_ms: SPAWN_STATE_MS,
+        };
+        let spawn = AlcState::spawn(place, stamp).expect("spawn");
+        let child = |state: &AlcState, index: usize| -> Option<Vec<u8>> {
+            state
+                .slot0_children()
+                .expect("children")
+                .into_iter()
+                .find(|(child, _)| *child == index)
+                .map(|(_, value)| value)
+        };
+        assert_eq!(
+            child(&spawn, DATA_BITS_CHILD),
+            Some(vec![DATA_BITS_THROTTLED])
+        );
+        let standing = AlcState::taken_spawn(place, stamp, SPAWN_MOVEMENT, AlcPosture::Stand)
+            .expect("taken spawn");
+        let unthrottled: Vec<(usize, Vec<u8>)> = spawn
+            .slot0_children()
+            .expect("children")
+            .into_iter()
+            .map(|(index, value)| {
+                if index == DATA_BITS_CHILD {
+                    (index, vec![DATA_BITS_ACTIVE])
+                } else {
+                    (index, value)
+                }
+            })
+            .collect();
+        assert_eq!(standing.slot0_children().expect("children"), unthrottled);
+        assert_eq!(
+            standing.pos10, spawn.pos10,
+            "it places the client as the spawn does"
+        );
+        let running = AlcState::taken_spawn(place, stamp, RUN_MOVEMENT, AlcPosture::Stand)
+            .expect("taken spawn");
+        assert_ne!(
+            child(&running, SLAYER_STATE_CHILD),
+            child(&spawn, SLAYER_STATE_CHILD),
+            "the run, not the stand"
+        );
+        assert_ne!(
+            child(&running, SLAYER_SEQUENCE_CHILD),
+            child(&spawn, SLAYER_SEQUENCE_CHILD)
+        );
+        assert_eq!(
+            child(&running, DATA_BITS_CHILD),
+            Some(vec![DATA_BITS_ACTIVE])
+        );
     }
 
     #[test]

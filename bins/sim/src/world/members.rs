@@ -317,13 +317,11 @@ pub(super) fn entity_group(
     })
 }
 
-/// The first state of an entity at a place: [`AlcState::spawn`] for the client's own player,
-/// [`AlcState::remote_spawn`] for an entity it only sees.
-type FirstState = fn(CardPlace, AlcStamp) -> Result<AlcState, MessageError>;
-
 /// Makes the position of `group` (its last member) the full first state at `position` that
-/// `first` builds: a client places a new entity only from such a state; from a lone `pos10` it
-/// stays at the grid origin (own-player-position note).
+/// `first` builds ([`AlcState::spawn`] or [`AlcState::taken_spawn`] for the client's own player,
+/// [`AlcState::remote_spawn`] for an entity it only sees): a client places a new entity only
+/// from such a state; from a lone `pos10` it stays at the grid origin (own-player-position
+/// note).
 ///
 /// # Errors
 ///
@@ -332,7 +330,7 @@ fn full_first_position(
     group: &mut BundleGroup,
     position: Position,
     stamp: AlcStamp,
-    first: FirstState,
+    first: impl FnOnce(CardPlace, AlcStamp) -> Result<AlcState, MessageError>,
 ) -> Result<(), MessageError> {
     if let Some(pos) = InputPosition::from_metres(position.x, position.y, position.z)
         && let Some(alc) = group.members.last_mut()
@@ -1004,6 +1002,21 @@ pub(super) enum OwnCard {
     /// The first card, with the full first state that sets the client's start position
     /// ([`AlcState::spawn`]).
     Spawn,
+    /// The first card of this sim for a player its client has in the world already (a take at
+    /// a border): the full first state with what it plays now ([`AlcState::taken_spawn`]).
+    Taken {
+        /// The slayer state and sequence of its first slot.
+        movement: (u64, u64),
+        /// How its body holds itself.
+        posture: AlcPosture,
+    },
+}
+
+impl OwnCard {
+    /// Whether the card goes: a first state, not only the position.
+    pub(super) const fn carded(self) -> bool {
+        !matches!(self, Self::Without)
+    }
 }
 
 /// The group of the client's own player with its `states`; `None` for a position that is not
@@ -1037,6 +1050,10 @@ pub(super) fn own_group(
     };
     if card == OwnCard::Spawn {
         full_first_position(&mut group, position, tick.clock.stamp(), AlcState::spawn)?;
+    } else if let OwnCard::Taken { movement, posture } = card {
+        full_first_position(&mut group, position, tick.clock.stamp(), |place, stamp| {
+            AlcState::taken_spawn(place, stamp, movement, posture)
+        })?;
     } else if let (Some(teleport), Some(pos), Some(alc)) = (
         teleport,
         InputPosition::from_metres(position.x, position.y, position.z),
@@ -1072,7 +1089,7 @@ pub(super) fn own_group(
     }
     if let Some(MemberState::Alc(alc)) = group.members.last().map(|alc| &alc.state)
         && let Some(pos10) = alc.pos10
-        && (card == OwnCard::Spawn || teleport.is_some())
+        && (card.carded() || teleport.is_some())
     {
         places.placed(pos10);
     }

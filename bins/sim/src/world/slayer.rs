@@ -174,15 +174,20 @@ fn layer_play(plays: &[LayerPlay], layer: usize) -> Option<&LayerPlay> {
     plays.iter().find(|play| usize::from(play.layer) == layer)
 }
 
-/// Whether `play` of layer `layer` is what the own spawn state gives the client
-/// ([`nw_messages::AlcState::spawn`]): the first slot's stand ([`SPAWN_MOVEMENT`]), an upper
-/// slot at rest.
-fn spawn_plays(play: &LayerPlay, layer: usize) -> bool {
+/// Whether `play` of layer `layer` is what the first own state gave the client, whose first
+/// slot carried `card_movement` (the stand of [`nw_messages::AlcState::spawn`],
+/// [`SPAWN_MOVEMENT`], or what a taken player plays): that movement, an upper slot at rest.
+fn spawn_plays(play: &LayerPlay, layer: usize, card_movement: (u64, u64)) -> bool {
     if layer == BODY_LAYER {
-        (wire_state(play.state), wire_sequence(play.sequence)) == SPAWN_MOVEMENT
+        (wire_state(play.state), wire_sequence(play.sequence)) == card_movement
     } else {
-        play.sequence.is_none()
+        upper_at_rest(play)
     }
+}
+
+/// Whether an upper layer's `play` is the layer at rest, as every first own state shows it.
+const fn upper_at_rest(play: &LayerPlay) -> bool {
+    play.sequence.is_none()
 }
 
 /// The wire state of the runner's layer state `state`.
@@ -347,23 +352,25 @@ pub(super) struct SlayerTrack {
 }
 
 impl SlayerTrack {
-    /// The player's client took its first own state ([`nw_messages::AlcState::spawn`]): its
-    /// slots and sequence time start there, standing still ([`SPAWN_MOVEMENT`]). The runner goes
-    /// on: a layer that plays what the spawn state gave the client (the stand, an upper layer at
-    /// rest) goes on unsent, its first slot at the spawn's sequence time; another goes out in
+    /// The player's client took its first own state, whose first slot carried `card_movement`:
+    /// the stand ([`SPAWN_MOVEMENT`], [`nw_messages::AlcState::spawn`]) at a login or a level
+    /// change, what it plays ([`Self::card_movement`], [`nw_messages::AlcState::taken_spawn`])
+    /// when a sim takes it at a border. Its slots and sequence time start there. The runner goes
+    /// on: a layer that plays what the first state gave the client (that movement, an upper layer
+    /// at rest) goes on unsent, its first slot at the spawn's sequence time; another goes out in
     /// the next own state. Retail: the own state after the spawn state carried no new start,
     /// and its sequence time ran on from the spawn's.
-    pub(super) fn spawned(&mut self) {
+    pub(super) fn spawned(&mut self, card_movement: (u64, u64)) {
         let cage = std::mem::take(&mut self.cage);
         *self = Self {
             clock: Some(SequenceClock::after_spawn()),
-            played_state: Some(SPAWN_MOVEMENT.0),
+            played_state: Some(card_movement.0),
             own_upper: RemoteUpperClocks::after_spawn(),
             ..Self::default()
         };
         let sent: [Option<LayerPlay>; CAGE_LAYERS] = std::array::from_fn(|layer| {
             layer_play(&cage.plays, layer)
-                .filter(|play| spawn_plays(play, layer))
+                .filter(|play| spawn_plays(play, layer, card_movement))
                 .cloned()
         });
         let body_s = match (layer_play(&cage.plays, BODY_LAYER), &sent[BODY_LAYER]) {
@@ -585,12 +592,12 @@ impl SlayerTrack {
             let cleared = self.cage.cleared[layer];
             let now = layer_play(plays, layer);
             // Nothing sent yet: the first own state shows each upper slot at rest
-            // ([`spawn_plays`]), so the rest is no change. After a cleared slot the rest starts
+            // ([`upper_at_rest`]), so the rest is no change. After a cleared slot the rest starts
             // again (retail `16=2d 18=00`).
             let change = match now {
                 Some(now)
                     if cleared
-                        || sent.map_or(!spawn_plays(now, layer), |sent| now.starts_after(sent)) =>
+                        || sent.map_or(!upper_at_rest(now), |sent| now.starts_after(sent)) =>
                 {
                     Some(SlotChange {
                         state: Some(wire_state(now.state)),
@@ -876,7 +883,7 @@ mod tests {
     /// A player whose client took its first own state.
     fn spawned() -> SlayerTrack {
         let mut track = SlayerTrack::default();
-        track.spawned();
+        track.spawned(SPAWN_MOVEMENT);
         track
     }
 
@@ -910,6 +917,42 @@ mod tests {
                 u64::from(RUN) + CLIENT_STATE_OFFSET,
                 u64::from(RUN_SEQUENCE) + CLIENT_SEQUENCE_OFFSET
             )
+        );
+    }
+
+    /// Live 2026-12-11 (border x 7168, records 6469 to 6472): the taking sim's first own state
+    /// said "stand", and the next state started the run again in the record it began on the
+    /// sim before. The first state of a take carries the run, so the run goes on unsent.
+    #[test]
+    fn a_taken_player_s_run_goes_on_from_the_first_state() {
+        let run = [play(0, RUN, Some(RUN_SEQUENCE), 0)];
+        let mut track = SlayerTrack::default();
+        track.took(&run, FIRST, FRAME_S);
+        let movement = track.card_movement();
+        assert_eq!(
+            movement,
+            (
+                u64::from(RUN) + CLIENT_STATE_OFFSET,
+                u64::from(RUN_SEQUENCE) + CLIENT_SEQUENCE_OFFSET
+            )
+        );
+        track.spawned(movement);
+        for counter in FIRST + 1..FIRST + 4 {
+            assert_eq!(
+                tick(&mut track, &run, counter).state,
+                None,
+                "record {counter}: the run is not started again"
+            );
+        }
+        assert_eq!(track.card_movement(), movement);
+        let stand = [play(0, STAND, Some(STAND_SEQUENCE), 4 * FRAME_MS)];
+        let stop = tick(&mut track, &stand, FIRST + 4)
+            .state
+            .expect("the stand starts");
+        assert_eq!(
+            stop.state,
+            Some(SPAWN_MOVEMENT.0),
+            "the stand names its state"
         );
     }
 

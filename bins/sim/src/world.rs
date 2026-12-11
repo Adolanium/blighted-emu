@@ -6759,21 +6759,30 @@ impl Neighbourhood<'_> {
             // (newchar-retail-2026-09-18: 27 cards in the 9 s before the spawn, 6 at the
             // tutorial exit, none in the 17.5 min after).
             let first_card = !player.own_card_sent && self.now_ms >= player.own_card_due_ms;
+            // A player this sim took at a border is in its client's world already: its first
+            // card carries what it plays, not the stand of a spawn ([`OwnCard::Taken`]).
+            let own_card = match (first_card, vitals.spawned) {
+                (false, _) => OwnCard::Without,
+                (true, false) => OwnCard::Spawn,
+                (true, true) => OwnCard::Taken {
+                    movement: player.slayer.card_movement(),
+                    posture: player.slayer.remote_posture(),
+                },
+            };
             if first_card {
                 player.own_card_sent = true;
                 player.own_spawned_ms = Some(self.server_time);
                 player.life_ms = self.server_time;
-                player.slayer.spawned();
+                let card_movement = match own_card {
+                    OwnCard::Taken { movement, .. } => movement,
+                    OwnCard::Spawn | OwnCard::Without => nw_messages::SPAWN_MOVEMENT,
+                };
+                player.slayer.spawned(card_movement);
             }
             let own_sent = first_card || vitals.spawned;
-            let own_card = if first_card {
-                OwnCard::Spawn
-            } else {
-                OwnCard::Without
-            };
             // A move by the server goes once the client has spawned, in three states, one per
             // bundle (retail; [`TeleportStep`]).
-            let can_move = own_card != OwnCard::Spawn && vitals.spawned;
+            let can_move = !own_card.carded() && vitals.spawned;
             let step = if can_move && std::mem::take(&mut player.moved) {
                 player.teleports = player.teleports.wrapping_add(1);
                 Some(TeleportStep::Place)
@@ -6802,7 +6811,7 @@ impl Neighbourhood<'_> {
                 // The whole gear and achievements go with the first card; later the
                 // achievements send their changes, and the gear its whole states again after a
                 // change.
-                let first = own_card == OwnCard::Spawn;
+                let first = own_card.carded();
                 let achievements = if first {
                     Some(player.flow.first_achievements())
                 } else {
@@ -7092,7 +7101,7 @@ impl Neighbourhood<'_> {
                 // estimate of the body, so the patched client does not correct itself toward it
                 // (`scripts/patch-client.py`, own-movement correction): every correction pulled the
                 // client and moved the camera the estimate follows (run 21).
-                let plain_tick = own_card != OwnCard::Spawn && teleport.is_none();
+                let plain_tick = !own_card.carded() && teleport.is_none();
                 let slayer = player.slayer.take_due();
                 if slayer.state.is_some() || slayer.slots.is_some() {
                     tracing::debug!(
@@ -15505,6 +15514,40 @@ mod tests {
             sent.iter()
                 .all(|versions| versions.homes > carried.homes && versions.houses > carried.houses),
             "the client drops a home point list that is not newer than its own: {sent:?}"
+        );
+    }
+
+    /// Live 2026-12-11 (border x 7168, both ways): each take's first own state carried the
+    /// spawn's throttle bit; the client acked it (998 `01`) and sent a 20 Hz record before the
+    /// next state cleared it, and the run jerked. A taken player's first own state keeps its
+    /// input at 30 Hz.
+    #[test]
+    fn a_taken_player_s_first_own_state_does_not_throttle_its_input() {
+        /// The ALC child of `dataBits`.
+        const DATA_BITS_CHILD: usize = 41;
+        const TICK_MS: u64 = 33;
+        let (mut old, _, _) = border_world();
+        tick(&mut old, NOW);
+        let offer = tick_offer(&mut old);
+        let mut new = world_of("sim-b", settings(MANY, MAX_PLAYERS));
+        new.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        new.take(&offer, NOW, SERVER_TIME).expect("take");
+        let out = tick(&mut new, NOW + TICK_MS);
+        let children = alc_children(&states_of(
+            &new,
+            &out.messages,
+            &offer.connection,
+            offer.entity,
+        ));
+        let data_bits: Vec<&Vec<u8>> = children
+            .iter()
+            .filter(|(child, _)| *child == DATA_BITS_CHILD)
+            .map(|(_, value)| value)
+            .collect();
+        assert_eq!(
+            data_bits,
+            [&vec![nw_messages::DATA_BITS_ACTIVE]],
+            "the take's first own state: {children:?}"
         );
     }
 
