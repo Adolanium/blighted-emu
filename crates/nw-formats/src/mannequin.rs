@@ -17,6 +17,8 @@ use std::collections::HashMap;
 use quick_xml::XmlVersion;
 use quick_xml::events::{BytesStart, Event};
 
+use crate::mannequin_motion::{BODY_MOTION_ELEMENTS, BodyMotion, body_motion};
+
 mod compiled;
 
 /// Bytes of a tag state (the client's bit assignment, `FUN_146d88770`, fills 12 bytes).
@@ -2978,6 +2980,39 @@ pub struct Action {
     /// Its state activities (weapon tags from a slot, sheathing, input clears and toggles, the
     /// weapon option in use, status effects), in file order, with the branches they are in.
     pub state_activities: Vec<StateActivity>,
+    /// Its body motion activities (`CameraRelativeFacing`, `InputRelativeFacing`,
+    /// `AnimationDrivenMotion`), in file order, with the branches they are in.
+    pub motion_activities: Vec<MotionActivity>,
+}
+
+/// A body motion activity ([`BodyMotion`]): the body turns or moves by its entry, the first
+/// `<Conditional>` whose named condition holds, else its `<Default>` (Observed: the entry pick
+/// of `InputRelativeFacing` `FUN_142a731f0` and `CameraRelativeFacing` `FUN_142a730e0`). Each
+/// entry has the constructor's values where it leaves a value out, not its `<Default>`'s, and
+/// an entry whose value does not read is not kept ([`crate::mannequin_motion`]).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MotionActivity {
+    /// The conditions of the branches it is in; `True` for none.
+    pub condition: Condition,
+    /// A reinstall of its action ends it and starts it again.
+    #[serde(default)]
+    pub resets: bool,
+    /// Its `<Conditional>` entries, in file order: the named condition (resolved) and the entry.
+    pub cases: Vec<(Condition, BodyMotion)>,
+    /// Its `<Default>` entry.
+    pub default: Option<BodyMotion>,
+}
+
+impl MotionActivity {
+    /// The entry it uses in `world`: the first `<Conditional>` whose condition holds, else its
+    /// `<Default>`.
+    pub fn case_in(&self, world: &dyn CageWorld) -> Option<&BodyMotion> {
+        self.cases
+            .iter()
+            .find(|(condition, _)| condition.holds_in(world))
+            .map(|(_, case)| case)
+            .or(self.default.as_ref())
+    }
 }
 
 /// A `<Conditional>` case of a `ChangeActionFragment` activity: while its named condition holds
@@ -3718,6 +3753,42 @@ fn tag_activities(action: &Node) -> Vec<TagActivity> {
     found
 }
 
+/// The body motion activities of `action` (named entries unresolved, [`MotionActivity`]), each
+/// with the conditions of the branches it is in, in file order. The client finds an entry's
+/// `Name` in any case ([`crate::mannequin_motion`]).
+fn motion_activities(action: &Node) -> Vec<MotionActivity> {
+    let mut found = Vec::new();
+    walk_activities(action, &mut |activity, condition, resets| {
+        let kind = activity.name.as_str();
+        if !BODY_MOTION_ELEMENTS.contains(&kind) {
+            return false;
+        }
+        found.push(MotionActivity {
+            condition,
+            resets,
+            cases: activity
+                .children
+                .iter()
+                .filter(|entry| entry.name == CONDITIONAL_ELEMENT)
+                .filter_map(|entry| {
+                    let name = entry.attribute_any_case(CASE_NAME_ATTRIBUTE)?;
+                    Some((
+                        Condition::External(name.to_owned()),
+                        body_motion(kind, entry)?,
+                    ))
+                })
+                .collect(),
+            default: activity
+                .children
+                .iter()
+                .find(|entry| entry.name == DEFAULT_ELEMENT)
+                .and_then(|entry| body_motion(kind, entry)),
+        });
+        true
+    });
+    found
+}
+
 /// The fragment cases of the `ChangeActionFragment` activities of `action` (named conditions
 /// not resolved yet), in file order: each activity's `<Conditional>` cases, then its
 /// `<Default>` when it names a fragment (`UseDefaultFragment="false"`; 34 player activities,
@@ -4190,6 +4261,13 @@ impl ActionList {
                     .iter_mut()
                     .for_each(|(condition, _)| resolve(condition));
             }
+            for activity in &mut action.motion_activities {
+                resolve(&mut activity.condition);
+                activity
+                    .cases
+                    .iter_mut()
+                    .for_each(|(condition, _)| resolve(condition));
+            }
             action
                 .fragment_cases
                 .iter_mut()
@@ -4279,6 +4357,20 @@ impl ActionList {
                         state_activities: state_activities(action)
                             .into_iter()
                             .map(|activity| StateActivity {
+                                condition: activity.condition.resolved(&conditions, 0),
+                                cases: activity
+                                    .cases
+                                    .into_iter()
+                                    .map(|(condition, case)| {
+                                        (condition.resolved(&conditions, 0), case)
+                                    })
+                                    .collect(),
+                                ..activity
+                            })
+                            .collect(),
+                        motion_activities: motion_activities(action)
+                            .into_iter()
+                            .map(|activity| MotionActivity {
                                 condition: activity.condition.resolved(&conditions, 0),
                                 cases: activity
                                     .cases
@@ -5433,6 +5525,99 @@ mod tests {
         assert_eq!(activities[1].default, Some(disable));
         assert_eq!(activities[1].cases.len(), 1);
         assert_eq!(activities[1].cases[0].1, no_effect);
+    }
+
+    /// The roll's `Rotation Logic` and translation (`playeractions_dodge.actionlist`, build
+    /// 25810808, trimmed): each body motion activity keeps its branch, its `<Default>` and its
+    /// `<Conditional>` entries in file order with their named conditions, and an entry starts
+    /// from the constructor's values, not the `<Default>`'s.
+    #[test]
+    fn motion_activities_keep_their_branch_default_and_conditionals_in_file_order() {
+        use crate::mannequin_motion::AnalogStick;
+        let text = r#"<ActionList><Conditions>
+ <And Name="ApplyRotation"><IfMannequinMarker MarkerName="ApplyRotation"/></And>
+ <And Name="ApplyRotation_Back"><IfMannequinMarker MarkerName="ApplyRotation"/><IfMannequinTag TagName="BackNav"/></And>
+ <And Name="FastRoll_Translation"><IfMannequinMarker MarkerName="Dodge_Roll_Fast_Translation"/></And>
+ <And Name="Roll_Translation"><IfMannequinMarker MarkerName="Dodge_Roll_Translation"/></And>
+</Conditions><Actions><Action Name="Dodge" FragmentName="Dodge_Roll"><Activities>
+  <IfThenElse Comment="Rotation Logic" ResetWhenReinstalled="true">
+   <IfCondition><IfMannequinTag TagName="LeftNav"/></IfCondition>
+   <ThenActivity><CameraRelativeFacing>
+    <Default TurnRate="0.6" UseExponentialTurnRate="true"/>
+    <Conditional Name="ApplyRotation" TurnRate="0.80" UseExponentialTurnRate="true"/>
+   </CameraRelativeFacing></ThenActivity>
+   <ElseActivity><InputRelativeFacing>
+    <Default/>
+    <Conditional Name="ApplyRotation_Back"/>
+    <Conditional Name="ApplyRotation" TurnRate="0.80" UseExponentialTurnRate="true" RepeatInitialInput="true" ForwardInput="moveforward" BackwardInput="moveback" LeftInput="moveleft" RightInput="moveright" AnalogInputOverride="LeftAnalog"/>
+   </InputRelativeFacing></ElseActivity>
+  </IfThenElse>
+  <AnimationDrivenMotion>
+   <Default InheritVelocity="true" InheritVelocityMaxSpeed="6"/>
+   <Conditional Name="FastRoll_Translation" MotionMultiplier="1.15" RotationMultiplier="0.00"/>
+   <Conditional Name="Roll_Translation" MotionMultiplier="1.28" RotationMultiplier="0.00"/>
+  </AnimationDrivenMotion>
+ </Activities></Action></Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let activities = &list.action("Dodge").expect("action").motion_activities;
+        let [camera, input, driven] = activities.as_slice() else {
+            panic!("three activities: {activities:?}");
+        };
+        let shown = |condition: &Condition| format!("{condition:?}");
+        assert!(
+            shown(&camera.condition).contains("LeftNav"),
+            "the Then branch"
+        );
+        assert!(shown(&input.condition).contains("Not"), "the Else branch");
+        assert!(camera.resets && input.resets);
+        assert_eq!(driven.condition, Condition::True);
+        let rate = |entry: Option<&BodyMotion>| match entry {
+            Some(BodyMotion::CameraFacing(facing)) => facing.turn_rate,
+            Some(BodyMotion::InputFacing(facing)) => facing.turn_rate,
+            Some(BodyMotion::Driven(row)) => row.motion_multiplier,
+            Some(BodyMotion::Keys) | None => f32::NAN,
+        };
+        assert!((rate(camera.default.as_ref()) - 0.6).abs() < f32::EPSILON);
+        assert_eq!(camera.cases.len(), 1);
+        assert!(shown(&camera.cases[0].0).contains("\"ApplyRotation\""));
+        let Some(BodyMotion::InputFacing(default)) = &input.default else {
+            panic!("an input facing default: {:?}", input.default);
+        };
+        assert!(default.turn_rate.abs() < f32::EPSILON);
+        let [back, apply] = input.cases.as_slice() else {
+            panic!("two input cases: {:?}", input.cases);
+        };
+        assert!(shown(&back.0).contains("BackNav"), "file order");
+        let BodyMotion::InputFacing(back_entry) = &back.1 else {
+            panic!("{back:?}");
+        };
+        assert_eq!(back_entry, default, "the constructor's values");
+        let BodyMotion::InputFacing(apply_entry) = &apply.1 else {
+            panic!("{apply:?}");
+        };
+        assert!((apply_entry.turn_rate - 0.80).abs() < f32::EPSILON);
+        assert!(apply_entry.exponential && apply_entry.repeat_initial_input);
+        assert_eq!(apply_entry.stick, AnalogStick::Left);
+        assert_eq!(apply_entry.inputs.backward, "moveback");
+        let Some(BodyMotion::Driven(default_row)) = &driven.default else {
+            panic!("a driven default: {:?}", driven.default);
+        };
+        assert!(default_row.inherit_velocity);
+        assert!((default_row.motion_multiplier - 1.0).abs() < f32::EPSILON);
+        let multipliers: Vec<f32> = driven
+            .cases
+            .iter()
+            .map(|case| rate(Some(&case.1)))
+            .collect();
+        assert_eq!(multipliers, [1.15, 1.28]);
+        let BodyMotion::Driven(fast) = &driven.cases[0].1 else {
+            panic!("{:?}", driven.cases[0]);
+        };
+        assert!(
+            !fast.inherit_velocity,
+            "the constructor's, not the Default's"
+        );
+        assert!(shown(&driven.cases[0].0).contains("Dodge_Roll_Fast_Translation"));
     }
 
     #[test]

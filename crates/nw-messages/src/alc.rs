@@ -141,6 +141,11 @@ const WATER_DEPTH_CHILD: usize = 1;
 /// `dataBits` of a retail own state without the throttle bit (40583 ms, then 998 `00`), and of a
 /// retail mob after its card (1,023 of 1,733 mob states that send it; the rest `c3`, `db`, `cb`).
 pub const DATA_BITS_ACTIVE: u8 = 211;
+/// Bit 5 of `dataBits`: the own client's input throttle (set: 20 Hz, clear: 30 Hz).
+const INPUT_THROTTLE_BIT: u8 = 0x20;
+/// `dataBits` of an own state that throttles the client's input to 20 Hz: [`DATA_BITS_ACTIVE`]
+/// with the throttle bit, as the retail own spawn state's `f3`.
+pub const DATA_BITS_THROTTLED: u8 = DATA_BITS_ACTIVE | INPUT_THROTTLE_BIT;
 /// The flag bytes of a mob past its spawn card (children 41 and 42): bit 0 of `dataBits` makes it
 /// targetable (see [`MobStep::awake`]). Retail sends them in the first state after a fresh card
 /// and in the card of a mob that is already alive (newchar-retail-2026-09-18: `d3` in 196 cards,
@@ -681,8 +686,9 @@ const DATA_BITS_DODGE: u8 = 0x02;
 /// states of other players that carry it (`d3` on 4,432; 1,195 ledgers). Bit 5 (`0x20`) is the
 /// own client's input throttle; for another player its meaning is Unknown, so ours keeps it.
 const REMOTE_DATA_BITS: u8 = 0xf3;
-/// `dataBits` of the client's own first state (the most common retail first own ALC).
-const OWN_SPAWN_DATA_BITS: u8 = 0xf3;
+/// `dataBits` of the client's own first state (the most common retail first own ALC): the input
+/// throttled.
+const OWN_SPAWN_DATA_BITS: u8 = DATA_BITS_THROTTLED;
 
 /// The movement flags of another player in `dataBits` (child 41) that the server knows: whether
 /// it stands on a floor ([`DATA_BITS_GROUNDED`]). Retail sends child 41 in another player's
@@ -3043,7 +3049,11 @@ mod tests {
             Some(&DATA_BITS_ACTIVE),
             "throttle bit 5 clear"
         );
-        assert_eq!(DATA_BITS_ACTIVE & 0x20, 0);
+        assert_eq!(DATA_BITS_ACTIVE & INPUT_THROTTLE_BIT, 0);
+        assert_eq!(
+            DATA_BITS_THROTTLED, 0xf3,
+            "the retail own spawn state's bits"
+        );
         // Retail re-anchor (clock note): `00 03 01 2f ef 71 ce 55` after the time children.
         const RETAIL_ANCHOR_US: u64 = 0x0003_012f_ef71_ce55;
         let anchored = AlcState::own_step(

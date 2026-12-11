@@ -19,7 +19,7 @@ use crate::fragment_states::FragmentStates;
 use crate::gameplay_config::ITEM_CLASS_SEPARATOR;
 use crate::generated::VitalsBaseData;
 use crate::player_abilities::{PlayerAbilities, SpellRow};
-use crate::player_attacks::{PlayerAttacks, Stance, stance_key};
+use crate::player_attacks::{PlayerAttacks, Stance, stance_key, stance_tags};
 use crate::player_cage::PlayerCage;
 use crate::player_sequences::PlayerSequences;
 use crate::status_effects::{DAMAGE_TYPE_COLUMNS, RowKey};
@@ -806,6 +806,9 @@ pub struct CombatSource {
     pub weapons: Vec<(String, WeaponRow)>,
     /// `WeaponItemDefinitions`: (id, `RangedAttackProfile`) of the weapons that have a profile.
     pub ranged_profiles: Vec<(String, String)>,
+    /// `WeaponItemDefinitions`: (id, `OffHandMannequinTag`) of the weapons that give the
+    /// Mannequin tags in the off hand.
+    pub off_hand_tags: Vec<(String, String)>,
     /// `MasterItemDefinitions`: (item id, `ItemStatsRef`) of the items that have stats.
     pub item_stats: Vec<(String, String)>,
     /// `WeaponItemDefinitions`: (id, `EquipAbility`) of the rows that grant an ability while
@@ -987,6 +990,16 @@ impl CombatSource {
                 .iter()
                 .flat_map(|table| &table.rows)
                 .filter_map(|row| Some((row.weapon_id.clone(), row.ranged_attack_profile.clone()?)))
+                .collect(),
+            off_hand_tags: tables
+                .weapon_item_definitions
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter_map(|row| {
+                    let cell = row.off_hand_mannequin_tag.as_deref()?;
+                    (!stance_tags(cell).is_empty())
+                        .then(|| (row.weapon_id.clone(), cell.to_owned()))
+                })
                 .collect(),
             consumables: tables
                 .consumable_item_definitions
@@ -1220,6 +1233,8 @@ pub struct CombatData {
     item_armors: HashMap<String, ArmorRow>,
     /// The ranged attack profile of each weapon item that has one, by lower-case item id.
     item_ranged_profiles: HashMap<String, String>,
+    /// The `OffHandMannequinTag` tags of each weapon item that has them, by lower-case item id.
+    item_off_hand_tags: HashMap<String, Vec<String>>,
     /// The healing consumable of each item that is one, by lower-case item id.
     item_heals: HashMap<String, HealingConsumable>,
     /// The open-world PvP damage factor of each weapon item whose class the balance table
@@ -1386,6 +1401,21 @@ impl CombatData {
                 ))
             })
             .collect();
+        let off_hand_cells: HashMap<String, &String> = source
+            .off_hand_tags
+            .iter()
+            .map(|(id, cell)| (id.to_lowercase(), cell))
+            .collect();
+        let item_off_hand_tags = source
+            .item_stats
+            .iter()
+            .filter_map(|(item, stats)| {
+                Some((
+                    item.to_lowercase(),
+                    stance_tags(off_hand_cells.get(&stats.to_lowercase())?),
+                ))
+            })
+            .collect();
         let heals: HashMap<String, (f64, f64)> = source
             .heals
             .iter()
@@ -1462,6 +1492,7 @@ impl CombatData {
             item_weapons,
             item_armors,
             item_ranged_profiles,
+            item_off_hand_tags,
             item_heals,
             item_pvp_damage,
             table_attacks,
@@ -1534,6 +1565,14 @@ impl CombatData {
         self.item_ranged_profiles
             .get(&item_id.to_lowercase())
             .map(String::as_str)
+    }
+
+    /// The `OffHandMannequinTag` tags of weapon item `item_id`: the Mannequin tags the item gives
+    /// in the off hand (none for an item without them). Case does not matter.
+    pub fn off_hand_tags_of_item(&self, item_id: &str) -> &[String] {
+        self.item_off_hand_tags
+            .get(&item_id.to_lowercase())
+            .map_or(&[], Vec::as_slice)
     }
 
     /// The open-world PvP damage factor of weapon item `item_id`: 1 plus its class's
@@ -2336,6 +2375,21 @@ mod tests {
         assert!(data.mob_spell("Dryad_Unknown").is_none());
     }
 
+    /// A tower shield's weapon row (made-up ids) and its `OffHandMannequinTag` cell.
+    const TOWER_SHIELD_STATS: &str = "1hTowerShieldT1";
+    const TOWER_SHIELD_ITEM: &str = "1hTowerShieldT1Item";
+    const TOWER_SHIELD_OFF_HAND: &str = "TowerShield";
+
+    #[test]
+    fn an_off_hand_item_gives_its_off_hand_mannequin_tags() {
+        let data = CombatData::build(source(), &rows()).expect("data");
+        assert_eq!(
+            data.off_hand_tags_of_item(&TOWER_SHIELD_ITEM.to_uppercase()),
+            [TOWER_SHIELD_OFF_HAND]
+        );
+        assert!(data.off_hand_tags_of_item(SWORD_ITEM).is_empty());
+    }
+
     #[test]
     fn a_worn_heart_rune_grants_its_stats_row_ability() {
         let data = CombatData::build(source(), &rows()).expect("data");
@@ -2372,6 +2426,10 @@ mod tests {
                 ),
             ],
             ranged_profiles: vec![(ICE_GAUNTLET_STATS.to_owned(), ICE_PROFILE.to_owned())],
+            off_hand_tags: vec![(
+                TOWER_SHIELD_STATS.to_owned(),
+                TOWER_SHIELD_OFF_HAND.to_owned(),
+            )],
             consumables: vec![ConsumableRow {
                 id: "PotionHealthT1".to_owned(),
                 cooldown_s: POTION_COOLDOWN_S,
@@ -2401,6 +2459,7 @@ mod tests {
                 (SWORD_ITEM.to_owned(), "SwordT1".to_owned()),
                 ("Shield".to_owned(), "NoWeaponRow".to_owned()),
                 (ICE_GAUNTLET_ITEM.to_owned(), ICE_GAUNTLET_STATS.to_owned()),
+                (TOWER_SHIELD_ITEM.to_owned(), TOWER_SHIELD_STATS.to_owned()),
                 (CHEST_ITEM.to_owned(), CHEST_STATS.to_owned()),
                 (RUNE_ITEM.to_owned(), RUNE_STATS.to_owned()),
             ],

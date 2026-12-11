@@ -22,7 +22,7 @@ use nw_messages::position::Rotation;
 use nw_messages::temporary_affiliation::Affiliation;
 use nw_messages::{
     AlcPosture, AlcStamp, AlcState, AssetId, BOSS_PHASE_TYPE_INDEX, BundleGroup, BundleMember,
-    BundlePayload, CardPlace, DAMAGE_RECEIVER_TYPE_INDEX, DATA_BITS_ACTIVE, DEPLETED_GATHERABLE,
+    BundlePayload, CardPlace, DAMAGE_RECEIVER_TYPE_INDEX, DEPLETED_GATHERABLE,
     DYNAMIC_SLICE_SUB_ID, DamageReceiverState, EffectMap, GATHERABLE_CONTROLLER_TYPE_INDEX,
     GDE_METADATA_COMPONENT, GatherableControllerState, GdeMetadataReplicatedState, InputPosition,
     LOCAL_PLAYER_INTEREST, LookDir, LookTargetingState, MAX_BUNDLE_INDEXES, MemberState,
@@ -970,8 +970,9 @@ pub(super) struct OwnTick {
     /// Send the place when the client does not have it yet (not while the server refuses the
     /// player's moves: that place is behind the client).
     pub(super) with_position: bool,
-    /// Send the movement flags without the throttle bit (the first state after the spawn).
-    pub(super) clear_throttle: bool,
+    /// The movement flags to send (`dataBits`): the input throttle bit when it changes or goes
+    /// again ([`super::input_throttle::OwnThrottle`]).
+    pub(super) data_bits: Option<u8>,
     /// The slayer state and sequence time that go with this state ([`super::slayer`]).
     pub(super) slayer: SlayerDue,
     /// The facing and look direction of the client's newest input, when they changed since the
@@ -1058,7 +1059,7 @@ pub(super) fn own_group(
             AlcState::own_step(
                 tick.clock.stamp(),
                 place,
-                tick.clear_throttle.then_some(DATA_BITS_ACTIVE),
+                tick.data_bits,
                 tick.clock.anchored(),
                 tick.slayer.state,
                 tick.view,
@@ -1370,7 +1371,7 @@ mod tests {
     const STILL: OwnTick = OwnTick {
         clock: SPAWN_CLOCK,
         with_position: true,
-        clear_throttle: false,
+        data_bits: None,
         slayer: SlayerDue {
             state: None,
             time: None,
@@ -1490,7 +1491,7 @@ mod tests {
             "the spawn card sets the start position"
         );
         let first = OwnTick {
-            clear_throttle: true,
+            data_bits: Some(nw_messages::DATA_BITS_ACTIVE),
             ..REFUSED
         };
         assert_eq!(
@@ -1499,7 +1500,7 @@ mod tests {
                 AlcState::own_step(
                     SPAWN_CLOCK.stamp(),
                     None,
-                    Some(DATA_BITS_ACTIVE),
+                    Some(nw_messages::DATA_BITS_ACTIVE),
                     true,
                     None,
                     None,

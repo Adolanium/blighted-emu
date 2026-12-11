@@ -36,6 +36,8 @@
 //! fishing elements), and the hit reaction tables (`ReactionTableData`: the reaction picks a
 //! fragment; its `AlignToDirection` turns the body through the reaction's own activities).
 
+use serde::{Deserialize, Serialize};
+
 use crate::mannequin::Node;
 
 /// A vector of the action lists: x (right), y (forward), z (up), written `x,y,z`.
@@ -218,7 +220,7 @@ impl Entry<'_> {
 
 /// `AnalogInputOverride` (the client's `AnalogStickInput`: `None` 0, `LeftAnalog` 1,
 /// `RightAnalog` 2; `FUN_142befe60`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum AnalogStick {
     /// The keys only (the constructor's).
     #[default]
@@ -241,7 +243,7 @@ impl AnalogStick {
 }
 
 /// The movement input names of an entry (`ForwardInput` ... `DownInput`); empty for none.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MoveInputs {
     /// `ForwardInput`.
     pub forward: String,
@@ -447,10 +449,13 @@ impl CharacterMovement {
 /// One `CameraRelativeFacing` entry (reader `FUN_142a94e30`; the constructor in
 /// `FUN_142a90010` zeroes every field). Not read by the client (in the data): the input names
 /// and `AnalogInputOverride` of two conditionals.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CameraFacing {
-    /// `TurnRate`: with [`Self::exponential`] the share of the angle left that one second turns,
-    /// else degrees a second (Inferred from the values: 0.1 to 0.9, and 50,000).
+    /// `TurnRate`: with [`Self::exponential`] the share of the angle left that 1/30 s turns
+    /// (the step is `1 - (1 - TurnRate)^(dt * 30)` of the angle), else degrees a second
+    /// (Observed: the turn step of `CameraRelativeFacing::OnUpdate` `FUN_142a92940` and of
+    /// `InputRelativeFacing::OnUpdate` `FUN_142b277d0`, the frame rate 30.0000286 at
+    /// `_DAT_14808c56c`, degrees to radians `DAT_147f41094`).
     pub turn_rate: f32,
     /// `UseExponentialTurnRate`.
     pub exponential: bool,
@@ -458,7 +463,10 @@ pub struct CameraFacing {
     pub camera_dir_on_enter: bool,
     /// `UseClosestTarget`.
     pub closest_target: bool,
-    /// `FaceTheCamera`.
+    /// `FaceTheCamera`: the body turns toward the camera, not along its view; false when left
+    /// out (Observed: `FUN_142a94e30` reads it into the entry at +0x0f; the `1` it writes at
+    /// +0x28 is of its result, not the entry, so the movement sweep's "0x28, default true" is
+    /// not this field).
     pub face_the_camera: bool,
 }
 
@@ -476,7 +484,7 @@ impl CameraFacing {
 
 /// One `InputRelativeFacing` entry (reader `FUN_142b2ae50`, constructor inline in
 /// `FUN_142b243a0`). The client reads no `UpInput` or `DownInput` here.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InputFacing {
     /// `TurnRate` (as [`CameraFacing::turn_rate`]).
     pub turn_rate: f32,
@@ -581,7 +589,7 @@ impl SlopeMotion {
 
 /// One `AnimationDrivenMotion` entry (reader `FUN_142a896a0`, constructor inline in
 /// `FUN_142a81eb0`).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AnimationMotion {
     /// `MotionMultiplier`: the factor on the clip's root translation (constructor 1).
     pub motion_multiplier: f32,
@@ -1012,6 +1020,44 @@ pub fn motion_setting(kind: &str, entry: &Node) -> Option<MotionSetting> {
     })
 }
 
+/// The activities of [`BodyMotion`]: the ones the server's body and its script runner read.
+pub const BODY_MOTION_ELEMENTS: [&str; 5] = [
+    CAMERA_RELATIVE_FACING,
+    INPUT_RELATIVE_FACING,
+    ANIMATION_DRIVEN_MOTION,
+    CAMERA_RELATIVE_MOTION,
+    CHARACTER_RELATIVE_MOVEMENT,
+];
+
+/// One entry of an activity that turns the body or moves it by its clip's root or its keys: the
+/// settings the content table keeps for each action (`nw_formats::mannequin::MotionActivity`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum BodyMotion {
+    /// `CameraRelativeFacing`.
+    CameraFacing(CameraFacing),
+    /// `InputRelativeFacing`.
+    InputFacing(InputFacing),
+    /// `AnimationDrivenMotion`.
+    Driven(AnimationMotion),
+    /// `CameraRelativeMotion` or `CharacterRelativeMovement`: the keys move the body.
+    Keys,
+}
+
+/// The [`BodyMotion`] of one `<Default>` or `<Conditional>` `entry` of an activity `kind` (one
+/// of [`BODY_MOTION_ELEMENTS`]); `None` for another kind or an entry the client refuses
+/// ([`motion_setting`]).
+pub fn body_motion(kind: &str, entry: &Node) -> Option<BodyMotion> {
+    match motion_setting(kind, entry)? {
+        MotionSetting::CameraRelativeFacing(facing) => Some(BodyMotion::CameraFacing(facing)),
+        MotionSetting::InputRelativeFacing(facing) => Some(BodyMotion::InputFacing(facing)),
+        MotionSetting::AnimationDrivenMotion(motion) => Some(BodyMotion::Driven(motion)),
+        MotionSetting::CameraRelativeMotion(_) | MotionSetting::CharacterRelativeMovement(_) => {
+            Some(BodyMotion::Keys)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1019,6 +1065,18 @@ mod tests {
 
     fn setting(kind: &str, xml: &str) -> Option<MotionSetting> {
         motion_setting(kind, &parse_tree(xml).expect("entry xml"))
+    }
+
+    /// The key motion activities are body motion: an action with one moves the body by its keys,
+    /// so its clip's root is not the body's only motion (`DrivenStep::root_only` of the sim).
+    #[test]
+    fn the_key_motion_activities_read_as_key_body_motion() {
+        let entry = parse_tree("<Default Speed=\"4.0,4.0,4.0\"/>").expect("entry xml");
+        for kind in [CAMERA_RELATIVE_MOTION, CHARACTER_RELATIVE_MOVEMENT] {
+            assert!(BODY_MOTION_ELEMENTS.contains(&kind), "{kind}");
+            assert_eq!(body_motion(kind, &entry), Some(BodyMotion::Keys), "{kind}");
+        }
+        assert_eq!(body_motion(SLOPE_RELATIVE_MOTION, &entry), None);
     }
 
     #[test]

@@ -124,11 +124,12 @@ impl SliceAnimations {
     /// Returns [`InteractionAnimationsError`] when a value cannot be written or the file cannot
     /// be.
     pub fn write(&self, path: &Path) -> Result<(), InteractionAnimationsError> {
-        let text =
-            serde_json::to_string_pretty(self).map_err(|source| InteractionAnimationsError::Json {
+        let text = serde_json::to_string_pretty(self).map_err(|source| {
+            InteractionAnimationsError::Json {
                 path: path.to_path_buf(),
                 source,
-            })?;
+            }
+        })?;
         write_atomic(path, text.as_bytes()).map_err(|source| InteractionAnimationsError::Io {
             path: path.to_path_buf(),
             source,

@@ -744,6 +744,7 @@ impl SimWorld {
                 let pace = Pace {
                     paced,
                     headshot: paced && flight.headshot,
+                    input: true,
                 };
                 let result =
                     self.hit_paced(&flight.attacker, target, damage_id, None, pace, now_ms);

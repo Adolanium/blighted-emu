@@ -53,6 +53,24 @@ pub fn stance_tags(mannequin_tag: &str) -> Vec<String> {
         .collect()
 }
 
+/// The Mannequin tags the items in the hands give, each once, in order: the main hand's `tags`,
+/// then the off hand's `off_hand` tags (its `MannequinTag` and `OffHandMannequinTag` tags).
+/// The Mannequin of a creature (the undead hunter's torch: `Torch_OH`) and of a player (a
+/// shield: `Shield_OH`, a tower shield's `TowerShield`; the block sequences
+/// `Block_UpperBody_Shield_OH` and `..._TowerShield` of build 25810808 need them) takes both.
+pub fn hand_tags<'a>(
+    tags: impl IntoIterator<Item = &'a String>,
+    off_hand: impl IntoIterator<Item = &'a String>,
+) -> Vec<String> {
+    let mut held: Vec<String> = Vec::new();
+    for tag in tags.into_iter().chain(off_hand) {
+        if !held.contains(tag) {
+            held.push(tag.clone());
+        }
+    }
+    held
+}
+
 /// The key of the stance of a weapon whose `MannequinTag` cell is `mannequin_tag`: the CRC-32 of
 /// its tags, lower case, sorted, joined by `+` (the tags of the empty cell: no weapon).
 pub fn stance_key(mannequin_tag: &str) -> u32 {
@@ -1047,6 +1065,19 @@ pub fn write_stances(path: &Path, stances: &[Stance]) -> Result<(), PlayerAttack
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hand_tags_take_the_main_hand_then_the_off_hand_each_once() {
+        let tags =
+            |list: &[&str]| -> Vec<String> { list.iter().map(|tag| (*tag).to_owned()).collect() };
+        assert_eq!(
+            hand_tags(
+                &tags(&["1H_Melee", "Sword"]),
+                &tags(&["Shield_OH", "1H_Melee", "TowerShield"])
+            ),
+            ["1H_Melee", "Sword", "Shield_OH", "TowerShield"]
+        );
+    }
 
     /// The retail arrow (`basic_arrow.dynamicslice`, build 25810808): 100 m/s, 25 more over
     /// 1 s, `m_accel` z -9.8, 10 s.

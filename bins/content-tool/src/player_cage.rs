@@ -20,15 +20,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use nw_content::generated::Tables;
 use nw_content::player_attacks::stance_tags;
 use nw_content::player_cage::{
-    CageAction, CageList, GATHERABLE_SOURCE, INTERACTION_SOURCE, PlayerCage,
+    CageAction, CageList, FragmentRoot, GATHERABLE_SOURCE, INTERACTION_SOURCE, PlayerCage,
 };
 use nw_formats::mannequin::{
     ActionList, GridList, ReactionRow, StateActivity, StateCase, shared_conditions,
 };
+use nw_formats::mannequin_motion::BodyMotion;
 use nw_formats::objectstream::{Element, lowercase_crc32};
 
 use crate::error::ToolError;
-use crate::player_abilities::{AbilityRows, list_of, possible_tags, tags_set_in};
+use crate::player_abilities::{AbilityRows, list_of, possible_tags, row_root, tags_set_in};
 use crate::player_attacks::{
     AnimationSources, BundleRows, PLAYER_REACTION_TABLE, find_field, stream_root,
 };
@@ -350,6 +351,7 @@ pub fn build_cage(
             "no player settings: every IfPlayerSetting is false".to_owned(),
         ));
     }
+    let fragment_roots = driven_roots(sources, &lists, &mut report.skipped);
     report.skipped.sort();
     report.skipped.dedup();
     (
@@ -364,9 +366,62 @@ pub fn build_cage(
             gather_tags: source_tags.gather,
             station_tags: source_tags.station,
             virtual_inputs,
+            fragment_roots,
         },
         report,
     )
+}
+
+/// The root motion of each fragment row of `lists` that an action with an
+/// `AnimationDrivenMotion` activity plays (its own fragment or a fragment case's) and that
+/// strikes no hit, once for each fragment name and tags ([`PlayerCage::fragment_roots`]); a root
+/// that cannot be built goes to `skipped`.
+fn driven_roots(
+    sources: &AnimationSources,
+    lists: &[CageList],
+    skipped: &mut Vec<(String, String)>,
+) -> Vec<FragmentRoot> {
+    let mut roots: Vec<FragmentRoot> = Vec::new();
+    for cage_list in lists {
+        let list = &cage_list.list;
+        let driven: BTreeSet<String> = list
+            .actions
+            .iter()
+            .filter(|action| {
+                action.motion_activities.iter().any(|activity| {
+                    activity
+                        .cases
+                        .iter()
+                        .map(|(_, case)| case)
+                        .chain(&activity.default)
+                        .any(|case| matches!(case, BodyMotion::Driven(_)))
+                })
+            })
+            .flat_map(|action| {
+                std::iter::once(&action.fragment)
+                    .chain(action.fragment_cases.iter().map(|case| &case.fragment))
+                    .map(|fragment| fragment.to_ascii_lowercase())
+            })
+            .collect();
+        for row in &list.fragments {
+            let known = roots
+                .iter()
+                .any(|root| root.fragment.eq_ignore_ascii_case(&row.name) && root.tags == row.tags);
+            if row.hit.is_some() || known || !driven.contains(&row.name.to_ascii_lowercase()) {
+                continue;
+            }
+            match row_root(sources, row) {
+                Ok(Some(motion)) => roots.push(FragmentRoot {
+                    fragment: row.name.clone(),
+                    tags: row.tags.clone(),
+                    motion,
+                }),
+                Ok(None) => {}
+                Err(why) => skipped.push((format!("{} root", row.name), why)),
+            }
+        }
+    }
+    roots
 }
 
 #[cfg(test)]

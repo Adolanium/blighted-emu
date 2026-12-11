@@ -920,9 +920,11 @@ impl<'a> PlayerHolder<'a> {
         ),
         item: &str,
     ) -> Self {
-        let slots = SlotTags::of(data, Some(item), |slot_id| {
-            gear.and_then(|gear| gear.worn_item(slot_id))
-        });
+        let slots = SlotTags::of(
+            data,
+            (Some(item), gear.and_then(Gear::off_hand_weapon)),
+            |slot_id| gear.and_then(|gear| gear.worn_item(slot_id)),
+        );
         let mut abilities_on = held_abilities((masteries, gear, attributes, effects), content);
         // A worn heart rune grants its ability (`Ability_Rune_Detonate`): the rune list's
         // actions test it.
@@ -1253,7 +1255,12 @@ impl SimWorld {
             }
         }
         for (entity, strike, attack, steer_until_ms, started_ms) in strikes {
-            self.start_ability_strike(entity, (strike, *attack, steer_until_ms), started_ms);
+            self.start_ability_strike(
+                entity,
+                (strike, *attack, steer_until_ms),
+                started_ms,
+                now_ms,
+            );
         }
         for (entity, strike) in cuts {
             self.cut_ability_strike(entity, Some(strike), now_ms);
@@ -2000,6 +2007,7 @@ mod tests {
             group_clears: Vec::new(),
             fragment_cases: Vec::new(),
             state_activities: Vec::new(),
+            motion_activities: Vec::new(),
         }
     }
 
@@ -6153,6 +6161,159 @@ mod tests {
                 assert!(place(&driven).x > mob_at.x, "not past the mob");
             }
 
+            /// The roll of each equip load (`ActionConditionEquipLoadCategory`,
+            /// `playeractions_dodge.actionlist`, build 25810808, Observed): its fragment and the
+            /// `MotionMultiplier` of its translation entry (`FastRoll_Translation`,
+            /// `Roll_Translation`, `SlowRoll_Translation`).
+            const ROLLS: [(nw_sim_core::equip_load::EquipLoad, &str, f32); 3] = [
+                (
+                    nw_sim_core::equip_load::EquipLoad::Fast,
+                    "Dodge_Roll_Fast",
+                    1.15,
+                ),
+                (
+                    nw_sim_core::equip_load::EquipLoad::Normal,
+                    "Dodge_Roll",
+                    1.28,
+                ),
+                (
+                    nw_sim_core::equip_load::EquipLoad::Slow,
+                    "Dodge_Roll_Slow",
+                    1.43,
+                ),
+            ];
+            /// The end of the `Dodge_Roll*_Translation` markers that hold the translation
+            /// entries, ms (Observed, every standing roll fragment).
+            const TRANSLATION_END_MS: f32 = 567.0;
+            /// The `CanTransition` mark of every standing roll fragment, ms (Observed).
+            const CAN_TRANSITION_MS: f32 = 500.0;
+            /// The record time of a client at 30 frames a second, ms.
+            const CLIENT_FRAME_MS: f32 = CLIENT_FRAME_S * 1_000.0;
+            /// How far the body may be from the roll's root distance, m: the records end on the
+            /// client's frames, not on the marks.
+            const ROLL_SLACK_M: f32 = 0.03;
+
+            /// The record of a client at 30 frames a second that ends at `at_ms` after the start
+            /// of the first (the press record is record 1).
+            fn record_at(at_ms: f32) -> usize {
+                // A record count of a few seconds.
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let record = (at_ms / CLIENT_FRAME_MS).round() as usize;
+                record
+            }
+
+            /// Rolls a sword player of equip load `load` with the dodge key, with `held` held
+            /// (none: no input), and gives the horizontal distance from the place before the press
+            /// after each record while the `Dodge` action runs and after the record it ends in,
+            /// and the root of the played roll fragment `fragment`.
+            fn roll_records(
+                load: nw_sim_core::equip_load::EquipLoad,
+                fragment: &str,
+                held: Option<ClientKey>,
+            ) -> (Vec<f32>, nw_content::player_attacks::AttackMotion) {
+                const MOST_RECORDS: usize = 60;
+                let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
+                driven.frame_s = CLIENT_FRAME_S;
+                driven
+                    .world
+                    .world
+                    .get_mut::<Player>(driven.entity)
+                    .expect("player")
+                    .tracked
+                    .set_equip_load(load);
+                if let Some(key) = held {
+                    driven.hold(key);
+                }
+                let place = |driven: &Driven| {
+                    driven
+                        .world
+                        .world
+                        .get::<Body>(driven.entity)
+                        .expect("body")
+                        .motion
+                        .position()
+                };
+                let start = place(&driven);
+                driven.read(&[ClientKey::Dodge]);
+                let played = format!("Dodge:{fragment}[");
+                assert!(
+                    driven.running().iter().any(|own| own.starts_with(&played)),
+                    "{load:?}: {:?}",
+                    driven.running()
+                );
+                let tags: Vec<String> = driven
+                    .state()
+                    .tags()
+                    .iter()
+                    .map(|tag| tag.to_ascii_lowercase())
+                    .collect();
+                let root = driven
+                    .runner()
+                    .cage()
+                    .fragment_roots
+                    .iter()
+                    .filter(|root| root.fragment.eq_ignore_ascii_case(fragment))
+                    .filter(|root| {
+                        root.tags
+                            .iter()
+                            .all(|tag| tags.contains(&tag.to_ascii_lowercase()))
+                    })
+                    .max_by_key(|root| root.tags.len())
+                    .expect("the roll's root")
+                    .motion
+                    .clone();
+                let mut distances = vec![place(&driven).horizontal_distance(start)];
+                while driven.runs("Dodge") && distances.len() < MOST_RECORDS {
+                    driven.read(&[]);
+                    distances.push(place(&driven).horizontal_distance(start));
+                }
+                (distances, root)
+            }
+
+            /// The distance of a roll of root `root` and translation multiplier `multiplier` at
+            /// `at_ms`, up to the end of the translation marks: the root times the multiplier.
+            fn translated_distance(
+                root: &nw_content::player_attacks::AttackMotion,
+                multiplier: f32,
+                at_ms: f32,
+            ) -> f32 {
+                let [right, forward] = root.offset_at(at_ms.min(TRANSLATION_END_MS));
+                right.hypot(forward) * multiplier
+            }
+
+            /// A roll with no input goes back (the `Set Nav Direction` default, `BackNav`) its
+            /// clip's root times the equip load's translation multiplier while the
+            /// `Dodge_Roll*_Translation` marks hold, 0 to 567 ms
+            /// (`playeractions_dodge.actionlist`, build 25810808): 0.5 s into the roll.
+            #[test]
+            fn each_equip_load_s_roll_goes_its_root_times_its_multiplier() {
+                for (load, fragment, multiplier) in ROLLS {
+                    let (distances, root) = roll_records(load, fragment, None);
+                    let record = record_at(CAN_TRANSITION_MS);
+                    let wanted = translated_distance(&root, multiplier, CAN_TRANSITION_MS);
+                    let went = distances[record - 1];
+                    assert!(
+                        (went - wanted).abs() < ROLL_SLACK_M,
+                        "{load:?} at 0.5 s: {went} against {wanted}: {distances:?}"
+                    );
+                }
+            }
+
+            /// A move key held through a roll ends it at the `CanTransition` mark, 500 ms, for
+            /// every equip load (the grid's `Dodge` to `Nav`/`Sprint` on `CanTransition`;
+            /// `playeractions_dodge.actionlist`, build 25810808).
+            #[test]
+            fn a_move_key_ends_each_equip_load_s_roll_at_500_ms() {
+                for (load, fragment, _) in ROLLS {
+                    let (distances, _) = roll_records(load, fragment, Some(ClientKey::Forward));
+                    assert_eq!(
+                        distances.len(),
+                        record_at(CAN_TRANSITION_MS) + 1,
+                        "{load:?}: {distances:?}"
+                    );
+                }
+            }
+
             /// A running jump plays a `JumpV2` sequence in the jump state 13, forward, back and
             /// diagonal, with keyboard and controller. Live 2026-12-08 11:41 UTC (records 3065 to
             /// 3079, strafe lock on): the client played `JumpV2_2H_Melee_ForwardNav` (807) in 13;
@@ -7344,6 +7505,101 @@ mod tests {
                             Some(records),
                             "{device:?} {tags:?}: the draw rests as the client's"
                         );
+                    }
+                }
+            }
+
+            /// Live 2026-12-10 (VM test 2, a flail and shield player; patched client trace
+            /// 20261209e): the client's own layer 0 played the shield rows from the attack that
+            /// drew the flail (record 1085: `1318`, `Attack_Start_Charge` with `Offhand` and
+            /// `Shield_OH`) to the stow (`3200` `Strafe`, `2615` `Sprint`, `3413`
+            /// `Dodge_Roll_Fast`); ours never set `Shield_OH` and played the plain rows, which
+            /// took the client's over each time. A sword or flail with a shield, drawn by the
+            /// attack key or by the weapon key, plays its draw and its walk with the shield; the
+            /// same weapon with no shield plays its own rows, with keyboard and controller.
+            #[test]
+            fn a_shield_players_draw_and_walk_play_the_shield_rows_with_keyboard_and_controller() {
+                use nw_content::player_slayer::PlayerSlayer;
+                /// The shield's stance tag, as the slayer table writes its sequences' tags.
+                const SHIELD_TAG: &str = "shield_oh";
+                const STRAFE: &str = "Strafe";
+                /// The fragment each key draws with.
+                const DRAWS: [(ClientKey, &str); 2] =
+                    [(CLICK, "Attack_Start_Charge"), (ClientKey::Weapon1, "Idle")];
+                /// Past the sheathe's end.
+                const SHEATHED_MS: u64 = 2_000;
+                /// The record after the draw in which the walk starts.
+                const WALK_RECORD: usize = 8;
+                /// More records than the draw and the walk's start play.
+                const RECORDS: usize = 40;
+                /// The pad's left stick straight ahead.
+                const STICK_AHEAD: [f32; 2] = [0.0, 1.0];
+                let slayer =
+                    PlayerSlayer::load(&nw_content::layout::repo_layout()).expect("player slayer");
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    for weapon in [SWORD, FLAIL] {
+                        for (draw, draw_fragment) in DRAWS {
+                            for shield in [true, false] {
+                                let case = format!(
+                                    "{device:?} {:?} {draw:?} shield {shield}",
+                                    weapon.tags
+                                );
+                                let mut armed = Armed::of(weapon, &[]);
+                                if shield {
+                                    armed = armed.with_shield(KITE_SHIELD_CLASS);
+                                }
+                                let mut driven = Driven::new(RETAIL, &[armed]);
+                                driven.device = device;
+                                driven.frame_s = CLIENT_FRAME_S;
+                                driven.read(&[ClientKey::Sheathe]);
+                                driven.idle_until(driven.now_ms() + SHEATHED_MS);
+                                driven.read(&[draw]);
+                                assert_eq!(
+                                    driven.tag_on("Shield_OH"),
+                                    shield,
+                                    "{case}: the draw's record holds the shield's tag"
+                                );
+                                let mut played: Vec<(String, u32)> = Vec::new();
+                                for record in 0..RECORDS {
+                                    if record == WALK_RECORD {
+                                        driven.hold(ClientKey::Walk);
+                                        match device {
+                                            InputDevice::Pad => driven.tilt(STICK_AHEAD),
+                                            InputDevice::Keys => driven.hold(ClientKey::Forward),
+                                        }
+                                    }
+                                    for play in driven.player().slayer.cage_plays() {
+                                        let row = play
+                                            .sequence
+                                            .filter(|_| play.layer == 0)
+                                            .map(|sequence| (play.fragment.clone(), sequence));
+                                        if let Some(row) = row.filter(|row| !played.contains(row)) {
+                                            played.push(row);
+                                        }
+                                    }
+                                    driven.read(&[]);
+                                }
+                                for fragment in [draw_fragment, STRAFE] {
+                                    let rows: Vec<&(String, u32)> =
+                                        played.iter().filter(|(own, _)| own == fragment).collect();
+                                    assert!(
+                                        !rows.is_empty(),
+                                        "{case}: {fragment} plays: {played:?}"
+                                    );
+                                    for (_, sequence) in rows {
+                                        assert_eq!(
+                                            slayer
+                                                .sequence_tags(*sequence)
+                                                .iter()
+                                                .any(|tag| tag.eq_ignore_ascii_case(SHIELD_TAG)),
+                                            shield,
+                                            "{case}: {fragment} plays the shield row only with \
+                                             the shield: {sequence}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

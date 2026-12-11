@@ -32,8 +32,12 @@
 //!   swimming threw the body 0.9 m out of the sea).
 //! - The road boost: sprinting on a road for long enough adds the `Traversal_RoadSprintBoost_Haste`
 //!   status's `SprintSpeedMod` to the sprint speed; combat on the road ends it.
-//! - The land dodge: a dodge press on a floor moves the body by the root motion of the dodge clip
-//!   of its equip load class ([`EquipLoad`]); an overburdened body neither dodges nor sprints.
+//! - The land dodge: a dodge press on a floor moves the body by the root motion of the fragment
+//!   the player's script runner plays for it (the equip load class's roll, its clip by the
+//!   direction tag), times the multiplier of its `AnimationDrivenMotion` entry
+//!   ([`ActionMotion`]); an overburdened body neither dodges nor sprints.
+//! - The facing: the facing entries of the runner's running actions turn the body
+//!   ([`BodyFacing`], [`facing_step`]); out of strafe the keys move it along its facing.
 //! - The jump: a moving jump holds its speed from the press to the landing, and a jump that
 //!   lands at the sprint's full speed with a move key held plays the sprint landing
 //!   (`Land_Sprint`), whose clip moves the body at 0.8 of its root.
@@ -43,7 +47,6 @@
 use nw_world::collision_index::{FLOOR_SEARCH_ABOVE_M, MAX_WALKABLE_SLOPE_DEG};
 
 use nw_content::mounts::{MountMovement, MountSurface, SurfaceSpeeds};
-use nw_content::player_sequences::Direction;
 use nw_formats::mannequin_motion::Traversal;
 
 use crate::equip_load::EquipLoad;
@@ -314,16 +317,13 @@ const LAND_SPRINT_ROOT: [(u8, f32); 24] = [
 /// `+3..4` ticks and c=1780 `+3` ticks: client ignored jump presses within `0.20 s` of landing
 /// and continued into `Sprint 3049`).
 const JUMP_DELAY_S: f32 = 0.20;
-/// Mid-air body yaw turn speed toward camera yaw (`100 deg/s` = `0.05818 rad` per 30 Hz tick;
-/// live 2026-12-05 `live-20261205f` c=988..995 sheathed and c=1792..1802 drawn).
-const AIR_TURN_RATE_RAD_S: f32 = 100.0 * std::f32::consts::PI / 180.0;
 /// How fast the way of a body that walked or ran off an edge (a fall, no jump) turns to the keys'
 /// way, rad/s. Observed (2026-12-09): over 400 retail own falls off an edge whose keys' way turned
 /// 20 degrees or more, a turn cap of 40 to 50 deg/s left a mean gap of 10 degrees to retail's way
 /// (a turn at once 22, no turn 15); in a live fall the client's body turned 1.66 degrees a record
 /// (50 deg/s) while the server took the keys' way at once and pulled the player.
 const FALL_TURN_RATE_RAD_S: f32 = 50.0 * std::f32::consts::PI / 180.0;
-/// Mid-air horizontal key control shares of `jump_speed_mps` in `air_body_yaw` space: `3.0 / 5.5`
+/// Mid-air horizontal key control shares of `jump_speed_mps` in the body's frame: `3.0 / 5.5`
 /// (`0.545`) forward and `1.8 / 5.5` (`0.327`) side/back, scaled by `FRAC_1_SQRT_2` on diagonals
 /// (`live-20261205f` 44 airborne turning ticks: `0.098 m/s` mean error while keeping straight-ahead
 /// jumps at exact `jump_speed_mps` for any liftoff speed).
@@ -334,8 +334,6 @@ const AIR_CTRL_BACK_SHARE: f32 = 1.8 / SPRINT_SPEED_MPS;
 /// (`playeractions_fall.actionlist` `Land_Sprint`: `AngleTolerance="30.0"`; live 2026-12-05
 /// `live-20261205f` c=662 exited at `34°`, c=997 turned `72°` and never locked into `LAND_SPRINT_ROOT`).
 const LAND_SPRINT_COS_MIN: f32 = 0.866_025_4;
-/// Duration of `Sprint_Start` exponential yaw lag before `Sprint` snaps `body_yaw` to `view_yaw`.
-const SPRINT_START_YAW_S: f32 = 1.366;
 /// The cosine between a record's key way and the body's heading under which the keys turn the
 /// body (the velocity steps toward the new way at a turn's rate).
 const TURN_DOT_MAX: f32 = 0.999;
@@ -504,259 +502,6 @@ const STEP_UP_KEPT_DECEL_MPS2: f32 = 20.0;
 /// The rounding of a speed taken back from a step's length, m/s (a sprint's 5.5 m/s step on flat
 /// ground measures 5.4999995).
 const SPEED_ROUNDING_MPS: f32 = 1e-3;
-/// How long a dodge holds the body before a movement key takes it over again, s (every dodge
-/// fragment of `playeractions_dodge.actionlist`: the `CanTransition` marker from 0.5 s; retail
-/// newchar: the run came back 2 to 3 records after 0.5 s).
-pub const DODGE_CONTROL_S: f32 = 0.5;
-/// How long the dodge's translation multiplier holds, s (every dodge fragment of
-/// `playeractions_dodge.actionlist`: the `Dodge_Roll*_Translation` markers from 0 to 0.567 s;
-/// after them the clip's root moves the body as it is).
-const DODGE_TRANSLATION_S: f32 = 0.566_666_66;
-/// The normal dodge's translation multiplier (`playeractions_dodge.actionlist`
-/// `AnimationDrivenMotion` `Roll_Translation` 1.28; retail `walk_running_crouch_prone` record
-/// 3328, a back dodge of the normal class: the place at 0.5 s within 0.034 m).
-pub const NORMAL_DODGE_TRANSLATION: f32 = 1.28;
-/// The fast dodge's translation multiplier (`FastRoll_Translation` 1.15; Observed, retail towns
-/// session 2026-11-19 against the client's own trace, a fast-class player: in 9 dodges whose
-/// first 15 records stepped evenly, 0.29 to 0.30 m a record forward, the clip's 0.262 m a frame
-/// × 1.15 = 0.30 m, and 0.26 to 0.27 m to the side or back, its back clip's 0.24 m × 1.15 =
-/// 0.28 m; from the 16th record, with a movement key held each time, the steps fell as the run
-/// took over, as here).
-pub const FAST_DODGE_TRANSLATION: f32 = 1.15;
-/// The slow dodge's translation multiplier (Observed: a least squares fit of the 13 clean retail
-/// newchar land dodges, a character of the slow class, to the `quickstep_hvy` clips: 1.124 to
-/// 1.173 per dodge, median 1.15; the place at 0.5 s erred by a median 0.021 m. The action list's
-/// `SlowRoll_Translation` says 1.43; what makes retail's factor smaller is Unknown).
-pub const SLOW_DODGE_TRANSLATION: f32 = 1.15;
-/// The normal dodge's translation multiplier to the side (`playeractions_dodge.actionlist`
-/// `Roll_Translation_Side` 1.1: the `Dodge_Roll_Translation` marker with the `LeftNav` or
-/// `RightNav` tag; move physics study 2026-11-21: 79 retail side dodges of a normal load
-/// with the key held went 0.886 of the forward roll's 1.28 at 0.5 s, and 1.1 / 1.28 is 0.859).
-pub const NORMAL_SIDE_DODGE_TRANSLATION: f32 = 1.1;
-/// The root of the normal forward dodge (`unarmed_quickstep_f`): frame and distance along the
-/// dodge, m; linear between keys.
-const NORMAL_DODGE_FORWARD_ROOT: [(u8, f32); 13] = [
-    (0, 0.0),
-    (15, 2.8),
-    (16, 2.786),
-    (17, 2.802),
-    (18, 2.832),
-    (19, 2.853),
-    (20, 2.866),
-    (21, 2.871),
-    (22, 2.871),
-    (23, 2.867),
-    (24, 2.86),
-    (26, 2.855),
-    (44, 2.854),
-];
-/// The root of the normal back dodge (`unarmed_quickstep_b`).
-const NORMAL_DODGE_BACK_ROOT: [(u8, f32); 9] = [
-    (0, 0.0),
-    (15, 2.8),
-    (17, 2.963),
-    (18, 3.0),
-    (21, 2.998),
-    (25, 2.994),
-    (26, 2.994),
-    (27, 3.0),
-    (44, 3.0),
-];
-/// The root of the normal left dodge (`unarmed_quickstep_l`).
-const NORMAL_DODGE_LEFT_ROOT: [(u8, f32); 4] = [(0, 0.0), (15, 2.8), (19, 3.0), (44, 3.0)];
-/// The root of the normal right dodge (`unarmed_quickstep_r`).
-const NORMAL_DODGE_RIGHT_ROOT: [(u8, f32); 4] = [(0, 0.0), (15, 2.8), (16, 3.0), (44, 3.0)];
-/// The root of the fast forward dodge (`unarmed_dodgeroll_f_light_to_crch`).
-const FAST_DODGE_FORWARD_ROOT: [(u8, f32); 9] = [
-    (0, 0.0),
-    (2, 0.519),
-    (9, 2.326),
-    (11, 2.846),
-    (13, 3.368),
-    (14, 3.631),
-    (15, 3.895),
-    (16, 4.16),
-    (29, 4.16),
-];
-/// The root of the fast back dodge (`unarmed_dodgeroll_b_light_to_crch`).
-const FAST_DODGE_BACK_ROOT: [(u8, f32); 13] = [
-    (0, 0.0),
-    (3, 0.72),
-    (8, 1.915),
-    (10, 2.395),
-    (12, 2.878),
-    (13, 3.121),
-    (14, 3.364),
-    (15, 3.609),
-    (16, 3.856),
-    (17, 4.103),
-    (20, 4.105),
-    (27, 4.114),
-    (29, 4.115),
-];
-/// The root of the fast left dodge (`unarmed_dodgeroll_l_light_to_crch`).
-const FAST_DODGE_LEFT_ROOT: [(u8, f32); 19] = [
-    (0, 0.0),
-    (1, 0.238),
-    (2, 0.475),
-    (3, 0.713),
-    (4, 0.95),
-    (5, 1.187),
-    (6, 1.424),
-    (7, 1.663),
-    (8, 1.901),
-    (9, 2.142),
-    (10, 2.384),
-    (11, 2.627),
-    (12, 2.873),
-    (13, 3.121),
-    (14, 3.371),
-    (15, 3.624),
-    (16, 3.881),
-    (17, 4.14),
-    (29, 4.14),
-];
-/// The root of the fast right dodge (`unarmed_dodgeroll_r_light_to_crch`).
-const FAST_DODGE_RIGHT_ROOT: [(u8, f32); 4] = [(0, 0.0), (17, 3.924), (23, 3.925), (29, 3.925)];
-/// The root of the slow forward dodge (`unarmed_quickstep_hvy_f`, the same for the one-handed,
-/// two-handed and bow stances).
-const SLOW_DODGE_FORWARD_ROOT: [(u8, f32); 27] = [
-    (0, 0.0),
-    (4, 0.646),
-    (5, 0.81),
-    (6, 0.976),
-    (8, 1.316),
-    (9, 1.484),
-    (10, 1.647),
-    (11, 1.803),
-    (12, 1.947),
-    (13, 2.078),
-    (14, 2.202),
-    (15, 2.321),
-    (16, 2.44),
-    (17, 2.549),
-    (18, 2.636),
-    (19, 2.703),
-    (20, 2.762),
-    (21, 2.815),
-    (22, 2.86),
-    (23, 2.898),
-    (24, 2.93),
-    (25, 2.956),
-    (26, 2.976),
-    (27, 2.989),
-    (28, 2.997),
-    (29, 3.0),
-    (38, 3.0),
-];
-/// The root of the slow back dodge (`unarmed_quickstep_hvy_b`, the same for the other stances).
-const SLOW_DODGE_BACK_ROOT: [(u8, f32); 30] = [
-    (0, 0.0),
-    (1, 0.125),
-    (2, 0.366),
-    (3, 0.603),
-    (4, 0.806),
-    (5, 1.012),
-    (6, 1.204),
-    (7, 1.363),
-    (8, 1.493),
-    (9, 1.609),
-    (10, 1.716),
-    (11, 1.816),
-    (13, 2.011),
-    (14, 2.112),
-    (15, 2.222),
-    (16, 2.327),
-    (17, 2.4),
-    (21, 2.598),
-    (22, 2.646),
-    (23, 2.693),
-    (24, 2.738),
-    (25, 2.781),
-    (26, 2.822),
-    (27, 2.861),
-    (28, 2.896),
-    (29, 2.928),
-    (30, 2.956),
-    (31, 2.98),
-    (32, 3.0),
-    (38, 3.0),
-];
-/// The root of the slow left dodge (`unarmed_quickstep_hvy_l`).
-const SLOW_DODGE_LEFT_ROOT: [(u8, f32); 34] = [
-    (0, 0.0),
-    (1, 0.163),
-    (2, 0.33),
-    (3, 0.493),
-    (4, 0.673),
-    (5, 0.827),
-    (6, 0.98),
-    (7, 1.131),
-    (8, 1.27),
-    (9, 1.399),
-    (10, 1.526),
-    (11, 1.649),
-    (12, 1.768),
-    (13, 1.882),
-    (14, 1.99),
-    (15, 2.1),
-    (16, 2.217),
-    (17, 2.333),
-    (18, 2.437),
-    (19, 2.526),
-    (20, 2.6),
-    (21, 2.659),
-    (22, 2.705),
-    (23, 2.743),
-    (24, 2.777),
-    (25, 2.808),
-    (26, 2.839),
-    (27, 2.87),
-    (28, 2.901),
-    (29, 2.93),
-    (30, 2.957),
-    (31, 2.981),
-    (32, 3.0),
-    (38, 3.0),
-];
-/// The root of the slow right dodge (`unarmed_quickstep_hvy_r`).
-const SLOW_DODGE_RIGHT_ROOT: [(u8, f32); 34] = [
-    (0, 0.0),
-    (1, 0.165),
-    (2, 0.334),
-    (3, 0.498),
-    (4, 0.659),
-    (5, 0.822),
-    (6, 0.981),
-    (7, 1.132),
-    (8, 1.27),
-    (9, 1.396),
-    (10, 1.513),
-    (11, 1.623),
-    (12, 1.728),
-    (13, 1.832),
-    (14, 1.935),
-    (15, 2.039),
-    (16, 2.141),
-    (17, 2.242),
-    (18, 2.339),
-    (19, 2.43),
-    (20, 2.516),
-    (21, 2.593),
-    (22, 2.659),
-    (23, 2.714),
-    (24, 2.761),
-    (25, 2.802),
-    (26, 2.84),
-    (27, 2.877),
-    (28, 2.913),
-    (29, 2.947),
-    (30, 2.974),
-    (31, 2.993),
-    (32, 3.0),
-    (38, 3.0),
-];
-
 /// The stick's tilt below which a stick move goes at its row's `MinSpeed`, and above which at
 /// the row's full speed; between, the speed goes from one to the other
 /// (`playeractions_nav.actionlist`, `playeractions_sprint.actionlist`: the move rows'
@@ -797,6 +542,10 @@ pub struct Intent {
     /// A game pad's left stick: right and forward, each -1 to 1; its move replaces the keys'
     /// ([`Intent::with_stick`]).
     pub stick: Option<[f32; 2]>,
+    /// The angle [`Intent::toward_stick`] turned the record's yaw by from the camera's, rad: the
+    /// camera's yaw is the record's yaw plus it (0 when the stick did not turn it). The facing
+    /// entries read the camera's yaw ([`Character::turn_body`]).
+    pub stick_turn_rad: f32,
 }
 
 impl Intent {
@@ -846,15 +595,19 @@ impl Intent {
     /// camera yaw.
     pub fn toward_stick(self, camera_yaw: f32) -> (Self, f32) {
         match self.stick {
-            Some([right, forward]) if !self.block => (
-                Self {
-                    forward: 1,
-                    right: 0,
-                    stick: Some([0.0, right.hypot(forward)]),
-                    ..self
-                },
-                camera_yaw - right.atan2(forward),
-            ),
+            Some([right, forward]) if !self.block => {
+                let stick_turn_rad = right.atan2(forward);
+                (
+                    Self {
+                        forward: 1,
+                        right: 0,
+                        stick: Some([0.0, right.hypot(forward)]),
+                        stick_turn_rad,
+                        ..self
+                    },
+                    camera_yaw - stick_turn_rad,
+                )
+            }
             _ => (self, camera_yaw),
         }
     }
@@ -1142,73 +895,6 @@ impl Mounted {
     }
 }
 
-/// The clip that moves a dodging body and its translation multiplier.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct DodgeRoot {
-    keys: &'static [(u8, f32)],
-    translation: f32,
-}
-
-impl DodgeRoot {
-    /// The dodge of a body of equip load `load` in `direction` (`playeractions_dodge.
-    /// actionlist`: the fragment `Dodge_Roll_Fast` for the fast class, `Dodge_Roll_Slow` for the
-    /// slow one, `Dodge_Roll` for the others; its clip by the `ForwardNav`, `BackNav`, `LeftNav`
-    /// or `RightNav` tag, back without a key). Move physics study 2026-11-21, 284 retail
-    /// ledgers: side dodges of a fast load with the key held went 0.902 (n 204) of the forward
-    /// clip at 0.5 s, the side clips 0.89 to 0.93 of it; back dodges 1.005 (n 316) of the back
-    /// clip.
-    const fn of(load: EquipLoad, direction: Direction) -> Self {
-        let (keys, translation): (&'static [(u8, f32)], f32) = match (load, direction) {
-            (EquipLoad::Fast, Direction::Forward) => {
-                (&FAST_DODGE_FORWARD_ROOT, FAST_DODGE_TRANSLATION)
-            }
-            (EquipLoad::Fast, Direction::Back | Direction::None) => {
-                (&FAST_DODGE_BACK_ROOT, FAST_DODGE_TRANSLATION)
-            }
-            (EquipLoad::Fast, Direction::Left) => (&FAST_DODGE_LEFT_ROOT, FAST_DODGE_TRANSLATION),
-            (EquipLoad::Fast, Direction::Right) => (&FAST_DODGE_RIGHT_ROOT, FAST_DODGE_TRANSLATION),
-            (EquipLoad::Slow, Direction::Forward) => {
-                (&SLOW_DODGE_FORWARD_ROOT, SLOW_DODGE_TRANSLATION)
-            }
-            (EquipLoad::Slow, Direction::Back | Direction::None) => {
-                (&SLOW_DODGE_BACK_ROOT, SLOW_DODGE_TRANSLATION)
-            }
-            (EquipLoad::Slow, Direction::Left) => (&SLOW_DODGE_LEFT_ROOT, SLOW_DODGE_TRANSLATION),
-            (EquipLoad::Slow, Direction::Right) => (&SLOW_DODGE_RIGHT_ROOT, SLOW_DODGE_TRANSLATION),
-            (EquipLoad::Normal | EquipLoad::Overburdened, Direction::Forward) => {
-                (&NORMAL_DODGE_FORWARD_ROOT, NORMAL_DODGE_TRANSLATION)
-            }
-            (EquipLoad::Normal | EquipLoad::Overburdened, Direction::Back | Direction::None) => {
-                (&NORMAL_DODGE_BACK_ROOT, NORMAL_DODGE_TRANSLATION)
-            }
-            (EquipLoad::Normal | EquipLoad::Overburdened, Direction::Left) => {
-                (&NORMAL_DODGE_LEFT_ROOT, NORMAL_SIDE_DODGE_TRANSLATION)
-            }
-            (EquipLoad::Normal | EquipLoad::Overburdened, Direction::Right) => {
-                (&NORMAL_DODGE_RIGHT_ROOT, NORMAL_SIDE_DODGE_TRANSLATION)
-            }
-        };
-        Self { keys, translation }
-    }
-
-    /// The clip's root at `at_s` seconds, m ([`clip_root`]).
-    fn root(self, at_s: f32) -> f32 {
-        clip_root(self.keys, at_s)
-    }
-
-    /// How far the body has gone at `at_s` seconds, m: the root times the multiplier while the
-    /// translation marker holds, the root alone after it.
-    fn distance(self, at_s: f32) -> f32 {
-        let held = at_s.min(DODGE_TRANSLATION_S);
-        self.root(held) * self.translation + self.root(at_s) - self.root(held)
-    }
-
-    /// How long the clip moves, s.
-    fn length_s(self) -> f32 {
-        clip_length_s(self.keys)
-    }
-}
-
 /// The root of a clip of root keys `keys` (frame and distance) at `at_s` seconds, m: linear
 /// between its keys, its last key after them.
 fn clip_root(keys: &[(u8, f32)], at_s: f32) -> f32 {
@@ -1331,24 +1017,15 @@ struct Landing {
     at_s: f32,
 }
 
-/// A land dodge under way.
+/// A land dodge under way: the player's script runner's dodge action moves the body by its
+/// clip's root ([`DrivenStep`]) and turns it by its facing entries ([`BodyFacing`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Dodge {
-    root: DodgeRoot,
-    /// The direction of the dodge (a unit vector in the ground plane).
-    direction: [f32; 2],
-    /// Facing yaw of the body during the dodge (radians; 0 faces north, positive turns west).
-    body_yaw: f32,
-    /// Angle from `body_yaw` to the clip's root-motion direction (`0` forward, `PI` back/none,
-    /// `+FRAC_PI_2` left, `-FRAC_PI_2` right).
-    clip_offset: f32,
-    /// Key-direction offset for side dodges (`+FRAC_PI_2` left, `-FRAC_PI_2` right, `0` otherwise).
-    side_offset: f32,
-    /// Whether this dodge is a back or no-key dodge (`BackNav`), whose transition into forward
-    /// sprint resets velocity to zero after one `25 m/s²` frame.
+    /// It plays a back clip (`BackNav`), whose way into a forward sprint resets the speed after
+    /// one `25 m/s²` frame.
     is_back: bool,
-    /// Seconds since the press.
-    at_s: f32,
+    /// The runner's clip motion moved it in a record.
+    moved: bool,
 }
 
 /// Where the character is between the floors.
@@ -1385,8 +1062,6 @@ pub struct Character {
     /// Horizontal velocity captured when a moving jump lifts off (`WindUp -> Jumping`), used as
     /// the base vector for CryEngine mid-air steering.
     jump_liftoff_vel: [f32; 2],
-    /// Body yaw while airborne in a jump, turning toward camera yaw at [`AIR_TURN_RATE_RAD_S`].
-    air_body_yaw: Option<f32>,
     /// Seconds left of `JumpDelayTimer` after landing from a jump ([`JUMP_DELAY_S`]).
     jump_delay_s: f32,
     /// The sprint landing under way.
@@ -1452,13 +1127,24 @@ pub struct Character {
     /// from rest (live 2026-12-05 `live-20261205a` c=4798 Flail, c=6095 Hatchet, c=9306 Life
     /// Staff: all 3 dropped from `4.0 m/s` to `0.66 -> 1.32 -> 1.97 -> 2.65 m/s`).
     moving_back: bool,
-    /// Body yaw during `Sprint_Start` (`sprint_s < 1.366 s`, `0.33/tick`) or `Prone` (`0.20/tick`),
-    /// turning exponentially toward camera yaw (live 2026-12-05 `live-20261205b` c=2148..2164,
-    /// `live-20261205c` c=1319..1335).
+    /// The body's yaw (radians, positive turns left): the facing entries of the player's script
+    /// runner turn it ([`facing_step`]); a body with no runner faces the camera. `None` before
+    /// its first record.
     body_yaw: Option<f32>,
-    /// Active direct `Sprint_LeftToRight_180` / `Sprint_RightToLeft_180` root-motion curve
-    /// `(old_heading, new_heading, next_tick_index)` (live 2026-12-05 `live-20261205b` c=699..711,
-    /// c=1112..1124; `live-20261205c` c=303..305, c=358..360, c=811..813).
+    /// What the player's script runner gave for the record; `None` for a body with no runner.
+    action_motion: Option<ActionMotion>,
+    /// The start ([`DrivenStep::fragment_start_us`]) of the root-only fragment during which an
+    /// attack's motion moved the body: the attack took that clip's root.
+    attack_fragment_us: Option<u64>,
+    /// What the `OnEnter` of the facing activity that turns the body saved.
+    facing_enter: Option<FacingEnter>,
+    /// The slide of the player's `Sprint_*_180` turn clip ([`Self::set_sprint_180_root`]); none:
+    /// no turn clip, so no turn slide.
+    sprint_180_root: Option<Sprint180Root>,
+    /// Active direct `Sprint_LeftToRight_180` / `Sprint_RightToLeft_180` slide
+    /// ([`Sprint180Root`]) `(old_heading, new_heading, next_tick_index)` (live 2026-12-05
+    /// `live-20261205b` c=699..711, c=1112..1124; `live-20261205c` c=303..305, c=358..360,
+    /// c=811..813).
     sprint_180_step: Option<([f32; 2], [f32; 2], u8)>,
     /// Braking inside a standing pure side-sprint 180 reversal (`Sprint_RightToLeft_180` /
     /// `Sprint_LeftToRight_180`); crossing zero arms `sprint_180_exit`.
@@ -1466,9 +1152,9 @@ pub struct Character {
     /// Remaining ticks (2 -> 1 -> 0) of `Sprint_180` root-motion push-off (`3.35 -> 5.50 m/s`,
     /// live 2026-12-05 `live-20261205b` c=609..611, c=658..660, c=708..710).
     sprint_180_exit: u8,
-    /// Ticks remaining before a sheathed brief-stop side reversal enters `SPRINT_180_CURVE_MPS`
-    /// at `T0+4` (`live-20261205h` c=854..858: `Nav_Stop` + `Strafe` holds 4 ticks from `T0`, then
-    /// `Sprint_*_180` starts `SPRINT_180_CURVE_MPS` at `-7.10 -> -6.50 -> -5.39 m/s`).
+    /// Ticks remaining before a sheathed brief-stop side reversal enters its [`Sprint180Root`]
+    /// slide at `T0+4` (`live-20261205h` c=854..858: `Nav_Stop` + `Strafe` holds 4 ticks from
+    /// `T0`, then `Sprint_*_180` starts its slide at `-7.10 -> -6.50 -> -5.39 m/s`).
     sheathed_180_wait: Option<u8>,
     /// Consecutive key-release stop ticks on the ground (0 while moving).
     stop_ticks: u8,
@@ -1518,10 +1204,243 @@ fn wrap_angle(mut angle: f32) -> f32 {
     angle
 }
 
+/// The most records of a `Sprint_*_180` turn's slide the body follows ([`Sprint180Root`]).
+const SPRINT_180_SLIDE_MAX_RECORDS: usize = 16;
+/// The first speed after a `Sprint_*_180` turn's slide, m/s: the record after the clip's root
+/// turned the new way (live 2026-12-05 `live-20261205b` c=609..611, c=658..660, c=708..710).
+const SPRINT_180_EXIT_FIRST_MPS: f32 = 3.35;
+/// Milliseconds in a second.
+const MS_PER_SECOND: f32 = 1_000.0;
+
+/// The slide of a `Sprint_LeftToRight_180` / `Sprint_RightToLeft_180` turn: the speed of the
+/// clip's root along its x axis in each record from the turn's start, m/s, negative while it
+/// slides on the old heading, up to the first record that goes the new way (the content table's
+/// `fragment_roots` row of `Sprint_LeftToRight_180`; the two clips mirror each other). Observed:
+/// the root gives `-7.16, -6.57, -5.43, -3.76, -2.41, -1.81, -1.29, -0.86, -0.51, 0.05` m/s, and
+/// the client's records of the 2026-12-10 VM test fit it as they fit the live 2026-12-05 speeds
+/// (129 records: 31.0% within 0.01 m, 99.2% within 0.3 m, worst 0.305 m for both).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sprint180Root {
+    /// The speeds, m/s; the first `records` hold.
+    speeds_mps: [f32; SPRINT_180_SLIDE_MAX_RECORDS],
+    /// How many records the slide takes.
+    records: u8,
+}
+
+impl Sprint180Root {
+    /// The slide of the turn clip whose root is `motion`; `None` when its root does not slide
+    /// one way and then go the other within [`SPRINT_180_SLIDE_MAX_RECORDS`] records.
+    pub fn of(motion: &nw_content::player_attacks::AttackMotion) -> Option<Self> {
+        let step_s = motion.step_ms / MS_PER_SECOND;
+        let along = |pair: &[[f32; 2]]| (pair[1][0] - pair[0][0]) / step_s;
+        let mut moves = motion.offsets.windows(2).map(along);
+        let first = moves.next().filter(|speed| *speed != 0.0)?;
+        let old_way = -first.signum();
+        let mut speeds_mps = [0.0; SPRINT_180_SLIDE_MAX_RECORDS];
+        for (record, speed) in std::iter::once(first).chain(moves).enumerate() {
+            let signed = speed * old_way;
+            *speeds_mps.get_mut(record)? = signed;
+            if signed >= 0.0 {
+                return Some(Self {
+                    speeds_mps,
+                    records: u8::try_from(record + 1).ok()?,
+                });
+            }
+        }
+        None
+    }
+
+    /// The speed of the turn's record `record` from its start: the slide's, then
+    /// [`SPRINT_180_EXIT_FIRST_MPS`] in the record after it; `None` after that.
+    fn speed_at(&self, record: u8) -> Option<f32> {
+        match record.cmp(&self.records) {
+            std::cmp::Ordering::Less => Some(self.speeds_mps[usize::from(record)]),
+            std::cmp::Ordering::Equal => Some(SPRINT_180_EXIT_FIRST_MPS),
+            std::cmp::Ordering::Greater => None,
+        }
+    }
+}
+
 /// The unit vector in the ground plane of camera yaw `yaw`: forward and right.
 pub fn yaw_axes(yaw: f32) -> ([f32; 2], [f32; 2]) {
     let (sin, cos) = yaw.sin_cos();
     ([-sin, cos], [cos, sin])
+}
+
+/// Degrees to radians as the client's facing activities turn them (`DAT_147f41094`, Observed).
+const FACING_DEG_TO_RAD: f32 = 0.017_453_3;
+/// The frame rate an exponential `TurnRate` counts in: the share turns in each 1/30 s
+/// (`_DAT_14808c56c` 30.0000286, Observed).
+const EXPONENTIAL_TURN_FRAME_RATE: f32 = 30.000_028;
+/// The smallest turn a `CameraRelativeFacing` with `UseCameraDirOnEnterState` takes, rad
+/// (`DAT_147f4108c`, Observed: `FUN_142a92940` applies a smaller step only without the flag).
+const CAMERA_DIR_ON_ENTER_MIN_STEP_RAD: f32 = 0.01;
+/// The largest share of the angle an exponential turn takes in a frame: all of it.
+const FULL_TURN_SHARE: f32 = 1.0;
+
+/// How the body turns while a running action's facing activity holds
+/// (`InputRelativeFacing`, `CameraRelativeFacing`): its entry as the player's script runner
+/// picks it (`nw_sim_core::cage_runner::CageRunner::body_motion`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BodyFacing {
+    /// `TurnRate`: with [`Self::exponential`] the share of the angle left that 1/30 s turns,
+    /// else degrees a second ([`nw_formats::mannequin_motion::CameraFacing::turn_rate`]).
+    pub turn_rate: f32,
+    /// `UseExponentialTurnRate`.
+    pub exponential: bool,
+    /// What it turns the body toward.
+    pub aim: FacingAim,
+    /// The activity's install: the running action (its place in the runner's order and the
+    /// runner clock it was installed at) and the activity's place in the action. A value the
+    /// body did not have in the record before is the activity's `OnEnter`.
+    pub activity: (usize, u64, usize),
+}
+
+/// What a [`BodyFacing`] turns the body toward.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FacingAim {
+    /// `InputRelativeFacing`: the way of its move inputs as the camera sees it.
+    Input {
+        /// The move inputs' way now, right and forward (a unit vector, or zero for no input):
+        /// the entry's `RightInput` less `LeftInput` and `ForwardInput` less `BackwardInput`,
+        /// or the stick of `AnalogInputOverride` when it is tilted, turned round with
+        /// `InvertAnalogInput` (`FUN_142b29fd0`, Observed).
+        way: [f32; 2],
+        /// `RepeatInitialInput`: the way of the activity's `OnEnter`, not the way now.
+        repeat_initial_input: bool,
+        /// `ForceLeftTurnWhenAngleGreaterThan`, degrees: a target on the right more than this
+        /// far away turns the body left.
+        force_left_above_deg: f32,
+    },
+    /// `CameraRelativeFacing`: the camera's way.
+    Camera {
+        /// `FaceTheCamera`: the way back toward the camera.
+        face_the_camera: bool,
+        /// `UseCameraDirOnEnterState`: the camera's way at the activity's `OnEnter`.
+        on_enter: bool,
+    },
+}
+
+/// What a facing activity's `OnEnter` saved: the activity and the input way and the camera's
+/// way then ([`FacingAim`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FacingEnter {
+    activity: (usize, u64, usize),
+    way: [f32; 2],
+    camera_forward: [f32; 2],
+}
+
+/// The clip-driven motion of a record (`AnimationDrivenMotion`): the root motion of the played
+/// fragment's clip in the record, times the `MotionMultiplier` of the activity's entry that
+/// holds, as the player's script runner gives it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DrivenStep {
+    /// The move in the body's frame, right and forward, m.
+    pub local_m: [f32; 2],
+    /// The action plays its back clip (the `BackNav` tag is on).
+    pub back: bool,
+    /// The clip's root alone moves the body: the entry keeps no velocity (`InheritVelocity` and
+    /// `InheritXyVelocityOnly` off: its enter clears the kept velocity, `FUN_144843d30`) and no
+    /// key motion activity of the action holds ([`crate::cage_runner::CageRunner::body_motion`]).
+    pub root_only: bool,
+    /// When the fragment whose root this is started, runner clock µs: which fragment it is.
+    pub fragment_start_us: u64,
+}
+
+/// What the player's script runner gives the body for a record: its facing and its clip-driven
+/// motion. A body that never gets one (no runner: a replay, a test) faces the camera.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ActionMotion {
+    /// The facing entry of the running action that has one; `None`: no facing activity runs,
+    /// and the body does not turn.
+    pub facing: Option<BodyFacing>,
+    /// The clip-driven motion of the running action that has one.
+    pub driven: Option<DrivenStep>,
+}
+
+/// The body's yaw after `dt_s` of facing `facing` from yaw `yaw`, with the camera at
+/// `camera_yaw` and `enter` saved at the activity's `OnEnter`. Observed (the C text of
+/// `InputRelativeFacing::OnUpdate` `FUN_142b277d0` and `CameraRelativeFacing::OnUpdate`
+/// `FUN_142a92940`, build 25810808):
+///
+/// - The step: linear, `TurnRate` degrees a second; exponential, `1 - (1 - TurnRate)^(dt * 30)`
+///   of the angle. An exponential `TurnRate` over 1 (the sprint posture changes' 75, 125 and
+///   250) gives the client a negative base, whose result is Unknown: here it turns the whole
+///   angle (Inferred).
+/// - Input: the target is the input way turned by the camera yaw of this frame (with
+///   `RepeatInitialInput` too); no input turns nothing. The step is at most the angle. A target
+///   on the right turns the body right unless it is more than `ForceLeftTurnWhenAngleGreaterThan`
+///   away, which turns it left.
+/// - Camera: the target is the camera's way (`FaceTheCamera`: back toward the camera), or the
+///   camera's way at `OnEnter` with `UseCameraDirOnEnterState`; the step is at most the angle,
+///   and with `UseCameraDirOnEnterState` a step under 0.01 rad is not taken.
+fn facing_step(
+    yaw: f32,
+    facing: &BodyFacing,
+    camera_yaw: f32,
+    enter: &FacingEnter,
+    dt_s: f32,
+) -> f32 {
+    let (forward, _) = yaw_axes(yaw);
+    let (camera_forward, camera_right) = yaw_axes(camera_yaw);
+    let target = match facing.aim {
+        FacingAim::Input {
+            way,
+            repeat_initial_input,
+            ..
+        } => {
+            let [right, ahead] = if repeat_initial_input { enter.way } else { way };
+            [
+                camera_right[0] * right + camera_forward[0] * ahead,
+                camera_right[1] * right + camera_forward[1] * ahead,
+            ]
+        }
+        FacingAim::Camera { on_enter: true, .. } => enter.camera_forward,
+        FacingAim::Camera {
+            face_the_camera, ..
+        } => {
+            if face_the_camera {
+                [-camera_forward[0], -camera_forward[1]]
+            } else {
+                camera_forward
+            }
+        }
+    };
+    let length = target[0].hypot(target[1]);
+    if length <= f32::EPSILON {
+        return yaw;
+    }
+    let target = [target[0] / length, target[1] / length];
+    let angle = (forward[0] * target[0] + forward[1] * target[1])
+        .clamp(-1.0, 1.0)
+        .acos();
+    let step = if facing.exponential {
+        let kept = (FULL_TURN_SHARE - facing.turn_rate.min(FULL_TURN_SHARE))
+            .powf(dt_s * EXPONENTIAL_TURN_FRAME_RATE);
+        (FULL_TURN_SHARE - kept) * angle
+    } else {
+        facing.turn_rate * FACING_DEG_TO_RAD * dt_s
+    };
+    let on_right = forward[1] * target[0] - forward[0] * target[1] > 0.0;
+    match facing.aim {
+        FacingAim::Input {
+            force_left_above_deg,
+            ..
+        } => {
+            let step = step.clamp(0.0, angle);
+            let turns_right = on_right && angle <= force_left_above_deg * FACING_DEG_TO_RAD;
+            wrap_angle(if turns_right { yaw - step } else { yaw + step })
+        }
+        FacingAim::Camera { on_enter, .. } => {
+            let step = step.min(angle);
+            let step = if on_right { -step } else { step };
+            if on_enter && step.abs() <= CAMERA_DIR_ON_ENTER_MIN_STEP_RAD {
+                yaw
+            } else {
+                wrap_angle(yaw + step)
+            }
+        }
+    }
 }
 
 /// The wall of `ground` that a body at `from` meets on its way to `to` in the ground plane: the
@@ -1687,6 +1606,44 @@ fn keep_head_room(
     }
 }
 
+/// Whether a body at `from` whose step to `to` meets a floor more than the plain step
+/// [`STEP_UP_M`] over its feet goes up a walkable slope there: the step is cut into parts so
+/// short that the steepest walkable slope ([`MAX_WALKABLE_SLOPE_DEG`]) rises at most a plain
+/// step over each, and the floor at the end of each part (`floor_at`, searched from the floor
+/// of the part before) lies at most a plain step over the floor before it. A ramp or stairs of
+/// a structure that a fast motion climbs in one record rise more than a step over the feet in
+/// that record, but less than a step over each part. Observed (VM sim log 2026-12-10, records
+/// 5651 to 5686, stairs at 6835.8 2302.2 whose collision rises 0.8 m per metre): a charged
+/// heavy's lunge moved the body 0.43 to 0.55 m in a record and the floor ahead lay 0.45 m over
+/// its feet; the body stayed at 40.73 m inside the stairs while the client stood on them at
+/// 41.48 m, and the corrections pulled the client into the stairs.
+fn climbs_walkable_slope(
+    from: Position,
+    to: Position,
+    floor_at: impl Fn(&Position) -> Option<f32>,
+) -> bool {
+    let length = from.horizontal_distance(to);
+    if length <= f32::EPSILON {
+        return false;
+    }
+    let part_m = STEP_UP_M / MAX_WALKABLE_SLOPE_DEG.to_radians().tan();
+    let (mut done_m, mut feet_m) = (0.0, from.z);
+    while done_m < length {
+        done_m = (done_m + part_m).min(length);
+        let share = done_m / length;
+        let at = Position {
+            x: from.x + (to.x - from.x) * share,
+            y: from.y + (to.y - from.y) * share,
+            z: feet_m,
+        };
+        match floor_at(&at) {
+            Some(floor) if floor - feet_m <= STEP_UP_M => feet_m = floor,
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Whether the automatic step-up takes a body at `from` that moves along `way` (a unit vector
 /// in the ground plane) onto the step whose edge is at `edge` and whose top stands at `top_m`
 /// (the client's step-up detection, `FUN_1441601e0`): its high cast is free
@@ -1829,7 +1786,6 @@ impl Character {
             moving_jump: false,
             jump_speed_mps: 0.0,
             jump_liftoff_vel: [0.0, 0.0],
-            air_body_yaw: None,
             jump_delay_s: 0.0,
             landing: None,
             step_up: None,
@@ -1859,6 +1815,10 @@ impl Character {
             dodge_braking: false,
             moving_back: false,
             body_yaw: None,
+            action_motion: None,
+            attack_fragment_us: None,
+            facing_enter: None,
+            sprint_180_root: None,
             sprint_180_step: None,
             sprint_180_braking: false,
             sprint_180_exit: 0,
@@ -1871,6 +1831,12 @@ impl Character {
             wall_slid: false,
             mount: None,
         }
+    }
+
+    /// The slide of the player's `Sprint_*_180` turn clip ([`Sprint180Root`]): a side sprint
+    /// turned back the other way slides by it.
+    pub const fn set_sprint_180_root(&mut self, root: Option<Sprint180Root>) {
+        self.sprint_180_root = root;
     }
 
     /// It gets on a mount with `paces`.
@@ -2003,6 +1969,62 @@ impl Character {
     /// Its equip load category changes to `load` (the server weighed its equipped items).
     pub const fn set_equip_load(&mut self, load: EquipLoad) {
         self.equip_load = load;
+    }
+
+    /// What the player's script runner gives for the next record: the facing entry and the
+    /// clip-driven motion of its running actions ([`ActionMotion`]).
+    pub const fn set_action_motion(&mut self, motion: ActionMotion) {
+        self.action_motion = Some(motion);
+    }
+
+    /// The facing entry the script runner gave for the next record ([`ActionMotion::facing`]).
+    #[must_use]
+    pub fn action_facing(&self) -> Option<BodyFacing> {
+        self.action_motion.and_then(|motion| motion.facing)
+    }
+
+    /// The body's yaw after `dt_s` with the record's yaw `yaw` and the camera at `camera_yaw`
+    /// (they differ when a pad's stick turned the record's yaw, [`Intent::toward_stick`]): the
+    /// runner's facing entry turns it ([`facing_step`]: the entries read the camera's yaw, and
+    /// the stick in the camera's frame); no facing entry leaves it; a body with no runner faces
+    /// the record's yaw. The facing activity's `OnEnter` saves the input way and the camera's
+    /// way.
+    fn turn_body(&mut self, (yaw, camera_yaw): (f32, f32), dt_s: f32) {
+        let Some(motion) = self.action_motion else {
+            self.body_yaw = Some(yaw);
+            return;
+        };
+        let yaw = self.body_yaw.unwrap_or(yaw);
+        let Some(facing) = motion.facing else {
+            self.facing_enter = None;
+            self.body_yaw = Some(yaw);
+            return;
+        };
+        let enter = match self.facing_enter {
+            Some(enter) if enter.activity == facing.activity => enter,
+            _ => FacingEnter {
+                activity: facing.activity,
+                way: match facing.aim {
+                    FacingAim::Input { way, .. } => way,
+                    FacingAim::Camera { .. } => [0.0; 2],
+                },
+                camera_forward: yaw_axes(camera_yaw).0,
+            },
+        };
+        self.facing_enter = Some(enter);
+        self.body_yaw = Some(facing_step(yaw, &facing, camera_yaw, &enter, dt_s));
+    }
+
+    /// The keys move the body along its own facing (`CharacterRelativeMovement`): an
+    /// `InputRelativeFacing` turns it. Observed (the retail lists, build 25810808): `Nav`,
+    /// `Nav_Start` and `Sprint_Start` out of strafe turn by `InputRelativeFacing` and move by
+    /// `CharacterRelativeMovement`, and in strafe turn by `CameraRelativeFacing` and move by
+    /// `CameraRelativeMotion`. Inferred: the other key moves with an `InputRelativeFacing`
+    /// (`Sprint` out of strafe, the sprint posture changes) move the same way.
+    fn moves_along_body(&self) -> bool {
+        self.action_motion
+            .and_then(|motion| motion.facing)
+            .is_some_and(|facing| matches!(facing.aim, FacingAim::Input { .. }))
     }
 
     /// Whether it faces the camera and strafes, as a body with its weapon drawn does; a body
@@ -2149,6 +2171,7 @@ impl Character {
         } else {
             intent
         };
+        self.turn_body((yaw, yaw + intent.stick_turn_rad), dt_s);
         if let Some((traversal, clip)) = self.traversal_start.take() {
             self.start_traversal(traversal, clip, intent, ground);
         }
@@ -2166,7 +2189,6 @@ impl Character {
             self.just_dodged = false;
             self.dodge_braking = false;
             self.moving_back = false;
-            self.body_yaw = None;
             self.sprint_180_step = None;
             self.sprint_180_braking = false;
             self.sprint_180_exit = 0;
@@ -2204,18 +2226,53 @@ impl Character {
             && !self.swimming
             && !wading;
         if driven.is_none() && dodge_pressed && self.dodge.is_none() && can_dodge {
-            self.dodge = Some(self.dodge_of(intent, yaw));
+            self.dodge = Some(Dodge {
+                is_back: false,
+                moved: false,
+            });
+        }
+        // The runner's dodge action moves the dodge: where it gives no clip motion the dodge is
+        // over (its `CanTransition` with a move key, or its fragment's end) or the runner did
+        // not start it.
+        let dodge_step = self.action_motion.and_then(|motion| motion.driven);
+        if let Some(dodge) = self.dodge
+            && dodge_step.is_none()
+        {
+            if dodge.moved {
+                self.end_dodge(dodge);
+            } else {
+                self.dodge = None;
+            }
         }
         // A record is in the dash when its middle is.
         let dashing = self.swimming && self.dash_s > dt_s / 2.0;
         self.dash_s = (self.dash_s - dt_s).max(0.0);
         self.jump_delay_s = (self.jump_delay_s - dt_s).max(0.0);
+        // One motion source a record: a running action whose clip root alone moves the body
+        // ([`DrivenStep::root_only`]) moves it, and the keys do not, only when no source that
+        // already holds the body holds it. A holder keeps the body to its own end: the attack's
+        // motion ([`crate::tracking::TrackedBody`]) to the end of the fragment it moved the body
+        // in, the dodge, the jump from its key to its landing, and the sprint landing. Those
+        // holders already move the body by the same clip root (the attack's and the landing's
+        // tables), or retail shows no root there: VM 2026-12-10, records 5827 to 5841, the client
+        // jumped from a sprint at 0.035 to 0.09 m a record, where the `Jump` root is 0.18 m.
+        if driven.is_some() {
+            self.attack_fragment_us = dodge_step.map(|step| step.fragment_start_us);
+        }
+        let blocked_jump = self.swimming || wading || self.dodge.is_some();
+        let root_step = dodge_step.filter(|step| {
+            step.root_only
+                && self.dodge.is_none()
+                && self.attack_fragment_us != Some(step.fragment_start_us)
+                && self.vertical == Vertical::Grounded
+                && !(driven.is_none() && self.jump_starts(intent.jump, blocked_jump))
+                && self.landing.is_none()
+        });
         // The sprint landing ends where the keys stop (`Nav_Stop`: `No_Input_Detected` while
         // `Land_Sprint` plays), when the input direction turns more than 30 degrees away from the
         // landing heading (`IfVelocityWithinInputAngle AngleTolerance="30.0"`; live 2026-12-05
         // `live-20261205f` c=662 exited at 34 deg, c=997 turned 72 deg), at a block, a posture
         // change, an action's motion or a dodge.
-        let landing_before = self.landing.is_some();
         self.landing = self.landing.filter(|landing| {
             let aligned = key_direction(intent, yaw).is_some_and(|way| {
                 way[0] * landing.direction[0] + way[1] * landing.direction[1] >= LAND_SPRINT_COS_MIN
@@ -2226,27 +2283,27 @@ impl Character {
                 && driven.is_none()
                 && self.dodge.is_none()
         });
-        if landing_before && self.landing.is_none() && intent.moves() && intent.forward >= 0 {
-            self.sprint_s = self.sprint_s.max(SPRINT_START_YAW_S);
-        }
-        let by_keys = matches!((driven, self.dodge, self.landing), (None, None, None));
-        let distance = match (driven, self.dodge, self.landing) {
-            (Some(motion), _, _) => self.driven_step(motion, dt_s),
-            (None, Some(dodge), _) => self.dodge_step(dodge, intent, yaw, dt_s),
-            (None, None, Some(landing)) => self.landing_step(landing, dt_s),
-            (None, None, None) => self.key_step(intent, yaw, dt_s, dashing, wading),
+        let by_keys = matches!(
+            (driven, self.dodge, root_step, self.landing),
+            (None, None, None, None)
+        );
+        let distance = match (driven, self.dodge.zip(dodge_step), root_step, self.landing) {
+            (Some(motion), _, _, _) => self.driven_step(motion, dt_s),
+            (None, Some((dodge, step)), _, _) => self.dodge_step(dodge, step, dt_s),
+            (None, None, Some(step), _) => self.driven_step(self.body_way(step), dt_s),
+            (None, None, None, Some(landing)) => self.landing_step(landing, dt_s),
+            (None, None, None, None) => self.key_step(intent, yaw, dt_s, dashing, wading),
         };
         self.keys_moved = by_keys;
         if !by_keys {
             self.moving_back = false;
-            self.body_yaw = None;
             self.sprint_180_step = None;
             self.sprint_180_braking = false;
             self.sprint_180_exit = 0;
             self.stop_ticks = 0;
             self.stopped_from_short = false;
             self.was_accelerating = false;
-            if driven.is_some() || self.landing.is_some() {
+            if driven.is_some() || root_step.is_some() || self.landing.is_some() {
                 self.just_dodged = false;
                 self.dodge_braking = false;
             }
@@ -2257,8 +2314,7 @@ impl Character {
             // No jump starts in a dodge (`Jump`: `Not IfFragmentPlaying UseHostActionFragment`;
             // Observed, Linux newchar 94.9 s: a jump pressed in a roll on the tutorial ship, and
             // retail's own place stayed at 89.45 to 89.47 m).
-            let blocked = self.swimming || wading || self.dodge.is_some();
-            self.start_jump(intent.jump, blocked);
+            self.start_jump(intent.jump, blocked_jump);
         }
         let start = self.position;
         self.traversal_way = self.heading;
@@ -2310,7 +2366,6 @@ impl Character {
                                     self.heading[0] * self.speed_mps,
                                     self.heading[1] * self.speed_mps,
                                 ];
-                                self.air_body_yaw = Some(self.body_yaw.unwrap_or(yaw));
                             }
                             Vertical::Jumping(JUMP_SPEED_MPS)
                         }
@@ -2341,12 +2396,6 @@ impl Character {
         }
         if jumping && self.is_grounded() {
             self.jump_delay_s = JUMP_DELAY_S;
-            self.air_body_yaw = None;
-            if self.moving_jump && intent.moves() && intent.forward >= 0 && !self.swimming {
-                // Landing from a moving jump into `Sprint` skips `Sprint_Start` yaw lag
-                // (`Land_Sprint` gives `SkipSprintStartTimer`).
-                self.sprint_s = self.sprint_s.max(SPRINT_START_YAW_S);
-            }
             if self.lands_into_sprint(intent, yaw) {
                 self.landing = Some(Landing {
                     direction: self.heading,
@@ -2423,82 +2472,48 @@ impl Character {
         }
     }
 
-    /// The dodge of a press with the keys of `intent` and camera yaw `yaw`
-    /// (`playeractions_dodge.actionlist`: along the keys, with the clip of their direction as
-    /// the server's dodge sequence picks it, [`Direction::of_keys`]; with no key straight back
-    /// from the camera). A stick counts by the keys it stands in for ([`Intent::with_stick`]).
-    fn dodge_of(&self, intent: Intent, yaw: f32) -> Dodge {
-        let (forward, _) = yaw_axes(yaw);
-        let keys = Direction::of_keys(
-            intent.forward > 0,
-            intent.forward < 0,
-            intent.right < 0,
-            intent.right > 0,
-        );
-        let direction = key_direction(intent, yaw).unwrap_or([-forward[0], -forward[1]]);
-        let (clip_offset, side_offset) = match keys {
-            Direction::Forward => (0.0, 0.0),
-            Direction::Back | Direction::None => (std::f32::consts::PI, 0.0),
-            Direction::Left => (std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2),
-            Direction::Right => (-std::f32::consts::FRAC_PI_2, -std::f32::consts::FRAC_PI_2),
-        };
-        let dir_angle = (-direction[0]).atan2(direction[1]);
-        Dodge {
-            root: DodgeRoot::of(self.equip_load, keys),
-            direction,
-            body_yaw: wrap_angle(dir_angle - clip_offset),
-            clip_offset,
-            side_offset,
-            is_back: matches!(keys, Direction::Back | Direction::None),
-            at_s: 0.0,
+    /// One record of the dodge `dodge` moved by the runner's clip motion `step`: the step in the
+    /// body's frame turned to its facing ([`ActionMotion`]); gives the distance. Observed
+    /// (`playeractions_dodge.actionlist`, build 25810808): the roll's `AnimationDrivenMotion`
+    /// entries have `RotationMultiplier` 0, so the clip's root moves the body along its facing,
+    /// which the roll's facing entries turn.
+    fn dodge_step(&mut self, dodge: Dodge, step: DrivenStep, dt_s: f32) -> f32 {
+        let way = self.body_way(step);
+        let distance = way[0].hypot(way[1]);
+        if distance > f32::EPSILON {
+            self.heading = [way[0] / distance, way[1] / distance];
         }
-    }
-
-    /// One record of the dodge `dodge`: the clip's distance in the record. Starting 5 ticks
-    /// (`0.167 s`) into the dodge, held movement keys steer `body_yaw` exponentially at `0.10`
-    /// per 30 Hz tick and rotate the dodge direction with it (live 2026-12-05 `live-20261205c`
-    /// c=1647..1661 and c=1685..1698: exact to `0.001 rad`). After [`DODGE_CONTROL_S`] a movement
-    /// key ends it and the keys move the body on from the dodge's speed; without one the clip runs
-    /// to its end.
-    fn dodge_step(&mut self, mut dodge: Dodge, intent: Intent, yaw: f32, dt_s: f32) -> f32 {
-        const DODGE_STEER_DELAY_S: f32 = 5.0 / 30.0 - 1e-4;
-        const DODGE_STEER_RATE_30HZ: f32 = 0.10;
-        if dodge.at_s >= DODGE_STEER_DELAY_S
-            && let Some(kd) = key_direction(intent, yaw)
-        {
-            let tgt_dir = (-kd[0]).atan2(kd[1]);
-            let tgt_by = if intent.forward < 0 {
-                wrap_angle(tgt_dir + std::f32::consts::PI)
-            } else {
-                wrap_angle(tgt_dir - dodge.side_offset)
-            };
-            let alpha = 1.0 - (1.0 - DODGE_STEER_RATE_30HZ).powf(dt_s * 30.0);
-            dodge.body_yaw =
-                wrap_angle(dodge.body_yaw + wrap_angle(tgt_by - dodge.body_yaw) * alpha);
-            let dir_angle = dodge.body_yaw + dodge.clip_offset;
-            dodge.direction = [-dir_angle.sin(), dir_angle.cos()];
-        }
-        let end_s = dodge.at_s + dt_s;
-        let distance = dodge.root.distance(end_s) - dodge.root.distance(dodge.at_s);
-        self.heading = dodge.direction;
         self.speed_mps = distance / dt_s;
-        // Fast rolls (`*_light_to_crch`) always end their active roll at `0.500 s` (15 ticks),
-        // even when movement keys were released before `0.500 s` (live 2026-12-05
-        // `live-20261205d` c=1313..1328: client stopped at `0.00 m/s` on tick 16 while `in=(0,0)`).
-        // A 5 ms epsilon prevents 15 real frames averaging `0.03328 s` (`0.4992 s`) from adding an
-        // extra roll tick.
-        let at_control = end_s + 0.005 >= DODGE_CONTROL_S;
-        let taken_over = at_control && (intent.moves() || self.equip_load == EquipLoad::Fast);
-        let finished = taken_over || end_s >= dodge.root.length_s();
-        self.dodge = (!finished).then_some(Dodge {
-            at_s: end_s,
-            ..dodge
+        self.dodge = Some(Dodge {
+            is_back: dodge.is_back || step.back,
+            moved: true,
         });
-        self.just_dodged = finished;
-        self.just_dodged_back = finished && dodge.is_back;
         self.post_dodge_decel = false;
         self.dodge_braking = false;
         distance
+    }
+
+    /// The clip motion `step`, given in the body's frame, on the ground plane: along the body's
+    /// facing, which the action's facing entries turn. The table keeps no yaw of the clip's
+    /// root: the `RotationMultiplier` turn (1 in six player list entries: the sprint 180s, the
+    /// inventory's and a social action's) is not made.
+    fn body_way(&self, step: DrivenStep) -> [f32; 2] {
+        let (forward, right) = yaw_axes(self.body_yaw.unwrap_or_default());
+        let [side, ahead] = step.local_m;
+        [
+            right[0] * side + forward[0] * ahead,
+            right[1] * side + forward[1] * ahead,
+        ]
+    }
+
+    /// The dodge `dodge` is over: the keys move the body on from the roll's speed in this
+    /// record.
+    const fn end_dodge(&mut self, dodge: Dodge) {
+        self.dodge = None;
+        self.just_dodged = true;
+        self.just_dodged_back = dodge.is_back;
+        self.post_dodge_decel = false;
+        self.dodge_braking = false;
     }
 
     /// One record of an animation's motion `motion` (m on the ground plane): its heading and
@@ -2546,8 +2561,6 @@ impl Character {
         dashing: bool,
         wading: bool,
     ) -> f32 {
-        const SPRINT_START_TURN_RATE_30HZ: f32 = 0.33;
-        const PRONE_TURN_RATE_30HZ: f32 = 0.20;
         const SPRINT_TURN_ACCEL_MPS2: f32 = 42.0;
         const SHARP_TURN_ACCEL_MPS2: f32 = 84.0;
         const BACK_TURN_ACCEL_MPS2: f32 = 25.0;
@@ -2555,15 +2568,7 @@ impl Character {
         const FULL_STOP_DECEL_MPS2: f32 = 18.5;
         const SHORT_STOP_DECEL_MPS2: f32 = 25.0;
         const SHORT_STOP_S: f32 = 0.27;
-        const SPRINT_180_EXIT_FIRST_MPS: f32 = 3.35;
         const REVERSE_DOT_MAX: f32 = -0.85;
-        /// Signed root-motion speed profile (m/s, negative along old heading, positive along new
-        /// heading) of a direct `Sprint_LeftToRight_180` / `Sprint_RightToLeft_180` turn at 30 Hz
-        /// (live 2026-12-05 `live-20261205b` c=699..710, c=1112..1123; `live-20261205c` c=303..305,
-        /// c=358..360, c=811..813).
-        const SPRINT_180_CURVE_MPS: [f32; 11] = [
-            -7.10, -6.50, -5.39, -3.70, -2.36, -1.80, -1.27, -0.85, -0.50, 0.07, 3.35,
-        ];
 
         let before_mps = self.speed_mps;
         let just_dodged = std::mem::take(&mut self.just_dodged);
@@ -2576,7 +2581,6 @@ impl Character {
             self.moving_back = false;
             self.post_dodge_decel = false;
             self.dodge_braking = false;
-            self.body_yaw = None;
             self.sprint_180_step = None;
             self.sprint_180_braking = false;
             self.sprint_180_exit = 0;
@@ -2586,21 +2590,17 @@ impl Character {
             return before_mps * dt_s;
         }
         if self.holds_jump_speed() {
-            // While airborne (`Vertical::Jumping`), keyboard jumps steer `air_body_yaw` toward
-            // `yaw` at `100 deg/s` (`AIR_TURN_RATE_RAD_S`) and blend horizontal velocity from
-            // `jump_liftoff_vel` toward the held key control vector (`3.0 m/s` forward, `1.8 m/s`
-            // side/back; live 2026-12-05 `live-20261205f` 44 turning ticks: `0.098 m/s` mean
-            // error). During `WindUp` (before liftoff) or with a stick, velocity stays locked.
+            // While airborne (`Vertical::Jumping`), keyboard jumps blend horizontal velocity
+            // from `jump_liftoff_vel` toward the held key control vector in the body's frame
+            // (`3.0 m/s` forward, `1.8 m/s` side/back; live 2026-12-05 `live-20261205f` 44
+            // turning ticks: `0.098 m/s` mean error); the jump's facing entries turn the body
+            // ([`Character::turn_body`]). During `WindUp` (before liftoff) or with a stick,
+            // velocity stays locked.
             if matches!(self.vertical, Vertical::Jumping(_))
                 && intent.stick.is_none()
                 && self.jump_speed_mps > 0.1
             {
-                let cur_by = self.air_body_yaw.unwrap_or(yaw);
-                let max_turn = AIR_TURN_RATE_RAD_S * dt_s;
-                let diff = wrap_angle(yaw - cur_by);
-                let next_by = wrap_angle(cur_by + diff.clamp(-max_turn, max_turn));
-                self.air_body_yaw = Some(next_by);
-                self.body_yaw = Some(next_by);
+                let next_by = self.body_yaw.unwrap_or(yaw);
                 let v0 = self.jump_liftoff_vel;
                 let (vx, vy) = if intent.forward != 0 || intent.right != 0 {
                     let (fwd_axis, right_axis) = yaw_axes(next_by);
@@ -2650,7 +2650,6 @@ impl Character {
             self.moving_back = false;
             self.post_dodge_decel = false;
             self.dodge_braking = false;
-            self.body_yaw = None;
             self.sprint_180_step = None;
             self.sprint_180_braking = false;
             self.sprint_180_exit = 0;
@@ -2682,48 +2681,15 @@ impl Character {
         let standing_free = self.posture == Posture::Stand
             && !(dashing || self.swimming || wading || intent.block || intent.walk)
             && !self.walking;
-        let travel_sprint_intent =
-            intent.moves() && standing_free && self.may_sprint() && intent.forward >= 0;
-        let back_to_sprint_intent = self.moving_back && travel_sprint_intent;
-        if just_dodged && !just_dodged_back && travel_sprint_intent && !dashing {
-            // Leaving a non-back dodge into sprint enters `Sprint` (`3049`) directly rather than
-            // `Sprint_Start`, so `body_yaw` snaps straight to `yaw` with no 1.366 s turn lag
-            // (live 2026-12-05 `live-20261205f` c=1918..1939: eliminated 0.54..0.69 m turning lag).
-            self.sprint_s = self.sprint_s.max(SPRINT_START_YAW_S);
-        }
-        let prone_crawling = self.posture == Posture::Prone
-            && intent.moves()
-            && intent.stick.is_none()
-            && !(dashing || self.swimming || wading || intent.block);
-        // During `Sprint_Start` (`sprint_s < 1.366 s`, keyboard movement) client `body_yaw` turns
-        // exponentially toward `view_yaw` at `0.33` per 30 Hz tick (`live-20261205b` c=2148..2164);
-        // while crawling `Prone`, `body_yaw` turns at `0.20` per 30 Hz tick (`live-20261205c`
-        // c=1319..1335, `0.0004 rad` max error). Once `Sprint` starts or on `back_to_sprint`,
-        // `body_yaw` snaps to `view_yaw`.
-        let sprint_start_turning = travel_sprint_intent
-            && intent.stick.is_none()
-            && !back_to_sprint_intent
-            && self.sprint_s < SPRINT_START_YAW_S;
-        let turn_rate = if sprint_start_turning {
-            Some(SPRINT_START_TURN_RATE_30HZ)
-        } else if prone_crawling {
-            Some(PRONE_TURN_RATE_30HZ)
+        // The keys move the body along its facing where an `InputRelativeFacing` turns it, else
+        // along their way as the camera sees it ([`Character::moves_along_body`]).
+        let move_yaw = self.body_yaw.unwrap_or(yaw);
+        let way = if self.moves_along_body() {
+            intent.moves().then(|| yaw_axes(move_yaw).0)
         } else {
-            None
+            key_direction(intent, yaw)
         };
-        let body_yaw_before = self.body_yaw.unwrap_or(yaw);
-        let move_yaw = if let Some(rate) = turn_rate {
-            let prev = body_yaw_before;
-            let diff = wrap_angle(yaw - prev);
-            let alpha = 1.0 - (1.0 - rate).powf(dt_s * 30.0);
-            let next = wrap_angle(prev + diff * alpha);
-            self.body_yaw = Some(next);
-            next
-        } else {
-            self.body_yaw = Some(yaw);
-            yaw
-        };
-        let heading = key_direction(intent, move_yaw).map(|way| self.fall_steered(way, dt_s));
+        let heading = way.map(|way| self.fall_steered(way, dt_s));
         let pace = self.pace(intent, dashing, wading);
         let target = if heading.is_some() {
             pace.speed_mps
@@ -2767,7 +2733,8 @@ impl Character {
                     && way[0] * new_heading[0] + way[1] * new_heading[1] > 0.5
             });
             if continues {
-                let out = if let Some(&v) = SPRINT_180_CURVE_MPS.get(usize::from(idx)) {
+                let speed = self.sprint_180_root.and_then(|root| root.speed_at(idx));
+                let out = if let Some(v) = speed {
                     if v < 0.0 {
                         self.heading = old_heading;
                         self.speed_mps = -v;
@@ -2844,11 +2811,11 @@ impl Character {
         }
         if reverses {
             // A direct pure side-sprint 180° reversal plays the `Sprint_180` root-motion curve
-            // (`SPRINT_180_CURVE_MPS`, sliding `0.98 m` over 9 ticks then pushing off
+            // ([`Sprint180Root`], sliding `0.98 m` over 9 ticks then pushing off
             // `0.07 -> 3.33 -> 5.48 m/s`; live 2026-12-05 `live-20261205d` c=754, 834, 2304).
             // A side reversal across a brief `Nav_Stop` (`stop_ticks` in `1..=6`,
             // `speed_mps >= 1.0`) brakes through `Nav_Stop` + `Strafe` and starts
-            // `SPRINT_180_CURVE_MPS` at `T0+4` when sheathed (`live-20261205h` c=854..858) and
+            // its [`Sprint180Root`] slide at `T0+4` when sheathed (`live-20261205h` c=854..858) and
             // `T0+5` when drawn (`live-20261205j` c=6219..6224, c=1845..1850).
             let pure_side = standing_free
                 && self.may_sprint()
@@ -2867,7 +2834,7 @@ impl Character {
                         false
                     }
                 } else if self.faces_camera && self.stop_ticks == 1 && self.speed_mps >= 1.0 {
-                    // Drawn 1-tick brief-stop side reversal fires `SPRINT_180_CURVE_MPS` at T0+5
+                    // Drawn 1-tick brief-stop side reversal fires its slide at T0+5
                     // (`live-20261205j` c=6219..6224, c=1845..1850).
                     let wait = 5_u8.saturating_sub(self.stop_ticks);
                     self.sheathed_180_wait = Some(wait - 1);
@@ -2903,8 +2870,9 @@ impl Character {
             if pure_side
                 && (direct_180 || brief_stop_fire)
                 && let Some(way) = heading
+                && let Some(first) = self.sprint_180_root.and_then(|root| root.speed_at(0))
             {
-                let v0 = -SPRINT_180_CURVE_MPS[0];
+                let v0 = -first;
                 self.sprint_180_step = Some((self.heading, way, 1));
                 self.speed_mps = v0;
                 self.sprint_s = 0.0;
@@ -2971,11 +2939,10 @@ impl Character {
             self.stop_ticks = 0;
             self.stopped_from_short = false;
             self.sprint_180_braking = false;
-            // When a sheathed non-back dodge ends into non-back movement, the client snaps its
-            // body facing to `camera_yaw` (`move_yaw`) and carries the dodge speed along that
-            // forward vector, then blends the 2D velocity vector toward `way * target` at
-            // `20 m/s²` (`pace.deceleration_mps2`) instead of teleporting `self.heading = way`
-            // (live 2026-12-05 `live-20261205e` c=2092..2093, c=2510..2515: `0.01..0.06 m/s` error
+            // When a sheathed non-back dodge ends into non-back movement, the client carries
+            // the dodge speed along its body facing (`move_yaw`), then blends the 2D velocity
+            // vector toward `way * target` at `20 m/s²` (`pace.deceleration_mps2`) instead of
+            // teleporting `self.heading = way` (live 2026-12-05 `live-20261205e` c=2092..2093, c=2510..2515: `0.01..0.06 m/s` error
             // vs `1.37 m` / `30.5 m/s` snaps).
             let post_dodge_turn = just_dodged
                 && !just_dodged_back
@@ -3477,9 +3444,9 @@ impl Character {
     /// `blocked` (wading, swimming or in a dodge) or `JumpDelayTimer` is still active after a
     /// landing ([`JUMP_DELAY_S`]).
     fn start_jump(&mut self, held: bool, blocked: bool) {
-        let pressed = held && !self.jump_held;
+        let starts = self.jump_starts(held, blocked);
         self.jump_held = held;
-        if pressed && self.vertical == Vertical::Grounded && !blocked && self.jump_delay_s <= 0.0 {
+        if starts {
             let standing = self.speed_mps == 0.0;
             self.moving_jump = !standing;
             self.jump_speed_mps = self.speed_mps;
@@ -3495,9 +3462,20 @@ impl Character {
         }
     }
 
+    /// Whether the jump key held `held` starts a jump now ([`Self::start_jump`]): a new press,
+    /// on a floor, not `blocked`, past the landing's [`JUMP_DELAY_S`].
+    fn jump_starts(&self, held: bool, blocked: bool) -> bool {
+        held && !self.jump_held
+            && self.vertical == Vertical::Grounded
+            && !blocked
+            && self.jump_delay_s <= 0.0
+    }
+
     /// A walk to `next` on the floor (the floor of `ground`, or the water at `swim` where that is
     /// higher): along a floor within a step, the distance is along its slope; a floor further
     /// down starts a fall; with no floor known (no height data) it keeps its height. A floor more
+    /// than [`STEP_UP_M`] up at the end of a walkable slope is the slope's
+    /// ([`climbs_walkable_slope`]: a fast motion up a ramp or stairs). Any other floor more
     /// than [`STEP_UP_M`] up is the automatic step-up's, up to [`AUTO_STEP_UP_M`], only when the
     /// body `climbs` (a move key or the stick moves it toward where it faces: a forward key with
     /// its weapon drawn, any move without) and the step-up takes it ([`auto_step_up_holds`]: its
@@ -3574,6 +3552,7 @@ impl Character {
         let within_plain_step =
             |at: &Position| floor_at(at).is_none_or(|floor| floor - start.z <= STEP_UP_M);
         let steps_up = rise <= STEP_UP_M
+            || climbs_walkable_slope(start, *next, floor_at)
             || (climbs && rise <= AUTO_STEP_UP_M && {
                 let edge = edge_between(start, *next, |at| !within_plain_step(at));
                 let top_m = floor_at(&edge).unwrap_or(floor);
@@ -3695,6 +3674,31 @@ mod tests {
             yaw: 0.0,
             dt_s: DT,
         }
+    }
+
+    /// The root of the `Sprint_LeftToRight_180` clip along its x axis to the record after it
+    /// turns the new way, m (the content table's untagged `fragment_roots` row, 1/30 s apart).
+    const TURN_CLIP_ROOT_X_M: [f32; 12] = [
+        0.0, -0.239, -0.458, -0.639, -0.764, -0.844, -0.905, -0.947, -0.976, -0.993, -0.991, -0.937,
+    ];
+
+    /// The slide of the turn clip [`TURN_CLIP_ROOT_X_M`].
+    fn turn_clip_root() -> Sprint180Root {
+        let motion = nw_content::player_attacks::AttackMotion {
+            step_ms: DT * MS_PER_SECOND,
+            offsets: TURN_CLIP_ROOT_X_M.iter().map(|&x| [x, 0.0]).collect(),
+            inherit_velocity: true,
+            inherit_max_mps: None,
+            decel_mps2: [0.0; 2],
+        };
+        Sprint180Root::of(&motion).expect("the clip slides one way, then the other")
+    }
+
+    /// A body at [`origin`] with the turn clip [`turn_clip_root`].
+    fn side_sprinter() -> Character {
+        let mut character = Character::new(origin());
+        character.set_sprint_180_root(Some(turn_clip_root()));
+        character
     }
 
     fn run(character: &mut Character, records: usize, forward: i8, right: i8) {
@@ -3974,6 +3978,67 @@ mod tests {
             (character.position().z - character.position().x).abs() < CLOSE,
             "on the ramp"
         );
+    }
+
+    /// A fast motion up a walkable ramp of a structure climbs it in one record, and the same
+    /// motion at a box as high stays out of it. The stairs at 6835.8 2302.2 rise 0.8 m per metre;
+    /// a charged heavy's lunge moved the body 0.55 m in a record (VM sim log 2026-12-10, records
+    /// 5651 to 5653): 0.44 m up the ramp, more than a plain step over the feet.
+    #[test]
+    fn a_lunge_climbs_a_walkable_ramp_and_not_a_box_as_high() {
+        /// Rise per metre of the stairs' collision.
+        const GRADE: f32 = 0.8;
+        /// The lunge's step in one record, m.
+        const LUNGE_M: f32 = 0.55;
+        /// The ramp and the box start at the body's feet and rise to the east of it.
+        const FOOT_X: f32 = 0.0;
+        /// A structure's ramp up to the east from [`FOOT_X`], over flat terrain at 0.
+        struct StairRamp;
+        impl Ground for StairRamp {
+            fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+                Some(0.0)
+            }
+            fn floor_at(&self, x: f32, _: f32, z: f32) -> Option<f32> {
+                let top = (x - FOOT_X).max(0.0) * GRADE;
+                Some(if top <= z + FLOOR_SEARCH_ABOVE_M {
+                    top
+                } else {
+                    0.0
+                })
+            }
+        }
+        /// A box east of [`FOOT_X`] whose top is as high as the ramp at the lunge's end.
+        struct HighBox;
+        impl Ground for HighBox {
+            fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+                Some(0.0)
+            }
+            fn floor_at(&self, x: f32, _: f32, z: f32) -> Option<f32> {
+                let top = (LUNGE_M - FOOT_X) * GRADE;
+                Some(if x > FOOT_X && top <= z + FLOOR_SEARCH_ABOVE_M {
+                    top
+                } else {
+                    0.0
+                })
+            }
+        }
+        let lunge = |ground: &dyn Ground| {
+            let mut character = Character::new(origin());
+            let mut next = Position {
+                x: LUNGE_M,
+                ..origin()
+            };
+            character.walk(&mut next, LUNGE_M, ground, (SEA, false));
+            next
+        };
+        let on_ramp = lunge(&StairRamp);
+        assert!(on_ramp.x > FOOT_X, "the body moves up: {on_ramp:?}");
+        assert!(
+            (on_ramp.z - (on_ramp.x - FOOT_X) * GRADE).abs() < CLOSE,
+            "on the ramp: {on_ramp:?}"
+        );
+        let at_box = lunge(&HighBox);
+        assert!(at_box.z.abs() < CLOSE, "not on the box: {at_box:?}");
     }
 
     /// A body in the air over a stone top lands on it only when its feet come near the top:
@@ -4264,33 +4329,64 @@ mod tests {
         x.hypot(y)
     }
 
-    /// Records of 1/30 s in the dodge's hold ([`DODGE_CONTROL_S`]).
-    const DODGE_RECORDS: usize = 15;
-    /// Records after the hold until the run is back at its speed (retail: 2 to 3; one more for
-    /// the record in which the hold ends).
-    const RUN_BACK_RECORDS: usize = 4;
-    /// Records of 1/30 s of the back dodge clip (frame 38).
-    const BACK_CLIP_RECORDS: usize = 38;
+    /// The runner's roll clip step in one record of 1/30 s, m: 9 m/s, a fast roll's speed
+    /// (live 2026-12-05 `live-20261205c` c=564..582: 9.1 m/s).
+    const ROLL_STEP_M: f32 = 0.3;
+    /// The runner's back roll clip step in one record, m (8.4 m/s, live 2026-12-05
+    /// `live-20261205d` c=1448..1465: the first record after the roll went -7.57 m/s, one
+    /// `25 m/s²` frame under it).
+    const BACK_ROLL_STEP_M: f32 = 0.28;
+    /// Records of the runner's roll before its `CanTransition` marker (500 ms).
+    const ROLL_RECORDS: usize = 15;
+    /// Records after the roll's end until the sprint is back at its speed: from 9 m/s down to
+    /// 5.5 m/s at the sprint's 20 m/s², 5.25 records with the end's own.
+    const RUN_BACK_RECORDS: usize = 5;
 
-    #[test]
-    fn a_land_dodge_moves_the_body_by_the_clip_root_then_the_run_takes_over() {
-        // Retail newchar: forward dodges with the key held were 2.61 to 2.69 m from the press at
-        // 0.5 s, and the run was back at 5.4 to 5.5 m/s 2 to 3 records later.
-        const RETAIL_AT_HOLD_END_M: [f32; 2] = [2.61, 2.69];
-        let mut character = Character::new(origin());
-        character.set_equip_load(EquipLoad::Slow);
-        run(&mut character, 30, 1, 0);
-        let pressed_at = character.position().y;
-        let dodge = keyed(1, 0, |keys| keys.dodge = true);
-        for _ in 0..DODGE_RECORDS {
-            character.step(dodge, &Flat, SEA);
+    /// What the runner gives while its roll moves the body `step_m` a record along `local`
+    /// (right and forward, a unit vector) in the body's frame, with no facing entry.
+    fn rolling(local: [f32; 2], step_m: f32) -> ActionMotion {
+        ActionMotion {
+            facing: None,
+            driven: Some(DrivenStep {
+                local_m: [local[0] * step_m, local[1] * step_m],
+                back: local[1] < 0.0,
+                root_only: false,
+                fragment_start_us: 0,
+            }),
         }
-        let gone = character.position().y - pressed_at;
+    }
+
+    /// The roll's way forward in the body's frame.
+    const FORWARD_ROLL: [f32; 2] = [0.0, 1.0];
+    /// The roll's way back in the body's frame.
+    const BACK_ROLL: [f32; 2] = [0.0, -1.0];
+
+    /// The runner's roll moves the body by its clip step along the body's facing, and when the
+    /// runner gives no clip motion the roll is over and the keys move the body on from the
+    /// roll's speed. A body whose runner plays no roll does not dodge
+    /// ([`Character::set_action_motion`]).
+    #[test]
+    fn the_runner_s_roll_moves_the_body_along_its_facing_then_the_run_takes_over() {
+        let mut character = Character::new(origin());
+        character.set_action_motion(ActionMotion::default());
+        run(&mut character, 30, 1, 0);
+        let pressed_at = character.position();
+        character.set_action_motion(rolling(FORWARD_ROLL, ROLL_STEP_M));
+        let dodge = keyed(1, 0, |keys| keys.dodge = true);
+        for _ in 0..ROLL_RECORDS {
+            character.step(dodge, &Flat, SEA);
+            assert!(character.is_dodging());
+        }
+        #[allow(clippy::cast_precision_loss, reason = "fifteen records")]
+        let rolled_m = ROLL_STEP_M * ROLL_RECORDS as f32;
         assert!(
-            (RETAIL_AT_HOLD_END_M[0]..=RETAIL_AT_HOLD_END_M[1]).contains(&gone),
-            "{gone}"
+            (character.position().y - pressed_at.y - rolled_m).abs() < CLOSE,
+            "{:?}",
+            character.position()
         );
-        assert!(!character.is_resting());
+        character.set_action_motion(ActionMotion::default());
+        character.step(dodge, &Flat, SEA);
+        assert!(!character.is_dodging(), "no clip motion: the roll is over");
         for _ in 0..RUN_BACK_RECORDS {
             character.step(dodge, &Flat, SEA);
         }
@@ -4298,61 +4394,199 @@ mod tests {
             (speed(&character) - SPRINT_SPEED_MPS).abs() < CLOSE,
             "the run"
         );
+        let mut refused = Character::new(origin());
+        refused.set_action_motion(ActionMotion::default());
+        refused.step(dodge, &Flat, SEA);
+        assert!(!refused.is_dodging(), "the runner played no roll");
     }
 
+    /// The roll's clip moves the body in its own frame: a side clip to its right turns no
+    /// facing and moves it right of where it faces.
     #[test]
-    fn a_dodge_without_keys_goes_back_from_the_camera_for_the_whole_clip() {
-        /// Past the end of every clip, s.
-        const AFTER_CLIP_S: f32 = 2.0;
+    fn a_side_roll_moves_the_body_to_the_side_of_its_facing() {
+        /// The body faces west.
+        const FACING_YAW: f32 = std::f32::consts::FRAC_PI_2;
         let mut character = Character::new(origin());
-        character.set_equip_load(EquipLoad::Slow);
-        let dodge = keyed(0, 0, |keys| keys.dodge = true);
-        for _ in 0..BACK_CLIP_RECORDS {
-            character.step(dodge, &Flat, SEA);
-        }
-        // The root times the multiplier to the marker's end, the root alone after it.
-        let back = DodgeRoot::of(EquipLoad::Slow, Direction::Back).distance(AFTER_CLIP_S);
-        let root_end = SLOW_DODGE_BACK_ROOT[SLOW_DODGE_BACK_ROOT.len() - 1].1;
-        assert!(back > root_end && back < root_end * SLOW_DODGE_TRANSLATION);
+        character.set_action_motion(rolling([1.0, 0.0], ROLL_STEP_M));
+        let mut dodge = keyed(0, 1, |keys| keys.dodge = true);
+        dodge.yaw = FACING_YAW;
+        character.step(dodge, &Flat, SEA);
+        let at = character.position();
         assert!(
-            (character.position().y + back).abs() < 1e-3,
-            "{:?}",
-            character.position()
-        );
-        assert!(character.position().x.abs() < CLOSE);
-        character.step(input(0, 0), &Flat, SEA);
-        assert!(
-            character.is_resting(),
-            "the clip ended, holding the key starts no other"
+            (at.y - ROLL_STEP_M).abs() < CLOSE && at.x.abs() < CLOSE,
+            "the right of a body facing west is north: {at:?}"
         );
     }
 
+    /// VM 2026-12-10, records 3928 to 3975 (great sword `Burst`): the client stood through the
+    /// ability with the back key held, its body drifting by the clip's root only, while ours went
+    /// back at the key speed, 1.38 m away. `Greatsword_Burst` has an `AnimationDrivenMotion`
+    /// with no kept velocity and no key motion activity: the clip's root alone moves the body
+    /// ([`DrivenStep::root_only`]), for the keys and for a pad's stick alike. Out of such an
+    /// action the keys move the body again.
     #[test]
-    fn a_normal_load_dodges_the_quick_step_and_an_overburdened_one_neither_dodges_nor_sprints() {
-        // Retail `walk_running_crouch_prone` record 3328, a back dodge of the normal class:
-        // 3.55 m at 0.5 s.
-        const RETAIL_NORMAL_BACK_M: f32 = 3.55;
-        const RETAIL_TOLERANCE_M: f32 = 0.06;
-        let mut normal = Character::new(origin());
-        let dodge = keyed(-1, 0, |keys| keys.dodge = true);
-        for _ in 0..DODGE_RECORDS {
-            normal.step(dodge, &Flat, SEA);
+    fn a_root_only_action_moves_the_body_by_its_clip_not_by_the_keys_or_the_stick() {
+        /// The clip's root step forward in one record, m.
+        const ROOT_STEP_M: f32 = 0.01;
+        /// Records of the action.
+        const ACTION_RECORDS: usize = 30;
+        let root_only = ActionMotion {
+            facing: None,
+            driven: Some(DrivenStep {
+                local_m: [0.0, ROOT_STEP_M],
+                back: false,
+                root_only: true,
+                fragment_start_us: 0,
+            }),
+        };
+        let back_key = input(-1, 0);
+        let (back_stick, stick_yaw) = Intent::default()
+            .with_stick(Some([0.0, -1.0]))
+            .toward_stick(0.0);
+        let back_stick = CharacterInput {
+            intent: back_stick,
+            yaw: stick_yaw,
+            dt_s: DT,
+        };
+        for (device, held) in [("keyboard", back_key), ("pad", back_stick)] {
+            // The body stands facing north first: no facing entry turns it after.
+            let mut character = Character::new(origin());
+            character.set_action_motion(ActionMotion::default());
+            character.step(input(0, 0), &Flat, SEA);
+            character.set_action_motion(root_only);
+            for _ in 0..ACTION_RECORDS {
+                character.step(held, &Flat, SEA);
+            }
+            #[allow(clippy::cast_precision_loss, reason = "thirty records")]
+            let rooted_m = ROOT_STEP_M * ACTION_RECORDS as f32;
+            let at = character.position();
+            assert!(
+                (at.y - origin().y - rooted_m).abs() < CLOSE && (at.x - origin().x).abs() < CLOSE,
+                "{device}: the clip's root, not the back move: {at:?}"
+            );
+            character.set_action_motion(ActionMotion::default());
+            character.step(held, &Flat, SEA);
+            character.step(held, &Flat, SEA);
+            assert!(
+                character.position().y < at.y,
+                "{device}: out of the action the back move goes on: {:?}",
+                character.position()
+            );
         }
-        let back = -normal.position().y;
-        assert!(
-            (back - RETAIL_NORMAL_BACK_M).abs() < RETAIL_TOLERANCE_M,
-            "{back}"
-        );
-        let mut fast = Character::new(origin());
-        fast.set_equip_load(EquipLoad::Fast);
-        for _ in 0..DODGE_RECORDS {
-            fast.step(keyed(1, 0, |keys| keys.dodge = true), &Flat, SEA);
+    }
+
+    /// A root-only action leaves a motion with its own rule to that rule. Sim test
+    /// `the_attack_key_s_swing_moves_the_body_by_its_root_motion`: the sword's `Attack_Primary`
+    /// entry is root-only, and its clip's root (2.13 m) moved the body again after the attack's
+    /// own motion ([`crate::tracking::TrackedBody`]) had moved it by the same root, 2.97 m in
+    /// all. Sim test `another_player_sees_a_jump_leave_the_floor_and_land`: the running `Jump`
+    /// entry is root-only, its root (5.4 m/s) moved the body in the jump key's record, the move
+    /// was refused as too fast and the server's body never jumped. The keys and the stick alike.
+    #[test]
+    fn an_attack_and_a_jump_keep_their_own_motion_in_a_root_only_action() {
+        /// A root step far over any key step, m a record.
+        const ROOT_STEP_M: f32 = 1.0;
+        /// The attack's own step, m a record.
+        const ATTACK_STEP_M: f32 = 0.1;
+        /// Records of the attack's own motion, and of the fragment after it.
+        const RECORDS: usize = 10;
+        /// The start of the attack's fragment, and of the next one, runner µs.
+        const ATTACK_FRAGMENT_US: u64 = 1_000;
+        const NEXT_FRAGMENT_US: u64 = 2_000;
+        let root_only = |fragment_start_us| ActionMotion {
+            facing: None,
+            driven: Some(DrivenStep {
+                local_m: [0.0, ROOT_STEP_M],
+                back: false,
+                root_only: true,
+                fragment_start_us,
+            }),
+        };
+        for (forward, jump) in devices(1, 0, |_| ())
+            .into_iter()
+            .zip(devices(1, 0, |intent| intent.jump = true))
+        {
+            let mut character = Character::new(origin());
+            character.set_action_motion(ActionMotion::default());
+            character.step(input(0, 0), &Flat, SEA);
+            character.set_action_motion(root_only(ATTACK_FRAGMENT_US));
+            for _ in 0..RECORDS {
+                character.step_driven(forward, [0.0, ATTACK_STEP_M], &Flat, SEA);
+            }
+            for _ in 0..RECORDS {
+                let before = character.position();
+                character.step(forward, &Flat, SEA);
+                let moved = before.horizontal_distance(character.position());
+                assert!(
+                    moved < ROOT_STEP_M / 2.0,
+                    "{forward:?}: the attack took its fragment's root: {moved}"
+                );
+            }
+            character.set_action_motion(root_only(NEXT_FRAGMENT_US));
+            let before = character.position();
+            character.step(jump, &Flat, SEA);
+            let moved = before.horizontal_distance(character.position());
+            assert!(
+                character.is_jumping() && moved < ROOT_STEP_M / 2.0,
+                "{jump:?}: the jump key starts the jump, not the root: {moved}"
+            );
+            for _ in 0..RECORDS {
+                let before = character.position();
+                character.step(forward, &Flat, SEA);
+                let moved = before.horizontal_distance(character.position());
+                assert!(
+                    moved < ROOT_STEP_M / 2.0,
+                    "{forward:?}: the jump moves the body by its own rule: {moved}"
+                );
+            }
+            let mut walker = Character::new(origin());
+            walker.set_action_motion(root_only(NEXT_FRAGMENT_US));
+            walker.step(forward, &Flat, SEA);
+            let moved = origin().horizontal_distance(walker.position());
+            assert!(
+                (moved - ROOT_STEP_M).abs() < CLOSE,
+                "{forward:?}: a fragment no attack moved in moves the body by its root: {moved}"
+            );
         }
-        assert!(fast.position().y > back, "the light roll goes farther");
+    }
+
+    /// Armor weight does not change the body's speed: the `EquipLoadMoveSpeedMult` of the
+    /// `Player` row of `javelindata_encumbrancelimits` is 1 for `Fast`, `Normal`, `Slow` and
+    /// `Overburdened` (build 25810808, Observed). Each load sprints at the sprint's speed and
+    /// runs at the run's; the overburdened body only runs (its lists refuse the sprint).
+    #[test]
+    fn the_body_speed_is_the_same_for_every_equip_load() {
+        for load in [EquipLoad::Fast, EquipLoad::Normal, EquipLoad::Slow] {
+            let mut sprinter = Character::new(origin());
+            sprinter.set_equip_load(load);
+            let sprint = settle(&mut sprinter, input(1, 0));
+            assert!(
+                (sprint - SPRINT_SPEED_MPS).abs() < CLOSE,
+                "{load:?}: {sprint}"
+            );
+        }
+        for load in [
+            EquipLoad::Fast,
+            EquipLoad::Normal,
+            EquipLoad::Slow,
+            EquipLoad::Overburdened,
+        ] {
+            let mut runner = Character::new(origin());
+            runner.set_equip_load(load);
+            runner.set_no_sprint(true);
+            let run = settle(&mut runner, input(1, 0));
+            assert!((run - RUN_SPEED_MPS).abs() < CLOSE, "{load:?}: {run}");
+        }
+    }
+
+    #[test]
+    fn an_overburdened_body_neither_dodges_nor_sprints() {
         let mut heavy = Character::new(origin());
         heavy.set_equip_load(EquipLoad::Overburdened);
         assert!((settle(&mut heavy, input(1, 0)) - RUN_SPEED_MPS).abs() < CLOSE);
+        heavy.set_action_motion(rolling(FORWARD_ROLL, ROLL_STEP_M));
         heavy.step(keyed(1, 0, |keys| keys.dodge = true), &Flat, SEA);
+        assert!(!heavy.is_dodging());
         assert!((speed(&heavy) - RUN_SPEED_MPS).abs() < CLOSE, "no dodge");
     }
 
@@ -4397,63 +4631,6 @@ mod tests {
                 assert!((speed - want).abs() < CLOSE, "blocks {blocks}: {speed}");
             }
         }
-    }
-
-    #[test]
-    fn a_side_dodge_moves_by_its_side_clip_with_keyboard_and_controller() {
-        // Move physics study 2026-11-21: retail side dodges went 0.902 (fast, n 204) and 0.886
-        // (normal, n 79) of the forward roll at 0.5 s with the key held.
-        let at_hold_end =
-            |load, direction| DodgeRoot::of(load, direction).distance(DODGE_CONTROL_S);
-        let cases = [
-            (EquipLoad::Fast, -1, Direction::Left),
-            (EquipLoad::Fast, 1, Direction::Right),
-            (EquipLoad::Normal, 1, Direction::Right),
-            (EquipLoad::Slow, -1, Direction::Left),
-        ];
-        for (load, right, direction) in cases {
-            let side = at_hold_end(load, direction);
-            let forward = at_hold_end(load, Direction::Forward);
-            assert!(side < forward, "{load:?} {direction:?}: {side} {forward}");
-            // A blocking pad keeps its stick's sectors (the stick stands in for the keys); the
-            // keyboard has its keys.
-            let [keys, _] = devices(0, right, |keys| keys.dodge = true);
-            let pad = CharacterInput {
-                intent: Intent {
-                    dodge: true,
-                    block: true,
-                    ..Intent::default()
-                }
-                .with_stick(Some([f32::from(right), 0.0])),
-                ..input(0, 0)
-            };
-            for device in [keys, pad] {
-                let mut character = Character::new(origin());
-                character.set_equip_load(load);
-                for _ in 0..DODGE_RECORDS {
-                    character.step(device, &Flat, SEA);
-                }
-                let gone = character.position().x * f32::from(right);
-                assert!(
-                    (gone - side).abs() < 1e-3,
-                    "{load:?} {direction:?}: {gone} {side}"
-                );
-                assert!(character.position().y.abs() < CLOSE);
-            }
-        }
-        // The normal roll's side translation is `Roll_Translation_Side`.
-        let normal_right = at_hold_end(EquipLoad::Normal, Direction::Right);
-        assert!((normal_right - 2.8 * NORMAL_SIDE_DODGE_TRANSLATION).abs() < 1e-3);
-        // A pad that runs where its stick points rolls forward there (Unknown against retail: no
-        // retail ledger holds a game pad's dodge).
-        let [_, pad] = devices(0, -1, |keys| keys.dodge = true);
-        let mut character = Character::new(origin());
-        character.set_equip_load(EquipLoad::Fast);
-        for _ in 0..DODGE_RECORDS {
-            character.step(pad, &Flat, SEA);
-        }
-        let forward = at_hold_end(EquipLoad::Fast, Direction::Forward);
-        assert!((-character.position().x - forward).abs() < 1e-3);
     }
 
     #[test]
@@ -5127,6 +5304,7 @@ mod tests {
             .zip(devices(1, 0, |keys| keys.jump = true))
         {
             let mut character = Character::new(origin());
+            character.set_action_motion(rolling(FORWARD_ROLL, ROLL_STEP_M));
             character.step(dodge_keys, &Flat, SEA);
             assert!(character.is_dodging());
             character.step(jump_keys, &Flat, SEA);
@@ -5188,6 +5366,7 @@ mod tests {
             z: SHALLOW_FLOOR_M,
             ..origin()
         });
+        wader.set_action_motion(rolling(BACK_ROLL, ROLL_STEP_M));
         wader.step(
             keyed(0, 0, |keys| keys.dodge = true),
             &Shallows,
@@ -5197,6 +5376,7 @@ mod tests {
         let mut jumper = Character::new(origin());
         run(&mut jumper, 30, 1, 0);
         jumper.step(keyed(1, 0, |keys| keys.jump = true), &Flat, SEA);
+        jumper.set_action_motion(rolling(FORWARD_ROLL, ROLL_STEP_M));
         jumper.step(keyed(1, 0, |keys| keys.dodge = true), &Flat, SEA);
         assert!(
             (speed(&jumper) - SPRINT_SPEED_MPS).abs() < CLOSE,
@@ -6558,55 +6738,290 @@ mod tests {
         );
     }
 
-    #[test]
-    fn sprint_start_turns_body_yaw_exponentially_then_snaps_in_sprint() {
-        // Live 2026-12-05 (`live-20261205b` c=1268..1274 vs c=2148..2164, c=3695..3702):
-        // during `Sprint_Start` (< 1.366 s), body yaw turns exponentially at 0.33/tick toward
-        // `view_yaw`; once `Sprint` starts (>= 1.366 s), movement follows `view_yaw` immediately.
-        let mut character = Character::new(origin());
-        character.set_faces_camera(true);
-        let fwd_zero = CharacterInput {
-            intent: Intent {
-                forward: 1,
-                ..Intent::default()
+    /// The `TurnRate` of the free sprint (`Sprint_Start` and `Sprint` out of strafe:
+    /// `InputRelativeFacing`, exponential; `playeractions_sprint.actionlist`, build 25810808).
+    const SPRINT_TURN_RATE: f32 = 0.33;
+    /// The constructor's `ForceLeftTurnWhenAngleGreaterThan`, degrees.
+    const FORCE_LEFT_DEG: f32 = 162.0;
+    /// The input way of a forward key, right and forward.
+    const KEY_FORWARD: [f32; 2] = [0.0, 1.0];
+
+    /// An `InputRelativeFacing` entry of `turn_rate` (exponential) toward the input way `way`.
+    fn input_facing(turn_rate: f32, way: [f32; 2], repeat_initial_input: bool) -> BodyFacing {
+        BodyFacing {
+            turn_rate,
+            exponential: true,
+            aim: FacingAim::Input {
+                way,
+                repeat_initial_input,
+                force_left_above_deg: FORCE_LEFT_DEG,
             },
-            yaw: 0.0,
-            dt_s: DT,
-        };
-        for _ in 0..10 {
-            character.step(fwd_zero, &Flat, SEA);
+            activity: (0, 0, 0),
         }
-        let turn_yaw = 1.0_f32;
+    }
+
+    /// What the runner gives while `facing` turns the body and no clip moves it.
+    fn facing(facing: BodyFacing) -> ActionMotion {
+        ActionMotion {
+            facing: Some(facing),
+            driven: None,
+        }
+    }
+
+    /// The free sprint turns the body a third of the angle to the keys' way (as the camera sees
+    /// it) in each 1/30 s and moves it along its facing; `Sprint_Start`'s `180_Input` entry
+    /// (`TurnRate` 0, no inputs) does not turn it (`playeractions_sprint.actionlist`, build
+    /// 25810808). The former fixed 0.33 a tick for 1.366 s after the start is gone.
+    #[test]
+    fn a_free_sprint_turns_a_third_a_frame_and_the_180_input_gives_no_turn() {
+        const CAMERA_YAW: f32 = 1.0;
+        let mut character = side_sprinter();
+        character.set_action_motion(facing(input_facing(SPRINT_TURN_RATE, KEY_FORWARD, false)));
+        run(&mut character, 10, 1, 0);
         let turned = CharacterInput {
-            yaw: turn_yaw,
-            ..fwd_zero
+            yaw: CAMERA_YAW,
+            ..input(1, 0)
         };
         character.step(turned, &Flat, SEA);
-        let vel = character.velocity();
-        let move_yaw = (-vel[0]).atan2(vel[1]);
+        let yaw = character.body_yaw.expect("a yaw");
         assert!(
-            move_yaw > 0.15 && move_yaw < 0.60,
-            "Sprint_Start must lag view_yaw smoothly (~0.33 rad), got {move_yaw}"
+            (yaw - CAMERA_YAW * SPRINT_TURN_RATE).abs() < 1e-3,
+            "a third of the way: {yaw}"
         );
-        // After 1.5 s (> 1.366 s) into Sprint, turning snaps immediately to view_yaw.
-        for _ in 0..45 {
+        for _ in 0..SETTLE {
             character.step(turned, &Flat, SEA);
         }
-        let snap_yaw = 1.5_f32;
+        let [x, y] = character.velocity();
+        assert!(
+            ((-x).atan2(y) - CAMERA_YAW).abs() < 1e-3,
+            "it runs where it faces"
+        );
+        character.set_action_motion(facing(input_facing(0.0, [0.0; 2], false)));
+        character.step(input(1, 0), &Flat, SEA);
+        let held = character.body_yaw.expect("a yaw");
+        assert!(
+            (held - CAMERA_YAW).abs() < 1e-3,
+            "180_Input: no turn, {held}"
+        );
+    }
+
+    /// One [`facing_step`] of `dt_s` from yaw 0 toward the input way `way` with the camera at
+    /// yaw 0.
+    fn input_turn(facing: &BodyFacing, way: [f32; 2], dt_s: f32) -> f32 {
+        let enter = FacingEnter {
+            activity: facing.activity,
+            way,
+            camera_forward: KEY_FORWARD,
+        };
+        facing_step(0.0, facing, 0.0, &enter, dt_s)
+    }
+
+    /// An exponential rate turns its share of the angle left in each 1/30 s: 0.33 in one frame
+    /// of 1/30 s, and the same in two frames of 1/60 s.
+    #[test]
+    fn facing_step_turns_an_exponential_share_a_thirtieth_of_a_second() {
+        const HALF_DT: f32 = DT / 2.0;
+        let left = [-1.0, 0.0];
+        let facing = input_facing(SPRINT_TURN_RATE, left, false);
+        let quarter = std::f32::consts::FRAC_PI_2;
+        let one = input_turn(&facing, left, DT);
+        assert!((one - quarter * SPRINT_TURN_RATE).abs() < 1e-4, "{one}");
+        let enter = FacingEnter {
+            activity: facing.activity,
+            way: left,
+            camera_forward: KEY_FORWARD,
+        };
+        let half = facing_step(0.0, &facing, 0.0, &enter, HALF_DT);
+        let two = facing_step(half, &facing, 0.0, &enter, HALF_DT);
+        assert!((two - one).abs() < 1e-4, "{two} {one}");
+    }
+
+    /// A linear rate turns its degrees a second and never past the target: the jump's
+    /// `ApplyAlignRotation` (10,800 deg/s) turns a quarter turn in one frame and stops there.
+    #[test]
+    fn facing_step_turns_a_linear_rate_and_never_past_the_target() {
+        const ALIGN_DEG_S: f32 = 10_800.0;
+        const SLOW_DEG_S: f32 = 90.0;
+        let left = [-1.0, 0.0];
+        let linear = |turn_rate| BodyFacing {
+            exponential: false,
+            ..input_facing(turn_rate, left, false)
+        };
+        let quarter = std::f32::consts::FRAC_PI_2;
+        let fast = input_turn(&linear(ALIGN_DEG_S), left, DT);
+        assert!(
+            (fast - quarter).abs() < 1e-5,
+            "clamped to the angle: {fast}"
+        );
+        let slow = input_turn(&linear(SLOW_DEG_S), left, DT);
+        assert!(
+            (slow - SLOW_DEG_S * FACING_DEG_TO_RAD * DT).abs() < 1e-5,
+            "{slow}"
+        );
+        let over = input_turn(
+            &input_facing(SPRINT_TURN_RATE * 1_000.0, left, false),
+            left,
+            DT,
+        );
+        assert!(
+            (over - quarter).abs() < 1e-5,
+            "an exponential rate over 1 turns the whole angle (Inferred): {over}"
+        );
+    }
+
+    /// A target on the right turns the body right up to 162 degrees away, and left beyond.
+    #[test]
+    fn facing_step_turns_left_past_162_degrees() {
+        const NEAR_DEG: f32 = 150.0;
+        const FAR_DEG: f32 = 170.0;
+        let right_back = |deg: f32| {
+            let angle = -deg.to_radians();
+            [-angle.sin(), angle.cos()]
+        };
+        for (deg, turns_left) in [(NEAR_DEG, false), (FAR_DEG, true)] {
+            let way = right_back(deg);
+            let turned = input_turn(&input_facing(SPRINT_TURN_RATE, way, false), way, DT);
+            assert_eq!(turned > 0.0, turns_left, "{deg} degrees: {turned}");
+        }
+    }
+
+    /// No input turns nothing.
+    #[test]
+    fn facing_step_without_input_does_not_turn() {
+        let still = input_turn(
+            &input_facing(SPRINT_TURN_RATE, [0.0; 2], false),
+            [0.0; 2],
+            DT,
+        );
+        assert!(still.abs() < f32::EPSILON);
+    }
+
+    /// `FaceTheCamera` turns the body toward the camera: a full rate faces it at once.
+    #[test]
+    fn facing_step_with_face_the_camera_turns_toward_the_camera() {
+        const CAMERA_YAW: f32 = 0.5;
+        let facing = BodyFacing {
+            turn_rate: FULL_TURN_SHARE,
+            exponential: true,
+            aim: FacingAim::Camera {
+                face_the_camera: true,
+                on_enter: false,
+            },
+            activity: (0, 0, 0),
+        };
+        let enter = FacingEnter {
+            activity: facing.activity,
+            way: [0.0; 2],
+            camera_forward: yaw_axes(CAMERA_YAW).0,
+        };
+        let yaw = facing_step(CAMERA_YAW, &facing, CAMERA_YAW, &enter, DT);
+        assert!(
+            (wrap_angle(yaw - CAMERA_YAW - std::f32::consts::PI)).abs() < 1e-4,
+            "{yaw}"
+        );
+    }
+
+    /// With `UseCameraDirOnEnterState` the body turns toward the camera's way at the enter, and
+    /// a step of 0.01 rad or less is not taken.
+    #[test]
+    fn facing_step_with_the_camera_way_on_enter_skips_a_step_under_a_hundredth_rad() {
+        const ENTER_YAW: f32 = 0.6;
+        const NEAR_YAW: f32 = ENTER_YAW - 0.009;
+        let facing = BodyFacing {
+            turn_rate: FULL_TURN_SHARE,
+            exponential: true,
+            aim: FacingAim::Camera {
+                face_the_camera: false,
+                on_enter: true,
+            },
+            activity: (0, 0, 0),
+        };
+        let enter = FacingEnter {
+            activity: facing.activity,
+            way: [0.0; 2],
+            camera_forward: yaw_axes(ENTER_YAW).0,
+        };
+        let far = facing_step(0.0, &facing, 0.0, &enter, DT);
+        assert!((far - ENTER_YAW).abs() < 1e-4, "the enter's way: {far}");
+        let near = facing_step(NEAR_YAW, &facing, 0.0, &enter, DT);
+        assert!(
+            (near - NEAR_YAW).abs() < f32::EPSILON,
+            "no small step: {near}"
+        );
+    }
+
+    /// A pad's tilted stick turns the record's yaw toward it ([`Intent::toward_stick`]), but the
+    /// facing entries read the stick in the camera's frame and the camera's yaw
+    /// (`AnalogInputOverride="LeftAnalog"`, Observed: `FUN_142b29fd0`; the camera yaw of each
+    /// frame, `FUN_142b277d0`): the stick pulled back turns a body that faces the camera round
+    /// to face back.
+    #[test]
+    fn a_pad_stick_pulled_back_turns_the_body_round() {
+        const STICK_BACK: [f32; 2] = [0.0, -1.0];
+        let mut character = Character::new(origin());
+        character.set_action_motion(ActionMotion::default());
+        character.step(input(0, 0), &Flat, SEA);
+        assert!(character.body_yaw.expect("a yaw").abs() < f32::EPSILON);
+        character.set_action_motion(facing(input_facing(FULL_TURN_SHARE, STICK_BACK, false)));
+        let (intent, yaw) = Intent::default()
+            .with_stick(Some(STICK_BACK))
+            .toward_stick(0.0);
         character.step(
             CharacterInput {
-                yaw: snap_yaw,
-                ..fwd_zero
+                intent,
+                yaw,
+                dt_s: DT,
             },
             &Flat,
             SEA,
         );
-        let vel_sprint = character.velocity();
-        let sprint_yaw = (-vel_sprint[0]).atan2(vel_sprint[1]);
+        let turned = character.body_yaw.expect("a yaw");
         assert!(
-            (sprint_yaw - snap_yaw).abs() < 0.35,
-            "in full Sprint, velocity steers promptly toward {snap_yaw}, got {sprint_yaw}"
+            wrap_angle(turned - std::f32::consts::PI).abs() < 1e-3,
+            "it faces back: {turned}"
         );
+    }
+
+    /// The roll's `ApplyRotation` (`InputRelativeFacing` 0.80, exponential,
+    /// `RepeatInitialInput`; markers 0 to 67 ms) turns the body 96 % of the way to the keys of
+    /// the press in 67 ms, at 30 and at 60 frames a second, with the keys let go meanwhile
+    /// (`playeractions_dodge.actionlist`, build 25810808).
+    #[test]
+    fn the_roll_s_apply_rotation_turns_96_percent_in_67_ms_at_30_and_60_fps() {
+        const APPLY_ROTATION_RATE: f32 = 0.80;
+        const APPLY_ROTATION_S: f32 = 2.0 / 30.0;
+        const TURNED_SHARE: f32 = 0.96;
+        let left = [-1.0, 0.0];
+        let quarter = std::f32::consts::FRAC_PI_2;
+        for frames in [2_u8, 4] {
+            let dt_s = APPLY_ROTATION_S / f32::from(frames);
+            let mut character = Character::new(origin());
+            character.set_action_motion(facing(input_facing(APPLY_ROTATION_RATE, left, true)));
+            character.step(
+                CharacterInput {
+                    dt_s,
+                    ..input(0, -1)
+                },
+                &Flat,
+                SEA,
+            );
+            character.set_action_motion(facing(input_facing(APPLY_ROTATION_RATE, [0.0; 2], true)));
+            for _ in 1..frames {
+                character.step(
+                    CharacterInput {
+                        dt_s,
+                        ..input(0, 0)
+                    },
+                    &Flat,
+                    SEA,
+                );
+            }
+            let yaw = character.body_yaw.expect("a yaw");
+            assert!(
+                (yaw - quarter * TURNED_SHARE).abs() < 1e-3,
+                "{frames} frames: {yaw}"
+            );
+        }
     }
 
     /// The record steps of a sprint pressed after standing at `Idle` while the camera turned
@@ -6676,7 +7091,7 @@ mod tests {
         // Live 2026-12-05 (`live-20261205b` c=609..611, c=658..660, c=708..710):
         // after braking to zero in a drawn side-sprint 180 reversal, the client pushes off to
         // ~3.35 m/s then 5.50 m/s in 2 ticks instead of crawling from 0.67 m/s.
-        let mut character = Character::new(origin());
+        let mut character = side_sprinter();
         character.set_faces_camera(true);
         let left = CharacterInput {
             intent: Intent {
@@ -6712,30 +7127,21 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dodge_mid_roll_steers_body_yaw_after_five_ticks() {
-        // Live 2026-12-05 (`live-20261205c` c=1647..1661): starting 5 ticks (0.167 s) into a
-        // forward dodge, holding left turns the dodge direction exponentially at 0.10/tick.
-        let mut character = Character::new(origin());
-        character.set_equip_load(EquipLoad::Fast);
-        character.step(keyed(1, 0, |k| k.dodge = true), &Flat, SEA);
-        // Ticks 1..4 stay locked forward (0.0 rad) even with left key held.
-        for _ in 0..4 {
-            character.step(input(0, -1), &Flat, SEA);
-            assert!(
-                character.heading()[0].abs() < 1e-4,
-                "first 5 ticks stay straight: {:?}",
-                character.heading()
-            );
+    /// The runner's roll of [`ROLL_RECORDS`] records from the press `press`, the keys `hold`
+    /// held while its clip moves the body `step_m` a record along `local`; then the runner
+    /// gives no clip motion: the next record ends the roll.
+    fn roll(
+        character: &mut Character,
+        (press, hold): (CharacterInput, CharacterInput),
+        local: [f32; 2],
+        step_m: f32,
+    ) {
+        character.set_action_motion(rolling(local, step_m));
+        character.step(press, &Flat, SEA);
+        for _ in 1..ROLL_RECORDS {
+            character.step(hold, &Flat, SEA);
         }
-        // Tick 5 starts steering west (-x) at 0.10 toward +FRAC_PI_2.
-        character.step(input(0, -1), &Flat, SEA);
-        let ang = (-character.heading()[0]).atan2(character.heading()[1]);
-        let expected = std::f32::consts::FRAC_PI_2 * 0.10;
-        assert!(
-            (ang - expected).abs() < 0.01,
-            "tick 5 steers to {expected:.3} rad, got {ang:.3} rad"
-        );
+        character.set_action_motion(ActionMotion::default());
     }
 
     #[test]
@@ -6745,20 +7151,21 @@ mod tests {
         // m/s in one tick.
         let mut character = Character::new(origin());
         character.set_equip_load(EquipLoad::Fast);
-        character.step(keyed(1, 0, |k| k.dodge = true), &Flat, SEA);
-        for _ in 1..14 {
-            character.step(input(0, 0), &Flat, SEA);
-        }
-        // Tick 14 (end_s = 0.50 s) with back key ends the dodge.
-        character.step(input(-1, 0), &Flat, SEA);
-        assert!(!character.is_dodging());
-        // Tick 15 with back key must still move forward (braking), NOT flip backward at 9 m/s.
+        roll(
+            &mut character,
+            (keyed(1, 0, |k| k.dodge = true), input(0, 0)),
+            FORWARD_ROLL,
+            ROLL_STEP_M,
+        );
+        // The back key in the record the roll ends must still move forward (braking), NOT flip
+        // backward at 9 m/s.
         let before = character.position();
         character.step(input(-1, 0), &Flat, SEA);
+        assert!(!character.is_dodging());
         let vy = (character.position().y - before.y) / DT;
         assert!(
             vy > 6.5 && vy < 9.0,
-            "post-dodge reversal must brake forward (~8.3 m/s), got {vy}"
+            "post-dodge reversal must brake forward (~8.2 m/s), got {vy}"
         );
     }
 
@@ -6768,13 +7175,15 @@ mod tests {
         // roll ends enters Idle_Crouch -> Stand_FromCrouch at 0 m/s instead of sliding 1.9 m.
         let mut character = Character::new(origin());
         character.set_equip_load(EquipLoad::Fast);
-        character.step(keyed(0, -1, |k| k.dodge = true), &Flat, SEA);
-        for _ in 1..15 {
-            character.step(input(0, -1), &Flat, SEA);
-        }
-        assert!(!character.is_dodging());
+        roll(
+            &mut character,
+            (keyed(0, -1, |k| k.dodge = true), input(0, -1)),
+            [-1.0, 0.0],
+            ROLL_STEP_M,
+        );
         let before = character.position();
         character.step(input(0, 0), &Flat, SEA);
+        assert!(!character.is_dodging());
         assert!(
             before.horizontal_distance(character.position()) < CLOSE && character.is_resting(),
             "fast roll released with no keys must stop at 0 m/s"
@@ -6827,45 +7236,12 @@ mod tests {
     }
 
     #[test]
-    fn prone_crawling_turns_body_yaw_at_twenty_percent_per_tick() {
-        // Live 2026-12-05 (`live-20261205c` c=1319..1335): crawling prone turns body_yaw
-        // exponentially toward camera yaw at 0.20 per 30 Hz tick.
-        let mut character = Character::new(origin());
-        character.step(keyed(0, 0, |k| k.prone_toggle = true), &Flat, SEA);
-        run(&mut character, 25, 0, 0);
-        assert_eq!(character.posture(), Posture::Prone);
-        character.step(
-            CharacterInput {
-                intent: Intent::of_keys(true, false, false, false),
-                yaw: 0.0,
-                dt_s: DT,
-            },
-            &Flat,
-            SEA,
-        );
-        character.step(
-            CharacterInput {
-                intent: Intent::of_keys(true, false, false, false),
-                yaw: 1.0,
-                dt_s: DT,
-            },
-            &Flat,
-            SEA,
-        );
-        let ang = (-character.heading()[0]).atan2(character.heading()[1]);
-        assert!(
-            (ang - 0.20).abs() < 0.01,
-            "prone body_yaw must turn 0.20 toward 1.0 rad, got {ang:.3}"
-        );
-    }
-
-    #[test]
     fn brief_stop_side_strafe_reversal_brakes_from_reduced_speed_before_push_off() {
         // Live 2026-12-05 (`live-20261205d` c=635, c=1076, c=2257, c=2347, c=2386;
         // `live-20261205g` c=39312..39324): a side reversal across a brief `Nav_Stop` keeps
         // braking from the speed left after the stop instead of restarting the direct turn's
         // full-speed `7.10 m/s` root-motion curve. It crosses zero, then pushes off the new way.
-        let mut character = Character::new(origin());
+        let mut character = side_sprinter();
         character.set_faces_camera(true);
         run(&mut character, 20, 0, 1);
         assert!(speed(&character) > 5.0);
@@ -6905,7 +7281,7 @@ mod tests {
         // reversed after 5..6 stop ticks (past `Nav_Stop` 100 ms `CanTransition`) plays one
         // `Strafe` tick (`v ~ 1.8 m/s`) then enters `Sprint_*_180` (`7.10 -> 6.50 m/s`),
         // matching `SlayerTrack`'s `TURN_180_STOP_MAX_RECORDS = 6`.
-        let mut character = Character::new(origin());
+        let mut character = side_sprinter();
         character.set_faces_camera(true);
         run(&mut character, 20, 0, -1);
         run(&mut character, 5, 0, 0);
@@ -6936,50 +7312,26 @@ mod tests {
         // (`+0.67 -> +1.33 m/s`) instead of braking backward for 11 ticks.
         let mut character = Character::new(origin());
         character.set_equip_load(EquipLoad::Fast);
-        character.step(keyed(-1, 0, |k| k.dodge = true), &Flat, SEA);
-        for _ in 1..15 {
-            character.step(input(-1, 0), &Flat, SEA);
-        }
-        assert!(!character.is_dodging());
+        roll(
+            &mut character,
+            (keyed(-1, 0, |k| k.dodge = true), input(-1, 0)),
+            BACK_ROLL,
+            BACK_ROLL_STEP_M,
+        );
         let p0 = character.position();
         character.step(input(1, 0), &Flat, SEA);
+        assert!(!character.is_dodging());
         let v1 = (character.position().y - p0.y) / DT;
         let p1 = character.position();
         character.step(input(1, 0), &Flat, SEA);
         let v2 = (character.position().y - p1.y) / DT;
         assert!(
             v1 < -7.0 && v1 > -8.0,
-            "tick 15 back-dodge->W must step ~-7.57 m/s, got {v1:.2}"
+            "back-dodge->W must step ~-7.57 m/s, got {v1:.2}"
         );
         assert!(
             (v2 - 20.0 * DT).abs() < 0.05,
-            "tick 16 back-dodge->W must reset and accelerate forward (+0.67 m/s), got {v2:.2}"
-        );
-    }
-
-    #[test]
-    fn fast_back_dodge_released_before_control_ends_at_half_second() {
-        // Live 2026-12-05 (`live-20261205d` c=1313..1329): releasing all keys before `0.500 s`
-        // during a fast roll still finishes the roll at 15 ticks and stops at `0.00 m/s` on tick 16.
-        let mut character = Character::new(origin());
-        character.set_equip_load(EquipLoad::Fast);
-        character.step(keyed(-1, 0, |k| k.dodge = true), &Flat, SEA);
-        for _ in 1..12 {
-            character.step(input(-1, 0), &Flat, SEA);
-        }
-        // Release keys for ticks 12, 13, 14 (reaching `0.500 s` on tick 14 with no keys held).
-        for _ in 12..15 {
-            character.step(input(0, 0), &Flat, SEA);
-        }
-        assert!(
-            !character.is_dodging(),
-            "fast roll must end at 0.500 s even with no keys held"
-        );
-        let before = character.position();
-        character.step(input(0, 0), &Flat, SEA);
-        assert!(
-            before.horizontal_distance(character.position()) < CLOSE && character.is_resting(),
-            "tick 16 after fast back-dodge with no keys must stop at 0 m/s"
+            "back-dodge->W must reset and accelerate forward (+0.67 m/s), got {v2:.2}"
         );
     }
 
@@ -6990,16 +7342,18 @@ mod tests {
         // backward speed to 0 and accelerates forward immediately.
         let mut character = Character::new(origin());
         character.set_equip_load(EquipLoad::Fast);
-        character.step(keyed(-1, 0, |k| k.dodge = true), &Flat, SEA);
-        for _ in 1..15 {
-            character.step(input(-1, 0), &Flat, SEA);
-        }
+        roll(
+            &mut character,
+            (keyed(-1, 0, |k| k.dodge = true), input(-1, 0)),
+            BACK_ROLL,
+            BACK_ROLL_STEP_M,
+        );
         let p0 = character.position();
         character.step(input(-1, 0), &Flat, SEA);
         let v_back = (character.position().y - p0.y) / DT;
         assert!(
             v_back < -7.2 && v_back > -7.9,
-            "tick 15 holding S after back-dodge must decelerate immediately at 25 m/s² (~-7.6 m/s), got {v_back:.2}"
+            "holding S after back-dodge must decelerate immediately at 25 m/s² (~-7.6 m/s), got {v_back:.2}"
         );
         run(&mut character, 2, 0, 0);
         let p1 = character.position();
@@ -7017,16 +7371,21 @@ mod tests {
         // fast dodge ending while holding `D` snaps heading to `camera_yaw` (y+ at yaw=0) and
         // blends the 2D velocity vector toward `D * 5.5` (x+) at `20 m/s²` (`0.01..0.04 m/s` error)
         // instead of teleporting `9.08 m/s` sideways onto `D`.
+        /// The roll's speed at its end, m/s.
+        const ROLL_END_MPS: f32 = 9.08;
         let mut character = Character::new(origin());
         character.set_equip_load(EquipLoad::Fast);
-        character.step(keyed(1, 1, |k| k.dodge = true), &Flat, SEA);
-        for _ in 1..15 {
-            character.step(input(1, 1), &Flat, SEA);
-        }
-        assert!(!character.is_dodging());
-        // Tick 15: release `W`, hold `D` (`forward=0, right=1`, target = `(+5.5, 0)`).
+        roll(
+            &mut character,
+            (keyed(1, 1, |k| k.dodge = true), input(1, 1)),
+            FORWARD_ROLL,
+            ROLL_END_MPS * DT,
+        );
+        // The record the roll ends: release `W`, hold `D` (`forward=0, right=1`, target =
+        // `(+5.5, 0)`).
         let p0 = character.position();
         character.step(input(0, 1), &Flat, SEA);
+        assert!(!character.is_dodging());
         let p1 = character.position();
         let vx1 = (p1.x - p0.x) / DT;
         let vy1 = (p1.y - p0.y) / DT;
@@ -7049,9 +7408,11 @@ mod tests {
 
     #[test]
     fn airborne_jump_steers_toward_camera_and_skips_sprint_landing_past_thirty_degrees() {
-        // Live 2026-12-05 (`live-20261205f` c=988..1011): turning the camera while airborne turns
-        // `air_body_yaw` at 100 deg/s and steers horizontal velocity; landing > 30 deg off the
-        // jump direction skips the locked `LAND_SPRINT_ROOT` clip.
+        // Live 2026-12-05 (`live-20261205f` c=988..1011): turning the camera while airborne
+        // steers horizontal velocity in the body's frame; landing > 30 deg off the jump
+        // direction skips the locked `LAND_SPRINT_ROOT` clip. This body has no runner: it faces
+        // the camera ([`Character::turn_body`]); the former 100 deg/s air turn is gone (the
+        // jump's facing entries turn a body with a runner).
         let mut character = Character::new(origin());
         settle(&mut character, input(1, 0));
         character.step(keyed(1, 0, |k| k.jump = true), &Flat, SEA);
@@ -7101,39 +7462,12 @@ mod tests {
     }
 
     #[test]
-    fn post_dodge_sprint_snaps_yaw_without_sprint_start_lag() {
-        // Live 2026-12-05 (`live-20261205f` c=1918..1939): leaving a forward dodge into `Sprint`
-        // (`3049`) immediately follows camera yaw instead of applying 1.366 s of `Sprint_Start`
-        // yaw lag.
-        let mut character = Character::new(origin());
-        character.set_equip_load(EquipLoad::Fast);
-        character.set_faces_camera(true);
-        character.step(keyed(1, 0, |k| k.dodge = true), &Flat, SEA);
-        for _ in 1..15 {
-            character.step(input(1, 0), &Flat, SEA);
-        }
-        // Tick 15..20: turn camera by +0.5 rad while holding W.
-        let turn_yaw = 0.5_f32;
-        let turn_in = CharacterInput {
-            intent: Intent::of_keys(true, false, false, false),
-            yaw: turn_yaw,
-            dt_s: DT,
-        };
-        character.step(turn_in, &Flat, SEA);
-        assert!(
-            (character.body_yaw.unwrap_or(0.0) - turn_yaw).abs() < 0.01,
-            "post-dodge Sprint must snap body_yaw to camera yaw, got {:?}",
-            character.body_yaw
-        );
-    }
-
-    #[test]
     fn sheathed_brief_stop_side_reversal_fires_sprint_180_curve_at_t4() {
         // Live 2026-12-05 (`live-20261205h` c=852..867): sheathed side sprint right, 2-tick
         // `Nav_Stop` (`c=854..855`), then left (`c=856..867`) brakes through `T0+3` (`c=857`) and
-        // enters `SPRINT_180_CURVE_MPS` (`7.10 -> 6.50 -> 5.39 m/s` along old heading) at `T0+4`
+        // enters its slide (`7.10 -> 6.50 -> 5.39 m/s` along old heading) at `T0+4`
         // (`c=858`), matching the client (`7.12 -> 6.51 -> 5.38 m/s`).
-        let mut character = Character::new(origin());
+        let mut character = side_sprinter();
         character.set_faces_camera(false);
         // Sprint right for 20 ticks to reach full 5.5 m/s.
         for _ in 0..20 {
@@ -7148,14 +7482,70 @@ mod tests {
         character.step(input(0, -1), &Flat, SEA);
         let p_t3 = character.position();
         assert!(p_t3.x > p_before.x, "still sliding right during T0+2..T0+3");
-        // `T0+4`: enters `SPRINT_180_CURVE_MPS[0]` (~7.10 m/s along old +x heading).
+        // `T0+4`: enters the slide's first record (~7.16 m/s along old +x heading).
         character.step(input(0, -1), &Flat, SEA);
         let p_t4 = character.position();
         let spd_t4 = (p_t4.x - p_t3.x) / DT;
         assert!(
             (spd_t4 - 7.10).abs() < 0.25,
-            "sheathed brief-stop reversal must fire SPRINT_180_CURVE_MPS[0] (~7.10 m/s) at T0+4, got {spd_t4:.2}"
+            "sheathed brief-stop reversal must fire the slide's first record (~7.16 m/s) at T0+4, got {spd_t4:.2}"
         );
+    }
+
+    #[test]
+    fn a_side_sprint_turned_back_slides_by_its_turn_clip_root_and_without_the_clip_by_none() {
+        // The `Sprint_*_180` slide is the clip's root ([`Sprint180Root`]), record by record.
+        const SPRINT_RECORDS: usize = 20;
+        const TURN_RECORDS: usize = 12;
+        const SPEED_TOLERANCE_MPS: f32 = 0.01;
+        let speeds = |character: &mut Character, way: fn(i8) -> CharacterInput| -> Vec<f32> {
+            for _ in 0..SPRINT_RECORDS {
+                character.step(way(1), &Flat, SEA);
+            }
+            (0..TURN_RECORDS)
+                .map(|_| {
+                    let before = character.position();
+                    character.step(way(-1), &Flat, SEA);
+                    (character.position().x - before.x) / DT
+                })
+                .collect()
+        };
+        let keys = |right: i8| input(0, right);
+        let pad = |right: i8| CharacterInput {
+            intent: Intent::default().with_stick(Some([f32::from(right), 0.0])),
+            ..input(0, 0)
+        };
+        let root = turn_clip_root();
+        let slid = speeds(&mut side_sprinter(), keys);
+        let first = slid
+            .iter()
+            .position(|speed| *speed > SPRINT_SPEED_MPS + 1.0)
+            .expect("the keyboard turn slides on");
+        for (record, speed) in slid[first..].iter().enumerate() {
+            let Some(clip) = root.speed_at(u8::try_from(record).expect("a few records")) else {
+                break;
+            };
+            let along_old = if clip < 0.0 {
+                -clip
+            } else {
+                -clip.min(SPRINT_SPEED_MPS)
+            };
+            assert!(
+                (speed - along_old).abs() < SPEED_TOLERANCE_MPS,
+                "record {record} of the slide: {speed:.3} m/s, the clip gives {along_old:.3}"
+            );
+        }
+        type SideInput = fn(i8) -> CharacterInput;
+        let devices: [(&str, SideInput); 2] = [("keyboard", keys), ("pad", pad)];
+        for (device, way) in devices {
+            let plain = speeds(&mut Character::new(origin()), way);
+            assert!(
+                plain
+                    .iter()
+                    .all(|speed| *speed <= SPRINT_SPEED_MPS + SPEED_TOLERANCE_MPS),
+                "{device}: with no turn clip the body does not slide past its sprint: {plain:?}"
+            );
+        }
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //! [`CageWorld::source_fragment`]: nw_formats::mannequin::CageWorld::source_fragment
 
 use nw_content::combat::CombatData;
-use nw_content::player_attacks::stance_tags;
+use nw_content::player_attacks::{hand_tags, stance_tags};
 use nw_content::player_cage::{GATHERABLE_SOURCE, INTERACTION_SOURCE, PlayerCage, STATION_SOURCE};
 use nw_messages::paperdoll::slot;
 
@@ -75,26 +75,41 @@ pub fn weapon_tags(data: &CombatData, item: &str) -> Option<Vec<String>> {
         .map(|stance| stance_tags(&stance.tags))
 }
 
+/// The Mannequin tags of off-hand item `item` (a shield): its stance tags (`MannequinTag`,
+/// `Shield_OH`) and its `OffHandMannequinTag` tags, each once.
+pub fn off_hand_tags(data: &CombatData, item: &str) -> Vec<String> {
+    hand_tags(
+        &weapon_tags(data, item).unwrap_or_default(),
+        data.off_hand_tags_of_item(item),
+    )
+}
+
 /// The Mannequin tags of the items in the paper doll slots: those of the weapon stance of the
-/// weapon in the hand and of the weapon in each main-hand option slot.
+/// weapon in the hand, of the off-hand item worn with it and of the weapon in each main-hand
+/// option slot.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SlotTags {
     active: Vec<String>,
+    /// The tags of the off-hand item worn with the weapon in the hand ([`off_hand_tags`]).
+    off_hand: Vec<String>,
     /// The stance tags of the weapon in each main-hand option slot that holds one, by alias.
     options: Vec<(&'static str, Vec<String>)>,
 }
 
 impl SlotTags {
-    /// The tags of a player whose hand holds weapon item `held` and whose paper doll slot `slot`
-    /// holds the item `worn(slot)`.
+    /// The tags of a player whose hand holds weapon item `held` with off-hand item `off_hand`
+    /// and whose paper doll slot `slot` holds the item `worn(slot)`.
     pub fn of<S: AsRef<str>>(
         data: &CombatData,
-        held: Option<&str>,
+        (held, off_hand): (Option<&str>, Option<&str>),
         worn: impl Fn(u32) -> Option<S>,
     ) -> Self {
         Self {
             active: held
                 .and_then(|item| weapon_tags(data, item))
+                .unwrap_or_default(),
+            off_hand: off_hand
+                .map(|item| off_hand_tags(data, item))
                 .unwrap_or_default(),
             options: MAIN_HAND_OPTIONS
                 .iter()
@@ -124,10 +139,16 @@ impl SlotTags {
     }
 
     /// The tags of the item in the slot of alias `slot` (`ACTIVE_MAIN_HAND_WEAPON`,
-    /// `MAIN_HAND_OPTION_2`, ...); none for another slot.
+    /// `ACTIVE_OFF_HAND_WEAPON`, `MAIN_HAND_OPTION_2`, ...); none for another slot. Observed
+    /// (`player-cage.json`, build 25810808): 151 `SetMannequinTagFromSource` states read the
+    /// off-hand alias; without its tags a sword and shield block played the sword-only
+    /// `Block_UpperBody_1H_Melee` (`4449`) where the client plays `Block_UpperBody_Shield_OH`
+    /// (`4993`; live 2026-12-10 15:05 UTC).
     pub fn in_slot(&self, slot: &str) -> Vec<&str> {
         let tags = if slot == ACTIVE_MAIN_HAND {
             Some(self.active.as_slice())
+        } else if slot_key(slot) == OFF_HAND {
+            Some(self.off_hand.as_slice())
         } else {
             self.options
                 .iter()
@@ -300,5 +321,28 @@ mod tests {
             ["1H_Melee", "Sword"]
         );
         assert!(source_tags((PAPERDOLL_SOURCE, "OFF_HAND"), in_slot, &idle).is_empty());
+    }
+
+    /// The lists set the shield's tags from the off-hand alias (`SetMannequinTagFromSource`
+    /// `ACTIVE_OFF_HAND_WEAPON`, 151 states of build 25810808): a sword and shield player's
+    /// off-hand slot gives `Shield_OH` (and a tower shield's `TowerShield`), the hand its sword.
+    #[test]
+    fn the_off_hand_alias_gives_the_tags_of_the_off_hand_item() {
+        let tags = |list: &[&str]| list.iter().map(|tag| (*tag).to_owned()).collect();
+        let slots = SlotTags {
+            active: tags(&["1H_Melee", "Sword"]),
+            off_hand: tags(&["Shield_OH", "TowerShield"]),
+            options: Vec::new(),
+        };
+        assert_eq!(
+            slots.in_slot("ACTIVE_OFF_HAND_WEAPON"),
+            ["Shield_OH", "TowerShield"]
+        );
+        assert_eq!(slots.in_slot(ACTIVE_MAIN_HAND), ["1H_Melee", "Sword"]);
+        assert!(
+            SlotTags::default()
+                .in_slot("ACTIVE_OFF_HAND_WEAPON")
+                .is_empty()
+        );
     }
 }

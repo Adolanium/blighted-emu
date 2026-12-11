@@ -19,9 +19,12 @@ tracing.workspace = true
 [features]
 # `test_support`: grounds for other crates' tests.
 test-util = []
+# Tests that read the installed content tables of local-data/content.
+local-data = []
 
 [lints]
 workspace = true
 
 [dev-dependencies]
+nw-content = { workspace = true, features = ["test-util"] }
 proptest.workspace = true

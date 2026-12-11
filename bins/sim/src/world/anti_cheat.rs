@@ -598,14 +598,15 @@ impl SimWorld {
 
     /// Checks the hit `amount` of player `entity` on `target` with the attack `attack`, whose
     /// attacks are paced `interval_ms` apart, at `now_ms`: a hit above [`hit_ceiling`] is
-    /// clamped to it and flagged, and damage on the target far above the rate of the attack in
+    /// clamped to it and flagged, and when `rated` (a hit of the player's own attack input,
+    /// [`super::attack::Pace::input`]) damage on the target far above the rate of the attack in
     /// one window ([`DPS_WINDOW_MS`]) is flagged. Gives the hit to apply.
     pub(super) fn checked_hit(
         &mut self,
         entity: Entity,
         target: u64,
         (attack, interval_ms): (&PlayerAttack, u64),
-        amount: u32,
+        (amount, rated): (u32, bool),
         now_ms: u64,
     ) -> u32 {
         let ceiling = hit_ceiling(attack);
@@ -620,6 +621,9 @@ impl SimWorld {
         } else {
             amount
         };
+        if !rated {
+            return amount;
+        }
         let Some(character) = self
             .world
             .get::<Player>(entity)
@@ -1199,6 +1203,35 @@ mod tests {
             .count();
         assert!(flags >= 1, "a flood of hits flags");
         assert!(flags < 1_000 / 10, "a flag starts the window again");
+    }
+
+    /// VM 2026-12-10 12:45:54.770: a flail Slam's strike and its spell area hit one mob in one
+    /// millisecond, and the rate check flagged `above_rate`. The server's own area hits are no
+    /// attack input and do not count; the same hits from the player's input do.
+    #[test]
+    fn server_area_hits_are_no_damage_rate_flag_and_input_hits_are() {
+        const TARGET: u64 = 17_179_883_436;
+        const FLOOD_HITS: u64 = 1_000;
+        let flood = |rated: bool| {
+            let (mut world, entity, _, _) = joined();
+            let ceiling = hit_ceiling(&ATTACK);
+            for step in 0..FLOOD_HITS {
+                let applied = world.checked_hit(
+                    entity,
+                    TARGET,
+                    (&ATTACK, INTERVAL_MS),
+                    (ceiling, rated),
+                    NOW + step,
+                );
+                assert_eq!(applied, ceiling, "a hit at its ceiling is not clamped");
+            }
+            world.take_audit_rows(NOW + FLOOD_HITS)
+        };
+        assert!(flood(false).is_empty(), "the server's area hits");
+        assert!(
+            read(&flood(true)).contains(&(WorldAuditKind::Suspect, "damage", ABOVE_RATE, FLAGGED)),
+            "the same hits from the player's input"
+        );
     }
 
     #[test]

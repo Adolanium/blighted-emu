@@ -21,7 +21,7 @@ use nw_content::player_abilities::{
     AbilityCast, AbilityList, FragmentCast, FragmentMarker, FragmentRow, FragmentTransition,
     ListAction, ManaPay, PlayerAbilities, SpellProjectile, SpellRow, TransitionTo,
 };
-use nw_content::player_attacks::stance_tags;
+use nw_content::player_attacks::{AttackHit, AttackMotion, stance_tags};
 use nw_formats::input_profile::input_actions;
 use nw_formats::mannequin::{
     ActionList, Condition, Fragment, GridList, ProcClip, TagChange, TagDefinition, TagGroup,
@@ -31,7 +31,7 @@ use nw_formats::mannequin::{
 use crate::melee_shapes::{WeaponBody, ends_in_loop, ms};
 use crate::player_attacks::{
     AnimationSources, BundleRows, CAST_CLIP, ClipPlay, NAMED_CLIP, NAMED_CLIP_NAME, SPELL_NAME,
-    WeaponStance, fragment_attack, weapon_body,
+    WeaponStance, fragment_attack, fragment_root, weapon_body,
 };
 
 /// Milliseconds per second.
@@ -624,6 +624,28 @@ fn root_scope_entry<'a>(
     sources.player_fragment_any_case(fragment_name, &scoped)
 }
 
+/// The root motion of fragment row `row` over its whole fragment: the main clip of its player
+/// database entry on its root scope ([`root_scope_entry`], [`fragment_root`]); `None` for a row
+/// with no such entry, no main clip or a root that does not move.
+///
+/// # Errors
+///
+/// Returns why when the clip's file is missing or has no frame time.
+pub(crate) fn row_root(
+    sources: &AnimationSources,
+    row: &FragmentRow,
+) -> Result<Option<AttackMotion>, String> {
+    let entry: Vec<&str> = row.tags.iter().map(String::as_str).collect();
+    let scopes = sources.controller.scopes_of(&row.name, &entry);
+    let Some(fragment) = root_scope_entry(sources, &row.name, &entry, scopes) else {
+        return Ok(None);
+    };
+    let Some(length_s) = sources.bodies.fragment_length_s(fragment) else {
+        return Err("an animation clip file is missing".to_owned());
+    };
+    fragment_root(sources, fragment, length_s)
+}
+
 /// The row of the entry of fragment `fragment_name` for the tag state `entry` (the entry's own
 /// tags), which action `action_name` of `action_list` (whose transitions read the character's
 /// named conditions `shared`) plays with one of the list's weapon stances `stances`: the stance
@@ -712,7 +734,18 @@ fn fragment_row(
 /// The ability list of the grid list `list`, whose action list is `action_list` and whose
 /// transitions read the character's named conditions `shared` ([`shared_conditions`]), in the
 /// tag states of the tags `possible`, with the rows of the fragments its actions play in place
-/// of their own (`in_place`: the action and the fragment).
+/// of their own (`in_place`: the action and the fragment). A list of no weapon class plays no
+/// stance, but an entry of it whose row holds no hit takes the shot (a projectile or a hit scan,
+/// no melee hit) that the stance whose cell tags it holds ([`ListStance::held_by`]; of those the
+/// one of the most tags; the cell of no tag, which every entry holds, names no stance of the
+/// entry) gives the row. Observed
+/// (build 25810808): `playeractions_attack.actionlist` names no weapon class and plays the basic
+/// attacks of every stance, among them the void gauntlet's `Attack_Primary_Upperbody_C1` entry
+/// `MagicGauntlet+VoidGauntlet`, which shoots `VoidGauntlet_Primary`; with no stance its rows held
+/// no hit, and the script runner fired no void gauntlet shot. The runner fires only a basic
+/// attack's shot from its row (a melee hit stays with the attack schedule), and a row with a hit
+/// has no root motion of its own (content-tool `driven_roots`): with the melee hits too, 107
+/// roots of the attack and rune lists' melee rows were gone.
 ///
 /// [`shared_conditions`]: nw_formats::mannequin::shared_conditions
 pub(crate) fn list_of(
@@ -724,10 +757,16 @@ pub(crate) fn list_of(
 ) -> AbilityList {
     let actions = &action_list.actions;
     let label = list.weapon_classes.join("+");
-    let cells = stances_of(rows, &list.weapon_classes);
-    if cells.is_empty() {
+    let of_every_stance = list.weapon_classes.is_empty();
+    let listed = stances_of(rows, &list.weapon_classes);
+    if listed.is_empty() {
         skipped.push((label, "no weapon stance has these item classes".to_owned()));
     }
+    let cells: Vec<&String> = if of_every_stance {
+        rows.weapons.keys().collect()
+    } else {
+        listed
+    };
     let stances: Vec<ListStance<'_>> = cells
         .into_iter()
         .filter_map(|cell| {
@@ -768,17 +807,29 @@ pub(crate) fn list_of(
         }
         for entry_tags in entry_tags_of(sources, &fragment_name, possible) {
             let entry: Vec<&str> = entry_tags.iter().map(String::as_str).collect();
-            let row = fragment_row(
-                (sources, rows, data, (action_list, shared)),
-                &stances,
-                &action_name,
-                &fragment_name,
-                &entry,
-                skipped,
-            );
-            let Some(row) = row else {
+            let row_with = |stances: &[ListStance<'_>], skipped: &mut Vec<(String, String)>| {
+                fragment_row(
+                    (sources, rows, data, (action_list, shared)),
+                    stances,
+                    &action_name,
+                    &fragment_name,
+                    &entry,
+                    skipped,
+                )
+            };
+            let Some(mut row) = row_with(if of_every_stance { &[] } else { &stances }, skipped)
+            else {
                 continue;
             };
+            if of_every_stance && row.hit.is_none() {
+                row.hit = stances
+                    .iter()
+                    .filter(|stance| !stance_tags(stance.cell).is_empty() && stance.held_by(&entry))
+                    .max_by_key(|stance| stance_tags(stance.cell).len())
+                    .and_then(|stance| row_with(std::slice::from_ref(stance), &mut Vec::new()))
+                    .and_then(|stanced| stanced.hit)
+                    .filter(|hit| !matches!(hit.hit, AttackHit::Melee { .. }));
+            }
             wanted.extend(
                 row.transitions
                     .iter()
@@ -806,6 +857,7 @@ pub(crate) fn list_of(
             group_clears: action.group_clears.clone(),
             fragment_cases: action.fragment_cases.clone(),
             state_activities: action.state_activities.clone(),
+            motion_activities: action.motion_activities.clone(),
             casts: action
                 .casts
                 .iter()
@@ -1331,6 +1383,7 @@ mod tests {
                 group_clears: action.group_clears.clone(),
                 fragment_cases: Vec::new(),
                 state_activities: Vec::new(),
+                motion_activities: Vec::new(),
             })
             .collect();
         let tags = TagDefinition::parse(TAGS).expect("tags");
@@ -1690,5 +1743,65 @@ mod tests {
             .map(|fragment| fragment.name.as_str())
             .collect();
         assert_eq!(names, BTreeSet::from([AIM, AIM_LONG]));
+    }
+
+    /// The cage of the install (as `content-tool player-cage` builds it): the attack list
+    /// `playeractions_attack.actionlist`, which names no weapon class, gives the void
+    /// gauntlet's four basic attack rows (entry `MagicGauntlet+VoidGauntlet`) the shots of its
+    /// stance. Before, its rows held no hit and the script runner fired no void gauntlet shot
+    /// (probe 2026-12-10: 0 shots for its light and heavy fragments).
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_attack_list_of_no_weapon_class_gives_the_void_gauntlet_rows_its_shots() {
+        const ATTACK_LIST: &str = "playeractions_attack.actionlist";
+        const VOID_GAUNTLET_ENTRY: [&str; 2] = ["MagicGauntlet", "VoidGauntlet"];
+        const LIGHT_ROW: &str = "VoidGauntlet_Primary";
+        const HEAVY_ROW: &str = "VoidGauntlet_Heavy";
+        let source = crate::source::GameSource::open(&nw_formats::local_data::game_dir())
+            .expect("the install");
+        let layout = nw_content::layout::repo_layout();
+        let tables = nw_content::ContentBundle::load(&layout)
+            .expect("the bundle")
+            .tables;
+        let rows = BundleRows::of(&tables);
+        let (cage, _) = crate::player_cage::build_cage(
+            &crate::player_attacks::read_sources(&source, &rows).expect("the sources"),
+            &rows,
+            &tables,
+            crate::player_cage::read_source_tags(&source).expect("the source tags"),
+        );
+        let list = cage
+            .lists
+            .iter()
+            .find(|list| list.path.ends_with(ATTACK_LIST))
+            .expect("the attack list");
+        assert!(list.list.weapon_classes.is_empty(), "no weapon class");
+        let shot_of = |fragment: &str| {
+            let row = list
+                .list
+                .fragments
+                .iter()
+                .find(|row| row.name == fragment && row.tags == VOID_GAUNTLET_ENTRY)
+                .unwrap_or_else(|| panic!("{fragment}: a void gauntlet row"));
+            let hit = row
+                .hit
+                .as_ref()
+                .unwrap_or_else(|| panic!("{fragment}: a hit"));
+            assert!(
+                matches!(hit.hit, AttackHit::Projectile { .. }),
+                "{fragment}: a shot"
+            );
+            hit.damage_row.clone()
+        };
+        assert_eq!(
+            [
+                "Attack_Primary_Upperbody_C1",
+                "Attack_Primary_Upperbody_C2",
+                "Attack_Heavy_Upperbody",
+                "Attack_Heavy_Upperbody_C2",
+            ]
+            .map(shot_of),
+            [LIGHT_ROW, LIGHT_ROW, HEAVY_ROW, HEAVY_ROW]
+        );
     }
 }

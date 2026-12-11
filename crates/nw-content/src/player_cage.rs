@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::layout::{ContentLayout, PLAYER_CAGE, write_atomic};
 use crate::player_abilities::AbilityList;
+use crate::player_attacks::AttackMotion;
 
 /// The tag sources of the gatherable and of the crafting station the player uses
 /// (`SetMannequinTagFromSource TagSource`, `TagSourceOptions`, `FUN_142b91030`): the tag of the
@@ -124,6 +125,25 @@ pub struct PlayerCage {
     /// named conditions put in place), in list order then file order.
     #[serde(default)]
     pub virtual_inputs: Vec<(String, Condition)>,
+    /// The root motion of each fragment entry that an action with an `AnimationDrivenMotion`
+    /// activity plays and that strikes no hit (the dodge rolls, the sprint turns, the landings):
+    /// the body moves by it times the multiplier of the activity's entry that holds
+    /// ([`nw_formats::mannequin::MotionActivity`]). An attack's root motion is its hit's
+    /// ([`crate::player_attacks::AttackMotion`]). Empty in a table written before they were kept.
+    #[serde(default)]
+    pub fragment_roots: Vec<FragmentRoot>,
+}
+
+/// The root motion of one fragment entry ([`PlayerCage::fragment_roots`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FragmentRoot {
+    /// The fragment's name.
+    pub fragment: String,
+    /// The tags of its entry, as its fragment row has them
+    /// ([`crate::player_abilities::FragmentRow::tags`]).
+    pub tags: Vec<String>,
+    /// The root motion of the entry's main clip over the whole fragment.
+    pub motion: AttackMotion,
 }
 
 impl PlayerCage {
@@ -236,6 +256,17 @@ mod tests {
                     Condition::Tag("AutoRun".to_owned()),
                 ]),
             )],
+            fragment_roots: vec![FragmentRoot {
+                fragment: "Dodge_Roll".to_owned(),
+                tags: vec!["BackNav".to_owned()],
+                motion: AttackMotion {
+                    step_ms: 1000.0 / 30.0,
+                    offsets: vec![[0.0, 0.0], [0.0, -0.1]],
+                    inherit_velocity: false,
+                    inherit_max_mps: None,
+                    decel_mps2: [0.0; 2],
+                },
+            }],
         };
         let text = serde_json::to_string(&table).expect("json");
         assert_eq!(

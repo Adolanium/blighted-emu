@@ -13,8 +13,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use nw_formats::mannequin::{
-    AbilityUse, CageWorld, CastKind, ChargeTake, Condition, FragmentCase, GroupClear, MoveClear,
-    StateActivity, TagActivity, TagGroup,
+    AbilityUse, CageWorld, CastKind, ChargeTake, Condition, FragmentCase, GroupClear,
+    MotionActivity, MoveClear, StateActivity, TagActivity, TagGroup,
 };
 use serde::{Deserialize, Serialize};
 
@@ -417,6 +417,12 @@ pub struct ListAction {
     /// weapon option in use, status effects.
     #[serde(default)]
     pub state_activities: Vec<StateActivity>,
+    /// Its body motion activities: how it turns the body (`CameraRelativeFacing`,
+    /// `InputRelativeFacing`) and how its clip's root moves it (`AnimationDrivenMotion`), each
+    /// with its entries and their conditions ([`MotionActivity`]). Empty in a table written
+    /// before they were kept.
+    #[serde(default)]
+    pub motion_activities: Vec<MotionActivity>,
 }
 
 impl ListAction {
@@ -594,6 +600,7 @@ mod tests {
                 group_clears: Vec::new(),
                 fragment_cases: Vec::new(),
                 state_activities: Vec::new(),
+                motion_activities: Vec::new(),
                 name: "Smite".to_owned(),
                 fragment: "Smite".to_owned(),
                 activation: Some(Condition::True),

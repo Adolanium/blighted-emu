@@ -1133,6 +1133,25 @@ pub(crate) fn root_motion((step_s, path): (f64, RootPath)) -> Option<AttackMotio
     })
 }
 
+/// The root motion of the main clip of fragment entry `fragment` over its first `length_s`
+/// seconds, with no multiplier ([`root_path`], [`root_motion`]); `None` for a fragment with no
+/// main clip or one whose root does not move.
+///
+/// # Errors
+///
+/// Returns why when the clip's file is missing or has no frame time.
+pub(crate) fn fragment_root(
+    sources: &AnimationSources,
+    fragment: &Fragment,
+    length_s: f64,
+) -> Result<Option<AttackMotion>, String> {
+    Ok(fragment
+        .main_animation()
+        .map(|clip| root_path(&sources.bodies, clip, length_s))
+        .transpose()?
+        .and_then(root_motion))
+}
+
 /// The rows of the player reaction table, each with the entry of its fragment for a character
 /// with `tags` ([`HitReaction`]); an entry that cannot be built goes to `skipped` and leaves its
 /// row without one.
@@ -1190,12 +1209,7 @@ fn reaction_entry(
         .bodies
         .fragment_length_s(fragment)
         .ok_or("an animation clip file is missing")?;
-    let length_s = can_transition.unwrap_or(fragment_s);
-    let motion = fragment
-        .main_animation()
-        .map(|clip| root_path(&sources.bodies, clip, length_s))
-        .transpose()?
-        .and_then(root_motion);
+    let motion = fragment_root(sources, fragment, can_transition.unwrap_or(fragment_s))?;
     Ok(ReactionEntry {
         animations: animations.join(ANIMATION_SEPARATOR),
         length_ms: ms(fragment_s),

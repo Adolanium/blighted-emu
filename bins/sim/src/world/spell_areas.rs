@@ -596,7 +596,7 @@ impl SimWorld {
                         mob,
                         &trap.damage_row,
                         None,
-                        Pace::of(false),
+                        Pace::area(),
                         now_ms,
                     );
                     if matches!(result, Ok(AttackOutcome::Hit { .. })) {
@@ -787,14 +787,8 @@ impl SimWorld {
                     area.hit.push(*mob);
                     let hurt = match area.spell.damage_row.as_deref() {
                         Some(row) => {
-                            let result = self.hit_paced(
-                                connection,
-                                *mob,
-                                row,
-                                None,
-                                Pace::of(false),
-                                now_ms,
-                            );
+                            let result =
+                                self.hit_paced(connection, *mob, row, None, Pace::area(), now_ms);
                             let hurt = matches!(result, Ok(AttackOutcome::Hit { .. }));
                             results.push(result);
                             hurt
@@ -824,7 +818,7 @@ impl SimWorld {
                             object,
                             &row,
                             None,
-                            Pace::of(false),
+                            Pace::area(),
                             now_ms,
                         ));
                     }
@@ -885,7 +879,7 @@ impl SimWorld {
                 let hurt = match area.spell.damage_row.as_deref() {
                     Some(row) => {
                         let result =
-                            self.hit_paced(connection, *number, row, None, Pace::of(false), now_ms);
+                            self.hit_paced(connection, *number, row, None, Pace::area(), now_ms);
                         let hurt = matches!(result, Ok(AttackOutcome::Hit { .. }));
                         results.push(result);
                         hurt

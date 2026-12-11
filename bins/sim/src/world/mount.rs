@@ -2697,4 +2697,288 @@ mod tests {
             );
         }
     }
+
+    /// The mount through the player script runner of the installed tables, with the game's mount
+    /// tables (build 25810808): a rider at rest plays the mount-up and then the mount's idle, and
+    /// its own state carries them, on each summon. Live 2026-12-10 (local stack, 14:37:54 and
+    /// 14:48:18 UTC, records 5618 and 13986): a rider who summoned at rest kept the foot `Idle`
+    /// (1080) for the whole ride; `MountMountUp` and `MountIdle` never ran, the client drew the
+    /// rider under the horse and the horse still. A rider who mounted moving (14:43:42, record
+    /// 5711) played `MountNavWalk`.
+    #[cfg(feature = "local-data")]
+    mod runner_flow {
+        use std::sync::Arc;
+
+        use nw_content::achievements::AchievementIndexes;
+        use nw_content::mounts::MountRules;
+        use nw_content::progression::Progression;
+        use nw_formats::objectstream::lowercase_crc32;
+        use nw_messages::alc::LookDir;
+
+        use super::super::super::tests::{
+            NOW, SERVER_TIME, admit_at, alc_children, camera_record, connection, runner_world,
+            states_of, tick,
+        };
+        use super::super::super::{Body, SimWorld};
+        use super::*;
+        use crate::player_content::PlayerContent;
+        use crate::world::level_flow::AchievementRules;
+
+        const PLAYER: u64 = 1;
+        const HORSE: &str = "Mount_Horse_1";
+        /// The first slot's sequence child (slayer note).
+        const SEQUENCE_CHILD: usize = 15;
+        const FRAME_MS: u64 = 33;
+        /// The horse rider's retail sequences at rest (`player-sequences-25810808.json`
+        /// `riders`, `Horse`): the mount-up (`MountMountUp`), the idle (`MountIdle`) and the
+        /// dismount (`MountDisMount`).
+        const HORSE_MOUNT_UP: u64 = 2_374;
+        const HORSE_IDLE: u64 = 953;
+        const HORSE_DISMOUNT: u64 = 2_888;
+        /// The mount actions of `playeractions_mount.actionlist` that the ride at rest runs.
+        const MOUNT_UP_ACTION: &str = "MountMountUp";
+        const MOUNT_IDLE_ACTION: &str = "MountIdle";
+        const MOUNT_ACTIVE_ACTION: &str = "MountActive";
+        /// Records at rest before each summon, after the mount-up and after the dismount (the
+        /// dismount's row and the summon cooldown end within them).
+        const STAND_RECORDS: usize = 10;
+        const RIDE_RECORDS: usize = 90;
+        const OFF_RECORDS: usize = 120;
+        /// The most records a summon waits for its authorization.
+        const SUMMON_WAIT_RECORDS: usize = 200;
+        const SUMMONS: usize = 3;
+        const VIEW: LookDir = LookDir {
+            yaw: 0.0,
+            pitch: 0.3,
+        };
+
+        /// A rider's records, one per frame, through the sim.
+        struct Rider {
+            world: SimWorld,
+            entity: Entity,
+            device: InputDevice,
+            counter: u16,
+            now_ms: u64,
+            before: ClientControls,
+            /// The sequences of the rider's own states, in order.
+            sent: Vec<u64>,
+            /// The mount actions the runner ran after each record.
+            ran: Vec<&'static str>,
+        }
+
+        impl Rider {
+            /// A sim over the game's mount, achievement and progression tables and the
+            /// installed runner tables, with a player who owns the horse; `riding` is the ride
+            /// a handoff carries.
+            fn new(device: InputDevice, riding: Option<u32>) -> Self {
+                let bundle = nw_content::ContentBundle::load(&nw_content::layout::repo_layout())
+                    .expect("bundle");
+                let tables = &bundle.tables;
+                let mounts = MountRules::from_tables(tables);
+                let achievements = AchievementIndexes::from_tables(tables);
+                let horse = mounts.mount(lowercase_crc32(HORSE)).expect("the horse");
+                let horse_type = mounts.mount_type(horse).expect("the horse's type");
+                let bits = [
+                    horse
+                        .required_achievement
+                        .as_deref()
+                        .expect("the horse's achievement"),
+                    horse_type.required_achievement.as_str(),
+                ]
+                .map(|id| achievements.index(id).expect("an achievement index"));
+                let mut world = runner_world();
+                world.achievement_rules = AchievementRules::of(&achievements, &[]);
+                world.content = Arc::new(PlayerContent {
+                    mounts,
+                    achievements,
+                    progression: Progression::of_tables(tables),
+                    ..PlayerContent::default()
+                });
+                let mut admit = admit_at(PLAYER, 0.0, riding.is_none());
+                admit.progression.achievements = bits.to_vec();
+                admit.progression.mounts.riding = riding;
+                world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+                let entity = world.player_by_number(PLAYER).expect("player");
+                world
+                    .world
+                    .get_mut::<Vitals>(entity)
+                    .expect("vitals")
+                    .spawned = true;
+                Self {
+                    world,
+                    entity,
+                    device,
+                    counter: 1,
+                    now_ms: NOW,
+                    before: ClientControls::new(device),
+                    sent: Vec::new(),
+                    ran: Vec::new(),
+                }
+            }
+
+            /// One record of `controls`, then the sim's tick.
+            fn record(&mut self, controls: ClientControls) {
+                let a = connection(PLAYER);
+                let at = self
+                    .world
+                    .world
+                    .get::<Body>(self.entity)
+                    .expect("body")
+                    .motion
+                    .position();
+                let record =
+                    camera_record(self.counter, at, VIEW, [0.0; 2], &controls, &self.before);
+                self.before = controls;
+                // In the order of the client's input ([`SimWorld::client_input`]).
+                let records = [record];
+                self.world.mount_input(&a, &records, self.now_ms);
+                let _ = self.world.move_from_input(&a, &records, self.now_ms);
+                self.counter += 1;
+                self.now_ms += FRAME_MS;
+                let out = tick(&mut self.world, self.now_ms);
+                self.sent.extend(
+                    alc_children(&states_of(&self.world, &out.messages, &a, PLAYER))
+                        .into_iter()
+                        .filter(|(child, _)| *child == SEQUENCE_CHILD)
+                        .filter_map(|(_, value)| {
+                            nw_messages::wire::Reader::new(&value).prefixed().ok()
+                        }),
+                );
+                let player = self.world.world.get::<Player>(self.entity).expect("player");
+                let state = player.slayer.cage_state();
+                self.ran.extend(
+                    [MOUNT_UP_ACTION, MOUNT_IDLE_ACTION]
+                        .into_iter()
+                        .filter(|action| self.world.cage_runner.runs(state, action)),
+                );
+            }
+
+            fn rest(&mut self, records: usize) {
+                for _ in 0..records {
+                    self.record(ClientControls::new(self.device));
+                }
+            }
+
+            /// The mount key: the keyboard's goes on as it goes down, the pad's as a short
+            /// press is let go.
+            fn press_mount_key(&mut self) {
+                let down = ClientControls::new(self.device).with_keys(&[ClientKey::SummonMount]);
+                self.record(down);
+                self.rest(1);
+            }
+
+            fn mount(&self) -> PlayerMount {
+                self.world
+                    .world
+                    .get::<Player>(self.entity)
+                    .expect("player")
+                    .mount
+                    .clone()
+            }
+
+            fn rides(&self) -> bool {
+                let player = self.world.world.get::<Player>(self.entity).expect("player");
+                player.tracked.is_mounted()
+                    && self
+                        .world
+                        .cage_runner
+                        .runs(player.slayer.cage_state(), MOUNT_ACTIVE_ACTION)
+            }
+
+            /// The summon key, the records of the summon, and the client's mount request as
+            /// its summon ends.
+            fn summon(&mut self, what: &str) {
+                self.press_mount_key();
+                for _ in 0..SUMMON_WAIT_RECORDS {
+                    if self.mount().authorization.authorized {
+                        break;
+                    }
+                    self.rest(1);
+                }
+                assert!(
+                    self.mount().authorization.authorized,
+                    "{what}: the summon is authorized, the rider is {}",
+                    self.mount().phase_word()
+                );
+                self.world.mount_call(
+                    &connection(PLAYER),
+                    MountClientMsg::CompleteSummon {
+                        header: FacetHeader::of(MOUNT_FACET, PLAYER),
+                    },
+                    self.now_ms,
+                );
+            }
+
+            /// The ride at rest from the record after `from` on: the runner ran the mount-up
+            /// and then the mount's idle, and the own states carried the horse's mount-up and
+            /// then its idle.
+            fn assert_rides_at_rest(&self, what: &str, from: (usize, usize)) {
+                let sent = &self.sent[from.0..];
+                let ran = &self.ran[from.1..];
+                let mount_up = sent.iter().position(|sequence| *sequence == HORSE_MOUNT_UP);
+                let idle = mount_up.and_then(|at| {
+                    sent[at..]
+                        .iter()
+                        .position(|sequence| *sequence == HORSE_IDLE)
+                });
+                assert!(
+                    idle.is_some(),
+                    "{what}: the own states carry the mount-up, then the idle: {sent:?}"
+                );
+                let up = ran.iter().position(|action| *action == MOUNT_UP_ACTION);
+                let rested = up.and_then(|at| {
+                    ran[at..]
+                        .iter()
+                        .position(|action| *action == MOUNT_IDLE_ACTION)
+                });
+                assert!(
+                    rested.is_some(),
+                    "{what}: the runner runs the mount-up, then the idle: {ran:?}"
+                );
+                assert!(self.rides(), "{what}: the rider is on the horse");
+            }
+
+            const fn marks(&self) -> (usize, usize) {
+                (self.sent.len(), self.ran.len())
+            }
+        }
+
+        /// Three summons at rest, each ended by the mount key, with the keyboard and with the
+        /// pad.
+        #[test]
+        fn each_summon_at_rest_plays_the_mount_up_and_the_mount_s_idle() {
+            for device in [InputDevice::Keys, InputDevice::Pad] {
+                let mut rider = Rider::new(device, None);
+                rider.rest(STAND_RECORDS);
+                for summon in 1..=SUMMONS {
+                    let what = format!("{device:?} summon {summon}");
+                    let from = rider.marks();
+                    rider.summon(&what);
+                    rider.rest(RIDE_RECORDS);
+                    rider.assert_rides_at_rest(&what, from);
+                    let off = rider.marks();
+                    rider.press_mount_key();
+                    rider.rest(OFF_RECORDS);
+                    assert!(
+                        rider.sent[off.0..].contains(&HORSE_DISMOUNT),
+                        "{what}: the dismount: {:?}",
+                        &rider.sent[off.0..]
+                    );
+                    assert!(!rider.rides(), "{what}: the rider is off");
+                    assert_eq!(rider.mount().phase_word(), "foot", "{what}");
+                }
+            }
+        }
+
+        /// A rider a handoff brings in on the horse gets on as the sim's first tick runs its
+        /// mounts, and plays the mount-up and the idle at rest.
+        #[test]
+        fn a_rider_a_handoff_brings_plays_the_mount_up_and_the_mount_s_idle() {
+            for device in [InputDevice::Keys, InputDevice::Pad] {
+                let mut rider = Rider::new(device, Some(lowercase_crc32(HORSE)));
+                rider.rest(RIDE_RECORDS);
+                rider.assert_rides_at_rest(&format!("{device:?} handoff"), (0, 0));
+            }
+        }
+    }
 }

@@ -13,6 +13,13 @@
 //! later each viewer gets the copy of every remote player state it got at that tick
 //! ([`super::replica::RemotePlan::take_copies`]), and the mobs' copies of their newest states
 //! ([`super::mob_copies`]): no new state, card or other entity, and no player or mob work.
+//!
+//! The player's own state goes again too, byte for byte. Observed (10 retail ledgers, own ALC
+//! slot 0, fix plan 2026-12-10 step 1): 49 to 60 own states a second, 22 to 29 new ids; the copy
+//! came 14 to 18 ms after the first (p50 16) with the same id, times, place and children (an
+//! absolute part only when the first had it), in 162,911 of 162,976 pairs of one ledger. Ours
+//! sent the own state 30 times a second. Inferred: only a plain own step is copied; whether
+//! retail copies a spawn or a teleport state is Unknown.
 
 use nw_messages::{AlcState, BundleGroup, BundleMember, MemberState, MessageError};
 
@@ -23,9 +30,9 @@ use super::{
 };
 
 impl SimWorld {
-    /// The copies of the remote states of the last tick, at the half tick `now_ms`: for each
-    /// viewer, every remote player state it got at the tick and the mobs' state copies, in one
-    /// bundle.
+    /// The copies of the states of the last tick, at the half tick `now_ms`: for each viewer,
+    /// its own state of the tick, every remote player state it got at the tick and the mobs'
+    /// state copies, in one bundle.
     ///
     /// # Errors
     ///
@@ -44,15 +51,25 @@ impl SimWorld {
             return Ok(Vec::new());
         }
         let replicas = &self.tick_replicas;
+        let tick_ms = self.last_now_ms;
         let mut outgoing = Vec::new();
         let mut query = self.world.query::<(&mut Player, &Vitals)>();
         for (mut viewer, vitals) in query.iter_mut(&mut self.world) {
             let copies = viewer.remote_plan.take_copies();
-            if viewer.frozen || others_held(vitals.spawned, viewer.others_due_ms, now_ms) {
+            let own_copy = viewer
+                .own_copy
+                .take()
+                .filter(|(copy_ms, _)| *copy_ms == tick_ms)
+                .map(|(_, group)| group);
+            if viewer.frozen {
+                continue;
+            }
+            let mut groups: Vec<BundleGroup> = own_copy.into_iter().collect();
+            if others_held(vitals.spawned, viewer.others_due_ms, now_ms) {
+                outgoing.extend(Self::remote_bundles(&mut viewer, groups)?);
                 continue;
             }
             let own = viewer.number;
-            let mut groups: Vec<BundleGroup> = Vec::new();
             for number in copies {
                 let (Some(&interest), Some(replica)) =
                     (viewer.slots.assigned().get(&number), replicas.get(&number))

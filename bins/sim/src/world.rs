@@ -114,6 +114,7 @@ mod hit_reaction;
 mod hit_shape;
 mod housing_states;
 mod influence;
+mod input_throttle;
 pub(crate) mod instances;
 mod invasions;
 mod invites;
@@ -485,13 +486,6 @@ fn from_milli(milli: u32) -> f32 {
 /// client before it has applied `LevelInfoChanged` (channel 0), so the client drops it as a
 /// bundle "for a previous ClientContext", never loads the level, and never moves to spawn.
 pub(crate) const OWN_CARD_DELAY_MS: u64 = 1_000;
-/// Time between two own states that clear the input throttle while the client has not reported
-/// it off (998 `00`). The bundles go unreliable: a lost clear left the client's input at the
-/// throttled 20 Hz for the rest of its stay, and its holds (heavy attacks) took 1.5 times as many
-/// records (heavy hold study 2026-11-29; Inferred: how often a clear was lost live). Retail
-/// cleared the throttle 40,583 ms into newchar-retail-2026-09-18 and the client answered 998
-/// `00`; Unknown: retail's own resend time.
-const THROTTLE_CLEAR_RESEND_MS: u64 = 1_000;
 /// The age of the last move of a player that enters this level from another ([`SimWorld::take`]):
 /// it arrives now.
 const ARRIVAL_MOVE_AGE_MS: u64 = 0;
@@ -558,8 +552,8 @@ const PHASING_BEFORE_HANDOFF_MS: u64 = 73;
 /// later moves miss the distance check too, and area tasks never see the player (live run of
 /// 2026-09-14). The honest case — one unlucky refused move — resynchronises on the next input.
 const REFUSED_RESYNC_MS: u64 = 1_000;
-/// How long the client camera still glides back after the inventory closes, while its inputs
-/// do not yet carry the body (retail 2026-09-18: 663 ms, 870114 to 870777).
+/// How long the client camera still glides back after the inventory closes, while its view is
+/// not yet the player's look (retail 2026-09-18: 663 ms, 870114 to 870777).
 const LOADOUT_CAMERA_SETTLE_MS: u64 = 700;
 
 /// How a body the server puts somewhere lands there.
@@ -999,14 +993,9 @@ struct Player {
     slayer: slayer::SlayerTrack,
     /// Which other players it got in which bundle step ([`replica::RemotePlan`]).
     remote_plan: replica::RemotePlan,
-    /// The client reported the input throttle that the spawn state sets off (998 `00`) after
-    /// an own state cleared it.
-    throttle_cleared: bool,
-    /// When the last own state that cleared the input throttle went out.
-    throttle_clear_sent_ms: Option<u64>,
-    /// The client reported throttle on (998 `01`). The next plain state does not clear the
-    /// bit; the state after that does. Retail clears only after the client has applied it.
-    defer_throttle_clear: bool,
+    /// Its input throttle bit: what its own states sent and its client reported
+    /// ([`input_throttle`]).
+    throttle: input_throttle::OwnThrottle,
     /// The client still auto-pins a new quest (2709). A mask of all zeros turns it off.
     auto_pin: bool,
     /// The chat mute and the jail that staff put on its account ([`staff`]).
@@ -1027,6 +1016,9 @@ struct Player {
     ffa: faction::FfaWatch,
     /// The own places its client has ([`own_group`]).
     own_places: OwnPlaces,
+    /// The own state of the tick at this sim time (ms), which the half tick sends again
+    /// unchanged ([`SimWorld::states_now`]).
+    own_copy: Option<(u64, BundleGroup)>,
     /// The ground and water under its body after its newest moves ([`SimWorld::footing_of`]).
     footing: Footing,
     /// The footing its client has: the spawn state's, then what the own states carried.
@@ -1045,8 +1037,9 @@ struct Player {
     /// body estimate can be under the terrain within the ground tolerance, and a move-back there
     /// put the player under the world (live 2026-09-18: 12 move-backs to 1.8 m under the beach).
     last_grounded: Option<Position>,
-    /// Until this server time the client camera does not carry the body: the inventory camera
-    /// is open, or still gliding back. Its inputs move nothing (retail held the player still).
+    /// Until this server time the client camera is the inventory's: open, or still gliding
+    /// back. Its records still move the body by their keys; its view, facing and camera point
+    /// are not the player's.
     camera_held_until_ms: Option<u64>,
     /// Its inventory is open (`lookingThroughLoadout` of its 3935 state), as its client said in
     /// its newest 3970.
@@ -1476,6 +1469,8 @@ pub struct SimWorld {
     puzzle_runs: HashMap<(u64, &'static str), puzzles::PuzzleRun>,
     /// The time of the last tick, for the quest runs that a save takes between ticks.
     last_now_ms: u64,
+    /// The input throttle window of this sim's players ([`input_throttle`]).
+    throttle_window: input_throttle::ThrottleWindow,
     /// The players' hits on each mob that credit them for its kill.
     kill_credits: kill_rewards::KillCredits,
     /// The scripts of the level and their runs.
@@ -1762,6 +1757,7 @@ impl SimWorld {
             quests: HashMap::new(),
             puzzle_runs: HashMap::new(),
             last_now_ms: 0,
+            throttle_window: input_throttle::ThrottleWindow::default(),
             kill_credits: kill_rewards::KillCredits::default(),
             scripts: scripts::Scripts::default(),
             events: events::Events::default(),
@@ -2731,10 +2727,14 @@ impl SimWorld {
             // One line per record: the layers the runner plays, the actions it runs (an ability
             // step marked: an action with no layer, such as the void blade's `Blade_Active`, shows
             // only here) and weapon state, so a live try's log sets them against the client's
-            // own plays.
+            // own plays, with the camera's turn from the body that the runner's character-relative
+            // tests read and the facing entry it gave the body (its action's place and install
+            // clock, the activity's place, the turn rate and the aim).
             tracing::debug!(
                 player = player.number,
                 counter,
+                body_turn_deg,
+                facing = ?player.tracked.action_facing(),
                 weapon_item = player
                     .gear
                     .as_ref()
@@ -2793,6 +2793,10 @@ impl SimWorld {
                 .find_map(|play| nw_sim_core::TraversalClip::of(&play.fragment))
                 .unwrap_or_default();
             player.tracked.set_traversal(traversal, clip);
+            // A side sprint turned back slides by the turn clip's root, as the client's does.
+            player
+                .tracked
+                .set_sprint_180_root(self.cage_runner.sprint_180_root());
             // The running fragments' `ForceStrafeNav`, `ForceWalk` and ability aim view hold the
             // body in the strafe, with no sprint, as the client's own ([`abilities::AbilityRun`]).
             // An ability's aim view holds the strafe as `ForceStrafeNav` does: the game's
@@ -2809,30 +2813,33 @@ impl SimWorld {
             player.tracked.set_force_walk(force_walk);
             input_part(InputPart::MoveChecks, checks_started);
             let body_started = Instant::now();
-            let stepped = (!held).then(|| {
-                crate::tail_trace::input_record();
-                player
-                    .tracked
-                    .record(input, &ground, self.settings.ocean_level_m)
-            });
+            // Every record moves the body, the inventory open or not. Observed (local live
+            // 2026-12-10 15:26:29.159 to 15:26:31.199 UTC, client trace counters 15057 to
+            // 15117): with the inventory open the client kept its forward key, played `Sprint`
+            // and moved; ours stepped no record for 2.05 s and pulled the client back to its
+            // place about every 0.27 s.
+            crate::tail_trace::input_record();
+            let tracked = player
+                .tracked
+                .record(input, &ground, self.settings.ocean_level_m);
             input_part(InputPart::MoveBody, body_started);
-            let Some(tracked) = stepped else {
-                // The inventory camera swings round to the front of the body: its view is not
-                // the player's look. Its look in the next own state turned the player at once,
-                // and the client closed the inventory or the loot 40 to 60 ms after it opened
-                // (run 17). Retail's first own states after an open kept the rotation; it turned
-                // only from 200 ms on, in small steps (newchar 2026-09-18, the open at
-                // 1792695864606: `rotation` 46e4, 46de, 46d5, ... 4603 over 450 ms).
-                continue;
-            };
-            player.view = seen.view;
-            player.facing = player.facing.after(
-                input.character.intent,
-                input.character.yaw,
-                seen.view.map(|view| view.yaw),
-                player.tracked.attack_yaw(),
-            );
-            player.camera = seen.camera;
+            // The inventory camera swings round to the front of the body: its view is not the
+            // player's look. Its look in the next own state turned the player at once, and the
+            // client closed the inventory or the loot 40 to 60 ms after it opened (run 17).
+            // Retail's first own states after an open kept the rotation; it turned only from
+            // 200 ms on, in small steps (newchar 2026-09-18, the open at 1792695864606:
+            // `rotation` 46e4, 46de, 46d5, ... 4603 over 450 ms). The hold keeps the view, the
+            // facing and the camera.
+            if !held {
+                player.view = seen.view;
+                player.facing = player.facing.after(
+                    input.character.intent,
+                    input.character.yaw,
+                    seen.view.map(|view| view.yaw),
+                    player.tracked.attack_yaw(),
+                );
+                player.camera = seen.camera;
+            }
             if let Some(aim) = record.row_3_position {
                 let at = Position {
                     x: aim.x,
@@ -2915,7 +2922,8 @@ impl SimWorld {
                 now_ms,
             );
         }
-        if held && read_any {
+        // The inventory camera's point-only records move no body; a record with keys moved it.
+        if held && read_any && next.is_none() {
             return Some((Ok(GroundCheck::Checked), server_at));
         }
         let next = next?;
@@ -5058,14 +5066,8 @@ impl SimWorld {
                 return Ok(());
             }
             ClientFacetMsg::SetInputsThrottled { throttled, .. } => {
-                if let Some(mut player) = self.world.get_mut::<Player>(entity)
-                    && !player.throttle_cleared
-                {
-                    if *throttled {
-                        player.defer_throttle_clear = true;
-                    } else {
-                        player.throttle_cleared = player.throttle_clear_sent_ms.is_some();
-                    }
+                if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+                    player.throttle.reported(*throttled);
                 }
                 return Ok(());
             }
@@ -5801,6 +5803,7 @@ impl SimWorld {
             grid.insert(*number, *position);
         }
         let cards_seconds = started.elapsed().as_secs_f64();
+        let input_throttled = self.throttle_window.throttled(now_ms);
         let near = Neighbourhood {
             grid: &grid,
             positions: everyone.iter().copied().collect(),
@@ -5831,6 +5834,7 @@ impl SimWorld {
             world_id: self.settings.world_id,
             now_ms,
             server_time,
+            input_throttled,
         };
         let mut query = self.world.query::<(&mut Player, &Body, &Vitals)>();
         let mut players: Vec<(Mut<Player>, &Body, &Vitals)> =
@@ -5989,9 +5993,7 @@ impl SimWorld {
                     view_sent: None,
                     slayer: slayer::SlayerTrack::default(),
                     remote_plan: replica::RemotePlan::default(),
-                    throttle_cleared: false,
-                    throttle_clear_sent_ms: None,
-                    defer_throttle_clear: false,
+                    throttle: input_throttle::OwnThrottle::default(),
                     auto_pin: arrival.auto_pin,
                     holds: arrival.holds,
                     pvp_flagged: arrival.pvp_flagged,
@@ -6004,6 +6006,7 @@ impl SimWorld {
                     ),
                     ffa: faction::FfaWatch::default(),
                     own_places: OwnPlaces::default(),
+                    own_copy: None,
                     footing: Footing::SPAWN,
                     footing_sent: Footing::SPAWN,
                     teleport_step: None,
@@ -6530,6 +6533,8 @@ struct Neighbourhood<'a> {
     world_id: Uuid,
     now_ms: u64,
     server_time: u64,
+    /// The sim's input throttle window is open this tick ([`input_throttle::ThrottleWindow`]).
+    input_throttled: bool,
 }
 
 impl Neighbourhood<'_> {
@@ -6995,7 +7000,6 @@ impl Neighbourhood<'_> {
                 // (`scripts/patch-client.py`, own-movement correction): every correction pulled the
                 // client and moved the camera the estimate follows (run 21).
                 let plain_tick = own_card != OwnCard::Spawn && teleport.is_none();
-                let hold_throttle = std::mem::take(&mut player.defer_throttle_clear);
                 let slayer = player.slayer.take_due();
                 if slayer.state.is_some() || slayer.slots.is_some() {
                     tracing::debug!(
@@ -7009,12 +7013,11 @@ impl Neighbourhood<'_> {
                 let tick = OwnTick {
                     clock,
                     with_position: player.refused_since_ms.is_none() || player.push.is_some(),
-                    clear_throttle: plain_tick
-                        && !player.throttle_cleared
-                        && !hold_throttle
-                        && player.throttle_clear_sent_ms.is_none_or(|sent_ms| {
-                            self.now_ms.saturating_sub(sent_ms) >= THROTTLE_CLEAR_RESEND_MS
-                        }),
+                    data_bits: player.throttle.data_bits(
+                        plain_tick,
+                        self.input_throttled,
+                        self.now_ms,
+                    ),
                     slayer,
                     // Retail sent `rotation` and `lookDir` in most own states; the lock holds
                     // only while the client has a current look (lock-on note, section 15.2).
@@ -7029,9 +7032,7 @@ impl Neighbourhood<'_> {
                 if tick.view.is_some() {
                     player.view_sent = tick.view;
                 }
-                if tick.clear_throttle {
-                    player.throttle_clear_sent_ms = Some(self.now_ms);
-                }
+                let plain_step = own_card == OwnCard::Without && teleport.is_none();
                 if let Some(mut group) = own_group(
                     own,
                     states,
@@ -7044,6 +7045,13 @@ impl Neighbourhood<'_> {
                     if plain_tick {
                         player.footing_sent = player.footing;
                     }
+                    player.own_copy = group.members.last().filter(|_| plain_step).map(|alc| {
+                        let copy = BundleGroup {
+                            interest: group.interest,
+                            members: vec![alc.clone()],
+                        };
+                        (self.now_ms, copy)
+                    });
                     for member in point_members.into_iter().flatten() {
                         put_member(&mut group.members, member);
                     }
@@ -12214,22 +12222,33 @@ mod tests {
     /// Retail sent another player's states on a 16 ms beat, a new one per 30 Hz tick and each
     /// again 16 ms later whether or not its player sent new input (2026-11-18 timing study,
     /// 2026-12-07 capture read). Ours made a new state at the half tick when new input came, and
-    /// sent nothing for a player without new input.
+    /// sent nothing for a player without new input. The player's own state goes again too, the
+    /// same bytes (10 retail ledgers, fix plan 2026-12-10 step 1).
     #[test]
     fn the_half_tick_sends_the_ticks_player_state_again_and_makes_no_new_one() {
         const COUNTER: u16 = 40;
         const HALF_TICK_MS: u64 = 16;
         let mut world = two_players();
-        tick(&mut world, NOW + 33);
+        let first = tick(&mut world, NOW + 33);
         input_between_ticks(&mut world, COUNTER, NOW + 40);
         let half = world.states_now(NOW + 49).expect("states");
         let [_, low] = own_state_counter(COUNTER).to_be_bytes();
         let before_input = remote_ids(&world, &half, &connection(2));
         assert_eq!(before_input.len(), 1, "the copy of the tick's state");
         assert_ne!(before_input, vec![low], "no new state at the half tick");
-        assert!(
-            states_of(&world, &half, &connection(1), 1).is_empty(),
-            "no own state at the half tick"
+        let own_alc = |states: Vec<MemberState>| -> Vec<Vec<(usize, Vec<u8>)>> {
+            states
+                .iter()
+                .filter(|state| matches!(state, MemberState::Alc(_)))
+                .map(|state| alc_children(std::slice::from_ref(state)))
+                .collect()
+        };
+        let tick_own = own_alc(states_of(&world, &first.messages, &connection(1), 1));
+        assert_eq!(tick_own.len(), 1, "one own state at the tick");
+        assert_eq!(
+            own_alc(states_of(&world, &half, &connection(1), 1)),
+            tick_own,
+            "the own state of the tick again, the same children and bytes"
         );
         let next = tick(&mut world, NOW + 66);
         let own: Vec<u8> = alc_children(&states_of(&world, &next.messages, &connection(1), 1))
@@ -12393,7 +12412,8 @@ mod tests {
         }
     }
 
-    /// A mob with no timeline has no state to copy: the half tick does no mob work for it.
+    /// A mob with no timeline has no state to copy: the half tick does no mob work for it. The
+    /// players' copies go out, each to its own player too (retail owner stream, 2026-12-10).
     #[test]
     fn at_the_half_tick_a_mob_without_a_timeline_sends_nothing() {
         const MOB_X: f32 = CELL_M / 2.0;
@@ -12413,10 +12433,12 @@ mod tests {
         );
         input_between_ticks(&mut world, COUNTER, INPUT_AT);
         let half = world.states_now(INPUT_AT).expect("states");
-        let seen = entities_in_groups(&world, &half, &b);
-        assert!(
-            !seen.is_empty() && seen.iter().all(|number| *number == 1),
-            "the player's state copy alone: {seen:?}"
+        let mut seen = entities_in_groups(&world, &half, &b);
+        seen.sort_unstable();
+        assert_eq!(
+            seen,
+            [1, 2],
+            "the two players' state copies alone (its own copy too)"
         );
         assert!(
             !entities_in_groups(&world, &half, &connection(1)).contains(&mob),
@@ -12684,7 +12706,7 @@ mod tests {
             !clears(&mut world, first_ms + TICK_MS),
             "not again within the resend time"
         );
-        let again_ms = first_ms + THROTTLE_CLEAR_RESEND_MS;
+        let again_ms = first_ms + input_throttle::THROTTLE_RESEND_MS;
         assert!(
             clears(&mut world, again_ms),
             "again: the client said nothing"
@@ -12697,8 +12719,66 @@ mod tests {
             .facet_message(&a, reported_off, again_ms)
             .expect("998 00");
         assert!(
-            !clears(&mut world, again_ms + THROTTLE_CLEAR_RESEND_MS),
+            !clears(&mut world, again_ms + input_throttle::THROTTLE_RESEND_MS),
             "the client reported it off"
+        );
+    }
+
+    /// Fix plan 2026-12-10 step 14: a late tick throttles the players' input for a 5 s window
+    /// (retail spans of 5 s; our own trigger, [`input_throttle`]), and the window's end clears
+    /// it again.
+    #[test]
+    fn a_late_tick_sets_the_throttle_bit_and_the_window_s_end_clears_it() {
+        const DATA_BITS_CHILD: usize = 41;
+        const TICK_MS: u64 = 33;
+        const ONE_LATE_TICK: u64 = 1;
+        let mut world = world();
+        join(&mut world, 1, 0.0);
+        let a = connection(1);
+        let card_ms = NOW + OWN_CARD_DELAY_MS;
+        tick(&mut world, card_ms);
+        let report = |world: &mut SimWorld, throttled: bool, at_ms: u64| {
+            let message = ClientFacetMsg::SetInputsThrottled {
+                header: nw_messages::FacetHeader::of(nw_messages::facet::component::PLAYER, 1),
+                throttled,
+            };
+            world.facet_message(&a, message, at_ms).expect("998");
+        };
+        let bits = |world: &mut SimWorld, at_ms: u64| -> Vec<Vec<u8>> {
+            let out = tick(world, at_ms);
+            alc_children(&states_of(world, &out.messages, &a, 1))
+                .into_iter()
+                .filter(|(child, _)| *child == DATA_BITS_CHILD)
+                .map(|(_, bytes)| bytes)
+                .collect()
+        };
+        let first_ms = card_ms + TICK_MS;
+        assert_eq!(
+            bits(&mut world, first_ms),
+            [vec![nw_messages::DATA_BITS_ACTIVE]]
+        );
+        report(&mut world, false, first_ms);
+        let late_ms = first_ms + TICK_MS;
+        world.note_late_ticks(ONE_LATE_TICK, late_ms);
+        assert_eq!(
+            bits(&mut world, late_ms),
+            [vec![nw_messages::DATA_BITS_THROTTLED]],
+            "the late tick sets it"
+        );
+        report(&mut world, true, late_ms);
+        assert!(
+            bits(&mut world, late_ms + TICK_MS).is_empty(),
+            "the client applies it"
+        );
+        assert!(
+            bits(&mut world, late_ms + 2 * TICK_MS).is_empty(),
+            "applied"
+        );
+        let end_ms = late_ms + input_throttle::THROTTLE_WINDOW_MS;
+        assert_eq!(
+            bits(&mut world, end_ms),
+            [vec![nw_messages::DATA_BITS_ACTIVE]],
+            "a quiet window's end clears it"
         );
     }
 
@@ -16321,6 +16401,160 @@ mod tests {
         );
     }
 
+    /// Local live 2026-12-10 15:26:29 to 15:26:31 UTC: with the inventory open the client kept
+    /// its forward key and ran; ours stepped no record for 2.05 s and pulled it back. Every
+    /// record moves the body by its keys; the hold keeps only the view.
+    #[test]
+    fn a_player_with_the_inventory_open_still_moves_by_its_keys() {
+        const EAST: LookDir = LookDir {
+            yaw: -std::f32::consts::FRAC_PI_2,
+            pitch: 0.2,
+        };
+        const RECORDS: u16 = 30;
+        /// The least distance the keys carry the body in the records, m.
+        const LEAST_RUN_M: f32 = 1.0;
+        let mut world = world_of("sim-a", settings(MANY, MAX_PLAYERS));
+        let a = connection(1);
+        join(&mut world, 1, CELL_M / 2.0);
+        let entity = world.by_connection[&a];
+        let start = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        let opened = NOW + ONE_SECOND_MS;
+        world
+            .facet_message(
+                &a,
+                ClientFacetMsg::LookingThroughLoadout {
+                    header: nw_messages::FacetHeader::of(nw_messages::facet::component::PLAYER, 1),
+                    looking: true,
+                },
+                opened,
+            )
+            .expect("opened");
+        let mut client = nw_sim_core::Character::new(start);
+        let mut last = start;
+        for counter in 1..=RECORDS {
+            client.step(
+                nw_sim_core::CharacterInput {
+                    intent: nw_sim_core::Intent::of_keys(true, false, false, false),
+                    yaw: EAST.yaw,
+                    dt_s: f32::from(attack::INPUT_RECORD_MS) / 1_000.0,
+                },
+                &NoGround,
+                OCEAN_LEVEL_M,
+            );
+            let before = if counter == 1 { standing() } else { running() };
+            let record = camera_record(
+                counter,
+                client.position(),
+                EAST,
+                client.velocity(),
+                &running(),
+                &before,
+            );
+            let arrived = opened + u64::from(counter) * u64::from(attack::INPUT_RECORD_MS);
+            let (result, body) = world
+                .move_from_input(&a, &[record], arrived)
+                .expect("a new record");
+            assert!(result.is_ok(), "record {counter}: {result:?}");
+            last = body;
+        }
+        assert!(
+            last.x > start.x + LEAST_RUN_M,
+            "it ran east with the inventory open: {last:?}"
+        );
+    }
+
+    /// Fix plan 2026-12-11 (lead probe): in the 700 ms the closed inventory's camera glides back
+    /// ([`LOADOUT_CAMERA_SETTLE_MS`]) ours stood for 21 records and then ran, 21 records behind
+    /// the client. The hold kept the whole input from the body, not only the view. Each record of
+    /// the glide moves the body with the client's, for the keys and for a pad's stick, within
+    /// the retail correction threshold.
+    #[test]
+    fn a_player_whose_inventory_just_closed_moves_with_its_client() {
+        const EAST: LookDir = LookDir {
+            yaw: -std::f32::consts::FRAC_PI_2,
+            pitch: 0.2,
+        };
+        const RECORDS: u16 = 30;
+        let limit_m = nw_messages::correction::CorrectionLimits::RETAIL.threshold_m;
+        let keyboard = (
+            nw_sim_core::Intent::of_keys(true, false, false, false),
+            EAST.yaw,
+            running(),
+            standing(),
+        );
+        let (stick, stick_yaw) = nw_sim_core::Intent::default()
+            .with_stick(Some(STICK_FORWARD))
+            .toward_stick(EAST.yaw);
+        let pad = (
+            stick,
+            stick_yaw,
+            pad_running(),
+            ClientControls::new(InputDevice::Pad),
+        );
+        for (device, (intent, yaw, moving, at_rest)) in [("keyboard", keyboard), ("pad", pad)] {
+            let mut world = world_of("sim-a", settings(MANY, MAX_PLAYERS));
+            let a = connection(1);
+            join(&mut world, 1, CELL_M / 2.0);
+            let entity = world.by_connection[&a];
+            let start = world
+                .world
+                .get::<Body>(entity)
+                .expect("body")
+                .motion
+                .position();
+            let loadout = |looking| ClientFacetMsg::LookingThroughLoadout {
+                header: nw_messages::FacetHeader::of(nw_messages::facet::component::PLAYER, 1),
+                looking,
+            };
+            let closed = NOW + ONE_SECOND_MS;
+            for (looking, at_ms) in [(true, NOW), (false, closed)] {
+                world
+                    .facet_message(&a, loadout(looking), at_ms)
+                    .expect("loadout");
+            }
+            let mut client = nw_sim_core::Character::new(start);
+            for counter in 1..=RECORDS {
+                client.step(
+                    nw_sim_core::CharacterInput {
+                        intent,
+                        yaw,
+                        dt_s: f32::from(attack::INPUT_RECORD_MS) / 1_000.0,
+                    },
+                    &NoGround,
+                    OCEAN_LEVEL_M,
+                );
+                let before = if counter == 1 { &at_rest } else { &moving };
+                let record = camera_record(
+                    counter,
+                    client.position(),
+                    EAST,
+                    client.velocity(),
+                    &moving,
+                    before,
+                );
+                let arrived = closed + u64::from(counter) * u64::from(attack::INPUT_RECORD_MS);
+                let (result, body) = world
+                    .move_from_input(&a, &[record], arrived)
+                    .expect("a new record");
+                assert!(result.is_ok(), "{device} record {counter}: {result:?}");
+                let gap_m = body.horizontal_distance(client.position());
+                assert!(
+                    gap_m <= limit_m,
+                    "{device} record {counter}: {gap_m} m from the client, {body:?}"
+                );
+            }
+            assert!(
+                client.position().x > start.x,
+                "{device}: the client ran east"
+            );
+        }
+    }
+
     #[test]
     fn the_inventory_camera_moves_no_body_until_it_glided_back() {
         let mut world = world();
@@ -17163,5 +17397,140 @@ mod tests {
         assert_eq!(world.set_table(&wrong), Err(TableError::WrongSize));
         join(&mut world, 1, BORDER_X + 50.0);
         assert!(tick(&mut world, NOW).handoffs.is_empty());
+    }
+
+    /// The turns a record, degrees (positive to the left), of a back roll's path through the sim's
+    /// own input path with the installed tables, from the record a side input starts. The run of
+    /// the VM test 2026-12-10 (player 3000, records 1897 to 1921), Observed: a run to the left,
+    /// the dodge with no forward or back input (a back roll, `BackNav`) and the roll's last
+    /// stamina, then 5 records later the right input alone. Keys: the left key, then the left and
+    /// the right key, then the right key. Pad: the stick to the left, then at rest, then to the
+    /// right.
+    #[cfg(feature = "local-data")]
+    fn back_roll_turns_by_a_side_input(device: nw_messages::client_keys::InputDevice) -> Vec<f32> {
+        use nw_messages::alc::LookDir;
+        use nw_messages::client_keys::{ClientControls, ClientKey, InputDevice};
+        /// The live camera yaw (record 1915).
+        const VIEW: LookDir = LookDir {
+            yaw: 1.289,
+            pitch: 0.0,
+        };
+        const JOIN_X: f32 = 5.0;
+        const LIVE_SETTINGS: u32 = 38_857;
+        const LEFT_UNTIL: u16 = 5;
+        const DODGE: u16 = 6;
+        const BOTH_UNTIL: u16 = 10;
+        const LAST: u16 = 16;
+        const STICK_LEFT: [f32; 2] = [-1.0, 0.0];
+        const STICK_AT_REST: [f32; 2] = [0.0, 0.0];
+        const STICK_RIGHT: [f32; 2] = [1.0, 0.0];
+        let mut world = runner_world();
+        join(&mut world, 1, JOIN_X);
+        let entity = world.by_connection[&connection(1)];
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.gear = gear::tests::starter_gear();
+            player.slayer.set_settings(LIVE_SETTINGS);
+        }
+        tick(&mut world, NOW);
+        let mut before = ClientControls::new(device);
+        let mut last = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        let mut ways = Vec::new();
+        for counter in 1..=LAST {
+            let (keys, stick): (&[ClientKey], [f32; 2]) = match (device, counter) {
+                (InputDevice::Keys, _) if counter <= LEFT_UNTIL => {
+                    (&[ClientKey::Left], STICK_AT_REST)
+                }
+                (InputDevice::Keys, DODGE) => (
+                    &[ClientKey::Left, ClientKey::Right, ClientKey::Dodge],
+                    STICK_AT_REST,
+                ),
+                (InputDevice::Keys, _) if counter <= BOTH_UNTIL => {
+                    (&[ClientKey::Left, ClientKey::Right], STICK_AT_REST)
+                }
+                (InputDevice::Keys, _) => (&[ClientKey::Right], STICK_AT_REST),
+                (_, _) if counter <= LEFT_UNTIL => (&[], STICK_LEFT),
+                (_, DODGE) => (&[ClientKey::Dodge], STICK_AT_REST),
+                (_, _) if counter <= BOTH_UNTIL => (&[], STICK_AT_REST),
+                (_, _) => (&[], STICK_RIGHT),
+            };
+            let controls = ClientControls::new(device)
+                .with_keys(keys)
+                .with_stick(stick);
+            let record = camera_record(counter, last, VIEW, [0.0; 2], &controls, &before);
+            before = controls;
+            let at = NOW + u64::from(counter) * u64::from(attack::INPUT_RECORD_MS);
+            let _ = world.move_from_input(&connection(1), &[record], at);
+            if counter == DODGE {
+                world
+                    .world
+                    .get_mut::<Player>(entity)
+                    .expect("player")
+                    .stamina = stamina::Stamina::restored(0.0);
+            }
+            let now = world
+                .world
+                .get::<Body>(entity)
+                .expect("body")
+                .motion
+                .position();
+            if counter >= BOTH_UNTIL {
+                ways.push((now.y - last.y).atan2(now.x - last.x).to_degrees());
+            }
+            last = now;
+        }
+        ways.windows(2).map(|pair| pair[1] - pair[0]).collect()
+    }
+
+    /// The keyboard back roll of [`back_roll_turns_by_a_side_input`] turns as the client did.
+    /// Observed (client trace, the same records): the body turned 4.4, 4.1, 3.6, 3.3 and 3.0
+    /// degrees a record to the left (the `BackNav` case of the `Dodge` facing activity, rate 0.1,
+    /// toward 45 degrees left of the camera); the roll's path turns with the body.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_keyboard_back_roll_turned_by_a_side_key_turns_left_as_the_client_did() {
+        const CLIENT_TURN_DEG: [f32; 5] = [4.4, 4.1, 3.6, 3.3, 3.0];
+        const TURN_TOLERANCE_DEG: f32 = 0.5;
+        let turns = back_roll_turns_by_a_side_input(nw_messages::client_keys::InputDevice::Keys);
+        for (record, (turn, client)) in turns.iter().zip(CLIENT_TURN_DEG).enumerate() {
+            assert!(
+                (turn - client).abs() <= TURN_TOLERANCE_DEG,
+                "record {record} after the side key: turned {turn:.2} deg, the client {client}: {turns:?}"
+            );
+        }
+    }
+
+    /// The pad back roll of [`back_roll_turns_by_a_side_input`] turns to the left at the `Dodge`
+    /// facing activity's rate 0.1 (each turn 0.9 of the turn before), as the keyboard roll. No
+    /// client trace of a pad roll exists; the rate is the table's.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_pad_back_roll_turned_by_the_stick_turns_left_at_the_facing_rate() {
+        const POST_DODGE_RATE: f32 = 0.1;
+        const RATIO_TOLERANCE: f32 = 0.02;
+        // The stick's first right record does not turn the path yet (the probe of 2026-12-11);
+        // whether retail does the same is Unknown, so the turns count from the first one.
+        let turns: Vec<f32> =
+            back_roll_turns_by_a_side_input(nw_messages::client_keys::InputDevice::Pad)
+                .into_iter()
+                .skip_while(|turn| *turn == 0.0)
+                .collect();
+        assert!(!turns.is_empty(), "the pad roll turns");
+        assert!(
+            turns.iter().all(|turn| *turn > 0.0),
+            "every turn to the left: {turns:?}"
+        );
+        for pair in turns.windows(2) {
+            let ratio = pair[1] / pair[0];
+            assert!(
+                (ratio - (1.0 - POST_DODGE_RATE)).abs() <= RATIO_TOLERANCE,
+                "each turn 0.9 of the turn before: {turns:?}"
+            );
+        }
     }
 }

@@ -331,7 +331,7 @@ pub(super) fn step(
         slot_id.saturating_sub(slot::MAIN_HAND_OPTION_1).min(2) as u8
     });
     let stats = holder.stats();
-    let (plays, markers) = {
+    let (plays, markers, body_motion) = {
         let engine = CageEngine {
             world: HolderWorld::of(&holder),
             run: &player.abilities,
@@ -364,9 +364,12 @@ pub(super) fn step(
         parts.input(InputPart::ActionRunner);
         let markers =
             MoveMarkers::read(|marker| runner.marker(player.slayer.cage_state(), &frame, marker));
+        // The body turns by the running actions' facing entries and rolls by their clip motion.
+        let body_motion = runner.body_motion(player.slayer.cage_state(), &frame);
         parts.input(InputPart::ActionMarkers);
-        (plays, markers)
+        (plays, markers, body_motion)
     };
+    player.tracked.set_action_motion(body_motion);
     let hand_move = player
         .slayer
         .take_cage_hand_change()

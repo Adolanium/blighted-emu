@@ -98,6 +98,18 @@ pub struct LoopTally {
     pub calls: [u32; LoopPart::ALL.len()],
 }
 
+impl LoopTally {
+    /// The part with the most busy time and that time, us; `None` when no part was busy.
+    #[must_use]
+    pub fn busiest(&self) -> Option<(LoopPart, u64)> {
+        LoopPart::ALL
+            .into_iter()
+            .zip(self.busy_us)
+            .filter(|(_, busy_us)| *busy_us > 0)
+            .max_by_key(|(_, busy_us)| *busy_us)
+    }
+}
+
 /// The counters of the loop thread's parts, made once on the loop thread.
 pub struct LoopClock {
     busy: [Counter; LoopPart::ALL.len()],
@@ -187,6 +199,16 @@ pub fn schedstat(text: &str) -> Option<Sched> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_busiest_part_is_the_one_with_the_most_busy_time() {
+        const SLOW_US: u64 = 90_000;
+        let mut tally = LoopTally::default();
+        assert_eq!(tally.busiest(), None, "no part was busy");
+        tally.busy_us[LoopPart::Inputs.index()] = 1_000;
+        tally.busy_us[LoopPart::Saves.index()] = SLOW_US;
+        assert_eq!(tally.busiest(), Some((LoopPart::Saves, SLOW_US)));
+    }
 
     #[test]
     fn a_schedstat_line_gives_its_cpu_and_wait() {

@@ -504,6 +504,8 @@ struct Loop {
     pending_outputs: BTreeMap<BusId, Vec<GatewayOutput>>,
     /// The half tick ([`TickClock::half_deadline_us`]) whose state copies went last.
     half_tick_sent_us: Option<u64>,
+    /// The wall time of the last world tick's work, us: a late tick's warn line names it.
+    last_tick_us: u64,
     /// Inputs to send on, per sim, in order.
     pending_forwards: BTreeMap<BusId, Vec<SimInput>>,
     /// Connections with a direct input since they came here.
@@ -615,6 +617,7 @@ pub async fn serve(
         sims: Publisher::start(bus.clone(), SIM_QUEUE),
         pending_outputs: BTreeMap::new(),
         half_tick_sent_us: None,
+        last_tick_us: 0,
         pending_forwards: BTreeMap::new(),
         direct: HashSet::new(),
         ghosts: Publisher::start(bus.clone(), SIM_QUEUE),
@@ -1850,12 +1853,26 @@ impl Loop {
             return;
         }
         let missed = due.count - 1;
+        let since_tick = times.take_since_tick();
         if missed > 0 {
             metrics::counter!(METRIC_LATE_TICKS).increment(missed);
-            tracing::warn!(missed, "ticks ran late");
+            // The loop part that took the time since the last tick, with no late tick trace
+            // on. Local live 2026-12-10 15:25:49 UTC: sim-3 stopped three times for 70 to
+            // 100 ms and no line named the part (fix plan step 13).
+            let busiest = since_tick.busiest();
+            tracing::warn!(
+                missed,
+                late_us = due.late_us,
+                busiest_part = busiest.map(|(part, _)| part.label()),
+                busiest_us = busiest.map(|(_, busy_us)| busy_us),
+                last_tick_us = self.last_tick_us,
+                "ticks ran late"
+            );
         }
-        let mark = tail.tick_start(now_ms, due.late_us, missed, times.take_since_tick());
+        let mark = tail.tick_start(now_ms, due.late_us, missed, since_tick);
+        let tick_started = Instant::now();
         let facts = times.time(LoopPart::Tick, || self.run_tick(now_ms, missed));
+        self.last_tick_us = u64::try_from(tick_started.elapsed().as_micros()).unwrap_or(u64::MAX);
         if let (Some(mark), Some(facts)) = (mark, facts) {
             tail.tick_end(mark, facts);
         }
@@ -1865,6 +1882,7 @@ impl Loop {
     /// trace needs of it, `None` when the tick failed.
     fn run_tick(&mut self, now_ms: u64, missed: u64) -> Option<TickFacts> {
         let started = Instant::now();
+        self.world.note_late_ticks(missed, now_ms);
         let output = match self.world.tick(now_ms, server_time()) {
             Ok(output) => output,
             Err(error) => {

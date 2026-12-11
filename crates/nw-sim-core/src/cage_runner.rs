@@ -57,6 +57,7 @@ use nw_formats::mannequin::{
     InputTest, ManaCompare, MoveClear, ReactionRow, RuleTransition, ScopeBehavior, SlotTest,
     StateCase, StatusTest, TagCase, TagChange, TagGroup, TimeTest, ValueCompare,
 };
+use nw_formats::mannequin_motion::{AnalogStick, AnimationMotion, BodyMotion};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::client_input::GAMEPAD_FLAG_BIT;
 
@@ -64,6 +65,7 @@ use crate::cage_body::{CAN_SPRINT_TEST, Damage, SpellSpawnState};
 use crate::cage_sources::{
     ACTIVE_MAIN_HAND, MAIN_HAND_OPTIONS, OFF_HAND, PAPERDOLL_SOURCE, slot_key,
 };
+use crate::character::{ActionMotion, BodyFacing, DrivenStep, FacingAim};
 
 /// The canonical paperdoll slot key for sheathe/active-weapon tracking: resolves
 /// `ACTIVE_MAIN_HAND_WEAPON` through the active weapon option (`SetActiveWeapon`) or the player's
@@ -149,15 +151,29 @@ const FALL_STATE: u8 = 12;
 /// it came from the jump state (`FUN_1423eff80` compares the state before with the jump state's
 /// member, script + 0xb90). Inferred: the script keeps the jump's sequence through that fall.
 const JUMP_FALL_HOLD_MS: u64 = 1_533;
-/// How many records after the first record of its instant clip a step with a buffered clip
-/// starts, when its input and condition hold in that record with no press kept from the buffer
-/// window (a held key). Inferred: the held key fired the buffered clip in its window, and the
-/// step starts at the buffered clip's exit, not in the instant clip's update. Observed (C text,
-/// findings `2026-12-07-runner-live-test.md`): the buffered clip's exit (`FUN_14257e550`) starts
-/// the transition when the clip ran to its end and still owns the request. A press kept from the
-/// window takes the step in the instant clip's first record: the musket's aimed shots keep
-/// retail's 1,734 ms gap (`a_musket_fires_one_aimed_shot_per_reload_however_fast_the_presses_come`
-/// of the sim). Observed (retail own ledgers, `seqmine-2026-11-17/attackseq3`, the key held):
+/// How many records after the first record of its instant clip a step with a buffered clip to a
+/// new action ([`TransitionTo::Action`]) starts, when its input and condition hold in that
+/// record: a held key, or a press kept from the buffer window. Inferred: the key fired the
+/// buffered clip in its window, and the step starts at the buffered clip's exit, not in the
+/// instant clip's update. Observed (C text, findings `2026-12-07-runner-live-test.md`): the
+/// buffered clip's exit (`FUN_14257e550`) starts the transition when the clip ran to its end
+/// (its end minus 1/30 s) and still owns the request.
+///
+/// A step with a buffered clip to a fragment of the running action ([`TransitionTo::Fragment`])
+/// starts in the first record of its instant clip, as a step with no buffered clip: the exit
+/// needs no new action. Observed (retail own rifle ledgers, findings 6.12 of
+/// `2026-12-03-cage-engine.md`): the musket's `Firearm_ReadyWeapon_UpperBody` goes on to
+/// `Firearm_Shoot_Primary_UpperBody` (buffered from 0, instant from 300 ms, a press needed:
+/// `Aim_Shoot`) 8 records after the record that started it, 267 ms, where a step to an action
+/// takes 2 records more. Inferred: the extra records of a step to an action are the new action's
+/// way through the action queue and its install (findings 6.2 and 6.4 of the same note;
+/// the runner test `a_marker_starts_its_action_one_record_after_a_transition_of_its_time`).
+///
+/// Observed (VM
+/// 2026-12-10, client trace against the runner, a press kept from the window): the hatchet's
+/// `Attack_Start_Charge_C2` came at client record 5951 and ours at 5948, C4 at 5975 and ours at
+/// 5972, the flail's C2 at 3073 and ours at 3071, when a kept press took the step in the instant
+/// clip's first record. Observed (retail own ledgers, `seqmine-2026-11-17/attackseq3`, the key held):
 /// the great sword's step from
 /// `Attack_Heavy_Charged` (700 ms) to `Attack_Start_Charge_C2` came 22 records after the heavy's
 /// start in 2,031 of 2,120; from `Attack_Heavy_Charged_C2` (500 ms) to `Attack_Start_Charge_C3`
@@ -204,6 +220,13 @@ const UPPER_BODY_ATTACK_ALIAS: &str = "UpperBodyAttack";
 /// The tag the attack actions set as they start and take off at their `CanTransition` marker
 /// or as they stop.
 const ATTACK_ACTION_TAG: &str = "AttackAction";
+/// The own tag of the `Offhand` scope (`<ScopeDefs><Offhand layer="8" Tags="Offhand"/>`): the
+/// scope adds it to its own entry lookup ([`CageRunner::sequence_tags`]).
+const OFF_HAND_SCOPE_TAG: &str = "Offhand";
+/// The off-hand stance tags (tag group `WeaponStance_OH`) for which `Player_Offhand.adb` holds
+/// `Offhand` entries (Observed, build 25810808: rows only for these four; none for
+/// `Unarmed_OH`).
+const OFF_HAND_ENTRY_TAGS: [&str; 4] = ["Shield_OH", "Torch_OH", "Melee_OH", "Ranged_OH"];
 /// The fragments whose sequences the client plays for an action's fragment, by the action's
 /// fragment. Observed: the jump actions (`playeractions_traversal.actionlist`) name `Jump` and
 /// `Jump_Diagonal`, and no game data file names `JumpV2` in place of them; yet the retail census
@@ -334,6 +357,15 @@ const US_PER_MS: u64 = 1_000;
 const US_PER_HALF_MS: u64 = US_PER_MS / 2;
 /// Microseconds in one second.
 const US_PER_S: f32 = 1_000_000.0;
+/// Microseconds in a millisecond, for a time in milliseconds with its fraction.
+const US_PER_MS_F32: f32 = 1_000.0;
+/// The smallest stick tilt that takes the place of the move keys in a facing entry
+/// (`DAT_147f41070`, Observed).
+const STICK_DEADZONE: f32 = 1e-7;
+/// The direction tag of a back roll (the dodge's `NavDirection` group).
+const BACK_NAV_TAG: &str = "BackNav";
+/// The fragment of a side sprint's turn the other way (`playeractions_sprint.actionlist`).
+const SPRINT_180_TURN_FRAGMENT: &str = "Sprint_LeftToRight_180";
 /// Milliseconds in one second.
 const MS_PER_S: f64 = 1_000.0;
 /// The most passes of the queue resolve in one record (Observed: the controller update's loop
@@ -873,6 +905,59 @@ pub struct RunnerState {
     handed_clips_us: Vec<(usize, u64)>,
     /// The jump a fall right after it shows ([`CageRunner::hold_jump_through_fall`]).
     jump_hold: JumpHold,
+    /// The tag changes that the exits of the actions an install stopped made in this record,
+    /// each with the action that installed ([`CageRunner::row_tags`]).
+    interrupted_exits: Vec<InterruptedExit>,
+    /// The tag changes that the reset activities of a reinstall in place made in this record,
+    /// each with the action reinstalled: they are part of its exits when an install stops it
+    /// in the record ([`CageRunner::reset_activities`]).
+    reset_exits: Vec<InterruptedExit>,
+}
+
+/// The tag changes that the exits of the actions an install stopped made: the installing
+/// action picks its row and sequence in the record of its install from the tag state before
+/// them ([`CageRunner::row_tags`]). Observed (sweep C text): the install's stop of an action
+/// that loses its scopes (`FUN_146daac60`, from `FUN_146daad40`) only puts the action on a list
+/// of the controller (`+0x110`); it sets no status and runs no exit activity, and the end
+/// (`FUN_140c99650`, status 4) is a separate step. Observed (VM test 2026-12-10, player 3001,
+/// records 1632, 1724, 2050, 2054, 2123, 2253, 2338 and 4169, patched client trace pid 3546659):
+/// the client's own fall after `Sprint`, `Sprint_Start` or a forward `Strafe` played the
+/// `ForwardNav` row (`Fall_ForwardNav` `1674`, `Fall_2H_Melee_ForwardNav` `4587`), also with a
+/// side key held, where ours played the plain row: `Sprint`'s non-strafe `ForwardNav` activity
+/// is `on_exit Unset`. Retail own ledgers: a `Fall_*_ForwardNav` came after `Sprint` or
+/// `Strafe` 2,430 times. Unknown: the reader of the controller's list, so when the client makes
+/// those exit changes; here they are in the tag state from the install on, so the record's
+/// conditions and the later records (the landing, the sprint) read them as before. The reset
+/// activities of a reinstall in place earlier in the record are exits of the stopped action
+/// too: the live grid reinstalls `Sprint` in each record (`Sprint -> *` `Always`).
+#[derive(Debug, Clone, Default, PartialEq)]
+struct InterruptedExit {
+    /// The action that installed (of a reset: the action reinstalled).
+    installer: usize,
+    /// The tags the exits took out.
+    removed: Vec<String>,
+    /// The tags the exits put in.
+    added: Vec<String>,
+}
+
+impl InterruptedExit {
+    /// The changes from the tag state `before` to `after`, with the action `installer`; `None`
+    /// when there are none.
+    fn of(installer: usize, before: &[String], after: &[String]) -> Option<Self> {
+        let missing = |from: &[String], tags: &[String]| -> Vec<String> {
+            from.iter()
+                .filter(|tag| !tags.iter().any(|own| own.eq_ignore_ascii_case(tag)))
+                .cloned()
+                .collect()
+        };
+        let removed = missing(before, after);
+        let added = missing(after, before);
+        (!removed.is_empty() || !added.is_empty()).then_some(Self {
+            installer,
+            removed,
+            added,
+        })
+    }
 }
 
 /// What a fall right after a jump shows on the full-body layer
@@ -1243,6 +1328,9 @@ pub struct CageRunner {
     cells: Vec<Option<usize>>,
     /// The place in `cage.virtual_inputs` of each virtual input, by its lowercase name.
     virtual_inputs: HashMap<String, usize>,
+    /// The place in `cage.fragment_roots` of each fragment root, by its lowercase fragment
+    /// name and its tags.
+    fragment_roots: HashMap<(String, Vec<String>), usize>,
 }
 
 impl CageRunner {
@@ -1321,6 +1409,17 @@ impl CageRunner {
             .enumerate()
             .map(|(index, (name, _))| (name.to_ascii_lowercase(), index))
             .collect();
+        let fragment_roots = cage
+            .fragment_roots
+            .iter()
+            .enumerate()
+            .map(|(index, root)| {
+                (
+                    (root.fragment.to_ascii_lowercase(), root.tags.clone()),
+                    index,
+                )
+            })
+            .collect();
         Self {
             cage,
             slayer,
@@ -1329,6 +1428,7 @@ impl CageRunner {
             alias_of,
             cells,
             virtual_inputs,
+            fragment_roots,
         }
     }
 
@@ -1508,6 +1608,211 @@ impl CageRunner {
         RunnerWorld::of(self, state, frame)
             .with_clips_now()
             .marker(marker)
+    }
+
+    /// What the running actions in `state` after the record `frame` give the body
+    /// ([`ActionMotion`]): the facing entry of the last started running action whose facing
+    /// activity holds ([`CageRunner::facing_of`]), and the clip motion in the record of the last
+    /// started one whose `AnimationDrivenMotion` holds and whose fragment entry has a root
+    /// ([`CageRunner::driven_step_of`]). Inferred: the client runs the `OnUpdate` of each
+    /// installed facing activity, in an order that cannot be read (the activities tick
+    /// `FUN_142a689f0`); the last started stands for it. The player lists hold one facing
+    /// activity in each branch of an action.
+    #[must_use]
+    pub fn body_motion(&self, state: &RunnerState, frame: &CageFrame<'_>) -> ActionMotion {
+        let latest_first = || (0..state.running.len()).rev();
+        ActionMotion {
+            facing: latest_first().find_map(|index| self.facing_of(state, frame, index)),
+            driven: latest_first().find_map(|index| self.driven_step_of(state, frame, index)),
+        }
+    }
+
+    /// The `AnimationDrivenMotion` entry of the running action named `action` (any case) after
+    /// the record `frame` ([`CageRunner::motion_entry`]): its multipliers, its kept velocity;
+    /// `None` when no such action runs or no such activity of it holds.
+    #[must_use]
+    pub fn driven_row(
+        &self,
+        state: &RunnerState,
+        frame: &CageFrame<'_>,
+        action: &str,
+    ) -> Option<AnimationMotion> {
+        let index = state
+            .running
+            .iter()
+            .position(|running| self.action(running.entry).name.eq_ignore_ascii_case(action))?;
+        self.motion_entry(state, frame, index, |entry| match entry {
+            BodyMotion::Driven(row) => Some(*row),
+            _ => None,
+        })
+        .map(|(_, row)| row)
+    }
+
+    /// The first body motion activity of running action `index` whose branches hold after the
+    /// record `frame`, and whose entry `pick` takes, with its place in the action: the entry is
+    /// its first `<Conditional>` that holds, else its `<Default>`
+    /// ([`nw_formats::mannequin::MotionActivity::case_in`]). The activities see the clips of
+    /// this record ([`RunnerWorld::with_clips_now`]).
+    fn motion_entry<T>(
+        &self,
+        state: &RunnerState,
+        frame: &CageFrame<'_>,
+        index: usize,
+        pick: impl Fn(&BodyMotion) -> Option<T>,
+    ) -> Option<(usize, T)> {
+        let world = RunnerWorld::of(self, state, frame)
+            .of_running(index)
+            .with_clips_now();
+        self.action(state.running[index].entry)
+            .motion_activities
+            .iter()
+            .enumerate()
+            .filter(|(_, activity)| activity.condition.holds_in(&world))
+            .find_map(|(at, activity)| Some((at, pick(activity.case_in(&world)?)?)))
+    }
+
+    /// The facing of running action `index` after the record `frame` ([`BodyFacing`]): its
+    /// `InputRelativeFacing` or `CameraRelativeFacing` entry. An `InputRelativeFacing` reads
+    /// its inputs now: each named input is 1 when it is on (a virtual input when its condition
+    /// holds), and the stick of `AnalogInputOverride="LeftAnalog"` takes their place when it is
+    /// tilted (`FUN_142b29fd0`, Observed). Not read: a mount's entry (`UseMountTurnRate`; the
+    /// mounted body turns by its mount, [`crate::character::MountPace`]), the closest target
+    /// (`UseClosestTarget`, which no player facing entry sets) and the right stick (the record
+    /// has none).
+    fn facing_of(
+        &self,
+        state: &RunnerState,
+        frame: &CageFrame<'_>,
+        index: usize,
+    ) -> Option<BodyFacing> {
+        let world = RunnerWorld::of(self, state, frame)
+            .of_running(index)
+            .with_clips_now();
+        let on = |input: &str| {
+            let held = !input.is_empty()
+                && self.virtual_input(input).map_or_else(
+                    || world.input(input),
+                    |condition| condition.holds_in(&world),
+                );
+            if held { 1.0 } else { 0.0 }
+        };
+        let running = &state.running[index];
+        let (at, (turn_rate, exponential, aim)) =
+            self.motion_entry(state, frame, index, |entry| match entry {
+                BodyMotion::InputFacing(facing) if facing.mount_turn_rate < 1 => {
+                    let keys = [
+                        on(&facing.inputs.right) - on(&facing.inputs.left),
+                        on(&facing.inputs.forward) - on(&facing.inputs.backward),
+                    ];
+                    let stick = frame
+                        .stick
+                        .filter(|_| facing.stick == AnalogStick::Left)
+                        .filter(|stick| stick.iter().any(|axis| axis.abs() > STICK_DEADZONE));
+                    let way = match stick {
+                        Some([right, forward]) if facing.invert_stick => [-right, -forward],
+                        Some(stick) => stick,
+                        None => keys,
+                    };
+                    let length = way[0].hypot(way[1]);
+                    let aim = FacingAim::Input {
+                        way: if length > 0.0 {
+                            [way[0] / length, way[1] / length]
+                        } else {
+                            [0.0; 2]
+                        },
+                        repeat_initial_input: facing.repeat_initial_input,
+                        force_left_above_deg: facing.force_left_turn_above_deg,
+                    };
+                    Some((facing.turn_rate, facing.exponential, aim))
+                }
+                BodyMotion::CameraFacing(facing) => {
+                    let aim = FacingAim::Camera {
+                        face_the_camera: facing.face_the_camera,
+                        on_enter: facing.camera_dir_on_enter,
+                    };
+                    Some((facing.turn_rate, facing.exponential, aim))
+                }
+                _ => None,
+            })?;
+        Some(BodyFacing {
+            turn_rate,
+            exponential,
+            aim,
+            activity: (running.entry, running.installed_us, at),
+        })
+    }
+
+    /// The clip motion of running action `index` in the record `frame` ([`DrivenStep`]): the
+    /// root of its fragment entry ([`PlayerCage::fragment_roots`]) from the record's start to
+    /// its end, times the `MotionMultiplier` of its `AnimationDrivenMotion` entry
+    /// ([`CageRunner::motion_entry`]). Observed (`playeractions_dodge.actionlist`): the roll's
+    /// translation entries hold on the `Dodge_Roll*_Translation` markers (0 to 567 ms), so the
+    /// roll goes its root times the multiplier to 567 ms and its root alone after.
+    fn driven_step_of(
+        &self,
+        state: &RunnerState,
+        frame: &CageFrame<'_>,
+        index: usize,
+    ) -> Option<DrivenStep> {
+        let (_, row) = self.motion_entry(state, frame, index, |entry| match entry {
+            BodyMotion::Driven(row) => Some(*row),
+            _ => None,
+        })?;
+        let keys = self
+            .motion_entry(state, frame, index, |entry| {
+                matches!(entry, BodyMotion::Keys).then_some(())
+            })
+            .is_some();
+        let root_only = !(keys || row.inherit_velocity || row.inherit_xy_only);
+        let running = &state.running[index];
+        let tags = self.tag_state(&state.tags, &state.frame_tags_out, frame);
+        let fragment = self.row(running.entry, &running.fragment, &tags, running.row)?;
+        // A fragment entry with no root in the table has a clip whose root does not move (or a
+        // hit, whose attack moves the body: [`crate::tracking::TrackedBody`]): a root-only
+        // action stands the body, any other leaves it to the keys.
+        let Some(root) = self
+            .fragment_roots
+            .get(&(fragment.name.to_ascii_lowercase(), fragment.tags.clone()))
+        else {
+            return root_only.then_some(DrivenStep {
+                local_m: [0.0; 2],
+                back: false,
+                root_only,
+                fragment_start_us: running.fragment_us,
+            });
+        };
+        let motion = &self.cage.fragment_roots[*root].motion;
+        let since_ms = |clock_us: u64| {
+            // A fragment's time is a few seconds.
+            #[allow(clippy::cast_precision_loss)]
+            let elapsed_us = clock_us.saturating_sub(running.fragment_us) as f32;
+            elapsed_us / US_PER_MS_F32
+        };
+        let from = motion.offset_at(since_ms(state.record_start_us));
+        let to = motion.offset_at(since_ms(state.clock_us));
+        Some(DrivenStep {
+            local_m: [
+                (to[0] - from[0]) * row.motion_multiplier,
+                (to[1] - from[1]) * row.motion_multiplier,
+            ],
+            back: tags
+                .iter()
+                .any(|tag| tag.eq_ignore_ascii_case(BACK_NAV_TAG)),
+            root_only,
+            fragment_start_us: running.fragment_us,
+        })
+    }
+
+    /// The slide of the `Sprint_*_180` turn clip ([`crate::character::Sprint180Root`]): the
+    /// root of the untagged `Sprint_LeftToRight_180` fragment entry
+    /// ([`PlayerCage::fragment_roots`]); every weapon's entry of both turn clips slides the same
+    /// (content table, build 25810808).
+    #[must_use]
+    pub fn sprint_180_root(&self) -> Option<crate::character::Sprint180Root> {
+        let root = self
+            .fragment_roots
+            .get(&(SPRINT_180_TURN_FRAGMENT.to_ascii_lowercase(), Vec::new()))?;
+        crate::character::Sprint180Root::of(&self.cage.fragment_roots[*root].motion)
     }
 
     /// Whether player setting `name` is on in settings mask `settings`: the bit of its place in
@@ -2135,6 +2440,8 @@ impl CageRunner {
         state.handed_on.clear();
         state.handed_states.clear();
         state.handed_clips_us.clear();
+        state.interrupted_exits.clear();
+        state.reset_exits.clear();
         self.read_ability_keys(state, frame);
         state.kept = std::mem::take(&mut state.wishes);
         state.exiting.clear();
@@ -2145,23 +2452,9 @@ impl CageRunner {
         for entry in kept {
             Self::wait(state, entry);
         }
-        if state.frame_drawn != Some(frame.drawn)
-            || state.frame_active_slot != Some(frame.active_slot)
-        {
-            state.frame_drawn = Some(frame.drawn);
-            state.frame_active_slot = Some(frame.active_slot);
-            state.active_slot = frame.active_slot;
-            state
-                .sheathed
-                .retain(|slot| !MAIN_HAND_SLOTS.contains(&slot.as_str()) && slot != OFF_HAND);
-            for (idx, &slot_name) in MAIN_HAND_SLOTS.iter().enumerate() {
-                if !frame.drawn || idx != usize::from(frame.active_slot) {
-                    state.sheathed.push(slot_name.to_owned());
-                }
-            }
-            if !frame.drawn {
-                state.sheathed.push(OFF_HAND.to_owned());
-            }
+        let first_hand = state.frame_drawn.is_none();
+        if first_hand {
+            Self::follow_frame_hand(state, frame);
         }
         state.cooldowns_started.clear();
         Self::drop_earlier_weapon_tags(state, frame);
@@ -2172,7 +2465,17 @@ impl CageRunner {
             let queue = self.queue(state, frame, &asked, &finished);
             let started = self.start(state, frame, &queue, &asked);
             let tags_before = state.tags.clone();
-            self.activities(state, frame);
+            // A walk that started an action already ran the activities after its pass
+            // ([`CageRunner::start`]); the next walk's queue reads their tags before they run
+            // again. Observed (VM 2026-12-10 14:48:18, record 13986, and 14:37:54, record 5618):
+            // `MountActive` sets `OneTimeScriptDone` while `Mount` is off and sets `Mount` in
+            // the same pass (`playeractions_mount.actionlist`); a second run in that walk read
+            // `Mount` on and took `OneTimeScriptDone` off, so `MountMountUp`, which needs it,
+            // never started, and a rider at rest kept the foot `Idle` (`1080`) for the ride.
+            // The client played the mount-up (`2373`) in that record.
+            if !started {
+                self.activities(state, frame);
+            }
             if !started && state.tags == tags_before {
                 break;
             }
@@ -2181,8 +2484,86 @@ impl CageRunner {
         }
         self.stop_played_out(state, frame);
         state.damage = None;
+        if !first_hand {
+            Self::follow_frame_hand_after_walk(state, frame);
+        }
         Self::note_hand_change(state, frame);
         self.layers(state, frame)
+    }
+
+    /// The sheathed slots take the main hand of `frame` ([`CageFrame::drawn`],
+    /// [`CageFrame::active_slot`]).
+    fn follow_frame_hand(state: &mut RunnerState, frame: &CageFrame<'_>) {
+        state.frame_drawn = Some(frame.drawn);
+        state.frame_active_slot = Some(frame.active_slot);
+        state.active_slot = frame.active_slot;
+        state
+            .sheathed
+            .retain(|slot| !MAIN_HAND_SLOTS.contains(&slot.as_str()) && slot != OFF_HAND);
+        for (idx, &slot_name) in MAIN_HAND_SLOTS.iter().enumerate() {
+            if !frame.drawn || idx != usize::from(frame.active_slot) {
+                state.sheathed.push(slot_name.to_owned());
+            }
+        }
+        if !frame.drawn {
+            state.sheathed.push(OFF_HAND.to_owned());
+        }
+    }
+
+    /// The tag state the sequence of a layer is looked up with: `tags`, and the `Offhand`
+    /// scope's own tag while `tags` hold an off-hand stance that the scope has entries for
+    /// ([`OFF_HAND_ENTRY_TAGS`]). The client's sequence of a fragment is the one of all its
+    /// scopes' entries; the `Offhand` scope looks up its entry with its own tag added, and the
+    /// sequences built on the body's with that entry name `Offhand` (`1318`
+    /// `Attack_Start_Charge_Offhand_1H_Melee_Flail_Shield_OH` on `3651`, `3200`
+    /// `Strafe_Offhand_1H_Melee_Flail_Shield_OH` on `1042`). Observed (VM test 2026-12-10,
+    /// player 3000, flail and shield; patched client trace 20261209e): the client's own layer 0
+    /// played these from its first drawn record (1085) to the stow (3228): `1318`, `5045`,
+    /// `2615`, `3413`, `3200`, `1877`, `1395`.
+    fn sequence_tags<'t>(tags: &[&'t str]) -> Vec<&'t str> {
+        let mut looked_up = tags.to_vec();
+        let off_hand_entry = tags.iter().any(|tag| {
+            OFF_HAND_ENTRY_TAGS
+                .iter()
+                .any(|own| own.eq_ignore_ascii_case(tag))
+        });
+        if off_hand_entry {
+            looked_up.push(OFF_HAND_SCOPE_TAG);
+        }
+        looked_up
+    }
+
+    /// After the walks of a record, a change of the frame's main hand comes into the sheathed
+    /// slots, unless the record's actions moved the hand: those that drew or put away the hand
+    /// left it as the frame has it, or left another one ([`Self::note_hand_change`]). So the
+    /// actions of the record in which the hand changes read it as it was: an attack that draws
+    /// the weapon reads its main hand sheathed, and its state activity that sets the off-hand
+    /// slot's tags while the main hand is sheathed runs (`Attack_Start_Charge` state 24:
+    /// `SetMannequinTagFromSource` `ACTIVE_OFF_HAND_WEAPON` for a sword or a flail with an
+    /// off-hand item; 151 such states in the lists, 82 of them in the sheathe list's draws, whose
+    /// activations read the hand sheathed). Observed (VM test 2026-12-10, player 3000, flail and
+    /// shield, input records `weapon_shield=true`; patched client trace 20261209e): at the
+    /// attack that drew the flail (record 1085, drawn false to true) the client's own
+    /// `Attack_Start_Charge` played the shield row `1318`
+    /// (`Attack_Start_Charge_Offhand_1H_Melee_Flail_Shield_OH`), and its own moves after kept
+    /// the shield rows (`Sprint` `2615`, `Strafe` `3200`, `Dodge_Roll_Fast` `3413`) until the
+    /// weapon went away (3228); ours read the hand drawn from the frame before the walk, never
+    /// set `Shield_OH` and played the plain rows, which took the client over 3 records later
+    /// each time. Inferred: the client's sheathed state changes only by its actions' `Sheathe`
+    /// states and the server's replicated hand, so a change the actions did not make is the
+    /// server's (a stow) and comes in after them.
+    fn follow_frame_hand_after_walk(state: &mut RunnerState, frame: &CageFrame<'_>) {
+        if state.frame_drawn == Some(frame.drawn)
+            && state.frame_active_slot == Some(frame.active_slot)
+        {
+            return;
+        }
+        if state.main_hand() == MainHand::of(frame) {
+            state.frame_drawn = Some(frame.drawn);
+            state.frame_active_slot = Some(frame.active_slot);
+        } else if !state.hand_moved {
+            Self::follow_frame_hand(state, frame);
+        }
     }
 
     /// The actions of an upper layer whose fragment played out in the record stop after its
@@ -2494,9 +2875,8 @@ impl CageRunner {
                 }
                 (_, Some((at, transition)))
                     if transition.buffer_start_ms.is_some()
-                        && !transition.on_at(elapsed_before)
-                        && !running.buffered.contains(&at)
-                        && !newly_buffered.contains(&at) =>
+                        && matches!(transition.to, TransitionTo::Action(_))
+                        && !transition.on_at(elapsed_before) =>
                 {
                     let exit = BufferedExit {
                         transition: at,
@@ -2639,7 +3019,9 @@ impl CageRunner {
     /// The activities marked `ResetWhenReinstalled` of the running action at `index` that are
     /// on go off; [`CageRunner::activities`] starts them again in this record.
     fn reset_activities(&self, state: &mut RunnerState, frame: &CageFrame<'_>, index: usize) {
-        let action = self.action(state.running[index].entry);
+        let entry = state.running[index].entry;
+        let tags_before = state.tags.clone();
+        let action = self.action(entry);
         for (activity, slot) in action.tag_activities.iter().zip(0..) {
             if activity.resets
                 && let Some(case) = state.running[index].tags_on[slot]
@@ -2665,6 +3047,9 @@ impl CageRunner {
             {
                 self.clear_group(state, &clear.group);
             }
+        }
+        if let Some(exit) = InterruptedExit::of(entry, &tags_before, &state.tags) {
+            state.reset_exits.push(exit);
         }
     }
 
@@ -2827,6 +3212,7 @@ impl CageRunner {
             let mut aggressive = false;
             for (index, running) in state.running.iter().enumerate() {
                 let share = running.entry == entry || shares(&running.scopes);
+                let mut taken_over = share;
                 // The grid takes no part when either action is ignored by it: the hook answers
                 // "higher" (findings 6.4, `FUN_144848ef0`). Across different scopes the queue's
                 // gate is checked again (for example `Block -> Sprint` asks for
@@ -2850,8 +3236,17 @@ impl CageRunner {
                         break;
                     }
                     aggressive |= share && scope == Some(ScopeBehavior::Aggressive);
+                    // An `Aggressive` cell stops the running action on scopes outside the new
+                    // one's too: the install `FUN_146daad40` (findings 6.4) stops it when the
+                    // cell's comparison is 3. Observed (VM 2026-12-10 12:47:18, record 5474):
+                    // the hatchet's Q (`Attack_Special3`, FullBody) from the throw aim
+                    // (`Hatchet_AimThrow_SubState`, UpperBody, alias `Aim`; cell Aim -> Attack
+                    // `Always`/`Aggressive`) ended the aim on the client (layer 2 off); ours kept
+                    // the aim and `AimPose` four records, the client took the aim back and its
+                    // body went to `Idle` (also records 4435 and 4932).
+                    taken_over |= scope == Some(ScopeBehavior::Aggressive);
                 }
-                if share {
+                if taken_over {
                     stops.push(index);
                 }
             }
@@ -2873,8 +3268,12 @@ impl CageRunner {
                 stops.sort_unstable();
                 stops.dedup();
             }
+            let tags_before_exits = Self::tags_before_resets(state, &stops);
             for index in stops.into_iter().rev() {
                 self.stop(state, frame, index);
+            }
+            if let Some(exit) = InterruptedExit::of(entry, &tags_before_exits, &state.tags) {
+                state.interrupted_exits.push(exit);
             }
             taken.extend(scopes.iter().cloned());
             started.push(entry);
@@ -3183,6 +3582,64 @@ impl CageRunner {
             .max()
             .unwrap_or(0) as f32;
         Some((hit, steer_until_ms))
+    }
+
+    /// The tag state before the reset activities of this record of the running actions at
+    /// `stops` ([`RunnerState::reset_exits`]).
+    fn tags_before_resets(state: &RunnerState, stops: &[usize]) -> Vec<String> {
+        let mut tags = state.tags.clone();
+        for exit in state.reset_exits.iter().filter(|exit| {
+            stops
+                .iter()
+                .any(|index| state.running[*index].entry == exit.installer)
+        }) {
+            tags.retain(|tag| {
+                !exit
+                    .added
+                    .iter()
+                    .any(|added| added.eq_ignore_ascii_case(tag))
+            });
+            for tag in &exit.removed {
+                if !tags.iter().any(|own| own.eq_ignore_ascii_case(tag)) {
+                    tags.push(tag.clone());
+                }
+            }
+        }
+        tags
+    }
+
+    /// The tags the row and sequence choice of `running` reads from the tag state `tags`: in
+    /// the record of its install, the state before the exit changes of the actions it stopped
+    /// ([`InterruptedExit`]); a tag the exits took out comes back only while no tag of its
+    /// group is in the state.
+    fn row_tags<'t>(
+        &self,
+        exits: &'t [InterruptedExit],
+        running: &Running,
+        tags: &[&'t str],
+    ) -> Vec<&'t str> {
+        let mut own = tags.to_vec();
+        for exit in exits.iter().filter(|exit| exit.installer == running.entry) {
+            own.retain(|tag| {
+                !exit
+                    .added
+                    .iter()
+                    .any(|added| added.eq_ignore_ascii_case(tag))
+            });
+            for tag in &exit.removed {
+                let mates = self
+                    .cage
+                    .tag_groups
+                    .iter()
+                    .find(|group| group.tags.iter().any(|mate| mate.eq_ignore_ascii_case(tag)))
+                    .map_or(&[][..], |group| group.tags.as_slice());
+                let held = |name: &str| own.iter().any(|own| own.eq_ignore_ascii_case(name));
+                if !held(tag) && !mates.iter().any(|mate| held(mate)) {
+                    own.push(tag.as_str());
+                }
+            }
+        }
+        own
     }
 
     /// The activities of `running`, which ends, that are on go off.
@@ -3495,7 +3952,9 @@ impl CageRunner {
     /// Step 5: the layers that play. Each running action plays the row and the sequence of the
     /// tag state, or the ones it played in the record before while none holds
     /// ([`Self::row_index`]), and keeps them for the record after ([`Running::row`],
-    /// [`Running::sequence`]); the body layer reads the tag state of [`Self::body_row_tags`].
+    /// [`Running::sequence`]); the body layer reads the tag state of [`Self::body_row_tags`], and
+    /// an action in the record of its install the state before the exits it made
+    /// ([`Self::row_tags`]).
     fn layers(&self, state: &mut RunnerState, frame: &CageFrame<'_>) -> Vec<LayerPlay> {
         let drawn_frame = Self::drawn_hand_frame(state, frame);
         let frame = drawn_frame.as_ref().unwrap_or(frame);
@@ -3506,7 +3965,12 @@ impl CageRunner {
             let on_body = self
                 .slayer_state(running)
                 .is_some_and(|(layer, _)| layer == BODY_LAYER);
-            let tags = if on_body { &body_tags } else { &all_tags };
+            let tags = self.row_tags(
+                &state.interrupted_exits,
+                running,
+                if on_body { &body_tags } else { &all_tags },
+            );
+            let tags = tags.as_slice();
             running.row = self.row_index(running.entry, &running.fragment, tags, running.row);
             // An asking action shows the fragment its transition clip asked for ([`TransitionAsk`]).
             let shown = state
@@ -3516,7 +3980,7 @@ impl CageRunner {
                 .map_or(&running.fragment, |ask| &ask.fragment);
             running.sequence = self
                 .slayer
-                .sequence_for(played_fragment(shown), tags)
+                .sequence_for(played_fragment(shown), &Self::sequence_tags(tags))
                 .or(running.sequence);
             let Some((layer, slayer_state)) = self.slayer_state(running) else {
                 continue;
@@ -4100,8 +4564,8 @@ mod tests {
     use nw_content::player_cage::{CageAction, CageList};
     use nw_content::player_slayer::{SlayerFragment, SlayerRecipe, SlayerTable};
     use nw_formats::mannequin::{
-        AbilityUse, ActionList, FragmentCase, FragmentCooldown, GridAction, GroupClear,
-        StateActivity, StatusEffectChange, TagActivity, TagCase, TagGroup,
+        AbilityUse, ActionList, AnalogSource, FragmentCase, FragmentCooldown, GridAction,
+        GroupClear, StateActivity, StatusEffectChange, TagActivity, TagCase, TagGroup,
     };
 
     use super::*;
@@ -4149,6 +4613,7 @@ mod tests {
             group_clears: Vec::new(),
             fragment_cases: Vec::new(),
             state_activities: Vec::new(),
+            motion_activities: Vec::new(),
         }
     }
 
@@ -4784,6 +5249,158 @@ mod tests {
         assert_eq!(shown(&mut state, LATER_MS, &fall), fall);
     }
 
+    /// A fall that stops a sprint picks its row in its first record from the tags before the
+    /// sprint's exit: the sprint's `ForwardNav` (`on_exit Unset`) gives `Fall_ForwardNav`, with
+    /// the forward key alone, with a side key too, and with a pad's stick straight or to the
+    /// side. The sprint reinstalls in place in each record (live grid: `Sprint -> *` `Always`),
+    /// so its reset takes `ForwardNav` off before the fall's install stops it: that change is
+    /// part of its exit too. The tag state the conditions read has the exit at once, so a
+    /// landing after the fall plays its plain row as before. Observed (VM test 2026-12-10, player 3001, records
+    /// 1632 and 2338 with `r-1`): the client's own fall after the sprint played `1674`.
+    #[test]
+    fn a_fall_that_stops_a_sprint_plays_its_forward_row_with_keyboard_and_controller() {
+        const SPRINT: &str = "Sprint";
+        const FALL: &str = "Fall";
+        const LAND: &str = "Land";
+        const AIRBORNE: &str = "airborne";
+        const LANDED: &str = "landed";
+        const FORWARD_KEY: &str = "ForwardNav";
+        const LEFT_KEY: &str = "moveleft";
+        const SPRINT_STATE: u8 = 25;
+        const LAND_STATE: u8 = 11;
+        const FALL_FORWARD_SEQUENCE: u32 = 1;
+        const LAND_PLAIN_SEQUENCE: u32 = 2;
+        const STICK_MIN_HUNDREDTHS: u32 = 20;
+        const FULL_STICK_HUNDREDTHS: u32 = 100;
+        const STRAIGHT: [f32; 2] = [0.0, 1.0];
+        const SIDEWAYS: [f32; 2] = [-0.7, 0.7];
+        let key = |name: &str| Condition::Input(InputTest::named(name));
+        let moving = Condition::Any(vec![
+            key(FORWARD_KEY),
+            key(LEFT_KEY),
+            Condition::AnalogInput(AnalogTest {
+                source: AnalogSource::LeftStick,
+                min_hundredths: STICK_MIN_HUNDREDTHS,
+                max_hundredths: FULL_STICK_HUNDREDTHS,
+                angle: None,
+                character_relative: false,
+            }),
+        ]);
+        let sprint = ListAction {
+            tag_activities: vec![TagActivity {
+                condition: Condition::True,
+                resets: true,
+                cases: Vec::new(),
+                default: Some(set(FORWARD)),
+            }],
+            ..action(SPRINT, SPRINT, moving)
+        };
+        let forward_row = |name: &str| FragmentRow {
+            tags: vec![FORWARD.to_owned()],
+            ..row(name, 0, true)
+        };
+        let cage = one_list(
+            vec![
+                sprint,
+                action(FALL, FALL, key(AIRBORNE)),
+                action(LAND, LAND, key(LANDED)),
+            ],
+            &[SPRINT, FALL, LAND],
+            vec![
+                row(SPRINT, 0, true),
+                row(FALL, 0, true),
+                forward_row(FALL),
+                row(LAND, 0, true),
+                forward_row(LAND),
+            ],
+            vec![
+                rule(FALL, ANY_ALIAS, RuleTransition::Never),
+                rule(FALL, LAND, RuleTransition::Always),
+                rule(LAND, ANY_ALIAS, RuleTransition::Never),
+            ],
+        );
+        let slayer = PlayerSlayer::new(SlayerTable {
+            fragments: [FALL, LAND]
+                .into_iter()
+                .map(|name| SlayerFragment {
+                    name: name.to_owned(),
+                    entries: vec![Vec::new(), vec![FORWARD.to_owned()]],
+                })
+                .collect(),
+            sequences: [FALL, LAND]
+                .into_iter()
+                .flat_map(|name| {
+                    [
+                        SlayerRecipe {
+                            name: Some(name.to_owned()),
+                            ..SlayerRecipe::default()
+                        },
+                        SlayerRecipe {
+                            name: Some([name, FORWARD].join(SEQUENCE_NAME_SEPARATOR)),
+                            tags: vec![FORWARD.to_owned()],
+                            ..SlayerRecipe::default()
+                        },
+                    ]
+                })
+                .collect(),
+            ..SlayerTable::default()
+        });
+        let runner = CageRunner::new(
+            Arc::new(cage),
+            Arc::new(slayer),
+            Arc::new(FragmentStates {
+                fragments: vec![
+                    body_state(SPRINT, SPRINT_STATE),
+                    body_state(FALL, FALL_STATE),
+                    body_state(LAND, LAND_STATE),
+                ],
+            }),
+        );
+        /// A device case: its name, the keys it holds and its stick.
+        type MoveCase<'a> = (&'a str, &'a [&'a str], Option<[f32; 2]>);
+        let engine = NoEngine;
+        let cases: [MoveCase<'_>; 4] = [
+            ("keyboard forward", &[FORWARD_KEY], None),
+            ("keyboard forward and side", &[FORWARD_KEY, LEFT_KEY], None),
+            ("pad straight", &[], Some(STRAIGHT)),
+            ("pad to the side", &[], Some(SIDEWAYS)),
+        ];
+        for (name, keys, stick) in cases {
+            let step = |state: &mut RunnerState, extra: &[&str]| {
+                let inputs: Vec<&str> = keys.iter().chain(extra).copied().collect();
+                let record = CageFrame {
+                    stick,
+                    ..frame(&inputs, &[], &engine)
+                };
+                runner.step(state, &record)
+            };
+            let mut state = RunnerState::default();
+            let sprinting = step(&mut state, &[]);
+            assert_eq!(
+                first_layer(&sprinting).map(|(state, _)| state),
+                Some(SPRINT_STATE),
+                "{name}"
+            );
+            let falling = step(&mut state, &[AIRBORNE]);
+            assert_eq!(
+                first_layer(&falling),
+                Some((FALL_STATE, Some(FALL_FORWARD_SEQUENCE))),
+                "{name}: the fall's first row"
+            );
+            assert!(
+                !state.tags.iter().any(|tag| tag == FORWARD),
+                "{name}: the sprint's exit is in the tag state"
+            );
+            step(&mut state, &[AIRBORNE]);
+            let landing = step(&mut state, &[LANDED]);
+            assert_eq!(
+                first_layer(&landing),
+                Some((LAND_STATE, Some(LAND_PLAIN_SEQUENCE))),
+                "{name}: the landing's row"
+            );
+        }
+    }
+
     /// A fragment switch to another fragment in the same layer state keeps the layer start;
     /// one into another state, or one that plays the fragment again, starts it in the switch
     /// record ([`CageRunner::switch_fragment`]). Observed (retail captures, 2026-12-09):
@@ -4935,6 +5552,54 @@ mod tests {
             }
         }
         panic!("the delayed tag never came on");
+    }
+
+    /// `MountActive` sets `OneTimeScriptDone` while `Mount` is off, and `Mount` in the same
+    /// pass; `MountMountUp` needs `OneTimeScriptDone` and starts in the record the rider mounts
+    /// (`playeractions_mount.actionlist`, build 25810808; the client played `2373` in that
+    /// record, VM 2026-12-10 14:48:18).
+    #[test]
+    fn the_mount_up_starts_in_the_record_the_mount_action_starts() {
+        const ACTIVE: &str = "MountActive";
+        const MOUNT_UP: &str = "MountMountUp";
+        const MOUNT: &str = "Mount";
+        const ONE_TIME: &str = "OneTimeScriptDone";
+        let active = ListAction {
+            tag_activities: vec![
+                TagActivity {
+                    condition: Condition::Not(Box::new(Condition::Tag(MOUNT.to_owned()))),
+                    resets: false,
+                    cases: Vec::new(),
+                    default: Some(set(ONE_TIME)),
+                },
+                TagActivity {
+                    condition: Condition::True,
+                    resets: false,
+                    cases: Vec::new(),
+                    default: Some(TagCase {
+                        on_exit: TagChange::Keep,
+                        ..set(MOUNT)
+                    }),
+                },
+            ],
+            ..action(ACTIVE, "", Condition::True)
+        };
+        let mount_up = action(MOUNT_UP, MOUNT_UP, Condition::Tag(ONE_TIME.to_owned()));
+        let runner = runner_of(one_list(
+            vec![active, mount_up],
+            &[ACTIVE, MOUNT_UP],
+            vec![row(MOUNT_UP, ATTACK_MS, false)],
+            Vec::new(),
+        ));
+        let mut state = RunnerState::default();
+        let engine = NoEngine;
+        runner.step(&mut state, &frame(&[], &[], &engine));
+        assert!(
+            running_names(&runner, &state)
+                .iter()
+                .any(|name| name == MOUNT_UP),
+            "the mount-up starts in the mount's record"
+        );
     }
 
     /// An action that a record's first walk starts starts its cooldown; the second walk reads it
@@ -5917,6 +6582,80 @@ mod tests {
                 }
             }
             assert_eq!(started, steps.then_some(exit_record), "{held:?}");
+        }
+    }
+
+    /// A press in the buffer window of a step to a fragment of the running action takes the step
+    /// in the first record of its instant clip, with a keyboard and with a pad, not
+    /// [`BUFFERED_EXIT_RECORDS`] later: the musket's ready goes on to its shot 8 records after
+    /// the record that started it (retail own rifle ledgers, findings 6.12 of
+    /// `2026-12-03-cage-engine.md`; `player-cage.json`: `Firearm_ReadyWeapon_UpperBody` to
+    /// `Firearm_Shoot_Primary_UpperBody`, buffered from 0, instant from 300 ms).
+    #[test]
+    fn a_kept_press_takes_a_buffered_step_to_a_fragment_in_its_instant_clip_s_first_record_with_keyboard_and_controller()
+     {
+        const READY: &str = "Firearm_ReadyWeapon_UpperBody";
+        const SHOOT: &str = "Firearm_Shoot_Primary_UpperBody";
+        const SHOOT_FROM_MS: u64 = 300;
+        const SHOOT_BUFFER_MS: u64 = 0;
+        const READY_RECORDS: u32 = 8;
+        const LONG_MS: u64 = 2_000;
+        const CLIENT_FRAME_S: f32 = 1.0 / 30.0;
+        let ready = FragmentRow {
+            transitions: vec![FragmentTransition {
+                to: TransitionTo::Fragment(SHOOT.to_owned()),
+                input: None,
+                condition: Some(Condition::Input(InputTest::named(ATTACK_VIRTUAL_INPUT))),
+                start_ms: SHOOT_FROM_MS,
+                end_ms: None,
+                buffer_start_ms: Some(SHOOT_BUFFER_MS),
+                locked_key: None,
+            }],
+            ..row(READY, LONG_MS, false)
+        };
+        let mut cage = one_list(
+            vec![action(
+                READY,
+                READY,
+                Condition::Input(InputTest::named(GO_KEY)),
+            )],
+            &[READY],
+            vec![ready, row(SHOOT, LONG_MS, false)],
+            Vec::new(),
+        );
+        cage.virtual_inputs = vec![attack_virtual_input()];
+        let runner = runner_of(cage);
+        let engine = NoEngine;
+        let client_frame = |inputs: &[&str]| CageFrame {
+            frame_us: frame_us(CLIENT_FRAME_S),
+            ..frame(inputs, &[], &engine)
+        };
+        for (device, held) in [
+            ("keyboard", KEYBOARD_ATTACK_HOLD.as_slice()),
+            ("pad", PAD_ATTACK_HOLD.as_slice()),
+        ] {
+            let mut state = RunnerState::default();
+            runner.step(&mut state, &client_frame(&[GO_KEY]));
+            let press: Vec<&str> = held.iter().copied().chain([ATTACK_VIRTUAL_INPUT]).collect();
+            runner.step(&mut state, &client_frame(&press));
+            let mut records = 1;
+            while state
+                .running
+                .first()
+                .is_some_and(|running| running.fragment == READY)
+            {
+                runner.step(&mut state, &client_frame(&[]));
+                records += 1;
+            }
+            assert_eq!(records, READY_RECORDS, "{device}: the shot's record");
+            assert_eq!(
+                state
+                    .running
+                    .first()
+                    .map(|running| running.fragment.as_str()),
+                Some(SHOOT),
+                "{device}: the shot plays"
+            );
         }
     }
 
@@ -8475,6 +9214,160 @@ mod tests {
         assert_eq!(
             layer_sequence(&plays, BODY_LAYER),
             Some(ATTACK_ACTION_STRAFE)
+        );
+    }
+
+    /// The facing of a back roll turned by a side key after `ApplyRotation_PostDodge` (167 ms),
+    /// replayed from the frames of a live test with the installed tables. Observed (VM test
+    /// 2026-12-10, player 3000, records 1910 to 1921, a life staff): the dodge pressed with the
+    /// left and the right key held rolled back (`BackNav`); the left key went off at 1915. The
+    /// client body turned 4.4, 4.1, 3.6, 3.3, 3.0, 2.6 and 2.4 degrees a record to the left,
+    /// 45 x (1 - 0.9^n): the `BackNav` case of the `Dodge` facing activity (left and right
+    /// swapped, forward `Test_AlwaysTrue`, rate 0.1). The live server turned 90 x (1 - 0.9^n)
+    /// to the right: the plain case after it. The runner picks the `BackNav` case for the
+    /// keys and for a pad's stick while the body faces the camera, and the plain case once the
+    /// body is turned 1 degree clockwise of the camera: the `BackNav` case holds only while the
+    /// side input is more than 89 degrees off the body's forward (`IfAnalogInput`
+    /// `CharacterRelative`, target 0, tolerance 89). The body turn the live sim gave the runner
+    /// is not in its log.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_back_roll_turned_by_a_side_input_takes_the_back_nav_case_while_the_body_faces_the_camera()
+    {
+        use crate::cage_body::{BodyFacts, ControllerFits};
+        use nw_formats::mannequin::EngineTest;
+        /// The engine of the replay: a free body with stamina, whose capsules fit.
+        struct FreeBody;
+        impl CageWorld for FreeBody {
+            fn tag(&self, _tag: &str) -> bool {
+                false
+            }
+            fn marker(&self, _marker: &str) -> bool {
+                false
+            }
+            fn input(&self, _input: &str) -> bool {
+                false
+            }
+            fn other(&self, test: &EngineTest) -> bool {
+                BodyFacts {
+                    stamina: FULL_STAMINA,
+                    stamina_share: 1.0,
+                    controller_fits: ControllerFits {
+                        default: true,
+                        crouch: true,
+                        prone: true,
+                        mount: true,
+                    },
+                    ..BodyFacts::default()
+                }
+                .answer(test)
+                .unwrap_or(false)
+            }
+        }
+        const FULL_STAMINA: f64 = 100.0;
+        /// The live player's settings mask and record flags (sim log, 12:44:14 and record 1915).
+        const LIVE_SETTINGS: u32 = 38_857;
+        const LIVE_RECORD_FLAGS: u64 = 33_817_840;
+        const HAND_TAGS: [&str; 3] = ["Unarmed_OH", "MagicStaff", "Heal"];
+        const ALWAYS_ON: &str = "Test_AlwaysTrue";
+        const LEFT: &str = "moveleft";
+        const RIGHT: &str = "moveright";
+        const DODGE: &str = "dodge";
+        const DODGE_ACTION: &str = "Dodge";
+        const DODGE_RECORD: u32 = 1910;
+        const SIDE_RECORD: u32 = 1915;
+        const LAST_RECORD: u32 = 1921;
+        const FIRST_RECORD: u32 = 1897;
+        const STICK_RIGHT: [f32; 2] = [1.0, 0.0];
+        const POST_DODGE_RATE: f32 = 0.1;
+        /// The way the `BackNav` case turns to with the right key: forward-left of the camera.
+        const KEYS_BACK_NAV_WAY: [f32; 2] = [
+            -std::f32::consts::FRAC_1_SQRT_2,
+            std::f32::consts::FRAC_1_SQRT_2,
+        ];
+        /// With the stick pushed right: its inverted stick, left of the camera.
+        const STICK_BACK_NAV_WAY: [f32; 2] = [-1.0, 0.0];
+        /// The plain case's way: the input itself, right of the camera.
+        const PLAIN_WAY: [f32; 2] = [1.0, 0.0];
+        const TURNED_CLOCKWISE_DEG: f32 = 1.0;
+        let layout = nw_content::layout::repo_layout();
+        let runner = CageRunner::new(
+            Arc::new(PlayerCage::load(&layout).expect("player cage")),
+            Arc::new(PlayerSlayer::load(&layout).expect("player slayer")),
+            Arc::new(FragmentStates::load(&layout).expect("fragment states")),
+        );
+        let engine = FreeBody;
+        let side_way = |pad: bool, body_turn_deg: f32| {
+            let mut state = RunnerState::default();
+            let mut ways = Vec::new();
+            for record in FIRST_RECORD..=LAST_RECORD {
+                let mut inputs = vec![ALWAYS_ON];
+                match record {
+                    _ if record < DODGE_RECORD => inputs.push(LEFT),
+                    DODGE_RECORD => inputs.extend([LEFT, RIGHT, DODGE]),
+                    _ if record < SIDE_RECORD => inputs.extend([LEFT, RIGHT]),
+                    _ if !pad => inputs.push(RIGHT),
+                    _ => {}
+                }
+                let frame = CageFrame {
+                    frame_us: FRAME_MS * US_PER_MS,
+                    inputs: inputs.iter().map(|name| (*name).to_owned()).collect(),
+                    weapon_classes: Vec::new(),
+                    tags: HAND_TAGS.iter().map(|tag| (*tag).to_owned()).collect(),
+                    drawn: true,
+                    active_slot: 0,
+                    stick: (pad && record >= SIDE_RECORD).then_some(STICK_RIGHT),
+                    body_turn_deg: if record >= SIDE_RECORD {
+                        body_turn_deg
+                    } else {
+                        0.0
+                    },
+                    settings: LIVE_SETTINGS,
+                    record_flags: LIVE_RECORD_FLAGS,
+                    key_abilities: Vec::new(),
+                    engine: &engine,
+                };
+                runner.step(&mut state, &frame);
+                if record >= SIDE_RECORD {
+                    let facing = runner.body_motion(&state, &frame).facing.expect("a facing");
+                    assert!(
+                        (facing.turn_rate - POST_DODGE_RATE).abs() < f32::EPSILON,
+                        "record {record}: the post-dodge rate"
+                    );
+                    match facing.aim {
+                        FacingAim::Input { way, .. } => ways.push(way),
+                        FacingAim::Camera { .. } => panic!("record {record}: an input facing"),
+                    }
+                }
+            }
+            assert!(
+                running_names(&runner, &state)
+                    .iter()
+                    .any(|name| name == DODGE_ACTION),
+                "the roll runs to the last record"
+            );
+            ways
+        };
+        let all = |ways: Vec<[f32; 2]>, want: [f32; 2]| {
+            ways.iter().all(|way| {
+                (way[0] - want[0]).abs() < f32::EPSILON && (way[1] - want[1]).abs() < f32::EPSILON
+            })
+        };
+        assert!(
+            all(side_way(false, 0.0), KEYS_BACK_NAV_WAY),
+            "keys: the BackNav case"
+        );
+        assert!(
+            all(side_way(true, 0.0), STICK_BACK_NAV_WAY),
+            "pad: the BackNav case"
+        );
+        assert!(
+            all(side_way(false, TURNED_CLOCKWISE_DEG), PLAIN_WAY),
+            "keys, body turned 1 degree clockwise: the plain case"
+        );
+        assert!(
+            all(side_way(true, TURNED_CLOCKWISE_DEG), PLAIN_WAY),
+            "pad, body turned 1 degree clockwise: the plain case"
         );
     }
 }

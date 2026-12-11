@@ -16,6 +16,7 @@ use nw_ai::data::FragmentLength;
 use nw_content::Tables;
 use nw_content::creature_animations::{CreatureRow, ReactionPace, tag_row};
 use nw_content::mob_prefabs::{ASSET_ID_LEN, MobPrefabs};
+use nw_content::player_attacks;
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, SLICE_SUB_ID, paths_of};
 use nw_formats::mannequin::{
     ActionList, AnimDatabase, CageGrid, ControllerDef, Fragment, GridList, TagDefinition,
@@ -536,23 +537,18 @@ fn mannequin_tags(column: Option<&str>) -> Vec<String> {
 }
 
 /// The Mannequin tags the items in a creature's hands add: the main hand's `MannequinTag`
-/// tags, and the off hand's `MannequinTag` and `OffHandMannequinTag` tags, each once. Every
-/// throw and crossbow fragment of the undead animation database needs `Torch_OH`, which only
-/// the torch's `OffHandMannequinTag` holds: without it a grenadier's throw task found no
-/// fragment and ended at once (live 2026-11-26 00:20:26, and 2026-11-24 06:12:13).
+/// tags, and the off hand's `MannequinTag` and `OffHandMannequinTag` tags, each once
+/// ([`player_attacks::hand_tags`]). Every throw and crossbow fragment of the undead animation
+/// database needs `Torch_OH`, which only the torch's `OffHandMannequinTag` holds: without it a
+/// grenadier's throw task found no fragment and ended at once (live 2026-11-26 00:20:26, and
+/// 2026-11-24 06:12:13).
 fn hand_tags(main_hand: Option<&WeaponLook>, off_hand: Option<&WeaponLook>) -> Vec<String> {
-    let mut tags: Vec<String> = Vec::new();
-    let held = main_hand.into_iter().flat_map(|hand| &hand.tags).chain(
+    player_attacks::hand_tags(
+        main_hand.into_iter().flat_map(|hand| &hand.tags),
         off_hand
             .into_iter()
             .flat_map(|hand| hand.tags.iter().chain(&hand.off_hand_tags)),
-    );
-    for tag in held {
-        if !tags.contains(tag) {
-            tags.push(tag.clone());
-        }
-    }
-    tags
+    )
 }
 
 /// The weapon look of each item's weapon row (by lowercase item id): the master item's

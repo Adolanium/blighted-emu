@@ -24,7 +24,7 @@
 //! of an attack after the records of its message moved the body: those records are taken again
 //! with the attack's motion ([`TrackedBody::start_attack`]). An ability's fragment with an
 //! animation-driven motion moves the body so too, from the record after the message that
-//! pressed its key ([`TrackedBody::start_motion`]).
+//! pressed its key ([`TrackedBody::start_steered_motion`]).
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -59,17 +59,33 @@ pub const DODGE_BUFFER_MS: u64 = 700;
 /// (0.56 m from 1 to 1.5 m); from under 0.5 m it did not move (median 0.00 m, n 60).
 pub const HOMING_STOP_GAP_M: f32 = 0.7;
 /// When after the attack's start its homing begins to move the body, and when the body is
-/// there, ms. Own rule, fitted to the same study: of the way retail went in, a median 7 to 18 %
-/// was done 100 ms after the start, 29 to 44 % at 250 ms and 95 to 100 % at 500 ms (five
-/// attacks of three weapons, n 182). The clip's own times are Unknown (not in the content
-/// table).
+/// there, ms, for a clip whose root motion goes nowhere forward. Own rule, fitted to the same
+/// study: of the way retail went in, a median 7 to 18 % was done 100 ms after the start, 29 to
+/// 44 % at 250 ms and 95 to 100 % at 500 ms (five attacks of three weapons, n 182).
 const HOMING_FROM_MS: f32 = 70.0;
 const HOMING_UNTIL_MS: f32 = 500.0;
+/// The least forward root motion, m, whose curve times a homing ([`homing_share`]).
+const HOMING_ROOT_MIN_M: f32 = 0.01;
 
-/// The share of its homing's way that an attack has gone `since_start_ms` after its start
-/// ([`HOMING_FROM_MS`], [`HOMING_UNTIL_MS`]).
-fn homing_share(since_start_ms: f32) -> f32 {
-    ((since_start_ms - HOMING_FROM_MS) / (HOMING_UNTIL_MS - HOMING_FROM_MS)).clamp(0.0, 1.0)
+/// The share of its homing's way that an attack of root motion `motion` has gone
+/// `since_start_ms` after its start: the share of its clip's forward root motion done then, or,
+/// for a clip that goes nowhere forward, [`HOMING_FROM_MS`] to [`HOMING_UNTIL_MS`].
+///
+/// Observed (VM 2026-12-10 12:47:31, records 5911 to 5924, a hatchet's charged lunge with a
+/// target): the client went 0.13, 0.34, 0.48, 0.54, 0.51 and 0.25 m a record, the curve of the
+/// clip's root motion, and stood still after 6 records; ours went 0.16 m a record for 13
+/// records on the fitted times and ended 1.52 m from the client.
+fn homing_share(motion: &AttackMotion, since_start_ms: f32) -> f32 {
+    let most = motion
+        .offsets
+        .iter()
+        .map(|[_, forward]| *forward)
+        .fold(0.0, f32::max);
+    if most < HOMING_ROOT_MIN_M {
+        return ((since_start_ms - HOMING_FROM_MS) / (HOMING_UNTIL_MS - HOMING_FROM_MS))
+            .clamp(0.0, 1.0);
+    }
+    (motion.offset_at(since_start_ms)[1] / most).clamp(0.0, 1.0)
 }
 
 /// What a body that starts a charge keeps of its velocity, m/s, and how fast that falls, m/s²
@@ -388,33 +404,40 @@ impl TrackedBody {
         self.attack = Some(AttackPlay::new(motion, keys_from_ms, 0.0, true));
     }
 
-    /// An ability's fragment of motion `motion` starts with the next record (the sim's ability
-    /// run starts it in the tick after the input message that pressed its key, whose records
-    /// moved the body already; Inferred: the client starts it with the press, one message
-    /// earlier): its animation moves the body as an attack's does, from the keys of that record
-    /// or else the camera's forward, until a movement key ends it from `keys_from_ms` after its
-    /// start on, a dodge or a block ends it, or its motion is over. Observed, retail
-    /// `12a_msq_15_defeatnavigator` from 182.13 s (`Ability_Greatsword_DashAttack`, ability key
-    /// 1, no movement key): the own place went 6.2 m along the camera's forward (3 to 8 degrees
-    /// off) within 1.0 s of the press and stopped, where the fragment's root motion goes 6.1 m
-    /// in 1.1 s; the keys alone left the body standing.
-    pub fn start_motion(&mut self, motion: Arc<AttackMotion>, keys_from_ms: f32) {
-        self.start_steered_motion(motion, keys_from_ms, 0.0);
-    }
-
-    /// Like [`Self::start_motion`], with `steer_until_ms` specifying how long (ms since start)
-    /// the fragment's `ApplyRotation` / `ApplyCameraRelativeRotation` markers steer the lunge
-    /// along the camera yaw (live 2026-12-05 `live-20261205b` c=1929..1953: `Ability_Flail_Slam`
-    /// steers for `0..533 ms` and locks facing thereafter).
+    /// An ability's fragment of motion `motion` started `since_ms` ago (below 0: it starts that
+    /// much later): the records the body took since its start are taken again with it, over
+    /// `ground` with the sea at `sea_level_m`, as an attack's ([`Self::start_attack`]); its
+    /// animation moves the body as an attack's does, from the keys of its first record or else
+    /// the camera's forward, until a movement key ends it from `keys_from_ms` after its start
+    /// on, a dodge or a block ends it, or its motion is over. Its `ApplyRotation` /
+    /// `ApplyCameraRelativeRotation` markers steer it along the camera yaw until `steer_until_ms`
+    /// after its start (live 2026-12-05 `live-20261205b` c=1929..1953: `Ability_Flail_Slam`
+    /// steers for `0..533 ms` and locks facing thereafter). Gives where it started.
+    ///
+    /// Observed, retail `12a_msq_15_defeatnavigator` from 182.13 s
+    /// (`Ability_Greatsword_DashAttack`, ability key 1, no movement key): the own place went
+    /// 6.2 m along the camera's forward (3 to 8 degrees off) within 1.0 s of the press and
+    /// stopped, where the fragment's root motion goes 6.1 m in 1.1 s; the keys alone left the
+    /// body standing. Observed (VM 2026-12-10, fire staff `Burnout` loop dash): the client started
+    /// the dash in record 7521 and ours, started at 0 ms in the tick after, in 7523: 2.02 m apart
+    /// and a 1.88 m pull at 7524.
     pub fn start_steered_motion(
         &mut self,
         motion: Arc<AttackMotion>,
-        keys_from_ms: f32,
-        steer_until_ms: f32,
-    ) {
-        let mut play = AttackPlay::new(motion, keys_from_ms, 0.0, false);
-        play.steer_until_ms = steer_until_ms.max(0.0);
-        self.attack = Some(play);
+        (keys_from_ms, steer_until_ms): (f32, f32),
+        since_ms: f32,
+        ground: &(impl Ground + ?Sized),
+        sea_level_m: f32,
+    ) -> Position {
+        self.start_play(
+            |at_ms| AttackPlay {
+                steer_until_ms: steer_until_ms.max(0.0),
+                ..AttackPlay::new(motion, keys_from_ms, at_ms, false)
+            },
+            since_ms,
+            ground,
+            sea_level_m,
+        )
     }
 
     /// A dodge breaks the hit reaction out (`playeractions_dodge.actionlist`,
@@ -574,7 +597,7 @@ impl TrackedBody {
         let right = [forward[1], -forward[0]];
         let from_ms = play.at_ms.max(0.0);
         let offset_at = |since_start_ms: f32| match play.homing_m {
-            Some(way) => [0.0, way * homing_share(since_start_ms)],
+            Some(way) => [0.0, way * homing_share(&play.motion, since_start_ms)],
             None => play.motion.offset_at(since_start_ms),
         };
         let (from, to) = (offset_at(from_ms), offset_at(to_ms));
@@ -620,6 +643,19 @@ impl TrackedBody {
         self.character.set_equip_load(load);
     }
 
+    /// What the player's script runner gives the body for the next record: its facing and its
+    /// clip-driven motion ([`Character::set_action_motion`]).
+    pub const fn set_action_motion(&mut self, motion: crate::character::ActionMotion) {
+        self.character.set_action_motion(motion);
+    }
+
+    /// The facing entry the script runner gave for the next record
+    /// ([`Character::action_facing`]).
+    #[must_use]
+    pub fn action_facing(&self) -> Option<crate::character::BodyFacing> {
+        self.character.action_facing()
+    }
+
     /// Whether it faces the camera and strafes ([`Character::set_faces_camera`]).
     pub const fn set_faces_camera(&mut self, faces_camera: bool) {
         self.character.set_faces_camera(faces_camera);
@@ -644,6 +680,11 @@ impl TrackedBody {
         clip: crate::character::TraversalClip,
     ) {
         self.character.set_traversal(traversal, clip);
+    }
+
+    /// The slide of the player's `Sprint_*_180` turn clip ([`Character::set_sprint_180_root`]).
+    pub const fn set_sprint_180_root(&mut self, root: Option<crate::character::Sprint180Root>) {
+        self.character.set_sprint_180_root(root);
     }
 
     /// The way the body's traversal detection looks
@@ -904,7 +945,7 @@ mod tests {
     }
 
     /// An ability's fragment starts with the record after the message that pressed its key
-    /// ([`TrackedBody::start_motion`]): the records taken before stay as they were, and its
+    /// ([`TrackedBody::start_steered_motion`]): the records taken before stay as they were, and its
     /// motion carries the body on from there along the camera's forward, with no movement key.
     #[test]
     fn an_ability_s_motion_starts_with_the_next_record_along_the_camera() {
@@ -913,7 +954,7 @@ mod tests {
         let mut body = TrackedBody::new(start());
         body.record(keys(1, yaw), &Flat, SEA);
         let pressed_at = body.position();
-        body.start_motion(lunge(), NO_KEYS_MS);
+        body.start_steered_motion(lunge(), (NO_KEYS_MS, 0.0), 0.0, &Flat, SEA);
         assert_eq!(
             body.position(),
             pressed_at,
@@ -929,6 +970,28 @@ mod tests {
         );
     }
 
+    /// Fix plan 2026-12-10 step 11 (VM, fire staff `Burnout` loop dash, records 7521 to 7524):
+    /// an ability's fragment that started records ago moves the body from that start, the
+    /// records since then taken again with its motion, as the client's body did.
+    #[test]
+    fn an_ability_strike_moves_the_body_from_its_fragment_start_record() {
+        // The lunge's root motion 100 ms in.
+        const FIRST_STEP_M: f32 = 0.2;
+        #[allow(clippy::cast_precision_loss, reason = "a few records")]
+        let since_ms = FIRST_STEP_RECORDS as f32 * DT * MS_PER_SECOND;
+        let mut body = TrackedBody::new(start());
+        for _ in 0..FIRST_STEP_RECORDS {
+            body.record(keys(1, 0.0), &Flat, SEA);
+        }
+        let started = body.start_steered_motion(lunge(), (NO_KEYS_MS, 0.0), since_ms, &Flat, SEA);
+        assert_eq!(started, start(), "it started where the body stood then");
+        let at = body.position();
+        assert!(
+            (at.y - start().y - FIRST_STEP_M).abs() < CLOSE && (at.x - start().x).abs() < CLOSE,
+            "the records since its start went its root motion, not the keys: {at:?}"
+        );
+    }
+
     #[test]
     fn already_held_block_does_not_cancel_new_ability_root_motion_on_frame_one() {
         // Live 2026-12-05 (`live-20261205a` c=1504/5562): starting Raging Torrent while already
@@ -940,7 +1003,7 @@ mod tests {
         holding_aim.character.intent.block = true;
         body.record(holding_aim, &Flat, SEA);
         let started_at = body.position();
-        body.start_motion(lunge(), NO_KEYS_MS);
+        body.start_steered_motion(lunge(), (NO_KEYS_MS, 0.0), 0.0, &Flat, SEA);
         for _ in 0..LUNGE_RECORDS {
             body.record(holding_aim, &Flat, SEA);
         }
@@ -955,7 +1018,7 @@ mod tests {
             body.record(keys(0, yaw), &Flat, SEA);
         }
         let second_start = body.position();
-        body.start_motion(lunge(), NO_KEYS_MS);
+        body.start_steered_motion(lunge(), (NO_KEYS_MS, 0.0), 0.0, &Flat, SEA);
         body.record(holding_aim, &Flat, SEA);
         assert!(
             (body.position().x - second_start.x).abs() < CLOSE,
@@ -966,6 +1029,7 @@ mod tests {
 
     #[test]
     fn steered_ability_motion_turns_with_camera_and_zero_inherits_when_max_none() {
+        const STEER_UNTIL_MS: f32 = 200.0;
         // Live 2026-12-05 (`live-20261205b` c=1929..1953, `Ability_Flail_Slam`):
         // (1) `inherit_velocity: true` with `inherit_max_mps: None` inherits 0 velocity (CryEngine
         // default `InheritVelocityMaxSpeed = 0`), not +5.5 m/s sprint speed.
@@ -982,7 +1046,7 @@ mod tests {
             body.record(keys(1, 0.0), &Flat, SEA);
         }
         let started_at = body.position();
-        body.start_steered_motion(motion, NO_KEYS_MS, 200.0);
+        body.start_steered_motion(motion, (NO_KEYS_MS, STEER_UNTIL_MS), 0.0, &Flat, SEA);
         // Rotate camera to +x (-PI/2) halfway through the lunge.
         for i in 0..LUNGE_RECORDS {
             let yaw = if i < 2 {
@@ -1187,7 +1251,7 @@ mod tests {
     fn an_ability_moves_the_body_by_its_motion_with_keyboard_and_controller() {
         for pad in [false, true] {
             let mut body = TrackedBody::new(start());
-            body.start_motion(lunge(), NO_KEYS_MS);
+            body.start_steered_motion(lunge(), (NO_KEYS_MS, 0.0), 0.0, &Flat, SEA);
             assert_eq!(
                 body.position(),
                 start(),
@@ -1430,6 +1494,48 @@ mod tests {
                 (gone[0].hypot(gone[1]) - (2.0 - HOMING_STOP_GAP_M)).abs() < CLOSE
                     && (gone[0] / gone[1] - 1.5 / 2.0).abs() < CLOSE,
                 "stick {stick}: toward the target: {gone:?}"
+            );
+        }
+    }
+
+    /// Fix plan 2026-12-10 step 11 (VM 12:47:31, a hatchet's charged lunge): the homing goes
+    /// its way on the curve of the clip's root motion and is done when the clip's forward
+    /// motion is ([`homing_share`]), with the keys or the stick held back.
+    #[test]
+    fn a_homing_attack_goes_its_way_in_the_time_of_its_root_motion() {
+        const TARGET_RADIUS_M: f32 = 0.5;
+        const TARGET_AHEAD_M: f32 = 3.0;
+        // The lunge's root motion: 0.2 of its 1 m in the first 100 ms.
+        const FIRST_STEP_SHARE: f32 = 0.2;
+        let way = TARGET_AHEAD_M - TARGET_RADIUS_M - HOMING_STOP_GAP_M;
+        for stick in [false, true] {
+            let target = crate::CharacterBody {
+                x: start().x,
+                y: start().y + TARGET_AHEAD_M,
+                radius_m: TARGET_RADIUS_M,
+            };
+            let mut body = TrackedBody::new(start());
+            body.start_attack(lunge(), (NO_KEYS_MS, None), Some(target), 0.0, &Flat, SEA);
+            let mut input = keys(-1, 0.0);
+            if stick {
+                input.character.intent = Intent::default().with_stick(Some([0.0, -1.0]));
+            }
+            let gone = |body: &TrackedBody| body.position().y - start().y;
+            for _ in 0..FIRST_STEP_RECORDS {
+                body.record(input, &Flat, SEA);
+            }
+            assert!(
+                (gone(&body) - way * FIRST_STEP_SHARE).abs() < CLOSE,
+                "stick {stick}: 100 ms in: {}",
+                gone(&body)
+            );
+            for _ in FIRST_STEP_RECORDS..LUNGE_RECORDS {
+                body.record(input, &Flat, SEA);
+            }
+            assert!(
+                (gone(&body) - way).abs() < CLOSE,
+                "stick {stick}: done with the root motion: {}",
+                gone(&body)
             );
         }
     }

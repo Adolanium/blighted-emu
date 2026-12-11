@@ -342,6 +342,9 @@ struct Charge {
     /// How long after the press the step's charge starts: 0, or until the instant clip after a
     /// buffered press.
     from_ms: u64,
+    /// The record its step starts in: the press record, or the record after a buffered link's
+    /// instant clip ([`next_charge`]).
+    starts_in: u16,
     /// The key held to the charge started the charged attack; the release starts nothing more.
     charged: bool,
     /// The client named this charge in its input (row 1) and the server answers it with its
@@ -351,13 +354,14 @@ struct Charge {
 }
 
 impl Charge {
-    /// The charge of a press in the record `counter`.
-    const fn pressed(step: usize, counter: u16, from_ms: u64) -> Self {
+    /// The charge of a press in the record `counter`, whose step starts in that record.
+    const fn pressed(step: usize, counter: u16) -> Self {
         Self {
             step,
             counter,
             since_press: 0,
-            from_ms,
+            from_ms: 0,
+            starts_in: counter,
             charged: false,
             named: false,
         }
@@ -382,12 +386,24 @@ impl Charge {
     }
 }
 
-/// The last basic attack of a player: its step, kind and start.
+/// The last basic attack of a player: its step, kind, start and the input record it started
+/// in. Its combo links count from that record ([`next_charge`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ComboState {
     step: usize,
     kind: AttackKind,
     started_ms: u64,
+    record: u16,
+}
+
+/// A buffered step whose press was let go before its start ([`AttackKeys::queued_due`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QueuedStep {
+    attack: KeyAttack,
+    /// The input record it is due in.
+    due: u16,
+    /// It continues the combo.
+    continues_combo: bool,
 }
 
 /// One attack the attack key starts: its combo step and kind, its start, and the press it came
@@ -429,10 +445,10 @@ pub struct AttackKeys {
     charge_play: ChargePlay,
     charge: Option<Charge>,
     combo: Option<ComboState>,
-    /// A buffered step whose press was let go before its start, and whether it continues the
-    /// combo: it starts at its start, or at the key's next release when a new press holds the
-    /// key down then ([`AttackKeys::queued_due`]).
-    queued: Option<(KeyAttack, bool)>,
+    /// A buffered step whose press was let go before its start: it starts in its due record, or
+    /// at the key's next release when a new press holds the key down then
+    /// ([`AttackKeys::queued_due`]).
+    queued: Option<QueuedStep>,
     /// The attack key is down: pressed or held since its last release.
     down: bool,
     /// The last record held block.
@@ -532,9 +548,19 @@ impl AttackKeys {
     /// due in record 2163, where a new press (2162) held the key; the client named its charge
     /// start `5051` in 2163 and the server started its light `484` at the release in 2165; the
     /// third step's link counted from that light). `None` while it waits.
+    ///
+    /// It is due by the record count, not by the time the records come in. Observed (VM
+    /// 2026-12-10 12:47:34, hatchet lights, the records came 10 to 40 ms late): the client and
+    /// the runner started `Attack_Primary_C3` in record 5962; ours waited for the arrival time,
+    /// the press of record 5963 then held the step to its release in 5966, and the press of 5968
+    /// (200 ms into the third step, inside its 167 to 400 ms link) read as 67 ms in and started
+    /// nothing. A step is due [`records_in`] its link's instant clip plus one record after the
+    /// last attack's record: 10 records for 300 ms, 13 for 400, 15 for 467 (client traces), 14
+    /// for 433, 17 for 533, 22 for 700, 24 for 767 and 28 for 900 (retail own ledgers).
     fn queued_due(&mut self, record: &InputRecord, record_ms: u64) -> Option<KeyAttack> {
-        let (attack, continues_combo) = self.queued?;
-        if record_ms < attack.started_ms {
+        let queued = self.queued?;
+        let counter = record.u16_after_mask;
+        if counter != queued.due && !counter_is_newer(counter, queued.due) {
             return None;
         }
         let held = record.attack_held() || record.attack_pressed();
@@ -543,18 +569,15 @@ impl AttackKeys {
         }
         self.queued = None;
         let attack = KeyAttack {
-            started_ms: if record.attack_released() {
-                record_ms.max(attack.started_ms)
-            } else {
-                attack.started_ms
-            },
-            ..attack
+            started_ms: record_ms,
+            ..queued.attack
         };
-        if continues_combo {
+        if queued.continues_combo {
             self.combo = Some(ComboState {
                 step: attack.step,
                 kind: attack.kind,
                 started_ms: attack.started_ms,
+                record: counter,
             });
         }
         Some(attack)
@@ -625,10 +648,10 @@ impl AttackKeys {
         let held_through =
             self.charge.is_none() && self.combo.is_some() && record.attack_key().held_now();
         let held_on = !pressed && self.down && (held_past_charged || self.early || held_through);
-        let link_ms = if self.early {
-            record_ms.saturating_sub(u64::from(BUFFERED_STEP_DELAY_MS))
+        let link_record = if self.early {
+            counter.wrapping_sub(BUFFERED_STEP_DELAY_RECORDS)
         } else {
-            record_ms
+            counter
         };
         // The held key presses again only once the link's instant clip has come (a charge with
         // no buffered start): a release before it ends the hold with the charged attack alone
@@ -640,9 +663,9 @@ impl AttackKeys {
         // after the charged hit with no second press).
         let named = std::mem::take(&mut self.named_charge);
         let next = if pressed {
-            next_charge(stance, self.combo, counter, record_ms)
+            next_charge(stance, self.combo, counter, counter)
         } else if held_on {
-            next_charge(stance, self.combo, counter, link_ms).filter(|next| next.from_ms == 0)
+            next_charge(stance, self.combo, counter, link_record).filter(|next| next.from_ms == 0)
         } else {
             None
         };
@@ -655,10 +678,11 @@ impl AttackKeys {
         // light's hit and lunge on the server.
         let next = next.or_else(|| {
             (named && self.charge.is_none_or(|charge| charge.charged)).then(|| {
-                next_charge(stance, self.combo, counter, record_ms).map_or(
-                    Charge::pressed(0, counter, 0),
+                next_charge(stance, self.combo, counter, counter).map_or(
+                    Charge::pressed(0, counter),
                     |charge| Charge {
                         from_ms: 0,
+                        starts_in: counter,
                         ..charge
                     },
                 )
@@ -669,7 +693,9 @@ impl AttackKeys {
             stance
                 .schedule(last.step)
                 .and_then(|schedule| schedule.attack(last.kind))
-                .is_some_and(|attack| record_ms.saturating_sub(last.started_ms) < attack.length_ms)
+                .is_some_and(|attack| {
+                    records_ms(counter.wrapping_sub(last.record)) < attack.length_ms
+                })
         });
         self.early = self.down
             && playing
@@ -739,8 +765,13 @@ impl AttackKeys {
             started_ms,
             pressed_ms,
         };
-        if kind == AttackKind::Light && started_ms > record_ms {
-            self.queued = Some((attack, continues_combo));
+        let due = charge.starts_in.wrapping_add(records_in(after_ms));
+        if kind == AttackKind::Light && counter_is_newer(due, counter) {
+            self.queued = Some(QueuedStep {
+                attack,
+                due,
+                continues_combo,
+            });
             return self.queued_due(record, record_ms);
         }
         if continues_combo {
@@ -748,6 +779,7 @@ impl AttackKeys {
                 step: charge.step,
                 kind,
                 started_ms,
+                record: counter,
             });
         }
         Some(attack)
@@ -775,7 +807,7 @@ impl AttackKeys {
     ) -> Option<KeyAttack> {
         let counter = record.u16_after_mask;
         self.charge = if pressed {
-            Some(Charge::pressed(0, counter, 0))
+            Some(Charge::pressed(0, counter))
         } else {
             self.charge
                 .map(|charge| charge.after_record(counter, share))
@@ -799,6 +831,7 @@ impl AttackKeys {
                 step: attack.step,
                 kind: attack.kind,
                 started_ms: attack.started_ms,
+                record: counter,
             });
         }
         Some(attack)
@@ -815,8 +848,9 @@ pub enum KeyFire {
     /// and only a swing without a shot request takes that option in hand
     /// ([`SimWorld::melee_hand`]).
     SpreadShot,
-    /// A bow or a gun ([`StanceSequences::shoots`]) fires the shots its script runner fires
-    /// ([`super::abilities::AbilityRun::take_shots`]): the key starts no attack of its own.
+    /// A bow or a gun ([`StanceSequences::shoots`]), or a magic weapon ([`KeyFire::casts_only`]),
+    /// fires the shots its script runner fires ([`super::abilities::AbilityRun::take_shots`]):
+    /// the key starts no attack of its own. A staff's cast is its spell's, which the runner casts.
     SeenShots,
 }
 
@@ -829,16 +863,32 @@ impl KeyFire {
                 if data
                     .player_sequences()
                     .stance(weapon.stance)
-                    .is_some_and(StanceSequences::shoots) =>
+                    .is_some_and(StanceSequences::shoots)
+                    || data.stance(weapon.stance).is_some_and(Self::casts_only) =>
             {
                 Self::SeenShots
             }
             _ => Self::Attacks,
         }
     }
+
+    /// Whether `stance` is a magic weapon's: it has a basic attack, none of them is a melee hit
+    /// ([`SimWorld::swings`]), and it has no aimed shot (a bow or a gun aims: [`Stance::aimed`]).
+    /// The fire staff, the life staff, the ice gauntlet and the void gauntlet. Their keys took their own light or heavy from the press and release times while
+    /// the runner and the client played another (Observed, VM 2026-12-10, ice gauntlet: the
+    /// keys made a light at the release of record 8238 and the server cast `IceMagic_Primary` at
+    /// 12:48:50.298, while the runner and the client played `Ability_IceMagic_Heavy` from record
+    /// 8226).
+    fn casts_only(stance: &Stance) -> bool {
+        stance.aimed.is_none()
+            && [AttackKind::Light, AttackKind::Heavy, AttackKind::Charged]
+                .into_iter()
+                .any(|kind| stance.attack(kind).is_some())
+            && !SimWorld::swings(stance)
+    }
 }
 
-/// The kind of a shot that the script runner fired for a bow's or a gun's key
+/// The kind of a shot that the script runner fired for a key that fires seen shots
 /// ([`KeyFire::SeenShots`]): the swing's kind marks an attack key's attack, whose first hit keeps
 /// the attack interval ([`PlayerSwing::kind`]). The shot plays the stance's shot of the fragment
 /// that fired it ([`Stance::fired_shot`]), with or without the right-click.
@@ -882,6 +932,20 @@ pub fn start_attack_motion(
         ground,
         sea_level_m,
     ))
+}
+
+/// How long before `now_ms` a motion that starts at `started_ms` started, ms (below 0: it starts
+/// that much later).
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "a motion starts within seconds of its message"
+)]
+fn since_start_ms(started_ms: u64, now_ms: u64) -> f32 {
+    if now_ms >= started_ms {
+        (now_ms - started_ms) as f32
+    } else {
+        -((started_ms - now_ms) as f32)
+    }
 }
 
 /// The body that the `Homing` clip of the melee attack `attack` takes a player at `from` to,
@@ -947,6 +1011,8 @@ const AIMED_SHOT_GAP_MS: u64 = 530;
 /// 28 after the ender, link 900 ms = 27; the great sword's second step 22 records after the
 /// first's light, link 700 ms = 21; its next chain 24 after the ender, link 767 ms = 23).
 const BUFFERED_STEP_DELAY_MS: u16 = INPUT_RECORD_MS;
+/// [`BUFFERED_STEP_DELAY_MS`] in input records.
+const BUFFERED_STEP_DELAY_RECORDS: u16 = 1;
 
 /// Whether `record` names, in its input row 1, a sequence whose retail follow-up the server
 /// starts at once, not at the release ([`PlayerSequences::follow_up`]): a chained charge whose
@@ -973,20 +1039,23 @@ pub(super) const fn lets_go(light_when_not_held: bool, key: AttackKeyBits, in_li
     key.released || (light_when_not_held && in_light && !key.held_now())
 }
 
-/// The charge a press of the attack key in the record `pressed_at`, at `pressed_ms`, starts in
-/// `stance` after the attack `combo`: while that attack plays, a press in one of its links starts
-/// the link's step (at the press, or at the link's instant clip when buffered), and a press
-/// before its links starts nothing (retail newchar capture, 2026-09-18: every light attack of a
-/// greatsword chain started at least 706 ms after the one before, the instant clip of
-/// `Attack_Primary` at 700 ms, though the player pressed every 170 ms); after it, or without
-/// one, the stance's first step starts at the press.
+/// The charge a press of the attack key read in the record `pressed_at` starts in `stance` after
+/// the attack `combo`, the press counted in the record `link_record` (the record before
+/// `pressed_at` for an early key, [`AttackKeys::record`]): while that attack plays, a press in
+/// one of its links starts the link's step (at the press, or in the record after the link's
+/// instant clip when buffered), and a press before its links starts nothing (retail newchar
+/// capture, 2026-09-18: every light attack of a greatsword chain started at least 706 ms after
+/// the one before, the instant clip of `Attack_Primary` at 700 ms, though the player pressed
+/// every 170 ms); after it, or without one, the stance's first step starts at the press. The
+/// time in the attack counts the records since its own ([`AttackKeys::queued_due`]), not the
+/// time they came in.
 fn next_charge(
     stance: &Stance,
     combo: Option<ComboState>,
     pressed_at: u16,
-    pressed_ms: u64,
+    link_record: u16,
 ) -> Option<Charge> {
-    let first = Charge::pressed(0, pressed_at, 0);
+    let first = Charge::pressed(0, pressed_at);
     let Some(last) = combo else {
         return Some(first);
     };
@@ -996,7 +1065,7 @@ fn next_charge(
     else {
         return Some(first);
     };
-    let since_ms = pressed_ms.saturating_sub(last.started_ms);
+    let since_ms = records_ms(link_record.wrapping_sub(last.record));
     if since_ms >= attack.length_ms {
         return Some(first);
     }
@@ -1005,11 +1074,28 @@ fn next_charge(
         .iter()
         .find(|link| link.from_ms <= since_ms && since_ms < link.until_ms)
         .map(|link| {
-            let from_ms = link.starts_at_ms.map_or(0, |at| {
-                (at + u64::from(BUFFERED_STEP_DELAY_MS)).saturating_sub(since_ms)
-            });
-            Charge::pressed(link.step, pressed_at, from_ms)
+            let pressed = Charge::pressed(link.step, pressed_at);
+            link.starts_at_ms.map_or(pressed, |at| Charge {
+                from_ms: (at + u64::from(BUFFERED_STEP_DELAY_MS)).saturating_sub(since_ms),
+                starts_in: last
+                    .record
+                    .wrapping_add(records_in(at))
+                    .wrapping_add(BUFFERED_STEP_DELAY_RECORDS),
+                ..pressed
+            })
         })
+}
+
+/// The 30 Hz input records in `ms`, to the nearest record (a step's due record,
+/// [`AttackKeys::queued_due`]).
+fn records_in(ms: u64) -> u16 {
+    let records = (ms * u64::from(RECORDS_PER_SECOND) + MS_PER_SECOND / 2) / MS_PER_SECOND;
+    u16::try_from(records).unwrap_or(u16::MAX)
+}
+
+/// The time of `records` 30 Hz input records, ms.
+fn records_ms(records: u16) -> u64 {
+    u64::from(records) * MS_PER_SECOND / u64::from(RECORDS_PER_SECOND)
 }
 
 /// A health amount as the `f32` of the wire (hit messages, the vitals block).
@@ -1445,7 +1531,11 @@ enum Landing {
 pub const INPUT_RECORD_MS: u16 = 33;
 
 /// The client's input records per second while its input is not throttled (frame time 0.0333 s).
-const RECORDS_PER_S: f32 = 30.0;
+const RECORDS_PER_SECOND: u16 = 30;
+/// [`RECORDS_PER_SECOND`] as a rate.
+const RECORDS_PER_S: f32 = RECORDS_PER_SECOND as f32;
+/// Milliseconds in a second.
+const MS_PER_SECOND: u64 = 1_000;
 /// A 30 Hz input record in [`record_share`] units.
 pub const ONE_RECORD_SHARE: u32 = 1_000;
 /// The longest frame time a record counts, in [`record_share`] units: a record of the client's
@@ -1518,6 +1608,8 @@ struct PvpStrike<'a> {
     row: &'a AttackRow,
     /// The most distance the hit may reach (`None`: the attack's homing or shot checked it).
     reach_m: Option<f32>,
+    /// It counts in the damage rate check ([`Pace::input`]).
+    rated: bool,
 }
 
 /// The factor of a hit that no balance or style changes.
@@ -1535,6 +1627,8 @@ struct Strike<'a> {
     row: &'a AttackRow,
     /// It is a ranged shot that met the target's head.
     headshot: bool,
+    /// It counts in the damage rate check ([`Pace::input`]).
+    rated: bool,
 }
 
 /// How [`SimWorld::hit_paced`] counts a hit.
@@ -1544,14 +1638,31 @@ pub(super) struct Pace {
     pub(super) paced: bool,
     /// It is a ranged shot that met the target's head ([`super::projectile::meets_head`]).
     pub(super) headshot: bool,
+    /// It comes from the player's own attack input (a swing, a shot and its splash), and the
+    /// damage rate check counts it ([`SimWorld::checked_hit`]). The server's own area hits (an
+    /// ability's spell area, a placed trap) do not count: a flail Slam's strike and its spell
+    /// area hit the same mob in the same millisecond, and the rate check took the two for one
+    /// attack's rate (VM 2026-12-10 12:45:54.770, `above_rate` at the Slam).
+    pub(super) input: bool,
 }
 
 impl Pace {
-    /// A hit that is no head shot.
+    /// A hit of the player's own attack input that is no head shot.
     pub(super) const fn of(paced: bool) -> Self {
         Self {
             paced,
             headshot: false,
+            input: true,
+        }
+    }
+
+    /// A hit of the server's own area (an ability's spell area, a placed trap): no attack
+    /// interval, no head shot, no count in the damage rate check.
+    pub(super) const fn area() -> Self {
+        Self {
+            paced: false,
+            headshot: false,
+            input: false,
         }
     }
 }
@@ -1733,6 +1844,7 @@ impl SimWorld {
             target,
             row,
             reach_m,
+            rated,
         } = pvp;
         let target_entity = self
             .player_by_number(target)
@@ -1840,7 +1952,7 @@ impl SimWorld {
             entity,
             target,
             (&attack, self.combat.min_attack_interval_ms),
-            hit.amount,
+            (hit.amount, rated),
             now_ms,
         );
         let stability = self
@@ -2001,6 +2113,7 @@ impl SimWorld {
                 target,
                 row: &row,
                 reach_m,
+                rated: pace.input,
             };
             return self.pvp_hit(pvp, now_ms);
         }
@@ -2037,6 +2150,7 @@ impl SimWorld {
                 held,
                 row: &row,
                 headshot: pace.headshot,
+                rated: pace.input,
             },
             now_ms,
             |amount, crit, killed, scale| {
@@ -2109,6 +2223,7 @@ impl SimWorld {
             held,
             row,
             headshot,
+            rated,
         } = strike;
         let weapon = held.map_or_else(|| *self.combat.data.weapon(), |(weapon, _)| weapon);
         let plain_share = held
@@ -2231,7 +2346,7 @@ impl SimWorld {
             entity,
             target,
             (&attack, self.combat.min_attack_interval_ms),
-            hit.amount,
+            (hit.amount, rated),
             now_ms,
         );
         let threat = row.threat.saturating_add(u64::from(hit.amount));
@@ -2553,6 +2668,7 @@ impl SimWorld {
                         held: Some(held),
                         row,
                         headshot: false,
+                        rated: true,
                     },
                     now_ms,
                     |amount, crit, killed, scale| {
@@ -3134,7 +3250,7 @@ impl SimWorld {
             }
         }
         // With the right-click held, a stance that aims plays its aimed shot
-        // ([`Stance::played`]); a bow's or a gun's shot is the one its runner fired.
+        // ([`Stance::played`]); a seen shot ([`KeyFire::SeenShots`]) is the one its runner fired.
         let aiming = records.first().is_some_and(InputRecord::blocking);
         let Some(attack) = fired_attack.or_else(|| {
             stance
@@ -3258,19 +3374,33 @@ impl SimWorld {
     ) -> Option<Position> {
         attack.motion.as_ref()?;
         let at = self.world.get::<Body>(entity)?.motion.position();
-        let characters = self.character_bodies_near(at);
         let target = homing_body(attack, at, aim, &self.attack_places(entity));
+        let since_ms = since_start_ms(started_ms, now_ms);
+        self.start_tracked_motion(
+            connection,
+            entity,
+            now_ms,
+            |tracked, ground, sea_level_m| {
+                start_attack_motion(tracked, attack, target, since_ms, ground, sea_level_m)
+            },
+        )
+    }
+
+    /// Starts a motion of player `entity`'s tracked body with `start`, over its ground (the
+    /// level with the player's solids, among the characters near it) with the sea's level, then
+    /// moves the player to where the body went at `now_ms`. Gives what `start` gives: where the
+    /// motion started.
+    fn start_tracked_motion(
+        &mut self,
+        connection: &ConnectionRef,
+        entity: Entity,
+        now_ms: u64,
+        start: impl FnOnce(&mut TrackedBody, &dyn Ground, f32) -> Option<Position>,
+    ) -> Option<Position> {
+        let at = self.world.get::<Body>(entity)?.motion.position();
+        let characters = self.character_bodies_near(at);
         let level = Arc::clone(&self.ground);
         let sea_level_m = self.settings.ocean_level_m;
-        #[allow(
-            clippy::cast_precision_loss,
-            reason = "an attack starts within seconds of its message"
-        )]
-        let since_ms = if now_ms >= started_ms {
-            (now_ms - started_ms) as f32
-        } else {
-            -((started_ms - now_ms) as f32)
-        };
         let (started, moved_to) = {
             let mut player = self.world.get_mut::<Player>(entity)?;
             let with_solids = player
@@ -3285,14 +3415,7 @@ impl SimWorld {
                 ground: level,
                 characters: &characters,
             };
-            let started = start_attack_motion(
-                &mut player.tracked,
-                attack,
-                target,
-                since_ms,
-                &ground,
-                sea_level_m,
-            )?;
+            let started = start(&mut player.tracked, &ground, sea_level_m)?;
             (started, player.tracked.position())
         };
         if moved_to != at
@@ -3384,6 +3507,7 @@ impl SimWorld {
         entity: Entity,
         (strike, attack, steer_until_ms): (u64, BasicAttack, f32),
         started_ms: u64,
+        now_ms: u64,
     ) {
         let blast = attack.action.eq_ignore_ascii_case(SHRAPNEL_BLAST_ACTION);
         // The client sends the shot of the strike as a spread shot request: its pellets hit.
@@ -3444,16 +3568,23 @@ impl SimWorld {
         // An attack's time is a few seconds of milliseconds.
         #[allow(clippy::cast_precision_loss)]
         let keys_from_ms = swing.attack.next_attack_from_ms() as f32;
+        let connection = swing.attacker.clone();
         if !spread_shot {
             self.player_swings.push(swing);
         }
-        // The fragment's root motion moves the body ([`nw_sim_core::TrackedBody::start_motion`]).
-        if let Some(motion) = motion
-            && let Some(mut player) = self.world.get_mut::<Player>(entity)
-        {
-            player
-                .tracked
-                .start_steered_motion(motion, keys_from_ms, steer_until_ms);
+        // The fragment's root motion moves the body from the fragment's start, with the records
+        // since then taken again ([`nw_sim_core::TrackedBody::start_steered_motion`]).
+        if let Some(motion) = motion {
+            let since_ms = since_start_ms(started_ms, now_ms);
+            self.start_tracked_motion(&connection, entity, now_ms, |tracked, ground, sea| {
+                Some(tracked.start_steered_motion(
+                    motion,
+                    (keys_from_ms, steer_until_ms),
+                    since_ms,
+                    ground,
+                    sea,
+                ))
+            });
         }
     }
 
@@ -5482,6 +5613,90 @@ mod tests {
         );
     }
 
+    /// Fix plan 2026-12-10 step 10 (VM 12:47:34, hatchet lights): records that come in 10 to
+    /// 40 ms late or early do not move a buffered step from its due record, and a press inside
+    /// the new step's link counts from that record ([`AttackKeys::queued_due`]).
+    #[test]
+    fn a_queued_step_comes_due_in_its_record_however_late_the_records_arrive() {
+        const ARRIVAL_JITTER_MS: [u64; 3] = [0, 20, 10];
+        const JITTER_BASE_MS: u64 = 10;
+        const ONE_RECORD: u16 = 1;
+        const LAST_RECORD: u16 = 200;
+        let stance = sword();
+        let light = |step: usize| {
+            stance
+                .schedule(step)
+                .and_then(|schedule| schedule.attack(AttackKind::Light))
+                .expect("light")
+        };
+        let buffered = |attack: &BasicAttack| {
+            *attack
+                .links
+                .iter()
+                .find(|link| link.starts_at_ms.is_some())
+                .expect("a buffered link")
+        };
+        let first_link = buffered(light(0));
+        let second_link = buffered(light(first_link.step));
+        // The records come in with jitter, and the clock of a 30 Hz record drifts from 33 ms.
+        let ms = |counter: u16| {
+            NOW + u64::from(counter) * u64::from(INPUT_RECORD_MS)
+                + ARRIVAL_JITTER_MS[usize::from(counter) % ARRIVAL_JITTER_MS.len()]
+                - JITTER_BASE_MS
+        };
+        for device in [InputDevice::Keys, InputDevice::Pad] {
+            let mut keys = AttackKeys::NONE;
+            let mut started: Vec<(u16, usize)> = Vec::new();
+            let mut tap_at = vec![1];
+            for counter in 1..=LAST_RECORD {
+                let key = if tap_at.contains(&counter) {
+                    Key::Press
+                } else if tap_at.contains(&counter.wrapping_sub(ONE_RECORD)) {
+                    Key::Release
+                } else {
+                    Key::Hold
+                };
+                let record =
+                    held_message(device, (ClientKey::Attack, &[]), counter, &[key]).remove(0);
+                if let Some(attack) =
+                    keys.record(Some(&stance), &record, at_30_hz(ms(counter)), true)
+                {
+                    started.push((counter, attack.step));
+                    // The next press comes one record into the link of the step that started.
+                    let link = if attack.step == 0 {
+                        first_link
+                    } else {
+                        second_link
+                    };
+                    tap_at.push(counter + records_in(link.from_ms) + ONE_RECORD);
+                }
+            }
+            let [
+                (first_at, 0),
+                (second_at, second_step),
+                (third_at, third_step),
+                ..,
+            ] = started[..]
+            else {
+                panic!("{device:?}: {started:?}");
+            };
+            let due = |from: u16, link: nw_content::player_attacks::ComboLink| {
+                from + records_in(link.starts_at_ms.expect("buffered"))
+                    + BUFFERED_STEP_DELAY_RECORDS
+            };
+            assert_eq!(
+                (second_at, second_step),
+                (due(first_at, first_link), first_link.step),
+                "{device:?}: {started:?}"
+            );
+            assert_eq!(
+                (third_at, third_step),
+                (due(second_at, second_link), second_link.step),
+                "{device:?}: the press in the second step's link: {started:?}"
+            );
+        }
+    }
+
     /// Held key study 2026-11-29: a retail key held after its charged attack charged the next
     /// step from the charged attack's first combo link, and charged again.
     #[test]
@@ -5629,9 +5844,9 @@ mod tests {
             ..sword()
         };
         let link = stance.light.as_ref().expect("light attack").links[0];
-        let link_ms = link.starts_at_ms.expect("buffered link") + u64::from(BUFFERED_STEP_DELAY_MS);
         let charge_record = LIGHT_RECORD
-            + u16::try_from(link_ms.div_ceil(u64::from(INPUT_RECORD_MS))).expect("records");
+            + records_in(link.starts_at_ms.expect("buffered link"))
+            + BUFFERED_STEP_DELAY_RECORDS;
         let ms = |counter: u16| NOW + u64::from(counter) * u64::from(INPUT_RECORD_MS);
         let run = |named: bool| {
             let mut keys = AttackKeys::NONE;
@@ -6047,6 +6262,23 @@ mod tests {
     /// that record counts its windows from there ([`hit_start_ms`]).
     fn frame_start_ms(record_ms: u64) -> u64 {
         hit_start_ms(record_ms, test_frame_ms())
+    }
+
+    /// The record of a tapped light's start: `message(1, &[Key::Press, Key::Release])` starts
+    /// the light at its release, record 2.
+    const TAP_LIGHT_RECORD: u16 = 2;
+
+    /// The record a buffered step of `link` comes due in after a light that started in
+    /// [`TAP_LIGHT_RECORD`] ([`AttackKeys::queued_due`]).
+    fn buffered_due_record(link: &nw_content::player_attacks::ComboLink) -> u16 {
+        TAP_LIGHT_RECORD
+            + records_in(link.starts_at_ms.expect("buffered link"))
+            + BUFFERED_STEP_DELAY_RECORDS
+    }
+
+    /// When record `counter` is read, the tapped light's record read at [`NOW`].
+    fn tap_record_ms(counter: u16) -> u64 {
+        NOW + records_ms(counter - TAP_LIGHT_RECORD)
     }
 
     /// The results of the player attacks due at each tick from `from` to `to`.
@@ -6472,16 +6704,15 @@ mod tests {
         );
         // A press 2 records into the buffered window, released at once (as in
         // `a_press_in_a_link_starts_the_next_combo_step_and_after_the_attack_the_first`).
-        let pressed_ms = NOW + buffered.from_ms + 2 * u64::from(INPUT_RECORD_MS);
+        let press = TAP_LIGHT_RECORD + records_in(buffered.from_ms) + 2;
         world.attack_input(
             &connection(1),
-            &message(3, &[Key::Press, Key::Release]),
-            pressed_ms + u64::from(INPUT_RECORD_MS),
+            &message(press, &[Key::Press, Key::Release]),
+            tap_record_ms(press + 1),
         );
-        let due_ms =
-            NOW + buffered.starts_at_ms.expect("buffered") + u64::from(BUFFERED_STEP_DELAY_MS);
-        let read_ms = due_ms + INSIDE_FRAME_MS;
-        world.attack_input(&connection(1), &message(5, &[Key::Hold]), read_ms);
+        let due = buffered_due_record(&buffered);
+        let read_ms = tap_record_ms(due) + INSIDE_FRAME_MS;
+        world.attack_input(&connection(1), &message(due, &[Key::Hold]), read_ms);
         assert_eq!(world.player_swings.len(), 2, "the step starts");
         let step = world.player_swings.last().expect("second swing");
         assert_eq!(step.started_ms, frame_start_ms(read_ms));
@@ -6526,7 +6757,7 @@ mod tests {
         let attack = sword().attack(AttackKind::Light).cloned().expect("attack");
         let [open, close] = window(AttackKind::Light);
         let started = NOW + close;
-        world.start_ability_strike(entity, (0, attack, 0.0), started);
+        world.start_ability_strike(entity, (0, attack, 0.0), started, started);
         assert_eq!(world.player_swings[0].kind, None, "an ability's hit");
         let landed = through(&mut world, started + open, started + close);
         assert!(
@@ -6576,7 +6807,7 @@ mod tests {
         let open = melee_window(&attack)[0];
         // The first key's window is the sword light attack's own.
         let first_close = window(AttackKind::Light)[1];
-        world.start_ability_strike(entity, (STRIKE, attack.clone(), 0.0), NOW);
+        world.start_ability_strike(entity, (STRIKE, attack.clone(), 0.0), NOW, NOW);
         world.cut_ability_strike(entity, Some(OTHER_STRIKE), NOW);
         let mut landed = through(&mut world, NOW + open, NOW + first_close);
         world.cut_ability_strike(entity, Some(STRIKE), NOW + first_close);
@@ -6586,7 +6817,7 @@ mod tests {
             "the first key's hit only: {landed:?}"
         );
         let later = NOW + LONG_AFTER_MS;
-        world.start_ability_strike(entity, (OTHER_STRIKE, attack, 0.0), later);
+        world.start_ability_strike(entity, (OTHER_STRIKE, attack, 0.0), later, later);
         world.cut_ability_strike(entity, None, later);
         assert!(
             through(&mut world, later, later + LONG_AFTER_MS).is_empty(),
@@ -6635,7 +6866,7 @@ mod tests {
             inherit_max_mps: None,
             decel_mps2: [0.0; 2],
         });
-        world.start_ability_strike(entity, (0, attack, 0.0), NOW);
+        world.start_ability_strike(entity, (0, attack, 0.0), NOW, NOW);
         for index in 0..MESSAGES {
             let first = 1 + index * RECORDS_PER_MESSAGE;
             let records = message(first, &[Key::Hold; RECORDS_PER_MESSAGE as usize]);
@@ -7178,34 +7409,34 @@ mod tests {
         // A press 2 records into the buffered window, released at once: the second step waits
         // for the record after the window's instant clip and attacks there (the key is no longer
         // held).
-        let pressed_ms = NOW + buffered.from_ms + 2 * u64::from(INPUT_RECORD_MS);
+        let press = TAP_LIGHT_RECORD + records_in(buffered.from_ms) + 2;
         world.attack_input(
             &connection(1),
-            &message(3, &[Key::Press, Key::Release]),
-            pressed_ms + u64::from(INPUT_RECORD_MS),
+            &message(press, &[Key::Press, Key::Release]),
+            tap_record_ms(press + 1),
         );
         assert_eq!(world.player_swings.len(), 1, "the step waits for its start");
-        let due_ms =
-            NOW + buffered.starts_at_ms.expect("buffered") + u64::from(BUFFERED_STEP_DELAY_MS);
-        world.attack_input(&connection(1), &message(5, &[Key::Hold]), due_ms);
+        let due = buffered_due_record(&buffered);
+        let due_ms = tap_record_ms(due);
+        world.attack_input(&connection(1), &message(due, &[Key::Hold]), due_ms);
         let swing = world.player_swings.last().expect("second swing");
         assert_eq!(swing.attack.action, second.action);
-        // It starts in record 5, read at its start time, and counts that record's frame; the
-        // keys count its links from its start time.
+        // It starts in its due record, read at its start time, and counts that record's frame;
+        // the keys count its links in records from its record.
         assert_eq!(swing.started_ms, frame_start_ms(due_ms));
         // A press before the second attack's links starts nothing...
-        let second_start = due_ms;
         world.attack_input(
             &connection(1),
-            &message(6, &[Key::Press, Key::Release]),
-            second_start + u64::from(INPUT_RECORD_MS),
+            &message(due + 1, &[Key::Press, Key::Release]),
+            tap_record_ms(due + 2),
         );
         assert_eq!(world.player_swings.len(), 2);
         // ...and one after it starts the stance's first step at the press.
-        let after = second_start + second.length_ms + u64::from(INPUT_RECORD_MS);
+        let after_record = due + records_in(second.length_ms) + 1;
+        let after = tap_record_ms(after_record + 1);
         world.attack_input(
             &connection(1),
-            &message(8, &[Key::Press, Key::Release]),
+            &message(after_record, &[Key::Press, Key::Release]),
             after,
         );
         let third = world.player_swings.last().expect("third swing");
@@ -8293,9 +8524,13 @@ mod tests {
         assert_ne!(drawn(&world), Some(slot::MAIN_HAND_OPTION_2));
         // The shot's ammo change goes out; then a swing with no shot follows the client's hand.
         gear_change(&mut world);
+        // The keys count in records: the later press is that long after the first in records.
         world.attack_input(
             &connection(1),
-            &message(3, &[Key::Press, Key::Release]),
+            &message(
+                TAP_LIGHT_RECORD + records_in(LONG_AFTER_MS),
+                &[Key::Press, Key::Release],
+            ),
             released_ms + LONG_AFTER_MS,
         );
         world.player_swings_due(released_ms + LONG_AFTER_MS + light_hit_ms() + SHOT_PAIR_MS);
@@ -8407,18 +8642,16 @@ mod tests {
     }
 
     #[test]
-    fn ranged_and_magic_attacks_fly_to_a_mob_far_away() {
+    fn ranged_attacks_fly_to_a_mob_far_away() {
         /// Out of every melee reach, inside every projectile's flight.
         const AWAY_M: f32 = 15.0;
-        // The retail stances whose light attack is a projectile of the attack key's own (a
-        // staff's cast is its spell's, which the script runner casts and lands:
-        // [`CageRunner::is_spell_shot`]).
-        for tags in [
-            "MagicGauntlet,VoidGauntlet",
-            "MagicGauntlet,Ice",
-            "Bow,LongBow",
-            "2H_Ranged,Rifle",
-        ] {
+        /// A stance whose key shoots its own projectile in this world (no player sequence
+        /// table: [`StanceSequences::shoots`] holds for none).
+        const BOW: &str = "Bow,LongBow";
+        // The retail stances whose light attack is a projectile of the attack key's own. A
+        // magic weapon's shot is the one its script runner fires or casts
+        // ([`KeyFire::casts_only`]; [`a_tapped_magic_weapon_key_casts_its_light_once`]).
+        for tags in [BOW, "2H_Ranged,Rifle"] {
             let mut world = caster_at(MOB_X + AWAY_M, tags);
             let attack = world
                 .combat
@@ -8443,7 +8676,7 @@ mod tests {
                 world.player_swings_due(fired).is_empty(),
                 "{tags}: the projectile is on its way"
             );
-            // The cast flies to the mob's middle on its line.
+            // The shot flies to the mob's middle on its line.
             let flight_s = flight.time_to(AWAY_M).expect("in flight");
             #[allow(
                 clippy::cast_possible_truncation,
@@ -8461,7 +8694,7 @@ mod tests {
                 "{tags}: {landed:?}"
             );
         }
-        let mut world = caster_at(MOB_X + AWAY_M, "MagicGauntlet,Ice");
+        let mut world = caster_at(MOB_X + AWAY_M, BOW);
         let mut away = message(1, &[Key::Press, Key::Release]);
         for record in &mut away {
             record.bit_6 = Some([FACING_EAST, 0.0]);
@@ -8470,7 +8703,7 @@ mod tests {
         assert_eq!(
             world.player_swings_due(NOW + 2 * LONG_AFTER_MS),
             vec![Ok(AttackOutcome::Missed)],
-            "a cast away from the mob meets nothing"
+            "a shot away from the mob meets nothing"
         );
     }
 
@@ -8565,9 +8798,11 @@ mod tests {
             "the gun's aim is no block"
         );
         let aimed_hit = shot(&mut world, NOW + LONG_AFTER_MS);
+        // The keys count an attack's time in records, one record a frame: a press 60 s later
+        // comes 1,800 records later ([`next_charge`]).
         world.attack_input(
             &connection(1),
-            &message(3, &[Key::Press, Key::Release]),
+            &message(records_in(LONG_AFTER_MS), &[Key::Press, Key::Release]),
             NOW + LONG_AFTER_MS,
         );
         assert!(
@@ -8578,7 +8813,7 @@ mod tests {
         world.tick_hands(loaded_ms, loaded_ms);
         world.attack_input(
             &connection(1),
-            &message(5, &[Key::Press, Key::Release]),
+            &message(records_in(2 * LONG_AFTER_MS), &[Key::Press, Key::Release]),
             loaded_ms,
         );
         let hip_hit = shot(&mut world, loaded_ms + LONG_AFTER_MS);
@@ -8972,7 +9207,7 @@ mod tests {
             blast.pick_case(|condition| condition.holds_in(holder))
         });
         assert_eq!(picked, Some(true), "a case of the blast holds");
-        world.start_ability_strike(entity, (BLAST_STRIKE, blast, 0.0), NOW);
+        world.start_ability_strike(entity, (BLAST_STRIKE, blast, 0.0), NOW, NOW);
     }
 
     /// [`shooter_at`] `x` whose player holds the ability points `upgrades` (abilities at 0
@@ -9139,7 +9374,7 @@ mod tests {
         let mut blast = fragment_hit(&world, SHRAPNEL_BLAST_ACTION);
         blast.ranged_attack = Some(STRIKE_SHOT);
         let entity = world.by_connection[&connection(1)];
-        world.start_ability_strike(entity, (BLAST_STRIKE, blast, 0.0), NOW);
+        world.start_ability_strike(entity, (BLAST_STRIKE, blast, 0.0), NOW, NOW);
         assert_eq!(spread_answer(&mut world, BLAST_PELLETS).0, STRIKE_SHOT);
     }
 
@@ -9159,7 +9394,7 @@ mod tests {
         };
         *range_m = STRIKE_RANGE_M;
         let entity = world.by_connection[&connection(1)];
-        world.start_ability_strike(entity, (BLAST_STRIKE, blast, 0.0), NOW);
+        world.start_ability_strike(entity, (BLAST_STRIKE, blast, 0.0), NOW, NOW);
         let pellets = world.spreadshot(&connection(1), &shot(BLAST_PELLETS), NOW);
         assert_eq!(pellets.len(), BLAST_PELLETS - 1, "{pellets:?}");
         assert!(
@@ -9230,7 +9465,7 @@ mod tests {
         let follow_up = second_primary_shot(shooter_at(NEAR_MOB_X), FOLLOW_UP_RECORDS, |world| {
             let entity = world.by_connection[&connection(1)];
             let hit = fragment_hit(world, GRENADE_ACTION);
-            world.start_ability_strike(entity, (GRENADE_STRIKE, hit, 0.0), NOW);
+            world.start_ability_strike(entity, (GRENADE_STRIKE, hit, 0.0), NOW, NOW);
         });
         assert!(
             matches!(follow_up.as_slice(), [Ok(AttackOutcome::Hit { .. })]),
@@ -9315,7 +9550,7 @@ mod tests {
             .find(|hit| matches!(hit.hit, AttackHit::HitScan { .. }))
             .cloned()
             .expect("the claw shot attack's hit scan");
-        world.start_ability_strike(entity, (CLAW_SHOT_STRIKE, hit_scan, 0.0), NOW);
+        world.start_ability_strike(entity, (CLAW_SHOT_STRIKE, hit_scan, 0.0), NOW, NOW);
         assert!(world.player_swings.is_empty(), "the strike is no swing");
         let pellets = world.spreadshot(&connection(1), &shot(ONE_HIT_PELLETS), NOW);
         assert!(
@@ -10933,6 +11168,7 @@ mod tests {
     #[test]
     fn a_dodge_drops_the_buffered_step_of_the_attack_key() {
         const BUFFERED_START_MS: u64 = 400;
+        const DUE_RECORD: u16 = 13;
         let mut world = fight();
         let entity = world.player_by_number(1).expect("player");
         let buffered = KeyAttack {
@@ -10942,7 +11178,11 @@ mod tests {
             pressed_ms: NOW,
         };
         world.world.get_mut::<Vitals>(entity).expect("vitals").keys = AttackKeys {
-            queued: Some((buffered, true)),
+            queued: Some(QueuedStep {
+                attack: buffered,
+                due: DUE_RECORD,
+                continues_combo: true,
+            }),
             ..AttackKeys::NONE
         };
         let full = stamina_of(&mut world);
@@ -13359,5 +13599,177 @@ mod tests {
                 .any(|message| matches!(message, ServerMessage::OnHealed(_))),
             "no heal number"
         );
+    }
+
+    /// The counters of the magic key tests ([`magic_key_casts`]): one record each, of
+    /// [`HAND_FRAME_S`].
+    const MAGIC_FIRST_PRESS: u16 = 41;
+    /// The release of the tap: the light starts.
+    const MAGIC_TAP_RELEASE: u16 = 43;
+    /// The second press, late in the light, as the ice gauntlet's press of record 8201 (VM
+    /// 2026-12-10): the key is held on to the heavy.
+    const MAGIC_LATE_PRESS: u16 = 70;
+    /// The release of the held key, 12 records into the heavy (which the runner starts at
+    /// record 89), as the release of record 8238 was 12 records after record 8226.
+    const MAGIC_HELD_RELEASE: u16 = 101;
+    /// The last record read: every action of the keys ended.
+    const MAGIC_LAST_RECORD: u16 = 200;
+    /// The player weapons of a magic stance ([`KeyFire::casts_only`]): the fire staff, the life
+    /// staff, the ice gauntlet and the void gauntlet.
+    const MAGIC_WEAPONS: usize = 4;
+
+    /// Names, each with the counter of its record.
+    type CountedNames = Vec<(u16, String)>;
+
+    /// The basic attacks the server casts for player 1 of a runner world ([`caster_with`],
+    /// with the retail player sequence table) that holds the player weapon of the stance
+    /// `tags`, drawn, and whose `device` presses the attack key as `phase` says for each
+    /// counter up to [`MAGIC_LAST_RECORD`]: the damage row of each attack the key path
+    /// starts and of each spell with a damage row that the runner casts, with its counter;
+    /// and the counter of each fragment the runner starts on the upper body.
+    fn magic_key_casts(
+        tags: &str,
+        device: InputDevice,
+        phase: impl Fn(u16) -> Key,
+    ) -> (CountedNames, CountedNames) {
+        /// The runner's upper body layer.
+        const UPPER_LAYER: u8 = 1;
+        let mut world = caster_with(
+            MOB_X + SWORD_REACH_M,
+            tags,
+            crate::combat::test_support::test_player_sequences(),
+        );
+        let entity = world.by_connection[&connection(1)];
+        if let Some(gear) = world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .gear
+            .as_mut()
+        {
+            gear.draw_to_attack(unix_ns(SERVER_TIME));
+        }
+        let mut casts = Vec::new();
+        let mut started: CountedNames = Vec::new();
+        for counter in 1..=MAGIC_LAST_RECORD {
+            let at = NOW + u64::from(counter) * u64::from(INPUT_RECORD_MS);
+            let swings = world.player_swings.len();
+            let input = nw_messages::ClientInputMsg {
+                records: hand_record(device, ClientKey::Attack, counter, phase(counter)),
+                ..Default::default()
+            };
+            let _ = world.client_input(&connection(1), &input, at);
+            casts.extend(
+                world.player_swings[swings..]
+                    .iter()
+                    .map(|swing| (counter, swing.attack.damage_row.clone())),
+            );
+            {
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                casts.extend(
+                    player
+                        .abilities
+                        .take_events()
+                        .into_iter()
+                        .filter_map(|event| match event {
+                            super::super::abilities::AbilityEvent::Cast { spell, .. } => {
+                                Some((counter, spell.damage_row?))
+                            }
+                            _ => None,
+                        }),
+                );
+                let upper = player
+                    .slayer
+                    .cage_plays()
+                    .iter()
+                    .find(|play| play.layer == UPPER_LAYER)
+                    .map(|play| play.fragment.clone())
+                    .filter(|fragment| !fragment.is_empty());
+                if let Some(fragment) = upper
+                    && started.last().is_none_or(|(_, last)| *last != fragment)
+                {
+                    started.push((counter, fragment));
+                }
+            }
+            tick(&mut world, at);
+        }
+        (casts, started)
+    }
+
+    /// The ice gauntlet's key: a tap, then a press late in the light that is held on to the
+    /// heavy and let go in it (Observed, VM 2026-12-10, `ice-digest`: the release of record
+    /// 8199, the press of record 8201, the runner and the client played
+    /// `Ability_IceMagic_Heavy` from record 8226, the release at 8238). The server casts the
+    /// light once and then the heavy in the record the runner starts it, never a second light.
+    /// Before, the keys made a light at the release and the server cast `IceMagic_Primary`
+    /// (12:48:50.298).
+    #[test]
+    fn a_held_ice_gauntlet_key_casts_the_heavy_the_runner_plays() {
+        let ice = crate::combat::test_support::ICE_GAUNTLET;
+        let tags = ice.tags.join(",");
+        for device in [InputDevice::Keys, InputDevice::Pad] {
+            let (casts, started) = magic_key_casts(&tags, device, |counter| match counter {
+                MAGIC_FIRST_PRESS | MAGIC_LATE_PRESS => Key::Press,
+                MAGIC_TAP_RELEASE | MAGIC_HELD_RELEASE => Key::Release,
+                counter if counter > MAGIC_LATE_PRESS && counter < MAGIC_HELD_RELEASE => Key::Held,
+                _ => Key::Hold,
+            });
+            let data = crate::combat::test_support::test_data();
+            let stance = data
+                .stance(ice.stance())
+                .expect("the ice gauntlet's stance");
+            // The heavy on screen is the stance's charged attack (`Ability_IceMagic_Heavy`).
+            let [light, heavy] = [AttackKind::Light, AttackKind::Charged]
+                .map(|kind| stance.attack(kind).expect("a basic attack").clone());
+            let start_of = |fragment: &str| {
+                started
+                    .iter()
+                    .find(|(_, played)| played.eq_ignore_ascii_case(fragment))
+                    .map(|(counter, _)| *counter)
+                    .unwrap_or_else(|| panic!("{device:?}: the runner plays {fragment}"))
+            };
+            assert_eq!(
+                casts,
+                [
+                    (start_of(&light.fragment), light.damage_row.clone()),
+                    (start_of(&heavy.fragment), heavy.damage_row.clone()),
+                ],
+                "{device:?}: the runner played {started:?}"
+            );
+        }
+    }
+
+    /// A tap of the attack key of each magic weapon ([`KeyFire::casts_only`]) casts its light
+    /// once, with keyboard and controller: the gauntlets' shot that the runner fires, the
+    /// staffs' spell that the runner casts.
+    #[test]
+    fn a_tapped_magic_weapon_key_casts_its_light_once() {
+        let data = crate::combat::test_support::test_data();
+        let magic: Vec<_> = crate::combat::test_support::WEAPONS
+            .into_iter()
+            .filter(|weapon| {
+                data.stance(weapon.stance())
+                    .is_some_and(KeyFire::casts_only)
+            })
+            .collect();
+        assert_eq!(magic.len(), MAGIC_WEAPONS);
+        for weapon in magic {
+            let tags = weapon.tags.join(",");
+            let light = data
+                .stance(weapon.stance())
+                .and_then(|stance| stance.attack(AttackKind::Light))
+                .expect("a light")
+                .damage_row
+                .clone();
+            for device in [InputDevice::Keys, InputDevice::Pad] {
+                let (casts, _) = magic_key_casts(&tags, device, |counter| match counter {
+                    MAGIC_FIRST_PRESS => Key::Press,
+                    MAGIC_TAP_RELEASE => Key::Release,
+                    _ => Key::Hold,
+                });
+                let rows: Vec<&str> = casts.iter().map(|(_, row)| row.as_str()).collect();
+                assert_eq!(rows, [light.as_str()], "{tags} {device:?}");
+            }
+        }
     }
 }
