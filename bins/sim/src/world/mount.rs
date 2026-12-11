@@ -3090,6 +3090,61 @@ mod tests {
             }
         }
 
+        /// A jump from a horse at rest, with the keyboard and with the pad: the game's
+        /// `MountJump` moves the body by the root of its blend space's level clip
+        /// (`ride_horse_forward_jump_up`, 0.2 m forward per 33 ms record), as the client does.
+        /// Live 2026-12-11 (sim-3, client trace `ownaction-body-20261211a`, 12:35:37.5 to
+        /// 12:35:38.0 local): the client's horse went 2.3 m forward in the jump while the
+        /// server's stood, and the corrections pulled the client back.
+        #[test]
+        fn a_horse_jump_at_rest_moves_forward_by_its_clip_s_root() {
+            /// The jump records before the client's horse left `MountJump` (467 ms).
+            const JUMP_RECORDS: usize = 14;
+            /// The root's move in those records: 14 records of 0.2 m.
+            const JUMP_M: f32 = 2.8;
+            /// One record of the root.
+            const CLOSE_M: f32 = 0.25;
+            const MOUNT_JUMP_ACTION: &str = "MountJump";
+            for device in [InputDevice::Keys, InputDevice::Pad] {
+                let what = format!("{device:?}");
+                let mut rider = Rider::new(device, None);
+                rider.rest(STAND_RECORDS);
+                rider.summon(&what);
+                rider.rest(RIDE_RECORDS);
+                assert!(rider.rides(), "{what}: the rider is on the horse");
+                let place = |rider: &Rider| {
+                    rider
+                        .world
+                        .world
+                        .get::<Body>(rider.entity)
+                        .expect("body")
+                        .motion
+                        .position()
+                };
+                let start = place(&rider);
+                rider.record(ClientControls::new(device).with_keys(&[ClientKey::Jump]));
+                let player = rider
+                    .world
+                    .world
+                    .get::<Player>(rider.entity)
+                    .expect("player");
+                assert!(
+                    rider
+                        .world
+                        .cage_runner
+                        .runs(player.slayer.cage_state(), MOUNT_JUMP_ACTION),
+                    "{what}: the jump key starts the horse's jump"
+                );
+                rider.rest(JUMP_RECORDS - 1);
+                let end = place(&rider);
+                let moved = (end.x - start.x).hypot(end.y - start.y);
+                assert!(
+                    (moved - JUMP_M).abs() < CLOSE_M,
+                    "{what}: the horse jumped {moved} m forward, the clip's root {JUMP_M} m"
+                );
+            }
+        }
+
         /// The horse's run with the move key or the stick held forward, then the camera turned
         /// a right angle to the west: the game's `MountNav` turns the rider at the horse's turn
         /// rate of the game's table for its speed (the keys' rates with the keyboard, the game

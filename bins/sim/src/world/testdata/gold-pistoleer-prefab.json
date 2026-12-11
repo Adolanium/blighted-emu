@@ -1,0 +1,76 @@
+[
+ {
+  "vitals_id": 574775394,
+  "vitals_name": "CK_Undead_Pistoleer_10WS08_Gold",
+  "asset": "1adf682a75025ad5bded41a6d3137727",
+  "sub_id": 2,
+  "alc_component": 6,
+  "vitals_component": 10,
+  "first_members": [
+   {
+    "component": 3,
+    "class": 1528,
+    "body": "01030000000020"
+   },
+   {
+    "component": 6,
+    "class": 11,
+    "body": "01fe031c00be7fff26065a83816e662a18e2000645cd2e4a437ae3df21310a0001010700062f3a0000230c35640000000000000000000000000000000000000002fc1b01f19717d313000a00f77b26fc0200000040000000"
+   },
+   {
+    "component": 7,
+    "class": 12,
+    "body": "010104"
+   },
+   {
+    "component": 10,
+    "class": 15,
+    "body": "01ff4634fc0042480000000ba8c97e39344fde0000000000000000ff004634fc000000424800004f40002242606222426062000000442d3f"
+   },
+   {
+    "component": 16,
+    "class": 3183,
+    "body": "041f00000000000000000000090000000000000900000000010902000000180000001b000109028d020000000000000000008e02000000000000000000"
+   },
+   {
+    "component": 17,
+    "class": 3139,
+    "body": "0103000000"
+   },
+   {
+    "component": 19,
+    "class": 3139,
+    "body": "0103000000"
+   },
+   {
+    "component": 20,
+    "class": 3139,
+    "body": "0103000000"
+   },
+   {
+    "component": 21,
+    "class": 3139,
+    "body": "0103000000"
+   },
+   {
+    "component": 22,
+    "class": 3139,
+    "body": "0103000000"
+   },
+   {
+    "component": 23,
+    "class": 3139,
+    "body": "0103000000"
+   }
+  ],
+  "death_members": [],
+  "drawn_members": [],
+  "seen": 3,
+  "behaviour": {
+   "hurt": 0,
+   "struck": 0,
+   "moved": 0
+  },
+  "skipped_classes": []
+ }
+]

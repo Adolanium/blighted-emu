@@ -1,6 +1,6 @@
 [package]
 name = "launcher"
-version = "0.1.0"
+version = "0.1.1"
 description = "Player launcher: logs in to a community server and starts BlightedNewWorld.exe directly."
 edition.workspace = true
 rust-version.workspace = true

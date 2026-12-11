@@ -7,12 +7,14 @@
 //! with the examples `unarmed_run_stop_b`, `_r`, `unarmed_run_stop`, `_l` and `_b` again over
 //! `TravelAngle`).
 
-use crate::mannequin::{MannequinError, parse_tree};
+use crate::mannequin::{MannequinError, Node, parse_tree};
 
 const ROOT_ELEMENT: &str = "ParaGroup";
 const EXAMPLE_LIST: &str = "ExampleList";
 const EXAMPLE_ELEMENT: &str = "Example";
 const NAME_ATTRIBUTE: &str = "AName";
+/// The attributes that set an example's blend values: `SetPara0`, `SetPara1` and on.
+const PARAMETER_ATTRIBUTE_PREFIX: &str = "SetPara";
 
 /// A blend space: the animation names of its examples, in file order (a name the list holds
 /// twice counts twice).
@@ -20,6 +22,11 @@ const NAME_ATTRIBUTE: &str = "AName";
 pub struct BlendSpace {
     /// `AName` of each `<Example>`.
     pub examples: Vec<String>,
+    /// The first example whose every blend value is 0 (level ground, no angle); `None` when no
+    /// example sits there. Observed: the mount blends of build 25810808 put their level clip
+    /// there (`rider_horse_jump_blend`: `ride_horse_forward_jump_up` at `TravelSlope` 0, its
+    /// `_uphill` and `_downhill` clips at 0.8 and -0.8).
+    pub rest_example: Option<String>,
 }
 
 impl BlendSpace {
@@ -34,11 +41,14 @@ impl BlendSpace {
         if root.name != ROOT_ELEMENT {
             return Err(MannequinError::Missing(ROOT_ELEMENT));
         }
-        let examples = root
+        let nodes: Vec<_> = root
             .child(EXAMPLE_LIST)?
             .children
             .iter()
             .filter(|node| node.name == EXAMPLE_ELEMENT)
+            .collect();
+        let examples = nodes
+            .iter()
             .map(|node| {
                 node.attribute(NAME_ATTRIBUTE).map(str::to_owned).ok_or(
                     MannequinError::MissingAttribute {
@@ -48,7 +58,21 @@ impl BlendSpace {
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self { examples })
+        let at_rest = |node: &&Node| {
+            node.attributes
+                .iter()
+                .filter(|(name, _)| name.starts_with(PARAMETER_ATTRIBUTE_PREFIX))
+                .all(|(_, value)| value.parse::<f32>().is_ok_and(|value| value == 0.0))
+        };
+        let rest_example = nodes
+            .iter()
+            .zip(&examples)
+            .find(|(node, _)| at_rest(node))
+            .map(|(_, name)| name.clone());
+        Ok(Self {
+            examples,
+            rest_example,
+        })
     }
 
     /// The length of the blend space in seconds as the engine's animation set gives it: the
@@ -102,6 +126,31 @@ mod tests {
                 "unarmed_run_stop_b",
             ]
         );
+    }
+
+    #[test]
+    fn the_rest_example_is_the_one_at_zero_on_every_dimension() {
+        let space = BlendSpace::parse(RUN_STOP).expect("bspace");
+        assert_eq!(space.rest_example.as_deref(), Some("unarmed_run_stop"));
+        // `rider_horse_jump_blend.bspace` of build 25810808, cut to its examples.
+        let jump = BlendSpace::parse(
+            r#"<ParaGroup><ExampleList>
+  <Example SetPara0="-0.80000001" SetPara1="0" AName="ride_horse_forward_jump_up_downhill"/>
+  <Example SetPara0="0" SetPara1="0" AName="ride_horse_forward_jump_up"/>
+  <Example SetPara0="0.80000001" SetPara1="0" AName="ride_horse_forward_jump_up_uphill"/>
+  <Example SetPara0="0" SetPara1="1" AName="ride_horse_forward_jump_up"/>
+</ExampleList></ParaGroup>"#,
+        )
+        .expect("bspace");
+        assert_eq!(
+            jump.rest_example.as_deref(),
+            Some("ride_horse_forward_jump_up")
+        );
+        let off_rest = BlendSpace::parse(
+            r#"<ParaGroup><ExampleList><Example SetPara0="1" AName="a"/></ExampleList></ParaGroup>"#,
+        )
+        .expect("bspace");
+        assert_eq!(off_rest.rest_example, None);
     }
 
     #[test]

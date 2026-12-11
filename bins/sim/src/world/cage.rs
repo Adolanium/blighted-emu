@@ -855,6 +855,51 @@ mod tests {
         );
     }
 
+    /// Live 2026-12-11 (VM, a flail and shield player, client trace `ownaction-body-20261211a`
+    /// from 18:26:13 UTC): the client drew and blocked with the shield rows
+    /// (`Unsheathe_UpperBody` with `Shield_OH`), the server's own states without them
+    /// (`Block_UpperBody_Raise` `1H_Melee`), and the client was taken over at each block. Every
+    /// shield item of the game data gives the off hand the shield's tag.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn every_shield_item_gives_the_off_hand_the_shield_tag() {
+        use nw_content::combat::{CombatData, CombatRows};
+        use nw_sim_core::cage_sources::off_hand_tags;
+        /// The shield's stance tag (`MannequinTag`).
+        const SHIELD_TAG: &str = "Shield_OH";
+        /// The item ids of the shields: `1hShield...`.
+        const SHIELD_ITEM_PREFIX: &str = "1hshield";
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let data = CombatData::from_tables(&bundle.tables, &CombatRows::default()).expect("rows");
+        let shields: Vec<&str> = bundle
+            .tables
+            .master_item_definitions
+            .iter()
+            .flat_map(|table| &table.rows)
+            .filter(|row| row.item_stats_ref.is_some())
+            .map(|row| row.item_id.as_str())
+            .filter(|item| item.to_lowercase().starts_with(SHIELD_ITEM_PREFIX))
+            .collect();
+        assert!(!shields.is_empty(), "the game data has shields");
+        let untagged: Vec<&str> = shields
+            .iter()
+            .copied()
+            .filter(|item| {
+                !off_hand_tags(&data, item)
+                    .iter()
+                    .any(|tag| tag == SHIELD_TAG)
+            })
+            .collect();
+        assert!(
+            untagged.is_empty(),
+            "{} of {} shields give no {SHIELD_TAG}: {:?}",
+            untagged.len(),
+            shields.len(),
+            &untagged[..untagged.len().min(20)]
+        );
+    }
+
     /// Live 2026-12-09 (player record 5419 at 20:38:46 UTC, 7756 at 20:40:04 UTC): the server's
     /// body met a ledge first and slid along it, and its detection looked along the slide. The
     /// client mantled into the face along its keys; the server jumped and pulled it back down.

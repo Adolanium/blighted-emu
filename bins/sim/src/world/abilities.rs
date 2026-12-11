@@ -7673,6 +7673,171 @@ mod tests {
                 }
             }
 
+            /// Live 2026-12-11 (VM, a player with a flail and shield in the first weapon slot and
+            /// a life staff in the second; client trace `ownaction-body-20261211a`, 18:26:13 UTC,
+            /// record 5319): from the drawn staff the first weapon key drew the flail, and the
+            /// client played the shield draw (`3099`, `Shield_OH` and `From_Unarmed_OH`); ours
+            /// kept the staff's `Unarmed_OH`, played the plain draw (`1928`) and every block
+            /// after it without the shield (`5008`, `4450`), and took the client's over. A swap
+            /// from a weapon with no off hand to a flail with a shield puts the shield's tag on,
+            /// and the block after it plays the shield rows, standing or on the move, with
+            /// keyboard and controller.
+            #[test]
+            fn a_swap_from_a_staff_to_a_flail_with_a_shield_blocks_with_the_shield() {
+                use nw_content::player_slayer::PlayerSlayer;
+                /// The shield's stance tag and the tag of a draw from no off hand.
+                const SHIELD_TAGS: [&str; 2] = ["Shield_OH", "From_Unarmed_OH"];
+                /// The tag of a hand with no off-hand item.
+                const NO_OFF_HAND_TAG: &str = "Unarmed_OH";
+                /// Past the staff's draw.
+                const STAFF_OUT_MS: u64 = 2_000;
+                /// Records after the flail's key: its draw runs.
+                const DRAW_RECORDS: usize = 5;
+                /// The pad's left stick straight ahead.
+                const STICK_AHEAD: [f32; 2] = [0.0, 1.0];
+                /// The block's upper-body fragments start so.
+                const BLOCK_FRAGMENT: &str = "Block_UpperBody";
+                /// The shield's stance tag, as the slayer table writes its sequences' tags.
+                const SLAYER_SHIELD_TAG: &str = "shield_oh";
+                /// Records the block key is held.
+                const BLOCK_RECORDS: usize = 20;
+                let slayer =
+                    PlayerSlayer::load(&nw_content::layout::repo_layout()).expect("player slayer");
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    for moving in [false, true] {
+                        let case = format!("{device:?} moving {moving}");
+                        let mut driven = Driven::new(
+                            RETAIL,
+                            &[
+                                Armed::of(FLAIL, &[]).with_shield(KITE_SHIELD_CLASS),
+                                Armed::of(LIFE_STAFF, &[]),
+                            ],
+                        );
+                        driven.device = device;
+                        driven.frame_s = CLIENT_FRAME_S;
+                        if moving {
+                            driven.hold(ClientKey::Walk);
+                            match device {
+                                InputDevice::Pad => driven.tilt(STICK_AHEAD),
+                                InputDevice::Keys => driven.hold(ClientKey::Forward),
+                            }
+                        }
+                        driven.read(&[WEAPON_2]);
+                        driven.idle_until(driven.now_ms() + STAFF_OUT_MS);
+                        assert!(
+                            driven.tag_on(NO_OFF_HAND_TAG),
+                            "{case}: the staff has no off hand: {:?}",
+                            driven.tags()
+                        );
+                        driven.read(&[ClientKey::Weapon1]);
+                        for _ in 0..DRAW_RECORDS {
+                            driven.read(&[]);
+                        }
+                        for tag in SHIELD_TAGS {
+                            assert!(
+                                driven.tag_on(tag),
+                                "{case}: the flail's draw puts {tag} on: {:?} with {:?}",
+                                driven.tags(),
+                                driven.running()
+                            );
+                        }
+                        driven.hold(RIGHT_BUTTON);
+                        let mut blocks: Vec<u32> = Vec::new();
+                        for _ in 0..BLOCK_RECORDS {
+                            driven.read(&[]);
+                            blocks.extend(
+                                driven
+                                    .player()
+                                    .slayer
+                                    .cage_plays()
+                                    .iter()
+                                    .filter(|play| play.fragment.starts_with(BLOCK_FRAGMENT))
+                                    .filter_map(|play| play.sequence),
+                            );
+                        }
+                        assert!(!blocks.is_empty(), "{case}: the block plays");
+                        for sequence in blocks {
+                            assert!(
+                                slayer
+                                    .sequence_tags(sequence)
+                                    .iter()
+                                    .any(|tag| tag.eq_ignore_ascii_case(SLAYER_SHIELD_TAG)),
+                                "{case}: the block plays the shield row: {sequence}"
+                            );
+                        }
+                    }
+                }
+            }
+
+            /// Live 2026-12-11 (VM, client trace `ownaction-body-20261211a`, 18:29:19 UTC,
+            /// records 10860 to 10914): through the great axe's Whirlwind the client body went
+            /// about 3 m with the forward key held, ours stood, and the client was taken back
+            /// 3.1 m. `GreatAxe_Whirlwind` (`playeractions_ability_greataxe.actionlist`) moves the
+            /// body by the keys: its `CharacterRelativeMovement` gives 4 m/s on the
+            /// `Whirlwind_Translation` marker and 0.25 m/s else. The keys move the body through
+            /// the spin, with keyboard and controller.
+            #[test]
+            fn the_keys_move_the_body_through_a_great_axe_whirlwind() {
+                use crate::combat::test_support::GREAT_AXE;
+                /// The Whirlwind ability.
+                const WHIRLWIND: &str = "Ability_Greataxe_Whirlwind";
+                /// The Whirlwind's action.
+                const WHIRLWIND_ACTION: &str = "GreatAxe_Whirlwind";
+                /// The pad's left stick straight ahead.
+                const STICK_AHEAD: [f32; 2] = [0.0, 1.0];
+                /// Records after the key: the spin starts.
+                const START_RECORDS: usize = 3;
+                /// Records of the spin that the test walks (1 s).
+                const SPIN_RECORDS: usize = 30;
+                /// The least the keys take the body in that second, m: the spin's speed is 4 m/s
+                /// on its translation marker and 0.25 m/s off it.
+                const LEAST_SPIN_MOVE_M: f32 = 1.0;
+                /// The most: 4 m/s for the whole second (not the run's or the sprint's speed).
+                const MOST_SPIN_MOVE_M: f32 = 4.0;
+                let place = |driven: &Driven| {
+                    driven
+                        .world
+                        .world
+                        .get::<Body>(driven.entity)
+                        .expect("body")
+                        .motion
+                        .position()
+                };
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(GREAT_AXE, &[WHIRLWIND])]);
+                    driven.device = device;
+                    driven.frame_s = CLIENT_FRAME_S;
+                    driven.idle_until(driven.now_ms() + TICK_MS);
+                    driven.read(&[ClientKey::Ability1]);
+                    for _ in 0..START_RECORDS {
+                        driven.read(&[]);
+                    }
+                    assert!(
+                        driven
+                            .running()
+                            .iter()
+                            .any(|action| action.contains(WHIRLWIND_ACTION)),
+                        "{device:?}: the Whirlwind runs: {:?}",
+                        driven.running()
+                    );
+                    match device {
+                        InputDevice::Pad => driven.tilt(STICK_AHEAD),
+                        InputDevice::Keys => driven.hold(ClientKey::Forward),
+                    }
+                    let from = place(&driven);
+                    for _ in 0..SPIN_RECORDS {
+                        driven.read(&[]);
+                    }
+                    let moved = place(&driven).horizontal_distance(from);
+                    assert!(
+                        (LEAST_SPIN_MOVE_M..=MOST_SPIN_MOVE_M).contains(&moved),
+                        "{device:?}: the keys move the body through the spin at its speed: \
+                         {moved} m, {:?}",
+                        driven.running()
+                    );
+                }
+            }
+
             /// The time, after the first record, that the first running action or fragment named
             /// `name` (any case) played, over the records of `keys_of`, `records` of them.
             fn first_play(
@@ -8293,57 +8458,105 @@ mod tests {
                 }
             }
 
-            /// The ice gauntlet's heavy held from its press plays 24 records and the held key's
-            /// charge starts in the next, with no rest and no light between, with keyboard and
-            /// controller. Observed (retail own ledgers of the pinned build, 15 of 15): the heavy
-            /// `Ability_IceMagic_Heavy` (1,030 ms, ended by `IfFragmentDone` 0.2 s before its
-            /// end) went on to `Attack_Start_Charge_UpperBody` 24 records after its start. Ours
-            /// went on at 25 (live 2026-12-09); the client took over and cast a light.
+            /// The ice gauntlet's heavy (`Ability_IceMagic_Heavy`, 1,030 ms, ended by
+            /// `IfFragmentDone` 0.2 s before its end) plays to its fragment's end, 31 records,
+            /// when nothing follows it; a press of the key after its start gives the next charge
+            /// 24 records after its start; the key held from the press before it gives no charge
+            /// and no light while it plays, and its charge after the record of rest; with
+            /// keyboard and controller. Observed (retail own ledgers of the pinned build): the
+            /// heavy went to the rest 31 records after its start in 2 of 2 heavies that nothing
+            /// followed, and on to `Attack_Start_Charge_UpperBody` 24 records after its start in
+            /// 27 of 27 heavies with a press after its start. Observed (patched client traces
+            /// 2026-12-07 to 2026-12-11): with the key held from its press, the client still
+            /// played the heavy 26 to 28 records after its start; ours started the held key's
+            /// charge at 24, the client took over, lost the held key for a record and cast a
+            /// light (live 2026-12-11).
             #[test]
-            fn a_held_ice_gauntlet_key_charges_right_after_each_heavy_and_casts_no_light() {
+            fn an_ice_gauntlet_heavy_plays_out_and_only_a_new_press_charges_before_its_end() {
                 const HEAVY: &str = "Ability_IceMagic_Heavy";
                 const LIGHT: &str = "Ability_IceMagic_Primary";
                 const CHARGE: &str = "Attack_Start_Charge_UpperBody";
                 /// The upper layer.
                 const UPPER: u8 = 1;
-                /// Two heavies and their charges.
-                const HOLD_RECORDS: usize = 120;
-                /// The retail records of the heavy, its start record the first.
-                const HEAVY_RECORDS: usize = 24;
+                /// The records read: the charge, the heavy and what follows it.
+                const RECORDS: usize = 70;
+                /// The retail records from the heavy's start to its rest, nothing following.
+                const PLAYED_OUT_RECORDS: usize = 31;
+                /// The retail records from the heavy's start to the charge of a new press.
+                const PRESSED_CHARGE_RECORDS: usize = 24;
+                /// The records after the heavy's start at which the key goes up.
+                const LET_GO_RECORDS: usize = 2;
+                /// The records after the heavy's start at which the key goes down again.
+                const NEW_PRESS_RECORDS: usize = 10;
+                #[derive(Debug, Clone, Copy, PartialEq)]
+                enum Key {
+                    Held,
+                    LetGo,
+                    PressedAgain,
+                }
                 for device in [InputDevice::Keys, InputDevice::Pad] {
-                    let mut driven = Driven::new(RETAIL, &[Armed::of(ICE_GAUNTLET, &[])]);
-                    driven.device = device;
-                    driven.frame_s = CLIENT_FRAME_S;
-                    driven.press(CLICK, None);
-                    let mut upper = Vec::new();
-                    for _ in 0..HOLD_RECORDS {
-                        driven.read(&[]);
-                        let play = driven
-                            .player()
-                            .slayer
-                            .cage_plays()
-                            .iter()
-                            .find(|play| play.layer == UPPER)
-                            .map(|play| play.fragment.clone())
-                            .unwrap_or_default();
-                        upper.push(play);
+                    for key in [Key::Held, Key::LetGo, Key::PressedAgain] {
+                        let mut driven = Driven::new(RETAIL, &[Armed::of(ICE_GAUNTLET, &[])]);
+                        driven.device = device;
+                        driven.frame_s = CLIENT_FRAME_S;
+                        driven.hold(CLICK);
+                        let mut upper = Vec::new();
+                        let mut heavy = None;
+                        for at in 0..RECORDS {
+                            driven.read(&[]);
+                            let play = driven
+                                .player()
+                                .slayer
+                                .cage_plays()
+                                .iter()
+                                .find(|play| play.layer == UPPER)
+                                .map(|play| play.fragment.clone())
+                                .unwrap_or_default();
+                            if heavy.is_none() && play == HEAVY {
+                                heavy = Some(at);
+                            }
+                            let since = heavy.map(|start| at - start);
+                            if key != Key::Held && since == Some(LET_GO_RECORDS) {
+                                driven.let_go(CLICK);
+                            }
+                            if key == Key::PressedAgain && since == Some(NEW_PRESS_RECORDS) {
+                                driven.hold(CLICK);
+                            }
+                            upper.push(play);
+                        }
+                        let start = heavy
+                            .unwrap_or_else(|| panic!("{device:?} {key:?}: a heavy: {upper:?}"));
+                        let after = &upper[start..];
+                        assert!(
+                            !after.iter().any(|fragment| fragment == LIGHT),
+                            "{device:?} {key:?}: no light: {after:?}"
+                        );
+                        let heavy_records = if key == Key::PressedAgain {
+                            PRESSED_CHARGE_RECORDS
+                        } else {
+                            PLAYED_OUT_RECORDS
+                        };
+                        assert!(
+                            after[..heavy_records]
+                                .iter()
+                                .all(|fragment| fragment == HEAVY),
+                            "{device:?} {key:?}: the heavy plays {heavy_records} records: {after:?}"
+                        );
+                        let (next, charge_at) = match key {
+                            Key::PressedAgain => (CHARGE, PRESSED_CHARGE_RECORDS),
+                            Key::Held | Key::LetGo => ("", PLAYED_OUT_RECORDS),
+                        };
+                        assert!(
+                            after[charge_at].eq_ignore_ascii_case(next),
+                            "{device:?} {key:?}: {next:?} at {charge_at}: {after:?}"
+                        );
+                        if key == Key::Held {
+                            assert!(
+                                after[PLAYED_OUT_RECORDS + 1].eq_ignore_ascii_case(CHARGE),
+                                "{device:?}: the held key's charge after the rest: {after:?}"
+                            );
+                        }
                     }
-                    assert!(
-                        !upper.iter().any(|fragment| fragment == LIGHT),
-                        "{device:?}: no light while held: {upper:?}"
-                    );
-                    let start = (1..upper.len())
-                        .find(|&at| upper[at] == HEAVY && upper[at - 1] != HEAVY)
-                        .unwrap_or_else(|| panic!("{device:?}: a heavy: {upper:?}"));
-                    let end = start + HEAVY_RECORDS;
-                    assert!(
-                        upper[start..end].iter().all(|fragment| fragment == HEAVY),
-                        "{device:?}: the heavy plays {HEAVY_RECORDS} records: {upper:?}"
-                    );
-                    assert!(
-                        upper[end].eq_ignore_ascii_case(CHARGE),
-                        "{device:?}: the charge starts right after the heavy: {upper:?}"
-                    );
                 }
             }
 

@@ -5441,10 +5441,10 @@ mod tests {
     use crate::world::tests::{
         BORDER_X, CELL_M, MANY, MAX_PLAYERS, NOW, RUN_DONE_MS, SERVER_TIME, admit_at,
         camera_record, connection, join, messages_to, replace_combat, replace_combat_data,
-        run_at_a_mob, settings, slot, standing, table, test_spawn, tick, world_for_a_run,
-        world_with_spawns, world_with_spawns_in,
+        run_at_a_mob, settings, slot, standing, states_of, table, test_spawn, tick,
+        world_for_a_run, world_with_spawns, world_with_spawns_in,
     };
-    use crate::world::{MAX_INPUT_FRAME_S, MoveError, WorldSettings};
+    use crate::world::{MAX_INPUT_FRAME_S, MoveError, TickOutput, WorldSettings};
     use nw_bus::{Ghost, MobGhost, Point};
     use nw_content::combat::{CombatData, CombatRows};
     use nw_content::player_attacks::stance_key;
@@ -7896,22 +7896,98 @@ mod tests {
         assert!(back.is_crit(), "from behind: {back:?}");
     }
 
+    /// A shield guard of 50 that takes all of a blocked hit (retail damned pistoleer: 50 of 50,
+    /// 2 per second).
+    const SHIELD_GUARD: MobGuard = MobGuard {
+        stamina_max: 50.0,
+        stamina_initial: 50.0,
+        row_stamina_max: 50.0,
+        row_stamina_initial: 50.0,
+        tick_rate: 2.0,
+        regen_per_s: 2.0,
+        mitigation: 1.0,
+        beast: false,
+    };
+
+    #[test]
+    fn a_guarded_mob_sends_each_health_change_after_its_block() {
+        // Live 2026-12-11 (VM, a gold pistoleer sentry of 1,120): its health bar went to 876 at
+        // the first hit and stayed there through its first block, every later hit and its
+        // death, while ours went down to 0. Each health change after a block goes to the
+        // player who fights it.
+        const HIT: u32 = 100;
+        const HITS_AFTER_BLOCK: u32 = 3;
+        // The retail look of `CK_Undead_Pistoleer_10WS08_Gold` (prefab table, build 25810808),
+        // on the test mob's vitals row: its states go the prefab way, with its recorded vitals.
+        let mut prefab: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/gold-pistoleer-prefab.json"))
+                .expect("prefab json");
+        prefab[0]["vitals_id"] = serde_json::Value::from(
+            nw_formats::objectstream::lowercase_crc32(crate::combat::test_support::TEST_MOB),
+        );
+        let prefabs =
+            nw_content::mob_prefabs::MobPrefabs::parse(&prefab.to_string()).expect("prefab table");
+        let (mob_looks, _) = crate::player_content::MobLooks::of(&prefabs);
+        let mut combat = test_combat();
+        combat.spawns = vec![test_spawn(MOB_X)].into();
+        let mut world = fight_in(
+            SimWorld::new(
+                settings(MANY, MAX_PLAYERS),
+                crate::login::WorldIds::random(0).expect("ids"),
+                Arc::new(Flat),
+                slot("sim-a"),
+                combat,
+                Arc::new(crate::player_content::PlayerContent {
+                    mob_looks,
+                    ..crate::player_content::PlayerContent::default()
+                }),
+            ),
+            MOB_X + 2.0,
+        );
+        world.mobs.set_guard(mob(), SHIELD_GUARD);
+        let mut now = NOW;
+        tick(&mut world, now);
+        let sent_health = |world: &SimWorld, out: &TickOutput| {
+            states_of(world, &out.messages, &connection(1), mob())
+                .iter()
+                .find_map(|state| match state {
+                    nw_messages::MemberState::Vitals(vitals) => vitals.slot_0?.health_amount,
+                    _ => None,
+                })
+        };
+        world.apply_hit(mob(), 1, HIT, 0, now + 1).expect("a hit");
+        now += TICK_MS;
+        let first = tick(&mut world, now);
+        assert_eq!(
+            sent_health(&world, &first),
+            Some(amount_of(MOB_HEALTH - HIT))
+        );
+        assert!(world.mobs.blocking(mob()), "the guard is up");
+        world
+            .attack(&connection(1), mob(), LIGHT, now + 1)
+            .expect("a blocked hit");
+        for _ in 0..2 {
+            now += TICK_MS;
+            tick(&mut world, now);
+        }
+        for hit in 1..=HITS_AFTER_BLOCK {
+            world.apply_hit(mob(), 1, HIT, 0, now + 1).expect("a hit");
+            now += TICK_MS;
+            let out = tick(&mut world, now);
+            assert_eq!(
+                sent_health(&world, &out),
+                Some(amount_of(MOB_HEALTH - HIT * (hit + 1))),
+                "the health after hit {hit} after the block"
+            );
+        }
+    }
+
     #[test]
     fn a_raised_mob_block_stops_a_hit_and_the_attacker_sees_it_resisted() {
         // All-capture sweep 2026-11-09: 3,315 of 4,586 direct player hits on a mob whose
         // damage receiver said `isBlockActive` 1 came back `Resisted` with 0 damage.
-        const GUARD: MobGuard = MobGuard {
-            stamina_max: 50.0,
-            stamina_initial: 50.0,
-            row_stamina_max: 50.0,
-            row_stamina_initial: 50.0,
-            tick_rate: 2.0,
-            regen_per_s: 2.0,
-            mitigation: 1.0,
-            beast: false,
-        };
         let mut world = fight();
-        world.mobs.set_guard(mob(), GUARD);
+        world.mobs.set_guard(mob(), SHIELD_GUARD);
         tick(&mut world, NOW);
         assert!(
             world.mobs.blocking(mob()),

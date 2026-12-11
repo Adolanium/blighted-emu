@@ -753,8 +753,6 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the branch and commit rules.
 
 Blighted Emu is free software. The code written for this project is under the GNU Affero General Public License, version 3 or later (`LICENSE`), unless the `Cargo.toml` of a crate names another licence. The launcher and `nw-oodle` are GPL-3.0-or-later, and `nw-formats` is MIT OR Apache-2.0. Third-party libraries keep their own licences, which you must respect. `deny.toml` lists the licences that this project accepts. OpenSSL 3 is under the Apache License 2.0, which is compatible with the GPL and AGPL version 3, so no extra linking exception is needed.
 
-Some parts are adapted from Project Undying, which is also under the GNU Affero General Public License, version 3 or later.
-
 ### What our licence does not cover
 
 Our licence covers only the code and documents written for this project. It gives no rights to anything that belongs to the owners of New World, including:

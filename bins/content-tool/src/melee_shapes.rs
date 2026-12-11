@@ -175,6 +175,27 @@ impl Bodies {
         }
     }
 
+    /// The clip that moves the root of animation `name`: its clip, else the rest example of
+    /// its blend space ([`BlendSpace::rest_example`]: level ground, no angle).
+    ///
+    /// # Errors
+    ///
+    /// Returns why when neither a clip nor a blend space with a rest example clip has the name.
+    pub fn root_clip(&self, name: &str) -> Result<&Caf, String> {
+        self.clip(name)
+            .or_else(|why| match self.blend_spaces.get(&name.to_lowercase()) {
+                Some(Some(space)) => {
+                    let rest = space
+                        .rest_example
+                        .as_deref()
+                        .ok_or_else(|| format!("blend space {name}: no example at rest"))?;
+                    self.clip(rest)
+                }
+                Some(None) => Err(format!("blend space {name}: two files")),
+                None => Err(why),
+            })
+    }
+
     /// The skeletons of the weapon definitions `definitions` (lower-case paths).
     ///
     /// # Errors
@@ -419,7 +440,8 @@ pub type RootPath = Vec<(f64, [f32; 2])>;
 ///
 /// # Errors
 ///
-/// Returns why when the clip file is missing or has no frame time.
+/// Returns why when the clip file is missing or has no frame time. A blend space moves the
+/// root as its rest example does ([`Bodies::root_clip`]).
 pub fn root_path(
     bodies: &Bodies,
     body_clip: &AnimClip,
@@ -427,7 +449,7 @@ pub fn root_path(
 ) -> Result<(f64, RootPath), String> {
     root_path_on(
         &bodies.player,
-        bodies.clip(&body_clip.name)?,
+        bodies.root_clip(&body_clip.name)?,
         body_clip,
         length_s,
     )
@@ -904,6 +926,43 @@ mod tests {
         assert!(
             (once.last().expect("steps").1[1] - 1.0).abs() < CLOSE,
             "a clip that does not loop stops at its end"
+        );
+    }
+
+    /// `MountJump` plays the blend space `rider_horse_jump_blend`, which has no clip file of its
+    /// own: its root moves as the clip of its rest example, `ride_horse_forward_jump_up`.
+    #[test]
+    fn a_blend_space_s_root_moves_as_its_rest_example() {
+        const CLOSE: f32 = 0.05;
+        const BLEND: &str = "jump_blend";
+        let mut bodies = bodies();
+        bodies.blend_spaces.insert(
+            BLEND.to_owned(),
+            Some(BlendSpace {
+                examples: vec!["uphill".to_owned(), "swing".to_owned()],
+                rest_example: Some("swing".to_owned()),
+            }),
+        );
+        let blend = AnimClip {
+            name: BLEND.to_owned(),
+            ..swing()
+        };
+        let (_, path) = root_path(&bodies, &blend, 1.0).expect("path");
+        let [_, forward] = path.last().expect("steps").1;
+        assert!(
+            (forward - 1.0).abs() < CLOSE,
+            "the rest clip's 1 m: {forward}"
+        );
+        bodies.blend_spaces.insert(
+            BLEND.to_owned(),
+            Some(BlendSpace {
+                examples: vec!["uphill".to_owned()],
+                rest_example: None,
+            }),
+        );
+        assert_eq!(
+            bodies.root_clip(BLEND).err().as_deref(),
+            Some("blend space jump_blend: no example at rest")
         );
     }
 

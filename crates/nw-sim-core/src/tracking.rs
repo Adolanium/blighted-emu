@@ -467,7 +467,8 @@ impl TrackedBody {
     /// when its animation moves the body, and the record's input for the character: with a
     /// dodge press when a waiting one goes now; a body of velocity `velocity` that starts it
     /// keeps what its motion keeps of that. `None` when no attack moves it (a dodge in its
-    /// window, a block, a movement key past its marker or the motion's end ends it). In a record
+    /// window, a block, a movement key past its marker, the motion's end or an ability step the
+    /// keys move ends it). In a record
     /// that holds the attack key or starts an action (`acting`) a movement key does not end an
     /// attack: the key's next charge or attack comes before the keys' motion (Own rule; the
     /// client starts `Attack_Start_Charge` from the held `attack_primary_virtual` input).
@@ -482,6 +483,11 @@ impl TrackedBody {
         let block_pressed = input.intent.block && !self.block_key;
         self.block_key = input.intent.block;
         let at = self.character.position();
+        // An ability step that the keys move ([`Character::ability_keys`]: the great axe's
+        // Whirlwind) leaves the body to the keys: its fragment root does not hold it.
+        if self.character.ability_keys().is_some() {
+            self.attack = None;
+        }
         let Some(play) = self.attack.as_mut() else {
             self.dodge_wait_ms = None;
             return (None, input);

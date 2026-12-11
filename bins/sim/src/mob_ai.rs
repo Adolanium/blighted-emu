@@ -3015,15 +3015,22 @@ impl MindState {
                         "mob move ended short of its goal"
                     );
                 }
-                if outcome == MotionOutcome::Arrived {
+                // A run away from its target never gets to it: its contact hits lapse (live
+                // 2026-12-11: a bison's ended flight trampled the player beside it each tick).
+                if motion.kind == MotionKind::Away {
+                    self.windows.retain(|window| window.at_ms != ON_CONTACT_MS);
+                } else if outcome == MotionOutcome::Arrived {
                     for window in &mut self.windows {
                         if window.at_ms == ON_CONTACT_MS {
                             window.at_ms = now_ms;
                         }
                     }
-                    if short_of_point && let Some(route) = &mut self.route {
-                        route.reached = Some(*at);
-                    }
+                }
+                if outcome == MotionOutcome::Arrived
+                    && short_of_point
+                    && let Some(route) = &mut self.route
+                {
+                    route.reached = Some(*at);
                 }
                 brain.report_motion(motion.slot, outcome);
                 self.stop_moving();
@@ -8332,26 +8339,27 @@ mod tests {
         );
     }
 
-    /// A `Flee` navigation to the target runs straight away from it until the target lies
-    /// beyond the mob's ambient vision (the prey trees' `FleeFromTarget`: the node's own speeds
-    /// 5 and 2 m/s, no slice config of that kind; retail turkeys, MSQ13-lv56 ledger).
-    #[test]
-    fn a_fleeing_mob_runs_from_its_target_past_its_sight() {
-        use super::test_support::TEST_SIGHT_M;
-        const FLEE_TASK: &str = "Move_Combat_CAGE_Task";
-        const STEP_MS: u64 = 33;
-        const UNTIL_MS: u64 = 20_000;
+    /// The task of the test flight.
+    const FLEE_TASK: &str = "Move_Combat_CAGE_Task";
+
+    /// A tree that flees its target with the prey trees' `FleeFromTarget` speeds (the node's own
+    /// 5 and 2 m/s, no slice config of that kind), with an ambient vision of `sight_m`; the run's
+    /// procedural `windows` go into its CAGE action.
+    fn flee_data(
+        sight_m: f32,
+        windows: impl FnOnce(&mut nw_ai::build::Build) -> Vec<ProcWindow>,
+    ) -> AiData {
         const NODE_MAX_SPEED: f32 = 5.0;
         const NODE_MIN_SPEED: f32 = 2.0;
         const NODE_ACCELERATION: f32 = 2.0;
         const NODE_ARRIVAL_M: f32 = 0.2;
         const NODE_TURN_RATE_DEG: f32 = 720.0;
-        const PLAYER_M: f32 = 5.0;
         let mut build = nw_ai::build::Build::default();
         let flee = build.navigation(FLEE_TASK, Some(FLEE_CONFIG));
         let fight = build.gate("Has_Target", nw_ai::value::CompareOp::Equal, 1.0, flee);
         let stand = build.idle("Idle_Task");
         let root = build.selector(&[fight, stand]);
+        let windows = windows(&mut build);
         let mut data = build.finish(root);
         if let NodeKind::Navigation(nav) = &mut data.nodes[flee as usize].kind {
             let literal = |value: f32| Param::literal(Value::Float(value));
@@ -8362,10 +8370,27 @@ mod tests {
             nav.motion.arrival_threshold = literal(NODE_ARRIVAL_M);
             nav.turn_rate = literal(NODE_TURN_RATE_DEG);
         }
+        let task = data.name_id(FLEE_TASK).expect("the flee task");
+        let action = data.grids[0].action(task).expect("its action") as usize;
+        data.cage_actions[action].variants[0]
+            .windows
+            .extend(windows);
         data.archetypes[0].ambient_vision = Some(nw_ai::data::Vision {
             angle_deg: 360.0,
-            distance_m: TEST_SIGHT_M,
+            distance_m: sight_m,
         });
+        data
+    }
+
+    /// A `Flee` navigation to the target runs straight away from it until the target lies
+    /// beyond the mob's ambient vision (retail turkeys, MSQ13-lv56 ledger).
+    #[test]
+    fn a_fleeing_mob_runs_from_its_target_past_its_sight() {
+        use super::test_support::TEST_SIGHT_M;
+        const STEP_MS: u64 = 33;
+        const UNTIL_MS: u64 = 20_000;
+        const PLAYER_M: f32 = 5.0;
+        let data = flee_data(TEST_SIGHT_M, |_| Vec::new());
         let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
         let ground = FlatGround(GROUND_Z);
         let player = east(PLAYER_M);
@@ -8392,6 +8417,49 @@ mod tests {
             at.x < START.x && (at.y - START.y).abs() < 1.0,
             "straight away: {at:?}"
         );
+    }
+
+    /// A flight that ends never reaches the target it ran from, so the run's damage clip without
+    /// an end (a contact hit) does not land. Live 2026-12-11 19:59 on the game VM: a Highlands
+    /// Bison of archetype 62 restarted `FleeFromTarget` each tick with its flight already over,
+    /// and the contact clip of its run (`Attack_Trample`) hit the player beside it each tick for
+    /// 191, 1,710 hits from one bison, while the client showed it standing still.
+    #[test]
+    fn an_ended_flight_lands_no_contact_hit() {
+        const TRAMPLE_ROW: &str = "Attack_Trample";
+        const TABLE: &str = "DamageTable_Bison";
+        const STEP_MS: u64 = 33;
+        const UNTIL_MS: u64 = 3_000;
+        const SIGHT_M: f32 = 1.0;
+        const PLAYER_M: f32 = 0.9;
+        let mut table = None;
+        let mut data = flee_data(SIGHT_M, |build| {
+            table = Some(build.name(TABLE));
+            vec![ProcWindow {
+                kind: build.name(DAMAGE_CLIP),
+                start_s: 0.0,
+                end_s: None,
+                params: vec![(build.name(DAMAGE_ROW_PARAM), build.name(TRAMPLE_ROW))],
+            }]
+        });
+        data.archetypes[0].damage_table_id = table;
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let ground = FlatGround(GROUND_Z);
+        let seen = [Seen {
+            entity: 7,
+            position: east(PLAYER_M),
+        }];
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let mut at = START;
+        let hits: usize = (0..UNTIL_MS)
+            .step_by(STEP_MS as usize)
+            .map(|now_ms| {
+                mind.step(&ai, &mut at, &alone_with(now_ms, &seen, &ground))
+                    .hits
+                    .len()
+            })
+            .sum();
+        assert_eq!(hits, 0);
     }
 
     /// The test data without a chase distance: no `CombatLeashDistance` in the slice config and

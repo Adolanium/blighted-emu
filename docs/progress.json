@@ -624,6 +624,10 @@
               "proof": "tests"
             },
             {
+              "check": "A stop or restart of the servers ends each player's connection with no maintenance message, so the client keeps its reconnect loop and comes back by itself (2026-12-11: before, the stop sent the maintenance rejection and the popup's OK closed the client; tests).",
+              "proof": "tests"
+            },
+            {
               "check": "God mode stays on across sim crossings and a teleport (live 2026-12-11: four crossings, a teleport to another sim and a crossing back, then mob hits did no damage).",
               "proof": "live"
             },
@@ -2054,6 +2058,10 @@
             {
               "check": "A block pressed again while the block still ends starts a new block in the same record, as in 41 retail presses (2026-12-07, tests). Before, the server let the old block run to its end and missed the new press. The bow's and musket's block under this rule is not checked against retail yet.",
               "proof": "tests"
+            },
+            {
+              "check": "A swap from a weapon with no off hand (a staff) straight to a sword or flail with a shield draws and blocks with the shield rows (2026-12-11, tests with keyboard and controller, standing and moving). Before, the server kept the staff's no-off-hand tag, played the plain block and took the client's block over.",
+              "proof": "tests"
             }
           ]
         },
@@ -2472,6 +2480,14 @@
             {
               "check": "A musket's buffered next step starts in the first record of its clip, as retail (2026-12-11, tests on the real tables, keyboard and controller). Open: 128 other buffered steps to a new animation (dodge chains, bow, dagger, staff) now start a record earlier too; no retail proof for them yet.",
               "proof": "tests"
+            },
+            {
+              "check": "An ice gauntlet heavy plays out to its end; a held key after it charges no light cast, only a new press charges before its end (2026-12-11, tests). Game VM 2026-12-11: a light cast came after each held heavy.",
+              "proof": "tests"
+            },
+            {
+              "check": "The keys move the body through a great axe Whirlwind, as on the client (2026-12-11, tests). Game VM 2026-12-11: the client moved about 3 m through the spin, the server not, and pulled the player back.",
+              "proof": "tests"
             }
           ]
         },
@@ -2817,6 +2833,18 @@
             {
               "check": "The open world leaves the mobs of the soul trials on its level to their instances (2026-12-08, tests). Bug: the Lost Legacy trial's boss stood at its door in the open world and hit players outside it.",
               "proof": "tests"
+            },
+            {
+              "check": "A mob that blocks shows its health going down after its first block. Game VM 2026-12-11: a pistoleer's health bar stopped at 3/4 after its first block, while the server took its health down to 0. On the PC the same sentry was fought in two lives with a client trace of each health value it took: both bars were right. Cause Unknown.",
+              "proof": "none"
+            },
+            {
+              "check": "A fleeing mob lands no contact hit: a run away from its target drops its trample hits (2026-12-11, tests; live on the PC the same day, one trample per charge). Game VM 2026-12-11: a bison whose flight ended at once trampled the player beside it each tick, up to 1,710 hits from one bison.",
+              "proof": "live"
+            },
+            {
+              "check": "Open: a bison stands still after one charge; its flight ends at once when the player is past its sight (live 2026-12-11). Other prey not checked yet.",
+              "proof": "none"
             }
           ]
         },
@@ -4567,6 +4595,14 @@
             {
               "check": "A rider turns at the horse's own turn rate, as the client does: the rate comes from the mount's movement table by speed, with its own game pad rates and walk rate; a backwards mount turns round (2026-12-11, tests on the real tables with keyboard and controller). Live 2026-12-11: before this fix the server's horse took the camera's way at once and 10 to 30 % of mounted records were pulled back over 0.3 m.",
               "proof": "tests"
+            },
+            {
+              "check": "A horse jump at rest moves forward by its clip's root, as the client's (2026-12-11, tests with keyboard and controller). The jump, the mount-up, the dismount and the stop are blend spaces; the server now takes the root of the level-ground example and keeps the horse's speed through the jump. Before, the server's horse stood still while the client's moved about 4 m, and each jump pulled the rider back.",
+              "proof": "tests"
+            },
+            {
+              "check": "A horse jump on a slope moves as the client's: the client blends the jump by the slope, the server always takes the level-ground jump.",
+              "proof": "none"
             }
           ]
         },
@@ -6069,6 +6105,9 @@
     }
   ],
   "nextSteps": [
+    "**Full recheck after the 2026-12-11 PC play:** player movement and actions, mob bodies and the mob walk map, every mob, terrain height and level collision, sim border crossings (a mounted crossing turned the player round) and every quest, each against the client's own rules, the game data and the retail captures. Many pull-backs at mob bodies (the client lets the player into a mob, the server pushes out), on stairs, roofs and rocks, and at a corrupted spot.",
+    "**Live check of the flail block and the horse jump (tests only):** draw a life staff, swap straight to a flail with a shield and block (the shield block, no pull-back); jump a horse from rest and while riding on level ground. Use keyboard and controller. Keep the client trace v8 on.",
+    "**Open from the 2026-12-11 VM play:** the sprint U-turn played on the server and not on the client (1.4 m); a blocking pistoleer's health bar froze (not seen again on the PC). Whirlwind, the ice gauntlet heavy and the bison trample are fixed (tests).",
     "**Live check of the fishing and step-up fixes (tests only):** take a fishing pole out, cast, hook and reel (no weapon swing, a full cast); walk into low steps and curbs and land from short falls with keys held (no pull-back). Use keyboard and controller. Keep the client trace v8 on.",
     "**Play log on the game VM (tests only):** after the deploy, play a few minutes and read `local-data/logs/play/sim-1-<day>.log` on the VM: a join line, quest steps, attacks and places. Check the next day that the log keeper compressed the day before.",
     "**Live check of the 2026-12-11 movement fixes (tests only):** ride a mount and turn the camera a lot (the pull-backs should be mostly gone), cross a sim border mounted (no stop, no snap back), and on foot sprint to one side, stop briefly and sprint to the other side. Use keyboard and controller. Keep the client trace v8 on.",
@@ -6191,6 +6230,9 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "**Ice gauntlet heavy, Whirlwind and bison trample (2026-12-11):** an ice gauntlet heavy no longer adds a light cast after it, the keys move the body through a great axe Whirlwind on the server as on the client, and a fleeing bison no longer tramples a player beside it each tick. Tests; the bison fix also live on the PC.",
+    "**Flail block after a swap and horse jump (2026-12-11):** a swap from a staff straight to a flail with a shield now blocks with the shield, and a horse jump moves forward on the server as on the client. Tests only until a live check.",
+    "**Restart keeps the client's reconnect (2026-12-11):** a server stop no longer sends the maintenance rejection, which closed the game client. The connection just ends, so the client can come back by itself.",
     "**Play log and log keeping (2026-12-11):** the sims write a small daily play log of what players do, kept 30 days. The hourly log keeper no longer deletes a log set of the last three days unless the disk is nearly full, and its cap is now 20 GB. Tests only until the game VM writes it.",
     "**Fishing swing, step-up and landing (2026-12-11):** with the fishing pole out the attack key no longer swings the weapon in the hand; a step-up while walking climbs as the client does; a landing holds the body while keys are held. Tests only until a live check.",
     "**Mount turns and border crossings (2026-12-11):** a rider now turns at the horse's turn rate as the client does, a mounted or running crossing of a sim border goes on without a stop, and the sprint turn after a short stop slides in the client's record. Tests only until a live ride.",
@@ -6515,5 +6557,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-11",
-  "lastCommit": "17fcaa06"
+  "lastCommit": "6d708f07"
 }

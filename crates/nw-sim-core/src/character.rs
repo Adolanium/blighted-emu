@@ -935,6 +935,8 @@ struct Mounted {
     pace: MountPace,
     dashing: bool,
     slow_walk: bool,
+    /// The velocity the running mount action keeps, from the start of its fragment.
+    kept: Option<KeptPlay>,
 }
 
 impl Mounted {
@@ -1577,6 +1579,31 @@ pub struct DrivenStep {
     pub root_only: bool,
     /// When the fragment whose root this is started, runner clock µs: which fragment it is.
     pub fragment_start_us: u64,
+    /// The velocity the entry keeps when no key motion activity of the action holds
+    /// (`InheritVelocity` or `InheritXyVelocityOnly` on): the body moves by the root plus it.
+    pub kept: Option<KeptVelocity>,
+}
+
+/// The velocity an `AnimationDrivenMotion` entry keeps from the body's motion at its start
+/// (`playeractions_mount.actionlist`: `MountJump` keeps up to 15 m/s less 6 m/s, `MountStop` up
+/// to 15 m/s braked at 18 m/s²).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeptVelocity {
+    /// The most speed it keeps, m/s (`InheritVelocityMaxSpeed`); below 0 it keeps none.
+    pub max_mps: f32,
+    /// The speed taken off the kept velocity at the start, m/s
+    /// (`ReduceInitialInheritedXYVelocity`).
+    pub reduce_initial_mps: f32,
+    /// How fast the kept velocity falls, right and forward, m/s² (`Decel`).
+    pub decel_mps2: [f32; 2],
+}
+
+/// The velocity a mounted body keeps through the fragment that started at `fragment_start_us`
+/// ([`KeptVelocity`]), on the ground plane, m/s.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+struct KeptPlay {
+    fragment_start_us: u64,
+    velocity_mps: [f32; 2],
 }
 
 /// What the player's script runner gives the body for a record: its facing and its clip-driven
@@ -1594,6 +1621,37 @@ pub struct ActionMotion {
     /// `Land_Normal` the client body stood (0, 0, 0, 0.21 m/s) with forward and left held; its
     /// `CharacterRelativeMovement` has `Speed` 0 and `Decel` 100.
     pub key_hold_brake_mps2: Option<f32>,
+    /// The key motion of the last started running ability step whose key motion entry gives
+    /// the keys a speed ([`AbilityKeys`]): the keys move the body at that speed, and the
+    /// ability's fragment root does not hold it.
+    pub ability_keys: Option<AbilityKeys>,
+}
+
+/// The key motion of an ability step that the keys move (`CharacterRelativeMovement` with a
+/// `Speed` above 0). Observed (`playeractions_ability_greataxe.actionlist`, build 25810808):
+/// `GreatAxe_Whirlwind` gives 4 m/s on its `Whirlwind_Translation` marker (8 m/s with
+/// `Upgrade_Greataxe_Whirlwind_Speed`) and 0.25 m/s off it, `Decel` 10; live 2026-12-11 (VM,
+/// client trace `ownaction-body-20261211a`, records 10898 to 10912) the client body went about
+/// 0.26 m a record through the spin with the forward key held.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AbilityKeys {
+    /// `Speed` to the right and forward, m/s.
+    pub speed_mps: [f32; 2],
+    /// `Decel`, m/s² (the largest part).
+    pub brake_mps2: f32,
+}
+
+impl AbilityKeys {
+    /// The speed of the keys along the way `(right, forward)` (any length): each part of the
+    /// way at its own axis's speed. Inferred: the client scales each axis of the input by its
+    /// `Speed` part.
+    fn speed_along(self, way: [f32; 2]) -> f32 {
+        let length = way[0].hypot(way[1]);
+        if length <= f32::EPSILON {
+            return 0.0;
+        }
+        (way[0] / length * self.speed_mps[0]).hypot(way[1] / length * self.speed_mps[1])
+    }
 }
 
 /// The body's yaw after `dt_s` of facing `facing` from yaw `yaw`, with the camera at
@@ -2106,6 +2164,7 @@ impl Character {
             pace: paces.off_road,
             dashing: false,
             slow_walk: false,
+            kept: None,
         });
         self.dodge = None;
         self.landing = None;
@@ -2235,6 +2294,13 @@ impl Character {
     /// clip-driven motion of its running actions ([`ActionMotion`]).
     pub const fn set_action_motion(&mut self, motion: ActionMotion) {
         self.action_motion = Some(motion);
+    }
+
+    /// The key motion of the ability step the script runner gave for the next record
+    /// ([`ActionMotion::ability_keys`]): the keys move the body at its speed.
+    #[must_use]
+    pub fn ability_keys(&self) -> Option<AbilityKeys> {
+        self.action_motion.and_then(|motion| motion.ability_keys)
     }
 
     /// The facing entry the script runner gave for the next record ([`ActionMotion::facing`]).
@@ -2568,14 +2634,35 @@ impl Character {
             .action_motion
             .and_then(|motion| motion.key_hold_brake_mps2)
             .filter(|_| intent.moves() && self.vertical == Vertical::Grounded && !self.swimming);
+        // A mount action that keeps velocity moves a mounted body by its clip root plus the
+        // velocity it kept: on a mount no attack, dodge or landing holds the body. Live
+        // 2026-12-11 (client trace `ownaction-body-20261211a`, 12:35:37.5 local): the client's
+        // horse went 2.3 m forward through a jump from rest, by `MountJump`'s root.
+        let mount_step = dodge_step
+            .filter(|step| step.kept.is_some() && self.mount.is_some() && driven.is_none());
         let by_keys = matches!(
-            (driven, self.dodge, root_step, self.landing, key_hold),
-            (None, None, None, None, None)
+            (
+                driven,
+                self.dodge,
+                root_step,
+                mount_step,
+                self.landing,
+                key_hold
+            ),
+            (None, None, None, None, None, None)
         );
-        let distance = match (driven, self.dodge.zip(dodge_step), root_step, self.landing) {
+        let distance = match (
+            driven,
+            self.dodge.zip(dodge_step),
+            root_step.or(mount_step),
+            self.landing,
+        ) {
             (Some(motion), _, _, _) => self.driven_step(motion, dt_s),
             (None, Some((dodge, step)), _, _) => self.dodge_step(dodge, step, dt_s),
-            (None, None, Some(step), _) => self.driven_step(self.body_way(step), dt_s),
+            (None, None, Some(step), _) => {
+                let motion = self.kept_way(step, dt_s);
+                self.driven_step(motion, dt_s)
+            }
             (None, None, None, Some(landing)) => self.landing_step(landing, dt_s),
             (None, None, None, None) => match key_hold {
                 Some(brake_mps2) => self.held_step(brake_mps2, dt_s),
@@ -2591,7 +2678,11 @@ impl Character {
             self.stop_ticks = 0;
             self.stopped_from_short = false;
             self.was_accelerating = false;
-            if driven.is_some() || root_step.is_some() || self.landing.is_some() {
+            if driven.is_some()
+                || root_step.is_some()
+                || mount_step.is_some()
+                || self.landing.is_some()
+            {
                 self.just_dodged = false;
                 self.dodge_braking = false;
             }
@@ -2799,6 +2890,66 @@ impl Character {
         [
             right[0] * side + forward[0] * ahead,
             right[1] * side + forward[1] * ahead,
+        ]
+    }
+
+    /// The record's move of the clip-driven step `step` on the ground plane: its root along the
+    /// body's facing ([`Self::body_way`]), plus, on a mount, the velocity its entry keeps
+    /// ([`KeptVelocity`]). The kept velocity is taken from the body's motion as the step's
+    /// fragment starts, less its start reduction and up to its most speed, and falls by its
+    /// brake along the body's right and forward.
+    fn kept_way(&mut self, step: DrivenStep, dt_s: f32) -> [f32; 2] {
+        let root = self.body_way(step);
+        let Some(kept) = step.kept else {
+            return root;
+        };
+        let moving = [
+            self.heading[0] * self.speed_mps,
+            self.heading[1] * self.speed_mps,
+        ];
+        let (forward, right) = yaw_axes(self.body_yaw.unwrap_or_default());
+        let Some(mounted) = self.mount.as_mut() else {
+            return root;
+        };
+        let play = mounted
+            .kept
+            .filter(|play| play.fragment_start_us == step.fragment_start_us)
+            .unwrap_or_else(|| {
+                let speed = moving[0].hypot(moving[1]);
+                let kept_speed =
+                    (speed - kept.reduce_initial_mps).clamp(0.0, kept.max_mps.max(0.0));
+                let share = if speed > f32::EPSILON {
+                    kept_speed / speed
+                } else {
+                    0.0
+                };
+                KeptPlay {
+                    fragment_start_us: step.fragment_start_us,
+                    velocity_mps: [moving[0] * share, moving[1] * share],
+                }
+            });
+        let along =
+            |axis: [f32; 2]| play.velocity_mps[0] * axis[0] + play.velocity_mps[1] * axis[1];
+        let braked = |speed: f32, decel_mps2: f32| {
+            let fall = decel_mps2 * dt_s;
+            if speed > 0.0 {
+                (speed - fall).max(0.0)
+            } else {
+                (speed + fall).min(0.0)
+            }
+        };
+        let side = braked(along(right), kept.decel_mps2[0]);
+        let ahead = braked(along(forward), kept.decel_mps2[1]);
+        mounted.kept = Some(KeptPlay {
+            velocity_mps: [
+                right[0] * side + forward[0] * ahead,
+                right[1] * side + forward[1] * ahead,
+            ],
+            ..play
+        });
+        [
+            root[0] + play.velocity_mps[0] * dt_s,
+            root[1] + play.velocity_mps[1] * dt_s,
         ]
     }
 
@@ -3423,6 +3574,16 @@ impl Character {
     fn pace(&self, intent: Intent, dashing: bool, wading: bool) -> Pace {
         if let Some(mounted) = &self.mount {
             return mounted.pace(intent);
+        }
+        if let Some(keys) = self.ability_keys() {
+            let way = intent
+                .stick
+                .unwrap_or([f32::from(intent.right), f32::from(intent.forward)]);
+            return Pace {
+                speed_mps: keys.speed_along(way),
+                acceleration_mps2: ACCELERATION_MPS2,
+                deceleration_mps2: keys.brake_mps2,
+            };
         }
         let back = intent.forward < 0;
         // A body that may not sprint ([`Self::may_sprint`]) runs.
@@ -4650,11 +4811,13 @@ mod tests {
         ActionMotion {
             facing: None,
             key_hold_brake_mps2: None,
+            ability_keys: None,
             driven: Some(DrivenStep {
                 local_m: [local[0] * step_m, local[1] * step_m],
                 back: local[1] < 0.0,
                 root_only: false,
                 fragment_start_us: 0,
+                kept: None,
             }),
         }
     }
@@ -4736,11 +4899,13 @@ mod tests {
         let root_only = ActionMotion {
             facing: None,
             key_hold_brake_mps2: None,
+            ability_keys: None,
             driven: Some(DrivenStep {
                 local_m: [0.0, ROOT_STEP_M],
                 back: false,
                 root_only: true,
                 fragment_start_us: 0,
+                kept: None,
             }),
         };
         let back_key = input(-1, 0);
@@ -4800,11 +4965,13 @@ mod tests {
         let root_only = |fragment_start_us| ActionMotion {
             facing: None,
             key_hold_brake_mps2: None,
+            ability_keys: None,
             driven: Some(DrivenStep {
                 local_m: [0.0, ROOT_STEP_M],
                 back: false,
                 root_only: true,
                 fragment_start_us,
+                kept: None,
             }),
         };
         for (forward, jump) in devices(1, 0, |_| ())
@@ -5318,10 +5485,7 @@ mod tests {
         /// Side drift a climb may show, m.
         const SIDE_DRIFT_M: f32 = 0.05;
         let ground = BlockAhead::endless(STEP_M);
-        for (run_keys, side_keys) in devices(0, 1, |_| ())
-            .into_iter()
-            .zip(devices(1, 0, |_| ()))
-        {
+        for (run_keys, side_keys) in devices(0, 1, |_| ()).into_iter().zip(devices(1, 0, |_| ())) {
             let mut character = Character::new(origin());
             run_to_box(&mut character, run_keys, &ground);
             let start = character.position();
@@ -5740,7 +5904,10 @@ mod tests {
             );
             character.set_action_motion(ActionMotion::default());
             character.step(held, &Flat, SEA);
-            assert!(speed(&character) > 0.0, "{device}: after the hold the keys move it");
+            assert!(
+                speed(&character) > 0.0,
+                "{device}: after the hold the keys move it"
+            );
         }
     }
 

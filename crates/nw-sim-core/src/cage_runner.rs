@@ -65,7 +65,9 @@ use crate::cage_body::{CAN_SPRINT_TEST, Damage, SpellSpawnState};
 use crate::cage_sources::{
     ACTIVE_MAIN_HAND, MAIN_HAND_OPTIONS, OFF_HAND, PAPERDOLL_SOURCE, slot_key,
 };
-use crate::character::{ActionMotion, BodyFacing, DrivenStep, FacingAim, MountFacing};
+use crate::character::{
+    AbilityKeys, ActionMotion, BodyFacing, DrivenStep, FacingAim, KeptVelocity, MountFacing,
+};
 
 /// The canonical paperdoll slot key for sheathe/active-weapon tracking: resolves
 /// `ACTIVE_MAIN_HAND_WEAPON` through the active weapon option (`SetActiveWeapon`) or the player's
@@ -94,6 +96,66 @@ fn resolve_slot<'a>(slot: &'a str, active_slot: u8, weapon_option: Option<&'a st
         return MAIN_HAND_SLOTS[(active + count - 1) % count];
     }
     normalize_option_slot(slot_key(slot))
+}
+
+/// The main-hand option in use, as the actions' slot aliases read it: the active slot
+/// ([`RunnerState::active_slot`]) and the option an action put in use by name
+/// ([`RunnerState::weapon_option`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveHand {
+    slot: u8,
+    option: Option<String>,
+}
+
+impl ActiveHand {
+    /// The hand the runner's state holds.
+    fn of(state: &RunnerState) -> Self {
+        Self {
+            slot: state.active_slot,
+            option: state.weapon_option.clone(),
+        }
+    }
+
+    /// The slot that alias `slot` names with this hand in use ([`resolve_slot`]).
+    fn resolve<'a>(&'a self, slot: &'a str) -> &'a str {
+        resolve_slot(slot, self.slot, self.option.as_deref())
+    }
+
+    /// The hand after the state case `case` comes on (`enter`) or goes off: a `SetActiveWeapon`
+    /// of a main-hand option makes it the active slot, another option (`heart-gem-slot`) is held
+    /// by name, and one with `UnsetOnExit` lets go of that name as it goes off. `None` for
+    /// another case.
+    fn after(&self, case: &StateCase, enter: bool) -> Option<Self> {
+        let StateCase::ActiveWeapon {
+            option,
+            unset_on_exit,
+        } = case
+        else {
+            return None;
+        };
+        if enter {
+            Some(
+                match MAIN_HAND_SLOTS
+                    .iter()
+                    .position(|slot| normalize_option_slot(option) == *slot)
+                {
+                    Some(index) => Self {
+                        slot: u8::try_from(index).unwrap_or(self.slot),
+                        option: None,
+                    },
+                    None => Self {
+                        slot: self.slot,
+                        option: Some(option.clone()),
+                    },
+                },
+            )
+        } else {
+            Some(Self {
+                slot: self.slot,
+                option: self.option.clone().filter(|_| !*unset_on_exit),
+            })
+        }
+    }
 }
 
 /// Maps `SetActiveWeapon` hyphenated option names (`main-hand-option-1`..`3`) to their paperdoll
@@ -814,6 +876,35 @@ enum Reinstall {
     Restart,
 }
 
+/// The fragment of an upper layer that plays on after its action's deactivation ended the
+/// action before the fragment played out (`IfFragmentDone` with an exit offset): the layer shows
+/// it until it plays out or another action takes the layer, and while it plays, an attack key
+/// held from a press before the action's install gives no `attack_primary_virtual`
+/// ([`RunnerWorld::presses_only`]); a key held from a press after it does.
+///
+/// Observed (retail own ledgers of the pinned build, upper slot children 16 to 18): the ice
+/// gauntlet's `Ability_IceMagic_Heavy` (1,030 ms, `IfFragmentDone` 0.2 s before its end) went to
+/// the rest 31 records after its start in 2 of 2 heavies that nothing followed; a charge came 24
+/// records after its start only in heavies with a new press of the key in the 20 records before
+/// it (27 of 27, each press after the heavy's start; all retail magic charges: 385 of 387
+/// within 20 records of a press). Observed
+/// (patched client traces 2026-12-07 to 2026-12-11, 30 heavies with the key held from its
+/// press): the client still played the heavy 26 to 28 records after its start, until the
+/// server's charge took it over; ours ended it at 24 and started the held key's charge, the
+/// client lost the held key for a record in the take-over and cast a light attack. Inferred: the
+/// client's action ends at its deactivation, its fragment plays on in its scope, and the held
+/// key starts an upper action again only once the layer rested (as after the staffs' heavy
+/// casts, [`CageRunner::stop_played_out`]).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct LayerTail {
+    /// The ended action as it ran: its fragment, row, sequence and starts.
+    running: Running,
+    /// The play its layer shows.
+    play: LayerPlay,
+    /// Its fragment played out in this record: its layer rests, and it is gone in the next.
+    played_out: bool,
+}
+
 /// What a player's runner holds from record to record.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RunnerState {
@@ -901,6 +992,11 @@ pub struct RunnerState {
     /// deactivated with it: [`CageRunner::go_on`]): they stop after the record's walks
     /// ([`CageRunner::step`]).
     played_out: Vec<usize>,
+    /// The fragments of upper layers that play on after their actions ended ([`LayerTail`]).
+    tails: Vec<LayerTail>,
+    /// The start of the newest record with a press of the attack key, runner clock in
+    /// microseconds: its own `attack_primary_virtual`, not the held key's ([`list_inputs`]).
+    press_us: Option<u64>,
     /// The runner clock each action that ran stopped last at, microseconds (`IfActionStatus
     /// None ActiveTime`; an action that never ran is in no status since the runner started).
     ended_us: HashMap<usize, u64>,
@@ -1647,8 +1743,10 @@ impl CageRunner {
     /// ([`ActionMotion`]): the facing entry of the last started running action whose facing
     /// activity holds ([`CageRunner::facing_of`]), and the clip motion in the record of the last
     /// started one whose `AnimationDrivenMotion` holds and whose fragment entry has a root
-    /// ([`CageRunner::driven_step_of`]), and the brake of the last started one whose key motion
-    /// entry holds that gives the keys no speed ([`KeyMotion::holds`]). Inferred: the client
+    /// ([`CageRunner::driven_step_of`]), the brake of the last started one whose key motion
+    /// entry holds that gives the keys no speed ([`KeyMotion::holds`]), and the key motion of the
+    /// last started ability step whose key motion entry gives the keys a speed
+    /// ([`AbilityKeys`]). Inferred: the client
     /// runs the `OnUpdate` of each
     /// installed facing activity, in an order that cannot be read (the activities tick
     /// `FUN_142a689f0`); the last started stands for it. The player lists hold one facing
@@ -1669,6 +1767,23 @@ impl CageRunner {
                 .map(|(_, keys)| keys)
                 .filter(KeyMotion::holds)
                 .map(|keys| keys.brake_mps2()),
+            ability_keys: latest_first()
+                .filter(|index| state.running[*index].is_step())
+                .find_map(|index| {
+                    self.motion_entry(state, frame, index, |entry| match entry {
+                        BodyMotion::Keys(keys) => Some(*keys),
+                        _ => None,
+                    })
+                })
+                .and_then(|(_, keys)| {
+                    let speed = keys
+                        .speed_mps
+                        .filter(|speed| speed.iter().any(|part| *part > 0.0))?;
+                    Some(AbilityKeys {
+                        speed_mps: [speed[0], speed[1]],
+                        brake_mps2: keys.brake_mps2(),
+                    })
+                }),
         }
     }
 
@@ -1817,7 +1932,13 @@ impl CageRunner {
                 matches!(entry, BodyMotion::Keys(_)).then_some(())
             })
             .is_some();
-        let root_only = !(keys || row.inherit_velocity || row.inherit_xy_only);
+        let keeps = row.inherit_velocity || row.inherit_xy_only;
+        let root_only = !(keys || keeps);
+        let kept = (keeps && !keys).then_some(KeptVelocity {
+            max_mps: row.inherit_max_mps,
+            reduce_initial_mps: row.reduce_initial_inherited_xy_mps,
+            decel_mps2: [row.decel_mps2[0], row.decel_mps2[1]],
+        });
         let running = &state.running[index];
         let tags = self.tag_state(&state.tags, &state.frame_tags_out, frame);
         let fragment = self.row(running.entry, &running.fragment, &tags, running.row)?;
@@ -1833,6 +1954,7 @@ impl CageRunner {
                 back: false,
                 root_only,
                 fragment_start_us: running.fragment_us,
+                kept: None,
             });
         };
         let motion = &self.cage.fragment_roots[*root].motion;
@@ -1854,6 +1976,7 @@ impl CageRunner {
                 .any(|tag| tag.eq_ignore_ascii_case(BACK_NAV_TAG)),
             root_only,
             fragment_start_us: running.fragment_us,
+            kept,
         })
     }
 
@@ -2486,6 +2609,13 @@ impl CageRunner {
         state.record_start_us = state.clock_us;
         state.clock_us = state.clock_us.saturating_add(frame.frame_us);
         let (inputs, held_virtual) = list_inputs(&frame.inputs);
+        let pressed = !held_virtual
+            && inputs
+                .iter()
+                .any(|input| input.eq_ignore_ascii_case(ATTACK_VIRTUAL_INPUT));
+        if pressed {
+            state.press_us = Some(state.record_start_us);
+        }
         state.history.push_front(inputs);
         state.history.truncate(INPUT_HISTORY_RECORDS);
         state.held_virtual.push_front(held_virtual);
@@ -2514,6 +2644,7 @@ impl CageRunner {
         Self::drop_earlier_weapon_tags(state, frame);
         state.frame_tags_out.follow(&frame.tags);
         state.new_use = false;
+        self.play_out_tails(state, frame);
         let (mut asked, mut finished) = self.go_on(state, frame);
         for _ in 0..RECORD_WALKS {
             let queue = self.queue(state, frame, &asked, &finished);
@@ -2640,6 +2771,44 @@ impl CageRunner {
             {
                 self.stop(state, frame, index);
             }
+        }
+    }
+
+    /// The tail ([`LayerTail`]) of `running`, an action of an upper layer that its deactivation
+    /// ends before its fragment played out; `None` on the body and aim layers.
+    fn tail_of(&self, running: &Running) -> Option<LayerTail> {
+        let (layer, slayer_state) = self.slayer_state(running)?;
+        (layer != BODY_LAYER && layer != AIM_LAYER).then(|| LayerTail {
+            play: LayerPlay {
+                layer,
+                state: slayer_state,
+                sequence: running.sequence,
+                fragment: running.fragment.clone(),
+                started_ms: clock_ms(running.layer_start_us),
+            },
+            running: running.clone(),
+            played_out: false,
+        })
+    }
+
+    /// The tails ([`LayerTail`]) that played out in the record before are gone; those whose
+    /// fragment plays out in this record leave their layer at rest.
+    fn play_out_tails(&self, state: &mut RunnerState, frame: &CageFrame<'_>) {
+        state.tails.retain(|tail| !tail.played_out);
+        let tags = self.tag_state(&state.tags, &state.frame_tags_out, frame);
+        let played_out: Vec<bool> = state
+            .tails
+            .iter()
+            .map(|tail| {
+                let running = &tail.running;
+                self.row(running.entry, &running.fragment, &tags, running.row)
+                    .is_none_or(|row| {
+                        row.done_at(running.fragment_time(state), 0, running.fragment_end)
+                    })
+            })
+            .collect();
+        for (tail, played_out) in state.tails.iter_mut().zip(played_out) {
+            tail.played_out = played_out;
         }
     }
 
@@ -3013,6 +3182,9 @@ impl CageRunner {
                 if played_out && layer.is_some_and(|layer| layer != BODY_LAYER) {
                     state.played_out.push(running.entry);
                 } else {
+                    if deactivated && !played_out && row.length_ms > 0 && !row.loops {
+                        state.tails.extend(self.tail_of(&running));
+                    }
                     finished.push(index);
                 }
             }
@@ -3376,15 +3548,26 @@ impl CageRunner {
         let (mut states_now, clears_now) = {
             let world = RunnerWorld::of(self, state, frame).of_running(index);
             let running = &state.running[index];
-            (
+            let states = |world: &RunnerWorld<'_>, from: usize| {
                 On::next(
-                    &action.state_activities,
-                    &running.states_on,
+                    &action.state_activities[from..],
+                    &running.states_on[from..],
                     state.clock_us,
-                    |activity| activity.condition.holds_in(&world),
-                    |activity| activity.case_in(&world).cloned(),
+                    |activity| activity.condition.holds_in(world),
+                    |activity| activity.case_in(world).cloned(),
                     |_| 0,
-                ),
+                )
+            };
+            let mut states_now = states(&world, 0);
+            if let Some((at, hand)) =
+                Self::hand_put_in_use(&running.states_on, &states_now, &world.hand)
+            {
+                let after = states(&world.clone().with_hand(hand), at + 1);
+                states_now.truncate(at + 1);
+                states_now.extend(after);
+            }
+            (
+                states_now,
                 action
                     .group_clears
                     .iter()
@@ -3397,32 +3580,34 @@ impl CageRunner {
             &mut states_now,
             state.clock_us,
         );
-        let sheathing: Vec<String> = state_changes
-            .iter()
-            .filter_map(|(case, enter)| match case {
-                StateCase::Sheathe {
-                    slot,
-                    sheathe,
-                    on_enter,
-                    on_exit,
-                } => {
-                    let sheathes = match if *enter { on_enter } else { on_exit } {
-                        TagChange::Set => *sheathe,
-                        TagChange::Unset => !*sheathe,
-                        TagChange::Keep => false,
-                    };
-                    sheathes.then(|| {
-                        resolve_slot(slot, state.active_slot, state.weapon_option.as_deref())
-                            .to_owned()
-                    })
+        let mut hand = ActiveHand::of(state);
+        let mut sheathing: Vec<String> = Vec::new();
+        for (case, enter) in &state_changes {
+            if let Some(moved) = hand.after(case, *enter) {
+                hand = moved;
+            }
+            if let StateCase::Sheathe {
+                slot,
+                sheathe,
+                on_enter,
+                on_exit,
+            } = case
+            {
+                let sheathes = match if *enter { on_enter } else { on_exit } {
+                    TagChange::Set => *sheathe,
+                    TagChange::Unset => !*sheathe,
+                    TagChange::Keep => false,
+                };
+                if sheathes {
+                    sheathing.push(hand.resolve(slot).to_owned());
                 }
-                _ => None,
-            })
-            .collect();
+            }
+        }
         let mut tags_now = {
             let world = RunnerWorld::of(self, state, frame)
                 .of_running(index)
                 .with_sheathing(&sheathing)
+                .with_hand(hand)
                 .with_clips_now();
             On::next(
                 &action.tag_activities,
@@ -3478,6 +3663,39 @@ impl CageRunner {
         for (case, enter) in state_changes {
             self.change_state(state, frame, (&case, Some(index)), enter);
         }
+    }
+
+    /// The first state activity of a running action that comes on in this pass and puts another
+    /// main-hand option in use than `hand` (`SetActiveWeapon`), with that hand: the activities
+    /// after it in the action read its slot ([`CageRunner::activities_of`]). Observed (live
+    /// 2026-12-11, VM, a flail and shield in the first weapon slot, a life staff in the second;
+    /// client trace `ownaction-body-20261211a`, 18:26:13 UTC): from the drawn staff the first
+    /// weapon key started `Unsheathe_MainHand_1_UB`, and the client's own draw played `3099`
+    /// (`Unsheathe_UpperBody` with `Shield_OH` and `From_Unarmed_OH`). The two tags come from the
+    /// action's activities that test `TagInSlot Flail ACTIVE_MAIN_HAND_WEAPON`, after its
+    /// `SetActiveWeapon main-hand-option-1`; the client read the flail there, so it reads them in
+    /// their order. Its `SheatheWeapon` and `SetMannequinTagFromSource` of
+    /// `ACTIVE_MAIN_HAND_WEAPON` before the `SetActiveWeapon` put the staff away. Ours read every
+    /// activity with the staff in use, set neither tag, and played the plain draw (`1928`) and
+    /// every block after it without the shield.
+    fn hand_put_in_use(
+        before: &[Option<On<StateCase>>],
+        now: &[Option<On<StateCase>>],
+        hand: &ActiveHand,
+    ) -> Option<(usize, ActiveHand)> {
+        before
+            .iter()
+            .zip(now)
+            .enumerate()
+            .find_map(|(at, (was, now))| match (was, now) {
+                (None, Some(on)) => on
+                    .case
+                    .as_ref()
+                    .and_then(|case| hand.after(case, true))
+                    .filter(|moved| moved != hand)
+                    .map(|moved| (at, moved)),
+                _ => None,
+            })
     }
 
     /// The ability parts of `running` in one activities pass, its fragment entry `row`, read in
@@ -3793,23 +4011,10 @@ impl CageRunner {
             // option 1, and the hatchet's aim set the gauntlet's `MagicGauntlet` and `Ice`. The
             // live server then took no weapon key (records 4427, 4441, 4729) and no sheathe key
             // (5599 to 5695); with the option following the gear, the replay took each one.
-            StateCase::ActiveWeapon {
-                option,
-                unset_on_exit,
-            } => {
-                if enter {
-                    match MAIN_HAND_SLOTS
-                        .iter()
-                        .position(|slot| normalize_option_slot(option) == *slot)
-                    {
-                        Some(idx) => {
-                            state.active_slot = idx as u8;
-                            state.weapon_option = None;
-                        }
-                        None => state.weapon_option = Some(option.clone()),
-                    }
-                } else if *unset_on_exit {
-                    state.weapon_option = None;
+            StateCase::ActiveWeapon { .. } => {
+                if let Some(hand) = ActiveHand::of(state).after(case, enter) {
+                    state.active_slot = hand.slot;
+                    state.weapon_option = hand.option;
                 }
                 state.hand_moved = true;
             }
@@ -4058,6 +4263,16 @@ impl CageRunner {
                         .fragment
                         .eq_ignore_ascii_case(UPPER_CLEARED_BODY_FRAGMENT))
         });
+        state.tails.retain(|tail| {
+            !upper_cleared && !plays.iter().any(|play| play.layer == tail.play.layer)
+        });
+        plays.extend(
+            state
+                .tails
+                .iter()
+                .filter(|tail| !tail.played_out)
+                .map(|tail| tail.play.clone()),
+        );
         if !upper_cleared && !plays.iter().any(|play| play.layer == UPPER_LAYER) {
             plays.push(LayerPlay {
                 layer: UPPER_LAYER,
@@ -4146,6 +4361,7 @@ fn cell_buffers(rule: Option<&GridRule>, world: &dyn CageWorld) -> bool {
 
 /// The world the conditions of a runner read: the runner's own state (tags, inputs, markers,
 /// running actions and fragments) and, for every other test, the server's.
+#[derive(Clone)]
 struct RunnerWorld<'r> {
     runner: &'r CageRunner,
     state: &'r RunnerState,
@@ -4153,7 +4369,9 @@ struct RunnerWorld<'r> {
     /// The running action whose condition is tested (its place in the running list): a test
     /// with `UseHostActionFragment` reads its fragment.
     own: Option<usize>,
-    /// The held attack key's `attack_primary_virtual` reads off ([`RunnerState::input_in`]).
+    /// The held attack key's `attack_primary_virtual` reads off ([`RunnerState::input_in`]):
+    /// for a transition clip with a key lockout, and while an upper layer plays the tail of an
+    /// action installed after the newest press ([`LayerTail`]).
     presses_only: bool,
     /// The runner clock whose clips the marker tests see, microseconds. `IfMannequinMarker`
     /// (`FUN_142c36370`, Observed) reads a count per character of the running clips of the
@@ -4181,6 +4399,9 @@ struct RunnerWorld<'r> {
     /// of the activities pass put away: `IfItemSheathed` reads them sheathed for the pass's tag
     /// activities ([`CageRunner::activities_of`]).
     sheathing: &'r [String],
+    /// The main-hand option in use that the slot aliases name: the state's, or the one an
+    /// earlier activity of the pass put in use ([`CageRunner::activities_of`]).
+    hand: ActiveHand,
 }
 
 impl<'r> RunnerWorld<'r> {
@@ -4190,20 +4411,31 @@ impl<'r> RunnerWorld<'r> {
             state,
             frame,
             own: None,
-            presses_only: false,
+            presses_only: state.tails.iter().any(|tail| {
+                state
+                    .press_us
+                    .is_none_or(|press_us| press_us < tail.running.installed_us)
+            }),
             clips_us: state.record_start_us,
             sheathing: &[],
+            hand: ActiveHand::of(state),
         }
     }
 
+    /// The same world, where the slot aliases name the main-hand option of `hand`
+    /// ([`RunnerWorld::hand`]).
+    fn with_hand(self, hand: ActiveHand) -> Self {
+        Self { hand, ..self }
+    }
+
     /// The same world, where the slots `sheathing` read sheathed ([`RunnerWorld::sheathing`]).
-    const fn with_sheathing(self, sheathing: &'r [String]) -> Self {
+    fn with_sheathing(self, sheathing: &'r [String]) -> Self {
         Self { sheathing, ..self }
     }
 
     /// The world of the controller update and of the readers after the record: its marker
     /// tests see the clips installed in this record ([`RunnerWorld::clips_us`]).
-    const fn with_clips_now(self) -> Self {
+    fn with_clips_now(self) -> Self {
         Self {
             clips_us: self.state.clock_us,
             ..self
@@ -4212,7 +4444,7 @@ impl<'r> RunnerWorld<'r> {
 
     /// The same world, where only a record's own press of the attack key gives
     /// `attack_primary_virtual` ([`RunnerWorld::presses_only`]).
-    const fn of_presses(self) -> Self {
+    fn of_presses(self) -> Self {
         Self {
             presses_only: true,
             ..self
@@ -4220,7 +4452,7 @@ impl<'r> RunnerWorld<'r> {
     }
 
     /// The world of the running action at `index` of the running list.
-    const fn of_running(self, index: usize) -> Self {
+    fn of_running(self, index: usize) -> Self {
         Self {
             own: Some(index),
             ..self
@@ -4494,27 +4726,19 @@ impl CageWorld for RunnerWorld<'_> {
     /// `Not IfItemInSlot MAIN_HAND_OPTION_2 RequireSlotActive` next to the slot's key asks for a
     /// switch to it).
     fn item_in_slot(&self, test: &SlotTest) -> bool {
-        let resolved = resolve_slot(
-            &test.slot,
-            self.state.active_slot,
-            self.state.weapon_option.as_deref(),
-        );
+        let resolved = self.hand.resolve(&test.slot);
         test.holds(
             || self.frame.engine.slot_holds_item(resolved),
             || {
                 MAIN_HAND_SLOTS
-                    .get(usize::from(self.state.active_slot))
+                    .get(usize::from(self.hand.slot))
                     .is_some_and(|slot| slot.eq_ignore_ascii_case(resolved))
             },
         )
     }
 
     fn tag_in_slot(&self, tag: &str, slot: &str) -> bool {
-        let resolved = resolve_slot(
-            slot,
-            self.state.active_slot,
-            self.state.weapon_option.as_deref(),
-        );
+        let resolved = self.hand.resolve(slot);
         self.frame.engine.tag_in_slot(tag, resolved)
     }
 
@@ -4545,11 +4769,9 @@ impl CageWorld for RunnerWorld<'_> {
             return self.record_flag(*bit);
         }
         if test.name == SHEATHED_TEST {
-            let slot = resolve_slot(
-                test.attribute(SLOT_ALIAS_ATTRIBUTE).unwrap_or_default(),
-                self.state.active_slot,
-                self.state.weapon_option.as_deref(),
-            );
+            let slot = self
+                .hand
+                .resolve(test.attribute(SLOT_ALIAS_ATTRIBUTE).unwrap_or_default());
             return self
                 .state
                 .sheathed

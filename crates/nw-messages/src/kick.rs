@@ -35,7 +35,9 @@ pub const RETAIL_KICK_REASON: u32 = 5;
 /// The nine bytes after the reason: zero on every retail kick.
 pub const KICK_TAIL: [u8; KICK_TAIL_LEN] = [0; KICK_TAIL_LEN];
 const KICK_TAIL_LEN: usize = 9;
-/// The rejection of a world that closes for maintenance (`Errors::aoi_maintenance_mode`).
+/// The rejection of a world that closes for maintenance (`Errors::aoi_maintenance_mode`). This
+/// server never sends it: the client ends its reconnect loop on it (Observed live 2026-12-11),
+/// and a stop or a maintenance close ends the connection with no word.
 pub const MAINTENANCE_REJECTION: u32 = 14;
 /// The text of [`MAINTENANCE_REJECTION`].
 pub const MAINTENANCE_REJECTION_TEXT: &str = "Maintenance_Mode";
@@ -85,14 +87,6 @@ pub struct PlayerManagerRejectedMsg {
 }
 
 impl PlayerManagerRejectedMsg {
-    /// The rejection of a world that closes for maintenance.
-    pub fn maintenance() -> Self {
-        Self {
-            reason: MAINTENANCE_REJECTION,
-            text: MAINTENANCE_REJECTION_TEXT.as_bytes().to_vec(),
-        }
-    }
-
     /// The removal of a player that was away too long ([`AFK_REJECTION`]).
     pub fn afk() -> Self {
         Self {
@@ -137,7 +131,8 @@ mod tests {
         assert_eq!(kick.reason, RETAIL_KICK_REASON);
         assert_eq!(kick.encode().expect("encodes"), hex(RETAIL_KICK));
         let rejection = PlayerManagerRejectedMsg::decode(&hex(RETAIL_REJECTION)).expect("decodes");
-        assert_eq!(rejection, PlayerManagerRejectedMsg::maintenance());
+        assert_eq!(rejection.reason, MAINTENANCE_REJECTION);
+        assert_eq!(rejection.text, MAINTENANCE_REJECTION_TEXT.as_bytes());
         assert_eq!(rejection.encode().expect("encodes"), hex(RETAIL_REJECTION));
     }
 

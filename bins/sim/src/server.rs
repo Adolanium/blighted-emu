@@ -2746,17 +2746,12 @@ impl Loop {
         }
     }
 
-    /// Tells every client that the world closes (1630), sends what waits, saves every player
-    /// once more, and waits at most [`SHUTDOWN_SAVE_WAIT`] for every save.
+    /// Sends what waits, saves every player once more, and waits at most
+    /// [`SHUTDOWN_SAVE_WAIT`] for every save. A stop sends no rejection 1630: the client takes
+    /// the maintenance rejection as a closed world and ends its reconnect loop (Observed live
+    /// 2026-12-11: the popup's OK closed the client), while a lost connection keeps the loop.
     async fn finish(&mut self) {
         let departures = self.world.departures();
-        // Retail took its players out so at a maintenance (`MSQ5-lv25`).
-        let closing = [ServerMessage::PlayerManagerRejected(
-            PlayerManagerRejectedMsg::maintenance(),
-        )];
-        for departure in &departures {
-            self.send_messages(&departure.connection, &closing);
-        }
         self.flush();
         self.save_round(&departures);
         let drained = tokio::time::timeout(SHUTDOWN_SAVE_WAIT, async {
