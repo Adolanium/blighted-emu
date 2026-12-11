@@ -624,7 +624,15 @@
               "proof": "tests"
             },
             {
-              "check": "God mode stays on across a sim crossing, an instance exit and a teleport, and ends only at logout or when the player turns it off; a player in god mode takes no fall damage and no damage over time (2026-12-11, tests).",
+              "check": "God mode stays on across sim crossings and a teleport (live 2026-12-11: four crossings, a teleport to another sim and a crossing back, then mob hits did no damage).",
+              "proof": "live"
+            },
+            {
+              "check": "God mode stays on over an instance exit and ends only at logout or when the player turns it off; a player in god mode takes no fall damage and no damage over time (2026-12-11, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "The play log (2026-12-11): each sim also writes what players do (logins and leaves, quest steps, interactions, attacks and abilities, deaths, refused moves and each player's place at every save) to one small file a day, kept 30 days, so that faults of players who sent no report can be found. Tests only until the game VM writes it.",
               "proof": "tests"
             }
           ]
@@ -1485,8 +1493,8 @@
               "proof": "tests"
             },
             {
-              "check": "Open (live 2026-12-11): on foot, a step-up with no key moves the client only by its animation and a landing holds the client still for a moment; the server moves the body by the keys in both. Plans exist, not built yet.",
-              "proof": "none"
+              "check": "A step-up of a walk with no jump key (`StepUp_Automatic`) climbs the body along its way onto the top as the jump's step-up does, and a landing (`Land_Normal`, `Land_Soft`, `Land_Hard`) brakes the body to a stand while the keys are held, as the client does (live 2026-12-11 trace; tests, keyboard and controller).",
+              "proof": "tests"
             },
             {
               "check": "Open (live 2026-12-11): after a GM teleport into a spirit shrine the server held the body out of a small spot the client walked through, and after an unstuck into rocks the client was pushed out slowly while the server body walked freely. Cause Unknown: a collision difference between the client and the server.",
@@ -4180,6 +4188,10 @@
             {
               "check": "The tool goes into the gather hand: the fishing pole while the player fishes, and a gather's tool during the gather (2026-11-26, tests only). Before, the hand kept the weapon: a player's musket fired at a cast, and mining played the plain gather animation (reports of 2026-11-25). The pole and the skinning knife are as two retail captures show; the pickaxe, the logging axe and the sickle are Inferred (no capture shows them). Not seen live.",
               "proof": "tests"
+            },
+            {
+              "check": "With the pole out the attack key casts and reels with no weapon swing: the server's action runner starts the fishing action (it now knows the worn pole and reads the real fishing state), and that action keeps the attack actions off (a tester's report of 2026-12-11; tests).",
+              "proof": "tests"
             }
           ]
         },
@@ -6057,6 +6069,8 @@
     }
   ],
   "nextSteps": [
+    "**Live check of the fishing and step-up fixes (tests only):** take a fishing pole out, cast, hook and reel (no weapon swing, a full cast); walk into low steps and curbs and land from short falls with keys held (no pull-back). Use keyboard and controller. Keep the client trace v8 on.",
+    "**Play log on the game VM (tests only):** after the deploy, play a few minutes and read `local-data/logs/play/sim-1-<day>.log` on the VM: a join line, quest steps, attacks and places. Check the next day that the log keeper compressed the day before.",
     "**Live check of the 2026-12-11 movement fixes (tests only):** ride a mount and turn the camera a lot (the pull-backs should be mostly gone), cross a sim border mounted (no stop, no snap back), and on foot sprint to one side, stop briefly and sprint to the other side. Use keyboard and controller. Keep the client trace v8 on.",
     "**Live check of the 2026-12-11 sim border fixes (tests only):** cross a sim border and check the map marks, the quest tracker, the bag and the mount list on the new sim; turn on god mode and cross a border and fall from a height; then run the 30-bot border swarm.",
     "**Live check of the 2026-12-11 fixes (tests only):** shield animations, the fall after a sprint, the second and third mount summon, the great sword burst, the void and ice gauntlet attacks, and the musket's chained shots. Play with the `runner layers` log on: it now gives the body's turn and its facing entry for the back roll fault (Unknown on live). The client trace v8 is still needed for the move speed test and the height to ground.",
@@ -6177,6 +6191,8 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "**Play log and log keeping (2026-12-11):** the sims write a small daily play log of what players do, kept 30 days. The hourly log keeper no longer deletes a log set of the last three days unless the disk is nearly full, and its cap is now 20 GB. Tests only until the game VM writes it.",
+    "**Fishing swing, step-up and landing (2026-12-11):** with the fishing pole out the attack key no longer swings the weapon in the hand; a step-up while walking climbs as the client does; a landing holds the body while keys are held. Tests only until a live check.",
     "**Mount turns and border crossings (2026-12-11):** a rider now turns at the horse's turn rate as the client does, a mounted or running crossing of a sim border goes on without a stop, and the sprint turn after a short stop slides in the client's record. Tests only until a live ride.",
     "Sim border fixes from the live test of 2026-12-11 (tests): a player's own lists go on above the client's versions after a crossing, god mode stays on until logout or the player turns it off, a god player takes no fall or damage over time, expedition rank lists always move up, and the border swarm bots respawn as retail.",
     "Three retail fixes from the fork's bug leads (2026-12-11, tests): the tracked quest list stays within the client's limit of 8, quest turn-ins pay their Azoth, and items move to another town's storage seen from afar while a near storage is open; each was checked against retail first.",
@@ -6499,5 +6515,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-11",
-  "lastCommit": "4b7e726d"
+  "lastCommit": "17fcaa06"
 }
