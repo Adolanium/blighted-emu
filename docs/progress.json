@@ -6284,7 +6284,7 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
-    "**Light client bot steps 3 to 7 (2026-12-12):** `client-bot` has 30 action recipes (28 built from retail stretches and checked frame by frame against them, each recorded message read and written back to the same bytes; the duel and the group invite stay Unknown, as their messages name the partner's character id), the body with retail mouse-turn inputs, the brain (activities in plan order, each naming its missing fact), and the fleet runner with memory and CPU in its report. The admin batch, the gateway tests and the docs use it; the old bot is `old-client-bot`. Live gates wait for the owner's go. Tests.",
+    "**Light client bot steps 3 to 7 (2026-12-12):** `client-bot` has 32 action recipes, all built from retail stretches and checked frame by frame against them, each recorded message read and written back to the same bytes; the bots of a fleet are pairs, so a duel challenge or a group invite names the partner's character id from its login and a group accept names the invite of the bot's own groups state, the body with retail mouse-turn inputs, the brain (activities in plan order, each naming its missing fact), and the fleet runner with memory and CPU in its report. The admin batch, the gateway tests and the docs use it; the old bot is `old-client-bot`. Live gates wait for the owner's go. Tests.",
     "**Attack starts from the action lists (2026-12-11):** melee attacks and their lunge start in the client's record; staggers end at the stun time. Tests.",
     "**Ice gauntlet heavy, Whirlwind and bison trample (2026-12-11):** an ice gauntlet heavy no longer adds a light cast after it, the keys move the body through a great axe Whirlwind on the server as on the client, and a fleeing bison no longer tramples a player beside it each tick. Tests; the bison fix also live on the PC.",
     "**Flail block after a swap and horse jump (2026-12-11):** a swap from a staff straight to a flail with a shield now blocks with the shield, and a horse jump moves forward on the server as on the client. Tests only until a live check.",
@@ -6614,5 +6614,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-12",
-  "lastCommit": "b64e7dc9"
+  "lastCommit": "844f36f3"
 }
