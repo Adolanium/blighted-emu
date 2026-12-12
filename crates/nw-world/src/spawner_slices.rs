@@ -288,8 +288,20 @@ const VITALS_TABLE_FIELD: u32 = 0xa6b1_2c6a;
 /// The field of that reference that names its row (name Unknown; CRC Observed there next to
 /// `Barbary_Lion_61`).
 const VITALS_ROW_FIELD: u32 = 0x5039_551e;
-/// The table a spawner's vitals reference names.
+/// The vitals table, which a spawner's vitals reference names.
 const VITALS_TABLE: &str = "javelindata_vitals";
+/// The start of the names of the level variant vitals tables (`VitalsLevelVariantData`), which a
+/// spawner's vitals reference names too. Observed: `pointspawner_10wp_path_3661043671.dynamicslice`
+/// names `javelindata_levelvariantvitals_common` and `Damned_Rifleman`, and
+/// `pointspawner_1wp_stand_1089477731.dynamicslice` names `javelindata_levelvariantvitals_dunwood`
+/// and `Upyr_Thrall_Meatbag_70`; the level lists the vitals spawns of their capitals with those
+/// rows.
+const LEVEL_VARIANT_VITALS_TABLE_PREFIX: &str = "javelindata_levelvariantvitals_";
+
+/// Whether `table` is a table of vitals rows: the vitals table or a level variant one.
+fn is_vitals_table(table: &str) -> bool {
+    table == VITALS_TABLE || table.starts_with(LEVEL_VARIANT_VITALS_TABLE_PREFIX)
+}
 
 /// What a point spawner slice spawns: the vitals row it gives its mob and the slice it spawns,
 /// by its `m_sliceAsset` or by the entries of its `m_aliasAsset`. Observed:
@@ -319,7 +331,7 @@ impl SpawnerCreature {
         let vitals_id = all.iter().find_map(|element| {
             let table = element.child(VITALS_TABLE_FIELD)?.as_string().ok()?;
             let row = element.child(VITALS_ROW_FIELD)?.as_string().ok()?;
-            (table == VITALS_TABLE && !row.is_empty()).then(|| row.to_owned())
+            (is_vitals_table(table) && !row.is_empty()).then(|| row.to_owned())
         })?;
         // The references sit in the component's base class (`PrefabSpawnerComponent`); the first
         // element below it that names a slice or an alias is the spawner's.
@@ -435,6 +447,35 @@ mod tests {
             SpawnerCreature::of(&Element::with_children(0, vec![vitals])),
             None,
             "no point spawner component"
+        );
+    }
+
+    #[test]
+    fn a_point_spawner_may_name_a_row_of_a_level_variant_vitals_table() {
+        // `pointspawner_10wp_path_3661043671.dynamicslice` (`Damned_Rifleman`).
+        const ALIAS: &str = "sharedassets/genericassets/aliasassets/base_aliases/alias_base_damned_rifleman_m-f.aliasasset";
+        let spawner_with = |table: &str| {
+            let vitals = Element::with_children(
+                0,
+                vec![
+                    Element::with_value(VITALS_TABLE_FIELD, table.as_bytes().to_vec()),
+                    Element::with_value(VITALS_ROW_FIELD, b"Damned_Rifleman".to_vec()),
+                ],
+            );
+            let spawner = typed(
+                crate::level_script::POINT_SPAWNER_TYPE,
+                vec![reference(ALIAS_ASSET_FIELD, [4; 16], ALIAS)],
+            );
+            SpawnerCreature::of(&Element::with_children(0, vec![vitals, spawner]))
+        };
+        assert_eq!(
+            spawner_with("javelindata_levelvariantvitals_common").map(|found| found.vitals_id),
+            Some("Damned_Rifleman".to_owned())
+        );
+        assert_eq!(
+            spawner_with("javelindata_lootbuckets"),
+            None,
+            "not a vitals table"
         );
     }
 
