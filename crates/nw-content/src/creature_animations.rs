@@ -52,6 +52,40 @@ pub struct ReactionPace {
     pub hit_stun_us: u32,
 }
 
+/// One hit volume of a creature ([`CreatureRow::hit_volumes`]): a capsule (a sphere when its
+/// ends are one point) in the creature's root space, x right, y forward, z up, mm.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HitVolume {
+    /// Its name (`m_volumeName`): a hit on it names the lowercase CRC-32 of the name.
+    pub name: String,
+    /// One end of its core segment.
+    pub from_mm: [i32; 3],
+    /// The other end.
+    pub to_mm: [i32; 3],
+    /// Its radius.
+    pub radius_mm: u32,
+    /// A hit on it is a head shot (`m_isHeadshot`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub headshot: bool,
+}
+
+impl HitVolume {
+    /// The ends of its core segment, m, at model scale `scale`.
+    pub fn segment_m(&self, scale: f32) -> [[f32; 3]; 2] {
+        // A point a few metres from the root in millimetres is exact in an f32.
+        #[allow(clippy::cast_precision_loss)]
+        [self.from_mm, self.to_mm].map(|end| end.map(|mm| mm as f32 / MM_PER_M * scale))
+    }
+
+    /// Its radius, m, at model scale `scale`.
+    pub fn radius_m(&self, scale: f32) -> f32 {
+        // A radius of a few metres in millimetres is exact in an f32.
+        #[allow(clippy::cast_precision_loss)]
+        let metres = self.radius_mm as f32 / MM_PER_M;
+        metres * scale
+    }
+}
+
 /// One row of the file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreatureRow {
@@ -93,6 +127,11 @@ pub struct CreatureRow {
     /// `m_height` along its `m_axis`; `None` for an upright capsule, or in an older table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collider_line_mm: Option<[i32; 2]>,
+    /// Its hit volumes: the `HitVolume` components of its slice, each on its bone of the
+    /// creature's skeleton in the bind pose (**Inferred**: retail places them on the animated
+    /// bones; the bind pose is the pose the build reads). Empty in an older table.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hit_volumes: Vec<HitVolume>,
     /// Its corpse can be skinned: it stays until it is skinned, then
     /// [`crate::corpse_times::SKINNED_CORPSE_MS`]; else it goes after its corpse time
     /// ([`crate::corpse_times::corpse_ms`]). `false` in a table from before this field.
@@ -140,6 +179,7 @@ pub struct CreatureAnimation {
     collider_radius_mm: Option<u32>,
     collider_offset_mm: Option<[i32; 2]>,
     collider_line_mm: Option<[i32; 2]>,
+    hit_volumes: Vec<HitVolume>,
     skinnable: bool,
     skin_gatherable: Option<String>,
 }
@@ -186,6 +226,11 @@ impl CreatureAnimation {
         self.collider_line_mm
             .unwrap_or_default()
             .map(|mm| mm as f32 / MM_PER_M)
+    }
+
+    /// Its hit volumes ([`CreatureRow::hit_volumes`]).
+    pub fn hit_volumes(&self) -> &[HitVolume] {
+        &self.hit_volumes
     }
 
     /// The number of fragment `name` (its index + 1 in the controller definitions).
@@ -312,6 +357,7 @@ impl CreatureAnimations {
                         collider_radius_mm: row.collider_radius_mm,
                         collider_offset_mm: row.collider_offset_mm,
                         collider_line_mm: row.collider_line_mm,
+                        hit_volumes: row.hit_volumes,
                         skinnable: row.skinnable,
                         skin_gatherable: row.skin_gatherable,
                     },
@@ -432,6 +478,7 @@ mod tests {
             collider_radius_mm: Some(500),
             collider_offset_mm: Some(BOAR_BODY_OFFSET_MM),
             collider_line_mm: Some(BOAR_BODY_LINE_MM),
+            hit_volumes: Vec::new(),
             skinnable: true,
             skin_gatherable: Some("Boar".to_owned()),
             spawned_vitals: vec!["Boar_Spawned_12".to_owned()],

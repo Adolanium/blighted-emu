@@ -21,17 +21,18 @@
 //! [`crate::views`] sends.
 //!
 //! A game master makes a company for a character of a faction (`!company`,
-//! [`nw_bus::SocialInput::GmCreateCompany`]) as that character's own creation would, with an
-//! empty crest, and its sim gets the result ([`nw_bus::CompanyAnswer`]).
+//! [`nw_bus::SocialInput::GmCreateCompany`]) as that character's own creation would, with the
+//! default crest ([`GuildCrest::COMPANY_DEFAULT`]), and its sim gets the result
+//! ([`nw_bus::CompanyAnswer`]).
 
 use nw_db::{Company, CompanyInvite, CompanyListing, CompanyMember};
-use nw_messages::FacetHeader;
 use nw_messages::guild_lookup::{OtherGuildData, SiegeWindow, UnorderedGuildsMsg};
 use nw_messages::social::guilds::{ListOrder, RANK_FAILED_SELF};
 use nw_messages::social::players::STREAMER_MODE_GUILD;
 use nw_messages::social::{
     CharacterRef, GuildCall, GuildPush, SocialPush, crest_bytes, crest_of_bytes,
 };
+use nw_messages::{FacetHeader, GuildCrest};
 use uuid::Uuid;
 
 use nw_bus::{CompanyAnswer, CompanyCreated};
@@ -59,8 +60,6 @@ pub const JOIN_UPDATE_COPIES: usize = 3;
 const NO_WARS: u32 = 0;
 /// The id of no company.
 const NO_COMPANY: [u8; 16] = [0; 16];
-/// The crest of a game master's company: no symbol, no colors.
-const GM_CREST: [u8; nw_db::CREST_LEN] = [0; nw_db::CREST_LEN];
 
 /// A page request of the company list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -259,8 +258,7 @@ impl SocialWorld {
                 self.answer(character, header, SocialPush::Guild(push));
             }
             GuildCall::Create { name, crest } => {
-                if self.create_company(character, name, crest_bytes(&crest)) != CompanyCreated::Made
-                {
+                if self.create_company(character, name, crest) != CompanyCreated::Made {
                     metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
                 }
             }
@@ -408,14 +406,10 @@ impl SocialWorld {
             .unwrap_or_default()
     }
 
-    /// Makes company `name` of `founder`'s faction with `founder` as its governor, unless the
-    /// founder is in a company or another company has the name.
-    fn create_company(
-        &mut self,
-        founder: Uuid,
-        name: String,
-        crest: [u8; nw_db::CREST_LEN],
-    ) -> CompanyCreated {
+    /// Makes company `name` of `founder`'s faction with `founder` as its governor and crest
+    /// `crest` ([`GuildCrest::for_a_new_company`]: a crest with no symbol takes the default),
+    /// unless the founder is in a company or another company has the name.
+    fn create_company(&mut self, founder: Uuid, name: String, crest: GuildCrest) -> CompanyCreated {
         if self.company_of(founder).is_some() {
             return CompanyCreated::InCompany;
         }
@@ -430,7 +424,7 @@ impl SocialWorld {
             id: Uuid::new_v4(),
             name: name.trim().to_owned(),
             faction,
-            crest,
+            crest: crest_bytes(&crest.for_a_new_company()),
             motd: String::new(),
             motd_author: None,
             motd_at_ms: None,
@@ -468,7 +462,7 @@ impl SocialWorld {
         let result = if faction == NO_FACTION {
             CompanyCreated::NoFaction
         } else {
-            self.create_company(character, name.clone(), GM_CREST)
+            self.create_company(character, name.clone(), GuildCrest::NONE)
         };
         if let Some(sim) = self.sim_of(character) {
             let answer = CompanyAnswer {
@@ -1003,6 +997,25 @@ pub(crate) mod tests {
             CompanyCreated::NoFaction
         );
         assert!(world.company_of(character(3)).is_none());
+        assert_eq!(
+            world.companies[&company].record.crest,
+            crest_bytes(&GuildCrest::COMPANY_DEFAULT),
+            "a game master's company shows the default crest"
+        );
+    }
+
+    /// A create whose crest shows no symbol (both indexes 0) makes the company with the default
+    /// crest: the map drew the empty one as a white block (live 2026-12-12).
+    #[test]
+    fn a_company_made_with_no_crest_symbol_gets_the_default_crest() {
+        let mut world = world();
+        join(&mut world, 1, "Ann", "sim-a");
+        create(&mut world, 1, "Alpha");
+        let (company, _) = world.company_of(character(1)).expect("Ann's company");
+        assert_eq!(
+            world.companies[&company].record.crest,
+            crest_bytes(&GuildCrest::COMPANY_DEFAULT)
+        );
     }
 
     /// Ann creates Alpha and Bob joins it by invite.

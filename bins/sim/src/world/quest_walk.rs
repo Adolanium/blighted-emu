@@ -7425,6 +7425,7 @@ mod tests {
                     collider_radius_mm: None,
                     collider_offset_mm: None,
                     collider_line_mm: None,
+                    hit_volumes: Vec::new(),
                     skinnable: true,
                     skin_gatherable: Some(PIG_GATHERABLE.to_owned()),
                     spawned_vitals: Vec::new(),

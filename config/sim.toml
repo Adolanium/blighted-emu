@@ -198,6 +198,15 @@ asset_sub_id = 2
 # Multiplies the chance that a killed mob drops loot. 1.0 is the game data (retail). 2.0 gives
 # loot from twice as many kills. The chance never goes above a sure drop.
 loot_drop_multiplier = 1.0
+# The share of dropped gear items that keep the rarity their gear score gives them, one key per
+# rarity. 1.0 is the game data (retail). 0.5 keeps half of them; the rest drop one rarity lower,
+# where that rarity's share applies again. Each value is from 0.0 to 1.0: a share never raises a
+# rarity above the game data's. Crafted items always keep the game data's rarity. Each key has an
+# environment override, for example NW_SIM_COMBAT__LOOT_LEGENDARY_SCALE=0.5.
+loot_uncommon_scale = 1.0
+loot_rare_scale = 1.0
+loot_epic_scale = 1.0
+loot_legendary_scale = 1.0
 
 # How often each mob thinks, in milliseconds. A mob with a target thinks every 33 ms. A moving
 # mob with no target thinks every 98 ms within 20 m of a player, every 218 ms within 40 m and

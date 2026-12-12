@@ -2737,9 +2737,26 @@ impl SimWorld {
             .status_effects
             .control(&self.content.status_effects)
             .no_sprint;
+        // A held jump pad effect (a pad's level area, a capture the flag pad) scales the next
+        // jump, as the client's jump state scales its root motion ([`nw_sim_core::JumpScale`]).
+        let jump_pad = player
+            .status_effects
+            .jump_modifier(&self.content.status_effects)
+            .map(nw_sim_core::JumpScale::of);
+        player.tracked.set_jump_pad(jump_pad);
         if player.tracked.position() != server_at {
-            // The server moved the player, or kept it at its last good place.
-            player.tracked.stand_at(server_at);
+            // The server kept the player at its last good place (a refused move; a placement
+            // puts the tracked body there too). A body in the air goes on in its jump or fall
+            // from there: stood on a floor, it ended its fall in each refused record, and the
+            // client took `Fall` and the landing over again and again (fall helper 2026-12-12:
+            // a run off a ledge flipped `Fall` and `Sprint_Start` in each record; retail falls
+            // never flip, seqmine `attackseq3`).
+            if player.tracked.is_lifted() {
+                let carried = player.tracked.carried();
+                player.tracked.go_on_as(carried, server_at);
+            } else {
+                player.tracked.stand_at(server_at);
+            }
         }
         let mut next = None;
         let mut walked = Vec::new();
@@ -2878,6 +2895,19 @@ impl SimWorld {
             }
             if hand_move == HandMove::Swapped {
                 swaps += 1;
+            }
+            // The sheathe key's record: what the runner ran on the press and where the hand went,
+            // so a late sheathe is read against the action list's rules (live 2026-12-12: the
+            // weapon went away 2 to 3 s after the key, and the log held no key press).
+            if record.sheathe_pressed() {
+                tracing::debug!(
+                    player = player.number,
+                    counter,
+                    weapon_drawn = weapon.is_some_and(|w| w.drawn),
+                    ?hand_move,
+                    running = ?self.cage_runner.running(player.slayer.cage_state()),
+                    "sheathe key"
+                );
             }
             // One line per record: the layers the runner plays, the actions it runs (an ability
             // step marked: an action with no layer, such as the void blade's `Blade_Active`, shows
@@ -3024,6 +3054,11 @@ impl SimWorld {
             // and its record flags (the runner's game pad and camera lock tests read them).
             // The camera and the view are the record's own: a log without the view in aimed
             // records holds no aim (2026-12-03: 906 aimed records of a live play with a bow).
+            // The server body's velocity and its ground gap to the record's camera go next to
+            // its place: the record holds no place of the client's own body (its fields), so a
+            // rubber band is read against the client trace's body at the same counter (live
+            // 2026-12-12: three rollbacks whose size the log could not tell).
+            let body_velocity = player.tracked.velocity();
             tracing::debug!(
                 player = player.number,
                 counter,
@@ -3044,7 +3079,12 @@ impl SimWorld {
                 attack = ?record.attack_key(),
                 action = ?record.slayer_input(),
                 body = ?tracked.position,
+                body_velocity = ?body_velocity,
+                body_speed_mps = body_velocity[0].hypot(body_velocity[1]),
                 camera = ?seen.camera,
+                camera_gap_m = seen
+                    .camera
+                    .map(|camera| camera.horizontal_distance(tracked.position)),
                 view_yaw = seen.view.map(|view| view.yaw),
                 view_pitch = seen.view.map(|view| view.pitch),
                 inputs = ?record.slots.values,
@@ -3158,6 +3198,9 @@ impl SimWorld {
     /// lands as `placement` says. The last grounded place is the new one when it stands there,
     /// none when it drops: a later move back never goes to where it stood before (live
     /// 2026-11-07: refused moves after a fast travel put the player back at the shrine it left).
+    /// Each placement is a pull of the client: one debug line names it, its gap and the code
+    /// that asked for it.
+    #[track_caller]
     fn place_player(
         &mut self,
         entity: Entity,
@@ -3166,6 +3209,19 @@ impl SimWorld {
         placement: Placement,
         now_ms: u64,
     ) {
+        if let Some(player) = self.world.get::<Player>(entity) {
+            let from = player.tracked.position();
+            tracing::debug!(
+                player = player.number,
+                from = ?from,
+                to = ?to,
+                gap_m = from.horizontal_distance(to),
+                rise_m = to.z - from.z,
+                placement = ?placement,
+                caller = %std::panic::Location::caller(),
+                "server placed player"
+            );
+        }
         if let Some(mut body) = self.world.get_mut::<Body>(entity) {
             body.motion = Motion::new(to, now_ms, &self.settings.limits);
         }
@@ -12798,6 +12854,361 @@ mod tests {
                 ]
                 .concat(),
                 "{device}: off the floor in the fall, on it at the landing"
+            );
+        }
+    }
+
+    /// An open world jump pad: a level area of the pad's effect (the `Jump_Pad_Detection`
+    /// entity of the pad slices: `GM_JumpPad_High`, `m_removeOnExit` 1, a sphere of 1.4 m). A
+    /// player that stands on it holds the effect and its jump rises as the pad's scale makes it
+    /// (`JumpModType` `High`, `JumpModScalar` 0.85); a player beside it jumps as before. The
+    /// keys and a pad jump by the same input action (`jump`, the space key and `az_a`).
+    #[test]
+    fn a_jump_on_an_open_world_jump_pad_launches_the_body_and_one_beside_it_does_not() {
+        use nw_sim_core::{CharacterInput, Intent, JumpScale};
+        use nw_world::collision::{Geometry, IDENTITY_AFFINE};
+        use nw_world::dungeon_scripts::Detector;
+        use nw_world::effect_areas::{AreaRules, EffectArea};
+        const PAD_EFFECT: &str = "GM_JumpPad_High";
+        const PAD_RADIUS_M: f32 = 1.4;
+        const PAD_SCALAR: f64 = 0.85;
+        /// The floor of the test world, at the test players' height.
+        const GROUND_M: f32 = 50.0;
+        /// Where the test player joins ([`admit_at`]).
+        const PLAYER_X: f32 = 0.0;
+        const PLAYER_Y: f32 = 10.0;
+        /// How far beside the player the pad stands when the player is not on it, m.
+        const BESIDE_M: f32 = 5.0;
+        const JUMP_RECORD: u16 = 4;
+        const LAST_RECORD: u16 = 90;
+        /// The retail standing jump's peak over the floor, m ([`nw_sim_core::JUMP_SPEED_MPS`]).
+        const PLAIN_PEAK_M: f32 = 1.0;
+        /// The share a peak may be off its scale: the records cut the flight.
+        const SCALE_TOLERANCE: f32 = 0.05;
+        const VIEW: LookDir = LookDir {
+            yaw: 0.0,
+            pitch: 0.3,
+        };
+        let pad_row: nw_content::generated::StatusEffectData =
+            serde_json::from_value(serde_json::json!({
+                "status_id": PAD_EFFECT,
+                "base_duration": 60.0,
+                "stack_max": 1,
+                "effect_categories": "JumpPads",
+                "jump_mod_type": "High",
+                "jump_mod_scalar": PAD_SCALAR,
+            }))
+            .expect("the jump pad's effect row");
+        let pad = nw_sim_core::JumpScale::of(nw_content::status_effects::JumpModifier {
+            kind: nw_content::status_effects::JumpKind::High,
+            scalar: PAD_SCALAR,
+        });
+        /// The movement check's saved seconds of the committed config (`burst_seconds` 8): a
+        /// pad's rise spends the climb budget, more than the test worlds' 1 s holds.
+        const CONFIG_BURST_SECONDS: f32 = 8.0;
+        let peak_over_floor = |controls: &ClientControls, on_pad: bool| -> f32 {
+            let mut world_settings = settings(MANY, MAX_PLAYERS);
+            world_settings.limits = MoveLimits::new(
+                SPEED_MPS,
+                0.0,
+                CONFIG_BURST_SECONDS,
+                GROUND_TOLERANCE_M,
+                MAX_ABOVE_GROUND_M,
+            )
+            .expect("limits");
+            let mut world = SimWorld::new(
+                world_settings,
+                WorldIds::random(0).expect("ids"),
+                Arc::new(FlatGround(GROUND_M)),
+                slot("sim-a"),
+                test_combat(),
+                Arc::default(),
+            );
+            let content = Arc::make_mut(&mut world.content);
+            content.status_effects =
+                nw_content::status_effects::StatusEffectRules::from_tables(&nw_content::Tables {
+                    status_effect_data: vec![nw_content::table::Table {
+                        source_path: String::new(),
+                        unique_id: String::new(),
+                        rows: vec![pad_row.clone()],
+                    }],
+                    ..nw_content::Tables::default()
+                });
+            let mut place = IDENTITY_AFFINE;
+            place[0][3] = PLAYER_X + if on_pad { 0.0 } else { BESIDE_M };
+            place[1][3] = PLAYER_Y;
+            place[2][3] = GROUND_M;
+            content.effect_areas.levels.insert(
+                String::new(),
+                vec![EffectArea {
+                    effects: vec![PAD_EFFECT.to_owned()],
+                    removes: Vec::new(),
+                    volume: Detector {
+                        shape: Geometry::Sphere {
+                            radius: PAD_RADIUS_M,
+                        },
+                        place,
+                    },
+                    rules: AreaRules {
+                        remove_on_exit: true,
+                        ..AreaRules::default()
+                    },
+                }],
+            );
+            join(&mut world, 1, PLAYER_X);
+            tick(&mut world, NOW);
+            let a = connection(1);
+            let entity = world.by_connection[&a];
+            let holds = world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .status_effects
+                .applications(nw_formats::objectstream::lowercase_crc32(PAD_EFFECT))
+                .is_some();
+            assert_eq!(holds, on_pad, "the pad's area gives its effect");
+            let start = world
+                .world
+                .get::<Body>(entity)
+                .expect("body")
+                .motion
+                .position();
+            let mut client = nw_sim_core::Character::new(start);
+            client.set_jump_pad(on_pad.then_some(pad));
+            let mut before = ClientControls::new(controls.device);
+            let mut peak = start.z;
+            for counter in 1..=LAST_RECORD {
+                let input_at = NOW + u64::from(counter) * u64::from(attack::INPUT_RECORD_MS);
+                let jumps = counter == JUMP_RECORD;
+                client.step(
+                    CharacterInput {
+                        intent: Intent {
+                            jump: jumps,
+                            ..Intent::default()
+                        },
+                        yaw: VIEW.yaw,
+                        dt_s: f32::from(attack::INPUT_RECORD_MS) / 1_000.0,
+                    },
+                    &FlatGround(GROUND_M),
+                    OCEAN_LEVEL_M,
+                );
+                let mut record_controls = controls.clone();
+                if jumps {
+                    record_controls.keys.push(ClientKey::Jump);
+                }
+                let record = camera_record(
+                    counter,
+                    client.position(),
+                    VIEW,
+                    client.velocity(),
+                    &record_controls,
+                    &before,
+                );
+                before = record_controls;
+                let _ = world.move_from_input(&a, &[record], input_at);
+                tick(&mut world, input_at);
+                let at = world
+                    .world
+                    .get::<Player>(entity)
+                    .expect("player")
+                    .tracked
+                    .position();
+                peak = peak.max(at.z);
+            }
+            peak - GROUND_M
+        };
+        for controls in [standing(), ClientControls::new(InputDevice::Pad)] {
+            let device = controls.device;
+            let beside = peak_over_floor(&controls, false);
+            assert!(
+                (beside / PLAIN_PEAK_M - 1.0).abs() < SCALE_TOLERANCE,
+                "{device:?}: beside the pad a plain jump: {beside} m"
+            );
+            let on = peak_over_floor(&controls, true);
+            let JumpScale { up, .. } = pad;
+            assert!(
+                (on / (beside * up) - 1.0).abs() < SCALE_TOLERANCE,
+                "{device:?}: on the pad {on} m against {beside} m times {up}"
+            );
+        }
+    }
+
+    /// A run off a ledge falls to the ground below, with the keys and with a pad (fall helper
+    /// 2026-12-12: the body flipped `Fall` and `Sprint_Start` at the edge in each record).
+    #[test]
+    fn a_run_off_a_ledge_falls_to_the_ground_below() {
+        use nw_sim_core::{CharacterInput, Intent};
+        const LAST_RECORD: u16 = 120;
+        /// The ledge top: the test players' height.
+        const TOP_M: f32 = 50.0;
+        /// The ground under the ledge.
+        const BOTTOM_M: f32 = 40.0;
+        /// How far north of the spawn the ledge ends.
+        const EDGE_M: f32 = 1.5;
+        /// The spawn's distance from the test cell's west border: a fall step west of it is out
+        /// of the cell.
+        const SPAWN_X: f32 = 5.0;
+        /// How near the low ground the body lands.
+        const LANDED_M: f32 = 0.1;
+        const VIEW: LookDir = LookDir {
+            yaw: 0.0,
+            pitch: 0.3,
+        };
+        /// The ledge: its top south of `edge_y`, the low ground north of it.
+        struct Ledge {
+            edge_y: f32,
+        }
+        impl Ground for Ledge {
+            fn height_at(&self, _x: f32, y: f32) -> Option<f32> {
+                Some(if y <= self.edge_y { TOP_M } else { BOTTOM_M })
+            }
+        }
+        let keys_run = Intent::of_keys(true, false, false, false);
+        let pad_run = Intent::default().with_stick(Some(STICK_FORWARD));
+        for (device, moving, intent) in [
+            ("keys", running(), keys_run),
+            ("pad", pad_running(), pad_run),
+        ] {
+            let spawn = admit_at(1, SPAWN_X, true);
+            let ledge = Arc::new(Ledge {
+                edge_y: spawn.position.y + EDGE_M,
+            });
+            let mut world = SimWorld::new(
+                settings(MANY, MAX_PLAYERS),
+                WorldIds::random(0).expect("ids"),
+                ledge.clone(),
+                slot("sim-a"),
+                test_combat(),
+                Arc::default(),
+            );
+            join(&mut world, 1, SPAWN_X);
+            let a = connection(1);
+            let entity = world.by_connection[&a];
+            let start = world
+                .world
+                .get::<Body>(entity)
+                .expect("body")
+                .motion
+                .position();
+            let mut client = nw_sim_core::Character::new(start);
+            let mut before = ClientControls::new(moving.device);
+            for counter in 1..=LAST_RECORD {
+                let input_at = NOW + u64::from(counter) * u64::from(attack::INPUT_RECORD_MS);
+                client.step(
+                    CharacterInput {
+                        intent,
+                        yaw: VIEW.yaw,
+                        dt_s: f32::from(attack::INPUT_RECORD_MS) / 1_000.0,
+                    },
+                    &*ledge,
+                    OCEAN_LEVEL_M,
+                );
+                let record = camera_record(
+                    counter,
+                    client.position(),
+                    VIEW,
+                    client.velocity(),
+                    &moving,
+                    &before,
+                );
+                before = moving.clone();
+                let _ = world.move_from_input(&a, &[record], input_at);
+                tick(&mut world, input_at);
+            }
+            let landed_z = world
+                .world
+                .get::<Body>(entity)
+                .expect("body")
+                .motion
+                .position()
+                .z;
+            assert!(
+                (landed_z - BOTTOM_M).abs() < LANDED_M,
+                "{device}: the body fell to the low ground: {landed_z}"
+            );
+        }
+    }
+
+    /// A falling body the server keeps at its last good place (a refused move) falls on from
+    /// there at its fall's speed, with the keys and with a pad: stood on a floor, its fall ended
+    /// and began again from rest in each refused record (fall helper 2026-12-12).
+    #[test]
+    fn a_falling_body_the_server_keeps_back_falls_on_at_its_speed() {
+        /// How high over the test ground the body drops in.
+        const DROP_M: f32 = 30.0;
+        const FALL_RECORDS: u16 = 10;
+        /// A fall 0.3 s old steps far more in a record than a fall from rest.
+        const KEPT_SPEED_RATIO: f32 = 5.0;
+        const VIEW: LookDir = LookDir {
+            yaw: 0.0,
+            pitch: 0.3,
+        };
+        /// The floor: the test players' height.
+        const FLOOR_M: f32 = 50.0;
+        struct Floor;
+        impl Ground for Floor {
+            fn height_at(&self, _x: f32, _y: f32) -> Option<f32> {
+                Some(FLOOR_M)
+            }
+        }
+        for at_rest in [standing(), ClientControls::new(InputDevice::Pad)] {
+            let device = at_rest.device;
+            let mut world = SimWorld::new(
+                settings(MANY, MAX_PLAYERS),
+                WorldIds::random(0).expect("ids"),
+                Arc::new(Floor),
+                slot("sim-a"),
+                test_combat(),
+                Arc::default(),
+            );
+            let a = connection(1);
+            join(&mut world, 1, CELL_M / 2.0);
+            let entity = world.by_connection[&a];
+            let ground = world
+                .world
+                .get::<Body>(entity)
+                .expect("body")
+                .motion
+                .position();
+            let high = Position {
+                z: ground.z + DROP_M,
+                ..ground
+            };
+            world.place_player(entity, high, None, Placement::Drop, NOW);
+            let tracked_at = |world: &SimWorld| {
+                world
+                    .world
+                    .get::<Player>(entity)
+                    .expect("player")
+                    .tracked
+                    .position()
+            };
+            // One record at rest; how far the body fell in it, m.
+            let fall_step = |world: &mut SimWorld, counter: u16| -> f32 {
+                let before = tracked_at(world);
+                let input_at = NOW + u64::from(counter) * u64::from(attack::INPUT_RECORD_MS);
+                let record = camera_record(counter, before, VIEW, [0.0; 2], &at_rest, &at_rest);
+                let _ = world.move_from_input(&a, &[record], input_at);
+                before.z - tracked_at(world).z
+            };
+            let from_rest_m = fall_step(&mut world, 1);
+            let mut last_good = tracked_at(&world);
+            for counter in 2..FALL_RECORDS {
+                last_good = tracked_at(&world);
+                fall_step(&mut world, counter);
+            }
+            // The server refused the last step: its body is at the place before it.
+            let limits = world.settings.limits;
+            world.world.get_mut::<Body>(entity).expect("body").motion =
+                Motion::new(last_good, NOW, &limits);
+            fall_step(&mut world, FALL_RECORDS);
+            // How far it fell in the record from the kept place, m.
+            let kept_m = last_good.z - tracked_at(&world).z;
+            let player = world.world.get::<Player>(entity).expect("player");
+            assert!(player.tracked.is_lifted(), "{device:?}: it still falls");
+            assert!(
+                kept_m > from_rest_m * KEPT_SPEED_RATIO,
+                "{device:?}: it falls on at its speed: {kept_m} m, from rest {from_rest_m} m"
             );
         }
     }

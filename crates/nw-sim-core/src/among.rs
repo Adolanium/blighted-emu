@@ -265,6 +265,10 @@ impl<G: Ground + ?Sized> Ground for AmongCharacters<'_, G> {
         self.ground.water_flags(x, y)
     }
 
+    fn inside_solid(&self, at: Position) -> bool {
+        self.ground.inside_solid(at)
+    }
+
     fn no_stand(&self, feet: Position) -> bool {
         self.ground.no_stand(feet)
     }

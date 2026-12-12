@@ -56,6 +56,11 @@ enum SalvageRefusal {
 /// An empty perk slot of an item.
 const NO_PERK: u32 = 0;
 
+/// How many of an item's perk slots `perks` hold a perk.
+fn own_perks(perks: &[u32]) -> usize {
+    perks.iter().filter(|perk| **perk != NO_PERK).count()
+}
+
 /// Whether a rarity mask takes an item of `rarity` (bit `rarity` set).
 fn rarity_taken(rarities: u8, rarity: u32) -> bool {
     1_u32
@@ -105,8 +110,7 @@ impl SimWorld {
                     })
                     .filter(|(bag_slot, _, _, _)| {
                         gear.bag_item(*bag_slot).is_some_and(|(_, item)| {
-                            let perks = item.perks.iter().filter(|perk| **perk != NO_PERK).count();
-                            rarity_taken(rarities, rarity(perks))
+                            rarity_taken(rarities, rarity(own_perks(&item.perks)))
                         })
                     })
                     .map(|(bag_slot, _, instance, _)| SalvageTarget {
@@ -138,7 +142,7 @@ impl SimWorld {
         now_ms: u64,
     ) -> Result<(), SalvageRefusal> {
         let content = Arc::clone(&self.content);
-        let (item_id, gear_score, quantity, gained_reason) = {
+        let (item_id, (gear_score, own_rarity), quantity, gained_reason) = {
             let mut player = self
                 .world
                 .get_mut::<Player>(entity)
@@ -158,6 +162,7 @@ impl SimWorld {
             }
             let quantity = target.quantity.unwrap_or(item.quantity);
             let (item_id, gear_score) = (item_id.to_owned(), item.gear_score);
+            let own_rarity = rarity(own_perks(&item.perks));
             let gained_reason = if item.max_durability > 0 {
                 SYNC_SALVAGE_GEAR
             } else {
@@ -173,7 +178,7 @@ impl SimWorld {
             ) {
                 return Err(SalvageRefusal::Quantity);
             }
-            (item_id, gear_score, quantity, gained_reason)
+            (item_id, (gear_score, own_rarity), quantity, gained_reason)
         };
         let Some(rule) = content.salvage.of(&item_id) else {
             return Err(SalvageRefusal::NotSalvageable);
@@ -188,7 +193,7 @@ impl SimWorld {
                     let rolled = content.loot.roll_salvage(
                         table,
                         context,
-                        rule.levels(gear_score),
+                        rule.levels(gear_score, own_rarity),
                         &mut |below| dice.below(below),
                     );
                     items.extend(self.limit_loot(number, rolled));

@@ -18,13 +18,16 @@ use nw_content::creature_animations::{CreatureRow, ReactionPace, tag_row};
 use nw_content::mob_prefabs::{ASSET_ID_LEN, MobPrefabs};
 use nw_content::player_attacks;
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, SLICE_SUB_ID, paths_of};
+use nw_formats::character::CharacterDefinition;
 use nw_formats::mannequin::{
     ActionList, AnimDatabase, CageGrid, ControllerDef, Fragment, GridList, TagDefinition,
 };
 use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
+use nw_formats::rigid::{Vec3, add, rotate, scale, sub};
+use nw_formats::skeleton::Skeleton;
 
 use crate::ai_data::{ClipLengths, base_clip_names, fragment_length};
-use crate::collision::types::QUERY_SHAPE_CAPSULE;
+use crate::collision::types::{QUERY_SHAPE_CAPSULE, QUERY_SHAPE_SPHERE};
 use crate::error::ToolError;
 use crate::source::GameSource;
 use nw_formats::azcs::{decode_azcs, is_azcs};
@@ -67,7 +70,8 @@ const MANNEQUIN_TAG_SEPARATOR: char = ',';
 const FILTER_FIELD: &str = "m_strFilter";
 const SHAPES_FIELD_CRC: u32 = 0x91c7_40bc;
 const RADIUS_FIELD: &str = "m_radius";
-/// A capsule's middle line, m, and the way it points (x right, y forward, z up).
+/// A capsule's middle line, m, and the way it points (x right, y forward, z up); the hit
+/// volumes' capsules (`QueryShapeCapsule`) use the same fields.
 const HEIGHT_FIELD: &str = "m_height";
 const AXIS_FIELD: &str = "m_axis";
 /// The offset of a shape from the entity's place (x right, y forward, z up).
@@ -78,6 +82,23 @@ const COLLIDER_CONFIGS_FIELD: &str = "m_characterColliderConfigs";
 const CHARACTER_COLLIDER_FILTER: &str = "AICharacterCollider";
 /// Millimetres per metre.
 const MM_PER_M: f32 = 1_000.0;
+/// The filter of a creature's hit volume components (Observed: `m_strFilter` `HitVolume` on the
+/// ten volume components of the damned berserker's slice, beside its one `AICharacterCollider`).
+const HIT_VOLUME_FILTER: &str = "HitVolume";
+/// A hit volume's fields: its name, by name (Observed: the names `Torso`, `Head`,
+/// `Leg_L_Shin`, ... whose lowercase CRC-32 the retail hits name), and its head shot flag.
+const VOLUME_NAME_FIELD: &str = "m_volumeName";
+const HEADSHOT_FIELD: &str = "m_isHeadshot";
+/// The bone a hit volume is on (field name Unknown; Observed: joint names of the creature's
+/// skeleton, `Spine1`, `head`, `L_Knee`, ...).
+const VOLUME_BONE_FIELD_CRC: u32 = 0xfe63_f15b;
+/// The offset of a hit volume from its bone, in the bone's frame (field name Unknown; Observed:
+/// 0.1 to 0.25 m along one axis on the berserker's limbs, zero on its torso).
+const VOLUME_OFFSET_FIELD_CRC: u32 = 0x0a63_b9da;
+/// The extension of a character definition.
+const CHARACTER_DEFINITION_SUFFIX: &str = ".cdf";
+/// Half of a whole.
+const HALF: f32 = 0.5;
 /// The entity name field, and the name of the entity that holds a skinnable corpse's gatherable
 /// states (Observed: in the boar, wolf, turkey, alligator and rat slices, not in the sailor and
 /// risen ones).
@@ -227,7 +248,7 @@ fn object_root(bytes: &[u8]) -> Option<Element> {
 }
 
 /// What a creature slice says of its animations.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SliceMannequin {
     /// The controller definitions (lowercase pak path).
     pub controller: String,
@@ -251,6 +272,30 @@ pub struct SliceMannequin {
     pub skinnable: bool,
     /// The gatherable of its skinnable corpse ([`skin_gatherable`]).
     pub skin_gatherable: Option<String>,
+    /// Its character definition (lowercase pak path): the first `.cdf` the slice names.
+    pub character: Option<String>,
+    /// Its hit volume components ([`slice_hit_volumes`]).
+    pub hit_volumes: Vec<SliceHitVolume>,
+}
+
+/// One hit volume component of a creature slice: a capsule (a sphere has no core) on a bone.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SliceHitVolume {
+    /// Its name.
+    pub name: String,
+    /// The joint it is on.
+    pub bone: String,
+    /// Its offset from the joint, in the joint's frame, m.
+    pub offset: Vec3,
+    /// Its core, along its axis in the joint's frame, m: the capsule's `m_height`; zero for a
+    /// sphere.
+    pub core_m: f32,
+    /// Its axis in the joint's frame.
+    pub axis: Vec3,
+    /// Its radius, m.
+    pub radius_m: f32,
+    /// A hit on it is a head shot.
+    pub headshot: bool,
 }
 
 fn descendants<'a>(element: &'a Element, found: &mut Vec<&'a Element>) {
@@ -314,7 +359,125 @@ pub fn slice_mannequin(bytes: &[u8]) -> Option<SliceMannequin> {
         collider_line_mm: collider_line_mm(&all),
         skinnable: skinnable(&all),
         skin_gatherable: skin_gatherable(&all),
+        character: all
+            .iter()
+            .filter_map(|element| string_of(element))
+            .map(|path| path.to_lowercase())
+            .find(|path| path.ends_with(CHARACTER_DEFINITION_SUFFIX)),
+        hit_volumes: slice_hit_volumes(&all),
     })
+}
+
+/// The hit volume components among the slice elements `all`: those whose filter is
+/// [`HIT_VOLUME_FILTER`], with a name, a bone and a sphere or capsule shape. A capsule's
+/// `m_height` is its core, as the build's other capsules read ([`crate::collision`]).
+fn slice_hit_volumes(all: &[&Element]) -> Vec<SliceHitVolume> {
+    let filter_crc = lowercase_crc32(FILTER_FIELD);
+    all.iter()
+        .filter(|element| {
+            element.children.iter().any(|child| {
+                child.name_crc == Some(filter_crc)
+                    && child
+                        .as_string()
+                        .is_ok_and(|filter| filter == HIT_VOLUME_FILTER)
+            })
+        })
+        .filter_map(|component| {
+            let field = |crc: u32| {
+                component
+                    .children
+                    .iter()
+                    .find(|child| child.name_crc == Some(crc))
+            };
+            let shape = field(SHAPES_FIELD_CRC)?
+                .children
+                .iter()
+                .find(|shape| [QUERY_SHAPE_SPHERE, QUERY_SHAPE_CAPSULE].contains(&shape.type_id))?;
+            let shape_field = |name: &str| {
+                let crc = lowercase_crc32(name);
+                shape
+                    .children
+                    .iter()
+                    .find(|child| child.name_crc == Some(crc))
+            };
+            Some(SliceHitVolume {
+                name: string_of(field(lowercase_crc32(VOLUME_NAME_FIELD))?)?,
+                bone: string_of(field(VOLUME_BONE_FIELD_CRC)?)?,
+                offset: field(VOLUME_OFFSET_FIELD_CRC)
+                    .and_then(|offset| offset.as_vec3().ok())
+                    .unwrap_or_default(),
+                core_m: shape_field(HEIGHT_FIELD)
+                    .and_then(|height| height.as_f32().ok())
+                    .unwrap_or_default(),
+                axis: shape_field(AXIS_FIELD)
+                    .and_then(|axis| axis.as_vec3().ok())
+                    .unwrap_or_default(),
+                radius_m: shape_field(RADIUS_FIELD)?.as_f32().ok()?,
+                headshot: field(lowercase_crc32(HEADSHOT_FIELD))
+                    .and_then(|flag| flag.as_bool().ok())
+                    .unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
+/// Metres to whole millimetres.
+fn mm_of(metres: Vec3) -> [i32; 3] {
+    // A point a few metres from the root.
+    #[allow(clippy::cast_possible_truncation)]
+    metres.map(|value| (value * MM_PER_M).round() as i32)
+}
+
+/// `volume` placed on its joint of `skeleton` in the bind pose (**Inferred**: retail places it
+/// on the animated joint), in the creature's root space; `None` when the skeleton has no such
+/// joint.
+fn placed_volume(
+    volume: &SliceHitVolume,
+    skeleton: &Skeleton,
+) -> Option<nw_content::creature_animations::HitVolume> {
+    let joint = &skeleton.joints[skeleton.joint(&volume.bone)?].bind_model;
+    let middle = joint.apply(volume.offset);
+    let half = scale(rotate(joint.rotation, volume.axis), volume.core_m * HALF);
+    // A radius of a few metres.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let radius_mm = (volume.radius_m * MM_PER_M).round().max(0.0) as u32;
+    Some(nw_content::creature_animations::HitVolume {
+        name: volume.name.clone(),
+        from_mm: mm_of(sub(middle, half)),
+        to_mm: mm_of(add(middle, half)),
+        radius_mm,
+        headshot: volume.headshot,
+    })
+}
+
+/// The skeleton of each character definition of `mannequins`, by definition path.
+///
+/// # Errors
+///
+/// Returns [`ToolError`] when the paks cannot be read.
+fn character_skeletons<'a>(
+    source: &GameSource,
+    mannequins: impl Iterator<Item = &'a SliceMannequin>,
+) -> Result<HashMap<String, Skeleton>, ToolError> {
+    let definitions: HashSet<String> = mannequins
+        .filter_map(|mannequin| mannequin.character.clone())
+        .collect();
+    let models: HashMap<String, String> = read_entries(source, &definitions)?
+        .into_iter()
+        .filter_map(|(path, bytes)| {
+            let definition = CharacterDefinition::parse(text_of(Some(&bytes))?).ok()?;
+            Some((path, crate::melee_shapes::normalized(&definition.model)))
+        })
+        .collect();
+    let skeletons: HashMap<String, Skeleton> =
+        read_entries(source, &models.values().cloned().collect())?
+            .into_iter()
+            .filter_map(|(path, bytes)| Some((path, Skeleton::parse(&bytes).ok()?)))
+            .collect();
+    Ok(models
+        .into_iter()
+        .filter_map(|(definition, model)| Some((definition, skeletons.get(&model)?.clone())))
+        .collect())
 }
 
 /// The gatherable of the skinnable corpse of the creature among the slice elements `all`: the
@@ -869,6 +1032,7 @@ pub fn build_rows(
     let clip_names = base_clip_names(databases.values());
     let lengths = ClipLengths::read(source, game_dir, &clip_names)?;
     let weapons = item_weapons(tables);
+    let skeletons = character_skeletons(source, mannequins.values())?;
     let spawned = spawned_vitals(source)?;
     report.spawned_vitals = spawned.values().map(Vec::len).sum();
     let mut rows = Vec::new();
@@ -944,6 +1108,18 @@ pub fn build_rows(
             collider_radius_mm: mannequin.collider_radius_mm,
             collider_offset_mm: mannequin.collider_offset_mm,
             collider_line_mm: mannequin.collider_line_mm,
+            hit_volumes: mannequin
+                .character
+                .as_ref()
+                .and_then(|character| skeletons.get(character))
+                .map(|skeleton| {
+                    mannequin
+                        .hit_volumes
+                        .iter()
+                        .filter_map(|volume| placed_volume(volume, skeleton))
+                        .collect()
+                })
+                .unwrap_or_default(),
             skinnable: mannequin.skinnable,
             skin_gatherable: mannequin.skin_gatherable.clone(),
             spawned_vitals: spawned.get(asset).cloned().unwrap_or_default(),
@@ -1111,6 +1287,7 @@ mod tests {
                 item,
                 collider("HitVolume", 0.1, HIT_VOLUME_AHEAD_M),
                 collider("AICharacterCollider_Predator", 0.6, BODY_AHEAD_M),
+                named("element", vec![text(ASSET_PATH_FIELD, BOAR_CHARACTER)]),
                 text(ENTITY_NAME_FIELD, GATHERABLE_STATES_ENTITY),
                 gatherable_remains(),
                 Element::with_value(
@@ -1120,6 +1297,153 @@ mod tests {
             ],
         ))
         .expect("stream")
+    }
+
+    /// The boar slice's character definition.
+    const BOAR_CHARACTER: &str = "Objects/Characters/Boar/Boar.cdf";
+
+    fn vec3_value(name: &str, value: Vec3) -> Element {
+        Element::with_value(
+            lowercase_crc32(name),
+            value.iter().flat_map(|part| part.to_be_bytes()).collect(),
+        )
+    }
+
+    /// A hit volume component named `name` on joint `bone`: a capsule of core `core_m` along y
+    /// when `core_m` is not zero, else a sphere, `offset` from the joint.
+    fn hit_volume(name: &str, bone: &str, offset: Vec3, core_m: f32, headshot: bool) -> Element {
+        let mut fields = vec![Element::with_value(
+            lowercase_crc32(RADIUS_FIELD),
+            VOLUME_RADIUS_M.to_be_bytes().to_vec(),
+        )];
+        let mut type_id = QUERY_SHAPE_SPHERE;
+        if core_m != 0.0 {
+            type_id = QUERY_SHAPE_CAPSULE;
+            fields.push(Element::with_value(
+                lowercase_crc32(HEIGHT_FIELD),
+                core_m.to_be_bytes().to_vec(),
+            ));
+            fields.push(vec3_value(AXIS_FIELD, Y_AXIS));
+        }
+        let shape = Element {
+            type_id,
+            ..named("element", fields)
+        };
+        let mut offset_field = vec3_value("offset", offset);
+        offset_field.name_crc = Some(VOLUME_OFFSET_FIELD_CRC);
+        Element::with_children(
+            0,
+            vec![
+                text(FILTER_FIELD, HIT_VOLUME_FILTER),
+                text(VOLUME_NAME_FIELD, name),
+                Element::with_value(VOLUME_BONE_FIELD_CRC, bone.as_bytes().to_vec()),
+                offset_field,
+                Element::with_children(SHAPES_FIELD_CRC, vec![shape]),
+                Element::with_value(lowercase_crc32(HEADSHOT_FIELD), vec![u8::from(headshot)]),
+            ],
+        )
+    }
+
+    const VOLUME_RADIUS_M: f32 = 0.2;
+    const TORSO_CORE_M: f32 = 0.5;
+    const Y_AXIS: Vec3 = [0.0, 1.0, 0.0];
+    const LIMB_OFFSET: Vec3 = [0.1, 0.0, 0.0];
+
+    #[test]
+    fn a_hit_volume_component_reads_its_name_bone_shape_and_head_shot() {
+        let root = Element::with_children(
+            0,
+            vec![
+                hit_volume("Torso", "Spine1", [0.0; 3], TORSO_CORE_M, false),
+                hit_volume("Head", "head", LIMB_OFFSET, 0.0, true),
+                collider("AICharacterCollider_Lost", 0.5, 0.0),
+            ],
+        );
+        let mut all = Vec::new();
+        descendants(&root, &mut all);
+        let volumes = slice_hit_volumes(&all);
+        assert_eq!(
+            volumes,
+            [
+                SliceHitVolume {
+                    name: "Torso".to_owned(),
+                    bone: "Spine1".to_owned(),
+                    offset: [0.0; 3],
+                    core_m: TORSO_CORE_M,
+                    axis: Y_AXIS,
+                    radius_m: VOLUME_RADIUS_M,
+                    headshot: false,
+                },
+                SliceHitVolume {
+                    name: "Head".to_owned(),
+                    bone: "head".to_owned(),
+                    offset: LIMB_OFFSET,
+                    core_m: 0.0,
+                    axis: [0.0; 3],
+                    radius_m: VOLUME_RADIUS_M,
+                    headshot: true,
+                },
+            ],
+            "the body collider is no hit volume"
+        );
+        let mannequin = slice_mannequin(&boar_slice()).expect("mannequin");
+        assert_eq!(
+            mannequin.character.as_deref(),
+            Some(BOAR_CHARACTER.to_lowercase().as_str())
+        );
+        assert!(
+            mannequin.hit_volumes.is_empty(),
+            "a hit volume filter without a name or a bone is left out"
+        );
+    }
+
+    #[test]
+    fn a_hit_volume_sits_on_its_joint_in_the_bind_pose() {
+        use nw_formats::rigid::{Rigid, quat_about_z};
+        use nw_formats::skeleton::Joint;
+        const SPINE_HEIGHT_M: f32 = 1.0;
+        let spine = Rigid {
+            rotation: quat_about_z(std::f32::consts::FRAC_PI_2),
+            translation: [0.0, 0.0, SPINE_HEIGHT_M],
+        };
+        let joint = |name: &str, parent, bind_model: Rigid| Joint {
+            name: name.to_owned(),
+            controller_id: 0,
+            parent,
+            bind_model,
+            bind_local: bind_model,
+        };
+        let skeleton = Skeleton {
+            joints: vec![
+                joint("Bip01", None, Rigid::IDENTITY),
+                joint("Spine1", Some(0), spine),
+            ],
+        };
+        let volume = SliceHitVolume {
+            name: "Torso".to_owned(),
+            bone: "spine1".to_owned(),
+            offset: LIMB_OFFSET,
+            core_m: TORSO_CORE_M,
+            axis: Y_AXIS,
+            radius_m: VOLUME_RADIUS_M,
+            headshot: false,
+        };
+        assert_eq!(
+            placed_volume(&volume, &skeleton),
+            Some(nw_content::creature_animations::HitVolume {
+                name: "Torso".to_owned(),
+                from_mm: [250, 100, 1_000],
+                to_mm: [-250, 100, 1_000],
+                radius_mm: 200,
+                headshot: false,
+            }),
+            "the joint turns the offset and the axis a quarter turn to the left"
+        );
+        let lost = SliceHitVolume {
+            bone: "tail".to_owned(),
+            ..volume
+        };
+        assert_eq!(placed_volume(&lost, &skeleton), None, "no such joint");
     }
 
     /// The component that makes a creature's remains gatherable.
@@ -1546,6 +1870,49 @@ mod capture_check {
                 Some((path, parse_tree(std::str::from_utf8(&bytes).ok()?).ok()?))
             })
             .collect()
+    }
+
+    /// The damned berserker's slice (build 25810808): its ten hit volume components.
+    const BERSERKER_SLICE: &str = "slices/characters/undead_berserker.dynamicslice";
+    /// Its head's height in the bind pose: about a man's, mm.
+    const HEAD_HEIGHT_MM: std::ops::RangeInclusive<i32> = 1_400..=2_100;
+
+    #[test]
+    fn the_berserker_s_hit_volumes_sit_on_its_bind_pose_body() {
+        let source = GameSource::open(&game_dir()).expect("game install");
+        let slice = BERSERKER_SLICE.to_owned();
+        let bytes = read_entries(&source, &HashSet::from([slice.clone()])).expect("slice");
+        let mannequin = slice_mannequin(&bytes[&slice]).expect("mannequin");
+        let skeletons =
+            character_skeletons(&source, std::iter::once(&mannequin)).expect("skeletons");
+        let skeleton = &skeletons[mannequin.character.as_deref().expect("character")];
+        let placed: Vec<_> = mannequin
+            .hit_volumes
+            .iter()
+            .filter_map(|volume| placed_volume(volume, skeleton))
+            .collect();
+        assert_eq!(
+            placed.len(),
+            mannequin.hit_volumes.len(),
+            "every bone found"
+        );
+        let height = |name: &str| {
+            let volume = placed
+                .iter()
+                .find(|volume| volume.name == name)
+                .unwrap_or_else(|| panic!("{name}"));
+            (volume.from_mm[2] + volume.to_mm[2]) / 2
+        };
+        assert!(HEAD_HEIGHT_MM.contains(&height("Head")), "{placed:?}");
+        assert!(height("Head") > height("Torso"), "{placed:?}");
+        assert!(height("Torso") > height("Leg_L_Thigh"), "{placed:?}");
+        assert!(height("Leg_L_Thigh") > height("Leg_L_Shin"), "{placed:?}");
+        assert!(
+            placed
+                .iter()
+                .all(|volume| volume.headshot == (volume.name == "Head")),
+            "{placed:?}"
+        );
     }
 
     #[test]

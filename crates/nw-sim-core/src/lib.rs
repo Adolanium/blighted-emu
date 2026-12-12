@@ -37,7 +37,8 @@ pub use cells::{
     CellGrid, CellGridError, CellId, CellOwners, MAX_CELLS, assign_columns, level_bounds,
 };
 pub use character::{
-    Character, CharacterInput, Intent, MountPace, MountPaces, Posture, Sprint180Root, TraversalClip,
+    Character, CharacterInput, Intent, JumpScale, MountPace, MountPaces, Posture, Sprint180Root,
+    TraversalClip, landing_place,
 };
 pub use combat::{
     Damage, Dice, Health, Hit, MIN_HIT, MobAttack, PlayerAttack, Threat, armor_rating, armor_share,

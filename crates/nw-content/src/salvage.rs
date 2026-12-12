@@ -60,11 +60,17 @@ pub struct SalvageRule {
 }
 
 impl SalvageRule {
-    /// The loot levels of one of these items with gear score `gear_score`.
-    pub fn levels(&self, gear_score: u32) -> SalvageLevels {
+    /// The loot levels of one of these items with gear score `gear_score` and the rarity
+    /// `own_rarity` of its own perks ([`crate::perks::rarity`]): its rarity is the higher of
+    /// that and its `ForceRarity`. Observed (`javelindata_loottables_salvage`): each tier table
+    /// picks a table per rarity by `SalvageItemRarity`; a dropped item has no `ForceRarity`, so
+    /// the forced rarity alone salvaged every drop as a common one, and a tier table with no
+    /// common row gave nothing (live 2026-12-12: `LightFeet_RevelerT3` and
+    /// `MediumChest_Lost1T3`).
+    pub fn levels(&self, gear_score: u32, own_rarity: u32) -> SalvageLevels {
         SalvageLevels {
             tier: self.tier,
-            rarity: self.rarity,
+            rarity: self.rarity.max(own_rarity),
             gear_score,
         }
     }
@@ -314,16 +320,24 @@ mod tests {
         );
         assert_eq!(feet.event.as_deref(), Some("SalvageCoinGrantT2"));
         assert_eq!(
-            feet.levels(155),
+            feet.levels(155, 0),
             SalvageLevels {
                 tier: 2,
                 rarity: 0,
                 gear_score: 155
             }
         );
+        // A drop that rolled perks salvages at their rarity.
+        const OWN_RARITY: u32 = 2;
+        assert_eq!(feet.levels(155, OWN_RARITY).rarity, OWN_RARITY);
         assert!(feet.returned().is_empty(), "a table gives no recipe items");
         let vault = salvage.of("ConcealedVaultLVL30").expect("vault");
         assert_eq!(vault.rarity, 1);
+        assert_eq!(
+            vault.levels(0, 0).rarity,
+            1,
+            "a forced rarity stays over a lower own one"
+        );
         assert_eq!(
             vault.source,
             Some(SalvageSource::Table("ConcealedVault".to_owned()))

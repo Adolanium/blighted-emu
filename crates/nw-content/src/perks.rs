@@ -63,6 +63,8 @@ const WEIGHTS_SUFFIX: &str = "_Weights";
 const PLAIN_WEIGHT: f64 = 1.0;
 /// The chance of a bucket without `PerkChance`.
 const PLAIN_CHANCE: f64 = 1.0;
+/// A share that always holds ([`RarityScales`]).
+const SURE_SHARE: f64 = 1.0;
 /// Most nested buckets a pick follows (a cycle in the data stops there).
 const MAX_BUCKET_DEPTH: usize = 8;
 /// The steps of a random fraction drawn with `below`.
@@ -127,6 +129,72 @@ pub fn perk_count(tier: u32, gear_score: u32) -> u32 {
 /// The rarity of an item with `perks` perks: 0 common to 4 legendary.
 pub fn rarity(perks: usize) -> u32 {
     RARITY_BY_PERKS[perks.min(PERK_SLOTS)]
+}
+
+/// The most perks an item of rarity `rarity` holds ([`RARITY_BY_PERKS`]); 0 for none.
+fn top_perks_of(rarity: u32) -> usize {
+    RARITY_BY_PERKS
+        .iter()
+        .rposition(|own| *own == rarity)
+        .unwrap_or_default()
+}
+
+/// The share of dropped items that keep each rarity their gear score gives them (the server
+/// owner's loot setting): 1.0 is the game data (retail), 0.5 keeps half of them and rolls the
+/// rest one rarity lower, where that rarity's share applies again. A share never raises a
+/// rarity above the game data's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RarityScales {
+    /// The share of uncommon items that stay uncommon (the rest are common).
+    pub uncommon: f64,
+    /// The share of rare items that stay rare.
+    pub rare: f64,
+    /// The share of epic items that stay epic.
+    pub epic: f64,
+    /// The share of legendary items that stay legendary.
+    pub legendary: f64,
+}
+
+impl RarityScales {
+    /// Every rarity as the game data gives it.
+    pub const GAME_DATA: Self = Self {
+        uncommon: SURE_SHARE,
+        rare: SURE_SHARE,
+        epic: SURE_SHARE,
+        legendary: SURE_SHARE,
+    };
+
+    /// The share of rarity `rarity` (0 common to 4 legendary): common always stays.
+    const fn share_of(&self, rarity: u32) -> f64 {
+        match rarity {
+            0 => SURE_SHARE,
+            1 => self.uncommon,
+            2 => self.rare,
+            3 => self.epic,
+            _ => self.legendary,
+        }
+    }
+
+    /// The perk count an item rolls in place of `perks`, the count its gear score gives: each
+    /// rarity it holds keeps it at that rarity's share, else it falls to the top count of the
+    /// rarity below. A share of 1.0 draws nothing from `below`.
+    pub fn settle(&self, perks: usize, below: &mut impl FnMut(u32) -> u32) -> usize {
+        let mut perks = perks.min(PERK_SLOTS);
+        loop {
+            let held = rarity(perks);
+            let share = self.share_of(held);
+            if held == 0 || share >= SURE_SHARE || chance_hit(share, below) {
+                return perks;
+            }
+            perks = top_perks_of(held - 1);
+        }
+    }
+}
+
+impl Default for RarityScales {
+    fn default() -> Self {
+        Self::GAME_DATA
+    }
 }
 
 /// The client's bucket hash of `key`.
@@ -896,5 +964,50 @@ mod tests {
         assert_eq!(rarity(5), 4);
         assert!(chance_hit(0.5, &mut |_: u32| 0_u32));
         assert!(!chance_hit(0.0, &mut |_: u32| 0_u32));
+    }
+
+    /// The game data's shares keep every perk count and draw no number; a lower share of one
+    /// rarity lowers only the items of that rarity, by one rarity at a time.
+    #[test]
+    fn rarity_scales_keep_the_game_data_and_lower_only_their_rarity() {
+        const LEGENDARY_PERKS: usize = 5;
+        const EPIC_PERKS: usize = 4;
+        const RARE_PERKS: usize = 3;
+        const UNCOMMON_PERKS: usize = 2;
+        let mut no_draw = |_: u32| -> u32 { panic!("the game data draws no number") };
+        for perks in 0..=PERK_SLOTS {
+            assert_eq!(RarityScales::GAME_DATA.settle(perks, &mut no_draw), perks);
+        }
+        assert_eq!(RarityScales::default(), RarityScales::GAME_DATA);
+        // Every draw at the top of its range: a share below 1.0 misses.
+        let mut high = |below: u32| below - 1;
+        let no_legendary = RarityScales {
+            legendary: 0.0,
+            ..RarityScales::GAME_DATA
+        };
+        assert_eq!(no_legendary.settle(LEGENDARY_PERKS, &mut high), EPIC_PERKS);
+        assert_eq!(no_legendary.settle(EPIC_PERKS, &mut no_draw), EPIC_PERKS);
+        assert_eq!(no_legendary.settle(RARE_PERKS, &mut no_draw), RARE_PERKS);
+        let no_epic_up = RarityScales {
+            legendary: 0.0,
+            epic: 0.0,
+            ..RarityScales::GAME_DATA
+        };
+        assert_eq!(no_epic_up.settle(LEGENDARY_PERKS, &mut high), RARE_PERKS);
+        let no_uncommon = RarityScales {
+            uncommon: 0.0,
+            ..RarityScales::GAME_DATA
+        };
+        assert_eq!(no_uncommon.settle(UNCOMMON_PERKS, &mut high), 0);
+        // A draw at the bottom of its range keeps a half share.
+        let half = RarityScales {
+            legendary: 0.5,
+            ..RarityScales::GAME_DATA
+        };
+        assert_eq!(
+            half.settle(LEGENDARY_PERKS, &mut |_: u32| 0),
+            LEGENDARY_PERKS
+        );
+        assert_eq!(half.settle(LEGENDARY_PERKS, &mut high), EPIC_PERKS);
     }
 }

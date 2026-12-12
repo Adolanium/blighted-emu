@@ -47,6 +47,7 @@
 use nw_world::collision_index::{FLOOR_SEARCH_ABOVE_M, MAX_WALKABLE_SLOPE_DEG};
 
 use nw_content::mounts::{MountMovement, MountSurface, SurfaceSpeeds, TurnRates};
+use nw_content::status_effects::{JumpKind, JumpModifier};
 use nw_formats::mannequin_motion::Traversal;
 
 use crate::equip_load::EquipLoad;
@@ -142,6 +143,43 @@ pub const GRAVITY_MPS2: f32 = 15.24;
 /// retail drop into the tutorial sea after the server put the player 7.6 m above it, newchar
 /// records 3073 to 3108, 36 places, root mean square 0.007 m; the jump's pull is stronger).
 pub const FALL_GRAVITY_MPS2: f32 = 9.76;
+/// The scales of a pad jump's rise for each `JumpModType`, along the ground plane and up
+/// (Observed: `FUN_1418cb800` builds the client's jump table, keyed by the CRC-32 of the lowercase
+/// type name; `FUN_1423f5430` reads its first vector through `FUN_142150ae0` each update, times
+/// the effect's `JumpModScalar` (`FUN_1448a71c0` stores both when the effect is gained), and
+/// hands it to the scale of its animation's root motion: interface slot `0xa20`,
+/// `FUN_14488c290`, stores it where `FUN_14483ed60` multiplies each axis of the sampled root
+/// motion. `High` (2, 2, 15, 2) at `0x148081b00`, `Long` (7.5, 7.5, 3, 7.5) at `0x148081d00`,
+/// `Super` (15, 15, 7.5, 15) at `0x148081d80`; x and y along the ground plane, z up). Observed
+/// against retail: nine own launches of two `GM_JumpPad_High` pads (two retail captures of one
+/// town, 2026-12-12 study) peaked 12.71 to 12.73 m over the pad 0.350 to 0.367 s after the
+/// lift, where a plain jump times 15 × 0.85 peaks 12.56 m after 0.36 s. The table's second
+/// vector (`FUN_1421502f0`, read by `FUN_1423fa630`) changes no part of those flights: their
+/// fall is a plain one ([`JumpScale`]).
+const HIGH_JUMP_SCALE: JumpScale = JumpScale {
+    along: 2.0,
+    up: 15.0,
+};
+/// See [`HIGH_JUMP_SCALE`].
+const LONG_JUMP_SCALE: JumpScale = JumpScale {
+    along: 7.5,
+    up: 3.0,
+};
+/// See [`HIGH_JUMP_SCALE`].
+const SUPER_JUMP_SCALE: JumpScale = JumpScale {
+    along: 15.0,
+    up: 7.5,
+};
+/// The part of a moving jump's speed along the ground plane that its animation's root motion
+/// gives, m/s: a pad's scale along the ground plane adds its share over 1 of it. Observed (fit):
+/// the nine retail `GM_JumpPad_High` launches ran at 5.4 to 7.0 m/s (median 5.8) and went on
+/// at 6.8 to 7.1 m/s (median 7.1) in the air, 1.3 m/s more at a scale of 1.7 (2 × 0.85).
+const JUMP_ROOT_SPEED_MPS: f32 = 1.86;
+/// The scale of a jump with no jump pad effect.
+const PLAIN_JUMP: JumpScale = JumpScale {
+    along: 1.0,
+    up: 1.0,
+};
 /// Input records between a standing jump's key and the lift (Observed: 3 in 7 of the newchar
 /// standing jumps).
 pub const STANDING_JUMP_WIND_UP: u8 = 3;
@@ -1346,6 +1384,43 @@ struct Dodge {
     moved: bool,
 }
 
+/// How a held jump pad effect scales the body's next jump (its kind's scale, such as
+/// [`HIGH_JUMP_SCALE`], times the effect's `JumpModScalar`): its rise and its speed along the
+/// ground plane. The rise is its animation's root motion, which [`JUMP_SPEED_MPS`] and
+/// [`GRAVITY_MPS2`] fit: the up scale multiplies both, so the height at each moment of the rise
+/// is the scale times the plain jump's and the top comes as late. From the top on the body falls
+/// as from an edge ([`FALL_GRAVITY_MPS2`]) and keeps its speed along the ground plane. Observed:
+/// the nine retail `GM_JumpPad_High` launches fell 1.10, 2.25, 3.79 and 5.4 to 5.7 m 0.4, 0.6,
+/// 0.8 and 1.0 s after their top, a plain fall from a slow start (0.8, 1.8, 3.1 and 4.9 m from
+/// rest), and went on at 6.8 to 7.0 m/s along the ground.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct JumpScale {
+    /// The share of the jump's speed along the ground plane.
+    pub along: f32,
+    /// The share of the jump's rise.
+    pub up: f32,
+}
+
+impl JumpScale {
+    /// The scale of a jump pad effect's `JumpModType` and `JumpModScalar`.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "a scalar of 1 or less in the data"
+    )]
+    pub fn of(modifier: JumpModifier) -> Self {
+        let scalar = modifier.scalar as f32;
+        let kind = match modifier.kind {
+            JumpKind::High => HIGH_JUMP_SCALE,
+            JumpKind::Long => LONG_JUMP_SCALE,
+            JumpKind::Super => SUPER_JUMP_SCALE,
+        };
+        Self {
+            along: kind.along * scalar,
+            up: kind.up * scalar,
+        }
+    }
+}
+
 /// Where the character is between the floors.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Vertical {
@@ -1411,6 +1486,18 @@ pub struct Character {
     equip_load: EquipLoad,
     /// A held status effect keeps it from sprinting (`NoSprint`).
     no_sprint: bool,
+    /// The scale of the held jump pad effect (`EffectCategories` `JumpPads`), if any. The sim
+    /// sets it from the held effects before each record.
+    #[serde(skip)]
+    jump_pad: Option<JumpScale>,
+    /// The jump pad scale of the jump under way: the one held at the jump's press, kept to its
+    /// landing (the client keeps the modifier through the jump and fall states and clears it as
+    /// the fall state ends, `FUN_1423f5430`).
+    #[serde(default)]
+    launch: Option<JumpScale>,
+    /// The body falls from the top of a pad jump: it keeps the jump's speed along the ground.
+    #[serde(default)]
+    pad_fall: bool,
     /// A fragment's `ForceWalk` marker holds the body at `Stand_Walk` / `Crouch_Walk` speed
     /// ([`Character::set_force_walk`]).
     force_walk: bool,
@@ -2170,6 +2257,65 @@ pub fn capsule_fits(ground: &(impl Ground + ?Sized), feet: Position, shape: Caps
     capsule_hit(ground, feet, shape).is_none()
 }
 
+/// How far from an asked place [`landing_place`] looks for a free floor, m.
+const LANDING_SEARCH_M: f32 = 40.0;
+/// The step between the rings of [`landing_place`] and between the places on a ring, m.
+const LANDING_STEP_M: f32 = 1.0;
+/// How far over the asked place a floor may lie and still be the one a body set down there
+/// lands on, m.
+const LANDING_ABOVE_M: f32 = 3.0;
+
+/// Where a body set down at `asked` (a game master's teleport) stands: the nearest place, on
+/// rings [`LANDING_STEP_M`] apart out to [`LANDING_SEARCH_M`], with a floor of `ground` at most
+/// [`LANDING_ABOVE_M`] over the asked height, no water over that floor (the sea at
+/// `sea_level_m` where the ground knows no water map), no solid round the knee or the middle
+/// of the body ([`Ground::inside_solid`]: the capsule's lines start inside such a solid and do
+/// not meet it) and room for a standing capsule ([`capsule_fits`]); `None` when no place within
+/// the search has one.
+///
+/// Live 2026-12-12: three admin teleports to landmark points dropped the body 25 m into the
+/// sea, held it inside a tree, and set it in a creek bed.
+pub fn landing_place(
+    ground: &(impl Ground + ?Sized),
+    asked: Position,
+    sea_level_m: f32,
+) -> Option<Position> {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "a few dozen rings of a few hundred places"
+    )]
+    let mut places = (0..=(LANDING_SEARCH_M / LANDING_STEP_M) as u32).flat_map(move |ring| {
+        let radius_m = ring as f32 * LANDING_STEP_M;
+        let count = ((std::f32::consts::TAU * radius_m / LANDING_STEP_M).ceil() as u32).max(1);
+        (0..count).map(move |at| {
+            let angle = std::f32::consts::TAU * at as f32 / count as f32;
+            (
+                asked.x + radius_m * angle.cos(),
+                asked.y + radius_m * angle.sin(),
+            )
+        })
+    });
+    places.find_map(|(x, y)| {
+        let floor = ground.floor_at(x, y, asked.z + LANDING_ABOVE_M)?;
+        let dry = ground
+            .water_surface(x, y, sea_level_m)
+            .is_none_or(|surface| floor >= surface);
+        let feet = Position { x, y, z: floor };
+        let body_inside_solid = [STEP_UP_M, CapsuleShape::Default.height_m() / 2.0]
+            .into_iter()
+            .any(|over_m| {
+                ground.inside_solid(Position {
+                    z: floor + over_m,
+                    ..feet
+                })
+            });
+        (dry && !body_inside_solid && capsule_fits(ground, feet, CapsuleShape::Default))
+            .then_some(feet)
+    })
+}
+
 /// The lowest solid of `ground` in the capsule of `shape` with its feet at `feet`, on the lines
 /// of [`capsule_fits`]: its height, and the unit direction in the ground plane of the edge line
 /// that meets it (`None` for the middle line); `None` where the capsule fits.
@@ -2396,6 +2542,9 @@ impl Character {
             posture_change_s: 0.0,
             equip_load: EquipLoad::Normal,
             no_sprint: false,
+            jump_pad: None,
+            launch: None,
+            pad_fall: false,
             force_walk: false,
             road_haste_s: 0.0,
             road_boost_on: false,
@@ -2690,6 +2839,14 @@ impl Character {
     /// A held status effect keeps it from sprinting (`NoSprint`), or no longer does.
     pub const fn set_no_sprint(&mut self, no_sprint: bool) {
         self.no_sprint = no_sprint;
+    }
+
+    /// A held jump pad effect scales its next jump (`GM_JumpPad_*`, `CTF_JumpPad_*`), or no
+    /// effect does. Observed: the client's jump transitions `FUN_1423f79d0` and `FUN_1423faab0`
+    /// start the pad jump on the jump input while the player holds an effect of the `JumpPads`
+    /// category (an automatic jump only with the `javelin.jumppad-auto-enabled` console value).
+    pub const fn set_jump_pad(&mut self, jump_pad: Option<JumpScale>) {
+        self.jump_pad = jump_pad;
     }
 
     /// A fragment's `ForceWalk` marker holds the body at `Stand_Walk` (1.65 m/s) or `Crouch_Walk`
@@ -3021,17 +3178,20 @@ impl Character {
                 if !matches!(self.vertical, Vertical::Falling(_)) {
                     self.vertical = match left.saturating_sub(1) {
                         0 => {
+                            let scale = self.launch.unwrap_or(PLAIN_JUMP);
                             if !standing && dt_s > 0.0 {
                                 // The jump keeps the ground plane's share of the speed it lifts
-                                // with: on a slope less than its speed along the floor.
-                                self.speed_mps = start.horizontal_distance(next) / dt_s;
+                                // with: on a slope less than its speed along the floor; a jump
+                                // pad scales it.
+                                self.speed_mps = start.horizontal_distance(next) / dt_s
+                                    + JUMP_ROOT_SPEED_MPS * (scale.along - 1.0);
                                 self.jump_speed_mps = self.speed_mps;
                                 self.jump_liftoff_vel = [
                                     self.heading[0] * self.speed_mps,
                                     self.heading[1] * self.speed_mps,
                                 ];
                             }
-                            Vertical::Jumping(JUMP_SPEED_MPS)
+                            Vertical::Jumping(JUMP_SPEED_MPS * scale.up)
                         }
                         left => Vertical::WindUp { left, standing },
                     };
@@ -3039,9 +3199,18 @@ impl Character {
             }
             Vertical::Jumping(rise) => {
                 next = stop_at_side_in_air(ground, start, next, self.capsule_shape());
-                self.vertical = self
-                    .fly(&mut next, rise, GRAVITY_MPS2, dt_s, ground)
-                    .map_or(Vertical::Grounded, Vertical::Jumping);
+                let scale = self.launch.unwrap_or(PLAIN_JUMP);
+                self.vertical =
+                    match self.fly(&mut next, rise, GRAVITY_MPS2 * scale.up, dt_s, ground) {
+                        None => Vertical::Grounded,
+                        // A pad jump's rise ends at its top: from there it falls as from an edge,
+                        // at the plain jump's speed down.
+                        Some(rise) if self.launch.is_some() && rise <= 0.0 => {
+                            self.pad_fall = true;
+                            Vertical::Falling(rise / scale.up)
+                        }
+                        Some(rise) => Vertical::Jumping(rise),
+                    };
             }
             Vertical::Falling(rise) => {
                 next = stop_at_side_in_air(ground, start, next, self.capsule_shape());
@@ -3057,6 +3226,10 @@ impl Character {
         self.swimming = next.z <= swim;
         if !self.swimming {
             self.dash_s = 0.0;
+        }
+        if self.is_grounded() {
+            self.launch = None;
+            self.pad_fall = false;
         }
         if jumping && self.is_grounded() {
             self.jump_delay_s = JUMP_DELAY_S;
@@ -4043,13 +4216,14 @@ impl Character {
     /// to 0.475 (`content-tool` `own_replay`, at most 0.47).
     fn holds_jump_speed(&self) -> bool {
         self.moving_jump
-            && matches!(
-                self.vertical,
-                Vertical::WindUp {
-                    standing: false,
-                    ..
-                } | Vertical::Jumping(_)
-            )
+            && (self.pad_fall
+                || matches!(
+                    self.vertical,
+                    Vertical::WindUp {
+                        standing: false,
+                        ..
+                    } | Vertical::Jumping(_)
+                ))
     }
 
     /// Starts the climb of the traversal action `traversal` its runner started (with the vault
@@ -4205,6 +4379,7 @@ impl Character {
             let standing = self.speed_mps == 0.0;
             self.moving_jump = !standing;
             self.jump_speed_mps = self.speed_mps;
+            self.launch = self.jump_pad;
             self.landing = None;
             self.vertical = Vertical::WindUp {
                 left: if standing {
@@ -5736,6 +5911,177 @@ mod tests {
             assert!(
                 (speed(&character) - pressed_at - ACCELERATION_MPS2 * DT).abs() < CLOSE,
                 "on the floor the keys speed it up again, no sprint landing"
+            );
+        }
+    }
+
+    /// The peak height, the speed on the ground plane in the air and the height of a second
+    /// plain jump of a body that ran `run` and pressed `jump` holding the jump pad scale `pad`;
+    /// the pad's effect goes at once after the press (the body left the pad's area).
+    fn pad_jump(run: CharacterInput, jump: CharacterInput, pad: Option<JumpScale>) -> [f32; 3] {
+        const RUN_RECORDS: usize = 30;
+        let mut character = Character::new(origin());
+        for _ in 0..RUN_RECORDS {
+            character.step(run, &Flat, SEA);
+        }
+        let flight = |character: &mut Character| {
+            let mut peak: f32 = 0.0;
+            let mut air_mps: f32 = 0.0;
+            character.step(jump, &Flat, SEA);
+            character.set_jump_pad(None);
+            for _ in 0..SETTLE {
+                character.step(jump, &Flat, SEA);
+                if character.is_grounded() {
+                    return (peak, air_mps);
+                }
+                peak = peak.max(character.position().z);
+                if character.is_lifted() {
+                    air_mps = speed(character);
+                }
+            }
+            panic!("the jump lands");
+        };
+        character.set_jump_pad(pad);
+        let (peak, air_mps) = flight(&mut character);
+        for _ in 0..RUN_RECORDS {
+            character.step(run, &Flat, SEA);
+        }
+        let (again, _) = flight(&mut character);
+        [peak, air_mps, again]
+    }
+
+    /// A jump pressed while the body holds a jump pad effect (retail `GM_JumpPad_Long` and
+    /// `GM_JumpPad_High`, `JumpModScalar` 0.85) goes as the pad's scale makes it: the client's
+    /// jump table times the scalar, along the ground plane and up. A body that holds none jumps
+    /// as before, and the pad's scale ends at the landing.
+    #[test]
+    fn a_jump_on_a_jump_pad_launches_the_body_and_one_off_the_pad_does_not_with_keyboard_and_controller()
+     {
+        const PAD_SCALAR: f64 = 0.85;
+        /// The share a launch may be off its scale: the records cut the flight.
+        const SCALE_TOLERANCE: f32 = 0.05;
+        /// The retail standing jump's peak, m ([`JUMP_SPEED_MPS`]).
+        const PLAIN_PEAK_M: f32 = 1.0;
+        let scale = |kind| {
+            JumpScale::of(JumpModifier {
+                kind,
+                scalar: PAD_SCALAR,
+            })
+        };
+        let near = |got: f32, want: f32| (got / want - 1.0).abs() < SCALE_TOLERANCE;
+        for (run, jump) in devices(1, 0, |_| ())
+            .into_iter()
+            .zip(devices(1, 0, |keys| keys.jump = true))
+        {
+            let [plain_peak, plain_mps, plain_again] = pad_jump(run, jump, None);
+            assert!(near(plain_peak, PLAIN_PEAK_M), "{plain_peak}");
+            assert!(near(plain_again, plain_peak), "{plain_again}");
+            for kind in [JumpKind::Long, JumpKind::High, JumpKind::Super] {
+                let pad = scale(kind);
+                let [peak, air_mps, again] = pad_jump(run, jump, Some(pad));
+                assert!(
+                    near(peak, plain_peak * pad.up),
+                    "{kind:?}: peak {peak} against {plain_peak} times {}",
+                    pad.up
+                );
+                let pad_mps = plain_mps + JUMP_ROOT_SPEED_MPS * (pad.along - 1.0);
+                assert!(
+                    near(air_mps, pad_mps),
+                    "{kind:?}: {air_mps} m/s against {pad_mps}"
+                );
+                assert!(
+                    near(again, plain_peak),
+                    "{kind:?}: the next jump off the pad is plain: {again}"
+                );
+            }
+        }
+        let high = scale(JumpKind::High);
+        assert!(near(high.along, 1.7) && near(high.up, 12.75), "{high:?}");
+    }
+
+    /// Ground at 0 m up to `edge_m` from the origin, far lower past it.
+    struct Ledge {
+        edge_m: f32,
+    }
+
+    /// The floor past a [`Ledge`]'s edge, m.
+    const LEDGE_FOOT_M: f32 = -20.0;
+
+    impl Ground for Ledge {
+        fn height_at(&self, x: f32, y: f32) -> Option<f32> {
+            Some(if x.hypot(y) < self.edge_m {
+                0.0
+            } else {
+                LEDGE_FOOT_M
+            })
+        }
+    }
+
+    /// A pad jump off a ledge (retail `GM_JumpPad_High`, `JumpModScalar` 0.85) falls from its
+    /// top as from an edge: the plain fall's pull, its speed along the ground plane kept (the
+    /// retail pad launches of [`JumpScale`]). A plain jump off the same ledge stays in its jump
+    /// to the floor.
+    #[test]
+    fn a_pad_jump_off_a_ledge_falls_from_its_top_as_from_an_edge_with_keyboard_and_controller() {
+        const PAD_SCALAR: f64 = 0.85;
+        const RUN_RECORDS: usize = 30;
+        /// How far past the body's place at the press the ledge ends, m.
+        const EDGE_AHEAD_M: f32 = 2.0;
+        /// The share a speed or a pull may be off its scale.
+        const SCALE_TOLERANCE: f32 = 0.02;
+        let pad = JumpScale::of(JumpModifier {
+            kind: JumpKind::High,
+            scalar: PAD_SCALAR,
+        });
+        let near = |got: f32, want: f32| (got / want - 1.0).abs() < SCALE_TOLERANCE;
+        for (run, jump) in devices(1, 0, |_| ())
+            .into_iter()
+            .zip(devices(1, 0, |keys| keys.jump = true))
+        {
+            // The heights of the fall records and the speed along the ground plane in the jump
+            // and in the fall.
+            let off_ledge = |launch: Option<JumpScale>| {
+                let mut character = Character::new(origin());
+                for _ in 0..RUN_RECORDS {
+                    character.step(run, &Flat, SEA);
+                }
+                let at = character.position();
+                let ledge = Ledge {
+                    edge_m: at.x.hypot(at.y) + EDGE_AHEAD_M,
+                };
+                character.set_jump_pad(launch);
+                character.step(jump, &ledge, SEA);
+                character.set_jump_pad(None);
+                let (mut jump_mps, mut fall_mps) = (0.0, 0.0);
+                let mut fall = Vec::new();
+                for _ in 0..SETTLE {
+                    character.step(jump, &ledge, SEA);
+                    if character.is_grounded() {
+                        return (fall, jump_mps, fall_mps);
+                    }
+                    if character.is_jumping() {
+                        jump_mps = speed(&character);
+                    } else if character.is_lifted() {
+                        fall_mps = speed(&character);
+                        fall.push(character.position().z);
+                    }
+                }
+                panic!("the fall lands");
+            };
+            let (plain_fall, _, _) = off_ledge(None);
+            assert!(plain_fall.is_empty(), "a plain jump stays in its jump");
+            let (fall, jump_mps, fall_mps) = off_ledge(Some(pad));
+            assert!(
+                near(fall_mps, jump_mps),
+                "{fall_mps} m/s in the fall against {jump_mps} in the jump"
+            );
+            let [first, second, third, ..] = fall[..] else {
+                panic!("three fall records: {fall:?}");
+            };
+            let pull = -(third - 2.0 * second + first) / (DT * DT);
+            assert!(
+                near(pull, FALL_GRAVITY_MPS2),
+                "pull {pull} against {FALL_GRAVITY_MPS2}"
             );
         }
     }
@@ -7583,7 +7929,51 @@ mod tests {
         let wall_against = walled(4.0, PLAYER_RADIUS_M, 0.0);
         assert_eq!(fits(&wall_against, feet), [true; 4], "against a wall");
         let wall_in = walled(4.0, 0.3, 0.0);
-        assert_eq!(fits(&wall_in, feet), [false; 4], "a wall in the round bottom");
+        assert_eq!(
+            fits(&wall_in, feet),
+            [false; 4],
+            "a wall in the round bottom"
+        );
+    }
+
+    #[test]
+    fn a_landing_stands_on_the_nearest_dry_floor_with_room_for_the_body() {
+        /// A sea far under the ground, and one over it.
+        const SEA_UNDER_M: f32 = -100.0;
+        const SEA_OVER_M: f32 = 1.0;
+        /// A trunk 1 m across and 6 m high round the asked place.
+        const TRUNK_HALF_M: f32 = 0.5;
+        const TRUNK_TOP_M: f32 = 6.0;
+        let asked = origin();
+        let open = crate::test_support::FlatGround(0.0);
+        assert_eq!(
+            landing_place(&open, asked, SEA_UNDER_M),
+            Some(asked),
+            "open ground"
+        );
+        assert_eq!(
+            landing_place(&open, asked, SEA_OVER_M),
+            None,
+            "all under the sea"
+        );
+        let trunk = blocks(&[Block {
+            face: [0.0, -TRUNK_HALF_M],
+            turn: 0.0,
+            half_width_m: TRUNK_HALF_M,
+            half_depth_m: TRUNK_HALF_M,
+            bottom_m: 0.0,
+            top_m: TRUNK_TOP_M,
+        }]);
+        let landed = landing_place(&trunk, asked, SEA_UNDER_M).expect("a free floor");
+        assert!(capsule_fits(&trunk, landed, CapsuleShape::Default));
+        assert!(
+            landed.x.abs().max(landed.y.abs()) > TRUNK_HALF_M,
+            "out of the trunk: {landed:?}"
+        );
+        assert!(
+            landed.horizontal_distance(asked) <= 2.0 * LANDING_STEP_M,
+            "the nearest ring: {landed:?}"
+        );
     }
 
     /// `ConfigMountRiding_0` (`javelindata_mount_movement`): the run and walk of each surface,

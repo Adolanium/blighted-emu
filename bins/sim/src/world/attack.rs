@@ -60,11 +60,11 @@ use super::abilities::fresh_aim;
 use super::anti_cheat::Suspect;
 use super::encounter::Tutorial;
 use super::encounter_roots::EncounterObjects;
-use super::gear::{Gear, ItemReason, unix_ns};
+use super::gear::{ItemReason, unix_ns};
 use super::hit_reaction::{Grit, PlayerReaction, ReactionCount};
 use super::hit_shape::{
-    MOB_SWING_HALF_ARC_RAD, PLAYER_CAPSULE, SweptShape, Wedge, bodies_overlap, body_frame,
-    homing_score, turn,
+    MOB_SWING_HALF_ARC_RAD, MetVolume, PLAYER_CAPSULE, PlacedVolume, SweptShape, Wedge,
+    bodies_overlap, body_frame, homing_score, nearest_volume, placed_volumes, turn,
 };
 use super::members::own_state_lead;
 use super::mob_timeline::{HitSide, limiter_chain_count, yaw_toward};
@@ -238,8 +238,6 @@ pub(super) struct Vitals {
     /// ([`SimWorld::start_ability_strike`]), while it was not cut and did not fire: the player's
     /// next spread shot is the blast's, the shot of the clip its strike picked.
     shrapnel_blast: Option<ShrapnelBlast>,
-    /// When the client last asked to fire a spread shot, fired or refused.
-    shot_requested_ms: Option<u64>,
     /// The player holds the block key (the newest input record, [`ClientInputMsg::blocking`]).
     ///
     /// [`ClientInputMsg::blocking`]: nw_messages::ClientInputMsg::blocking
@@ -300,7 +298,6 @@ impl Vitals {
             target_locked: false,
             last_shot_frame: None,
             shrapnel_blast: None,
-            shot_requested_ms: None,
             block_key: false,
             guard_broken: false,
             dodge_held: false,
@@ -887,9 +884,10 @@ pub enum KeyFire {
     /// ([`RunnerAttack`]); the keys read along ([`AttackKeys::record`]), and start a shooting
     /// stance's attacks and a stance's aimed shot ([`AttackKeys::aimed_record`]).
     Attacks,
-    /// A spread-shot weapon fires through its own request; the key swings its melee option,
-    /// and only a swing without a shot request takes that option in hand
-    /// ([`SimWorld::melee_hand`]).
+    /// A spread-shot weapon fires through its own request ([`SimWorld::spreadshot`]): the key
+    /// starts no attack and the hand keeps the weapon. Only the client's own weapon keys change
+    /// the hand (live 2026-12-12: a swing guessed from a late shot request took the back-bar
+    /// sword in hand while the client held the blunderbuss).
     SpreadShot,
     /// A bow or a gun ([`StanceSequences::shoots`]), or a magic weapon ([`KeyFire::casts_only`]),
     /// fires the shots its script runner fires ([`super::abilities::AbilityRun::take_shots`]):
@@ -1240,11 +1238,6 @@ fn shot_records(attack: &BasicAttack, frame_s: f32) -> u64 {
     attack.next_attack_from_ms() / clock_ms(frame_us(frame_s)).max(u64::from(INPUT_RECORD_MS))
 }
 
-/// How near an attack key press a spread shot request shows that the attack was a shot. The
-/// client sends its 2719 at the press, before the input that carries the key's release (live
-/// 2026-09-18: the release came 0.2 to 0.5 s after the shot); the network adds a few ticks
-/// (Inferred).
-const SHOT_PAIR_MS: u64 = 300;
 /// The pellets of a shot with the Nine effect (`Blunderbuss_Nine`): its radb shots have 2
 /// rings of 4 sectors, the others 2 rings of 3 (`rangedattackdatabase.radb`, Observed). Retail
 /// answered every eight-pellet primary shot with a Nine shot (231, 234 or 232) and every
@@ -1529,13 +1522,6 @@ pub(super) struct PlayerSwing {
     pub(super) attack: BasicAttack,
     /// When the attack started.
     pub(super) started_ms: u64,
-    /// When its attack key was pressed.
-    pressed_ms: u64,
-    /// The melee option slot to take in hand when it lands, while the server holds a spread-shot
-    /// weapon: unless a shot request came within [`SHOT_PAIR_MS`] of [`PlayerSwing::pressed_ms`],
-    /// the attack was a swing of the weapon the client holds. It lands no earlier than
-    /// [`SHOT_PAIR_MS`] after it was read, so that a shot request can come.
-    hand: Option<u32>,
     /// The earliest time it lands.
     not_before_ms: u64,
     /// The targets its shapes hit, each with the damage key of the hit
@@ -1709,6 +1695,8 @@ struct Strike<'a> {
     row: &'a AttackRow,
     /// It is a ranged shot that met the target's head.
     headshot: bool,
+    /// The hit volume it met ([`Pace::volume`]).
+    volume: Option<MetVolume>,
     /// It counts in the damage rate check ([`Pace::input`]).
     rated: bool,
 }
@@ -1726,6 +1714,12 @@ pub(super) struct Pace {
     /// area hit the same mob in the same millisecond, and the rate check took the two for one
     /// attack's rate (VM 2026-12-10 12:45:54.770, `above_rate` at the Slam).
     pub(super) input: bool,
+    /// The hit volume of the target its shape or line met ([`SimWorld::met_volume`]); `None`
+    /// for a target without volumes and for an area hit, which names the torso. Observed: the
+    /// retail hits on the damned name the lowercase CRC-32 of the volume names of their slice
+    /// (`Torso` 1,935 hits, `Head` 910, `Leg_L_Thigh` 476, `Leg_L_Shin` 347, ... in the 2071
+    /// ledgers), and a melee hit names `Head` without the head shot flag.
+    pub(super) volume: Option<MetVolume>,
 }
 
 impl Pace {
@@ -1735,7 +1729,13 @@ impl Pace {
             paced,
             headshot: false,
             input: true,
+            volume: None,
         }
+    }
+
+    /// The same hit on the hit volume `volume`.
+    pub(super) const fn on(self, volume: Option<MetVolume>) -> Self {
+        Self { volume, ..self }
     }
 
     /// A hit of the server's own area (an ability's spell area, a placed trap): no attack
@@ -1745,6 +1745,7 @@ impl Pace {
             paced: false,
             headshot: false,
             input: false,
+            volume: None,
         }
     }
 }
@@ -2253,6 +2254,7 @@ impl SimWorld {
                 held,
                 row: &row,
                 headshot: pace.headshot,
+                volume: pace.volume,
                 rated: pace.input,
             },
             now_ms,
@@ -2326,6 +2328,7 @@ impl SimWorld {
             held,
             row,
             headshot,
+            volume,
             rated,
         } = strike;
         let weapon = held.map_or_else(|| self.bare_hands(entity), |(weapon, _)| weapon);
@@ -2547,6 +2550,11 @@ impl SimWorld {
         } else {
             message
         };
+        // A head shot names the volume it met only when that volume is a head shot one.
+        let message = match volume {
+            Some(volume) if !aim.headshot || volume.headshot => message.on_volume(volume.name_crc),
+            _ => message,
+        };
         self.send_reliable(attacker.clone(), &ServerMessage::DamageDealt(message));
         Ok(outcome)
     }
@@ -2650,13 +2658,7 @@ impl SimWorld {
         let shrapnel_blast = vitals.shrapnel_blast;
         let number = player.number;
         let position = body.motion.position();
-        if let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) {
-            vitals.shot_requested_ms = Some(now_ms);
-        }
         let data = Arc::clone(&self.combat.data);
-        // A shot shows the spread-shot weapon in the client's hand: the server's hand follows
-        // when it holds another option (a weapon key it missed, or a handoff).
-        self.take_in_hand(entity, number, |weapon| weapon.spread_shot);
         let Some(player) = self.world.get::<Player>(entity) else {
             return refused(AttackRefusal::NotInWorld);
         };
@@ -2781,6 +2783,7 @@ impl SimWorld {
                         held: Some(held),
                         row,
                         headshot: false,
+                        volume: None,
                         rated: true,
                     },
                     now_ms,
@@ -3077,7 +3080,7 @@ impl SimWorld {
         let root = match charge_play {
             ChargePlay::Plays { step, .. } => {
                 let data = Arc::clone(&self.combat.data);
-                let (_, stance, _) = self.key_stance(&data, entity);
+                let (_, stance) = self.key_stance(&data, entity);
                 stance
                     .and_then(|stance| stance.step_charge_motion(step))
                     .cloned()
@@ -3123,38 +3126,24 @@ impl SimWorld {
             tracing::debug!(?refusal, "charge hold move refused");
         }
     }
-    /// How the attack key of `entity` fires, the stance it attacks with and, for a spread-shot
-    /// weapon in the hand, the main-hand slot of the melee option it swings: the weapon in the
-    /// hand, else, while the hand holds a spread-shot weapon (which fires through its own
-    /// request), the melee option; the stance's variant of a stance effect the player holds.
+    /// How the attack key of `entity` fires and the stance it attacks with: the stance of the
+    /// weapon in the hand (none for a spread-shot weapon, whose shots come through their own
+    /// request, [`KeyFire::SpreadShot`]), else of the bare hands; the stance's variant of a
+    /// stance effect the player holds.
     fn key_stance<'d>(
         &self,
         data: &'d CombatData,
         entity: Entity,
-    ) -> (KeyFire, Option<&'d Stance>, Option<u32>) {
+    ) -> (KeyFire, Option<&'d Stance>) {
         let held = self.held_weapon(entity).map(|(weapon, _)| weapon);
         let fire = KeyFire::of(data, held.as_ref());
-        let (stance, hand) = if fire == KeyFire::SpreadShot {
-            let melee = self.world.get::<Player>(entity).and_then(|player| {
-                let gear = player.gear.as_ref()?;
-                let slot_id = gear.option_with(|item| {
-                    data.weapon_of_item(item)
-                        .and_then(|weapon| data.stance(weapon.stance))
-                        .is_some_and(Self::swings)
-                })?;
-                let weapon = data.weapon_of_item(gear.worn_item(slot_id)?)?;
-                Some((data.stance(weapon.stance)?, slot_id))
-            });
-            match melee {
-                Some((stance, slot_id)) => (Some(stance), Some(slot_id)),
-                None => (None, None),
-            }
+        let stance = if fire == KeyFire::SpreadShot {
+            None
         } else {
-            let stance = held.map_or_else(
+            held.map_or_else(
                 || self.bare_stance(data, entity),
                 |weapon| data.stance(weapon.stance),
-            );
-            (stance, None)
+            )
         };
         // A stance effect the player holds (the great sword's `Greatsword_Stance_Offense`)
         // gives the stance's variant: its own attacks and charge times.
@@ -3167,7 +3156,7 @@ impl SimWorld {
                 effects.is_some_and(|effects| effects.holds(lowercase_crc32(effect)))
             })
         });
-        (fire, stance, hand)
+        (fire, stance)
     }
 
     /// Reads the attack keys of one input message ([`SimWorld::attack_input`]).
@@ -3225,7 +3214,7 @@ impl SimWorld {
             return Vec::new();
         }
         let data = Arc::clone(&self.combat.data);
-        let (fire, stance, hand) = self.key_stance(&data, entity);
+        let (fire, stance) = self.key_stance(&data, entity);
         let held = self.held_weapon(entity).map(|(weapon, _)| weapon);
         let spread = fire == KeyFire::SpreadShot;
         let shoots_as_seen = fire == KeyFire::SeenShots;
@@ -3412,27 +3401,15 @@ impl SimWorld {
             step,
             kind,
             started_ms,
-            pressed_ms,
+            ..
         }) = attacks.first()
         else {
             return Vec::new();
         };
         if spread {
-            // An attack with the spread-shot weapon empty is the client's reload, not a swing:
-            // the client sends no shot then, and taking the melee option in hand made the client
-            // swap weapons when the reload ended (live 2026-09-18: after every second shot).
-            let empty = self
-                .world
-                .get::<Player>(entity)
-                .and_then(|player| player.gear.as_ref().map(Gear::held_empty))
-                .unwrap_or(false);
-            if empty {
-                tracing::debug!(player = number, "attack with an empty spread-shot weapon");
-                return Vec::new();
-            }
-            if hand.is_none() {
-                return Vec::new();
-            }
+            // A spread-shot weapon's key fires through the shot request alone
+            // ([`KeyFire::SpreadShot`]); the hand keeps the weapon.
+            return Vec::new();
         }
         // With the right-click held, a stance that aims plays its aimed shot
         // ([`Stance::played`]); a seen shot ([`KeyFire::SeenShots`]) is the one its runner fired.
@@ -3476,8 +3453,7 @@ impl SimWorld {
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             player.attack_playing = Some(PlayingAttack::of(&attack, started_ms));
         }
-        // The attack's root motion moves the body (a spread-shot weapon's swing waits for its
-        // hand: [`SimWorld::melee_hand`]); its swing sweeps from where it started.
+        // The attack's root motion moves the body; its swing sweeps from where it started.
         let aim = Aim {
             facing: newest_view
                 .map(|[yaw, _]| yaw)
@@ -3489,11 +3465,8 @@ impl SimWorld {
             point,
             camera,
         };
-        let moved_from = if spread {
-            None
-        } else {
-            self.start_body_attack(connection, entity, (&attack, aim), started_ms, now_ms)
-        };
+        let moved_from =
+            self.start_body_attack(connection, entity, (&attack, aim), started_ms, now_ms);
         let start = moved_from.or_else(|| {
             self.world
                 .get::<Body>(entity)
@@ -3505,13 +3478,7 @@ impl SimWorld {
             kind: Some(kind),
             attack,
             started_ms,
-            pressed_ms,
-            hand,
-            not_before_ms: if hand.is_some() {
-                now_ms.saturating_add(SHOT_PAIR_MS)
-            } else {
-                now_ms
-            },
+            not_before_ms: now_ms,
             hits: Vec::new(),
             swept_ms: None,
             strike: None,
@@ -3637,11 +3604,6 @@ impl SimWorld {
                 later.push(swing);
                 continue;
             }
-            if let Some(slot_id) = swing.hand.take()
-                && !self.melee_hand(&swing, slot_id)
-            {
-                continue;
-            }
             match self.land(&mut swing, now_ms) {
                 Landing::Done(landed) => results.extend(landed),
                 Landing::Waiting(landed) => {
@@ -3735,8 +3697,6 @@ impl SimWorld {
             kind: None,
             attack,
             started_ms,
-            pressed_ms: started_ms,
-            hand: None,
             not_before_ms: started_ms,
             hits: Vec::new(),
             swept_ms: None,
@@ -3807,61 +3767,6 @@ impl SimWorld {
         {
             vitals.shrapnel_blast = None;
         }
-    }
-
-    /// Whether `swing`, made while the server held a spread-shot weapon, was a swing of the melee
-    /// option `slot_id`: then the server's hand takes that weapon. A shot request from
-    /// [`SHOT_PAIR_MS`] before the press on shows it was a shot.
-    fn melee_hand(&mut self, swing: &PlayerSwing, slot_id: u32) -> bool {
-        let Some(entity) = self.by_connection.get(&swing.attacker).copied() else {
-            return false;
-        };
-        let shot = self
-            .world
-            .get::<Vitals>(entity)
-            .and_then(|vitals| vitals.shot_requested_ms)
-            .is_some_and(|requested| requested.saturating_add(SHOT_PAIR_MS) >= swing.pressed_ms);
-        if shot {
-            return false;
-        }
-        let time_ns = unix_ns(self.server_ms);
-        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-            let number = player.number;
-            if let Some(gear) = player.gear.as_mut() {
-                gear.take_in_hand(slot_id, time_ns);
-                tracing::debug!(
-                    player = number,
-                    slot_id,
-                    "melee attack with no shot: hand follows"
-                );
-            }
-        }
-        true
-    }
-
-    /// The server's hand of player `entity` (`number`) takes the lowest main-hand option whose
-    /// weapon `wanted` picks, when it holds another one.
-    fn take_in_hand(&mut self, entity: Entity, number: u64, wanted: impl Fn(&WeaponRow) -> bool) {
-        if self
-            .held_weapon(entity)
-            .is_some_and(|(weapon, _)| wanted(&weapon))
-        {
-            return;
-        }
-        let data = Arc::clone(&self.combat.data);
-        let time_ns = unix_ns(self.server_ms);
-        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
-            return;
-        };
-        let Some(gear) = player.gear.as_mut() else {
-            return;
-        };
-        let Some(slot_id) = gear.option_with(|item| data.weapon_of_item(item).is_some_and(&wanted))
-        else {
-            return;
-        };
-        gear.take_in_hand(slot_id, time_ns);
-        tracing::debug!(player = number, slot_id, "hand follows the client");
     }
 
     /// The stance of the weapon in the hand of player `entity`, else of its bare hands
@@ -4337,7 +4242,7 @@ impl SimWorld {
         let bodies: Vec<Position> = std::iter::once(position).chain(lunged).collect();
         // Each mob touched, with the damage key and the row of the first shape of that key that
         // touched it: a clip's own row, else the attack's.
-        let mut touched: Vec<(u64, &str, &str)> = Vec::new();
+        let mut touched: Vec<(u64, &str, &str, Option<MetVolume>)> = Vec::new();
         for shape in shapes {
             let [open_ms, close_ms] = shape.window_ms;
             if to_ms < open_ms || from_ms > close_ms {
@@ -4367,14 +4272,15 @@ impl SimWorld {
                         .any(|(key, hit)| hit == mob && shape.same_hit(key))
                         && !touched
                             .iter()
-                            .any(|(hit, key, _)| hit == mob && shape.same_hit(key))
+                            .any(|(hit, key, _, _)| hit == mob && shape.same_hit(key))
                         && (bodies_overlap(*own, PLAYER_CAPSULE, *at, *body)
                             || self.mobs.hit_box(*mob).map_or_else(
                                 || swept.touches(*at, *body),
                                 |hit_box| swept.touches_box(&hit_box),
                             ))
                     {
-                        touched.push((*mob, &shape.damage_key, row));
+                        let volume = self.met_volume(*mob, *at, |volume| swept.gap_to(volume));
+                        touched.push((*mob, &shape.damage_key, row, volume));
                     }
                 }
             }
@@ -4392,13 +4298,13 @@ impl SimWorld {
             targets = places.len(),
             "player swing"
         );
-        let touched: Vec<(u64, String, String)> = touched
+        let touched: Vec<(u64, String, String, Option<MetVolume>)> = touched
             .into_iter()
-            .map(|(mob, key, row)| (mob, key.to_owned(), row.to_owned()))
+            .map(|(mob, key, row, volume)| (mob, key.to_owned(), row.to_owned(), volume))
             .collect();
         touched
             .into_iter()
-            .map(|(target, key, damage_id)| {
+            .map(|(target, key, damage_id, volume)| {
                 // A swing keeps no attack interval: the script runner started its attack at
                 // the time the lists allow, and an ability's action passed the ability engine's
                 // tests. The sword's light combo hits 367 ms apart (C1 hits at 333 ms, links to
@@ -4409,11 +4315,23 @@ impl SimWorld {
                     target,
                     &damage_id,
                     None,
-                    Pace::of(false),
+                    Pace::of(false).on(volume),
                     now_ms,
                 )
             })
             .collect()
+    }
+
+    /// The hit volume of mob `mob` standing at `at` that `gap` finds nearest
+    /// ([`nearest_volume`]); `None` for a mob without hit volumes.
+    pub(super) fn met_volume(
+        &self,
+        mob: u64,
+        at: Position,
+        gap: impl Fn(&PlacedVolume) -> f32,
+    ) -> Option<MetVolume> {
+        let (volumes, facing, scale) = self.mobs.hit_volumes(mob)?;
+        nearest_volume(&placed_volumes(volumes, at, facing, scale), gap)
     }
 
     /// Fires `shot` of `swing` from `position` along its aim ([`SimWorld::shot_aim`]) at
@@ -5473,6 +5391,8 @@ impl SimWorld {
                 let defender = self.player_by_number(intent.target);
                 let (amount, style, at) = self.mob_intent_hit(&intent, move_hit, defender)?;
                 if waits_since_ms.is_none() {
+                    // The row and its block stamina let a guard break be checked against the
+                    // damage table (live 2026-12-12: heavy hits took 40 to 58 stamina).
                     tracing::debug!(
                         mob = intent.mob,
                         target = intent.target,
@@ -5480,6 +5400,8 @@ impl SimWorld {
                         y = at.y,
                         z = at.z,
                         amount,
+                        attack = intent.strike.as_ref().map(|strike| strike.row.as_str()),
+                        block_stamina = style.block_stamina,
                         "mob attack"
                     );
                 }
@@ -6656,8 +6578,6 @@ mod tests {
             kind: Some(kind),
             attack,
             started_ms: now,
-            pressed_ms: now,
-            hand: None,
             not_before_ms: now,
             hits: Vec::new(),
             swept_ms: None,
@@ -8175,6 +8095,51 @@ mod tests {
         );
     }
 
+    /// A swing names the hit volume of the mob that it meets (retail: the 2071 hits on the damned
+    /// name their slice's volumes); a mob without volumes keeps the torso.
+    #[test]
+    fn a_swing_names_the_hit_volume_of_the_mob_it_meets() {
+        let dealt = |world: &mut SimWorld| {
+            world.take_messages();
+            assert!(matches!(
+                swing(world, 1, facing(FACING_WEST), AttackKind::Light, NOW).as_slice(),
+                [Ok(AttackOutcome::Hit { .. })]
+            ));
+            messages_to(&world.take_messages(), 1)
+                .into_iter()
+                .find_map(|message| match message {
+                    ServerMessage::DamageDealt(dealt) => Some(dealt),
+                    _ => None,
+                })
+                .expect("a 2071")
+        };
+        let mut plain = close_fight();
+        assert_eq!(dealt(&mut plain), light_hit_dealt(&plain), "the torso");
+        let shin = nw_content::creature_animations::HitVolume {
+            name: "Leg_L_Shin".to_owned(),
+            from_mm: [0, 0, 0],
+            to_mm: [0, 0, 2_000],
+            radius_mm: 1_000,
+            headshot: false,
+        };
+        let mut world = close_fight();
+        world.mobs.set_bodies(Arc::new(
+            crate::mobs::MobBodies::default().with_hit_volumes(
+                [],
+                [(
+                    nw_formats::objectstream::lowercase_crc32(
+                        crate::combat::test_support::TEST_MOB,
+                    ),
+                    Arc::from([shin]),
+                )],
+            ),
+        ));
+        assert_eq!(
+            dealt(&mut world).u32_d,
+            nw_formats::objectstream::lowercase_crc32("leg_l_shin")
+        );
+    }
+
     /// A world after a tick at `NOW` with the mob, at first 1 m west of player 1, lunged 4 m away
     /// behind it on the server, and where it stands now; the client still shows it in front.
     fn lunged_away() -> (SimWorld, Position) {
@@ -8285,8 +8250,6 @@ mod tests {
                 kind: Some(AttackKind::Light),
                 attack,
                 started_ms: NOW,
-                pressed_ms: NOW,
-                hand: None,
                 not_before_ms: NOW,
                 hits: Vec::new(),
                 swept_ms: None,
@@ -8369,8 +8332,6 @@ mod tests {
             kind: Some(AttackKind::Light),
             attack,
             started_ms: NOW,
-            pressed_ms: NOW,
-            hand: None,
             not_before_ms: NOW,
             hits: Vec::new(),
             swept_ms: None,
@@ -9129,12 +9090,6 @@ mod tests {
         world
     }
 
-    /// When a tap at [`NOW`] made while the server holds the blunderbuss lands: after its hit
-    /// time and the wait for a shot request.
-    fn lands_at() -> u64 {
-        NOW + light_hit_ms().max(SHOT_PAIR_MS)
-    }
-
     fn drawn(world: &SimWorld) -> Option<u32> {
         let entity = world.by_connection[&connection(1)];
         world.world.get::<Player>(entity)?.gear.as_ref()?.drawn()
@@ -9171,22 +9126,39 @@ mod tests {
         );
     }
 
+    /// Live 2026-12-12: a blunderbuss tap whose shot request came late (a held key, or a shot
+    /// refused as too fast) was taken as a swing of the back-bar sword, and the server's hand
+    /// took the sword while the client held the blunderbuss. The key of a spread-shot weapon
+    /// starts no attack: a late shot fires, no swing lands, and the hand keeps the blunderbuss
+    /// with nothing sent to the client.
     #[test]
-    fn a_melee_attack_with_no_shot_takes_the_melee_weapon_in_hand() {
-        let mut world = gun_and_blade_at(MOB_X + SWORD_REACH_M);
+    fn a_blunderbuss_tap_with_a_late_shot_keeps_the_blunderbuss_in_hand() {
+        /// Later than any shot request after its press (live: 0.2 to 0.5 s).
+        const LATE_SHOT_MS: u64 = 900;
+        let mut world = gun_and_blade_at(MOB_X + 2.0);
+        let entity = world.by_connection[&connection(1)];
+        let held = |world: &SimWorld| {
+            world
+                .held_weapon(entity)
+                .map(|(weapon, _)| weapon.spread_shot)
+        };
+        assert_eq!(held(&world), Some(true), "the blunderbuss in hand");
         world.attack_input(
             &connection(1),
             &message(1, &[Key::Press, Key::Release]),
             NOW,
         );
-        let early = world.player_swings_due(NOW + SHOT_PAIR_MS - 1);
-        assert!(early.is_empty(), "it waits for a shot request: {early:?}");
-        let landed = through(&mut world, lands_at(), NOW + window(AttackKind::Light)[1]);
         assert!(
-            matches!(landed.as_slice(), [Ok(AttackOutcome::Hit { target, .. })] if *target == mob()),
-            "{landed:?}"
+            world.player_swings_due(NOW + LATE_SHOT_MS).is_empty(),
+            "the key swings nothing"
         );
-        assert_eq!(drawn(&world), Some(slot::MAIN_HAND_OPTION_2));
+        let results = world.spreadshot(&connection(1), &shot(2), NOW + LATE_SHOT_MS);
+        assert!(
+            matches!(results.as_slice(), [Ok(AttackOutcome::Hit { .. })]),
+            "the late shot fires: {results:?}"
+        );
+        assert_eq!(held(&world), Some(true), "the hand keeps the blunderbuss");
+        assert_ne!(drawn(&world), Some(slot::MAIN_HAND_OPTION_2));
     }
 
     /// The attack key of a spread-shot weapon reads its melee option's stance
@@ -9209,7 +9181,7 @@ mod tests {
             NOW,
         );
         world.spreadshot(&connection(1), &shot(2), NOW + u64::from(INPUT_RECORD_MS));
-        assert!(world.player_swings_due(lands_at()).is_empty());
+        assert!(world.player_swings_due(NOW + LONG_AFTER_MS).is_empty());
         assert_ne!(drawn(&world), Some(slot::MAIN_HAND_OPTION_2));
     }
 
@@ -9222,12 +9194,14 @@ mod tests {
             NOW,
         );
         world.spreadshot(&connection(1), &shot(2), NOW + INPUT_RECORD_MS as u64);
-        assert!(world.player_swings_due(lands_at()).is_empty());
+        assert!(world.player_swings_due(NOW + LONG_AFTER_MS).is_empty());
         assert_ne!(drawn(&world), Some(slot::MAIN_HAND_OPTION_2));
     }
 
     #[test]
     fn a_shot_before_the_attack_input_is_the_shot_and_nothing_switches() {
+        /// The release comes in a later input than the shot (live 2026-09-18: 0.2 to 0.5 s).
+        const RELEASE_AFTER_MS: u64 = 300;
         let mut world = gun_and_blade_at(MOB_X + 2.0);
         let entity = world.by_connection[&connection(1)];
         let gear_change = |world: &mut SimWorld| {
@@ -9239,7 +9213,7 @@ mod tests {
         gear_change(&mut world);
         // The client sends the shot at the press; the release comes in a later input.
         world.spreadshot(&connection(1), &shot(2), NOW);
-        let released_ms = NOW + SHOT_PAIR_MS;
+        let released_ms = NOW + RELEASE_AFTER_MS;
         world.attack_input(
             &connection(1),
             &message(1, &[Key::Press, Key::Release]),
@@ -9247,13 +9221,12 @@ mod tests {
         );
         assert!(
             world
-                .player_swings_due(released_ms + light_hit_ms() + SHOT_PAIR_MS)
+                .player_swings_due(released_ms + LONG_AFTER_MS)
                 .is_empty()
         );
         assert_ne!(drawn(&world), Some(slot::MAIN_HAND_OPTION_2));
-        // The shot's ammo change goes out; then a swing with no shot follows the client's hand.
+        // The shot's ammo change goes out; a later press with no shot changes nothing.
         gear_change(&mut world);
-        // The keys count in records: the later press is that long after the first in records.
         world.attack_input(
             &connection(1),
             &message(
@@ -9262,11 +9235,11 @@ mod tests {
             ),
             released_ms + LONG_AFTER_MS,
         );
-        world.player_swings_due(released_ms + LONG_AFTER_MS + light_hit_ms() + SHOT_PAIR_MS);
-        assert_eq!(
+        world.player_swings_due(released_ms + 2 * LONG_AFTER_MS);
+        assert_ne!(
             drawn(&world),
             Some(slot::MAIN_HAND_OPTION_2),
-            "a swing with no shot"
+            "no swing takes the blade"
         );
         assert_eq!(
             gear_change(&mut world),
@@ -9298,23 +9271,29 @@ mod tests {
         );
     }
 
+    /// The hand follows the client's own weapon keys only: a shot request while the blade is in
+    /// the hand is refused and takes nothing in hand.
     #[test]
-    fn a_shot_takes_the_spread_shot_weapon_in_hand() {
+    fn a_shot_with_the_blade_in_hand_is_refused_and_the_blade_stays() {
         let mut world = gun_and_blade_at(MOB_X + 2.0);
-        world.attack_input(
-            &connection(1),
-            &message(1, &[Key::Press, Key::Release]),
-            NOW,
-        );
-        world.player_swings_due(lands_at());
+        let entity = world.by_connection[&connection(1)];
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            let gear = player.gear.as_mut().expect("gear");
+            assert!(gear.draw(1, NOW, 0), "the weapon key of option 2");
+        }
+        world.tick_hands(NOW + LONG_AFTER_MS, SERVER_TIME);
         assert_eq!(drawn(&world), Some(slot::MAIN_HAND_OPTION_2), "the blade");
-        let later = lands_at() + SHOT_GAP_MS;
-        let results = world.spreadshot(&connection(1), &shot(2), later);
+        let results = world.spreadshot(&connection(1), &shot(2), NOW + LONG_AFTER_MS);
         assert!(
-            matches!(results.as_slice(), [Ok(AttackOutcome::Hit { .. })]),
+            matches!(results.as_slice(), [Err(AttackRefusal::NotWeaponAttack)]),
             "{results:?}"
         );
-        assert_eq!(drawn(&world), Some(slot::MAIN_HAND_OPTION_1));
+        assert_eq!(
+            drawn(&world),
+            Some(slot::MAIN_HAND_OPTION_2),
+            "the blade stays"
+        );
     }
 
     /// [`fight_at`] `x` with player 1 holding a weapon of the stance `tags` (the kit sword with

@@ -3297,6 +3297,95 @@ mod tests {
             }
         }
 
+        /// Live 2026-12-12 19:44:23 UTC: a rider ran the horse forward and opened the inventory
+        /// for 0.43 s. Ours stood the horse in each record of the open screen, for the running
+        /// inventory's `AnimationDrivenMotion` entry on the upper-body clip's layer
+        /// ([`nw_sim_core::cage_runner::CageRunner::body_motion`]), while the client ran on, and
+        /// the client was pulled back after the close. The horse runs on at its pace through
+        /// the open screen, with keyboard and controller.
+        #[test]
+        fn a_rider_runs_on_at_its_pace_with_the_inventory_open() {
+            const RUN_RECORDS: usize = 60;
+            /// The screen is open 0.43 s (live: 13 records).
+            const OPEN_RECORDS: usize = 13;
+            /// How much slower than its pace the horse may step, as a share of it.
+            const PACE_SHARE: f32 = 0.1;
+            const INVENTORY_TURN: &str = "Inventory_UpperBody";
+            /// The inventory key's record, then the records of the open screen.
+            const KEY: [&str; 1] = ["toggleInventoryWindow"];
+            const OPEN: [&str; 2] = ["PlayerActionMapDisabled", "Player_LoadoutOpen"];
+            let table = nw_content::player_abilities::PlayerAbilities::load(
+                &nw_content::layout::repo_layout(),
+            )
+            .expect("abilities");
+            let numbers = |names: &[&str]| -> Vec<u32> {
+                names
+                    .iter()
+                    .map(|name| {
+                        table
+                            .input_number(name)
+                            .unwrap_or_else(|| panic!("no input {name}"))
+                    })
+                    .collect()
+            };
+            let feet = |rider: &Rider| {
+                rider
+                    .world
+                    .world
+                    .get::<Body>(rider.entity)
+                    .expect("body")
+                    .motion
+                    .position()
+            };
+            let ground_m = |from: nw_sim_core::Position, to: nw_sim_core::Position| {
+                (to.x - from.x).hypot(to.y - from.y)
+            };
+            for device in [InputDevice::Keys, InputDevice::Pad] {
+                let what = format!("{device:?}");
+                let ahead = match device {
+                    InputDevice::Keys => {
+                        ClientControls::new(device).with_keys(&[ClientKey::Forward])
+                    }
+                    InputDevice::Pad => ClientControls::new(device).with_stick([0.0, 1.0]),
+                };
+                let mut rider = Rider::new(device, None);
+                rider.rest(STAND_RECORDS);
+                rider.summon(&what);
+                rider.rest(RIDE_RECORDS);
+                for _ in 0..RUN_RECORDS {
+                    rider.record(ahead.clone());
+                }
+                let before = feet(&rider);
+                rider.record(ahead.clone());
+                let pace_m = ground_m(before, feet(&rider));
+                assert!(pace_m > 0.0, "{what}: the horse runs");
+                let mut steps = Vec::new();
+                for inputs in std::iter::once(&KEY[..]).chain([&OPEN[..]; OPEN_RECORDS]) {
+                    let from = feet(&rider);
+                    rider.record(ahead.clone().with_recorded(&numbers(inputs)));
+                    steps.push(ground_m(from, feet(&rider)));
+                }
+                let player = rider
+                    .world
+                    .world
+                    .get::<Player>(rider.entity)
+                    .expect("player");
+                assert!(
+                    rider
+                        .world
+                        .cage_runner
+                        .runs(player.slayer.cage_state(), INVENTORY_TURN),
+                    "{what}: the runner runs the inventory"
+                );
+                assert!(
+                    steps
+                        .iter()
+                        .all(|step| *step >= pace_m * (1.0 - PACE_SHARE)),
+                    "{what}: the horse runs on at its pace {pace_m}: {steps:?}"
+                );
+            }
+        }
+
         /// A rider a handoff brings in on the horse gets on as the sim's first tick runs its
         /// mounts, and plays the mount-up and the idle at rest.
         #[test]

@@ -1454,6 +1454,7 @@ impl SimWorld {
                     damage_id: enemy_row,
                     effects,
                     headshot: meets_head(&shot, (caster.from, aim), mob, &places),
+                    volume: self.line_volume(&shot, (caster.from, aim), mob, &places),
                 };
                 self.launch(
                     &caster.connection,
@@ -1468,6 +1469,7 @@ impl SimWorld {
                     damage_id: enemy_row,
                     effects,
                     headshot: false,
+                    volume: None,
                 };
                 self.launch_to_level(
                     &caster.connection,
@@ -4204,12 +4206,32 @@ mod tests {
             /// Sends one record of `frame_s` in which `keys` go down for a tap and `held` are
             /// down too; the keys that are down go on.
             fn step(&mut self, keys: &[ClientKey], held: &[ClientKey], frame_s: f32) -> Read {
+                self.step_with(keys, held, &[], frame_s)
+            }
+
+            /// Sends one record in which the keys that are down go on and the inputs `recorded`
+            /// are written besides them (an open screen's inputs).
+            #[cfg(feature = "local-data")]
+            fn read_with(&mut self, recorded: &[u32]) -> Read {
+                self.step_with(&[], &[], recorded, self.frame_s)
+            }
+
+            /// [`Driven::step`] with the inputs `recorded` written besides the keys.
+            fn step_with(
+                &mut self,
+                keys: &[ClientKey],
+                held: &[ClientKey],
+                recorded: &[u32],
+                frame_s: f32,
+            ) -> Read {
                 for key in keys {
                     self.press(*key, Some(1 + tap_holds(*key)));
                 }
                 let mut down: Vec<ClientKey> = self.down.iter().map(|(key, _)| *key).collect();
                 down.extend_from_slice(held);
-                let mut controls = ClientControls::new(self.device).with_keys(&down);
+                let mut controls = ClientControls::new(self.device)
+                    .with_keys(&down)
+                    .with_recorded(recorded);
                 if let Some(stick) = self.stick {
                     controls = controls.with_stick(stick);
                 }
@@ -6367,12 +6389,9 @@ mod tests {
                         .iter()
                         .chain(STANDING.iter())
                         .map(|name| {
-                            let at = table
-                                .inputs
-                                .iter()
-                                .position(|input| input == name)
-                                .unwrap_or_else(|| panic!("no input {name}"));
-                            u32::try_from(at).expect("input number")
+                            table
+                                .input_number(name)
+                                .unwrap_or_else(|| panic!("no input {name}"))
                         })
                         .collect()
                 };
@@ -6413,6 +6432,83 @@ mod tests {
                     );
                     driven.raw_step(&numbers(&SCREEN_OPEN), TICK_MS);
                     assert!(driven.runs(INVENTORY), "{device:?}: {:?}", driven.running());
+                }
+            }
+
+            /// Live 2026-12-12 19:44:43 UTC (records 49307 to 49324): a player ran forward and
+            /// opened the inventory for 0.46 s with the forward key held. Ours stood the body in
+            /// each record of the open screen, for the running inventory's
+            /// `AnimationDrivenMotion` entry on the upper-body clip's layer
+            /// ([`nw_sim_core::cage_runner::CageRunner::body_motion`]), while the client ran on
+            /// (local live 2026-12-10 15:26:29 UTC), and the client was pulled back after the
+            /// close. The body runs on at its pace through the open screen, with keyboard and
+            /// controller.
+            #[test]
+            fn an_open_inventory_keeps_a_running_body_at_its_pace_with_keyboard_and_controller() {
+                const INVENTORY_TURN: &str = "Inventory_UpperBody";
+                /// The inventory key's record, then the records of the open screen.
+                const KEY: [&str; 1] = ["toggleInventoryWindow"];
+                const OPEN: [&str; 2] = ["PlayerActionMapDisabled", "Player_LoadoutOpen"];
+                /// Past the run's start to its full pace.
+                const RUN_RECORDS: usize = 60;
+                /// The screen is open 0.46 s (live: 14 records).
+                const OPEN_RECORDS: usize = 14;
+                const FORWARD_STICK: [f32; 2] = [0.0, 1.0];
+                /// How much slower than its pace the body may step, as a share of it.
+                const PACE_SHARE: f32 = 0.1;
+                let table =
+                    PlayerAbilities::load(&nw_content::layout::repo_layout()).expect("abilities");
+                let numbers = |names: &[&str]| -> Vec<u32> {
+                    names
+                        .iter()
+                        .map(|name| {
+                            table
+                                .input_number(name)
+                                .unwrap_or_else(|| panic!("no input {name}"))
+                        })
+                        .collect()
+                };
+                let feet = |driven: &Driven| {
+                    driven
+                        .world
+                        .world
+                        .get::<Body>(driven.entity)
+                        .expect("body")
+                        .motion
+                        .position()
+                };
+                let ground_m = |from: Position, to: Position| (to.x - from.x).hypot(to.y - from.y);
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
+                    driven.device = device;
+                    match device {
+                        InputDevice::Keys => driven.hold(ClientKey::Forward),
+                        _ => driven.tilt(FORWARD_STICK),
+                    }
+                    for _ in 0..RUN_RECORDS {
+                        driven.read(&[]);
+                    }
+                    let before = feet(&driven);
+                    driven.read(&[]);
+                    let pace_m = ground_m(before, feet(&driven));
+                    assert!(pace_m > 0.0, "{device:?}: it runs");
+                    let mut steps = Vec::new();
+                    for inputs in std::iter::once(&KEY[..]).chain([&OPEN[..]; OPEN_RECORDS]) {
+                        let from = feet(&driven);
+                        driven.read_with(&numbers(inputs));
+                        steps.push(ground_m(from, feet(&driven)));
+                    }
+                    assert!(
+                        driven.runs(INVENTORY_TURN),
+                        "{device:?}: {:?}",
+                        driven.running()
+                    );
+                    assert!(
+                        steps
+                            .iter()
+                            .all(|step| *step >= pace_m * (1.0 - PACE_SHARE)),
+                        "{device:?}: it runs on at its pace {pace_m}: {steps:?}"
+                    );
                 }
             }
 

@@ -1378,9 +1378,15 @@ impl SimWorld {
             .and_then(|mob| self.mobs.vitals_of(mob))
             .and_then(|vitals| content.mob_loot.of(vitals))
             .map_or(&[][..], |drop| drop.tags.as_slice());
+        // The gatherer's territories add their loot tags, as at a kill (Inferred: the tables of
+        // the cursed doubloon chests, `DoubloonChestPvPSmall`, `_Medium` and `_Large`, are AND
+        // tables of condition `CutlassKeys`, which only the `LootTags` of territory 10 names
+        // (game data of build 25810808): without the tag no gather of them rolls an item).
+        let mut tags = mob_tags.to_vec();
+        tags.extend(self.territory_loot_tags(gather.number));
         let bonuses = self.loot_bonuses(
             gather.number,
-            mob_tags,
+            &tags,
             gather.gatherable.tradeskill.as_deref(),
         );
         let reached = self.reached_loot_limits(gather.number);
@@ -4138,6 +4144,135 @@ pub(crate) mod tests {
         assert_eq!(world.open_gathers.len(), 1, "the flagged player gathers it");
     }
 
+    /// A cursed doubloon chest of the free-for-all zone (`10ws_DoubloonChestPvP_Small`, a start
+    /// object of its spawn group) is gathered only with the free-for-all flag; its gather rolls
+    /// its table, an AND table of condition `CutlassKeys` (build 25810808
+    /// `DoubloonChestPvPSmall`), which the `LootTags` of the gatherer's territory 10 meet; the
+    /// chest goes in the tick after its gather.
+    #[test]
+    fn a_cursed_chest_asks_for_the_flag_and_rolls_its_territory_table() {
+        use crate::world::encounter_roots::EncounterObjects;
+        use crate::world::encounter_roots::tests::{SMALL_CURSED_CHEST, cursed_chest_table};
+        use nw_content::loot::{LootRow, LootSource, LootTables};
+        const CHEST: &str = "10ws_DoubloonChestPvP_Small";
+        const TABLE: &str = "DoubloonChestPvPSmall";
+        const CONDITION: &str = "CutlassKeys";
+        /// Cutlass Keys, whose `LootTags` are `CutlassKeys`.
+        const CUTLASS_KEYS: u16 = 10;
+        /// A free-for-all area (the retail client's 2297 named 0x23f5).
+        const FFA_AREA: u16 = 0x23f5;
+        const MAX_ROLL: i64 = 100_000;
+        let bundle = nw_content::bundle::ContentBundle::load(&nw_content::layout::repo_layout())
+            .expect("bundle");
+        let (mut world, entity) = admitted();
+        {
+            let content = Arc::make_mut(&mut world.content);
+            content.gatherables = Gatherables::build([Gatherable {
+                loot_container: true,
+                loot_table: Some(TABLE.to_owned()),
+                ..gatherable(CHEST, true)
+            }]);
+            content.gather_rules = GatherRules::build([(
+                CHEST.to_owned(),
+                GatherRule {
+                    ffa_flag_required: true,
+                    ..GatherRule::default()
+                },
+            )]);
+            content.ffa_areas = [FFA_AREA].into_iter().collect();
+            content.fishing = nw_content::fishing::FishingRules::from_tables(&bundle.tables);
+            content.loot = LootTables::build(LootSource {
+                rows: vec![
+                    LootRow {
+                        id: TABLE.to_owned(),
+                        and_or: Some("AND".to_owned()),
+                        conditions: Some(CONDITION.to_owned()),
+                        cells: [(1, KEY.to_owned())].into(),
+                        ..LootRow::default()
+                    },
+                    LootRow {
+                        id: format!("{TABLE}_Qty"),
+                        cells: [(1, "1".to_owned())].into(),
+                        ..LootRow::default()
+                    },
+                    LootRow {
+                        id: format!("{TABLE}_Probs"),
+                        max_roll: Some(MAX_ROLL),
+                        cells: [(1, "0".to_owned())].into(),
+                        ..LootRow::default()
+                    },
+                ],
+                bucket_items: Vec::new(),
+            });
+        }
+        let at = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        let (slice, table) = cursed_chest_table(SMALL_CURSED_CHEST);
+        world.encounter_objects = EncounterObjects::build(&table);
+        let gather = |world: &mut SimWorld, interaction: u64, now_ms: u64| {
+            let chest = world
+                .encounter_objects
+                .spawn(slice, [at.x, at.y, at.z], 0.0)
+                .expect("chest");
+            let (target, target_entity) = world.encounter_objects.card_id_of(chest).expect("id");
+            let ask = InteractionRequest {
+                target,
+                target_entity,
+                interaction,
+                kind: nw_messages::client_input::GATHER_KIND,
+                gatherable: Some(lowercase_crc32(CHEST)),
+            };
+            world.gather_open_world(entity, NUMBER, ask, &[], now_ms);
+            let end_ms = world.open_gathers.first().map(|open| open.end_ms);
+            if let Some(end_ms) = end_ms {
+                world.gathers_due(end_ms);
+                assert!(world.encounter_objects.stands(chest), "sent before it goes");
+                world.gathers_due(end_ms + GATHER_TICK_MS);
+                assert!(!world.encounter_objects.stands(chest), "gone the next tick");
+            }
+            end_ms
+        };
+        let keys = |world: &SimWorld| -> u32 {
+            world
+                .world
+                .get::<Player>(entity)
+                .and_then(|player| player.gear.as_ref())
+                .map(gear::Gear::carried)
+                .unwrap_or_default()
+                .iter()
+                .filter(|item| item.item_id == KEY)
+                .map(|item| item.quantity)
+                .sum()
+        };
+        let before = keys(&world);
+        assert_eq!(gather(&mut world, 1, NOW), None, "no free-for-all flag");
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .territories = vec![FFA_AREA];
+        world.tick_pvp_flags(NOW);
+        let flagged_ms = NOW + crate::world::faction::FFA_ON_DELAY_MS;
+        world.tick_pvp_flags(flagged_ms);
+        let ended_ms = gather(&mut world, 2, flagged_ms).expect("the flagged player gathers it");
+        assert_eq!(keys(&world), before, "no territory tag, no item");
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .territories = vec![CUTLASS_KEYS, FFA_AREA];
+        gather(&mut world, 3, ended_ms + GATHER_TICK_MS).expect("gathered");
+        assert_eq!(
+            keys(&world),
+            before + 1,
+            "the territory's tag meets the condition"
+        );
+    }
+
     /// Bug, live 2026-11-27 (`12A_MSQ_15_DefeatNavigator`): the altar's task was done, the
     /// navigator's drop was not there, and the altar stayed closed to the player.
     #[test]
@@ -5582,5 +5717,47 @@ mod retail_tests {
             !gathered.is_empty(),
             "the gather's content level gives the crate's items"
         );
+    }
+
+    /// The cursed doubloon chests of the free-for-all zone roll their `FinalLootTable`, whose
+    /// doubloons come only with the `CutlassKeys` tag of territory 10.
+    #[test]
+    fn the_retail_cursed_chests_give_doubloons_only_with_the_cutlass_keys_tag() {
+        const CHESTS: [(&str, &str); 3] = [
+            ("10ws_DoubloonChestPvP_Small", "DoubloonChestPvPSmall"),
+            ("10ws_DoubloonChestPvP_Medium", "DoubloonChestPvPMedium"),
+            ("10ws_DoubloonChestPvP_Large", "DoubloonChestPvPLarge"),
+        ];
+        const DOUBLOON: &str = "CK_PVPResource_DoubloonToken";
+        const CUTLASS_KEYS_TAG: &str = "CutlassKeys";
+        /// A gather's roll at [`LOOT_LEVEL`] that holds `tags`.
+        fn context(tags: &[String]) -> LootContext<'_> {
+            gather_levels(LootContext {
+                enemy: None,
+                content: None,
+                player: Some(LOOT_LEVEL),
+                poi: None,
+                tags,
+                reached_limits: &[],
+            })
+        }
+        let bundle = ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let loot = LootTables::from_tables(&bundle.tables);
+        let gatherables = nw_content::gathering::Gatherables::from_tables(&bundle.tables);
+        let tags = [CUTLASS_KEYS_TAG.to_owned()];
+        for (chest, table) in CHESTS {
+            let row = gatherables.get(lowercase_crc32(chest)).expect("chest row");
+            assert_eq!(row.loot_table.as_deref(), Some(table), "{chest}");
+            let mut middle = |below: u32| below / 2;
+            assert!(
+                loot.roll(table, context(&[]), &mut middle).items.is_empty(),
+                "{chest}: no tag, nothing"
+            );
+            let items = loot.roll(table, context(&tags), &mut middle).items;
+            assert!(
+                items.iter().any(|(item, _)| item == DOUBLOON),
+                "{chest}: {items:?}"
+            );
+        }
     }
 }

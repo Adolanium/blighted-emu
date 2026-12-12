@@ -30,6 +30,10 @@
 //! staged encounter slices (`enc_worldevent_09fl_darkness_hunt_*`), not scenes, and their
 //! locations lie 50 to 370 m from the capital.
 //!
+//! Observed (data, build 25810808, live 2026-12-12): the level also lists the mobs of every scene
+//! of a master at the master spawner's own place ([`RandomEncounter::listed`]): 44 mobs of two
+//! masters stood piled there. The sims hold those spawns back with the choices' own.
+//!
 //! Inferred: one choice stands per master (its live count of 1), and its mobs come back by their
 //! own spawners' times. Unknown: what ends a scene so that the master spawns another.
 //!
@@ -80,6 +84,10 @@ pub struct RandomEncounter {
     pub capital: Position,
     /// Its choices.
     pub choices: Vec<EncounterChoice>,
+    /// The mobs of all its scenes at its spawner's own place: where the level lists them
+    /// ([`EncounterSpawns::of`] holds those spawns back).
+    #[serde(default)]
+    pub listed: Vec<SceneMob>,
 }
 
 /// A spawner of the level that holds its spawns back as the level loads, with the mobs it may
@@ -345,6 +353,9 @@ impl EncounterSpawns {
                     unmatched += 1;
                 }
             }
+            for mob in &encounter.listed {
+                master.held.extend(index.on_place(vitals, mob));
+            }
             if !master.choices.is_empty() {
                 masters.push(master);
             }
@@ -421,6 +432,7 @@ mod tests {
                         mobs: vec![mob(SHAMAN, FIRST)],
                     },
                 ],
+                listed: Vec::new(),
             }],
             held: vec![HeldSpawner {
                 capital: SECOND,
@@ -481,6 +493,36 @@ mod tests {
             vec![1, 3],
             "the picked choice keeps one spawn per mob"
         );
+    }
+
+    /// The level's spawns of a master's scenes at the spawner's own place are held back with
+    /// the choices' own: they go whichever choice is picked (live 2026-12-12: 44 mobs piled on
+    /// two masters' place).
+    #[test]
+    fn the_spawns_the_level_lists_at_the_masters_own_place_go_whichever_choice_stands() {
+        const OWN_PLACE: Position = [50.0, 60.0, 30.75];
+        let mut table = table();
+        table.encounters[0].listed = vec![mob(SOLDIER, OWN_PLACE), mob(SHAMAN, OWN_PLACE)];
+        let vitals = vec![
+            spawn(SOLDIER, FIRST),
+            spawn(SOLDIER, SECOND),
+            spawn(SHAMAN, FIRST),
+            spawn(SOLDIER, OWN_PLACE),
+            spawn(SHAMAN, OWN_PLACE),
+        ];
+
+        let (masters, _) = EncounterSpawns::of(&table, LEVEL, &vitals);
+
+        let [master] = masters.as_slice() else {
+            panic!("one master: {masters:?}");
+        };
+        for picked in &master.choices {
+            let dropped: HashSet<usize> = master.dropped_with(picked).collect();
+            assert!(
+                dropped.contains(&3) && dropped.contains(&4),
+                "the listed spawns go: {dropped:?}"
+            );
+        }
     }
 
     #[test]

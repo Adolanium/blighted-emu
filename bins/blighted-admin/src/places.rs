@@ -15,6 +15,11 @@
 //!   form of one door).
 //! - The region is the territory (`IsTerritory`) of the point; an entrance has no territory list
 //!   and takes the region of the nearest landmark that has one.
+//! - A settlement or an outpost with a retail town point
+//!   ([`sim::retail_home_points::TOWN_POINTS`]) stands at that point: where a fast travel there
+//!   arrives. Every other place stands at its level point; the sim's teleport lands the body on
+//!   the nearest dry floor with room for it ([`nw_sim_core::landing_place`]). Live 2026-12-12:
+//!   landmark points put the body in the sea, inside a tree and in a creek bed.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -26,6 +31,7 @@ use nw_world::WorldFile;
 use nw_world::dungeon_areas::DungeonAreas;
 use nw_world::records::{Capital, Landmark};
 use serde::Serialize;
+use sim::retail_home_points::TOWN_POINTS;
 
 /// The route of the places.
 pub const PLACES_ROUTE: &str = "/api/world/places";
@@ -280,7 +286,14 @@ fn landmark_place(landmark: &Landmark, territories: &Territories) -> Option<Plac
     } else {
         territories.name(ids)?.to_owned()
     };
-    let [x, y, z] = landmark.position;
+    let town_point = matches!(kind, PlaceKind::Settlement | PlaceKind::Outpost)
+        .then(|| {
+            TOWN_POINTS
+                .iter()
+                .find(|town| ids.contains(&town.territory))
+        })
+        .flatten();
+    let [x, y, z] = town_point.map_or(landmark.position, |town| town.position);
     Some(Place {
         kind,
         name,
@@ -421,8 +434,49 @@ mod tests {
         );
         assert_eq!(
             [places[1].x, places[1].y, places[1].z],
-            [7348.0, 3740.0, 104.0]
+            [7_359.36, 3_792.735, 117.079_765],
+            "a town stands at its retail town point, not at its landmark under the terrain"
         );
+        assert_eq!(
+            [places[2].x, places[2].y, places[2].z],
+            [3_878.831_3, 6_982.706_5, 157.289_55],
+            "an outpost at its town point"
+        );
+        assert_eq!(
+            [places[4].x, places[4].y, places[4].z],
+            [3991.0, 5604.0, 119.0],
+            "a shrine at its landmark"
+        );
+    }
+
+    /// Every place of the installed open world has a landing for the sim's teleport: a dry
+    /// floor with room for a standing body within the search (live 2026-12-12: the sea, a tree
+    /// and a creek bed).
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn every_place_of_the_open_world_has_a_dry_free_landing() {
+        use nw_content::layout::OPEN_WORLD_LEVEL;
+        let layout = nw_content::layout::repo_layout();
+        let bundle = ContentBundle::load(&layout).expect("the bundle");
+        let world = WorldFile::load(&layout, OPEN_WORLD_LEVEL).expect("the world file");
+        let (ground, sea_level_m) =
+            nw_sim_core::level_ground::player_level_ground(&layout, OPEN_WORLD_LEVEL)
+                .expect("the open world ground");
+        let places = places_of_bundle(&world, &bundle);
+        assert!(!places.is_empty());
+        let without: Vec<(&str, PlaceKind, [f32; 3])> = places
+            .iter()
+            .filter(|place| {
+                let asked = nw_sim_core::Position {
+                    x: place.x,
+                    y: place.y,
+                    z: place.z,
+                };
+                nw_sim_core::landing_place(&ground, asked, sea_level_m).is_none()
+            })
+            .map(|place| (place.name.as_str(), place.kind, [place.x, place.y, place.z]))
+            .collect();
+        assert!(without.is_empty(), "no landing: {without:?}");
     }
 
     #[test]

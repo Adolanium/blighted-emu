@@ -374,6 +374,10 @@ impl<G: Ground> Ground for WalkMapGround<G> {
         self.ground.water_flags(x, y)
     }
 
+    fn inside_solid(&self, at: Position) -> bool {
+        self.ground.inside_solid(at)
+    }
+
     fn no_stand(&self, feet: Position) -> bool {
         self.no_stand_sized(feet, self.body.radius_m)
     }
@@ -438,6 +442,10 @@ impl Ground for OffMap<'_> {
         self.0.water_flags(x, y)
     }
 
+    fn inside_solid(&self, at: Position) -> bool {
+        self.0.inside_solid(at)
+    }
+
     fn no_stand(&self, feet: Position) -> bool {
         self.0.no_stand(feet) && !self.0.closed_by_walk_map(feet)
     }
@@ -493,6 +501,10 @@ impl<G: Ground + ?Sized> Ground for SizedGround<'_, G> {
 
     fn water_flags(&self, x: f32, y: f32) -> Option<u32> {
         self.ground.water_flags(x, y)
+    }
+
+    fn inside_solid(&self, at: Position) -> bool {
+        self.ground.inside_solid(at)
     }
 
     fn no_stand(&self, feet: Position) -> bool {

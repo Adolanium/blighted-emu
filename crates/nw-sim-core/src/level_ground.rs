@@ -252,6 +252,12 @@ impl<T: Ground> Ground for LevelGround<T> {
         )
     }
 
+    /// Inside a closed body of the level collision ([`CollisionIndex::contains`]) or a solid
+    /// of the terrain's ground.
+    fn inside_solid(&self, at: Position) -> bool {
+        self.collision.contains([at.x, at.y, at.z]) || self.terrain.inside_solid(at)
+    }
+
     /// A mob's ground only ([`Self::with_marks`]): the knee (a step above the feet) inside a
     /// solid, a mark under the feet, or the feet deeper under the water map's surface than a
     /// swimming body's.
