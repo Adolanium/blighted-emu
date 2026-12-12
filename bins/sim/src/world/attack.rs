@@ -96,8 +96,17 @@ const SWIM_HEIGHT_M: f32 = 1.6;
 /// offered, and it comes back at the known point nearest its death.
 const RESPAWN_REACH_M: f32 = 2_000.0;
 
-/// The armor slots whose items rate a player's armor (`ArmorItemDefinitions`).
-const ARMOR_SLOTS: [u32; 5] = [slot::HEAD, slot::CHEST, slot::HANDS, slot::LEGS, slot::FEET];
+/// The slots whose items rate a player's armor (`ArmorItemDefinitions`, and the shield's
+/// armor columns of `WeaponItemDefinitions`): the shield in the off hand rates in the hand
+/// and on the back alike (Inferred: no column turns its armor off when it is sheathed).
+const ARMOR_SLOTS: [u32; 6] = [
+    slot::HEAD,
+    slot::CHEST,
+    slot::HANDS,
+    slot::LEGS,
+    slot::FEET,
+    slot::OFF_HAND_OPTION_1,
+];
 
 /// The armor rating of a mob of level row `level` against a hit of `category`.
 fn mob_armor(level: &LevelRow, category: DamageCategory) -> f64 {
@@ -11603,6 +11612,66 @@ mod tests {
         assert_eq!(
             world.worn_armor_share(1, mob(), DamageCategory::Physical),
             0.0
+        );
+    }
+
+    /// A shield worn in the off-hand slot rates with the armor, sheathed on the back as in the
+    /// hand (`WeaponItemDefinitions` `1hShieldAT2`: 0.25 of a set, set scales 0.055).
+    #[test]
+    fn a_worn_shield_rates_with_the_armor_on_the_back() {
+        const SHIELD: &str = "1hShieldAT2";
+        const SHIELD_SHARE: f64 = 0.25;
+        const SHIELD_SCALE: f64 = 0.055;
+        let mut source = crate::combat::test_support::test_source();
+        source.levels[0].1.gear_score = MOB_GEAR_SCORE;
+        source
+            .item_stats
+            .push((SHIELD.to_owned(), SHIELD.to_owned()));
+        source.armors.push((
+            SHIELD.to_owned(),
+            nw_content::combat::ArmorRow {
+                rating_share: SHIELD_SHARE,
+                physical_scale: SHIELD_SCALE,
+                elemental_scale: SHIELD_SCALE,
+            },
+        ));
+        let mut world = fight();
+        replace_combat(
+            &mut world,
+            committed().combat_settings(
+                Arc::new(test_data_of(source)),
+                Arc::from([]),
+                crate::combat::tests::test_mob_ai(),
+            ),
+        );
+        let kits = gear::tests::kits_with(&[(SHIELD, "Weapon+EquippableOffHand+Shield")]);
+        let mut gear = Gear::starter(&kits, gear::tests::CHARACTER, Some(gear::tests::BACKSTORY))
+            .expect("kit");
+        assert!(gear.add(kits.item(SHIELD).expect("shield"), 1, ItemReason::GmGive));
+        gear.equip(
+            gear.bag_slot_of(SHIELD).expect("in the bag"),
+            slot::OFF_HAND_OPTION_1,
+            1,
+            gear::instance_id(gear::tests::CHARACTER, SHIELD),
+            gear::tests::none_disabled,
+        )
+        .expect("worn");
+        assert_eq!(gear.hands().off_hand, None, "on the back");
+        let gear_score = gear
+            .visible_items()
+            .iter()
+            .find(|item| item.slot == slot::OFF_HAND_OPTION_1)
+            .and_then(|item| item.item)
+            .expect("the shield")
+            .gear_score;
+        let entity = world.by_connection[&connection(1)];
+        world.world.get_mut::<Player>(entity).expect("player").gear = Some(gear);
+        let armor = SHIELD_SHARE * SHIELD_SCALE * armor_rating(gear_score);
+        let share = world.worn_armor_share(1, mob(), DamageCategory::Physical);
+        assert!(share > 0.0, "the shield rates");
+        assert!(
+            (share - armor_share(armor, MOB_GEAR_SCORE)).abs() < 1e-9,
+            "{share}"
         );
     }
 

@@ -2102,6 +2102,10 @@
             {
               "check": "A swap from a weapon with no off hand (a staff) straight to a sword or flail with a shield draws and blocks with the shield rows (2026-12-11, tests with keyboard and controller, standing and moving). Before, the server kept the staff's no-off-hand tag, played the plain block and took the client's block over.",
               "proof": "tests"
+            },
+            {
+              "check": "a worn shield rates with the armor",
+              "proof": "tests"
             }
           ]
         },
@@ -6356,6 +6360,7 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "Shield armor counts",
     "Heal shots stop at walls",
     "Duel countdown blocks hits",
     "Group kick vote",
@@ -6702,5 +6707,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-12",
-  "lastCommit": "a4cf734b"
+  "lastCommit": "b472c417"
 }
