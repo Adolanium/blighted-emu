@@ -34,7 +34,7 @@ use thiserror::Error;
 
 use crate::camera::camera_of;
 use crate::recipe::{Recipe, RecipeError, RecipeStatus, Step};
-use crate::sends::{Prepared, PreparedSends, SendError};
+use crate::sends::{Known, Prepared, PreparedSends, SendError};
 use crate::world::{Answer, World, WorldError};
 
 /// The input rate while the server throttles the input, records a second (Observed: the input
@@ -197,16 +197,19 @@ impl Body {
 
     /// Queues the frames and messages of the built recipe `recipe`: each run at its retail
     /// length, a run marked `stretch` at `stretch_frames` when given; each message after its
-    /// frame. The view stays the steady one.
+    /// frame, with the bot's values of `known` in a field that names the other player. The view
+    /// stays the steady one.
     ///
     /// # Errors
     ///
     /// Returns [`BodyError::Play`] for an unknown recipe, one played on another device, or one
-    /// whose message was not prepared, and [`BodyError::Recipe`] for a name that does not read.
+    /// whose message was not prepared or names a player the bot does not know, and
+    /// [`BodyError::Recipe`] for a name that does not read.
     pub fn play(
         &mut self,
         recipe: &Recipe,
         sends: &PreparedSends,
+        known: &Known,
         stretch_frames: Option<u32>,
     ) -> Result<(), BodyError> {
         let refuse = |reason: &str| BodyError::Play {
@@ -254,7 +257,9 @@ impl Body {
         for (type_index, record, after_frame) in recipe.sends() {
             let prepared = sends
                 .get(recipe, record, type_index)
-                .ok_or_else(|| refuse("a message of the recipe was not prepared"))?;
+                .ok_or_else(|| refuse("a message of the recipe was not prepared"))?
+                .filled(known)
+                .ok_or_else(|| refuse("a message names a player the bot does not know"))?;
             let index = usize::try_from(after_frame).unwrap_or(usize::MAX);
             let place = retail_to_queued
                 .get(index)
@@ -264,7 +269,7 @@ impl Body {
                 .len()
                 .checked_sub(1)
                 .ok_or_else(|| refuse("the recipe plays no frame"))?;
-            queued[place.min(last)].sends.push(prepared.clone());
+            queued[place.min(last)].sends.push(prepared);
         }
         self.queue.extend(queued);
         Ok(())

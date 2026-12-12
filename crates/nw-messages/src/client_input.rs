@@ -230,6 +230,14 @@ impl InputSlots {
         }
     }
 
+    /// Turns off input number `number` ([`InputRecord::input_on`]).
+    pub(crate) fn clear_input(&mut self, number: u32) {
+        let value = (number / INPUT_BITS_PER_VALUE) as usize;
+        if let Some(slot) = self.values.get_mut(value) {
+            *slot &= !(1 << (number % INPUT_BITS_PER_VALUE));
+        }
+    }
+
     /// Puts the left stick at `axes` (right, forward; -1 to 1) in the scaled bytes, by the
     /// client's own scaling ([`STICK_SCALE`]); the cast saturates at 0 and 255.
     pub(crate) fn set_left_stick(&mut self, axes: [f32; 2]) {

@@ -1,0 +1,48 @@
+name = "duel_accept"
+action = "duel"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/duel_capture-8f35edc15559b650/duel_capture/dtls/ledger.bin"
+connection = "2025701058384:0"
+from_ms = 1781395934423
+to_ms = 1781395934724
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "action slots: the key sets of nw-messages client_keys, each checked frame by frame against this stretch by the recipe gate (Observed)",
+    "messages: nw-messages reads each body and writes the same bytes back, or the rewrite sends the type as recorded (checked by the gate)",
+    "the other player: the bot puts its partner's character id or its own invite in the field that names one (client-bot sends Need)",
+]
+note = "the second bot of a pair: the answer (3406, accept) once its own generic invite state names the challenge; recorded inputs: 594 notificationAccept"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3406
+record = 9310
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [594]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

@@ -1,4 +1,76 @@
 name = "respawn"
 action = "respawn"
-status = "unknown"
-unknown = "no retail stretch of a death and a respawn was found with the key reader (Unknown: the respawn message and its frames)"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/joining_defending_war_2-d82a16c2c40f3e01/joining_defending_war_2/dtls/ledger.bin"
+connection = "2750536711824:0"
+from_ms = 1781982622269
+to_ms = 1781982622703
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "action slots: the key sets of nw-messages client_keys, each checked frame by frame against this stretch by the recipe gate (Observed)",
+    "messages: nw-messages reads each body and writes the same bytes back, or the rewrite sends the type as recorded (checked by the gate)",
+]
+note = "the respawn request (1938) at the death screen; recorded inputs: 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled; left-out inputs: 475 Stop_Crafting, 497 Stop_Committed_Interaction, 506 Test_AlwaysTrue, 569 Stop_Gathering"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171, 344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 1094
+record = 57074
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 2709
+record = 57074
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+left_out = [475, 497, 506, 569]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 57078
+after_frame = 4
+
+[[steps]]
+kind = "send"
+type_index = 1938
+record = 57078
+after_frame = 4
+
+[[steps]]
+kind = "frames"
+frames = 9
+keys = []
+activity = "idle"
+interaction = false
+left_out = [475, 497, 506, 569]
+stretch = false

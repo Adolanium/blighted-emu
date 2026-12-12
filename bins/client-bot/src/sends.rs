@@ -3,16 +3,36 @@
 //! messages): each is the retail message of the recipe's proof, sent with the bot's own entity
 //! and target (R1 of `nw_rep_client::rewrite`) and nothing else changed. A message is sent only
 //! when every field of it is known: its type is one the rewrite sends as recorded
-//! (`rewrite::RECORDED_TYPES`), or `nw-messages` reads its body and writes the same bytes back
-//! ([`FieldsKnown::Decoded`]). A send of another type keeps its recipe unknown.
+//! (`rewrite::RECORDED_TYPES`), or a reader of `nw-messages` (the facet, option, invite and
+//! social calls, the travel, war sign-up, mount and matchmaking calls, the respawn request) reads its body and
+//! writes the same bytes back ([`FieldsKnown::Decoded`]). A send of another type keeps its recipe unknown.
+//!
+//! A message that names the other player ([`Need`]) goes out only once the bot knows that one:
+//! a duel challenge (3404) and a group invite (3492) name the partner bot's character id, a
+//! group accept (3495) names the invite id of the own groups state, and a duel answer (3406)
+//! follows an invite in the own generic invite state. The field takes the bot's value; every
+//! other field stays the retail one.
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use nw_capture::{ConnectionId, connection_messages};
-use nw_messages::{ClientFacetMsg, ClientOptionMsg};
+use nw_messages::game_mode::GameModeClientMsg;
+use nw_messages::generic_invite::{
+    InviteCall, REPLY_TO_INVITE_TYPE_INDEX as DUEL_REPLY_TYPE_INDEX, SEND_NEW_INVITE_TYPE_INDEX,
+};
+use nw_messages::mount::MountClientMsg;
+use nw_messages::social::SocialCall;
+use nw_messages::social::groups::{
+    GROUP_INVITE_TYPE_INDEX, GroupCall, REPLY_TO_INVITE_TYPE_INDEX as GROUP_REPLY_TYPE_INDEX,
+};
+use nw_messages::travel::TravelClientMsg;
+use nw_messages::war_signup::WarSignupClientMsg;
+use nw_messages::{BodyCodec, ClientFacetMsg, ClientOptionMsg, RAW_ID_LEN, RequestRespawnMsg};
 use nw_rep_client::rep::{RepClient, RepError};
-use nw_rep_client::rewrite::{Identity, MessageClass, class_of, own_entity, rewrite_own_entity};
+use nw_rep_client::rewrite::{
+    Identity, MessageClass, class_of, client_message, own_entity, rewrite_own_entity,
+};
 use thiserror::Error;
 
 use crate::recipe::{Recipe, RecipeStatus};
@@ -41,14 +61,129 @@ pub struct Prepared {
     pub retail_entity: u64,
     /// How its fields are known.
     pub known: FieldsKnown,
+    /// What it needs from the bot's world before it goes out.
+    pub need: Option<Need>,
+    /// The bot's value of the field that names the other player, once [`Prepared::filled`] set
+    /// it.
+    pub fill: Option<Fill>,
+}
+
+/// What a message needs from the bot's world before it goes out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Need {
+    /// A duel challenge (3404) or a group invite (3492): the partner bot's character id.
+    PartnerCharacter,
+    /// A group accept (3495): the invite id of the own groups state.
+    GroupInvite,
+    /// A duel answer (3406): an invite in the own generic invite state (no field names it).
+    GenericInvite,
+}
+
+impl Need {
+    /// The need of a message of type `type_index`; `None` for a message that names no other
+    /// player.
+    pub const fn of(type_index: u64) -> Option<Self> {
+        match type_index {
+            SEND_NEW_INVITE_TYPE_INDEX | GROUP_INVITE_TYPE_INDEX => Some(Self::PartnerCharacter),
+            GROUP_REPLY_TYPE_INDEX => Some(Self::GroupInvite),
+            DUEL_REPLY_TYPE_INDEX => Some(Self::GenericInvite),
+            _ => None,
+        }
+    }
+}
+
+/// What the bot knows of the other player, for the [`Need`]s of its messages.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Known {
+    /// The partner bot's character id as UUID text, once the partner logged in.
+    pub partner_character: Option<String>,
+    /// The first invite id of the own groups state.
+    pub group_invite: Option<[u8; RAW_ID_LEN]>,
+    /// Whether the own generic invite state names an invite.
+    pub generic_invite: bool,
+}
+
+/// The bot's value of a field that names the other player.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fill {
+    /// The invitee: the partner's character id as UUID text.
+    Character(String),
+    /// The invite the accept answers.
+    GroupInvite([u8; RAW_ID_LEN]),
+}
+
+impl Fill {
+    /// The body `body` of message `type_index` with this value in its field.
+    fn apply(&self, type_index: u64, body: &[u8]) -> Result<Vec<u8>, SendError> {
+        let refused = || SendError::Fill { type_index };
+        let failed = |error: nw_messages::MessageError| SendError::Rewrite(error.to_string());
+        if let Some(call) = InviteCall::decode(type_index, body) {
+            let (
+                Self::Character(character),
+                InviteCall::Send {
+                    header,
+                    activity,
+                    forward,
+                    ..
+                },
+            ) = (self, call.map_err(failed)?)
+            else {
+                return Err(refused());
+            };
+            let filled = InviteCall::Send {
+                header,
+                activity,
+                forward,
+                target: character.clone().into_bytes(),
+            };
+            return filled.encode().map_err(failed);
+        }
+        let (header, call) = SocialCall::decode(type_index, body)
+            .ok_or_else(refused)?
+            .map_err(failed)?;
+        let filled = match (self, call) {
+            (
+                Self::Character(character),
+                SocialCall::Group(GroupCall::Invite { extra, flag, .. }),
+            ) => GroupCall::Invite {
+                character: character.clone(),
+                extra,
+                flag,
+            },
+            (Self::GroupInvite(invite), SocialCall::Group(GroupCall::Reply { answer, .. })) => {
+                GroupCall::Reply {
+                    invite: *invite,
+                    answer,
+                }
+            }
+            _ => return Err(refused()),
+        };
+        SocialCall::Group(filled).encode(header).map_err(failed)
+    }
 }
 
 impl Prepared {
+    /// This message with the bot's values of `known` in its field; `None` while the bot does
+    /// not know what it [`Need`]s.
+    pub fn filled(&self, known: &Known) -> Option<Self> {
+        let fill = match self.need {
+            None => None,
+            Some(Need::PartnerCharacter) => Some(Fill::Character(known.partner_character.clone()?)),
+            Some(Need::GroupInvite) => Some(Fill::GroupInvite(known.group_invite?)),
+            Some(Need::GenericInvite) => known.generic_invite.then_some(None)?,
+        };
+        Some(Self {
+            fill,
+            ..self.clone()
+        })
+    }
+
     /// Sends the message as `own_entity` on `client`.
     ///
     /// # Errors
     ///
-    /// Returns [`SendError`] when the rewrite or the send fails.
+    /// Returns [`SendError`] when the rewrite or the send fails, or the message names the
+    /// other player and was not [`Prepared::filled`].
     pub fn send(&self, client: &mut RepClient, own_entity: u64) -> Result<(), SendError> {
         let payload = rewrite_own_entity(
             &self.payload,
@@ -58,7 +193,17 @@ impl Prepared {
             },
         )
         .map_err(|error| SendError::Rewrite(error.to_string()))?;
-        Ok(client.send_raw(self.channel, self.reliable, &payload)?)
+        let fill = match (&self.fill, self.need) {
+            (None, None | Some(Need::GenericInvite)) => {
+                return Ok(client.send_raw(self.channel, self.reliable, &payload)?);
+            }
+            (Some(fill), _) => fill,
+            (None, Some(need)) => return Err(SendError::Unfilled(need)),
+        };
+        let (type_index, body) =
+            client_message(&payload).map_err(|error| SendError::Rewrite(error.to_string()))?;
+        let body = fill.apply(type_index, &body)?;
+        Ok(client.send_message(self.channel, self.reliable, type_index, body)?)
     }
 }
 
@@ -68,6 +213,15 @@ pub enum SendError {
     /// The rewrite failed.
     #[error("rewrite: {0}")]
     Rewrite(String),
+    /// The message names the other player and the bot has no value for it.
+    #[error("message needs {0:?}")]
+    Unfilled(Need),
+    /// The value does not fit the message's field.
+    #[error("message {type_index} has no field for the value")]
+    Fill {
+        /// The message type.
+        type_index: u64,
+    },
     /// The client side failed.
     #[error(transparent)]
     Rep(#[from] RepError),
@@ -78,15 +232,45 @@ pub fn fields_known(send: &ClientSend) -> Option<FieldsKnown> {
     if class_of(send.type_index) == Some(MessageClass::Recorded) {
         return Some(FieldsKnown::Recorded);
     }
-    let facet = ClientFacetMsg::decode(send.type_index, &send.body)
-        .and_then(Result::ok)
-        .and_then(|message| message.encode().ok());
-    let option = || {
-        ClientOptionMsg::decode(send.type_index, &send.body)
-            .and_then(Result::ok)
-            .map(|message| message.encode())
-    };
-    (facet.or_else(option)? == send.body).then_some(FieldsKnown::Decoded)
+    let (type_index, body) = (send.type_index, send.body.as_slice());
+    let readers: [&dyn Fn() -> Option<Vec<u8>>; 9] = [
+        &|| InviteCall::decode(type_index, body)?.ok()?.encode().ok(),
+        &|| {
+            let (header, call) = SocialCall::decode(type_index, body)?.ok()?;
+            call.encode(header).ok()
+        },
+        &|| {
+            ClientFacetMsg::decode(type_index, body)?
+                .ok()?
+                .encode()
+                .ok()
+        },
+        &|| Some(ClientOptionMsg::decode(type_index, body)?.ok()?.encode()),
+        &|| Some(TravelClientMsg::decode(type_index, body)?.ok()?.encode()),
+        &|| {
+            WarSignupClientMsg::decode(type_index, body)?
+                .ok()?
+                .encode()
+                .ok()
+        },
+        &|| Some(MountClientMsg::decode(type_index, body)?.ok()?.encode()),
+        &|| {
+            GameModeClientMsg::decode(type_index, body)?
+                .ok()?
+                .encode()
+                .ok()
+        },
+        &|| {
+            (type_index == RequestRespawnMsg::TYPE_INDEX)
+                .then(|| RequestRespawnMsg::decode(body).ok()?.encode().ok())
+                .flatten()
+        },
+    ];
+    readers
+        .iter()
+        .find_map(|read| read())
+        .is_some_and(|written| written == body)
+        .then_some(FieldsKnown::Decoded)
 }
 
 /// The key of a recipe send: the ledger, the record and the type.
@@ -103,6 +287,14 @@ impl PreparedSends {
     pub fn get(&self, recipe: &Recipe, record: u32, type_index: u64) -> Option<&Prepared> {
         self.by_key
             .get(&(recipe.proof.ledger.clone(), record, type_index))
+    }
+
+    /// Whether the bot knows what every message of `recipe` [`Need`]s (`known`).
+    pub fn ready(&self, recipe: &Recipe, known: &Known) -> bool {
+        recipe.sends().into_iter().all(|(type_index, record, _)| {
+            self.get(recipe, record, type_index)
+                .is_some_and(|prepared| prepared.filled(known).is_some())
+        })
     }
 
     /// Reads the retail message of every send of every built recipe of `recipes` from the
@@ -169,6 +361,8 @@ impl PreparedSends {
                         reliable: send.reliable,
                         retail_entity: *retail_entity,
                         known,
+                        need: Need::of(type_index),
+                        fill: None,
                     },
                 );
             }
@@ -182,6 +376,22 @@ mod tests {
     use super::*;
     use nw_messages::FacetHeader;
     use nw_messages::facet::component;
+    use nw_messages::social::SocialFacet;
+
+    const PARTNER: &str = "0a1b2c3d-0000-4000-8000-000000000001";
+    const INVITE: [u8; RAW_ID_LEN] = [9; RAW_ID_LEN];
+
+    fn prepared_of(type_index: u64) -> Prepared {
+        Prepared {
+            payload: Vec::new(),
+            channel: 0,
+            reliable: true,
+            retail_entity: 0,
+            known: FieldsKnown::Decoded,
+            need: Need::of(type_index),
+            fill: None,
+        }
+    }
 
     fn send_of(type_index: u64, body: Vec<u8>) -> ClientSend {
         ClientSend {
@@ -209,5 +419,108 @@ mod tests {
             fields_known(&send_of(u64::from(u32::MAX), vec![1, 2, 3])),
             None
         );
+    }
+
+    #[test]
+    fn a_respawn_request_that_writes_back_is_known_and_a_cut_one_is_not() {
+        let request = RequestRespawnMsg {
+            payload: b"[7]0".to_vec(),
+            ..RequestRespawnMsg::default()
+        };
+        let body = request.encode().expect("encodes");
+        let cut = body[..body.len() - 1].to_vec();
+        assert_eq!(
+            fields_known(&send_of(RequestRespawnMsg::TYPE_INDEX, body)),
+            Some(FieldsKnown::Decoded)
+        );
+        assert_eq!(
+            fields_known(&send_of(RequestRespawnMsg::TYPE_INDEX, cut)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_message_that_names_the_other_player_waits_for_what_the_bot_knows() {
+        let known = Known {
+            partner_character: Some(PARTNER.to_owned()),
+            group_invite: Some(INVITE),
+            generic_invite: true,
+        };
+        for type_index in [
+            SEND_NEW_INVITE_TYPE_INDEX,
+            GROUP_INVITE_TYPE_INDEX,
+            GROUP_REPLY_TYPE_INDEX,
+            DUEL_REPLY_TYPE_INDEX,
+        ] {
+            let prepared = prepared_of(type_index);
+            assert!(prepared.need.is_some(), "{type_index}");
+            assert_eq!(prepared.filled(&Known::default()), None, "{type_index}");
+            assert!(prepared.filled(&known).is_some(), "{type_index}");
+        }
+        assert_eq!(Need::of(RequestRespawnMsg::TYPE_INDEX), None);
+        let respawn = prepared_of(RequestRespawnMsg::TYPE_INDEX);
+        assert_eq!(respawn.filled(&Known::default()), Some(respawn));
+    }
+
+    #[test]
+    fn a_fill_puts_the_bot_value_in_the_field_and_keeps_the_rest() {
+        let header = SocialFacet::Groups.header(5);
+        let retail_invite = SocialCall::Group(GroupCall::Invite {
+            character: "retail".to_owned(),
+            extra: [0; RAW_ID_LEN],
+            flag: 0,
+        });
+        let body = retail_invite.encode(header).expect("encodes");
+        let filled = Fill::Character(PARTNER.to_owned())
+            .apply(GROUP_INVITE_TYPE_INDEX, &body)
+            .expect("fills");
+        let expected = SocialCall::Group(GroupCall::Invite {
+            character: PARTNER.to_owned(),
+            extra: [0; RAW_ID_LEN],
+            flag: 0,
+        });
+        assert_eq!(filled, expected.encode(header).expect("encodes"));
+        let accept = SocialCall::Group(GroupCall::Reply {
+            invite: [1; RAW_ID_LEN],
+            answer: 1,
+        });
+        let filled = Fill::GroupInvite(INVITE)
+            .apply(
+                GROUP_REPLY_TYPE_INDEX,
+                &accept.encode(header).expect("encodes"),
+            )
+            .expect("fills");
+        let expected = SocialCall::Group(GroupCall::Reply {
+            invite: INVITE,
+            answer: 1,
+        });
+        assert_eq!(filled, expected.encode(header).expect("encodes"));
+        let challenge = InviteCall::Send {
+            header: FacetHeader::of(component::TIME, 7),
+            activity: 3,
+            forward: 1,
+            target: b"retail".to_vec(),
+        };
+        let filled = Fill::Character(PARTNER.to_owned())
+            .apply(
+                SEND_NEW_INVITE_TYPE_INDEX,
+                &challenge.encode().expect("encodes"),
+            )
+            .expect("fills");
+        let InviteCall::Send { target, .. } =
+            InviteCall::decode(SEND_NEW_INVITE_TYPE_INDEX, &filled)
+                .expect("an invite call")
+                .expect("reads")
+        else {
+            panic!("a challenge");
+        };
+        assert_eq!(target, PARTNER.as_bytes());
+        assert!(matches!(
+            Fill::GroupInvite(INVITE).apply(
+                SEND_NEW_INVITE_TYPE_INDEX,
+                &challenge.encode().expect("encodes")
+            ),
+            Err(SendError::Fill { .. })
+        ));
     }
 }

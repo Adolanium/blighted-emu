@@ -6,22 +6,15 @@
 //! frame by the client's key sets (`nw_messages::client_keys`).
 
 use nw_capture::{CLIENT_TO_SERVER, RawMessage};
-use nw_messages::client_input::INPUT_RATE_HZ;
 use nw_messages::facet::TIME_SYNC_REQUEST_TYPE_INDEX;
 use nw_messages::{
     BodyCodec, ClientActivity, ClientControls, ClientInputMsg, ClientKey, InputDevice, InputRecord,
-    RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
+    KeySets, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
 };
 use nw_rep_client::rewrite::{MessageClass, class_of, client_message};
 
 /// Bits of one slot value.
 const BITS_PER_VALUE: u32 = u64::BITS;
-/// Milliseconds in a second.
-const MS_PER_SECOND: u64 = 1_000;
-/// One client frame at the client's input rate, ms (Observed: the input step `FUN_14486d870`
-/// runs at 30 Hz, `nw_messages::client_input::INPUT_RATE_HZ`). Two sends of a recipe are in
-/// step when their gaps differ by at most this.
-pub const FRAME_MS: u64 = MS_PER_SECOND / INPUT_RATE_HZ as u64;
 
 /// Every key the client's key sets name, in a fixed order.
 pub const ALL_KEYS: [ClientKey; 24] = [
@@ -194,7 +187,8 @@ pub fn activity_inputs(activity: ClientActivity) -> Vec<u32> {
 
 /// Which keys a run of frames holds, read frame after frame by the client's key sets: a key
 /// goes down in the frame that holds its whole press set, stays down while each frame holds its
-/// whole hold set, and is let go in the frame that holds neither.
+/// whole hold set, and is let go in the frame that holds neither or its release set
+/// ([`lets_go`]).
 #[derive(Debug, Clone, Default)]
 pub struct KeyReader {
     down: Vec<ClientKey>,
@@ -208,8 +202,9 @@ impl KeyReader {
             .filter(|key| {
                 let sets = key.sets(device);
                 if self.down.contains(key) {
-                    frame.holds_all(sets.hold) && !sets.hold.is_empty()
-                        || frame.holds_all(sets.press)
+                    !lets_go(frame, &sets)
+                        && (frame.holds_all(sets.hold) && !sets.hold.is_empty()
+                            || frame.holds_all(sets.press))
                 } else {
                     frame.holds_all(sets.press)
                 }
@@ -218,6 +213,13 @@ impl KeyReader {
         self.down.clone_from(&down);
         down
     }
+}
+
+/// Whether `frame` holds the whole release set of a key that is down, and the set has an input
+/// its hold set does not have: the key is let go in this frame even when its hold set is held
+/// too (the crouch key, whose release set holds its hold input).
+fn lets_go(frame: &Frame, sets: &KeySets) -> bool {
+    sets.release.iter().any(|input| !sets.hold.contains(input)) && frame.holds_all(sets.release)
 }
 
 /// The activity whose inputs `frame` holds: the first of crafting, gathering and an
@@ -342,6 +344,27 @@ mod tests {
                     .contains(&ClientKey::Jump)
             );
         }
+    }
+
+    #[test]
+    fn a_crouch_release_whose_set_holds_its_hold_input_lets_the_key_go() {
+        let rest = ClientControls::new(InputDevice::Keys);
+        let crouching = rest.clone().with_keys(&[ClientKey::Crouch]);
+        let mut reader = KeyReader::default();
+        reader.read(&frame_of(&crouching, &rest), InputDevice::Keys);
+        reader.read(&frame_of(&crouching, &crouching), InputDevice::Keys);
+        let release = frame_of(&rest, &crouching);
+        assert!(
+            !reader
+                .read(&release, InputDevice::Keys)
+                .contains(&ClientKey::Crouch)
+        );
+        let read = read_frames(&[
+            frame_of(&crouching, &rest),
+            frame_of(&crouching, &crouching),
+            release,
+        ]);
+        assert!(read.iter().all(FrameRead::exact));
     }
 
     #[test]
