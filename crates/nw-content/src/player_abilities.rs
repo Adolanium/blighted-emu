@@ -331,6 +331,9 @@ pub struct SpellRow {
     /// parent casts in the parent's area, the parent's lasting ([`SpellRow::inner_spells`]).
     #[serde(default)]
     pub slice_lasting_ms: Option<u64>,
+    /// `AttachToOwner`: its area moves with its caster.
+    #[serde(default)]
+    pub attach_to_owner: bool,
 }
 
 /// The separator of a spell row's status effects (`A,B`).
@@ -374,6 +377,7 @@ impl SpellRow {
             secondary: secondary.map(Box::new),
             tertiary: tertiary.map(Box::new),
             slice_lasting_ms,
+            attach_to_owner: row.attach_to_owner == Some(true),
         }
     }
 
@@ -677,6 +681,7 @@ mod tests {
                         secondary: None,
                         tertiary: None,
                         slice_lasting_ms: None,
+                        attach_to_owner: false,
                     },
                 }],
             }],

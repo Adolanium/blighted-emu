@@ -39,7 +39,7 @@ use nw_sim_core::{Position, mob_hit};
 use super::abilities::{Caster, ENEMY_TARGETS, FRIEND_TARGETS, SELF_TARGET};
 use super::attack::Pace;
 use super::crafting::{CARD_COMPONENT, Station, dynamic_ref, unowned};
-use super::{Player, SimWorld};
+use super::{Body, Player, SimWorld};
 use crate::combat::{AttackOutcome, AttackRefusal};
 use crate::mob_ai::SpellCast;
 
@@ -410,6 +410,11 @@ impl SimWorld {
                     area.entity = Some(spawned.number);
                     evicted.extend(spawned.evicted);
                 }
+            }
+            if area.spell.attach_to_owner
+                && let Some(at) = self.area_owner_at(&area)
+            {
+                area.centre = at;
             }
             results.extend(self.area_pass(&mut area, now_ms));
             if now_ms < area.ends_ms {
@@ -1073,7 +1078,60 @@ mod tests {
             secondary: None,
             tertiary: None,
             slice_lasting_ms: None,
+            attach_to_owner: false,
         }
+    }
+
+    /// Client data: `Rune_SpinningSwords_AttachedToPlayer` and `VoidGauntlet_SiphonAura_AoE`
+    /// hold `AttachToOwner` 1. The area of such a spell moves with its player; another stays
+    /// where it opened.
+    #[test]
+    fn an_attached_area_moves_with_its_player() {
+        use nw_formats::mannequin::CastKind;
+        use nw_sim_core::Motion;
+
+        use crate::world::tests::{join, world_with_spawns};
+        const PLAYER: u64 = 1;
+        const MOVED_X: f32 = 30.0;
+        let mut world = world_with_spawns(Vec::new());
+        join(&mut world, PLAYER, 0.0);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let swords = SpellRow {
+            cast_distance_m: Some(0.0),
+            duration_ms: Some(i64::try_from(10 * NOW).expect("ms")),
+            ..bomb("Enemy")
+        };
+        let attached = SpellRow {
+            attach_to_owner: true,
+            ..swords.clone()
+        };
+        for spell in [&swords, &attached] {
+            world.cast_ability_spell(entity, "Test", spell, CastKind::Plain, NOW);
+        }
+        let limits = world.settings.limits;
+        let z = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position()
+            .z;
+        world.world.get_mut::<Body>(entity).expect("body").motion = Motion::new(
+            Position {
+                x: MOVED_X,
+                y: 0.0,
+                z,
+            },
+            NOW,
+            &limits,
+        );
+        world.tick_spell_areas(NOW + 1);
+        let xs: Vec<(bool, f32)> = world
+            .spell_areas
+            .iter()
+            .map(|area| (area.spell.attach_to_owner, area.centre.x))
+            .collect();
+        assert_eq!(xs, [(false, 0.0), (true, MOVED_X)], "{xs:?}");
     }
 
     /// A game mode's area of a one-pass spell (`Duration` -1, `UseStatusEffectDuration`) lasts
