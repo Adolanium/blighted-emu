@@ -761,6 +761,7 @@ impl SimWorld {
                                     weapon_cooldowns.contains(&ability)
                                         && ability != lowercase_crc32(id)
                                 }
+                                CooldownScope::All => true,
                             };
                             player.abilities.cut_cooldowns(
                                 cut,

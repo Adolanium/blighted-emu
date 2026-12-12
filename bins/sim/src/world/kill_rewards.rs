@@ -51,6 +51,7 @@ use nw_content::kill_rewards::{
     CREDIT_HEALTH_SHARE, CREDIT_RANGE_M, CREDIT_TIME_LIMIT_MS, CreditModifier, KillGameEvent,
     character_points, event_credit, held_weapon_points, other_weapon_points,
 };
+use nw_content::passive_abilities::Trigger;
 use nw_content::rewards::Reward;
 use nw_messages::paperdoll::slot;
 
@@ -67,6 +68,8 @@ use crate::player_content::PlayerContent;
 
 /// One firing of a gain.
 const ONCE: u32 = 1;
+/// The hit amount of a kill credit's passive event: it carries no hit.
+const NO_AMOUNT: u32 = 0;
 /// The share of a kill's game event of each player of a catacombs run, by the run's players
 /// (one, two, three; module text, Observed).
 const CATACOMB_KILL_SHARES: [f32; 3] = [1.0, 0.7, 0.6];
@@ -193,6 +196,12 @@ impl SimWorld {
         let credit = event_credit(credited.len());
         for (taker, _) in &credited {
             self.give_kill_experience(*taker, mob, vitals, mob_level, credit);
+            self.run_passives(
+                (*taker, mob),
+                &[Trigger::ContributedKill],
+                (None, NO_AMOUNT),
+                self.last_now_ms,
+            );
         }
         if let Some(fired) = content.kill_rewards.kill_event(vitals, mob_level) {
             if matches!(

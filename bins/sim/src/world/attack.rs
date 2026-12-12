@@ -10611,6 +10611,32 @@ mod tests {
         assert!((with - plain - back).abs() < 1e-3, "{plain} then {with}");
     }
 
+    /// `AbilityData.OnContributedKill` (`Foc_Bonus_250_1`): another player's kill of a mob
+    /// fires it for a player whose hits earned credit on the mob, and not for one that never hit.
+    #[test]
+    fn a_kill_fires_the_contributed_kill_passives_of_the_credited_players() {
+        /// More than the credit share of any test mob's health.
+        const CREDITED_DAMAGE: u32 = 1_000_000;
+        let killed_by_two = |hit_first: bool| {
+            stamina_after("on_contributed_kill", move |world| {
+                join(world, 2, MOB_X + 3.0);
+                if hit_first {
+                    world.note_mob_damage(mob(), 1, CREDITED_DAMAGE);
+                }
+                world.reward_kill(mob(), 2);
+            })
+        };
+        #[allow(clippy::cast_precision_loss, reason = "ten points")]
+        let back = STAMINA_POINTS as f32;
+        let (plain, with) = killed_by_two(true);
+        assert!((with - plain - back).abs() < 1e-3, "{plain} then {with}");
+        let (plain, with) = killed_by_two(false);
+        assert!(
+            (with - plain).abs() < 1e-3,
+            "no hit, no credit: {plain} then {with}"
+        );
+    }
+
     /// `AbilityData.OnWeaponSwap` (5 rows): a hand change of the player's actions that takes the
     /// other weapon in the hand fires it ([`HandMove::Swapped`]); a draw with every weapon
     /// sheathed and the weapon in the hand do not.
