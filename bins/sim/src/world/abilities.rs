@@ -6260,6 +6260,91 @@ mod tests {
                 assert!(throws(&[]).is_none(), "no point, no throw");
             }
 
+            /// Live 2026-12-12 02:47:53 UTC (records 21237, 21260 and 21278): a player stood on
+            /// a road after a sprint, with the road boost on, and opened the inventory. The client
+            /// started its inventory turn (`Inventory_UpperBody_Turn`, 2773) on the key's record;
+            /// ours started no inventory action, and the client took our state and closed the
+            /// screen. The road boost ran at each of those keys, not at the good open (record
+            /// 21355), but it does not hold the inventory back: the place did (the standing
+            /// capsule did not fit there, `IfCanResizeCharacterController`). The inventory starts
+            /// on its key's record while the road boost runs, with keyboard and controller.
+            #[test]
+            fn the_inventory_opens_on_a_road_with_keyboard_and_controller() {
+                const ROAD_BOOST: &str = "Traversal_Road_Sprint_Speed_Boost";
+                const INVENTORY: &str = "Inventory_UI";
+                const INVENTORY_TURN: &str = "Inventory_UpperBody";
+                /// The record of the key (live record 21237).
+                const TOGGLE: &str = "toggleInventoryWindow";
+                /// The record after the key (live record 21238): the screen is open.
+                const SCREEN_OPEN: [&str; 2] = ["PlayerActionMapDisabled", "Player_LoadoutOpen"];
+                /// The inputs that are on in every live record of a standing player.
+                const STANDING: [&str; 3] = [
+                    "Stop_Committed_Interaction",
+                    "Test_AlwaysTrue",
+                    "Stop_Gathering",
+                ];
+                /// Past the road boost's sprint time on a road (`Sprint_TravelMode` 3 s).
+                const SPRINT_RECORDS: usize = 110;
+                /// The records the player stands before the key (live: the boost ran 0.1 to
+                /// 0.4 s before each key).
+                const STAND_RECORDS: usize = 6;
+                const FORWARD_STICK: [f32; 2] = [0.0, 1.0];
+                let table =
+                    PlayerAbilities::load(&nw_content::layout::repo_layout()).expect("abilities");
+                let numbers = |names: &[&str]| -> Vec<u32> {
+                    names
+                        .iter()
+                        .chain(STANDING.iter())
+                        .map(|name| {
+                            let at = table
+                                .inputs
+                                .iter()
+                                .position(|input| input == name)
+                                .unwrap_or_else(|| panic!("no input {name}"));
+                            u32::try_from(at).expect("input number")
+                        })
+                        .collect()
+                };
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
+                    let feet = driven
+                        .world
+                        .world
+                        .get::<Body>(driven.entity)
+                        .expect("body")
+                        .motion
+                        .position();
+                    driven.world.ground = Arc::new(nw_sim_core::test_support::FlatRoad(feet.z));
+                    driven.device = device;
+                    match device {
+                        InputDevice::Keys => driven.hold(ClientKey::Forward),
+                        _ => driven.tilt(FORWARD_STICK),
+                    }
+                    for _ in 0..SPRINT_RECORDS {
+                        driven.read(&[]);
+                    }
+                    driven.let_go(ClientKey::Forward);
+                    driven.stick = None;
+                    for _ in 0..STAND_RECORDS {
+                        driven.raw_step(&numbers(&[]), TICK_MS);
+                    }
+                    assert!(
+                        driven.runs(ROAD_BOOST),
+                        "{device:?}: {:?}",
+                        driven.running()
+                    );
+                    driven.raw_step(&numbers(&[TOGGLE]), TICK_MS);
+                    assert!(driven.runs(INVENTORY), "{device:?}: {:?}", driven.running());
+                    assert!(
+                        driven.runs(INVENTORY_TURN),
+                        "{device:?}: {:?}",
+                        driven.running()
+                    );
+                    driven.raw_step(&numbers(&SCREEN_OPEN), TICK_MS);
+                    assert!(driven.runs(INVENTORY), "{device:?}: {:?}", driven.running());
+                }
+            }
+
             /// Live 2026-12-08 10:42:09 UTC (a hatchet, records 827 and 828): with the forward key
             /// held the client ended its sprint (`Sprint_1H_Melee`, 1566) in the record after the
             /// aim started and played the aim strafe (3176); ours sprinted on and took the client

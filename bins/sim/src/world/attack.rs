@@ -12686,16 +12686,6 @@ mod tests {
 
     #[test]
     fn a_hit_ends_the_player_s_road_boost() {
-        /// Flat ground that is road everywhere.
-        struct Road;
-        impl nw_sim_core::Ground for Road {
-            fn height_at(&self, _: f32, _: f32) -> Option<f32> {
-                Some(0.0)
-            }
-            fn road_share(&self, _: f32, _: f32) -> f32 {
-                1.0
-            }
-        }
         /// Records of 1/30 s past the road boost's sprint delay (3 s).
         const SPRINT_RECORDS: usize = 95;
         const FRAME_S: f32 = 1.0 / 30.0;
@@ -12717,7 +12707,7 @@ mod tests {
             action_started: false,
         };
         for _ in 0..SPRINT_RECORDS {
-            body.record(sprint, &Road, SEA_M);
+            body.record(sprint, &nw_sim_core::test_support::FlatRoad(0.0), SEA_M);
         }
         assert!(body.has_road_boost());
         let mut world = border();
