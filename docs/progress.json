@@ -1517,7 +1517,11 @@
               "proof": "tests"
             },
             {
-              "check": "Open (live 2026-12-11): after a GM teleport into a spirit shrine the server held the body out of a small spot the client walked through, and after an unstuck into rocks the client was pushed out slowly while the server body walked freely. Cause Unknown: a collision difference between the client and the server.",
+              "check": "The level's rocks, roofs and ledges stop the player's capsule in the live sim as in the tests: the ground among the mob bodies lost the level's solids, so the head room and capsule tests found none, and the body walked in under a rock's top and then snapped up onto it (live 2026-12-11 and 2026-12-12: mountain climb rollbacks and a 2 s slide loop, a cliff snap of 1.26 m, a house plot entered 1.1 m deep, the body walking freely in rocks after an unstuck). A body set down in a rock walks out of it but goes no deeper (tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "Open (live 2026-12-11): after a GM teleport into a spirit shrine the server held the body out of a small spot the client walked through. Cause Unknown: a collision difference between the client and the server.",
               "proof": "none"
             },
             {
