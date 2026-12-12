@@ -8404,7 +8404,7 @@ mod tests {
         Some(bundle_in(&message.envelopes[0]))
     }
 
-    fn bundle_in(bytes: &[u8]) -> ReplicatedStateBundle {
+    pub(super) fn bundle_in(bytes: &[u8]) -> ReplicatedStateBundle {
         let envelope = Envelope::decode(bytes).expect("envelope");
         let Some(Ok(ServerMessage::Bundle(bundle))) = ServerMessage::from_envelope(&envelope)
         else {

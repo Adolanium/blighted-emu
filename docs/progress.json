@@ -460,7 +460,11 @@
               "proof": "tests"
             },
             {
-              "check": "Open (outside report 2026-12-11): group members do not see each other on the map. Retail facts: plain open-world groups never send member places in the group entity (73,600 group bodies of two playthroughs), and other players stay in view only to about 108 m, as ours (100 m); open-world raids send every member's place, the viewer's own too, about every 0.8 s while they move. The server rule for member places and the map marker's source for members out of view are Unknown; a two-client check near and far is next.",
+              "check": "Group member places on the map (tests only, 2026-12-12): the sim tells the social service a moved player's place at most every 832 ms, and in an open-world raid each member's raid group entity carries every member's place, the viewer's own too: an absolute place with relative `7f7f7f`, then relative steps while in reach, as retail open-world raids send them (Observed, `raid_group_influence_race`, 17,070 group bodies; the leader place children stay unsent, 0 of 17,070). A group entity now sends its whole state once in a new slot and only changed children after that. A plain group carries no places, as retail plain groups (73,600 group bodies). Before, no member place was sent.",
+              "proof": "tests"
+            },
+            {
+              "check": "Open in group places: retail plain open-world groups sent no member places (73,600 group bodies of two playthroughs) and so ours sends none to a plain group; the rule that starts them in raids and events, and the client's map source for a plain group's members out of view, are Unknown. Also Unknown: the place of an offline member, and a live two-client check near and far.",
               "proof": "none"
             }
           ]

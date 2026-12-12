@@ -13,7 +13,7 @@ use nw_db::{
     WarRequest,
 };
 use nw_messages::FacetHeader;
-use nw_messages::social::group_data::{GroupMemberPing, ROLE_NONE};
+use nw_messages::social::group_data::{GroupMemberPing, GroupPlace, ROLE_NONE};
 use nw_messages::social::players::{ONLINE_STATE_OFFLINE, ONLINE_STATE_ONLINE};
 use nw_messages::social::{ICON_LEN, PlayerPush, SocialCall, SocialFacet, SocialPush};
 use uuid::Uuid;
@@ -100,6 +100,9 @@ pub(crate) struct Person {
     /// Its last group ping and the count of its pings (2407, [`crate::groups`]); kept for the
     /// service's run.
     pub(crate) group_ping: GroupMemberPing,
+    /// Its place on its group's map ([`GroupPlace`]); kept for the service's run, so a handoff
+    /// keeps its absolute part.
+    pub(crate) group_place: GroupPlace,
     /// The raid it is in, by raid entity id ([`crate::raids`]).
     pub(crate) raid: Option<[u8; 16]>,
     /// When it last moved [`RAID_LEADER_AFK_MOVE_M`] from [`Self::moved_at`] or came online,
@@ -133,6 +136,7 @@ impl Person {
             vitals: GroupVitals::default(),
             group_role: ROLE_NONE,
             group_ping: GroupMemberPing::default(),
+            group_place: GroupPlace::default(),
             raid: None,
             moved_ms: 0,
             moved_at: [0.0; 2],
@@ -417,6 +421,7 @@ impl SocialWorld {
                     self.touch(vitals.character);
                 }
             }
+            SocialInput::Place(place) => self.player_moved(&place),
             SocialInput::Left { character, reason } => {
                 let here = self
                     .people

@@ -53,9 +53,9 @@ pub use snapshot::{
 pub use social::ICON_LEN as SOCIAL_ICON_LEN;
 pub use social::{
     CoinReply, CoinTransfer, CompanyAnswer, CompanyCreated, GroupEntityDelivery, GroupEntityView,
-    GroupFinderEntityDelivery, GroupFinderEntityView, LeaveReason, OwnStateDelivery, PlayerVitals,
-    RaidEntityDelivery, RaidEntityView, RaidInviteAnswer, RaidSpec, ReportPlace, ReportProofAnswer,
-    ReportProofQuery, ReportRefusal, SocialBatch, SocialDeliveries, SocialDelivery,
-    SocialFacetKind, SocialHeader, SocialInput, SocialPlayer, SocialStateKind, TownProjectAnswer,
-    TownProjectCancel, TownProjectStart, UpkeepAnswer, UpkeepPayment,
+    GroupFinderEntityDelivery, GroupFinderEntityView, LeaveReason, OwnStateDelivery, PlayerPlace,
+    PlayerVitals, RaidEntityDelivery, RaidEntityView, RaidInviteAnswer, RaidSpec, ReportPlace,
+    ReportProofAnswer, ReportProofQuery, ReportRefusal, SocialBatch, SocialDeliveries,
+    SocialDelivery, SocialFacetKind, SocialHeader, SocialInput, SocialPlayer, SocialStateKind,
+    TownProjectAnswer, TownProjectCancel, TownProjectStart, UpkeepAnswer, UpkeepPayment,
 };

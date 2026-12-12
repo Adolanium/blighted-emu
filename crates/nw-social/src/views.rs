@@ -3,7 +3,7 @@
 //! (its group and the group invites it got or sent), the social state (friends, friend invites,
 //! blocks), the company state (its company, members, ranks and the company invites it got),
 //! the chat state (its mutes) and its group entity (the members' cards, health, mana, flags,
-//! faction and level).
+//! faction, level, pings, and in a raid the places).
 //!
 //! The client shows the group panel, the friend list, the own company panel and the invite
 //! popups from these states alone (`nw_messages::social::states`, `group_data`). After every
@@ -19,8 +19,11 @@ use nw_bus::{
     OwnStateDelivery, RaidEntityDelivery, RaidEntityView, SocialStateKind,
 };
 use nw_messages::FullList;
+use nw_messages::client_input::InputPosition;
 use nw_messages::items::FIRST_VERSION;
-use nw_messages::social::group_data::{GroupDataState, GroupMemberPing, GroupMemberView};
+use nw_messages::social::group_data::{
+    GroupDataState, GroupMemberPing, GroupMemberView, GroupPlace,
+};
 use nw_messages::social::group_finder::GroupFinderGroupDataState;
 use nw_messages::social::states::{
     ChatState, GUILD_INVITE_KIND, GroupInviteData, GroupsState, GuildInviteData, GuildsState,
@@ -324,21 +327,7 @@ impl SocialWorld {
             out.extend(own(character, SocialStateKind::Chat, |w| state.write(w)));
             sent.chat = Some(chat);
         }
-        let entity_out = if sent.group_entity.as_ref() == Some(&entity) {
-            None
-        } else {
-            let view = match &entity {
-                Some((group, state)) => encode(|w| state.write(w)).map(|body| {
-                    Some(GroupEntityView {
-                        group: *group,
-                        body,
-                    })
-                }),
-                None => Some(None),
-            };
-            sent.group_entity = Some(entity);
-            view.map(|view| GroupEntityDelivery { character, view })
-        };
+        let entity_out = group_entity_change(character, &mut sent, entity);
         let gf_entity_out = if sent.group_finder_entity.as_ref() == Some(&group_finder) {
             None
         } else {
@@ -386,6 +375,65 @@ impl SocialWorld {
         if let Some(delivery) = raid_out {
             self.out.push(Effect::RaidEntity { sim, delivery });
         }
+    }
+
+    /// Takes the place of `place`'s player: when its group's map shows it elsewhere now, the
+    /// group entities of the members that see it go again. A move touches no other state, so
+    /// only those entities are worked out, not every state of the group, raid and company.
+    pub(crate) fn player_moved(&mut self, place: &nw_bus::PlayerPlace) {
+        let [east, north, up] = place.position;
+        let Some(at) = InputPosition::from_metres(east, north, up) else {
+            return;
+        };
+        let Some(person) = self.people.get_mut(&place.character) else {
+            return;
+        };
+        let moved = person.group_place.moved_to(at);
+        if moved == person.group_place {
+            return;
+        }
+        person.group_place = moved;
+        for viewer in self.group_entity_viewers(place.character) {
+            self.refresh_group_entity(viewer);
+        }
+    }
+
+    /// The members whose group entity holds the place of `character`: its raid group's in a
+    /// raid, none outside one. Retail (Observed): open-world raids send every member's place
+    /// (`raid_group_influence_race`, 17,070 group bodies), plain open-world groups none (73,600
+    /// group bodies of two playthroughs); the rule that starts them is Unknown.
+    fn group_entity_viewers(&self, character: Uuid) -> Vec<Uuid> {
+        self.raid_seat(character)
+            .map(|(raid, group)| raid.members_of(group))
+            .unwrap_or_default()
+    }
+
+    /// Sends the group entity of `character` when it changed. A player whose states were not
+    /// sent in this stay is left to [`Self::refresh_views`], which sends them all.
+    fn refresh_group_entity(&mut self, character: Uuid) {
+        let Some(sim) = self
+            .people
+            .get(&character)
+            .and_then(|person| person.online.as_ref())
+            .map(|online| online.sim.clone())
+        else {
+            return;
+        };
+        let entity = self.group_entity_view(character);
+        let Some(sent) = self.sent.get_mut(&character) else {
+            return;
+        };
+        if let Some(delivery) = group_entity_change(character, sent, entity) {
+            self.out.push(Effect::GroupEntity { sim, delivery });
+        }
+    }
+
+    /// The place of `character` on its group's map.
+    pub(crate) fn group_place_of(&self, character: [u8; 16]) -> GroupPlace {
+        self.people
+            .get(&Uuid::from_bytes(character))
+            .map(|person| person.group_place)
+            .unwrap_or_default()
     }
 
     /// The entry of group invite `id`: a players' raid invite names the raid group the invitee
@@ -695,6 +743,29 @@ impl SocialWorld {
     }
 }
 
+/// The delivery of `entity`, the group entity of `character`, when it differs from the one
+/// `sent` holds; `sent` takes it.
+fn group_entity_change(
+    character: Uuid,
+    sent: &mut SentViews,
+    entity: Option<(Uuid, GroupDataState)>,
+) -> Option<GroupEntityDelivery> {
+    if sent.group_entity.as_ref() == Some(&entity) {
+        return None;
+    }
+    let view = match &entity {
+        Some((group, state)) => encode(|w| state.write(w)).map(|body| {
+            Some(GroupEntityView {
+                group: *group,
+                body,
+            })
+        }),
+        None => Some(None),
+    };
+    sent.group_entity = Some(entity);
+    view.map(|view| GroupEntityDelivery { character, view })
+}
+
 /// The encoded form of a raid member's raid entity and its raid's other groups.
 fn raid_entity_view(raid: &RaidView) -> Option<RaidEntityView> {
     let body = encode(|writer| raid.state.write(writer))?;
@@ -759,14 +830,17 @@ pub(crate) fn vitals_of(input: &nw_bus::PlayerVitals) -> GroupVitals {
 
 #[cfg(test)]
 mod tests {
+    use nw_messages::offset_from;
     use nw_messages::payload::MemberState;
     use nw_messages::social::group_data::{FLAG_CONNECTED, FLAG_LEADER, GROUP_DATA_TYPE_INDEX};
     use nw_messages::social::groups::{
         GROUP_INVITE_TYPE_INDEX, REPLY_ACCEPT, REPLY_TO_INVITE_TYPE_INDEX,
     };
+    use nw_messages::social::raid_data::RAID_TYPE_WAR;
     use nw_messages::social::states::GROUPS_STATE_TYPE_INDEX;
 
     use super::*;
+    use crate::raids::tests::raid_spec;
     use crate::world::tests::{NOW_MS, call, character, join, text, world};
 
     fn own_states(effects: &[Effect], to: Uuid, kind: SocialStateKind) -> Vec<Vec<u8>> {
@@ -901,32 +975,51 @@ mod tests {
         }
     }
 
-    #[test]
-    fn group_vitals_change_the_group_entity_of_every_member() {
+    /// A world with characters 1 on sim `first` and 2 on sim `second` in one group that 1
+    /// leads.
+    fn group_of_two(first: &str, second: &str) -> SocialWorld {
         let mut world = world();
-        join(&mut world, 1, "Ann", "sim-a");
-        join(&mut world, 2, "Bob", "sim-a");
+        join(&mut world, 1, "Ann", first);
+        join(&mut world, 2, "Bob", second);
         let mut args = text(&character(2).hyphenated().to_string());
         args.extend([0; 17]);
-        call(
-            &mut world,
-            1,
-            "sim-a",
-            GROUP_INVITE_TYPE_INDEX,
-            &args,
-            NOW_MS,
-        );
+        call(&mut world, 1, first, GROUP_INVITE_TYPE_INDEX, &args, NOW_MS);
         let invite = *world.group_invites.keys().next().expect("invite");
         let mut reply = invite.to_vec();
         reply.extend(REPLY_ACCEPT.to_be_bytes());
         call(
             &mut world,
             2,
-            "sim-a",
+            second,
             REPLY_TO_INVITE_TYPE_INDEX,
             &reply,
             NOW_MS,
         );
+        world
+    }
+
+    /// A world with characters 1 on sim `first` and 2 on sim `second` in raid group 0 of one
+    /// war raid.
+    fn raid_of_two(first: &str, second: &str) -> SocialWorld {
+        let mut world = world();
+        for (number, name, on) in [(1, "Ann", first), (2, "Bob", second)] {
+            join(&mut world, number, name, on);
+            world.input(
+                &crate::world::tests::sim(on),
+                nw_bus::SocialInput::RaidJoin {
+                    character: character(number),
+                    raid: raid_spec(RAID_TYPE_WAR),
+                    group: 0,
+                },
+                NOW_MS,
+            );
+        }
+        world
+    }
+
+    #[test]
+    fn group_vitals_change_the_group_entity_of_every_member() {
+        let mut world = group_of_two("sim-a", "sim-a");
         let effects = world.input(
             &crate::world::tests::sim("sim-a"),
             nw_bus::SocialInput::Vitals(nw_bus::PlayerVitals {
@@ -940,5 +1033,186 @@ mod tests {
         for member in [character(1), character(2)] {
             assert_eq!(entities(&effects, member).len(), 1, "{member}");
         }
+    }
+
+    /// A test height in metres.
+    const HEIGHT_M: f32 = 30.0;
+    /// Metres of a move in reach of the absolute place.
+    const NEAR_M: f32 = 1.0;
+    /// Metres of a move out of reach of the absolute place.
+    const FAR_M: f32 = 3.0;
+    /// A test place, metres east and north.
+    const START: [f32; 2] = [1000.0, 2000.0];
+
+    /// The place `east` metres east of [`START`].
+    fn east_of_start(east: f32) -> [f32; 3] {
+        [START[0] + east, START[1], HEIGHT_M]
+    }
+
+    fn position(at: [f32; 3]) -> InputPosition {
+        InputPosition::from_metres(at[0], at[1], at[2]).expect("finite")
+    }
+
+    /// Character `number` on sim `on` tells its place `at`.
+    fn moved(world: &mut SocialWorld, number: u128, on: &str, at: [f32; 3]) -> Vec<Effect> {
+        world.input(
+            &crate::world::tests::sim(on),
+            nw_bus::SocialInput::Place(nw_bus::PlayerPlace {
+                character: character(number),
+                position: at,
+            }),
+            NOW_MS,
+        )
+    }
+
+    /// The group entity states `effects` send to `to`, with the sim of each.
+    fn entity_states(effects: &[Effect], to: Uuid) -> Vec<(String, GroupDataState)> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::GroupEntity { sim, delivery } if delivery.character == to => {
+                    let view = delivery.view.as_ref().expect("a group entity");
+                    let MemberState::GroupData(state) =
+                        MemberState::decode(GROUP_DATA_TYPE_INDEX, &view.body).expect("decodes")
+                    else {
+                        panic!("group data");
+                    };
+                    Some((sim.to_string(), *state))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The one group entity state `effects` send to `to`.
+    fn one_state(effects: &[Effect], to: Uuid) -> GroupDataState {
+        let states = entity_states(effects, to);
+        let [(_, state)] = states.as_slice() else {
+            panic!("one group entity for {to}: {states:?}");
+        };
+        state.clone()
+    }
+
+    #[test]
+    fn a_first_place_is_absolute_with_no_offset_for_every_member() {
+        let mut world = raid_of_two("sim-a", "sim-a");
+        let effects = moved(&mut world, 2, "sim-a", east_of_start(0.0));
+        let at = position(east_of_start(0.0));
+        for member in [character(1), character(2)] {
+            let state = one_state(&effects, member);
+            assert_eq!(
+                state.places[1].place,
+                GroupPlace {
+                    relative: offset_from(at, at),
+                    absolute: Some(at),
+                },
+                "{member}"
+            );
+            assert_eq!(state.places[0].place, GroupPlace::default(), "no place yet");
+        }
+        assert!(
+            effects
+                .iter()
+                .all(|effect| matches!(effect, Effect::GroupEntity { .. })),
+            "a move sends the group entities alone"
+        );
+    }
+
+    #[test]
+    fn a_move_in_reach_changes_the_relative_place_alone() {
+        let mut world = raid_of_two("sim-a", "sim-a");
+        let before = one_state(
+            &moved(&mut world, 2, "sim-a", east_of_start(0.0)),
+            character(1),
+        );
+        let after = one_state(
+            &moved(&mut world, 2, "sim-a", east_of_start(NEAR_M)),
+            character(1),
+        );
+        let anchor = position(east_of_start(0.0));
+        assert_eq!(after.places[1].place.absolute, Some(anchor));
+        assert_eq!(
+            after.places[1].place.relative,
+            offset_from(anchor, position(east_of_start(NEAR_M)))
+        );
+        let mut expected = GroupDataState::default();
+        expected.places[1].place.relative = after.places[1].place.relative;
+        assert_eq!(after.change_from(&before), Some(expected));
+    }
+
+    #[test]
+    fn a_move_out_of_reach_sends_a_new_absolute_place() {
+        let mut world = raid_of_two("sim-a", "sim-a");
+        moved(&mut world, 2, "sim-a", east_of_start(0.0));
+        let effects = moved(&mut world, 2, "sim-a", east_of_start(FAR_M));
+        let far = position(east_of_start(FAR_M));
+        let state = one_state(&effects, character(1));
+        assert_eq!(
+            state.places[1].place,
+            GroupPlace {
+                relative: offset_from(far, far),
+                absolute: Some(far),
+            }
+        );
+    }
+
+    #[test]
+    fn a_plain_group_member_place_sends_nothing() {
+        let mut world = group_of_two("sim-a", "sim-a");
+        assert!(moved(&mut world, 2, "sim-a", east_of_start(0.0)).is_empty());
+        let (_, state) = world.group_entity_view(character(1)).expect("a group entity");
+        assert!(
+            state
+                .places
+                .iter()
+                .all(|slot| slot.place == GroupPlace::default()),
+            "a plain group holds no places"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_place_sends_nothing() {
+        let mut world = raid_of_two("sim-a", "sim-a");
+        moved(&mut world, 2, "sim-a", east_of_start(0.0));
+        assert!(moved(&mut world, 2, "sim-a", east_of_start(0.0)).is_empty());
+    }
+
+    #[test]
+    fn a_member_on_another_sim_sees_the_place() {
+        let mut world = raid_of_two("sim-a", "sim-b");
+        let effects = moved(&mut world, 2, "sim-b", east_of_start(0.0));
+        let to_first = entity_states(&effects, character(1));
+        let [(sim, state)] = to_first.as_slice() else {
+            panic!("one group entity: {to_first:?}");
+        };
+        assert_eq!(sim, "sim-a", "the sim of the member that sees it");
+        assert!(state.places[1].place.absolute.is_some());
+    }
+
+    #[test]
+    fn a_handoff_keeps_the_absolute_place() {
+        let mut world = raid_of_two("sim-a", "sim-b");
+        moved(&mut world, 2, "sim-b", east_of_start(0.0));
+        world.input(
+            &crate::world::tests::sim("sim-b"),
+            nw_bus::SocialInput::Left {
+                character: character(2),
+                reason: nw_bus::LeaveReason::Handoff,
+            },
+            NOW_MS,
+        );
+        join(&mut world, 2, "Bob", "sim-c");
+        let effects = moved(&mut world, 2, "sim-c", east_of_start(NEAR_M));
+        let state = one_state(&effects, character(1));
+        assert_eq!(
+            state.places[1].place.absolute,
+            Some(position(east_of_start(0.0))),
+            "the absolute place of the first sim"
+        );
+        assert_eq!(
+            entity_states(&effects, character(2))[0].0,
+            "sim-c",
+            "the moved member's new sim"
+        );
     }
 }
