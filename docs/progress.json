@@ -3675,6 +3675,10 @@
               "proof": "tests"
             },
             {
+              "check": "A house quest step waits for the decoration score of the player's best house to reach its target, not for a house count (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
               "check": "A town mission names the claim of the board it was taken at as its origin, not its row's territory, as retail (2026-12-12, tests).",
               "proof": "tests"
             },

@@ -678,10 +678,14 @@ pub(crate) enum TaskKind {
     /// (`TASKQUICKCOURSECHECKPOINT`: hidden, its `MinGearScore` the section, Inferred: 8 and 7
     /// on `17ZQ_QuickCourse_Silkfoot_Aster` of 9 sections, 9 on `MarAmar_Werewolf` of 10).
     QuickCourseSection { course: String, section: u32 },
-    /// Done while the player owns `count` houses (`TaskHouseScore`: `1225_0201_d_01_PurchaseHouse`,
-    /// "purchase a house", target 1; a new house's score is 0, retail 3692, so the target counts
-    /// houses: Inferred, no captured character had the quest).
-    OwnHouses(u32),
+    /// Done while the decoration score of the player's best house is at least `target`
+    /// (`TaskHouseScore`: `1225_0201_d_01_PurchaseHouse`, target 1, client text
+    /// `1225_0201_majorpurchase_purchase_house` "Buy a house and raise your decoration score
+    /// above 1"; the decoration score is the housing state's (2768), the `RankingPoints` of the
+    /// placed furniture, 1.68 to 3.36 in the retail housing ledgers, 0 for a new or overdue
+    /// house). Inferred: the target is met at the score itself, as every other `TargetQty` is;
+    /// no captured character had the quest.
+    HouseScore(u32),
     /// Done when the player picks a faction (`TaskChooseFaction`: its `ItemName` is the faction
     /// representative, `9814_Beyza`, whose `Faction_Selection` service sends the pick; retail
     /// `Hive_join_yellow_faction_quest` completed the objective in the bundle after the 3161).
@@ -1521,7 +1525,7 @@ fn kind_of(row: &TaskRow, volume_tags: &HashSet<String>) -> TaskKind {
             (Some(course), Some(section)) => TaskKind::QuickCourseSection { course, section },
             _ => TaskKind::Empty,
         },
-        "taskhousescore" => TaskKind::OwnHouses(count),
+        "taskhousescore" => TaskKind::HouseScore(count),
         "taskdie" => TaskKind::Die { count },
         "taskcontrolpoint" => TaskKind::ControlPoint {
             territory: row.territory_id,
@@ -1880,9 +1884,9 @@ pub struct Facts<'a> {
     /// Whether an item (its id) is of a family (an `ItemClass` tag or a weapon mastery); `None`
     /// when the server does not know, so no family task is judged.
     pub of_family: Option<&'a OfFamily<'a>>,
-    /// How many houses it owns; `None` when the server does not know, so no house task is
-    /// judged.
-    pub houses: Option<u32>,
+    /// The decoration score of its best house (0 without a house); `None` when the server does
+    /// not know, so no house task is judged.
+    pub house_score: Option<f32>,
 }
 
 /// Where a task the quest tracker shows stands.
@@ -2470,7 +2474,7 @@ impl ObjectiveRun {
                 level: None,
                 territories: None,
                 of_family: None,
-                houses: None,
+                house_score: None,
             },
             now_ms,
         )
@@ -2542,7 +2546,9 @@ impl ObjectiveRun {
                 TaskKind::HasAchievement(expression) => facts
                     .achieved
                     .is_some_and(|achieved| requirement_met(expression, achieved)),
-                TaskKind::OwnHouses(count) => facts.houses.is_some_and(|houses| houses >= *count),
+                TaskKind::HouseScore(target) => facts
+                    .house_score
+                    .is_some_and(|score| f64::from(score) >= f64::from(*target)),
                 TaskKind::HaveLevel {
                     progression,
                     target,
@@ -3574,7 +3580,7 @@ pub(crate) mod tests {
                     level: None,
                     territories: None,
                     of_family: None,
-                    houses: None,
+                    house_score: None,
                 },
                 0,
             );
@@ -3606,7 +3612,7 @@ pub(crate) mod tests {
                     level: None,
                     territories: None,
                     of_family: None,
-                    houses: None,
+                    house_score: None,
                 },
                 0,
             );
@@ -3714,7 +3720,7 @@ pub(crate) mod tests {
             level: None,
             territories: None,
             of_family: None,
-            houses: None,
+            house_score: None,
         };
         run.sync(&facts(&inside), 0);
         run.sync(&facts(&outside), STAY_MS / 2);
@@ -3750,7 +3756,7 @@ pub(crate) mod tests {
             level: None,
             territories: None,
             of_family: None,
-            houses: None,
+            house_score: None,
         };
         run.sync(&facts(&["12a_leavelochnir"]), 0);
         assert!(!run.is_done("Enter"), "not in the causeway volume");
@@ -3793,7 +3799,7 @@ pub(crate) mod tests {
             level: Some(&low),
             territories: None,
             of_family: None,
-            houses: None,
+            house_score: None,
         };
         run.sync(&facts, 0);
         assert!(!run.is_done("Level") && run.is_done("Fishing"));
@@ -3802,7 +3808,7 @@ pub(crate) mod tests {
             level: Some(&high),
             territories: None,
             of_family: None,
-            houses: None,
+            house_score: None,
             ..facts
         };
         run.sync(&facts, 0);
@@ -3958,7 +3964,7 @@ pub(crate) mod tests {
                     level: None,
                     territories: Some(territories),
                     of_family: None,
-                    houses: None,
+                    house_score: None,
                 },
                 0,
             );
@@ -4156,7 +4162,7 @@ pub(crate) mod tests {
             level: None,
             territories: None,
             of_family: Some(&of_family),
-            houses: None,
+            house_score: None,
         };
         run.sync(&facts(&[("IronIngotT2", 4, false)]), 0);
         assert!(run.is_active("Have"), "no sword held");
@@ -4165,9 +4171,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_house_task_waits_for_an_owned_house_and_a_faction_task_for_a_pick() {
+    fn a_house_task_waits_for_its_decoration_score_and_a_faction_task_for_a_pick() {
         // Client rows `1225_0201_d_01_PurchaseHouse` and
-        // `FactionIntro_Covenant_Recruitment_JoinFaction`.
+        // `FactionIntro_Covenant_Recruitment_JoinFaction`; decoration scores of the retail
+        // housing ledgers (a new house 0, a decorated one 1.68).
         let rows = vec![
             container("Root", "SimpleTaskContainer", &["House", "Join"]),
             TaskRow {
@@ -4178,20 +4185,25 @@ pub(crate) mod tests {
         ];
         let tree = Arc::new(TaskBook::new(rows).tree("Root").expect("tree"));
         let (mut run, _) = ObjectiveRun::start(tree, 0);
-        let facts = |houses| Facts {
+        const NEW_HOUSE_SCORE: f32 = 0.0;
+        const UNDER_TARGET_SCORE: f32 = 0.96;
+        const DECORATED_SCORE: f32 = 1.68;
+        let facts = |house_score| Facts {
             held: &[],
             places: None,
             achieved: None,
             level: None,
             territories: None,
             of_family: None,
-            houses,
+            house_score,
         };
         run.sync(&facts(None), 0);
-        run.sync(&facts(Some(0)), 0);
-        assert!(run.is_active("House"), "no house yet");
-        run.sync(&facts(Some(1)), 0);
-        assert!(!run.is_active("House"), "a house bought");
+        run.sync(&facts(Some(NEW_HOUSE_SCORE)), 0);
+        assert!(run.is_active("House"), "a house bought, not decorated");
+        run.sync(&facts(Some(UNDER_TARGET_SCORE)), 0);
+        assert!(run.is_active("House"), "under the target");
+        run.sync(&facts(Some(DECORATED_SCORE)), 0);
+        assert!(!run.is_active("House"), "decorated over the target");
         assert!(run.is_active("Join"));
         run.event(Event::FactionChosen(3), 0);
         assert!(run.finished());
@@ -4386,7 +4398,7 @@ pub(crate) mod tests {
             level: None,
             territories: None,
             of_family: None,
-            houses: None,
+            house_score: None,
         };
         run.sync(&facts(&outside), 0);
         run.event(wolf, 0);
@@ -4513,7 +4525,7 @@ pub(crate) mod tests {
                 level: None,
                 territories: None,
                 of_family: None,
-                houses: None,
+                house_score: None,
             }
         }
         run.sync(&at(&[]), 0);
@@ -5529,7 +5541,7 @@ pub(crate) mod tests {
             level: None,
             territories: None,
             of_family: None,
-            houses: None,
+            house_score: None,
         };
         run.sync(&facts(&["drowned_cavern_30122"]), NOW);
         assert!(!run.is_done("Area"), "elsewhere");
@@ -5559,7 +5571,7 @@ pub(crate) mod tests {
                 level: None,
                 territories: None,
                 of_family: None,
-                houses: None,
+                house_score: None,
             },
             NOW,
         );
@@ -5681,7 +5693,7 @@ pub(crate) mod tests {
             level: None,
             territories: None,
             of_family: None,
-            houses: None,
+            house_score: None,
         };
         run.sync(&facts(&[]), NOW);
         assert!(!run.is_done("Door"), "in no volume");
@@ -6367,7 +6379,7 @@ pub(crate) mod tests {
                         level: None,
                         territories: None,
                         of_family: None,
-                        houses: None,
+                        house_score: None,
                     },
                     now,
                 ));
@@ -6776,7 +6788,7 @@ pub(crate) mod tests {
                     level: None,
                     territories: None,
                     of_family: None,
-                    houses: None,
+                    house_score: None,
                 },
                 NOW,
             )

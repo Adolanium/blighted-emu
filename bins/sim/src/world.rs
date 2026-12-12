@@ -4371,6 +4371,7 @@ impl SimWorld {
     fn tick_quests(&mut self, now_ms: u64) {
         self.reset_quests_of_closed_schedules();
         let numbers: Vec<u64> = self.quests.keys().copied().collect();
+        let unix_ms = self.unix_ms();
         for number in numbers {
             let position = self
                 .player_by_number(number)
@@ -4453,7 +4454,11 @@ impl SimWorld {
                     level: Some(&level),
                     territories: Some(&territories),
                     of_family: Some(&of_family),
-                    houses: Some(player.travel.houses()),
+                    house_score: Some(
+                        player
+                            .travel
+                            .best_decoration_score(&content.travel, unix_ms),
+                    ),
                 };
                 for quest in quests.iter_mut() {
                     effects.extend(quest.run.sync(&facts, now_ms));

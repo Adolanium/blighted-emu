@@ -1817,9 +1817,9 @@ impl SimWorld {
                     None => broken(format!("no path of quick course {course}")),
                 }
             }
-            TaskKind::OwnHouses(houses) => StepPlan::Stop(
+            TaskKind::HouseScore(target) => StepPlan::Stop(
                 Outcome::NotWalked,
-                format!("owns {houses} houses: the walk does not buy houses"),
+                format!("house decoration score {target}: the walk does not buy or furnish houses"),
             ),
             TaskKind::Die { count } => event(FlowEvent::Died, *count),
             TaskKind::ControlPoint { territory, count } => {

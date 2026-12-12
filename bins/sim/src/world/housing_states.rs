@@ -689,6 +689,38 @@ mod tests {
         assert!((f64::from(decoration.score) - (CHAIR_POINTS + TROPHY_POINTS)).abs() < 1e-6);
     }
 
+    #[test]
+    fn the_decoration_score_of_a_player_is_its_best_paid_house_s() {
+        use nw_bus::{ListVersions, PlayerTravel};
+
+        use super::super::travel::TravelState;
+        let travel = |homes| {
+            TravelState::of(
+                PlayerTravel {
+                    homes,
+                    ..PlayerTravel::default()
+                },
+                ListVersions::default(),
+            )
+        };
+        let no_house = travel(Vec::new()).best_decoration_score(&rules(), NOW_MS);
+        assert!(no_house.abs() < f32::EPSILON, "no house: {no_house}");
+        let paid = |items| home(items, NOW_MS + DAY_MS);
+        let best = travel(vec![
+            paid(vec![placed(0, CHAIR)]),
+            paid(vec![placed(0, CHAIR), placed(1, TROPHY)]),
+            home(
+                vec![placed(0, CHAIR), placed(1, TROPHY), placed(2, CHAIR)],
+                NOW_MS - 1,
+            ),
+        ])
+        .best_decoration_score(&rules(), NOW_MS);
+        assert!(
+            (f64::from(best) - (CHAIR_POINTS + TROPHY_POINTS)).abs() < 1e-6,
+            "the overdue house scores 0: {best}"
+        );
+    }
+
     /// Retail `login_into_an_expired_upkeep_house`: an overdue house has its buffs off, no
     /// trophies and score 0.
     #[test]

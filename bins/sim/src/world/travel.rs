@@ -389,9 +389,14 @@ impl TravelState {
         due.placed = change.placed.or(due.placed);
     }
 
-    /// How many houses the player owns.
-    pub(super) fn houses(&self) -> u32 {
-        u32::try_from(self.saved.homes.len()).unwrap_or(u32::MAX)
+    /// The decoration score of the player's best house at `unix_ms` with the furniture of
+    /// `rules` ([`house_decoration`]); 0 without a house.
+    pub(super) fn best_decoration_score(&self, rules: &TravelRules, unix_ms: u64) -> f32 {
+        self.saved
+            .homes
+            .iter()
+            .map(|home| house_decoration(home, rules, unix_ms).score)
+            .fold(0.0, f32::max)
     }
 
     /// The homes it owns.
