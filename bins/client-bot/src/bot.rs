@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! One light bot of a fleet: its [`Body`] reads the server and sends the client's messages, its
-//! [`Brain`] picks the next recipe or the keys toward a place.
+//! [`Brain`] picks the next recipe or the keys toward a place, and its partner's character id
+//! comes from the fleet's [`Pairs`].
 
 use std::path::Path;
 use std::sync::Arc;
@@ -13,6 +14,7 @@ use nw_rep_client::udp::RepOutcome;
 use crate::body::{Body, BodyError};
 use crate::brain::{Brain, Target};
 use crate::fleet::FleetBot;
+use crate::pairs::Pairs;
 use crate::recipe::{Recipe, RecipeStatus, read_recipes, retail_head};
 use crate::sends::PreparedSends;
 
@@ -28,6 +30,11 @@ pub struct Kit {
     pub sends: PreparedSends,
     /// The recipes each bot plays in order.
     pub course: Vec<String>,
+    /// The recipes the second bot of each pair plays in order, in place of `course`; empty:
+    /// `course`.
+    pub partner_course: Vec<String>,
+    /// The character ids of the fleet's bots.
+    pub pairs: Pairs,
     /// The device of the course's recipes.
     pub device: InputDevice,
     /// The head of the inputs: the head of the first retail input of the course's first recipe.
@@ -47,11 +54,12 @@ impl Kit {
         recipes_dir: &Path,
         captures: &Path,
         course: Vec<String>,
+        partner_course: Vec<String>,
         walk_to: Option<Target>,
     ) -> Result<Self, String> {
         let recipes = read_recipes(recipes_dir).map_err(|error| error.to_string())?;
         let mut device = None;
-        for name in &course {
+        for name in course.iter().chain(&partner_course) {
             let recipe = recipes
                 .iter()
                 .find(|recipe| &recipe.name == name)
@@ -77,20 +85,29 @@ impl Kit {
             recipes,
             sends,
             course,
+            partner_course,
+            pairs: Pairs::default(),
             device,
             head,
             walk_to,
         })
     }
 
-    /// A new bot of this kit.
-    pub fn bot(self: &Arc<Self>) -> LightBot {
-        let mut brain = Brain::with_course(self.course.iter().cloned());
+    /// Bot `seat` of this kit: the second bot of a pair plays the partner course, when one is
+    /// given.
+    pub fn bot(self: &Arc<Self>, seat: usize) -> LightBot {
+        let course = if Pairs::first(seat) || self.partner_course.is_empty() {
+            &self.course
+        } else {
+            &self.partner_course
+        };
+        let mut brain = Brain::with_course(course.iter().cloned());
         if let Some(target) = self.walk_to {
             brain.walk_to(target);
         }
         LightBot {
             kit: Arc::clone(self),
+            seat,
             body: Body::new(self.device, self.head.clone()),
             brain,
         }
@@ -101,6 +118,7 @@ impl Kit {
 #[derive(Debug)]
 pub struct LightBot {
     kit: Arc<Kit>,
+    seat: usize,
     body: Body,
     brain: Brain,
 }
@@ -130,6 +148,12 @@ impl FleetBot for LightBot {
     type Report = BotReport;
     type Error = BodyError;
 
+    fn admitted(&mut self, character: Option<&str>) {
+        if let Some(character) = character {
+            self.kit.pairs.admit(self.seat, character.to_owned());
+        }
+    }
+
     fn tick(
         &mut self,
         client: &mut RepClient,
@@ -139,8 +163,12 @@ impl FleetBot for LightBot {
         for received in outcome.messages.drain(..) {
             self.body.receive(client, &received)?;
         }
-        self.brain
-            .think(&mut self.body, &self.kit.recipes, &self.kit.sends)?;
+        self.brain.think(
+            &mut self.body,
+            &self.kit.recipes,
+            &self.kit.sends,
+            self.kit.pairs.partner(self.seat),
+        )?;
         let now_ms = u64::try_from(since.as_millis()).unwrap_or(u64::MAX);
         self.body.tick(client, now_ms)
     }

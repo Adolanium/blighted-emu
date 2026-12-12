@@ -1,4 +1,66 @@
 name = "duel"
 action = "duel"
-status = "unknown"
-unknown = "no retail capture holds a duel challenge and its accept (Unknown: the duel messages)"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/duel_capture-8f35edc15559b650/duel_capture/dtls/ledger.bin"
+connection = "2025701058384:0"
+from_ms = 1781395898778
+to_ms = 1781395899143
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "action slots: the key sets of nw-messages client_keys, each checked frame by frame against this stretch by the recipe gate (Observed)",
+    "messages: nw-messages reads each body and writes the same bytes back, or the rewrite sends the type as recorded (checked by the gate)",
+    "the other player: the bot puts its partner's character id or its own invite in the field that names one (client-bot sends Need)",
+]
+note = "the first bot of a pair: the duel challenge (3404, activity duel) to its partner; the target field takes the partner's character id; recorded inputs: 59 ui_click, 159 fishing_primary_release, 315 aim_shoot_hold, 344 PlayerActionMapDisabled, 359 aim_shoot_depressed, 536 fishing_primary_hold, 567 attack_primary_release, 590 aim_shoot_release"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3404
+record = 6006
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [315, 359, 536]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [59, 159, 567, 590]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

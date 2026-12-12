@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The alias point spawners of the open world (`open-world/alias-spawners.json`, written by
+//! `content-tool alias-spawners`, read by the open world sims): each point spawner capital whose
+//! spawner spawns one of several creature slices of an alias asset, with the vitals row it gives
+//! its mob and the alias entries (slice, asset, `Percent`).
+//!
+//! The level metadata lists such a spawner once per alias entry: as many vitals spawns of the
+//! spawner's row as its alias has entries, all on the capital's place. Retail keeps one mob
+//! alive per spawner, shown as one of the entries' slices, picked anew at each spawn.
+//!
+//! Observed (data, build 25810808, open world): 1,144 point spawner capitals with an alias of
+//! more than one entry stand on as many vitals spawns of their row as the alias has entries
+//! (1,088 of 2 entries, 19 of 3, 1 of 6, 36 of 7); for example a `pointspawner_1wp_stand`
+//! capital names the row `Damned_Villager_AxeThrower_M-F_25` and
+//! `alias_base_damned_villager_axethrower_m-f`
+//! (`damned_villager_axethrower` and `damned_villager_axethrower_female`, `Percent` 100 each),
+//! and the level lists two spawns of that row there.
+//!
+//! Observed (retail captures, 1,221 ledgers): at 377 places where the level lists one row more
+//! than once, a retail mob card stood within 1 m; at 374 of them never more than one mob stood
+//! there at a time (at the 3 others, mobs of nearby spawners walked through in a fight). The mob
+//! prefab table holds both slices of the row above, seen 91 and 92 times. After a death the next
+//! mob of 8 such spawners showed the other slice 4 times and the same one 4 times.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use nw_content::layout::{ALIAS_SPAWNERS, ContentLayout, write_atomic};
+use nw_formats::objectstream::lowercase_crc32;
+use serde::{Deserialize, Serialize};
+
+use crate::records::{Position, VitalsSpawn};
+
+/// The largest difference on each axis between a spawner capital and the level's vitals spawns
+/// of it, m (Observed: 0 on the beach's graze and patrol spawners and on every alias spawner of
+/// the open world; a float's rounding).
+pub const SPAWN_ON_CAPITAL_M: f32 = 0.01;
+
+/// One entry of a spawner's alias: a creature slice it may spawn.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnLook {
+    /// The pak path of the creature slice.
+    pub slice: String,
+    /// Its asset GUID: the asset of the mob's spawn card.
+    pub asset: [u8; 16],
+    /// The entry's `Percent`: its weight in the pick.
+    pub percent: u32,
+}
+
+/// One alias point spawner of the open world.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AliasSpawner {
+    /// The world place of its capital.
+    pub capital: Position,
+    /// The vitals row it gives its mob.
+    pub vitals_id: String,
+    /// Its alias entries, in the alias's order.
+    pub looks: Vec<SpawnLook>,
+}
+
+/// The alias point spawners of one level.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AliasSpawners {
+    /// The level folder they stand in.
+    pub level: String,
+    /// The spawners, in capital order.
+    pub spawners: Vec<AliasSpawner>,
+}
+
+/// Why the file cannot be read or written.
+#[derive(Debug, thiserror::Error)]
+pub enum AliasSpawnersError {
+    /// The file cannot be read or written.
+    #[error("{path}: {source}")]
+    Io {
+        /// The file.
+        path: PathBuf,
+        /// Why.
+        source: std::io::Error,
+    },
+    /// The file is not alias spawners.
+    #[error("{path}: {source}")]
+    Json {
+        /// The file.
+        path: PathBuf,
+        /// Why.
+        source: serde_json::Error,
+    },
+}
+
+impl AliasSpawners {
+    /// Reads the file of `layout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AliasSpawnersError`] when the file is missing, cannot be read or is not alias
+    /// spawners.
+    pub fn load(layout: &ContentLayout) -> Result<Self, AliasSpawnersError> {
+        let path = layout.file(ALIAS_SPAWNERS);
+        let bytes = std::fs::read(&path).map_err(|source| AliasSpawnersError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        serde_json::from_slice(&bytes).map_err(|source| AliasSpawnersError::Json { path, source })
+    }
+
+    /// Writes the file to `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AliasSpawnersError`] when a value cannot be written or the file cannot be.
+    pub fn write(&self, path: &Path) -> Result<(), AliasSpawnersError> {
+        let text =
+            serde_json::to_string_pretty(self).map_err(|source| AliasSpawnersError::Json {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        write_atomic(path, text.as_bytes()).map_err(|source| AliasSpawnersError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+}
+
+/// A vitals spawn as a key: its vitals id and the bits of its place.
+type SpawnKey = (u32, [u32; 3]);
+
+fn key_of(spawn: &VitalsSpawn) -> SpawnKey {
+    (spawn.vitals_id, spawn.position.map(f32::to_bits))
+}
+
+/// The level's vitals spawns with the alias spawners of one level laid over them: of the spawns
+/// that stand for one spawner's alias entries, the first stays and carries the entries as its
+/// looks, and the others go.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SpawnLooks {
+    /// The indexes of the spawns that go.
+    dropped: HashSet<usize>,
+    /// The looks of each spawn that stays for an alias spawner.
+    by_spawn: HashMap<SpawnKey, Vec<SpawnLook>>,
+    /// The spawners whose spawns did not stand as one per entry, left as they are.
+    unmatched: usize,
+}
+
+impl SpawnLooks {
+    /// The alias spawners of `spawners` laid over `vitals`, the vitals spawns of level `level`;
+    /// none for another level. A spawner whose capital does not stand on exactly one spawn of its
+    /// row per alias entry is left as it is and counted ([`SpawnLooks::unmatched`]).
+    pub fn of(spawners: &AliasSpawners, level: &str, vitals: &[VitalsSpawn]) -> Self {
+        let mut looks = Self::default();
+        if spawners.level != level {
+            return looks;
+        }
+        let mut by_row: HashMap<u32, Vec<usize>> = HashMap::new();
+        for (index, spawn) in vitals.iter().enumerate() {
+            by_row.entry(spawn.vitals_id).or_default().push(index);
+        }
+        for spawner in &spawners.spawners {
+            let row = lowercase_crc32(&spawner.vitals_id);
+            let on_capital: Vec<usize> = by_row
+                .get(&row)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|index| on_place(&vitals[*index].position, &spawner.capital))
+                .collect();
+            let Some((&kept, others)) = on_capital.split_first() else {
+                looks.unmatched += 1;
+                continue;
+            };
+            if on_capital.len() != spawner.looks.len() {
+                looks.unmatched += 1;
+                continue;
+            }
+            looks.dropped.extend(others);
+            looks
+                .by_spawn
+                .insert(key_of(&vitals[kept]), spawner.looks.clone());
+        }
+        looks
+    }
+
+    /// Drops the vitals spawns of `indexes` too (the unpicked choices of the random encounter
+    /// masters, [`crate::random_encounters`]).
+    pub fn drop_spawns(&mut self, indexes: impl IntoIterator<Item = usize>) {
+        self.dropped.extend(indexes);
+    }
+
+    /// The items of `items` (one per vitals spawn, in spawn order) whose spawns stay.
+    pub fn kept<T: Clone>(&self, items: &[T]) -> Vec<T> {
+        items
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !self.dropped.contains(index))
+            .map(|(_, item)| item.clone())
+            .collect()
+    }
+
+    /// The looks of spawn `spawn`, when it stays for an alias spawner.
+    pub fn looks(&self, spawn: &VitalsSpawn) -> Option<&[SpawnLook]> {
+        self.by_spawn.get(&key_of(spawn)).map(Vec::as_slice)
+    }
+
+    /// The spawns that stay for an alias spawner.
+    pub fn merged(&self) -> usize {
+        self.by_spawn.len()
+    }
+
+    /// The spawns that go.
+    pub fn dropped(&self) -> usize {
+        self.dropped.len()
+    }
+
+    /// The spawners left as they are.
+    pub const fn unmatched(&self) -> usize {
+        self.unmatched
+    }
+}
+
+/// Whether `spawn` stands on `capital` ([`SPAWN_ON_CAPITAL_M`] on each axis).
+fn on_place(spawn: &Position, capital: &Position) -> bool {
+    spawn
+        .iter()
+        .zip(capital)
+        .all(|(a, b)| (a - b).abs() <= SPAWN_ON_CAPITAL_M)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEVEL: &str = "newworld_vitaeeterna";
+    const ROW: &str = "Damned_Villager_AxeThrower_M-F_25";
+    const PLACE: Position = [100.25, 200.5, 30.75];
+
+    fn spawn(row: &str, position: Position) -> VitalsSpawn {
+        VitalsSpawn {
+            vitals_id: lowercase_crc32(row),
+            level: 25,
+            position,
+            ..VitalsSpawn::default()
+        }
+    }
+
+    fn look(slice: &str, asset: u8) -> SpawnLook {
+        SpawnLook {
+            slice: slice.to_owned(),
+            asset: [asset; 16],
+            percent: 100,
+        }
+    }
+
+    fn axe_throwers() -> AliasSpawners {
+        AliasSpawners {
+            level: LEVEL.to_owned(),
+            spawners: vec![AliasSpawner {
+                capital: PLACE,
+                vitals_id: ROW.to_owned(),
+                looks: vec![
+                    look(
+                        "slices/characters/damned_villager_axethrower.dynamicslice",
+                        1,
+                    ),
+                    look(
+                        "slices/characters/damned_villager_axethrower_female.dynamicslice",
+                        2,
+                    ),
+                ],
+            }],
+        }
+    }
+
+    #[test]
+    fn the_spawns_of_one_alias_spawner_become_one_spawn_with_its_looks() {
+        let other = spawn("Damned_Rifleman", [101.0, 240.0, 28.0]);
+        let vitals = vec![spawn(ROW, PLACE), spawn(ROW, PLACE), other.clone()];
+        let looks = SpawnLooks::of(&axe_throwers(), LEVEL, &vitals);
+        let kept = looks.kept(&vitals);
+        assert_eq!(kept, vec![spawn(ROW, PLACE), other.clone()]);
+        assert_eq!(looks.looks(&kept[0]).map(<[SpawnLook]>::len), Some(2));
+        assert_eq!(looks.looks(&other), None);
+        assert_eq!(
+            (looks.merged(), looks.dropped(), looks.unmatched()),
+            (1, 1, 0)
+        );
+    }
+
+    #[test]
+    fn another_row_at_the_capital_stays_a_spawn_of_its_own() {
+        // A nest's totem and its young stand on one capital; only the spawner's row merges.
+        let young = spawn("Rat_PlagueRat_Baby", PLACE);
+        let vitals = vec![spawn(ROW, PLACE), young.clone(), spawn(ROW, PLACE)];
+        let looks = SpawnLooks::of(&axe_throwers(), LEVEL, &vitals);
+        assert_eq!(looks.kept(&vitals), vec![spawn(ROW, PLACE), young]);
+    }
+
+    #[test]
+    fn a_spawner_without_one_spawn_per_entry_is_left_as_it_is() {
+        let vitals = vec![spawn(ROW, PLACE)];
+        let looks = SpawnLooks::of(&axe_throwers(), LEVEL, &vitals);
+        assert_eq!(looks.kept(&vitals), vitals);
+        assert_eq!(looks.looks(&vitals[0]), None);
+        assert_eq!(looks.unmatched(), 1);
+        let far = vec![spawn(ROW, [PLACE[0] + 0.5, PLACE[1], PLACE[2]]); 2];
+        assert_eq!(SpawnLooks::of(&axe_throwers(), LEVEL, &far).kept(&far), far);
+    }
+
+    #[test]
+    fn the_spawners_of_another_level_lay_over_nothing() {
+        let vitals = vec![spawn(ROW, PLACE), spawn(ROW, PLACE)];
+        let looks = SpawnLooks::of(&axe_throwers(), "nw_dungeon_windsward_00", &vitals);
+        assert_eq!(looks.kept(&vitals), vitals);
+        assert_eq!(looks.unmatched(), 0);
+    }
+
+    #[test]
+    fn the_file_round_trips_and_a_missing_file_is_an_error() {
+        let dir = tempfile::tempdir().expect("dir");
+        let layout = ContentLayout::new(dir.path(), "25810808");
+        assert!(matches!(
+            AliasSpawners::load(&layout),
+            Err(AliasSpawnersError::Io { .. })
+        ));
+        let table = axe_throwers();
+        table.write(&layout.file(ALIAS_SPAWNERS)).expect("write");
+        assert_eq!(AliasSpawners::load(&layout).expect("read"), table);
+    }
+}

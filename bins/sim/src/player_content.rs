@@ -1116,6 +1116,9 @@ pub struct PlayerContent {
     /// The camp slices, for a placed camp's spawn group; empty until the sim loads the camp
     /// slice file.
     pub camp_slices: CampSlices,
+    /// The alias spawners laid over the level's vitals spawns: one spawn per spawner, with its
+    /// looks; none until the sim loads their file.
+    pub spawn_looks: Arc<nw_world::alias_spawners::SpawnLooks>,
     /// The seasonal spawn groups of the open world; empty until the sim loads their file.
     pub seasonal_spawns: nw_world::seasonal_spawns::SeasonalSpawns,
     /// The hit boxes of the open world's damageable structures; empty until the sim loads their
@@ -1286,6 +1289,8 @@ pub struct PlayerContent {
     pub travel: TravelRules,
     /// The influence towers ([`nw_world::control_point_rules`]).
     pub control_points: ControlPointRules,
+    /// The respawn points of an expedition's level ([`crate::world::dungeon_respawns`]).
+    pub dungeon_landmarks: Vec<[f32; 3]>,
     /// The chartable areas, the territory of each area and what a chart and a standing rank
     /// give.
     pub charting: ChartRules,
@@ -2020,6 +2025,7 @@ impl PlayerContent {
             structure_costs: StructureCosts::from_tables(tables),
             camps: CampRules::from_tables(tables),
             camp_slices: CampSlices::default(),
+            spawn_looks: Arc::default(),
             seasonal_spawns: nw_world::seasonal_spawns::SeasonalSpawns::default(),
             structure_boxes: nw_world::structure_boxes::StructureBoxes::default(),
             catacomb_tiles: nw_world::catacomb_tiles::CatacombTiles::default(),
@@ -2147,6 +2153,7 @@ impl PlayerContent {
             invites: InviteRules::from_tables(tables),
             travel,
             control_points: ControlPointRules::of(tables, level),
+            dungeon_landmarks: crate::world::dungeon_respawns::respawn_landmarks(level),
             charting,
             phasing_areas: phasing_areas(tables),
             event_grants: EventGrants::from_tables(tables),

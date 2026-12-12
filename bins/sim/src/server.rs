@@ -24,7 +24,7 @@ use nw_bus::InstanceCommand;
 use nw_bus::{
     AdminAction, AdminCommand, AdminReply, Admit, AdmitReply, Bus, BusError, BusId, CarriedItem,
     CellTable, ConnectionRef, GatewayOutput, Ghost, Ghosts, HandoffMessage, HandoffReply,
-    Heartbeat, Hit, Incoming, InputBatch, ItemPlace, OutputBatch, PlayerInventory,
+    Heartbeat, Hit, Incoming, InputBatch, ItemPlace, KillCredit, OutputBatch, PlayerInventory,
     PlayerProgression, PlayerQuests, Point, Publisher, Release, ReleaseReply, ScriptLog,
     SimHeartbeat, SimInput, SimSlot, SimSnapshot, snapshot_parts, split_batches, subject,
 };
@@ -460,6 +460,8 @@ struct Inbox {
     handoffs: mpsc::Receiver<ArrivedHandoff>,
     ghosts: nw_bus::Subscription<Ghosts>,
     hits: nw_bus::Subscription<Hit>,
+    /// Kills of other sims' mobs that credit this sim's players.
+    kill_credits: nw_bus::Subscription<KillCredit>,
     tables: nw_bus::Subscription<CellTable>,
     beats: nw_bus::Subscription<Heartbeat>,
     admin: nw_bus::Subscription<AdminCommand>,
@@ -489,6 +491,9 @@ impl Inbox {
             handoffs: arrivals(bus.subscribe(subject::sim_handoff(world_id, sim)).await?),
             ghosts: bus.subscribe(subject::sim_ghosts(world_id, sim)).await?,
             hits: bus.subscribe(subject::sim_hit(world_id, sim)).await?,
+            kill_credits: bus
+                .subscribe(subject::sim_kill_credit(world_id, sim))
+                .await?,
             tables: bus.subscribe(subject::director_table(world_id)).await?,
             beats: bus
                 .subscribe(subject::all_gateway_heartbeats(world_id))
@@ -531,6 +536,7 @@ struct Loop {
     /// The parts of other sims' ghost rounds that came so far.
     ghost_assembly: GhostAssembly,
     hits: Publisher<Hit>,
+    kill_credits: Publisher<KillCredit>,
     cancels: Publisher<HandoffMessage>,
     beats: Publisher<SimHeartbeat>,
     snapshots: Publisher<SimSnapshot>,
@@ -647,6 +653,7 @@ pub async fn serve(
         ghost_round: 0,
         ghost_assembly: GhostAssembly::default(),
         hits: Publisher::start(bus.clone(), SIM_QUEUE),
+        kill_credits: Publisher::start(bus.clone(), SIM_QUEUE),
         cancels: Publisher::start(bus.clone(), SIM_QUEUE),
         beats: Publisher::start(bus.clone(), HEARTBEAT_QUEUE),
         snapshots: Publisher::start(bus.clone(), SIM_QUEUE),
@@ -752,6 +759,10 @@ pub async fn serve(
             Some(hit) = inbox.hits.next() => times.time(LoopPart::Hits, || match hit {
                 Ok(hit) => state.hit_in(&hit.message),
                 Err(error) => tracing::warn!(%error, "bad hit message"),
+            }),
+            Some(credit) = inbox.kill_credits.next() => times.time(LoopPart::Hits, || match credit {
+                Ok(credit) => state.kill_credit_in(&credit.message),
+                Err(error) => tracing::warn!(%error, "bad kill credit"),
             }),
             Some(table) = inbox.tables.next() => times.time(LoopPart::Rest, || match table {
                 Ok(table) => state.table(&table.message),
@@ -1835,6 +1846,22 @@ impl Loop {
         metrics::counter!(METRIC_REMOTE_HITS, RESULT_LABEL => result).increment(1);
     }
 
+    /// A kill of another sim's mob that credits a player of this sim.
+    fn kill_credit_in(&mut self, credit: &KillCredit) {
+        let now_ms = self.now_ms();
+        self.world.remote_kill_credit(credit, now_ms);
+    }
+
+    /// Sends each kill credit for a player of another sim to that sim.
+    fn send_kill_credits(&mut self) {
+        for (sim, credit) in self.world.take_kill_credits() {
+            let subject = subject::sim_kill_credit(self.settings.world_id, &sim);
+            if !self.kill_credits.send(subject, credit) {
+                metrics::counter!(METRIC_DROPPED_OUTPUTS).increment(1);
+            }
+        }
+    }
+
     /// Counts an attack of a player or a mob; a hit on a target of another sim goes there.
     fn attack_result(&self, result: Result<AttackOutcome, AttackRefusal>) {
         let label = match &result {
@@ -2158,6 +2185,7 @@ impl Loop {
             metrics::counter!(METRIC_DEATHS, KIND_LABEL => PLAYER_KIND).increment(1);
             self.save(death);
         }
+        self.send_kill_credits();
         self.add_stats();
         self.write_audit(now_ms);
         self.run_economy_jobs();
