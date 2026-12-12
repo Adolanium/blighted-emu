@@ -65,6 +65,11 @@ pub struct FleetConfig {
     pub metrics_urls: Vec<String>,
     /// The recipes each bot plays in order once in the game (recipe names).
     pub course: Vec<String>,
+    /// The recipes the second bot of each pair (bots 1, 3, 5, ...) plays in place of `course`:
+    /// the answer to its partner's duel challenge or group invite. Left out: every bot plays
+    /// `course`.
+    #[serde(default)]
+    pub partner_course: Vec<String>,
     /// Where each bot walks after its course, east and north, m; left out: it stands.
     #[serde(default)]
     pub walk_to: Option<[f32; 2]>,

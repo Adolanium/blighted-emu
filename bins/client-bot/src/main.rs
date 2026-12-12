@@ -200,6 +200,7 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
         &config.recipes_dir,
         &config.captures_dir,
         config.fleet.course.clone(),
+        config.fleet.partner_course.clone(),
         walk_to,
     )?);
     nw_common::tls::install_crypto_provider();
@@ -232,7 +233,7 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
             &http,
             Arc::clone(&settings),
             new_client,
-            Arc::new(move |_| kit.bot()),
+            Arc::new(move |seat| kit.bot(seat)),
             stopped,
             |line| println!("{line}"),
         )
