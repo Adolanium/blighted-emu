@@ -5,14 +5,23 @@
 //! `MB::GlobalStorageComponentReplicatedState` (type 2938, component 77) the items of each
 //! storage the client asked for (`GlobalStorageComponentServerFacet_SetReplicateStorage`, 387).
 //!
-//! Both have one slot. Its child 0 is a map in the replicated list form ([`FullList`]): the
-//! loot tracker's `m_lootDataMap` (reader `FUN_143728b00`, element `FUN_143728d60`), the global
-//! storage's `m_globalItemMap` (`FUN_142d1c0c0`). The loot tracker's child 5 is its
+//! Both have one slot. The loot tracker's child 0 is its `m_lootDataMap` in the replicated list
+//! form ([`FullList`]; reader `FUN_143728b00`, element `FUN_143728d60`), and its child 5 its
 //! `m_lootLimitDataMap` in the same form (reader `FUN_14377a810`: the list's version and count,
-//! then per entry a u32 key and the element `FUN_145ce8230`: u64, u64, u16, u8). The other
-//! children (`m_lootCollectibles`, ...; `m_overflowItemCount`, ...) are not encoded here.
+//! then per entry a u32 key and the element `FUN_145ce8230`: u64, u64, u16, u8). Its other
+//! children (`m_lootCollectibles`, ...) are not encoded here.
+//!
+//! The global storage has four children (constructor `FUN_142cf4be0`; proof
+//! `quest-recheck/wire-2932-2938.md`, section 2), each map keyed by the 16-byte storage id in the
+//! keyed map form ([`KeyedList`]): `m_globalItemMap` (`FUN_142d1c0c0`: each storage's item
+//! records), `m_overflowItemCount` (a u32), `m_weightMap` and `m_slotCountMap` (a u32 per storage).
+//! Retail sends every map whole and as a delta: the item map's delta adds, replaces
+//! (`Playthrough_Part_20` 1704.295 s) and removes (1704.429 s) one storage; the weight and slot
+//! count maps go whole with the own card and as one changed entry after each deposit, take or
+//! transfer (`Playthrough_Part_19` 113.582 s).
 
 use crate::items::{FullList, ItemRecord};
+use crate::keyed_list::KeyedList;
 use crate::slots::{SLOT_0, children_mask, read_slot_0, write_children};
 use crate::wire::{MessageError, RAW_ID_LEN, Reader, Writer};
 
@@ -32,8 +41,14 @@ const LOOT_TRACKER_CHILDREN: u8 = 6;
 /// Children of the global storage's slot 0 (`m_globalItemMap`, `m_overflowItemCount`,
 /// `m_weightMap`, `m_slotCountMap`).
 const GLOBAL_STORAGE_CHILDREN: u8 = 4;
-/// The only child of the global storage encoded here: child 0.
-const MAP_CHILD: u16 = 1;
+/// `m_globalItemMap`.
+const ITEM_MAP_CHILD: u8 = 0;
+/// `m_overflowItemCount`.
+const OVERFLOW_CHILD: u8 = 1;
+/// `m_weightMap`.
+const WEIGHT_CHILD: u8 = 2;
+/// `m_slotCountMap`.
+const SLOT_COUNT_CHILD: u8 = 3;
 /// The loot tracker's `m_lootDataMap`.
 const LOOT_DATA_CHILD: u8 = 0;
 /// The loot tracker's `m_lootLimitDataMap`.
@@ -224,112 +239,132 @@ impl LootTrackerState {
     }
 }
 
-/// The items of one storage of the global storage map.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredItems {
-    /// The storage id (a loot bag's entity id).
-    pub storage: [u8; RAW_ID_LEN],
-    /// Its items.
-    pub items: Vec<ItemRecord>,
-}
+/// The global storage's item map: each storage's item records, whole or as changes (a change
+/// with no value removes the storage).
+pub type StorageMap = KeyedList<[u8; RAW_ID_LEN], Vec<ItemRecord>>;
+/// A weight or slot count map of the global storage: a u32 per storage, whole or as changes.
+pub type StorageCounts = KeyedList<[u8; RAW_ID_LEN], u32>;
 
-impl StoredItems {
-    fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
-        let storage = reader.raw_id()?;
-        let count = reader.wide_prefixed()?;
-        Ok(Self {
-            storage,
-            items: (0..count)
-                .map(|_| ItemRecord::read(reader))
-                .collect::<Result<_, _>>()?,
-        })
-    }
-
-    fn write(&self, writer: &mut Writer) -> Result<(), MessageError> {
-        // A `usize` count fits 64 bits.
-        writer
-            .bytes(&self.storage)
-            .wide_prefixed(self.items.len() as u64);
-        self.items.iter().try_for_each(|item| item.write(writer))
-    }
-}
-
-/// The global storage: `m_globalItemMap`, when sent.
+/// The global storage, each child when sent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GlobalStorageState {
-    /// The storages the client asked for.
-    pub storages: Option<FullList<StoredItems>>,
+    /// `m_globalItemMap`: the items of the storages the client asked for.
+    pub storages: Option<StorageMap>,
+    /// `m_overflowItemCount` (Inferred: the items over a storage's slot cap; one retail ledger,
+    /// `Hive_Container`).
+    pub overflow: Option<u32>,
+    /// `m_weightMap`: each storage's weight, in the item table's unit (a tenth of the shown kg).
+    pub weights: Option<StorageCounts>,
+    /// `m_slotCountMap`: each storage's stacks.
+    pub slot_counts: Option<StorageCounts>,
 }
 
 impl GlobalStorageState {
+    /// Takes the children `later` sends in place of this state's, and keeps the others.
+    pub fn merge(&mut self, later: Self) {
+        self.storages = later.storages.or(self.storages.take());
+        self.overflow = later.overflow.or(self.overflow);
+        self.weights = later.weights.or(self.weights.take());
+        self.slot_counts = later.slot_counts.or(self.slot_counts.take());
+    }
+
     /// Reads the state from the bundle path.
     ///
     /// # Errors
     ///
-    /// Returns [`MessageError`] when the body ends early, sets another child, or the map is a
-    /// delta.
+    /// Returns [`MessageError`] when the body ends early or a map does not read.
     pub fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
         let mut state = Self::default();
-        read_map(
+        read_slot_0(
             reader,
             GLOBAL_STORAGE_FIELD,
             GLOBAL_STORAGE_CHILDREN,
-            |reader| {
-                state.storages = Some(FullList::read(reader, StoredItems::read)?);
+            |reader, child| {
+                match child {
+                    ITEM_MAP_CHILD => state.storages = Some(KeyedList::read(reader, read_items)?),
+                    OVERFLOW_CHILD => state.overflow = Some(reader.u32()?),
+                    WEIGHT_CHILD => state.weights = Some(KeyedList::read(reader, read_count)?),
+                    SLOT_COUNT_CHILD => {
+                        state.slot_counts = Some(KeyedList::read(reader, read_count)?);
+                    }
+                    _ => {
+                        return Err(MessageError::Unsized {
+                            field: GLOBAL_STORAGE_FIELD,
+                            byte: child,
+                        });
+                    }
+                }
                 Ok(())
             },
         )?;
         Ok(state)
     }
 
-    /// Writes the state for the bundle path.
+    /// Writes the state for the bundle path; without a child the slot is not sent.
     ///
     /// # Errors
     ///
     /// Returns [`MessageError`] when an item does not fit its packed form.
     pub fn write(&self, writer: &mut Writer) -> Result<(), MessageError> {
-        write_map(
+        let mut present = [false; GLOBAL_STORAGE_CHILDREN as usize];
+        present[usize::from(ITEM_MAP_CHILD)] = self.storages.is_some();
+        present[usize::from(OVERFLOW_CHILD)] = self.overflow.is_some();
+        present[usize::from(WEIGHT_CHILD)] = self.weights.is_some();
+        present[usize::from(SLOT_COUNT_CHILD)] = self.slot_counts.is_some();
+        let children = children_mask(&present);
+        if children == 0 {
+            writer.u8(0);
+            return Ok(());
+        }
+        writer.u8(SLOT_0);
+        let write_count = |writer: &mut Writer, count: &u32| {
+            writer.u32(*count);
+            Ok(())
+        };
+        write_children(
             writer,
-            self.storages.as_ref(),
+            children,
             GLOBAL_STORAGE_CHILDREN,
-            |writer, list| list.write(writer, |writer, stored| stored.write(writer)),
+            |writer, child| match child {
+                ITEM_MAP_CHILD => self.storages.as_ref().map_or(Ok(()), |map| {
+                    map.write(writer, |writer, items| write_items(writer, items))
+                }),
+                OVERFLOW_CHILD => {
+                    if let Some(overflow) = self.overflow {
+                        writer.u32(overflow);
+                    }
+                    Ok(())
+                }
+                WEIGHT_CHILD => self
+                    .weights
+                    .as_ref()
+                    .map_or(Ok(()), |map| map.write(writer, write_count)),
+                SLOT_COUNT_CHILD => self
+                    .slot_counts
+                    .as_ref()
+                    .map_or(Ok(()), |map| map.write(writer, write_count)),
+                _ => Ok(()),
+            },
         )
     }
 }
 
-/// Reads a one-slot state whose only known child is the map of child 0, which `read_list`
-/// reads.
-fn read_map(
-    reader: &mut Reader<'_>,
-    field: &'static str,
-    children: u8,
-    mut read_list: impl FnMut(&mut Reader<'_>) -> Result<(), MessageError>,
-) -> Result<(), MessageError> {
-    read_slot_0(reader, field, children, |reader, child| {
-        if child != 0 {
-            return Err(MessageError::Unsized { field, byte: child });
-        }
-        read_list(reader)
-    })?;
-    Ok(())
+/// Reads one storage's weight or stack count.
+fn read_count(reader: &mut Reader<'_>) -> Result<u32, MessageError> {
+    reader.u32()
 }
 
-/// Writes a one-slot state with only the map of child 0, which `write_list` writes; without a
-/// map the slot is not sent.
-fn write_map<T>(
-    writer: &mut Writer,
-    list: Option<&T>,
-    children: u8,
-    mut write_list: impl FnMut(&mut Writer, &T) -> Result<(), MessageError>,
-) -> Result<(), MessageError> {
-    let Some(list) = list else {
-        writer.u8(0);
-        return Ok(());
-    };
-    writer.u8(SLOT_0);
-    write_children(writer, MAP_CHILD, children, |writer, _| {
-        write_list(writer, list)
-    })
+/// Reads one storage's item records: their count, then each record.
+fn read_items(reader: &mut Reader<'_>) -> Result<Vec<ItemRecord>, MessageError> {
+    let count = reader.wide_prefixed()?;
+    (0..count).map(|_| ItemRecord::read(reader)).collect()
+}
+
+/// Writes one storage's item records ([`read_items`]).
+fn write_items(writer: &mut Writer, items: &[ItemRecord]) -> Result<(), MessageError> {
+    // A `usize` count fits 64 bits.
+    writer.wide_prefixed(items.len() as u64);
+    items.iter().try_for_each(|item| item.write(writer))
 }
 
 #[cfg(test)]
@@ -337,6 +372,7 @@ mod tests {
     use super::*;
     use crate::gear::tests::hex as bytes;
     use crate::items::{ITEM_BOUND, SYNC_OWNED};
+    use crate::keyed_list::MapChange;
 
     /// The retail bodies of the kill (loot note): the bag at the kill (982 at +57 ms, without
     /// its `m_lootLimitDataMap`), the bag looted (+4323 ms), the storage of the bag (2938 at
@@ -416,13 +452,8 @@ mod tests {
             ..ItemRecord::EMPTY_SLOT
         };
         let stored = GlobalStorageState {
-            storages: Some(FullList {
-                version: Some(STORE_VERSION),
-                elements: vec![StoredItems {
-                    storage: bag(),
-                    items: vec![item],
-                }],
-            }),
+            storages: Some(KeyedList::full(STORE_VERSION, vec![(bag(), vec![item])])),
+            ..GlobalStorageState::default()
         };
         let write = |state: &GlobalStorageState| {
             let mut writer = Writer::new();
@@ -431,10 +462,8 @@ mod tests {
         };
         assert_eq!(write(&stored), bytes(STORED));
         let emptied = GlobalStorageState {
-            storages: Some(FullList {
-                version: Some(EMPTY_VERSION),
-                elements: Vec::new(),
-            }),
+            storages: Some(KeyedList::full(EMPTY_VERSION, Vec::new())),
+            ..GlobalStorageState::default()
         };
         assert_eq!(write(&emptied), bytes(EMPTIED));
         let body = bytes(STORED);
@@ -512,5 +541,167 @@ mod tests {
             "the `UmbralCurrency` count"
         );
         assert_eq!(written(&login), body);
+    }
+
+    fn storage_round_trip(body: &str) -> GlobalStorageState {
+        let body = bytes(body);
+        let mut reader = Reader::new(&body);
+        let state = GlobalStorageState::read(&mut reader).expect("read");
+        assert!(reader.is_empty());
+        let mut writer = Writer::new();
+        state.write(&mut writer).expect("write");
+        assert_eq!(writer.finish(), body);
+        state
+    }
+
+    /// The retail storage chest of the weight and slot count bodies (its low 8 bytes are 0).
+    const STORAGE_CHEST: &str = "b325909b3cc6434f0000000000000000";
+
+    fn storage_chest() -> [u8; RAW_ID_LEN] {
+        bytes(STORAGE_CHEST).try_into().expect("storage id")
+    }
+
+    /// One changed count of [`storage_chest`] at `version`.
+    fn chest_change(version: u64, count: u32) -> StorageCounts {
+        KeyedList::Changes(vec![MapChange {
+            key: storage_chest(),
+            version: Some(version),
+            value: Some(count),
+        }])
+    }
+
+    /// Retail `SQ-Everfall-1 ... Salting-the-Earth` 51.404 s, the login body: the item map whole
+    /// and empty, the weight and slot count maps whole with the one storage chest.
+    const RETAIL_LOGIN: &str = "010d0001c420080000\
+        01c4200801b325909b3cc6434f0000000000000000000008d8\
+        0001c4200801b325909b3cc6434f000000000000000000000051";
+
+    #[test]
+    fn the_retail_login_weight_maps_round_trip() {
+        const VERSION: u64 = 66_564;
+        const WEIGHT: u32 = 2_264;
+        const STACKS: u32 = 81;
+        assert_eq!(
+            storage_round_trip(RETAIL_LOGIN),
+            GlobalStorageState {
+                storages: Some(KeyedList::full(VERSION, Vec::new())),
+                overflow: None,
+                weights: Some(KeyedList::full(VERSION, vec![(storage_chest(), WEIGHT)])),
+                slot_counts: Some(KeyedList::full(VERSION, vec![(storage_chest(), STACKS)])),
+            }
+        );
+    }
+
+    /// Retail `Playthrough_Part_19` 113.582 s: after a deposit of 100 `PotionHealthT5` (weight 5
+    /// each), one changed entry of the weight and slot count maps at the container change's
+    /// version.
+    const RETAIL_DEPOSIT: &str = "010c0101b325909b3cc6434f0000000000000000019937\
+        00001c280101b325909b3cc6434f000000000000000001993700000043";
+
+    #[test]
+    fn the_retail_deposit_weight_change_round_trips() {
+        const VERSION: u64 = 3_545;
+        const WEIGHT: u32 = 7_208;
+        const STACKS: u32 = 67;
+        assert_eq!(
+            storage_round_trip(RETAIL_DEPOSIT),
+            GlobalStorageState {
+                weights: Some(chest_change(VERSION, WEIGHT)),
+                slot_counts: Some(chest_change(VERSION, STACKS)),
+                ..GlobalStorageState::default()
+            }
+        );
+    }
+
+    /// Retail `Playthrough_Part_20` 1704.295 s: a bag added to the item map in the delta form
+    /// (after the client's 387); 134 ms later the same bag removed (mask bit 0, no value).
+    const BAG_ADDED: &str = "01010101e4dc0a029d063f28faacc9a3bf504a4701d5d51301\
+        00013a1692bbddb8ae0b009d0ba70d950e9e0d8911930e0000000028db013c8a21461ba93dbe734959f5a9\
+        010000000000000000";
+    const BAG_REMOVED: &str = "01010100e4dc0a029d063f28faacc9a3bf504a4701d9d513";
+    const ADDED_BAG: &str = "e4dc0a029d063f28faacc9a3bf504a47";
+
+    #[test]
+    fn the_retail_bag_add_and_removal_round_trip() {
+        const ADD_VERSION: u64 = 162_485;
+        const REMOVE_VERSION: u64 = 162_489;
+        let added_bag: [u8; RAW_ID_LEN] = bytes(ADDED_BAG).try_into().expect("bag id");
+        let added = storage_round_trip(BAG_ADDED);
+        let Some(KeyedList::Changes(changes)) = &added.storages else {
+            panic!("a delta of the item map: {added:?}");
+        };
+        let [change] = changes.as_slice() else {
+            panic!("one change: {changes:?}");
+        };
+        assert_eq!((change.key, change.version), (added_bag, Some(ADD_VERSION)));
+        let items = change.value.as_ref().expect("the bag's items");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].quantity, 1);
+        assert_eq!(
+            storage_round_trip(BAG_REMOVED),
+            GlobalStorageState {
+                storages: Some(KeyedList::Changes(vec![MapChange {
+                    key: added_bag,
+                    version: Some(REMOVE_VERSION),
+                    value: None,
+                }])),
+                ..GlobalStorageState::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_later_state_merges_its_children_into_the_earlier() {
+        const ANSWER_VERSION: u64 = 7;
+        const CHANGE_VERSION: u64 = 9;
+        let mut earlier = GlobalStorageState {
+            storages: Some(KeyedList::full(ANSWER_VERSION, Vec::new())),
+            ..GlobalStorageState::default()
+        };
+        earlier.merge(GlobalStorageState {
+            weights: Some(chest_change(CHANGE_VERSION, 1)),
+            slot_counts: Some(chest_change(CHANGE_VERSION, 1)),
+            ..GlobalStorageState::default()
+        });
+        assert_eq!(
+            earlier,
+            GlobalStorageState {
+                storages: Some(KeyedList::full(ANSWER_VERSION, Vec::new())),
+                overflow: None,
+                weights: Some(chest_change(CHANGE_VERSION, 1)),
+                slot_counts: Some(chest_change(CHANGE_VERSION, 1)),
+            }
+        );
+    }
+
+    /// Retail `Hive_Container` 41.500 s: the overflow count alone; 85.795 s: the overflow back
+    /// to 0 with a weight and slot count change.
+    const RETAIL_OVERFLOW: &str = "010200000003";
+    const RETAIL_OVERFLOW_CLEARED: &str = "010e00000000\
+        0101b325909b3cc6434f000000000000000001901a00005ca7\
+        0101b325909b3cc6434f000000000000000001901a000001f5";
+
+    #[test]
+    fn the_retail_overflow_count_round_trips() {
+        const OVERFLOW: u32 = 3;
+        const VERSION: u64 = 1_680;
+        const WEIGHT: u32 = 23_719;
+        const STACKS: u32 = 501;
+        assert_eq!(
+            storage_round_trip(RETAIL_OVERFLOW),
+            GlobalStorageState {
+                overflow: Some(OVERFLOW),
+                ..GlobalStorageState::default()
+            }
+        );
+        assert_eq!(
+            storage_round_trip(RETAIL_OVERFLOW_CLEARED),
+            GlobalStorageState {
+                overflow: Some(0),
+                weights: Some(chest_change(VERSION, WEIGHT)),
+                slot_counts: Some(chest_change(VERSION, STACKS)),
+                ..GlobalStorageState::default()
+            }
+        );
     }
 }

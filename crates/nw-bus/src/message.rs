@@ -745,6 +745,10 @@ pub struct PlayerProgression {
     /// Its running consumable cooldowns, by group (world migration 0029).
     #[serde(default)]
     pub consumable_cooldowns: Vec<PlayerConsumableCooldown>,
+    /// The last purchase of each shop offer with a cooldown, by `ConversionID` (world migration
+    /// 0016): a join reads them, a claim stores them, a save does not.
+    #[serde(default)]
+    pub shop_purchases: Vec<PlayerShopPurchase>,
     /// Its vitals at the save; `None` for a character that never saved them, which comes back
     /// full (world migration 0034).
     #[serde(default)]
@@ -837,6 +841,16 @@ pub struct PlayerAbilityCooldown {
     pub start_us: u64,
     /// When it ends, microseconds since 2000-01-01.
     pub end_us: u64,
+}
+
+/// The last purchase of one shop offer with a cooldown by a player (the 2932 `gencds` entry of
+/// the offer).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayerShopPurchase {
+    /// The offer's `ConversionID`.
+    pub conversion_id: String,
+    /// When it was bought, Unix ms.
+    pub bought_ms: u64,
 }
 
 /// One running consumable cooldown of a player (the item component's ccdmap entry).
@@ -1925,6 +1939,10 @@ mod tests {
                 group: u32::MAX,
                 consumable: u32::MAX,
                 end_us: u64::MAX,
+            }],
+            shop_purchases: vec![PlayerShopPurchase {
+                conversion_id: "S_ChromaticSeal".to_owned(),
+                bought_ms: u64::MAX,
             }],
             status_effects: vec![PlayerStatusEffect {
                 consumable_id: "FoodRecoveryT2".to_owned(),

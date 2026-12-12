@@ -3679,6 +3679,10 @@
               "proof": "tests"
             },
             {
+              "check": "The own cooldowns state carries the shop purchase cooldowns and the next daily and weekly resets, with the reset push alone at each daily reset; a consumable cooldown entry keeps the consumable that started its group (2026-12-12, tests, retail bytes). The global storage state carries each storage's weight and stack count, whole with the first card and one changed entry per deposit, take or transfer (2026-12-12, tests, retail bytes).",
+              "proof": "tests"
+            },
+            {
               "check": "A deposit into storage fills the stored stack of its item that is not full first, the rest as a new stack (2026-12-12, tests), as retail did; gear never stacks. Before, each deposit opened a new slot.",
               "proof": "tests"
             },

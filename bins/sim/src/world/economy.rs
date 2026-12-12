@@ -30,7 +30,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
-use nw_bus::{ConnectionRef, ItemState};
+use nw_bus::{ConnectionRef, ItemState, PlayerShopPurchase};
 use nw_common::time::unix_ms;
 use nw_content::progression::Mastery;
 use nw_db::{
@@ -60,8 +60,8 @@ use nw_messages::shop::ShopPurchaseCall;
 use nw_messages::store::StoreCall;
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
-    BundleMember, EconomyCall, EconomyMessage, FacetHeader, InteractionRequest, MemberState,
-    ServerMessage, put_is_in_store,
+    BundleMember, EconomyCall, EconomyMessage, FacetHeader, GeneralCooldown, InteractionRequest,
+    MemberState, NS_PER_MS, RETAIL_GENERAL_COUNT, ServerMessage, put_is_in_store,
 };
 use uuid::Uuid;
 
@@ -74,8 +74,19 @@ use crate::server::{saved_rolls, stored_values};
 use crate::trading_post::{
     ContractView, MS_PER_DAY, TradeItem, completion_cost, contract_of, next_page_token, order_kind,
 };
-use nw_content::shop::ShopOffer;
+use nw_content::resets::{ResetClock, ResetCycle};
+use nw_content::shop::{ShopCatalog, ShopOffer};
 use nw_world::settlements::settlement_storage;
+
+/// `BuyCooldownSeconds` of an offer bought again after the next daily reset: one day (61 rows;
+/// Inferred: the retail ends of these rows are on the reset hour, with the purchase's sub-second
+/// part).
+const DAILY_COOLDOWN_MS: u64 = MS_PER_DAY;
+/// Days in the cooldown of an offer bought again after the next weekly reset.
+const DAYS_PER_WEEK: u64 = 7;
+/// `BuyCooldownSeconds` of an offer bought again after the next weekly reset: one week (10
+/// rows).
+const WEEKLY_COOLDOWN_MS: u64 = MS_PER_DAY * DAYS_PER_WEEK;
 
 /// The interaction kind of a trading post (`InteractionUIActions` `OpenTradingPost`).
 pub(super) const TRADING_POST_KIND: u8 = 21;
@@ -1721,6 +1732,16 @@ impl SimWorld {
         match priced {
             Ok((entity, priced)) => {
                 self.pay_purchase(entity, priced);
+                // Its client gets the whole `gencds` again with the next bundle: our choice,
+                // retail's answer to a purchase with a cooldown is Unknown.
+                if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+                    record_shop_purchase(
+                        &mut player.shop_purchases,
+                        &claim.conversion_id,
+                        claim.now_ms,
+                    );
+                    player.shop_purchases_changed = true;
+                }
                 count_call("shop", true);
             }
             Err(refusal) => {
@@ -2382,6 +2403,64 @@ const fn moves_goods(call: &EconomyCall) -> bool {
     ) || matches!(call, EconomyCall::Trade(trade) if !matches!(trade, TradeCall::Cancel { .. }))
 }
 
+/// The 2932 `gencds` of `purchases` (proof `quest-recheck/wire-2932-2938.md`, section 1): one entry
+/// per purchase of an offer of `shops` with a cooldown, its end by `clock`
+/// ([`shop_cooldown_end_ns`]), ended ones too (every retail entry had ended before its record
+/// time). A purchase of an offer the content no longer has, or that has no cooldown, has no end and
+/// is left out.
+pub(super) fn general_cooldowns(
+    shops: &ShopCatalog,
+    clock: ResetClock,
+    purchases: &[PlayerShopPurchase],
+) -> Vec<GeneralCooldown> {
+    purchases
+        .iter()
+        .filter_map(|purchase| {
+            let offer = lowercase_crc32(&purchase.conversion_id);
+            let cooldown_ms = shops.by_crc(offer)?.cooldown_ms?;
+            Some(GeneralCooldown {
+                offer,
+                count: RETAIL_GENERAL_COUNT,
+                end_ns: shop_cooldown_end_ns(
+                    clock,
+                    cooldown_ms,
+                    purchase.bought_ms.saturating_mul(NS_PER_MS),
+                ),
+            })
+        })
+        .collect()
+}
+
+/// The end, Unix ns, of a shop cooldown of `cooldown_ms` that a purchase at Unix ns `bought_ns`
+/// started: the next daily reset after it for [`DAILY_COOLDOWN_MS`], the next weekly reset for
+/// [`WEEKLY_COOLDOWN_MS`], whole seconds after the purchase ([`ResetClock::end_ns`]). Any other
+/// cooldown (23 h, 3 days, 10 s) ends at the purchase plus the cooldown: our choice, retail is
+/// Unknown for these rows.
+fn shop_cooldown_end_ns(clock: ResetClock, cooldown_ms: u64, bought_ns: u64) -> u64 {
+    match cooldown_ms {
+        DAILY_COOLDOWN_MS => clock.end_ns(ResetCycle::Daily, bought_ns),
+        WEEKLY_COOLDOWN_MS => clock.end_ns(ResetCycle::Weekly, bought_ns),
+        _ => bought_ns.saturating_add(cooldown_ms.saturating_mul(NS_PER_MS)),
+    }
+}
+
+/// Keeps the purchase of offer `conversion_id` at Unix ms `bought_ms` as the offer's last one in
+/// `purchases` (by `ConversionID`, as [`nw_db::shop_purchases_of`] reads them).
+fn record_shop_purchase(
+    purchases: &mut Vec<PlayerShopPurchase>,
+    conversion_id: &str,
+    bought_ms: u64,
+) {
+    let purchase = PlayerShopPurchase {
+        conversion_id: conversion_id.to_owned(),
+        bought_ms,
+    };
+    match purchases.binary_search_by(|held| held.conversion_id.as_str().cmp(conversion_id)) {
+        Ok(index) => purchases[index] = purchase,
+        Err(index) => purchases.insert(index, purchase),
+    }
+}
+
 /// Logs and counts a refused shop purchase of offer `conversion`.
 fn shop_refused(conversion: u32, refusal: ShopRefusal) {
     count_call("shop", false);
@@ -2418,7 +2497,7 @@ mod tests {
     use crate::world::tests::{NOW, SERVER_TIME, admit_at, world_with_spawns};
     use nw_content::generated::ItemCurrencyConversionData;
     use nw_content::progression::{Progression, ProgressionSource};
-    use nw_content::shop::ShopCatalog;
+    use nw_messages::CooldownsState;
     use nw_messages::contracts::Participant;
 
     #[test]
@@ -2790,6 +2869,129 @@ mod tests {
                 previous_ms: Some(PREVIOUS_MS),
             }],
             "a claim whose purchase fails is given back"
+        );
+    }
+
+    /// The own cooldowns state of the buyer in the bundle of the tick at `now` and server time
+    /// `server_time`; `None` without one.
+    fn own_cooldowns(world: &mut SimWorld, now: u64, server_time: u64) -> Option<CooldownsState> {
+        let messages = world.tick(now, server_time).expect("tick").messages;
+        crate::world::tests::own_member_states(&messages, &crate::world::tests::connection(BUYER))
+            .into_iter()
+            .find_map(|state| match state {
+                MemberState::Cooldowns(state) if state != CooldownsState::default() => Some(state),
+                _ => None,
+            })
+    }
+
+    /// Proof `quest-recheck/wire-2932-2938.md`, section 1: the first own card carries the next
+    /// resets of the clock at its time and no `gencds` without a purchase; a purchase with a
+    /// cooldown sends `gencds` whole; once the daily reset passed, the next resets go alone.
+    #[test]
+    fn the_own_card_carries_the_resets_and_a_purchase_its_cooldown() {
+        /// Five hours of server time: past the test clock's first daily reset (EU Central, 04:00
+        /// UTC on 2000-01-01).
+        const PAST_RESET_MS: u64 = 5 * 3_600_000;
+        const OFFER: &str = "Daily";
+        let rows = [ItemCurrencyConversionData {
+            buy_cooldown_seconds: Some(COOLDOWN_SECONDS),
+            ..offer_row(OFFER)
+        }];
+        let (mut world, entity) = shop_world(&rows);
+        crate::world::gathering::tests::with_resets(Arc::make_mut(&mut world.content));
+        let clock = world.content.loot_limits.as_ref().expect("resets").clock;
+        let card_at = NOW + crate::world::OWN_CARD_DELAY_MS;
+        let card = own_cooldowns(&mut world, card_at, SERVER_TIME).expect("with the own card");
+        let now_ns = gear::unix_ns(SERVER_TIME);
+        assert_eq!(
+            card.next_daily_ns,
+            Some(clock.end_ns(ResetCycle::Daily, now_ns))
+        );
+        assert_eq!(
+            card.next_weekly_ns,
+            Some(clock.end_ns(ResetCycle::Weekly, now_ns))
+        );
+        assert_eq!(card.general, None, "no purchase, no `gencds`");
+        world
+            .world
+            .get_mut::<crate::world::attack::Vitals>(entity)
+            .expect("vitals")
+            .spawned = true;
+        world.shop_purchase(entity, &purchase(OFFER, 1), NOW);
+        let jobs = world.take_economy_jobs();
+        let [EconomyJob::ClaimShop { claim }] = jobs.as_slice() else {
+            panic!("one claim: {jobs:?}");
+        };
+        world.shop_claimed(claim.clone(), Ok(Some(None)));
+        let bought = own_cooldowns(&mut world, card_at + crate::config::TICK_MS, SERVER_TIME)
+            .expect("after the purchase");
+        assert_eq!(
+            bought.general.map(|list| list.elements),
+            Some(vec![GeneralCooldown {
+                offer: lowercase_crc32(OFFER),
+                count: RETAIL_GENERAL_COUNT,
+                end_ns: clock.end_ns(ResetCycle::Daily, NOW * NS_PER_MS),
+            }]),
+            "a daily offer's cooldown ends at the next daily reset"
+        );
+        assert_eq!(bought.next_daily_ns, None, "the reset did not pass");
+        let past = SERVER_TIME + PAST_RESET_MS;
+        let reset = own_cooldowns(&mut world, card_at + 2 * crate::config::TICK_MS, past)
+            .expect("at the reset");
+        assert_eq!(
+            reset,
+            CooldownsState {
+                next_daily_ns: Some(clock.end_ns(ResetCycle::Daily, gear::unix_ns(past))),
+                next_weekly_ns: Some(clock.end_ns(ResetCycle::Weekly, gear::unix_ns(past))),
+                ..CooldownsState::default()
+            },
+            "the next resets alone"
+        );
+        assert_eq!(
+            own_cooldowns(&mut world, card_at + 3 * crate::config::TICK_MS, past),
+            None,
+            "sent once"
+        );
+    }
+
+    #[test]
+    fn a_shop_cooldown_of_a_day_or_a_week_ends_at_the_reset_and_another_after_it() {
+        /// Monday 2026-06-15 12:00:00.5 UTC.
+        const BOUGHT_NS: u64 = 1_781_524_800_500_000_000;
+        /// The 23 h cooldown of 54 rows.
+        const HOURS_23_MS: u64 = 82_800_000;
+        let clock = ResetClock {
+            region: nw_content::resets::ServerRegion::EuCentral,
+        };
+        assert_eq!(
+            shop_cooldown_end_ns(clock, DAILY_COOLDOWN_MS, BOUGHT_NS),
+            clock.end_ns(ResetCycle::Daily, BOUGHT_NS)
+        );
+        assert_eq!(
+            shop_cooldown_end_ns(clock, WEEKLY_COOLDOWN_MS, BOUGHT_NS),
+            clock.end_ns(ResetCycle::Weekly, BOUGHT_NS)
+        );
+        assert_eq!(
+            shop_cooldown_end_ns(clock, HOURS_23_MS, BOUGHT_NS),
+            BOUGHT_NS + HOURS_23_MS * NS_PER_MS
+        );
+        let mut purchases = Vec::new();
+        record_shop_purchase(&mut purchases, "S_ChromaticSeal", 2);
+        record_shop_purchase(&mut purchases, "C_GypsumOrb1", 1);
+        record_shop_purchase(&mut purchases, "S_ChromaticSeal", 3);
+        assert_eq!(
+            purchases,
+            [
+                PlayerShopPurchase {
+                    conversion_id: "C_GypsumOrb1".to_owned(),
+                    bought_ms: 1,
+                },
+                PlayerShopPurchase {
+                    conversion_id: "S_ChromaticSeal".to_owned(),
+                    bought_ms: 3,
+                },
+            ],
+            "one purchase per offer, by `ConversionID`"
         );
     }
 

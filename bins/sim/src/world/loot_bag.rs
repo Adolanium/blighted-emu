@@ -26,10 +26,10 @@ use nw_content::resets::{ResetClock, ResetCycle};
 use nw_content::starter::KitItem;
 use nw_messages::gde::LOOT_BAG_ASSET;
 use nw_messages::items::{ITEM_BOUND, SYNC_MOVED, SYNC_OWNED};
+use nw_messages::keyed_list::{KeyedList, MapChange};
 use nw_messages::loot::{
     GLOBAL_STORAGE_COMPONENT, GlobalStorageState, LOOT_CREATURE, LOOT_DROPPED, LOOT_POI,
-    LOOT_ROLLED, LOOT_TAKEN, LOOT_TRACKER_COMPONENT, LootLimitEntry, LootTrackerState, StoredItems,
-    TrackedLoot,
+    LOOT_ROLLED, LOOT_TAKEN, LOOT_TRACKER_COMPONENT, LootLimitEntry, LootTrackerState, TrackedLoot,
 };
 use nw_messages::position::{PositionInTheWorldReplicatedState, WorldPosition};
 use nw_messages::wire::RAW_ID_LEN;
@@ -911,13 +911,7 @@ pub(super) fn storage_of(
             ..ItemRecord::EMPTY_SLOT
         })
         .collect();
-    storage_member(
-        vec![StoredItems {
-            storage: bag,
-            items: records,
-        }],
-        version,
-    )
+    storage_member(vec![(bag, records)], version)
 }
 
 /// The global storage member with version `version` that lists nothing (retail at the take).
@@ -925,16 +919,78 @@ pub(super) fn storage_emptied(version: u64) -> BundleMember {
     storage_member(Vec::new(), version)
 }
 
-/// The global storage member with version `version` that lists `storages`.
-pub(super) fn storage_member(storages: Vec<StoredItems>, version: u64) -> BundleMember {
+/// The global storage member with version `version` that lists `storages` (each one's id and
+/// item records) as the whole item map. Our choice for the answer to a storage request (387):
+/// retail sent that answer whole and as a delta, onto an empty and onto a held map, and what
+/// decides between the two is Unknown (proof `quest-recheck/wire-2932-2938.md`, section 2).
+pub(super) fn storage_member(
+    storages: Vec<([u8; RAW_ID_LEN], Vec<ItemRecord>)>,
+    version: u64,
+) -> BundleMember {
+    global_storage_member(GlobalStorageState {
+        storages: Some(KeyedList::full(version, storages)),
+        ..GlobalStorageState::default()
+    })
+}
+
+/// The global storage member of the own card (retail login, `SQ-Everfall-1 ...
+/// Salting-the-Earth` 51.404 s): the item map whole and empty at `version`, and the weight and
+/// the stack count of each storage of `loads` (id, weight, stacks) whole at `counts_version`.
+/// The overflow count (child 1) is never sent: one retail ledger has it, and what it counts is
+/// Inferred only.
+pub(super) fn storage_card(
+    loads: &[([u8; RAW_ID_LEN], u32, u32)],
+    version: u64,
+    counts_version: u64,
+) -> BundleMember {
+    let counts = |count: fn(&([u8; RAW_ID_LEN], u32, u32)) -> u32| {
+        KeyedList::full(
+            counts_version,
+            loads.iter().map(|load| (load.0, count(load))).collect(),
+        )
+    };
+    global_storage_member(GlobalStorageState {
+        storages: Some(KeyedList::full(version, Vec::new())),
+        overflow: None,
+        weights: Some(counts(|load| load.1)),
+        slot_counts: Some(counts(|load| load.2)),
+    })
+}
+
+/// The global storage member after the items of the storages of `loads` (id, weight, stacks)
+/// changed: one changed entry of each in the weight and the stack count maps, the first with
+/// `version` and the others with 0, as retail's list deltas. Retail: one entry after each
+/// deposit, take or transfer, at the version of the storage container change
+/// (`Playthrough_Part_19` 113.582 s).
+pub(super) fn storage_counts_change(
+    loads: &[([u8; RAW_ID_LEN], u32, u32)],
+    version: u64,
+) -> BundleMember {
+    let changes = |count: fn(&([u8; RAW_ID_LEN], u32, u32)) -> u32| {
+        KeyedList::Changes(
+            loads
+                .iter()
+                .enumerate()
+                .map(|(position, load)| MapChange {
+                    key: load.0,
+                    version: Some(if position == 0 { version } else { 0 }),
+                    value: Some(count(load)),
+                })
+                .collect(),
+        )
+    };
+    global_storage_member(GlobalStorageState {
+        weights: Some(changes(|load| load.1)),
+        slot_counts: Some(changes(|load| load.2)),
+        ..GlobalStorageState::default()
+    })
+}
+
+/// The own global storage member of `state`.
+fn global_storage_member(state: GlobalStorageState) -> BundleMember {
     BundleMember {
         component: GLOBAL_STORAGE_COMPONENT,
-        state: MemberState::GlobalStorage(GlobalStorageState {
-            storages: Some(FullList {
-                version: Some(version),
-                elements: storages,
-            }),
-        }),
+        state: MemberState::GlobalStorage(state),
     }
 }
 

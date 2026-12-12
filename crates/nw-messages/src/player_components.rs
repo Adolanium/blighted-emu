@@ -1389,6 +1389,8 @@ fn has_own_reader(class: u64) -> bool {
 /// ([`crate::game_mode_participant::GameModeParticipantState::merge`]): a bundle holds one member per
 /// component, and the client must get what both set (live 2026-11-23 03:52:08Z: an Outpost
 /// Rush invite in the tick of its pop took the pop's match id away, and no player could accept).
+/// A second global storage state merges the same way ([`GlobalStorageState::merge`]): the
+/// answer to a storage request and the weight change of a deposit may go in one tick.
 pub fn put_member(members: &mut Vec<BundleMember>, member: BundleMember) {
     match members
         .iter_mut()
@@ -1399,6 +1401,9 @@ pub fn put_member(members: &mut Vec<BundleMember>, member: BundleMember) {
                 MemberState::GameModeParticipant(earlier),
                 MemberState::GameModeParticipant(later),
             ) => {
+                earlier.merge(later);
+            }
+            (MemberState::GlobalStorage(earlier), MemberState::GlobalStorage(later)) => {
                 earlier.merge(later);
             }
             (state, later) => *state = later,

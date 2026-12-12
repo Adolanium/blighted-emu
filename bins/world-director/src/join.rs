@@ -19,7 +19,7 @@ use nw_db::{
     SavedQuests, SavedStatusEffect, SavedTravel, account_by_id, account_consumables,
     account_entitlements, account_holds, account_season, admin_rank, character_by_id,
     character_inventory, character_items, character_position, character_progression,
-    character_quests, next_entity_number, wallet,
+    character_quests, next_entity_number, shop_purchases_of, wallet,
 };
 use nw_login::look::{saved_backstory, saved_look};
 use nw_sim_core::{Position, TUTORIAL_FOLDER, TUTORIAL_START};
@@ -313,11 +313,18 @@ pub async fn place_join(
                 .map_err(database)?
                 .map(player_quests)
                 .unwrap_or_default(),
-            character_progression(&context.db, join.character)
-                .await
-                .map_err(database)?
-                .map(|saved| player_progression(saved, unix_now_ns()))
-                .unwrap_or_default(),
+            PlayerProgression {
+                shop_purchases: player_shop_purchases(
+                    shop_purchases_of(&context.db, join.character)
+                        .await
+                        .map_err(database)?,
+                ),
+                ..character_progression(&context.db, join.character)
+                    .await
+                    .map_err(database)?
+                    .map(|saved| player_progression(saved, unix_now_ns()))
+                    .unwrap_or_default()
+            },
         ),
     };
     // The season is the account's (global migration 0010); a world with no global database
@@ -679,6 +686,8 @@ fn player_progression(saved: SavedProgression, now_ns: u64) -> PlayerProgression
                 end_us: cooldown.end_us,
             })
             .collect(),
+        // Not in the saved progression: the join reads them ([`player_shop_purchases`]).
+        shop_purchases: Vec::new(),
         vitals: saved
             .log_out_state
             .vitals
@@ -713,6 +722,17 @@ fn player_progression(saved: SavedProgression, now_ns: u64) -> PlayerProgression
             now_ns.saturating_sub(saved.rested.saved_ns)
         },
     }
+}
+
+/// The shop purchases `saved` as a sim keeps them.
+fn player_shop_purchases(saved: Vec<nw_db::ShopPurchase>) -> Vec<nw_bus::PlayerShopPurchase> {
+    saved
+        .into_iter()
+        .map(|purchase| nw_bus::PlayerShopPurchase {
+            conversion_id: purchase.conversion_id,
+            bought_ms: purchase.bought_ms,
+        })
+        .collect()
 }
 
 /// `progression` with the account's season `saved`: its season pass state, and its season
@@ -1314,6 +1334,7 @@ mod tests {
                     consumable: 0x0b6e_19f2,
                     end_us: 846_118_020_000_000,
                 }],
+                shop_purchases: Vec::new(),
                 status_effects: vec![
                     nw_bus::PlayerStatusEffect {
                         consumable_id: "FoodRecoveryT2".to_owned(),
