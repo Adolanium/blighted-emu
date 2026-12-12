@@ -3675,6 +3675,10 @@
               "proof": "tests"
             },
             {
+              "check": "A deposit into storage fills the stored stack of its item that is not full first, the rest as a new stack (2026-12-12, tests), as retail did; gear never stacks. Before, each deposit opened a new slot.",
+              "proof": "tests"
+            },
+            {
               "check": "Corrupted breaches show on the world map (2026-12-12, tests): each sim stores the map points of the encounters it runs in the world database (world migration 0055) and reads every sim's every 5 s, so all clients get one list, as retail sends one list for the whole server. A breach shows from its group's pick to its end, flagged while players fight it; the list goes whole again at each change. Needs the dungeon scripts file built again (map types).",
               "proof": "tests"
             },
