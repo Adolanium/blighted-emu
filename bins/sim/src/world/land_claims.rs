@@ -291,7 +291,7 @@ impl TerritoryJob {
                 Ok(progress) => tracing::debug!(
                     territory,
                     kind,
-                    upgrade,
+                    ?upgrade,
                     points,
                     ?progress,
                     "town project points"

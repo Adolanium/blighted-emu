@@ -9,6 +9,12 @@
 //! its end time; at its end an Active project without its points is Expired ([`PROJECT_EXPIRED`])
 //! and a Blocking one frees the slot ([`advance_town_projects`]); an Expired or Cancelled project
 //! keeps its slot until the next start replaces it.
+//!
+//! A lifestyle project (world migration 0080) raises no upgrade: at its points it is Blocking
+//! and its buff runs in the territory for the buff's time ([`lifestyle_buffs`]; Observed: the
+//! planning board lists several running buffs with their ends, `Hivetownboardmissions`
+//! 1781378033421). Inferred: the same buff again runs from its new start; a buff at its end
+//! goes ([`advance_town_projects`]).
 
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -46,10 +52,12 @@ pub struct TownProject {
     pub kind: u8,
     /// The CRC-32 of its lowercase `ProjectId`.
     pub project: u32,
-    /// The upgrade id it raises and the tier it gives.
-    pub upgrade: u8,
+    /// The upgrade id it raises; `None` for a lifestyle project.
+    pub upgrade: Option<u8>,
     /// The tier it gives.
     pub level: u8,
+    /// The buff of a lifestyle project.
+    pub buff: Option<ProjectBuff>,
     /// Its `SettlementProgressionState`.
     pub state: u8,
     /// The points the missions added.
@@ -76,10 +84,12 @@ pub struct ProjectStart {
     pub kind: u8,
     /// The CRC-32 of its lowercase `ProjectId`.
     pub project: u32,
-    /// The upgrade id it raises.
-    pub upgrade: u8,
+    /// The upgrade id it raises; `None` for a lifestyle project.
+    pub upgrade: Option<u8>,
     /// The tier it gives (the upgrade's tier must be one below).
     pub level: u8,
+    /// The buff of a lifestyle project.
+    pub buff: Option<ProjectBuff>,
     /// The points it needs.
     pub needed: u32,
     /// Its cost, hundredths of a coin.
@@ -92,6 +102,26 @@ pub struct ProjectStart {
     pub from_treasury: bool,
     /// When it starts and when it ends, Unix ms.
     pub at_ms: u64,
+    /// When it ends, Unix ms.
+    pub ends_ms: u64,
+}
+
+/// The buff a lifestyle project gives its territory at its points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProjectBuff {
+    /// The CRC-32 of the lowercase `LifestyleBuffEffectId`.
+    pub crc: u32,
+    /// How long it runs, ms.
+    pub duration_ms: u64,
+}
+
+/// A buff that runs in a territory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LifestyleBuff {
+    /// The territory id.
+    pub territory: u16,
+    /// The CRC-32 of the lowercase `LifestyleBuffEffectId`.
+    pub buff: u32,
     /// When it ends, Unix ms.
     pub ends_ms: u64,
 }
@@ -128,21 +158,61 @@ pub enum ProjectProgress {
     NoProject,
     /// The points were added.
     Added,
-    /// The points completed the project: its upgrade got its level.
+    /// The points completed the project: its upgrade got its level, or its buff runs.
     Completed,
 }
 
-type ProjectColumns = (i16, i16, i64, i16, i16, i16, i32, i32, Uuid, i64, i64);
+type ProjectColumns = (
+    i16,
+    i16,
+    i64,
+    Option<i16>,
+    i16,
+    Option<i64>,
+    Option<i64>,
+    i16,
+    i32,
+    i32,
+    Uuid,
+    i64,
+    i64,
+);
+
+/// A project's points after a mission: its points, needed points, level, buff CRC and buff time.
+type PointsColumns = (i32, i32, i16, Option<i64>, Option<i64>);
 
 fn project_of(columns: ProjectColumns) -> Result<TownProject, DbError> {
-    let (territory, kind, project, upgrade, level, state, points, needed, company, started, ends) =
-        columns;
+    let (
+        territory,
+        kind,
+        project,
+        upgrade,
+        level,
+        buff_crc,
+        buff_ms,
+        state,
+        points,
+        needed,
+        company,
+        started,
+        ends,
+    ) = columns;
+    let buff = match buff_crc.zip(buff_ms) {
+        Some((crc, ms)) => Some(ProjectBuff {
+            crc: narrow(crc, PROJECT_FIELD)?,
+            duration_ms: from_column(ms, TIME_FIELD)?,
+        }),
+        None => None,
+    };
     Ok(TownProject {
         territory: narrow(i64::from(territory), TERRITORY_FIELD)?,
         kind: narrow(i64::from(kind), KIND_FIELD)?,
         project: narrow(project, PROJECT_FIELD)?,
-        upgrade: narrow(i64::from(upgrade), NUMBER_FIELD)?,
+        upgrade: upgrade
+            .map(|upgrade| narrow(i64::from(upgrade), NUMBER_FIELD))
+            .transpose()?,
         level: narrow(i64::from(level), NUMBER_FIELD)?,
+        buff,
         state: narrow(i64::from(state), NUMBER_FIELD)?,
         points: narrow(i64::from(points), NUMBER_FIELD)?,
         needed: narrow(i64::from(needed), NUMBER_FIELD)?,
@@ -160,8 +230,8 @@ fn project_of(columns: ProjectColumns) -> Result<TownProject, DbError> {
 /// value the program's type cannot hold.
 pub async fn town_projects(world: &PgPool) -> Result<Vec<TownProject>, DbError> {
     let rows: Vec<ProjectColumns> = sqlx::query_as(
-        "SELECT territory_id, progression_type, project_crc, upgrade_id, level, state, points, \
-         needed, company_id, started_ms, ends_ms FROM territory_project \
+        "SELECT territory_id, progression_type, project_crc, upgrade_id, level, buff_crc, \
+         buff_ms, state, points, needed, company_id, started_ms, ends_ms FROM territory_project \
          ORDER BY territory_id, progression_type",
     )
     .fetch_all(world)
@@ -169,9 +239,33 @@ pub async fn town_projects(world: &PgPool) -> Result<Vec<TownProject>, DbError> 
     rows.into_iter().map(project_of).collect()
 }
 
+/// The buffs that run in the territories, by territory and end.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when the query fails and [`DbError::OutOfRange`] for a stored
+/// value the program's type cannot hold.
+pub async fn lifestyle_buffs(world: &PgPool) -> Result<Vec<LifestyleBuff>, DbError> {
+    let rows: Vec<(i16, i64, i64)> = sqlx::query_as(
+        "SELECT territory_id, buff_crc, ends_ms FROM territory_lifestyle_buff \
+         ORDER BY territory_id, ends_ms, buff_crc",
+    )
+    .fetch_all(world)
+    .await?;
+    rows.into_iter()
+        .map(|(territory, buff, ends)| {
+            Ok(LifestyleBuff {
+                territory: narrow(i64::from(territory), TERRITORY_FIELD)?,
+                buff: narrow(buff, PROJECT_FIELD)?,
+                ends_ms: from_column(ends, TIME_FIELD)?,
+            })
+        })
+        .collect()
+}
+
 /// Starts `start` in one transaction: the company owns the territory, the type's slot is free
-/// (no Active or Blocking project before its end), the upgrade's tier is one below the level,
-/// and the treasury pays when it pays (reason `territory progression`). The new project replaces
+/// (no Active or Blocking project before its end), the upgrade's tier (of a project that raises
+/// one) is one below the level, and the treasury pays when it pays (reason `territory progression`). The new project replaces
 /// an Expired or Cancelled one of its slot. A start whose id the slot holds already is the same
 /// start tried again: it is started, and nothing is paid again.
 ///
@@ -223,15 +317,17 @@ pub async fn start_town_project(
         Some((_, true)) => return Ok(ProjectStarted::Refused(ProjectRefusal::SlotBusy)),
         _ => {}
     }
-    let tier: Option<i16> = sqlx::query_scalar(
-        "SELECT tier FROM territory_upgrade WHERE territory_id = $1 AND upgrade_id = $2",
-    )
-    .bind(territory)
-    .bind(i16::from(start.upgrade))
-    .fetch_optional(&mut *transaction)
-    .await?;
-    if i64::from(tier.unwrap_or(0)) + 1 != i64::from(start.level) {
-        return Ok(ProjectStarted::Refused(ProjectRefusal::WrongTier));
+    if let Some(upgrade) = start.upgrade {
+        let tier: Option<i16> = sqlx::query_scalar(
+            "SELECT tier FROM territory_upgrade WHERE territory_id = $1 AND upgrade_id = $2",
+        )
+        .bind(territory)
+        .bind(i16::from(upgrade))
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if i64::from(tier.unwrap_or(0)) + 1 != i64::from(start.level) {
+            return Ok(ProjectStarted::Refused(ProjectRefusal::WrongTier));
+        }
     }
     let treasury = if start.from_treasury {
         let change = -to_column(start.cost, NUMBER_FIELD)?;
@@ -252,10 +348,12 @@ pub async fn start_town_project(
     };
     sqlx::query(
         "INSERT INTO territory_project (territory_id, progression_type, project_crc, upgrade_id, \
-         level, state, points, needed, company_id, character_id, started_ms, ends_ms, start_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $8, $9, $10, $11, $12) \
+         level, state, points, needed, company_id, character_id, started_ms, ends_ms, start_id, \
+         buff_crc, buff_ms) \
+         VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $8, $9, $10, $11, $12, $13, $14) \
          ON CONFLICT (territory_id, progression_type) DO UPDATE SET \
          project_crc = excluded.project_crc, upgrade_id = excluded.upgrade_id, \
+         buff_crc = excluded.buff_crc, buff_ms = excluded.buff_ms, \
          level = excluded.level, state = excluded.state, points = 0, needed = excluded.needed, \
          company_id = excluded.company_id, character_id = excluded.character_id, \
          started_ms = excluded.started_ms, ends_ms = excluded.ends_ms, \
@@ -264,7 +362,7 @@ pub async fn start_town_project(
     .bind(territory)
     .bind(i16::from(start.kind))
     .bind(i64::from(start.project))
-    .bind(i16::from(start.upgrade))
+    .bind(start.upgrade.map(i16::from))
     .bind(i16::from(start.level))
     .bind(i16::from(PROJECT_ACTIVE))
     .bind(narrow::<i32>(i64::from(start.needed), NUMBER_FIELD)?)
@@ -273,6 +371,13 @@ pub async fn start_town_project(
     .bind(at_ms)
     .bind(to_column(start.ends_ms, TIME_FIELD)?)
     .bind(start.id)
+    .bind(start.buff.map(|buff| i64::from(buff.crc)))
+    .bind(
+        start
+            .buff
+            .map(|buff| to_column(buff.duration_ms, TIME_FIELD))
+            .transpose()?,
+    )
     .execute(&mut *transaction)
     .await?;
     transaction.commit().await?;
@@ -311,8 +416,8 @@ pub async fn cancel_town_project(
 }
 
 /// Adds a mission's `points` at Unix ms `at_ms` to the Active project of type `kind` that raises
-/// `upgrade` in `territory`; at its needed points it is Blocking and its upgrade gets its level,
-/// in one transaction.
+/// `upgrade` (none: a lifestyle project) in `territory`; at its needed points it is Blocking and
+/// its upgrade gets its level, or its buff runs from `at_ms` for its time, in one transaction.
 ///
 /// # Errors
 ///
@@ -321,26 +426,27 @@ pub async fn add_project_points(
     world: &PgPool,
     territory: u16,
     kind: u8,
-    upgrade: u8,
+    upgrade: Option<u8>,
     points: u32,
     at_ms: u64,
 ) -> Result<ProjectProgress, DbError> {
     let territory: i16 = narrow(i64::from(territory), TERRITORY_FIELD)?;
+    let at = to_column(at_ms, TIME_FIELD)?;
     let mut transaction = world.begin().await?;
-    let added: Option<(i32, i32, i16)> = sqlx::query_as(
+    let added: Option<PointsColumns> = sqlx::query_as(
         "UPDATE territory_project SET points = points + $4 \
-         WHERE territory_id = $1 AND progression_type = $2 AND upgrade_id = $3 \
-         AND state = $5 AND ends_ms > $6 RETURNING points, needed, level",
+         WHERE territory_id = $1 AND progression_type = $2 AND upgrade_id IS NOT DISTINCT FROM $3 \
+         AND state = $5 AND ends_ms > $6 RETURNING points, needed, level, buff_crc, buff_ms",
     )
     .bind(territory)
     .bind(i16::from(kind))
-    .bind(i16::from(upgrade))
+    .bind(upgrade.map(i16::from))
     .bind(narrow::<i32>(i64::from(points), NUMBER_FIELD)?)
     .bind(i16::from(PROJECT_ACTIVE))
-    .bind(to_column(at_ms, TIME_FIELD)?)
+    .bind(at)
     .fetch_optional(&mut *transaction)
     .await?;
-    let Some((total, needed, level)) = added else {
+    let Some((total, needed, level, buff_crc, buff_ms)) = added else {
         return Ok(ProjectProgress::NoProject);
     };
     if total < needed {
@@ -356,22 +462,37 @@ pub async fn add_project_points(
     .bind(i16::from(PROJECT_BLOCKING))
     .execute(&mut *transaction)
     .await?;
-    sqlx::query(
-        "INSERT INTO territory_upgrade (territory_id, upgrade_id, tier) VALUES ($1, $2, $3) \
-         ON CONFLICT (territory_id, upgrade_id) DO UPDATE \
-         SET tier = GREATEST(territory_upgrade.tier, excluded.tier)",
-    )
-    .bind(territory)
-    .bind(i16::from(upgrade))
-    .bind(level)
-    .execute(&mut *transaction)
-    .await?;
+    if let Some(upgrade) = upgrade {
+        sqlx::query(
+            "INSERT INTO territory_upgrade (territory_id, upgrade_id, tier) VALUES ($1, $2, $3) \
+             ON CONFLICT (territory_id, upgrade_id) DO UPDATE \
+             SET tier = GREATEST(territory_upgrade.tier, excluded.tier)",
+        )
+        .bind(territory)
+        .bind(i16::from(upgrade))
+        .bind(level)
+        .execute(&mut *transaction)
+        .await?;
+    }
+    if let Some((buff, run_ms)) = buff_crc.zip(buff_ms) {
+        sqlx::query(
+            "INSERT INTO territory_lifestyle_buff (territory_id, buff_crc, ends_ms) \
+             VALUES ($1, $2, $3) ON CONFLICT (territory_id, buff_crc) DO UPDATE \
+             SET ends_ms = excluded.ends_ms",
+        )
+        .bind(territory)
+        .bind(buff)
+        .bind(at.saturating_add(run_ms))
+        .execute(&mut *transaction)
+        .await?;
+    }
     transaction.commit().await?;
     Ok(ProjectProgress::Completed)
 }
 
 /// Ends the projects whose end is at or before Unix ms `now_ms`: an Active one is Expired, a
-/// Blocking one frees its slot. The count of projects changed.
+/// Blocking one frees its slot; the buffs whose end it is go. The count of projects and buffs
+/// changed.
 ///
 /// # Errors
 ///
@@ -391,8 +512,12 @@ pub async fn advance_town_projects(world: &PgPool, now_ms: u64) -> Result<u64, D
         .bind(now)
         .execute(&mut *transaction)
         .await?;
+    let ended = sqlx::query("DELETE FROM territory_lifestyle_buff WHERE ends_ms <= $1")
+        .bind(now)
+        .execute(&mut *transaction)
+        .await?;
     transaction.commit().await?;
-    Ok(expired.rows_affected() + freed.rows_affected())
+    Ok(expired.rows_affected() + freed.rows_affected() + ended.rows_affected())
 }
 
 #[cfg(all(test, feature = "infra"))]
@@ -423,8 +548,9 @@ mod infra_tests {
             territory: TERRITORY,
             kind: SETTLEMENT,
             project: PROJECT,
-            upgrade: COOKING,
+            upgrade: Some(COOKING),
             level: LEVEL,
+            buff: None,
             needed: NEEDED,
             cost: COST,
             company,
@@ -500,12 +626,12 @@ mod infra_tests {
             );
             let at = START_MS + 1;
             let add = async |points| {
-                add_project_points(pool, TERRITORY, SETTLEMENT, COOKING, points, at)
+                add_project_points(pool, TERRITORY, SETTLEMENT, Some(COOKING), points, at)
                     .await
                     .expect("points")
             };
             assert_eq!(
-                add_project_points(pool, TERRITORY, SETTLEMENT, COOKING + 1, 10, at)
+                add_project_points(pool, TERRITORY, SETTLEMENT, Some(COOKING + 1), 10, at)
                     .await
                     .expect("points"),
                 ProjectProgress::NoProject,
@@ -607,6 +733,83 @@ mod infra_tests {
                 LEVEL - 1,
                 "no tier for an expired one"
             );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_lifestyle_project_needs_no_tier_and_runs_its_buff_at_its_points() {
+        /// `EngineersPatienceProjectId`'s type, buff time and points (build 25810808).
+        const LIFESTYLE: u8 = 3;
+        const BUFF: ProjectBuff = ProjectBuff {
+            crc: 1_962_006_076,
+            duration_ms: 3 * DAY_MS,
+        };
+        const LIFESTYLE_NEEDED: u32 = 1000;
+        with_test_schema(async |pool| {
+            WORLD_MIGRATOR.run(pool).await.expect("migrate");
+            let owner = company(pool, OWNER, 1).await;
+            let member = Uuid::new_v4();
+            set_territory_owner(pool, TERRITORY, OWNER)
+                .await
+                .expect("owner");
+            let lifestyle = ProjectStart {
+                kind: LIFESTYLE,
+                upgrade: None,
+                level: 1,
+                buff: Some(BUFF),
+                needed: LIFESTYLE_NEEDED,
+                ..start(owner, member, false)
+            };
+            assert_eq!(
+                start_town_project(pool, &lifestyle).await.expect("start"),
+                ProjectStarted::Started { treasury: None },
+                "no tier to check"
+            );
+            let at = START_MS + 1;
+            assert_eq!(
+                add_project_points(pool, TERRITORY, LIFESTYLE, Some(COOKING), 10, at)
+                    .await
+                    .expect("points"),
+                ProjectProgress::NoProject,
+                "an upgrade's points"
+            );
+            assert_eq!(
+                add_project_points(pool, TERRITORY, LIFESTYLE, None, LIFESTYLE_NEEDED, at)
+                    .await
+                    .expect("points"),
+                ProjectProgress::Completed
+            );
+            let stored = town_projects(pool).await.expect("projects");
+            assert_eq!(
+                stored
+                    .iter()
+                    .map(|p| (p.upgrade, p.buff, p.state))
+                    .collect::<Vec<_>>(),
+                [(None, Some(BUFF), PROJECT_BLOCKING)]
+            );
+            let running = LifestyleBuff {
+                territory: TERRITORY,
+                buff: BUFF.crc,
+                ends_ms: at + BUFF.duration_ms,
+            };
+            assert_eq!(lifestyle_buffs(pool).await.expect("buffs"), [running]);
+            assert_eq!(cooking_tier(pool).await, 0, "no upgrade");
+            assert_eq!(
+                advance_town_projects(pool, START_MS + DAY_MS)
+                    .await
+                    .expect("advance"),
+                1,
+                "the slot is free and the buff runs on"
+            );
+            assert_eq!(lifestyle_buffs(pool).await.expect("buffs"), [running]);
+            assert_eq!(
+                advance_town_projects(pool, running.ends_ms)
+                    .await
+                    .expect("advance"),
+                1
+            );
+            assert!(lifestyle_buffs(pool).await.expect("buffs").is_empty());
         })
         .await;
     }

@@ -3675,6 +3675,10 @@
               "proof": "tests"
             },
             {
+              "check": "Town lifestyle projects run: one starts with no tier, takes mission points, and at its end its buff runs; the board lists the running buffs by end time (world migration 0080) (2026-12-12, tests). Open: what the buff does to players (no retail player state holds one).",
+              "proof": "tests"
+            },
+            {
               "check": "A built PvP camp has its blueprint health and its owner's company and faction; PvP foes of its owner can damage it, it heals 1% each second, and at 0 it falls and goes, leaving its owner a bind cooldown, as retail (2026-12-12, tests). Open: committed resources lost in a raid, and the server's camp destroy duration (120 s used, from the retail cooldown).",
               "proof": "tests"
             },
