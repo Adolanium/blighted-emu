@@ -2776,11 +2776,11 @@
               "proof": "tests"
             },
             {
-              "check": "Free-for-all zone anti-grouping curse (the curse flag, its stacks and its status effect): the rule is not known.",
+              "check": "Free-for-all zone anti-grouping curse (the curse flag, its stacks and its status effect): the rule is not known (searched 2026-12-12): the effect row `FFA_PvP_Curse` gives the stack's strength (stack max 10, damage taken from players +10%, damage dealt to players -6%, removed at death), the client names a detection volume of the faction component (`m_ffaAntiGroupingDetectionVolume`, reflected by `FUN_1430be810`) but no radius, and no data row, client config or decompiled function gives the pace of the stacks. Of 13 retail free-for-all ledgers only `FFA_KillPlayerAndLoot` sets `ffaAntiGroupingIsCursing` (1 at the flag, never 0 again), and none sets a stack.",
               "proof": "none"
             },
             {
-              "check": "Free-for-all zone damage balance table: how retail applies it to hits is not known.",
+              "check": "Free-for-all zone damage balance table (searched 2026-12-12): the client takes the balance table of the player's game mode (`pvpbalancetooltiphelper.luac`, `GetPvpBalanceDataForGameMode`, the free-for-all area is one mode), and `FFAZonePvpBalanceTable` holds the same 591 bytes as `OpenWorldPvpBalanceTable` in build 25810808, whose weapon class rows the server already applies to every PvP hit. Open: the `Healing` row's `SelfHealAdjustment` -0.3 of every PvP table: when it applies is not known.",
               "proof": "none"
             },
             {
