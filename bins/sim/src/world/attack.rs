@@ -1037,13 +1037,7 @@ pub(super) fn homing_body(
         return None;
     };
     let (at, body) = SimWorld::melee_facing(homing.as_ref(), from, aim, places)?.1?;
-    Some(CharacterBody {
-        x: at.x,
-        y: at.y,
-        feet_m: at.z,
-        radius_m: body.radius_m,
-        height_m: body.height_m,
-    })
+    Some(body.body_at(at))
 }
 
 /// [`homing_body`] among the bodies `characters`, for a player that looks along the yaw
@@ -1066,6 +1060,7 @@ pub fn homing_body_among(
             let capsule = Capsule {
                 radius_m: body.radius_m,
                 height_m: body.height_m,
+                half_line_m: body.half_line_m,
             };
             (index, at, capsule)
         })
@@ -1204,7 +1199,7 @@ fn lunge_place(
     let [right, forward] = motion.offset_at(since_ms as f32);
     let forward = target.map_or(forward, |(at, body)| {
         let stop_m = PLAYER_CAPSULE.radius_m + body.radius_m;
-        forward.min((start.horizontal_distance(at) - stop_m).max(0.0))
+        forward.min((start.horizontal_distance(body.nearest(at, start)) - stop_m).max(0.0))
     });
     // Yaw 0 faces +y; yaw grows toward -x (see `yaw_toward`).
     let (sin, cos) = facing.sin_cos();
@@ -2540,10 +2535,12 @@ impl SimWorld {
         let Some(at) = self.mobs.get(mob).map(|state| state.position) else {
             return;
         };
-        let touch_m = PLAYER_CAPSULE.radius_m + self.mobs.capsule(mob).radius_m;
+        let capsule = self.mobs.capsule(mob);
+        let touch_m = PLAYER_CAPSULE.radius_m + capsule.radius_m;
+        let near = capsule.nearest(self.mobs.body_centre(mob, at), to);
         // A pull of a few metres.
         #[allow(clippy::cast_possible_truncation, reason = "a pull of a few metres")]
-        let pull_m = (metres as f32).min(at.horizontal_distance(to) - touch_m);
+        let pull_m = (metres as f32).min(near.horizontal_distance(to) - touch_m);
         if pull_m <= 0.0 {
             return;
         }
@@ -4104,22 +4101,26 @@ impl SimWorld {
             .map_or_else(|| self.bare_hands(entity), |(weapon, _)| weapon)
     }
 
-    /// Every living, not returning mob, here or a ghost, with its body, at each place where it
-    /// stood in the look-back ([`super::mob_trail`]): the client shows it a little behind the
-    /// server.
+    /// Every living, not returning mob, here or a ghost, with its body, centred
+    /// ([`crate::mobs::Mobs::body_centre`]) at each place where it stood in the look-back
+    /// ([`super::mob_trail`]): the client shows it a little behind the server.
     pub(super) fn target_places(&mut self) -> Vec<(u64, Position, Capsule)> {
         let candidates: Vec<(u64, Position, Capsule)> = self
             .mob_states()
             .filter(|(_, _, state)| state.health > 0 && !state.returning)
             .map(|(mob, at, _)| (mob, at, self.mobs.capsule(mob)))
             .collect();
-        candidates
+        let places: Vec<(u64, Position, Capsule)> = candidates
             .iter()
             .flat_map(|(mob, at, body)| {
                 std::iter::once(*at)
                     .chain(self.mob_trails.recent(*mob))
                     .map(move |place| (*mob, place, *body))
             })
+            .collect();
+        places
+            .into_iter()
+            .map(|(mob, place, body)| (mob, self.mobs.body_centre(mob, place), body))
             .collect()
     }
 
@@ -4144,15 +4145,9 @@ impl SimWorld {
             .into_iter()
             .filter(|(_, place)| place.horizontal_distance(at) < CHARACTER_SEARCH_M)
             .map(|(mob, place)| {
-                let centre = self.mobs.body_centre(mob, place);
-                let capsule = self.mobs.capsule(mob);
-                CharacterBody {
-                    x: centre.x,
-                    y: centre.y,
-                    feet_m: place.z,
-                    radius_m: capsule.radius_m,
-                    height_m: capsule.height_m,
-                }
+                self.mobs
+                    .capsule(mob)
+                    .body_at(self.mobs.body_centre(mob, place))
             })
             .collect()
     }
@@ -4171,10 +4166,7 @@ impl SimWorld {
                 .iter()
                 .filter(|(mob, _, _)| wanted.is_none_or(|wanted| wanted == *mob))
                 .filter_map(|(mob, at, body)| {
-                    Some((
-                        homing_score(homing, from, facing, *at, body.radius_m)?,
-                        *mob,
-                    ))
+                    Some((homing_score(homing, from, facing, *at, *body)?, *mob))
                 })
                 .min_by(|a, b| a.0.total_cmp(&b.0))
                 .map(|(_, mob)| mob)
@@ -4897,7 +4889,8 @@ impl SimWorld {
         let toward = yaw_toward(at, body);
         let (from, facing) = if turn(aim, toward).abs() <= reach.lunge_turn_rad {
             let stop_m = capsule.radius_m + PLAYER_CAPSULE.radius_m + LUNGE_GAP_M;
-            let lunge_m = (body.horizontal_distance(at) - stop_m).clamp(0.0, reach.lunge_max_m);
+            let near = capsule.nearest(self.mobs.body_centre(intent.mob, at), body);
+            let lunge_m = (body.horizontal_distance(near) - stop_m).clamp(0.0, reach.lunge_max_m);
             let from = self
                 .mobs
                 .lunge_over(intent.mob, body, lunge_m, &*self.mob_ground)
@@ -4907,8 +4900,8 @@ impl SimWorld {
             (at, aim)
         };
         Wedge {
-            from,
-            own: capsule,
+            from: self.mobs.centre_facing(intent.mob, from, Some(facing)),
+            own: self.mobs.capsule_facing(intent.mob, Some(facing)),
             facing,
             reach_m: reach.reach_m,
             half_arc_rad: MOB_SWING_HALF_ARC_RAD,

@@ -14459,10 +14459,16 @@ mod tests {
                 ..saved_progression()
             };
             let world = kit_world_with(settings(MANY, MAX_PLAYERS).level, admit);
-            let player = world.world.get::<Player>(world.by_connection[&connection(1)]);
+            let player = world
+                .world
+                .get::<Player>(world.by_connection[&connection(1)]);
             let player = player.expect("player");
             let gear = player.gear.as_ref().expect("gear");
-            (gear.active(), gear.drawn(), player.progression().held_weapon_option)
+            (
+                gear.active(),
+                gear.drawn(),
+                player.progression().held_weapon_option,
+            )
         };
         assert_eq!(
             logged_in(SOON_NS),
@@ -16761,11 +16767,18 @@ mod tests {
         world
     }
 
-    /// Player 1 joins 3 m east of the mob of `world` ([`world_for_a_run`]) and runs west for
-    /// `records` input records, as a client whose camera follows its own run and that nothing
-    /// stops. The nearest the server's body came to the mob's centre, and the gap there between
-    /// the capsules of the two bodies (below 0: overlapped).
+    /// Player 1 joins 3 m east of the mob of `world` ([`world_for_a_run`]) and runs west on its
+    /// keys for `records` input records ([`run_at_a_mob_on`]).
     pub(super) fn run_at_a_mob(world: &mut SimWorld, records: u16) -> (f32, f32) {
+        run_at_a_mob_on(world, records, false)
+    }
+
+    /// Player 1 joins 3 m east of the mob of `world` ([`world_for_a_run`]) and runs west for
+    /// `records` input records, on its keys or its pad's stick (`pad`), as a client whose camera
+    /// follows its own run and that nothing stops. The nearest the server's body came to the
+    /// mob's centre, and the least gap between the capsules of the two bodies (below 0:
+    /// overlapped; the mob's capsule along its middle line when it lies along its body).
+    pub(super) fn run_at_a_mob_on(world: &mut SimWorld, records: u16, pad: bool) -> (f32, f32) {
         const WEST: LookDir = LookDir {
             yaw: std::f32::consts::FRAC_PI_2,
             pitch: 0.2,
@@ -16784,6 +16797,12 @@ mod tests {
             .position();
         let mut client = nw_sim_core::Character::new(start);
         let mut closest = f32::INFINITY;
+        let mut least_gap = f32::INFINITY;
+        let (still, run) = if pad {
+            (ClientControls::new(InputDevice::Pad), pad_running())
+        } else {
+            (standing(), running())
+        };
         for counter in 1..=records {
             client.step(
                 nw_sim_core::CharacterInput {
@@ -16794,14 +16813,14 @@ mod tests {
                 &NoGround,
                 OCEAN_LEVEL_M,
             );
-            let before = if counter == 1 { standing() } else { running() };
+            let before = if counter == 1 { &still } else { &run };
             let record = camera_record(
                 counter,
                 client.position(),
                 WEST,
                 client.velocity(),
-                &running(),
-                &before,
+                &run,
+                before,
             );
             let arrived =
                 NOW + ONE_SECOND_MS + u64::from(counter) * u64::from(attack::INPUT_RECORD_MS);
@@ -16813,9 +16832,15 @@ mod tests {
                 .motion
                 .position();
             closest = closest.min(body.horizontal_distance(mob_at));
+            let capsule = world.mobs.capsule(mob);
+            let mob_body = capsule.body_at(world.mobs.body_centre(mob, mob_at));
+            least_gap = least_gap.min(
+                mob_body.middle_distance_m(body.x, body.y)
+                    - capsule.radius_m
+                    - nw_sim_core::character::PLAYER_RADIUS_M,
+            );
         }
-        let touching = world.mobs.capsule(mob).radius_m + nw_sim_core::character::PLAYER_RADIUS_M;
-        (closest, closest - touching)
+        (closest, least_gap)
     }
 
     #[test]
@@ -16857,6 +16882,7 @@ mod tests {
                 crate::mobs::MobBody {
                     radius_m: BIG_RADIUS_M,
                     offset_m: [0.0; 2],
+                    half_line_m: crate::mobs::UPRIGHT,
                 },
             )],
         )));
@@ -16866,6 +16892,48 @@ mod tests {
         );
         let (closest, gap) = run_at_a_mob(&mut world, RUN_PAST_RECORDS);
         assert!(gap > -OVERLAP_SLACK_M, "closest {closest} m, gap {gap} m");
+    }
+
+    /// A creature whose capsule lies along its body stops the player along its whole middle
+    /// line, on the keys and on the pad: head on at the end of its line, from the side at its
+    /// radius. Live 2026-12-12 03:09:33.6: the client stopped a player's mount 1.91 m from the
+    /// place of a standing earth wolf that faced it (radius 0.7 m, `m_height` 0.9 m along its
+    /// body, scale 1.25: head on 1.97 m), and the server's body, which met only its circle,
+    /// went on to 1.47 m and pulled the client back up to 1.5 m.
+    #[test]
+    fn a_player_running_at_a_lying_creature_stops_at_its_line() {
+        /// The earth wolf's body (`slices/characters/wolf_elemental_earth.dynamicslice`).
+        const RADIUS_M: f32 = 0.7;
+        const HALF_LINE_M: f32 = 0.45;
+        const STOP_SLACK_M: f32 = 0.1;
+        let touch_m = RADIUS_M + nw_sim_core::character::PLAYER_RADIUS_M;
+        // The player runs west along the mob's line (head on) or across it.
+        for (way, at_m) in [([1.0, 0.0], HALF_LINE_M + touch_m), ([0.0, 1.0], touch_m)] {
+            for pad in [false, true] {
+                let mut world = world_for_a_run(0.0);
+                let mob = crate::mobs::mob_entity(0);
+                let yaw = world.mobs.facing(mob).expect("a tree");
+                let half_line_m = crate::mobs::to_world(-yaw, way.map(|part| part * HALF_LINE_M));
+                world.mobs.set_bodies(Arc::new(crate::mobs::MobBodies::new(
+                    [],
+                    [(
+                        nw_formats::objectstream::lowercase_crc32(TEST_MOB),
+                        crate::mobs::MobBody {
+                            radius_m: RADIUS_M,
+                            offset_m: [0.0; 2],
+                            half_line_m,
+                        },
+                    )],
+                )));
+                let (closest, gap) = run_at_a_mob_on(&mut world, RUN_PAST_RECORDS, pad);
+                let case = format!("way {way:?} pad {pad}: closest {closest} m, gap {gap} m");
+                assert!(gap > -OVERLAP_SLACK_M, "{case}");
+                assert!(
+                    (closest - at_m).abs() < STOP_SLACK_M,
+                    "{case}, want {at_m} m"
+                );
+            }
+        }
     }
 
     #[test]

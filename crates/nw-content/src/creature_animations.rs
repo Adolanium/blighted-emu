@@ -89,6 +89,10 @@ pub struct CreatureRow {
     /// the component's own `m_shapeOffset`; `None` without one, or in an older table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collider_offset_mm: Option<[i32; 2]>,
+    /// Half the middle line of that capsule on the ground plane, mm (right, forward): its
+    /// `m_height` along its `m_axis`; `None` for an upright capsule, or in an older table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collider_line_mm: Option<[i32; 2]>,
     /// Its corpse can be skinned: it stays until it is skinned, then
     /// [`crate::corpse_times::SKINNED_CORPSE_MS`]; else it goes after its corpse time
     /// ([`crate::corpse_times::corpse_ms`]). `false` in a table from before this field.
@@ -135,6 +139,7 @@ pub struct CreatureAnimation {
     reaction_paces: BTreeMap<String, Vec<Option<ReactionPace>>>,
     collider_radius_mm: Option<u32>,
     collider_offset_mm: Option<[i32; 2]>,
+    collider_line_mm: Option<[i32; 2]>,
     skinnable: bool,
     skin_gatherable: Option<String>,
 }
@@ -169,6 +174,16 @@ impl CreatureAnimation {
         // An offset of a few metres in millimetres is exact in an f32.
         #[allow(clippy::cast_precision_loss)]
         self.collider_offset_mm
+            .unwrap_or_default()
+            .map(|mm| mm as f32 / MM_PER_M)
+    }
+
+    /// Half the ground-plane middle line of that capsule, m (right, forward;
+    /// [`CreatureRow::collider_line_mm`]): zero for an upright one.
+    pub fn collider_half_line_m(&self) -> [f32; 2] {
+        // A line of a few metres in millimetres is exact in an f32.
+        #[allow(clippy::cast_precision_loss)]
+        self.collider_line_mm
             .unwrap_or_default()
             .map(|mm| mm as f32 / MM_PER_M)
     }
@@ -296,6 +311,7 @@ impl CreatureAnimations {
                         reaction_paces: row.reaction_paces,
                         collider_radius_mm: row.collider_radius_mm,
                         collider_offset_mm: row.collider_offset_mm,
+                        collider_line_mm: row.collider_line_mm,
                         skinnable: row.skinnable,
                         skin_gatherable: row.skin_gatherable,
                     },
@@ -389,6 +405,8 @@ mod tests {
     };
     /// A body capsule 0.2 m ahead of the creature's place (the stag's).
     const BOAR_BODY_OFFSET_MM: [i32; 2] = [0, 200];
+    /// A body capsule laid along the creature, half its middle line 0.45 m (the earth wolf's).
+    const BOAR_BODY_LINE_MM: [i32; 2] = [0, 450];
 
     fn boar_row() -> CreatureRow {
         CreatureRow {
@@ -413,6 +431,7 @@ mod tests {
             reaction_paces: BTreeMap::from([("r_R2_F".to_owned(), vec![Some(BOAR_R2_PACE)])]),
             collider_radius_mm: Some(500),
             collider_offset_mm: Some(BOAR_BODY_OFFSET_MM),
+            collider_line_mm: Some(BOAR_BODY_LINE_MM),
             skinnable: true,
             skin_gatherable: Some("Boar".to_owned()),
             spawned_vitals: vec!["Boar_Spawned_12".to_owned()],
@@ -450,6 +469,7 @@ mod tests {
         assert_eq!(boar.fragment_ticks("Alert", 0x8f), None, "a looping option");
         assert_eq!(boar.collider_radius_m(), Some(0.5));
         assert_eq!(boar.collider_offset_m(), [0.0, 0.2]);
+        assert_eq!(boar.collider_half_line_m(), [0.0, 0.45]);
         assert_eq!(boar.reaction_pace("r_R2_F", 0x20), Some(BOAR_R2_PACE));
         assert_eq!(boar.reaction_pace("Alert", 0), None, "no stun clip");
     }
@@ -463,6 +483,7 @@ mod tests {
         assert_eq!(row.fragment_ticks("r_Death", 0), None);
         assert_eq!(row.collider_radius_m(), None, "no collider radius either");
         assert_eq!(row.collider_offset_m(), [0.0, 0.0], "nor an offset");
+        assert_eq!(row.collider_half_line_m(), [0.0, 0.0], "nor a lying line");
     }
 
     #[test]

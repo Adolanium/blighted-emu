@@ -75,7 +75,10 @@ use nw_world::records::{AiBehaviour, AiProfile, PathMode, PatrolPath};
 use serde::Deserialize;
 
 use crate::mob_homing::{self, Body, HOMING_CLIP, HomingClip, HomingRun, PARAM_TRUE, RootRun};
-use crate::mobs::{DEFAULT_MOB_BODY, DEFAULT_MOB_CAPSULE, MobBody, MobReach, body_centre};
+use crate::mobs::{
+    DEFAULT_MOB_BODY, DEFAULT_MOB_CAPSULE, MobBody, MobReach, body_centre, to_world,
+};
+use nw_sim_core::among::{first_touch_m, nearest_on_line, segments_apart_m};
 
 /// A mob that sees notices a player this near at any bearing: the perception profile's
 /// `m_radiusOfImmediateVicinity` (Inferred value, mobs note 2026-10-31: three beach sailors
@@ -1028,32 +1031,39 @@ fn route_of(path: &PatrolPath, ai: &MobAi) -> Route {
     }
 }
 
-/// The end of a mob's step from `from` to `to` with its target at `target`: `to`, unless the
-/// step comes nearer the target than `stop_m` (on the ground plane) and nearer than `from` is;
-/// then the first place of the step at that distance, or `from` when it already stands nearer.
-/// A step away from the target, or past it out of reach, is kept.
-fn short_of_target(from: Position, to: Position, target: Position, stop_m: f32) -> Position {
+/// The end of a mob's step from `from` to `to` with its target's body on the line of centre
+/// `target` and half line `half_line_m` (ground plane; zero for a point): `to`, unless the step
+/// comes nearer that line than `stop_m` and nearer than `from` is; then the first place of the
+/// step at that distance, or `from` when it already stands nearer. A step away from the target,
+/// or past it out of reach, is kept.
+fn short_of_target(
+    from: Position,
+    to: Position,
+    target: Position,
+    half_line_m: [f32; 2],
+    stop_m: f32,
+) -> Position {
     let (dx, dy) = (to.x - from.x, to.y - from.y);
-    let (fx, fy) = (from.x - target.x, from.y - target.y);
-    let length_sq = dx * dx + dy * dy;
-    if length_sq <= f32::EPSILON {
+    let length_m = dx.hypot(dy);
+    if length_m <= f32::EPSILON {
         return to;
     }
-    let nearest_share = (-(fx * dx + fy * dy) / length_sq).clamp(0.0, 1.0);
-    let nearest_m = (fx + dx * nearest_share).hypot(fy + dy * nearest_share);
-    let from_m = fx.hypot(fy);
+    let ends = [
+        [target.x - half_line_m[0], target.y - half_line_m[1]],
+        [target.x + half_line_m[0], target.y + half_line_m[1]],
+    ];
+    let near = nearest_on_line([target.x, target.y], half_line_m, [from.x, from.y]);
+    let from_m = (from.x - near[0]).hypot(from.y - near[1]);
+    let nearest_m = segments_apart_m([from.x, from.y], [to.x, to.y], ends[0], ends[1]);
     if nearest_m >= stop_m || nearest_m >= from_m {
         return to;
     }
     if from_m <= stop_m {
         return from;
     }
-    // The first share of the step at the stop distance: the smaller root of
-    // |from - target + share * step|² = stop².
-    let half_b = fx * dx + fy * dy;
-    let c = from_m * from_m - stop_m * stop_m;
-    let share = (-half_b - (half_b * half_b - length_sq * c).max(0.0).sqrt()) / length_sq;
-    let share = share.clamp(0.0, 1.0);
+    let way = [dx / length_m, dy / length_m];
+    let share = first_touch_m([from.x, from.y], way, length_m, ends, stop_m)
+        .map_or(1.0, |along_m| along_m / length_m);
     Position {
         x: from.x + dx * share,
         y: from.y + dy * share,
@@ -2236,7 +2246,8 @@ impl MindState {
 
     /// The end of its step from `from` to `to`, facing `yaw` after it, with its target at
     /// `target`: its body stops where it meets the target's ([`short_of_target`] of its body's
-    /// middle, [`body_centre`], at its body's radius at its model's scale plus the player's).
+    /// middle, [`body_centre`], and its middle line when it lies along it, at its body's radius
+    /// at its model's scale plus the player's).
     /// Observed: over 699 retail attack starts within 3 m of the own player (13 ledgers,
     /// 2026-11-26), the least distance between the mob and the player in the attack was p1 0.67,
     /// p5 0.79, p10 0.82 and p50 1.01 m (the sailors' collider radius is 0.41 m, the player's
@@ -2252,6 +2263,7 @@ impl MindState {
             from,
             to,
             body_centre(target, yaw, middle_to_place),
+            to_world(yaw, self.body.half_line_m.map(|metres| metres * scale)),
             self.body.radius_m * scale + PLAYER_RADIUS_M,
         )
     }
@@ -2281,6 +2293,7 @@ impl MindState {
             feet_m: from.z,
             radius_m: self.body.radius_m * self.scale,
             height_m: DEFAULT_MOB_CAPSULE.height_m,
+            half_line_m: to_world(yaw, self.body.half_line_m.map(|metres| metres * self.scale)),
         };
         let player_height_m = CapsuleShape::Default.height_m();
         let reached = players
@@ -6210,6 +6223,7 @@ mod tests {
         mind.set_body(MobBody {
             radius_m: RADIUS_M,
             offset_m: [0.0, AHEAD_M],
+            half_line_m: crate::mobs::UPRIGHT,
         });
         let target = Position {
             y: START.y + 3.0,
@@ -6280,7 +6294,7 @@ mod tests {
             y: START.y + 4.0,
             ..START
         };
-        let stop = short_of_target(START, through, target, TEST_STOP_M);
+        let stop = short_of_target(START, through, target, crate::mobs::UPRIGHT, TEST_STOP_M);
         assert!(
             (stop.horizontal_distance(target) - TEST_STOP_M).abs() < 1e-3,
             "{stop:?}"
@@ -6291,7 +6305,7 @@ mod tests {
             ..START
         };
         assert_eq!(
-            short_of_target(START, away, target, TEST_STOP_M),
+            short_of_target(START, away, target, crate::mobs::UPRIGHT, TEST_STOP_M),
             away,
             "a step away"
         );
@@ -6301,7 +6315,7 @@ mod tests {
             ..START
         };
         assert_eq!(
-            short_of_target(START, beside, target, TEST_STOP_M),
+            short_of_target(START, beside, target, crate::mobs::UPRIGHT, TEST_STOP_M),
             beside,
             "a step past it out of reach"
         );
@@ -6310,7 +6324,7 @@ mod tests {
             ..START
         };
         assert_eq!(
-            short_of_target(inside, through, target, TEST_STOP_M),
+            short_of_target(inside, through, target, crate::mobs::UPRIGHT, TEST_STOP_M),
             inside,
             "a body already nearer stays"
         );

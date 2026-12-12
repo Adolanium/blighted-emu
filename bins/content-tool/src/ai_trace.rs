@@ -1214,6 +1214,7 @@ pub(crate) mod tests {
             reaction_paces: BTreeMap::new(),
             collider_radius_mm: None,
             collider_offset_mm: None,
+            collider_line_mm: None,
             skinnable: false,
             skin_gatherable: None,
             spawned_vitals: Vec::new(),

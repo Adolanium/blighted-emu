@@ -32,6 +32,7 @@ use crate::mobs::{Capsule, HitBox};
 pub(super) const PLAYER_CAPSULE: Capsule = Capsule {
     radius_m: 0.4,
     height_m: 2.0,
+    half_line_m: crate::mobs::UPRIGHT,
 };
 
 /// How far apart in height two bodies may stand and still touch in a mob's swing (Inferred): the
@@ -54,25 +55,26 @@ pub(super) fn turn(facing: f32, toward: f32) -> f32 {
     (toward - facing + PI).rem_euclid(TAU) - PI
 }
 
-/// The score of a target of body radius `radius_m` at `at` for the homing `homing` of an attacker
+/// The score of a target of body `body` centred at `at` for the homing `homing` of an attacker
 /// at `from`, lower is better: `RadiusWeight` x its share of `Radius` plus `AngleWeight` x its
-/// share of `MaxAngle`. `None` when it is out of the homing's reach: farther than `Radius` (to its
-/// body's edge for an AI target, `UseRadiusforAITarget`), further off `facing` than `MaxAngle`, or
-/// more than `Height` above or below. `facing` `None`: a locked target, which the lock turns the
-/// attacker to (`ApplyRotationDuringCameraLock`), so its angle counts nothing.
+/// share of `MaxAngle`. `None` when it is out of the homing's reach: farther than `Radius` (from
+/// the nearest point of its middle line, to its body's edge for an AI target,
+/// `UseRadiusforAITarget`), further off `facing` than `MaxAngle`, or more than `Height` above or
+/// below. `facing` `None`: a locked target, which the lock turns the attacker to
+/// (`ApplyRotationDuringCameraLock`), so its angle counts nothing.
 pub(super) fn homing_score(
     homing: &Homing,
     from: Position,
     facing: Option<f32>,
     at: Position,
-    radius_m: f32,
+    body: Capsule,
 ) -> Option<f32> {
     let edge_m = if homing.use_radius_for_ai_target {
-        radius_m
+        body.radius_m
     } else {
         0.0
     };
-    let distance = (at.horizontal_distance(from) - edge_m).max(0.0);
+    let distance = (body.nearest(at, from).horizontal_distance(from) - edge_m).max(0.0);
     let max_angle = homing.max_angle_deg * PI / HALF_TURN_DEG;
     let off = facing.map_or(0.0, |facing| turn(facing, yaw_toward(from, at)).abs());
     let in_reach =
@@ -146,20 +148,20 @@ impl SweptShape {
     }
 
     /// Whether a body of capsule `body` standing at `at` touches the shape anywhere between its
-    /// two poses.
+    /// two poses: its core is the upright segment of its height, drawn along its middle line
+    /// when it lies along the creature.
     pub(super) fn touches(&self, at: Position, body: Capsule) -> bool {
-        let low = [at.x, at.y, at.z + body.radius_m];
-        let high = [
-            at.x,
-            at.y,
-            at.z + (body.height_m - body.radius_m).max(body.radius_m),
-        ];
+        let low = at.z + body.radius_m;
+        let high = at.z + (body.height_m - body.radius_m).max(body.radius_m);
+        let [half_x, half_y] = body.half_line_m;
         let segment = |direction: Vec3| {
-            if dot(sub(high, low), direction) > 0.0 {
-                high
+            let side = if half_x * direction[0] + half_y * direction[1] > 0.0 {
+                1.0
             } else {
-                low
-            }
+                -1.0
+            };
+            let z = if direction[2] > 0.0 { high } else { low };
+            [at.x + side * half_x, at.y + side * half_y, z]
         };
         let distance =
             gjk_distance(|direction| sub(self.support(direction), segment(scale(direction, -1.0))));
@@ -310,8 +312,9 @@ fn gjk_distance(support: impl Fn(Vec3) -> Vec3) -> f32 {
     dot(nearest, nearest).sqrt()
 }
 
-/// A wedge in front of a mob's body at `from` (of capsule `own`), facing yaw `facing`, `reach_m`
-/// deep in front of the body and `half_arc_rad` to each side.
+/// A wedge in front of a mob's body centred at `from` (of capsule `own`), facing yaw `facing`,
+/// `reach_m` deep in front of the body (from the nearest point of its middle line) and
+/// `half_arc_rad` to each side.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Wedge {
     pub(super) from: Position,
@@ -331,8 +334,20 @@ fn heights_overlap(a: Position, a_body: Capsule, b: Position, b_body: Capsule) -
 /// within their radii on the ground plane, and in height. So near, a swing touches whatever the
 /// facing: the yaw toward the other body says nothing.
 pub(super) fn bodies_overlap(a: Position, a_body: Capsule, b: Position, b_body: Capsule) -> bool {
-    a.horizontal_distance(b) <= a_body.radius_m + b_body.radius_m
+    middles_apart_m(a, a_body, b, b_body) <= a_body.radius_m + b_body.radius_m
         && heights_overlap(a, a_body, b, b_body)
+}
+
+/// The ground-plane distance between the middle lines of the capsule `a_body` centred at `a`
+/// and the capsule `b_body` centred at `b` (the distance of their centres for upright ones).
+fn middles_apart_m(a: Position, a_body: Capsule, b: Position, b_body: Capsule) -> f32 {
+    let ends = |at: Position, body: Capsule| {
+        let [x, y] = body.half_line_m;
+        ([at.x - x, at.y - y], [at.x + x, at.y + y])
+    };
+    let (a_from, a_to) = ends(a, a_body);
+    let (b_from, b_to) = ends(b, b_body);
+    nw_sim_core::among::segments_apart_m(a_from, a_to, b_from, b_to)
 }
 
 impl Wedge {
@@ -340,7 +355,10 @@ impl Wedge {
     /// reach, the arc widens by the angle the body's radius takes at its distance, and the two
     /// capsules overlap in height.
     pub(super) fn touches(&self, at: Position, body: Capsule) -> bool {
-        let distance = at.horizontal_distance(self.from);
+        // From the near points of the two middle lines (the centres of upright bodies).
+        let origin = self.own.nearest(self.from, at);
+        let near = body.nearest(at, origin);
+        let distance = near.horizontal_distance(origin);
         if distance > self.reach_m + body.radius_m {
             return false;
         }
@@ -349,7 +367,7 @@ impl Wedge {
         }
         // Bodies that overlap touch whatever the facing: so near, the yaw toward the other body
         // says nothing.
-        if distance <= self.own.radius_m + body.radius_m {
+        if middles_apart_m(self.from, self.own, at, body) <= self.own.radius_m + body.radius_m {
             return true;
         }
         let widen = if distance > 0.0 {
@@ -357,7 +375,7 @@ impl Wedge {
         } else {
             FRAC_PI_2
         };
-        turn(self.facing, yaw_toward(self.from, at)).abs() <= self.half_arc_rad + widen
+        turn(self.facing, yaw_toward(origin, near)).abs() <= self.half_arc_rad + widen
     }
 }
 
@@ -373,6 +391,7 @@ mod tests {
     const BODY: Capsule = Capsule {
         radius_m: 0.5,
         height_m: 1.8,
+        half_line_m: crate::mobs::UPRIGHT,
     };
     /// Yaw 0 faces north (+y).
     const NORTH: f32 = 0.0;
@@ -395,7 +414,7 @@ mod tests {
     }
 
     fn score(facing: Option<f32>, target: Position) -> Option<f32> {
-        homing_score(&GREATSWORD, ORIGIN, facing, target, BODY.radius_m)
+        homing_score(&GREATSWORD, ORIGIN, facing, target, BODY)
     }
 
     #[test]
@@ -409,7 +428,7 @@ mod tests {
             ..GREATSWORD
         };
         assert_eq!(
-            homing_score(&without_edge, ORIGIN, Some(NORTH), at(0.0, 4.9), 0.5),
+            homing_score(&without_edge, ORIGIN, Some(NORTH), at(0.0, 4.9), BODY),
             None,
             "the middle counts without UseRadiusforAITarget"
         );

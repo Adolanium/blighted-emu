@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The ground with the characters standing on it: each creature's body is a capsule
 //! (`AICharacterCollider_*` filters, which block the player's: `default.collisionfilters`;
-//! [`nw_content::creature_animations::CreatureAnimation::collider_radius_m`]), and the player's
-//! capsule does not walk or attack through one. A step meets a body where the player's capsule
-//! along the whole step first touches the body's capsule; a step that starts in a body leaves
-//! it freely and goes no deeper in. A body above or under the player's capsule is not met.
+//! [`nw_content::creature_animations::CreatureAnimation::collider_radius_m`]; a four-legged
+//! creature's lies along its body, `collider_half_line_m`), and the player's capsule does not
+//! walk or attack through one. A step meets a body where the player's capsule along the whole
+//! step first touches the body's capsule; a step that starts in a body leaves it freely and
+//! goes no deeper in. A body above or under the player's capsule is not met.
 
 use crate::character::PLAYER_RADIUS_M;
 use crate::movement::{Ground, Position};
@@ -22,9 +23,71 @@ pub struct CharacterBody {
     pub radius_m: f32,
     /// The capsule's height from its feet, m.
     pub height_m: f32,
+    /// Half the capsule's middle line on the ground plane, m (east, north): zero for an upright
+    /// capsule; a lying one reaches this far on each side of its centre, and its radius beyond.
+    pub half_line_m: [f32; 2],
+}
+
+/// The point of the line of centre `centre` and half line `half_line_m` (on the ground plane)
+/// nearest the point `point`.
+pub fn nearest_on_line(centre: [f32; 2], half_line_m: [f32; 2], point: [f32; 2]) -> [f32; 2] {
+    let length_sq = half_line_m[0] * half_line_m[0] + half_line_m[1] * half_line_m[1];
+    if length_sq <= f32::EPSILON {
+        return centre;
+    }
+    let share = (((point[0] - centre[0]) * half_line_m[0]
+        + (point[1] - centre[1]) * half_line_m[1])
+        / length_sq)
+        .clamp(-1.0, 1.0);
+    [
+        centre[0] + half_line_m[0] * share,
+        centre[1] + half_line_m[1] * share,
+    ]
+}
+
+/// The ground-plane distance between the segments from `a` to `b` and from `c` to `d`.
+pub fn segments_apart_m(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]) -> f32 {
+    let cross = |o: [f32; 2], p: [f32; 2], q: [f32; 2]| {
+        (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0])
+    };
+    let (d1, d2) = (cross(c, d, a), cross(c, d, b));
+    let (d3, d4) = (cross(a, b, c), cross(a, b, d));
+    if d1 * d2 < 0.0 && d3 * d4 < 0.0 {
+        return 0.0;
+    }
+    // Measured from the segment's start, so a point nearest its start gives the exact
+    // distance to it: a step that goes away from a body is never found nearer by rounding.
+    let to_segment = |point: [f32; 2], from: [f32; 2], to: [f32; 2]| {
+        let along = [to[0] - from[0], to[1] - from[1]];
+        let length_sq = along[0] * along[0] + along[1] * along[1];
+        let off = [point[0] - from[0], point[1] - from[1]];
+        let share = if length_sq <= f32::EPSILON {
+            0.0
+        } else {
+            ((off[0] * along[0] + off[1] * along[1]) / length_sq).clamp(0.0, 1.0)
+        };
+        (off[0] - along[0] * share).hypot(off[1] - along[1] * share)
+    };
+    to_segment(a, c, d)
+        .min(to_segment(b, c, d))
+        .min(to_segment(c, a, b))
+        .min(to_segment(d, a, b))
 }
 
 impl CharacterBody {
+    /// The point of its middle line nearest `(x, y)` on the ground plane: its centre for an
+    /// upright capsule.
+    pub fn nearest_middle(&self, x: f32, y: f32) -> [f32; 2] {
+        nearest_on_line([self.x, self.y], self.half_line_m, [x, y])
+    }
+
+    /// The ground-plane distance from `(x, y)` to its middle line: within its radius is inside
+    /// its capsule.
+    pub fn middle_distance_m(&self, x: f32, y: f32) -> f32 {
+        let near = self.nearest_middle(x, y);
+        (x - near[0]).hypot(y - near[1])
+    }
+
     /// Whether its capsule reaches into the heights from `low_m` to `high_m`.
     pub fn spans(&self, low_m: f32, high_m: f32) -> bool {
         self.feet_m <= high_m && self.feet_m + self.height_m >= low_m
@@ -63,6 +126,11 @@ impl<G: Ground + ?Sized> AmongCharacters<'_, G> {
     /// 9144.5, z 560.1): seven mobs inside the house, 4.9 m under the roof, held the server's
     /// body on the roof with both keys held while the client walked on; the client was pulled
     /// back 0.4 to 0.95 m along the roof four times a second.
+    ///
+    /// A lying body is met along its whole middle line ([`CharacterBody::half_line_m`]), not at
+    /// its centre's circle: live 2026-12-12 03:09:33.6, the client stopped a player's mount
+    /// 1.91 m from the place of a standing earth wolf that faced it, where its line ends, and the
+    /// server's body went on to 1.47 m and was pulled back up to 1.5 m.
     fn character_wall(&self, from: Position, to: Position) -> Option<[f32; 2]> {
         let line = [to.x - from.x, to.y - from.y];
         let line_m = line[0].hypot(line[1]);
@@ -72,36 +140,85 @@ impl<G: Ground + ?Sized> AmongCharacters<'_, G> {
         let way = [line[0] / line_m, line[1] / line_m];
         let step_m = (line_m - PLAYER_RADIUS_M).max(0.0);
         let (low_m, high_m) = (from.z.min(to.z), from.z.max(to.z) + self.player_height_m);
+        let start = [from.x, from.y];
+        let end = [from.x + way[0] * step_m, from.y + way[1] * step_m];
         self.characters
             .iter()
             .filter(|body| body.spans(low_m, high_m))
             .filter_map(|body| {
                 let touch_m = body.radius_m + PLAYER_RADIUS_M;
-                let off = [from.x - body.x, from.y - body.y];
-                let from_m = off[0].hypot(off[1]);
-                let point = |along_m: f32| [off[0] + way[0] * along_m, off[1] + way[1] * along_m];
-                // The line's point nearest the body's centre, and the step's.
-                let foot_m = -(off[0] * way[0] + off[1] * way[1]);
-                let nearest = point(foot_m.clamp(0.0, step_m));
-                let closest_m = nearest[0].hypot(nearest[1]);
+                let ends = [
+                    [body.x - body.half_line_m[0], body.y - body.half_line_m[1]],
+                    [body.x + body.half_line_m[0], body.y + body.half_line_m[1]],
+                ];
+                let from_m = body.middle_distance_m(from.x, from.y);
+                let closest_m = segments_apart_m(start, end, ends[0], ends[1]);
+                let normal_at = |point: [f32; 2], apart_m: f32| {
+                    let near = body.nearest_middle(point[0], point[1]);
+                    [
+                        (point[0] - near[0]) / apart_m,
+                        (point[1] - near[1]) / apart_m,
+                    ]
+                };
                 if from_m < touch_m {
                     // In the body: only a step deeper in meets it.
                     return (closest_m + f32::EPSILON < from_m && from_m > f32::EPSILON)
-                        .then(|| (0.0, [off[0] / from_m, off[1] / from_m]));
+                        .then(|| (0.0, normal_at(start, from_m)));
                 }
                 if closest_m >= touch_m {
                     return None;
                 }
-                // The first touch: the line's point at `touch_m` from the centre.
-                let foot = point(foot_m);
-                let side_m = foot[0].hypot(foot[1]);
-                let along_m = foot_m - (touch_m * touch_m - side_m * side_m).sqrt();
-                let at = point(along_m);
-                Some((along_m, [at[0] / touch_m, at[1] / touch_m]))
+                let along_m = first_touch_m(start, way, step_m, ends, touch_m)?;
+                let at = [start[0] + way[0] * along_m, start[1] + way[1] * along_m];
+                Some((along_m, normal_at(at, touch_m)))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, normal)| normal)
     }
+}
+
+/// How far along `way` from `start` (up to `step_m`) a point first comes within `touch_m` of the
+/// segment between `ends`: the nearest of the circles around its ends and the two sides along
+/// it; `None` when it does not.
+pub fn first_touch_m(
+    start: [f32; 2],
+    way: [f32; 2],
+    step_m: f32,
+    ends: [[f32; 2]; 2],
+    touch_m: f32,
+) -> Option<f32> {
+    let in_step = |along_m: f32| (0.0..=step_m).contains(&along_m).then_some(along_m);
+    let circle = |centre: [f32; 2]| {
+        let off = [start[0] - centre[0], start[1] - centre[1]];
+        let half_b = off[0] * way[0] + off[1] * way[1];
+        let c = off[0] * off[0] + off[1] * off[1] - touch_m * touch_m;
+        let room = half_b * half_b - c;
+        (room >= 0.0)
+            .then(|| -half_b - room.sqrt())
+            .and_then(in_step)
+    };
+    let axis = [ends[1][0] - ends[0][0], ends[1][1] - ends[0][1]];
+    let axis_m = axis[0].hypot(axis[1]);
+    let sides = (axis_m > f32::EPSILON).then(|| {
+        let along_axis = [axis[0] / axis_m, axis[1] / axis_m];
+        let normal = [-along_axis[1], along_axis[0]];
+        let off = [start[0] - ends[0][0], start[1] - ends[0][1]];
+        let across_m = off[0] * normal[0] + off[1] * normal[1];
+        let closing = way[0] * normal[0] + way[1] * normal[1];
+        [touch_m, -touch_m].into_iter().filter_map(move |side_m| {
+            if closing.abs() <= f32::EPSILON {
+                return None;
+            }
+            let along_m = in_step((side_m - across_m) / closing)?;
+            let point = [off[0] + way[0] * along_m, off[1] + way[1] * along_m];
+            let on_axis_m = point[0] * along_axis[0] + point[1] * along_axis[1];
+            (0.0..=axis_m).contains(&on_axis_m).then_some(along_m)
+        })
+    });
+    ends.into_iter()
+        .filter_map(circle)
+        .chain(sides.into_iter().flatten())
+        .min_by(f32::total_cmp)
 }
 
 impl<G: Ground + ?Sized> Ground for AmongCharacters<'_, G> {
@@ -194,6 +311,7 @@ mod tests {
         feet_m: 0.0,
         radius_m: 0.5,
         height_m: 1.8,
+        half_line_m: [0.0, 0.0],
     };
 
     /// The ground with `BODY` on it, for a standing player.
@@ -244,6 +362,73 @@ mod tests {
             Some(0.0),
             "the level's ground"
         );
+    }
+
+    /// A step that goes away from a point is as far from it as its start, to the last bit: a
+    /// mob's step away from the player inside the stop distance is kept (a dodge's root, 2.5 m,
+    /// was cut to 2.2 m when rounding found the step 1e-7 m nearer).
+    #[test]
+    fn a_step_away_is_exactly_as_far_as_its_start() {
+        let player: [f32; 2] = [100.0, 1_002.0];
+        let from: [f32; 2] = [100.748_68, 1_001.482_7];
+        let away = [102.568_99, 1_000.225];
+        let start_m = (from[0] - player[0]).hypot(from[1] - player[1]);
+        assert_eq!(segments_apart_m(from, away, player, player), start_m);
+    }
+
+    /// A lying body (the earth wolf's at scale 1.25: radius 0.875 m, half line 0.5625 m along
+    /// +x) is met at the end of its line head on and at its radius from the side.
+    #[test]
+    fn a_lying_character_is_met_along_its_whole_line() {
+        const HALF_LINE_M: f32 = 0.5625;
+        const RADIUS_M: f32 = 0.875;
+        let wolf = CharacterBody {
+            x: 3.0,
+            y: 0.0,
+            radius_m: RADIUS_M,
+            half_line_m: [HALF_LINE_M, 0.0],
+            ..BODY
+        };
+        let characters = [wolf];
+        let ground = among_body(&characters);
+        let head_on_m = HALF_LINE_M + RADIUS_M + PLAYER_RADIUS_M;
+        let stop_x = wolf.x - head_on_m;
+        let reach = |from: Position, to: Position| {
+            let (dx, dy) = (to.x - from.x, to.y - from.y);
+            let length = dx.hypot(dy);
+            let scale = (length + PLAYER_RADIUS_M) / length;
+            ground.wall(
+                from,
+                Position {
+                    x: from.x + dx * scale,
+                    y: from.y + dy * scale,
+                    z: to.z,
+                },
+            )
+        };
+        assert_normal(reach(AT, to(stop_x + 0.05, 0.0)), [-1.0, 0.0]);
+        assert_eq!(
+            reach(AT, to(stop_x - 0.05, 0.0)),
+            None,
+            "short of its line's end"
+        );
+        // From the side, at the line's middle: its radius only.
+        let side_m = RADIUS_M + PLAYER_RADIUS_M;
+        let beside = Position {
+            x: wolf.x,
+            y: -3.0,
+            z: 0.0,
+        };
+        assert_normal(reach(beside, to(wolf.x, -side_m + 0.05)), [0.0, -1.0]);
+        assert_eq!(reach(beside, to(wolf.x, -side_m - 0.05)), None);
+        // Along its side, outside its radius: not met.
+        let along = Position {
+            x: 0.0,
+            y: side_m + 0.05,
+            z: 0.0,
+        };
+        assert_eq!(reach(along, to(6.0, side_m + 0.05)), None);
+        assert!((wolf.middle_distance_m(wolf.x + 2.0, 0.0) - (2.0 - HALF_LINE_M)).abs() < 1e-5);
     }
 
     /// The house roof of the live run of 2026-12-11: mobs inside the house, 4.9 m under the

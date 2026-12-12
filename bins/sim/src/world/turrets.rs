@@ -314,6 +314,7 @@ const ENCOUNTER_TURRET_NAMESPACE: u64 = 0x656e_6374_7572_6574;
 const TURRET_BODY: Capsule = Capsule {
     radius_m: 1.5,
     height_m: 3.0,
+    half_line_m: crate::mobs::UPRIGHT,
 };
 /// The body a hit or a shot meets on the structure `body`: a gate's reaches its slice's
 /// physical radius and as high (Inferred: the gate slices' collision shapes are not read; their
@@ -323,6 +324,7 @@ fn structure_body(body: &StructureBody) -> Capsule {
     body.reach_m.map_or(TURRET_BODY, |reach_m| Capsule {
         radius_m: reach_m,
         height_m: reach_m,
+        half_line_m: crate::mobs::UPRIGHT,
     })
 }
 
@@ -332,6 +334,7 @@ fn structure_body(body: &StructureBody) -> Capsule {
 const CAPTURE_POINT_BODY: Capsule = Capsule {
     radius_m: 1.0,
     height_m: 1.0,
+    half_line_m: crate::mobs::UPRIGHT,
 };
 
 /// The player who uses a turret.
@@ -3062,6 +3065,7 @@ pub(crate) mod tests {
         let capsule = Capsule {
             radius_m: 0.4,
             height_m: 1.8,
+            half_line_m: crate::mobs::UPRIGHT,
         };
         let bodies = [
             (
@@ -3130,6 +3134,7 @@ pub(crate) mod tests {
         let capsule = Capsule {
             radius_m: 0.4,
             height_m: 1.8,
+            half_line_m: crate::mobs::UPRIGHT,
         };
         let body = [(
             9,

@@ -835,6 +835,7 @@ pub(super) mod tests {
     const BODY: Capsule = Capsule {
         radius_m: 0.5,
         height_m: 1.8,
+        half_line_m: crate::mobs::UPRIGHT,
     };
     const NORTH: AimLine = AimLine {
         yaw: 0.0,

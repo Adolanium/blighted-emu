@@ -541,7 +541,9 @@ impl TrackedBody {
             return (None, input);
         }
         let toward_target = play.target.and_then(|target| {
-            let to = [target.x - at.x, target.y - at.y];
+            // Toward the nearest point of its middle line: a lying body is met along it.
+            let near = target.nearest_middle(at.x, at.y);
+            let to = [near[0] - at.x, near[1] - at.y];
             let distance = to[0].hypot(to[1]);
             (distance > f32::EPSILON).then(|| {
                 let way = (distance - target.radius_m - HOMING_STOP_GAP_M).max(0.0);
@@ -1497,6 +1499,7 @@ mod tests {
             feet_m: start().z,
             radius_m: TARGET_RADIUS_M,
             height_m: TARGET_HEIGHT_M,
+            half_line_m: [0.0, 0.0],
         };
         let mut body = TrackedBody::new(start());
         body.start_attack(lunge(), (NO_KEYS_MS, None), Some(target), 0.0, &Flat, SEA);
@@ -1548,6 +1551,7 @@ mod tests {
                 feet_m: start().z,
                 radius_m: TARGET_RADIUS_M,
                 height_m: TARGET_HEIGHT_M,
+                half_line_m: [0.0, 0.0],
             };
             let mut body = TrackedBody::new(start());
             body.start_attack(lunge(), (NO_KEYS_MS, None), Some(target), 0.0, &Flat, SEA);
@@ -1596,6 +1600,7 @@ mod tests {
             feet_m: start().z,
             radius_m: 0.4,
             height_m: TARGET_HEIGHT_M,
+            half_line_m: [0.0, 0.0],
         }];
         let ground = crate::AmongCharacters {
             ground: &Flat,

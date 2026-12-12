@@ -36,9 +36,9 @@ use nw_bus::{MOB_ENTITY_BASE, MOB_STATES, MobGhost, SnapMob};
 use nw_content::combat::{CombatData, MobGuard, PLAIN_SCALE};
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_sim_core::{
-    BrainAction, ChaseBrain, ChaseSettings, Dice, Gait, Ground, Health, MobAttack, MobState,
-    Position, Seen, SpatialGrid, TUTORIAL_FOLDER, mob_base_hit, mob_max_health, walk_within,
-    weighted,
+    BrainAction, CharacterBody, ChaseBrain, ChaseSettings, Dice, Gait, Ground, Health, MobAttack,
+    MobState, Position, Seen, SpatialGrid, TUTORIAL_FOLDER, mob_base_hit, mob_max_health,
+    walk_within, weighted,
 };
 use nw_world::alias_spawners::SpawnLooks;
 pub use nw_world::records::VitalsSpawn;
@@ -319,14 +319,45 @@ pub const DEFAULT_HIT_TAG: u8 = 6;
 /// signifier's light stab, a level 1 mob, took 14.6).
 pub const DEFAULT_BLOCK_STAMINA: f32 = 14.6;
 
-/// The upright capsule of a body: its radius and height (collision note: the `CharacterComponent`
-/// capsules of the creature slices).
+/// The capsule of a body: its radius and height (collision note: the `CharacterComponent`
+/// capsules of the creature slices), upright, or laid along a four-legged creature's body
+/// ([`nw_content::creature_animations::CreatureAnimation::collider_half_line_m`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Capsule {
     /// Its radius.
     pub radius_m: f32,
     /// Its height, from its feet.
     pub height_m: f32,
+    /// Half its middle line on the ground plane, m (east, north): zero for an upright capsule.
+    pub half_line_m: [f32; 2],
+}
+
+/// The ground-plane middle line of an upright capsule: none.
+pub const UPRIGHT: [f32; 2] = [0.0; 2];
+
+impl Capsule {
+    /// The point of its middle line, for its centre at `centre`, nearest `to` on the ground
+    /// plane: where its body is nearest `to` (its centre for an upright capsule).
+    pub fn nearest(&self, centre: Position, to: Position) -> Position {
+        let [x, y] = nw_sim_core::among::nearest_on_line(
+            [centre.x, centre.y],
+            self.half_line_m,
+            [to.x, to.y],
+        );
+        Position { x, y, ..centre }
+    }
+
+    /// Its body with its centre at `centre` (a capsule from those feet).
+    pub fn body_at(&self, centre: Position) -> CharacterBody {
+        CharacterBody {
+            x: centre.x,
+            y: centre.y,
+            feet_m: centre.z,
+            radius_m: self.radius_m,
+            height_m: self.height_m,
+            half_line_m: self.half_line_m,
+        }
+    }
 }
 
 /// The body of a mob whose creature the creature table has no capsule of: the legionnaire's,
@@ -335,17 +366,22 @@ pub struct Capsule {
 pub const DEFAULT_MOB_CAPSULE: Capsule = Capsule {
     radius_m: 0.5,
     height_m: 1.8,
+    half_line_m: UPRIGHT,
 };
 
-/// The body of one creature on the ground plane: its capsule's radius, and the offset of the
+/// The body of one creature on the ground plane: its capsule's radius, the offset of the
 /// capsule's middle from the creature's place (right, forward: the slice's `m_shapeOffset`;
-/// [`body_centre`]).
+/// [`body_centre`]), and half the capsule's middle line when it lies along the body (right,
+/// forward).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MobBody {
     /// Its capsule's radius.
     pub radius_m: f32,
     /// Its capsule's middle from its place: right, forward.
     pub offset_m: [f32; 2],
+    /// Half its capsule's middle line on the ground plane: right, forward ([`UPRIGHT`] for an
+    /// upright capsule).
+    pub half_line_m: [f32; 2],
 }
 
 /// The body of a creature without one in the creature table: [`DEFAULT_MOB_CAPSULE`]'s radius at
@@ -353,7 +389,16 @@ pub struct MobBody {
 pub const DEFAULT_MOB_BODY: MobBody = MobBody {
     radius_m: DEFAULT_MOB_CAPSULE.radius_m,
     offset_m: [0.0; 2],
+    half_line_m: UPRIGHT,
 };
+
+/// The vector `local` (right, forward) of a creature facing `yaw`, on the ground plane (east,
+/// north).
+pub(crate) fn to_world(yaw: f32, local: [f32; 2]) -> [f32; 2] {
+    let (sin, cos) = yaw.sin_cos();
+    let [right, forward] = local;
+    [cos * right - sin * forward, sin * right + cos * forward]
+}
 
 /// The middle of the body of a creature at `place` facing `yaw`, whose capsule sits `offset_m`
 /// (right, forward) from its place. Observed: the client's capsule of a creature is its
@@ -362,11 +407,10 @@ pub const DEFAULT_MOB_BODY: MobBody = MobBody {
 /// of the capsule's radius around that middle (findings 2026-12-11, mob recheck: wolf p1 0.35
 /// m, stag p1 0.42 m beyond the radius).
 pub fn body_centre(place: Position, yaw: f32, offset_m: [f32; 2]) -> Position {
-    let (sin, cos) = yaw.sin_cos();
-    let [right, forward] = offset_m;
+    let [east, north] = to_world(yaw, offset_m);
     Position {
-        x: place.x + cos * right - sin * forward,
-        y: place.y + sin * right + cos * forward,
+        x: place.x + east,
+        y: place.y + north,
         z: place.z,
     }
 }
@@ -402,15 +446,6 @@ impl MobBodies {
             .or_else(|| self.by_vitals.get(&vitals_id?))
             .copied()
             .unwrap_or(DEFAULT_MOB_BODY)
-    }
-
-    /// The capsule of a mob of vitals id `vitals_id` that shows slice asset `asset`: the
-    /// creature's radius, else [`DEFAULT_MOB_CAPSULE`]'s.
-    fn capsule(&self, vitals_id: Option<u32>, asset: Option<[u8; ASSET_ID_LEN]>) -> Capsule {
-        Capsule {
-            radius_m: self.body(vitals_id, asset).radius_m,
-            ..DEFAULT_MOB_CAPSULE
-        }
     }
 }
 
@@ -505,6 +540,7 @@ impl HitBox {
             Capsule {
                 radius_m: STAND_IN_RADIUS_M,
                 height_m: 2.0 * self.half_extents[2],
+                half_line_m: UPRIGHT,
             },
         )
     }
@@ -1691,23 +1727,33 @@ impl Mobs {
     }
 
     /// The body of mob `entity`, here or a ghost of a level spawn: its pace's, else its
-    /// creature's ([`MobBodies`]) at its model's scale, else [`DEFAULT_MOB_CAPSULE`]. The player's
+    /// creature's ([`MobBodies`]) at its model's scale, its line turned to its facing, else
+    /// [`DEFAULT_MOB_CAPSULE`]. Its centre is [`Self::body_centre`]. The player's
     /// body stops at it, the player's swings and the mob's own swings reach from it. Observed for
     /// the scale: in 1,221 retail ledgers the own player stood inside the circle of the young
     /// alligator's 1 m capsule in 6.5% of the samples near it, and inside the circle of the
     /// capsule at its `CharacterScale` (0.4) in 0.3%, 0.43 m beyond it at p1 (findings
     /// 2026-12-11, mob recheck).
     pub fn capsule(&self, entity: u64) -> Capsule {
+        self.capsule_facing(entity, self.facing(entity))
+    }
+
+    /// [`Self::capsule`] of mob `entity` facing `yaw` (`None`: Unknown, a ghost of another sim:
+    /// its circle only, as its centre is its place, [`Self::centre_facing`]).
+    pub fn capsule_facing(&self, entity: u64, yaw: Option<f32>) -> Capsule {
         spawn_index(entity)
             .and_then(|index| self.personal.get(&index)?.pace)
             .map_or_else(
                 || {
-                    let capsule = self
-                        .bodies
-                        .capsule(self.vitals_of(entity), self.asset(entity));
+                    let body = self.bodies.body(self.vitals_of(entity), self.asset(entity));
+                    let scale = self.model_scale(entity);
+                    let half_line_m = yaw.map_or(UPRIGHT, |yaw| {
+                        to_world(yaw, body.half_line_m.map(|metres| metres * scale))
+                    });
                     Capsule {
-                        radius_m: capsule.radius_m * self.model_scale(entity),
-                        ..capsule
+                        radius_m: body.radius_m * scale,
+                        half_line_m,
+                        ..DEFAULT_MOB_CAPSULE
                     }
                 },
                 |pace| pace.capsule,
@@ -1724,7 +1770,13 @@ impl Mobs {
     /// offset at its model's scale, turned by its facing ([`body_centre`]); `place` for a mob
     /// whose facing is Unknown (a ghost of another sim).
     pub fn body_centre(&self, entity: u64, place: Position) -> Position {
-        let Some(yaw) = self.facing(entity) else {
+        self.centre_facing(entity, place, self.facing(entity))
+    }
+
+    /// [`Self::body_centre`] of mob `entity` at `place` facing `yaw` (`None`: Unknown, its
+    /// place).
+    pub fn centre_facing(&self, entity: u64, place: Position, yaw: Option<f32>) -> Position {
+        let Some(yaw) = yaw else {
             return place;
         };
         let scale = self.model_scale(entity);
@@ -6080,6 +6132,7 @@ mod retail_tests {
                 MobBody {
                     radius_m: RADIUS_M,
                     offset_m: [0.0, AHEAD_M],
+                    half_line_m: UPRIGHT,
                 },
             )],
         )));

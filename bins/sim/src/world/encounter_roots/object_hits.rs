@@ -39,6 +39,7 @@ use crate::world::{Body, SimWorld};
 const OBJECT_BODY: Capsule = Capsule {
     radius_m: 0.5,
     height_m: 1.2,
+    half_line_m: crate::mobs::UPRIGHT,
 };
 
 impl SimWorld {
