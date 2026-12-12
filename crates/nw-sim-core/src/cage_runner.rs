@@ -3476,14 +3476,15 @@ impl CageRunner {
         let (ends, others): (Vec<usize>, Vec<usize>) = finished
             .into_iter()
             .partition(|index| ended.contains(&state.running[*index].entry));
+        // Their entries are read before the other stops move the running list's indices.
+        let ends: Vec<_> = ends
+            .into_iter()
+            .map(|index| state.running[index].entry)
+            .collect();
         for index in others.into_iter().rev() {
             self.stop(state, frame, index);
         }
         let tags_before_ends = state.tags.clone();
-        let ends: Vec<usize> = ends
-            .into_iter()
-            .map(|index| state.running[index].entry)
-            .collect();
         for entry in ends {
             if let Some(index) = state
                 .running
@@ -10317,7 +10318,10 @@ mod tests {
         };
         for pad in [false, true] {
             assert!(vaults(pad, true), "pad {pad}: the option on vaults");
-            assert!(!vaults(pad, false), "pad {pad}: the option off waits for the jump");
+            assert!(
+                !vaults(pad, false),
+                "pad {pad}: the option off waits for the jump"
+            );
         }
     }
 }
