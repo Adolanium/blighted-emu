@@ -5253,6 +5253,18 @@ mod tests {
                         .is_some_and(|gear| gear.drawn().is_some())
                 }
 
+                /// The player's drawn weapon goes away with no action of the runner's, so the
+                /// next draw is the player's own.
+                fn put_away(&mut self) {
+                    let mut player = self
+                        .world
+                        .world
+                        .get_mut::<Player>(self.entity)
+                        .expect("player");
+                    let gear = player.gear.as_mut().expect("gear");
+                    assert!(gear.put_away(unix_ns(SERVER_TIME)), "sheathed");
+                }
+
                 /// The running actions that play a fragment, each with its fragment
                 /// ([`CageRunner::running`]: `name:fragment[scopes]@start`), the name without
                 /// the ability step mark ([`STEP_MARK`]).
@@ -6456,13 +6468,7 @@ mod tests {
                     for (from_key, from_stick, to_key, to_stick, turn) in sides {
                         let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
                         if !drawn {
-                            let mut player = driven
-                                .world
-                                .world
-                                .get_mut::<Player>(driven.entity)
-                                .expect("player");
-                            let gear = player.gear.as_mut().expect("gear");
-                            assert!(gear.put_away(unix_ns(SERVER_TIME)), "sheathed");
+                            driven.put_away();
                         }
                         driven
                             .world
@@ -7675,6 +7681,79 @@ mod tests {
                                         );
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+
+            /// Live 2026-12-12 (PC, sim-3, 02:49:07.618 UTC; patched client trace
+            /// `ownaction-slayer-20261211c`): the sheathe key put a drawn sword with a shield
+            /// away while the player ran; the client played the shield's sheathe (`3298`,
+            /// `Offhand` and `From_Shield_OH`), ours the plain one (`2191`), which took the
+            /// client's over, and the player saw no sheathe. The sheathe of a weapon with a
+            /// shield plays the shield's rows, standing or on the move, with keyboard and
+            /// controller; with no shield it plays the plain rows.
+            #[test]
+            fn a_sheathe_with_a_shield_plays_the_shield_rows() {
+                use nw_content::player_slayer::PlayerSlayer;
+                /// The off-hand scope's tag and the tag of the shield a sheathe puts away.
+                const SHIELD_SHEATHE_TAGS: [&str; 2] = ["offhand", "from_shield_oh"];
+                const SHEATHE_FRAGMENT: &str = "Sheathe_UpperBody";
+                /// Past the draw.
+                const DRAWN_MS: u64 = 2_000;
+                /// More records than the sheathe plays.
+                const RECORDS: usize = 40;
+                /// The pad's left stick straight ahead.
+                const STICK_AHEAD: [f32; 2] = [0.0, 1.0];
+                let slayer =
+                    PlayerSlayer::load(&nw_content::layout::repo_layout()).expect("player slayer");
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    for moving in [false, true] {
+                        for shield in [true, false] {
+                            let case = format!("{device:?} moving {moving} shield {shield}");
+                            let mut armed = Armed::of(SWORD, &[]);
+                            if shield {
+                                armed = armed.with_shield(KITE_SHIELD_CLASS);
+                            }
+                            let mut driven = Driven::new(RETAIL, &[armed]);
+                            driven.device = device;
+                            driven.frame_s = CLIENT_FRAME_S;
+                            // The player's own draw, as live: its `Unsheathe_MainHand_1_UB`
+                            // sets the off-hand slot's tags that the sheathe reads.
+                            driven.put_away();
+                            driven.read(&[ClientKey::Weapon1]);
+                            driven.idle_until(driven.now_ms() + DRAWN_MS);
+                            assert!(driven.drawn(), "{case}: the sword is out");
+                            if moving {
+                                match device {
+                                    InputDevice::Pad => driven.tilt(STICK_AHEAD),
+                                    InputDevice::Keys => driven.hold(ClientKey::Forward),
+                                }
+                            }
+                            driven.read(&[ClientKey::Sheathe]);
+                            let mut sheathes: Vec<u32> = Vec::new();
+                            for _ in 0..RECORDS {
+                                for play in driven.player().slayer.cage_plays() {
+                                    if play.fragment == SHEATHE_FRAGMENT
+                                        && let Some(sequence) = play.sequence
+                                        && !sheathes.contains(&sequence)
+                                    {
+                                        sheathes.push(sequence);
+                                    }
+                                }
+                                driven.read(&[]);
+                            }
+                            assert!(!sheathes.is_empty(), "{case}: the sheathe plays");
+                            for sequence in sheathes {
+                                let tags = slayer.sequence_tags(sequence);
+                                assert_eq!(
+                                    SHIELD_SHEATHE_TAGS.iter().all(|own| tags
+                                        .iter()
+                                        .any(|tag| tag.eq_ignore_ascii_case(own))),
+                                    shield,
+                                    "{case}: {sequence} {tags:?}"
+                                );
                             }
                         }
                     }
