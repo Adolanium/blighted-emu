@@ -2740,7 +2740,11 @@
               "proof": "bots"
             },
             {
-              "check": "Open in duels: the duel area and a forfeit by leaving it, and the stat changes retail sends during a duel (Unknown).",
+              "check": "Duel end, forfeit and entry rules (tests only, 2026-12-12): the end names the winner's team in `winningTeamIdx` (retail: 4 of 4 duel ends; before, it was always 0, so a loser on team 1 saw a victory); the HUD's forfeit event (1980 `0xbcbb9c5e`) ends the duel in the countdown or the fight and the other team wins; a timeout is a draw with no winner; a team loses when all its duelists are out. Group duels (retail: 2 of 19 duels in a town capture were 2 v 2): each side is the leader and its group mates on this sim within 20 m, up to 5. The invite and its accept check the `GenericInviteData` Duel row: level 10, no sanctuary, not in a listed game mode; a refusal answers 2454 reason 1 (Inferred). Open: a live duel, a live forfeit and a live group duel.",
+              "proof": "tests"
+            },
+            {
+              "check": "Open in duels: the script state of a draw and of an interference (no retail duel ended so), the duel area and its interference rule, the deep-water rule, the retail answer to a forfeit, and the stat changes retail sends during a duel (Unknown).",
               "proof": "none"
             },
             {
