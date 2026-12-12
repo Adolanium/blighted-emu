@@ -35,6 +35,10 @@ pub const INVITE_REMOVED_TYPE_INDEX: u64 = 1677;
 pub const GROUP_ERROR_TYPE_INDEX: u64 = 3453;
 /// `GroupsComponentServerFacet_RequestPing`.
 pub const GROUP_PING_TYPE_INDEX: u64 = 2407;
+/// `GroupsComponentServerFacet_CancelPing`.
+pub const CANCEL_PING_TYPE_INDEX: u64 = 3486;
+/// `GroupsComponentServerFacet_RequestTargetPing`.
+pub const TARGET_PING_TYPE_INDEX: u64 = 3490;
 /// `GroupsComponentClientFacet_OnReceivedPreRaidStatus`.
 pub const PRE_RAID_STATUS_TYPE_INDEX: u64 = 715;
 /// `GroupsComponentClientFacet_OnReceivedSiegeWarfareStarted`.
@@ -110,7 +114,7 @@ pub const PRE_RAID_PERMISSION_DEMOTED: u32 = 3;
 pub const PRE_RAID_WAR_ENDED: u32 = 4;
 
 /// The group calls of the client.
-pub(crate) const CALL_TYPES: [u64; 14] = [
+pub(crate) const CALL_TYPES: [u64; 16] = [
     GROUP_INVITE_TYPE_INDEX,
     REPLY_TO_INVITE_TYPE_INDEX,
     LEAVE_GROUP_TYPE_INDEX,
@@ -125,6 +129,8 @@ pub(crate) const CALL_TYPES: [u64; 14] = [
     INITIATE_CONVERT_TO_RAID_TYPE_INDEX,
     CONVERT_TO_RAID_VOTE_TYPE_INDEX,
     WITHDRAW_INVITES_TYPE_INDEX,
+    CANCEL_PING_TYPE_INDEX,
+    TARGET_PING_TYPE_INDEX,
 ];
 
 /// The answer of an accepted invite (27 of 27 retail answers; the client sends no other in the
@@ -212,6 +218,17 @@ pub enum GroupCall {
         /// The ping.
         ping: PingData,
     },
+    /// 3486: remove the player's ping (Observed: the call has the header alone; the
+    /// client's `CancelPing` sender `FUN_143421300` sits in the groups request bus next to
+    /// 3490, and `pingingv2.luac` calls `CancelPing` when the player picks its own ping).
+    CancelPing,
+    /// 3490: ping a target (Observed: header, then a big-endian `u64`, reader
+    /// `FUN_1432dfd50`, sender `FUN_1434269e0`; the server shows it in the member's ping
+    /// target, [`crate::social::group_data::GroupMemberPingTarget`]).
+    TargetPing {
+        /// The target, as the client sends it (its meaning is Unknown; the server passes it on).
+        target: u64,
+    },
     /// 3501: move a raid member to another group of the raid (retail
     /// `raid_group_influence_race`: the member as UUID text, then the group index).
     MoveRaidMember {
@@ -297,6 +314,8 @@ impl GroupCall {
             }
             KICK_VOTE_TYPE_INDEX => read_text(reader).map(|character| Self::KickVote { character }),
             GROUP_PING_TYPE_INDEX => PingData::read(reader).map(|ping| Self::Ping { ping }),
+            CANCEL_PING_TYPE_INDEX => Ok(Self::CancelPing),
+            TARGET_PING_TYPE_INDEX => reader.u64().map(|target| Self::TargetPing { target }),
             MOVE_RAID_MEMBER_TYPE_INDEX => (|| -> Result<Self, MessageError> {
                 Ok(Self::MoveRaidMember {
                     character: read_text(reader)?,
@@ -338,6 +357,8 @@ impl GroupCall {
             Self::SetLeader { .. } => SET_GROUP_LEADER_TYPE_INDEX,
             Self::KickVote { .. } => KICK_VOTE_TYPE_INDEX,
             Self::Ping { .. } => GROUP_PING_TYPE_INDEX,
+            Self::CancelPing => CANCEL_PING_TYPE_INDEX,
+            Self::TargetPing { .. } => TARGET_PING_TYPE_INDEX,
             Self::MoveRaidMember { .. } => MOVE_RAID_MEMBER_TYPE_INDEX,
             Self::RemoveRaidMember { .. } => REMOVE_RAID_MEMBER_TYPE_INDEX,
             Self::SwapRaidMembers { .. } => SWAP_RAID_MEMBERS_TYPE_INDEX,
@@ -379,6 +400,9 @@ impl GroupCall {
                 write_text(&mut writer, character)?;
             }
             Self::Ping { ping } => ping.write(&mut writer),
+            Self::TargetPing { target } => {
+                writer.u64(*target);
+            }
             Self::MoveRaidMember { character, group } => {
                 write_text(&mut writer, character)?;
                 writer.u8(*group);
@@ -397,7 +421,7 @@ impl GroupCall {
                 write_text(&mut writer, character)?;
                 writer.u8(*permission);
             }
-            Self::InitiateConvertToRaid | Self::WithdrawInvites => {}
+            Self::InitiateConvertToRaid | Self::WithdrawInvites | Self::CancelPing => {}
             Self::ConvertToRaidVote { accept } => {
                 writer.boolean(*accept);
             }
@@ -969,6 +993,10 @@ mod tests {
                     position_bits: [1.5_f32.to_bits(), 2.5_f32.to_bits(), 3.5_f32.to_bits()],
                     shout: true,
                 },
+            },
+            GroupCall::CancelPing,
+            GroupCall::TargetPing {
+                target: 0x0102_0304_0506_0708,
             },
             GroupCall::MoveRaidMember {
                 character: CHARACTER.to_owned(),

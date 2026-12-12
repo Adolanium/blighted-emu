@@ -20,7 +20,7 @@ use nw_bus::{
 };
 use nw_messages::FullList;
 use nw_messages::items::FIRST_VERSION;
-use nw_messages::social::group_data::{GroupDataState, GroupMemberPing, GroupMemberView};
+use nw_messages::social::group_data::{GroupDataState, GroupMemberPings, GroupMemberView};
 use nw_messages::social::group_finder::GroupFinderGroupDataState;
 use nw_messages::social::states::{
     ChatState, GUILD_INVITE_KIND, GroupInviteData, GroupsState, GuildInviteData, GuildsState,
@@ -645,8 +645,8 @@ impl SocialWorld {
         })
     }
 
-    /// The last ping of each member of `members` in their order, as `viewer` gets them: its own
-    /// slot carries none. Retail (Observed): the player's own 2407 calls never set a ping child
+    /// The last ping and ping target of each member of `members` in their order, as `viewer`
+    /// gets them: its own slot carries none. Retail (Observed): the player's own 2407 calls never set a ping child
     /// in its own group entity in `genesis_and_lazarus` (calls at 155.632 s, 306.030 s,
     /// 721.288 s with data and 12 more; member slot 2 never carries one, the other members'
     /// slots change with their own calls, slot 5 at 106.809 s and 261.004 s),
@@ -656,7 +656,7 @@ impl SocialWorld {
         &self,
         viewer: Uuid,
         members: &[GroupMemberView],
-    ) -> Vec<Option<GroupMemberPing>> {
+    ) -> Vec<Option<GroupMemberPings>> {
         members
             .iter()
             .map(|member| {
@@ -664,7 +664,7 @@ impl SocialWorld {
                 (member != viewer).then(|| {
                     self.people
                         .get(&member)
-                        .map(|person| person.group_ping)
+                        .map(|person| person.group_pings)
                         .unwrap_or_default()
                 })
             })

@@ -4825,6 +4825,10 @@
             {
               "check": "A streamer blocking direct messages, trades or duels gets no whisper, trade or duel invite",
               "proof": "tests"
+            },
+            {
+              "check": "Cancel ping (3486) and target ping (3490) show in every member's group entity",
+              "proof": "tests"
             }
           ]
         },
@@ -6340,6 +6344,7 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "Group cancel and target pings",
     "Streamer mode blocks whispers, trades and duels",
     "Convert-to-raid vote end time in server time",
     "done",
@@ -6682,5 +6687,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-12",
-  "lastCommit": "d6d717fa"
+  "lastCommit": "a99d01ec"
 }

@@ -42,10 +42,12 @@
 //! `0x04` and `0x08` of the second) are not sent.
 //!
 //! A member's ping (member slot child 6, `groupMemberPingData`, [`GroupMemberPing`]) is its
-//! last 2407 ([`PingData`]) and a count (Observed, see [`GroupMemberPing`]).
+//! last 2407 ([`PingData`]) and a count (Observed, see [`GroupMemberPing`]); its ping target
+//! (child 7, `groupMemberPingTargetPosition`, [`GroupMemberPingTarget`]) is its last 3490 and a
+//! count.
 //!
-//! Positions, the leader's ping, ping targets, waypoints and houses are not sent by this server
-//! and read as [`MessageError::Unsized`].
+//! Positions, the leader's ping, waypoints and houses are not sent by this server and read as
+//! [`MessageError::Unsized`].
 
 use crate::appearance::PlayerIconData;
 use crate::gde::{AssetId, GDE_ID_LEN, GdeMetadataReplicatedState};
@@ -132,6 +134,7 @@ const JOIN_QUEUE_THROTTLE: u8 = 48;
 const MEMBER_FACTION: u8 = 3;
 const MEMBER_LEVEL: u8 = 4;
 const MEMBER_PING: u8 = 6;
+const MEMBER_PING_TARGET: u8 = 7;
 const FIELD: &str = "GroupDataComponentReplicatedState";
 
 /// A member card (`groupMemberBaseData`, `FUN_145ce7c40`).
@@ -257,6 +260,52 @@ impl GroupMemberPing {
     }
 }
 
+/// `groupMemberPingTargetPosition` (member slot child 7, 9 bytes): the member's last ping
+/// target, then a count. Observed: the client's reader `FUN_145ce8ce0` (slot 6 of the child's
+/// vtable `0x1481cf4c0`, via `FUN_1433f6260`) reads a big-endian `u64`, then one byte, the same
+/// form as [`GroupMemberPing`] (data, then a count byte). No retail 3451 body read for
+/// [`GroupMemberPing`] sets the child. Inferred: the `u64` is the 3490's and the count rises by
+/// one with each 3490, as the ping's with each 2407; a member that never sent a 3490 sends no
+/// child.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GroupMemberPingTarget {
+    /// The target of the member's last 3490.
+    pub target: u64,
+    /// The member's ping targets so far, wrapping at 256.
+    pub count: u8,
+}
+
+impl GroupMemberPingTarget {
+    fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
+        Ok(Self {
+            target: reader.u64()?,
+            count: reader.u8()?,
+        })
+    }
+
+    fn write(&self, writer: &mut Writer) {
+        writer.u64(self.target).u8(self.count);
+    }
+
+    /// The ping target after `target`: this target, the count one more.
+    #[must_use]
+    pub fn next(self, target: u64) -> Self {
+        Self {
+            target,
+            count: self.count.wrapping_add(1),
+        }
+    }
+}
+
+/// What a member's slot shows of its pings: its ping and, once it sent a 3490, its ping target.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GroupMemberPings {
+    /// `groupMemberPingData`.
+    pub ping: GroupMemberPing,
+    /// `groupMemberPingTargetPosition`.
+    pub target: Option<GroupMemberPingTarget>,
+}
+
 /// One member slot (slots 1 to 5): the children this server sends.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GroupMemberPlace {
@@ -266,6 +315,8 @@ pub struct GroupMemberPlace {
     pub level: Option<u8>,
     /// `groupMemberPingData`.
     pub ping: Option<GroupMemberPing>,
+    /// `groupMemberPingTargetPosition`.
+    pub ping_target: Option<GroupMemberPingTarget>,
 }
 
 /// `Javelin::GroupDataComponentReplicatedState`.
@@ -372,6 +423,7 @@ impl GroupDataState {
                 faction: Some(member.faction),
                 level: Some(member.level),
                 ping: None,
+                ping_target: None,
             };
         }
         state
@@ -391,16 +443,17 @@ impl GroupDataState {
 
     /// The state with the members' pings `pings`, in the order of [`Self::whole`]'s members:
     /// one per member slot that holds a member (its level is set), `None` for a slot without
-    /// its ping child; more are left out. A member slot sends its ping, one that never pinged
+    /// its ping children; more are left out. A member slot sends its ping, one that never pinged
     /// zeros with count 0 (Observed:
     /// `raid_group_influence_race` 160.279 s sends slots 1 and 3 so), and a ping that did not
     /// change may be sent again (Observed: `genesis_and_lazarus` slot 1 at 156.494 s and
     /// 306.733 s).
     #[must_use]
-    pub fn with_pings(mut self, pings: &[Option<GroupMemberPing>]) -> Self {
+    pub fn with_pings(mut self, pings: &[Option<GroupMemberPings>]) -> Self {
         let members = self.places.iter_mut().filter(|place| place.level.is_some());
-        for (place, ping) in members.zip(pings) {
-            place.ping = *ping;
+        for (place, pings) in members.zip(pings) {
+            place.ping = pings.map(|pings| pings.ping);
+            place.ping_target = pings.and_then(|pings| pings.target);
         }
         self
     }
@@ -427,6 +480,9 @@ impl GroupDataState {
                     MEMBER_FACTION => place.faction = Some(reader.u8()?),
                     MEMBER_LEVEL => place.level = Some(reader.u8()?),
                     MEMBER_PING => place.ping = Some(GroupMemberPing::read(reader)?),
+                    MEMBER_PING_TARGET => {
+                        place.ping_target = Some(GroupMemberPingTarget::read(reader)?);
+                    }
                     _ => {
                         return Err(MessageError::Unsized {
                             field: FIELD,
@@ -592,6 +648,7 @@ impl GroupDataState {
                 u64::from(place.faction.is_some()) << MEMBER_FACTION
                     | u64::from(place.level.is_some()) << MEMBER_LEVEL
                     | u64::from(place.ping.is_some()) << MEMBER_PING
+                    | u64::from(place.ping_target.is_some()) << MEMBER_PING_TARGET
             })
             .collect();
         let mut slots = u8::from(slot_0 != 0);
@@ -622,9 +679,14 @@ impl GroupDataState {
                         MEMBER_LEVEL => {
                             place.level.map(|value| writer.u8(value));
                         }
-                        _ => {
+                        MEMBER_PING => {
                             if let Some(ping) = place.ping {
                                 ping.write(writer);
+                            }
+                        }
+                        _ => {
+                            if let Some(target) = place.ping_target {
+                                target.write(writer);
                             }
                         }
                     }
@@ -799,10 +861,21 @@ mod tests {
             },
             count: 1,
         };
-        let state =
-            GroupDataState::whole([9; RAW_ID_LEN], &[member]).with_pings(&[Some(ping), Some(ping)]);
+        let target = GroupMemberPingTarget::default().next(0x0102_0304_0506_0708);
+        let pings = GroupMemberPings {
+            ping,
+            target: Some(target),
+        };
+        let state = GroupDataState::whole([9; RAW_ID_LEN], &[member])
+            .with_pings(&[Some(pings), Some(pings)]);
         assert_eq!(state.places[0].ping, Some(ping));
+        assert_eq!(state.places[0].ping_target, Some(target));
+        assert_eq!(target.count, 1, "the first ping target counts one");
         assert_eq!(state.places[1].ping, None, "no member, no ping");
+        assert_eq!(
+            state.places[1].ping_target, None,
+            "no member, no ping target"
+        );
         let mut writer = Writer::new();
         state.write(&mut writer).expect("writes");
         let bytes = writer.finish();

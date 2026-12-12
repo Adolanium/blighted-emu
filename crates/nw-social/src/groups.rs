@@ -14,6 +14,11 @@
 //!
 //! A ping (2407) becomes the player's last ping in its member slot of the group entity, its count
 //! one more ([`nw_messages::social::group_data::GroupMemberPing`]); every member sees it there.
+//! A cancel (3486) is an all-zero ping, its count one more: the state of an all-zero 2407, the
+//! only ping retail sends with no type, place or shout (Observed in the ping's doc; what retail
+//! does on a 3486 is in no capture, Inferred). A target ping (3490) becomes the player's ping
+//! target in the same slot, its count one more
+//! ([`nw_messages::social::group_data::GroupMemberPingTarget`], Inferred).
 //! Retail sends no 2407 to a client (0 server 2407 in the captures): the call is a server-facet
 //! call only.
 //!
@@ -29,7 +34,7 @@
 
 use nw_bus::GroupAnswer;
 use nw_db::SocialGroup;
-use nw_messages::social::group_data::{CHOOSABLE_ROLES, PingData};
+use nw_messages::social::group_data::{CHOOSABLE_ROLES, GroupMemberPings, PingData};
 use nw_messages::social::groups::{
     ERROR_INVITEE_OFFLINE, INVITE_ENDED_ACCEPTED, INVITE_ENDED_REJECTED,
     INVITE_ENDED_STREAMER_BLOCK, INVITE_ENDED_WITHDRAWN, REMOVED_LEFT, REPLY_ACCEPT,
@@ -107,7 +112,22 @@ impl SocialWorld {
                 // The vote messages are not in the captures, so there is no vote.
                 metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
             }
-            GroupCall::Ping { ping } => self.group_ping(character, ping),
+            GroupCall::Ping { ping } => {
+                self.change_group_pings(character, |pings| GroupMemberPings {
+                    ping: pings.ping.next(ping),
+                    ..pings
+                })
+            }
+            GroupCall::CancelPing => self.change_group_pings(character, |pings| GroupMemberPings {
+                ping: pings.ping.next(PingData::default()),
+                ..pings
+            }),
+            GroupCall::TargetPing { target } => {
+                self.change_group_pings(character, |pings| GroupMemberPings {
+                    target: Some(pings.target.unwrap_or_default().next(target)),
+                    ..pings
+                });
+            }
             GroupCall::MoveRaidMember {
                 character: member,
                 group,
@@ -153,18 +173,22 @@ impl SocialWorld {
         self.touch(character);
     }
 
-    /// A ping of `character` becomes its last ping, its count one more; its group entity (its
-    /// raid group's in a raid) shows it to every member. Retail (Observed,
-    /// `raid_group_influence_race`): the 2407 at 1776.235 s set the player's own member slot ping
-    /// child to its type, place and shout with count 13 from 1776.919 s; the one at 2497.279 s to
-    /// count 19 at 2497.563 s; the all-zero calls between raised the count with zero data (slot 2
-    /// counts 2, 3 and 4 at 160.279 s, 311.239 s and 465.447 s).
-    fn group_ping(&mut self, character: Uuid, ping: PingData) {
+    /// The pings of `character` after `change` (module doc); its group entity (its raid group's
+    /// in a raid) shows them to every member. A ping becomes its last ping, its count one more.
+    /// Retail (Observed, `raid_group_influence_race`): the 2407 at 1776.235 s set the player's own
+    /// member slot ping child to its type, place and shout with count 13 from 1776.919 s; the one
+    /// at 2497.279 s to count 19 at 2497.563 s; the all-zero calls between raised the count with
+    /// zero data (slot 2 counts 2, 3 and 4 at 160.279 s, 311.239 s and 465.447 s).
+    fn change_group_pings(
+        &mut self,
+        character: Uuid,
+        change: impl FnOnce(GroupMemberPings) -> GroupMemberPings,
+    ) {
         let Some(person) = self.people.get_mut(&character) else {
             metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
             return;
         };
-        person.group_ping = person.group_ping.next(ping);
+        person.group_pings = change(person.group_pings);
         self.touch(character);
     }
 
@@ -650,9 +674,12 @@ pub(crate) mod tests {
     #[test]
     fn a_ping_shows_in_every_members_group_entity_and_a_plain_group_refuses_raid_moves() {
         use nw_messages::payload::MemberState;
-        use nw_messages::social::group_data::{GROUP_DATA_TYPE_INDEX, GroupMemberPing};
+        use nw_messages::social::group_data::{
+            GROUP_DATA_TYPE_INDEX, GroupMemberPing, GroupMemberPingTarget,
+        };
         use nw_messages::social::groups::{
-            GROUP_PING_TYPE_INDEX, MOVE_RAID_MEMBER_TYPE_INDEX, SWAP_RAID_MEMBERS_TYPE_INDEX,
+            CANCEL_PING_TYPE_INDEX, GROUP_PING_TYPE_INDEX, MOVE_RAID_MEMBER_TYPE_INDEX,
+            SWAP_RAID_MEMBERS_TYPE_INDEX, TARGET_PING_TYPE_INDEX,
         };
         use nw_messages::wire::Reader;
 
@@ -752,12 +779,64 @@ pub(crate) mod tests {
             NOW_MS,
         );
         assert_eq!(
-            world.people[&character(1)].group_ping,
+            world.people[&character(1)].group_pings.ping,
             GroupMemberPing {
                 data: PingData::default(),
                 count: 2
             },
             "an all-zero call is a ping too"
+        );
+        call(
+            &mut world,
+            1,
+            "sim-a",
+            GROUP_PING_TYPE_INDEX,
+            &RETAIL_PING,
+            NOW_MS,
+        );
+        call(&mut world, 1, "sim-a", CANCEL_PING_TYPE_INDEX, &[], NOW_MS);
+        assert_eq!(
+            world.people[&character(1)].group_pings.ping,
+            GroupMemberPing {
+                data: PingData::default(),
+                count: 4
+            },
+            "a cancel is an all-zero ping"
+        );
+        const TARGET: u64 = 0x0102_0304_0506_0708;
+        let effects = call(
+            &mut world,
+            1,
+            "sim-a",
+            TARGET_PING_TYPE_INDEX,
+            &TARGET.to_be_bytes(),
+            NOW_MS,
+        );
+        let expected_target = GroupMemberPingTarget {
+            target: TARGET,
+            count: 1,
+        };
+        assert_eq!(
+            world.people[&character(1)].group_pings.target,
+            Some(expected_target)
+        );
+        let targets: Vec<_> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::GroupEntity { delivery, .. } => {
+                    let view = delivery.view.as_ref()?;
+                    match MemberState::decode(GROUP_DATA_TYPE_INDEX, &view.body).expect("reads") {
+                        MemberState::GroupData(state) => Some(state.places[0].ping_target),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            targets,
+            [Some(expected_target); 2],
+            "both other members see the pinger's target"
         );
         let swap = [
             text(&character(2).hyphenated().to_string()),
