@@ -19,6 +19,7 @@ use crate::world::day_night::ClockDone;
 use crate::world::land_claims::TerritoryDone;
 use crate::world::store_purchase::{GrantAnswer, StoreGrant};
 use crate::world::transmog::SkinJob;
+use crate::world::world_map::MapDone;
 use nw_bus::InstanceCommand;
 use nw_bus::{
     AdminAction, AdminCommand, AdminReply, Admit, AdmitReply, Bus, BusError, BusId, CarriedItem,
@@ -62,8 +63,8 @@ use nw_messages::{
     BodyCodec, ClientFacetMsg, ClientInputMsg, ConversationClientMsg, GmClientMsg, LookupRequest,
     MetaAchievementRequest, MountClientMsg, NS_PER_MS, ObjectiveInteractorClientMsg,
     PointsClientMsg, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX, REQUEST_RESPAWN_TYPE_INDEX,
-    RequestRespawnMsg, SPREADSHOT_REQUEST_TYPE_INDEX, SetPronounRequest, SetTitleRequest,
-    SpreadshotRequestMsg, TravelClientMsg,
+    RequestRespawnMsg, SPREADSHOT_REQUEST_TYPE_INDEX, SetChattingStateRequest, SetPronounRequest,
+    SetTitleRequest, SpreadshotRequestMsg, TravelClientMsg,
 };
 use nw_messages::{
     ClientOptionMsg, GuildsRequest, ItemCallMsg, ItemRepairMsg, KickClientMsg, PlayerDataRequest,
@@ -570,6 +571,8 @@ struct Loop {
     territory_jobs: JoinSet<TerritoryDone>,
     /// The world clock anchor reads and sets that run (day and night module).
     clock_jobs: JoinSet<ClockDone>,
+    /// The world map sync job ([`crate::world::world_map`]).
+    map_jobs: JoinSet<MapDone>,
     /// The company reads of the capture the flag participants that run.
     company_reads: JoinSet<Result<Vec<CompanyListing>, nw_db::DbError>>,
     /// The expedition requests that wait for the director.
@@ -669,6 +672,7 @@ pub async fn serve(
         store_grants: JoinSet::new(),
         territory_jobs: JoinSet::new(),
         clock_jobs: JoinSet::new(),
+        map_jobs: JoinSet::new(),
         company_reads: JoinSet::new(),
         instance_link: InstanceLink::default(),
         handoff_results,
@@ -781,6 +785,13 @@ pub async fn serve(
                 Err(error) => {
                     tracing::error!(%error, "world clock job task failed");
                     state.world.clock_job_lost();
+                }
+            }),
+            Some(done) = state.map_jobs.join_next() => times.time(LoopPart::Jobs, || match done {
+                Ok(done) => state.world.map_done(done),
+                Err(error) => {
+                    tracing::error!(%error, "world map job task failed");
+                    state.world.map_job_lost();
                 }
             }),
             Some(done) = state.company_reads.join_next() => times.time(LoopPart::Jobs, || match done {
@@ -1135,6 +1146,20 @@ impl Loop {
                     Err(error) => {
                         metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
                         tracing::warn!(type_index = index, %error, "title choice does not read");
+                    }
+                }
+            }
+            Some(index)
+                if let Some(request) = SetChattingStateRequest::decode(index, &envelope.body) =>
+            {
+                match request {
+                    Ok(request) => {
+                        self.world
+                            .set_chatting_state(connection, &request, self.now_ms());
+                    }
+                    Err(error) => {
+                        metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+                        tracing::warn!(type_index = index, %error, "chatting state does not read");
                     }
                 }
             }
@@ -1551,6 +1576,15 @@ impl Loop {
         let db = self.db.clone();
         self.company_reads
             .spawn(async move { company_listings(&db, &ids).await });
+    }
+
+    /// Runs the world map sync job of the world, when one is due (world map module).
+    fn run_map_jobs(&mut self, now_ms: u64) {
+        if let Some(job) = self.world.take_map_job(now_ms) {
+            let db = self.db.clone();
+            let sim = self.settings.sim_id.to_string();
+            self.map_jobs.spawn(async move { job.run(&db, &sim).await });
+        }
     }
 
     /// Runs the world clock job of the world, when one is due (day and night module).
@@ -2130,6 +2164,7 @@ impl Loop {
         self.run_skin_jobs();
         self.run_territory_jobs(now_ms);
         self.run_clock_jobs(now_ms);
+        self.run_map_jobs(now_ms);
         self.run_company_reads();
         self.run_store_grants();
         self.run_afk_removals();

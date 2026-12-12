@@ -5387,6 +5387,26 @@ mod tests {
                     self.tags().iter().any(|own| own.eq_ignore_ascii_case(tag))
                 }
 
+                /// The player's gear has a weapon drawn.
+                fn drawn(&self) -> bool {
+                    self.player()
+                        .gear
+                        .as_ref()
+                        .is_some_and(|gear| gear.drawn().is_some())
+                }
+
+                /// The player's drawn weapon goes away with no action of the runner's, so the
+                /// next draw is the player's own.
+                fn put_away(&mut self) {
+                    let mut player = self
+                        .world
+                        .world
+                        .get_mut::<Player>(self.entity)
+                        .expect("player");
+                    let gear = player.gear.as_mut().expect("gear");
+                    assert!(gear.put_away(unix_ns(SERVER_TIME)), "sheathed");
+                }
+
                 /// The running actions that play a fragment, each with its fragment
                 /// ([`CageRunner::running`]: `name:fragment[scopes]@start`), the name without
                 /// the ability step mark ([`STEP_MARK`]).
@@ -6239,6 +6259,91 @@ mod tests {
                 assert!(throws(&[]).is_none(), "no point, no throw");
             }
 
+            /// Live 2026-12-12 02:47:53 UTC (records 21237, 21260 and 21278): a player stood on
+            /// a road after a sprint, with the road boost on, and opened the inventory. The client
+            /// started its inventory turn (`Inventory_UpperBody_Turn`, 2773) on the key's record;
+            /// ours started no inventory action, and the client took our state and closed the
+            /// screen. The road boost ran at each of those keys, not at the good open (record
+            /// 21355), but it does not hold the inventory back: the place did (the standing
+            /// capsule did not fit there, `IfCanResizeCharacterController`). The inventory starts
+            /// on its key's record while the road boost runs, with keyboard and controller.
+            #[test]
+            fn the_inventory_opens_on_a_road_with_keyboard_and_controller() {
+                const ROAD_BOOST: &str = "Traversal_Road_Sprint_Speed_Boost";
+                const INVENTORY: &str = "Inventory_UI";
+                const INVENTORY_TURN: &str = "Inventory_UpperBody";
+                /// The record of the key (live record 21237).
+                const TOGGLE: &str = "toggleInventoryWindow";
+                /// The record after the key (live record 21238): the screen is open.
+                const SCREEN_OPEN: [&str; 2] = ["PlayerActionMapDisabled", "Player_LoadoutOpen"];
+                /// The inputs that are on in every live record of a standing player.
+                const STANDING: [&str; 3] = [
+                    "Stop_Committed_Interaction",
+                    "Test_AlwaysTrue",
+                    "Stop_Gathering",
+                ];
+                /// Past the road boost's sprint time on a road (`Sprint_TravelMode` 3 s).
+                const SPRINT_RECORDS: usize = 110;
+                /// The records the player stands before the key (live: the boost ran 0.1 to
+                /// 0.4 s before each key).
+                const STAND_RECORDS: usize = 6;
+                const FORWARD_STICK: [f32; 2] = [0.0, 1.0];
+                let table =
+                    PlayerAbilities::load(&nw_content::layout::repo_layout()).expect("abilities");
+                let numbers = |names: &[&str]| -> Vec<u32> {
+                    names
+                        .iter()
+                        .chain(STANDING.iter())
+                        .map(|name| {
+                            let at = table
+                                .inputs
+                                .iter()
+                                .position(|input| input == name)
+                                .unwrap_or_else(|| panic!("no input {name}"));
+                            u32::try_from(at).expect("input number")
+                        })
+                        .collect()
+                };
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
+                    let feet = driven
+                        .world
+                        .world
+                        .get::<Body>(driven.entity)
+                        .expect("body")
+                        .motion
+                        .position();
+                    driven.world.ground = Arc::new(nw_sim_core::test_support::FlatRoad(feet.z));
+                    driven.device = device;
+                    match device {
+                        InputDevice::Keys => driven.hold(ClientKey::Forward),
+                        _ => driven.tilt(FORWARD_STICK),
+                    }
+                    for _ in 0..SPRINT_RECORDS {
+                        driven.read(&[]);
+                    }
+                    driven.let_go(ClientKey::Forward);
+                    driven.stick = None;
+                    for _ in 0..STAND_RECORDS {
+                        driven.raw_step(&numbers(&[]), TICK_MS);
+                    }
+                    assert!(
+                        driven.runs(ROAD_BOOST),
+                        "{device:?}: {:?}",
+                        driven.running()
+                    );
+                    driven.raw_step(&numbers(&[TOGGLE]), TICK_MS);
+                    assert!(driven.runs(INVENTORY), "{device:?}: {:?}", driven.running());
+                    assert!(
+                        driven.runs(INVENTORY_TURN),
+                        "{device:?}: {:?}",
+                        driven.running()
+                    );
+                    driven.raw_step(&numbers(&SCREEN_OPEN), TICK_MS);
+                    assert!(driven.runs(INVENTORY), "{device:?}: {:?}", driven.running());
+                }
+            }
+
             /// Live 2026-12-08 10:42:09 UTC (a hatchet, records 827 and 828): with the forward key
             /// held the client ended its sprint (`Sprint_1H_Melee`, 1566) in the record after the
             /// aim started and played the aim strafe (3176); ours sprinted on and took the client
@@ -6641,13 +6746,7 @@ mod tests {
                     for (from_key, from_stick, to_key, to_stick, turn) in sides {
                         let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
                         if !drawn {
-                            let mut player = driven
-                                .world
-                                .world
-                                .get_mut::<Player>(driven.entity)
-                                .expect("player");
-                            let gear = player.gear.as_mut().expect("gear");
-                            assert!(gear.put_away(unix_ns(SERVER_TIME)), "sheathed");
+                            driven.put_away();
                         }
                         driven
                             .world
@@ -7866,6 +7965,79 @@ mod tests {
                 }
             }
 
+            /// Live 2026-12-12 (PC, sim-3, 02:49:07.618 UTC; patched client trace
+            /// `ownaction-slayer-20261211c`): the sheathe key put a drawn sword with a shield
+            /// away while the player ran; the client played the shield's sheathe (`3298`,
+            /// `Offhand` and `From_Shield_OH`), ours the plain one (`2191`), which took the
+            /// client's over, and the player saw no sheathe. The sheathe of a weapon with a
+            /// shield plays the shield's rows, standing or on the move, with keyboard and
+            /// controller; with no shield it plays the plain rows.
+            #[test]
+            fn a_sheathe_with_a_shield_plays_the_shield_rows() {
+                use nw_content::player_slayer::PlayerSlayer;
+                /// The off-hand scope's tag and the tag of the shield a sheathe puts away.
+                const SHIELD_SHEATHE_TAGS: [&str; 2] = ["offhand", "from_shield_oh"];
+                const SHEATHE_FRAGMENT: &str = "Sheathe_UpperBody";
+                /// Past the draw.
+                const DRAWN_MS: u64 = 2_000;
+                /// More records than the sheathe plays.
+                const RECORDS: usize = 40;
+                /// The pad's left stick straight ahead.
+                const STICK_AHEAD: [f32; 2] = [0.0, 1.0];
+                let slayer =
+                    PlayerSlayer::load(&nw_content::layout::repo_layout()).expect("player slayer");
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    for moving in [false, true] {
+                        for shield in [true, false] {
+                            let case = format!("{device:?} moving {moving} shield {shield}");
+                            let mut armed = Armed::of(SWORD, &[]);
+                            if shield {
+                                armed = armed.with_shield(KITE_SHIELD_CLASS);
+                            }
+                            let mut driven = Driven::new(RETAIL, &[armed]);
+                            driven.device = device;
+                            driven.frame_s = CLIENT_FRAME_S;
+                            // The player's own draw, as live: its `Unsheathe_MainHand_1_UB`
+                            // sets the off-hand slot's tags that the sheathe reads.
+                            driven.put_away();
+                            driven.read(&[ClientKey::Weapon1]);
+                            driven.idle_until(driven.now_ms() + DRAWN_MS);
+                            assert!(driven.drawn(), "{case}: the sword is out");
+                            if moving {
+                                match device {
+                                    InputDevice::Pad => driven.tilt(STICK_AHEAD),
+                                    InputDevice::Keys => driven.hold(ClientKey::Forward),
+                                }
+                            }
+                            driven.read(&[ClientKey::Sheathe]);
+                            let mut sheathes: Vec<u32> = Vec::new();
+                            for _ in 0..RECORDS {
+                                for play in driven.player().slayer.cage_plays() {
+                                    if play.fragment == SHEATHE_FRAGMENT
+                                        && let Some(sequence) = play.sequence
+                                        && !sheathes.contains(&sequence)
+                                    {
+                                        sheathes.push(sequence);
+                                    }
+                                }
+                                driven.read(&[]);
+                            }
+                            assert!(!sheathes.is_empty(), "{case}: the sheathe plays");
+                            for sequence in sheathes {
+                                let tags = slayer.sequence_tags(sequence);
+                                assert_eq!(
+                                    SHIELD_SHEATHE_TAGS.iter().all(|own| tags
+                                        .iter()
+                                        .any(|tag| tag.eq_ignore_ascii_case(own))),
+                                    shield,
+                                    "{case}: {sequence} {tags:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
             /// Live 2026-12-11 (VM, a player with a flail and shield in the first weapon slot and
             /// a life staff in the second; client trace `ownaction-body-20261211a`, 18:26:13 UTC,
             /// record 5319): from the drawn staff the first weapon key drew the flail, and the
@@ -7959,6 +8131,175 @@ mod tests {
                             );
                         }
                     }
+                }
+            }
+
+            /// Live 2026-12-12 (PC, sim-4, 03:29:55 to 03:30:54 UTC): the server put a drawn
+            /// flail with a shield away at the inventory's open message and drew it again at
+            /// the close message, while the `Inventory` action still played its exit; its
+            /// state activity unset the drawn hand's paper doll tags (`playeractions_inventory`
+            /// `Inventory`, `SourceTags` `ACTIVE_MAIN_HAND_WEAPON` and `ACTIVE_OFF_HAND_WEAPON`,
+            /// on exit `Keep`), and every block after it played the bare one-handed rows
+            /// (`4449`, `1048`, `5007`) where the client played the shield block. The
+            /// inventory's own `Sheathe` puts the weapon away and its `AutoUnsheathe` draws it
+            /// again after the exit (retail `9401_tutorialfood` 36.336 s), so the block after it
+            /// plays the shield rows, with keyboard and controller. Live 2026-12-12 (sim-3,
+            /// 02:48:58 to 02:49:06 UTC): after the sheathe key the blocks played the bare rows
+            /// too; the block draws a sheathed weapon and sets its hands' tags (`Block_UpperBody`
+            /// `Sheathe` and `SourceTags` `PaperdollSlot` on enter), so it plays the shield rows.
+            #[test]
+            fn a_block_after_the_inventory_or_a_sheathe_plays_the_shield_rows() {
+                use nw_content::player_slayer::PlayerSlayer;
+                /// Past the sword's draw.
+                const DRAWN_MS: u64 = 2_000;
+                /// How long the inventory screen stays open.
+                const OPEN_MS: u64 = 3_000;
+                /// Past the inventory's exit and the hand's return after the close.
+                const BACK_MS: u64 = 1_500;
+                /// The client's input while the inventory screen is open.
+                const LOADOUT_OPEN: &str = "Player_LoadoutOpen";
+                /// A client record's frame, ms.
+                const FRAME_MS: u64 = 33;
+                /// The block's upper-body fragments start so.
+                const BLOCK_FRAGMENT: &str = "Block_UpperBody";
+                /// The shield's stance tag, as the slayer table writes its sequences' tags.
+                const SLAYER_SHIELD_TAG: &str = "shield_oh";
+                /// Records the block key is held.
+                const BLOCK_RECORDS: usize = 20;
+                let slayer =
+                    PlayerSlayer::load(&nw_content::layout::repo_layout()).expect("player slayer");
+                let loadout = |driven: &mut Driven, looking: bool| {
+                    let message = ClientFacetMsg::LookingThroughLoadout {
+                        header: FacetHeader::of(nw_messages::facet::component::PLAYER, PLAYER),
+                        looking,
+                    };
+                    let at = NOW + driven.now_ms();
+                    driven
+                        .world
+                        .facet_message(&connection(PLAYER), message, at)
+                        .expect("the loadout message");
+                };
+                for (device, by_inventory) in [
+                    (InputDevice::Keys, true),
+                    (InputDevice::Pad, true),
+                    (InputDevice::Keys, false),
+                    (InputDevice::Pad, false),
+                ] {
+                    let case = format!("{device:?} inventory {by_inventory}");
+                    let mut driven = Driven::new(
+                        RETAIL,
+                        &[Armed::of(SWORD, &[]).with_shield(KITE_SHIELD_CLASS)],
+                    );
+                    driven.device = device;
+                    driven.frame_s = CLIENT_FRAME_S;
+                    let open_input = (0..)
+                        .zip(driven.world.combat.data.ability_inputs_on(|_| true))
+                        .find_map(|(number, input)| (input == LOADOUT_OPEN).then_some(number))
+                        .expect("the loadout input");
+                    driven.read(&[ClientKey::Weapon1]);
+                    driven.idle_until(driven.now_ms() + DRAWN_MS);
+                    assert!(driven.drawn(), "{case}: the sword is out");
+                    if by_inventory {
+                        loadout(&mut driven, true);
+                        let opened_ms = driven.now_ms();
+                        while driven.now_ms() < opened_ms + OPEN_MS {
+                            driven.raw_step(&[open_input], FRAME_MS);
+                        }
+                        assert!(!driven.drawn(), "{case}: the inventory put the sword away");
+                        loadout(&mut driven, false);
+                        driven.idle_until(driven.now_ms() + BACK_MS);
+                        assert!(driven.drawn(), "{case}: the sword is out again");
+                    } else {
+                        driven.read(&[ClientKey::Sheathe]);
+                        driven.idle_until(driven.now_ms() + BACK_MS);
+                        assert!(!driven.drawn(), "{case}: the sheathe put the sword away");
+                    }
+                    driven.hold(RIGHT_BUTTON);
+                    let mut blocks: Vec<u32> = Vec::new();
+                    for _ in 0..BLOCK_RECORDS {
+                        driven.read(&[]);
+                        blocks.extend(
+                            driven
+                                .player()
+                                .slayer
+                                .cage_plays()
+                                .iter()
+                                .filter(|play| play.fragment.starts_with(BLOCK_FRAGMENT))
+                                .filter_map(|play| play.sequence),
+                        );
+                    }
+                    assert!(!blocks.is_empty(), "{case}: the block plays");
+                    for sequence in blocks {
+                        assert!(
+                            slayer
+                                .sequence_tags(sequence)
+                                .iter()
+                                .any(|tag| tag.eq_ignore_ascii_case(SLAYER_SHIELD_TAG)),
+                            "{case}: the block plays the shield row: {sequence} with {:?}",
+                            driven.tags()
+                        );
+                    }
+                }
+            }
+
+            /// Live 2026-12-12 (PC, sim-3 02:30:17.725 UTC record 9360, sim-4 03:17:35.524 and
+            /// 03:22:20.194): a crouch press with the inventory open crouched our body alone;
+            /// the client's `ToggleCrouch` does not start with the loadout open
+            /// (`playeractions_postureinput.actionlist`: `Not IfIsLoadoutOpen`), and the player
+            /// ran on at the crouch pace, 2.5 m/s, for minutes. The body takes the posture the
+            /// lists set: a press with the inventory open keeps it standing, a press after it
+            /// crouches, with keyboard and controller.
+            #[test]
+            fn a_crouch_press_with_the_inventory_open_keeps_the_body_standing() {
+                use nw_sim_core::Posture;
+                /// The client's input while the inventory screen is open, and the crouch press
+                /// that each device's crouch key sets.
+                const LOADOUT_OPEN: &str = "Player_LoadoutOpen";
+                const CROUCH_PRESS: &str = "crouch_toggle_virtual";
+                /// A client record's frame, ms.
+                const FRAME_MS: u64 = 33;
+                /// Records the inventory stays open after the press, and past the change.
+                const SETTLE_RECORDS: usize = 30;
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
+                    driven.device = device;
+                    driven.frame_s = CLIENT_FRAME_S;
+                    let number = |driven: &Driven, name: &str| {
+                        (0..)
+                            .zip(driven.world.combat.data.ability_inputs_on(|_| true))
+                            .find_map(|(number, input)| (input == name).then_some(number))
+                            .unwrap_or_else(|| panic!("no input {name}"))
+                    };
+                    let (open, crouch) =
+                        (number(&driven, LOADOUT_OPEN), number(&driven, CROUCH_PRESS));
+                    let posture = |driven: &Driven| driven.player().tracked.posture();
+                    let message = |looking: bool| ClientFacetMsg::LookingThroughLoadout {
+                        header: FacetHeader::of(nw_messages::facet::component::PLAYER, PLAYER),
+                        looking,
+                    };
+                    let at = NOW + driven.now_ms();
+                    driven
+                        .world
+                        .facet_message(&connection(PLAYER), message(true), at)
+                        .expect("the open");
+                    driven.raw_step(&[open, crouch], FRAME_MS);
+                    for _ in 0..SETTLE_RECORDS {
+                        driven.raw_step(&[open], FRAME_MS);
+                    }
+                    assert_eq!(posture(&driven), Posture::Stand, "{device:?}: open");
+                    let at = NOW + driven.now_ms();
+                    driven
+                        .world
+                        .facet_message(&connection(PLAYER), message(false), at)
+                        .expect("the close");
+                    for _ in 0..SETTLE_RECORDS {
+                        driven.raw_step(&[], FRAME_MS);
+                    }
+                    driven.raw_step(&[crouch], FRAME_MS);
+                    for _ in 0..SETTLE_RECORDS {
+                        driven.raw_step(&[], FRAME_MS);
+                    }
+                    assert_eq!(posture(&driven), Posture::Crouch, "{device:?}: closed");
                 }
             }
 

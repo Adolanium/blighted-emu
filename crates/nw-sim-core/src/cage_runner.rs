@@ -288,10 +288,23 @@ const ATTACK_ACTION_TAG: &str = "AttackAction";
 /// The own tag of the `Offhand` scope (`<ScopeDefs><Offhand layer="8" Tags="Offhand"/>`): the
 /// scope adds it to its own entry lookup ([`CageRunner::sequence_tags`]).
 const OFF_HAND_SCOPE_TAG: &str = "Offhand";
-/// The off-hand stance tags (tag group `WeaponStance_OH`) for which `Player_Offhand.adb` holds
-/// `Offhand` entries (Observed, build 25810808: rows only for these four; none for
-/// `Unarmed_OH`).
-const OFF_HAND_ENTRY_TAGS: [&str; 4] = ["Shield_OH", "Torch_OH", "Melee_OH", "Ranged_OH"];
+/// The off-hand tags for which `Player_Offhand.adb` holds `Offhand` entries: the stance tags
+/// (tag group `WeaponStance_OH`; none for `Unarmed_OH`), and the tags of the off hand a sheathe
+/// puts away, which the sheathe sets as the stance becomes `Unarmed_OH` (Observed, build
+/// 25810808: the slayer table's `Sheathe_UpperBody_Offhand_..._From_Shield_OH`,
+/// `_From_Melee_OH` and `_From_Ranged_OH` rows, none for `From_Torch_OH`; live 2026-12-12
+/// 02:49:07.618 UTC, patched client trace: the sheathe of a sword with a shield played
+/// `3298` `Sheathe_UpperBody_Offhand_From_1H_Melee_Sword_From_Shield_OH`, ours the plain
+/// `2191`, which took the client's over and showed no sheathe).
+const OFF_HAND_ENTRY_TAGS: [&str; 7] = [
+    "Shield_OH",
+    "Torch_OH",
+    "Melee_OH",
+    "Ranged_OH",
+    "From_Shield_OH",
+    "From_Melee_OH",
+    "From_Ranged_OH",
+];
 /// The fragments whose sequences the client plays for an action's fragment, by the action's
 /// fragment. Observed: the jump actions (`playeractions_traversal.actionlist`) name `Jump` and
 /// `Jump_Diagonal`, and no game data file names `JumpV2` in place of them; yet the retail census
@@ -1375,7 +1388,7 @@ pub struct CageFrame<'a> {
     pub tags: Vec<String>,
     /// The weapon in the hand is out, as the server's gear has it (the hand changes the runner's
     /// own actions report, [`RunnerState::take_hand_change`], and the server's own rules: a stow
-    /// for gathering, the inventory or prone and its give-back, the attack that shows the weapon
+    /// for gathering, the attack that shows the weapon
     /// in the hand, the fishing cast; a character comes into the world with the weapon as it
     /// left it). The
     /// runner's sheathed hands take it at the first record and at each change (Observed, live

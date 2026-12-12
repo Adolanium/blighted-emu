@@ -14,6 +14,21 @@ impl Ground for FlatGround {
     }
 }
 
+/// A level with flat ground at one height everywhere that is road everywhere
+/// ([`Ground::road_share`] 1: the road boost's `IfOnRoad` holds).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FlatRoad(pub f32);
+
+impl Ground for FlatRoad {
+    fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+        Some(self.0)
+    }
+
+    fn road_share(&self, _: f32, _: f32) -> f32 {
+        1.0
+    }
+}
+
 /// A box on flat ground at 0 m: its west face stands at [`BlockAhead::FACE_X`], its top
 /// `height` m high runs `length` m east (on for good with `None`), and its west face is a wall.
 #[derive(Debug, Clone, Copy, PartialEq)]

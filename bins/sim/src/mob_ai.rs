@@ -60,20 +60,22 @@ use nw_content::container::ContainerError;
 use nw_content::layout::ContentLayout;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_content::status_effects::Control;
-use nw_sim_core::character::PLAYER_RADIUS_M;
+use nw_sim_core::character::{CapsuleShape, PLAYER_RADIUS_M};
 use nw_sim_core::steering::StrafeFacing;
 use nw_sim_core::walk_map::{MOB_BODY, OffMap, SizedGround};
 use nw_sim_core::way_search::{
     FLOOR_STEP_M, GOAL_REACH_M, PATH_GOAL_SLACK_M, PathAnswer, PathPlan, PathPool,
     WAYPOINT_REACHED_M, find_path, floor_line, height_after_move, stand_after_move,
 };
-use nw_sim_core::{Ground, Mover, Position, Seen, Steering, Threat, yaw_gap, yaw_toward};
+use nw_sim_core::{
+    CharacterBody, Ground, Mover, Position, Seen, Steering, Threat, yaw_gap, yaw_toward,
+};
 use nw_world::WorldFile;
 use nw_world::records::{AiBehaviour, AiProfile, PathMode, PatrolPath};
 use serde::Deserialize;
 
 use crate::mob_homing::{self, Body, HOMING_CLIP, HomingClip, HomingRun, PARAM_TRUE, RootRun};
-use crate::mobs::{DEFAULT_MOB_BODY, MobBody, MobReach, body_centre};
+use crate::mobs::{DEFAULT_MOB_BODY, DEFAULT_MOB_CAPSULE, MobBody, MobReach, body_centre};
 
 /// A mob that sees notices a player this near at any bearing: the perception profile's
 /// `m_radiusOfImmediateVicinity` (Inferred value, mobs note 2026-10-31: three beach sailors
@@ -2151,17 +2153,22 @@ impl MindState {
     ///
     /// The root moves the mob in the steps that no homing clip moves it, by the same floor rule
     /// (`floor_line` on its ground: no solid, no ledge, no place the walk map closes); a step the
-    /// floor stops ends the root motion, and a step stops where its body meets its target's
-    /// ([`short_of_target`]). Inferred from the retail knife attacks of the chaplain
+    /// floor stops ends the root motion, and a step stops where its body meets its target's or a
+    /// near player's ([`Self::clear_of`]). Inferred from the retail knife attacks of the chaplain
     /// (`Playthrough_Part_01`, `Attack_Close_1H_Knife_01`): in 3 of its 5 starts the body went
     /// 1.06 to 2.08 m in its homing clip's move (from 0.15 s, over 0.33 to 0.5 s), then drifted
     /// 0.5 to 0.8 m more at the slow pace of its root up to 0.8 to 1.3 s; a homing move that also
     /// took the root's step would overshoot the clip's `MoveToDistance`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the mob, its target, the players near it and the step"
+    )]
     fn home_in(
         &mut self,
         ai: &MobAi,
         at: &mut Position,
         target: Option<Position>,
+        players: &[Seen],
         ground: &dyn Ground,
         now_ms: u64,
         rooted: bool,
@@ -2190,9 +2197,7 @@ impl MindState {
                 y: body.position.y + north,
                 z: body.position.z,
             };
-            let goal = target.map_or(step, |target| {
-                self.short_of(body.position, step, target, body.yaw)
-            });
+            let goal = self.clear_of(body.position, step, target, players, body.yaw);
             let moves = goal.horizontal_distance(body.position) > ROOT_STEP_EPSILON_M;
             if !rooted && !homed && moves {
                 match floor(body.position, goal) {
@@ -2233,6 +2238,43 @@ impl MindState {
             body_centre(target, yaw, middle_to_place),
             self.body.radius_m * scale + PLAYER_RADIUS_M,
         )
+    }
+
+    /// The end of its step from `from` to `to`, facing `yaw` after it, with its target at
+    /// `target` and the players `players` near it: its body stops where it meets its target's
+    /// ([`Self::short_of`]) and where it meets the body of each player whose capsule its own
+    /// reaches in height. Observed: the creature filter `AICharacterCollider` collides with
+    /// `Character`, the player's filter (`sharedassets/physics/default.collisionfilters`); in
+    /// 29,150 retail samples of the damned swordsman standing still the own player stood p1
+    /// 0.34 m beyond its body and inside it 0.3% of the time (findings 2026-12-11, mob
+    /// recheck). Live 2026-12-12 02:46:37 and 02:46:47 our swordsmen strafed to 0.75 and 0.30 m
+    /// of the player's middle, and 397 of the 477 pull-backs of 0.3 m or more of that fight put
+    /// the player nearer the swordsman than its client had it: the client kept its player out
+    /// of the body that the server had walked into it.
+    fn clear_of(
+        &self,
+        from: Position,
+        to: Position,
+        target: Option<Position>,
+        players: &[Seen],
+        yaw: f32,
+    ) -> Position {
+        let own = CharacterBody {
+            x: from.x,
+            y: from.y,
+            feet_m: from.z,
+            radius_m: self.body.radius_m * self.scale,
+            height_m: DEFAULT_MOB_CAPSULE.height_m,
+        };
+        let player_height_m = CapsuleShape::Default.height_m();
+        let reached = players
+            .iter()
+            .map(|player| player.position)
+            .filter(|place| own.spans(place.z, place.z + player_height_m));
+        target
+            .into_iter()
+            .chain(reached)
+            .fold(to, |end, body| self.short_of(from, end, body, yaw))
     }
 
     fn motion_goal(&self) -> Option<Position> {
@@ -2979,23 +3021,24 @@ impl MindState {
                 },
             },
         };
-        // A move to a place or to the target stops at the target's body: a run to the target
+        // A move stops at its target's body and at the players' bodies: a run to the target
         // arrives there.
-        let outcome = match (motion.kind, target) {
-            (MotionKind::To(_) | MotionKind::Follow { .. }, Some(target)) => {
-                let stop = self.short_of(*at, mover.position, target.position, mover.yaw);
-                if stop == mover.position {
-                    outcome
-                } else {
-                    mover.position = stop;
-                    mover.speed_mps = 0.0;
-                    match motion.kind {
-                        MotionKind::Follow { .. } => Some(MotionOutcome::Arrived),
-                        _ => outcome,
-                    }
-                }
+        let stop = self.clear_of(
+            *at,
+            mover.position,
+            target.map(|target| target.position),
+            around.seen,
+            mover.yaw,
+        );
+        let outcome = if stop == mover.position {
+            outcome
+        } else {
+            mover.position = stop;
+            mover.speed_mps = 0.0;
+            match motion.kind {
+                MotionKind::Follow { .. } => Some(MotionOutcome::Arrived),
+                _ => outcome,
             }
-            _ => outcome,
         };
         let goal = match motion.kind {
             MotionKind::To(goal) => Some(goal),
@@ -4151,7 +4194,7 @@ impl TreeMind {
             self.state
                 .move_and_turn(ai, &mut self.brain, at, perceived.target, around, dt_s);
             self.state
-                .home_in(ai, at, target_at, around.ground, now_ms, false);
+                .home_in(ai, at, target_at, around.seen, around.ground, now_ms, false);
             // A run that got to its target strikes now: the tree's next action starts in this
             // step and takes the windows of the run away.
             self.state
@@ -4159,7 +4202,7 @@ impl TreeMind {
         } else {
             self.state.speed_mps = 0.0;
             self.state
-                .home_in(ai, at, target_at, around.ground, now_ms, true);
+                .home_in(ai, at, target_at, around.seen, around.ground, now_ms, true);
         }
         let others = Others {
             entity: around.entity,
@@ -6069,7 +6112,8 @@ mod tests {
         mind.state.root = Some(RootRun::new(forward_root(), multiplier, 0));
         let mut at = from;
         for now in (0..=END_MS).step_by(TICK_MS as usize) {
-            mind.state.home_in(&ai, &mut at, target, ground, now, false);
+            mind.state
+                .home_in(&ai, &mut at, target, &[], ground, now, false);
         }
         at
     }
@@ -6125,9 +6169,9 @@ mod tests {
         let mut at = START;
         let ground = FlatGround(GROUND_Z);
         mind.state
-            .home_in(&ai, &mut at, Some(target), &ground, 0, false);
+            .home_in(&ai, &mut at, Some(target), &[], &ground, 0, false);
         mind.state
-            .home_in(&ai, &mut at, Some(target), &ground, ONE_STEP_MS, false);
+            .home_in(&ai, &mut at, Some(target), &[], &ground, ONE_STEP_MS, false);
         assert!(at.y < target.y, "in front of it: {at:?}");
         assert!(
             (at.horizontal_distance(target) - TEST_STOP_M).abs() < 1e-3,
@@ -6166,6 +6210,47 @@ mod tests {
             (middle.horizontal_distance(target) - (RADIUS_M * SCALE + PLAYER_RADIUS_M)).abs()
                 < 1e-3,
             "{stop:?}"
+        );
+    }
+
+    /// A step that is not toward its target stops at another player's body too, and passes a
+    /// player whose capsule its own does not reach in height (live 2026-12-12: swordsmen strafed
+    /// into the player's body).
+    #[test]
+    fn a_step_stops_at_a_near_player_s_body_at_its_height() {
+        const PLAYER_ENTITY: u64 = 7;
+        const ABOVE_M: f32 = 5.0;
+        let ai = test_ai(&[]);
+        let mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let player = Position {
+            y: START.y + 3.0,
+            ..START
+        };
+        let through = Position {
+            y: START.y + 5.0,
+            ..START
+        };
+        let near = |position| {
+            [Seen {
+                entity: PLAYER_ENTITY,
+                position,
+            }]
+        };
+        let stop = mind
+            .state
+            .clear_of(START, through, None, &near(player), 0.0);
+        assert!(
+            (stop.horizontal_distance(player) - TEST_STOP_M).abs() < 1e-3,
+            "{stop:?}"
+        );
+        let above = Position {
+            z: START.z + ABOVE_M,
+            ..player
+        };
+        assert_eq!(
+            mind.state.clear_of(START, through, None, &near(above), 0.0),
+            through,
+            "a player above its head"
         );
     }
 

@@ -10,6 +10,8 @@
 //! each context.
 
 use std::collections::BTreeMap;
+use std::path::Path;
+use std::str::FromStr;
 
 use crate::decode::{Decoder, RawRecordOutput};
 use crate::index::StreamFailure;
@@ -22,6 +24,37 @@ pub struct ConnectionId {
     pub context: u64,
     /// The connection number in that context, from 0.
     pub number: u32,
+}
+
+/// Between the context and the number of a connection in text: `context:number`.
+pub const CONNECTION_SEPARATOR: char = ':';
+/// Path parts of capture folders that do not hold retail bytes: the captures of other servers,
+/// and the traces of the patched client.
+pub const NOT_RETAIL_PARTS: [&str; 2] = ["Not Retail Captures", "client-trace"];
+
+/// Whether `path` may hold retail bytes: it lies in no folder of [`NOT_RETAIL_PARTS`].
+pub fn is_retail_capture_path(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    !NOT_RETAIL_PARTS.iter().any(|part| text.contains(part))
+}
+
+impl FromStr for ConnectionId {
+    type Err = String;
+
+    /// `context:number`.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let (context, number) = text
+            .split_once(CONNECTION_SEPARATOR)
+            .ok_or_else(|| format!("{text}: expected context{CONNECTION_SEPARATOR}number"))?;
+        Ok(Self {
+            context: context
+                .parse()
+                .map_err(|error| format!("{context}: {error}"))?,
+            number: number
+                .parse()
+                .map_err(|error| format!("{number}: {error}"))?,
+        })
+    }
 }
 
 /// Where one connection lies in its ledger.
@@ -156,6 +189,24 @@ pub fn connection_messages(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_connection_parses_from_its_text_and_retail_paths_are_told() {
+        assert_eq!(
+            "7:1".parse::<super::ConnectionId>(),
+            Ok(super::ConnectionId {
+                context: 7,
+                number: 1
+            })
+        );
+        assert!("7".parse::<super::ConnectionId>().is_err());
+        assert!(super::is_retail_capture_path(std::path::Path::new(
+            "captures/own/x/ledger.bin"
+        )));
+        assert!(!super::is_retail_capture_path(std::path::Path::new(
+            "captures/Not Retail Captures/x/ledger.bin"
+        )));
+    }
+
     use nw_reflect::{PING_MSG_TYPE_INDEX, decode_client_message, encode_client_message};
 
     use super::*;

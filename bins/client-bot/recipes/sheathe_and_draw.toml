@@ -1,0 +1,4 @@
+name = "sheathe_and_draw"
+action = "sheathe_and_draw"
+status = "unknown"
+unknown = "a scan of the retail captures with the client-bot key reader found Sheathe in 10 frames, only in captures whose names cannot go in a recipe, and none between still frames in the others"

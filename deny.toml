@@ -47,7 +47,7 @@ exceptions = [
     { crate = "rep-gateway", allow = ["AGPL-3.0-or-later"] },
     { crate = "sim", allow = ["AGPL-3.0-or-later"] },
     { crate = "world-director", allow = ["AGPL-3.0-or-later"] },
-    { crate = "client-bot", allow = ["AGPL-3.0-or-later"] },
+    { crate = "old-client-bot", allow = ["AGPL-3.0-or-later"] },
     { crate = "social", allow = ["AGPL-3.0-or-later"] },
     { crate = "status-reporter", allow = ["AGPL-3.0-or-later"] },
     { crate = "voice-server", allow = ["AGPL-3.0-or-later"] },

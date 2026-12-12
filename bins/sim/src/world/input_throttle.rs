@@ -11,9 +11,16 @@
 //! `javelin-server.alc-request-input-throttle-server-override-delay-ms` is a server one with no
 //! client reader, and no retail data holds its value.
 //!
-//! Our own rule (Inferred from the spans and the gaps): a tick that runs late opens a 5 s window
-//! with the bit set for every player of the sim; at the window's end the bit clears when no tick
-//! ran late in it, else the window runs 5 s more.
+//! Observed (2026-12-12, town and new-character captures, every player's state read): retail
+//! sets the bit for each player alone; the other players' bits change at other times (24 seen
+//! players, none changed within 1.5 s of an own change). Each 998 comes 1 to 129 ms after the
+//! change it answers (47 of 47), never before, so it is not the trigger. Once the bit came while
+//! the client sent no input for 2.5 s. The per-player trigger is Unknown.
+//!
+//! Our own rule (Inferred from the spans and the gaps, for load): a tick that runs late opens a
+//! 5 s window with the bit set for every player of the sim; at the window's end the bit clears
+//! when no tick ran late in it, else the window runs 5 s more. Unlike retail it throttles every
+//! player of the sim together.
 
 use nw_messages::{DATA_BITS_ACTIVE, DATA_BITS_THROTTLED};
 

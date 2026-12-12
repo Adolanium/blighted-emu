@@ -151,9 +151,6 @@ const DEPLETED_GROUP: &str = "Depleted";
 const HEALTHY_GROUP: &str = "Healthy";
 /// The id of an entity reference that names no entity.
 const NO_ENTITY: u64 = 0xffff_ffff;
-/// The field of a `VariationDataComponent` that names its variation table (field name Unknown;
-/// `Gatherable_Trees`, `Gatherable_Bushes`).
-pub(crate) const VARIATION_TABLE_FIELD: u32 = 0x095a_1d04;
 /// The datasheet type of the variation tables.
 const VARIATION_DATA_TYPE: &str = "VariationData";
 /// The variation tables' column of the variant id (a capital's `variantName`).
@@ -203,10 +200,8 @@ pub(crate) mod types {
     /// `FUN_141581680`): its query shapes (`m_shape`).
     pub const DETECTION_VOLUME: [u8; 16] =
         *b"\x41\xbc\x3b\xb3\xef\x30\x41\xe4\xb7\x51\x12\xc4\xea\xb9\x7c\x0e";
-    /// `Javelin::VariationDataComponent` (`{4A2D9C0A-B147-4186-A9E0-5805B610D3CC}` in the
-    /// client's reflection, `FUN_1442dbfb0`).
-    pub const VARIATION_DATA: [u8; 16] =
-        *b"\x4a\x2d\x9c\x0a\xb1\x47\x41\x86\xa9\xe0\x58\x05\xb6\x10\xd3\xcc";
+    /// `Javelin::VariationDataComponent` ([`nw_world::level_script::VARIATION_DATA_TYPE`]).
+    pub const VARIATION_DATA: [u8; 16] = nw_world::level_script::VARIATION_DATA_TYPE;
     /// The engine's static physics component (`95d89791-6397-41bc-aac5-95282c8ad9d4`:
     /// `EnabledInitially`, `CollisionFilter`).
     pub const STATIC_PHYSICS: [u8; 16] =
@@ -1171,7 +1166,7 @@ fn variation_of(component: &Element, names: &Names) -> Variation {
         })
         .collect();
     Variation {
-        table: text(component.child(VARIATION_TABLE_FIELD)),
+        table: text(component.child(nw_world::level_script::VARIATION_TABLE_NAME)),
         bindings,
     }
 }

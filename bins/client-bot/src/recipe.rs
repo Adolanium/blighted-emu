@@ -1,0 +1,784 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Action recipes (plan step 3): the exact message stream of one player action, as data with its
+//! proof. A recipe is a TOML file of `recipes/`: the frames of the client's input (1589) run by
+//! run, each run's keys, stick, activity and interaction, the other client messages at the frame
+//! they went out, and what the client waits for from the server. Its proof names the retail
+//! capture and the stretch of one connection it was read from, and the client functions that
+//! give the fields their meaning.
+//!
+//! A recipe is `built` or `unknown`. An unknown recipe names what was searched and what is
+//! missing; the bot never plays it. [`draft`] writes the runs of a retail stretch, so a built
+//! recipe is the retail stream itself; the gate ([`check`]) reads the stretch again and holds the
+//! recipe's frames and sends against it.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use nw_capture::{ConnectionId, connection_messages, is_retail_capture_path};
+use nw_messages::{
+    BodyCodec, ClientActivity, ClientControls, ClientInputMsg, ClientKey, InputDevice, InputHead,
+    InputRecord, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::scan::{
+    ALL_KEYS, ClientSend, FRAME_MS, FrameRead, client_sends, frames, inputs_of, is_answer_type,
+    read_frames,
+};
+
+/// The file extension of a recipe.
+pub const RECIPE_EXTENSION: &str = "toml";
+/// The recipes of the bot, from the crate's directory.
+pub const RECIPES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/recipes");
+
+/// Whether a recipe is played.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecipeStatus {
+    /// Read from a retail stretch and checked against it: the bot plays it.
+    Built,
+    /// A part is Unknown: the bot never plays it.
+    Unknown,
+}
+
+/// What a recipe's proof names. An unknown recipe with no retail stretch leaves the stretch
+/// empty and says in `note` which captures were searched.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Proof {
+    /// The retail ledger, a path under the captures folder.
+    pub ledger: String,
+    /// The connection, `context:number`.
+    pub connection: String,
+    /// The first Unix ms of the stretch.
+    pub from_ms: u64,
+    /// The last Unix ms of the stretch.
+    pub to_ms: u64,
+    /// The client functions of the fields, each with Observed, Inferred or Unknown.
+    #[serde(default)]
+    pub functions: Vec<String>,
+    /// How the stretch was found (the capture's step note, the keys read).
+    #[serde(default)]
+    pub note: String,
+}
+
+impl Proof {
+    /// The connection of the proof.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecipeError::Connection`] when the text does not read.
+    pub fn connection_id(&self) -> Result<ConnectionId, RecipeError> {
+        self.connection
+            .parse()
+            .map_err(|reason| RecipeError::Connection {
+                text: self.connection.clone(),
+                reason,
+            })
+    }
+}
+
+/// What the client waits for from the server before the next step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitFor {
+    /// The own player is dead (its own state's health is 0).
+    Dead,
+    /// The own player is alive again.
+    Alive,
+    /// The own player stands on another level (a level info change, 1635).
+    LevelChange,
+    /// The own player's place moved by more than a walk (a teleport).
+    Teleport,
+    /// The server answered the interaction the frames named.
+    InteractionAnswer,
+}
+
+/// One step of a recipe.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Step {
+    /// A run of frames that hold the same controls.
+    Frames {
+        /// How many frames.
+        frames: u32,
+        /// The keys down, by name ([`key_named`]).
+        #[serde(default)]
+        keys: Vec<String>,
+        /// The left stick (right, forward), none at rest.
+        #[serde(default)]
+        stick: Option<[f32; 2]>,
+        /// The activity: `idle`, `interaction`, `gathering` or `crafting`.
+        #[serde(default = "idle_name")]
+        activity: String,
+        /// Whether the input names an interaction (mask bit 8).
+        #[serde(default)]
+        interaction: bool,
+        /// Inputs written as the retail frames held them besides the keys (numbers of the
+        /// client's input list; the proof's note names them).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        recorded: Vec<u32>,
+        /// Whether the bot may hold the run longer or shorter than the retail one (a held key or
+        /// a still stretch: each frame of it is the same).
+        #[serde(default)]
+        stretch: bool,
+    },
+    /// A client message other than the input, sent after the frame `after_frame` of the recipe
+    /// (counted from 0). The bot sends the retail body of the proof's record, with its own
+    /// entity and target (`nw_rep_client::rewrite`).
+    Send {
+        /// The message type.
+        type_index: u64,
+        /// The ledger record of the retail message.
+        record: u32,
+        /// The frame it follows.
+        after_frame: u32,
+    },
+    /// The client waits for the server.
+    Wait {
+        /// What it waits for.
+        until: WaitFor,
+        /// The longest wait, ms; after it the recipe failed.
+        max_ms: u64,
+    },
+}
+
+fn idle_name() -> String {
+    activity_name(ClientActivity::Idle).to_owned()
+}
+
+/// One recipe file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Recipe {
+    /// The short name (the file name without its extension).
+    pub name: String,
+    /// The player action.
+    pub action: String,
+    /// Whether the bot plays it.
+    pub status: RecipeStatus,
+    /// For an unknown recipe: what was searched and what is missing.
+    #[serde(default)]
+    pub unknown: Option<String>,
+    /// The device of its frames.
+    #[serde(default)]
+    pub pad: bool,
+    /// The retail stretch and the client functions.
+    #[serde(default)]
+    pub proof: Proof,
+    /// The steps.
+    #[serde(default)]
+    pub steps: Vec<Step>,
+}
+
+/// A recipe that does not read or does not hold.
+#[derive(Debug, Error)]
+pub enum RecipeError {
+    /// The file does not read.
+    #[error("{path}: {reason}")]
+    File {
+        /// The file.
+        path: PathBuf,
+        /// Why.
+        reason: String,
+    },
+    /// The connection text does not read.
+    #[error("connection {text}: {reason}")]
+    Connection {
+        /// The text.
+        text: String,
+        /// Why.
+        reason: String,
+    },
+    /// A key name is not one of the client's keys.
+    #[error("recipe {recipe}: no key is named {key}")]
+    Key {
+        /// The recipe.
+        recipe: String,
+        /// The name.
+        key: String,
+    },
+    /// An activity name is not one of the client's activities.
+    #[error("recipe {recipe}: no activity is named {activity}")]
+    Activity {
+        /// The recipe.
+        recipe: String,
+        /// The name.
+        activity: String,
+    },
+    /// A built recipe that breaks a rule of the format.
+    #[error("recipe {recipe}: {reason}")]
+    Shape {
+        /// The recipe.
+        recipe: String,
+        /// Why.
+        reason: String,
+    },
+}
+
+/// The key named `name` (its `ClientKey` name).
+pub fn key_named(name: &str) -> Option<ClientKey> {
+    ALL_KEYS.into_iter().find(|key| format!("{key:?}") == name)
+}
+
+/// The name of `key`.
+pub fn key_name(key: ClientKey) -> String {
+    format!("{key:?}")
+}
+
+/// The name of `activity`.
+pub const fn activity_name(activity: ClientActivity) -> &'static str {
+    match activity {
+        ClientActivity::Idle => "idle",
+        ClientActivity::Interaction => "interaction",
+        ClientActivity::Gathering => "gathering",
+        ClientActivity::Crafting => "crafting",
+    }
+}
+
+/// The activity named `name`.
+pub fn activity_named(name: &str) -> Option<ClientActivity> {
+    [
+        ClientActivity::Idle,
+        ClientActivity::Interaction,
+        ClientActivity::Gathering,
+        ClientActivity::Crafting,
+    ]
+    .into_iter()
+    .find(|activity| activity_name(*activity) == name)
+}
+
+/// One frame of a recipe: its controls and its interaction flag.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecipeFrame {
+    /// The controls.
+    pub controls: ClientControls,
+    /// Whether the input names an interaction.
+    pub interaction: bool,
+}
+
+impl Recipe {
+    /// Reads the recipe file `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecipeError`] when the file does not read, or [`Self::validate`] fails.
+    pub fn read(path: &Path) -> Result<Self, RecipeError> {
+        let text = std::fs::read_to_string(path).map_err(|error| RecipeError::File {
+            path: path.to_path_buf(),
+            reason: error.to_string(),
+        })?;
+        let recipe: Self = toml::from_str(&text).map_err(|error| RecipeError::File {
+            path: path.to_path_buf(),
+            reason: error.to_string(),
+        })?;
+        recipe.validate()?;
+        Ok(recipe)
+    }
+
+    /// The recipe as TOML text.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecipeError::Shape`] when it does not write.
+    pub fn to_toml(&self) -> Result<String, RecipeError> {
+        toml::to_string(self).map_err(|error| self.shape(error.to_string()))
+    }
+
+    fn shape(&self, reason: String) -> RecipeError {
+        RecipeError::Shape {
+            recipe: self.name.clone(),
+            reason,
+        }
+    }
+
+    /// The device of the recipe's frames.
+    pub const fn device(&self) -> InputDevice {
+        if self.pad {
+            InputDevice::Pad
+        } else {
+            InputDevice::Keys
+        }
+    }
+
+    /// Checks the format: a built recipe has steps, names known keys and activities, its proof
+    /// is a retail capture and its connection reads, and its sends follow a frame it has; an
+    /// unknown recipe says why.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`RecipeError`] found.
+    pub fn validate(&self) -> Result<(), RecipeError> {
+        let has_stretch = !self.proof.ledger.is_empty();
+        if self.status == RecipeStatus::Built && !has_stretch {
+            return Err(self.shape("a built recipe names its retail stretch".to_owned()));
+        }
+        if has_stretch {
+            self.proof.connection_id()?;
+            if !is_retail_capture_path(Path::new(&self.proof.ledger)) {
+                return Err(self.shape(format!("{} is not a retail capture", self.proof.ledger)));
+            }
+        }
+        match self.status {
+            RecipeStatus::Unknown => {
+                if self.unknown.as_deref().is_none_or(str::is_empty) {
+                    return Err(self.shape("an unknown recipe says what is missing".to_owned()));
+                }
+                Ok(())
+            }
+            RecipeStatus::Built => {
+                let frames = self.frames()?;
+                if frames.is_empty() {
+                    return Err(self.shape("a built recipe has frames".to_owned()));
+                }
+                let last = u32::try_from(frames.len() - 1).unwrap_or(u32::MAX);
+                for step in &self.steps {
+                    if let Step::Send { after_frame, .. } = step
+                        && *after_frame > last
+                    {
+                        return Err(self.shape(format!("a send after frame {after_frame}")));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The recipe's frames, one per client frame, at the retail lengths.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecipeError`] for an unknown key or activity name.
+    pub fn frames(&self) -> Result<Vec<RecipeFrame>, RecipeError> {
+        let device = self.device();
+        let mut frames = Vec::new();
+        for step in &self.steps {
+            let Step::Frames {
+                frames: count,
+                keys,
+                stick,
+                activity,
+                interaction,
+                recorded,
+                ..
+            } = step
+            else {
+                continue;
+            };
+            let keys = keys
+                .iter()
+                .map(|name| {
+                    key_named(name).ok_or_else(|| RecipeError::Key {
+                        recipe: self.name.clone(),
+                        key: name.clone(),
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let activity = activity_named(activity).ok_or_else(|| RecipeError::Activity {
+                recipe: self.name.clone(),
+                activity: activity.clone(),
+            })?;
+            let mut controls = ClientControls::new(device)
+                .with_keys(&keys)
+                .with_activity(activity)
+                .with_recorded(recorded);
+            controls.stick = *stick;
+            for _ in 0..*count {
+                frames.push(RecipeFrame {
+                    controls: controls.clone(),
+                    interaction: *interaction,
+                });
+            }
+        }
+        Ok(frames)
+    }
+
+    /// The sends of the recipe: each type, retail record and the frame it follows.
+    pub fn sends(&self) -> Vec<(u64, u32, u32)> {
+        self.steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Send {
+                    type_index,
+                    record,
+                    after_frame,
+                } => Some((*type_index, *record, *after_frame)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// The recipes of `dir`, by file name.
+///
+/// # Errors
+///
+/// Returns the first [`RecipeError`] of a file that does not read or hold.
+pub fn read_recipes(dir: &Path) -> Result<Vec<Recipe>, RecipeError> {
+    let entries = std::fs::read_dir(dir).map_err(|error| RecipeError::File {
+        path: dir.to_path_buf(),
+        reason: error.to_string(),
+    })?;
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == RECIPE_EXTENSION))
+        .collect();
+    paths.sort();
+    paths.iter().map(|path| Recipe::read(path)).collect()
+}
+
+/// The steps of a retail stretch: its frame reads run by run (a new run where the keys, the
+/// stick, the activity or the interaction flag change) and each other client message of
+/// `sends` after the last frame at or before its time. No run is marked `stretch`: the author
+/// marks the runs a bot may hold longer.
+pub fn draft(reads: &[FrameRead], sends: &[ClientSend]) -> Vec<Step> {
+    let mut steps: Vec<Step> = Vec::new();
+    let mut send_at = sends.iter().peekable();
+    for (index, read) in reads.iter().enumerate() {
+        let keys: Vec<String> = read
+            .controls
+            .keys
+            .iter()
+            .map(|key| key_name(*key))
+            .collect();
+        let activity = activity_name(read.controls.activity).to_owned();
+        let same_run = matches!(steps.last(), Some(Step::Frames {
+            keys: run_keys, stick, activity: run_activity, interaction, recorded, ..
+        }) if *run_keys == keys
+            && *stick == read.controls.stick
+            && *run_activity == activity
+            && *interaction == read.frame.interaction
+            && *recorded == read.extra);
+        if same_run {
+            if let Some(Step::Frames { frames, .. }) = steps.last_mut() {
+                *frames += 1;
+            }
+        } else {
+            steps.push(Step::Frames {
+                frames: 1,
+                keys,
+                stick: read.controls.stick,
+                activity,
+                interaction: read.frame.interaction,
+                recorded: read.extra.clone(),
+                stretch: false,
+            });
+        }
+        let next_time = reads
+            .get(index + 1)
+            .map_or(u64::MAX, |next| next.frame.time_ms);
+        while let Some(send) = send_at.next_if(|send| send.time_ms < next_time) {
+            steps.push(Step::Send {
+                type_index: send.type_index,
+                record: send.record,
+                after_frame: u32::try_from(index).unwrap_or(u32::MAX),
+            });
+        }
+    }
+    steps
+}
+
+/// The client side of a retail stretch: the frame reads and the other client messages from
+/// `from_ms` to `to_ms` of connection `id` of the ledger `bytes`.
+///
+/// # Errors
+///
+/// Returns the reason when the ledger does not read.
+pub fn retail_stretch(
+    bytes: &[u8],
+    id: ConnectionId,
+    from_ms: u64,
+    to_ms: u64,
+) -> Result<(Vec<FrameRead>, Vec<ClientSend>), String> {
+    let messages = connection_messages(bytes, id).map_err(|error| error.to_string())?;
+    let sends = client_sends(&messages.messages);
+    let within = |time_ms: u64| (from_ms..=to_ms).contains(&time_ms);
+    let reads = read_frames(&frames(&sends))
+        .into_iter()
+        .filter(|read| within(read.frame.time_ms))
+        .collect();
+    let others = sends
+        .into_iter()
+        .filter(|send| {
+            send.type_index != RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX
+                && !is_answer_type(send.type_index)
+                && within(send.time_ms)
+        })
+        .collect();
+    Ok((reads, others))
+}
+
+/// The gate of `recipe` against its proof's stretch, read from the captures folder `captures`
+/// ([`check`]).
+///
+/// # Errors
+///
+/// Returns the reason when the proof's ledger or connection does not read.
+pub fn check_against_capture(recipe: &Recipe, captures: &Path) -> Result<Vec<Mismatch>, String> {
+    let path = captures.join(&recipe.proof.ledger);
+    let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let id = recipe
+        .proof
+        .connection_id()
+        .map_err(|error| error.to_string())?;
+    let (reads, sends) = retail_stretch(&bytes, id, recipe.proof.from_ms, recipe.proof.to_ms)?;
+    Ok(check(recipe, &reads, &sends))
+}
+
+/// The head of the first input of `recipe`'s retail stretch, read from the captures folder
+/// `captures`: the bot's inputs carry it as recorded (its meaning is Unknown).
+///
+/// # Errors
+///
+/// Returns the reason when the proof's ledger does not read or its stretch holds no input.
+pub fn retail_head(recipe: &Recipe, captures: &Path) -> Result<InputHead, String> {
+    let path = captures.join(&recipe.proof.ledger);
+    let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let id = recipe
+        .proof
+        .connection_id()
+        .map_err(|error| error.to_string())?;
+    let messages = connection_messages(&bytes, id).map_err(|error| error.to_string())?;
+    let within = recipe.proof.from_ms..=recipe.proof.to_ms;
+    client_sends(&messages.messages)
+        .into_iter()
+        .filter(|send| {
+            send.type_index == RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX
+                && within.contains(&send.time_ms)
+        })
+        .find_map(|send| ClientInputMsg::decode(&send.body).ok())
+        .map(|input| input.head)
+        .ok_or_else(|| format!("recipe {}: no input in its retail stretch", recipe.name))
+}
+
+/// One way a recipe differs from its retail stretch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mismatch {
+    /// The frame (from 0), `None` for the whole recipe.
+    pub frame: Option<usize>,
+    /// What differs.
+    pub what: String,
+}
+
+/// The gate of one built recipe against the reads of its retail stretch and the other client
+/// messages there: the same number of frames; in each frame the same keys, stick, activity and
+/// interaction flag; the input record the bot writes for the frame holds exactly the retail
+/// frame's inputs; the same sends in the same order, each after the same frame within one
+/// client frame of the retail gap.
+pub fn check(recipe: &Recipe, reads: &[FrameRead], sends: &[ClientSend]) -> Vec<Mismatch> {
+    let mut mismatches = Vec::new();
+    let whole = |what: String| Mismatch { frame: None, what };
+    let frames = match recipe.frames() {
+        Ok(frames) => frames,
+        Err(error) => return vec![whole(error.to_string())],
+    };
+    if frames.len() != reads.len() {
+        mismatches.push(whole(format!(
+            "{} frames, retail {}",
+            frames.len(),
+            reads.len()
+        )));
+    }
+    let mut before = frames.first().map(|frame| {
+        ClientControls::new(frame.controls.device).with_activity(frame.controls.activity)
+    });
+    for (index, (frame, read)) in frames.iter().zip(reads).enumerate() {
+        let mut differs = |what: String| {
+            mismatches.push(Mismatch {
+                frame: Some(index),
+                what,
+            });
+        };
+        let mut ours = frame.controls.keys.clone();
+        let mut retail = read.controls.keys.clone();
+        ours.sort_by_key(|key| key_name(*key));
+        retail.sort_by_key(|key| key_name(*key));
+        if ours != retail {
+            differs(format!("keys {ours:?}, retail {retail:?}"));
+        }
+        if frame.controls.stick != read.controls.stick {
+            differs(format!(
+                "stick {:?}, retail {:?}",
+                frame.controls.stick, read.controls.stick
+            ));
+        }
+        if frame.controls.activity != read.controls.activity {
+            differs(format!(
+                "activity {:?}, retail {:?}",
+                frame.controls.activity, read.controls.activity
+            ));
+        }
+        if frame.interaction != read.frame.interaction {
+            differs(format!(
+                "interaction {}, retail {}",
+                frame.interaction, read.frame.interaction
+            ));
+        }
+        let previous = before.replace(frame.controls.clone()).unwrap_or_default();
+        let written = inputs_of(&InputRecord::of_controls(
+            read.frame.counter,
+            &frame.controls,
+            &previous,
+        ));
+        if written != read.frame.inputs {
+            differs(format!(
+                "inputs {}, retail {}",
+                number_list(&written),
+                number_list(&read.frame.inputs)
+            ));
+        }
+    }
+    let ours = recipe.sends();
+    let ours_types: Vec<u64> = ours.iter().map(|send| send.0).collect();
+    let retail_types: Vec<u64> = sends.iter().map(|send| send.type_index).collect();
+    if ours_types != retail_types {
+        mismatches.push(whole(format!(
+            "sends {ours_types:?}, retail {retail_types:?}"
+        )));
+    } else if let Some(start_ms) = reads.first().map(|read| read.frame.time_ms) {
+        for ((_, _, after_frame), send) in ours.iter().zip(sends) {
+            let ours_ms = u64::from(*after_frame) * FRAME_MS;
+            let retail_ms = send.time_ms.saturating_sub(start_ms);
+            if ours_ms.abs_diff(retail_ms) > FRAME_MS + frame_drift_ms(reads, *after_frame) {
+                mismatches.push(whole(format!(
+                    "send {} at {ours_ms} ms, retail {retail_ms} ms",
+                    send.type_index
+                )));
+            }
+        }
+    }
+    mismatches
+}
+
+/// How far the retail frames up to `frame` ran from the client's frame time, ms: the retail
+/// client's frames are not evenly spaced in time (the input step runs on its frame clock), so a
+/// send's gap is held against the retail time of the frame it follows.
+fn frame_drift_ms(reads: &[FrameRead], frame: u32) -> u64 {
+    let Some(start) = reads.first() else {
+        return 0;
+    };
+    let index = usize::try_from(frame).unwrap_or(usize::MAX);
+    reads.get(index).map_or(0, |read| {
+        let retail = read.frame.time_ms.saturating_sub(start.frame.time_ms);
+        retail.abs_diff(u64::from(frame) * FRAME_MS)
+    })
+}
+
+/// `numbers` as one short text.
+fn number_list(numbers: &[u32]) -> String {
+    let mut text = String::new();
+    for (index, number) in numbers.iter().enumerate() {
+        if index > 0 {
+            text.push(',');
+        }
+        let _ = write!(text, "{number}");
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scan::Frame;
+
+    fn frame_of(
+        counter: u16,
+        time_ms: u64,
+        controls: &ClientControls,
+        before: &ClientControls,
+    ) -> Frame {
+        Frame {
+            record: u32::from(counter),
+            time_ms,
+            counter,
+            inputs: inputs_of(&InputRecord::of_controls(counter, controls, before)),
+            stick: None,
+            frame_s: None,
+            view: None,
+            interaction: false,
+            flags: Some(controls.device.record_flags()),
+        }
+    }
+
+    fn jump_stretch() -> Vec<Frame> {
+        let rest = ClientControls::new(InputDevice::Keys);
+        let jumping = rest.clone().with_keys(&[ClientKey::Jump]);
+        vec![
+            frame_of(1, 1_000, &rest, &rest),
+            frame_of(2, 1_033, &jumping, &rest),
+            frame_of(3, 1_066, &jumping, &jumping),
+            frame_of(4, 1_100, &rest, &jumping),
+        ]
+    }
+
+    fn recipe_of(steps: Vec<Step>) -> Recipe {
+        Recipe {
+            name: "jump".to_owned(),
+            action: "jump".to_owned(),
+            status: RecipeStatus::Built,
+            unknown: None,
+            pad: false,
+            proof: Proof {
+                ledger: "own/a/ledger.bin".to_owned(),
+                connection: "1:0".to_owned(),
+                from_ms: 1_000,
+                to_ms: 1_100,
+                functions: Vec::new(),
+                note: String::new(),
+            },
+            steps,
+        }
+    }
+
+    #[test]
+    fn a_draft_of_a_stretch_passes_its_own_gate_and_reads_back() {
+        let reads = read_frames(&jump_stretch());
+        let sends = vec![ClientSend {
+            record: 9,
+            time_ms: 1_070,
+            channel: 0,
+            reliable: true,
+            type_index: 1938,
+            body: Vec::new(),
+            payload: Vec::new(),
+        }];
+        let recipe = recipe_of(draft(&reads, &sends));
+        assert_eq!(recipe.frames().expect("frames").len(), 4);
+        assert_eq!(recipe.sends(), vec![(1938, 9, 2)]);
+        assert!(recipe.validate().is_ok());
+        assert_eq!(check(&recipe, &reads, &sends), Vec::new());
+        let text = recipe.to_toml().expect("toml");
+        let back: Recipe = toml::from_str(&text).expect("reads back");
+        assert_eq!(back, recipe);
+    }
+
+    #[test]
+    fn the_gate_names_a_frame_whose_keys_differ() {
+        let reads = read_frames(&jump_stretch());
+        let mut steps = draft(&reads, &[]);
+        if let Some(Step::Frames { keys, .. }) = steps.get_mut(1) {
+            *keys = vec![key_name(ClientKey::Dodge)];
+        }
+        let mismatches = check(&recipe_of(steps), &reads, &[]);
+        assert!(mismatches.iter().any(|mismatch| mismatch.frame == Some(1)));
+    }
+
+    #[test]
+    fn a_recipe_of_a_non_retail_capture_or_an_unknown_without_reason_is_refused() {
+        let mut recipe = recipe_of(Vec::new());
+        recipe.proof.ledger = "Not Retail Captures/a/ledger.bin".to_owned();
+        assert!(recipe.validate().is_err());
+        let mut unknown = recipe_of(Vec::new());
+        unknown.status = RecipeStatus::Unknown;
+        assert!(unknown.validate().is_err());
+        unknown.unknown = Some("no capture of the action".to_owned());
+        assert!(unknown.validate().is_ok());
+    }
+
+    #[test]
+    fn every_key_has_a_name_that_reads_back() {
+        for key in ALL_KEYS {
+            assert_eq!(key_named(&key_name(key)), Some(key));
+        }
+    }
+}
