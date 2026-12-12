@@ -1416,33 +1416,6 @@ pub(super) struct OpenMobSwing {
     since_ms: u64,
 }
 
-/// The damage keys of a mob's last swing that hit, with the target each hit
-/// ([`crate::mob_ai::SwingHit`]).
-#[derive(Debug, Clone, Default)]
-pub(super) struct SwingHits {
-    swing: u32,
-    struck: Vec<(String, u64)>,
-}
-
-impl SwingHits {
-    /// Whether `hit` may land on `target`: not when a window of the same swing and key hit it
-    /// already. A landing hit is kept; a new swing forgets the old one's.
-    fn first(&mut self, hit: &crate::mob_ai::SwingHit, target: u64) -> bool {
-        if self.swing != hit.swing {
-            self.swing = hit.swing;
-            self.struck.clear();
-        }
-        let known = self
-            .struck
-            .iter()
-            .any(|(key, struck)| *struck == target && *key == hit.key);
-        if !known {
-            self.struck.push((hit.key.clone(), target));
-        }
-        !known
-    }
-}
-
 /// Where a player aims an attack.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Aim {

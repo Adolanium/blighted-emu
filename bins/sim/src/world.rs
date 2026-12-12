@@ -190,6 +190,7 @@ mod status_effects;
 mod storage_search;
 pub(crate) mod store_purchase;
 mod supply_generators;
+mod swing_hits;
 mod title_choice;
 mod town_projects;
 mod town_props;
@@ -1564,7 +1565,7 @@ pub struct SimWorld {
     open_swings: Vec<attack::OpenMobSwing>,
     /// Per mob, its last swing and the damage keys of it that hit each target: a target takes
     /// one hit per key of a swing ([`crate::mob_ai::SwingHit`]).
-    swing_hits: HashMap<u64, attack::SwingHits>,
+    swing_hits: HashMap<u64, swing_hits::SwingHits>,
     /// Player swings that have not hit yet.
     player_swings: Vec<PlayerSwing>,
     /// The projectiles of ranged and magic attacks on their way to their mob.
