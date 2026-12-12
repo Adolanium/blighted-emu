@@ -713,6 +713,11 @@ impl TrackedBody {
         self.character.set_no_sprint(no_sprint);
     }
 
+    /// A held jump pad effect scales the body's next jump ([`Character::set_jump_pad`]).
+    pub const fn set_jump_pad(&mut self, jump_pad: Option<crate::JumpScale>) {
+        self.character.set_jump_pad(jump_pad);
+    }
+
     /// A fragment's `ForceWalk` marker holds the body at walk speed ([`Character::set_force_walk`]).
     pub const fn set_force_walk(&mut self, force_walk: bool) {
         self.character.set_force_walk(force_walk);

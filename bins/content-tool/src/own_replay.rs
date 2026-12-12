@@ -976,4 +976,216 @@ mod tests {
             "ridden height median {height_median} m"
         );
     }
+
+    /// The line of the capture index that names the jump pad spawner of a shared retail capture
+    /// (`capindex` text facts: the pads' area entity).
+    const PAD_SPAWNER_FACT: &str = "@17DW_Jumppad_Spawner";
+    /// A rise of a place over this between two states is a pad's lift, m (a plain jump rises
+    /// 0.18 m in its first record).
+    const PAD_LIFT_STEP_M: f32 = 1.0;
+    /// The longest gap of one lift's two states, ms.
+    const PAD_LIFT_GAP_MS: u64 = 60;
+    /// The replay starts this long before a retail lift and runs this long after it, ms.
+    const PAD_LEAD_MS: u64 = 1_000;
+    const PAD_FLIGHT_MS: u64 = 1_400;
+    /// The flight's ground distance is taken this long after its top, ms (before the landing of
+    /// most retail launches).
+    const PAD_FALL_MS: u64 = 600;
+    /// The pad's area around the place of the lift: the raven and springboard pads' sphere, m.
+    const PAD_RADIUS_M: f32 = 1.4;
+    /// `GM_JumpPad_High` (`javelindata_statuseffects_jumppad`).
+    const PAD_SCALAR: f64 = 0.85;
+    /// The most the replayed flights' top heights (median of the errors) and their ground
+    /// distances (median of the signed errors: the flights neither fall short nor go far) may be
+    /// off retail's, m: retail's `IdleHorizontalCorrectionThreshold`
+    /// ([`nw_messages::correction::CorrectionLimits::RETAIL`]).
+    const PAD_FLIGHT_ERROR_M: f32 = 0.3;
+    /// The most the replayed tops may come before or after retail's (median), ms: one input
+    /// record.
+    const PAD_TOP_ERROR_MS: f32 = 34.0;
+    /// The least share of retail's lifts that the replay lifts on too: a replay that walks off
+    /// the pad's sphere before the lift does not lift (2026-12-12: 48 of 75 lift).
+    const PAD_LIFTED_SHARE: f32 = 0.6;
+
+    /// The shared retail captures whose index lines name a jump pad spawner, from the capture
+    /// index of the content folder's parent (`local-data`).
+    fn pad_ledgers() -> Vec<PathBuf> {
+        let content = repo_layout().content_dir().to_path_buf();
+        let local = content
+            .parent()
+            .expect("the content folder's parent")
+            .to_path_buf();
+        let index = std::fs::read_to_string(local.join("capture-index.tsv")).unwrap_or_default();
+        let mut ledgers: Vec<PathBuf> = index
+            .lines()
+            .filter(|line| line.split('\t').any(|cell| cell == PAD_SPAWNER_FACT))
+            .filter_map(|line| line.split('\t').nth(1))
+            .map(|ledger| local.join("captures").join(ledger))
+            .filter(|path| path.exists())
+            .collect();
+        ledgers.sort();
+        ledgers.dedup();
+        ledgers
+    }
+
+    /// A pad flight: its top over the lift's place, m, the time from the lift to the top, ms,
+    /// and the ground distance from the lift [`PAD_FALL_MS`] after the top, m.
+    #[derive(Debug, Clone, Copy)]
+    struct PadFlight {
+        top_m: f32,
+        top_ms: u64,
+        ground_m: f32,
+    }
+
+    impl PadFlight {
+        /// The first pad flight of the places `path` (time, place), oldest first.
+        fn of(path: &[(u64, Position)]) -> Option<Self> {
+            let lift = path.windows(2).position(|pair| {
+                pair[1].1.z - pair[0].1.z > PAD_LIFT_STEP_M
+                    && pair[1].0 - pair[0].0 < PAD_LIFT_GAP_MS
+            })?;
+            let (lift_ms, lift_at) = path[lift];
+            let (top_ms, top_at) = path[lift..]
+                .iter()
+                .copied()
+                .max_by(|a, b| a.1.z.total_cmp(&b.1.z))?;
+            let fall_end = path.partition_point(|(time_ms, _)| *time_ms <= top_ms + PAD_FALL_MS);
+            let (_, fall_at) = *path.get(fall_end.checked_sub(1)?)?;
+            Some(Self {
+                top_m: top_at.z - lift_at.z,
+                top_ms: top_ms - lift_ms,
+                ground_m: lift_at.horizontal_distance(fall_at),
+            })
+        }
+    }
+
+    /// Retail's `GM_JumpPad_High` launches against the server's pad jump by the same keys: the
+    /// body starts at retail's place a second before each lift, holds the pad's effect while it
+    /// stands within the pad's sphere around the lift's place, and goes on by retail's input
+    /// records. Over the lifts of the six shared captures that name the pads' spawner, the
+    /// median errors of the flights' tops, their times and their ground distances stay within
+    /// one correction and one record: one flight is off more where retail's player steered in
+    /// the air or met a wall the replay meets elsewhere (2026-12-12: 75 lifts; medians 0.17 m,
+    /// 9 ms and -0.04 m).
+    #[test]
+    fn a_pad_jump_by_retail_keys_flies_as_retail_s_own_place() {
+        use nw_content::status_effects::{JumpKind, JumpModifier};
+        use nw_sim_core::JumpScale;
+        let ledgers = pad_ledgers();
+        assert!(
+            !ledgers.is_empty(),
+            "no shared retail capture names a jump pad"
+        );
+        let pad = JumpScale::of(JumpModifier {
+            kind: JumpKind::High,
+            scalar: PAD_SCALAR,
+        });
+        let (ground, sea) = level_ground(&repo_layout(), nw_content::layout::OPEN_WORLD_LEVEL);
+        let mut flights = Vec::new();
+        for ledger in ledgers {
+            let bytes = read_ledger(&ledger).expect("ledger");
+            let retail: Vec<(u64, Position)> = trace_ledger(&bytes, &[])
+                .player
+                .iter()
+                .map(|sample| {
+                    let [x, y, z] = sample.position;
+                    (sample.time_ms, Position { x, y, z })
+                })
+                .collect();
+            let records = input_records(&bytes);
+            let mut next_ms = 0;
+            for pair in retail.windows(2) {
+                let ((lift_ms, lift), (after_ms, after)) = (pair[0], pair[1]);
+                if after.z - lift.z <= PAD_LIFT_STEP_M
+                    || after_ms - lift_ms >= PAD_LIFT_GAP_MS
+                    || lift_ms < next_ms.max(PAD_LEAD_MS)
+                {
+                    continue;
+                }
+                next_ms = lift_ms + PAD_FLIGHT_MS;
+                let start_ms = lift_ms - PAD_LEAD_MS;
+                let span = |path: &[(u64, Position)]| -> Vec<(u64, Position)> {
+                    path.iter()
+                        .copied()
+                        .filter(|(time_ms, _)| (start_ms..next_ms).contains(time_ms))
+                        .collect()
+                };
+                let retail_path = span(&retail);
+                let Some(&(_, start)) = retail_path.first() else {
+                    continue;
+                };
+                let mut body = TrackedBody::new(start);
+                let mut body_path = Vec::new();
+                let first = records.partition_point(|(time_ms, ..)| *time_ms < start_ms);
+                for (time_ms, record, view) in records[first..]
+                    .iter()
+                    .take_while(|(time_ms, ..)| *time_ms < next_ms)
+                {
+                    let Some(input) = sim::camera::track_input(record, *view, false) else {
+                        continue;
+                    };
+                    let feet = body.position();
+                    let on_pad = feet.horizontal_distance(lift) < PAD_RADIUS_M
+                        && (feet.z - lift.z).abs() < PAD_RADIUS_M;
+                    body.set_jump_pad(on_pad.then_some(pad));
+                    body.record(input, &ground, sea);
+                    body_path.push((*time_ms, body.position()));
+                }
+                let (Some(retail_flight), body_flight) =
+                    (PadFlight::of(&retail_path), PadFlight::of(&body_path))
+                else {
+                    continue;
+                };
+                flights.push((retail_flight, body_flight));
+            }
+        }
+        assert!(!flights.is_empty(), "no pad lift in the captures");
+        let lifted: Vec<(PadFlight, PadFlight)> = flights
+            .iter()
+            .filter_map(|(retail, body)| Some((*retail, (*body)?)))
+            .collect();
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "a count of a few hundred flights"
+        )]
+        let lifted_share = lifted.len() as f32 / flights.len() as f32;
+        assert!(
+            lifted_share >= PAD_LIFTED_SHARE,
+            "{} of {} replays lift",
+            lifted.len(),
+            flights.len()
+        );
+        let median = |mut errors: Vec<f32>| {
+            errors.sort_by(f32::total_cmp);
+            quantile(&errors, MEDIAN)
+        };
+        #[allow(clippy::cast_precision_loss, reason = "a time of a few seconds, ms")]
+        let top_ms = median(
+            lifted
+                .iter()
+                .map(|(retail, body)| body.top_ms.abs_diff(retail.top_ms) as f32)
+                .collect(),
+        );
+        let top_m = median(
+            lifted
+                .iter()
+                .map(|(retail, body)| (body.top_m - retail.top_m).abs())
+                .collect(),
+        );
+        let ground_m = median(
+            lifted
+                .iter()
+                .map(|(retail, body)| body.ground_m - retail.ground_m)
+                .collect(),
+        );
+        assert!(top_m < PAD_FLIGHT_ERROR_M, "top: median error {top_m} m");
+        assert!(
+            top_ms <= PAD_TOP_ERROR_MS,
+            "time to the top: median error {top_ms} ms"
+        );
+        assert!(
+            ground_m.abs() < PAD_FLIGHT_ERROR_M,
+            "ground distance: median error {ground_m} m"
+        );
+    }
 }
