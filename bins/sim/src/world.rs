@@ -5226,6 +5226,7 @@ impl SimWorld {
             return Ok(());
         };
         let ended_cutscene = player.flow.cutscene();
+        let shown_level = self.content.progression.shown_level_of(player.experience);
         let mut equip_fail = None;
         let equipped = match message {
             ClientFacetMsg::EquipItem {
@@ -5236,17 +5237,20 @@ impl SimWorld {
                 instance,
                 ..
             } => player.gear.as_mut().and_then(|gear| {
-                gear.equip(bag_slot, equip_slot, quantity, instance, |item_id| {
-                    self.content.is_item_disabled(item_id)
-                })
-                .inspect_err(|refusal| {
-                    tracing::debug!(?refusal, bag_slot, equip_slot, "equip refused");
-                    // Retail answers a failed equip with its slot (3626).
-                    equip_fail = Some(ServerMessage::EquipItemFail(
-                        nw_messages::EquipItemFailMsg { header, equip_slot },
-                    ));
-                })
-                .ok()
+                gear::slot_unlocked(equip_slot, shown_level)
+                    .and_then(|()| {
+                        gear.equip(bag_slot, equip_slot, quantity, instance, |item_id| {
+                            self.content.is_item_disabled(item_id)
+                        })
+                    })
+                    .inspect_err(|refusal| {
+                        tracing::debug!(?refusal, bag_slot, equip_slot, "equip refused");
+                        // Retail answers a failed equip with its slot (3626).
+                        equip_fail = Some(ServerMessage::EquipItemFail(
+                            nw_messages::EquipItemFailMsg { header, equip_slot },
+                        ));
+                    })
+                    .ok()
             }),
             ClientFacetMsg::SwapItems {
                 slot_a,
@@ -5256,7 +5260,9 @@ impl SimWorld {
                 ..
             } => {
                 if let Some(gear) = player.gear.as_mut()
-                    && let Err(refusal) = gear.swap(slot_a, slot_b, instance_a, instance_b)
+                    && let Err(refusal) = gear::slot_unlocked(slot_a, shown_level)
+                        .and_then(|()| gear::slot_unlocked(slot_b, shown_level))
+                        .and_then(|()| gear.swap(slot_a, slot_b, instance_a, instance_b))
                 {
                     tracing::debug!(?refusal, slot_a, slot_b, "swap refused");
                 }
@@ -13672,6 +13678,73 @@ mod tests {
         admit.backstory = Some(gear::tests::BACKSTORY.to_owned());
         world.admit(&admit, NOW, SERVER_TIME).expect("admit");
         world
+    }
+
+    /// A new character (shown level 1) may not equip into quick slot 4, which opens at 25: the
+    /// equip fails with its slot (3626) and the potions stay in the bag; quick slot 1 takes them.
+    #[test]
+    fn an_equip_into_a_locked_quick_slot_is_refused() {
+        use nw_messages::FacetHeader;
+        use nw_messages::paperdoll::slot::QUICK_SLOTS;
+        const POTIONS: u32 = 2;
+        let mut world = world_with_kit_player(settings(MANY, MAX_PLAYERS).level, CELL_M / 2.0);
+        let entity = world.by_connection[&connection(1)];
+        let header = FacetHeader::of(0, 1);
+        let (bag_slot, instance) = {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            let gear = player.gear.as_mut().expect("gear");
+            let potion = gear::tests::kits()
+                .item(gear::tests::POTION)
+                .expect("potion")
+                .clone();
+            assert!(gear.add(&potion, POTIONS, ItemReason::GmGive));
+            gear.carried()
+                .into_iter()
+                .find_map(|stack| match stack.place {
+                    ItemPlace::Bag(bag_slot) if stack.item_id == gear::tests::POTION => {
+                        Some((u32::from(bag_slot), stack.state.instance?))
+                    }
+                    _ => None,
+                })
+                .expect("the potions in the bag")
+        };
+        let equip = |equip_slot| ClientFacetMsg::EquipItem {
+            header,
+            bag_slot,
+            equip_slot,
+            quantity: POTIONS,
+            instance,
+            flag: 0,
+        };
+        let locked = QUICK_SLOTS[3];
+        world.take_messages();
+        world
+            .facet_message(&connection(1), equip(locked), NOW)
+            .expect("equip");
+        assert!(
+            messages_to(&world.take_messages(), 1).contains(&ServerMessage::EquipItemFail(
+                nw_messages::EquipItemFailMsg {
+                    header,
+                    equip_slot: locked,
+                }
+            )),
+            "a locked slot refuses the equip"
+        );
+        let worn = |world: &SimWorld, slot_id| {
+            world
+                .world
+                .get::<Player>(entity)
+                .and_then(|player| player.gear.as_ref())
+                .and_then(|gear| gear.worn_item(slot_id).map(str::to_owned))
+        };
+        assert_eq!(worn(&world, locked), None);
+        world
+            .facet_message(&connection(1), equip(QUICK_SLOTS[0]), NOW)
+            .expect("equip");
+        assert_eq!(
+            worn(&world, QUICK_SLOTS[0]).as_deref(),
+            Some(gear::tests::POTION)
+        );
     }
 
     #[test]

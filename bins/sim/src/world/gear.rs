@@ -193,6 +193,45 @@ pub(super) enum EquipRefusal {
     /// The item is an artifact and another slot wears an artifact of its kind
     /// ([`nw_content::artifacts`]: one weapon, one armour and one jewellery artifact).
     ArtifactLimit,
+    /// The paperdoll slot opens at a higher level ([`slot_unlocked`]).
+    Locked,
+}
+
+/// "Paperdoll Slot Unlocks By Level" of `sharedassets/genericassets/playerbaseattributes.pbadb`
+/// (Observed, field CRC `24b40762`, a field of the client list `FUN_145cae240`): each paperdoll
+/// slot that opens at a level, and that level. The second weapon (25) opens at 1, the third (26)
+/// at 999 (never), quick slots 2 to 4 (15 to 17) at 0, 15 and 25, the bag slots (30 to 32) at
+/// 10, 30 and 45, slots 7 and 6 at 20 and 40. A slot it does not name is open from the start.
+///
+/// The level is the one the client shows. Inferred: `RewardMilestoneData` lists the same unlocks
+/// ("Located in PBA") at the same levels (`QuickSlot3` 15, `QuickSlot4` 25, `BagSlot1` to `3`
+/// 10, 30 and 45, `RingSlot` 20, `EarringSlot` 40, `WeaponSlot2` 1), and its `LoadoutSlots` 25
+/// is the pbadb's "Player Display Level Unlock Free Gear Sets" 25; Observed: a retail new
+/// character (shown level 1, `newchar-retail-2026-09-18` 1792695868408 ms) equipped its second
+/// weapon into slot 25.
+const SLOT_UNLOCK_LEVELS: [(u32, u32); 10] = [
+    (7, 20),
+    (6, 40),
+    (slot::MAIN_HAND_OPTION_2, 1),
+    (slot::MAIN_HAND_OPTION_3, 999),
+    (slot::QUICK_SLOTS[1], 0),
+    (slot::QUICK_SLOTS[2], 15),
+    (slot::QUICK_SLOTS[3], 25),
+    (30, 10),
+    (31, 30),
+    (32, 45),
+];
+
+/// Whether paperdoll slot `slot_id` takes an item at shown level `shown_level`
+/// ([`SLOT_UNLOCK_LEVELS`]): [`EquipRefusal::Locked`] while the slot is locked.
+pub(super) fn slot_unlocked(slot_id: u32, shown_level: u32) -> Result<(), EquipRefusal> {
+    let opens_at = SLOT_UNLOCK_LEVELS
+        .iter()
+        .find_map(|(unlocked, level)| (*unlocked == slot_id).then_some(*level));
+    match opens_at {
+        Some(level) if shown_level < level => Err(EquipRefusal::Locked),
+        _ => Ok(()),
+    }
 }
 
 /// What the main hand that the player's actions left did to the gear ([`Gear::take_hands`]).
@@ -1628,6 +1667,46 @@ pub(crate) mod tests {
         assert!(gear.add(&potion, MORE, ItemReason::GmGive));
         assert_eq!(worn(&gear), Some(LIMIT));
         assert_eq!(gear.bag_count(POTION), WORN + GAINED + MORE - LIMIT);
+    }
+
+    /// The retail pbadb levels: quick slots 3 and 4 open at 15 and 25, the bag slots at 10, 30
+    /// and 45, the second weapon at 1 and the third never; the first quick slot is always open.
+    #[test]
+    fn a_paperdoll_slot_opens_at_its_retail_level() {
+        const FIRST_BAG_SLOT: u32 = 30;
+        const THIRD_BAG_SLOT: u32 = 32;
+        const NEW_CHARACTER: u32 = 1;
+        const TOP_LEVEL: u32 = 65;
+        let quick = slot::QUICK_SLOTS;
+        let opens = [
+            (quick[2], 15),
+            (quick[3], 25),
+            (FIRST_BAG_SLOT, 10),
+            (THIRD_BAG_SLOT, 45),
+        ];
+        for (slot_id, level) in opens {
+            assert_eq!(
+                slot_unlocked(slot_id, level - 1),
+                Err(EquipRefusal::Locked),
+                "{slot_id} before {level}"
+            );
+            assert_eq!(
+                slot_unlocked(slot_id, level),
+                Ok(()),
+                "{slot_id} at {level}"
+            );
+        }
+        assert_eq!(slot_unlocked(quick[0], NEW_CHARACTER), Ok(()));
+        assert_eq!(slot_unlocked(quick[1], NEW_CHARACTER), Ok(()));
+        assert_eq!(
+            slot_unlocked(slot::MAIN_HAND_OPTION_2, NEW_CHARACTER),
+            Ok(())
+        );
+        assert_eq!(
+            slot_unlocked(slot::MAIN_HAND_OPTION_3, TOP_LEVEL),
+            Err(EquipRefusal::Locked)
+        );
+        assert_eq!(slot_unlocked(slot::CHEST, NEW_CHARACTER), Ok(()));
     }
 
     #[test]
