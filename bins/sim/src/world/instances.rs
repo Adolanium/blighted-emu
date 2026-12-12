@@ -1898,7 +1898,11 @@ pub(super) mod tests {
             0
         );
         assert_eq!(
-            open.handoff_done(&who, true, NOW + 2 + PHASING_BEFORE_HANDOFF_MS),
+            open.handoff_done(
+                &who,
+                Some(&start.target.id),
+                NOW + 2 + PHASING_BEFORE_HANDOFF_MS
+            ),
             super::super::HandoffEnd::Moved
         );
         // The instance sim.

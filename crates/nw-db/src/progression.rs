@@ -2,11 +2,11 @@
 //! The progression of a character besides its items and quests (world migrations 0006 to
 //! 0008, 0010 for its travel state, 0012 for its mounts, 0013 for its ability slots and meta
 //! achievements, 0024 for its recipe cooldowns, 0025 for its faction, 0026 for its consumable
-//! status effects, 0034 for its log out state, 0048 for its rested experience and 0060 for its
-//! loot tracker): its experience, coins, achievement bits, loot limit counts, loot tracker
-//! entries, weapon masteries, spent points, travel state,
+//! status effects, 0034 for its log out state, 0048 for its rested experience, 0060 for its
+//! loot tracker and 0090 for its town board state): its experience, coins, achievement bits,
+//! loot limit counts, loot tracker entries, weapon masteries, spent points, travel state,
 //! mounts, mapped ability slots, meta achievements, recipe cooldown counts, faction, held
-//! consumable effects, vitals, ability cooldowns and rested experience. `sim` saves it; the director
+//! consumable effects, vitals, ability cooldowns, rested experience and town board state. `sim` saves it; the director
 //! loads it at a join.
 //!
 //! Each save carries the time its state was taken; an older state never overwrites a newer one.
@@ -17,6 +17,9 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::arena::{SavedArena, character_arena, save_character_arena};
+use crate::community_goals::{
+    SavedCommunityGoal, character_community_goals, save_character_community_goals,
+};
 use crate::consumable_cooldowns::{
     SavedConsumableCooldown, character_consumable_cooldowns, save_character_consumable_cooldowns,
 };
@@ -119,6 +122,8 @@ pub struct SavedProgression {
     pub log_out_state: SavedLogOutState,
     /// The rested experience pool and the time of its save (world migration 0048).
     pub rested: SavedRested,
+    /// The town board state of each territory, in the order they came (world migration 0090).
+    pub community_goals: Vec<SavedCommunityGoal>,
 }
 
 type ProgressionRow = (bool, i64, i64, Vec<i32>);
@@ -211,6 +216,7 @@ pub async fn character_progression(
     let log_out_state = character_log_out_state(world, character_id).await?;
     let rested = character_rested(world, character_id).await?;
     let loot_tracker = character_loot_tracker(world, character_id).await?;
+    let community_goals = character_community_goals(world, character_id).await?;
     Ok(Some(SavedProgression {
         experience: from_column(experience, "experience")?,
         coins: from_column(coins, "coins")?,
@@ -273,6 +279,7 @@ pub async fn character_progression(
         consumable_cooldowns,
         log_out_state,
         rested,
+        community_goals,
     }))
 }
 
@@ -463,6 +470,7 @@ pub(crate) async fn save_progression_in(
     save_character_log_out_state(transaction, character_id, &progression.log_out_state).await?;
     save_character_rested(transaction, character_id, &progression.rested).await?;
     save_character_loot_tracker(transaction, character_id, &progression.loot_tracker).await?;
+    save_character_community_goals(transaction, character_id, &progression.community_goals).await?;
     Ok(SaveOutcome::Saved)
 }
 
@@ -641,6 +649,19 @@ mod infra_tests {
                 experience: 1_261,
                 saved_ns: TAKEN_AT_MS * NS_PER_MS,
             },
+            // Two retail entries (`Hivetownboardmissions` login, 0.507 s).
+            community_goals: vec![
+                SavedCommunityGoal {
+                    territory: 12,
+                    mission_seed: 236_942_369,
+                    unavailable_missions: vec![0x6579_7156, 0xd852_dd13, 0xacf0_576c, 0x3a8c_6975],
+                },
+                SavedCommunityGoal {
+                    territory: 8,
+                    mission_seed: 236_956_645,
+                    unavailable_missions: vec![0xece0_b45c],
+                },
+            ],
         }
     }
 

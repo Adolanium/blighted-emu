@@ -162,18 +162,27 @@ impl MissionParams {
     }
 }
 
-/// One community goal of a territory (`FUN_144950450`): the town project missions a town board
-/// offers.
+/// The town board state of one territory: a `MissionOptionData` of the player's
+/// `PersistentObjectiveInteractorData` `m_communityGoalData` (reflection `FUN_14495cd40` and
+/// `FUN_14495d200`; wire reader `FUN_144950450`: the territory, then `m_missionSeed`, then
+/// `m_unavailableMissions`, then the second list).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommunityGoal {
     /// The territory id (`TerritoryDefinitions`; retail 2 to 17).
     pub territory: u16,
-    /// A big-endian `u32` (name Unknown; retail values near 2.37e8, different per territory).
-    pub value: u32,
-    /// CRC-32 of the lowercase `MissionID` of each offered project mission (`mission_data`
-    /// rows with a `TerritoryProjectID`).
-    pub missions: Vec<u32>,
-    /// A second list of `u32` (name Unknown; retail empty).
+    /// `m_missionSeed`: the seed of the refresh period the list belongs to (`FUN_1439d3b90`
+    /// through `FUN_143a37340`; how the sim makes it: its `world::community_goals`). Retail
+    /// seeds of one period differ by the territory id alone (1379114743 for territory 2,
+    /// 1379114745 for 4, 1379114753 for 12) and step by 30 from one period to the next.
+    pub mission_seed: u32,
+    /// `m_unavailableMissions`: CRC-32 of the lowercase `MissionID` of each town project mission
+    /// the player took in this period; the client sends no take of one of them (`FUN_14495d920`
+    /// -> `FUN_1449550d0`). Retail
+    /// (`Hivetownboardmissions`): six takes 24.0 to 27.5 s gave the territory 6 entry of those
+    /// six at 408.5 s; the two takes of the next period (585.5, 589.9 s) are its whole list
+    /// later, with the seed 30 higher.
+    pub unavailable_missions: Vec<u32>,
+    /// A second list of `u32` (name Unknown; empty in all 9,331 retail states with goals).
     pub second: Vec<u32>,
 }
 
@@ -181,15 +190,15 @@ impl CommunityGoal {
     fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
         Ok(Self {
             territory: reader.u16()?,
-            value: reader.u32()?,
-            missions: read_u32_list(reader)?,
+            mission_seed: reader.u32()?,
+            unavailable_missions: read_u32_list(reader)?,
             second: read_u32_list(reader)?,
         })
     }
 
     fn write(&self, writer: &mut Writer) {
-        writer.u16(self.territory).u32(self.value);
-        write_u32_list(writer, &self.missions);
+        writer.u16(self.territory).u32(self.mission_seed);
+        write_u32_list(writer, &self.unavailable_missions);
         write_u32_list(writer, &self.second);
     }
 }
@@ -204,7 +213,8 @@ pub struct ObjectiveInteractorState {
     pub expiration_time: Option<u64>,
     /// `missionParams`: the offered missions.
     pub missions: Option<ReplicatedList<MissionParams>>,
-    /// `m_communityGoals`: the town project goals of each territory.
+    /// `m_communityGoals`: the town board state of each territory the player took a town project
+    /// mission in; the login card carries the whole map (retail 0.507 s).
     pub community_goals: Option<Vec<CommunityGoal>>,
 }
 
@@ -400,8 +410,8 @@ mod tests {
         let state = ObjectiveInteractorState {
             community_goals: Some(vec![CommunityGoal {
                 territory: 12,
-                value: 0x0e1f_7421,
-                missions: vec![0x6579_7156, 0xd852_dd13],
+                mission_seed: 0x0e1f_7421,
+                unavailable_missions: vec![0x6579_7156, 0xd852_dd13],
                 second: Vec::new(),
             }]),
             ..ObjectiveInteractorState::default()
@@ -414,6 +424,49 @@ mod tests {
             ObjectiveInteractorState::read(&mut Reader::new(&short)),
             Err(MessageError::LengthMismatch { .. })
         ));
+    }
+
+    /// Retail `Hivetownboardmissions` at 408.539 s: the community goals alone, six territories.
+    const RETAIL_GOALS: &str = "010806000c0e1f74210465797156d852dd13acf0576c3a8c69750000080e1fabe506\
+        ece0b45cb4559ebecf9c66403c719b59af1700f20fef770800000f0e20ca180132f69b2a0000060e2cb86f06\
+        469ec58c24c5ea6a43c7602713463e82079307479b22742700000e0e1f771102d249360989fe4d4d00000d0e\
+        20c5de01abb6040e00";
+
+    /// Bytes of a hex string.
+    fn unhex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&text[at..at + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    #[test]
+    fn retail_community_goals_read_and_write_back_the_same_bytes() {
+        let bytes = unhex(RETAIL_GOALS);
+        let mut reader = Reader::new(&bytes);
+        let state = ObjectiveInteractorState::read(&mut reader).expect("read");
+        reader.finish().expect("whole body");
+        let goals = state.community_goals.as_ref().expect("goals");
+        let territories: Vec<u16> = goals.iter().map(|goal| goal.territory).collect();
+        assert_eq!(territories, [12, 8, 15, 6, 14, 13]);
+        let taken = &goals[3];
+        assert_eq!(taken.mission_seed, 237_811_823);
+        assert_eq!(
+            taken.unavailable_missions,
+            [
+                0x469e_c58c,
+                0x24c5_ea6a,
+                0x43c7_6027,
+                0x1346_3e82,
+                0x0793_0747,
+                0x9b22_7427
+            ],
+            "the six missions taken 24.0 to 27.5 s"
+        );
+        assert!(goals.iter().all(|goal| goal.second.is_empty()));
+        let mut writer = Writer::new();
+        state.write(&mut writer).expect("write");
+        assert_eq!(writer.finish(), bytes);
     }
 
     #[test]

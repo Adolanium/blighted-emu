@@ -38,14 +38,16 @@
 //! data is 1.0 for each count of credited players, so each credited player has loot; Inferred:
 //! the open world credits a quest kill and a bag as it credits the experience above).
 //!
-//! A killer on another sim gets nothing here, as it gets no loot (its sim does not hear of the
-//! kill). A tutorial mob's character experience comes from the tutorial's own order (its
+//! A killer on another sim gets no experience or loot here (its sim does not hear of the kill);
+//! its quest kill, and that of each other player of another sim whose hits credit it, goes to its
+//! sim ([`super::quest_credit`]). A tutorial mob's character experience comes from the tutorial's own order (its
 //! `KillExperience`); its masteries come from here.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
+use nw_bus::BusId;
 use nw_content::instances::InstanceKind;
 use nw_content::kill_rewards::{
     CREDIT_HEALTH_SHARE, CREDIT_RANGE_M, CREDIT_TIME_LIMIT_MS, CreditModifier, KillGameEvent,
@@ -94,6 +96,8 @@ impl CreditHits {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct KillCredits {
     hits: HashMap<u64, Vec<CreditHits>>,
+    /// The sim each player of another sim hit from, by its entity number (its last hit).
+    sims: HashMap<u64, BusId>,
 }
 
 impl KillCredits {
@@ -117,9 +121,19 @@ impl KillCredits {
         }
     }
 
+    /// Player `player` of another sim hits from sim `sim`.
+    pub(super) fn note_sim(&mut self, player: u64, sim: BusId) {
+        self.sims.insert(player, sim);
+    }
+
+    /// The sim player `player` of another sim last hit from.
+    pub(super) fn sim_of(&self, player: u64) -> Option<&BusId> {
+        self.sims.get(&player)
+    }
+
     /// The players whose hits on mob `mob` of `max_health` credit them at `now_ms`, in the
     /// order they first hit; the hits stay.
-    fn credited(&self, mob: u64, max_health: u32, now_ms: u64) -> Vec<u64> {
+    pub(super) fn credited(&self, mob: u64, max_health: u32, now_ms: u64) -> Vec<u64> {
         let needed = f64::from(max_health) * f64::from(CREDIT_HEALTH_SHARE);
         self.hits
             .get(&mob)
@@ -131,7 +145,7 @@ impl KillCredits {
     }
 
     /// [`KillCredits::credited`], then the mob's hits go, and so do every mob's hits older than
-    /// the credit time.
+    /// the credit time and the sims of the players with no hits left.
     fn take(&mut self, mob: u64, max_health: u32, now_ms: u64) -> Vec<u64> {
         let credited = self.credited(mob, max_health, now_ms);
         self.hits.remove(&mob);
@@ -139,6 +153,13 @@ impl KillCredits {
             hits.retain(|hits| hits.fresh(now_ms));
             !hits.is_empty()
         });
+        let hitting: std::collections::HashSet<u64> = self
+            .hits
+            .values()
+            .flatten()
+            .map(|hits| hits.player)
+            .collect();
+        self.sims.retain(|player, _| hitting.contains(player));
         credited
     }
 }
@@ -241,10 +262,13 @@ impl SimWorld {
 
 impl SimWorld {
     /// Player `attacker` (entity number) hit mob `mob` for `amount`: the hit counts for its
-    /// credit of the mob's kill (module text). A hit of a mob or of a player of another sim
-    /// counts for nothing.
+    /// credit of the mob's kill (module text). A player of another sim counts by the sim its hit
+    /// came from ([`super::quest_credit`]); a hit of a mob counts for nothing.
     pub(super) fn note_mob_damage(&mut self, mob: u64, attacker: u64, amount: u32) {
-        if amount == 0 || self.player_by_number(attacker).is_none() {
+        if amount == 0
+            || (self.player_by_number(attacker).is_none()
+                && self.kill_credits.sim_of(attacker).is_none())
+        {
             return;
         }
         let now_ms = self.last_now_ms;
@@ -279,7 +303,7 @@ impl SimWorld {
 
     /// The full health and the place of mob `mob` for its kill credit (no mob: no health and
     /// no place).
-    fn credit_mob(&self, mob: u64) -> (u32, Option<Position>) {
+    pub(super) fn credit_mob(&self, mob: u64) -> (u32, Option<Position>) {
         let (max_health, at) = self
             .mobs
             .get(mob)

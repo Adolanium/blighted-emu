@@ -531,6 +531,7 @@ struct Loop {
     /// The parts of other sims' ghost rounds that came so far.
     ghost_assembly: GhostAssembly,
     hits: Publisher<Hit>,
+    /// Handoff cancels and quest credits to other sims.
     cancels: Publisher<HandoffMessage>,
     beats: Publisher<SimHeartbeat>,
     snapshots: Publisher<SimSnapshot>,
@@ -1052,6 +1053,7 @@ impl Loop {
                 envelope,
             } => {
                 self.world.note_received(&connection, envelope.len());
+                self.world.input_here(&connection);
                 self.client_message(&connection, &envelope);
             }
             SimInput::Left { connection } => {
@@ -1746,7 +1748,8 @@ impl Loop {
         }
     }
 
-    /// A handoff offer from another sim, or the cancel of one that this sim took too late.
+    /// A handoff offer from another sim, the cancel of one that this sim took too late, or a
+    /// quest credit for a player ([`crate::world::SimWorld::quest_credit_in`]).
     fn handoff(&mut self, handoff: Incoming<HandoffMessage>) {
         let started = Instant::now();
         let reply = match &handoff.message {
@@ -1779,10 +1782,15 @@ impl Loop {
             HandoffMessage::Cancel {
                 connection,
                 handoffs,
+                from,
             } => {
-                if self.world.cancel(connection, *handoffs) {
+                if self.world.cancel(connection, *handoffs, from) {
                     tracing::info!(?connection, "late handoff undone");
                 }
+                None
+            }
+            HandoffMessage::Credit(credit) => {
+                self.world.quest_credit_in(credit.clone(), self.now_ms());
                 None
             }
         };
@@ -2184,6 +2192,7 @@ impl Loop {
         for start in output.handoffs {
             self.offer(start);
         }
+        self.send_quest_credits();
         self.maintenance_step(now_ms);
         self.flush();
         // One round for every receiver: its parts each fit one bus message (OPEN D3).
@@ -2255,6 +2264,17 @@ impl Loop {
         });
     }
 
+    /// Sends the world's quest credits for players of other sims, each on its sim's handoff
+    /// subject ([`HandoffMessage::Credit`]).
+    fn send_quest_credits(&mut self) {
+        for (sim, credit) in self.world.take_quest_credits() {
+            let subject = subject::sim_handoff(self.settings.world_id, &sim);
+            if !self.cancels.send(subject, HandoffMessage::Credit(credit)) {
+                metrics::counter!(METRIC_DROPPED_OUTPUTS).increment(1);
+            }
+        }
+    }
+
     /// Asks the target of a handoff in its own task.
     fn offer(&self, start: HandoffStart) {
         let bus = self.bus.clone();
@@ -2290,9 +2310,10 @@ impl Loop {
         metrics::histogram!(METRIC_HANDOFF_SECONDS).record(result.elapsed.as_secs_f64());
         let accepted = matches!(result.reply, Ok(HandoffReply::Accepted));
         let late = result.reply.is_err();
+        let taker = accepted.then_some(&result.target.id);
         let end = self
             .world
-            .handoff_done(&result.connection, accepted, self.now_ms());
+            .handoff_done(&result.connection, taker, self.now_ms());
         let label = match end {
             HandoffEnd::Moved => {
                 let forward = Forward {
@@ -2314,6 +2335,7 @@ impl Loop {
             let cancel = HandoffMessage::Cancel {
                 connection: result.connection,
                 handoffs: result.sequence,
+                from: self.settings.sim_id.clone(),
             };
             if !self.cancels.send(subject, cancel) {
                 metrics::counter!(METRIC_DROPPED_OUTPUTS).increment(1);
@@ -3001,6 +3023,15 @@ fn saved_progression(progression: &PlayerProgression, taken_at_ms: u64) -> Saved
             experience: progression.rested_experience,
             saved_ns: taken_at_ms.saturating_mul(NS_PER_MS),
         },
+        community_goals: progression
+            .community_goals
+            .iter()
+            .map(|goal| nw_db::SavedCommunityGoal {
+                territory: goal.territory,
+                mission_seed: goal.mission_seed,
+                unavailable_missions: goal.unavailable_missions.clone(),
+            })
+            .collect(),
     }
 }
 
@@ -5306,6 +5337,7 @@ mod tests {
                 HandoffMessage::Cancel {
                     connection: offer.connection,
                     handoffs: offer.handoffs,
+                    from: west.id().clone(),
                 }
             );
             assert_eq!(
@@ -5501,6 +5533,7 @@ mod tests {
             let cancel = HandoffMessage::Cancel {
                 connection: offer.connection.clone(),
                 handoffs: FIRST_HANDOFF,
+                from: id("giver"),
             };
             bus.publish(subject::sim_handoff(world_id, &id), &cancel)
                 .await
