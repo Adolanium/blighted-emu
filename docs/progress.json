@@ -2786,6 +2786,10 @@
             {
               "check": "duelists cannot hurt each other in the countdown",
               "proof": "tests"
+            },
+            {
+              "check": "a musket trap catches a PvP foe",
+              "proof": "tests"
             }
           ]
         }
@@ -6364,6 +6368,7 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "Musket trap holds PvP foes",
     "Foes cannot revive",
     "Shield armor counts",
     "Heal shots stop at walls",
@@ -6712,5 +6717,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-12",
-  "lastCommit": "e0d9ad39"
+  "lastCommit": "53920373"
 }
