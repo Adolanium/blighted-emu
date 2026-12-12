@@ -1964,7 +1964,7 @@ impl SimWorld {
                     Some(gear_score),
                 ))
             })
-            .unwrap_or((*self.combat.data.weapon(), PLAIN_DAMAGE_FACTOR, None));
+            .unwrap_or((self.bare_hands(entity), PLAIN_DAMAGE_FACTOR, None));
         let (crit_chance, crit_multiplier) = self.player_crit(entity, &weapon);
         let attack = PlayerAttack {
             base_damage: weapon.base_damage * gear_score.map_or(1.0, weapon_damage_scale),
@@ -2033,11 +2033,7 @@ impl SimWorld {
             (hit.amount, rated),
             now_ms,
         );
-        let stability = self
-            .held_weapon(target_entity)
-            .map_or(self.combat.data.weapon().block_stability, |(held, _)| {
-                held.block_stability
-            });
+        let stability = self.hand_weapon(target_entity).block_stability;
         // A player's hit on a player shakes it by the row's base `PowerLevel` and `HitStun`
         // (Inferred: the client reads the base column for a target that is no creature, as it
         // does for a creature's hit on a player; no PvP reaction was captured), and its block
@@ -2304,7 +2300,7 @@ impl SimWorld {
             headshot,
             rated,
         } = strike;
-        let weapon = held.map_or_else(|| *self.combat.data.weapon(), |(weapon, _)| weapon);
+        let weapon = held.map_or_else(|| self.bare_hands(entity), |(weapon, _)| weapon);
         let plain_share = held
             .zip(self.combat.data.level(view.level))
             .map_or(self.combat.armor_share, |((_, gear_score), level)| {
@@ -3115,8 +3111,11 @@ impl SimWorld {
                 None => (None, None),
             }
         } else {
-            let weapon = held.unwrap_or(*data.weapon());
-            (data.stance(weapon.stance), None)
+            let stance = held.map_or_else(
+                || self.bare_stance(data, entity),
+                |weapon| data.stance(weapon.stance),
+            );
+            (stance, None)
         };
         // A stance effect the player holds (the great sword's `Greatsword_Stance_Offense`)
         // gives the stance's variant: its own attacks and charge times.
@@ -3826,13 +3825,14 @@ impl SimWorld {
         tracing::debug!(player = number, slot_id, "hand follows the client");
     }
 
-    /// The stance of the weapon in the hand of player `entity`, else of the config's weapon.
+    /// The stance of the weapon in the hand of player `entity`, else of its bare hands
+    /// ([`SimWorld::bare_stance`]).
     fn hand_stance(&self, entity: Entity) -> Option<&Stance> {
         let data = &self.combat.data;
-        let weapon = self
-            .held_weapon(entity)
-            .map_or(*data.weapon(), |(weapon, _)| weapon);
-        data.stance(weapon.stance)
+        self.held_weapon(entity).map_or_else(
+            || self.bare_stance(data, entity),
+            |(weapon, _)| data.stance(weapon.stance),
+        )
     }
 
     /// When the use of the item in quick slot `quick_slot` of player `entity` takes effect after
@@ -4063,6 +4063,43 @@ impl SimWorld {
             .as_ref()?
             .main_weapon()?;
         Some((*self.combat.data.weapon_of_item(item)?, gear_score))
+    }
+
+    /// Whether player `entity` fights with its bare hands when it holds no weapon: its gear is
+    /// loaded and the tables hold the `Unarmed` row; else it fights with the configured weapon.
+    fn fights_bare_handed(&self, entity: Entity) -> bool {
+        self.combat.data.unarmed_weapon().is_some()
+            && self
+                .world
+                .get::<Player>(entity)
+                .is_some_and(|player| player.gear.is_some())
+    }
+
+    /// The weapon row of player `entity` when it holds no weapon: its bare hands (`Unarmed`),
+    /// else the configured weapon ([`SimWorld::fights_bare_handed`]).
+    pub(super) fn bare_hands(&self, entity: Entity) -> WeaponRow {
+        let data = &self.combat.data;
+        match data.unarmed_weapon() {
+            Some(unarmed) if self.fights_bare_handed(entity) => *unarmed,
+            _ => *data.weapon(),
+        }
+    }
+
+    /// The stance of player `entity` when it holds no weapon: the stance of no weapon, else the
+    /// configured weapon's ([`SimWorld::fights_bare_handed`]).
+    fn bare_stance<'d>(&self, data: &'d CombatData, entity: Entity) -> Option<&'d Stance> {
+        if self.fights_bare_handed(entity) {
+            data.unarmed_stance()
+        } else {
+            data.stance(data.weapon().stance)
+        }
+    }
+
+    /// The weapon row of the hand of player `entity`: the weapon it holds, else its bare hands
+    /// ([`SimWorld::bare_hands`]).
+    pub(super) fn hand_weapon(&self, entity: Entity) -> WeaponRow {
+        self.held_weapon(entity)
+            .map_or_else(|| self.bare_hands(entity), |(weapon, _)| weapon)
     }
 
     /// Every living, not returning mob, here or a ghost, with its body, at each place where it
@@ -5093,11 +5130,9 @@ impl SimWorld {
         let empower = self.mob_effects.get(&intent.mob).map_or(1.0, |effects| {
             effects.block_stamina_scale(&self.content.status_effects) as f32
         });
-        let stability = defender
-            .and_then(|defender| self.held_weapon(defender))
-            .map_or(data.weapon().block_stability, |(weapon, _)| {
-                weapon.block_stability
-            });
+        let stability = defender.map_or(data.weapon().block_stability, |defender| {
+            self.hand_weapon(defender).block_stability
+        });
         if let Some(strike) = &intent.strike {
             let Some(row) = data.mob_attack(&strike.table, &strike.row) else {
                 tracing::warn!(mob = intent.mob, ?strike, "mob damage row missing");
@@ -10391,6 +10426,130 @@ mod tests {
             AttributeBonuses::build(rows.iter().map(|row| (0, 0, row.ability_id.clone())), []);
         content.passive_abilities = PassiveAbilities::build(rows, []);
         world.content = Arc::new(content);
+    }
+
+    /// Client data: `Upgrade_WarHammer_ClearOut_FortifyAOE` (`OnHit`) casts
+    /// `WarHammer_Spell_ClearOut_Fortify`, an area of `WarHammer_ClearOut_FortifyBuff` on
+    /// friends around its holder. A fired passive's `CastSpell` opens its spell's area at the
+    /// holder; before, the column was not read.
+    #[test]
+    fn a_fired_passive_casts_its_spell_at_its_holder() {
+        use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
+        const AURA_SPELL: &str = "Spell_Test_Aura";
+        const AURA: &str = "Status_Test_Aura";
+        const AURA_S: f64 = 10.0;
+        const AURA_MS: i64 = 5_000;
+        const AURA_RADIUS_M: f32 = 6.0;
+        let mut world = fight();
+        let mut source = crate::combat::test_support::test_source();
+        source.mob_spells.push(nw_content::combat::MobSpell {
+            row: nw_content::player_abilities::SpellRow {
+                id: AURA_SPELL.to_owned(),
+                types: None,
+                shape: Some("Sphere".to_owned()),
+                radius_m: Some(AURA_RADIUS_M),
+                cast_distance_m: None,
+                duration_ms: Some(AURA_MS),
+                damage_row: None,
+                status_effects: vec![AURA.to_owned()],
+                target_types: Some("Friend".to_owned()),
+                mana_cost: None,
+                projectile: None,
+                clear_on_exit: false,
+                clear_on_end: false,
+                secondary: None,
+                tertiary: None,
+                slice_lasting_ms: None,
+                attach_to_owner: true,
+            },
+            flies: false,
+            table: None,
+        });
+        world.combat.data = Arc::new(crate::combat::test_support::with_runner_tables(
+            nw_content::combat::CombatData::build(
+                source,
+                &nw_content::combat::CombatRows::default(),
+            )
+            .expect("rows")
+            .with_player_attacks(crate::combat::test_support::test_player_attacks()),
+        ));
+        Arc::make_mut(&mut world.content).status_effects =
+            StatusEffectRules::build(StatusEffectSource {
+                effects: vec![EffectSourceRow {
+                    status_id: AURA.to_owned(),
+                    base_duration_s: Some(AURA_S),
+                    ..EffectSourceRow::default()
+                }],
+                ..StatusEffectSource::default()
+            });
+        let caster: nw_content::generated::AbilityData =
+            serde_json::from_value(serde_json::json!({
+                "ability_id": "Passive_Test_CastOnHit",
+                "on_hit": true,
+                "cast_spell": AURA_SPELL
+            }))
+            .expect("row");
+        holding(&mut world, &[caster]);
+        assert!(world.spell_areas.is_empty());
+        assert!(matches!(
+            world.attack(&connection(1), mob(), LIGHT, NOW),
+            Ok(AttackOutcome::Hit { .. })
+        ));
+        assert_eq!(world.spell_areas.len(), 1, "the passive's spell");
+        world.tick_spell_areas(NOW);
+        let entity = world.player_by_number(1).expect("player");
+        let aura = world.content.status_effects.by_id(AURA).expect("rule").crc;
+        assert!(
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .status_effects
+                .holds(aura),
+            "the holder stands in its friend area"
+        );
+    }
+
+    /// Client data: `WeaponItemDefinitions` row `Unarmed` (`BaseDamage` 175) and the attacks
+    /// of no weapon (`Unarmed_Punch_Attack1` and on). A player whose gear holds no weapon in
+    /// the hand fights with them, not with the configured sword.
+    #[test]
+    fn a_player_with_no_weapon_fights_with_its_bare_hands() {
+        const UNARMED_DAMAGE: f64 = 175.0;
+        let mut world = fight();
+        let entity = world.player_by_number(1).expect("player");
+        world.world.get_mut::<Player>(entity).expect("player").gear =
+            Some(gear::tests::gear_with_staff());
+        let sword_damage = world.combat.data.weapon().base_damage;
+        let mut source = crate::combat::test_support::test_source();
+        let sword = source.weapons[0].1;
+        source.weapons.push((
+            "Unarmed".to_owned(),
+            nw_content::combat::WeaponRow {
+                base_damage: UNARMED_DAMAGE,
+                ..sword
+            },
+        ));
+        source.item_stats.clear();
+        world.combat.data = Arc::new(crate::combat::test_support::with_runner_tables(
+            nw_content::combat::CombatData::build(
+                source,
+                &nw_content::combat::CombatRows::default(),
+            )
+            .expect("rows")
+            .with_player_attacks(crate::combat::test_support::test_player_attacks()),
+        ));
+        assert!(
+            world.held_weapon(entity).is_none(),
+            "no weapon row in the hand"
+        );
+        assert_eq!(world.bare_hands(entity).base_damage, UNARMED_DAMAGE);
+        assert_ne!(sword_damage, UNARMED_DAMAGE);
+        let tags = |stance: Option<&Stance>| stance.map(|stance| stance.tags.clone());
+        assert_eq!(
+            tags(world.hand_stance(entity)),
+            tags(world.combat.data.unarmed_stance())
+        );
     }
 
     /// A passive that `column` fires and that gives `STAMINA_POINTS` stamina back.

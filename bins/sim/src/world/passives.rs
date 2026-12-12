@@ -39,6 +39,7 @@ use nw_content::passive_abilities::{
     Vital,
 };
 use nw_content::status_effects::{RowKey, StatusEffectRules};
+use nw_formats::mannequin::CastKind;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_sim_core::EquipLoad;
 use nw_sim_core::cage_runner::CageRunner;
@@ -747,6 +748,19 @@ impl SimWorld {
                             );
                         }
                     }
+                    Effect::CastSpell(id) => {
+                        // A spell cast by id has no projectile, so its area gives its hits
+                        // later ([`SimWorld::tick_spell_areas`]) and the cast returns none.
+                        if let Some(spell) = data.spell_by_id(id) {
+                            self.cast_ability_spell(
+                                entity,
+                                &ability.id,
+                                &spell.row,
+                                CastKind::Plain,
+                                now_ms,
+                            );
+                        }
+                    }
                     Effect::DamageShare(_)
                     | Effect::TakenShare(_)
                     | Effect::CritChance(_)
@@ -850,6 +864,7 @@ impl SimWorld {
         };
         let rules = &content.status_effects;
         let server_ms = self.server_ms;
+        let data = Arc::clone(&self.combat.data);
         let hit = (number, f64::from(amount));
         for Fired { ability, .. } in &fired {
             for effect in &ability.effects {
@@ -878,6 +893,13 @@ impl SimWorld {
                             for id in ids {
                                 effects.remove(lowercase_crc32(id));
                             }
+                        }
+                    }
+                    Effect::CastSpell(id) => {
+                        if let Some(spell) = data.spell_by_id(id)
+                            && let Some(at) = self.mobs.get(mob).map(|state| state.position)
+                        {
+                            self.cast_mob_spell(mob, spell, None, (at, now_ms));
                         }
                     }
                     // A mob holds no mana, stamina or cooldowns of the player tables, and a mob's
