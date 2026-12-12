@@ -101,6 +101,17 @@ pub enum ToolError {
     /// The camp slice file cannot be written.
     #[error(transparent)]
     CampSlices(#[from] nw_world::camps::CampSlicesError),
+    /// The alias spawner file cannot be written.
+    #[error(transparent)]
+    AliasSpawners(#[from] nw_world::alias_spawners::AliasSpawnersError),
+    /// The alias asset of a spawner does not read.
+    #[error("{path}: {source}")]
+    AliasEntries {
+        /// The alias asset.
+        path: String,
+        /// Why.
+        source: nw_world::level_script::LevelScriptError,
+    },
     /// The interaction animation file cannot be written.
     #[error(transparent)]
     InteractionAnimations(#[from] nw_world::interaction_animations::InteractionAnimationsError),

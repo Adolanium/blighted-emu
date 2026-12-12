@@ -4,6 +4,7 @@
 //! level facts that the sim and a client bot both read (door frames, sign boards, gather points,
 //! settlements, influence towers, the Outpost Rush and capture the flag maps).
 
+pub mod alias_spawners;
 pub mod camps;
 pub mod capitals;
 pub mod catacomb_tiles;

@@ -9,6 +9,7 @@ pub mod ai_data;
 #[cfg(all(test, feature = "ai-replay"))]
 mod ai_replay;
 pub mod ai_trace;
+pub mod alias_spawners;
 pub mod breach_tiers;
 pub mod build;
 pub mod camp_slices;

@@ -15,6 +15,7 @@ use content_tool::ai_data::{AiDataReport, DEFAULT_SERVER_PAK, SERVER_PAK_ENV, bu
 use content_tool::ai_trace::{
     AiTrace, DEFAULT_TRACE_PATH, read_creatures, trace_ledger, write_trace,
 };
+use content_tool::alias_spawners::build_alias_spawners;
 use content_tool::breach_tiers::build_breach_tiers;
 use content_tool::build::run_build;
 use content_tool::camp_slices::build_camp_slices;
@@ -73,14 +74,15 @@ use nw_content::client_build::load_client_build;
 use nw_content::combat::{CombatData, CombatRows};
 use nw_content::creature_animations::write_rows;
 use nw_content::layout::{
-    ABILITY_INSTANCES, AI_DATA, BREACH_TIERS, CAMP_SLICES, CATACOMB_LEVEL, CATACOMB_TILES,
-    CLAIM_PLOTS, COLLISION, COLLISION_LEVELS, CONTENT_DIR_ENV, CREATURE_ANIMATIONS, ContentLayout,
-    DEFAULT_CONTENT_DIR, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS, FTUE_ENTITIES, FileRef,
-    INTERACTION_ANIMATIONS, LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS, LevelFile, MOB_PREFABS,
-    MUSIC_CHARTS, OPEN_WORLD_LEVEL, PLAYER_ABILITIES, PLAYER_ATTACKS, PLAYER_CAGE, PLAYER_SLAYER,
-    QUEST_VOLUMES, QUEST_VOLUMES_LEVELS, QUICK_COURSES, RETAIL_BUNDLE, RETAIL_WORLD, ROADS,
-    ROADS_LEVELS, SEASONAL_SPAWNS, SLAYER_RECIPES, STEPS, STORE, STRUCTURE_BOXES, Step, StepLevels,
-    StepSpec, TERRITORY_NAMES, WATER, WATER_LEVELS, write_atomic,
+    ABILITY_INSTANCES, AI_DATA, ALIAS_SPAWNERS, BREACH_TIERS, CAMP_SLICES, CATACOMB_LEVEL,
+    CATACOMB_TILES, CLAIM_PLOTS, COLLISION, COLLISION_LEVELS, CONTENT_DIR_ENV, CREATURE_ANIMATIONS,
+    ContentLayout, DEFAULT_CONTENT_DIR, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS,
+    FTUE_ENTITIES, FileRef, INTERACTION_ANIMATIONS, LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS,
+    LevelFile, MOB_PREFABS, MUSIC_CHARTS, OPEN_WORLD_LEVEL, PLAYER_ABILITIES, PLAYER_ATTACKS,
+    PLAYER_CAGE, PLAYER_SLAYER, QUEST_VOLUMES, QUEST_VOLUMES_LEVELS, QUICK_COURSES, RETAIL_BUNDLE,
+    RETAIL_WORLD, ROADS, ROADS_LEVELS, SEASONAL_SPAWNS, SLAYER_RECIPES, STEPS, STORE,
+    STRUCTURE_BOXES, Step, StepLevels, StepSpec, TERRITORY_NAMES, WATER, WATER_LEVELS,
+    write_atomic,
 };
 use nw_content::manifest::{record, record_made_from};
 use nw_content::mob_prefabs::MobPrefabs;
@@ -336,6 +338,10 @@ enum Command {
     /// Writes the interaction animation file: the `InteractionAnimationID` of each slice that
     /// the open world's spawners and capitals name, from the game paks and the open world file.
     InteractionAnimations,
+    /// Writes the alias spawner file: the vitals row and the alias entries (slice, asset,
+    /// `Percent`) of each open world point spawner capital that spawns one of several slices of
+    /// an alias, from the game paks and the open world file.
+    AliasSpawners,
     /// Writes the seasonal spawn group file: the area spawner, the spawned slice and the world
     /// place of each location of every seasonal spawn group capital of the open world (the
     /// Winter Convergence lost presents) and of every gimmick spawn group capital (the explosive
@@ -817,6 +823,18 @@ fn run_step(
             );
             vec![FileRef::build(INTERACTION_ANIMATIONS)]
         }
+        Step::AliasSpawners => {
+            let report = build_alias_spawners(&source()?, layout)?;
+            println!(
+                "{}: {} alias spawners with {} entries ({} aliases missing: {:?})",
+                report.path.display(),
+                report.spawners,
+                report.entries,
+                report.missing_aliases.len(),
+                report.missing_aliases
+            );
+            vec![FileRef::build(ALIAS_SPAWNERS)]
+        }
         Step::SeasonalSpawns => {
             let report = build_seasonal_spawns(&paks()?, layout)?;
             println!(
@@ -1026,6 +1044,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::CatacombTiles => with_build_levels(Step::CatacombTiles)?,
         Command::CampSlices => with_build_levels(Step::CampSlices)?,
         Command::InteractionAnimations => with_build_levels(Step::InteractionAnimations)?,
+        Command::AliasSpawners => with_build_levels(Step::AliasSpawners)?,
         Command::SeasonalSpawns => with_build_levels(Step::SeasonalSpawns)?,
         Command::StructureBoxes => with_build_levels(Step::StructureBoxes)?,
         Command::ClaimPlots => with_build_levels(Step::ClaimPlots)?,
