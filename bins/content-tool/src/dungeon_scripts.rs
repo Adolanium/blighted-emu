@@ -244,16 +244,7 @@ impl SliceSource for PakSlices<'_> {
         }
         let mut root = None;
         for (entry, bytes) in self.index.read_each(&[path.to_owned()], |_, bytes| bytes) {
-            let bytes = without_azcs(bytes?).map_err(|source| DungeonScriptsBuildError::Azcs {
-                path: entry.clone(),
-                source,
-            })?;
-            root = Some(parse_object_stream(&bytes).map_err(|source| {
-                DungeonScriptsBuildError::ObjectStream {
-                    path: entry.clone(),
-                    source,
-                }
-            })?);
+            root = Some(slice_root(&entry, bytes?)?);
         }
         self.read.insert(path.to_owned(), root.clone());
         Ok(root)
@@ -264,6 +255,22 @@ impl SliceSource for PakSlices<'_> {
     ) -> Result<Option<&HashMap<[u8; ASSET_ID_LEN], String>>, DungeonScriptsBuildError> {
         self.catalog().map(Some)
     }
+}
+
+/// The ObjectStream root of the pak entry `path` of `bytes`.
+///
+/// # Errors
+///
+/// Returns [`DungeonScriptsBuildError`] when the entry is not a readable ObjectStream.
+pub(crate) fn slice_root(path: &str, bytes: Vec<u8>) -> Result<Element, DungeonScriptsBuildError> {
+    let bytes = without_azcs(bytes).map_err(|source| DungeonScriptsBuildError::Azcs {
+        path: path.to_owned(),
+        source,
+    })?;
+    parse_object_stream(&bytes).map_err(|source| DungeonScriptsBuildError::ObjectStream {
+        path: path.to_owned(),
+        source,
+    })
 }
 
 /// What a build found and left out.
