@@ -3675,6 +3675,10 @@
               "proof": "tests"
             },
             {
+              "check": "Quest walk recheck: 28 quests move from fault to work. The walk names waiting steps at its round limit, plays the puzzle use at a gather end, runs game-mode quests in their mode, finds achievements set by a craft or salvage, and equips by the real call; town board goal templates with no mission row count as not offered (2026-12-12, tests). Open: FM_12_EXP_02 elite raid encounter has no data.",
+              "proof": "tests"
+            },
+            {
               "check": "Jewelry equips into its paperdoll slot: amulet 5, earring (token) 6, ring 7, from the client PaperdollSlotTypes enum; amulet also seen in a retail equip (2026-12-12, tests).",
               "proof": "tests"
             },

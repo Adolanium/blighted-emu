@@ -177,6 +177,10 @@ impl ProgressionReward {
 
 /// `Type` of an objective that a town board or a faction board gives.
 const MISSION_TYPE: &str = "Mission";
+/// `Type` of a town board's community goal objective (`CM_procurer_acquire_X_items`): retail
+/// takes one by the CRC of its `MissionData` row (3819 `OnCommunityGoalSelectionRequest`,
+/// `Hivetownboardmissions` 24.045 s), as a board takes a mission.
+const COMMUNITY_GOAL_TYPE: &str = "CommunityGoal";
 
 /// The `Objectives` cells a quest needs.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -498,15 +502,17 @@ impl QuestBook {
         }
     }
 
-    /// Whether objective `id` (any case) is a board mission (`Type` `Mission`) that no data
-    /// starts ([`Self::started_by_data`]): a board gives a mission only by a `MissionData`
-    /// row, so no board gives this one (content bundle 25810808: `FM_0202_objective`, which
-    /// only its own `Objectives` row names).
+    /// Whether objective `id` (any case) is a board mission (`Type` `Mission` or
+    /// `CommunityGoal`) that no data starts ([`Self::started_by_data`]): a board gives a mission
+    /// only by a `MissionData` row, so no board gives this one (content bundle 25810808:
+    /// `FM_0202_objective` and the courier template `CM_merchant_transport_item`, which only
+    /// their own `Objectives` rows name).
     pub(crate) fn mission_without_start(&self, id: &str) -> bool {
-        self.objectives
-            .get(&id.to_lowercase())
-            .is_some_and(|row| row.kind.eq_ignore_ascii_case(MISSION_TYPE))
-            && !self.started_by_data(id)
+        self.objectives.get(&id.to_lowercase()).is_some_and(|row| {
+            [MISSION_TYPE, COMMUNITY_GOAL_TYPE]
+                .iter()
+                .any(|kind| row.kind.eq_ignore_ascii_case(kind))
+        }) && !self.started_by_data(id)
     }
 
     /// Whether the game data starts objective `id` (any case) without an NPC's offer: it is a
@@ -2309,6 +2315,7 @@ mod tests {
         const NEXT: &str = "98_C_0102_RankUp";
         const TRACKED: &str = "0402_0401_factionhandoff";
         const LEGACY: &str = "FM_0202_objective";
+        const COURIER: &str = "CM_merchant_transport_item";
         let row = |id: &str| ObjectiveRow {
             id: id.to_owned(),
             root: "root".to_owned(),
@@ -2330,6 +2337,10 @@ mod tests {
                 ObjectiveRow {
                     kind: MISSION_TYPE.to_owned(),
                     ..row(LEGACY)
+                },
+                ObjectiveRow {
+                    kind: COMMUNITY_GOAL_TYPE.to_owned(),
+                    ..row(COURIER)
                 },
                 ObjectiveRow {
                     kind: MISSION_TYPE.to_owned(),
@@ -2362,6 +2373,10 @@ mod tests {
         assert!(!book.started_by_data(FIRST), "an NPC offers it");
         assert!(!book.started_by_data(LEGACY), "nothing names it");
         assert!(book.mission_without_start(LEGACY));
+        assert!(
+            book.mission_without_start(COURIER),
+            "a town board goal no mission row names"
+        );
         assert!(
             !book.mission_without_start(TEMPLATE),
             "a mission row's template"

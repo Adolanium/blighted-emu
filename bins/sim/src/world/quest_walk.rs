@@ -30,6 +30,11 @@ use crate::player_content::requirement_met;
 
 /// The time of one world tick.
 const TICK_MS: u64 = 33;
+/// The items of its stack that the walk's equip call puts on.
+const EQUIP_QUANTITY: u32 = 1;
+/// The last byte of an equip call (`ClientFacetMsg::EquipItem`): 0 in all 57 equip calls of
+/// retail `equipping_gear-items`.
+const EQUIP_FLAG: u8 = 0;
 /// The ticks after each round of steps.
 const TICKS_PER_ROUND: u64 = 3;
 /// The time a round waits when its steps changed nothing: a timer or a patrol ends meanwhile.
@@ -289,6 +294,15 @@ pub(crate) struct WaitingStep {
     /// Whether a task of its quest, waiting or not, drops the step's item from containers
     /// ([`crate::objectives::ObjectiveRun::drops_from_containers`]).
     container_item: bool,
+}
+
+/// The tasks of `steps`, each with its kind: `Task_A (Timer), Task_B (Objective)`.
+fn step_list(steps: &[WaitingStep]) -> String {
+    steps
+        .iter()
+        .map(|step| format!("{} ({})", step.task, step.kind.name()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The connection of walk character `number` on gateway `gateway`.
@@ -645,11 +659,7 @@ impl SimWorld {
                         Outcome::Broken,
                         format!(
                             "no step progresses after the walk did what each asks: {}",
-                            steps
-                                .iter()
-                                .map(|step| format!("{} ({})", step.task, step.kind.name()))
-                                .collect::<Vec<_>>()
-                                .join(", ")
+                            step_list(&steps)
                         ),
                     )
                 }),
@@ -659,7 +669,10 @@ impl SimWorld {
             return;
         }
         walk.outcome = Outcome::Broken;
-        walk.stop = Some(format!("still running after {MAX_ROUNDS} rounds"));
+        walk.stop = Some(format!(
+            "still running after {MAX_ROUNDS} rounds; it waits at: {}",
+            step_list(&self.walk_waiting(number))
+        ));
     }
 
     /// The stop of `step` when it counts only in an instance game mode this sim does not run
@@ -668,7 +681,21 @@ impl SimWorld {
     /// encounter of its script is broken. `None` for a step without a game mode, with one the
     /// content does not know, or with the one this sim runs.
     fn walk_other_game_mode(&self, level: &QuestGuide, step: &WaitingStep) -> Option<StepPlan> {
-        let mode = step.game_mode.as_deref()?;
+        let enemy = match &step.kind {
+            TaskKind::KillContribution { enemy, .. } => Some(enemy.as_str()),
+            _ => None,
+        };
+        self.walk_in_game_mode(level, step.game_mode.as_deref()?, enemy)
+    }
+
+    /// The stop of a step played in game mode `mode`, as [`Self::walk_other_game_mode`]: for a
+    /// kill of `enemy`, broken when that mode spawns no such mob.
+    fn walk_in_game_mode(
+        &self,
+        level: &QuestGuide,
+        mode: &str,
+        enemy: Option<&str>,
+    ) -> Option<StepPlan> {
         let found = self.content.instances.by_id(mode)?;
         let inside = self
             .instance_run
@@ -677,7 +704,7 @@ impl SimWorld {
         if inside {
             return None;
         }
-        if let TaskKind::KillContribution { enemy, .. } = &step.kind {
+        if let Some(enemy) = enemy {
             let Some(spawns) = level.instance_spawns.get(&found.id.to_lowercase()) else {
                 return Some(StepPlan::Stop(
                     Outcome::Broken,
@@ -804,7 +831,10 @@ impl SimWorld {
     }
 
     /// What gives achievement `name` on this level: a quest's end or step, a lore note of the
-    /// level, or an archetype pick.
+    /// level, an archetype pick, a recipe's craft (its first craft or unlock achievement: the
+    /// artifact quests wait for `FC_Artifact_*`, [`super::crafting`] sets it at the craft's end),
+    /// or an item's salvage (its salvage achievement, or the achievement of its salvage game
+    /// event: `EF_Tour_0` waits for the mount reward box's, [`super::salvage`]).
     pub(super) fn walk_achievement_source(&self, level: &QuestGuide, name: &str) -> Option<String> {
         if let Some(source) = level.achievement_sources.get(&name.to_lowercase()) {
             return Some(source.clone());
@@ -816,11 +846,28 @@ impl SimWorld {
                 .first(note.id)
                 .map(|_| format!("the lore note {} of the level", note.title));
         }
-        self.content
+        if let Some((backstory, _)) = self
+            .content
             .archetype_unlocks
             .iter()
             .find(|(_, unlock)| unlock.eq_ignore_ascii_case(name))
-            .map(|(backstory, _)| format!("the archetype pick {backstory}"))
+        {
+            return Some(format!("the archetype pick {backstory}"));
+        }
+        if let Some(recipe) = self.content.recipes.setting(name) {
+            return Some(format!("the craft of recipe {}", recipe.id));
+        }
+        let event_sets = |event: &str| {
+            self.content
+                .event_grants
+                .get(event)
+                .and_then(|grant| grant.achievement.as_deref())
+                .is_some_and(|set| set.eq_ignore_ascii_case(name))
+        };
+        self.content
+            .salvage
+            .item_setting(name, event_sets)
+            .map(|item| format!("the salvage of item {item}"))
     }
 
     /// Runs the world for [`TICKS_PER_ROUND`] ticks from `now_ms` on.
@@ -1375,8 +1422,12 @@ impl SimWorld {
             TaskKind::Consecutive
             | TaskKind::Partial
             | TaskKind::Simple
-            | TaskKind::Timer { .. }
-            | TaskKind::FailTimer => StepPlan::Wait,
+            | TaskKind::Timer { .. } => StepPlan::Wait,
+            // A fail timer never ends its branch: as a pin, its container ends through its other
+            // steps (`09A_M15_SoulTrial_Fail` beside the trial fight), and when nothing else moves
+            // the round's "no step progresses" stop names it (`M_task_courier_timer_Xs` of the
+            // courier templates, whose simple container waits for all its steps).
+            TaskKind::FailTimer => StepPlan::Pin,
             TaskKind::UnlockAchievement(_)
             | TaskKind::LockAchievement(_)
             | TaskKind::TemporaryUnlock(_)
@@ -1427,8 +1478,13 @@ impl SimWorld {
                     "the server has no puzzle of slayer script {script}"
                 )),
             },
+            // The achievements with a source are given; the step holds when they meet its
+            // expression: of an `||`, one with a source is enough (`Task_Craft_Artifact_*` waits
+            // for `FC_Artifact_X || FC_Artifact_X_GS725`, and only the first has a recipe that
+            // sets it; the second is that recipe's `HiddenByAchievementId`).
             TaskKind::HasAchievement(expression) => {
                 let mut given = Vec::new();
+                let mut without_source = None;
                 for (name, negated) in expression_names(expression) {
                     if negated {
                         continue;
@@ -1436,14 +1492,20 @@ impl SimWorld {
                     match self.walk_achievement_source(level, &name) {
                         Some(source) => given.push((name, source)),
                         None => {
-                            return StepPlan::Stop(
-                                Outcome::NeedsLook,
-                                format!("waits for achievement {name}; no quest or step gives it"),
-                            );
+                            without_source.get_or_insert(name);
                         }
                     }
                 }
-                StepPlan::Achievements(given)
+                let met = requirement_met(expression, |id| {
+                    given.iter().any(|(name, _)| name.eq_ignore_ascii_case(id))
+                });
+                match without_source {
+                    Some(name) if !met => StepPlan::Stop(
+                        Outcome::NeedsLook,
+                        format!("waits for achievement {name}; no quest or step gives it"),
+                    ),
+                    _ => StepPlan::Achievements(given),
+                }
             }
             TaskKind::CinematicStart(cinematic) => {
                 StepPlan::Client(ClientStep::CinematicStart(*cinematic))
@@ -1686,6 +1748,13 @@ impl SimWorld {
                 }
             }
             TaskKind::UseItems { item, count } => event(FlowEvent::Used(item.clone()), *count),
+            // A tracked objective that has no row never starts, so the step never ends (content
+            // bundle 25810808: `9804_C_0001_RankUp` tracks `0402_0401_factionhandoff`).
+            TaskKind::Objective(objective) if self.content.quests.quest(objective).is_none() => {
+                broken(format!(
+                    "tracks objective {objective}, which has no objective row"
+                ))
+            }
             TaskKind::Objective(_) => StepPlan::Wait,
             TaskKind::GoToTerritory { territory, poi } => {
                 let Ok(territory) = u16::try_from(*territory) else {
@@ -2483,6 +2552,15 @@ impl SimWorld {
                     encounter,
                 }
             }
+            // A point of interest of an instance is played in its game mode (retail
+            // `FM_Raid_0314`: the Corrupted of `dungeon_forge_40351`, whose territory row names
+            // `DungeonGreatCleave01`; that expedition's level spawns them).
+            None if let Some(plan) = place
+                .and_then(|place| self.content.poi_tags.game_mode_of(place))
+                .and_then(|mode| self.walk_in_game_mode(level, mode, Some(enemy))) =>
+            {
+                plan
+            }
             None => {
                 let where_ = place
                     .map(|place| format!(" in POI {place}"))
@@ -2843,6 +2921,27 @@ impl SimWorld {
                 }
                 Play::Done(Some(format!("progression {id} set to {target}")))
             }
+            // An equip step is the client's equip call of the item put in the bag: a
+            // stay-active equip step (the 73 artifact `Task_Equip_*`) holds only while the item
+            // is worn (`sync_unworn`, retail `equipping_gear-items`), so its event alone does not
+            // end it. An item with no paperdoll slot is played as its event.
+            StepPlan::Event(FlowEvent::Equipped(item), count) => {
+                self.give_loot(
+                    number,
+                    vec![(item.clone(), count)],
+                    ItemReason::GmGive,
+                    now_ms,
+                );
+                let entity = self.player_by_number(number);
+                match self.equip_from_bag(entity, StepPlan::Event(FlowEvent::Equipped(item), count))
+                {
+                    StepPlan::Event(flow, count) => {
+                        let note = self.walk_flow(number, &flow, count, now_ms);
+                        Play::Done(Some(format!("{note}, by event")))
+                    }
+                    equip => self.walk_act(level, number, connection, equip, now_ms),
+                }
+            }
             StepPlan::Event(flow, count) => {
                 let note = self.walk_flow(number, &flow, count, now_ms);
                 Play::Done(Some(format!("{note}, by event")))
@@ -2853,9 +2952,24 @@ impl SimWorld {
                 let note = self.walk_flow(number, &FlowEvent::Interacted(tag), count, now_ms);
                 Play::Done(Some(format!("{note}, by event (object {object:016x})")))
             }
-            StepPlan::Equip { item, slot, .. } => {
-                let note = self.walk_flow(number, &FlowEvent::Equipped(item), 1, now_ms);
-                Play::Done(Some(format!("{note}, by event (slot {slot})")))
+            StepPlan::Equip {
+                item,
+                bag_slot,
+                instance,
+                slot,
+            } => {
+                let equip = ClientFacetMsg::EquipItem {
+                    header: header(number),
+                    bag_slot,
+                    equip_slot: slot,
+                    quantity: EQUIP_QUANTITY,
+                    instance,
+                    flag: EQUIP_FLAG,
+                };
+                let _ = self.facet_message(connection, equip, now_ms);
+                Play::Done(Some(format!(
+                    "{item} equipped from bag slot {bag_slot} into slot {slot}"
+                )))
             }
             StepPlan::Encounter { event, .. } | StepPlan::Start { event, .. } => {
                 self.walk_act(level, number, connection, *event, now_ms)
@@ -2863,8 +2977,17 @@ impl SimWorld {
             StepPlan::Skin { item, .. } | StepPlan::Loot { item, .. } => {
                 self.walk_act(level, number, connection, *item, now_ms)
             }
-            StepPlan::Gather { event, .. }
-            | StepPlan::Camp { event, .. }
+            // The end of a gather is also the use of the puzzle object it is, as the server's
+            // gather end (`super::gathering`) plays it: the altars of `PuzzleMSQAttackMentally`
+            // give their achievements so (retail `99g_msq_sm_attackmentally`, 176.082 s).
+            StepPlan::Gather {
+                gatherable, event, ..
+            } => {
+                let play = self.walk_act(level, number, connection, *event, now_ms);
+                self.puzzle_gathered(number, &gatherable, now_ms);
+                play
+            }
+            StepPlan::Camp { event, .. }
             | StepPlan::Craft { event, .. }
             | StepPlan::Fish { event, .. }
             | StepPlan::Pvp { event, .. }
@@ -2882,7 +3005,7 @@ impl SimWorld {
     /// Plays `flow` `count` times for walk character `number` as the game event the server
     /// makes of it, and names what it played.
     fn walk_flow(&mut self, number: u64, flow: &FlowEvent, count: u32, now_ms: u64) -> String {
-        if let FlowEvent::Equipped(item) | FlowEvent::Used(item) = flow {
+        if let FlowEvent::Used(item) = flow {
             self.give_loot(
                 number,
                 vec![(item.clone(), count)],
@@ -3015,8 +3138,8 @@ impl SimWorld {
     }
 
     /// `plan`, with an equip step whose item is in the bag of player `entity` as the equip call
-    /// that puts it on ([`StepPlan::Equip`]); any other plan as it is. The walk plays the equip
-    /// as its event; a bot sends the call.
+    /// that puts it on ([`StepPlan::Equip`]); any other plan as it is. The walk and a bot send
+    /// the call.
     fn equip_from_bag(&self, entity: Option<bevy_ecs::entity::Entity>, plan: StepPlan) -> StepPlan {
         let StepPlan::Event(FlowEvent::Equipped(item), count) = plan else {
             return plan;
@@ -4174,7 +4297,10 @@ fn breach_core_gatherable_id(slice: &str) -> Option<String> {
 mod tests {
     use std::sync::Arc;
 
+    use nw_content::crafting::{Recipe, RecipeDetails, Recipes};
     use nw_content::poi_tags::PoiTags;
+    use nw_content::rewards::{EventGrant, EventGrants};
+    use nw_content::salvage::{Salvage, SalvageRow};
     use nw_sim_core::test_support::NoGround;
 
     use super::super::tests::{CELL_M, MANY, MAX_PLAYERS, NOW, settings, slot, table, test_spawn};
@@ -4239,6 +4365,37 @@ mod tests {
     const LORE_ID: &str = "Walk_Note";
     const LORE_TITLE: &str = "@Walk_Note_Title";
     const LORE_ACHIEVEMENT: &str = "Lore_unlock_Walk_Note";
+    /// A quest that waits for the first craft achievement of a recipe (retail
+    /// `Objective_Artifact_Set1_1hFlail`: `FC_Artifact_Set1_1hFlail` of recipe
+    /// `Artifact_Set1_1hFlail`).
+    const CRAFT_QUEST: &str = "walk_craft";
+    const CRAFT_RECIPE: &str = "Walk_Artifact";
+    const CRAFT_ACHIEVEMENT: &str = "FC_Walk_Artifact";
+    /// The other name of the step's `||`, which no recipe sets (retail
+    /// `FC_Artifact_Set1_1hFlail_GS725`, the recipe's `HiddenByAchievementId`).
+    const CRAFT_HIDDEN_BY: &str = "FC_Walk_Artifact_GS725";
+    /// A quest that waits for the achievement of a box's salvage game event (retail `EF_Tour_0`:
+    /// `MountItem_MountReward_Box_1` fires `Reward_MountReward_Box_1`, which sets
+    /// `AwardAchievement_Mount_Horse_1`).
+    const BOX_QUEST: &str = "walk_box";
+    const BOX_ITEM: &str = "Walk_RewardBox";
+    const BOX_EVENT: &str = "Walk_Reward_Box";
+    const BOX_ACHIEVEMENT: &str = "Walk_Award";
+    /// A town board goal that no mission row names, whose simple container holds a fail timer
+    /// (retail `CM_merchant_transport_item`: `M_task_courier_timer_Xs`).
+    const COURIER: &str = "walk_courier";
+    /// A quest that tracks an objective without a row (retail `9804_C_0001_RankUp`:
+    /// `0402_0401_factionhandoff`).
+    const HANDOFF: &str = "walk_handoff";
+    const GONE_OBJECTIVE: &str = "walk_gone_handoff";
+    /// A quest whose kill counts only in a point of interest whose territory row names the
+    /// trial's game mode (retail `FM_Raid_0314`: `dungeon_forge_40351`, `DungeonGreatCleave01`).
+    const FORGE_QUEST: &str = "walk_forge";
+    const FORGE: &str = "walk_forge_poi";
+    const FORGE_TERRITORY: u16 = 4_343;
+    /// A quest whose timer outlasts the walk's rounds.
+    const LOOP_QUEST: &str = "walk_loop";
+    const LOOP_TIMER_S: f64 = 1.0e7;
 
     fn gateway() -> BusId {
         BusId::try_from("gw-walk".to_owned()).expect("id")
@@ -4296,6 +4453,15 @@ mod tests {
                 objective(LOOT_QUEST, "k_root", None),
                 objective(MODE_WYRM, "y_root", None),
                 objective(MODE_BOAR, "x_root", None),
+                objective(CRAFT_QUEST, "u_root", None),
+                objective(BOX_QUEST, "v_root", None),
+                ObjectiveRow {
+                    kind: "CommunityGoal".to_owned(),
+                    ..objective(COURIER, "f_root", None)
+                },
+                objective(HANDOFF, "h_root", None),
+                objective(LOOP_QUEST, "z_root", None),
+                objective(FORGE_QUEST, "i_root", None),
                 ObjectiveRow {
                     schedule: Some(EVENT_SCHEDULE.to_owned()),
                     resets_at_schedule_end: true,
@@ -4420,6 +4586,41 @@ mod tests {
                     target_qty: Some(3),
                     ..task("w_kill", "TaskKillContribution", &[])
                 },
+                task("u_root", "ConsecutiveTaskContainer", &["u_crafted"]),
+                TaskRow {
+                    item_name: Some(format!("{CRAFT_ACHIEVEMENT} || {CRAFT_HIDDEN_BY}")),
+                    ..task("u_crafted", "TaskAchievement", &[])
+                },
+                task("v_root", "ConsecutiveTaskContainer", &["v_opened"]),
+                TaskRow {
+                    item_name: Some(BOX_ACHIEVEMENT.to_owned()),
+                    ..task("v_opened", "TaskAchievement", &[])
+                },
+                task("f_root", "SimpleTaskContainer", &["f_loot", "f_fail"]),
+                task("f_loot", "TaskHaveAndReturnItems", &[]),
+                TaskRow {
+                    duration: Some(1.0),
+                    fail_on_condition: Some("1".to_owned()),
+                    ..task("f_fail", "TaskTimer", &[])
+                },
+                task("h_root", "ConsecutiveTaskContainer", &["h_push"]),
+                TaskRow {
+                    item_name: Some(GONE_OBJECTIVE.to_owned()),
+                    ..task("h_push", "TaskObjective", &[])
+                },
+                task("i_root", "ConsecutiveTaskContainer", &["i_kill"]),
+                TaskRow {
+                    kill_enemy_type: Some(WYRM.to_owned()),
+                    target_qty: Some(1),
+                    poi_tag: Some(FORGE.to_owned()),
+                    enforce_location: true,
+                    ..task("i_kill", "TaskKillContribution", &[])
+                },
+                task("z_root", "ConsecutiveTaskContainer", &["z_wait"]),
+                TaskRow {
+                    duration: Some(LOOP_TIMER_S),
+                    ..task("z_wait", "TaskTimer", &[])
+                },
             ]),
         );
         let mut combat = test_combat();
@@ -4454,7 +4655,14 @@ mod tests {
                     (TEST_MOB.to_owned(), "Boar,Hostile".to_owned()),
                     (WYRM_MOB.to_owned(), format!("{WYRM},Hostile")),
                 ]),
-                poi_tags: PoiTags::build([(u32::from(CAMP_TERRITORY), CAMP.to_owned())]),
+                poi_tags: PoiTags::build([
+                    (u32::from(CAMP_TERRITORY), CAMP.to_owned()),
+                    (u32::from(FORGE_TERRITORY), FORGE.to_owned()),
+                ])
+                .with_game_modes([(
+                    u32::from(FORGE_TERRITORY),
+                    super::super::instances::tests::trial().id,
+                )]),
                 gather_points: PlacedPoints::of([
                     (lowercase_crc32(ORB_OBJECT), at(CELL_M / 2.0 + 20.0)),
                     (lowercase_crc32(RESCUE_GATHERABLE), at(CELL_M / 2.0 + 25.0)),
@@ -4471,6 +4679,39 @@ mod tests {
                 lore_points: PlacedPoints::of([(
                     lowercase_crc32(LORE_ID),
                     at(CELL_M / 2.0 + 35.0),
+                )]),
+                recipes: Recipes::build(
+                    [Recipe {
+                        id: CRAFT_RECIPE.to_owned(),
+                        item: CRAFT_RECIPE.to_owned(),
+                        quantity: 1,
+                        ingredients: Vec::new(),
+                        stations: Vec::new(),
+                    }],
+                    [],
+                )
+                .with_details([(
+                    CRAFT_RECIPE.to_owned(),
+                    RecipeDetails {
+                        first_craft_achievement: Some(CRAFT_ACHIEVEMENT.to_owned()),
+                        ..RecipeDetails::default()
+                    },
+                )]),
+                salvage: Salvage::build(
+                    [SalvageRow {
+                        item: BOX_ITEM.to_owned(),
+                        salvageable: true,
+                        event: Some(BOX_EVENT.to_owned()),
+                        ..SalvageRow::default()
+                    }],
+                    [],
+                ),
+                event_grants: EventGrants::build([(
+                    BOX_EVENT.to_owned(),
+                    EventGrant {
+                        achievement: Some(BOX_ACHIEVEMENT.to_owned()),
+                        ..EventGrant::default()
+                    },
                 )]),
                 gatherables: nw_content::gathering::Gatherables::build([
                     nw_content::gathering::Gatherable {
@@ -4617,6 +4858,79 @@ mod tests {
     }
 
     #[test]
+    fn an_achievement_step_is_given_by_the_craft_or_the_salvage_that_sets_it() {
+        /// The bit of the craft achievement: an `||` step reads the player's achievements.
+        const CRAFT_ACHIEVEMENT_BIT: u32 = 5;
+        let (mut world, level) = walk_world();
+        world.achievement_rules = super::super::level_flow::AchievementRules::of(
+            &nw_content::achievements::AchievementIndexes::build([(
+                CRAFT_ACHIEVEMENT.to_owned(),
+                CRAFT_ACHIEVEMENT_BIT,
+            )]),
+            &[],
+        );
+        let mut now = NOW;
+        for (number, quest, source) in [
+            (
+                1,
+                CRAFT_QUEST,
+                format!("the craft of recipe {CRAFT_RECIPE}"),
+            ),
+            (
+                2,
+                BOX_QUEST,
+                format!("the salvage of item {}", BOX_ITEM.to_lowercase()),
+            ),
+        ] {
+            let walked = world.walk_quest(&level, &gateway(), number, quest, &mut now);
+            assert_eq!(walked.outcome, Outcome::Completed, "{walked:?}");
+            assert!(
+                walked.notes.iter().any(|note| note.contains(&source)),
+                "{walked:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_step_that_never_ends_stops_the_walk_with_its_name() {
+        let (mut world, level) = walk_world();
+        let mut now = NOW;
+        let courier = world.walk_quest(&level, &gateway(), 1, COURIER, &mut now);
+        assert_eq!(
+            courier.outcome,
+            Outcome::NotOffered,
+            "no mission row gives the board goal: {courier:?}"
+        );
+        assert!(
+            courier
+                .stop
+                .as_deref()
+                .is_some_and(|stop| stop.contains("no step progresses")
+                    && stop.contains("f_fail (FailTimer)")),
+            "the fail timer holds its simple container: {courier:?}"
+        );
+        let handoff = world.walk_quest(&level, &gateway(), 2, HANDOFF, &mut now);
+        assert_eq!(handoff.outcome, Outcome::Broken);
+        assert!(
+            handoff
+                .stop
+                .as_deref()
+                .is_some_and(|stop| stop.contains(&format!(
+                    "tracks objective {GONE_OBJECTIVE}, which has no objective row"
+                ))),
+            "{handoff:?}"
+        );
+        let looped = world.walk_quest(&level, &gateway(), 3, LOOP_QUEST, &mut now);
+        assert_eq!(looped.outcome, Outcome::Broken);
+        assert!(
+            looped.stop.as_deref().is_some_and(|stop| stop
+                .contains(&format!("still running after {MAX_ROUNDS} rounds"))
+                && stop.contains("z_wait (Timer)")),
+            "the stop names the step it waits at: {looped:?}"
+        );
+    }
+
+    #[test]
     fn a_quest_of_a_closed_schedule_is_refused_and_the_walk_opens_the_schedule_for_it() {
         const PLAYER: u64 = 1;
         const WALKER: u64 = 2;
@@ -4717,6 +5031,38 @@ mod tests {
                 |stop| stop.contains("x_kill") && stop.contains("needs a run of game mode")
             ),
             "{boar:?}"
+        );
+    }
+
+    #[test]
+    fn a_kill_in_a_point_of_interest_of_an_instance_is_checked_against_its_game_mode() {
+        let (mut world, mut level) = walk_world();
+        let mode = super::super::instances::tests::trial().id.to_lowercase();
+        let mut now = NOW;
+        level.instance_spawns.insert(mode.clone(), Vec::new());
+        let no_mob = world.walk_quest(&level, &gateway(), 1, FORGE_QUEST, &mut now);
+        assert_eq!(no_mob.outcome, Outcome::Broken, "{no_mob:?}");
+        assert!(
+            no_mob
+                .stop
+                .as_deref()
+                .is_some_and(|stop| stop.contains("no mob that counts as Wyrm spawns in level")),
+            "{no_mob:?}"
+        );
+        level.instance_spawns.insert(
+            mode,
+            vec![VitalsSpawn {
+                vitals_id: lowercase_crc32(WYRM_MOB),
+                ..test_spawn(0.0)
+            }],
+        );
+        let wyrm = world.walk_quest(&level, &gateway(), 2, FORGE_QUEST, &mut now);
+        assert_eq!(wyrm.outcome, Outcome::NotWalked, "{wyrm:?}");
+        assert!(
+            wyrm.stop.as_deref().is_some_and(
+                |stop| stop.contains("i_kill") && stop.contains("needs a run of game mode")
+            ),
+            "{wyrm:?}"
         );
     }
 
@@ -6752,8 +7098,12 @@ mod tests {
     /// A world whose quest `QUEST` waits, in a simple container, on the slayer script task
     /// `script` and on the achievement steps `achievements`, with the gatherable points
     /// `points`; player 1 is on it.
-    fn puzzle_world(script: &str, achievements: &[&str], points: &[(&str, Position)]) -> SimWorld {
-        let (mut world, _) = walk_world();
+    fn puzzle_world(
+        script: &str,
+        achievements: &[&str],
+        points: &[(&str, Position)],
+    ) -> (SimWorld, QuestGuide) {
+        let (mut world, level) = walk_world();
         world
             .admit(
                 &super::super::tests::admit_at(1, CELL_M / 2.0, true),
@@ -6792,7 +7142,7 @@ mod tests {
         );
         world.content = Arc::new(content);
         world.start_quest(1, PUZZLE_QUEST, NOW).expect("start");
-        world
+        (world, level)
     }
 
     const PUZZLE_QUEST: &str = "walk_puzzle";
@@ -6808,7 +7158,7 @@ mod tests {
             ("99F_MSQ_02_Puzzle2", gong(8288.1, 6693.65)),
             ("99F_MSQ_02_Puzzle3", gong(8263.46, 6684.7)),
         ];
-        let mut world = puzzle_world("PuzzleMSQGong", &[], &gongs);
+        let (mut world, _) = puzzle_world("PuzzleMSQGong", &[], &gongs);
         assert_eq!(
             world.quest_plan_lines(1, PUZZLE_QUEST),
             [
@@ -6848,7 +7198,7 @@ mod tests {
             y: 8993.15,
             z: 645.97,
         };
-        let mut world = puzzle_world(
+        let (mut world, _) = puzzle_world(
             "PuzzleMSQAttackMentally",
             &["99G_MSQ_SM_AttackMentally_Altar_A"],
             &[(ALTARS[0], altar_at)],
@@ -6879,6 +7229,31 @@ mod tests {
         assert!(!world.walk_finished(1, PUZZLE_QUEST), "the 15 s run");
         world.solve_puzzles_due(third + super::super::puzzles::PUZZLES[1].solved_after_ms);
         assert!(world.walk_finished(1, PUZZLE_QUEST));
+    }
+
+    /// Retail `99g_msq_sm_attackmentally`: the walk's gather of each altar ends the way the
+    /// server's gather end does, so the altar gives its achievement, and the quest ends 15.07 s
+    /// after the third altar (the walk looped at `PuzzleAchievement1` when it played only the
+    /// altar's game event).
+    #[test]
+    fn the_walk_gathers_the_altars_to_the_end_of_the_altar_puzzle() {
+        const WALKER: u64 = 2;
+        let (mut world, level) = puzzle_world(
+            "PuzzleMSQAttackMentally",
+            &[
+                "99G_MSQ_SM_AttackMentally_Altar_A",
+                "99G_MSQ_SM_AttackMentally_Altar_B",
+                "99G_MSQ_SM_AttackMentally_Altar_C",
+            ],
+            &[],
+        );
+        let mut now = NOW;
+        let walked = world.walk_quest(&level, &gateway(), WALKER, PUZZLE_QUEST, &mut now);
+        assert_eq!(walked.outcome, Outcome::Completed, "{walked:?}");
+        assert!(
+            now >= NOW + super::super::puzzles::PUZZLES[1].solved_after_ms,
+            "the 15 s run"
+        );
     }
 
     /// The fight at an open world encounter stays in its volume (`YonasRetreat` reset when the
