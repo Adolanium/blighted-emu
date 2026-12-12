@@ -7049,6 +7049,7 @@ mod tests {
                     reaction_paces: std::collections::BTreeMap::new(),
                     collider_radius_mm: None,
                     collider_offset_mm: None,
+                    collider_line_mm: None,
                     skinnable: true,
                     skin_gatherable: Some(PIG_GATHERABLE.to_owned()),
                     spawned_vitals: Vec::new(),

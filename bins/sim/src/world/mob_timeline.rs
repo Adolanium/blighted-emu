@@ -1560,6 +1560,7 @@ mod tests {
             reaction_paces: std::collections::BTreeMap::new(),
             collider_radius_mm: None,
             collider_offset_mm: None,
+            collider_line_mm: None,
             skinnable: false,
             skin_gatherable: None,
             spawned_vitals: Vec::new(),

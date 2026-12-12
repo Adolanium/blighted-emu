@@ -836,6 +836,7 @@ impl MobLooks {
             Some(crate::mobs::MobBody {
                 radius_m: creature.collider_radius_m()?,
                 offset_m: creature.collider_offset_m(),
+                half_line_m: creature.collider_half_line_m(),
             })
         };
         let vitals_ids: std::collections::BTreeSet<u32> = self

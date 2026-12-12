@@ -67,6 +67,9 @@ const MANNEQUIN_TAG_SEPARATOR: char = ',';
 const FILTER_FIELD: &str = "m_strFilter";
 const SHAPES_FIELD_CRC: u32 = 0x91c7_40bc;
 const RADIUS_FIELD: &str = "m_radius";
+/// A capsule's middle line, m, and the way it points (x right, y forward, z up).
+const HEIGHT_FIELD: &str = "m_height";
+const AXIS_FIELD: &str = "m_axis";
 /// The offset of a shape from the entity's place (x right, y forward, z up).
 const SHAPE_OFFSET_FIELD: &str = "m_shapeOffset";
 /// The component's collider configs; each holds a shape and an offset as the component does.
@@ -242,6 +245,8 @@ pub struct SliceMannequin {
     pub collider_radius_mm: Option<u32>,
     /// The ground-plane offset of its body's capsule, mm ([`collider_offset_mm`]).
     pub collider_offset_mm: Option<[i32; 2]>,
+    /// Half the ground-plane middle line of its body's capsule, mm ([`collider_line_mm`]).
+    pub collider_line_mm: Option<[i32; 2]>,
     /// Its corpse can be skinned ([`skinnable`]).
     pub skinnable: bool,
     /// The gatherable of its skinnable corpse ([`skin_gatherable`]).
@@ -306,6 +311,7 @@ pub fn slice_mannequin(bytes: &[u8]) -> Option<SliceMannequin> {
         off_hand: hand_item_in(&all, OFF_HAND_SLOT),
         collider_radius_mm: collider_radius_mm(&all),
         collider_offset_mm: collider_offset_mm(&all),
+        collider_line_mm: collider_line_mm(&all),
         skinnable: skinnable(&all),
         skin_gatherable: skin_gatherable(&all),
     })
@@ -341,27 +347,66 @@ fn skinnable(all: &[&Element]) -> bool {
             .any(|element| element.type_id == GATHERABLE_REMAINS_TYPE)
 }
 
+/// The capsule query shape of the body ([`body_shape`]) among the slice elements `all`.
+fn body_capsule<'a>(all: &[&'a Element]) -> Option<&'a Element> {
+    body_shape(all)?
+        .children
+        .iter()
+        .filter(|child| child.name_crc == Some(SHAPES_FIELD_CRC))
+        .flat_map(|shape| &shape.children)
+        .find(|shape| shape.type_id == QUERY_SHAPE_CAPSULE)
+}
+
+/// The field `name` of the capsule `capsule`.
+fn capsule_field<'a>(capsule: &'a Element, name: &str) -> Option<&'a Element> {
+    let crc = lowercase_crc32(name);
+    capsule
+        .children
+        .iter()
+        .find(|field| field.name_crc == Some(crc))
+}
+
+/// Metres in whole millimetres (a body is a few metres).
+#[allow(clippy::cast_possible_truncation)]
+fn whole_mm(metres: f32) -> i32 {
+    (metres * MM_PER_M).round() as i32
+}
+
 /// The radius of the body's capsule among the slice elements `all`, mm: the capsule query shape
-/// of the body ([`body_shape`]) of the component whose filter is an `AICharacterCollider` one
+/// of the body ([`body_capsule`]) of the component whose filter is an `AICharacterCollider` one
 /// (Observed in the build's
 /// creature slices: one such component each, a capsule of 0.5 m for the Lost, 0.7 m for an
 /// Ancient Guardian, 1.5 m for a large Angry Earth; the filters block the player's,
 /// `default.collisionfilters`).
 fn collider_radius_mm(all: &[&Element]) -> Option<u32> {
-    let radius_crc = lowercase_crc32(RADIUS_FIELD);
-    let radius = body_shape(all)?
-        .children
-        .iter()
-        .filter(|child| child.name_crc == Some(SHAPES_FIELD_CRC))
-        .flat_map(|shape| &shape.children)
-        .filter(|shape| shape.type_id == QUERY_SHAPE_CAPSULE)
-        .flat_map(|shape| &shape.children)
-        .find(|field| field.name_crc == Some(radius_crc))
-        .and_then(|field| field.as_f32().ok())?;
-    // A capsule radius is a few metres.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let mm = (radius * MM_PER_M).round().max(0.0) as u32;
-    Some(mm)
+    let radius = capsule_field(body_capsule(all)?, RADIUS_FIELD)?
+        .as_f32()
+        .ok()?;
+    u32::try_from(whole_mm(radius).max(0)).ok()
+}
+
+/// Half the middle line of the body's capsule on the ground plane among the slice elements
+/// `all`, mm (right, forward): its `m_height` along its `m_axis`, halved, of the axis's share on
+/// the ground plane; `None` for an upright capsule, or one without a height or an axis.
+///
+/// Observed: 150 of the build's 925 creature slices lay their body along the ground (the earth
+/// wolf: radius 0.7 m, `m_height` 0.9 m, `m_axis` (0, 1, 0)). Live 2026-12-12 03:09:33.6, the
+/// client stopped a player's mount 1.91 m from a standing earth wolf of scale 1.25 that faced
+/// it (the client trace), where such a line ends (0.125 m offset, 0.56 m half line, 0.875 m
+/// radius and the player's 0.41 m: 1.97 m), and not at its upright circle (1.41 m), where the
+/// server's body went on to; `m_height` is the middle line, as the player's capsule's is
+/// ([`nw_sim_core::character::PLAYER_CAPSULE_LINE_M`]).
+fn collider_line_mm(all: &[&Element]) -> Option<[i32; 2]> {
+    let capsule = body_capsule(all)?;
+    let height = capsule_field(capsule, HEIGHT_FIELD)?.as_f32().ok()?;
+    let axis = capsule_field(capsule, AXIS_FIELD)?.as_vec3().ok()?;
+    let length = axis.iter().map(|part| part * part).sum::<f32>().sqrt();
+    if length <= f32::EPSILON {
+        return None;
+    }
+    let half = height / 2.0 / length;
+    let mm = [whole_mm(axis[0] * half), whole_mm(axis[1] * half)];
+    (mm != [0, 0]).then_some(mm)
 }
 
 /// The body collider component among the slice elements `all`: the one whose filter is an
@@ -898,6 +943,7 @@ pub fn build_rows(
             reaction_paces,
             collider_radius_mm: mannequin.collider_radius_mm,
             collider_offset_mm: mannequin.collider_offset_mm,
+            collider_line_mm: mannequin.collider_line_mm,
             skinnable: mannequin.skinnable,
             skin_gatherable: mannequin.skin_gatherable.clone(),
             spawned_vitals: spawned.get(asset).cloned().unwrap_or_default(),
@@ -957,6 +1003,43 @@ mod tests {
         ));
         assert_eq!(collider_radius_mm(&[&configured]), Some(800));
         assert_eq!(collider_offset_mm(&[&configured]), Some([0, -200]));
+    }
+
+    /// A body capsule laid along the creature gives half its middle line on the ground plane;
+    /// an upright one, or one with no axis, gives none (the earth wolf's: radius 0.7 m,
+    /// `m_height` 0.9 m along (0, 1, 0)).
+    #[test]
+    fn a_lying_body_capsule_gives_half_its_line_on_the_ground() {
+        const RADIUS_M: f32 = 0.7;
+        const HEIGHT_M: f32 = 0.9;
+        const AHEAD_M: f32 = 0.1;
+        let with_axis = |axis: Option<[f32; 3]>| {
+            let mut body = collider(CHARACTER_COLLIDER_FILTER, RADIUS_M, AHEAD_M);
+            let capsule = &mut body.children[1].children[0];
+            capsule.children.push(Element::with_value(
+                lowercase_crc32(HEIGHT_FIELD),
+                HEIGHT_M.to_be_bytes().to_vec(),
+            ));
+            if let Some(axis) = axis {
+                capsule.children.push(Element::with_value(
+                    lowercase_crc32(AXIS_FIELD),
+                    axis.iter().flat_map(|part| part.to_be_bytes()).collect(),
+                ));
+            }
+            body
+        };
+        assert_eq!(
+            collider_line_mm(&[&with_axis(Some([0.0, 1.0, 0.0]))]),
+            Some([0, 450])
+        );
+        assert_eq!(
+            collider_line_mm(&[&with_axis(Some([0.0, 90.0, 0.0]))]),
+            Some([0, 450]),
+            "an axis of any length"
+        );
+        assert_eq!(collider_line_mm(&[&with_axis(Some([0.0, 0.0, 1.0]))]), None);
+        assert_eq!(collider_line_mm(&[&with_axis(None)]), None);
+        assert_eq!(collider_radius_mm(&[&with_axis(None)]), Some(700));
     }
 
     /// The body collider's offset ahead of the place, and the hit volume's.
@@ -1547,5 +1630,32 @@ mod capture_check {
             disagreements.values().all(Vec::is_empty),
             "{disagreements:#?}"
         );
+    }
+}
+
+/// The bodies of creature slices of the pinned client's paks (`NW_GAME_DIR`).
+#[cfg(all(test, feature = "local-data"))]
+mod install_tests {
+    use nw_formats::local_data::game_dir;
+
+    use super::*;
+
+    /// Observed, build 25810808: the earth wolf's body capsule lies along its body (radius 0.7 m,
+    /// `m_height` 0.9 m along (0, 1, 0), 0.1 m ahead); the undead sailor's stands upright.
+    #[test]
+    fn the_install_gives_the_earth_wolf_a_lying_body_and_the_sailor_an_upright_one() {
+        const WOLF: &str = "slices/characters/wolf_elemental_earth.dynamicslice";
+        const SAILOR: &str = "slices/characters/undead_sailor_1h_sword_shield.dynamicslice";
+        let source = GameSource::open(&game_dir()).expect("game install");
+        let paths = HashSet::from([WOLF.to_owned(), SAILOR.to_owned()]);
+        let entries = read_entries(&source, &paths).expect("paks");
+        let mannequin = |path: &str| {
+            slice_mannequin(entries.get(path).expect("slice")).expect("a creature slice")
+        };
+        let wolf = mannequin(WOLF);
+        assert_eq!(wolf.collider_radius_mm, Some(700));
+        assert_eq!(wolf.collider_offset_mm, Some([0, 100]));
+        assert_eq!(wolf.collider_line_mm, Some([0, 450]));
+        assert_eq!(mannequin(SAILOR).collider_line_mm, None);
     }
 }

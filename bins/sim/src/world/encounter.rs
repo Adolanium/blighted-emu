@@ -221,16 +221,19 @@ const THORPE_ATTACK: PaceAttack = PaceAttack {
 const SAILOR_CAPSULE: Capsule = Capsule {
     radius_m: 0.4,
     height_m: 1.82,
+    half_line_m: crate::mobs::UPRIGHT,
 };
 const ISLAND_CAPSULE: Capsule = Capsule {
     radius_m: 0.5,
     height_m: 1.8,
+    half_line_m: crate::mobs::UPRIGHT,
 };
 /// Thorpe's body: radius 0.7 m (Observed); height Inferred: the slice's 1.4 m is the height
 /// between the two round ends, so the whole body stands 1.4 + 2 x 0.7 = 2.8 m (a 2.5 m boss).
 const THORPE_CAPSULE: Capsule = Capsule {
     radius_m: 0.7,
     height_m: 2.8,
+    half_line_m: crate::mobs::UPRIGHT,
 };
 /// The lunges of their swings (collision note, section 3: the `Homing` and `CAGE-Damage` clips of
 /// their attacks; the reach of the hit shape in front of the body is Inferred from the clips'

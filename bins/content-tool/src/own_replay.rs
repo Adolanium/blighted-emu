@@ -551,6 +551,8 @@ impl MobBodies {
                     feet_m: at.z,
                     radius_m: *radius_m,
                     height_m: sim::mobs::DEFAULT_MOB_CAPSULE.height_m,
+                    // The ledger gives no facing: the circle only.
+                    half_line_m: sim::mobs::UPRIGHT,
                 })
             })
             .collect()

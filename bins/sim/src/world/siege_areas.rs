@@ -1910,6 +1910,7 @@ mod tests {
         let body = Capsule {
             radius_m: 0.5,
             height_m: 2.0,
+            half_line_m: crate::mobs::UPRIGHT,
         };
         let centre = Position {
             x: 0.0,
