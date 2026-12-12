@@ -5,7 +5,8 @@
 //! accepts or rejects it; an invite to a player who already invited the sender makes them
 //! friends at once. The friend list reaches the client in the `SocialReplicatedState`
 //! (`friends`, `friendInvites`, `socialBlocks`: [`crate::views`]), and both sides get the
-//! friend's online notice (4128) at once.
+//! friend's online notice (4128) at once. The inviter of a rejected invite gets a 4138 that
+//! names the player who rejected it.
 
 use nw_db::{LinkKind, PlayerReport};
 use nw_messages::FacetHeader;
@@ -236,7 +237,16 @@ impl SocialWorld {
             FriendRequest::Accept => {
                 metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
             }
-            FriendRequest::Reject => self.drop_friend_invite(other, character),
+            FriendRequest::Reject => {
+                if self.drop_friend_invite(other, character) {
+                    self.push(
+                        &[other],
+                        SocialPush::Player(PlayerPush::FriendInviteRejected {
+                            character: character.hyphenated().to_string(),
+                        }),
+                    );
+                }
+            }
             FriendRequest::Remove => {
                 self.drop_friend_invite(character, other);
                 let removed = self
@@ -259,8 +269,8 @@ impl SocialWorld {
         }
     }
 
-    /// Ends the friend invite of `inviter` to `invitee`.
-    fn drop_friend_invite(&mut self, inviter: Uuid, invitee: Uuid) {
+    /// Ends the friend invite of `inviter` to `invitee`; whether there was one.
+    fn drop_friend_invite(&mut self, inviter: Uuid, invitee: Uuid) -> bool {
         let removed = self
             .people
             .get_mut(&inviter)
@@ -275,6 +285,7 @@ impl SocialWorld {
                 kind: LinkKind::Invite,
             });
         }
+        removed
     }
 
     /// `character` accepts the invite of `other`: they are friends, and each gets the other's
@@ -472,9 +483,10 @@ impl SocialWorld {
 #[cfg(test)]
 mod tests {
     use nw_messages::social::players::{
-        FRIEND_STATUS_CHANGE_TYPE_INDEX, ONLINE_STATE_CHANGE_TYPE_INDEX,
-        PLAYER_DATA_RESPONSE_TYPE_INDEX, PLAYER_PHASE_ID_TYPE_INDEX, REPORT_PLAYER_TYPE_INDEX,
-        REQUEST_FAILED_TYPE_INDEX, SEARCH_PLAYERS_TYPE_INDEX,
+        FRIEND_INVITE_REJECTED_TYPE_INDEX, FRIEND_STATUS_CHANGE_TYPE_INDEX,
+        ONLINE_STATE_CHANGE_TYPE_INDEX, PLAYER_DATA_RESPONSE_TYPE_INDEX,
+        PLAYER_PHASE_ID_TYPE_INDEX, REPORT_PLAYER_TYPE_INDEX, REQUEST_FAILED_TYPE_INDEX,
+        SEARCH_PLAYERS_TYPE_INDEX,
     };
     use nw_messages::social::voice::{
         CHANNEL_GROUP, JOIN_TOKEN_TYPE_INDEX, REGISTER_TYPE_INDEX, REGISTERED_TYPE_INDEX,
@@ -581,6 +593,56 @@ mod tests {
             NOW_MS,
         );
         assert!(world.people[&character(2)].friends.is_empty());
+    }
+
+    #[test]
+    fn a_rejected_invite_tells_the_inviter_who_rejected_it_once() {
+        /// `FriendRequestTypes`: 1 invite, 3 reject.
+        const INVITE: u32 = 1;
+        const REJECT: u32 = 3;
+        let mut world = world();
+        join(&mut world, 1, "Ann", "sim-a");
+        join(&mut world, 2, "Bob", "sim-a");
+        let friend = |request: u32, other: u128| {
+            let mut args = request.to_be_bytes().to_vec();
+            args.extend(text(&character(other).hyphenated().to_string()));
+            args
+        };
+        call(
+            &mut world,
+            1,
+            "sim-a",
+            FRIEND_STATUS_CHANGE_TYPE_INDEX,
+            &friend(INVITE, 2),
+            NOW_MS,
+        );
+        let effects = call(
+            &mut world,
+            2,
+            "sim-a",
+            FRIEND_STATUS_CHANGE_TYPE_INDEX,
+            &friend(REJECT, 1),
+            NOW_MS,
+        );
+        assert!(world.people[&character(1)].invites_out.is_empty());
+        assert_eq!(
+            pushes(&effects, FRIEND_INVITE_REJECTED_TYPE_INDEX),
+            vec![(
+                vec![character(1)],
+                SocialPush::Player(PlayerPush::FriendInviteRejected {
+                    character: character(2).hyphenated().to_string(),
+                })
+            )]
+        );
+        let again = call(
+            &mut world,
+            2,
+            "sim-a",
+            FRIEND_STATUS_CHANGE_TYPE_INDEX,
+            &friend(REJECT, 1),
+            NOW_MS,
+        );
+        assert!(pushes(&again, FRIEND_INVITE_REJECTED_TYPE_INDEX).is_empty());
     }
 
     #[test]

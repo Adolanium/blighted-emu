@@ -4789,6 +4789,10 @@
             {
               "check": "Group members see each other's map pings (tests only, 2026-12-12): a ping goes into the pinger's member slot of the group state with its count one more, for every other member; the server no longer sends the ping message back, as retail never does.",
               "proof": "tests"
+            },
+            {
+              "check": "A player whose friend invite is rejected is told who rejected it (tests only, 2026-12-12): the rejecter's id goes to the inviter in the client's rejection message, once per invite.",
+              "proof": "tests"
             }
           ]
         },
@@ -6304,6 +6308,7 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "**Friend invite rejection notice (2026-12-12):** the player who sent a friend invite now gets the game's notice when the other player rejects it. Tests.",
     "**Group map pings (2026-12-12):** a ping now shows on the map of the other group and raid group members, in the group state as retail sends it. Tests.",
     "**Chat typing marker (2026-12-12):** a player that types in chat now shows it to itself and to the players near it, and the marker ends 5 s after the last key, as retail does. Tests.",
     "**Character select starts on the last played character (2026-12-12):** the login list now gives each character the seconds since it was last in the world, so the screen picks the one played last. Tests.",
@@ -6637,5 +6642,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-12",
-  "lastCommit": "cc60471a"
+  "lastCommit": "286442b6"
 }
