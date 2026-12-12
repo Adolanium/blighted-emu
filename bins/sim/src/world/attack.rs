@@ -2414,8 +2414,14 @@ impl SimWorld {
         if block.is_none() && view.owner.is_none() {
             self.grit_hit(target, number, stagger, now_ms);
         }
-        // The status effects of the player and of the mob scale the hit (`Dmg*`, `Abs*`).
-        let effects_scale = self.player_hit_scale(entity, target, tag);
+        // The status effects of the player and of the mob scale the hit (`Dmg*`, `Abs*`), and so
+        // do the abilities the mob's effects equip.
+        let mob_taken = if view.owner.is_none() {
+            self.mob_taken_scale((target, entity), Some(row_key), now_ms)
+        } else {
+            1.0
+        };
+        let effects_scale = self.player_hit_scale(entity, target, tag) * mob_taken;
         let through = block.map_or(1.0, |guard| f64::from(1.0 - guard.mitigation));
         // A hit of a few thousand points.
         hit.amount =
@@ -2470,6 +2476,7 @@ impl SimWorld {
                 );
             }
             if view.owner.is_none() && block.is_none() {
+                self.run_mob_hit_taken((target, entity), (Some(row_key), hit.amount), now_ms);
                 self.player_hit_effects(target, number, row_key, hit.amount);
             }
             if view.owner.is_none() {
@@ -10522,6 +10529,103 @@ mod tests {
         );
         world.run_own_passives(entity, (Trigger::WeaponSwap, EventCause::default()), NOW);
         assert!(!holds(&world), "removed by the second passive");
+    }
+
+    /// Client data (build 25810808): Essence Rupture's hit puts `VoidGauntlet_EssenceRupture`
+    /// on the mob, which equips `VoidGauntlet_EssenceRupture_HealAttacker` (`OnHitTaken`,
+    /// `RequireReaction`, `OtherApplyStatusEffect` `VoidGauntlet_EssenceRupture_Heal`:
+    /// `HealthModifierDamageBased` 0.2). A hit on the ruptured mob heals its attacker by 0.2 of
+    /// the hit; a hit on a mob without it heals nothing. Before, mobs ran no ability of their
+    /// effects, and the rupture healed nothing (live test, 2026-11-20).
+    #[test]
+    fn a_hit_on_a_ruptured_mob_heals_its_attacker_by_the_share_of_the_hit() {
+        use nw_content::passive_abilities::PassiveAbilities;
+        use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
+        const RUPTURE: &str = "VoidGauntlet_EssenceRupture";
+        const HEAL_ATTACKER: &str = "VoidGauntlet_EssenceRupture_HealAttacker";
+        const HEAL: &str = "VoidGauntlet_EssenceRupture_Heal";
+        const HEAL_SHARE: f64 = 0.2;
+        const HEAL_DURATION_S: f64 = 0.1;
+        const HEAL_TICK_S: f64 = 1.0;
+        const RUPTURE_DURATION_S: f64 = 10.0;
+        const HURT: u32 = 500;
+        let healed = |ruptured: bool| {
+            let mut world = fight();
+            let mut content = (*world.content).clone();
+            content.status_effects = StatusEffectRules::build(StatusEffectSource {
+                effects: vec![
+                    EffectSourceRow {
+                        status_id: RUPTURE.to_owned(),
+                        base_duration_s: Some(RUPTURE_DURATION_S),
+                        equip_ability: Some(HEAL_ATTACKER.to_owned()),
+                        ..EffectSourceRow::default()
+                    },
+                    EffectSourceRow {
+                        status_id: HEAL.to_owned(),
+                        base_duration_s: Some(HEAL_DURATION_S),
+                        tick_s: Some(HEAL_TICK_S),
+                        hit_share: Some(HEAL_SHARE),
+                        ..EffectSourceRow::default()
+                    },
+                ],
+                damage_types: Vec::new(),
+                hit_effects: Vec::new(),
+            });
+            let row: nw_content::generated::AbilityData =
+                serde_json::from_value(serde_json::json!({
+                    "ability_id": HEAL_ATTACKER,
+                    "on_hit_taken": true,
+                    "require_reaction": true,
+                    "other_apply_status_effect": HEAL
+                }))
+                .expect("row");
+            // In the book, held by no player: the mob's effect equips it.
+            content.passive_abilities = PassiveAbilities::build(&[row], []);
+            world.content = Arc::new(content);
+            let rules = world.content.status_effects.clone();
+            if ruptured {
+                let server_ms = world.server_ms;
+                assert!(
+                    world
+                        .mob_effects
+                        .entry(mob())
+                        .or_default()
+                        .add_by_id(&rules, RUPTURE, 1.0, 1, server_ms)
+                );
+            }
+            let entity = world.player_by_number(1).expect("player");
+            world
+                .world
+                .get_mut::<Vitals>(entity)
+                .expect("vitals")
+                .health
+                .take(HURT);
+            let health = |world: &SimWorld| {
+                world
+                    .world
+                    .get::<Vitals>(entity)
+                    .expect("vitals")
+                    .health
+                    .current()
+            };
+            let before = health(&world);
+            let outcome = world
+                .attack(&connection(1), mob(), LIGHT, NOW)
+                .expect("hit");
+            let AttackOutcome::Hit { amount, .. } = outcome else {
+                panic!("a hit: {outcome:?}");
+            };
+            world.tick_status_effects(NOW);
+            (health(&world) - before, amount)
+        };
+        let (gained, amount) = healed(true);
+        assert!(amount > 0, "the hit dealt damage");
+        let share = (f64::from(amount) * HEAL_SHARE).round() as u32;
+        assert!(
+            gained.abs_diff(share) <= 1,
+            "healed {gained} of a {amount} hit"
+        );
+        assert_eq!(healed(false).0, 0, "no rupture, no heal");
     }
 
     /// A passive that `trigger_cell` fires (`"column": true`, or `"ability_trigger": cell`) with

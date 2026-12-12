@@ -404,6 +404,14 @@ impl StatusEffects {
         std::mem::take(&mut self.applied)
     }
 
+    /// The abilities its held effects equip (`EquipAbility`), one per held effect.
+    pub(super) fn equip_abilities<'a>(&self, rules: &'a StatusEffectRules) -> Vec<&'a str> {
+        self.held
+            .iter()
+            .filter_map(|held| rules.get(held.crc)?.equip_ability.as_deref())
+            .collect()
+    }
+
     /// When the held effect `crc` ends (server ms); `None` when it is not held or has no end.
     pub(super) fn ends_ms(&self, crc: u32) -> Option<u64> {
         self.held
@@ -575,6 +583,23 @@ impl StatusEffects {
         id: &str,
         source: u64,
         hit_amount: f64,
+        now_ms: u64,
+    ) -> bool {
+        let application = Application {
+            hit_amount,
+            ..Application::plain(source)
+        };
+        self.add_named(rules, id, application, now_ms)
+    }
+
+    /// Adds the effect named `id` of `source` that a hit of `hit_amount` set off at server time
+    /// `now_ms` ([`Self::add`]): an effect with `HealthModifierDamageBased` changes the health by
+    /// its share of that hit. `false` for an id the data does not have.
+    pub(super) fn add_by_hit(
+        &mut self,
+        rules: &StatusEffectRules,
+        id: &str,
+        (source, hit_amount): (u64, f64),
         now_ms: u64,
     ) -> bool {
         let application = Application {
@@ -1688,6 +1713,8 @@ impl SimWorld {
             let alive = mobs.get(*mob).is_some_and(|mob| !mob.health.is_dead());
             alive && !effects.held.is_empty()
         });
+        let holders = &self.mob_effects;
+        self.mob_passives.retain(|mob, _| holders.contains_key(mob));
         let mut due: Vec<(u64, VitalsTick)> = Vec::new();
         for (mob, effects) in &mut self.mob_effects {
             // Mobs run no passives of the player tables (the AI tables are not built).
