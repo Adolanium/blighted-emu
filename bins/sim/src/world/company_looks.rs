@@ -107,6 +107,7 @@ impl SimWorld {
             );
         }
         self.show_side_looks(&read);
+        self.show_camp_owners(&read);
     }
 }
 

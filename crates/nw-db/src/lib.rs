@@ -191,9 +191,10 @@ pub use territory::{
     set_territory_owner, territory_claim_counts, territory_owners,
 };
 pub use town_projects::{
-    PROJECT_ACTIVE, PROJECT_BLOCKING, PROJECT_CANCELLED, PROJECT_COMPLETED, PROJECT_EXPIRED,
-    ProjectProgress, ProjectRefusal, ProjectStart, ProjectStarted, TownProject, add_project_points,
-    advance_town_projects, cancel_town_project, start_town_project, town_projects,
+    LifestyleBuff, PROJECT_ACTIVE, PROJECT_BLOCKING, PROJECT_CANCELLED, PROJECT_COMPLETED,
+    PROJECT_EXPIRED, ProjectBuff, ProjectProgress, ProjectRefusal, ProjectStart, ProjectStarted,
+    TownProject, add_project_points, advance_town_projects, cancel_town_project, lifestyle_buffs,
+    start_town_project, town_projects,
 };
 pub use trading_post::AUDIT_TRADE as ECONOMY_KIND_PLAYER_TRADE;
 pub use trading_post::{

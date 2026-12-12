@@ -94,6 +94,7 @@ use crate::charting::CHART_EVENT;
 use crate::objectives::Event;
 use crate::travel_rules::{HousingRules, ShrinePoint, TravelRules};
 
+use super::camp_raids::CAMP_LOST_COOLDOWN_MS;
 use super::camps::{
     APPLY_ALL_RESOURCES_KIND, CampBuild, CampEntity, CampPlacement, placed_deployables,
 };
@@ -206,6 +207,9 @@ const UNSTUCK_LIFT_M: f32 = 0.2;
 /// How long after a camp's placement its owner may not bind to it (Observed: retail `Hivecamp`
 /// 1292 with the camp at 1781367544.712, `campBindCooldownEndTime` 60 s after the placement).
 const CAMP_BIND_COOLDOWN_MS: u64 = 60_000;
+/// The facet entity of the zero camp id that names no camp after a camp went (Observed:
+/// `enemy_pvp_destroying_camp` 32.289 s, 1292 `currentCampRef` the zero id and `0xffffffff`).
+const NO_CAMP_FACET: u64 = 0xffff_ffff;
 /// The farthest a player may die from its camp and respawn there, m (Inferred: the New World
 /// community wiki gives 500 m; the client takes the value of a camp point from its
 /// `PlayerDataManager`, client `FUN_1434fe630`, and its respawn screen shows a camp farther than
@@ -337,6 +341,9 @@ pub(super) struct TravelState {
     pub(super) camp_build: Option<CampBuild>,
     /// The 5361 of that camp waits for its group to reach the client ([`super::camps`]).
     pub(super) camp_blocked_due: bool,
+    /// When its camp fell to a raid and went (unix ms; [`super::camp_raids`]): the camping
+    /// state names no camp with the bind cooldown from then on, until a new placement.
+    camp_lost_ms: Option<u64>,
     /// The versions of the owned house and home point lists its client has.
     houses_version: u64,
     homes_version: u64,
@@ -382,6 +389,28 @@ impl TravelState {
             carried.placed_camp = None;
         }
         carried
+    }
+
+    /// The camping state goes out again: its camp's raid changed ([`super::camp_raids`]).
+    pub(super) fn camping_changed(&mut self) {
+        self.due.camping = true;
+    }
+
+    /// Its camp fell to a raid: the save and the home points forget it, and the camping state
+    /// goes out ([`super::camp_raids`]).
+    pub(super) fn camp_fell(&mut self) {
+        self.saved.placed_camp = None;
+        self.due.camping = true;
+        self.due.homes = true;
+    }
+
+    /// Its fallen camp went at `unix_ms`: the camping state names no camp with the bind
+    /// cooldown ([`CAMP_LOST_COOLDOWN_MS`]) and the builder state counts no placed camp
+    /// ([`super::camp_raids`]).
+    pub(super) fn camp_lost(&mut self, unix_ms: u64) {
+        self.camp_lost_ms = Some(unix_ms);
+        self.due.camping = true;
+        self.builder_changed(placed_deployables(false));
     }
 
     /// The builder state changes by `change`: its set slots go out with the next travel states.
@@ -1042,6 +1071,7 @@ impl SimWorld {
     pub(super) fn tick_travel(&mut self, now_ms: u64) {
         self.tick_housing_states();
         self.tick_camps(now_ms);
+        self.tick_camp_raids(now_ms);
         self.send_travel_states();
         if self.is_tutorial() {
             return;
@@ -1151,16 +1181,38 @@ impl SimWorld {
             }
             if due.camping {
                 let travel = &player.travel;
+                let lost = || {
+                    travel.camp_lost_ms.map(|lost_ms| {
+                        (
+                            CampRef {
+                                id: [0; RAW_ID_LEN],
+                                facet: NO_CAMP_FACET,
+                            },
+                            lost_ms.saturating_add(CAMP_LOST_COOLDOWN_MS),
+                        )
+                    })
+                };
                 let body = CampingState {
-                    current_camp: travel.camp.map(|camp| CampRef {
-                        id: camp.gde_ref,
-                        facet: camp.facet(),
-                    }),
+                    current_camp: travel
+                        .camp
+                        .map(|camp| CampRef {
+                            id: camp.gde_ref,
+                            facet: camp.facet(),
+                        })
+                        .or_else(|| lost().map(|(none, _)| none)),
                     camp_skin: travel.saved.camp_skin,
-                    under_attack: None,
-                    bind_cooldown_end_ns: travel.saved.placed_camp.map(|camp| {
-                        unix_ms_ns(camp.placed_ms.saturating_add(CAMP_BIND_COOLDOWN_MS))
-                    }),
+                    // Retail sends it for a camp that takes hits (`enemy_pvp_destroying_camp`
+                    // 0.478 s, 11.024 s and 29.288 s).
+                    under_attack: travel
+                        .camp
+                        .and_then(|camp| camp.health)
+                        .map(|health| health.under_attack),
+                    bind_cooldown_end_ns: travel
+                        .saved
+                        .placed_camp
+                        .map(|camp| camp.placed_ms.saturating_add(CAMP_BIND_COOLDOWN_MS))
+                        .or_else(|| lost().map(|(_, end_ms)| end_ms))
+                        .map(unix_ms_ns),
                 }
                 .body();
                 members.push((CAMPING_COMPONENT, CAMPING_TYPE_INDEX, Ok(body)));
@@ -2187,6 +2239,7 @@ impl SimWorld {
             let spawned = self.spawn_camp(entity, camp, false);
             if let Some(mut player) = self.world.get_mut::<Player>(entity) {
                 player.travel.camp = spawned;
+                player.travel.camp_lost_ms = None;
                 player.travel.saved.placed_camp = Some(PlacedCamp {
                     position: stored(camp.position),
                     tier: u8::try_from(camp.tier).unwrap_or(u8::MAX),
@@ -4502,9 +4555,11 @@ mod tests {
         use super::*;
         use nw_messages::keyed_list::KeyedList;
         use nw_messages::{
-            BUILDER_BUILDING, BUILDER_IDLE, BuildableControllerState, InteractState,
+            BUILDER_BUILDING, BUILDER_IDLE, BuildableControllerState, DelayedEventState,
+            InteractState,
         };
 
+        use crate::combat::{AttackOutcome, AttackRefusal};
         use crate::world::camps::tests::{
             RETAIL_AT, RETAIL_SPAWN_POINT, SPAWN_POINT_TOLERANCE_M, costs, pvp_slice,
             retail_rotation,
@@ -4592,6 +4647,12 @@ mod tests {
         fn skin_slice() -> CampSlice {
             let pvp = pvp_slice();
             CampSlice {
+                slice: "slices/structures/camps/campvariants/campskin_metalfest02_a.dynamicslice"
+                    .to_owned(),
+                asset: [
+                    0x2b, 0x42, 0x53, 0xbb, 0x58, 0x2c, 0x57, 0xe0, 0xa3, 0xb1, 0xa1, 0xae, 0x2d,
+                    0xac, 0xff, 0x8f,
+                ],
                 station: StationSlice {
                     structure: CAMP_SKIN_ID.to_owned(),
                     ownership: Some((7, 1)),
@@ -5568,6 +5629,307 @@ mod tests {
                     builder: None,
                     placed: Some(1),
                 })
+            );
+        }
+
+        /// The foe of the raid tests and the factions of the two.
+        const FOE: u64 = 9;
+        const OWNER_FACTION: u8 = 1;
+        const FOE_FACTION: u8 = 2;
+        /// A player weapon attack row of the test combat data.
+        const SWORD: &str = "1H_Sword_Attack1";
+        /// The level of a player with no experience.
+        const FOE_LEVEL: u32 = 1;
+        /// The test blueprint's `HP` ([`content`]) and a heal of it (a hundredth).
+        const TEST_CAMP_HP: u16 = 300;
+        const TEST_CAMP_HEAL: u16 = 3;
+        /// The slice's own delayed event and its hit events ([`pvp_slice`]).
+        const FALL_EVENT: u64 = 4;
+        const SLOW_HIT_EVENT: u64 = 13;
+        const QUICK_HIT_EVENT: u64 = 14;
+        /// The quick hit event's delay, the heal interval and the fall event's delay (retail).
+        const QUICK_EVENT_MS: u64 = 50;
+        const HEAL_MS: u64 = 1_000;
+        const FALL_EVENT_MS: u64 = 3_000;
+
+        /// The camper's built PvP camp, a foe in the world and the base damage of its level.
+        fn raid_world() -> (SimWorld, Entity, CampEntity, u64) {
+            let (mut world, entity) = camp_world(true, 0);
+            let mut source = crate::combat::test_support::test_source();
+            let (_, level_row) = source.levels[0];
+            source.levels.push((FOE_LEVEL, level_row));
+            crate::world::tests::replace_combat_data(
+                &mut world,
+                Arc::new(crate::combat::test_support::with_runner_tables(
+                    nw_content::combat::CombatData::build(
+                        source,
+                        &nw_content::combat::CombatRows::default(),
+                    )
+                    .expect("data")
+                    .with_player_attacks(crate::combat::test_support::test_player_attacks()),
+                )),
+            );
+            world
+                .world
+                .get_mut::<Player>(entity)
+                .expect("player")
+                .faction
+                .faction = OWNER_FACTION;
+            place(&mut world, NOW);
+            let built_ms = build_whole_camp(&mut world, entity);
+            world
+                .admit(&admit_at(FOE, START_X, true), built_ms, SERVER_TIME)
+                .expect("admit");
+            let camp = camp_of(&world, entity).expect("camp");
+            (world, entity, camp, built_ms)
+        }
+
+        fn flag(world: &mut SimWorld, number: u64, faction: u8) {
+            let entity = world.player_by_number(number).expect("player");
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.pvp_flagged = true;
+            player.faction.faction = faction;
+        }
+
+        fn delay_of(members: &[BundleMember], component: u64) -> Option<DelayedEventState> {
+            members.iter().find_map(|member| match &member.state {
+                MemberState::DelayedEvent(state) if member.component == component => Some(*state),
+                _ => None,
+            })
+        }
+
+        fn camp_vitals(members: &[BundleMember]) -> nw_messages::VitalsSlot0 {
+            members
+                .iter()
+                .find_map(|member| match &member.state {
+                    MemberState::Vitals(state) => state.slot_0,
+                    _ => None,
+                })
+                .expect("vitals")
+        }
+
+        #[test]
+        fn a_built_pvp_camp_has_its_blueprint_health_and_its_owner_faction() {
+            let (world, entity, camp, _) = raid_world();
+            assert_eq!(
+                camp.health.map(|health| (health.max, health.under_attack)),
+                Some((TEST_CAMP_HP, false))
+            );
+            let members = group_of(&world, &camp);
+            let vitals = camp_vitals(&members);
+            assert_eq!(
+                (
+                    vitals.health_amount,
+                    vitals.health_max,
+                    vitals.max_health,
+                    vitals.health_change_flags
+                ),
+                (
+                    Some(f32::from(TEST_CAMP_HP)),
+                    Some(f32::from(TEST_CAMP_HP)),
+                    Some(TEST_CAMP_HP),
+                    Some(crate::world::camps::BUILT_HEALTH_CHANGE_FLAGS)
+                )
+            );
+            let faction = members.iter().find_map(|member| match &member.state {
+                MemberState::Ownership(state) => state.faction_type,
+                _ => None,
+            });
+            assert_eq!(faction, Some(OWNER_FACTION));
+            let travel = &world.world.get::<Player>(entity).expect("player").travel;
+            assert!(travel.saved.placed_camp.is_some());
+        }
+
+        #[test]
+        fn only_a_pvp_foe_of_the_owner_hits_its_camp() {
+            let (mut world, _, camp, built_ms) = raid_world();
+            let foe = world.player_by_number(FOE).expect("foe");
+            assert!(world.camp_places(foe).is_empty(), "no flags: no target");
+            assert_eq!(
+                world.hit(&connection(FOE), camp.number, SWORD, None, built_ms + 1),
+                Err(AttackRefusal::OwnSide)
+            );
+            flag(&mut world, CAMPER, OWNER_FACTION);
+            flag(&mut world, FOE, OWNER_FACTION);
+            assert_eq!(
+                world.hit(&connection(FOE), camp.number, SWORD, None, built_ms + 2),
+                Err(AttackRefusal::OwnSide),
+                "a flagged player of the owner's faction"
+            );
+            flag(&mut world, FOE, FOE_FACTION);
+            assert_eq!(
+                world
+                    .camp_places(foe)
+                    .into_iter()
+                    .map(|(number, _, _)| number)
+                    .collect::<Vec<_>>(),
+                [camp.number]
+            );
+        }
+
+        #[test]
+        fn a_pvp_foe_hurts_the_camp_which_heals_and_falls_and_goes_as_retail() {
+            let (mut world, entity, camp, built_ms) = raid_world();
+            flag(&mut world, CAMPER, OWNER_FACTION);
+            flag(&mut world, FOE, FOE_FACTION);
+            let at = built_ms + 1;
+            let Ok(AttackOutcome::Hit { amount, .. }) =
+                world.hit(&connection(FOE), camp.number, SWORD, None, at)
+            else {
+                panic!("a hit");
+            };
+            let amount = u16::try_from(amount).expect("a hit below the camp's health");
+            assert!(amount > 0);
+            let health = camp_of(&world, entity)
+                .and_then(|camp| camp.health)
+                .expect("health");
+            assert!(health.under_attack, "the camping state says it");
+            let members = group_of(&world, &camp);
+            assert_eq!(
+                camp_vitals(&members).health_amount,
+                Some(f32::from(TEST_CAMP_HP - amount))
+            );
+            assert_eq!(
+                delay_of(&members, SLOW_HIT_EVENT).and_then(|event| event.total_delay_s),
+                Some(0.8)
+            );
+            assert_eq!(
+                delay_of(&members, QUICK_HIT_EVENT).and_then(|event| event.total_delay_s),
+                Some(0.05)
+            );
+            tick(&mut world, at + QUICK_EVENT_MS);
+            let members = group_of(&world, &camp);
+            assert_eq!(
+                delay_of(&members, QUICK_HIT_EVENT).and_then(|event| event.total_delay_s),
+                Some(0.0),
+                "the quick event ends"
+            );
+            tick(&mut world, at + HEAL_MS);
+            assert_eq!(
+                camp_vitals(&group_of(&world, &camp)).health_amount,
+                Some(f32::from(TEST_CAMP_HP - amount + TEST_CAMP_HEAL)),
+                "a hundredth of the most a second"
+            );
+            let mut now = at + HEAL_MS + 1;
+            while camp_of(&world, entity)
+                .and_then(|camp| camp.health)
+                .is_some_and(|health| health.standing())
+            {
+                now += 1;
+                world
+                    .hit(&connection(FOE), camp.number, SWORD, None, now)
+                    .expect("a hit");
+            }
+            assert_eq!(
+                world.hit(&connection(FOE), camp.number, SWORD, None, now + 1),
+                Err(AttackRefusal::TargetDead)
+            );
+            let members = group_of(&world, &camp);
+            let fallen = buildable(&members);
+            assert_eq!(
+                (fallen.current_state, fallen.ruin_damage_type),
+                (
+                    Some(crate::world::camp_raids::FALLEN),
+                    Some(crate::world::camp_raids::FALLEN_RUIN_DAMAGE_TYPE)
+                )
+            );
+            assert!(matches!(
+                fallen.committed_resources,
+                Some(KeyedList::Full(ref list)) if list.elements.is_empty()
+            ));
+            let vitals = camp_vitals(&members);
+            assert_eq!(vitals.health_amount, Some(0.0));
+            assert_eq!(
+                vitals.vitals_data.map(|data| data.head),
+                Some(1),
+                "the dead head"
+            );
+            assert_eq!(
+                delay_of(&members, FALL_EVENT),
+                Some(DelayedEventState {
+                    total_delay_s: Some(3.0),
+                    completed: None,
+                })
+            );
+            let player = world.world.get::<Player>(entity).expect("player");
+            assert!(
+                player.travel.saved.placed_camp.is_none(),
+                "the save forgets it"
+            );
+            assert!(
+                !player
+                    .travel
+                    .camp
+                    .and_then(|camp| camp.health)
+                    .expect("health")
+                    .under_attack
+            );
+            tick(&mut world, now + FALL_EVENT_MS);
+            assert_eq!(
+                delay_of(&group_of(&world, &camp), FALL_EVENT),
+                Some(DelayedEventState {
+                    total_delay_s: Some(3.0),
+                    completed: Some(true),
+                })
+            );
+            let unix_ms = world.unix_ms();
+            tick_keeping_due(&mut world, entity, now + FALL_EVENT_MS + 1);
+            assert!(camp_of(&world, entity).is_none(), "the camp went");
+            assert!(!shown(&world, &camp));
+            let travel = &world.world.get::<Player>(entity).expect("player").travel;
+            assert_eq!(
+                travel
+                    .camp_lost_ms
+                    .map(|lost| lost.saturating_sub(unix_ms) < 1_000),
+                Some(true)
+            );
+            assert_eq!(
+                take_builder_due(&mut world, entity),
+                Some(BuilderState {
+                    builder: None,
+                    placed: Some(0),
+                }),
+                "retail 32.289 s: no placed camp"
+            );
+        }
+
+        #[test]
+        fn a_lost_camp_leaves_the_zero_camp_and_the_cooldown_in_the_camping_state() {
+            let (mut world, entity) = camp_world(false, 0);
+            let lost_ms = world.unix_ms();
+            {
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                player.extra_members.clear();
+                player.travel.camp_lost(lost_ms);
+            }
+            world.tick_travel(NOW + 1);
+            let player = world.world.get::<Player>(entity).expect("player");
+            let camping = player
+                .extra_members
+                .iter()
+                .find_map(|member| match &member.state {
+                    MemberState::Recorded { class, body } if *class == CAMPING_TYPE_INDEX => {
+                        Some(body.clone())
+                    }
+                    _ => None,
+                })
+                .expect("1292");
+            let camping = CampingState::read(&mut Reader::new(&camping)).expect("camping state");
+            assert_eq!(
+                (
+                    camping.current_camp,
+                    camping.under_attack,
+                    camping.bind_cooldown_end_ns
+                ),
+                (
+                    Some(CampRef {
+                        id: [0; RAW_ID_LEN],
+                        facet: NO_CAMP_FACET,
+                    }),
+                    None,
+                    Some(unix_ms_ns(lost_ms + CAMP_LOST_COOLDOWN_MS)),
+                ),
+                "retail 32.289 s"
             );
         }
     }

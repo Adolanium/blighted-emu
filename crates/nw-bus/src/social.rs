@@ -216,10 +216,12 @@ pub struct TownProjectStart {
     pub kind: u8,
     /// The CRC-32 of its lowercase `ProjectId`.
     pub project: u32,
-    /// The upgrade id it raises.
-    pub upgrade: u8,
+    /// The upgrade id it raises; `None` for a lifestyle project.
+    pub upgrade: Option<u8>,
     /// The tier it gives.
     pub level: u8,
+    /// The buff of a lifestyle project.
+    pub buff: Option<TownProjectBuff>,
     /// The points it needs.
     pub needed: u32,
     /// Its cost, hundredths of a coin.
@@ -230,6 +232,15 @@ pub struct TownProjectStart {
     pub at_ms: u64,
     /// When the project ends, Unix milliseconds.
     pub ends_ms: u64,
+}
+
+/// The buff a lifestyle project gives its territory at its points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TownProjectBuff {
+    /// The CRC-32 of the lowercase `LifestyleBuffEffectId`.
+    pub crc: u32,
+    /// How long it runs, ms.
+    pub duration_ms: u64,
 }
 
 /// A town project cancel a player asked for.
@@ -567,8 +578,9 @@ mod tests {
                     territory: 6,
                     kind: 2,
                     project: 0xc0ff_ee00,
-                    upgrade: 3,
+                    upgrade: Some(3),
                     level: 2,
+                    buff: None,
                     needed: 1500,
                     cost: 500_000,
                     from_treasury: true,

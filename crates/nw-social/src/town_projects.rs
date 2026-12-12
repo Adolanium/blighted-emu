@@ -21,7 +21,7 @@
 //! back (no client text names a refund).
 
 use nw_bus::{TownProjectAnswer, TownProjectCancel, TownProjectStart};
-use nw_db::{ProjectStart, ProjectStarted};
+use nw_db::{ProjectBuff, ProjectStart, ProjectStarted};
 use uuid::Uuid;
 
 use crate::companies::{Privilege, Right, may};
@@ -86,6 +86,10 @@ impl SocialWorld {
             project: start.project,
             upgrade: start.upgrade,
             level: start.level,
+            buff: start.buff.map(|buff| ProjectBuff {
+                crc: buff.crc,
+                duration_ms: buff.duration_ms,
+            }),
             needed: start.needed,
             cost: start.cost,
             company,
@@ -255,8 +259,9 @@ mod tests {
             territory: TERRITORY,
             kind: 2,
             project: PROJECT,
-            upgrade: 3,
+            upgrade: Some(3),
             level: 2,
+            buff: None,
             needed: NEEDED,
             cost: COST,
             from_treasury,
