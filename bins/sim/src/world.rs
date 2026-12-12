@@ -90,6 +90,7 @@ mod crafting;
 pub(crate) mod day_night;
 mod duel;
 mod dungeon_entrances;
+pub(crate) mod dungeon_respawns;
 mod dungeon_script;
 pub mod economy;
 mod effect_areas;
@@ -1321,6 +1322,7 @@ impl Player {
             rested_experience: self.rested.experience(),
             // A handoff counts no time away.
             away_ns: 0,
+            held_weapon_option: self.gear.as_ref().map(Gear::active),
         }
     }
 
@@ -1505,6 +1507,9 @@ pub struct SimWorld {
     throttle_window: input_throttle::ThrottleWindow,
     /// The players' hits on each mob that credit them for its kill.
     kill_credits: kill_rewards::KillCredits,
+    /// The kills of this sim's mobs that credit players of other sims, each with its sim, for
+    /// the server to send.
+    kill_credits_out: Vec<(BusId, nw_bus::KillCredit)>,
     /// The scripts of the level and their runs.
     scripts: scripts::Scripts,
     /// The events of the level and the running ones.
@@ -1779,6 +1784,7 @@ impl SimWorld {
         level_doors::add_to(&mut stations, &content.level_doors);
         let mut mobs = Mobs::new(Arc::clone(&combat.spawns), &combat);
         mobs.set_structure_boxes(&content.structure_boxes);
+        mobs.set_spawn_looks(Arc::clone(&content.spawn_looks));
         mobs.set_bodies(Arc::new(
             content.mob_looks.bodies(&content.creature_animations),
         ));
@@ -1803,6 +1809,7 @@ impl SimWorld {
             last_now_ms: 0,
             throttle_window: input_throttle::ThrottleWindow::default(),
             kill_credits: kill_rewards::KillCredits::default(),
+            kill_credits_out: Vec::new(),
             scripts: scripts::Scripts::default(),
             events: events::Events::default(),
             mob_timelines: MobTimelines::default(),
@@ -2030,7 +2037,10 @@ impl SimWorld {
             items: admit.items.clone(),
             inventory: admit.inventory.clone(),
             drawn_weapon: None,
-            active_weapon: None,
+            active_weapon: gear::relog_option(
+                admit.progression.held_weapon_option,
+                admit.progression.away_ns,
+            ),
             progression: admit.progression.clone(),
             saved: true,
             mastery_versions: (0, 0),
@@ -3552,6 +3562,7 @@ impl SimWorld {
         self.ghosts
             .retain(|_, ghosts| now_ms.saturating_sub(ghosts.received_ms) <= ttl);
         self.release_ghost_ids();
+        self.answer_slow_activations(now_ms);
         let handoffs = self.start_handoffs(now_ms);
         let ghosts = self.ghosts_out();
         let ghost_seconds = ghosts_started.elapsed().as_secs_f64();
@@ -5785,7 +5796,6 @@ impl SimWorld {
             }
             let owner = self.mobs.owner(entity);
             let mut card = card_of(entity, position, state, owner);
-            card.asset = self.mobs.asset(entity);
             card.rotation = self
                 .mobs
                 .hit_box(entity)
@@ -14258,6 +14268,41 @@ mod tests {
     }
 
     #[test]
+    fn a_login_within_a_minute_selects_the_saved_option_sheathed_and_a_later_one_the_first() {
+        use nw_messages::paperdoll::slot::{MAIN_HAND_OPTION_1, MAIN_HAND_OPTION_2};
+        const SOON_NS: u64 = 59 * NS_PER_SECOND;
+        const LATE_NS: u64 = 61 * NS_PER_SECOND;
+        let kits = gear::tests::kits();
+        let items = Gear::starter(&kits, gear::tests::CHARACTER, Some(gear::tests::BACKSTORY))
+            .expect("starter gear")
+            .carried();
+        let logged_in = |away_ns: u64| {
+            let mut admit = admit_at(1, CELL_M / 2.0, true);
+            admit.items = Some(items.clone());
+            admit.progression = PlayerProgression {
+                held_weapon_option: Some(MAIN_HAND_OPTION_2),
+                away_ns,
+                ..saved_progression()
+            };
+            let world = kit_world_with(settings(MANY, MAX_PLAYERS).level, admit);
+            let player = world.world.get::<Player>(world.by_connection[&connection(1)]);
+            let player = player.expect("player");
+            let gear = player.gear.as_ref().expect("gear");
+            (gear.active(), gear.drawn(), player.progression().held_weapon_option)
+        };
+        assert_eq!(
+            logged_in(SOON_NS),
+            (MAIN_HAND_OPTION_2, None, Some(MAIN_HAND_OPTION_2)),
+            "within a minute: the option of the log out, sheathed, and saved again"
+        );
+        assert_eq!(
+            logged_in(LATE_NS),
+            (MAIN_HAND_OPTION_1, None, Some(MAIN_HAND_OPTION_1)),
+            "after a minute: the first option"
+        );
+    }
+
+    #[test]
     fn a_login_comes_back_with_its_saved_vitals_cooldowns_pvp_wish_turns_and_bait() {
         const JOINER: u64 = 2;
         const MANA_MILLI: u32 = 42_500;
@@ -15974,6 +16019,7 @@ mod tests {
                 vitals_id: 1,
                 category_id: 2,
                 level: 3,
+                asset: None,
             }),
             player: None,
         };

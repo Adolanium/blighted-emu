@@ -56,6 +56,24 @@ impl Dice {
     }
 }
 
+/// One of `items`, picked by weight: `roll_below` gives a roll from 0 to the sum of the weights
+/// that `weight_of` gives (excluded), and the item whose share holds the roll is the pick (an
+/// alias asset's `Percent` entries). `None` when `items` is empty or every weight is 0.
+pub fn weighted<T>(
+    roll_below: impl FnOnce(u32) -> u32,
+    items: &[T],
+    weight_of: impl Fn(&T) -> u32,
+) -> Option<&T> {
+    let total: u32 = items.iter().map(&weight_of).sum();
+    let mut roll = roll_below(total);
+    items.iter().find(|item| {
+        let weight = weight_of(item);
+        let hit = roll < weight;
+        roll = roll.saturating_sub(weight);
+        hit
+    })
+}
+
 /// What a hit did to a health.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Damage {
@@ -364,6 +382,30 @@ impl Threat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_weighted_pick_takes_the_item_whose_share_holds_the_roll() {
+        let items = [("a", 1), ("b", 3), ("c", 0)];
+        let pick = |roll| weighted(|_| roll, &items, |(_, weight)| *weight).map(|(name, _)| *name);
+        assert_eq!(pick(0), Some("a"));
+        assert_eq!(pick(1), Some("b"));
+        assert_eq!(pick(3), Some("b"));
+        assert_eq!(pick(4), None, "a roll past the sum picks nothing");
+        let total = std::cell::Cell::new(0);
+        weighted(
+            |sum| {
+                total.set(sum);
+                0
+            },
+            &items,
+            |(_, weight)| *weight,
+        );
+        assert_eq!(total.get(), 4, "the roll is below the sum of the weights");
+        assert_eq!(
+            weighted(|_| 0, &[] as &[(&str, u32)], |(_, weight)| *weight),
+            None
+        );
+    }
 
     const SEED: u64 = 7;
     const LEVEL_20_HEALTH: f64 = 1872.2;

@@ -38,14 +38,18 @@
 //! data is 1.0 for each count of credited players, so each credited player has loot; Inferred:
 //! the open world credits a quest kill and a bag as it credits the experience above).
 //!
-//! A killer on another sim gets nothing here, as it gets no loot (its sim does not hear of the
-//! kill). A tutorial mob's character experience comes from the tutorial's own order (its
+//! A player of another sim (a border ghost here) whose hits credit the kill, or who made the
+//! killing hit, counts as one of the credited players; its own sim gives it the quest kill, the
+//! experience and the game event when the kill's [`KillCredit`] gets there
+//! ([`SimWorld::remote_kill_credit`]). Before, such a player lost the kill's quest credit. A
+//! tutorial mob's character experience comes from the tutorial's own order (its
 //! `KillExperience`); its masteries come from here.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
+use nw_bus::{BusId, KillCredit};
 use nw_content::instances::InstanceKind;
 use nw_content::kill_rewards::{
     CREDIT_HEALTH_SHARE, CREDIT_RANGE_M, CREDIT_TIME_LIMIT_MS, CreditModifier, KillGameEvent,
@@ -62,7 +66,8 @@ use super::seasons::SeasonEvent;
 use super::status_effects::GainKind;
 use super::tradeskill::{AZOTH_CURRENCY, ONE_FIRING, progression_gain};
 use super::wallet::CoinReason;
-use super::{Body, Player, Position, SimWorld};
+use super::{Player, Position, SimWorld};
+use crate::objectives::Event;
 use crate::player_content::PlayerContent;
 
 /// One firing of a gain.
@@ -70,6 +75,24 @@ const ONCE: u32 = 1;
 /// The share of a kill's game event of each player of a catacombs run, by the run's players
 /// (one, two, three; module text, Observed).
 const CATACOMB_KILL_SHARES: [f32; 3] = [1.0, 0.7, 0.6];
+
+/// A player a kill credits: one of this sim, or one of another sim (its sim gets a
+/// [`KillCredit`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Credited {
+    /// A player of this sim (entity, number).
+    Here(Entity, u64),
+    /// A player of another sim (number, its sim).
+    Elsewhere(u64, BusId),
+}
+
+impl Credited {
+    const fn number(&self) -> u64 {
+        match self {
+            Self::Here(_, number) | Self::Elsewhere(number, _) => *number,
+        }
+    }
+}
 
 /// One player's hits on one mob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,36 +192,67 @@ fn kill_share(kind: Option<InstanceKind>, players: usize) -> f32 {
 impl SimWorld {
     /// Mob `mob` died by a hit of player `killer` (entity number): an Outpost Rush match hears
     /// it ([`super::outpost_rush_boss`]), an expedition scores a named kill
-    /// ([`SimWorld::expedition_mob_killed`]), the killer gains the kill's character and weapon
-    /// mastery experience and its game event, and its meta achievements count the kill.
+    /// ([`SimWorld::expedition_mob_killed`]), each credited player of this sim gains the kill's
+    /// character and weapon mastery experience and its game event, the sim of each credited
+    /// player of another sim gets a [`KillCredit`] (module text), and the killer's meta
+    /// achievements count the kill.
     pub(super) fn reward_kill(&mut self, mob: u64, killer: u64) {
         self.outpost_rush_mob_killed(mob, killer);
         self.expedition_mob_killed(mob);
-        let Some(entity) = self.player_by_number(killer) else {
-            return;
-        };
         let Some(vitals) = self.mobs.vitals_of(mob) else {
             return;
         };
         let content = Arc::clone(&self.content);
         let mob_level = self.mobs.level(mob).unwrap_or_default();
+        let tutorial_mob = self.mobs.owner(mob).is_some();
         let kind = self.instance_kind();
-        let credited = match kind {
-            Some(InstanceKind::Catacombs | InstanceKind::Expedition) => {
-                self.kill_credits.hits.remove(&mob);
-                vec![(entity, killer)]
-            }
-            _ => self.credited_players(mob, (entity, killer)),
+        let instance = matches!(
+            kind,
+            Some(InstanceKind::Catacombs | InstanceKind::Expedition)
+        );
+        let credited = if instance {
+            self.kill_credits.hits.remove(&mob);
+            self.player_by_number(killer)
+                .map(|entity| Credited::Here(entity, killer))
+                .into_iter()
+                .collect()
+        } else {
+            self.credited_players(mob, killer)
         };
+        let count = u32::try_from(credited.len()).unwrap_or(u32::MAX);
         let credit = event_credit(credited.len());
-        for (taker, _) in &credited {
-            self.give_kill_experience(*taker, mob, vitals, mob_level, credit);
+        let spawn_category = self.mobs.category_of(mob);
+        let mut here = Vec::new();
+        for player in credited {
+            match player {
+                Credited::Here(entity, number) => here.push((entity, number)),
+                Credited::Elsewhere(number, sim) => self.kill_credits_out.push((
+                    sim,
+                    KillCredit {
+                        player: number,
+                        vitals,
+                        level: mob_level,
+                        spawn_category,
+                        credited: count,
+                        killer: number == killer,
+                    },
+                )),
+            }
         }
+        for (taker, _) in &here {
+            self.give_kill_experience(*taker, vitals, mob_level, tutorial_mob, credit);
+        }
+        let Some(entity) = self.player_by_number(killer) else {
+            if let Some(fired) = content.kill_rewards.kill_event(vitals, mob_level) {
+                let fired = credit.event(&fired);
+                for (taker, number) in here {
+                    self.give_kill_event(taker, number, &fired, WHOLE_SHARE);
+                }
+            }
+            return;
+        };
         if let Some(fired) = content.kill_rewards.kill_event(vitals, mob_level) {
-            if matches!(
-                kind,
-                Some(InstanceKind::Catacombs | InstanceKind::Expedition)
-            ) {
+            if instance {
                 let takers = self.kill_event_takers(kind, (entity, killer));
                 let share = kill_share(kind, takers.len());
                 for (taker, number) in takers {
@@ -206,11 +260,18 @@ impl SimWorld {
                 }
             } else {
                 let fired = credit.event(&fired);
-                for (taker, number) in credited {
+                for (taker, number) in here {
                     self.give_kill_event(taker, number, &fired, WHOLE_SHARE);
                 }
             }
         }
+        self.count_kill(entity, vitals, mob_level);
+    }
+
+    /// The killer `entity` of a mob of vitals type `vitals` and level `mob_level`: its meta
+    /// achievements and its season count the kill.
+    fn count_kill(&mut self, entity: Entity, vitals: u32, mob_level: u32) {
+        let content = Arc::clone(&self.content);
         let (vitals_id, categories) = content
             .kill_types
             .of(vitals)
@@ -237,24 +298,70 @@ impl SimWorld {
             },
         );
     }
-}
 
-impl SimWorld {
+    /// A kill on another sim credits player `credit.player` of this sim (module text): its
+    /// quest kill, its character and weapon experience and the kill's game event under the
+    /// credit modifier of the kill's count, and, for the killer, its meta achievements and
+    /// season. A player no longer here gets nothing.
+    pub fn remote_kill_credit(&mut self, credit: &KillCredit, now_ms: u64) {
+        let Some(entity) = self.player_by_number(credit.player) else {
+            return;
+        };
+        let content = Arc::clone(&self.content);
+        if let Some((vitals_id, categories)) = content.kill_types.of(credit.vitals) {
+            let spawn_categories = content.kill_types.spawn_categories(credit.spawn_category);
+            self.quest_event(
+                credit.player,
+                Event::Killed {
+                    vitals_id,
+                    categories,
+                    spawn_categories: &spawn_categories,
+                },
+                now_ms,
+            );
+        }
+        let modifier = event_credit(usize::try_from(credit.credited).unwrap_or(usize::MAX));
+        self.give_kill_experience(entity, credit.vitals, credit.level, false, modifier);
+        if let Some(fired) = content.kill_rewards.kill_event(credit.vitals, credit.level) {
+            let fired = modifier.event(&fired);
+            self.give_kill_event(entity, credit.player, &fired, WHOLE_SHARE);
+        }
+        if credit.killer {
+            self.count_kill(entity, credit.vitals, credit.level);
+        }
+    }
+
+    /// The kill credits for players of other sims since the last call, each with its sim.
+    pub fn take_kill_credits(&mut self) -> Vec<(BusId, KillCredit)> {
+        std::mem::take(&mut self.kill_credits_out)
+    }
+
     /// Player `attacker` (entity number) hit mob `mob` for `amount`: the hit counts for its
-    /// credit of the mob's kill (module text). A hit of a mob or of a player of another sim
-    /// counts for nothing.
+    /// credit of the mob's kill (module text), a player of this sim's and a player's of another
+    /// sim (a border ghost here). A hit of a mob counts for nothing.
     pub(super) fn note_mob_damage(&mut self, mob: u64, attacker: u64, amount: u32) {
-        if amount == 0 || self.player_by_number(attacker).is_none() {
+        if amount == 0 || self.credited(attacker).is_none() {
             return;
         }
         let now_ms = self.last_now_ms;
         self.kill_credits.note(mob, attacker, amount, now_ms);
     }
 
-    /// The players a kill of mob `mob` by `killer` (entity, number) credits (module text): the
-    /// killer, then each other player of this sim whose hits credit it and that stands in the
-    /// credit range of the mob.
-    fn credited_players(&mut self, mob: u64, killer: (Entity, u64)) -> Vec<(Entity, u64)> {
+    /// Player `number` as a credited player: of this sim, or a player ghost of another sim;
+    /// `None` for anything else.
+    fn credited(&mut self, number: u64) -> Option<Credited> {
+        if let Some(entity) = self.player_by_number(number) {
+            return Some(Credited::Here(entity, number));
+        }
+        self.ghost(number)
+            .filter(|(_, ghost)| ghost.mob.is_none())
+            .map(|(sim, _)| Credited::Elsewhere(number, sim.clone()))
+    }
+
+    /// The players a kill of mob `mob` by `killer` (entity number) credits (module text): the
+    /// killer, then each other player whose hits credit it and that stands in the credit range
+    /// of the mob.
+    fn credited_players(&mut self, mob: u64, killer: u64) -> Vec<Credited> {
         let (max_health, at) = self.credit_mob(mob);
         let hitters = self.kill_credits.take(mob, max_health, self.last_now_ms);
         self.in_credit_range(hitters, killer, at)
@@ -264,17 +371,19 @@ impl SimWorld {
     /// kill and its loot bags (module text): the killer and each other player whose hits credit
     /// it and that stands in the credit range. The hits stay for the kill's rewards.
     pub(super) fn kill_credit_takers(&mut self, mob: u64, killer: u64) -> Vec<u64> {
-        let Some(entity) = self.player_by_number(killer) else {
-            return vec![killer];
-        };
         let (max_health, at) = self.credit_mob(mob);
         let hitters = self
             .kill_credits
             .credited(mob, max_health, self.last_now_ms);
-        self.in_credit_range(hitters, (entity, killer), at)
-            .into_iter()
-            .map(|(_, number)| number)
-            .collect()
+        let mut takers: Vec<u64> = self
+            .in_credit_range(hitters, killer, at)
+            .iter()
+            .map(Credited::number)
+            .collect();
+        if takers.is_empty() {
+            takers.push(killer);
+        }
+        takers
     }
 
     /// The full health and the place of mob `mob` for its kill credit (no mob: no health and
@@ -288,49 +397,48 @@ impl SimWorld {
         (max_health.unwrap_or_default(), at)
     }
 
-    /// The killer `killer` (entity, number), then each other player of `hitters` (entity
-    /// numbers) on this sim that stands in the credit range of the mob's place `at`.
+    /// The killer `killer` (entity number), then each other player of `hitters` (entity
+    /// numbers), of this sim or of another, that stands in the credit range of the mob's place
+    /// `at` (a player of another sim at its ghost's place).
     fn in_credit_range(
         &mut self,
         hitters: Vec<u64>,
-        killer: (Entity, u64),
+        killer: u64,
         at: Option<Position>,
-    ) -> Vec<(Entity, u64)> {
-        let mut credited = vec![killer];
+    ) -> Vec<Credited> {
+        let mut credited: Vec<Credited> = self.credited(killer).into_iter().collect();
         for number in hitters {
-            if number == killer.1 {
+            if number == killer {
                 continue;
             }
-            let Some(entity) = self.player_by_number(number) else {
+            let Some(player) = self.credited(number) else {
                 continue;
             };
-            let in_range = self.world.get::<Body>(entity).is_some_and(|body| {
-                let position = body.motion.position();
+            let in_range = self.attacker_at(number).is_some_and(|position| {
                 at.is_some_and(|at| {
                     let (dx, dy, dz) = (position.x - at.x, position.y - at.y, position.z - at.z);
                     (dx * dx + dy * dy + dz * dz).sqrt() <= CREDIT_RANGE_M
                 })
             });
             if in_range {
-                credited.push((entity, number));
+                credited.push(player);
             }
         }
         credited
     }
 
-    /// Player `entity` gets the character and weapon experience of a kill of mob `mob` (its
-    /// vitals type `vitals`, level `mob_level`) under the credit modifier `credit`: a tutorial
-    /// mob gives no character experience here (module text).
+    /// Player `entity` gets the character and weapon experience of a kill of a mob of vitals
+    /// type `vitals` and level `mob_level` under the credit modifier `credit`: a tutorial mob
+    /// gives no character experience here (module text).
     fn give_kill_experience(
         &mut self,
         entity: Entity,
-        mob: u64,
         vitals: u32,
         mob_level: u32,
+        tutorial_mob: bool,
         credit: CreditModifier,
     ) {
         let content = Arc::clone(&self.content);
-        let tutorial_mob = self.mobs.owner(mob).is_some();
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
@@ -861,6 +969,119 @@ mod tests {
             [PLAYER],
             "the kill's rewards took the hits"
         );
+    }
+
+    /// A player of another sim, a border ghost here.
+    const REMOTE: u64 = PLAYER + 4;
+
+    /// The ghost of player [`REMOTE`] of sim-b at `x`, beside the test mob.
+    fn add_remote_player(world: &mut SimWorld, x: f32) -> BusId {
+        let sim = crate::world::tests::slot("sim-b").id;
+        let ghost = nw_bus::Ghost {
+            entity: REMOTE,
+            position: nw_bus::Point {
+                x,
+                y: 10.0,
+                z: 50.0,
+            },
+            mob: None,
+            player: None,
+        };
+        world.set_ghosts(&sim, vec![ghost], NOW);
+        sim
+    }
+
+    /// A kill that a player of another sim helped with credits it as one of two, and its sim
+    /// gets the kill's credit; the killer here gets the shared credit.
+    #[test]
+    fn a_kill_credits_a_hitting_player_of_another_sim_through_its_sim() {
+        /// Raw 10 x 0.7 = 7 points, x 2.
+        const SHARED: u32 = 14;
+        let (mut world, mob, credit) = world_with_a_credit_mob(&[(PLAYER, 0.0)]);
+        let sim = add_remote_player(&mut world, 1.0);
+        world.note_mob_damage(mob, PLAYER, credit);
+        world.note_mob_damage(mob, REMOTE, credit);
+        assert_eq!(
+            world.kill_credit_takers(mob, PLAYER),
+            [PLAYER, REMOTE],
+            "the quest kill and the loot of the remote player"
+        );
+        let vitals = world.mobs.vitals_of(mob).expect("vitals");
+        world.reward_kill(mob, PLAYER);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        assert_eq!(
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .experience,
+            SHARED
+        );
+        assert_eq!(
+            world.take_kill_credits(),
+            [(
+                sim,
+                KillCredit {
+                    player: REMOTE,
+                    vitals,
+                    level: 1,
+                    spawn_category: world.mobs.category_of(mob),
+                    credited: 2,
+                    killer: false,
+                }
+            )]
+        );
+        assert!(world.take_kill_credits().is_empty(), "sent once");
+    }
+
+    /// A kill by a player of another sim with no other hits: its sim gets the whole credit as
+    /// the killer's.
+    #[test]
+    fn a_kill_by_a_player_of_another_sim_goes_to_its_sim() {
+        let (mut world, mob, credit) = world_with_a_credit_mob(&[]);
+        let sim = add_remote_player(&mut world, 0.0);
+        world.note_mob_damage(mob, REMOTE, credit);
+        assert_eq!(world.kill_credit_takers(mob, REMOTE), [REMOTE]);
+        world.reward_kill(mob, REMOTE);
+        let credits = world.take_kill_credits();
+        assert_eq!(credits.len(), 1);
+        assert_eq!(credits[0].0, sim);
+        assert_eq!((credits[0].1.credited, credits[0].1.killer), (1, true));
+    }
+
+    /// A kill credit from another sim gives this sim's player the kill's experience and game
+    /// event under the credit modifier of the kill's count; a player not here gets nothing.
+    #[test]
+    fn a_kill_credit_from_another_sim_rewards_the_player_here() {
+        /// Raw 10 x 0.7 = 7 points, x 2.
+        const SHARED: u32 = 14;
+        /// 100 coins x 0.8.
+        const SHARED_COINS: u64 = 80;
+        let (mut world, mob, _) = world_with_a_credit_mob(&[(PLAYER, 0.0)]);
+        let credit = KillCredit {
+            player: PLAYER,
+            vitals: world.mobs.vitals_of(mob).expect("vitals"),
+            level: 1,
+            spawn_category: None,
+            credited: 2,
+            killer: false,
+        };
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let coins = world.world.get::<Player>(entity).expect("player").coins;
+        world.remote_kill_credit(&credit, NOW);
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert_eq!(
+            (player.experience, player.coins),
+            (SHARED, coins + SHARED_COINS)
+        );
+        world.remote_kill_credit(
+            &KillCredit {
+                player: REMOTE,
+                ..credit
+            },
+            NOW,
+        );
+        assert!(world.take_kill_credits().is_empty());
     }
 
     #[test]

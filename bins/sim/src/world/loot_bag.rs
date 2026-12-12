@@ -534,6 +534,11 @@ impl PlayerLoot {
     }
 
     /// Its loot limit counts, for a save or a handoff.
+    /// Its count on loot limit `id` at Unix nanosecond `now_ns` (0 once its reset passed).
+    pub(super) fn limit_count(&self, id: &str, now_ns: u64) -> u64 {
+        self.limits.count(id, now_ns)
+    }
+
     pub(super) fn limit_counts(&self) -> Vec<LootLimitCount> {
         self.limits
             .counts()
