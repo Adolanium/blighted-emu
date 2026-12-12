@@ -5159,6 +5159,10 @@
               "proof": "tests"
             },
             {
+              "check": "The daily soul trial opens again after its daily reset (2026-12-12, tests): its reward counts on the reward's loot limit (`DailySoloTrialLimit`, 1 a day) and a second firing that day gives the limit's reached event; the done flag clears once that limit's count ended. Before, the done flag never cleared. Open: retail's own reset rule is Inferred from the data (no capture has one character on two days).",
+              "proof": "tests"
+            },
+            {
               "check": "Dead world mobs of an expedition stay dead as retail (2026-12-11, tests): in 46 retail expedition ledgers no world mob came back on its own timer; only waves, boss summons and one scripted group did.",
               "proof": "tests"
             },
