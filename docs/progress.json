@@ -3675,6 +3675,10 @@
               "proof": "tests"
             },
             {
+              "check": "New items fill the stack of the same item in a quick slot first, then the bag stacks, then a new bag stack, as retail (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
               "check": "A deposit into storage fills the stored stack of its item that is not full first, the rest as a new stack (2026-12-12, tests), as retail did; gear never stacks. Before, each deposit opened a new slot.",
               "proof": "tests"
             },

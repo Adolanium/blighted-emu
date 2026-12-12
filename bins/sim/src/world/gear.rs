@@ -1273,9 +1273,15 @@ impl Gear {
             .sum()
     }
 
-    /// Puts `quantity` of `item` into the bag: onto its stacks up to its `MaxStackSize`, the
-    /// rest as new stacks in the first free slots, new slots when none is free (retail bags grew
-    /// to 406 slots); whether all of it fit.
+    /// Puts `quantity` of `item` into the bag: onto its stacks up to its `MaxStackSize`, those
+    /// worn in the quick slots first, the rest as new stacks in the first free slots, new slots
+    /// when none is free (retail bags grew to 406 slots); whether all of it fit.
+    ///
+    /// Observed (retail `20261008-115632-215` 274.195 to 278.095 s, salvage): the quick slot
+    /// stack of the item went 50, 60, ... 100, then a new bag stack took 10, 20, 30;
+    /// `1624_0303_accursedalchemy` 499.723 s (loot): 87 to 100 in the quick slot and 2 in bag
+    /// slot 52; `20261008-145727-200` 2921.006 s: 99 to 100 in the quick slot, the bag stack 10
+    /// to 19. Two quick slots of one item: in the order the gear wears them (Unknown).
     pub(super) fn add(&mut self, item: &KitItem, quantity: u32, why: ItemReason) -> bool {
         self.add_as(item, (quantity, SYNC_MOVED), why)
     }
@@ -1298,10 +1304,13 @@ impl Gear {
             .unwrap_or(MAX_STACK_QUANTITY)
             .clamp(1, MAX_STACK_QUANTITY);
         let mut left = quantity.min(MAX_STACK_QUANTITY);
-        for stack in self
-            .bag
+        let quick = self
+            .worn
             .iter_mut()
-            .flatten()
+            .filter(|(slot_id, _)| slot::QUICK_SLOTS.contains(slot_id))
+            .filter_map(|(_, stack)| stack.as_mut());
+        for stack in quick
+            .chain(self.bag.iter_mut().flatten())
             .filter(|stack| stack.item_id == item.item_id)
         {
             let added = limit.saturating_sub(stack.item.quantity).min(left);
@@ -1582,6 +1591,43 @@ pub(crate) mod tests {
     /// player wears.
     pub(crate) fn starter_gear() -> Option<Gear> {
         Gear::starter(&kits(), CHARACTER, Some(BACKSTORY))
+    }
+
+    /// Retail `20261008-115632-215` 274.195 to 278.095 s (stacks of 100): new potions fill the
+    /// quick slot's stack to 100 first; the rest, and every potion after it, goes to the bag.
+    #[test]
+    fn new_consumables_top_up_the_quick_slot_stack_first() {
+        const LIMIT: u32 = 100;
+        const WORN: u32 = 30;
+        const GAINED: u32 = 80;
+        const MORE: u32 = 5;
+        let kits = kits();
+        let mut potion = kits.item(POTION).expect("potion").clone();
+        potion.max_stack = Some(LIMIT);
+        let mut gear = starter_gear().expect("gear");
+        assert!(gear.add(&potion, WORN, ItemReason::GmGive));
+        let bag_slot = gear
+            .bag
+            .iter()
+            .position(|stack| stack.as_ref().is_some_and(|stack| stack.item_id == POTION))
+            .and_then(|index| u32::try_from(index).ok())
+            .expect("the potions in the bag");
+        assert_eq!(
+            gear.equip(bag_slot, POTION_SLOT, WORN, instance(POTION), none_disabled),
+            Ok(POTION.to_owned())
+        );
+        let worn = |gear: &Gear| {
+            gear.worn_stacks()
+                .find(|(slot_id, _)| *slot_id == POTION_SLOT)
+                .map(|(_, stack)| stack.item.quantity)
+        };
+        assert_eq!(gear.bag_count(POTION), 0);
+        assert!(gear.add(&potion, GAINED, ItemReason::GmGive));
+        assert_eq!(worn(&gear), Some(LIMIT), "the quick slot fills first");
+        assert_eq!(gear.bag_count(POTION), WORN + GAINED - LIMIT);
+        assert!(gear.add(&potion, MORE, ItemReason::GmGive));
+        assert_eq!(worn(&gear), Some(LIMIT));
+        assert_eq!(gear.bag_count(POTION), WORN + GAINED + MORE - LIMIT);
     }
 
     #[test]
