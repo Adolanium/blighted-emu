@@ -38,6 +38,17 @@ pub trait MapKey: Clone {
     fn write(&self, writer: &mut Writer) -> Result<(), MessageError>;
 }
 
+impl MapKey for u8 {
+    fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
+        reader.u8()
+    }
+
+    fn write(&self, writer: &mut Writer) -> Result<(), MessageError> {
+        writer.u8(*self);
+        Ok(())
+    }
+}
+
 impl MapKey for u16 {
     fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
         reader.u16()

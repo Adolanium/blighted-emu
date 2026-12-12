@@ -58,5 +58,10 @@ course = ["stand", "walk_forward", "stand"]
 # partner_course = ["stand", "duel_accept"]
 # Where each bot walks after its course, metres east and north. Left out, the bot stands.
 # walk_to = [east, north]
-# How near the place of walk_to counts as there, in metres.
+# Or the goals each bot goes after once its course is played, again and again: quest_places,
+# gatherables (spawned gather nodes), opponent (the players of another team) or enemies (mobs
+# and those players).
+# At each goal it plays a built recipe of the goal's action (interact or light_attack).
+# goals = "enemies"
+# How near the place of walk_to or a goal counts as there, in metres.
 arrive_m = 2.0

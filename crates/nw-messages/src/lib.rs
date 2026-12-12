@@ -85,6 +85,7 @@ pub mod social;
 pub mod spawn_point;
 pub mod spell_state;
 pub mod spreadshot;
+pub mod stat_multipliers;
 pub mod store;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_support;

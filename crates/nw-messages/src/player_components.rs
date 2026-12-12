@@ -61,6 +61,7 @@ use crate::social::states::{
     GROUPS_STATE_TYPE_INDEX, GUILDS_STATE_COMPONENT, GUILDS_STATE_TYPE_INDEX, GroupsState,
     GuildsState, SocialState,
 };
+use crate::stat_multipliers::STAT_MULTIPLIER_TABLE_TYPE_INDEX;
 use crate::status_effects::{STATUS_EFFECTS_TYPE_INDEX, StatusEffectsState};
 use crate::temporary_affiliation::TEMPORARY_AFFILIATION_TYPE_INDEX;
 use crate::title_choice::{SOCIAL_COMPONENT, SOCIAL_TYPE_INDEX, ShownSocial};
@@ -264,8 +265,6 @@ const INSTANCED_SLAYER_SCRIPT_TYPE_INDEX: u64 = 6234;
 const REWARD_TRACK_TYPE_INDEX: u64 = 4913;
 /// Type index of `MB::ItemSkinningComponentReplicatedState` (component 35).
 const ITEM_SKINNING_TYPE_INDEX: u64 = 3765;
-/// Type index of `MB::StatMultiplierTableComponentReplicatedState` (component 43).
-const STAT_MULTIPLIER_TABLE_TYPE_INDEX: u64 = 1525;
 /// Type index of `MB::ReactionTrackingReplicatedState` (component 31).
 const REACTION_TRACKING_TYPE_INDEX: u64 = 1927;
 
@@ -1379,6 +1378,7 @@ fn has_own_reader(class: u64) -> bool {
             | OBJECTIVE_INTERACTOR_TYPE_INDEX
             | TEMPORARY_AFFILIATION_TYPE_INDEX
             | GAME_EVENT_TYPE_INDEX
+            | STAT_MULTIPLIER_TABLE_TYPE_INDEX
     )
 }
 

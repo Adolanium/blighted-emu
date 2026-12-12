@@ -371,6 +371,7 @@ fn member_position(state: &MemberState) -> Option<[f32; 3]> {
         | MemberState::Abilities(_)
         | MemberState::ObjectiveInteractor(_)
         | MemberState::GameEvents(_)
+        | MemberState::StatMultiplierTable(_)
         | MemberState::TemporaryAffiliation(_)
         | MemberState::Cooldowns(_)
         | MemberState::Entitlements(_)

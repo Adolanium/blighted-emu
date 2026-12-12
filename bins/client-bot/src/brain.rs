@@ -13,12 +13,14 @@
 
 use std::collections::{BTreeSet, VecDeque};
 
-use nw_messages::{ClientControls, ClientKey};
+use nw_messages::{ClientControls, ClientKey, InputDevice};
+use serde::Deserialize;
 
 use crate::body::{Body, BodyError, LOOK_AHEAD_PITCH, Steady};
 use crate::camera::yaw_toward;
 use crate::recipe::{Recipe, RecipeStatus};
 use crate::sends::{Known, PreparedSends};
+use crate::world::World;
 
 /// The player actions of plan step 3, in plan order: the `action` of each recipe.
 pub const ACTIONS: [&str; 30] = [
@@ -97,39 +99,54 @@ const FIGHT: [&str; 6] = [LIGHT_ATTACK, HEAVY_ATTACK, BLOCK, DODGE, ABILITIES, R
 /// The move actions every activity needs.
 const MOVE: [&str; 3] = [WALK_FORWARD, SPRINT, JUMP];
 
-/// Where an activity's goals come from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Where an activity's goals come from: each one is read from the bot's own world
+/// ([`World`]), as retail sends it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum GoalSource {
-    /// The places of the quest steps the server gave the bot.
+    /// The POIs of the own objectives that are in view ([`World::quest_places`]).
     QuestPlaces,
-    /// The gatherables and the crafting stations near the bot.
+    /// The healthy spawned gather nodes in view ([`World::gatherables`]).
     Gatherables,
-    /// The other player the bot fights; the server places both.
+    /// The players of another team ([`World::opponents`]): the duel opponent.
     Opponent,
-    /// The server moves the bot into the match or the instance; the goals are the enemies there.
-    Queue,
+    /// The living mobs and the players of another team ([`World::enemies`]): the server moves
+    /// the bot into the match or the instance.
+    Enemies,
 }
 
 impl GoalSource {
-    /// The fact the bot does not have for this source (Unknown in this repo's notes and code).
-    pub const fn missing_fact(self) -> &'static str {
+    /// The places of the goals in `world`, east and north, m.
+    pub fn places(self, world: &World) -> Vec<[f32; 2]> {
         match self {
-            Self::QuestPlaces => {
-                "the place of a quest step: the client's lookup of a task's map pin place \
-                 (task POI tag to world place) is Unknown"
-            }
-            Self::Gatherables => {
-                "which seen entity is a gatherable and its kind: the bot's world reads mob \
-                 cards only; the gatherable card layout is Unknown to the bot"
-            }
-            Self::Opponent => {
-                "which seen player is the duel opponent: the bot's world reads mob cards only; \
-                 the player card fields that name the duel are Unknown to the bot"
-            }
-            Self::Queue => {
-                "the enemies of the match or instance: the bot's world tells mobs by their \
-                 cards but not the teams of players (Unknown to the bot)"
-            }
+            Self::QuestPlaces => world
+                .quest_places()
+                .into_iter()
+                .map(|place| [place.x, place.y])
+                .collect(),
+            Self::Gatherables => world
+                .gatherables()
+                .filter_map(|(_, seen)| seen.place)
+                .map(|place| [place.x, place.y])
+                .collect(),
+            Self::Opponent => world
+                .opponents()
+                .filter_map(|(_, seen)| seen.place)
+                .map(|place| [place.x, place.y])
+                .collect(),
+            Self::Enemies => world
+                .enemies()
+                .filter_map(|(_, seen)| seen.place)
+                .map(|place| [place.x, place.y])
+                .collect(),
+        }
+    }
+
+    /// The action the bot plays at a goal.
+    pub const fn action(self) -> &'static str {
+        match self {
+            Self::QuestPlaces | Self::Gatherables => INTERACT,
+            Self::Opponent | Self::Enemies => LIGHT_ATTACK,
         }
     }
 }
@@ -177,14 +194,12 @@ pub struct Readiness {
     pub activity: Activity,
     /// Actions with no built recipe.
     pub missing_recipes: Vec<&'static str>,
-    /// Facts the bot does not have.
-    pub missing_facts: Vec<&'static str>,
 }
 
 impl Readiness {
     /// Whether the activity can be played.
     pub fn ready(&self) -> bool {
-        self.missing_recipes.is_empty() && self.missing_facts.is_empty()
+        self.missing_recipes.is_empty()
     }
 
     /// One report line: done or not done, and what is missing.
@@ -192,12 +207,11 @@ impl Readiness {
         if self.ready() {
             return format!("{}: ready", self.activity.name());
         }
-        let mut missing: Vec<String> = self
+        let missing: Vec<String> = self
             .missing_recipes
             .iter()
             .map(|action| format!("recipe {action}"))
             .collect();
-        missing.extend(self.missing_facts.iter().map(|fact| (*fact).to_owned()));
         format!(
             "{}: not done; missing {}",
             self.activity.name(),
@@ -239,7 +253,7 @@ impl Activity {
             | Self::OutpostRush
             | Self::War
             | Self::Expedition
-            | Self::DungeonBosses => GoalSource::Queue,
+            | Self::DungeonBosses => GoalSource::Enemies,
         }
     }
 
@@ -276,7 +290,6 @@ impl Activity {
                 .into_iter()
                 .filter(|action| !built.contains(action))
                 .collect(),
-            missing_facts: vec![self.goals().missing_fact()],
         }
     }
 }
@@ -285,8 +298,7 @@ impl Activity {
 /// once the place is within `arrive_m`: the view turns toward the target and the forward key is
 /// held.
 pub fn steer(place: [f32; 2], target: [f32; 2], arrive_m: f32, body: &Body) -> Option<Steady> {
-    let distance = (target[0] - place[0]).hypot(target[1] - place[1]);
-    if distance <= arrive_m {
+    if distance(place, target) <= arrive_m {
         return None;
     }
     Some(Steady {
@@ -300,7 +312,7 @@ pub fn steer(place: [f32; 2], target: [f32; 2], arrive_m: f32, body: &Body) -> O
 pub struct Brain {
     course: VecDeque<String>,
     played: Vec<String>,
-    target: Option<Target>,
+    then: Option<Then>,
     arrived: bool,
 }
 
@@ -313,6 +325,34 @@ pub struct Target {
     pub arrive_m: f32,
 }
 
+/// Goals to go after, one after the other, as long as the bot runs: at each one the bot plays
+/// a built recipe of the goal source's action ([`hunt_recipe`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hunt {
+    /// Where the goals come from.
+    pub goals: GoalSource,
+    /// How near a goal counts as there, m.
+    pub arrive_m: f32,
+}
+
+/// The first built recipe of `goals`' action for the input device `device`.
+pub fn hunt_recipe(recipes: &[Recipe], goals: GoalSource, device: InputDevice) -> Option<&Recipe> {
+    recipes.iter().find(|recipe| {
+        recipe.status == RecipeStatus::Built
+            && recipe.action == goals.action()
+            && recipe.device() == device
+    })
+}
+
+/// What a bot does once its course is played.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Then {
+    /// Walk to a place and stand there.
+    WalkTo(Target),
+    /// Walk to the nearest goal and play the hunt's recipe there, again and again.
+    Hunt(Hunt),
+}
+
 impl Brain {
     /// A brain that plays the recipes named `course` in order.
     pub fn with_course(course: impl IntoIterator<Item = String>) -> Self {
@@ -322,9 +362,9 @@ impl Brain {
         }
     }
 
-    /// Walks to `target` once the course is played.
-    pub fn walk_to(&mut self, target: Target) {
-        self.target = Some(target);
+    /// Does `then` once the course is played.
+    pub fn then(&mut self, then: Then) {
+        self.then = Some(then);
         self.arrived = false;
     }
 
@@ -333,14 +373,19 @@ impl Brain {
         &self.played
     }
 
-    /// Whether the course is played and the walk (if any) arrived.
+    /// Whether the course is played and the walk (if any) arrived; a hunt never ends.
     pub fn done(&self) -> bool {
-        self.course.is_empty() && (self.target.is_none() || self.arrived)
+        self.course.is_empty()
+            && match self.then {
+                None => true,
+                Some(Then::WalkTo(_)) => self.arrived,
+                Some(Then::Hunt(_)) => false,
+            }
     }
 
-    /// Gives the body its next recipe when it is idle, or steers it toward the target. A recipe
-    /// whose message names the other player waits until the bot knows that one: its partner's
-    /// character id (`partner`), or the invite in its own state.
+    /// Gives the body its next recipe when it is idle, or steers it toward the target or the
+    /// nearest goal. A recipe whose message names the other player waits until the bot knows
+    /// that one: its partner's character id (`partner`), or the invite in its own state.
     ///
     /// # Errors
     ///
@@ -355,19 +400,13 @@ impl Brain {
         if !body.idle() || !body.world().in_game() {
             return Ok(());
         }
+        let known = Known {
+            group_invite: body.world().group_invite(),
+            generic_invite: body.world().generic_invite(),
+            partner_character: partner,
+        };
         if let Some(name) = self.course.front() {
-            let recipe = recipes
-                .iter()
-                .find(|recipe| &recipe.name == name)
-                .ok_or_else(|| BodyError::Play {
-                    recipe: name.clone(),
-                    reason: "no recipe has this name".to_owned(),
-                })?;
-            let known = Known {
-                partner_character: partner,
-                group_invite: body.world().group_invite(),
-                generic_invite: body.world().generic_invite(),
-            };
+            let recipe = find(recipes, name)?;
             if sends.ready(recipe, &known) {
                 body.play(recipe, sends, &known, None)?;
                 self.played.push(recipe.name.clone());
@@ -375,22 +414,74 @@ impl Brain {
             }
             return Ok(());
         }
-        let (Some(target), Some(place)) = (self.target, body.world().own_place()) else {
+        let Some(place) = body.world().own_place() else {
             return Ok(());
         };
-        match steer([place.x, place.y], target.place, target.arrive_m, body) {
-            Some(steady) => body.steer(steady),
-            None => {
-                self.arrived = true;
-                let view = body.steady().view;
-                body.steer(Steady {
-                    controls: ClientControls::new(body.device()),
-                    view,
-                });
+        let here = [place.x, place.y];
+        match self.then {
+            None => {}
+            Some(Then::WalkTo(target)) => match steer(here, target.place, target.arrive_m, body) {
+                Some(steady) => body.steer(steady),
+                None => {
+                    stop(body);
+                    self.arrived = true;
+                }
+            },
+            Some(Then::Hunt(hunt)) => {
+                let nearest = hunt
+                    .goals
+                    .places(body.world())
+                    .into_iter()
+                    .min_by(|a, b| distance(here, *a).total_cmp(&distance(here, *b)));
+                let Some(goal) = nearest else {
+                    stop(body);
+                    return Ok(());
+                };
+                match steer(here, goal, hunt.arrive_m, body) {
+                    Some(steady) => body.steer(steady),
+                    None => {
+                        stop(body);
+                        let recipe =
+                            hunt_recipe(recipes, hunt.goals, body.device()).ok_or_else(|| {
+                                BodyError::Play {
+                                    recipe: hunt.goals.action().to_owned(),
+                                    reason: "no built recipe of this action for the device"
+                                        .to_owned(),
+                                }
+                            })?;
+                        body.play(recipe, sends, &known, None)?;
+                        self.played.push(recipe.name.clone());
+                    }
+                }
             }
         }
         Ok(())
     }
+}
+
+/// The recipe named `name`.
+fn find<'a>(recipes: &'a [Recipe], name: &str) -> Result<&'a Recipe, BodyError> {
+    recipes
+        .iter()
+        .find(|recipe| recipe.name == name)
+        .ok_or_else(|| BodyError::Play {
+            recipe: name.to_owned(),
+            reason: "no recipe has this name".to_owned(),
+        })
+}
+
+/// Lets every key go and keeps the view: the body stands.
+fn stop(body: &mut Body) {
+    let view = body.steady().view;
+    body.steer(Steady {
+        controls: ClientControls::new(body.device()),
+        view,
+    });
+}
+
+/// The distance from `from` to `to`, m.
+fn distance(from: [f32; 2], to: [f32; 2]) -> f32 {
+    (to[0] - from[0]).hypot(to[1] - from[1])
 }
 
 #[cfg(test)]
@@ -416,16 +507,11 @@ mod tests {
         let readiness = Activity::Duel.readiness(&[]);
         assert!(!readiness.ready());
         assert_eq!(readiness.missing_recipes, Activity::Duel.actions());
-        assert_eq!(
-            readiness.missing_facts,
-            vec![GoalSource::Opponent.missing_fact()]
-        );
         let line = Activity::MainStory.readiness(&[]).line();
         assert!(
             line.starts_with("main_story: not done; missing recipe walk_forward"),
             "{line}"
         );
-        assert!(line.contains("quest step"), "{line}");
     }
 
     #[test]

@@ -12,7 +12,7 @@ use nw_rep_client::rep::RepClient;
 use nw_rep_client::udp::RepOutcome;
 
 use crate::body::{Body, BodyError};
-use crate::brain::{Brain, Target};
+use crate::brain::{Brain, Then, hunt_recipe};
 use crate::fleet::FleetBot;
 use crate::pairs::Pairs;
 use crate::recipe::{Recipe, RecipeStatus, read_recipes, retail_head};
@@ -39,8 +39,8 @@ pub struct Kit {
     pub device: InputDevice,
     /// The head of the inputs: the head of the first retail input of the course's first recipe.
     pub head: InputHead,
-    /// Where each bot walks after its course.
-    pub walk_to: Option<Target>,
+    /// What each bot does after its course.
+    pub then: Option<Then>,
 }
 
 impl Kit {
@@ -49,13 +49,14 @@ impl Kit {
     /// # Errors
     ///
     /// Returns the reason when a recipe does not read, a course recipe is missing, not built
-    /// or of another device than the first one, or a retail message does not read.
+    /// or of another device than the first one, a hunt has no built recipe of its goals' action
+    /// for that device, or a retail message does not read.
     pub fn load(
         recipes_dir: &Path,
         captures: &Path,
         course: Vec<String>,
         partner_course: Vec<String>,
-        walk_to: Option<Target>,
+        then: Option<Then>,
     ) -> Result<Self, String> {
         let recipes = read_recipes(recipes_dir).map_err(|error| error.to_string())?;
         let mut device = None;
@@ -79,6 +80,14 @@ impl Kit {
         ) else {
             return Err("the course is empty".to_owned());
         };
+        if let Some(Then::Hunt(hunt)) = then
+            && hunt_recipe(&recipes, hunt.goals, device).is_none()
+        {
+            return Err(format!(
+                "hunt: no built recipe of action {} for the course's device",
+                hunt.goals.action()
+            ));
+        }
         let head = retail_head(first, captures)?;
         let sends = PreparedSends::prepare(&recipes, captures)?;
         Ok(Self {
@@ -89,7 +98,7 @@ impl Kit {
             pairs: Pairs::default(),
             device,
             head,
-            walk_to,
+            then,
         })
     }
 
@@ -102,8 +111,8 @@ impl Kit {
             &self.partner_course
         };
         let mut brain = Brain::with_course(course.iter().cloned());
-        if let Some(target) = self.walk_to {
-            brain.walk_to(target);
+        if let Some(then) = self.then {
+            brain.then(then);
         }
         LightBot {
             kit: Arc::clone(self),

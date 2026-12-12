@@ -70,6 +70,7 @@ use crate::social::states::{
     GroupsState, GuildsState, SocialState,
 };
 use crate::spell_state::{SPELL_TYPE_INDEX, SpellState};
+use crate::stat_multipliers::{STAT_MULTIPLIER_TABLE_TYPE_INDEX, StatMultiplierTableState};
 use crate::status_effects::{STATUS_EFFECTS_TYPE_INDEX, StatusEffectsState};
 use crate::temporary_affiliation::{TEMPORARY_AFFILIATION_TYPE_INDEX, TemporaryAffiliationState};
 use crate::title_choice::SOCIAL_TYPE_INDEX;
@@ -182,6 +183,9 @@ pub enum MemberState {
     ObjectiveInteractor(ObjectiveInteractorState),
     /// `Javelin::GameEventComponentReplicatedState`.
     GameEvents(GameEventState),
+    /// `MB::StatMultiplierTableComponentReplicatedState` (type 1525): a body other than retail's
+    /// new-character table, which stays the empty state.
+    StatMultiplierTable(StatMultiplierTableState),
     /// `MB::TemporaryAffiliationReplicatedState`.
     TemporaryAffiliation(TemporaryAffiliationState),
     /// `MB::MountComponentReplicatedState`.
@@ -314,6 +318,7 @@ impl MemberState {
             Self::Abilities(_) => ABILITY_TYPE_INDEX,
             Self::ObjectiveInteractor(_) => OBJECTIVE_INTERACTOR_TYPE_INDEX,
             Self::GameEvents(_) => GAME_EVENT_TYPE_INDEX,
+            Self::StatMultiplierTable(_) => STAT_MULTIPLIER_TABLE_TYPE_INDEX,
             Self::TemporaryAffiliation(_) => TEMPORARY_AFFILIATION_TYPE_INDEX,
             Self::Mount(_) => MOUNT_TYPE_INDEX,
             Self::P2PTrade(_) => P2P_TRADE_STATE_TYPE_INDEX,
@@ -487,6 +492,12 @@ impl MemberState {
                 // The new-character body stays the empty state (`01 02 00 01 03 00`).
                 empty_player_body(GAME_EVENT_TYPE_INDEX, reader, |reader| {
                     GameEventState::read(reader).map(Self::GameEvents)
+                })
+            }
+            TypeId::FileSlot(STAT_MULTIPLIER_TABLE_TYPE_INDEX) => {
+                // The new-character table stays the empty state ([`EmptyState`]).
+                empty_player_body(STAT_MULTIPLIER_TABLE_TYPE_INDEX, reader, |reader| {
+                    StatMultiplierTableState::read(reader).map(Self::StatMultiplierTable)
                 })
             }
             TypeId::FileSlot(TEMPORARY_AFFILIATION_TYPE_INDEX) => {
@@ -685,6 +696,7 @@ impl MemberState {
             }
             Self::ObjectiveInteractor(state) => state.write(writer),
             Self::GameEvents(state) => state.write(writer),
+            Self::StatMultiplierTable(state) => state.write(writer),
             Self::TemporaryAffiliation(state) => state.write(writer),
             Self::Mount(state) => state.write(writer),
             Self::P2PTrade(state) => state.write(writer),

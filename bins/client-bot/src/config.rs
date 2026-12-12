@@ -9,6 +9,8 @@ use std::time::Duration;
 use nw_common::config::{ConfigError, load_config};
 use serde::Deserialize;
 
+use crate::brain::{GoalSource, Hunt, Target, Then};
+
 /// Environment prefix of overrides.
 pub const BOT_ENV_PREFIX: &str = "NW_BOT_";
 /// Environment variable with the password of every bot account (the old bot's swarm used the
@@ -73,11 +75,35 @@ pub struct FleetConfig {
     /// Where each bot walks after its course, east and north, m; left out: it stands.
     #[serde(default)]
     pub walk_to: Option<[f32; 2]>,
-    /// How near the place of `walk_to` counts as there, m.
+    /// The goals each bot goes after once its course is played, again and again, in place of
+    /// `walk_to`: `quest_places`, `gatherables`, `opponent` or `enemies`.
+    #[serde(default)]
+    pub goals: Option<GoalSource>,
+    /// How near the place of `walk_to` or a goal counts as there, m.
     pub arrive_m: f32,
 }
 
 impl FleetConfig {
+    /// What each bot does after its course.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason when both `walk_to` and `goals` are given.
+    pub fn then(&self) -> Result<Option<Then>, String> {
+        match (self.walk_to, self.goals) {
+            (Some(_), Some(_)) => Err("[fleet] gives both walk_to and goals".to_owned()),
+            (Some(place), None) => Ok(Some(Then::WalkTo(Target {
+                place,
+                arrive_m: self.arrive_m,
+            }))),
+            (None, Some(goals)) => Ok(Some(Then::Hunt(Hunt {
+                goals,
+                arrive_m: self.arrive_m,
+            }))),
+            (None, None) => Ok(None),
+        }
+    }
+
     /// The time each bot stays in the world; `None`: until the run is told to stop.
     pub const fn duration(&self) -> Option<Duration> {
         match self.duration_seconds {
@@ -112,5 +138,31 @@ mod tests {
             Some(Duration::from_secs(config.fleet.duration_seconds))
         );
         assert!(config.login_url.starts_with("https://"));
+        assert_eq!(config.fleet.then(), Ok(None));
+    }
+
+    #[test]
+    fn the_fleet_walks_to_a_place_or_hunts_goals_but_not_both() {
+        let mut fleet = load_bot_config(Path::new(COMMITTED_CONFIG))
+            .expect("the example loads")
+            .fleet;
+        fleet.goals = Some(GoalSource::Gatherables);
+        assert_eq!(
+            fleet.then(),
+            Ok(Some(Then::Hunt(Hunt {
+                goals: GoalSource::Gatherables,
+                arrive_m: fleet.arrive_m,
+            })))
+        );
+        fleet.walk_to = Some([1.0, 2.0]);
+        assert!(fleet.then().is_err());
+        fleet.goals = None;
+        assert_eq!(
+            fleet.then(),
+            Ok(Some(Then::WalkTo(Target {
+                place: [1.0, 2.0],
+                arrive_m: fleet.arrive_m,
+            })))
+        );
     }
 }
