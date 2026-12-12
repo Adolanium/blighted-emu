@@ -13,7 +13,7 @@ use nw_common::logging::PLAY_TARGET;
 use nw_content::item_rolls::RolledItem;
 use nw_content::loot::DropGearScore;
 
-use super::gear::{ItemReason, MovedStack};
+use super::gear::{ItemReason, MovedStack, unix_ns};
 use super::loot_bag::TakenItem;
 use super::{Player, SimWorld};
 use crate::objectives::Event;
@@ -89,6 +89,7 @@ impl SimWorld {
         let mut gained: Vec<(String, u32)> = Vec::new();
         let mut left: Vec<MovedStack> = Vec::new();
         let mut unknown = false;
+        let time_ns = unix_ns(self.server_ms);
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             for ((item_id, quantity), values) in items {
                 let Some(item) = content.kits.item(&item_id) else {
@@ -99,6 +100,13 @@ impl SimWorld {
                 // A data cell can name the item in another case: the item row's id is the one
                 // given and counted.
                 let item_id = item.item_id.clone();
+                // A unique item's higher tier replaces the lower ones the player holds
+                // ([`nw_content::unique_tiers`]).
+                if let Some(gear) = player.gear.as_mut() {
+                    for lower in content.unique_tiers.replaced_by(&item_id) {
+                        gear.remove(lower, time_ns, reason.1);
+                    }
+                }
                 let added = player.gear.as_mut().is_some_and(|gear| {
                     gear.put_moved(&content.kits, item, quantity, values.as_ref(), reason)
                 });
@@ -147,5 +155,67 @@ pub(super) fn rolled_values(rolled: RolledItem) -> ItemState {
         gear_score: Some(rolled.gear_score),
         perks: Some(rolled.perks),
         ..ItemState::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nw_content::unique_tiers::UniqueTiers;
+
+    use super::*;
+    use crate::world::gear::tests::{gear_with_staff, kits_with};
+    use crate::world::tests::{NOW, SERVER_TIME, admit_at, connection, world_with_spawns};
+
+    const PLAYER: u64 = 1;
+    /// Two tiers of the build 25810808 staff family.
+    const LOWER_TIER: &str = "Darkness_AzothStaff_T1";
+    const HIGHER_TIER: &str = "Darkness_AzothStaff_T2";
+    const STAFF_CLASS: &str = "Weapon+EquippableTool+Axe+AzothStaff+Named";
+    const LOWER_TIER_NUMBER: i64 = 1;
+    const HIGHER_TIER_NUMBER: i64 = 2;
+
+    /// Retail `99b_msq_10_cleansefort` 590.515 s: the next staff tier comes in and the lower
+    /// one goes in the same change.
+    #[test]
+    fn a_higher_tier_of_a_unique_item_takes_the_lower_tier_away() {
+        let mut world = world_with_spawns(Vec::new());
+        {
+            let content = Arc::make_mut(&mut world.content);
+            content.kits = kits_with(&[(LOWER_TIER, STAFF_CLASS), (HIGHER_TIER, STAFF_CLASS)]);
+            content.unique_tiers = UniqueTiers::new([
+                (LOWER_TIER, STAFF_CLASS, LOWER_TIER_NUMBER),
+                (HIGHER_TIER, STAFF_CLASS, HIGHER_TIER_NUMBER),
+            ]);
+        }
+        world
+            .admit(&admit_at(PLAYER, 0.0, true), NOW, SERVER_TIME)
+            .expect("admit");
+        let entity = world.by_connection[&connection(PLAYER)];
+        world.world.get_mut::<Player>(entity).expect("player").gear = Some(gear_with_staff());
+        let give = |world: &mut SimWorld, item: &str| {
+            world.give_loot(
+                PLAYER,
+                vec![(item.to_owned(), 1)],
+                ItemReason::GameEvent,
+                NOW,
+            )
+        };
+        assert!(give(&mut world, LOWER_TIER));
+        assert!(give(&mut world, HIGHER_TIER));
+        let count = |world: &SimWorld, item: &str| {
+            world
+                .world
+                .get::<Player>(entity)
+                .and_then(|player| player.gear.as_ref())
+                .map(|gear| gear.bag_count(item))
+        };
+        assert_eq!(count(&world, LOWER_TIER), Some(0), "the lower tier goes");
+        assert_eq!(count(&world, HIGHER_TIER), Some(1));
+        assert!(give(&mut world, LOWER_TIER));
+        assert_eq!(
+            count(&world, HIGHER_TIER),
+            Some(1),
+            "a lower tier given takes nothing away"
+        );
     }
 }
