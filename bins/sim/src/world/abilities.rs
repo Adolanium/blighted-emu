@@ -8992,6 +8992,121 @@ mod tests {
                 }
             }
 
+            /// A press kept from a staff cast's buffer window starts the charge and the next light
+            /// cast in the record that the window's instant clip opens, with keyboard and
+            /// controller. Retail (own ledgers, findings `2026-12-01-staff-held-heavy.md`): the
+            /// life staff's next cast came 26 records after a heavy cast's start (instant clip
+            /// 900 ms) and 28 after a light cast's (967 ms), the charge and the light in the same
+            /// input record. Live (client trace 2026-12-11, records 6129 to 6159): the client
+            /// started both 26 records after the heavy; ours started the charge 2 records later and
+            /// the light 3, and the client played the cast again. The first cast, from a fresh
+            /// press, is not checked: its start record is Unknown (no retail record of it).
+            #[test]
+            fn a_staff_press_in_a_cast_window_starts_the_next_cast_with_its_instant_clip() {
+                const LIGHT: &str = "Magic_Staff_Cast_Primary_C1";
+                const HEAVY: &str = "Magic_Staff_Cast_Primary_C2";
+                const CHARGE: &str = "Attack_Start_Charge_Upperbody";
+                /// The upper layer.
+                const UPPER: u8 = 1;
+                /// The records from a cast's start to the press: inside its buffer window.
+                const PRESS_AFTER_RECORDS: usize = 12;
+                /// Retail's records from a cast's start to the next cast's start.
+                const AFTER_LIGHT_RECORDS: usize = 28;
+                const AFTER_HEAVY_RECORDS: usize = 26;
+                /// The first hold that gives a heavy cast: past the 0.667 s charge.
+                const HEAVY_HOLD_RECORDS: usize = 25;
+                /// The casts whose next cast is checked.
+                const CASTS: usize = 3;
+                const RUN_RECORDS: usize = 200;
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    for heavy_first in [false, true] {
+                        let mut driven = Driven::new(RETAIL, &[Armed::of(LIFE_STAFF, &[])]);
+                        driven.device = device;
+                        driven.frame_s = CLIENT_FRAME_S;
+                        let first_hold = if heavy_first {
+                            HEAVY_HOLD_RECORDS
+                        } else {
+                            tap_records(device)
+                        };
+                        driven.press(CLICK, Some(first_hold));
+                        let mut last: Option<(String, u64)> = None;
+                        let mut starts: Vec<(usize, String)> = Vec::new();
+                        let mut pressed_for = None;
+                        for record in 0..RUN_RECORDS {
+                            driven.read(&[]);
+                            let play = driven
+                                .player()
+                                .slayer
+                                .cage_plays()
+                                .iter()
+                                .find(|play| play.layer == UPPER)
+                                .map(|play| (play.fragment.clone(), play.started_ms))
+                                .unwrap_or_default();
+                            if !play.0.is_empty() && last.as_ref() != Some(&play) {
+                                starts.push((record, play.0.clone()));
+                            }
+                            last = Some(play);
+                            let cast_start = starts
+                                .iter()
+                                .rev()
+                                .find(|(_, fragment)| fragment == LIGHT || fragment == HEAVY)
+                                .map(|(at, _)| *at);
+                            let key_up = !driven.down.iter().any(|(key, _)| *key == CLICK)
+                                && !driven.controls.keys.contains(&CLICK);
+                            if let Some(at) = cast_start
+                                && record >= at + PRESS_AFTER_RECORDS
+                                && pressed_for != Some(at)
+                                && key_up
+                            {
+                                driven.press(CLICK, Some(tap_records(device)));
+                                pressed_for = Some(at);
+                            }
+                        }
+                        let mut casts: Vec<&(usize, String)> = starts
+                            .iter()
+                            .filter(|(_, fragment)| fragment == LIGHT || fragment == HEAVY)
+                            .collect();
+                        // The fresh press's cast shows its asked step in the record after its
+                        // own start: the first cast counts from its first record.
+                        if let [first, second, ..] = casts.as_slice()
+                            && second.0 == first.0 + 1
+                            && second.1 == first.1
+                        {
+                            casts.remove(1);
+                        }
+                        assert!(
+                            casts.len() > CASTS,
+                            "{device:?} heavy first {heavy_first}: {starts:?}"
+                        );
+                        let first_cast = if heavy_first { HEAVY } else { LIGHT };
+                        assert_eq!(casts[0].1, first_cast, "{device:?}: {starts:?}");
+                        for pair in casts.windows(2).take(CASTS) {
+                            let (at, fragment) = pair[0];
+                            let gap = if fragment == HEAVY {
+                                AFTER_HEAVY_RECORDS
+                            } else {
+                                AFTER_LIGHT_RECORDS
+                            };
+                            assert_eq!(
+                                (pair[1].0 - at, pair[1].1.as_str()),
+                                (gap, LIGHT),
+                                "{device:?} heavy first {heavy_first}: after {fragment} at \
+                                 {at}: {starts:?}"
+                            );
+                        }
+                        assert!(
+                            !starts
+                                .iter()
+                                .skip_while(|(at, _)| *at <= casts[0].0)
+                                .take_while(|(at, _)| *at <= casts[CASTS].0)
+                                .any(|(_, fragment)| fragment == CHARGE),
+                            "{device:?} heavy first {heavy_first}: the charge and the light \
+                             start in one record: {starts:?}"
+                        );
+                    }
+                }
+            }
+
             /// The ice gauntlet's heavy (`Ability_IceMagic_Heavy`, 1,030 ms, ended by
             /// `IfFragmentDone` 0.2 s before its end) plays to its fragment's end, 31 records,
             /// when nothing follows it; a press of the key after its start gives the next charge
