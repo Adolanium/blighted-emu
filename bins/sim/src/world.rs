@@ -190,6 +190,7 @@ mod status_effects;
 mod storage_search;
 pub(crate) mod store_purchase;
 mod supply_generators;
+mod swing_hits;
 mod title_choice;
 mod town_projects;
 mod town_props;
@@ -1564,6 +1565,9 @@ pub struct SimWorld {
     /// Mob swings whose damage window is open and that did not reach their target yet
     /// ([`SimWorld::mob_hits`]).
     open_swings: Vec<attack::OpenMobSwing>,
+    /// Per mob, its last swing and the damage keys of it that hit each target: a target takes
+    /// one hit per key of a swing ([`crate::mob_ai::SwingHit`]).
+    swing_hits: HashMap<u64, swing_hits::SwingHits>,
     /// Player swings that have not hit yet.
     player_swings: Vec<PlayerSwing>,
     /// The projectiles of ranged and magic attacks on their way to their mob.
@@ -1832,6 +1836,7 @@ impl SimWorld {
             drinks: Vec::new(),
             swings: Vec::new(),
             open_swings: Vec::new(),
+            swing_hits: HashMap::new(),
             player_swings: Vec::new(),
             projectile_flights: Vec::new(),
             effect_flights: Vec::new(),
@@ -16166,7 +16171,10 @@ mod tests {
             [],
             [(
                 nw_formats::objectstream::lowercase_crc32(TEST_MOB),
-                BIG_RADIUS_M,
+                crate::mobs::MobBody {
+                    radius_m: BIG_RADIUS_M,
+                    offset_m: [0.0; 2],
+                },
             )],
         )));
         assert_eq!(

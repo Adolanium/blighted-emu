@@ -6972,6 +6972,7 @@ mod tests {
                     fragment_ticks: std::collections::BTreeMap::new(),
                     reaction_paces: std::collections::BTreeMap::new(),
                     collider_radius_mm: None,
+                    collider_offset_mm: None,
                     skinnable: true,
                     skin_gatherable: Some(PIG_GATHERABLE.to_owned()),
                     spawned_vitals: Vec::new(),

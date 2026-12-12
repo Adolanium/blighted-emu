@@ -1213,6 +1213,7 @@ pub(crate) mod tests {
             fragment_ticks: BTreeMap::new(),
             reaction_paces: BTreeMap::new(),
             collider_radius_mm: None,
+            collider_offset_mm: None,
             skinnable: false,
             skin_gatherable: None,
             spawned_vitals: Vec::new(),

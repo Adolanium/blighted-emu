@@ -1559,6 +1559,7 @@ mod tests {
             fragment_ticks: std::collections::BTreeMap::new(),
             reaction_paces: std::collections::BTreeMap::new(),
             collider_radius_mm: None,
+            collider_offset_mm: None,
             skinnable: false,
             skin_gatherable: None,
             spawned_vitals: Vec::new(),
