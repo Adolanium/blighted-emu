@@ -214,10 +214,11 @@ pub struct Mob {
 }
 
 impl Mob {
-    /// Puts it on the floor of `ground` under its spawn place once ([`Mob::grounded`]).
+    /// Puts it where it may stand on the floor of `ground` at its spawn place once
+    /// ([`Mob::grounded`], [`crate::mob_ai::placed`]).
     fn land(&mut self, ground: &dyn Ground) {
         if !self.grounded {
-            self.position = crate::mob_ai::on_floor(ground, self.position);
+            self.position = crate::mob_ai::placed(ground, self.position);
             self.grounded = true;
         }
     }
