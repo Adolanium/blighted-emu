@@ -4953,6 +4953,42 @@
             {
               "check": "A player can turn on its PvP flag while it has group invites out (tests only, 2026-12-12): the client's withdraw call ends every group invite the player sent, and the client waits for that before the flag change.",
               "proof": "tests"
+            },
+            {
+              "check": "Group invites end with the client's reason: a decline 1, a withdraw 9, a disconnect 6",
+              "proof": "tests"
+            },
+            {
+              "check": "A refused group finder application gets 3463 with the client's error value",
+              "proof": "tests"
+            },
+            {
+              "check": "Streamer mode blocks friend requests and company invites",
+              "proof": "tests"
+            },
+            {
+              "check": "Streamer mode blocks group invites; the inviter gets the streamer-mode end reason",
+              "proof": "tests"
+            },
+            {
+              "check": "sim honors turned-off duel, trade and music invites (227/3407)",
+              "proof": "tests"
+            },
+            {
+              "check": "The convert-to-raid vote end goes out as server time since 2000, the client's TimePoint",
+              "proof": "tests"
+            },
+            {
+              "check": "A streamer blocking direct messages, trades or duels gets no whisper, trade or duel invite",
+              "proof": "tests"
+            },
+            {
+              "check": "Cancel ping (3486) and target ping (3490) show in every member's group entity",
+              "proof": "tests"
+            },
+            {
+              "check": "Group kick vote: start, vote, kick by majority, time out, cooldown",
+              "proof": "tests"
             }
           ]
         },
@@ -6481,6 +6517,11 @@
     "**Weapon option on a quick relog (2026-12-12):** a log in within a minute keeps the weapon option of the log out, sheathed, as retail. Tests.",
     "**Mount dash in the air (2026-12-12):** a jump or a fall during a mounted dash no longer drains stamina. Tests.",
     "**Combat fixes (2026-12-12):** spell shots open their second spell where they stop (on the ground too); Oblivion's area lasts its 6 s and its damage over time and empower open in it; a hit on an Essence Rupture mob heals its attacker; sword combo steps are no longer refused as too fast; no block while exhausted; PvP hits put their row's status effects on the foe; damage-over-time numbers show at the player who caused them; mana waits 2 s before it refills from empty. Spell areas with AttachToOwner move with their caster; passives with CastSpell cast their spell (with its second and third spells); a player with no weapon in hand fights with the Unarmed row and stance. Tests.",
+    "Group kick vote",
+    "Group cancel and target pings",
+    "Streamer mode blocks whispers, trades and duels",
+    "Convert-to-raid vote end time in server time",
+    "done",
     "**PvP flag with open group invites (2026-12-12):** the server now ends a player's sent group invites when the client asks before a PvP flag change, so the flag can change. Tests.",
     "**Friend invite rejection notice (2026-12-12):** the player who sent a friend invite now gets the game's notice when the other player rejects it. Tests.",
     "**Group map pings (2026-12-12):** a ping now shows on the map of the other group and raid group members, in the group state as retail sends it. Tests.",

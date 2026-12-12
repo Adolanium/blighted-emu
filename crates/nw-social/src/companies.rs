@@ -28,6 +28,7 @@ use nw_db::{Company, CompanyInvite, CompanyListing, CompanyMember};
 use nw_messages::FacetHeader;
 use nw_messages::guild_lookup::{OtherGuildData, SiegeWindow, UnorderedGuildsMsg};
 use nw_messages::social::guilds::{ListOrder, RANK_FAILED_SELF};
+use nw_messages::social::players::STREAMER_MODE_GUILD;
 use nw_messages::social::{
     CharacterRef, GuildCall, GuildPush, SocialPush, crest_bytes, crest_of_bytes,
 };
@@ -485,7 +486,9 @@ impl SocialWorld {
         };
         let target = self
             .known(invitee)
-            .filter(|target| *target != inviter && self.company_of(*target).is_none());
+            .filter(|target| *target != inviter && self.company_of(*target).is_none())
+            // Streamer mode blocks the invite; the client has no text for it (Inferred).
+            .filter(|target| !self.streamer_blocks(*target, STREAMER_MODE_GUILD));
         let (Some(target), true) = (target, may(rank, Right::Has(Privilege::MemberInvite))) else {
             metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
             return;
@@ -832,6 +835,43 @@ pub(crate) mod tests {
         assert_eq!(RANK_PRIVILEGES[usize::from(RANK_GOVERNOR)], u32::MAX);
         assert!(may(RANK_GOVERNOR, Right::Lead));
         assert!(!may(RANK_SETTLER + 1, Right::Has(Privilege::ChatListen)));
+    }
+
+    #[test]
+    fn streamer_mode_with_the_company_bit_blocks_an_invite() {
+        use nw_messages::social::players::STREAMER_MODE_MAIN;
+
+        let mut world = world();
+        join(&mut world, 1, "Ann", "sim-a");
+        join(&mut world, 2, "Bob", "sim-a");
+        create(&mut world, 1, "Alpha");
+        let company = world.people[&character(1)].company.expect("company").0;
+        for (bits, invited) in [
+            (STREAMER_MODE_MAIN | STREAMER_MODE_GUILD, false),
+            (STREAMER_MODE_GUILD, true),
+        ] {
+            world
+                .people
+                .get_mut(&character(2))
+                .expect("Bob")
+                .settings
+                .streamer_mode = bits.to_le_bytes();
+            call(
+                &mut world,
+                1,
+                "sim-a",
+                CREATE_INVITE_TYPE_INDEX,
+                &id_text(2),
+                NOW_MS,
+            );
+            assert_eq!(
+                world.companies[&company]
+                    .invites
+                    .contains_key(&character(2)),
+                invited,
+                "bits {bits:#x}"
+            );
+        }
     }
 
     #[test]

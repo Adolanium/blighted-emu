@@ -59,6 +59,17 @@ pub const GET_GROUP_SUCCESS_TYPE_INDEX: u64 = 2010;
 pub const SUBMIT_APPLICATION_TYPE_INDEX: u64 = 3510;
 /// `GroupsComponentClientFacet_OnGroupFinderSubmitApplicationSuccess`.
 pub const SUBMIT_APPLICATION_SUCCESS_TYPE_INDEX: u64 = 861;
+/// `GroupsComponentClientFacet_OnGroupFinderSubmitApplicationFailed` (reader `FUN_143098a90`: one
+/// `eGroupFinderError` byte after the header).
+pub const SUBMIT_APPLICATION_FAILED_TYPE_INDEX: u64 = 3463;
+/// The client's `eGroupFinderError` values: the byte of 3463. Observed: the client registers the
+/// names in `FUN_144f418b0` from 0x144f4a7de, each with a value helper whose value function
+/// returns the number (`NotFound` 2, `InvalidRequest` 6; no name has 9). `socialmenu.luac` shows
+/// `@ui_groupfinder_error_notfound` for `NotFound` and `@ui_groupfinder_error_invalidrequest` for
+/// `InvalidRequest`.
+pub const GROUP_FINDER_ERROR_NOT_FOUND: u8 = 2;
+/// See [`GROUP_FINDER_ERROR_NOT_FOUND`]: the request does not fit the player or the group.
+pub const GROUP_FINDER_ERROR_INVALID_REQUEST: u8 = 6;
 /// `GroupsComponentServerFacet_RequestAcceptGroupFinderApplication`.
 pub const ACCEPT_APPLICATION_TYPE_INDEX: u64 = 3515;
 /// `GroupsComponentClientFacet_OnGroupFinderAcceptApplicationSuccess`.
@@ -1010,6 +1021,11 @@ pub enum GroupFinderPush {
     },
     /// 861: application submitted.
     SubmitApplicationSuccess,
+    /// 3463: the application was refused.
+    SubmitApplicationFailed {
+        /// [`GROUP_FINDER_ERROR_NOT_FOUND`] or [`GROUP_FINDER_ERROR_INVALID_REQUEST`].
+        error: u8,
+    },
     /// 3470: application accepted (sent to leader).
     AcceptApplicationSuccess,
     /// 3473: application rejected (sent to leader).
@@ -1061,6 +1077,7 @@ impl GroupFinderPush {
             Self::GetGroupListSuccess { .. } => GET_GROUP_LIST_SUCCESS_TYPE_INDEX,
             Self::GetGroupSuccess { .. } => GET_GROUP_SUCCESS_TYPE_INDEX,
             Self::SubmitApplicationSuccess => SUBMIT_APPLICATION_SUCCESS_TYPE_INDEX,
+            Self::SubmitApplicationFailed { .. } => SUBMIT_APPLICATION_FAILED_TYPE_INDEX,
             Self::AcceptApplicationSuccess => ACCEPT_APPLICATION_SUCCESS_TYPE_INDEX,
             Self::RejectApplicationSuccess => REJECT_APPLICATION_SUCCESS_TYPE_INDEX,
             Self::ApplicationRejected { .. } => APPLICATION_REJECTED_TYPE_INDEX,
@@ -1113,6 +1130,9 @@ impl GroupFinderPush {
                 })
             })(),
             SUBMIT_APPLICATION_SUCCESS_TYPE_INDEX => Ok(Self::SubmitApplicationSuccess),
+            SUBMIT_APPLICATION_FAILED_TYPE_INDEX => reader
+                .u8()
+                .map(|error| Self::SubmitApplicationFailed { error }),
             ACCEPT_APPLICATION_SUCCESS_TYPE_INDEX => Ok(Self::AcceptApplicationSuccess),
             REJECT_APPLICATION_SUCCESS_TYPE_INDEX => Ok(Self::RejectApplicationSuccess),
             APPLICATION_REJECTED_TYPE_INDEX => (|| {
@@ -1174,6 +1194,9 @@ impl GroupFinderPush {
             | Self::UpdateMemberSuccess
             | Self::RemoveMemberSuccess
             | Self::KickedFromGroup => {}
+            Self::SubmitApplicationFailed { error } => {
+                writer.u8(*error);
+            }
             Self::GetGroupListSuccess {
                 groups,
                 page_token,
@@ -1359,6 +1382,9 @@ mod tests {
                 members: vec![sample_member()],
             }),
             SocialPush::GroupFinder(GroupFinderPush::SubmitApplicationSuccess),
+            SocialPush::GroupFinder(GroupFinderPush::SubmitApplicationFailed {
+                error: GROUP_FINDER_ERROR_NOT_FOUND,
+            }),
             SocialPush::GroupFinder(GroupFinderPush::AcceptApplicationSuccess),
             SocialPush::GroupFinder(GroupFinderPush::RejectApplicationSuccess),
             SocialPush::GroupFinder(GroupFinderPush::ApplicationRejected {

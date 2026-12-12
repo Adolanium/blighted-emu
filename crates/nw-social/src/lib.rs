@@ -11,6 +11,7 @@ mod companies;
 pub mod effects;
 pub mod group_finder;
 mod groups;
+mod kick_votes;
 mod people;
 mod player_raids;
 pub mod privacy;

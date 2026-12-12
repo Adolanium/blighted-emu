@@ -26,13 +26,25 @@
 //!
 //! The other activities (musical performance, shard) are not served here: their invite is
 //! refused with [`end::SYSTEM_ERROR`].
+//!
+//! A player can turn off the invites of an activity in the client's options: the client sends
+//! the activities that are off when it enters the world (227) and each change (3407). An invite
+//! to such a player is refused with [`end::ELIGIBILITY_FAILED`] (Inferred: the client's text for
+//! [`end::PARTICIPANT_BLOCKED`] is about blocked and muted players). So is an invite to a player
+//! whose streamer mode (4142, which the sim reads on its way to the social service) blocks trade
+//! ([`STREAMER_MODE_TRADE`]) or duel ([`STREAMER_MODE_DUEL`]) invites (Inferred: the generic
+//! invite end values have no streamer reason).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bevy_ecs::entity::Entity;
+use nw_bus::ConnectionRef;
 use nw_messages::generic_invite::{
     GENERIC_INVITE_COMPONENT, GENERIC_INVITE_STATE_KEY, GenericInviteState, InviteCall,
     InviteDetails, InviteExpiry, InviteFailedMsg, InviteParticipant, NO_PLATFORM, end,
+};
+use nw_messages::social::players::{
+    STREAMER_MODE_DUEL, STREAMER_MODE_LEN, STREAMER_MODE_TRADE, streamer_mode_blocks,
 };
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{BundleMember, EconomyMessage, FacetHeader, MemberState, ServerMessage};
@@ -74,6 +86,10 @@ struct PendingInvite {
 pub(super) struct Invites {
     /// The waiting invites by id.
     pending: HashMap<[u8; RAW_ID_LEN], PendingInvite>,
+    /// The activities whose invites each player (by number) turned off.
+    disabled: HashMap<u64, HashSet<u32>>,
+    /// Each player's (by number) last streamer-mode settings.
+    streamer_modes: HashMap<u64, [u8; STREAMER_MODE_LEN]>,
 }
 
 impl Invites {
@@ -83,6 +99,25 @@ impl Invites {
             .iter()
             .find(|(_, invite)| invite.inviter.0 == number || invite.invitee.0 == number)
             .map(|(id, _)| *id)
+    }
+
+    /// Whether player `number` turned off the invites of `activity`.
+    fn turned_off(&self, number: u64, activity: u32) -> bool {
+        self.disabled
+            .get(&number)
+            .is_some_and(|activities| activities.contains(&activity))
+    }
+
+    /// Whether the streamer mode of player `number` blocks invites of the activity `name`.
+    fn streamer_blocks(&self, number: u64, name: &str) -> bool {
+        let category = if name.eq_ignore_ascii_case(TRADE_ACTIVITY) {
+            STREAMER_MODE_TRADE
+        } else {
+            STREAMER_MODE_DUEL
+        };
+        self.streamer_modes
+            .get(&number)
+            .is_some_and(|settings| streamer_mode_blocks(*settings, category))
     }
 }
 
@@ -105,7 +140,43 @@ impl SimWorld {
                 }
             }
             InviteCall::Reply { accept, .. } => self.reply_to_invite(entity, number, *accept),
+            InviteCall::SyncDisabledOptions { activities, .. } => {
+                // The client sends eight keys a message, so each message adds to the set.
+                self.economy
+                    .invites
+                    .disabled
+                    .entry(number)
+                    .or_default()
+                    .extend(activities.iter().copied());
+            }
+            InviteCall::OptionChanged {
+                activity, enabled, ..
+            } => {
+                let activities = self.economy.invites.disabled.entry(number).or_default();
+                if *enabled {
+                    activities.remove(activity);
+                } else {
+                    activities.insert(*activity);
+                }
+            }
         }
+    }
+
+    /// Keeps the streamer-mode `settings` (4142) of the player of `connection` (module doc).
+    pub fn note_streamer_mode(
+        &mut self,
+        connection: &ConnectionRef,
+        settings: [u8; STREAMER_MODE_LEN],
+    ) {
+        let Some(number) = self
+            .by_connection
+            .get(connection)
+            .and_then(|entity| self.world.get::<Player>(*entity))
+            .map(|player| player.number)
+        else {
+            return;
+        };
+        self.economy.invites.streamer_modes.insert(number, settings);
     }
 
     /// Player `number` (`entity`) invites the character of UUID text `target` to `activity`.
@@ -129,6 +200,7 @@ impl SimWorld {
             .cloned()
             .ok_or(end::SYSTEM_ERROR)?;
         let (duration_ms, max_distance_m) = (rules.duration_ms, rules.max_distance_m);
+        let name = rules.name.clone();
         let character = std::str::from_utf8(target)
             .ok()
             .and_then(|text| Uuid::parse_str(text).ok())
@@ -151,6 +223,8 @@ impl SimWorld {
             || busy(self, invitee_number)
             || !self.may_take_part(entity, &rules)
             || !self.may_take_part(invitee, &rules)
+            || self.economy.invites.turned_off(invitee_number, activity)
+            || self.economy.invites.streamer_blocks(invitee_number, &name)
         {
             return Err(end::ELIGIBILITY_FAILED);
         }
@@ -277,8 +351,9 @@ impl SimWorld {
         }
     }
 
-    /// Player `number` left: its invite ends.
+    /// Player `number` left: its invite ends, and its options are forgotten.
     pub(super) fn invites_left(&mut self, number: u64) {
+        self.economy.invites.disabled.remove(&number);
         if let Some(id) = self.economy.invites.of(number) {
             self.drop_invite(id);
         }
@@ -607,6 +682,56 @@ mod tests {
         assert!(invite_states(&world, invitee).is_empty());
         invite(&mut world, inviter, invitee, DUEL);
         assert_eq!(failures(&mut world, INVITER), vec![end::SYSTEM_ERROR]);
+    }
+
+    #[test]
+    fn a_player_that_turned_off_an_activity_gets_no_invite_of_it() {
+        let (mut world, inviter, invitee) = two_players(NEAR_X);
+        let header = FacetHeader::of(GENERIC_INVITE_COMPONENT, INVITEE);
+        let sync = InviteCall::SyncDisabledOptions {
+            header,
+            activities: vec![DUEL, TRADE],
+        };
+        world.invite_call(invitee, &sync);
+        invite(&mut world, inviter, invitee, TRADE);
+        assert_eq!(failures(&mut world, INVITER), vec![end::ELIGIBILITY_FAILED]);
+        assert!(invite_states(&world, invitee).is_empty());
+        let on = InviteCall::OptionChanged {
+            header,
+            activity: TRADE,
+            enabled: true,
+        };
+        world.invite_call(invitee, &on);
+        invite(&mut world, inviter, invitee, TRADE);
+        assert!(failures(&mut world, INVITER).is_empty());
+        assert_eq!(invite_states(&world, invitee).len(), 1, "the invite");
+    }
+
+    #[test]
+    fn a_streamer_blocking_trade_invites_gets_no_trade_invite() {
+        use nw_messages::social::players::STREAMER_MODE_MAIN;
+
+        let (mut world, inviter, invitee) = two_players(NEAR_X);
+        let connection = world
+            .by_connection
+            .iter()
+            .find(|(_, entity)| **entity == invitee)
+            .map(|(connection, _)| connection.clone())
+            .expect("the invitee's connection");
+        let streamer = |bits: u16| bits.to_le_bytes();
+        world.note_streamer_mode(
+            &connection,
+            streamer(STREAMER_MODE_MAIN | STREAMER_MODE_TRADE),
+        );
+        invite(&mut world, inviter, invitee, TRADE);
+        assert_eq!(failures(&mut world, INVITER), vec![end::ELIGIBILITY_FAILED]);
+        world.note_streamer_mode(
+            &connection,
+            streamer(STREAMER_MODE_MAIN | STREAMER_MODE_DUEL),
+        );
+        invite(&mut world, inviter, invitee, TRADE);
+        assert!(failures(&mut world, INVITER).is_empty(), "duel bit only");
+        assert_eq!(invite_states(&world, invitee).len(), 1, "the invite");
     }
 
     #[test]

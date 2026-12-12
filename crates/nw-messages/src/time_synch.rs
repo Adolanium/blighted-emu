@@ -8,6 +8,8 @@ use crate::wire::{BodyCodec, MessageError, Reader, Writer};
 
 /// Nanoseconds per millisecond.
 pub const NS_PER_MS: u64 = 1_000_000;
+/// Unix milliseconds of 2000-01-01, the epoch of the server clock in time messages.
+pub const SERVER_EPOCH_UNIX_MS: u64 = 946_684_800_000;
 
 /// The server clock for the client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

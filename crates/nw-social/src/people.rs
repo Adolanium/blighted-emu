@@ -15,6 +15,7 @@ use nw_messages::player_data::{
 };
 use nw_messages::social::players::{
     FAILURE_NO_DATA, ONLINE_STATE_OFFLINE, ONLINE_STATE_ONLINE, PHASE_ID_TRAILER,
+    STREAMER_MODE_FRIEND,
 };
 use nw_messages::social::voice::{
     CHANNEL_POSITIONAL, REGISTERED_FLAG, TOKEN_JOIN, TOKEN_LOGIN, TOKEN_TRANSCRIPTION,
@@ -213,9 +214,11 @@ impl SocialWorld {
                 self.befriend(character, other);
             }
             FriendRequest::Invite
-                if !self.lets_in(other, self.privacy_of(other).friend_requests, character) =>
+                if !self.lets_in(other, self.privacy_of(other).friend_requests, character)
+                    || self.streamer_blocks(other, STREAMER_MODE_FRIEND) =>
             {
-                // Its privacy settings refuse the request; retail's answer to the sender is
+                // Its privacy or streamer-mode settings refuse the request; the client has no
+                // streamer-mode text for a friend request, and retail's answer to the sender is
                 // Unknown, so it gets none (Inferred).
                 metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
             }
@@ -593,6 +596,47 @@ mod tests {
             NOW_MS,
         );
         assert!(world.people[&character(2)].friends.is_empty());
+    }
+
+    #[test]
+    fn streamer_mode_with_the_friend_bit_blocks_a_request() {
+        use nw_messages::social::players::{STREAMER_MODE_MAIN, STREAMER_MODE_SYNC_TYPE_INDEX};
+        /// `FriendRequestTypes`: 1 invite.
+        const INVITE: u32 = 1;
+
+        let mut world = world();
+        join(&mut world, 1, "Ann", "sim-a");
+        join(&mut world, 2, "Bob", "sim-a");
+        let mut request = INVITE.to_be_bytes().to_vec();
+        request.extend(text(&character(2).hyphenated().to_string()));
+        for (bits, invited) in [
+            (STREAMER_MODE_MAIN | STREAMER_MODE_FRIEND, false),
+            (STREAMER_MODE_FRIEND, true),
+        ] {
+            call(
+                &mut world,
+                2,
+                "sim-a",
+                STREAMER_MODE_SYNC_TYPE_INDEX,
+                &bits.to_le_bytes(),
+                NOW_MS,
+            );
+            call(
+                &mut world,
+                1,
+                "sim-a",
+                FRIEND_STATUS_CHANGE_TYPE_INDEX,
+                &request,
+                NOW_MS,
+            );
+            assert_eq!(
+                world.people[&character(2)]
+                    .invites_in
+                    .contains(&character(1)),
+                invited,
+                "bits {bits:#x}"
+            );
+        }
     }
 
     #[test]

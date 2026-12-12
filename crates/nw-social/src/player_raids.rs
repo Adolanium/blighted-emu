@@ -65,15 +65,15 @@ use std::collections::HashMap;
 
 use nw_bus::RaidSpec;
 use nw_db::PlayerRaidRecord;
-use nw_messages::as_dynamic_raw_id;
 use nw_messages::social::groups::{
     CONVERT_TO_RAID_ALREADY_VOTED, CONVERT_TO_RAID_CONVERTED, CONVERT_TO_RAID_NOT_CONVERTED,
     CONVERT_TO_RAID_TOO_FREQUENT, CONVERT_TO_RAID_VOTE_IN_PROGRESS,
-    CONVERT_TO_RAID_VOTE_NOT_IN_PROGRESS, RAID_PERMISSION_ASSISTANT, RAID_PERMISSION_LEADER,
-    RAID_PERMISSION_NORMAL, REMOVED_KICKED,
+    CONVERT_TO_RAID_VOTE_NOT_IN_PROGRESS, INVITE_ENDED_ACCEPTED, RAID_PERMISSION_ASSISTANT,
+    RAID_PERMISSION_LEADER, RAID_PERMISSION_NORMAL, REMOVED_KICKED,
 };
 use nw_messages::social::raid_data::{PLAYER_RAID_GROUPS, RAID_TYPE_PLAYER};
 use nw_messages::social::{CharacterRef, GroupPush, SocialPush};
+use nw_messages::{NS_PER_MS, SERVER_EPOCH_UNIX_MS, as_dynamic_raw_id};
 use uuid::Uuid;
 
 use crate::effects::{Effect, StoreOp};
@@ -97,8 +97,6 @@ pub(crate) const PLAYER_RAID_SIZE: usize = PLAYER_RAID_GROUPS * GROUP_MEMBER_LIM
 const NO_OPPOSING_RAID: u64 = 0;
 /// The raid group a converted group fills.
 const CONVERTED_GROUP: u8 = 0;
-/// Nanoseconds in a millisecond: the vote's end goes out in Unix nanoseconds.
-const NANOS_PER_MS: u64 = 1_000_000;
 /// How long a players' raid leader may stand still before it loses the lead (Inferred, module
 /// doc): the `DisconnectSeconds` 300 of the `Expedition` AFK row (`javelindata_afkmodes`), the
 /// AFK time of retail group content.
@@ -118,6 +116,14 @@ pub(crate) struct RaidVote {
     pub(crate) votes: HashMap<Uuid, bool>,
 }
 
+/// Unix ms `unix_ms` as a client `TimePoint`: server nanoseconds since 2000-01-01 (the unit of
+/// a vote's end, [`GroupPush::ConvertToRaidVoteInitiated`]).
+pub(crate) const fn server_time_ns(unix_ms: u64) -> u64 {
+    unix_ms
+        .saturating_sub(SERVER_EPOCH_UNIX_MS)
+        .saturating_mul(NS_PER_MS)
+}
+
 /// The permission `member` has in `raid`.
 fn permission_of(raid: &Raid, member: Uuid) -> u8 {
     if raid.leader == Some(member) {
@@ -129,7 +135,7 @@ fn permission_of(raid: &Raid, member: Uuid) -> u8 {
     }
 }
 
-fn refused() {
+pub(crate) fn refused() {
     metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
 }
 
@@ -194,7 +200,7 @@ impl SocialWorld {
     }
 
     /// The group of `character` and its members, when it is in one.
-    fn group_members(&self, character: Uuid) -> Option<(Uuid, Vec<Uuid>)> {
+    pub(crate) fn group_members(&self, character: Uuid) -> Option<(Uuid, Vec<Uuid>)> {
         let group = self.people.get(&character)?.group?;
         let members = self.groups.get(&group)?.members.clone();
         members.contains(&character).then_some((group, members))
@@ -237,7 +243,7 @@ impl SocialWorld {
         );
         let push = GroupPush::ConvertToRaidVoteInitiated {
             initiator: CharacterRef(Some(*character.as_bytes())),
-            ends_ns: ends_ms.saturating_mul(NANOS_PER_MS),
+            ends_ns: server_time_ns(ends_ms),
         };
         self.push(&members, SocialPush::Group(push));
         self.settle_raid_vote(group, false);
@@ -269,9 +275,9 @@ impl SocialWorld {
         }
     }
 
-    /// Ends the votes whose time ran out at Unix ms `now_ms` (module doc: no deny converts);
-    /// the effects of the ends.
-    pub fn end_due_raid_votes(&mut self, now_ms: u64) -> Vec<Effect> {
+    /// Ends the convert-to-raid votes (module doc: no deny converts) and the kick votes
+    /// ([`crate::kick_votes`]) whose time ran out at Unix ms `now_ms`; the effects of the ends.
+    pub fn end_due_votes(&mut self, now_ms: u64) -> Vec<Effect> {
         let due: Vec<Uuid> = self
             .raid_votes
             .iter()
@@ -281,6 +287,7 @@ impl SocialWorld {
         for group in due {
             self.settle_raid_vote(group, true);
         }
+        self.end_due_kick_votes(now_ms);
         self.refresh_views(now_ms);
         std::mem::take(&mut self.out)
     }
@@ -332,7 +339,8 @@ impl SocialWorld {
             known.leader
         };
         for member in &known.members {
-            self.drop_group_invites_of(*member);
+            // The group became a raid; no reason fits, and accepted shows no text.
+            self.drop_group_invites_of(*member, INVITE_ENDED_ACCEPTED);
             if let Some(person) = self.people.get_mut(member) {
                 person.group = None;
             }
@@ -644,7 +652,7 @@ impl SocialWorld {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use nw_bus::{GroupAnswer, SocialPlayer};
     use nw_bus::{LeaveReason, SocialInput, SocialStateKind};
     use nw_db::SocialRecords;
@@ -676,7 +684,12 @@ mod tests {
     /// Members of a raid of four full groups.
     const FULL_RAID: u128 = PLAYER_RAID_SIZE as u128;
 
-    fn send(world: &mut SocialWorld, from: u128, type_index: u64, args: &[u8]) -> Vec<Effect> {
+    pub(crate) fn send(
+        world: &mut SocialWorld,
+        from: u128,
+        type_index: u64,
+        args: &[u8],
+    ) -> Vec<Effect> {
         call(world, from, ON, type_index, args, NOW_MS)
     }
 
@@ -693,7 +706,7 @@ mod tests {
     }
 
     /// A world with characters 1 to `count` online and 1 to `grouped` in the group of 1.
-    fn grouped(count: u128, grouped: u128) -> SocialWorld {
+    pub(crate) fn grouped(count: u128, grouped: u128) -> SocialWorld {
         let mut world = world();
         for number in 1..=count {
             join(&mut world, number, &format!("P{number}"), ON);
@@ -773,7 +786,7 @@ mod tests {
         })
     }
 
-    fn group_push(effects: &[Effect], type_index: u64) -> Vec<(Vec<Uuid>, GroupPush)> {
+    pub(crate) fn group_push(effects: &[Effect], type_index: u64) -> Vec<(Vec<Uuid>, GroupPush)> {
         pushes(effects, type_index)
             .into_iter()
             .filter_map(|(to, push)| match push {
@@ -799,7 +812,7 @@ mod tests {
             started[0].1,
             GroupPush::ConvertToRaidVoteInitiated {
                 initiator: CharacterRef(Some(*character(2).as_bytes())),
-                ends_ns: (NOW_MS + RAID_VOTE_MS) * NANOS_PER_MS,
+                ends_ns: (NOW_MS + RAID_VOTE_MS - SERVER_EPOCH_UNIX_MS) * NS_PER_MS,
             }
         );
         assert!(
@@ -945,9 +958,9 @@ mod tests {
         );
         send(&mut world, 1, INITIATE_CONVERT_TO_RAID_TYPE_INDEX, &[]);
         vote(&mut world, 2, true);
-        let effects = world.end_due_raid_votes(NOW_MS + RAID_VOTE_MS - 1);
+        let effects = world.end_due_votes(NOW_MS + RAID_VOTE_MS - 1);
         assert!(group_push(&effects, CONVERT_TO_RAID_VOTE_ENDED_TYPE_INDEX).is_empty());
-        let effects = world.end_due_raid_votes(NOW_MS + RAID_VOTE_MS);
+        let effects = world.end_due_votes(NOW_MS + RAID_VOTE_MS);
         assert_eq!(
             group_push(&effects, CONVERT_TO_RAID_VOTE_ENDED_TYPE_INDEX)[0].1,
             GroupPush::ConvertToRaidVoteEnded {

@@ -510,7 +510,7 @@ async fn serve_loop(
             _ = check.tick() => state.check_sims(silence).await,
             _ = raid_votes.tick() => {
                 let now_ms = unix_ms();
-                let mut effects = state.world.end_due_raid_votes(now_ms);
+                let mut effects = state.world.end_due_votes(now_ms);
                 effects.extend(state.world.demote_afk_raid_leaders(now_ms));
                 effects.extend(state.world.end_due_raid_group_leads(now_ms));
                 state.apply(effects).await;
