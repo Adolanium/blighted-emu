@@ -10,6 +10,7 @@
 //!   every recipe and every fact an activity still lacks; a bot plays only a ready activity and
 //!   reports the others as not done with what is missing.
 //! - [`Brain`]: one bot's course (recipes in order, the step 4 gate) and its walk to a place.
+//!   A dead bot plays the respawn recipe first ([`Revival`]); the course waits until it lives.
 
 use std::collections::{BTreeSet, VecDeque};
 
@@ -93,6 +94,10 @@ pub const RESPAWN: &str = "respawn";
 /// Duel challenge and answer: the generic invite calls (3404 and 3406), the challenge to the
 /// partner bot ([`crate::pairs`]).
 pub const DUEL: &str = "duel";
+
+/// Time from the death a bot sees, and from each respawn request, to its next request, ms. The
+/// server refuses a request in its first `min_respawn_ms` (2 s) after the death.
+pub const RESPAWN_PAUSE_MS: u64 = 3_000;
 
 /// The fight actions every fighting activity needs.
 const FIGHT: [&str; 6] = [LIGHT_ATTACK, HEAVY_ATTACK, BLOCK, DODGE, ABILITIES, RESPAWN];
@@ -314,6 +319,7 @@ pub struct Brain {
     played: Vec<String>,
     then: Option<Then>,
     arrived: bool,
+    revival: Revival,
 }
 
 /// A place to walk to.
@@ -326,7 +332,7 @@ pub struct Target {
 }
 
 /// Goals to go after, one after the other, as long as the bot runs: at each one the bot plays
-/// a built recipe of the goal source's action ([`hunt_recipe`]).
+/// a built recipe of the goal source's action ([`built_recipe`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Hunt {
     /// Where the goals come from.
@@ -335,13 +341,44 @@ pub struct Hunt {
     pub arrive_m: f32,
 }
 
-/// The first built recipe of `goals`' action for the input device `device`.
-pub fn hunt_recipe(recipes: &[Recipe], goals: GoalSource, device: InputDevice) -> Option<&Recipe> {
+/// The first built recipe of `action` for the input device `device`.
+pub fn built_recipe<'a>(
+    recipes: &'a [Recipe],
+    action: &str,
+    device: InputDevice,
+) -> Option<&'a Recipe> {
     recipes.iter().find(|recipe| {
-        recipe.status == RecipeStatus::Built
-            && recipe.action == goals.action()
-            && recipe.device() == device
+        recipe.status == RecipeStatus::Built && recipe.action == action && recipe.device() == device
     })
+}
+
+/// When a dead bot asks to live again: [`RESPAWN_PAUSE_MS`] after the death it sees, then again
+/// every [`RESPAWN_PAUSE_MS`] while it stays dead.
+#[derive(Debug, Default)]
+struct Revival {
+    dead_since_ms: Option<u64>,
+    asked_ms: Option<u64>,
+    respawns: u32,
+}
+
+impl Revival {
+    /// Reads the own life at `now_ms`; returns whether the bot asks to respawn now. A bot that
+    /// asked and lives again counts one respawn.
+    fn due(&mut self, dead: bool, now_ms: u64) -> bool {
+        if !dead {
+            if self.dead_since_ms.take().is_some() && self.asked_ms.take().is_some() {
+                self.respawns += 1;
+            }
+            return false;
+        }
+        let since = *self.dead_since_ms.get_or_insert(now_ms);
+        now_ms.saturating_sub(self.asked_ms.unwrap_or(since)) >= RESPAWN_PAUSE_MS
+    }
+
+    /// The bot asked at `now_ms`.
+    fn asked(&mut self, now_ms: u64) {
+        self.asked_ms = Some(now_ms);
+    }
 }
 
 /// What a bot does once its course is played.
@@ -373,6 +410,11 @@ impl Brain {
         &self.played
     }
 
+    /// How many times the bot asked to respawn and lived again.
+    pub const fn respawns(&self) -> u32 {
+        self.revival.respawns
+    }
+
     /// Whether the course is played and the walk (if any) arrived; a hunt never ends.
     pub fn done(&self) -> bool {
         self.course.is_empty()
@@ -384,8 +426,10 @@ impl Brain {
     }
 
     /// Gives the body its next recipe when it is idle, or steers it toward the target or the
-    /// nearest goal. A recipe whose message names the other player waits until the bot knows
-    /// that one: its partner's character id (`partner`), or the invite in its own state.
+    /// nearest goal. A dead body stands and plays the respawn recipe when [`Revival`] says so.
+    /// A recipe whose message names the other player waits until the bot knows that one: its
+    /// partner's character id (`partner`), or the invite in its own state. `now_ms`: time since
+    /// the bot started.
     ///
     /// # Errors
     ///
@@ -396,8 +440,17 @@ impl Brain {
         recipes: &[Recipe],
         sends: &PreparedSends,
         partner: Option<String>,
+        now_ms: u64,
     ) -> Result<(), BodyError> {
-        if !body.idle() || !body.world().in_game() {
+        if !body.world().in_game() {
+            return Ok(());
+        }
+        let dead = body.world().own_dead() == Some(true);
+        let respawn_due = self.revival.due(dead, now_ms);
+        if dead {
+            stop(body);
+        }
+        if !body.idle() {
             return Ok(());
         }
         let known = Known {
@@ -405,6 +458,18 @@ impl Brain {
             generic_invite: body.world().generic_invite(),
             partner_character: partner,
         };
+        if dead {
+            if respawn_due {
+                let recipe = built_recipe(recipes, RESPAWN, body.device())
+                    .ok_or_else(|| no_recipe_for_device(RESPAWN))?;
+                if sends.ready(recipe, &known) {
+                    body.play(recipe, sends, &known, None)?;
+                    self.played.push(recipe.name.clone());
+                    self.revival.asked(now_ms);
+                }
+            }
+            return Ok(());
+        }
         if let Some(name) = self.course.front() {
             let recipe = find(recipes, name)?;
             if sends.ready(recipe, &known) {
@@ -441,14 +506,9 @@ impl Brain {
                     Some(steady) => body.steer(steady),
                     None => {
                         stop(body);
-                        let recipe =
-                            hunt_recipe(recipes, hunt.goals, body.device()).ok_or_else(|| {
-                                BodyError::Play {
-                                    recipe: hunt.goals.action().to_owned(),
-                                    reason: "no built recipe of this action for the device"
-                                        .to_owned(),
-                                }
-                            })?;
+                        let action = hunt.goals.action();
+                        let recipe = built_recipe(recipes, action, body.device())
+                            .ok_or_else(|| no_recipe_for_device(action))?;
                         body.play(recipe, sends, &known, None)?;
                         self.played.push(recipe.name.clone());
                     }
@@ -468,6 +528,14 @@ fn find<'a>(recipes: &'a [Recipe], name: &str) -> Result<&'a Recipe, BodyError> 
             recipe: name.to_owned(),
             reason: "no recipe has this name".to_owned(),
         })
+}
+
+/// The refusal of an action with no built recipe for the body's device.
+fn no_recipe_for_device(action: &str) -> BodyError {
+    BodyError::Play {
+        recipe: action.to_owned(),
+        reason: "no built recipe of this action for the device".to_owned(),
+    }
 }
 
 /// Lets every key go and keeps the view: the body stands.
@@ -537,9 +605,44 @@ mod tests {
         let mut body = Body::new(InputDevice::Keys, InputHead::default());
         let mut brain = Brain::with_course([STAND.to_owned()]);
         brain
-            .think(&mut body, &[], &PreparedSends::default(), None)
+            .think(&mut body, &[], &PreparedSends::default(), None, 0)
             .expect("no recipe is looked up before the game");
         assert!(brain.played().is_empty());
         assert!(!brain.done());
+    }
+
+    #[test]
+    fn a_dead_bot_asks_after_the_pause_and_again_while_it_stays_dead() {
+        const DIED_MS: u64 = 10_000;
+        let mut revival = Revival::default();
+        assert!(!revival.due(false, 0), "a living bot never asks");
+        assert!(!revival.due(true, DIED_MS), "not at the death");
+        assert!(!revival.due(true, DIED_MS + RESPAWN_PAUSE_MS - 1));
+        assert!(revival.due(true, DIED_MS + RESPAWN_PAUSE_MS));
+        revival.asked(DIED_MS + RESPAWN_PAUSE_MS);
+        assert!(
+            !revival.due(true, DIED_MS + RESPAWN_PAUSE_MS + 1),
+            "one ask per pause"
+        );
+        assert!(
+            revival.due(true, DIED_MS + 2 * RESPAWN_PAUSE_MS),
+            "still dead: ask again"
+        );
+        assert_eq!(revival.respawns, 0);
+        assert!(!revival.due(false, DIED_MS + 2 * RESPAWN_PAUSE_MS + 1));
+        assert_eq!(revival.respawns, 1, "asked and lives again");
+        assert!(
+            !revival.due(true, DIED_MS * 3),
+            "a second death waits again"
+        );
+        assert!(revival.due(true, DIED_MS * 3 + RESPAWN_PAUSE_MS));
+    }
+
+    #[test]
+    fn a_bot_that_lives_again_without_asking_counts_no_respawn() {
+        let mut revival = Revival::default();
+        assert!(!revival.due(true, 0));
+        assert!(!revival.due(false, 1));
+        assert_eq!(revival.respawns, 0);
     }
 }

@@ -321,13 +321,14 @@ fn print_run(
     }
     let count = |test: fn(&BotReport) -> bool| run.bots.iter().filter(|bot| test(bot)).count();
     println!(
-        "bots {} registered {} in game {} done {} closed by the server {} dead {}",
+        "bots {} registered {} in game {} done {} closed by the server {} dead {} respawns {}",
         run.bots.len(),
         count(|bot| bot.registered),
         count(|bot| bot.in_game),
         count(|bot| bot.done),
         count(|bot| bot.closed_by_server),
         count(|bot| bot.dead),
+        run.bots.iter().map(|bot| bot.respawns).sum::<u32>(),
     );
     if let (Some(before), Some(after)) = (before, after) {
         println!(

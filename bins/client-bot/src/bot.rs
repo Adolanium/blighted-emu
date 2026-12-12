@@ -12,7 +12,7 @@ use nw_rep_client::rep::RepClient;
 use nw_rep_client::udp::RepOutcome;
 
 use crate::body::{Body, BodyError};
-use crate::brain::{Brain, Then, hunt_recipe};
+use crate::brain::{Brain, RESPAWN, Then, built_recipe};
 use crate::fleet::FleetBot;
 use crate::pairs::Pairs;
 use crate::recipe::{Recipe, RecipeStatus, read_recipes, retail_head};
@@ -50,7 +50,8 @@ impl Kit {
     ///
     /// Returns the reason when a recipe does not read, a course recipe is missing, not built
     /// or of another device than the first one, a hunt has no built recipe of its goals' action
-    /// for that device, or a retail message does not read.
+    /// for that device, no respawn recipe is built for that device, or a retail message does not
+    /// read.
     pub fn load(
         recipes_dir: &Path,
         captures: &Path,
@@ -81,11 +82,16 @@ impl Kit {
             return Err("the course is empty".to_owned());
         };
         if let Some(Then::Hunt(hunt)) = then
-            && hunt_recipe(&recipes, hunt.goals, device).is_none()
+            && built_recipe(&recipes, hunt.goals.action(), device).is_none()
         {
             return Err(format!(
                 "hunt: no built recipe of action {} for the course's device",
                 hunt.goals.action()
+            ));
+        }
+        if built_recipe(&recipes, RESPAWN, device).is_none() {
+            return Err(format!(
+                "no built recipe of action {RESPAWN} for the course's device"
             ));
         }
         let head = retail_head(first, captures)?;
@@ -151,6 +157,8 @@ pub struct BotReport {
     pub done: bool,
     /// Whether the bot was dead at the end.
     pub dead: bool,
+    /// How many times the bot asked to respawn and lived again.
+    pub respawns: u32,
 }
 
 impl FleetBot for LightBot {
@@ -172,13 +180,14 @@ impl FleetBot for LightBot {
         for received in outcome.messages.drain(..) {
             self.body.receive(client, &received)?;
         }
+        let now_ms = u64::try_from(since.as_millis()).unwrap_or(u64::MAX);
         self.brain.think(
             &mut self.body,
             &self.kit.recipes,
             &self.kit.sends,
             self.kit.pairs.partner(self.seat),
+            now_ms,
         )?;
-        let now_ms = u64::try_from(since.as_millis()).unwrap_or(u64::MAX);
         self.body.tick(client, now_ms)
     }
 
@@ -192,6 +201,7 @@ impl FleetBot for LightBot {
             played: self.brain.played().to_vec(),
             done: self.brain.done(),
             dead: self.body.world().own_dead() == Some(true),
+            respawns: self.brain.respawns(),
         }
     }
 
