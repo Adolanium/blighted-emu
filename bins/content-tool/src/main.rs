@@ -39,6 +39,7 @@ use content_tool::effect_areas::{EffectAreasReport, build_effect_areas};
 use content_tool::error::ToolError;
 use content_tool::ftue_entities::{FtueScan, Timeline, read_ledger, write_table};
 use content_tool::interaction_animations::build_interaction_animations;
+use content_tool::item_icons::{ItemIconsReport, run_item_icons};
 use content_tool::leaderboards::write_leaderboard_table;
 use content_tool::level_doors::{LevelDoorsReport, build_level_doors};
 use content_tool::map_tiles::{MapTilesReport, YIndex, run_map_tiles};
@@ -72,6 +73,7 @@ use nw_content::breach_tiers::BreachTiers;
 use nw_content::client_build::load_client_build;
 use nw_content::combat::{CombatData, CombatRows};
 use nw_content::creature_animations::write_rows;
+use nw_content::item_catalog::ItemCatalog;
 use nw_content::layout::{
     ABILITY_INSTANCES, AI_DATA, BREACH_TIERS, CAMP_SLICES, CATACOMB_LEVEL, CATACOMB_TILES,
     CLAIM_PLOTS, COLLISION, COLLISION_LEVELS, CONTENT_DIR_ENV, CREATURE_ANIMATIONS, ContentLayout,
@@ -216,6 +218,9 @@ enum Command {
         #[arg(long)]
         formats_only: bool,
     },
+    /// Writes the icon of every item the admin gear page lists as a PNG file into the item icon
+    /// folder of the content folder (`<content-dir>/item-icons/`).
+    ItemIcons,
     /// Checks that every vitals spawn finds its combat rows, and our mob health against nwdb.info.
     CombatCheck {
         /// Level whose world file is checked.
@@ -1064,6 +1069,17 @@ fn run(cli: Cli) -> Result<(), ToolError> {
                 formats_only,
             )?);
         }
+        Command::ItemIcons => {
+            let bundle = ContentBundle::load(&layout)?;
+            let catalog = ItemCatalog::from_tables(&bundle.tables, &bundle.text);
+            drop(bundle);
+            let source = GameSource::open(game_dir(cli.game_dir.as_deref())?)?;
+            print_item_icons(&run_item_icons(
+                &source,
+                &catalog,
+                &layout.item_icons_dir(),
+            )?);
+        }
         Command::CombatCheck { level, nwdb_dir } => {
             let tables = ContentBundle::load(&layout)?.tables;
             let data = CombatData::from_tables(&tables, &CombatRows::default())?;
@@ -1716,6 +1732,19 @@ fn print_map_tiles(report: &MapTilesReport) {
     println!("map-tiles: tiles per level {:?}", report.per_level);
     println!("formats: {:?}", report.formats);
     println!("unreadable tiles (left out): {}", report.unreadable.len());
+    for (path, reason) in &report.unreadable {
+        println!("  {path}: {reason}");
+    }
+}
+
+fn print_item_icons(report: &ItemIconsReport) {
+    println!(
+        "item-icons: {} of {} icon names written",
+        report.written, report.wanted
+    );
+    println!("formats: {:?}", report.formats);
+    println!("icon names with no pak entry: {}", report.missing.len());
+    println!("unreadable icons (left out): {}", report.unreadable.len());
     for (path, reason) in &report.unreadable {
         println!("  {path}: {reason}");
     }
