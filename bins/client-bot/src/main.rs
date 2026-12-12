@@ -16,7 +16,8 @@ use client_bot::fleet::{
     FleetRun, FleetSettings, MAX_BOTS, NewClient, ProcessUse, error_kinds, run_fleet,
 };
 use client_bot::recipe::{
-    RECIPES_DIR, Recipe, RecipeStatus, check_against_capture, draft, read_recipes, retail_stretch,
+    Played, RECIPES_DIR, Recipe, RecipeStatus, check_against_capture, draft, find_played,
+    read_recipes, retail_stretch,
 };
 use client_bot::sends::PreparedSends;
 use nw_capture::{ConnectionId, connections, is_retail_capture_path};
@@ -101,6 +102,23 @@ enum RecipesCommand {
         #[arg(long, default_value = RECIPES_DIR)]
         dir: PathBuf,
     },
+    /// The live gate of a fleet run (plan steps 3 and 4): finds the course, in order, in each
+    /// recorded bot connection (the gateway's client ledgers, `client_ledger_dir`).
+    Played {
+        /// The recipes folder.
+        #[arg(long, default_value = RECIPES_DIR)]
+        dir: PathBuf,
+        /// The recipes each bot played, in order, comma separated (`[fleet] course`).
+        #[arg(long, value_delimiter = ',', required = true)]
+        course: Vec<String>,
+        /// The course of the second bot of each pair (`[fleet] partner_course`); a connection
+        /// passes with either course.
+        #[arg(long, value_delimiter = ',')]
+        partner_course: Vec<String>,
+        /// The recorded ledgers.
+        #[arg(required = true)]
+        ledgers: Vec<PathBuf>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -176,6 +194,12 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Command::Recipes(RecipesCommand::Check { dir }) => check(&dir),
+        Command::Recipes(RecipesCommand::Played {
+            dir,
+            course,
+            partner_course,
+            ledgers,
+        }) => played(&dir, &course, &partner_course, &ledgers),
         Command::Fleet { bots } => fleet(&cli.config, bots),
         Command::Activities { dir } => {
             let recipes = read_recipes(&dir).map_err(|error| error.to_string())?;
@@ -392,6 +416,92 @@ fn input_channel(bytes: &[u8], id: ConnectionId) -> Result<Option<(u8, bool)>, S
         .map(|send| (send.channel, send.reliable)))
 }
 
+/// Every connection of the ledger `bytes`.
+fn connection_ids(bytes: &[u8]) -> Result<Vec<ConnectionId>, String> {
+    Ok(connections(bytes)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|span| span.id)
+        .collect())
+}
+
+/// The live gate of a fleet run: each connection of `ledgers` holds `course` or
+/// `partner_course` (when given) in order.
+fn played(
+    dir: &Path,
+    course: &[String],
+    partner_course: &[String],
+    ledgers: &[PathBuf],
+) -> Result<(), String> {
+    let recipes = read_recipes(dir).map_err(|error| error.to_string())?;
+    let named = |names: &[String]| -> Result<Vec<&Recipe>, String> {
+        names
+            .iter()
+            .map(|name| {
+                recipes
+                    .iter()
+                    .find(|recipe| &recipe.name == name)
+                    .ok_or_else(|| format!("{name}: no recipe has this name"))
+            })
+            .collect()
+    };
+    let courses: Vec<Vec<&Recipe>> = [course, partner_course]
+        .into_iter()
+        .filter(|names| !names.is_empty())
+        .map(named)
+        .collect::<Result<_, _>>()?;
+    let mut failed = 0_usize;
+    for ledger in ledgers {
+        let bytes =
+            std::fs::read(ledger).map_err(|error| format!("{}: {error}", ledger.display()))?;
+        for id in connection_ids(&bytes)? {
+            let (reads, sends) = retail_stretch(&bytes, id, 0, u64::MAX)?;
+            let tries: Vec<Vec<Played>> = courses
+                .iter()
+                .map(|course| find_played(course, &reads, &sends))
+                .collect();
+            let missing = |tried: &Vec<Played>| {
+                tried
+                    .iter()
+                    .filter(|played| matches!(played, Played::Missing { .. }))
+                    .count()
+            };
+            let Some((index, best)) = tries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, tried)| missing(tried))
+            else {
+                continue;
+            };
+            let label = format!("{} {}:{}", ledger.display(), id.context, id.number);
+            if missing(best) == 0 {
+                println!("{label}\tpassed\tcourse {}", index + 1);
+                continue;
+            }
+            failed += 1;
+            println!("{label}\tFAILED\tcourse {}", index + 1);
+            for (recipe, played) in courses[index].iter().zip(best) {
+                match played {
+                    Played::At { time_ms } => println!("\t{}\tat {time_ms}", recipe.name),
+                    Played::Missing {
+                        nearest_ms,
+                        mismatches,
+                    } => {
+                        println!("\t{}\tmissing, nearest at {nearest_ms:?}", recipe.name);
+                        for mismatch in mismatches {
+                            println!("\t\t{:?}\t{}", mismatch.frame, mismatch.what);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if failed > 0 {
+        return Err(format!("{failed} connections did not play their course"));
+    }
+    Ok(())
+}
+
 fn scan(
     ledger: &Path,
     connection: Option<ConnectionId>,
@@ -401,11 +511,7 @@ fn scan(
     let bytes = read_retail(ledger)?;
     let ids: Vec<ConnectionId> = match connection {
         Some(id) => vec![id],
-        None => connections(&bytes)
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .map(|span| span.id)
-            .collect(),
+        None => connection_ids(&bytes)?,
     };
     for id in ids {
         let (reads, sends) = retail_stretch(&bytes, id, from_ms, to_ms)?;
