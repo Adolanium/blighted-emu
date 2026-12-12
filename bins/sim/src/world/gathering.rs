@@ -312,6 +312,9 @@ enum GatherRefusal {
     Opened,
     /// The object is only on quest and no active task of the player's quests names its tag.
     NotOnQuest,
+    /// The gatherable asks for the free-for-all flag (`IsFFARestricted`) and the player has
+    /// none.
+    NoFfaFlag,
 }
 
 /// A gather that runs.
@@ -992,8 +995,10 @@ impl SimWorld {
     }
 
     /// Whether player `entity` meets the gather rule of `gatherable` (named by `crc` in the
-    /// request): its tradeskill's rank at the rule's rank, and the rule's item in the bag
-    /// (Unknown whether the gather takes the item; it stays in the bag here).
+    /// request): its tradeskill's rank at the rule's rank, the free-for-all flag when the rule
+    /// asks for it (Inferred: the server refuses as the client's interact card warns), and the
+    /// rule's item in the bag (Unknown whether the gather takes the item; it stays in the bag
+    /// here).
     fn meets_gather_rule(
         &self,
         entity: Entity,
@@ -1009,6 +1014,13 @@ impl SimWorld {
             .map_or(0, |tradeskill| self.tradeskill_perks(entity, tradeskill).0);
         if u32::from(rank) < rule.required_rank {
             return Err(GatherRefusal::Rank);
+        }
+        let ffa_flagged = self
+            .world
+            .get::<Player>(entity)
+            .is_some_and(|player| player.ffa.flagged());
+        if rule.ffa_flag_required && !ffa_flagged {
+            return Err(GatherRefusal::NoFfaFlag);
         }
         let holds_item = rule.required_item.as_ref().is_none_or(|(item, quantity)| {
             self.world
@@ -3088,6 +3100,7 @@ pub(crate) mod tests {
                     GatherRule {
                         required_rank: 5,
                         required_item: None,
+                        ffa_flag_required: false,
                     },
                 ),
                 (
@@ -3095,6 +3108,7 @@ pub(crate) mod tests {
                     GatherRule {
                         required_rank: 0,
                         required_item: Some((KEY.to_owned(), 1)),
+                        ffa_flag_required: false,
                     },
                 ),
             ]),
@@ -4024,6 +4038,38 @@ pub(crate) mod tests {
             NOW + VEIN_MS.div_ceil(GATHER_TICK_MS) * GATHER_TICK_MS + GATHER_TICK_MS,
             "by hand: the tick after its time"
         );
+    }
+
+    /// A gatherable with `IsFFARestricted` (the free-for-all zone's cursed nodes) is gathered
+    /// only with the free-for-all flag (client: `@ui_gather_ffa_required` on its interact card).
+    #[test]
+    fn a_cursed_node_asks_for_the_free_for_all_flag() {
+        /// A free-for-all area (the retail client's 2297 named 0x23f5).
+        const FFA_AREA: u16 = 0x23f5;
+        let (mut world, entity) = admitted();
+        {
+            let content = Arc::make_mut(&mut world.content);
+            content.gather_rules = GatherRules::build([(
+                BARREL.to_owned(),
+                GatherRule {
+                    ffa_flag_required: true,
+                    ..GatherRule::default()
+                },
+            )]);
+            content.ffa_areas = [FFA_AREA].into_iter().collect();
+        }
+        world.gather_open_world(entity, NUMBER, request(1, 0x13, BARREL), &[], NOW);
+        assert!(world.open_gathers.is_empty(), "no free-for-all flag");
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .territories = vec![FFA_AREA];
+        world.tick_pvp_flags(NOW);
+        let flagged_ms = NOW + crate::world::faction::FFA_ON_DELAY_MS;
+        world.tick_pvp_flags(flagged_ms);
+        world.gather_open_world(entity, NUMBER, request(2, 0x13, BARREL), &[], flagged_ms);
+        assert_eq!(world.open_gathers.len(), 1, "the flagged player gathers it");
     }
 
     /// Bug, live 2026-11-27 (`12A_MSQ_15_DefeatNavigator`): the altar's task was done, the

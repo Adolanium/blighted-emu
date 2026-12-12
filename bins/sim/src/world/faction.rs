@@ -82,7 +82,7 @@ const SHRINE_SANCTUARY_REACH_M: f32 = 6.5;
 /// The free-for-all flag goes on this long after the player came into a free-for-all area.
 /// Observed: 30.0 s in `FFA_ExitFFAAndCleanse` (77.307 s to 107.267 s) and in
 /// `FFA_KillPlayerAndLoot` (103.324 s to 133.355 s).
-const FFA_ON_DELAY_MS: u64 = 30_000;
+pub(super) const FFA_ON_DELAY_MS: u64 = 30_000;
 /// The free-for-all flag goes off this long after the player left the area. Observed: 5.0 s
 /// in `FFA_ExitFFAAndCleanse` (241.429 s to 246.447 s) and `FFA_KillPlayerAndLoot` (232.873 s
 /// to 237.905 s).

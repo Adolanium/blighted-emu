@@ -2772,6 +2772,10 @@
               "proof": "none"
             },
             {
+              "check": "Cursed gather nodes ask for the free-for-all flag (tests only, 2026-12-12): a gather of a gatherable with `IsFFARestricted` is refused to a player without the free-for-all flag (client: the interact card shows `@ui_gather_ffa_required`; Inferred: the server refuses as the client warns). Before, any player gathered them. Open: a live gather of a cursed node with and without the flag.",
+              "proof": "tests"
+            },
+            {
               "check": "Free-for-all zone anti-grouping curse (the curse flag, its stacks and its status effect): the rule is not known.",
               "proof": "none"
             },
