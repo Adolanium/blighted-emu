@@ -762,8 +762,10 @@ mod tests {
                 "shape_types": "Sphere",
             }))
         };
+        /// An inner spell's id, radius, shape and lasting.
+        type Facts<'a> = (&'a str, Option<f32>, Option<&'a str>, Option<u64>);
         let inner: Vec<SpellRow> = area.inner_spells().collect();
-        let facts: Vec<(&str, Option<f32>, Option<&str>, Option<u64>)> = inner
+        let facts: Vec<Facts<'_>> = inner
             .iter()
             .map(|spell| {
                 (
