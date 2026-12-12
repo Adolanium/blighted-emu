@@ -15,6 +15,7 @@ mod analytics;
 mod arena;
 mod character;
 mod character_save;
+mod community_goals;
 mod conflicts;
 mod connect;
 mod consumable_cooldowns;
@@ -87,6 +88,7 @@ pub use character::{
     save_changed_look, save_published_look,
 };
 pub use character_save::CharacterSave;
+pub use community_goals::SavedCommunityGoal;
 pub use conflicts::{
     Declaration, LotteryDraw, LotteryEntry, TerritoryConflict, WAR_DEC_THRESHOLD_POINTS,
     WAR_DECLARATION_COST, WarRefusal, WarRequest, add_influence, advance_conflicts,

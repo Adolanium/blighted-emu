@@ -423,9 +423,7 @@ impl SimWorld {
             // (retail `FFA_KillNamedThenDie`: no change in the 3 s between the death that ended
             // the flag and the respawn) and a running one is left as it is ([`FfaWatch::died`]).
             let dead = vitals.is_some_and(|vitals| vitals.health.is_dead());
-            if !dead
-                && let Some(change) = player.ffa.step(in_ffa, pvp_flagged, now_ms, server_ms)
-            {
+            if !dead && let Some(change) = player.ffa.step(in_ffa, pvp_flagged, now_ms, server_ms) {
                 push_state(&mut player, &change);
                 if change.ffa_flag == Some(false)
                     && player

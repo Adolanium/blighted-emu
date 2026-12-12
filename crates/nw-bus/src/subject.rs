@@ -104,7 +104,7 @@ pub fn social_group(world: Uuid) -> String {
     format!("nw.{world}.social.group")
 }
 
-/// Sim to sim: handoff offers and cancels.
+/// Sim to sim: handoff offers and cancels, and quest credits.
 pub fn sim_handoff(world: Uuid, sim: &BusId) -> String {
     format!("nw.{world}.sim.{sim}.handoff")
 }

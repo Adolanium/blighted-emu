@@ -280,7 +280,10 @@ mod tests {
         );
         assert!(auto_traverse(&world));
         let player = world.world.get::<Player>(entity).expect("player");
-        assert!(player.slayer.carried().auto_traverse, "a handoff carries it");
+        assert!(
+            player.slayer.carried().auto_traverse,
+            "a handoff carries it"
+        );
     }
 
     /// The default `max_visible_players` (replication note, section 3).

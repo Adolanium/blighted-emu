@@ -656,7 +656,8 @@ impl PlayerMount {
     /// ([`MountDash::tick`]). Gives whether the dash changed.
     fn tick(&mut self, dt_s: f32, moving: bool, grounded: bool) -> bool {
         let riding = self.riding().is_some();
-        self.dash.tick(dt_s, moving, grounded, riding, &mut self.change)
+        self.dash
+            .tick(dt_s, moving, grounded, riding, &mut self.change)
     }
 
     /// A hit of `share` of the rider's health ([`MountDash::hit`]). Gives whether the stamina
@@ -1606,7 +1607,10 @@ mod tests {
         assert!(mount.tick(TICK_S, true, true), "the dash starts");
         let lifted = mount.dash.stamina;
         for _ in 0..JUMP_TICKS {
-            assert!(!mount.tick(TICK_S, true, false), "the dash holds over the jump");
+            assert!(
+                !mount.tick(TICK_S, true, false),
+                "the dash holds over the jump"
+            );
         }
         assert_eq!(mount.dash.stamina, lifted, "nothing drained in the air");
         mount.tick(TICK_S, true, true);

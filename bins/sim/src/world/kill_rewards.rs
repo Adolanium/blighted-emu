@@ -311,9 +311,13 @@ impl SimWorld {
     /// A kill on another sim credits player `credit.player` of this sim (module text): its
     /// quest kill, its character and weapon experience and the kill's game event under the
     /// credit modifier of the kill's count, and, for the killer, its meta achievements and
-    /// season. A player no longer here gets nothing.
+    /// season. A player this sim handed on gets it on the sim that took it
+    /// ([`super::quest_credit`]); a player that left the world gets nothing.
     pub fn remote_kill_credit(&mut self, credit: &KillCredit, now_ms: u64) {
         let Some(entity) = self.player_by_number(credit.player) else {
+            if let Some(taker) = self.credit_routes.taker_of(credit.player, now_ms).cloned() {
+                self.kill_credits_out.push((taker, credit.clone()));
+            }
             return;
         };
         let content = Arc::clone(&self.content);
