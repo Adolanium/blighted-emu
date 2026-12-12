@@ -1533,11 +1533,19 @@
               "proof": "none"
             },
             {
-              "check": "Open: the sheathe key puts the weapon away on both sides in the same record, but the owner saw the weapon stay in the hand on screen (2026-12-11). A client trace of the own paperdoll maps is ready for the next live test.",
-              "proof": "none"
+              "check": "A sheathe of a one-handed weapon with a shield plays the shield sheathe animation that the client plays (2026-12-12, tests with keyboard and controller, standing and moving). Before, the server played the plain sheathe over the client's, so the player saw no sheathe (live 2026-12-11 and 2026-12-12).",
+              "proof": "tests"
             },
             {
               "check": "The auto traversal option (2026-12-12, tests with keyboard and controller): with the option on, a walk into a fence or a step vaults or steps up with no jump key, as the retail client does. Before, the server ignored the option and each auto vault pulled the player back.",
+              "proof": "tests"
+            },
+            {
+              "check": "The inventory puts the weapon away and gives it back only through the game's own inventory actions, so a block after the inventory keeps the shield animation (2026-12-12, tests with keyboard and controller). Before, the server's own draw at the close removed the weapon's stance, and every block after it played the plain one-handed block (live 2026-12-12).",
+              "proof": "tests"
+            },
+            {
+              "check": "The body crouches and goes prone only when the game's own crouch and prone actions allow it (2026-12-12, tests with keyboard and controller). Before, a crouch key pressed with the inventory open crouched only the server's body, and the player ran at the crouch speed, 2.5 m/s, for minutes (live 2026-12-12).",
               "proof": "tests"
             }
           ]
@@ -6348,6 +6356,7 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "**Sheathe, inventory stance and crouch (2026-12-12):** a sword and shield sheathe now shows on screen, blocks after the inventory keep the shield animation, and a crouch key held back by the game no longer slows the run. Tests.",
     "**Auto traversal option (2026-12-12):** the server now follows the client's auto vault and step-up option. Tests.",
     "**Weapon option on a quick relog (2026-12-12):** a log in within a minute keeps the weapon option of the log out, sheathed, as retail. Tests.",
     "**Mount dash in the air (2026-12-12):** a jump or a fall during a mounted dash no longer drains stamina. Tests.",
@@ -6688,5 +6697,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-12",
-  "lastCommit": "b8799a4e"
+  "lastCommit": "5b9314ca"
 }
