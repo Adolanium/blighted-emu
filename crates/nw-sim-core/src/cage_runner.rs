@@ -246,7 +246,35 @@ const JUMP_FALL_HOLD_MS: u64 = 1_533;
 /// 151; the war hammer's heavy (1,000 ms) 31 in 90 of 112. A step with no buffered clip, the
 /// great sword's `Attack_Start_Charge` to `Attack_Heavy_Charged` at 667 ms, came 19 records
 /// after its start in 2,464 of 2,524, as the runner's instant step does.
+///
+/// A step from a fragment with no full-body scope ([`FULL_BODY_SCOPE`]) starts in the first
+/// record of its instant clip. Observed (retail own ledgers, findings
+/// `2026-12-01-staff-held-heavy.md`): the life staff's next cast came 26 records after a heavy
+/// cast's start (`Magic_Staff_Cast_Primary_C2`, `UpperBody`, instant clip at 900 ms) and 28
+/// after a light cast's (`C1`, 967 ms), the charge and the light in one input record; live
+/// (client trace 2026-12-11, records 6129 to 6155) the client started the charge 26 records
+/// after the heavy. Every step that waits ([`BUFFERED_EXIT_RECORDS`]) is from a full-body
+/// fragment; the client code that tells the two apart is Unknown.
 const BUFFERED_EXIT_RECORDS: u8 = 2;
+
+/// Which running actions [`CageRunner::go_on`] moves on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoOn {
+    /// Every running action, and the transition asks of the record before: the record's first
+    /// pass.
+    Every,
+    /// The actions a transition clip of this record handed on to, installed by its walk: a key
+    /// clip of theirs off the body layer that is on asks for its action in that record
+    /// ([`TransitionAsk`]); nothing else of them moves on until the next record. Observed (retail own ledgers, findings
+    /// `2026-12-01-staff-held-heavy.md`): a staff press with the key up at the link sent the
+    /// charge and the light cast in the same input record (`18=934` then `18=140`); the charge's
+    /// light step is at 33 ms. Live (client trace 2026-12-11, record 6155): the client started
+    /// `Attack_Start_Charge_Upperbody` and `Magic_Staff_Cast_Primary_C1` in one record; ours
+    /// started the light a record after the charge.
+    InstalledNow,
+}
+/// The scope of a fragment that plays on the whole body.
+const FULL_BODY_SCOPE: &str = "FullBody";
 /// The full-body states in which the upper-body layer with no action plays no state at all,
 /// not [`UPPER_REST_STATE`]: death (0), swim (5), mount up (19) and the station and other
 /// interactions (23). Observed (retail census of the own states, 725 ledgers of
@@ -2433,17 +2461,18 @@ impl CageRunner {
             .find(|(to, _)| *to == entry)
             .map(|&(_, layer_state)| layer_state)
             .filter(|_| self.states.of(played_fragment(&fragment.state)).is_none());
+        let clip_us = state
+            .handed_clips_us
+            .iter()
+            .find(|(to, _)| *to == entry)
+            .map_or(state.record_start_us, |&(_, clip_us)| clip_us);
         state.running.push(Running {
             entry,
             installed_us: state.clock_us,
             fragment: fragment.played,
             state_fragment: fragment.state,
             case_state,
-            fragment_us: state
-                .handed_clips_us
-                .iter()
-                .find(|(to, _)| *to == entry)
-                .map_or(state.record_start_us, |&(_, clip_us)| clip_us),
+            fragment_us: clip_us,
             layer_start_us: state.record_start_us,
             fragment_end: FragmentEnd::Passed,
             row: None,
@@ -2461,6 +2490,7 @@ impl CageRunner {
             buffered_exit: None,
         });
         self.change_to_fragment_case(state, frame, state.running.len() - 1);
+        self.keep_handed_layer_start(state, clip_us);
         state.ability_effects.push(AbilityEffect::Started {
             action: self.order[entry],
             from,
@@ -2754,7 +2784,7 @@ impl CageRunner {
         state.frame_tags_out.follow(&frame.tags);
         state.new_use = false;
         self.play_out_tails(state, frame);
-        let (mut asked, mut finished) = self.go_on(state, frame);
+        let (mut asked, mut finished) = self.go_on(state, frame, GoOn::Every);
         for _ in 0..RECORD_WALKS {
             let queue = self.queue(state, frame, &asked, &finished);
             let started = self.start(state, frame, &queue, &asked);
@@ -2775,6 +2805,11 @@ impl CageRunner {
             }
             asked.clear();
             finished.clone_from(&state.exiting);
+            if started {
+                let (asked_now, ended_now) = self.go_on(state, frame, GoOn::InstalledNow);
+                asked.extend(asked_now);
+                finished.extend(ended_now);
+            }
         }
         self.stop_played_out(state, frame);
         state.damage = None;
@@ -3054,6 +3089,71 @@ impl CageRunner {
             .is_some_and(|condition| tests_key(self, condition))
     }
 
+    /// The action just installed keeps the layer start of the transition clip that asked for it
+    /// (`clip_us`, its record) when it plays in the asking action's layer state: the layers
+    /// showed its fragment there in that state ([`TransitionAsk`]). Retail (`switch_fragment`'s
+    /// ledgers): a step in one state kept the layer start in 1,283 of 1,283 steps; the
+    /// hatchet's throw, in another state, took its state and start a record later in 753 of
+    /// 757. Live (client trace 2026-12-11, records 6155 to 6158): the staff charge's light step
+    /// (state 32 to 32), asked in one record and installed in the next, took the next record as
+    /// its start, and the client played the light cast again with its sound.
+    fn keep_handed_layer_start(&self, state: &mut RunnerState, clip_us: u64) {
+        let Some(running) = state.running.last() else {
+            return;
+        };
+        let asker_state = state
+            .handed_states
+            .iter()
+            .find(|(to, _)| *to == running.entry)
+            .map(|&(_, layer_state)| layer_state);
+        let same_state = asker_state.is_some() && self.slayer_state(running) == asker_state;
+        if same_state && let Some(running) = state.running.last_mut() {
+            running.layer_start_us = clip_us;
+        }
+    }
+
+    /// What the transition clip of `running` that hands on to `next` asks for in this record. A
+    /// step of an ability hands the ability on to the action its transition clip asks for in
+    /// its own list (the great axe's `GreatAxe_Engage` to its swings); an action of another list
+    /// is no step of it (`Musket_PowderBurn` to the firearms list's `Firearm_ReadyWeapon`).
+    fn transition_ask(&self, state: &RunnerState, running: &Running, next: usize) -> TransitionAsk {
+        TransitionAsk {
+            asker: running.entry,
+            next,
+            fragment: self.action(next).fragment.clone(),
+            layer_state: self.slayer_state(running),
+            hands_on_step: running.is_step()
+                && self.order[next].list == self.order[running.entry].list,
+            clip_us: state.record_start_us,
+        }
+    }
+
+    /// Whether transition clip `switched` of an action on `layer` starts its asked action in
+    /// the record after its own ([`TransitionAsk`]): a key clip off the body layer. A key clip
+    /// of a full-body action starts the asked action in the clip's own record. Observed (retail
+    /// own ledgers, `seqmine-2026-11-17/attackseq3`): 164 of 165 heavy attacks that
+    /// `attack_primary_release` started from a charge start (`Attack_Heavy*`, layer 0) took
+    /// their state, sequence and start in the release record, in one own state (the tutorial
+    /// sword's 549 at record 2124, the key let go in 2124).
+    fn asks_after_its_record(
+        &self,
+        layer: Option<u8>,
+        switched: Option<&FragmentTransition>,
+    ) -> bool {
+        layer != Some(BODY_LAYER) && switched.is_some_and(|transition| self.key_clip(transition))
+    }
+
+    /// Whether the running action at `index` was installed in this record by a transition
+    /// clip's hand-on ([`CageRunner::hand_on`]).
+    fn handed_now(state: &RunnerState, index: usize) -> bool {
+        let running = &state.running[index];
+        running.installed_us == state.clock_us
+            && state
+                .handed_clips_us
+                .iter()
+                .any(|(entry, _)| *entry == running.entry)
+    }
+
     /// The asking action of `ask` finishes and its asked action is asked for in this record,
     /// with the asking action's layer state, ability step and clip record.
     fn hand_on(
@@ -3098,18 +3198,32 @@ impl CageRunner {
     /// client does the same (play-20261204 records 4896, 5090, 5148). Inferred: the client
     /// requeues the action on the new fragment (`FUN_142a68ad0`, controller `Requeue`); how
     /// that reaches the start fragment is Unknown.
-    fn go_on(&self, state: &mut RunnerState, frame: &CageFrame<'_>) -> (Vec<usize>, Vec<usize>) {
+    fn go_on(
+        &self,
+        state: &mut RunnerState,
+        frame: &CageFrame<'_>,
+        which: GoOn,
+    ) -> (Vec<usize>, Vec<usize>) {
         let mut asked = Vec::new();
         let mut ended = Vec::new();
         let mut finished = Vec::new();
-        for ask in std::mem::take(&mut state.transition_asks) {
-            Self::hand_on(state, &ask, &mut asked, &mut finished);
+        if which == GoOn::Every {
+            for ask in std::mem::take(&mut state.transition_asks) {
+                Self::hand_on(state, &ask, &mut asked, &mut finished);
+            }
         }
         for index in 0..state.running.len() {
-            if finished.contains(&index) {
+            if finished.contains(&index)
+                || (which == GoOn::InstalledNow && !Self::handed_now(state, index))
+            {
                 continue;
             }
-            match self.reinstall_of(state, frame, index) {
+            // An action installed in this record does not ask to start again in it.
+            let reinstall = match which {
+                GoOn::Every => self.reinstall_of(state, frame, index),
+                GoOn::InstalledNow => Reinstall::Leave,
+            };
+            match reinstall {
                 Reinstall::Leave => {}
                 Reinstall::InPlace => self.reset_activities(state, frame, index),
                 Reinstall::Restart => {
@@ -3208,6 +3322,10 @@ impl CageRunner {
                 (_, Some((at, transition)))
                     if transition.buffer_start_ms.is_some()
                         && matches!(transition.to, TransitionTo::Action(_))
+                        && row
+                            .scopes
+                            .iter()
+                            .any(|scope| scope.eq_ignore_ascii_case(FULL_BODY_SCOPE))
                         && !transition.on_at(elapsed_before) =>
                 {
                     let exit = BufferedExit {
@@ -3245,6 +3363,17 @@ impl CageRunner {
                 && row.done_at(running.fragment_time(state), 0, running.fragment_end);
             let layer = self.slayer_state(&running).map(|(layer, _)| layer);
             let done = switch.is_none() && played_out && layer != Some(AIM_LAYER);
+            if which == GoOn::InstalledNow {
+                // The pass in the install record only shows an asked action
+                // ([`GoOn::InstalledNow`]).
+                if let Some(Some(next)) = next_action
+                    && self.asks_after_its_record(layer, switched)
+                {
+                    let ask = self.transition_ask(state, &running, next);
+                    state.transition_asks.push(ask);
+                }
+                continue;
+            }
             state.running[index].buffered.extend(newly_buffered);
             state.running[index].buffered_exit = buffered_exit;
             // The action update of the record comes before its controller update, where the
@@ -3264,29 +3393,8 @@ impl CageRunner {
                 }
             } else if let Some(next) = next_action {
                 if let Some(next) = next {
-                    // A step of an ability hands the ability on to the action its transition clip
-                    // asks for in its own list (the great axe's `GreatAxe_Engage` to its swings);
-                    // an action of another list is no step of it (`Musket_PowderBurn` to the
-                    // firearms list's `Firearm_ReadyWeapon`).
-                    let hands_on_step = running.is_step()
-                        && self.order[next].list == self.order[running.entry].list;
-                    let ask = TransitionAsk {
-                        asker: running.entry,
-                        next,
-                        fragment: self.action(next).fragment.clone(),
-                        layer_state: self.slayer_state(&running),
-                        hands_on_step,
-                        clip_us: state.record_start_us,
-                    };
-                    // A key clip of a full-body action starts the asked action in the clip's own
-                    // record. Observed (retail own ledgers, `seqmine-2026-11-17/attackseq3`):
-                    // 164 of 165 heavy attacks that `attack_primary_release` started from a
-                    // charge start (`Attack_Heavy*`, layer 0) took their state, sequence and
-                    // start in the release record, in one own state (the tutorial sword's 549 at
-                    // record 2124, the key let go in 2124).
-                    let asks = layer != Some(BODY_LAYER)
-                        && switched.is_some_and(|transition| self.key_clip(transition));
-                    if asks {
+                    let ask = self.transition_ask(state, &running, next);
+                    if self.asks_after_its_record(layer, switched) {
                         state.transition_asks.push(ask);
                     } else {
                         Self::hand_on(state, &ask, &mut asked, &mut finished);
