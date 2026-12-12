@@ -789,6 +789,23 @@ pub struct PlayerProgression {
     /// migration 0055).
     #[serde(default)]
     pub held_weapon_option: Option<u32>,
+    /// Its town board state of each territory it took a town project mission in (world
+    /// migration 0090), in the order they came.
+    #[serde(default)]
+    pub community_goals: Vec<CarriedCommunityGoal>,
+}
+
+/// A player's town board state of one territory (world migration 0090), as a join, a handoff and
+/// a save carry it: the client's `MissionOptionData` (`FUN_14495cd40`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarriedCommunityGoal {
+    /// The territory id.
+    pub territory: u16,
+    /// `m_missionSeed`: the seed of the refresh period of the list.
+    pub mission_seed: u32,
+    /// `m_unavailableMissions`: CRC-32 of the lowercase `MissionID` of each town project mission
+    /// it took in that period, in the order taken.
+    pub unavailable_missions: Vec<u32>,
 }
 
 /// A player's season pass state (world migration 0041), as a join, a handoff and a save carry
@@ -1232,7 +1249,8 @@ pub enum QuestTask {
     },
 }
 
-/// Sim to sim, on the taker's handoff subject. Both go on one subject, so NATS keeps their order.
+/// Sim to sim, on the receiver's handoff subject. All go on one subject, so NATS keeps their
+/// order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum HandoffMessage {
     /// Take this player (request/reply).
@@ -1243,7 +1261,162 @@ pub enum HandoffMessage {
         connection: ConnectionRef,
         /// The `handoffs` of that offer; a take of another attempt stays.
         handoffs: u64,
+        /// The sim that sends it: the one that kept the player.
+        from: BusId,
     },
+    /// Quest credit for a player that the receiver holds or last handed on.
+    Credit(QuestCredit),
+}
+
+/// Quest credit that one sim earned for a player of another sim: a kill of its mob that credits
+/// that player, or what the player earned while its handoff waited for the taker's answer. Retail
+/// runs one server per world, so no credit is ever lost at a sim border.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuestCredit {
+    /// The player's entity number (it stays the same over handoffs).
+    pub entity: u64,
+    /// The credits, in the order they were earned.
+    pub credits: Vec<QuestCreditEvent>,
+}
+
+/// One quest event of a [`QuestCredit`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuestCreditEvent {
+    /// The quest it is for; `None`: every running quest of the player.
+    pub objective: Option<String>,
+    /// The place of a kill that credits the player by its hits: the player gets it only within
+    /// the kill credit range of that place; `None`: wherever the player is.
+    pub near: Option<Point>,
+    /// The event.
+    pub event: QuestEvent,
+}
+
+/// A quest event, as the sim's quest runs take it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum QuestEvent {
+    /// The player died.
+    Died,
+    /// The player's faction took a faction control point of this territory with the player.
+    ControlPointTaken(u32),
+    /// A cinematic video started (CRC-32 of its lowercase id).
+    CinematicStarted(u32),
+    /// A cinematic video ended.
+    CinematicEnded(u32),
+    /// An in-game cutscene ended (CRC-32 of its lowercase name).
+    CutsceneEnded(u32),
+    /// The player killed a mob.
+    Killed {
+        /// Its vitals id.
+        vitals_id: String,
+        /// Its `VitalsCategories`.
+        categories: Vec<String>,
+        /// Its spawner's category and that category's groups (CRC-32s of the lowercase ids).
+        spawn_categories: Vec<u32>,
+    },
+    /// The player is here.
+    Moved(Point),
+    /// The player got this many of this item.
+    ItemGained {
+        /// The item id.
+        item: String,
+        /// How many.
+        quantity: u32,
+    },
+    /// The player took all items of a container: the item ids that came out of it.
+    ContainerLooted(Vec<String>),
+    /// The player equipped this item.
+    Equipped(String),
+    /// The client opened this UI screen (CRC-32 of its lowercase name).
+    UiScreenOpened(u32),
+    /// The client finished this conversation topic (CRC-32 of its lowercase id).
+    TopicFinished(u32),
+    /// The player got this achievement.
+    AchievementSet(String),
+    /// The sim solved the puzzle of this slayer script for the player.
+    PuzzleSolved(String),
+    /// The player crafted the recipe of this id.
+    Crafted(String),
+    /// The game event of this id happened for the player.
+    GameEvent(String),
+    /// The player ended an interact with an object that has this interact tag.
+    Interacted(String),
+    /// The player entered the game mode of this id.
+    GameModeEntered(String),
+    /// The player started a talk with the NPC of this id.
+    Talked(String),
+    /// The player used one of this item.
+    ItemUsed(String),
+    /// The player's objective of this id ended.
+    ObjectiveDone(String),
+    /// The player got this many of this item from a gather.
+    Gathered {
+        /// The item id.
+        item: String,
+        /// How many.
+        quantity: u32,
+    },
+    /// The player gathered the cyclic gatherable of this variant id in this state.
+    CyclicGathered {
+        /// The cyclic gatherable's `VariantID`.
+        cyclic: String,
+        /// Its state at the gather, from 0.
+        state: u32,
+    },
+    /// The player's fishing took this step.
+    Fishing(QuestFishingStep),
+    /// The player caught a fish.
+    FishCaught {
+        /// Its item id.
+        item: String,
+        /// Its length.
+        length: f32,
+        /// Its weight.
+        weight: f32,
+        /// It bit at a hotspot.
+        hotspot: bool,
+    },
+    /// The player salvaged this many of this item.
+    Salvaged {
+        /// The item id.
+        item: String,
+        /// How many.
+        quantity: u32,
+    },
+    /// The player crafted an item of these families.
+    CraftedFamilies(Vec<String>),
+    /// The player finished an instance of the game mode of this id.
+    GameModeCompleted(String),
+    /// The player joined or changed to this faction.
+    FactionChosen(u8),
+    /// The player passed a section of a quick course.
+    QuickCourseSection {
+        /// The `QuickCourseId`.
+        course: String,
+        /// The section's index.
+        section: u32,
+        /// The course's sections.
+        sections: u32,
+    },
+    /// The player finished a performance of this song here.
+    SongPerformed {
+        /// The `SongId`.
+        song: String,
+        /// Where the player stood.
+        at: Point,
+    },
+}
+
+/// A step of the player's fishing in a [`QuestEvent::Fishing`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QuestFishingStep {
+    /// The pole came out.
+    Equip,
+    /// The bobber landed in water.
+    Cast,
+    /// The hook was set on a fish.
+    Hook,
+    /// The player reeled a hooked fish in.
+    Reel,
 }
 
 /// The answer to [`HandoffMessage::Offer`].
@@ -2077,6 +2250,11 @@ mod tests {
             rested_experience: u32::MAX,
             away_ns: u64::MAX,
             held_weapon_option: Some(u32::MAX),
+            community_goals: vec![CarriedCommunityGoal {
+                territory: u16::MAX,
+                mission_seed: u32::MAX,
+                unavailable_missions: vec![u32::MAX, 1],
+            }],
         }
     }
 
@@ -2372,7 +2550,32 @@ mod tests {
         round_trip(HandoffMessage::Cancel {
             connection: connection(),
             handoffs: 2,
+            from: sim(),
         });
+        round_trip(HandoffMessage::Credit(QuestCredit {
+            entity: CONNECTION,
+            credits: vec![
+                QuestCreditEvent {
+                    objective: None,
+                    near: Some(POINT),
+                    event: QuestEvent::Killed {
+                        vitals_id: "Wolf_Basic".to_owned(),
+                        categories: vec!["Wolf".to_owned(), "Beast".to_owned()],
+                        spawn_categories: vec![0x1234_5678],
+                    },
+                },
+                QuestCreditEvent {
+                    objective: Some("01_Quest".to_owned()),
+                    near: None,
+                    event: QuestEvent::FishCaught {
+                        item: "FishT1".to_owned(),
+                        length: 1.5,
+                        weight: 2.5,
+                        hotspot: true,
+                    },
+                },
+            ],
+        }));
         round_trip(HandoffReply::Accepted);
         round_trip(HandoffReply::Refused {
             reason: "already here".to_owned(),

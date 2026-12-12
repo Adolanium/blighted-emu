@@ -4483,8 +4483,13 @@ impl SimWorld {
     /// of another sim), then the hit applies ([`SimWorld::apply_hit`]).
     pub fn remote_player_hit(&mut self, hit: &Hit, now_ms: u64) -> Option<AttackOutcome> {
         let stagger = hit.stagger();
-        if stagger > 0.0 && self.mobs.get(hit.target).is_some() {
-            self.grit_hit(hit.target, hit.attacker, stagger, now_ms);
+        if self.mobs.get(hit.target).is_some() {
+            // Its kill credit goes to the sim the hit came from ([`super::quest_credit`]).
+            self.kill_credits
+                .note_sim(hit.attacker, hit.attacker_sim.clone());
+            if stagger > 0.0 {
+                self.grit_hit(hit.target, hit.attacker, stagger, now_ms);
+            }
         }
         self.apply_hit(hit.target, hit.attacker, hit.amount, hit.threat, now_ms)
     }
@@ -4535,7 +4540,8 @@ impl SimWorld {
 
     /// Mob `mob`, killed by player `killer`, counts for the kill tasks of the quests of each
     /// player the kill credits ([`SimWorld::kill_credit_takers`]; `TaskKillContribution`; the
-    /// tutorial counts its kills in its encounter).
+    /// tutorial counts its kills in its encounter); a player of another sim gets it on its sim
+    /// ([`SimWorld::credit_remote_kill`]).
     fn quest_kill(&mut self, mob: u64, killer: u64, now_ms: u64) {
         let content = Arc::clone(&self.content);
         let Some((vitals_id, categories)) = self
@@ -4548,17 +4554,15 @@ impl SimWorld {
         let spawn_categories = content
             .kill_types
             .spawn_categories(self.mobs.category_of(mob));
+        let kill = Event::Killed {
+            vitals_id,
+            categories,
+            spawn_categories: &spawn_categories,
+        };
         for taker in self.kill_credit_takers(mob, killer) {
-            self.quest_event(
-                taker,
-                Event::Killed {
-                    vitals_id,
-                    categories,
-                    spawn_categories: &spawn_categories,
-                },
-                now_ms,
-            );
+            self.quest_event(taker, kill, now_ms);
         }
+        self.credit_remote_kill(mob, killer, kill);
     }
 
     /// [`SimWorld::apply_hit`] of a mob hit of `style`: a player's 3601 carries its damage type

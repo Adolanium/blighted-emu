@@ -87,6 +87,7 @@ mod catacombs;
 mod charms;
 mod claim_entities;
 mod combat_status;
+mod community_goals;
 mod company_looks;
 mod control_points;
 mod conversation;
@@ -159,6 +160,7 @@ mod progression;
 mod projectile;
 mod puzzles;
 mod quest_cooldowns;
+mod quest_credit;
 mod quest_objects;
 mod quest_tracker;
 mod quest_walk;
@@ -1084,6 +1086,8 @@ struct Player {
     experience_changed: bool,
     /// Its rested experience pool.
     rested: rested::RestedPool,
+    /// Its town board state of each territory ([`community_goals`]).
+    community_goals: Vec<nw_bus::CarriedCommunityGoal>,
     /// Its coins, and whether they changed since the last bundle.
     coins: u64,
     coins_changed: bool,
@@ -1277,6 +1281,12 @@ struct Player {
     /// The governor's desk it has open ([`governance`]).
     desk: governance::PlayerDesk,
     frozen: bool,
+    /// The quest events that wait while it is frozen for its handoff ([`quest_credit`]).
+    held_credits: Vec<nw_bus::QuestCreditEvent>,
+    /// The quest events it got here since it came without a login (a handoff), until its first
+    /// input here: a cancel of that handoff sends them back ([`quest_credit`]); `None` after a
+    /// login.
+    taken_credits: Option<Vec<nw_bus::QuestCreditEvent>>,
     handoffs: u64,
     no_handoff_before_ms: u64,
 }
@@ -1347,6 +1357,7 @@ impl Player {
             // A handoff counts no time away.
             away_ns: 0,
             held_weapon_option: self.gear.as_ref().map(Gear::active),
+            community_goals: self.community_goals.clone(),
         }
     }
 
@@ -1531,6 +1542,8 @@ pub struct SimWorld {
     throttle_window: input_throttle::ThrottleWindow,
     /// The players' hits on each mob that credit them for its kill.
     kill_credits: kill_rewards::KillCredits,
+    /// The quest credits for players of other sims ([`quest_credit`]).
+    credit_routes: quest_credit::CreditRoutes,
     /// The scripts of the level and their runs.
     scripts: scripts::Scripts,
     /// The events of the level and the running ones.
@@ -1833,6 +1846,7 @@ impl SimWorld {
             last_now_ms: 0,
             throttle_window: input_throttle::ThrottleWindow::default(),
             kill_credits: kill_rewards::KillCredits::default(),
+            credit_routes: quest_credit::CreditRoutes::default(),
             scripts: scripts::Scripts::default(),
             events: events::Events::default(),
             mob_timelines: MobTimelines::default(),
@@ -3162,6 +3176,7 @@ impl SimWorld {
         self.arena_left_sim(entity);
         // An expedition keeps the player's place offline until it comes again.
         self.expedition_went_offline(entity);
+        self.keep_held_credits(entity);
         let departure = self.departure(entity);
         self.remove_player(connection, entity);
         departure
@@ -3197,34 +3212,43 @@ impl SimWorld {
         self.leave_all(&connections)
     }
 
-    /// Removes a player that this sim took by the handoff `handoffs` that the sender then
-    /// cancelled. The sender kept the player, so nothing is saved here. A player of another
-    /// attempt stays. Returns whether it was removed.
-    pub fn cancel(&mut self, connection: &ConnectionRef, handoffs: u64) -> bool {
+    /// Removes a player that this sim took by the handoff `handoffs` that the sender `giver`
+    /// then cancelled. The sender kept the player, so nothing is saved here; the quest events
+    /// the player got here go back to it ([`quest_credit`]). A player of another attempt stays.
+    /// Returns whether it was removed.
+    pub fn cancel(&mut self, connection: &ConnectionRef, handoffs: u64, giver: &BusId) -> bool {
         let Some(&entity) = self.by_connection.get(connection) else {
             return false;
         };
-        let same_attempt = self
+        let attempt = self
             .world
             .get::<Player>(entity)
-            .is_some_and(|player| player.handoffs == handoffs);
-        if same_attempt {
+            .filter(|player| player.handoffs == handoffs)
+            .map(|player| player.number);
+        if let Some(number) = attempt {
+            self.return_taken_credits(number, giver);
             self.remove_player(connection, entity);
         }
-        same_attempt
+        attempt.is_some()
     }
 
-    /// The answer to the handoff of the player of `connection` at `now_ms`.
+    /// The answer to the handoff of the player of `connection` at `now_ms`: `taker` is the sim
+    /// that took it, `None` when the target refused or did not answer. The quest events the
+    /// player held while frozen go with it ([`quest_credit`]).
     pub fn handoff_done(
         &mut self,
         connection: &ConnectionRef,
-        accepted: bool,
+        taker: Option<&BusId>,
         now_ms: u64,
     ) -> HandoffEnd {
         let Some(&entity) = self.by_connection.get(connection) else {
             return HandoffEnd::Gone;
         };
-        if accepted {
+        let Some(number) = self.world.get::<Player>(entity).map(|player| player.number) else {
+            return HandoffEnd::Gone;
+        };
+        if taker.is_some() {
+            self.release_held_credits(number, taker, now_ms);
             self.remove_player(connection, entity);
             return HandoffEnd::Moved;
         }
@@ -3232,6 +3256,7 @@ impl SimWorld {
             player.frozen = false;
             player.no_handoff_before_ms = now_ms.saturating_add(self.settings.handoff_retry_ms);
         }
+        self.release_held_credits(number, None, now_ms);
         HandoffEnd::Kept
     }
 
@@ -4280,7 +4305,7 @@ impl SimWorld {
 
     /// Feeds game event `event` to the quests of player `number`.
     fn quest_event(&mut self, number: u64, event: Event<'_>, now_ms: u64) {
-        self.quest_event_where(number, |_| true, event, now_ms);
+        self.quest_event_where(number, None, event, now_ms);
     }
 
     /// Sets achievement `achievement` of player `number` and feeds it to the player's quests.
@@ -4297,27 +4322,27 @@ impl SimWorld {
 
     /// Feeds game event `event` to quest `objective` of player `number` only.
     fn quest_event_for(&mut self, number: u64, objective: &str, event: Event<'_>, now_ms: u64) {
-        self.quest_event_where(
-            number,
-            |quest| quest.def.id.eq_ignore_ascii_case(objective),
-            event,
-            now_ms,
-        );
+        self.quest_event_where(number, Some(objective), event, now_ms);
     }
 
+    /// Feeds game event `event` to quest `objective` of player `number` (`None`: every quest);
+    /// the event of a player frozen for its handoff waits for the answer ([`quest_credit`]).
     fn quest_event_where(
         &mut self,
         number: u64,
-        wanted: impl Fn(&ActiveQuest) -> bool,
+        objective: Option<&str>,
         event: Event<'_>,
         now_ms: u64,
     ) {
+        if !self.quests.contains_key(&number) || self.hold_quest_event(number, objective, event) {
+            return;
+        }
         let Some(quests) = self.quests.get_mut(&number) else {
             return;
         };
         let effects: Vec<Effect> = quests
             .iter_mut()
-            .filter(|quest| wanted(quest))
+            .filter(|quest| objective.is_none_or(|id| quest.def.id.eq_ignore_ascii_case(id)))
             .flat_map(|quest| quest.run.event(event, now_ms))
             .collect();
         self.mark_quests_unsaved(number);
@@ -6209,6 +6234,7 @@ impl SimWorld {
                         arrival.progression.rested_experience,
                         arrival.progression.away_ns,
                     ),
+                    community_goals: arrival.progression.community_goals.clone(),
                     coins: arrival.progression.coins,
                     coins_changed: false,
                     coin_changes: Vec::new(),
@@ -6365,6 +6391,8 @@ impl SimWorld {
                     map_sent: None,
                     desk: governance::PlayerDesk::default(),
                     frozen: false,
+                    held_credits: Vec::new(),
+                    taken_credits: (!arrival.login).then(Vec::new),
                     handoffs,
                     no_handoff_before_ms,
                 },
@@ -7398,6 +7426,9 @@ impl Neighbourhood<'_> {
                                 &mut group.members,
                                 nw_messages::player_components::name_tag_member(hide_level),
                             );
+                        }
+                        if let Some(goals) = player.community_goals_card() {
+                            put_member(&mut group.members, goals);
                         }
                     }
                     if achievements.is_some() {
@@ -18156,7 +18187,7 @@ mod tests {
     fn an_answered_handoff_moves_or_keeps_the_player() {
         let (mut world, mover, _) = border_world();
         tick(&mut world, NOW);
-        assert_eq!(world.handoff_done(&mover, false, NOW), HandoffEnd::Kept);
+        assert_eq!(world.handoff_done(&mover, None, NOW), HandoffEnd::Kept);
         assert_eq!(
             world.move_to(&mover, at(BORDER_X + 51.0), NOW + A_BIT_LATER_MS),
             Ok(GroundCheck::NoGround)
@@ -18165,11 +18196,14 @@ mod tests {
         let again = tick(&mut world, NOW + RETRY_MS);
         assert_eq!(again.handoffs.len(), 1);
         assert_eq!(
-            world.handoff_done(&mover, true, NOW + RETRY_MS),
+            world.handoff_done(&mover, Some(&slot("sim-b").id), NOW + RETRY_MS),
             HandoffEnd::Moved
         );
         assert_eq!(world.players(), 1);
-        assert_eq!(world.handoff_done(&mover, true, NOW), HandoffEnd::Gone);
+        assert_eq!(
+            world.handoff_done(&mover, Some(&slot("sim-b").id), NOW),
+            HandoffEnd::Gone
+        );
     }
 
     #[test]
@@ -18213,12 +18247,12 @@ mod tests {
             Err(WorldError::AlreadyJoined(_))
         ));
         assert!(
-            !new.cancel(&mover, offer.handoffs + 1),
+            !new.cancel(&mover, offer.handoffs + 1, &slot("sim-a").id),
             "a cancel of another attempt"
         );
-        assert!(new.cancel(&mover, offer.handoffs));
+        assert!(new.cancel(&mover, offer.handoffs, &slot("sim-a").id));
         assert_eq!(new.players(), 0);
-        assert!(!new.cancel(&mover, offer.handoffs));
+        assert!(!new.cancel(&mover, offer.handoffs, &slot("sim-a").id));
     }
 
     #[test]
@@ -18262,7 +18296,7 @@ mod tests {
     /// The offer of the frozen player of a border world.
     fn tick_offer(world: &mut SimWorld) -> HandoffOffer {
         let mover = connection(1);
-        world.handoff_done(&mover, false, NOW);
+        world.handoff_done(&mover, None, NOW);
         tick(world, NOW + RETRY_MS).handoffs[0].offer.clone()
     }
 

@@ -746,6 +746,15 @@ fn player_progression(saved: SavedProgression, now_ns: u64) -> PlayerProgression
         } else {
             now_ns.saturating_sub(saved.rested.saved_ns)
         },
+        community_goals: saved
+            .community_goals
+            .into_iter()
+            .map(|goal| nw_bus::CarriedCommunityGoal {
+                territory: goal.territory,
+                mission_seed: goal.mission_seed,
+                unavailable_missions: goal.unavailable_missions,
+            })
+            .collect(),
     }
 }
 
@@ -1309,6 +1318,11 @@ mod tests {
                 experience: RESTED_EXPERIENCE,
                 saved_ns: SAVED_NS,
             },
+            community_goals: vec![nw_db::SavedCommunityGoal {
+                territory: 2,
+                mission_seed: 2_261_767_683,
+                unavailable_missions: vec![0xc37e_fe60],
+            }],
         };
         assert_eq!(
             player_progression(saved, SAVED_NS + AWAY_NS),
@@ -1441,6 +1455,11 @@ mod tests {
                 rested_experience: RESTED_EXPERIENCE,
                 away_ns: AWAY_NS,
                 held_weapon_option: Some(25),
+                community_goals: vec![nw_bus::CarriedCommunityGoal {
+                    territory: 2,
+                    mission_seed: 2_261_767_683,
+                    unavailable_missions: vec![0xc37e_fe60],
+                }],
             }
         );
     }

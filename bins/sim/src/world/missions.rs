@@ -7,8 +7,9 @@
 //! projects that data names. The same interaction on a faction representative (an NPC) opens the
 //! faction board, whose state lists the missions it offers ([`super::faction_board`]). The client takes a town mission by its id and its project (3819); the
 //! mission runs its objective template with its own values ([`crate::player_content::MissionRow`])
-//! and counts against the missions journal limit. The client turns a mission in at the board by
-//! its instance (2461): that is the interact of its `ReturnToGiver` task.
+//! and counts against the missions journal limit; it goes on the player's town board state of
+//! the board's territory ([`super::community_goals`]). The client turns a mission in at the board
+//! by its instance (2461): that is the interact of its `ReturnToGiver` task.
 
 use bevy_ecs::entity::Entity;
 use nw_bus::{ConnectionRef, MISSION_BOARD_ID_LEN, MissionTake};
@@ -34,10 +35,6 @@ pub(super) const TURN_IN_TAGS: [&str; 2] = ["ReturnToGiver", "ReturnToAnyGiver"]
 /// The expiration a town project board's state names (Observed: 0 at the Monarch's Bluffs board
 /// use, `SQ-Monarchs-Bluffs` 39.013 s).
 const TOWN_BOARD_EXPIRATION_NS: u64 = 0;
-
-/// The origin territory a mission record names when its board stands in no claim: the 0 of a
-/// record that is no mission (retail `Hivetownboardmissions` login state, 0.507 s).
-const NO_ORIGIN_TERRITORY: u16 = 0;
 
 /// The mission board a player opened last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,7 +163,9 @@ impl SimWorld {
     /// board, at `now_ms`. The record's origin territory is the claim of that board, not the
     /// row's `AvailableTerritoryID` (retail `Hivetownboardmissions` 24.142 to 27.593 s: six
     /// takes at the board of territory 6, rows with no `AvailableTerritoryID` and one with `6`,
-    /// all named origin 6; the 2024 records name one origin per board).
+    /// all named origin 6; the 2024 records name one origin per board). A take at a board in no
+    /// claim is refused: retail's handler (`FUN_144959770`) refuses a territory id of 0
+    /// ("Attempting to select community goal mission for territoryId == 0").
     fn take_mission(&mut self, number: u64, mission: u32, now_ms: u64) {
         let Some(row) = self
             .content
@@ -178,19 +177,25 @@ impl SimWorld {
             tracing::debug!(player = number, mission, "take of an unknown mission");
             return;
         };
-        let board = self
+        let Some((provider, territory)) = self
             .player_by_number(number)
             .and_then(|entity| self.world.get::<Player>(entity))
-            .and_then(|player| player.open_board);
+            .and_then(|player| player.open_board)
+            .and_then(|board| Some((board.provider, board.claim?)))
+        else {
+            tracing::debug!(player = number, mission = %row.id, "take in no territory refused");
+            return;
+        };
         let take = MissionTake {
-            board: board.map_or([0; MISSION_BOARD_ID_LEN], |board| board.provider),
+            board: provider,
             accepted_ns: unix_ns(self.server_ms),
-            territory: board
-                .and_then(|board| board.claim)
-                .unwrap_or(NO_ORIGIN_TERRITORY),
+            territory,
         };
         match self.accept_quest(number, &row.id, Some(take), now_ms) {
-            Ok(()) => tracing::info!(player = number, mission = %row.id, "mission taken"),
+            Ok(()) => {
+                tracing::info!(player = number, mission = %row.id, "mission taken");
+                self.note_community_goal(number, territory, mission);
+            }
             Err(refusal) => {
                 tracing::debug!(player = number, mission = %row.id, %refusal, "mission refused");
             }
