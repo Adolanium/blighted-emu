@@ -2646,6 +2646,10 @@
             {
               "check": "A hit reaction's stagger ends at the hit's stun time, as on retail (2026-12-11, tests: the retail stagger `r_R2_F` ended at 536 ms, not at its 800 ms clip end).",
               "proof": "tests"
+            },
+            {
+              "check": "a perk ability's effects take the worn perk's potency",
+              "proof": "tests"
             }
           ]
         },
@@ -6372,6 +6376,7 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "Perk ability effects scale with gear score",
     "PvP backstab crits",
     "Musket trap holds PvP foes",
     "Foes cannot revive",
@@ -6722,5 +6727,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-12",
-  "lastCommit": "7b3894aa"
+  "lastCommit": "c136c62d"
 }
