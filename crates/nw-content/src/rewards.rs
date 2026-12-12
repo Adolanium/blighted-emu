@@ -175,6 +175,22 @@ pub struct EventGrant {
     /// `AzothReward` rounded down, paid once on each firing when `AzothRewardChance` is above
     /// 0; 0 otherwise.
     pub azoth: f64,
+    /// `PvpXp`: the PvP experience (`PvP_XP`) one firing gives. Observed (retail
+    /// `fort_capping_pvp_flagged` 572.179 s): the fort take's `PvP_FortTakeover` (1,000) raised
+    /// `PvP_XP` from 1,811 to 2,911 under the player's multiplier, in the bundle of its log entry.
+    pub pvp_xp: f64,
+    /// `AzothSalt`: the azoth salt (`AzothSalt_Currency`) one firing gives. Observed (the same
+    /// bundle): `PvP_FortTakeover` (300, `AzothSaltChance` empty) raised it from 57,479 to 57,779.
+    pub azoth_salt: f64,
+    /// `StatusEffectId`: the status effect one firing puts on the player. Observed (retail
+    /// `20261010-113829-464` 134.328 s): the song's grade event `MusicPerformance_Amazing_Result`
+    /// added `MusicPerformance_Amazing_Celebration` (3 s) and the picked reward event added
+    /// `MusicBuff_GatheringYield_T4_Amazing` (3,600 s) to the performer.
+    pub status_effect: Option<String>,
+    /// `RemoveStatusEffectCategories`, lowercase: the categories of the player's held effects a
+    /// firing ends. Observed (the same ledger, 223.289 s): the next song's reward event added
+    /// `MusicBuff_GatheringSpeed_T4_Amazing` and ended the `MusicBuff` effect of the song before.
+    pub removes_categories: Vec<String>,
 }
 
 impl EventGrant {
@@ -284,6 +300,16 @@ impl EventGrants {
                                 .and_then(|amount| u64::try_from(amount).ok())
                                 .unwrap_or_default(),
                             azoth: azoth_of(row.azoth_reward.as_deref(), row.azoth_reward_chance),
+                            // PvP experience and salt of a few thousand.
+                            pvp_xp: row.pvp_xp.unwrap_or_default() as f64,
+                            azoth_salt: row.azoth_salt.unwrap_or_default() as f64,
+                            status_effect: row
+                                .status_effect_id
+                                .clone()
+                                .filter(|id| !id.trim().is_empty()),
+                            removes_categories: crate::status_effects::names(
+                                row.remove_status_effect_categories.as_deref(),
+                            ),
                         },
                     )
                 }),
@@ -473,6 +499,33 @@ mod tests {
         assert_eq!(bag.territory_standing, 1.0);
         assert_eq!(mining.territory_standing, 0.0);
         assert!(grants.get("other").is_none());
+    }
+
+    #[test]
+    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
+    fn the_retail_take_and_song_events_grant_pvp_salt_and_effects() {
+        let bundle =
+            crate::bundle::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
+        let grants = EventGrants::from_tables(&bundle.tables);
+        let fort = grants.get("PvP_FortTakeover").expect("fort");
+        assert_eq!((fort.pvp_xp, fort.azoth_salt), (1_000.0, 300.0));
+        assert_eq!(fort.loot_limit.as_deref(), Some("PvP_FortTakeover_Limit"));
+        let tower = grants.get("PvP_InfluenceTowerTakeover").expect("tower");
+        assert_eq!((tower.pvp_xp, tower.azoth_salt), (500.0, 150.0));
+        let buff = grants.get("MusicReward_Amazing_Buff_05").expect("buff");
+        assert_eq!(
+            buff.status_effect.as_deref(),
+            Some("MusicBuff_GatheringYield_T4_Amazing")
+        );
+        assert_eq!(buff.removes_categories, ["musicbuff"]);
+        let grade = grants
+            .get("MusicPerformance_Amazing_Result")
+            .expect("grade");
+        assert_eq!(
+            grade.status_effect.as_deref(),
+            Some("MusicPerformance_Amazing_Celebration")
+        );
+        assert!(grade.removes_categories.is_empty());
     }
 
     #[test]

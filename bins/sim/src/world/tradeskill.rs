@@ -37,7 +37,7 @@ use nw_content::progression::{Mastery, MasteryKind, RankPerks};
 use nw_content::rewards::{EventGrant, Reward};
 use nw_content::tradeskill_xp::{NEUTRAL_MODIFIER, gather_reward};
 
-use super::game_event_log::GrantedEvent;
+use super::game_event_log::{GrantedEvent, PVP_XP};
 use super::gear::ItemReason;
 use super::quest_objects::{gain_experience, grant};
 use super::seasons::SeasonEvent;
@@ -60,6 +60,9 @@ pub(super) struct EventScale {
 const ONE_UNIT: f64 = 1.0;
 /// The `CategoricalProgressionId` of azoth (`AzothMod` raises its gains).
 pub(super) const AZOTH_CURRENCY: &str = "Azoth_Currency";
+/// The `CategoricalProgressionId` of azoth salt (retail `fort_capping_pvp_flagged`: list
+/// entry 57 of the 911 at login).
+pub(super) const AZOTH_SALT_CURRENCY: &str = "AzothSalt_Currency";
 
 /// The kind of a gain of categorical progression `id` that is no standing and no faction's.
 fn kind_of(id: &str) -> GainKind {
@@ -148,7 +151,8 @@ impl SimWorld {
 
     /// Player `number` fires game event `event` `times` times, each scaled by `scale`: the
     /// categorical progression it names gains its experience, the territory the player is in
-    /// its standing, its coins (each firing rolled) go to the wallet, its item reward (each
+    /// its standing, the player's faction its reputation and tokens, the player its PvP
+    /// experience and azoth salt, its coins (each firing rolled) go to the wallet, its item reward (each
     /// firing) goes into the bag, its whisper plays once, the player earns its
     /// achievement, and the grant goes into the player's game event log as one entry
     /// ([`super::game_event_log`]; Observed: one entry for each gather and salvage; Inferred: one
@@ -193,6 +197,7 @@ impl SimWorld {
             self.gain_categorical(number, event, id, kind_of(id), points, times);
         }
         self.gain_faction(number, event, event_grant, times);
+        self.gain_pvp_rewards(number, event, event_grant, times);
         let mut granted = GrantedEvent::of(event);
         if event_grant.territory_standing > 0.0 {
             let standing = scale.standing(event_grant.territory_standing);
@@ -277,8 +282,9 @@ impl SimWorld {
         }
     }
 
-    /// Player `number` gets the categorical progression, the azoth and the achievement of game
-    /// event `event` once: the part of a quest's success event that its reward does not hold
+    /// Player `number` gets the categorical progression, the azoth, the faction's reputation and
+    /// tokens, the PvP experience, the azoth salt and the achievement of game event `event` once:
+    /// the part of a quest's success event that its reward does not hold
     /// (Observed, content bundle 25810808: `9401_BefriendHorse_Success`, the mount quest's
     /// success event, gives `Riding` 500; `99B_MSQ_01_searchwalsham_success` gives azoth 50, up
     /// to the wallet's cap). A kill pays its azoth from its own event, never through this.
@@ -295,8 +301,22 @@ impl SimWorld {
             self.gain_categorical(number, event, AZOTH_CURRENCY, kind, points, ONE_FIRING);
         }
         self.gain_faction(number, event, event_grant, ONE_FIRING);
+        self.gain_pvp_rewards(number, event, event_grant, ONE_FIRING);
         if let Some(achievement) = &event_grant.achievement {
             self.earn_achievement(number, achievement, now_ms);
+        }
+    }
+
+    /// Player `number` gains `times` firings of the PvP experience and the azoth salt of
+    /// `grant` (game event `event`), each under its remote multiplier and the player's held
+    /// effects ([`EventGrant::pvp_xp`], [`EventGrant::azoth_salt`]).
+    fn gain_pvp_rewards(&mut self, number: u64, event: &str, grant: &EventGrant, times: u32) {
+        let gains = [
+            (PVP_XP, grant.pvp_xp),
+            (AZOTH_SALT_CURRENCY, grant.azoth_salt),
+        ];
+        for (id, points) in gains.into_iter().filter(|(_, points)| *points > 0.0) {
+            self.gain_categorical(number, event, id, GainKind::Progression, points, times);
         }
     }
 

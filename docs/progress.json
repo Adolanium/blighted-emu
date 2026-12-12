@@ -3675,6 +3675,10 @@
               "proof": "tests"
             },
             {
+              "check": "A game event puts its status effect on the player after it ends the effects of its listed categories, and a fort or tower take fires its takeover event with its PvP XP and azoth salt (2026-12-12, tests). Open: the retail fort take gave 1,100 PvP XP where the row says 1,000; the multiplier is Unknown.",
+              "proof": "tests"
+            },
+            {
               "check": "A finished daily, weekly or hourly repeatable quest cools down until the next reset of its schedule and its achievement bit clears at the reset (world migration 0061) (2026-12-12, tests).",
               "proof": "tests"
             },

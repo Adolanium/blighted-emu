@@ -732,7 +732,7 @@ impl SimWorld {
         };
         player.consumable_changed(&held);
         let number = player.number;
-        let added = player.status_effects.add_token(
+        let added = player.status_effects.add_kept(
             &content.status_effects,
             &grant.entitlement,
             effect,
