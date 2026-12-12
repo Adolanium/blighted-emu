@@ -29,8 +29,11 @@ use nw_bus::{
     ScriptLogLine, SimSlot, SnapMob, SnapPlayer,
 };
 use nw_common::logging::PLAY_TARGET;
+use nw_content::equip_load::EquipLoads;
 use nw_content::mutations::MutationCatalog;
 use nw_content::recipe_cooldowns::{CooldownCount, RecipeCooldownCounts};
+use nw_content::resets::{ResetClock, ResetCycle};
+use nw_content::shop::ShopCatalog;
 use nw_formats::mannequin_motion::Traversal;
 use nw_messages::client_input::{
     ADD_TO_JOURNAL_KIND, CRAFTING_STATION_KIND, GATHER_KIND, LOOT_KIND, LORE_KIND,
@@ -1163,6 +1166,13 @@ struct Player {
     /// Its running consumable cooldowns, and whether they changed since the last bundle.
     cooldowns: Vec<ConsumableCooldown>,
     cooldowns_changed: bool,
+    /// The last purchase of each shop offer with a cooldown, by `ConversionID` (the 2932
+    /// `gencds`), and whether one came since the last bundle.
+    shop_purchases: Vec<nw_bus::PlayerShopPurchase>,
+    shop_purchases_changed: bool,
+    /// The next daily reset its client got (2932 `nextDailyCooldown`), Unix ns; `None` before
+    /// its first card.
+    next_daily_sent_ns: Option<u64>,
     /// The repeating vitals changes of the consumables it used.
     item_effects: item_calls::ItemEffects,
     /// Its status effects ([`status_effects`]).
@@ -1305,6 +1315,7 @@ impl Player {
                     end_us: cooldown.end_us,
                 })
                 .collect(),
+            shop_purchases: self.shop_purchases.clone(),
             vitals: self.health_sent.map(|health| nw_bus::VitalsAtSave {
                 health,
                 mana_milli: to_milli(self.abilities.mana.current),
@@ -5940,6 +5951,9 @@ impl SimWorld {
             cooldown_abilities: &content.cooldown_abilities,
             store: &content.store,
             entitlement_indexes: &content.entitlement_indexes,
+            reset_clock: content.loot_limits.as_ref().map(|rules| rules.clock),
+            shops: &content.shops,
+            equip_loads: &content.equip_loads,
             mutations: &content.mutations,
             mutation_unix_s: self.unix_s(),
             territories: &self.territories,
@@ -6232,9 +6246,14 @@ impl SimWorld {
                             consumable: cooldown.consumable,
                             end_us: cooldown.end_us,
                             group: cooldown.group,
+                            // The saved consumable is the one that started it.
+                            started_by: cooldown.consumable,
                         })
                         .collect(),
                     cooldowns_changed: !arrival.progression.consumable_cooldowns.is_empty(),
+                    shop_purchases: arrival.progression.shop_purchases.clone(),
+                    shop_purchases_changed: false,
+                    next_daily_sent_ns: None,
                     item_effects: item_calls::ItemEffects::default(),
                     status_effects: status_effects::StatusEffects::default(),
                     passives: passives::PassiveReady::default(),
@@ -6645,6 +6664,12 @@ struct Neighbourhood<'a> {
     /// The store table and the bit of each entitlement, for the entitlement state.
     store: &'a StoreTable,
     entitlement_indexes: &'a EntitlementIndexes,
+    /// The server's resets ([`PlayerContent::loot_limits`]) and the shops' offers, for the next
+    /// resets and the shop purchase cooldowns of the cooldowns state.
+    reset_clock: Option<ResetClock>,
+    shops: &'a ShopCatalog,
+    /// The item weights, for the storages' weights of the global storage state.
+    equip_loads: &'a EquipLoads,
     /// The week's mutated expeditions.
     mutations: &'a MutationCatalog,
     /// Unix seconds of this tick, for the mutation week.
@@ -6875,6 +6900,33 @@ impl Neighbourhood<'_> {
                         gear.take_change()
                     }
                 });
+                // The weight and the stack count of each storage: whole with the first card,
+                // then one changed entry per storage whose items changed, at the version of the
+                // gear change that carries its container change (retail `Playthrough_Part_19`
+                // 113.582 s).
+                let storage_counts = match (&gear, player.gear.as_mut()) {
+                    (Some(_), Some(held)) => {
+                        let changed = held.take_storage_changes();
+                        if first {
+                            Some((held.storage_loads(self.equip_loads), held.version()))
+                        } else {
+                            let loads: Vec<_> = changed
+                                .iter()
+                                .filter_map(|storage| held.storage_load(storage, self.equip_loads))
+                                .collect();
+                            (!loads.is_empty()).then(|| (loads, held.version()))
+                        }
+                    }
+                    _ => None,
+                };
+                let storage_counts = storage_counts.map(|(loads, version)| {
+                    if first {
+                        player.list_version += 1;
+                        loot_bag::storage_card(&loads, player.list_version, version)
+                    } else {
+                        loot_bag::storage_counts_change(&loads, version)
+                    }
+                });
                 // Retail sends one storage search items (7048) per changed item before the
                 // bundle of the change, with the player's last search ([`storage_search`]).
                 let item_changes = match (&gear, &player.gear) {
@@ -7027,8 +7079,54 @@ impl Neighbourhood<'_> {
                         None => {}
                     }
                 }
-                let cooldowns = (consumables.is_some() || keys.iter().any(Option::is_some))
-                    .then_some(CooldownsState { keys, consumables });
+                // The shop purchase cooldowns and the next resets (proof
+                // `quest-recheck/wire-2932-2938.md`, section 1): with the first card, `gencds` only
+                // when it has an entry; the next resets again alone once the daily reset passed;
+                // `gencds` whole again after a purchase with a cooldown
+                // ([`economy::general_cooldowns`]).
+                let now_ns = gear::unix_ns(self.server_time);
+                let purchased = std::mem::take(&mut player.shop_purchases_changed);
+                let general = self
+                    .reset_clock
+                    .filter(|_| first || purchased)
+                    .map(|clock| {
+                        economy::general_cooldowns(self.shops, clock, &player.shop_purchases)
+                    })
+                    .filter(|elements| !elements.is_empty())
+                    .map(|elements| {
+                        player.list_version += 1;
+                        FullList {
+                            version: Some(player.list_version),
+                            elements,
+                        }
+                    });
+                let reset_passed = player
+                    .next_daily_sent_ns
+                    .is_some_and(|sent_ns| now_ns >= sent_ns);
+                let (next_daily_ns, next_weekly_ns) = self
+                    .reset_clock
+                    .filter(|_| first || reset_passed)
+                    .map(|clock| {
+                        (
+                            clock.end_ns(ResetCycle::Daily, now_ns),
+                            clock.end_ns(ResetCycle::Weekly, now_ns),
+                        )
+                    })
+                    .unzip();
+                if next_daily_ns.is_some() {
+                    player.next_daily_sent_ns = next_daily_ns;
+                }
+                let cooldowns = (consumables.is_some()
+                    || keys.iter().any(Option::is_some)
+                    || general.is_some()
+                    || next_daily_ns.is_some())
+                .then_some(CooldownsState {
+                    keys,
+                    consumables,
+                    general,
+                    next_daily_ns,
+                    next_weekly_ns,
+                });
                 // What the account holds: whole with the first card, then whole again after each
                 // change (retail sent the whole lists 0.3 s after each store purchase).
                 let entitlements = (first || std::mem::take(&mut player.entitlements_changed))
@@ -7211,6 +7309,9 @@ impl Neighbourhood<'_> {
                         (self.now_ms, copy)
                     });
                     for member in point_members.into_iter().flatten() {
+                        put_member(&mut group.members, member);
+                    }
+                    if let Some(member) = storage_counts {
                         put_member(&mut group.members, member);
                     }
                     if let Some(member) = player.status_effects.take_member(first) {
@@ -8365,6 +8466,22 @@ mod tests {
             .iter()
             .find(|out| out.connection == *who && out.channel == REPLICATION_CHANNEL)?;
         Some(bundle_in(&message.envelopes[0]))
+    }
+
+    /// The member states of the own group of the bundle of `who` in `outgoing`; none without a
+    /// bundle.
+    pub(super) fn own_member_states(
+        outgoing: &[Outgoing],
+        who: &ConnectionRef,
+    ) -> Vec<MemberState> {
+        bundle_of(outgoing, who)
+            .map(|bundle| SlotRead::of(&bundle).expect("read").updates)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(SlotUpdate::is_local_player)
+            .flat_map(|update| update.members)
+            .map(|member| member.state)
+            .collect()
     }
 
     fn bundle_in(bytes: &[u8]) -> ReplicatedStateBundle {
@@ -14436,23 +14553,29 @@ mod tests {
             )
             .expect("storage");
         let shown = tick(&mut world, killed_at + TICK_MS).messages;
-        let storages: Vec<nw_messages::StoredItems> = own_states(&world, &shown)
-            .into_iter()
-            .filter_map(|state| match state {
-                MemberState::GlobalStorage(storage) => storage.storages,
-                _ => None,
-            })
-            .flat_map(|list| list.elements)
-            .collect();
+        let storages: Vec<([u8; nw_messages::RAW_ID_LEN], Vec<nw_messages::ItemRecord>)> =
+            own_states(&world, &shown)
+                .into_iter()
+                .filter_map(|state| match state {
+                    MemberState::GlobalStorage(storage) => storage.storages,
+                    _ => None,
+                })
+                .flat_map(|map| match map {
+                    nw_messages::keyed_list::KeyedList::Full(list) => list.elements,
+                    nw_messages::keyed_list::KeyedList::Changes(changes) => {
+                        panic!("the answer is whole: {changes:?}")
+                    }
+                })
+                .collect();
         assert_eq!(storages.len(), 1);
-        assert_eq!(storages[0].storage, bag);
+        assert_eq!(storages[0].0, bag);
         let flint_index = gear::tests::kits()
             .item(gear::tests::FLINT)
             .expect("flint")
             .item_index;
         assert_eq!(
             storages[0]
-                .items
+                .1
                 .iter()
                 .map(|item| (item.item_index, item.quantity))
                 .collect::<Vec<_>>(),
@@ -14489,7 +14612,10 @@ mod tests {
         assert!(states.iter().any(|state| matches!(
             state,
             MemberState::GlobalStorage(storage)
-                if storage.storages.as_ref().is_some_and(|list| list.elements.is_empty())
+                if matches!(
+                    &storage.storages,
+                    Some(nw_messages::keyed_list::KeyedList::Full(list)) if list.elements.is_empty()
+                )
         )));
 
         world.interact(
