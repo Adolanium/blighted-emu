@@ -3675,6 +3675,10 @@
               "proof": "tests"
             },
             {
+              "check": "The content tool reads each start object's own gatherable (its selected variant's row, else its gatherable controller) and each encounter's world map type into the dungeon scripts (2026-12-12, tests). Before, a start object's gatherable came only from its slice name, so 22 of 34 world event start objects had none. The dungeon scripts file must be built again to carry them.",
+              "proof": "tests"
+            },
+            {
               "check": "Two side quest steps have no source on this server: no object fires the encounter success event of `04A_Side02_02`, and nothing gives `04aSide04_06_Flowers` (`04A_Side04_06`): not done.",
               "proof": "none"
             },
