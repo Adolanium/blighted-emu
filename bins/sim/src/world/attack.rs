@@ -5579,7 +5579,7 @@ impl SimWorld {
             let outcome = self.apply_hit_with(target, mob, amount, 0, now_ms, Some(&style));
             self.shake(entity, mob, (style.blow(), guard), outcome.as_ref(), now_ms);
             if outcome.is_some() {
-                self.mob_hit_effects(entity, mob, style.row, amount);
+                self.player_hit_effects_taken(entity, mob, style.row, amount);
                 self.run_passives(
                     (entity, mob),
                     &[Trigger::HitTaken],
@@ -10789,6 +10789,58 @@ mod tests {
         let back = STAMINA_POINTS as f32;
         assert!((back_after(PLAYER_2) - back).abs() < 1e-3, "another player");
         assert!(back_after(1).abs() < 1e-3, "itself");
+    }
+
+    /// A damage row's own `StatusEffect` lands on a player it hits, as on a mob (retail rows:
+    /// `2H_Spear_Skewer_Stab` puts `Spear_Skewer_Bleed` on its target).
+    #[test]
+    fn a_pvp_hit_puts_its_rows_status_effect_on_the_foe() {
+        use nw_content::status_effects::{
+            EffectSourceRow, HitEffectRow, StatusEffectRules, StatusEffectSource,
+        };
+        const PLAYER_2: u64 = 2;
+        const BLEED: &str = "Status_Test_Bleed";
+        const BLEED_S: f64 = 10.0;
+        let mut world = fight();
+        join(&mut world, PLAYER_2, MOB_X + 3.0);
+        flag(&mut world, 1);
+        flag(&mut world, PLAYER_2);
+        let table = world
+            .combat
+            .data
+            .attack(LIGHT)
+            .expect("the light row")
+            .table
+            .clone();
+        Arc::make_mut(&mut world.content).status_effects =
+            StatusEffectRules::build(StatusEffectSource {
+                effects: vec![EffectSourceRow {
+                    status_id: BLEED.to_owned(),
+                    base_duration_s: Some(BLEED_S),
+                    ..EffectSourceRow::default()
+                }],
+                hit_effects: vec![HitEffectRow {
+                    table,
+                    damage_id: LIGHT.to_owned(),
+                    status_effects: BLEED.to_owned(),
+                }],
+                ..StatusEffectSource::default()
+            });
+        assert!(matches!(
+            world.attack(&connection(1), PLAYER_2, LIGHT, NOW),
+            Ok(AttackOutcome::Hit { .. })
+        ));
+        let foe = world.player_by_number(PLAYER_2).expect("foe");
+        let rules = &world.content.status_effects;
+        let bleed = rules.by_id(BLEED).expect("rule").crc;
+        assert!(
+            world
+                .world
+                .get::<Player>(foe)
+                .expect("foe")
+                .status_effects
+                .holds(bleed)
+        );
     }
 
     /// `AbilityData.OnCritTaken` (12 rows: `EquipLoad_CritDmgReduction_*` and the crit perks):
