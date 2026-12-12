@@ -2790,6 +2790,10 @@
             {
               "check": "a musket trap catches a PvP foe",
               "proof": "tests"
+            },
+            {
+              "check": "a backstab on a foe from behind crits",
+              "proof": "tests"
             }
           ]
         }
@@ -6368,6 +6372,7 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "PvP backstab crits",
     "Musket trap holds PvP foes",
     "Foes cannot revive",
     "Shield armor counts",
@@ -6717,5 +6722,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-12",
-  "lastCommit": "53920373"
+  "lastCommit": "7b3894aa"
 }
