@@ -611,35 +611,48 @@ impl SimWorld {
                 continue;
             }
             if !trap.triggered && now_ms >= trap.armed_ms {
-                let target_mob = self
+                // A mob steps on it first; else a PvP foe of the trap's player.
+                let target = self
                     .living_mobs_within(trap.at, TRAP_TRIGGER_RADIUS_M)
                     .into_iter()
-                    .next();
-                if let Some(mob) = target_mob {
+                    .next()
+                    .map(|mob| (mob, None))
+                    .or_else(|| {
+                        self.foe_places(trap.caster)
+                            .into_iter()
+                            .find(|(_, at, _)| {
+                                at.horizontal_distance(trap.at) <= TRAP_TRIGGER_RADIUS_M
+                            })
+                            .and_then(|(number, _, _)| {
+                                Some((number, Some(self.player_by_number(number)?)))
+                            })
+                    });
+                if let Some((number, foe)) = target {
                     trap.triggered = true;
                     let despawn_ms = now_ms.saturating_add(TRAP_SNAP_DESPAWN_MS);
                     trap.ends_ms = trap.ends_ms.min(despawn_ms);
-                    for (number, until_ms) in &mut self.spell_entities {
-                        if *number == trap.number {
+                    for (entity_number, until_ms) in &mut self.spell_entities {
+                        if *entity_number == trap.number {
                             *until_ms = (*until_ms).min(despawn_ms);
                         }
                     }
                     let damage_base = self.spell_damage_base(trap.caster);
                     let result = self.hit_paced(
                         &trap.attacker,
-                        mob,
+                        number,
                         &trap.damage_row,
                         None,
                         Pace::area(),
                         now_ms,
                     );
                     if matches!(result, Ok(AttackOutcome::Hit { .. })) {
-                        self.spell_effects_on_mob(
-                            mob,
-                            &trap.effects,
-                            (trap.caster_number, damage_base),
-                            false,
-                        );
+                        let source = (trap.caster_number, damage_base);
+                        match foe {
+                            Some(foe) => {
+                                self.spell_effects_on_player(foe, &trap.effects, source, false);
+                            }
+                            None => self.spell_effects_on_mob(number, &trap.effects, source, false),
+                        }
                     }
                     results.push(result);
                 }
@@ -1196,6 +1209,47 @@ mod tests {
             let (centre, opens_ms) = mob_spell_place(MOB_AT, &cast(aim), &spell, true, NOW);
             assert_eq!((centre, opens_ms), (MOB_AT, NOW));
         }
+    }
+
+    /// A bear trap holds a PvP foe of its player that steps on it, as it holds a mob.
+    #[test]
+    fn a_musket_trap_catches_a_pvp_foe() {
+        use crate::world::tests::{connection, join, world_with_spawns};
+        /// Two factions of `FactionData`.
+        const SYNDICATE: u8 = 1;
+        const MARAUDERS: u8 = 2;
+        const TRAPPER: u64 = 1;
+        const FOE: u64 = 2;
+        /// A damage row of the test combat data.
+        const SWORD_ROW: &str = "1H_Sword_Attack1";
+        let mut world = world_with_spawns(Vec::new());
+        join(&mut world, TRAPPER, 0.0);
+        join(&mut world, FOE, 3.0);
+        for (number, faction) in [(TRAPPER, SYNDICATE), (FOE, MARAUDERS)] {
+            let entity = world.player_by_number(number).expect("player");
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.pvp_flagged = true;
+            player.faction.faction = faction;
+        }
+        let foe = world.player_by_number(FOE).expect("foe");
+        let at = world
+            .world
+            .get::<super::super::Body>(foe)
+            .expect("body")
+            .motion
+            .position();
+        world.place_musket_trap(&connection(TRAPPER), at, NOW);
+        world.placed_traps[0].damage_row = SWORD_ROW.to_owned();
+        assert!(world.tick_placed_traps(NOW).is_empty(), "not armed yet");
+        let results = world.tick_placed_traps(NOW + TRAP_ARM_MS);
+        assert!(
+            matches!(
+                results.as_slice(),
+                [Ok(AttackOutcome::Hit { target: FOE, .. })]
+            ),
+            "{results:?}"
+        );
+        assert!(world.placed_traps[0].triggered);
     }
 
     #[test]

@@ -13,7 +13,8 @@
 //! the door's delay kills a downed one ([`SimWorld::apply_hit`]), and so does the end of the
 //! door's time ([`SimWorld::tick_deaths_door`]). A dead player stays dead until a revive or its
 //! respawn request (retail sent the respawn request only after the dead block; Inferred: a
-//! downed player cannot ask for it).
+//! downed player cannot ask for it). A foe ([`SimWorld::pvp_foes`]) does not revive a player
+//! (Inferred: the door waits for the downed player's own side).
 
 use bevy_ecs::entity::Entity;
 use nw_messages::{InteractionEndedMsg, InteractionRequest, ServerMessage};
@@ -42,6 +43,8 @@ pub(super) enum ReviveRefusal {
     ReviverDead,
     /// The target is out of the reach.
     TooFar,
+    /// The reviver is a foe of the target.
+    Foe,
 }
 
 impl SimWorld {
@@ -116,6 +119,9 @@ impl SimWorld {
         };
         if from.horizontal_distance(at) > REVIVE_REACH_M {
             return Err(ReviveRefusal::TooFar);
+        }
+        if self.pvp_foes(entity, target_entity) {
+            return Err(ReviveRefusal::Foe);
         }
         let mut vitals = self
             .world
@@ -278,6 +284,27 @@ mod tests {
             (false, Some(NOW + 2_430), Some(2_430)),
             "retail NH-MSQ-5.1: b 2430"
         );
+    }
+
+    #[test]
+    fn a_foe_does_not_revive_a_downed_player() {
+        /// Two factions of `FactionData`.
+        const SYNDICATE: u8 = 1;
+        const MARAUDERS: u8 = 2;
+        let mut world = door_world();
+        world.apply_hit(DEAD, REVIVER, LETHAL, 0, NOW);
+        for (number, faction) in [(REVIVER, SYNDICATE), (DEAD, MARAUDERS)] {
+            let entity = world.player_by_number(number).expect("player");
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.pvp_flagged = true;
+            player.faction.faction = faction;
+        }
+        let reviver = world.player_by_number(REVIVER).expect("reviver");
+        assert_eq!(
+            world.revive(reviver, &revive_of(DEAD)),
+            Err(ReviveRefusal::Foe)
+        );
+        assert!(vitals_of(&mut world, DEAD).downed(), "still down");
     }
 
     #[test]

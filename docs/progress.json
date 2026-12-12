@@ -2134,6 +2134,10 @@
             {
               "check": "A swap from a weapon with no off hand (a staff) straight to a sword or flail with a shield draws and blocks with the shield rows (2026-12-11, tests with keyboard and controller, standing and moving). Before, the server kept the staff's no-off-hand tag, played the plain block and took the client's block over.",
               "proof": "tests"
+            },
+            {
+              "check": "a worn shield rates with the armor",
+              "proof": "tests"
             }
           ]
         },
@@ -2560,6 +2564,10 @@
             {
               "check": "The keys move the body through a great axe Whirlwind, as on the client (2026-12-11, tests). Game VM 2026-12-11: the client moved about 3 m through the spin, the server not, and pulled the player back.",
               "proof": "tests"
+            },
+            {
+              "check": "a heal shot stops at a wall before the friend",
+              "proof": "tests"
             }
           ]
         },
@@ -2712,6 +2720,10 @@
             {
               "check": "A downed bot revived by another bot (2026-11-23).",
               "proof": "bots"
+            },
+            {
+              "check": "a foe does not revive a downed player",
+              "proof": "tests"
             }
           ]
         },
@@ -2814,6 +2826,14 @@
             {
               "check": "A bot takes and ends faction missions (2026-11-24, bots): it opens the faction board, reads the offered missions from its own state as a client does, and takes a PvE mission by its place in the list and a PvP mission by its id. A kill mission and a PvP dead drop mission each ended with a turn-in and gave territory standing, faction reputation and faction tokens; the PvP mission gave its faction 100 influence in its territory. Not checked: whether retail asks for the PvP flag in a PvP mission.",
               "proof": "bots"
+            },
+            {
+              "check": "duelists cannot hurt each other in the countdown",
+              "proof": "tests"
+            },
+            {
+              "check": "a musket trap catches a PvP foe",
+              "proof": "tests"
             }
           ]
         }
@@ -6526,6 +6546,11 @@
     "**Weapon option on a quick relog (2026-12-12):** a log in within a minute keeps the weapon option of the log out, sheathed, as retail. Tests.",
     "**Mount dash in the air (2026-12-12):** a jump or a fall during a mounted dash no longer drains stamina. Tests.",
     "**Combat fixes (2026-12-12):** spell shots open their second spell where they stop (on the ground too); Oblivion's area lasts its 6 s and its damage over time and empower open in it; a hit on an Essence Rupture mob heals its attacker; sword combo steps are no longer refused as too fast; no block while exhausted; PvP hits put their row's status effects on the foe; damage-over-time numbers show at the player who caused them; mana waits 2 s before it refills from empty. Spell areas with AttachToOwner move with their caster; passives with CastSpell cast their spell (with its second and third spells); a player with no weapon in hand fights with the Unarmed row and stance. Tests.",
+    "Musket trap holds PvP foes",
+    "Foes cannot revive",
+    "Shield armor counts",
+    "Heal shots stop at walls",
+    "Duel countdown blocks hits",
     "Group kick vote",
     "Group cancel and target pings",
     "Streamer mode blocks whispers, trades and duels",

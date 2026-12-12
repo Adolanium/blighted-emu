@@ -480,7 +480,8 @@ pub struct LevelRow {
     pub gear_score: u32,
 }
 
-/// The armor of an armor item (`ArmorItemDefinitions`): its share of a full set's rating and the
+/// The armor of an armor item (`ArmorItemDefinitions`) or of a shield (the same columns of
+/// `WeaponItemDefinitions`, as `1hShieldAT2`: 0.25 of a set, set scales 0.055): its share of a full set's rating and the
 /// scale of each kind (the set's physical and elemental scale factors).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ArmorRow {
@@ -851,7 +852,7 @@ pub struct CombatSource {
     /// `WeaponItemDefinitions`: (id, `EquipAbility`) of the rows that grant an ability while
     /// worn (a heart rune's `Ability_Rune_Detonate`).
     pub equip_abilities: Vec<(String, String)>,
-    /// `ArmorItemDefinitions` by id.
+    /// `ArmorItemDefinitions` and the `WeaponItemDefinitions` rows with an armor share, by id.
     pub armors: Vec<(String, ArmorRow)>,
     /// `SpellData`: every spell row, as a creature casts it.
     pub mob_spells: Vec<MobSpell>,
@@ -1081,6 +1082,26 @@ impl CombatSource {
                         },
                     )
                 })
+                .chain(
+                    tables
+                        .weapon_item_definitions
+                        .iter()
+                        .flat_map(|table| &table.rows)
+                        .filter_map(|row| {
+                            Some((
+                                row.weapon_id.clone(),
+                                ArmorRow {
+                                    rating_share: row.armor_rating_scale_factor?,
+                                    physical_scale: row
+                                        .physical_armor_set_scale_factor
+                                        .unwrap_or(0.0),
+                                    elemental_scale: row
+                                        .elemental_armor_set_scale_factor
+                                        .unwrap_or(0.0),
+                                },
+                            ))
+                        }),
+                )
                 .collect(),
             mob_spells: spells_by_id(tables),
             equip_abilities: tables

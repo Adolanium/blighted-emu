@@ -1408,9 +1408,16 @@ impl SimWorld {
         let met_mob = reaches_enemies
             .then(|| first_on_line(&shot, caster.from, aim, &places))
             .flatten();
-        let met_friend = friends
-            .as_deref()
-            .and_then(|friends| first_on_line(&shot, caster.from, aim, friends));
+        // A friend behind a solid of the level is not met: the shot stops at the solid, as a shot
+        // at a mob does (a heal on a locked group member through a wall heals no one).
+        let met_friend = friends.as_deref().and_then(|friends| {
+            first_on_line(&shot, caster.from, aim, friends).filter(|met| {
+                matches!(
+                    self.shot_stop(&shot, (caster.from, aim), Some(*met), friends),
+                    ShotEnd::Body { .. }
+                )
+            })
+        });
         let mut results = Vec::new();
         let entity = self.shot_entity_of(
             &caster.connection,
@@ -2892,6 +2899,68 @@ mod tests {
         world.tick_spell_areas(NOW + GROUND_MS as u64);
         assert!(!holds_ground(&mut world, 1), "the area ended");
         assert!(world.spell_areas.is_empty());
+    }
+
+    /// A level with one wall across the caster's line west of it, at `wall_x`, over a floor at
+    /// `floor_z`.
+    struct WestWall {
+        wall_x: f32,
+        floor_z: f32,
+    }
+
+    impl nw_sim_core::Ground for WestWall {
+        fn height_at(&self, _x: f32, _y: f32) -> Option<f32> {
+            Some(self.floor_z)
+        }
+
+        fn first_solid(&self, from: Position, to: Position) -> Option<(Position, Option<u64>)> {
+            let run = to.x - from.x;
+            if run.abs() <= f32::EPSILON || (from.x - self.wall_x) * (to.x - self.wall_x) > 0.0 {
+                return None;
+            }
+            let share = (self.wall_x - from.x) / run;
+            let at = Position {
+                x: self.wall_x,
+                y: from.y + (to.y - from.y) * share,
+                z: from.z + (to.z - from.z) * share,
+            };
+            Some((at, None))
+        }
+    }
+
+    /// A heal bolt on friends puts its effects on the friend on its line, and not on one behind
+    /// a wall: the bolt stops at the wall, as one at a mob does.
+    #[test]
+    fn a_heal_bolt_reaches_a_friend_in_the_open_and_not_one_behind_a_wall() {
+        const FRIEND_AHEAD_M: f32 = 8.0;
+        const WALL_AHEAD_M: f32 = 4.0;
+        let heal = SpellRow {
+            damage_row: None,
+            status_effects: vec![GROUND.to_owned()],
+            target_types: Some("Friend".to_owned()),
+            ..bolt(None)
+        };
+        for (walled, heals) in [(false, true), (true, false)] {
+            let (mut world, caster) = spell_fight(&[]);
+            with_ground_effect(&mut world);
+            join(&mut world, 2, CASTER_X - FRIEND_AHEAD_M);
+            if walled {
+                let floor_z = world
+                    .world
+                    .get::<super::super::Body>(caster)
+                    .expect("body")
+                    .motion
+                    .position()
+                    .z;
+                world.ground = Arc::new(WestWall {
+                    wall_x: CASTER_X - WALL_AHEAD_M,
+                    floor_z,
+                });
+            }
+            world.cast_ability_spell(caster, "Test", &heal, CastKind::Plain, NOW);
+            world.tick_abilities(NOW + LATER_MS);
+            assert_eq!(holds_ground(&mut world, 2), heals, "walled: {walled}");
+        }
     }
 
     #[test]

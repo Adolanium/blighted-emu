@@ -96,8 +96,17 @@ const SWIM_HEIGHT_M: f32 = 1.6;
 /// offered, and it comes back at the known point nearest its death.
 const RESPAWN_REACH_M: f32 = 2_000.0;
 
-/// The armor slots whose items rate a player's armor (`ArmorItemDefinitions`).
-const ARMOR_SLOTS: [u32; 5] = [slot::HEAD, slot::CHEST, slot::HANDS, slot::LEGS, slot::FEET];
+/// The slots whose items rate a player's armor (`ArmorItemDefinitions`, and the shield's
+/// armor columns of `WeaponItemDefinitions`): the shield in the off hand rates in the hand
+/// and on the back alike (Inferred: no column turns its armor off when it is sheathed).
+const ARMOR_SLOTS: [u32; 6] = [
+    slot::HEAD,
+    slot::CHEST,
+    slot::HANDS,
+    slot::LEGS,
+    slot::FEET,
+    slot::OFF_HAND_OPTION_1,
+];
 
 /// The armor rating of a mob of level row `level` against a hit of `category`.
 fn mob_armor(level: &LevelRow, category: DamageCategory) -> f64 {
@@ -1807,11 +1816,13 @@ impl SimWorld {
     /// the match's rule holds ([`super::arena_match`]: two teams, in a round; Inferred).
     pub(super) fn pvp_foes(&self, entity: Entity, other: Entity) -> bool {
         let number = |entity: Entity| self.world.get::<Player>(entity).map(|player| player.number);
-        if number(entity)
-            .zip(number(other))
-            .is_some_and(|(first, second)| first != second && self.duels.fighting(first, second))
+        let pair = number(entity).zip(number(other));
+        if pair.is_some_and(|(first, second)| first != second && self.duels.fighting(first, second))
         {
             return true;
+        }
+        if pair.is_some_and(|(first, second)| self.duels.counting_down(first, second)) {
+            return false;
         }
         if self.in_arena_match() {
             return number(entity)
@@ -11780,6 +11791,66 @@ mod tests {
         );
     }
 
+    /// A shield worn in the off-hand slot rates with the armor, sheathed on the back as in the
+    /// hand (`WeaponItemDefinitions` `1hShieldAT2`: 0.25 of a set, set scales 0.055).
+    #[test]
+    fn a_worn_shield_rates_with_the_armor_on_the_back() {
+        const SHIELD: &str = "1hShieldAT2";
+        const SHIELD_SHARE: f64 = 0.25;
+        const SHIELD_SCALE: f64 = 0.055;
+        let mut source = crate::combat::test_support::test_source();
+        source.levels[0].1.gear_score = MOB_GEAR_SCORE;
+        source
+            .item_stats
+            .push((SHIELD.to_owned(), SHIELD.to_owned()));
+        source.armors.push((
+            SHIELD.to_owned(),
+            nw_content::combat::ArmorRow {
+                rating_share: SHIELD_SHARE,
+                physical_scale: SHIELD_SCALE,
+                elemental_scale: SHIELD_SCALE,
+            },
+        ));
+        let mut world = fight();
+        replace_combat(
+            &mut world,
+            committed().combat_settings(
+                Arc::new(test_data_of(source)),
+                Arc::from([]),
+                crate::combat::tests::test_mob_ai(),
+            ),
+        );
+        let kits = gear::tests::kits_with(&[(SHIELD, "Weapon+EquippableOffHand+Shield")]);
+        let mut gear = Gear::starter(&kits, gear::tests::CHARACTER, Some(gear::tests::BACKSTORY))
+            .expect("kit");
+        assert!(gear.add(kits.item(SHIELD).expect("shield"), 1, ItemReason::GmGive));
+        gear.equip(
+            gear.bag_slot_of(SHIELD).expect("in the bag"),
+            slot::OFF_HAND_OPTION_1,
+            1,
+            gear::instance_id(gear::tests::CHARACTER, SHIELD),
+            gear::tests::none_disabled,
+        )
+        .expect("worn");
+        assert_eq!(gear.hands().off_hand, None, "on the back");
+        let gear_score = gear
+            .visible_items()
+            .iter()
+            .find(|item| item.slot == slot::OFF_HAND_OPTION_1)
+            .and_then(|item| item.item)
+            .expect("the shield")
+            .gear_score;
+        let entity = world.by_connection[&connection(1)];
+        world.world.get_mut::<Player>(entity).expect("player").gear = Some(gear);
+        let armor = SHIELD_SHARE * SHIELD_SCALE * armor_rating(gear_score);
+        let share = world.worn_armor_share(1, mob(), DamageCategory::Physical);
+        assert!(share > 0.0, "the shield rates");
+        assert!(
+            (share - armor_share(armor, MOB_GEAR_SCORE)).abs() < 1e-9,
+            "{share}"
+        );
+    }
+
     /// A siege area's hit on a player takes the worn armor's share against its row's category
     /// off and carries its row's damage type and the share kept in the 3601 (a T1 barrel's
     /// `FireBarrelDropper_DoT`: `Fire`, elemental, 1,200 x 1.325); a mob takes it whole.
@@ -13667,6 +13738,31 @@ mod tests {
                 DUEL_LOST_STATUS
             ]
         );
+    }
+
+    /// The duelists cannot hurt each other in the countdown even when open-world PvP would let
+    /// them (the duel module doc).
+    #[test]
+    fn flagged_duelists_cannot_hurt_each_other_in_the_countdown() {
+        const PLAYER_2: u64 = 2;
+        const COUNTDOWN_MS: u64 = 6_000;
+        let mut world = fight();
+        join(&mut world, PLAYER_2, MOB_X + 3.0);
+        flag(&mut world, 1);
+        flag(&mut world, PLAYER_2);
+        let first = world.player_by_number(1).expect("player");
+        let second = world.player_by_number(PLAYER_2).expect("player");
+        assert!(world.pvp_foes(first, second), "open-world foes");
+        assert!(world.start_duel(first, second));
+        assert!(!world.pvp_foes(first, second) && !world.pvp_foes(second, first));
+        assert_eq!(
+            world.attack(&connection(1), PLAYER_2, LIGHT, NOW),
+            Err(AttackRefusal::UnknownTarget),
+            "no hit in the countdown"
+        );
+        world.server_ms += COUNTDOWN_MS;
+        world.tick_duels();
+        assert!(world.pvp_foes(first, second), "the fight");
     }
 
     #[test]
