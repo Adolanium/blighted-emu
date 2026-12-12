@@ -8,6 +8,9 @@ use std::path::Path;
 use client_bot::brain::ACTIONS;
 use client_bot::recipe::{RECIPES_DIR, RecipeStatus, read_recipes};
 
+#[cfg(feature = "local-data")]
+mod common;
+
 #[test]
 fn every_plan_action_has_a_recipe_and_each_unknown_one_says_why() {
     let recipes = read_recipes(Path::new(RECIPES_DIR)).expect("the recipes read");
@@ -42,11 +45,7 @@ fn every_plan_action_has_a_recipe_and_each_unknown_one_says_why() {
 fn every_built_recipe_equals_its_retail_stretch() {
     use client_bot::recipe::check_against_capture;
 
-    const CAPTURES_DIR_ENV: &str = "NW_CAPTURES_DIR";
-    const DEFAULT_CAPTURES_DIR: &str =
-        concat!(env!("CARGO_MANIFEST_DIR"), "/../../local-data/captures");
-    let captures = std::env::var_os(CAPTURES_DIR_ENV)
-        .map_or_else(|| DEFAULT_CAPTURES_DIR.into(), std::path::PathBuf::from);
+    let captures = common::captures_dir();
     let recipes = read_recipes(Path::new(RECIPES_DIR)).expect("the recipes read");
     for recipe in recipes
         .iter()
@@ -57,4 +56,27 @@ fn every_built_recipe_equals_its_retail_stretch() {
     }
     client_bot::sends::PreparedSends::prepare(&recipes, &captures)
         .expect("every message of the built recipes has known fields");
+}
+
+/// The server's answers of every built recipe's retail stretch read, and a stretch answers in
+/// kind as itself.
+#[cfg(feature = "local-data")]
+#[test]
+fn the_retail_answers_of_every_built_recipe_read() {
+    use client_bot::answers::{differences, server_answers};
+
+    let recipes = read_recipes(Path::new(RECIPES_DIR)).expect("the recipes read");
+    let mut answered = 0_usize;
+    for recipe in recipes
+        .iter()
+        .filter(|recipe| recipe.status == RecipeStatus::Built)
+    {
+        let proof = &recipe.proof;
+        let messages = common::proof_messages(proof);
+        let answers = server_answers(&messages, proof.from_ms, proof.to_ms)
+            .unwrap_or_else(|error| panic!("{}: {error}", recipe.name));
+        answered += answers.len();
+        assert_eq!(differences(&answers, &answers), Vec::<String>::new());
+    }
+    assert!(answered > 0, "the retail stretches hold server answers");
 }

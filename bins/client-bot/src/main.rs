@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `client-bot`: the light client bot.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
+use client_bot::answers::{differences, server_answers};
 use client_bot::bot::{BotReport, Kit};
 use client_bot::brain::{ACTIVITIES, Target};
 use client_bot::config::{BotConfig, DEFAULT_CONFIG, PASSWORD_ENV, load_bot_config};
@@ -115,6 +116,10 @@ enum RecipesCommand {
         /// passes with either course.
         #[arg(long, value_delimiter = ',')]
         partner_course: Vec<String>,
+        /// Also hold the server's answers to each recipe against the answers of its retail
+        /// stretch, in kind (`client_bot::answers`; the retail captures of `NW_CAPTURES_DIR`).
+        #[arg(long)]
+        answers: bool,
         /// The recorded ledgers.
         #[arg(required = true)]
         ledgers: Vec<PathBuf>,
@@ -198,8 +203,9 @@ fn run(cli: Cli) -> Result<(), String> {
             dir,
             course,
             partner_course,
+            answers,
             ledgers,
-        }) => played(&dir, &course, &partner_course, &ledgers),
+        }) => played(&dir, &course, &partner_course, answers, &ledgers),
         Command::Fleet { bots } => fleet(&cli.config, bots),
         Command::Activities { dir } => {
             let recipes = read_recipes(&dir).map_err(|error| error.to_string())?;
@@ -425,14 +431,42 @@ fn connection_ids(bytes: &[u8]) -> Result<Vec<ConnectionId>, String> {
         .collect())
 }
 
+/// The server's answers to `recipe` played at `at_ms` in the messages `ours`, against the
+/// answers of its retail stretch: one line per difference in kind. The two stretches are equally
+/// long. `retail_ledgers` keeps each retail ledger read.
+fn answer_differences(
+    recipe: &Recipe,
+    at_ms: u64,
+    ours: &[nw_capture::RawMessage],
+    retail_ledgers: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<String>, String> {
+    let proof = &recipe.proof;
+    if !retail_ledgers.contains_key(&proof.ledger) {
+        let bytes = read_retail(&captures_dir().join(&proof.ledger))?;
+        retail_ledgers.insert(proof.ledger.clone(), bytes);
+    }
+    let id = proof.connection_id().map_err(|error| error.to_string())?;
+    let retail = nw_capture::connection_messages(&retail_ledgers[&proof.ledger], id)
+        .map_err(|error| error.to_string())?
+        .messages;
+    let length_ms = proof.to_ms.saturating_sub(proof.from_ms);
+    Ok(differences(
+        &server_answers(ours, at_ms, at_ms.saturating_add(length_ms))?,
+        &server_answers(&retail, proof.from_ms, proof.to_ms)?,
+    ))
+}
+
 /// The live gate of a fleet run: each connection of `ledgers` holds `course` or
-/// `partner_course` (when given) in order.
+/// `partner_course` (when given) in order, and with `answers` the server answered each recipe
+/// as retail did, in kind.
 fn played(
     dir: &Path,
     course: &[String],
     partner_course: &[String],
+    answers: bool,
     ledgers: &[PathBuf],
 ) -> Result<(), String> {
+    let mut retail_ledgers = BTreeMap::new();
     let recipes = read_recipes(dir).map_err(|error| error.to_string())?;
     let named = |names: &[String]| -> Result<Vec<&Recipe>, String> {
         names
@@ -474,30 +508,61 @@ fn played(
                 continue;
             };
             let label = format!("{} {}:{}", ledger.display(), id.context, id.number);
-            if missing(best) == 0 {
+            let messages = if answers {
+                nw_capture::connection_messages(&bytes, id)
+                    .map_err(|error| error.to_string())?
+                    .messages
+            } else {
+                Vec::new()
+            };
+            let mut passed = missing(best) == 0;
+            let mut lines = Vec::new();
+            for (recipe, played) in courses[index].iter().zip(best) {
+                match played {
+                    Played::At { time_ms } => {
+                        let differ = if answers {
+                            answer_differences(recipe, *time_ms, &messages, &mut retail_ledgers)?
+                        } else {
+                            Vec::new()
+                        };
+                        passed &= differ.is_empty();
+                        let answered = if differ.is_empty() {
+                            ""
+                        } else {
+                            ", answers differ"
+                        };
+                        lines.push(format!("\t{}\tat {time_ms}{answered}", recipe.name));
+                        lines.extend(differ.iter().map(|line| format!("\t\t{line}")));
+                    }
+                    Played::Missing {
+                        nearest_ms,
+                        mismatches,
+                    } => {
+                        lines.push(format!(
+                            "\t{}\tmissing, nearest at {nearest_ms:?}",
+                            recipe.name
+                        ));
+                        lines.extend(mismatches.iter().map(|mismatch| {
+                            format!("\t\t{:?}\t{}", mismatch.frame, mismatch.what)
+                        }));
+                    }
+                }
+            }
+            if passed {
                 println!("{label}\tpassed\tcourse {}", index + 1);
                 continue;
             }
             failed += 1;
             println!("{label}\tFAILED\tcourse {}", index + 1);
-            for (recipe, played) in courses[index].iter().zip(best) {
-                match played {
-                    Played::At { time_ms } => println!("\t{}\tat {time_ms}", recipe.name),
-                    Played::Missing {
-                        nearest_ms,
-                        mismatches,
-                    } => {
-                        println!("\t{}\tmissing, nearest at {nearest_ms:?}", recipe.name);
-                        for mismatch in mismatches {
-                            println!("\t\t{:?}\t{}", mismatch.frame, mismatch.what);
-                        }
-                    }
-                }
+            for line in lines {
+                println!("{line}");
             }
         }
     }
     if failed > 0 {
-        return Err(format!("{failed} connections did not play their course"));
+        return Err(format!(
+            "{failed} connections did not play their course or answer as retail"
+        ));
     }
     Ok(())
 }

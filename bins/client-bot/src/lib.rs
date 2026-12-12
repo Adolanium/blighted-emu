@@ -5,8 +5,10 @@
 //! against its retail stretch (plan step 3); [`body`] sends the inputs and reads the server's
 //! answers (step 4); [`brain`] picks the next recipe or target (step 5); [`fleet`] runs many
 //! bots in one process and reports their memory and CPU (step 6); [`pairs`] gives each bot its
-//! partner for a duel or a group invite.
+//! partner for a duel or a group invite; [`answers`] holds the server's answers to a recipe
+//! against retail's, in kind.
 
+pub mod answers;
 pub mod body;
 pub mod bot;
 pub mod brain;
