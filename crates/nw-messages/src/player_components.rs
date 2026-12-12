@@ -182,7 +182,7 @@ pub const PLAYER_EMPTY_COMPONENTS: [(u64, u64); 58] = [
     (49, 3152),
     (50, 4321),
     (GROUPS_STATE_COMPONENT, GROUPS_STATE_TYPE_INDEX),
-    (54, PLAYER_NAME_TAG_TYPE_INDEX),
+    (NAME_TAG_COMPONENT, PLAYER_NAME_TAG_TYPE_INDEX),
     (SOCIAL_COMPONENT, SOCIAL_TYPE_INDEX),
     (GUILDS_STATE_COMPONENT, GUILDS_STATE_TYPE_INDEX),
     (CHAT_STATE_COMPONENT, CHAT_STATE_TYPE_INDEX),
@@ -215,8 +215,31 @@ pub const PLAYER_EMPTY_COMPONENTS: [(u64, u64); 58] = [
     ),
 ];
 
-/// Type index of `MB::PlayerNameTagComponentReplicatedState` (component 54).
+/// Type index of `MB::PlayerNameTagComponentReplicatedState` (component 54): slot 0 child 0
+/// `replicatedHideLevel`, a `u32` (its meaning to the client is Unknown).
 pub const PLAYER_NAME_TAG_TYPE_INDEX: u64 = 100;
+/// The player component of the name tag state, the own one and another player's.
+pub const NAME_TAG_COMPONENT: u64 = 54;
+/// The slot byte of a name tag state: slot 0.
+const NAME_TAG_SLOT: u8 = 0x01;
+/// The child byte of a name tag state: child 0, `replicatedHideLevel`.
+const NAME_TAG_HIDE_LEVEL_CHILD: u8 = 0x01;
+/// `replicatedHideLevel` outside a gather: every retail card that holds the state (own 14 of
+/// 14, `Hivebushflint` and `cooking_mount_vittles`; other players' 33 of 36, the other 3 1
+/// mid-gather), and the change after the client's end of a gather (2473; 72 of 72 own changes
+/// to 0, 50 to 150 ms after it, `newchar-retail-2026-09-18` 1792696195973 ms).
+///
+/// Inferred: a card holds the state only once the player's name tag was set since its login
+/// (its first gather's start), as [`name_tag_member`]; before that the own card leaves it at no
+/// slot set ([`EmptyState`]) and another player's card leaves it out. Proof: most first cards
+/// of other players in `general-other-01` hold no name tag ([`REMOTE_PLAYER_CARD_CLASSES`]),
+/// the own first card of `newchar-retail-2026-09-18` holds none and its first name tag state is
+/// the first gather's 1 (1792695903841), and the cards that hold it carry 0 or, mid-gather, 1.
+pub const NAME_TAG_IDLE: u32 = 0;
+/// `replicatedHideLevel` during a gather: the change 20 to 74 ms after the gather's accept
+/// (3743 kind 14, status 1; 73 of 73 own changes to 1, `newchar-retail-2026-09-18`
+/// 1792696195640 ms).
+pub const NAME_TAG_GATHERING: u32 = 1;
 /// Type index of `MB::ChargeComponentReplicatedState` (component 48): slot 0 child 0
 /// `chrgPcnt`, the heart rune charge in whole percent.
 pub const CHARGE_TYPE_INDEX: u64 = 5257;
@@ -347,13 +370,8 @@ const FACTION_PUBLIC_FIRST_BODY: [u8; 4] = [
 /// never picked a lock-on or attack target (Inferred: its relation filter reads the faction).
 /// Classes whose first body names the character (groups, abilities, attributes, status
 /// effects, contribution) are not among them.
-const RETAIL_FIRST_BODIES: [(u64, &[u8]); 6] = [
+const RETAIL_FIRST_BODIES: [(u64, &[u8]); 5] = [
     (FACTION_TYPE_INDEX, &FACTION_FIRST_BODY),
-    // Slot 0 child 0: 1.
-    (
-        PLAYER_NAME_TAG_TYPE_INDEX,
-        &[0x01, 0x01, 0x00, 0x00, 0x00, 0x01],
-    ),
     (CHARGE_TYPE_INDEX, &[0x01, 0x01, 0x00]),
     (AUDIO_PROXY_TYPE_INDEX, &[0x01, 0x01, 0x00]),
     // Slot 0 child 0 `enabled`: 0 (every retail own card that has it, component 64).
@@ -1085,6 +1103,22 @@ fn incapacitated_member(enabled: bool) -> BundleMember {
     }
 }
 
+/// The name tag state with `replicatedHideLevel` `hide_level` ([`NAME_TAG_IDLE`],
+/// [`NAME_TAG_GATHERING`]): slot 0, child 0, the big-endian value. Retail sends the own player
+/// and the other players near the same change (29 changes on 5 other players in 3 sessions,
+/// `Hivebushflint` 24 of them).
+pub fn name_tag_member(hide_level: u32) -> BundleMember {
+    let mut body = vec![NAME_TAG_SLOT, NAME_TAG_HIDE_LEVEL_CHILD];
+    body.extend_from_slice(&hide_level.to_be_bytes());
+    BundleMember {
+        component: NAME_TAG_COMPONENT,
+        state: MemberState::Recorded {
+            class: PLAYER_NAME_TAG_TYPE_INDEX,
+            body,
+        },
+    }
+}
+
 /// The own player component of the vitals.
 pub const PLAYER_VITALS_COMPONENT: u64 = 41;
 /// The own player component of the stamina.
@@ -1776,7 +1810,9 @@ mod tests {
                 assert!(bytes.len() <= MAX_EMPTY_MEMBER_BYTES, "{member:?}");
             }
         }
-        // Retail: the faction is `064100000a0000`, the name tag `010100000001`.
+        // Retail: the faction is `064100000a0000`; the name tag has no slot set before the
+        // first gather ([`NAME_TAG_IDLE`]), as the own first card of newchar-retail-2026-09-18
+        // holds none.
         let body_of = |class: u64| {
             members
                 .iter()
@@ -1788,10 +1824,38 @@ mod tests {
                 .is_some_and(|bytes| bytes.ends_with(&[0x06, 0x41, 0x00, 0x00, 0x0a, 0x00, 0x00]))
         );
         assert!(
-            body_of(PLAYER_NAME_TAG_TYPE_INDEX)
-                .is_some_and(|bytes| bytes.ends_with(&[0x01, 0x01, 0x00, 0x00, 0x00, 0x01]))
+            body_of(PLAYER_NAME_TAG_TYPE_INDEX).is_some_and(|bytes| bytes.ends_with(&[NO_SLOT]))
         );
         reads_back(&members);
+    }
+
+    /// Retail `newchar-retail-2026-09-18`: the own name tag `01 01 00000001` 49 ms after a
+    /// gather's accept (1792696195640) and `01 01 00000000` 77 ms after the client's end of it
+    /// (1792696195973).
+    #[test]
+    fn the_name_tag_member_carries_the_retail_bodies() {
+        const RETAIL_GATHERING_BODY: [u8; 6] = [0x01, 0x01, 0x00, 0x00, 0x00, 0x01];
+        const RETAIL_IDLE_BODY: [u8; 6] = [0x01, 0x01, 0x00, 0x00, 0x00, 0x00];
+        for (hide_level, retail) in [
+            (NAME_TAG_GATHERING, RETAIL_GATHERING_BODY),
+            (NAME_TAG_IDLE, RETAIL_IDLE_BODY),
+        ] {
+            let member = name_tag_member(hide_level);
+            assert_eq!(member.component, NAME_TAG_COMPONENT);
+            assert_eq!(
+                member.state,
+                MemberState::Recorded {
+                    class: PLAYER_NAME_TAG_TYPE_INDEX,
+                    body: retail.to_vec(),
+                }
+            );
+            assert!(member.encode().expect("member").ends_with(&retail));
+        }
+        assert_eq!(
+            first_body(PLAYER_NAME_TAG_TYPE_INDEX),
+            [NO_SLOT],
+            "a card before the first gather sets no slot"
+        );
     }
 
     #[test]

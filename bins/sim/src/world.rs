@@ -1231,6 +1231,13 @@ struct Player {
     loot: loot_bag::PlayerLoot,
     /// Its last open-world gather that ended: its client's cancel of it comes after the end.
     ended_gather: Option<InteractionRequest>,
+    /// The interaction of its gather whose start set its name tag to
+    /// [`nw_messages::player_components::NAME_TAG_GATHERING`]; the client's end of that
+    /// interaction (2473) sets it back ([`gathering`]).
+    name_tag_gather: Option<u64>,
+    /// Its name tag was set since its login: from then on its cards carry the name tag
+    /// ([`Player::name_tag`]).
+    name_tag_set: bool,
     /// The tutorial's static level entities it sees.
     statics: StaticViews,
     /// The tutorial's asset entities it sees.
@@ -5608,6 +5615,7 @@ impl SimWorld {
             target: vitals.lock_target(),
             looking_through_loadout: player.looking_through_loadout,
             mount: player.mount.remote(),
+            name_tag: player.name_tag(),
             social: player.shown_social(),
             faction: player.public_faction(),
             remote_effects: player.status_effects.remote_entries(status_effects),
@@ -6284,6 +6292,8 @@ impl SimWorld {
                     encounter_object_versions: HashMap::new(),
                     bag_versions: HashMap::new(),
                     ended_gather: None,
+                    name_tag_gather: None,
+                    name_tag_set: false,
                     statics: StaticViews::default(),
                     assets: AssetViews::default(),
                     solids: None,
@@ -7232,7 +7242,8 @@ impl Neighbourhood<'_> {
                         put_member(&mut group.members, member);
                     }
                     // The card carries the faction, as retail's (a change sent before the
-                    // client took the player as its own was lost: live 2026-11-15).
+                    // client took the player as its own was lost: live 2026-11-15), and the
+                    // name tag once it was set ([`Player::name_tag`]).
                     if first {
                         put_member(
                             &mut group.members,
@@ -7240,6 +7251,12 @@ impl Neighbourhood<'_> {
                                 .own_faction_card(self.now_ms, self.server_time)
                                 .member()?,
                         );
+                        if let Some(hide_level) = player.name_tag() {
+                            put_member(
+                                &mut group.members,
+                                nw_messages::player_components::name_tag_member(hide_level),
+                            );
+                        }
                     }
                     if achievements.is_some() {
                         player.mount.achievements_changed();
@@ -8772,7 +8789,64 @@ mod tests {
                 + PLAYERS * SLOT_2_SPAWN_MEMBERS,
             "3 bundles of 3 groups: the own player's card, its empty player components and its \
              position, each other player's card, the states retail shows of it and its \
-             position, and the slot-2 entity of each player"
+             position (no name tag before a gather), and the slot-2 entity of each player"
+        );
+    }
+
+    /// The name tag states of the first cards that player 1 gets of itself and of player 2,
+    /// when both players' name tags were set since their login (`gathered`) or not.
+    fn first_card_name_tags(gathered: bool) -> (Vec<MemberState>, Vec<MemberState>) {
+        use nw_messages::player_components::PLAYER_NAME_TAG_TYPE_INDEX;
+        const VIEWER: u64 = 1;
+        const OTHER: u64 = 2;
+        const APART_M: f32 = 2.0;
+        let mut world = world_with_spawns(Vec::new());
+        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        join(&mut world, VIEWER, CELL_M / 2.0);
+        join(&mut world, OTHER, CELL_M / 2.0 + APART_M);
+        for number in [VIEWER, OTHER] {
+            let entity = world.player_by_number(number).expect("player");
+            world
+                .world
+                .get_mut::<Player>(entity)
+                .expect("player")
+                .name_tag_set = gathered;
+        }
+        let messages = tick(&mut world, NOW + OWN_CARD_DELAY_MS).messages;
+        let name_tags = |entity| -> Vec<MemberState> {
+            states_of(&world, &messages, &connection(VIEWER), entity)
+                .into_iter()
+                .filter(|state| state.type_index() == PLAYER_NAME_TAG_TYPE_INDEX)
+                .collect()
+        };
+        (name_tags(VIEWER), name_tags(OTHER))
+    }
+
+    /// Inferred ([`nw_messages::player_components::NAME_TAG_IDLE`]): a card holds the name tag
+    /// only once the player's name tag was set since its login, then at 0 outside a gather.
+    /// Before, the own card sets no slot of it and another player's card leaves it out.
+    #[test]
+    fn a_card_carries_the_name_tag_at_0_only_after_the_first_gather() {
+        use nw_messages::player_components::{
+            NAME_TAG_IDLE, PLAYER_NAME_TAG_TYPE_INDEX, name_tag_member,
+        };
+        let (own, other) = first_card_name_tags(false);
+        assert_eq!(
+            own,
+            [MemberState::Empty(nw_messages::EmptyState {
+                class: PLAYER_NAME_TAG_TYPE_INDEX
+            })],
+            "the own card before a gather: no slot set"
+        );
+        assert!(
+            other.is_empty(),
+            "another player's card before a gather: none"
+        );
+        let idle = name_tag_member(NAME_TAG_IDLE).state;
+        assert_eq!(
+            first_card_name_tags(true),
+            (vec![idle.clone()], vec![idle]),
+            "both cards after a gather: 0"
         );
     }
 
@@ -8832,7 +8906,7 @@ mod tests {
         assert_eq!(
             cards[0], retail,
             "the states retail shows of another player, never its coins, bags or progression \
-             points"
+             points, and no name tag before its first gather"
         );
         /// The ALC slot byte of slot 0 alone.
         const ALC_SLOT_0: u8 = 0x01;

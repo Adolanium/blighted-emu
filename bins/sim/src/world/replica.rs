@@ -29,6 +29,7 @@ use nw_messages::appearance::{
 };
 use nw_messages::faction_state::{FactionStateChange, PublicFaction};
 use nw_messages::mount::riding_active_map;
+use nw_messages::player_components::name_tag_member;
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
     AlcPosture, AlcStamp, AlcState, BundleGroup, BundleMember, CardPlace, DamageReceiverState,
@@ -130,6 +131,12 @@ pub(super) struct ReplicaSource {
     /// The mount it rides as others see it (mount state slots 2 and 3; Observed: other players'
     /// cards carried the ridden mount, or 0 and the flags 0x04 for a player on foot).
     pub(super) mount: GhostMount,
+    /// Its name tag's `replicatedHideLevel` ([`super::Player::name_tag`]); `None` before its
+    /// first gather since its login, when its card holds no name tag (Inferred,
+    /// [`nw_messages::player_components::NAME_TAG_IDLE`]). Retail sent other players the same
+    /// changes as the gatherer (29 changes on 5 other players in 3 sessions, `Hivebushflint` 24
+    /// of them).
+    pub(super) name_tag: Option<u32>,
     /// The title and the pronoun type it shows (its social state for others).
     pub(super) social: ShownSocial,
     /// Its faction and PvP flags (the public slot of its faction state).
@@ -175,6 +182,7 @@ impl ReplicaSource {
             attached: self.hands.attached,
             off_hand: self.hands.off_hand,
             looking_through_loadout: self.looking_through_loadout,
+            name_tag: self.name_tag,
             title: self.social.title,
             pronoun: self.social.pronoun,
             chatting: self.social.chatting,
@@ -287,6 +295,7 @@ impl ReplicaSource {
             target: ghost.target,
             looking_through_loadout: ghost.looking_through_loadout,
             mount: ghost.mount,
+            name_tag: ghost.name_tag,
             social: ShownSocial {
                 title: ghost.title,
                 pronoun: ghost.pronoun,
@@ -373,6 +382,7 @@ pub(super) struct ReplicaMemory {
     hands: Hands,
     looking_through_loadout: bool,
     mount: GhostMount,
+    name_tag: Option<u32>,
     social: ShownSocial,
     faction: PublicFaction,
     /// Its look, and the change flag of the look the viewers have (Inferred: the viewers get
@@ -427,6 +437,8 @@ pub(super) struct Replica {
     loadout_change: Option<bool>,
     /// The change of its mount state as others see it.
     mount_change: Option<BundleMember>,
+    /// The change of its name tag ([`name_tag_member`]).
+    name_tag_change: Option<BundleMember>,
     /// The change of the title, the pronoun type or the chatting state it shows: only what
     /// changed.
     social_change: Option<MemberState>,
@@ -583,6 +595,10 @@ impl Replica {
             .filter(|seen| seen.looking_through_loadout != source.looking_through_loadout)
             .map(|_| source.looking_through_loadout);
         let mount_change = seen.and_then(|seen| remote_member(Some(seen.mount), source.mount));
+        let name_tag_change = seen
+            .filter(|seen| seen.name_tag != source.name_tag)
+            .and(source.name_tag)
+            .map(name_tag_member);
         let social_change = seen.and_then(|seen| source.social.change_from(seen.social));
         let look_flag = seen.map_or(LOOK_UNCHANGED, |seen| seen.look_flag);
         let look_change = seen
@@ -624,6 +640,7 @@ impl Replica {
             hands: source.hands,
             looking_through_loadout: source.looking_through_loadout,
             mount: source.mount,
+            name_tag: source.name_tag,
             social: source.social,
             faction: source.faction,
             look: source.look,
@@ -660,6 +677,7 @@ impl Replica {
             paperdoll_change,
             loadout_change,
             mount_change,
+            name_tag_change,
             social_change,
             look_change,
             faction_change,
@@ -691,6 +709,7 @@ impl Replica {
             || self.paperdoll_change.is_some()
             || self.loadout_change.is_some()
             || self.mount_change.is_some()
+            || self.name_tag_change.is_some()
             || self.social_change.is_some()
             || self.look_change.is_some()
             || self.faction_change.is_some()
@@ -805,6 +824,9 @@ impl Replica {
             if let Some(mount) = remote_member(None, source.mount) {
                 put_member(&mut group.members, mount);
             }
+            if let Some(hide_level) = source.name_tag {
+                put_member(&mut group.members, name_tag_member(hide_level));
+            }
             if let Some(alc) = group.members.last_mut() {
                 let place = CardPlace {
                     anchor: self.anchor,
@@ -867,6 +889,7 @@ impl Replica {
             put_looking_through_loadout(&mut members, looking);
         }
         members.extend(self.mount_change.clone());
+        members.extend(self.name_tag_change.clone());
         if let Some(social) = self.social_change.clone() {
             members.push(BundleMember {
                 component: SOCIAL_COMPONENT,
@@ -1106,6 +1129,8 @@ impl RemotePlan {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use nw_messages::player_components::{NAME_TAG_COMPONENT, NAME_TAG_GATHERING, NAME_TAG_IDLE};
+
     use super::*;
 
     const SPAWNED_MS: u64 = 1_000_000;
@@ -1170,6 +1195,7 @@ pub(super) mod tests {
             target: None,
             looking_through_loadout: false,
             mount: GhostMount::default(),
+            name_tag: None,
             social: ShownSocial::default(),
             faction: PublicFaction::default(),
             remote_effects: Vec::new(),
@@ -1717,6 +1743,70 @@ pub(super) mod tests {
                         nw_messages::PlayerComponentState::looking_through_loadout(true),
                     )
         }));
+    }
+
+    /// Retail (29 changes on 5 other players in 3 sessions, `Hivebushflint` 24 of them): other
+    /// players near a gatherer get its name tag changes 1 and 0 as the gatherer does. Its card
+    /// holds no name tag before its first gather, then 0, or 1 mid-gather (Inferred,
+    /// [`NAME_TAG_IDLE`]).
+    #[test]
+    fn others_see_the_name_tag_change_of_a_gatherer() {
+        const INTEREST: u16 = 9;
+        const ENTITY: u64 = 1;
+        const TICK_MS: u64 = 33;
+        let name_tag = |replica: &Replica, carded: bool| {
+            replica
+                .group(
+                    INTEREST,
+                    ENTITY,
+                    AT,
+                    carded,
+                    HOME_WORLD,
+                    &mut ViewerSight::default(),
+                )
+                .expect("group")
+                .expect("state")
+                .members
+                .into_iter()
+                .find(|member| member.component == NAME_TAG_COMPONENT)
+        };
+        let with_name_tag = |hide_level| ReplicaSource {
+            name_tag: Some(hide_level),
+            ..source()
+        };
+        let (first, seen) = Replica::new(source(), AT, None, SPAWNED_MS);
+        assert_eq!(name_tag(&first, true), None, "no name tag before a gather");
+        let gathering = with_name_tag(NAME_TAG_GATHERING);
+        let (start, seen) = Replica::new(gathering.clone(), AT, Some(&seen), SPAWNED_MS + TICK_MS);
+        assert!(start.changed(), "every viewer sees the start now");
+        assert_eq!(
+            name_tag(&start, false),
+            Some(name_tag_member(NAME_TAG_GATHERING))
+        );
+        let (same, seen) =
+            Replica::new(gathering.clone(), AT, Some(&seen), SPAWNED_MS + 2 * TICK_MS);
+        assert_eq!(name_tag(&same, false), None, "nothing new");
+        let gathered = with_name_tag(NAME_TAG_IDLE);
+        let (end, _) = Replica::new(gathered.clone(), AT, Some(&seen), SPAWNED_MS + 3 * TICK_MS);
+        assert!(end.changed());
+        assert_eq!(name_tag(&end, false), Some(name_tag_member(NAME_TAG_IDLE)));
+        let (after_gather, _) = Replica::new(gathered, AT, None, SPAWNED_MS);
+        assert_eq!(
+            name_tag(&after_gather, true),
+            Some(name_tag_member(NAME_TAG_IDLE)),
+            "a card after a gather carries 0"
+        );
+        let (mid_gather, _) = Replica::new(gathering.clone(), AT, None, SPAWNED_MS);
+        assert_eq!(
+            name_tag(&mid_gather, true),
+            Some(name_tag_member(NAME_TAG_GATHERING)),
+            "a card mid-gather carries 1"
+        );
+        assert_eq!(
+            ReplicaSource::of_ghost(&gathering.ghost()).name_tag,
+            Some(NAME_TAG_GATHERING),
+            "a sim next door sees it too"
+        );
     }
 
     #[test]

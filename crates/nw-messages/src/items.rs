@@ -32,6 +32,16 @@ pub const SYNC_MOVED: u8 = 6;
 pub const SYNC_REMOVED: u8 = 5;
 /// Sync reason of an owned item at login (type 5437).
 pub const SYNC_OWNED: u8 = 17;
+/// Sync reason of a bag stack that a resource node's gather made or added to (retail
+/// `gathering_attempt_while_node_is_busy` 1781818123037 ms, `gathering_S-M-L_orichalcum_nodes`
+/// 1781486081725 and 1781486101924 ms: 113 entries in 9 of 9 sessions, and 93 of 93 stacks a
+/// gather added to). A loot container's gather gives [`SYNC_MOVED`] (5 of 5).
+pub const SYNC_GATHERED: u8 = 1;
+/// Sync reason of the empty record that goes before an item in a new bag slot past the end of
+/// the list ([`ItemRecord::NEW_SLOT`]).
+pub const SYNC_NEW_SLOT: u8 = 17;
+/// The quantity of [`ItemRecord::NEW_SLOT`].
+const NEW_SLOT_QUANTITY: u32 = 1;
 /// Sync reason of a bag stack that a craft used (retail `12-2_skinningknife`, 1790514751716 ms:
 /// the flint and the wood of the skinning knife; `12-3_boarfeast`: the meat of the rations).
 pub const SYNC_CRAFT_USED: u8 = 2;
@@ -142,6 +152,16 @@ impl ItemRecord {
         flags: 0,
         transmog: 0,
         transmog_dye: [0; DYE_BYTES],
+    };
+
+    /// The empty record retail sends for a new bag slot past the end of the list, before the
+    /// item of that slot: quantity 1, [`SYNC_NEW_SLOT`], in no container, no item (packed
+    /// `00013a1688b00000`; 49 of 49 such records in 9 retail sessions,
+    /// `gathering_attempt_while_node_is_busy` 1781818123037 ms the first).
+    pub const NEW_SLOT: Self = Self {
+        quantity: NEW_SLOT_QUANTITY,
+        sync_reason: SYNC_NEW_SLOT,
+        ..Self::EMPTY_SLOT
     };
 
     /// Reads one item.
