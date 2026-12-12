@@ -619,6 +619,13 @@ impl PlayerAbilities {
         write_atomic(path, &serde_json::to_vec_pretty(self)?).map_err(io)
     }
 
+    /// The number of input action `name`; `None` when the client has no such input.
+    #[must_use]
+    pub fn input_number(&self, name: &str) -> Option<u32> {
+        let at = self.inputs.iter().position(|input| input == name)?;
+        u32::try_from(at).ok()
+    }
+
     /// The input action names whose numbers `on` holds.
     pub fn inputs_on(&self, on: impl Fn(u32) -> bool) -> Vec<String> {
         self.inputs
@@ -994,6 +1001,8 @@ mod tests {
             inputs: vec!["ability1".to_owned(), "attack_shoot".to_owned()],
         };
         assert_eq!(table.inputs_on(|number| number == 1), ["attack_shoot"]);
+        assert_eq!(table.input_number("attack_shoot"), Some(1));
+        assert_eq!(table.input_number("no_such_input"), None);
         let text = serde_json::to_string(&table).expect("json");
         assert_eq!(
             serde_json::from_str::<PlayerAbilities>(&text).expect("back"),

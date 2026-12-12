@@ -2046,6 +2046,14 @@ impl CageRunner {
     /// ([`CageRunner::motion_entry`]). Observed (`playeractions_dodge.actionlist`): the roll's
     /// translation entries hold on the `Dodge_Roll*_Translation` markers (0 to 567 ms), so the
     /// roll goes its root times the multiplier to 567 ms and its root alone after.
+    ///
+    /// An entry that reads the clip of another layer than the full-body one (`UseLayer`) gives
+    /// the body no step and leaves it to the keys. Observed: the one such entry of the player
+    /// grid is the running inventory's (`Inventory_UpperBody`, `UseLayer="4"`, multiplier 0
+    /// while not idle; content table 25810808), and with the inventory open the client kept its
+    /// forward key and ran (local live 2026-12-10 15:26:29 UTC, client trace counters 15057 to
+    /// 15117). Ours stood the body for that entry, and the client was pulled back after the
+    /// close (live 2026-12-12 19:44:23 UTC mounted, 19:44:43 UTC on foot).
     fn driven_step_of(
         &self,
         state: &RunnerState,
@@ -2056,6 +2064,9 @@ impl CageRunner {
             BodyMotion::Driven(row) => Some(*row),
             _ => None,
         })?;
+        if row.layer != i32::from(BODY_LAYER) {
+            return None;
+        }
         let keys = self
             .motion_entry(state, frame, index, |entry| {
                 matches!(entry, BodyMotion::Keys(_)).then_some(())
