@@ -2947,6 +2947,8 @@ impl SimWorld {
             self.tutorials
                 .get(&number)
                 .map_or(TUTORIAL_START, Tutorial::respawn_at)
+        } else if let Some(at) = self.dungeon_respawn(entity) {
+            at
         } else {
             // A point no capture shows is a capital of the level: an inn or a respawn camp the
             // player bound (travel study: retail's 1938 named the bound ids).
@@ -4778,7 +4780,7 @@ impl SimWorld {
 
     /// Where `attacker` (a mob, a player of this sim, a ghost or a start object that hits) is;
     /// `None` when it is not known here.
-    fn attacker_at(&mut self, attacker: u64) -> Option<Position> {
+    pub(super) fn attacker_at(&mut self, attacker: u64) -> Option<Position> {
         match self.mobs.get(attacker) {
             Some(mob) => Some(mob.position),
             None => self

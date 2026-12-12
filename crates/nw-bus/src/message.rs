@@ -992,7 +992,8 @@ pub struct PlayerTravel {
     pub homes: Vec<OwnedHome>,
     /// Its played time before this session, ms (the player time state, type 3290).
     pub played_ms: u64,
-    /// When it last recalled to its inn (3713 to its inn), Unix ms; 0 for never.
+    /// When it last recalled to its inn (3713 to its inn), or before any inn to its start beach's
+    /// watchtower, Unix ms; 0 for never.
     pub inn_recalled_ms: u64,
     /// The camp it placed (2236).
     pub placed_camp: Option<PlacedCamp>,
@@ -1556,6 +1557,25 @@ pub struct Hit {
     /// thousandths ([`Hit::block_stamina_milli`]'s unit); 0 for a hit on a mob.
     #[serde(default)]
     pub breakout_milli: u32,
+}
+
+/// A kill of a mob that credits a player of another sim (the mob's sim gives each credited
+/// player of its own its rewards; this goes to the sim of each other one): the player's sim
+/// gives it the quest kill, the experience and the game event of the kill.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KillCredit {
+    /// The credited player's entity number.
+    pub player: u64,
+    /// The mob's vitals type.
+    pub vitals: u32,
+    /// The mob's level.
+    pub level: u32,
+    /// The mob's spawn category, if it has one.
+    pub spawn_category: Option<u32>,
+    /// How many players the kill credits, on every sim (the credit modifier's count).
+    pub credited: u32,
+    /// The player made the killing hit.
+    pub killer: bool,
 }
 
 /// Thousandths per unit of [`Hit::block_stamina_milli`].
@@ -2466,6 +2486,18 @@ mod tests {
         round_trip(Ghost {
             position: POINT,
             ..player
+        });
+    }
+
+    #[test]
+    fn kill_credits_round_trip() {
+        round_trip(KillCredit {
+            player: CONNECTION,
+            vitals: 0x1234_5678,
+            level: 12,
+            spawn_category: Some(7),
+            credited: 2,
+            killer: true,
         });
     }
 
