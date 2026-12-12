@@ -18,6 +18,7 @@ use client_bot::fleet::{
 use client_bot::recipe::{
     RECIPES_DIR, Recipe, RecipeStatus, check_against_capture, draft, read_recipes, retail_stretch,
 };
+use client_bot::sends::PreparedSends;
 use nw_capture::{ConnectionId, connections, is_retail_capture_path};
 use nw_dtls::DtlsClientConfig;
 use nw_rep_client::creation::bot_creation_params;
@@ -132,42 +133,32 @@ fn run(cli: Cli) -> Result<(), String> {
             let bytes = read_retail(&captures_dir().join(&ledger))?;
             let (reads, sends) = retail_stretch(&bytes, connection, from_ms, to_ms)?;
             let names = inputs.as_deref().map(read_input_names).transpose()?;
-            let not_given: Vec<String> = reads
-                .iter()
-                .enumerate()
-                .filter(|(_, read)| !read.missing.is_empty())
-                .map(|(index, read)| format!("frame {index} {:?}", read.missing))
-                .collect();
-            let recorded: BTreeSet<u32> = reads
-                .iter()
-                .flat_map(|read| read.extra.iter().copied())
-                .collect();
-            let note = recorded
-                .iter()
-                .map(|&input| {
-                    let name = names
-                        .as_ref()
-                        .and_then(|names| names.get(input as usize))
-                        .map_or("unnamed", String::as_str);
-                    format!("{input} {name}")
-                })
-                .collect::<Vec<_>>();
-            let (status, unknown) = if not_given.is_empty() {
-                (RecipeStatus::Built, None)
-            } else {
-                (
-                    RecipeStatus::Unknown,
-                    Some(format!(
-                        "the key sets give inputs that retail did not write: {}",
-                        not_given.join("; ")
-                    )),
-                )
+            let named = |inputs: BTreeSet<u32>| {
+                inputs
+                    .iter()
+                    .map(|&input| {
+                        let name = names
+                            .as_ref()
+                            .and_then(|names| names.get(input as usize))
+                            .map_or("unnamed", String::as_str);
+                        format!("{input} {name}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
             };
+            let recorded = named(reads.iter().flat_map(|read| read.extra.clone()).collect());
+            let left_out = named(reads.iter().flat_map(|read| read.missing.clone()).collect());
+            let note = [("recorded inputs", recorded), ("left-out inputs", left_out)]
+                .into_iter()
+                .filter(|(_, inputs)| !inputs.is_empty())
+                .map(|(what, inputs)| format!("{what}: {inputs}"))
+                .collect::<Vec<_>>()
+                .join("; ");
             let recipe = Recipe {
                 name,
                 action,
-                status,
-                unknown,
+                status: RecipeStatus::Built,
+                unknown: None,
                 pad: reads
                     .first()
                     .is_some_and(|read| read.controls.device == nw_messages::InputDevice::Pad),
@@ -177,11 +168,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     from_ms,
                     to_ms,
                     functions: Vec::new(),
-                    note: if note.is_empty() {
-                        String::new()
-                    } else {
-                        format!("recorded inputs: {}", note.join(", "))
-                    },
+                    note,
                 },
                 steps: draft(&reads, &sends),
             };
@@ -390,6 +377,8 @@ fn check(dir: &Path) -> Result<(), String> {
     if failed > 0 {
         return Err(format!("{failed} recipes failed their gate"));
     }
+    PreparedSends::prepare(&recipes, &captures_dir())?;
+    println!("every message of the built recipes has known fields");
     Ok(())
 }
 

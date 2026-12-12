@@ -3,14 +3,19 @@
 //! messages): each is the retail message of the recipe's proof, sent with the bot's own entity
 //! and target (R1 of `nw_rep_client::rewrite`) and nothing else changed. A message is sent only
 //! when every field of it is known: its type is one the rewrite sends as recorded
-//! (`rewrite::RECORDED_TYPES`), or `nw-messages` reads its body and writes the same bytes back
-//! ([`FieldsKnown::Decoded`]). A send of another type keeps its recipe unknown.
+//! (`rewrite::RECORDED_TYPES`), or a reader of `nw-messages` (the facet and option calls, the
+//! travel, war sign-up, mount and matchmaking calls, the respawn request) reads its body and
+//! writes the same bytes back ([`FieldsKnown::Decoded`]). A send of another type keeps its recipe unknown.
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use nw_capture::{ConnectionId, connection_messages};
-use nw_messages::{ClientFacetMsg, ClientOptionMsg};
+use nw_messages::game_mode::GameModeClientMsg;
+use nw_messages::mount::MountClientMsg;
+use nw_messages::travel::TravelClientMsg;
+use nw_messages::war_signup::WarSignupClientMsg;
+use nw_messages::{BodyCodec, ClientFacetMsg, ClientOptionMsg, RequestRespawnMsg};
 use nw_rep_client::rep::{RepClient, RepError};
 use nw_rep_client::rewrite::{Identity, MessageClass, class_of, own_entity, rewrite_own_entity};
 use thiserror::Error;
@@ -78,15 +83,40 @@ pub fn fields_known(send: &ClientSend) -> Option<FieldsKnown> {
     if class_of(send.type_index) == Some(MessageClass::Recorded) {
         return Some(FieldsKnown::Recorded);
     }
-    let facet = ClientFacetMsg::decode(send.type_index, &send.body)
-        .and_then(Result::ok)
-        .and_then(|message| message.encode().ok());
-    let option = || {
-        ClientOptionMsg::decode(send.type_index, &send.body)
-            .and_then(Result::ok)
-            .map(|message| message.encode())
-    };
-    (facet.or_else(option)? == send.body).then_some(FieldsKnown::Decoded)
+    let (type_index, body) = (send.type_index, send.body.as_slice());
+    let readers: [&dyn Fn() -> Option<Vec<u8>>; 7] = [
+        &|| {
+            ClientFacetMsg::decode(type_index, body)?
+                .ok()?
+                .encode()
+                .ok()
+        },
+        &|| Some(ClientOptionMsg::decode(type_index, body)?.ok()?.encode()),
+        &|| Some(TravelClientMsg::decode(type_index, body)?.ok()?.encode()),
+        &|| {
+            WarSignupClientMsg::decode(type_index, body)?
+                .ok()?
+                .encode()
+                .ok()
+        },
+        &|| Some(MountClientMsg::decode(type_index, body)?.ok()?.encode()),
+        &|| {
+            GameModeClientMsg::decode(type_index, body)?
+                .ok()?
+                .encode()
+                .ok()
+        },
+        &|| {
+            (type_index == RequestRespawnMsg::TYPE_INDEX)
+                .then(|| RequestRespawnMsg::decode(body).ok()?.encode().ok())
+                .flatten()
+        },
+    ];
+    readers
+        .iter()
+        .find_map(|read| read())
+        .is_some_and(|written| written == body)
+        .then_some(FieldsKnown::Decoded)
 }
 
 /// The key of a recipe send: the ledger, the record and the type.
@@ -207,6 +237,24 @@ mod tests {
         );
         assert_eq!(
             fields_known(&send_of(u64::from(u32::MAX), vec![1, 2, 3])),
+            None
+        );
+    }
+
+    #[test]
+    fn a_respawn_request_that_writes_back_is_known_and_a_cut_one_is_not() {
+        let request = RequestRespawnMsg {
+            payload: b"[7]0".to_vec(),
+            ..RequestRespawnMsg::default()
+        };
+        let body = request.encode().expect("encodes");
+        let cut = body[..body.len() - 1].to_vec();
+        assert_eq!(
+            fields_known(&send_of(RequestRespawnMsg::TYPE_INDEX, body)),
+            Some(FieldsKnown::Decoded)
+        );
+        assert_eq!(
+            fields_known(&send_of(RequestRespawnMsg::TYPE_INDEX, cut)),
             None
         );
     }
