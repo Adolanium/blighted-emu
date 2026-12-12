@@ -101,9 +101,23 @@ const CROUCH_CAPSULE_HALF_LINE_M: f32 = 0.17;
 const PRONE_CAPSULE_HALF_LINE_M: f32 = 0.01;
 /// Half the middle line of the mounted capsule, m (`m_mountCapsuleHalfHeight` 1.0).
 const MOUNT_CAPSULE_HALF_LINE_M: f32 = 1.0;
-/// The upright lines at the capsule's radius on which [`capsule_fits`] looks for a solid.
-/// Inferred: an own choice, one each 45° around the middle line.
-const CAPSULE_RING_LINES: u8 = 8;
+/// The directions around the middle line in which [`capsule_fits`] looks for a solid: an
+/// upright line at the capsule's radius and the lines of the round bottom each. Inferred: an own
+/// choice, one each 11.25°, under 3 mm off the round side (with 8 lines, 0.03 m: live
+/// 2026-12-12, a stop 0.06 m past the client's at a steep face).
+const CAPSULE_RING_LINES: u8 = 32;
+/// The lines of the capsule's round bottom in each direction of [`CAPSULE_RING_LINES`] after the
+/// level one, each one more share of the steepest drop: a face too steep to stand on (steeper
+/// than [`MAX_WALKABLE_SLOPE_DEG`]) meets the round bottom at most `90° - 70°` under its middle's
+/// level. Inferred: an own choice, under 1 mm off the round bottom.
+const CAPSULE_BOTTOM_DROPS: u8 = 3;
+/// How far past a face the round bottom met [`capsule_hit`] looks for a floor on the solid, m: a
+/// step's face has its top over the hit, a steep slope none. Inferred: an own choice, a crack.
+const CAPSULE_FACE_INSIDE_M: f32 = 0.01;
+/// How far short of the capsule's radius the lines of its round bottom end, m: a body the walls
+/// stopped at the radius fits. From the retail places on structures: the nearest stood 0.408 m
+/// from a solid, 0.002 m inside the radius.
+const CAPSULE_BOTTOM_SKIN_M: f32 = 0.002;
 /// How far out from the capsule's middle [`slide_off_capsule_hit`] looks for the face of the
 /// solid an edge line met, m: the capsule's width. Inferred: a line that ends just at the radius
 /// misses a sloped face whose lowest point on the edge line is the line's end (live 2026-12-12:
@@ -2071,13 +2085,18 @@ pub fn stop_at_walls(ground: &(impl Ground + ?Sized), from: Position, to: Positi
 /// `feet` (`IfCanResizeCharacterController`; the client reads the controller's bit of the
 /// shape, `FUN_14415c800`). The capsule stands on the feet with [`PLAYER_RADIUS_M`] and no solid
 /// of `ground` crosses it more than the plain step [`STEP_UP_M`] over the floor under it (a
-/// lower solid is one the body steps onto): on its middle line from there to its top, and on 8
-/// upright lines at its radius from its round bottom's widest part (or the plain step over the
-/// floor there, where that is higher) to its middle line's top. Inferred: the overlap test of
-/// the client's character controller is Unknown; the lines find a roof, a beam or a ledge in
-/// the capsule. A wall beside the body is not in it (the walls keep the body out of them), and
-/// a solid whose top is a floor within the floor search at a ring line (a crate the body stands
-/// against: the floor search stops a walk into it short of its face) is not tested there.
+/// lower solid is one the body steps onto): on its middle line from there to its top, and on
+/// [`CAPSULE_RING_LINES`] upright lines at its radius from its round bottom's widest part (or
+/// the plain step over the floor there, where that is higher) to its middle line's top. A face
+/// too steep to stand on also may not cross its round bottom under the plain step, on lines out
+/// from the bottom's middle ([`CAPSULE_BOTTOM_DROPS`]), unless it is a step's face, with a floor
+/// on the solid over the hit (live 2026-12-12: the client stopped at a 71° face where its round
+/// bottom met it 0.28 m over the feet, 0.04 m before an upright line at the radius did).
+/// Inferred: the overlap test of the client's character controller is Unknown; the lines find a
+/// roof, a beam or a ledge in the capsule. A wall beside the body is not in it (the walls keep
+/// the body out of them), and a solid whose top is a floor within the floor search at a ring
+/// line (a crate the body stands against: the floor search stops a walk into it short of its
+/// face) is not tested there.
 pub fn capsule_fits(ground: &(impl Ground + ?Sized), feet: Position, shape: CapsuleShape) -> bool {
     capsule_hit(ground, feet, shape).is_none()
 }
@@ -2097,7 +2116,7 @@ fn capsule_hit(
             .flatten()
             .map(|(at, _)| at.z)
     };
-    let ring = (0..CAPSULE_RING_LINES).filter_map(|line| {
+    let ring = (0..CAPSULE_RING_LINES).flat_map(|line| {
         let turn = f32::from(line) * std::f32::consts::TAU / f32::from(CAPSULE_RING_LINES);
         let (sin, cos) = turn.sin_cos();
         let (x, y) = (
@@ -2114,6 +2133,8 @@ fn capsule_hit(
             line_top,
         )
         .map(|z| (z, Some([cos, sin])))
+        .into_iter()
+        .chain(steep_face_in_round_bottom(ground, feet, [cos, sin]))
     });
     hit(
         feet.x,
@@ -2125,6 +2146,42 @@ fn capsule_hit(
     .into_iter()
     .chain(ring)
     .min_by(|a, b| a.0.total_cmp(&b.0))
+}
+
+/// Where a face of `ground` too steep to stand on crosses the round bottom of the capsule with
+/// its feet at `feet`, on the first of the lines out from the bottom's middle in the ground plane
+/// direction `toward` that meets one ([`capsule_fits`]): its height, with that direction; `None`
+/// where none does or the face is a step's (a floor on the solid over the hit).
+fn steep_face_in_round_bottom(
+    ground: &(impl Ground + ?Sized),
+    feet: Position,
+    toward: [f32; 2],
+) -> Option<(f32, Option<[f32; 2]>)> {
+    let middle = Position {
+        z: feet.z + PLAYER_RADIUS_M,
+        ..feet
+    };
+    let steepest_drop = std::f32::consts::FRAC_PI_2 - MAX_WALKABLE_SLOPE_DEG.to_radians();
+    let reach = PLAYER_RADIUS_M - CAPSULE_BOTTOM_SKIN_M;
+    (0..=CAPSULE_BOTTOM_DROPS).find_map(|line| {
+        let drop = steepest_drop * f32::from(line) / f32::from(CAPSULE_BOTTOM_DROPS);
+        let (down, level) = drop.sin_cos();
+        let end = Position {
+            x: middle.x + toward[0] * level * reach,
+            y: middle.y + toward[1] * level * reach,
+            z: middle.z - down * reach,
+        };
+        ground.wall(middle, end)?;
+        let (at, _) = ground.first_solid(middle, end)?;
+        let step_top = ground.floor_at(
+            at.x + toward[0] * CAPSULE_FACE_INSIDE_M,
+            at.y + toward[1] * CAPSULE_FACE_INSIDE_M,
+            feet.z,
+        );
+        step_top
+            .is_none_or(|top| top < at.z)
+            .then_some((at.z, Some(toward)))
+    })
 }
 
 /// Where a body at `from`, whose capsule fits there, stops on its step to `to` on the ground
@@ -7433,11 +7490,14 @@ mod tests {
         );
         // Beside a loot crate 1.06 m high whose face stands 0.25 m off the feet (the floor search
         // stops a walk into it short of its face, the capsule's ring in it), and against a wall
-        // 0.3 m off them: neither is over the capsule.
+        // the walls stopped it at: neither is over the capsule. A wall inside the radius crosses
+        // its round bottom.
         let crate_beside = walled(1.06, 0.25, 0.0);
         assert_eq!(fits(&crate_beside, feet), [true; 4], "beside a crate");
-        let wall_beside = walled(4.0, 0.3, 0.0);
-        assert_eq!(fits(&wall_beside, feet), [true; 4], "against a wall");
+        let wall_against = walled(4.0, PLAYER_RADIUS_M, 0.0);
+        assert_eq!(fits(&wall_against, feet), [true; 4], "against a wall");
+        let wall_in = walled(4.0, 0.3, 0.0);
+        assert_eq!(fits(&wall_in, feet), [false; 4], "a wall in the round bottom");
     }
 
     /// `ConfigMountRiding_0` (`javelindata_mount_movement`): the run and walk of each surface,
