@@ -41,6 +41,12 @@ pub const PLAYER_DATA_RESPONSE_TYPE_INDEX: u64 =
 pub const REQUEST_FAILED_TYPE_INDEX: u64 = 1926;
 /// `SocialComponentClientFacet_OnPlayerOnlineStateChange`.
 pub const ONLINE_STATE_CHANGE_TYPE_INDEX: u64 = 4128;
+/// `SocialComponentClientFacet_OnFriendInviteRejected`: the facet header and the text of the
+/// player who rejected the invite (reader `FUN_14294ef60` -> `FUN_14087a570`, Observed;
+/// `socialmenu.luac` looks the player up by it and shows `friendInviteRejectedInviter`,
+/// Observed; that the text is the rejecter's character id is Inferred). No retail capture
+/// holds one.
+pub const FRIEND_INVITE_REJECTED_TYPE_INDEX: u64 = 4138;
 /// `SocialComponentClientFacet_PlayersPhaseIdResponse`.
 pub const PHASE_ID_RESPONSE_TYPE_INDEX: u64 = 6453;
 /// `SocialComponentClientFacet_PlayersPhaseDataResponse`.
@@ -378,6 +384,11 @@ pub enum PlayerPush {
         /// [`ONLINE_STATE_ONLINE`] or [`ONLINE_STATE_OFFLINE`].
         state: u8,
     },
+    /// 4138: the player the friend invite went to rejected it; the inviter gets it.
+    FriendInviteRejected {
+        /// The character id of the player who rejected it, as UUID text.
+        character: String,
+    },
     /// 6453: the phase a player is in (no request id; retail answered each 6454 with the
     /// character's id).
     PhaseId {
@@ -418,6 +429,7 @@ impl PlayerPush {
             Self::SearchResults(_) => PLAYER_DATA_RESPONSE_TYPE_INDEX,
             Self::RequestFailed(_) => REQUEST_FAILED_TYPE_INDEX,
             Self::OnlineState { .. } => ONLINE_STATE_CHANGE_TYPE_INDEX,
+            Self::FriendInviteRejected { .. } => FRIEND_INVITE_REJECTED_TYPE_INDEX,
             Self::PhaseId { .. } => PHASE_ID_RESPONSE_TYPE_INDEX,
             Self::PhaseData { .. } => PHASE_DATA_RESPONSE_TYPE_INDEX,
         }
@@ -434,6 +446,7 @@ impl PlayerPush {
                 write_text(writer, character)?;
                 writer.u8(*state);
             }
+            Self::FriendInviteRejected { character } => write_text(writer, character)?,
             Self::PhaseId {
                 character,
                 phase,
@@ -483,6 +496,9 @@ impl PlayerPush {
                     state: reader.u8()?,
                 })
             })(),
+            FRIEND_INVITE_REJECTED_TYPE_INDEX => {
+                read_text(reader).map(|character| Self::FriendInviteRejected { character })
+            }
             PHASE_ID_RESPONSE_TYPE_INDEX => (|| -> Result<Self, MessageError> {
                 Ok(Self::PhaseId {
                     character: CharacterRef::read(reader)?,
@@ -658,14 +674,30 @@ mod tests {
             ),
         ];
         for (push, expected) in cases {
-            let push = SocialPush::Player(push);
-            let args = push.encode_args().expect("encode");
-            assert_eq!(args, hex(&expected));
-            assert_eq!(
-                SocialPush::decode_args(push.type_index(), &args),
-                Some(Ok(push))
-            );
+            check_push(push, &expected);
         }
+    }
+
+    /// Encodes `push` to the arguments `expected` (hex) and reads them back.
+    fn check_push(push: PlayerPush, expected: &str) {
+        let push = SocialPush::Player(push);
+        let args = push.encode_args().expect("encode");
+        assert_eq!(args, hex(expected));
+        assert_eq!(
+            SocialPush::decode_args(push.type_index(), &args),
+            Some(Ok(push))
+        );
+    }
+
+    /// No retail capture holds a 4138: the bytes follow its reader (`FUN_14087a570`: a
+    /// packed length, then the text), the same text form as the retail 4128.
+    #[test]
+    fn a_friend_invite_rejection_carries_the_rejecters_id() {
+        let push = PlayerPush::FriendInviteRejected {
+            character: CHARACTER.to_owned(),
+        };
+        assert_eq!(push.type_index(), FRIEND_INVITE_REJECTED_TYPE_INDEX);
+        check_push(push, &format!("24{}", hex_of(CHARACTER)));
     }
 
     /// The retail 1926 of `dungeon_dynasty_tank_` (a search that found nobody), whole body.

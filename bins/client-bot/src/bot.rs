@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! One light bot of a fleet: its [`Body`] reads the server and sends the client's messages, its
+//! [`Brain`] picks the next recipe or the keys toward a place.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use nw_messages::{InputDevice, InputHead};
+use nw_rep_client::rep::RepClient;
+use nw_rep_client::udp::RepOutcome;
+
+use crate::body::{Body, BodyError};
+use crate::brain::{Brain, Target};
+use crate::fleet::FleetBot;
+use crate::recipe::{Recipe, RecipeStatus, read_recipes, retail_head};
+use crate::sends::PreparedSends;
+
+/// Registration status of an accepted client.
+const REGISTERED: u32 = 0;
+
+/// What every bot of a fleet shares: the recipes, their retail messages and the input head.
+#[derive(Debug)]
+pub struct Kit {
+    /// Every recipe.
+    pub recipes: Vec<Recipe>,
+    /// The retail messages of the built recipes.
+    pub sends: PreparedSends,
+    /// The recipes each bot plays in order.
+    pub course: Vec<String>,
+    /// The device of the course's recipes.
+    pub device: InputDevice,
+    /// The head of the inputs: the head of the first retail input of the course's first recipe.
+    pub head: InputHead,
+    /// Where each bot walks after its course.
+    pub walk_to: Option<Target>,
+}
+
+impl Kit {
+    /// Reads the recipes of `recipes_dir` and their retail messages and head from `captures`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason when a recipe does not read, a course recipe is missing, not built
+    /// or of another device than the first one, or a retail message does not read.
+    pub fn load(
+        recipes_dir: &Path,
+        captures: &Path,
+        course: Vec<String>,
+        walk_to: Option<Target>,
+    ) -> Result<Self, String> {
+        let recipes = read_recipes(recipes_dir).map_err(|error| error.to_string())?;
+        let mut device = None;
+        for name in &course {
+            let recipe = recipes
+                .iter()
+                .find(|recipe| &recipe.name == name)
+                .ok_or_else(|| format!("course recipe {name}: no recipe has this name"))?;
+            if recipe.status != RecipeStatus::Built {
+                return Err(format!("course recipe {name}: not built"));
+            }
+            if *device.get_or_insert(recipe.device()) != recipe.device() {
+                return Err(format!("course recipe {name}: of another device"));
+            }
+        }
+        let (Some(device), Some(first)) = (
+            device,
+            course
+                .first()
+                .and_then(|name| recipes.iter().find(|recipe| &recipe.name == name)),
+        ) else {
+            return Err("the course is empty".to_owned());
+        };
+        let head = retail_head(first, captures)?;
+        let sends = PreparedSends::prepare(&recipes, captures)?;
+        Ok(Self {
+            recipes,
+            sends,
+            course,
+            device,
+            head,
+            walk_to,
+        })
+    }
+
+    /// A new bot of this kit.
+    pub fn bot(self: &Arc<Self>) -> LightBot {
+        let mut brain = Brain::with_course(self.course.iter().cloned());
+        if let Some(target) = self.walk_to {
+            brain.walk_to(target);
+        }
+        LightBot {
+            kit: Arc::clone(self),
+            body: Body::new(self.device, self.head.clone()),
+            brain,
+        }
+    }
+}
+
+/// One light bot.
+#[derive(Debug)]
+pub struct LightBot {
+    kit: Arc<Kit>,
+    body: Body,
+    brain: Brain,
+}
+
+/// What one bot did.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BotReport {
+    /// Why the bot stopped early.
+    pub error: Option<String>,
+    /// Whether the server accepted the registration.
+    pub registered: bool,
+    /// Whether the server closed the connection.
+    pub closed_by_server: bool,
+    /// Whether the bot entered the game.
+    pub in_game: bool,
+    /// Inputs sent.
+    pub frames_sent: u64,
+    /// Recipes played, in order.
+    pub played: Vec<String>,
+    /// Whether the course was played and the walk arrived.
+    pub done: bool,
+    /// Whether the bot was dead at the end.
+    pub dead: bool,
+}
+
+impl FleetBot for LightBot {
+    type Report = BotReport;
+    type Error = BodyError;
+
+    fn tick(
+        &mut self,
+        client: &mut RepClient,
+        outcome: &mut RepOutcome,
+        since: Duration,
+    ) -> Result<(), BodyError> {
+        for received in outcome.messages.drain(..) {
+            self.body.receive(client, &received)?;
+        }
+        self.brain
+            .think(&mut self.body, &self.kit.recipes, &self.kit.sends)?;
+        let now_ms = u64::try_from(since.as_millis()).unwrap_or(u64::MAX);
+        self.body.tick(client, now_ms)
+    }
+
+    fn report(self, outcome: &RepOutcome) -> BotReport {
+        BotReport {
+            error: None,
+            registered: outcome.status == Some(REGISTERED),
+            closed_by_server: outcome.closed_by_server,
+            in_game: self.body.world().in_game(),
+            frames_sent: self.body.frames_sent(),
+            played: self.brain.played().to_vec(),
+            done: self.brain.done(),
+            dead: self.body.world().own_dead() == Some(true),
+        }
+    }
+
+    fn failed(error: String) -> BotReport {
+        BotReport {
+            error: Some(error),
+            ..BotReport::default()
+        }
+    }
+}

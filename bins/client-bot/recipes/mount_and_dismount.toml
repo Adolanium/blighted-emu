@@ -1,0 +1,4 @@
+name = "mount_and_dismount"
+action = "mount_and_dismount"
+status = "unknown"
+unknown = "a scan of the retail captures with the client-bot key reader found a summon press between still frames, but no dismount stretch between still frames (Unknown: the dismount frames)"

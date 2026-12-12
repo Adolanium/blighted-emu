@@ -34,9 +34,8 @@ use nw_content::recipe_cooldowns::{CooldownCount, RecipeCooldownCounts};
 use nw_formats::mannequin_motion::Traversal;
 use nw_messages::client_input::{
     ADD_TO_JOURNAL_KIND, CRAFTING_STATION_KIND, GATHER_KIND, LOOT_KIND, LORE_KIND,
-    PLAY_CINEMATIC_VIDEO_KIND,
-    PLAY_INTERACTION_ANIMATION_KIND, REVIVE_PLAYER_KIND, TALK_KIND, TOWN_BOARD_KIND, TRIGGER_KIND,
-    WAR_BOARD_KIND, WATER_GATHER_KIND,
+    PLAY_CINEMATIC_VIDEO_KIND, PLAY_INTERACTION_ANIMATION_KIND, REVIVE_PLAYER_KIND, TALK_KIND,
+    TOWN_BOARD_KIND, TRIGGER_KIND, WAR_BOARD_KIND, WATER_GATHER_KIND,
 };
 use nw_messages::entity_ids::IdHolder;
 use nw_messages::items::{FIRST_VERSION, FullList};
@@ -208,6 +207,7 @@ mod war_fight;
 mod wars;
 #[cfg(test)]
 mod world_event_doors;
+pub(crate) mod world_map;
 
 use asset_script::Step;
 use combat_status::CombatTimer;
@@ -1250,6 +1250,8 @@ struct Player {
     /// The claims version its client has; `None` while it has not the slot-2 world entity
     /// ([`land_claims`]).
     claims_sent: Option<u64>,
+    /// The world map list version its client has ([`world_map`]).
+    map_sent: Option<u64>,
     /// The governor's desk it has open ([`governance`]).
     desk: governance::PlayerDesk,
     frozen: bool,
@@ -1452,6 +1454,8 @@ pub struct SimWorld {
     dungeon_gates: Option<gates::LevelGates>,
     /// The encounters of the open world, on the sim of its level.
     world_events: Option<dungeon_script::DungeonRun>,
+    /// The world map points of every sim ([`world_map`]).
+    world_map: world_map::WorldMap,
     /// The schedules a game master opened on this sim, by lower case id: until when, Unix ms
     /// ([`schedule_gate`]).
     schedule_openings: std::collections::HashMap<String, u64>,
@@ -1882,6 +1886,7 @@ impl SimWorld {
             dungeon_run: None,
             dungeon_gates: None,
             world_events: None,
+            world_map: world_map::WorldMap::default(),
             schedule_openings: std::collections::HashMap::new(),
             seasonal: seasonal_spawns::SeasonalRuns::default(),
             enemy_spawns: quest_walk::EnemySpawns::default(),
@@ -5941,6 +5946,7 @@ impl SimWorld {
             mutations: &content.mutations,
             mutation_unix_s: self.unix_s(),
             territories: &self.territories,
+            world_map: &self.world_map,
             charting: &content.charting,
             territory_projects: &content.territory_projects,
             wars: &self.wars,
@@ -6290,6 +6296,7 @@ impl SimWorld {
                     queue: queue::QueuePlayer::default(),
                     mutation_view: mutations::ScheduleView::default(),
                     claims_sent: None,
+                    map_sent: None,
                     desk: governance::PlayerDesk::default(),
                     frozen: false,
                     handoffs,
@@ -6647,6 +6654,8 @@ struct Neighbourhood<'a> {
     mutation_unix_s: u64,
     /// The territory claims and their owners.
     territories: &'a land_claims::Territories,
+    /// The world map points ([`world_map`]).
+    world_map: &'a world_map::WorldMap,
     /// The area map of the content, for the claim a player is in.
     charting: &'a crate::charting::ChartRules,
     /// The town projects of the content, for the planning boards.
@@ -7271,6 +7280,11 @@ impl Neighbourhood<'_> {
                     )?;
                     if let Some(spawn) = self.territories.members_due(&mut player.claims_sent)? {
                         slot_2 = Some(land_claims::with_slot_2_members(slot_2, spawn));
+                    }
+                    if player.claims_sent.is_some()
+                        && let Some(map) = self.world_map.member_due(&mut player.map_sent)?
+                    {
+                        slot_2 = Some(land_claims::with_slot_2_members(slot_2, vec![map]));
                     }
                     if let Some(wars) = self.wars.member_due(&mut player.war, self.war_unix_ms) {
                         slot_2 = Some(land_claims::with_slot_2_members(slot_2, vec![wars]));

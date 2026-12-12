@@ -20,7 +20,7 @@ use nw_bus::{
 };
 use nw_messages::FullList;
 use nw_messages::items::FIRST_VERSION;
-use nw_messages::social::group_data::{GroupDataState, GroupMemberView};
+use nw_messages::social::group_data::{GroupDataState, GroupMemberPing, GroupMemberView};
 use nw_messages::social::group_finder::GroupFinderGroupDataState;
 use nw_messages::social::states::{
     ChatState, GUILD_INVITE_KIND, GroupInviteData, GroupsState, GuildInviteData, GuildsState,
@@ -645,6 +645,32 @@ impl SocialWorld {
         })
     }
 
+    /// The last ping of each member of `members` in their order, as `viewer` gets them: its own
+    /// slot carries none. Retail (Observed): the player's own 2407 calls never set a ping child
+    /// in its own group entity in `genesis_and_lazarus` (calls at 155.632 s, 306.030 s,
+    /// 721.288 s with data and 12 more; member slot 2 never carries one, the other members'
+    /// slots change with their own calls, slot 5 at 106.809 s and 261.004 s),
+    /// `dungeon_great_cleave-springs` (23 calls, 1735.752 s with data) and `opr_match_4`
+    /// (874.784 s and 893.267 s with data: no server body holds their place).
+    pub(crate) fn pings_seen_by(
+        &self,
+        viewer: Uuid,
+        members: &[GroupMemberView],
+    ) -> Vec<Option<GroupMemberPing>> {
+        members
+            .iter()
+            .map(|member| {
+                let member = Uuid::from_bytes(member.character);
+                (member != viewer).then(|| {
+                    self.people
+                        .get(&member)
+                        .map(|person| person.group_ping)
+                        .unwrap_or_default()
+                })
+            })
+            .collect()
+    }
+
     /// The group entity of `character`: its raid group's in a raid ([`crate::raids`]), else its
     /// group's.
     fn group_entity_view(&self, character: Uuid) -> Option<(Uuid, GroupDataState)> {
@@ -663,7 +689,8 @@ impl SocialWorld {
             .collect();
         Some((
             group.id,
-            GroupDataState::whole(*group.id.as_bytes(), &members),
+            GroupDataState::whole(*group.id.as_bytes(), &members)
+                .with_pings(&self.pings_seen_by(character, &members)),
         ))
     }
 }

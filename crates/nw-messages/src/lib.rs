@@ -380,6 +380,10 @@ pub use mutation_scheduler::{
     MUTATION_SCHEDULER_COMPONENT, MUTATION_SCHEDULER_INTEREST, MUTATION_SCHEDULER_TYPE_INDEX,
     MutationSchedulerState, MutationSetEntry,
 };
+pub mod global_map_data;
+pub use global_map_data::{
+    GLOBAL_MAP_DATA_COMPONENT, GLOBAL_MAP_DATA_TYPE_INDEX, GlobalMapDataState, MapPoint,
+};
 pub mod land_claim;
 pub use land_claim::{
     CLAIM_KEYS, ClaimOwner, ClaimProgression, GovernanceTaxData, LAND_CLAIM_MANAGER_COMPONENT,

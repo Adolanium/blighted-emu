@@ -128,6 +128,57 @@ fn put_in(slots: &mut Vec<Option<Stack>>, stack: Stack) -> Option<usize> {
     Some(free)
 }
 
+/// The stack limit of `stack`'s item (its `MaxStackSize`, at most [`MAX_STACK_QUANTITY`]).
+fn stack_limit(stack: &Stack) -> u32 {
+    stack
+        .max_stack
+        .unwrap_or(MAX_STACK_QUANTITY)
+        .clamp(1, MAX_STACK_QUANTITY)
+}
+
+/// Whether `held` is a stack that `stack` may join: the same item, neither with durability
+/// (gear never stacks) and the same bind state.
+fn joins(held: &Stack, stack: &Stack) -> bool {
+    held.item_id == stack.item_id
+        && held.item.max_durability == 0
+        && stack.item.max_durability == 0
+        && held.item.bound == stack.item.bound
+}
+
+/// How many of `stack` the non-full stacks of its item in `slots` can take.
+fn joinable(slots: &[Option<Stack>], stack: &Stack) -> u32 {
+    let limit = stack_limit(stack);
+    slots
+        .iter()
+        .flatten()
+        .filter(|held| joins(held, stack))
+        .map(|held| limit.saturating_sub(held.item.quantity))
+        .fold(0, u32::saturating_add)
+}
+
+/// Tops up the non-full stacks of `stack`'s item in `slots`, in slot order, up to the item's
+/// stack size; the rest, `None` when all of it joined. Observed (`Playthrough_Part_19`
+/// 113.498 s): a deposit of 100 into a storage holding 100 and 34 of the item (stacks of 100)
+/// filled the 34 stack to 100 under its own instance and opened a new slot of 34; no deposit of
+/// 397 in 16 retail ledgers opened a new slot while a non-full stack of its item was stored.
+fn stack_into(slots: &mut [Option<Stack>], mut stack: Stack) -> Option<Stack> {
+    let limit = stack_limit(&stack);
+    for held in slots.iter_mut().flatten() {
+        if !joins(held, &stack) {
+            continue;
+        }
+        let added = limit
+            .saturating_sub(held.item.quantity)
+            .min(stack.item.quantity);
+        held.item.quantity += added;
+        stack.item.quantity -= added;
+        if stack.item.quantity == 0 {
+            return None;
+        }
+    }
+    Some(stack)
+}
+
 /// Whether `slots` can take one more stack: a free slot, or room to grow.
 fn has_room(slots: &[Option<Stack>]) -> bool {
     slots.iter().any(Option::is_none) || slots.len() < MAX_CONTAINER_SLOTS
@@ -973,30 +1024,39 @@ impl Gear {
     }
 
     /// Moves `quantity` (0 or more than the stack: all of it) of the bag stack of instance
-    /// `instance` into the open storage chest (2801). A locked stack stays.
+    /// `instance` into the open storage chest (2801): onto the stored non-full stacks of its item
+    /// first ([`stack_into`]), the rest as a new stack. A locked stack stays; refused when the
+    /// rest needs a slot and the chest has none.
     pub(in crate::world) fn deposit(
         &mut self,
         instance: [u8; RAW_ID_LEN],
         quantity: u32,
     ) -> Result<(), ItemRefusal> {
         self.open_slots()?;
-        let locked = self
+        let held = self
             .bag
             .iter()
             .flatten()
             .find(|stack| stack.item.instance == instance)
             .ok_or(ItemRefusal::NoSuchItem)?
-            .item
-            .locked;
-        if locked {
+            .clone();
+        if held.item.locked {
             return Err(ItemRefusal::Locked);
         }
-        if !has_room(self.open_slots()?) {
+        let moving = if quantity == 0 {
+            held.item.quantity
+        } else {
+            quantity.min(held.item.quantity)
+        };
+        let slots = self.open_slots()?;
+        if joinable(slots, &held) < moving && !has_room(slots) {
             return Err(ItemRefusal::Full);
         }
         let moved = take_out(&mut self.bag, instance, quantity)?;
-        let moved = self.stored_move(moved);
-        put_in(self.open_slots()?, moved);
+        if let Some(rest) = stack_into(self.open_slots()?, moved) {
+            let rest = self.stored_move(rest);
+            put_in(self.open_slots()?, rest);
+        }
         self.touched();
         Ok(())
     }
@@ -1022,9 +1082,9 @@ impl Gear {
     /// item's stack size, each with sync reason `reason`: the units of a filled buy order, which
     /// retail gave to the storage of the order's settlement (`buy-sell-TP` 328.900 s and
     /// `Hivesellandbuyorder` 401.71 s: a 7048 with the 1117 of the order and no bag change, 2 of
-    /// 2). Whether they join a stored stack of the item is Unknown; a deposit makes its own
-    /// stack (`storage_open_deposit_withdraw_transfer`), and so does this. Nothing is stored
-    /// when they do not all fit; whether it fit.
+    /// 2). Whether they join a stored stack of the item is Unknown (no retail order filled into
+    /// a storage that held its item), so they make their own stacks; a deposit joins
+    /// ([`Gear::deposit`]). Nothing is stored when they do not all fit; whether it fit.
     pub(in crate::world) fn store_new(
         &mut self,
         storage: [u8; RAW_ID_LEN],
@@ -1528,19 +1588,19 @@ mod tests {
         let stored = gear.holdings.storages[&STORAGE][0].clone().expect("stored");
         assert_eq!(stored.item.quantity, 2);
         assert_ne!(stored.item.instance, flint);
-        // The rest of it, an item without durability, takes a new id and counter too (retail).
+        // The rest of it joins the stored stack, which keeps its id (retail).
         assert_eq!(gear.deposit(flint, 0), Ok(()));
-        let rest = gear.holdings.storages[&STORAGE][1].clone().expect("stored");
-        assert_eq!(rest.item.quantity, FLINTS - 2);
-        assert_ne!(rest.item.instance, flint);
-        assert_ne!(rest.item.counter, stored.item.counter);
+        let joined = gear.holdings.storages[&STORAGE][0].clone().expect("stored");
+        assert_eq!(joined.item.quantity, FLINTS);
+        assert_eq!(joined.item.instance, stored.item.instance);
+        assert_eq!(gear.holdings.storages[&STORAGE].get(1), None, "no new slot");
         assert_eq!(gear.bag_count(FLINT), 0);
         let saved = gear.inventory();
-        assert_eq!(saved.stored.len(), 2);
+        assert_eq!(saved.stored.len(), 1);
         assert_eq!(gear.withdraw(flint, 0), Err(ItemRefusal::NoSuchItem));
-        assert_eq!(gear.withdraw(rest.item.instance, 0), Ok(()));
-        assert_eq!(gear.bag_count(FLINT), FLINTS - 2);
-        assert_ne!(bag_instance(&gear, FLINT), rest.item.instance);
+        assert_eq!(gear.withdraw(joined.item.instance, 2), Ok(()));
+        assert_eq!(gear.bag_count(FLINT), 2);
+        assert_ne!(bag_instance(&gear, FLINT), joined.item.instance);
         assert!(gear.close_container());
         let closed = gear.extras().open_container.expect("closed");
         assert_eq!((closed.items.len(), closed.can_transfer), (1, false));
@@ -1553,6 +1613,59 @@ mod tests {
         let mut again = Gear::carried_in(&kits, CHARACTER, &gear.carried(), None, None);
         again.restore_inventory(&kits, &saved);
         assert_eq!(again.inventory(), saved);
+    }
+
+    /// Retail `Playthrough_Part_19` 112.0 to 113.5 s (stacks of 100): deposits of 100, 34 and
+    /// 100 leave 100, 100 and 34; the 34 stack fills up under its own id, and a deposit onto
+    /// full stacks opens a new slot.
+    #[test]
+    fn a_deposit_tops_up_a_stored_stack_first_as_retail() {
+        const LIMIT: u32 = 100;
+        const PART: u32 = 34;
+        let mut gear = gear();
+        let flint = bag_instance(&gear, FLINT);
+        set_durability(&mut gear, flint, 0);
+        for stack in gear
+            .bag
+            .iter_mut()
+            .flatten()
+            .filter(|stack| stack.item_id == FLINT)
+        {
+            stack.max_stack = Some(LIMIT);
+            stack.item.quantity = 2 * LIMIT + PART;
+        }
+        gear.open_storage(STORAGE, true);
+        let quantities = |gear: &Gear| -> Vec<u32> {
+            gear.holdings.storages[&STORAGE]
+                .iter()
+                .flatten()
+                .map(|stack| stack.item.quantity)
+                .collect()
+        };
+        assert_eq!(gear.deposit(flint, LIMIT), Ok(()));
+        assert_eq!(gear.deposit(flint, PART), Ok(()));
+        assert_eq!(quantities(&gear), [LIMIT, PART]);
+        let part = gear.holdings.storages[&STORAGE][1].clone().expect("part");
+        assert_eq!(gear.deposit(flint, 0), Ok(()));
+        assert_eq!(quantities(&gear), [LIMIT, LIMIT, PART]);
+        let filled = gear.holdings.storages[&STORAGE][1].clone().expect("filled");
+        assert_eq!(
+            filled.item.instance, part.item.instance,
+            "the part keeps its id"
+        );
+    }
+
+    /// An item with durability never joins a stored stack: it keeps its slot and its id.
+    #[test]
+    fn gear_never_stacks_in_a_storage() {
+        const DURABILITY: u32 = 750;
+        let mut gear = gear();
+        let flint = bag_instance(&gear, FLINT);
+        set_durability(&mut gear, flint, DURABILITY);
+        gear.open_storage(STORAGE, true);
+        assert_eq!(gear.deposit(flint, 1), Ok(()));
+        assert_eq!(gear.deposit(flint, 1), Ok(()));
+        assert_eq!(gear.holdings.storages[&STORAGE].iter().flatten().count(), 2);
     }
 
     #[test]

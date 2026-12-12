@@ -1,0 +1,4 @@
+name = "crouch"
+action = "crouch"
+status = "unknown"
+unknown = "a scan of the retail captures with the client-bot key reader found Crouch in two captures; on its release frame retail did not write the inputs 157 and 238 that the crouch key set gives, and wrote 238 on the last held frame (Unknown: the retail crouch release set)"

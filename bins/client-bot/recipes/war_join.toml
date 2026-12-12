@@ -1,0 +1,4 @@
+name = "war_join"
+action = "war_join"
+status = "unknown"
+unknown = "no retail capture holds a war sign-up (Unknown: the war messages)"

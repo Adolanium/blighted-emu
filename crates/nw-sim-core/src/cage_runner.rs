@@ -6278,6 +6278,7 @@ mod tests {
                     secondary: None,
                     tertiary: None,
                     slice_lasting_ms: None,
+                    attach_to_owner: false,
                 },
             }],
             ..action(
