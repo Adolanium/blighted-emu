@@ -21,6 +21,8 @@ pub const CONTENT_DIR_ENV: &str = "NW_CONTENT_DIR";
 pub const DEFAULT_CONTENT_DIR: &str = "local-data/content";
 /// The folder of the admin map tiles, beside the build folders (`<content_dir>/map/<level>/`).
 pub const MAP_FOLDER: &str = "map";
+/// The folder of the admin item icons, beside the build folders (`<content_dir>/item-icons/`).
+pub const ITEM_ICONS_FOLDER: &str = "item-icons";
 /// The folder of the level folders inside a topic folder.
 const LEVELS_FOLDER: &str = "levels";
 /// The extension a file has while it is written, before the rename.
@@ -1046,6 +1048,11 @@ impl ContentLayout {
         self.content_dir.join(MAP_FOLDER)
     }
 
+    /// The folder of the admin item icons: `<content_dir>/item-icons/`.
+    pub fn item_icons_dir(&self) -> PathBuf {
+        self.content_dir.join(ITEM_ICONS_FOLDER)
+    }
+
     /// The path of a file per build.
     pub fn file(&self, file: BuildFile) -> PathBuf {
         self.build_dir.join(relative_path(file.0, None))
@@ -1420,6 +1427,10 @@ mod tests {
         );
         assert_eq!(layout.file(STORE), build.join("services/store.json"));
         assert_eq!(layout.map_dir(), Path::new("content").join(MAP_FOLDER));
+        assert_eq!(
+            layout.item_icons_dir(),
+            Path::new("content").join(ITEM_ICONS_FOLDER)
+        );
         assert_eq!(layout.manifest_path(), build.join("manifest.json"));
     }
 

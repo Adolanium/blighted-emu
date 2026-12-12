@@ -44,6 +44,7 @@ pub mod ids;
 pub mod instances;
 pub mod interact_tags;
 pub mod invasion_forts;
+pub mod item_catalog;
 pub mod item_repair;
 pub mod item_rolls;
 pub mod item_rules;

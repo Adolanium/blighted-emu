@@ -17,10 +17,11 @@ use std::collections::HashMap;
 use crate::Tables;
 use crate::artifacts::ArtifactKind;
 use crate::gameplay_config::ITEM_CLASS_SEPARATOR;
+use crate::generated::VariationData;
 use crate::perks::{PERK_SLOTS, PerkTable, parts};
 
 /// The item type whose rows the client leaves out of its item index.
-const HOUSING_ITEM_TYPE: &str = "HousingItem";
+pub const HOUSING_ITEM_TYPE: &str = "HousingItem";
 /// Separates the pairs of a backstory's `InventoryItem` cell.
 const KIT_PAIR_SEPARATOR: char = ',';
 /// Separates an item id from its quantity in one pair.
@@ -170,10 +171,10 @@ impl StarterSource {
     }
 }
 
-/// The housing items of `tables` in client order: the rows with a `HouseItemID` of the housing
-/// item sheets, the sheets in byte order of their unique id and each one's rows in file order;
-/// each with its `MaxStackSize`.
-pub fn housing_rows(tables: &Tables) -> Vec<(String, Option<u32>)> {
+/// The housing item rows of `tables` in client order: the rows with a `HouseItemID` of the
+/// housing item sheets, the sheets in byte order of their unique id and each one's rows in file
+/// order.
+pub fn housing_item_rows(tables: &Tables) -> impl Iterator<Item = &VariationData> {
     let mut sheets: Vec<_> = tables
         .variation_data
         .iter()
@@ -183,6 +184,13 @@ pub fn housing_rows(tables: &Tables) -> Vec<(String, Option<u32>)> {
     sheets
         .into_iter()
         .flat_map(|table| &table.rows)
+        .filter(|row| row.house_item_id.is_some())
+}
+
+/// The housing items of `tables` in client order ([`housing_item_rows`]), each with its
+/// `MaxStackSize`.
+pub fn housing_rows(tables: &Tables) -> Vec<(String, Option<u32>)> {
+    housing_item_rows(tables)
         .filter_map(|row| {
             let max_stack = row.max_stack_size.and_then(|size| u32::try_from(size).ok());
             Some((row.house_item_id.clone()?, max_stack))
