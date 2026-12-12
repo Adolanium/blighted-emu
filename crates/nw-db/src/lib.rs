@@ -260,6 +260,9 @@ pub struct Character {
     /// The armor look the character select screen shows (migration 0032): per armor slot the
     /// CRC-32 of the appearance worn there, 0 for none; `None` before its first item save.
     pub published_look: Option<Vec<u32>>,
+    /// Unix time it was last in the world, seconds: its newest position save; its creation
+    /// before its first time in the world.
+    pub last_played_unix: i64,
 }
 
 /// A character to insert.

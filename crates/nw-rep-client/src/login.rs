@@ -314,6 +314,7 @@ mod tests {
             persona_id: String::new(),
             world_id: world.to_owned(),
             published_data: None,
+            published_elapsed_seconds: 0,
         };
         let characters = [
             character("1", "Firstone", WORLD),
