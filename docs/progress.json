@@ -1503,6 +1503,14 @@
             {
               "check": "Open (live 2026-12-11): after a GM teleport into a spirit shrine the server held the body out of a small spot the client walked through, and after an unstuck into rocks the client was pushed out slowly while the server body walked freely. Cause Unknown: a collision difference between the client and the server.",
               "proof": "none"
+            },
+            {
+              "check": "Open: after a sprint stop the server starts the sprint U-turn in the key's own record; retail never starts it in the stop's first 100 to 133 ms (0 of 79 retail side turns). The brake itself matches the client. The client's rule is not proven yet; a client trace is ready for the next live test.",
+              "proof": "none"
+            },
+            {
+              "check": "Open: the sheathe key puts the weapon away on both sides in the same record, but the owner saw the weapon stay in the hand on screen (2026-12-11). A client trace of the own paperdoll maps is ready for the next live test.",
+              "proof": "none"
             }
           ]
         },
@@ -1908,6 +1916,18 @@
             {
               "check": "A light swing after a walk up to a mob's side hits it (2026-12-10, tests only). Before, the server's body had walked through the side of the mob and the swing missed: the mob could not be hit but went on fighting.",
               "proof": "tests"
+            },
+            {
+              "check": "A melee light, heavy or charged attack and its lunge start in the input record in which the game's own action lists start it, as on the client (2026-12-11, tests). Live play 2026-12-11: the sword's held charged heavy lunged 2.3 m on the client while the server's key timer started it 2 to 6 records later, so the client snapped back. The runner now also takes the client's sequence proposals while a step plays, and a heavy from a charge starts in its release record, as in 164 of 165 retail cases.",
+              "proof": "tests"
+            },
+            {
+              "check": "Open: one light of the retail sword tutorial starts 316 ms early on the server: retail took 494 of 507 such early presses at once, and no recorded fact splits the ones it did not.",
+              "proof": "none"
+            },
+            {
+              "check": "Open: the server times action windows by each record's own frame time; across 209 retail ledgers a steady 30 Hz clock fits retail's light starts better. Not changed yet.",
+              "proof": "none"
             }
           ]
         },
@@ -2594,6 +2614,10 @@
             {
               "check": "Not read yet: the mob-only and mount triggers and the rows with unread condition columns.",
               "proof": "none"
+            },
+            {
+              "check": "A hit reaction's stagger ends at the hit's stun time, as on retail (2026-12-11, tests: the retail stagger `r_R2_F` ended at 536 ms, not at its 800 ms clip end).",
+              "proof": "tests"
             }
           ]
         },
@@ -2845,6 +2869,10 @@
             {
               "check": "Open: a bison stands still after one charge; its flight ends at once when the player is past its sight (live 2026-12-11). Other prey not checked yet.",
               "proof": "none"
+            },
+            {
+              "check": "The sim logs each mob health send to each player (debug), to set against the client trace when a health bar stops again (2026-12-11, tests).",
+              "proof": "tests"
             }
           ]
         },
@@ -6105,6 +6133,7 @@
     }
   ],
   "nextSteps": [
+    "**Live test of the 2026-12-11 recheck (test branch):** attack starts from the action lists, the border take, mob bodies, floors and quest event items, with client trace v10 for the sprint U-turn and the sheathe.",
     "**Full recheck after the 2026-12-11 PC play:** player movement and actions, mob bodies and the mob walk map, every mob, terrain height and level collision, sim border crossings (a mounted crossing turned the player round) and every quest, each against the client's own rules, the game data and the retail captures. Many pull-backs at mob bodies (the client lets the player into a mob, the server pushes out), on stairs, roofs and rocks, and at a corrupted spot.",
     "**Live check of the flail block and the horse jump (tests only):** draw a life staff, swap straight to a flail with a shield and block (the shield block, no pull-back); jump a horse from rest and while riding on level ground. Use keyboard and controller. Keep the client trace v8 on.",
     "**Open from the 2026-12-11 VM play:** the sprint U-turn played on the server and not on the client (1.4 m); a blocking pistoleer's health bar froze (not seen again on the PC). Whirlwind, the ice gauntlet heavy and the bison trample are fixed (tests).",
@@ -6230,6 +6259,7 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "**Attack starts from the action lists (2026-12-11):** melee attacks and their lunge start in the client's record; staggers end at the stun time. Tests.",
     "**Ice gauntlet heavy, Whirlwind and bison trample (2026-12-11):** an ice gauntlet heavy no longer adds a light cast after it, the keys move the body through a great axe Whirlwind on the server as on the client, and a fleeing bison no longer tramples a player beside it each tick. Tests; the bison fix also live on the PC.",
     "**Flail block after a swap and horse jump (2026-12-11):** a swap from a staff straight to a flail with a shield now blocks with the shield, and a horse jump moves forward on the server as on the client. Tests only until a live check.",
     "**Restart keeps the client's reconnect (2026-12-11):** a server stop no longer sends the maintenance rejection, which closed the game client. The connection just ends, so the client can come back by itself.",

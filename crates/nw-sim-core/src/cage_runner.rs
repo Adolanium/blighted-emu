@@ -197,6 +197,9 @@ const AIM_LAYER: u8 = 2;
 const UPPER_REST_STATE: u8 = 44;
 /// The full-body layer.
 const BODY_LAYER: u8 = 0;
+/// The marker from which a hit reaction's fragment lets the next action start: the fragment
+/// holds to it, not to its hit's stun ([`FragmentEnd::Stunned`]).
+const CAN_TRANSITION_MARKER: &str = "CanTransition";
 /// The full-body states of the jump (`JumpV2`, `Jump_Standing`, `Jump_Strafe`) and of the fall
 /// (`Fall`), counted from 0 (`combat/fragment-states.json`; the client's script registers them
 /// as 13 and 12: `FUN_141ddf9b0`, `FUN_141ddf890`).
@@ -799,24 +802,38 @@ struct BufferedExit {
 }
 
 /// The carried form of a [`FragmentEnd`] (a handoff carries the runner state): whether the
-/// time reaches the end ([`FragmentEnd::Reached`]) or passes it ([`FragmentEnd::Passed`]).
+/// time reaches the end ([`FragmentEnd::Reached`]) or passes it ([`FragmentEnd::Passed`]), or
+/// the stun it reaches ([`FragmentEnd::Stunned`]).
 mod fragment_end_form {
     use nw_content::player_abilities::FragmentEnd;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    enum Carried {
+        /// [`FragmentEnd::Reached`] (true) or [`FragmentEnd::Passed`].
+        Reached(bool),
+        /// [`FragmentEnd::Stunned`]: the stun, ms.
+        Stunned(u64),
+    }
 
     #[allow(
         clippy::trivially_copy_pass_by_ref,
         reason = "the signature `serde(with)` asks for"
     )]
     pub(super) fn serialize<S: Serializer>(end: &FragmentEnd, to: S) -> Result<S::Ok, S::Error> {
-        matches!(end, FragmentEnd::Reached).serialize(to)
+        match *end {
+            FragmentEnd::Stunned(stun_ms) => Carried::Stunned(stun_ms),
+            FragmentEnd::Reached => Carried::Reached(true),
+            FragmentEnd::Passed => Carried::Reached(false),
+        }
+        .serialize(to)
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<FragmentEnd, D::Error> {
-        Ok(if bool::deserialize(from)? {
-            FragmentEnd::Reached
-        } else {
-            FragmentEnd::Passed
+        Ok(match Carried::deserialize(from)? {
+            Carried::Stunned(stun_ms) => FragmentEnd::Stunned(stun_ms),
+            Carried::Reached(true) => FragmentEnd::Reached,
+            Carried::Reached(false) => FragmentEnd::Passed,
         })
     }
 }
@@ -1102,8 +1119,9 @@ enum JumpHold {
     Fall(u64),
 }
 
-/// An action that a transition clip on a key asked for ([`CageRunner::key_clip`]). In the clip's
-/// record the asking action plays on, and its layer shows the asked action's fragment in the
+/// An action that a transition clip on a key of an action off the full-body layer asked for
+/// ([`CageRunner::key_clip`]; a full-body action's key clip starts it in the clip's record). In
+/// the clip's record the asking action plays on, and its layer shows the asked action's fragment in the
 /// asking action's state and start; the asked action starts in the record after, as the asking
 /// action stops. Observed (retail own ledgers, layer 1): the hatchet's
 /// `Throw_ReadyWeapon_UpperBody` to `Hatchet_AimThrow_FullBody` on `attack_primary`, 753 of 757
@@ -1439,6 +1457,15 @@ enum ProposedStep {
         stops: Option<usize>,
         /// The action that starts.
         entry: usize,
+    },
+    /// `through` starts in place of the running action at `stops`, and in the same record a
+    /// transition clip of its start fragment that is on from its start
+    /// ([`CageRunner::steps_on_at_start_to`]) starts the action that plays the fragment.
+    Through {
+        /// The running action whose transition clip leads to `through`.
+        stops: usize,
+        /// The action the step goes through.
+        through: usize,
     },
 }
 
@@ -2116,7 +2143,9 @@ impl CageRunner {
     /// as the client sent them; the tags, the cooldowns, the mana, the engine tests, the
     /// weapon's lists and the grid's transition rules must allow the step. Two ways, in order:
     /// - a step of a running action: a transition clip of its fragment leads to the fragment,
-    ///   on now or within [`PROPOSAL_LEAD_MS`], and its condition can hold;
+    ///   on now or within [`PROPOSAL_LEAD_MS`], and its condition can hold; also through an
+    ///   action whose clip on from its start leads on to the fragment and can hold in that
+    ///   record ([`Self::steps_on_at_start_to`]);
     /// - a new action of a list on for the weapon: it plays the fragment (its own or a fragment
     ///   case), its activation can hold and the grid lets it start.
     ///
@@ -2147,6 +2176,23 @@ impl CageRunner {
                 if let Some(index) = stops {
                     self.stop(&mut trial, frame, index);
                 }
+                self.force_start(&mut trial, frame, entry)
+            }
+            ProposedStep::Through { stops, through } => {
+                self.stop(&mut trial, frame, stops);
+                let started = self.force_start(&mut trial, frame, through);
+                self.activities(&mut trial, frame);
+                let ProposedStep::Action {
+                    stops: Some(from),
+                    entry,
+                } = self.proposed_step(&trial, frame, fragment)?
+                else {
+                    return None;
+                };
+                if from != started {
+                    return None;
+                }
+                self.stop(&mut trial, frame, from);
                 self.force_start(&mut trial, frame, entry)
             }
         };
@@ -2217,6 +2263,19 @@ impl CageRunner {
                                 entry,
                             });
                         }
+                        if let Some(through) = target.filter(|through| {
+                            self.steps_on_at_start_to(
+                                *through,
+                                fragment,
+                                &tags,
+                                &frame.weapon_classes,
+                            )
+                        }) {
+                            return Some(ProposedStep::Through {
+                                stops: index,
+                                through,
+                            });
+                        }
                     }
                     TransitionTo::Fragment(_) => {}
                 }
@@ -2236,6 +2295,43 @@ impl CageRunner {
                     && self.grid_lets(state, frame, *entry)
             })
             .map(|entry| ProposedStep::Action { stops: None, entry })
+    }
+
+    /// Whether a transition clip of the own fragment of `entry` (for the tag state `tags`) that
+    /// is on from the fragment's start leads to an action that plays `fragment`: the step to
+    /// `entry` goes on to `fragment` in its own record when that clip's condition holds
+    /// ([`ProposedStep::Through`]). The sword's light chain goes through its charge starts so:
+    /// `Attack_Primary_Strike3` to `Attack_Start_Charge`, whose clip to `Attack_Primary_C1` is
+    /// on from 0 to 333 ms while the key is neither pressed nor held.
+    ///
+    /// Observed (retail newchar 2026-09-18, own ledger, `seqmine-2026-11-17/attackseq3`): with
+    /// the key let go, the client's row 1 named the next light and the server's own state
+    /// started that light in the same record, with no charge start before it: sword records
+    /// 1742 (`484`), 1785 (`463`), 1925, 1939, 2146, 2179, 2482, 2499 and 2542, great sword
+    /// 5269 (`486`), 5341, 7588 (`494`), 7638, 7660, 11849 and 11896. Observed (client trace
+    /// 2026-12-11 21:06:03.472, layer 0): the client played `Attack_Start_Charge` (`1594`) and
+    /// `Attack_Primary` (`472`) in one frame. Live 2026-12-11, record 52527: the runner, in
+    /// step with the client's `Attack_Primary_Strike2` since 52514, refused the client's
+    /// `Attack_Primary_Strike3` (`495`), started `Attack_Start_Charge_C3` at the next press
+    /// (52528) and the light at its release (52530); behind the client, it refused each next
+    /// proposal as too early and fell 2 records further behind at each light (24 by 52706).
+    fn steps_on_at_start_to(
+        &self,
+        entry: usize,
+        fragment: &str,
+        tags: &[&str],
+        weapon_classes: &[String],
+    ) -> bool {
+        self.row(entry, &self.action(entry).fragment, tags, None)
+            .is_some_and(|row| {
+                row.transitions.iter().any(|transition| {
+                    transition.on_at(0)
+                        && matches!(&transition.to, TransitionTo::Action(name)
+                            if self
+                                .transition_target(entry, name, weapon_classes)
+                                .is_some_and(|next| self.plays_fragment(next, fragment)))
+                })
+            })
     }
 
     /// Whether `entry` plays fragment `fragment` (any case): its own or one of its fragment
@@ -3169,7 +3265,15 @@ impl CageRunner {
                         hands_on_step,
                         clip_us: state.record_start_us,
                     };
-                    if switched.is_some_and(|transition| self.key_clip(transition)) {
+                    // A key clip of a full-body action starts the asked action in the clip's own
+                    // record. Observed (retail own ledgers, `seqmine-2026-11-17/attackseq3`):
+                    // 164 of 165 heavy attacks that `attack_primary_release` started from a
+                    // charge start (`Attack_Heavy*`, layer 0) took their state, sequence and
+                    // start in the release record, in one own state (the tutorial sword's 549 at
+                    // record 2124, the key let go in 2124).
+                    let asks = layer != Some(BODY_LAYER)
+                        && switched.is_some_and(|transition| self.key_clip(transition));
+                    if asks {
                         state.transition_asks.push(ask);
                     } else {
                         Self::hand_on(state, &ask, &mut asked, &mut finished);
@@ -4097,12 +4201,26 @@ impl CageRunner {
         };
         let tags = self.tag_state(&state.tags, &state.frame_tags_out, frame);
         let entry = state.running[index].entry;
-        let scopes = self.row(entry, &fragment, &tags, None).map_or_else(
+        let row = self.row(entry, &fragment, &tags, None);
+        let scopes = row.map_or_else(
             || state.running[index].scopes.clone(),
             |row| row.scopes.clone(),
         );
+        // A fragment with a `CanTransition` marker holds to it; the others end at the hit's
+        // stun ([`FragmentEnd::Stunned`]).
+        let holds_to_marker = row.is_some_and(|row| {
+            row.markers
+                .iter()
+                .any(|marker| marker.name.eq_ignore_ascii_case(CAN_TRANSITION_MARKER))
+        });
+        let stun_ms = state.damage.as_ref().map_or(0, |damage| damage.stun_ms);
+        let fragment_end = if stun_ms == 0 || holds_to_marker {
+            FragmentEnd::Reached
+        } else {
+            FragmentEnd::Stunned(stun_ms)
+        };
         self.switch_fragment(state, index, fragment, scopes);
-        state.running[index].fragment_end = FragmentEnd::Reached;
+        state.running[index].fragment_end = fragment_end;
     }
 
     /// Sets or unsets tag `tag` in the actions' tags `own` as `change` says: a tag set puts out
@@ -5005,17 +5123,26 @@ mod tests {
     }
 
     fn slayer() -> PlayerSlayer {
-        let fragment = |name: &str| SlayerFragment {
-            name: name.to_owned(),
-            entries: vec![Vec::new()],
-        };
-        let recipe = |name: &str| SlayerRecipe {
-            name: Some(name.to_owned()),
-            ..SlayerRecipe::default()
-        };
+        slayer_of(&[IDLE, STRAFE, ATTACK])
+    }
+
+    /// A slayer of the untagged fragments `names`, whose sequence `n` plays `names[n]`.
+    fn slayer_of(names: &[&str]) -> PlayerSlayer {
         PlayerSlayer::new(SlayerTable {
-            fragments: vec![fragment(IDLE), fragment(STRAFE), fragment(ATTACK)],
-            sequences: vec![recipe(IDLE), recipe(STRAFE), recipe(ATTACK)],
+            fragments: names
+                .iter()
+                .map(|name| SlayerFragment {
+                    name: (*name).to_owned(),
+                    entries: vec![Vec::new()],
+                })
+                .collect(),
+            sequences: names
+                .iter()
+                .map(|name| SlayerRecipe {
+                    name: Some((*name).to_owned()),
+                    ..SlayerRecipe::default()
+                })
+                .collect(),
             ..SlayerTable::default()
         })
     }
@@ -7196,6 +7323,122 @@ mod tests {
         assert_eq!(running_names(&closed, &state), [IDLE]);
     }
 
+    /// The charge start and the next light of [`light_chain_runner`].
+    const CHARGE_START: &str = "Attack_Start_Charge_C2";
+    const NEXT_LIGHT: &str = "Attack_Primary_Strike2";
+    /// The fragments of [`light_chain_runner`]'s slayer: sequence `n` plays the `n`th.
+    const LIGHT_CHAIN_FRAGMENTS: [&str; 4] = [IDLE, ATTACK, CHARGE_START, NEXT_LIGHT];
+    /// The sequence of [`NEXT_LIGHT`] in [`LIGHT_CHAIN_FRAGMENTS`].
+    const NEXT_LIGHT_SEQUENCE: u32 = 3;
+    /// When the charge start's clip to the next light ends, ms (the sword's
+    /// `Attack_Start_Charge_C2` to `Attack_Primary_C2`: from 0 to 333 ms).
+    const CHARGE_TO_LIGHT_END_MS: u64 = 333;
+
+    /// The sword's light chain (`playeractions_attack.actionlist`), cut down: a light on the
+    /// attack key's virtual input ([`attack_virtual_input`]) whose clip from [`STEP_FROM_MS`] on
+    /// that input leads to a charge start, whose clip from `charge_clip_from_ms` to
+    /// [`CHARGE_TO_LIGHT_END_MS`] leads to the next light while the key is neither pressed nor
+    /// held.
+    fn light_chain_runner(charge_clip_from_ms: u64) -> CageRunner {
+        let to_action = |name: &str, condition: Condition, start_ms, end_ms| FragmentTransition {
+            to: TransitionTo::Action(name.to_owned()),
+            input: None,
+            condition: Some(condition),
+            start_ms,
+            end_ms,
+            buffer_start_ms: None,
+            locked_key: None,
+        };
+        let off = |input: &str| Condition::Not(Box::new(Condition::Input(InputTest::named(input))));
+        let never = || Condition::Not(Box::new(Condition::True));
+        let light_row = FragmentRow {
+            transitions: vec![to_action(
+                "Charge",
+                Condition::Input(InputTest::named(ATTACK_VIRTUAL_INPUT)),
+                STEP_FROM_MS,
+                None,
+            )],
+            ..row(ATTACK, ATTACK_MS, false)
+        };
+        let charge_row = FragmentRow {
+            transitions: vec![to_action(
+                "Next",
+                Condition::All(vec![off(ATTACK_PRESS_KEY), off(ATTACK_HOLD_INPUT)]),
+                charge_clip_from_ms,
+                Some(CHARGE_TO_LIGHT_END_MS),
+            )],
+            ..row(CHARGE_START, ATTACK_MS, false)
+        };
+        let mut cage = one_list(
+            vec![
+                action(IDLE, IDLE, Condition::True),
+                action(
+                    "Attack",
+                    ATTACK,
+                    Condition::Input(InputTest::named(ATTACK_VIRTUAL_INPUT)),
+                ),
+                action("Charge", CHARGE_START, never()),
+                action("Next", NEXT_LIGHT, never()),
+            ],
+            &["Idle", "Attack", "Attack", "Attack"],
+            vec![
+                row(IDLE, 0, true),
+                light_row,
+                charge_row,
+                row(NEXT_LIGHT, ATTACK_MS, false),
+            ],
+            vec![rule("Attack", "Idle", RuleTransition::Never)],
+        );
+        cage.virtual_inputs = vec![attack_virtual_input()];
+        let states = FragmentStates {
+            fragments: vec![
+                body_state(IDLE, IDLE_STATE),
+                body_state(ATTACK, ATTACK_STATE),
+                body_state(CHARGE_START, ATTACK_STATE),
+                body_state(NEXT_LIGHT, ATTACK_STATE),
+            ],
+        };
+        CageRunner::new(
+            Arc::new(cage),
+            Arc::new(slayer_of(&LIGHT_CHAIN_FRAGMENTS)),
+            Arc::new(states),
+        )
+    }
+
+    /// The client's proposal of the next light, its press kept from before and the key let go,
+    /// is taken in its own record through the charge start whose clip to the light is on from
+    /// its start, with a keyboard and with a pad (retail newchar 2026-09-18: the server started
+    /// the proposed light in the proposal's record, [`CageRunner::steps_on_at_start_to`]); with
+    /// a clip that comes on later it is not.
+    #[test]
+    fn a_proposed_light_after_a_charge_start_is_taken_in_its_record_with_keyboard_and_controller() {
+        /// A clip of the charge start that is not on at its start.
+        const LATE_CLIP_FROM_MS: u64 = 100;
+        let engine = NoEngine;
+        let rest = frame(&[], &[], &engine);
+        for press in [ATTACK_PRESS_KEY, PAD_PRESS_KEY] {
+            for (from_ms, taken) in [(0, Some(NEXT_LIGHT)), (LATE_CLIP_FROM_MS, None)] {
+                let runner = light_chain_runner(from_ms);
+                let mut state = RunnerState::default();
+                runner.step(
+                    &mut state,
+                    &frame(&[press, ATTACK_VIRTUAL_INPUT], &[], &engine),
+                );
+                while state.now_ms() + FRAME_MS < STEP_FROM_MS {
+                    runner.step(&mut state, &rest);
+                }
+                let plays = runner.follow_proposal(&mut state, &rest, NEXT_LIGHT_SEQUENCE);
+                assert_eq!(
+                    plays.as_deref().and_then(body_fragment),
+                    taken,
+                    "{press}: clip from {from_ms} ms"
+                );
+                let running = if taken.is_some() { "Next" } else { "Attack" };
+                assert_eq!(running_names(&runner, &state), [running], "{press}");
+            }
+        }
+    }
+
     /// A proposed action whose start needs an engine test the server answers off is not taken:
     /// live 2026-12-08 record 4282, the client's idle started the `Cutscene` action
     /// (`HasTimelineFragment`), which never ended and held the body, so the weapon keys and the
@@ -8382,6 +8625,99 @@ mod tests {
         );
     }
 
+    /// A hit reaction's fragment with no `CanTransition` marker ends at its hit's stun when that
+    /// comes before its own end ([`FragmentEnd::Stunned`]; retail: the great sword's `2960`,
+    /// `r_R2_F` of 800 ms, of a `HitStun` 18 hit ended 17 records after its start record); a
+    /// fragment with the marker holds to its own end, and so does a hit with no stun.
+    #[test]
+    fn a_hit_reaction_ends_at_its_stun_unless_it_holds_to_its_marker() {
+        const LENGTH_MS: u64 = 800;
+        const STUN_MS: u64 = 600;
+        const MARKER_MS: u64 = 633;
+        let state_activity = |case| StateActivity {
+            condition: Condition::True,
+            resets: false,
+            cases: Vec::new(),
+            default: Some(case),
+        };
+        // The records the reaction plays, its start record included.
+        let played = |markers: Vec<FragmentMarker>, stun_ms: u64| {
+            let reaction = ListAction {
+                deactivation: Some(Condition::FragmentDone {
+                    fragment: None,
+                    exit_offset_ms: 0,
+                }),
+                state_activities: vec![
+                    state_activity(StateCase::ReactionFragment {
+                        table: TABLE_PATH.to_owned(),
+                    }),
+                    state_activity(StateCase::ClearDamaged),
+                ],
+                ..action(REACTION, REACTION_BASE, engine_test(DAMAGED_TEST, &[]))
+            };
+            let mut cage = one_list(
+                vec![reaction],
+                &["Reaction"],
+                vec![
+                    row(REACTION_BASE, LENGTH_MS, false),
+                    FragmentRow {
+                        markers,
+                        ..row(REACTION_ANY, LENGTH_MS, false)
+                    },
+                ],
+                Vec::new(),
+            );
+            cage.reaction_table = TABLE_FILE.to_owned();
+            cage.reactions = vec![ReactionRow {
+                power_level: None,
+                fragment: REACTION_ANY.to_owned(),
+                condition: Condition::True,
+            }];
+            let runner = runner_of(cage);
+            let engine = NoEngine;
+            let record = frame(&[], &[], &engine);
+            let mut state = RunnerState::default();
+            state.hit(Damage {
+                power_level: OTHER_POWER_LEVEL,
+                stun_ms,
+                ..Damage::default()
+            });
+            (0..)
+                .take_while(|_| {
+                    runner.step(&mut state, &record);
+                    state
+                        .running
+                        .iter()
+                        .any(|running| running.fragment == REACTION_ANY)
+                })
+                .count()
+        };
+        let can_transition = || {
+            vec![FragmentMarker {
+                name: CAN_TRANSITION_MARKER.to_owned(),
+                start_ms: MARKER_MS,
+                end_ms: None,
+            }]
+        };
+        let records_to = |ms: u64| usize::try_from(ms.div_ceil(FRAME_MS)).expect("records");
+        let to_end = played(Vec::new(), 0);
+        assert_eq!(
+            played(Vec::new(), STUN_MS),
+            to_end - (records_to(LENGTH_MS) - records_to(STUN_MS)),
+            "it ends at the stun"
+        );
+        assert_eq!(
+            played(can_transition(), STUN_MS),
+            to_end,
+            "it holds to its end with a CanTransition marker"
+        );
+        assert_eq!(
+            played(Vec::new(), LENGTH_MS + STUN_MS),
+            to_end,
+            "a stun past its end ends it at its end"
+        );
+    }
+
     /// `Sheathe_MainHand_1_UB` (`playeractions_sheathe.actionlist`) unsets the paper doll tags
     /// of the drawn weapon while the server's gear still holds it drawn (until the
     /// `sheathe_weapon` marker): they stay out of the tag state until an action sets them again
@@ -8668,12 +9004,14 @@ mod tests {
         );
     }
 
-    /// A transition clip's record shows the asked action's fragment in the asking action's
-    /// state and start; the asked action starts in its own state in the record after
-    /// ([`TransitionAsk`]). Retail (own ledgers, layer 1): the hatchet's ready pose to its throw
-    /// changed the sequence first and the state and start later in 753 of 757 throws.
+    /// A key clip of an upper-body action: its record shows the asked action's fragment in the
+    /// asking action's state and start, and the asked action starts in its own state in the
+    /// record after ([`TransitionAsk`]). Retail (own ledgers, layer 1): the hatchet's ready pose
+    /// to its throw changed the sequence first and the state and start later in 753 of 757
+    /// throws. A key clip of a full-body action starts the asked action in its own record:
+    /// retail started 164 of 165 heavy attacks on the key's release in the release record.
     #[test]
-    fn a_transition_clip_shows_its_fragment_in_the_asking_state_and_starts_the_action_after() {
+    fn a_key_clip_starts_its_action_after_its_record_on_the_upper_body_and_in_it_on_the_body() {
         const READY: &str = "Throw_ReadyWeapon_UpperBody";
         const THROW: &str = "Throw_Primary_Upperbody";
         const READY_KEY: &str = "aim_draw_active_virtual";
@@ -8716,51 +9054,71 @@ mod tests {
             sequences: vec![recipe(READY), recipe(THROW)],
             ..SlayerTable::default()
         });
-        let states = FragmentStates {
-            fragments: vec![
-                body_state(READY, READY_STATE),
-                body_state(THROW, THROW_STATE),
-            ],
-        };
-        let runner = CageRunner::new(Arc::new(cage), Arc::new(slayer), Arc::new(states));
-        let engine = NoEngine;
-        let mut state = RunnerState::default();
-        let mut ready_plays = Vec::new();
-        for _ in 0..READY_RECORDS {
-            ready_plays = runner.step(&mut state, &frame(&[READY_KEY], &[], &engine));
+        for layer in [UPPER_LAYER, BODY_LAYER] {
+            let on_layer = |fragment: &str, state: u8| FragmentState {
+                layer,
+                ..body_state(fragment, state)
+            };
+            let states = FragmentStates {
+                fragments: vec![on_layer(READY, READY_STATE), on_layer(THROW, THROW_STATE)],
+            };
+            let runner = CageRunner::new(
+                Arc::new(cage.clone()),
+                Arc::new(slayer.clone()),
+                Arc::new(states),
+            );
+            let engine = NoEngine;
+            let mut state = RunnerState::default();
+            let mut ready_plays = Vec::new();
+            for _ in 0..READY_RECORDS {
+                ready_plays = runner.step(&mut state, &frame(&[READY_KEY], &[], &engine));
+            }
+            let play_of = |plays: &[LayerPlay]| {
+                plays
+                    .iter()
+                    .find(|play| play.layer == layer)
+                    .cloned()
+                    .expect("the layer plays")
+            };
+            let ready_play = play_of(&ready_plays);
+            assert_eq!(
+                (ready_play.state, ready_play.sequence),
+                (READY_STATE, Some(READY_SEQUENCE)),
+                "layer {layer}"
+            );
+            // The upper ready is held on through the click (the hatchet's aim); the body's ready
+            // key is let go in it, as the sword's charge start leaves its press at the release.
+            let click_keys: &[&str] = if layer == BODY_LAYER {
+                &[THROW_KEY]
+            } else {
+                &[READY_KEY, THROW_KEY]
+            };
+            let click_start_ms = state.now_ms();
+            let click_play = play_of(&runner.step(&mut state, &frame(click_keys, &[], &engine)));
+            if layer == BODY_LAYER {
+                assert_eq!(
+                    (click_play.state, click_play.sequence, click_play.started_ms),
+                    (THROW_STATE, Some(THROW_SEQUENCE), click_start_ms),
+                    "the body's throw starts in its own state in the click record"
+                );
+                assert_eq!(running_names(&runner, &state), [THROW]);
+                continue;
+            }
+            assert_eq!(
+                (click_play.state, click_play.sequence, click_play.started_ms),
+                (READY_STATE, Some(THROW_SEQUENCE), ready_play.started_ms),
+                "the click record shows the throw in the ready's state and start"
+            );
+            assert_eq!(running_names(&runner, &state), [READY]);
+            let after_start_ms = state.now_ms();
+            let after_play = play_of(&runner.step(&mut state, &frame(&[], &[], &engine)));
+            assert_eq!(
+                (after_play.state, after_play.sequence, after_play.started_ms),
+                (THROW_STATE, Some(THROW_SEQUENCE), after_start_ms),
+                "the throw starts in its own state in the record after"
+            );
+            assert_eq!(running_names(&runner, &state), [THROW]);
         }
-        let ready_play = ready_plays
-            .iter()
-            .find(|play| play.layer == 0)
-            .cloned()
-            .expect("ready plays");
-        assert_eq!(
-            (ready_play.state, ready_play.sequence),
-            (READY_STATE, Some(READY_SEQUENCE))
-        );
-        let click = runner.step(&mut state, &frame(&[READY_KEY, THROW_KEY], &[], &engine));
-        let click_play = click
-            .iter()
-            .find(|play| play.layer == 0)
-            .expect("click plays");
-        assert_eq!(
-            (click_play.state, click_play.sequence, click_play.started_ms),
-            (READY_STATE, Some(THROW_SEQUENCE), ready_play.started_ms),
-            "the click record shows the throw in the ready's state and start"
-        );
-        assert_eq!(running_names(&runner, &state), [READY]);
-        let after_start_ms = state.now_ms();
-        let after = runner.step(&mut state, &frame(&[], &[], &engine));
-        let after_play = after
-            .iter()
-            .find(|play| play.layer == 0)
-            .expect("after plays");
-        assert_eq!(
-            (after_play.state, after_play.sequence, after_play.started_ms),
-            (THROW_STATE, Some(THROW_SEQUENCE), after_start_ms),
-            "the throw starts in its own state in the record after"
-        );
-        assert_eq!(running_names(&runner, &state), [THROW]);
     }
 
     /// The hatchet's aim and throw ([`CageRunner::start`]): the attack key on the aim clip asks

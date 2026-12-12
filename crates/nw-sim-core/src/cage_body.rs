@@ -830,6 +830,10 @@ pub struct Damage {
     pub hit_volume: Option<String>,
     /// The side it came from: degrees clockwise of the character's facing, -180 to 180.
     pub angle_deg: f32,
+    /// Its stun, ms (the damage row's `HitStun`, [`nw_content::player_attacks::hit_stun_ms`]);
+    /// 0 for none. A hit reaction's fragment ends at it
+    /// ([`nw_content::player_abilities::FragmentEnd::Stunned`]).
+    pub stun_ms: u64,
 }
 
 impl Damage {

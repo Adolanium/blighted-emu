@@ -217,8 +217,8 @@ use level_assets::{ASSET_ENTITY_BASE, AssetViews, asset_gde_ref, spell_gde_ref};
 use level_flow::{AchievementRules, LevelFlow};
 use members::{
     CARD_REFRESH_BUNDLES, EntityKind, MobCard, OwnCard, OwnClock, OwnPlaces, OwnTeleport, OwnTick,
-    StateNumber, bundles, card_of, log_mob_group, log_player_card, log_player_state, mob_group,
-    own_group, own_state_counter, remote_group,
+    StateNumber, bundles, card_of, log_mob_group, log_mob_health, log_player_card,
+    log_player_state, mob_group, own_group, own_state_counter, remote_group,
 };
 pub use members::{OWN_STATE_LEAD_FREE, OWN_STATE_LEAD_RETAIL, set_own_state_lead};
 use mob_timeline::{Animations, MobPose, MobTimelines, TreeEntry, TreePose, animations_of};
@@ -7422,6 +7422,7 @@ impl Neighbourhood<'_> {
                         let group = mob_group(slot.interest, card, look, carded)?;
                         if let Some(group) = &group {
                             log_mob_group(number, carded, group);
+                            log_mob_health(player.number, card, carded, group);
                         }
                         group
                     }

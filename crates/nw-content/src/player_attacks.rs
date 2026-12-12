@@ -853,13 +853,19 @@ impl ReactionEntry {
             if hit_stun == 0 {
                 self.length_ms
             } else {
-                // A stun of a few dozen frames.
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let stun_ms = (f64::from(hit_stun) * HIT_STUN_FRAME_MS).round() as u64;
-                stun_ms
+                hit_stun_ms(hit_stun)
             }
         })
     }
+}
+
+/// The time of a damage row's `HitStun` of `hit_stun` frames, ms (30 frames a second).
+#[must_use]
+pub fn hit_stun_ms(hit_stun: u32) -> u64 {
+    // A stun of a few dozen frames.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let stun_ms = (f64::from(hit_stun) * HIT_STUN_FRAME_MS).round() as u64;
+    stun_ms
 }
 
 /// Which basic attack a press and a hold of the attack key make.
@@ -947,6 +953,28 @@ impl Stance {
         self.aimed_attack(kind)
             .filter(|_| aiming)
             .or_else(|| self.schedule(step)?.attack(kind))
+    }
+
+    /// The combo step and kind of the basic attack whose fragment is `fragment` (any case): the
+    /// first step that plays it (a heavy or charged attack that several steps share is the first
+    /// one's, the same attack); `None` for a fragment of no basic attack of this stance. The
+    /// player's action lists start the attack and the full-body layer plays its fragment
+    /// (build 25810808, the sword's `Attack_Start_Charge` fragment row: transitions to
+    /// `Attack_Primary_C1` from 0 ms, `Attack_Heavy` from 333 ms, `Attack_Heavy_Charged` at
+    /// 667 ms).
+    pub fn attack_of_fragment(&self, fragment: &str) -> Option<(usize, AttackKind)> {
+        (0..=self.combo.len())
+            .filter_map(|step| Some((step, self.schedule(step)?)))
+            .find_map(|(step, schedule)| {
+                [AttackKind::Light, AttackKind::Heavy, AttackKind::Charged]
+                    .into_iter()
+                    .find(|kind| {
+                        schedule
+                            .attack(*kind)
+                            .is_some_and(|attack| attack.fragment.eq_ignore_ascii_case(fragment))
+                    })
+                    .map(|kind| (step, kind))
+            })
     }
 
     /// The attack a key let go `held_ms` after its press makes in the first combo step
@@ -1234,6 +1262,30 @@ mod tests {
             aimed_charged: None,
             reactions: Vec::new(),
         }
+    }
+
+    /// The full-body fragment names its basic attack: the step that plays it and its kind; a
+    /// heavy attack of a later step is that step's own when only it plays it.
+    #[test]
+    fn a_fragment_names_its_step_and_kind() {
+        let stance = greatsword();
+        assert_eq!(
+            stance.attack_of_fragment("Attack_Primary_C1"),
+            Some((0, AttackKind::Light))
+        );
+        assert_eq!(
+            stance.attack_of_fragment("attack_heavy_charged"),
+            Some((0, AttackKind::Charged))
+        );
+        assert_eq!(
+            stance.attack_of_fragment("Attack_Primary_C2"),
+            Some((1, AttackKind::Light))
+        );
+        assert_eq!(
+            stance.attack_of_fragment("Attack_Heavy_C2"),
+            Some((1, AttackKind::Heavy))
+        );
+        assert_eq!(stance.attack_of_fragment("Attack_Start_Charge_C2"), None);
     }
 
     /// A combo step's charge motion is its own: the stance's for step 0, the combo's after.

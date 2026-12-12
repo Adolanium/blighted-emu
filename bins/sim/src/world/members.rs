@@ -711,6 +711,36 @@ pub(super) fn log_mob_group(mob: u64, carded: bool, group: &BundleGroup) {
     );
 }
 
+/// Whether `group` carries a vitals state: a mob's card, or its health after a change
+/// ([`mob_group`]).
+fn carries_vitals(group: &BundleGroup) -> bool {
+    group
+        .members
+        .iter()
+        .any(|member| matches!(member.state, MemberState::Vitals(_)))
+}
+
+/// Logs at debug level the health that the group of the mob of `card` carries to player
+/// `viewer`, once per send (the card, then each change). A live run then sets each value the
+/// client took (the client trace's `VITALS` lines) against what the server sent: on the game VM
+/// (2026-12-11, a guarding pistoleer) the client's bar stopped after the mob's first block while
+/// the server's health went on down, and the log held no health send to compare.
+pub(super) fn log_mob_health(viewer: u64, card: &MobCard, carded: bool, group: &BundleGroup) {
+    if !carries_vitals(group) {
+        return;
+    }
+    tracing::debug!(
+        player = viewer,
+        mob = card.entity,
+        health = card.state.health,
+        max_health = card.state.max_health,
+        carded,
+        first_damage = card.first_damage,
+        blocking = card.blocking,
+        "mob health sent"
+    );
+}
+
 /// Logs the card of another player `player` that viewer `viewer` gets, at debug level, as hex,
 /// as [`log_mob_group`] logs a mob's group.
 pub(super) fn log_player_card(viewer: u64, player: u64, group: &BundleGroup) {
@@ -1643,7 +1673,7 @@ mod tests {
     /// A mob that stands (retail `Lost_Totem_60`, position state in component 3, no ALC state)
     /// sends its place in its position state with its card, and no place after it.
     #[test]
-    fn a_standing_mob_sends_its_place_in_its_position_state_with_its_card_only() {
+    fn a_standing_mob_sends_its_place_with_its_card_only_and_its_health_on_change() {
         const POSITION_COMPONENT: u64 = 3;
         const MOB: u64 = (1 << 34) + 0x7c02;
         /// A scale of 1.5 as binary16.
@@ -1704,10 +1734,24 @@ mod tests {
             Some(nw_messages::Scale::Uniform(SCALE_BITS)),
             "retail scale"
         );
-        let later = mob_group(FIRST_REMOTE_INTEREST, &card, Some(&look), false)
+        assert!(carries_vitals(&carded), "the card sends the health");
+        let hurt = mob_group(FIRST_REMOTE_INTEREST, &card, Some(&look), false)
             .expect("encode")
-            .into_iter()
-            .flat_map(|group| group.members)
+            .expect("group");
+        assert!(carries_vitals(&hurt), "a change sends the health");
+        let unchanged = MobCard {
+            health_changed: false,
+            ..card_of(MOB, at(), state, None)
+        };
+        assert!(
+            mob_group(FIRST_REMOTE_INTEREST, &unchanged, Some(&look), false)
+                .expect("encode")
+                .is_none_or(|group| !carries_vitals(&group)),
+            "no health send without a change"
+        );
+        let later = hurt
+            .members
+            .iter()
             .any(|member| member.component == POSITION_COMPONENT);
         assert!(!later, "no place after the card");
         // A damageable structure sends its own slice's turn, not its prefab's.

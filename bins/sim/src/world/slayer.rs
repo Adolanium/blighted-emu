@@ -150,8 +150,23 @@ struct CageDrive {
     body_s: Option<f32>,
     /// The frame time of the record that started the first slot's fragment, s.
     body_start_s: f32,
+    /// Each fragment the first slot started since the attack input took them last, oldest
+    /// first ([`SlayerTrack::take_body_starts`]).
+    body_starts: Vec<BodyStart>,
     /// The player's settings mask (message 2515).
     settings: u32,
+}
+
+/// A fragment that the script runner's layer 0 (the full body) started in one record.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct BodyStart {
+    /// The play it started.
+    pub(super) play: LayerPlay,
+    /// The own state number of the record it started in
+    /// ([`super::members::own_state_counter`]).
+    pub(super) counter: u16,
+    /// That record's frame time, s.
+    pub(super) frame_s: f32,
 }
 
 impl Default for CageDrive {
@@ -164,6 +179,7 @@ impl Default for CageDrive {
             cleared: [false; CAGE_LAYERS],
             body_s: None,
             body_start_s: 0.0,
+            body_starts: Vec::new(),
             settings: UNCHANGED_CLIENT_SETTINGS,
         }
     }
@@ -416,6 +432,7 @@ impl SlayerTrack {
             cleared: [false; CAGE_LAYERS],
             body_s: motion.body_s,
             body_start_s: motion.body_start_s,
+            body_starts: Vec::new(),
             settings: motion.settings,
         };
         if let Some(counter) = counter {
@@ -489,6 +506,13 @@ impl SlayerTrack {
                     }
                     (None, seconds) => seconds,
                 };
+                if let Some(play) = now.filter(|_| fresh) {
+                    self.cage.body_starts.push(BodyStart {
+                        play: play.clone(),
+                        counter,
+                        frame_s,
+                    });
+                }
             }
         }
         self.upper_seconds.advance(frame_s);
@@ -543,6 +567,20 @@ impl SlayerTrack {
     /// The script runner's state, for the tests that read it (its running actions, its tags).
     pub(super) const fn cage_state(&self) -> &RunnerState {
         &self.cage.state
+    }
+
+    /// Each fragment the script runner's layer 0 (the full body) started since the last take,
+    /// one per record that started one, oldest first. The attack input takes them every message
+    /// and starts each basic attack in its own record ([`super::SimWorld::attack_input`]).
+    pub(super) fn take_body_starts(&mut self) -> Vec<BodyStart> {
+        std::mem::take(&mut self.cage.body_starts)
+    }
+
+    /// The fragments the full-body layer started since the last take, for the tests that read
+    /// them before the attack input takes them ([`Self::take_body_starts`]).
+    #[cfg(test)]
+    pub(super) fn body_starts(&self) -> &[BodyStart] {
+        &self.cage.body_starts
     }
 
     /// The layers the script runner played after the newest record, for the tests that read

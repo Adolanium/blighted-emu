@@ -227,6 +227,9 @@ impl FragmentRow {
             FragmentEnd::Passed if exit_offset_ms == 0 => time.at_record_start_ms >= self.length_ms,
             FragmentEnd::Passed => time.at_record_end_ms + exit_offset_ms > self.length_ms,
             FragmentEnd::Reached => time.at_record_end_ms + exit_offset_ms >= self.length_ms,
+            FragmentEnd::Stunned(stun_ms) => {
+                time.at_record_end_ms + exit_offset_ms >= self.length_ms.min(stun_ms)
+            }
         };
         !self.loops && done
     }
@@ -272,6 +275,15 @@ pub enum FragmentEnd {
     /// level 0 shake (`unarmed_r0_f`, 567 ms, 17 frames) cleared its slot 16 records after its
     /// start record (new character 2026-09-18, 94.211 s).
     Reached,
+    /// A hit reaction's fragment with no `CanTransition` marker, cut at its hit's stun, ms
+    /// (`HitStun`): the time at the end of the record reaches the stun, or the fragment's end
+    /// when that comes first, as [`FragmentEnd::Reached`] reaches the end. Observed (retail own
+    /// ledger, new character 2026-09-18, seqmine `attackseq3`, records of 1/30 s): the great
+    /// sword's `2960` (`r_R2_F`, 800 ms) of a `HitStun` 18 hit started in record 7682 and ended
+    /// (`16=45`) in record 7699, 18 frames in; the presses of 7688 and 7693 started nothing,
+    /// the press of 7699 started the press start in 7700. The mined reactions end so for every
+    /// stun ([`crate::player_attacks::ReactionEntry::stun_ms`]).
+    Stunned(u64),
 }
 
 /// A `SpellData` row, as far as the server reads it.

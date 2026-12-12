@@ -35,7 +35,7 @@
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
-use nw_content::player_attacks::{AttackMotion, ReactionEntry, stance_key};
+use nw_content::player_attacks::{AttackMotion, ReactionEntry, hit_stun_ms, stance_key};
 use nw_content::status_effects::StatusEffectRules;
 use nw_formats::mannequin::{CageWorld, EngineTest, StatusTest};
 use nw_formats::objectstream::lowercase_crc32;
@@ -378,6 +378,7 @@ impl SimWorld {
             no_reaction: grit_left.is_some_and(|left| left > 0.0),
             hit_volume: None,
             angle_deg,
+            stun_ms: hit_stun_ms(blow.hit_stun),
         };
         let hit = HitFacts {
             blocked: guard.is_some(),
