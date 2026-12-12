@@ -774,6 +774,10 @@ pub struct PlayerProgression {
     /// its rested experience; 0 on a handoff, which counts no time away.
     #[serde(default)]
     pub away_ns: u64,
+    /// The main-hand option slot it had selected at the save; `None` for none saved (world
+    /// migration 0055).
+    #[serde(default)]
+    pub held_weapon_option: Option<u32>,
 }
 
 /// A player's season pass state (world migration 0041), as a join, a handoff and a save carry
@@ -1958,6 +1962,7 @@ mod tests {
             },
             rested_experience: u32::MAX,
             away_ns: u64::MAX,
+            held_weapon_option: Some(u32::MAX),
         }
     }
 

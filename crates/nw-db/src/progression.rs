@@ -135,7 +135,7 @@ pub(crate) fn to_column<T: TryInto<i64>>(value: T, field: &'static str) -> Resul
 }
 
 /// A program value as its `SMALLINT` column.
-fn small_column<T: TryInto<i16>>(value: T, field: &'static str) -> Result<i16, DbError> {
+pub(crate) fn small_column<T: TryInto<i16>>(value: T, field: &'static str) -> Result<i16, DbError> {
     value.try_into().map_err(|_| DbError::OutOfRange { field })
 }
 
@@ -594,6 +594,7 @@ mod infra_tests {
                 pvp_wanted: true,
                 cyclic_turns: BTreeMap::from([("puzzlestone_a".to_owned(), 3)]),
                 fishing_bait: Some("FishingBaitT2".to_owned()),
+                held_weapon_option: Some(25),
             },
             // The retail `Playthrough_Part_04` login pool, saved at the state's time.
             rested: SavedRested {
