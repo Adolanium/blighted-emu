@@ -868,12 +868,13 @@ fn run_step(
         Step::SeasonalSpawns => {
             let report = build_seasonal_spawns(&paks()?, layout)?;
             println!(
-                "{}: {} seasonal groups, {} gimmick groups ({} with an explosion), {} locations \
-                 of {} capitals ({} skipped, missing {:?})",
+                "{}: {} seasonal groups, {} gimmick groups ({} with an explosion), {} free-for-all \
+                 chest groups, {} locations of {} capitals ({} skipped, missing {:?})",
                 report.path.display(),
                 report.groups,
                 report.gimmicks,
                 report.explosions,
+                report.ffa_chests,
                 report.locations,
                 report.capitals,
                 report.skipped,

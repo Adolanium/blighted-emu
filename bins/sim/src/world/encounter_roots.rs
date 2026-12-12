@@ -1068,7 +1068,7 @@ struct DefendedRun {
 }
 
 /// A start object that a gather does not remove at once: the gather empties it and starts its
-/// delayed event, and the object goes when the event's delay ends.
+/// delayed event, and the object goes when the event's delay ends, or in the next tick.
 ///
 /// Observed (retail `99a_msq_01b_learnsoulwardens`, the holdout glyph): at the gather's end
 /// (242.570 s) the server sends the glyph's gatherable controller `Depleted` (c3 `010108`), its
@@ -1076,6 +1076,15 @@ struct DefendedRun {
 /// whole delay, 3 s (c6 `01014200`); the glyph's slot stops 3.015 s later (245.585 s), in the tick
 /// that ends the encounter's `Interact` stage. The glyph's spawn group has no interact member, so
 /// the table names its component.
+///
+/// Observed (retail `FFA_CursedStashAndEliteDoubloonCache` and
+/// `FFA_LootCursedHoardsAndGetGoldenCoconut`, the cursed doubloon chests of the free-for-all
+/// zone): at the gather's end the server sends the chest's gatherable controller `Depleted` (c3
+/// `010108`) and its delayed event with a delay of 1 s (`01013c00`: c5 of the small chest at
+/// 108.871 s, c4 of the large one at 266.523 s), and no change of its interact state; the chest's
+/// slot stops in the next tick (108.886 s, 266.541 s). Neither card has an interact member: the
+/// gather's start counts its gatherer on c4 of the small chest (`04b22d010200000001` at
+/// 103.773 s) and on c5 of the large one.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct GatherVanish {
     /// The start object's slice.
@@ -1084,14 +1093,42 @@ struct GatherVanish {
     interact: u64,
     /// Its delayed event's delay, seconds.
     delay_s: f32,
+    /// The gather's end turns its interact state off ([`GATHERED_INTERACT`]).
+    interact_off: bool,
+    /// It goes at its delayed event's end; else in the tick after the gather's end.
+    waits_for_delay: bool,
 }
 
+/// The delay of a cursed doubloon chest's delayed event at its gather's end ([`GatherVanish`]).
+const CURSED_CHEST_DELAY_S: f32 = 1.0;
+/// How long an object that does not wait for its delayed event stays after its gather's end:
+/// no time, so the next tick ([`EncounterObjects::tick`] runs before the gathers end) removes it.
+const GONE_NEXT_TICK_MS: u64 = 0;
+
 /// The start objects whose gather a retail capture shows ending this way.
-const GATHER_VANISHES: [GatherVanish; 1] = [GatherVanish {
-    slice: "slices/pois/ancient/design/holdout/worldevent_holdout_interactobject_master.dynamicslice",
-    interact: 4,
-    delay_s: 3.0,
-}];
+const GATHER_VANISHES: [GatherVanish; 3] = [
+    GatherVanish {
+        slice: "slices/pois/ancient/design/holdout/worldevent_holdout_interactobject_master.dynamicslice",
+        interact: 4,
+        delay_s: 3.0,
+        interact_off: true,
+        waits_for_delay: true,
+    },
+    GatherVanish {
+        slice: "slices/worldevents/cutlasskeys/master_lootcontainer_pvp.dynamicslice",
+        interact: 4,
+        delay_s: CURSED_CHEST_DELAY_S,
+        interact_off: false,
+        waits_for_delay: false,
+    },
+    GatherVanish {
+        slice: "slices/worldevents/cutlasskeys/master_lootcontainer_pvp_large.dynamicslice",
+        interact: 5,
+        delay_s: CURSED_CHEST_DELAY_S,
+        interact_off: false,
+        waits_for_delay: false,
+    },
+];
 
 /// The interact state of a gathered start object (Observed: the holdout glyph at 242.570 s).
 const GATHERED_INTERACT: InteractState = InteractState {
@@ -1615,8 +1652,9 @@ impl EncounterObjects {
     }
 
     /// A player's gather of start object `number` ended at `now_ms`: an object of
-    /// [`GATHER_VANISHES`] is emptied, its interact state goes off and its delayed event starts
-    /// (it goes at the event's end, [`Self::tick`]); any other goes now.
+    /// [`GATHER_VANISHES`] is emptied, its delayed event starts and its interact state goes off
+    /// when its row says so (it goes at the event's end or in the next tick, [`Self::tick`]);
+    /// any other goes now.
     pub(super) fn gathered(&mut self, number: u64, now_ms: u64) {
         let Some(object) = self.objects.get_mut(&number) else {
             return;
@@ -1644,11 +1682,18 @@ impl EncounterObjects {
             }
             changed.push(member.clone());
         }
-        object.set_interact(GATHERED_INTERACT);
+        if vanish.interact_off {
+            object.set_interact(GATHERED_INTERACT);
+        }
         object.changed.sort_by_key(|member| member.component);
         object.depleted = true;
         object.version += 1;
-        object.vanish_at_ms = Some(now_ms.saturating_add(seconds_ms(vanish.delay_s)));
+        let stays_ms = if vanish.waits_for_delay {
+            seconds_ms(vanish.delay_s)
+        } else {
+            GONE_NEXT_TICK_MS
+        };
+        object.vanish_at_ms = Some(now_ms.saturating_add(stays_ms));
     }
 
     /// The gathered start objects whose delayed event ended by `now_ms` go, and the broken
@@ -2575,6 +2620,75 @@ pub(in crate::world) mod tests {
             objects.group(number, slot(false), &mut sent).is_none(),
             "gathered once"
         );
+    }
+
+    /// The cursed doubloon chests' slices, assets and card members, and their retail changes
+    /// ([`GatherVanish`]): the gather's start on the interact state the table names, and at
+    /// the end `Depleted` and the delayed event of 1 s, no interact change.
+    const CURSED_CHESTS: [(usize, &str, &str, &str, &str, &str); 2] = [
+        (
+            1,
+            "ea4cab4b321e5561b102d355026e892e",
+            r#"["010e0101c8", "020d010145c26700442fb00011bb", "030c010104", "0583310103000000"]"#,
+            "04b22d010200000001",
+            "05833101013c00",
+            "the small chest (FFA_CursedStashAndEliteDoubloonCache)",
+        ),
+        (
+            2,
+            "0aa858ccff7a5bc0af9992a3f3c0c9f9",
+            r#"["010e0101ca", "020d010345bf761d440710b01566407fac7d50fdd2", "030c010104", "0483310103000000"]"#,
+            "05b22d010200000001",
+            "04833101013c00",
+            "the large chest (FFA_LootCursedHoardsAndGetGoldenCoconut)",
+        ),
+    ];
+
+    /// The small cursed doubloon chest's index in [`CURSED_CHESTS`].
+    pub(in crate::world) const SMALL_CURSED_CHEST: usize = 0;
+
+    /// The slice of cursed doubloon chest `chest` of [`CURSED_CHESTS`] and a start object table
+    /// of its retail row.
+    pub(in crate::world) fn cursed_chest_table(chest: usize) -> (&'static str, TownProps) {
+        let (vanish, asset, members, ..) = CURSED_CHESTS[chest];
+        let slice = GATHER_VANISHES[vanish].slice;
+        let table = TownProps::parse(&format!(
+            r#"{{"props": [{{"asset": "{asset}", "slice": "{slice}", "members": {members}}}]}}"#
+        ))
+        .expect("table");
+        (slice, table)
+    }
+
+    /// A cursed doubloon chest counts its gatherer at the gather's start; its end sends
+    /// `Depleted` and its 1 s delayed event, and the chest goes in the next tick.
+    #[test]
+    fn a_cursed_chest_goes_in_the_tick_after_its_gather() {
+        const GATHER_END_MS: u64 = 108_871;
+        const NEXT_TICK_MS: u64 = GATHER_END_MS + 15;
+        for (index, (_, _, _, started_change, delayed_change, chest)) in
+            CURSED_CHESTS.into_iter().enumerate()
+        {
+            let (slice, table) = cursed_chest_table(index);
+            let mut objects = EncounterObjects::build(&table);
+            let number = objects.spawn(slice, AT, 0.0).expect("spawned");
+            let mut sent = HashMap::new();
+            objects.group(number, slot(true), &mut sent).expect("card");
+            objects.gather_started(number);
+            let started = objects
+                .group(number, slot(false), &mut sent)
+                .expect("start");
+            assert_eq!(encoded_members(&started), [started_change], "{chest}");
+            objects.gathered(number, GATHER_END_MS);
+            let ended = objects.group(number, slot(false), &mut sent).expect("end");
+            assert_eq!(
+                encoded_members(&ended),
+                ["030c010108", delayed_change],
+                "{chest}: no interact change"
+            );
+            assert!(objects.stands(number), "{chest}: sent before it goes");
+            objects.tick(NEXT_TICK_MS, 0);
+            assert!(!objects.stands(number), "{chest}: gone in the next tick");
+        }
     }
 
     /// Retail `CATACOMBS5`: the chest's interact state (c3) counts its gatherer from 156.081 s

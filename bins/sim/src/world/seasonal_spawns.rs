@@ -48,6 +48,30 @@
 //!
 //! **Unknown**: whether the explosion hurts mobs and other barrels (the capture holds the hits
 //! on the own player only, and the player took none).
+//!
+//! # Free-for-all chest groups (cursed doubloon chests)
+//!
+//! The same file's free-for-all chest groups have no schedule: the sim keeps their live count of
+//! cursed doubloon chests standing all the time, by the same rule
+//! ([`SimWorld::keep_ffa_chests`]). A chest is a start object; a player without the
+//! free-for-all flag cannot gather it (`GatherRefusal::NoFfaFlag` of [`super::gathering`]: its
+//! gatherable is `IsFFARestricted`), its gather rolls its variant's loot table, and it goes in the
+//! tick after its gather ([`super::encounter_roots`]).
+//!
+//! **Observed** (game paks and data of build 25810808): the 35 capitals of
+//! `WorldEvent_SpawnGroup_PVPDoubloonChest_*` stand in territory 10 (Cutlass Keys) and in the
+//! free-for-all areas 9120 and 9202 to 9208 (`IsFFA`); each has one area spawner of
+//! `master_lootcontainer_pvp` (27, "Cursed Stash") or `master_lootcontainer_pvp_large` (8,
+//! "Cursed Hoard"). The spawner of `_419218286` has a live count of 5, a respawn range of 600 to
+//! 900 s and 10 locations. Retail removed a chest in the tick after its gather
+//! (`FFA_CursedStashAndEliteDoubloonCache` 108.886 s).
+//!
+//! **Inferred**: a gathered chest comes back by its spawner's respawn range: the chest goes, so
+//! no node is left to grow back by the gatherable row's `MinRespawnRate` and `MaxRespawnRate`
+//! (900 and 1000 s). No capture shows a new chest at a location after a gather.
+//!
+//! **Unknown**: the places of the `10ws_DoubloonChestPvP_Medium` chest (no spawner of the paks
+//! spawns its variant).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -79,6 +103,8 @@ pub(super) struct SeasonalRuns {
     gimmicks: Option<Vec<GimmickRun>>,
     /// When the gimmick groups were last kept at their live count.
     gimmicks_kept_at_ms: Option<u64>,
+    /// The free-for-all chest groups' runs, in the order of the content's.
+    ffa_chests: Vec<GroupRun>,
 }
 
 /// One gimmick group's run.
@@ -141,6 +167,22 @@ impl SimWorld {
             }
             self.seasonal.groups[index] = run;
         }
+        self.keep_ffa_chests(&content.seasonal_spawns.ffa_chests, now_ms);
+    }
+
+    /// Keeps the free-for-all chest groups `groups` at their live count at `now_ms` (module
+    /// doc): they have no schedule. The open world builds its start objects table in its first
+    /// tick: the groups wait for it, as a spawn before it finds no object of their slice.
+    fn keep_ffa_chests(&mut self, groups: &[SeasonalSpawnGroup], now_ms: u64) {
+        if groups.is_empty() || !self.encounter_objects.has_kinds() {
+            return;
+        }
+        let mut runs = std::mem::take(&mut self.seasonal.ffa_chests);
+        runs.resize_with(groups.len(), GroupRun::default);
+        for (group, run) in groups.iter().zip(&mut runs) {
+            self.keep_group(group, run, now_ms);
+        }
+        self.seasonal.ffa_chests = runs;
     }
 
     /// Runs the gimmick spawn groups at `now_ms` (module doc): a broken object explodes and
@@ -418,7 +460,9 @@ mod tests {
     use nw_world::seasonal_spawns::ExplosionEvent;
 
     use super::super::encounter_roots::EncounterObjects;
-    use super::super::encounter_roots::tests::{BARREL_HEALTH, BARREL_SLICE, barrel_table};
+    use super::super::encounter_roots::tests::{
+        BARREL_HEALTH, BARREL_SLICE, SMALL_CURSED_CHEST, barrel_table, cursed_chest_table,
+    };
     use super::super::tests::{CELL_M, connection, join, table, test_spawn, world_with_spawns};
     use super::*;
     use crate::combat::AttackRefusal;
@@ -459,30 +503,106 @@ mod tests {
             slice: SLICE.to_owned(),
             live_count: LIVE,
             respawn_s: [RESPAWN_S, RESPAWN_S],
-            locations: (0..LOCATIONS)
-                .map(|index| {
-                    // Four places a few metres apart.
-                    #[allow(clippy::cast_precision_loss, reason = "an index below four")]
-                    let step = index as f32;
-                    SpawnLocation {
-                        position: [CELL_M / 2.0 + step, 10.0, 50.0],
-                        yaw_deg: 0.0,
-                    }
-                })
-                .collect(),
+            locations: cell_locations(),
         }]);
         world.content = Arc::new(content);
         world
     }
 
-    fn standing(world: &SimWorld) -> Vec<u64> {
-        let mut numbers: Vec<u64> = world.seasonal.groups[0]
-            .standing
-            .values()
-            .copied()
-            .collect();
+    /// [`LOCATIONS`] places a metre apart in the cell of `sim-a`.
+    fn cell_locations() -> Vec<SpawnLocation> {
+        (0..LOCATIONS)
+            .map(|index| {
+                #[allow(clippy::cast_precision_loss, reason = "an index below four")]
+                let step = index as f32;
+                SpawnLocation {
+                    position: [CELL_M / 2.0 + step, 10.0, 50.0],
+                    yaw_deg: 0.0,
+                }
+            })
+            .collect()
+    }
+
+    /// The objects standing for `run`, in number order.
+    fn numbers(run: &GroupRun) -> Vec<u64> {
+        let mut numbers: Vec<u64> = run.standing.values().copied().collect();
         numbers.sort_unstable();
         numbers
+    }
+
+    fn standing(world: &SimWorld) -> Vec<u64> {
+        numbers(&world.seasonal.groups[0])
+    }
+
+    /// The respawn range of the test chest group, seconds and milliseconds: retail's spawner
+    /// range (`worldevent_spawngroup_pvpdoubloonchest_419218286`).
+    const CHEST_RESPAWN_S: [f32; 2] = [600.0, 900.0];
+    const CHEST_RESPAWN_MS: [u64; 2] = [600_000, 900_000];
+
+    /// A world of `sim-a` with one group of the small cursed doubloon chest of [`LOCATIONS`]
+    /// places in its cell and [`LIVE`] chests alive; the start objects table is built when
+    /// `built`.
+    fn chest_world(built: bool) -> SimWorld {
+        let mut world = world_with_spawns(Vec::new());
+        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        let (slice, chest_table) = cursed_chest_table(SMALL_CURSED_CHEST);
+        if built {
+            world.encounter_objects = EncounterObjects::build(&chest_table);
+        }
+        let mut content = (*world.content).clone();
+        content.seasonal_spawns.ffa_chests = vec![SeasonalSpawnGroup {
+            schedule: String::new(),
+            name: "AreaSpawner".to_owned(),
+            slice: slice.to_owned(),
+            live_count: LIVE,
+            respawn_s: CHEST_RESPAWN_S,
+            locations: cell_locations(),
+        }];
+        world.content = Arc::new(content);
+        world
+    }
+
+    fn chests(world: &SimWorld) -> Vec<u64> {
+        numbers(&world.seasonal.ffa_chests[0])
+    }
+
+    #[test]
+    fn a_free_for_all_chest_group_stands_with_no_schedule_and_respawns_by_its_spawner() {
+        let mut world = chest_world(true);
+        world.tick_seasonal_spawns(NOW);
+        let first = chests(&world);
+        assert_eq!(first.len(), 2, "the live count, with no schedule open");
+        assert!(
+            first
+                .iter()
+                .all(|number| world.encounter_objects.stands(*number))
+        );
+        // A player gathers one: it goes in the next tick, and another comes in the spawner's
+        // respawn range.
+        world.encounter_objects.gathered(first[0], NOW);
+        world.encounter_objects.tick(NOW + 1, 0);
+        let gathered = NOW + CHECK_INTERVAL_MS;
+        world.tick_seasonal_spawns(gathered);
+        assert_eq!(chests(&world), vec![first[1]]);
+        let [shortest, longest] = CHEST_RESPAWN_MS;
+        world.tick_seasonal_spawns(gathered + shortest - CHECK_INTERVAL_MS);
+        assert_eq!(chests(&world).len(), 1, "not before the shortest respawn");
+        world.tick_seasonal_spawns(gathered + longest);
+        let second = chests(&world);
+        assert_eq!(second.len(), 2, "back by the longest respawn");
+        assert!(!second.contains(&first[0]), "a new chest");
+    }
+
+    #[test]
+    fn a_free_for_all_chest_group_waits_for_the_start_objects_table() {
+        let mut world = chest_world(false);
+        world.tick_seasonal_spawns(NOW);
+        assert!(world.seasonal.ffa_chests.is_empty(), "no table, no run");
+        world.encounter_objects =
+            EncounterObjects::build(&cursed_chest_table(SMALL_CURSED_CHEST).1);
+        world.tick_seasonal_spawns(NOW + CHECK_INTERVAL_MS);
+        assert_eq!(chests(&world).len(), 2, "the live count");
+        assert!(!world.seasonal.ffa_chests[0].slice_missing);
     }
 
     #[test]

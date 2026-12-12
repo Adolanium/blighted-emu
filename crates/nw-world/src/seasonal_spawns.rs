@@ -25,6 +25,21 @@
 //! 2026-11-30, 3648112.30 s). The barrel slice has a spawner `Explosion` of
 //! `gimmick_static_pirate_explosive_barrel_explosion.dynamicslice`, whose damage component names
 //! the row `Gimmick_Explosive_Barrel` of `DamageTable_Structures`.
+//!
+//! The file also holds the free-for-all chest groups (`ffa_chests`): the area spawners of the
+//! Cursed Mists that keep the cursed doubloon chests standing all year.
+//!
+//! Observed (game paks of build 25810808): 35 slices
+//! `coatgen/*/worldevent_spawngroup_pvpdoubloonchest_*` each hold one area spawner that names its
+//! slice itself (no alias): 27 spawn `slices/worldevents/cutlasskeys/master_lootcontainer_pvp`
+//! (default variant `10WS_CurseDoubloonChest_Small`, gatherable `10ws_DoubloonChestPvP_Small`,
+//! the "Cursed Stash") and 8 spawn `master_lootcontainer_pvp_large` (variant
+//! `10WS_CurseDoubloonChest_Large`, gatherable `10ws_DoubloonChestPvP_Large`, the "Cursed
+//! Hoard"). The spawner of `worldevent_spawngroup_pvpdoubloonchest_419218286` has `m_liveCount`
+//! 5, a respawn range of 600 to 900 s and 10 locations (`sp01` to `sp10`). No spawner places the
+//! `_Medium` variant. Retail sent a chest as its own entity with a card of that slice (asset
+//! `ea4cab4b...` for the small one, `0aa858cc...` for the large one; `FFA_CursedStashAndEliteDoubloonCache`
+//! 94.371 s, `FFA_LootCursedHoardsAndGetGoldenCoconut` 226.457 s).
 
 use std::path::{Path, PathBuf};
 
@@ -110,6 +125,9 @@ pub struct SeasonalSpawns {
     /// The gimmick spawn groups, in capital order.
     #[serde(default)]
     pub gimmicks: Vec<GimmickSpawnGroup>,
+    /// The free-for-all chest groups, in capital order. They have no schedule.
+    #[serde(default)]
+    pub ffa_chests: Vec<SeasonalSpawnGroup>,
 }
 
 /// Why the file cannot be read or written.
@@ -139,6 +157,7 @@ impl SeasonalSpawns {
         Self {
             groups: groups.into_iter().collect(),
             gimmicks: Vec::new(),
+            ffa_chests: Vec::new(),
         }
     }
 
@@ -219,6 +238,14 @@ mod tests {
                 ..GimmickExplosion::default()
             }),
         });
+        table.ffa_chests.push(SeasonalSpawnGroup {
+            schedule: String::new(),
+            slice: "slices/worldevents/cutlasskeys/master_lootcontainer_pvp.dynamicslice"
+                .to_owned(),
+            live_count: 5,
+            respawn_s: [600.0, 900.0],
+            ..lost_presents()
+        });
         let dir = tempfile::tempdir().expect("dir");
         let layout = ContentLayout::new(dir.path(), "1");
         table.write(&layout.file(SEASONAL_SPAWNS)).expect("write");
@@ -227,5 +254,15 @@ mod tests {
             SeasonalSpawns::load(&ContentLayout::new(dir.path(), "none")),
             Err(SeasonalSpawnsError::Io { .. })
         ));
+    }
+
+    #[test]
+    fn a_file_written_before_the_chest_groups_reads_with_none() {
+        let table = SeasonalSpawns::of([lost_presents()]);
+        let mut json = serde_json::to_value(&table).expect("json");
+        json.as_object_mut().expect("object").remove("ffa_chests");
+        let read: SeasonalSpawns = serde_json::from_value(json).expect("read");
+        assert_eq!(read, table);
+        assert!(read.ffa_chests.is_empty());
     }
 }

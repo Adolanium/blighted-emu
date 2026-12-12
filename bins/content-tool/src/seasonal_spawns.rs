@@ -19,13 +19,19 @@
 //! its slice itself (no alias): the explosive barrel groups, with the slice their barrel spawns
 //! when it breaks ([`nw_world::seasonal_spawns`]).
 //!
+//! The file's free-for-all chest groups ([`FFA_CHEST_GROUPS`]) are the capitals whose area
+//! spawner names the cursed doubloon chest slice itself (no alias), as the gimmick groups do
+//! ([`nw_world::seasonal_spawns`]).
+//!
 //! The schedule id of each row is this server's switch: the retail slices hold no schedule
 //! constraint. Retail showed two such presents on 2026-11-30, in the Winter Convergence event.
 
 use std::path::PathBuf;
 
 use nw_content::layout::{ContentLayout, OPEN_WORLD_LEVEL, SEASONAL_SPAWNS};
-use nw_world::level_script::{ScriptEntity, SliceScript, SpawnerKind, SpawnerRules, Transform};
+use nw_world::level_script::{
+    AssetRef, ScriptEntity, SliceScript, SpawnerKind, SpawnerRules, Transform,
+};
 use nw_world::seasonal_spawns::{
     ExplosionEvent, GimmickExplosion, GimmickSpawnGroup, SeasonalSpawnGroup, SeasonalSpawns,
     SpawnLocation,
@@ -51,6 +57,14 @@ pub const GIMMICK_GROUPS: [&str; 2] = [
     "gimmick_vault_spawngroup_explosive_barrel_standard",
 ];
 
+/// The free-for-all chest groups: the start of the slice file name (lower case) of a group's
+/// capital (Observed: 35 such slices in the paks of build 25810808, each with one area spawner
+/// of `master_lootcontainer_pvp` or `master_lootcontainer_pvp_large`).
+pub const FFA_CHEST_GROUPS: [&str; 1] = ["worldevent_spawngroup_pvpdoubloonchest"];
+
+/// The schedule of a group that stands all the time (the gimmick and free-for-all chest groups).
+const NO_SCHEDULE: &str = "";
+
 /// What `seasonal-spawns` wrote.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SeasonalSpawnsReport {
@@ -68,6 +82,8 @@ pub struct SeasonalSpawnsReport {
     pub gimmicks: usize,
     /// The gimmick groups whose object spawns a slice that hurts.
     pub explosions: usize,
+    /// The free-for-all chest groups written.
+    pub ffa_chests: usize,
     /// Slice or alias paths named but not in the paks.
     pub missing_slices: Vec<String>,
 }
@@ -81,10 +97,20 @@ pub fn schedule_of(path: &str) -> Option<&'static str> {
         .map(|(_, schedule)| *schedule)
 }
 
+/// Whether the file name of the slice at `path` starts with one of `prefixes` (lower case).
+fn named_by(path: &str, prefixes: &[&str]) -> bool {
+    let file = file_name(path).to_lowercase();
+    prefixes.iter().any(|prefix| file.starts_with(prefix))
+}
+
 /// Whether the capital that places the slice at `path` is a gimmick spawn group.
 pub fn is_gimmick_group(path: &str) -> bool {
-    let file = file_name(path).to_lowercase();
-    GIMMICK_GROUPS.iter().any(|prefix| file.starts_with(prefix))
+    named_by(path, &GIMMICK_GROUPS)
+}
+
+/// Whether the capital that places the slice at `path` is a free-for-all chest group.
+pub fn is_ffa_chest_group(path: &str) -> bool {
+    named_by(path, &FFA_CHEST_GROUPS)
 }
 
 /// The world place of a location at `local` in the frame of a capital placed at `capital`.
@@ -105,6 +131,15 @@ pub fn area_spawner(script: &SliceScript) -> Option<(&ScriptEntity, SpawnerRules
             .rules
             .filter(|rules| rules.kind == SpawnerKind::Area)?;
         Some((entity, rules))
+    })
+}
+
+/// The first area spawner of `script` that names its slice itself (no alias), with its spawn
+/// rules and that slice's asset.
+pub fn slice_area_spawner(script: &SliceScript) -> Option<(&ScriptEntity, SpawnerRules, AssetRef)> {
+    area_spawner(script).and_then(|(entity, rules)| {
+        let asset = entity.spawner.as_ref()?.slice.clone()?;
+        Some((entity, rules, asset))
     })
 }
 
@@ -181,8 +216,10 @@ pub fn build_seasonal_spawns(
     }
     let mut table = SeasonalSpawns::of(groups);
     table.gimmicks = gimmick_groups(index, &mut slices, &mut report)?;
+    table.ffa_chests = ffa_chest_groups(index, &mut slices, &mut report)?;
     report.groups = table.groups.len();
     report.gimmicks = table.gimmicks.len();
+    report.ffa_chests = table.ffa_chests.len();
     report.explosions = table
         .gimmicks
         .iter()
@@ -242,11 +279,7 @@ fn gimmick_groups(
         let Some(script) = read_script(slices, &path, &mut report.missing_slices)? else {
             continue;
         };
-        let spawner = area_spawner(&script).and_then(|(entity, rules)| {
-            let asset = entity.spawner.as_ref()?.slice.clone()?;
-            Some((entity, rules, asset))
-        });
-        let Some((entity, rules, asset)) = spawner else {
+        let Some((entity, rules, asset)) = slice_area_spawner(&script) else {
             report.skipped += 1;
             continue;
         };
@@ -255,7 +288,7 @@ fn gimmick_groups(
             Some(object) => explosion_of(slices, &object)?,
             None => None,
         };
-        let spawns = spawn_group("", &script, (entity, rules), slice, &capital);
+        let spawns = spawn_group(NO_SCHEDULE, &script, (entity, rules), slice, &capital);
         report.locations += spawns.locations.len();
         groups.push(GimmickSpawnGroup {
             capital: position_of(&capital),
@@ -267,10 +300,35 @@ fn gimmick_groups(
     Ok(groups)
 }
 
+/// The free-for-all chest groups of the open world: each capital of [`FFA_CHEST_GROUPS`] whose
+/// area spawner names a slice.
+fn ffa_chest_groups(
+    index: &PakIndex,
+    slices: &mut PakSlices,
+    report: &mut SeasonalSpawnsReport,
+) -> Result<Vec<SeasonalSpawnGroup>, ToolError> {
+    let mut groups = Vec::new();
+    for (path, capital) in script_placements(index, OPEN_WORLD_LEVEL, is_ffa_chest_group)? {
+        report.capitals += 1;
+        let Some(script) = read_script(slices, &path, &mut report.missing_slices)? else {
+            continue;
+        };
+        let Some((entity, rules, asset)) = slice_area_spawner(&script) else {
+            report.skipped += 1;
+            continue;
+        };
+        let slice = slices.asset_path(&asset)?;
+        let group = spawn_group(NO_SCHEDULE, &script, (entity, rules), slice, &capital);
+        report.locations += group.locations.len();
+        groups.push(group);
+    }
+    Ok(groups)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nw_world::level_script::{AssetRef, Spawner};
+    use nw_world::level_script::Spawner;
 
     /// The capital of the first lost present zone (9238, 3169, 73, no rotation).
     const ZONE_PLACE: [f32; 3] = [9238.0, 3169.0, 73.0];
@@ -413,5 +471,42 @@ mod tests {
     #[test]
     fn a_point_spawner_is_no_area_spawner() {
         assert!(area_spawner(&zone(SpawnerKind::Point)).is_none());
+    }
+
+    #[test]
+    fn a_pvp_doubloon_chest_group_is_a_free_for_all_chest_group() {
+        assert!(is_ffa_chest_group(
+            "coatgen/x/worldevent_spawngroup_pvpdoubloonchest_419218286.dynamicslice"
+        ));
+        assert!(
+            is_ffa_chest_group("coatgen/x/WorldEvent_SpawnGroup_PVPDoubloonChest_1.dynamicslice"),
+            "any case"
+        );
+        assert!(!is_ffa_chest_group(
+            "slices/worldevents/cutlasskeys/master_lootcontainer_pvp.dynamicslice"
+        ));
+        assert!(!is_gimmick_group(
+            "coatgen/x/worldevent_spawngroup_pvpdoubloonchest_1.dynamicslice"
+        ));
+    }
+
+    #[test]
+    fn only_an_area_spawner_that_names_its_slice_gives_a_slice_and_asset() {
+        assert!(
+            slice_area_spawner(&zone(SpawnerKind::Area)).is_none(),
+            "an alias is no slice"
+        );
+        let chest = AssetRef {
+            guid: [0xea; 16],
+            path: "slices/worldevents/cutlasskeys/master_lootcontainer_pvp.dynamicslice".to_owned(),
+        };
+        let mut script = zone(SpawnerKind::Area);
+        let spawner = script.entities[0].spawner.as_mut().expect("spawner");
+        spawner.alias = None;
+        spawner.slice = Some(chest.clone());
+        let (entity, rules, asset) = slice_area_spawner(&script).expect("slice spawner");
+        assert_eq!(entity.id, SPAWNER_ID);
+        assert_eq!(rules.live_count, LIVE_COUNT);
+        assert_eq!(asset, chest);
     }
 }
