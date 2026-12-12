@@ -9,11 +9,13 @@
 use std::collections::BTreeMap;
 
 use nw_messages::entity_ids::IdHolder;
+use nw_messages::game_mode_participant::NO_TEAM;
+use nw_messages::keyed_list::IndexedList;
 use nw_messages::social::states::GroupsState;
 use nw_messages::{
-    EntitySlots, InputPosition, LOCAL_PLAYER_INTEREST, MemberState, MessageError, PLAYER_VITALS_ID,
-    RAW_ID_LEN, ServerMessage, SlotRead, SlotUpdate, VitalsData, WorldPosition, facet_of_raw_id,
-    number_of_seen_raw_id, release_raw_id,
+    EntitySlots, HEALTHY_GATHERABLE, InputPosition, LOCAL_PLAYER_INTEREST, MemberState,
+    MessageError, PLAYER_VITALS_ID, RAW_ID_LEN, ServerMessage, SlotRead, SlotUpdate, VitalsData,
+    WorldPosition, facet_of_raw_id, number_of_seen_raw_id, release_raw_id,
 };
 use nw_rep_client::own_state::{KeptState, OwnStateReader};
 use nw_rep_client::rep::Received;
@@ -83,6 +85,41 @@ pub struct Seen {
     pub mob: bool,
     /// Whether its vitals said it died.
     pub dead: bool,
+    /// The facet entity of its card (`facet_of_raw_id` of the card's id): the id by which the
+    /// own objectives name a quest POI.
+    pub facet: Option<u64>,
+    /// The `gatherableState` of its gatherable controller (a mob's remains have one too).
+    pub gatherable: Option<u8>,
+    /// A player's `lastTeamIndex` (its game mode participant state): only players have one
+    /// (retail sends no character id in another player's card).
+    pub team: Option<u8>,
+}
+
+impl Seen {
+    /// Reads what `update` (of this entity) tells of it.
+    fn read(&mut self, update: &SlotUpdate) {
+        self.mob |= is_mob_card(update);
+        if let Some(card) = update.card {
+            self.facet = card.gde_ref.map(|id| facet_of_raw_id(&id)).or(self.facet);
+        }
+        if let Some(place) = update.position {
+            self.place = Some(place);
+        }
+        if let Some(dead) = vitals_dead(update) {
+            self.dead = dead;
+        }
+        for member in &update.members {
+            match &member.state {
+                MemberState::GameModeParticipant(state) => {
+                    self.team = state.last_team.or(self.team);
+                }
+                MemberState::GatherableController(state) => {
+                    self.gatherable = state.gatherable_state.or(self.gatherable);
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// What one bot knows of the world.
@@ -109,6 +146,10 @@ pub struct World {
     group_invites: Vec<[u8; RAW_ID_LEN]>,
     /// Whether the own generic invite state names an invite (its id is not all zero).
     generic_invite: bool,
+    /// The facet entities of the own objectives' POIs, by list index.
+    quest_pois: BTreeMap<u64, u64>,
+    /// The own `lastTeamIndex`.
+    own_team: Option<u8>,
     received: u64,
 }
 
@@ -191,6 +232,7 @@ impl World {
                     self.own_dead = Some(dead);
                 }
                 self.read_own_invites(update);
+                self.read_own_goals(update);
                 self.own_states
                     .add_members(0, self.received, &update.members)
                     .map_err(WorldError::OwnState)?;
@@ -202,16 +244,87 @@ impl World {
             let Some(entity) = update.entity else {
                 continue;
             };
-            let seen = self.entities.entry(entity).or_default();
-            seen.mob |= is_mob_card(update);
-            if let Some(place) = update.position {
-                seen.place = Some(place);
-            }
-            if let Some(dead) = vitals_dead(update) {
-                seen.dead = dead;
-            }
+            self.entities.entry(entity).or_default().read(update);
         }
         Ok(())
+    }
+
+    /// Keeps the own objectives' POIs (a full list replaces them; a change sets or removes one
+    /// index) and the own team of `update`.
+    fn read_own_goals(&mut self, update: &SlotUpdate) {
+        for member in &update.members {
+            match &member.state {
+                MemberState::Objectives(state) => match &state.poi_entities {
+                    Some(IndexedList::Full(list)) => {
+                        self.quest_pois = (0..).zip(list.elements.iter().copied()).collect();
+                    }
+                    Some(IndexedList::Changes(changes)) => {
+                        for change in changes {
+                            match change.value {
+                                Some(poi) => self.quest_pois.insert(change.key.0, poi),
+                                None => self.quest_pois.remove(&change.key.0),
+                            };
+                        }
+                    }
+                    None => {}
+                },
+                MemberState::GameModeParticipant(state) => {
+                    self.own_team = state.last_team.or(self.own_team);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The living players in view, with a place, of another team of the own game mode than
+    /// the own team (none while the bot is in no team): the duel opponent, the match enemies
+    /// (retail duel: the own player team 0 and the opponent team 1, then the other way round).
+    pub fn opponents(&self) -> impl Iterator<Item = (u64, &Seen)> {
+        let own_team = self.own_team.filter(|team| *team != NO_TEAM);
+        self.entities
+            .iter()
+            .filter(move |(_, seen)| {
+                let other_team = seen
+                    .team
+                    .zip(own_team)
+                    .is_some_and(|(team, own)| team != NO_TEAM && team != own);
+                other_team && !seen.dead && seen.place.is_some()
+            })
+            .map(|(entity, seen)| (*entity, seen))
+    }
+
+    /// The places of the own objectives' POIs that are in view.
+    pub fn quest_places(&self) -> Vec<WorldPosition> {
+        self.quest_pois
+            .values()
+            .filter_map(|poi| {
+                self.entities
+                    .values()
+                    .find(|seen| seen.facet == Some(*poi))
+                    .and_then(|seen| seen.place)
+            })
+            .collect()
+    }
+
+    /// The gatherables in view that can be gathered and have a place: the spawned nodes (retail
+    /// sends a node of the level's own plants as its id alone, with no place and no controller;
+    /// the client takes those from its level data).
+    pub fn gatherables(&self) -> impl Iterator<Item = (u64, &Seen)> {
+        self.entities
+            .iter()
+            .filter(|(_, seen)| {
+                !seen.mob && seen.gatherable == Some(HEALTHY_GATHERABLE) && seen.place.is_some()
+            })
+            .map(|(entity, seen)| (*entity, seen))
+    }
+
+    /// The living enemies in view that have a place: the mobs and the [`Self::opponents`].
+    pub fn enemies(&self) -> impl Iterator<Item = (u64, &Seen)> {
+        self.entities
+            .iter()
+            .filter(|(_, seen)| seen.mob && !seen.dead && seen.place.is_some())
+            .map(|(entity, seen)| (*entity, seen))
+            .chain(self.opponents())
     }
 
     /// Keeps the invites of the own groups state (a full list replaces the last one) and of the
@@ -346,7 +459,10 @@ pub fn vitals_dead(update: &SlotUpdate) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+    use nw_messages::game_mode_participant::GameModeParticipantState;
     use nw_messages::generic_invite::GenericInviteState;
+    use nw_messages::keyed_list::{ListIndex, MapChange};
+    use nw_messages::objectives::ObjectivesState;
     use nw_messages::social::CharacterRef;
     use nw_messages::social::states::GroupInviteData;
     use nw_messages::{BundleMember, FullList};
@@ -402,5 +518,77 @@ mod tests {
         ]));
         assert_eq!(world.group_invite(), None);
         assert!(!world.generic_invite());
+    }
+
+    fn place(x: f32) -> WorldPosition {
+        WorldPosition {
+            x,
+            y: 0.0,
+            z_raw: 0,
+        }
+    }
+
+    #[test]
+    fn the_quest_places_are_the_places_of_the_own_pois_in_view() {
+        const KEPT: u64 = 0xa;
+        const REMOVED: u64 = 0xb;
+        let mut world = World::default();
+        let pois = |list| {
+            own_update(vec![MemberState::Objectives(ObjectivesState {
+                poi_entities: Some(list),
+                ..ObjectivesState::default()
+            })])
+        };
+        world.read_own_goals(&pois(IndexedList::Full(FullList::first(vec![
+            KEPT, REMOVED,
+        ]))));
+        world.read_own_goals(&pois(IndexedList::Changes(vec![MapChange {
+            key: ListIndex(1),
+            version: Some(1),
+            value: None,
+        }])));
+        for (entity, facet, x) in [(1, KEPT, 3.0), (2, REMOVED, 4.0)] {
+            world.entities.insert(
+                entity,
+                Seen {
+                    place: Some(place(x)),
+                    facet: Some(facet),
+                    ..Seen::default()
+                },
+            );
+        }
+        assert_eq!(world.quest_places(), vec![place(3.0)]);
+    }
+
+    #[test]
+    fn the_opponents_are_the_players_of_another_team() {
+        let mut world = World::default();
+        let player = |team| Seen {
+            place: Some(place(1.0)),
+            team: Some(team),
+            ..Seen::default()
+        };
+        world.entities.insert(1, player(1));
+        world.entities.insert(2, player(0));
+        world.entities.insert(3, player(NO_TEAM));
+        world.entities.insert(
+            4,
+            Seen {
+                place: Some(place(2.0)),
+                mob: true,
+                ..Seen::default()
+            },
+        );
+        assert_eq!(world.opponents().count(), 0, "in no team, no opponent");
+        world.read_own_goals(&own_update(vec![MemberState::GameModeParticipant(
+            GameModeParticipantState {
+                last_team: Some(0),
+                ..GameModeParticipantState::default()
+            },
+        )]));
+        let opponents: Vec<u64> = world.opponents().map(|(entity, _)| entity).collect();
+        assert_eq!(opponents, vec![1]);
+        let enemies: Vec<u64> = world.enemies().map(|(entity, _)| entity).collect();
+        assert_eq!(enemies, vec![4, 1]);
     }
 }
