@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use clap::{Parser, Subcommand};
 use client_bot::answers::{differences, server_answers};
 use client_bot::bot::{BotReport, Kit};
-use client_bot::brain::{ACTIVITIES, Target};
+use client_bot::brain::ACTIVITIES;
 use client_bot::config::{BotConfig, DEFAULT_CONFIG, PASSWORD_ENV, load_bot_config};
 use client_bot::fleet::{
     FleetRun, FleetSettings, MAX_BOTS, NewClient, ProcessUse, error_kinds, run_fleet,
@@ -62,7 +62,8 @@ enum Command {
     #[command(subcommand)]
     Recipes(RecipesCommand),
     /// Runs `[fleet]`: many bots in this process, each plays the course and then walks to
-    /// `walk_to`. With `duration_seconds = 0` it runs until the standard input closes.
+    /// `walk_to` or goes after its `goals`. With `duration_seconds = 0` it runs until the
+    /// standard input closes.
     Fleet {
         /// Bots to run in place of `[fleet] bots`.
         #[arg(long)]
@@ -222,16 +223,13 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
     let config = load_bot_config(config_path).map_err(|error| error.to_string())?;
     let password = std::env::var(PASSWORD_ENV).map_err(|_| format!("{PASSWORD_ENV} is not set"))?;
     let settings = Arc::new(fleet_settings(&config, bots, password)?);
-    let walk_to = config.fleet.walk_to.map(|place| Target {
-        place,
-        arrive_m: config.fleet.arrive_m,
-    });
+    let then = config.fleet.then()?;
     let kit = Arc::new(Kit::load(
         &config.recipes_dir,
         &config.captures_dir,
         config.fleet.course.clone(),
         config.fleet.partner_course.clone(),
-        walk_to,
+        then,
     )?);
     nw_common::tls::install_crypto_provider();
     let http = config
