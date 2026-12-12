@@ -3675,6 +3675,10 @@
               "proof": "tests"
             },
             {
+              "check": "A higher tier of a unique item takes the lower tiers the player holds away, worn or in the bag, as retail (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
               "check": "Reaching a tradeskill rank that names a game event fires it, so the riding rank rewards come, as retail (2026-12-12, tests).",
               "proof": "tests"
             },

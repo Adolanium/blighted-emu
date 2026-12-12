@@ -1264,6 +1264,9 @@ pub struct PlayerContent {
     /// What each cursed item becomes when its holder's free-for-all flag goes off: item id to
     /// `MasterItemDefinitions.FFAConvertedItemId` (the cursed resources and doubloons).
     pub ffa_conversions: HashMap<String, String>,
+    /// The tiers of the unique items: a higher tier given replaces the lower ones the player
+    /// holds ([`nw_content::unique_tiers`]).
+    pub unique_tiers: nw_content::unique_tiers::UniqueTiers,
     /// The status effects worn perks hold ([`nw_content::perk_effects`]).
     pub perk_effects: PerkEffects,
     /// The carry weight that worn bags and their perks add ([`nw_content::carry_bonus`]).
@@ -2119,6 +2122,7 @@ impl PlayerContent {
                     Some((row.item_id.clone(), into.clone()))
                 })
                 .collect(),
+            unique_tiers: nw_content::unique_tiers::UniqueTiers::from_tables(tables),
             perk_effects: PerkEffects::from_tables(tables),
             carry_bonuses: CarryBonuses::from_tables(tables),
             attribute_bonuses: AttributeBonuses::from_tables(tables),
