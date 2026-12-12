@@ -309,6 +309,7 @@ pub(super) fn step(
         in_house: player.travel.inside().is_some(),
         fast_travel: player.travel.fast_travel_channels(),
         unstuck: player.travel.unstuck_due(),
+        auto_traverse: player.slayer.auto_traverse(),
         spell_spawn: if player.abilities.spell_placed() {
             SpellSpawnState::Passed
         } else {

@@ -619,6 +619,9 @@ pub struct RunnerMotion {
     pub newest_frame_s: f32,
     /// The player's settings mask (message 2515).
     pub settings: u32,
+    /// The client climbs and vaults on its own (message 4272, sent once per spawn).
+    #[serde(default)]
+    pub auto_traverse: bool,
 }
 
 /// A player's mount stamina and dash at a handoff, with the mount settings its client sent.
@@ -771,6 +774,10 @@ pub struct PlayerProgression {
     /// its rested experience; 0 on a handoff, which counts no time away.
     #[serde(default)]
     pub away_ns: u64,
+    /// The main-hand option slot it had selected at the save; `None` for none saved (world
+    /// migration 0055).
+    #[serde(default)]
+    pub held_weapon_option: Option<u32>,
 }
 
 /// A player's season pass state (world migration 0041), as a join, a handoff and a save carry
@@ -1960,6 +1967,7 @@ mod tests {
             },
             rested_experience: u32::MAX,
             away_ns: u64::MAX,
+            held_weapon_option: Some(u32::MAX),
         }
     }
 
@@ -2223,6 +2231,7 @@ mod tests {
                     body_start_s: 0.033,
                     newest_frame_s: 0.034,
                     settings: 2,
+                    auto_traverse: true,
                 },
                 mount: MountMotion {
                     stamina: 80.0,

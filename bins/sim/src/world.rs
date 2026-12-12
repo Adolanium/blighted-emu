@@ -1321,6 +1321,7 @@ impl Player {
             rested_experience: self.rested.experience(),
             // A handoff counts no time away.
             away_ns: 0,
+            held_weapon_option: self.gear.as_ref().map(Gear::active),
         }
     }
 
@@ -2030,7 +2031,10 @@ impl SimWorld {
             items: admit.items.clone(),
             inventory: admit.inventory.clone(),
             drawn_weapon: None,
-            active_weapon: None,
+            active_weapon: gear::relog_option(
+                admit.progression.held_weapon_option,
+                admit.progression.away_ns,
+            ),
             progression: admit.progression.clone(),
             saved: true,
             mastery_versions: (0, 0),
@@ -14072,6 +14076,41 @@ mod tests {
             departure.progression,
             Some(changed),
             "a logout saves the whole progression"
+        );
+    }
+
+    #[test]
+    fn a_login_within_a_minute_selects_the_saved_option_sheathed_and_a_later_one_the_first() {
+        use nw_messages::paperdoll::slot::{MAIN_HAND_OPTION_1, MAIN_HAND_OPTION_2};
+        const SOON_NS: u64 = 59 * NS_PER_SECOND;
+        const LATE_NS: u64 = 61 * NS_PER_SECOND;
+        let kits = gear::tests::kits();
+        let items = Gear::starter(&kits, gear::tests::CHARACTER, Some(gear::tests::BACKSTORY))
+            .expect("starter gear")
+            .carried();
+        let logged_in = |away_ns: u64| {
+            let mut admit = admit_at(1, CELL_M / 2.0, true);
+            admit.items = Some(items.clone());
+            admit.progression = PlayerProgression {
+                held_weapon_option: Some(MAIN_HAND_OPTION_2),
+                away_ns,
+                ..saved_progression()
+            };
+            let world = kit_world_with(settings(MANY, MAX_PLAYERS).level, admit);
+            let player = world.world.get::<Player>(world.by_connection[&connection(1)]);
+            let player = player.expect("player");
+            let gear = player.gear.as_ref().expect("gear");
+            (gear.active(), gear.drawn(), player.progression().held_weapon_option)
+        };
+        assert_eq!(
+            logged_in(SOON_NS),
+            (MAIN_HAND_OPTION_2, None, Some(MAIN_HAND_OPTION_2)),
+            "within a minute: the option of the log out, sheathed, and saved again"
+        );
+        assert_eq!(
+            logged_in(LATE_NS),
+            (MAIN_HAND_OPTION_1, None, Some(MAIN_HAND_OPTION_1)),
+            "after a minute: the first option"
         );
     }
 

@@ -2975,6 +2975,7 @@ fn saved_progression(progression: &PlayerProgression, taken_at_ms: u64) -> Saved
             pvp_wanted: progression.pvp_wanted,
             cyclic_turns: progression.cyclic_turns.clone(),
             fishing_bait: progression.fishing_bait.clone(),
+            held_weapon_option: progression.held_weapon_option,
         },
         // The next join counts the time away from this save.
         rested: nw_db::SavedRested {

@@ -10020,4 +10020,103 @@ mod tests {
             "pad, body turned 1 degree clockwise: the plain case"
         );
     }
+
+    /// With the auto traversal option on (4272), the client vaults a fence ahead with no jump
+    /// key: retail `playeractions_traversal` `Vault` takes `IfAutoTraverse` in place of the jump
+    /// input. Before, the server answered no to the test and ran on while the client vaulted,
+    /// so each auto vault was a take-over. With the option off the runner waits for the jump
+    /// key, with the keys and with a pad's stick alike.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_auto_traversal_option_vaults_a_fence_with_no_jump_key_with_keyboard_and_controller() {
+        use crate::cage_body::{BodyFacts, ControllerFits};
+        use crate::traversal::{Ledge, TraversalFacts};
+        use nw_formats::mannequin::EngineTest;
+        /// A free body with stamina whose capsules fit, before a fence, its client's auto
+        /// traversal option as given.
+        struct BeforeFence {
+            auto_traverse: bool,
+        }
+        impl CageWorld for BeforeFence {
+            fn tag(&self, _tag: &str) -> bool {
+                false
+            }
+            fn marker(&self, _marker: &str) -> bool {
+                false
+            }
+            fn input(&self, _input: &str) -> bool {
+                false
+            }
+            fn other(&self, test: &EngineTest) -> bool {
+                BodyFacts {
+                    stamina: FULL_STAMINA,
+                    stamina_share: 1.0,
+                    controller_fits: ControllerFits {
+                        default: true,
+                        crouch: true,
+                        prone: true,
+                        mount: true,
+                    },
+                    traversal: TraversalFacts {
+                        vault: Some(FENCE),
+                        ..TraversalFacts::default()
+                    },
+                    auto_traverse: self.auto_traverse,
+                    ..BodyFacts::default()
+                }
+                .answer(test)
+                .unwrap_or(false)
+            }
+        }
+        const FULL_STAMINA: f64 = 100.0;
+        /// A waist-high fence half a metre ahead, thin enough to vault.
+        const FENCE: Ledge = Ledge {
+            face_m: 0.5,
+            rise_m: 0.9,
+            length_m: Some(0.3),
+        };
+        const ALWAYS_ON: &str = "Test_AlwaysTrue";
+        const FORWARD_KEY: &str = "ForwardNav";
+        const STICK_FORWARD: [f32; 2] = [0.0, 1.0];
+        const VAULT_ACTION: &str = "Vault";
+        const RECORDS: usize = 10;
+        let layout = nw_content::layout::repo_layout();
+        let runner = CageRunner::new(
+            Arc::new(PlayerCage::load(&layout).expect("player cage")),
+            Arc::new(PlayerSlayer::load(&layout).expect("player slayer")),
+            Arc::new(FragmentStates::load(&layout).expect("fragment states")),
+        );
+        let vaults = |pad: bool, auto_traverse: bool| {
+            let engine = BeforeFence { auto_traverse };
+            let mut state = RunnerState::default();
+            let mut inputs = vec![ALWAYS_ON.to_owned()];
+            if !pad {
+                inputs.push(FORWARD_KEY.to_owned());
+            }
+            (0..RECORDS).any(|_| {
+                let frame = CageFrame {
+                    frame_us: FRAME_MS * US_PER_MS,
+                    inputs: inputs.clone(),
+                    weapon_classes: Vec::new(),
+                    tags: Vec::new(),
+                    drawn: false,
+                    active_slot: 0,
+                    stick: pad.then_some(STICK_FORWARD),
+                    body_turn_deg: 0.0,
+                    settings: UNCHANGED_CLIENT_SETTINGS,
+                    record_flags: 0,
+                    key_abilities: Vec::new(),
+                    engine: &engine,
+                };
+                runner.step(&mut state, &frame);
+                running_names(&runner, &state)
+                    .iter()
+                    .any(|name| name == VAULT_ACTION)
+            })
+        };
+        for pad in [false, true] {
+            assert!(vaults(pad, true), "pad {pad}: the option on vaults");
+            assert!(!vaults(pad, false), "pad {pad}: the option off waits for the jump");
+        }
+    }
 }
