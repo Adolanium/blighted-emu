@@ -87,6 +87,11 @@ const IN_HOUSING_PLOT_TEST: &str = "IfIsInHousingPlot";
 /// unstuck waits.
 const FAST_TRAVEL_TEST: &str = "IfFastTravelTeleporting";
 const UNSTUCK_TEST: &str = "IfUnstuckTeleporting";
+/// `IfAutoTraverse` (no attributes): the client climbs and vaults on its own. Retail
+/// `playeractions_traversal` `Vault`, `Mantle` and `StepUp` take it in place of the jump input,
+/// and the client sends the option in 4272 (`SyncIsAutoTraversalEnabled`). Inferred: the test
+/// reads that option (its test function is in no sweep function).
+const AUTO_TRAVERSE_TEST: &str = "IfAutoTraverse";
 /// `IfPlayerIsLoggedOff` (`FUN_142c46d00`). Inferred false: the runner steps only on the
 /// input records of a connected client.
 const LOGGED_OFF_TEST: &str = "IfPlayerIsLoggedOff";
@@ -414,6 +419,8 @@ pub struct BodyFacts {
     pub fast_travel: bool,
     /// An accepted unstuck waits (`IfUnstuckTeleporting`).
     pub unstuck: bool,
+    /// Its client climbs and vaults on its own (`IfAutoTraverse`, message 4272).
+    pub auto_traverse: bool,
     /// The raycast state of the newest ability's spell place (`SpellSpawnLocationState`).
     pub spell_spawn: SpellSpawnState,
     /// The capsule sizes that fit where it stands (`IfCanResizeCharacterController`).
@@ -721,6 +728,7 @@ impl BodyFacts {
             IN_HOUSING_PLOT_TEST => self.in_house,
             FAST_TRAVEL_TEST => self.fast_travel,
             UNSTUCK_TEST => self.unstuck,
+            AUTO_TRAVERSE_TEST => self.auto_traverse,
             LOGGED_OFF_TEST | GAME_MODE_FLAG_TEST => false,
             _ if CLIENT_FALSE_TESTS.contains(&name) || LOCAL_PLAYER_TESTS.contains(&name) => false,
             _ => return None,
@@ -1405,6 +1413,7 @@ mod tests {
             in_house: true,
             fast_travel: true,
             unstuck: true,
+            auto_traverse: true,
             ..BodyFacts::default()
         };
         for name in CLIENT_FALSE_TESTS
@@ -1419,6 +1428,7 @@ mod tests {
             IN_HOUSING_PLOT_TEST,
             FAST_TRAVEL_TEST,
             UNSTUCK_TEST,
+            AUTO_TRAVERSE_TEST,
         ] {
             assert_eq!(body.answer(&engine_test(name, &[])), Some(true), "{name}");
         }

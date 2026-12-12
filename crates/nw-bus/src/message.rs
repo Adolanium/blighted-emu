@@ -619,6 +619,9 @@ pub struct RunnerMotion {
     pub newest_frame_s: f32,
     /// The player's settings mask (message 2515).
     pub settings: u32,
+    /// The client climbs and vaults on its own (message 4272, sent once per spawn).
+    #[serde(default)]
+    pub auto_traverse: bool,
 }
 
 /// A player's mount stamina and dash at a handoff, with the mount settings its client sent.
@@ -2218,6 +2221,7 @@ mod tests {
                     body_start_s: 0.033,
                     newest_frame_s: 0.034,
                     settings: 2,
+                    auto_traverse: true,
                 },
                 mount: MountMotion {
                     stamina: 80.0,

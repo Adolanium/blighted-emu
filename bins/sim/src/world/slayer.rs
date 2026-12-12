@@ -155,6 +155,8 @@ struct CageDrive {
     body_starts: Vec<BodyStart>,
     /// The player's settings mask (message 2515).
     settings: u32,
+    /// The client climbs and vaults on its own (message 4272).
+    auto_traverse: bool,
 }
 
 /// A fragment that the script runner's layer 0 (the full body) started in one record.
@@ -181,6 +183,7 @@ impl Default for CageDrive {
             body_start_s: 0.0,
             body_starts: Vec::new(),
             settings: UNCHANGED_CLIENT_SETTINGS,
+            auto_traverse: false,
         }
     }
 }
@@ -433,6 +436,7 @@ impl SlayerTrack {
             body_start_s: self.cage.body_start_s,
             newest_frame_s: self.newest_frame_s,
             settings: self.cage.settings,
+            auto_traverse: self.cage.auto_traverse,
         }
     }
 
@@ -455,6 +459,7 @@ impl SlayerTrack {
             body_start_s: motion.body_start_s,
             body_starts: Vec::new(),
             settings: motion.settings,
+            auto_traverse: motion.auto_traverse,
         };
         if let Some(counter) = counter {
             self.newest_counter = counter;
@@ -470,6 +475,16 @@ impl SlayerTrack {
     /// The client sent the player's settings mask `settings` (message 2515).
     pub(super) fn set_settings(&mut self, settings: u32) {
         self.cage.settings = settings;
+    }
+
+    /// Whether the client climbs and vaults on its own (message 4272; off before one came).
+    pub(super) const fn auto_traverse(&self) -> bool {
+        self.cage.auto_traverse
+    }
+
+    /// The client sent its auto traversal option `enabled` (message 4272).
+    pub(super) const fn set_auto_traverse(&mut self, enabled: bool) {
+        self.cage.auto_traverse = enabled;
     }
 
     /// Reads input record `counter` of `frame_s` seconds into the player's script runner
