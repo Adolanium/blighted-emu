@@ -6284,6 +6284,7 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "**Combat fixes (2026-12-12):** spell shots open their second spell where they stop (on the ground too); Oblivion's area lasts its 6 s and its damage over time and empower open in it; a hit on an Essence Rupture mob heals its attacker; sword combo steps are no longer refused as too fast; no block while exhausted; PvP hits put their row's status effects on the foe; damage-over-time numbers show at the player who caused them; mana waits 2 s before it refills from empty. Tests.",
     "**Attack starts from the action lists (2026-12-11):** melee attacks and their lunge start in the client's record; staggers end at the stun time. Tests.",
     "**Ice gauntlet heavy, Whirlwind and bison trample (2026-12-11):** an ice gauntlet heavy no longer adds a light cast after it, the keys move the body through a great axe Whirlwind on the server as on the client, and a fleeing bison no longer tramples a player beside it each tick. Tests; the bison fix also live on the PC.",
     "**Flail block after a swap and horse jump (2026-12-11):** a swap from a staff straight to a flail with a shield now blocks with the shield, and a horse jump moves forward on the server as on the client. Tests only until a live check.",
@@ -6612,6 +6613,6 @@
     "Mob recheck (2026-12-11, tests): one hit per swing per DamageKey per target; Flee config pick (MotionKind::Flight) for 58 of 59 fleeing archetypes; mob body from config 0 or own capsule, x CharacterScale, offset by facing (creature table collider_offset_mm); mob stop = radius x scale + player radius from the body middle (2,076 sim tests in both walk map modes, clippy -D warnings)."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-12-11",
+  "updated": "2026-12-12",
   "lastCommit": "6d708f07"
 }
