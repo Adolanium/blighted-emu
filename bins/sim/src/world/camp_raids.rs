@@ -51,7 +51,7 @@ use nw_sim_core::Position;
 use uuid::Uuid;
 
 use crate::combat::{AttackOutcome, AttackRefusal};
-use crate::mobs::Capsule;
+use crate::mobs::{Capsule, UPRIGHT};
 use crate::world::attack::amount_of;
 
 use super::camps::{BUILT_HEALTH_CHANGE_FLAGS, CampEntity, put_member};
@@ -89,6 +89,7 @@ pub(super) const CAMP_LOST_COOLDOWN_MS: u64 = 120_000;
 const CAMP_BODY: Capsule = Capsule {
     radius_m: 1.5,
     height_m: 2.0,
+    half_line_m: UPRIGHT,
 };
 
 /// The health of a built PvP camp and its raid.
