@@ -2900,7 +2900,7 @@ impl SimWorld {
         );
         self.run_own_passives(
             entity,
-            (Trigger::UsedConsumable, EventCause::default()),
+            (Trigger::UsedConsumable, EventCause::used(&item)),
             now_ms,
         );
     }
@@ -10639,6 +10639,32 @@ mod tests {
         assert!((with - plain - back).abs() < 1e-3, "{plain} then {with}");
     }
 
+    /// `AbilityData.OnContributedKill` (`Foc_Bonus_250_1`): another player's kill of a mob
+    /// fires it for a player whose hits earned credit on the mob, and not for one that never hit.
+    #[test]
+    fn a_kill_fires_the_contributed_kill_passives_of_the_credited_players() {
+        /// More than the credit share of any test mob's health.
+        const CREDITED_DAMAGE: u32 = 1_000_000;
+        let killed_by_two = |hit_first: bool| {
+            stamina_after("on_contributed_kill", move |world| {
+                join(world, 2, MOB_X + 3.0);
+                if hit_first {
+                    world.note_mob_damage(mob(), 1, CREDITED_DAMAGE);
+                }
+                world.reward_kill(mob(), 2);
+            })
+        };
+        #[allow(clippy::cast_precision_loss, reason = "ten points")]
+        let back = STAMINA_POINTS as f32;
+        let (plain, with) = killed_by_two(true);
+        assert!((with - plain - back).abs() < 1e-3, "{plain} then {with}");
+        let (plain, with) = killed_by_two(false);
+        assert!(
+            (with - plain).abs() < 1e-3,
+            "no hit, no credit: {plain} then {with}"
+        );
+    }
+
     /// `AbilityData.OnWeaponSwap` (5 rows): a hand change of the player's actions that takes the
     /// other weapon in the hand fires it ([`HandMove::Swapped`]); a draw with every weapon
     /// sheathed and the weapon in the hand do not.
@@ -10681,6 +10707,53 @@ mod tests {
         #[allow(clippy::cast_precision_loss, reason = "ten points")]
         let back = STAMINA_POINTS as f32;
         assert!((with - plain - back).abs() < 1e-3, "{plain} then {with}");
+    }
+
+    /// `IsConsumableIds` and `IsNotConsumableIds`: the earring potion perks list the potions
+    /// that fire them (`Ability_Perk_Earring_OnPotionDmg`: `PotionHealthT1` ... and the lowercase
+    /// `serumregent5`), and food fires none of them.
+    #[test]
+    fn a_consumable_passive_fires_only_on_its_listed_items() {
+        const POTION: &str = "PotionHealthT1";
+        const SERUM: &str = "SerumRegenT5";
+        const FOOD: &str = "FoodT1";
+        let listed = |column: &str| -> nw_content::generated::AbilityData {
+            serde_json::from_value(serde_json::json!({
+                "ability_id": format!("Passive_Test_{column}"),
+                "on_used_consumable": true,
+                column: format!("{POTION},serumregent5"),
+                "stamina": STAMINA_POINTS
+            }))
+            .expect("row")
+        };
+        let gain = |row: &nw_content::generated::AbilityData, item: &str| {
+            let mut world = fight();
+            holding(&mut world, std::slice::from_ref(row));
+            let entity = world.player_by_number(1).expect("player");
+            world
+                .world
+                .get_mut::<Player>(entity)
+                .expect("player")
+                .stamina
+                .blocked_hit(STAMINA_SPENT);
+            let before = player_stamina(&mut world, 1);
+            world.run_own_passives(
+                entity,
+                (Trigger::UsedConsumable, EventCause::used(item)),
+                NOW,
+            );
+            player_stamina(&mut world, 1) - before
+        };
+        #[allow(clippy::cast_precision_loss, reason = "ten points")]
+        let back = STAMINA_POINTS as f32;
+        let fires = |row, item| (gain(row, item) - back).abs() < 1e-3;
+        let only = listed("is_consumable_ids");
+        assert!(fires(&only, POTION));
+        assert!(fires(&only, SERUM), "the ids match in any case");
+        assert!(!fires(&only, FOOD), "food is not listed");
+        let but = listed("is_not_consumable_ids");
+        assert!(!fires(&but, POTION));
+        assert!(fires(&but, FOOD));
     }
 
     /// The effect columns of a fired passive on the sim (`SelfApplyStatusEffect`,

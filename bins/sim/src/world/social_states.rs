@@ -31,6 +31,7 @@ use uuid::Uuid;
 use super::attack::Vitals;
 use super::slots::Slot;
 use super::{Player, SimWorld};
+use bevy_ecs::entity::Entity;
 
 /// The entity numbers of the players' group entities: from the top of the mob numbers (below
 /// `1 << 35`) to the musical performances.
@@ -362,6 +363,16 @@ fn percent(current: u32, max: u32) -> u8 {
 }
 
 impl SimWorld {
+    /// Whether player `other` is player `player` or in its group.
+    pub(super) fn group_mates(&self, player: Entity, other: Entity) -> bool {
+        let group = |entity| {
+            self.world
+                .get::<Player>(entity)
+                .and_then(|player| player.social.group())
+        };
+        player == other || group(player).is_some_and(|own| group(other) == Some(own))
+    }
+
     /// Puts the social service's states of `deliveries` into their players: the own states into
     /// the next own bundle, the group entities into the players' entities, and the paid territory
     /// upkeep answers into the claims and the desks ([`SimWorld::upkeep_answered`]), the town
@@ -547,6 +558,52 @@ pub(super) mod tests {
             .expect("player")
             .into_inner()
             .social
+    }
+
+    /// A `Group` spell's friends ([`super::super::abilities::GROUP_TARGET`]): the player itself
+    /// and the players of its group, not a player of no group or of another.
+    #[test]
+    fn group_mates_are_the_player_and_its_group() {
+        const MATE: u64 = 4;
+        const STRANGER: u64 = 5;
+        const OTHER_GROUP: u128 = 78;
+        let mut world = world_with_spawns(Vec::new());
+        let characters: Vec<Uuid> = [PLAYER, MATE, STRANGER]
+            .into_iter()
+            .map(|number| {
+                let admit = admit_at(number, 0.0, true);
+                world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+                admit.character
+            })
+            .collect();
+        let in_group = |character: Uuid, group: u128| {
+            let view = entity_view(character, FULL_PERCENT);
+            GroupEntityDelivery {
+                character,
+                view: Some(GroupEntityView {
+                    group: Uuid::from_u128(group),
+                    ..view
+                }),
+            }
+        };
+        world.apply_social_states(&SocialDeliveries {
+            group_entities: vec![
+                in_group(characters[0], GROUP),
+                in_group(characters[1], GROUP),
+            ],
+            ..SocialDeliveries::default()
+        });
+        let [player, mate, stranger] =
+            [PLAYER, MATE, STRANGER].map(|number| world.player_by_number(number).expect("player"));
+        assert!(world.group_mates(player, player));
+        assert!(world.group_mates(player, mate));
+        assert!(!world.group_mates(player, stranger), "in no group");
+        assert!(world.group_mates(stranger, stranger), "itself, in no group");
+        world.apply_social_states(&SocialDeliveries {
+            group_entities: vec![in_group(characters[2], OTHER_GROUP)],
+            ..SocialDeliveries::default()
+        });
+        assert!(!world.group_mates(player, stranger), "in another group");
     }
 
     #[test]

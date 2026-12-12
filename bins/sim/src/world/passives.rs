@@ -116,6 +116,19 @@ pub(super) struct EventCause {
     /// The ability the holder used or ended (`AbilityTrigger`), by CRC-32 of the lowercase id
     /// ([`Condition::Performed`]).
     pub(super) performed: Option<u32>,
+    /// The consumable item the holder used (`OnUsedConsumable`), by CRC-32 of the lowercase
+    /// item id ([`Condition::UsedConsumable`], [`Condition::NotUsedConsumable`]).
+    pub(super) consumable: Option<u32>,
+}
+
+impl EventCause {
+    /// The use of consumable item `item`.
+    pub(super) fn used(item: &str) -> Self {
+        Self {
+            consumable: Some(lowercase_crc32(item)),
+            ..Self::default()
+        }
+    }
 }
 
 /// When each passive ability of a player may fire again.
@@ -377,6 +390,14 @@ fn holds(
             .cause
             .performed
             .is_some_and(|ability| abilities.contains(&ability)),
+        Condition::UsedConsumable(items) => event
+            .cause
+            .consumable
+            .is_some_and(|item| items.contains(&item)),
+        Condition::NotUsedConsumable(items) => event
+            .cause
+            .consumable
+            .is_some_and(|item| !items.contains(&item)),
     }
 }
 
@@ -740,6 +761,7 @@ impl SimWorld {
                                     weapon_cooldowns.contains(&ability)
                                         && ability != lowercase_crc32(id)
                                 }
+                                CooldownScope::All => true,
                             };
                             player.abilities.cut_cooldowns(
                                 cut,

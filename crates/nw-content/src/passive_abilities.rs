@@ -71,6 +71,9 @@ const RANGED_CELL: &str = "1";
 const ACTIVE_WEAPON_SCOPE: &str = "ActiveWeapon";
 /// The `CDRImmediatelyOptions` that shortens every ability but the named one.
 const ALL_EXCEPT_SCOPE: &str = "AllExcept";
+/// The `CDRImmediatelyOptions` that shortens every cooldown the holder has (build 25810808:
+/// only `Foc_Bonus_350_1`, with no `CooldownId`).
+const ALL_SCOPE: &str = "All";
 /// The `RemoveStatusEffects` cell that removes the effects of `StatusEffectsList`.
 const ABILITY_SPECIFIC: &str = "AbilitySpecific";
 /// The `AbilityTrigger` cell of an ability's use.
@@ -131,6 +134,10 @@ pub enum Trigger {
     /// `DamageCausedDeath`) 7,983 of 9,253 times, a median 139 ms after it. Unknown: how it
     /// differs from `OnKill`.
     Executed,
+    /// A target the holder's hits earned kill credit on died, by any player's hit
+    /// (`OnContributedKill`). Inferred from the data: `Foc_Bonus_250_1`, the only row that sets
+    /// it, also sets `OnExecuted`, so the holder's own kill fires it twice.
+    ContributedKill,
     /// The holder's gather ended with its harvest (`OnGatheringComplete`; build 25810808:
     /// `Global_Tools_HasteOnGather`, the `EquipAbility` of `PerkID_Tools_HasteOnGather`,
     /// self-applies `Status_Perk_Tool_HasteOnGather`).
@@ -150,6 +157,7 @@ impl Trigger {
                 | Self::HeadShot
                 | Self::HitBehind
                 | Self::Executed
+                | Self::ContributedKill
         )
     }
 }
@@ -354,6 +362,12 @@ pub enum Condition {
     BeingApplied(Vec<u32>),
     /// The ability the event used is one of these (`AbilityList`), by CRC-32 of the lowercase id.
     Performed(Vec<u32>),
+    /// The consumable the event used is one of these items (`IsConsumableIds`), by CRC-32 of
+    /// the lowercase item id (the rows write `serumregent5` and `SerumRegenT5`).
+    UsedConsumable(Vec<u32>),
+    /// The consumable the event used is none of these items (`IsNotConsumableIds`), by CRC-32
+    /// of the lowercase item id.
+    NotUsedConsumable(Vec<u32>),
 }
 
 /// Which cooldowns a cooldown effect changes (`CDRImmediatelyOptions`).
@@ -365,6 +379,8 @@ pub enum CooldownScope {
     ActiveWeapon,
     /// Every ability of the held weapon but this one (`AllExcept`).
     AllExcept(String),
+    /// Every running cooldown of the holder (`All`).
+    All,
 }
 
 /// One effect of a fired ability.
@@ -478,6 +494,7 @@ impl PassiveAbility {
             (row.on_status_effect_applied, Trigger::StatusEffectApplied),
             (row.on_healed, Trigger::Healed),
             (row.on_executed, Trigger::Executed),
+            (row.on_contributed_kill, Trigger::ContributedKill),
             (row.on_gathering_complete, Trigger::GatheringComplete),
         ]
         .into_iter()
@@ -596,6 +613,14 @@ fn conditions_of(row: &AbilityData) -> Vec<Condition> {
     let used = crcs_of(row.ability_list.as_deref());
     if !used.is_empty() {
         conditions.push(Condition::Performed(used));
+    }
+    let consumables = crcs_of(row.is_consumable_ids.as_deref());
+    if !consumables.is_empty() {
+        conditions.push(Condition::UsedConsumable(consumables));
+    }
+    let not_consumables = crcs_of(row.is_not_consumable_ids.as_deref());
+    if !not_consumables.is_empty() {
+        conditions.push(Condition::NotUsedConsumable(not_consumables));
     }
     if row.damage_is_melee == Some(true) {
         conditions.push(Condition::Melee);
@@ -777,6 +802,7 @@ fn effects_of(row: &AbilityData) -> Vec<Effect> {
         let id = filled(row.cooldown_id.as_deref()).map(str::to_owned);
         let scope = match (filled(row.cdr_immediately_options.as_deref()), id) {
             (Some(ACTIVE_WEAPON_SCOPE), _) => Some(CooldownScope::ActiveWeapon),
+            (Some(ALL_SCOPE), _) => Some(CooldownScope::All),
             (Some(ALL_EXCEPT_SCOPE), Some(id)) => Some(CooldownScope::AllExcept(id)),
             (_, Some(id)) => Some(CooldownScope::Ability(id)),
             (_, None) => None,
@@ -1110,6 +1136,24 @@ mod tests {
                 ])]
             );
         }
+        let potion = PassiveAbility::of_row(&row(serde_json::json!({
+            "ability_id": "Test_OnPotion",
+            "on_used_consumable": true,
+            "is_consumable_ids": "PotionHealthT1,serumregent5",
+            "is_not_consumable_ids": "PotionGypsumYellow",
+            "self_apply_status_effect": "Status_A"
+        })))
+        .expect("passive");
+        assert_eq!(
+            potion.conditions,
+            [
+                Condition::UsedConsumable(vec![
+                    lowercase_crc32("PotionHealthT1"),
+                    lowercase_crc32("SerumRegenT5"),
+                ]),
+                Condition::NotUsedConsumable(vec![lowercase_crc32("PotionGypsumYellow")]),
+            ]
+        );
         let healed = PassiveAbility::of_row(&row(serde_json::json!({
             "ability_id": "Test_Healed",
             "on_healed": true,
@@ -1125,6 +1169,18 @@ mod tests {
         })))
         .expect("passive");
         assert_eq!(executed.triggers, [Trigger::Executed]);
+        let contributed = PassiveAbility::of_row(&row(serde_json::json!({
+            "ability_id": "Foc_Bonus_250_1",
+            "on_contributed_kill": true,
+            "on_executed": true,
+            "self_apply_status_effect": "ATB_Foc_Bonus_250_1_Effect"
+        })))
+        .expect("passive");
+        assert_eq!(
+            contributed.triggers,
+            [Trigger::Executed, Trigger::ContributedKill]
+        );
+        assert!(Trigger::ContributedKill.by_holder(), "the holder's hits");
         assert!(Trigger::Executed.by_holder(), "the holder's kill");
         assert_eq!(
             healed.effects,
@@ -1265,6 +1321,27 @@ mod tests {
         );
         assert_eq!(ability.unread_conditions, ["InAction"]);
         assert!(!ability.fires());
+    }
+
+    #[test]
+    fn an_all_cooldown_cut_with_no_cooldown_id_cuts_every_cooldown() {
+        // Retail row: a heartrune use cuts every cooldown by 7%.
+        let ability = PassiveAbility::of_row(&row(serde_json::json!({
+            "ability_id": "Foc_Bonus_350_1",
+            "ability_list": "Ability_Rune_BeastMode,Ability_Rune_StoneForm",
+            "ability_trigger": "OnPerform",
+            "cdr_immediately_options": "All",
+            "cooldown_timer": -0.07
+        })))
+        .expect("passive");
+        assert_eq!(
+            ability.effects,
+            [Effect::Cooldown {
+                scope: CooldownScope::All,
+                seconds: -0.07,
+            }]
+        );
+        assert!(ability.fires());
     }
 
     #[test]

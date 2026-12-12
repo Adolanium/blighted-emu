@@ -602,7 +602,7 @@ impl SimWorld {
         self.affliction_used(entity, &item_id);
         self.run_own_passives(
             entity,
-            (Trigger::UsedConsumable, EventCause::default()),
+            (Trigger::UsedConsumable, EventCause::used(&item_id)),
             now_ms,
         );
         let mut played: Vec<u32> = consumable

@@ -574,15 +574,7 @@ impl SimWorld {
         spared: Option<u64>,
         now_ms: u64,
     ) -> Vec<AttackOutcome> {
-        if let Some(place) = WorldPosition::from_metres(at.x, at.y, at.z) {
-            let members = impact_members(impact, place, yaw);
-            self.spawn_impact_entity(
-                impact.asset,
-                members,
-                at,
-                (impact_lasting_ms(impact), now_ms),
-            );
-        }
+        self.spawn_area_impact(impact, (at, yaw), now_ms);
         let inside: Vec<u64> = self
             .players_within(at, impact.radius_m)
             .into_iter()
@@ -595,6 +587,25 @@ impl SimWorld {
                 self.mob_area_hit(mob, (target, at), (impact.table, impact.row), now_ms)
             })
             .collect()
+    }
+
+    /// The entity of the area impact `impact` at `at`, turned to `yaw` when it has a turn,
+    /// spawned at `now_ms`.
+    pub(super) fn spawn_area_impact(
+        &mut self,
+        impact: &AreaImpact<'_>,
+        (at, yaw): (Position, Option<f32>),
+        now_ms: u64,
+    ) {
+        if let Some(place) = WorldPosition::from_metres(at.x, at.y, at.z) {
+            let members = impact_members(impact, place, yaw);
+            self.spawn_impact_entity(
+                impact.asset,
+                members,
+                at,
+                (impact_lasting_ms(impact), now_ms),
+            );
+        }
     }
 
     /// The hit of the damage row `(table, row)` of mob `mob` on player `target`, from an area

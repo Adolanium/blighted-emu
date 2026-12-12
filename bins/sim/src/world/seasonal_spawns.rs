@@ -233,7 +233,10 @@ impl SimWorld {
     }
 
     /// The explosion `explosion` of gimmick object `object` at `at` at `now_ms`: its entity
-    /// spawns with no turn and its row hits the players in its radius.
+    /// spawns with no turn and its row hits the creatures in its radius, never a player.
+    /// Observed: in two retail captures (a camp, 10 blasts; a barrel quest, blasts 3.1 s after
+    /// a melee break) the player took no hit from a blast, and each blast's hits on creatures
+    /// came as `DamageDealt` of the player.
     fn explode(
         &mut self,
         explosion: &GimmickExplosion,
@@ -258,7 +261,8 @@ impl SimWorld {
             position_component: explosion.position_component,
             delayed_events: &delayed_events,
         };
-        let mut hits = self.land_area_impact(object, (at, None), &impact, None, now_ms);
+        self.spawn_area_impact(&impact, (at, None), now_ms);
+        let mut hits = Vec::new();
         if let Some((attack, _)) = self.hit_source(object)
             && let Some(row) = self
                 .combat
@@ -812,11 +816,11 @@ mod tests {
         );
         assert!(explosions(&world).is_empty());
         assert_eq!(player_health(&mut world), full);
-        // The fuse ran out: the explosion's entity, with retail's states, and its hit on the
-        // player in its radius.
+        // The fuse ran out: the explosion's entity, with retail's states, and no hit on the
+        // player in its radius (retail captures: no player took a blast hit).
         let hits = step(&mut world, lit + FUSE_MS);
-        assert_eq!(hits.len(), 1, "one hit on the one player in the radius");
-        assert!(player_health(&mut world) < full);
+        assert!(hits.is_empty(), "no hit on the player: {hits:?}");
+        assert_eq!(player_health(&mut world), full);
         let [explosion] = explosions(&world).try_into().expect("one explosion");
         let states: Vec<(u64, Option<f32>)> = explosion
             .iter()
