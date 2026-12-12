@@ -2897,6 +2897,10 @@
             {
               "check": "One scene per random encounter spawner (2026-12-12, tests): 212 open world random encounter spawners stood the mobs of all their listed scenes at once, 20 to 69 mobs, where retail showed 0 to 6. The sim now keeps one scene per spawner, picked by weight (the same pick in every sim of one day), and adds the scenes the level file does not list, so every scene can come up. Needs the new table: `content-tool random-encounters`.",
               "proof": "tests"
+            },
+            {
+              "check": "No props of held spawners at load (2026-12-12, tests): the level lists the mobs of spawners that do not stand at load: world boss arena props behind a boss schedule (6,100 tree props, 40 totems, 8 eggs), the lucky rabbit of each fast travel shrine (37), and other random encounter scenes outside a master (24). Retail showed no card of any of them near a player. The sim now leaves them out. Needs the new table: `content-tool random-encounters`.",
+              "proof": "tests"
             }
           ]
         },
@@ -6292,6 +6296,7 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "**No world boss props at load (2026-12-12):** the open world no longer stands about 6,200 still mobs that retail does not: the tree, totem and egg props of world boss arenas (they come with the boss schedule), the lucky rabbit at each fast travel shrine, and some random encounter scenes. Tests only until a live check; needs `content-tool random-encounters`.",
     "**One scene per random encounter (2026-12-12):** the random encounter spots of the open world no longer stand every scene's mobs at once (20 to 69 mobs); each stands one scene, picked by weight, as on retail (0 to 6 mobs seen). Tests only until a live check; needs `content-tool random-encounters`.",
     "**One mob per alias spawner (2026-12-12):** open world camps no longer stand two or more of the same mob on one place; each such spawner runs one mob, of a look picked at each spawn (male or female, and so on), as on retail. Tests only until a live check; needs `content-tool alias-spawners`.",
     "**Attack starts from the action lists (2026-12-11):** melee attacks and their lunge start in the client's record; staggers end at the stun time. Tests.",

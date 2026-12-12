@@ -546,6 +546,13 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             unmatched_choices = unmatched,
             "random encounters: one scene each, picked by weight"
         );
+        let held = encounters.held_spawns(&world_file.level.name, &world_file.vitals);
+        tracing::info!(
+            spawners = encounters.held.len(),
+            dropped_spawns = held.len(),
+            "spawners held at load (inactive, behind a schedule or of a random encounter scene): their mobs do not stand from the start"
+        );
+        spawn_looks.drop_spawns(held);
     }
     content.spawn_looks = Arc::new(spawn_looks);
     content.seasonal_spawns = match nw_world::seasonal_spawns::SeasonalSpawns::load(&layout) {
