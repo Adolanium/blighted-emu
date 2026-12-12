@@ -16,9 +16,13 @@
 //! that runs out is cleared at the next economy round.
 //!
 //! The invite and the accept check the activity's entry rules ([`InviteActivity`]) on both
-//! players: the lowest level, no sanctuary when the row allows none, and not in a game mode the
-//! row lists (Observed: the client's `Duel` row; the client's own checks name each refusal,
-//! `genericinvitecommon.luac`). Inferred: retail refuses such a call with the same 2454.
+//! players: the lowest level, no sanctuary when the row allows none, not in a game mode the row
+//! lists, and not in water of a depth the row lists (Observed: the client's `Duel` row; the
+//! client's own checks name each refusal, `genericinvitecommon.luac`). Inferred: retail refuses
+//! such a call with the same 2454. Inferred: the depth `Deep` (the client's `WaterDepth` 3) is
+//! where the player swims: the client's mount surfaces name the swim `InDeepWater`, and retail's
+//! own states never carried `waterDepth` 3, not even while swimming (it is the server's own
+//! depth); the lesser depths are those of the player's footing ([`nw_sim_core::WaterDepth`]).
 //!
 //! A duel invite with the group forward type ([`GROUP_FORWARD`]) starts a group duel: each
 //! side is its player and that player's group mates here that pass the entry rules and stand
@@ -48,6 +52,7 @@ use nw_messages::social::players::{
 };
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{BundleMember, EconomyMessage, FacetHeader, MemberState, ServerMessage};
+use nw_sim_core::WaterDepth;
 use uuid::Uuid;
 
 use super::attack::Vitals;
@@ -65,6 +70,11 @@ const GROUP_FORWARD: u8 = 2;
 const NS_PER_MS: u64 = 1_000_000;
 /// The activity of a failure that names no invite.
 const NO_ACTIVITY: u32 = 0;
+/// The names of the client's `WaterDepth` enum (`FUN_142c55fb0`: 0 to 3).
+const NO_WATER: &str = "None";
+const VERY_SHALLOW_WATER: &str = "VeryShallow";
+const SHALLOW_WATER: &str = "Shallow";
+const DEEP_WATER: &str = "Deep";
 
 /// One invite that waits for its answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,8 +378,8 @@ impl SimWorld {
     }
 
     /// Whether player `entity` passes the entry rules of `rules`: its shown level is at least
-    /// the lowest one, it is out of a sanctuary unless the row allows one, and this sim does not
-    /// run a game mode the row lists.
+    /// the lowest one, it is out of a sanctuary unless the row allows one, this sim does not
+    /// run a game mode the row lists, and the water at its feet is of no depth the row lists.
     fn may_take_part(&self, entity: Entity, rules: &InviteActivity) -> bool {
         let Some(player) = self.world.get::<Player>(entity) else {
             return false;
@@ -382,6 +392,20 @@ impl SimWorld {
         level >= rules.min_level
             && (rules.allow_in_sanctuary || !player.pvp_wait.in_sanctuary())
             && game_mode_allowed
+            && !rules.disallows_water_depth(self.water_depth_of(entity, player))
+    }
+
+    /// The `WaterDepth` name of the water at player `entity`'s feet: deep where it swims
+    /// ([`SimWorld::in_deep_water`]), else its footing's depth.
+    fn water_depth_of(&self, entity: Entity, player: &Player) -> &'static str {
+        if self.in_deep_water(entity) {
+            return DEEP_WATER;
+        }
+        match player.footing.water {
+            WaterDepth::None => NO_WATER,
+            WaterDepth::VeryShallow => VERY_SHALLOW_WATER,
+            WaterDepth::Shallow => SHALLOW_WATER,
+        }
     }
 
     /// The side of player `leader` in a group duel of `rules`: the leader, then its group
@@ -524,6 +548,7 @@ mod tests {
             min_level,
             allow_in_sanctuary: false,
             disallowed_game_modes: vec![DUEL_MODE.to_owned()],
+            disallowed_water_depths: vec![DEEP_WATER.to_owned()],
         }
     }
 
@@ -778,6 +803,31 @@ mod tests {
         world.tick_pvp_flags(NOW);
         let inviter = world.player_by_number(INVITER).expect("inviter");
         let invitee = world.player_by_number(INVITEE).expect("invitee");
+        invite(&mut world, inviter, invitee, DUEL);
+        assert_eq!(failures(&mut world, INVITER), vec![end::ELIGIBILITY_FAILED]);
+        invite(&mut world, inviter, invitee, TRADE);
+        assert!(failures(&mut world, INVITER).is_empty());
+        assert!(!invite_states(&world, invitee).is_empty());
+    }
+
+    /// The `Duel` row's `DisallowedWaterDepths` `Deep`: a player whose feet are at the swim
+    /// height of the water refuses the duel; the `Trade` row lists no depth.
+    #[test]
+    fn a_duel_invite_in_deep_water_is_refused_and_a_trade_is_not() {
+        /// A sea over the test players' feet (50 m up) deeper than a body wades.
+        const DEEP_SEA_M: f32 = 60.0;
+        let mut world = players(
+            vec![trade_row(), duel_row(NEW_PLAYER_LEVEL)],
+            &[(INVITER, 0.0), (INVITEE, NEAR_X)],
+        );
+        let inviter = world.player_by_number(INVITER).expect("inviter");
+        let invitee = world.player_by_number(INVITEE).expect("invitee");
+        assert!(
+            !world.in_deep_water(inviter),
+            "the test sea is under the players"
+        );
+        world.settings.ocean_level_m = DEEP_SEA_M;
+        assert!(world.in_deep_water(inviter));
         invite(&mut world, inviter, invitee, DUEL);
         assert_eq!(failures(&mut world, INVITER), vec![end::ELIGIBILITY_FAILED]);
         invite(&mut world, inviter, invitee, TRADE);

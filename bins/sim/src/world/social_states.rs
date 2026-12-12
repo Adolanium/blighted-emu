@@ -5,11 +5,13 @@
 //! card) is one more entity in its bundles, in an entity slot of its own; so are a raid member's
 //! raid entity (`RaidDataComponentReplicatedState` with its card) and its raid's other group
 //! entities (Observed: `arvaysa_ES_attacker_war_45vs45` 27.039 s). This sim also tells
-//! the service each change of a player's health and life, which its group shows.
+//! the service each change of a player's health and life and, at most every
+//! [`GROUP_PLACE_INTERVAL_MS`], its place: its raid group shows them. A group entity goes to the
+//! client whole in a new slot, then as its changes alone ([`GroupDataState::change_from`]).
 
 use nw_bus::{
     GroupEntityDelivery, GroupEntityView, GroupFinderEntityDelivery, GroupFinderEntityView,
-    OwnStateDelivery, PlayerVitals, RaidEntityDelivery, SocialDeliveries, SocialInput,
+    OwnStateDelivery, PlayerPlace, PlayerVitals, RaidEntityDelivery, SocialDeliveries, SocialInput,
     SocialStateKind,
 };
 use nw_messages::payload::{BundleGroup, BundleMember, MemberState};
@@ -30,7 +32,7 @@ use uuid::Uuid;
 
 use super::attack::Vitals;
 use super::slots::Slot;
-use super::{Player, SimWorld};
+use super::{Body, Player, SimWorld};
 use bevy_ecs::entity::Entity;
 
 /// The entity numbers of the players' group entities: from the top of the mob numbers (below
@@ -40,6 +42,10 @@ pub(super) const GROUP_ENTITY_BASE: u64 = 1 << 35;
 const PERCENT: u64 = 100;
 /// The `guildId` of no company.
 const NO_COMPANY: [u8; RAW_ID_LEN] = [0; RAW_ID_LEN];
+/// The least time between two places of a player told to the social service, milliseconds
+/// (Observed, `raid_group_influence_race`, 17,070 group data bodies: a member's place changes
+/// about 1000 times, every 832 ms at the median, 799 ms at p10 and 867 ms at p90).
+pub(super) const GROUP_PLACE_INTERVAL_MS: u64 = 832;
 
 /// The player component and class of a replicated social state.
 const fn member_of(kind: SocialStateKind) -> (u64, u64) {
@@ -51,35 +57,58 @@ const fn member_of(kind: SocialStateKind) -> (u64, u64) {
     }
 }
 
+/// What goes out of `state` in a slot: the whole state in a new slot (`new`), else its change
+/// from `sent`, what the client has (`change_from`); `sent` takes `state`. `None` when nothing
+/// changed.
+fn state_to_send<S: Clone>(
+    state: &S,
+    sent: &mut Option<S>,
+    new: bool,
+    change_from: impl FnOnce(&S, &S) -> Option<S>,
+) -> Option<S> {
+    let out = match sent.as_ref().filter(|_| !new) {
+        None => state.clone(),
+        Some(sent) => change_from(state, sent)?,
+    };
+    *sent = Some(state.clone());
+    Some(out)
+}
+
 /// A group entity of a player on this sim: its own group's or a raid group's.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 struct GroupEntity {
     /// Its entity number for the player's slots.
     number: u64,
     group: Uuid,
     state: GroupDataState,
-    /// The state changed since the client got it.
-    changed: bool,
+    /// What the client has of the state; `None` before its first body.
+    sent: Option<GroupDataState>,
 }
 
 impl GroupEntity {
-    /// The bundle group of this entity in `slot`: the group data and, in a new slot, the spawn
-    /// card; a known slot gets the data after a change only.
-    fn bundle_group(&mut self, slot: Slot) -> Option<BundleGroup> {
-        if !slot.new && !self.changed {
-            return None;
+    /// A new group entity numbered `number`.
+    const fn new(number: u64, group: Uuid, state: GroupDataState) -> Self {
+        Self {
+            number,
+            group,
+            state,
+            sent: None,
         }
-        self.changed = false;
-        Some(BundleGroup {
-            interest: u64::from(slot.interest),
-            members: group_entity_members(*self.group.as_bytes(), self.state.clone(), slot.new),
-        })
     }
 
-    /// Takes `state` as the entity's state.
-    fn update(&mut self, state: GroupDataState) {
-        self.changed |= self.state != state;
-        self.state = state;
+    /// The bundle group of this entity in `slot`: the whole group data and the spawn card in a
+    /// new slot, the change of the group data in a known slot.
+    fn bundle_group(&mut self, slot: Slot) -> Option<BundleGroup> {
+        let state = state_to_send(
+            &self.state,
+            &mut self.sent,
+            slot.new,
+            GroupDataState::change_from,
+        )?;
+        Some(BundleGroup {
+            interest: u64::from(slot.interest),
+            members: group_entity_members(*self.group.as_bytes(), state, slot.new),
+        })
     }
 }
 
@@ -96,7 +125,7 @@ fn group_state_of(character: Uuid, view: &GroupEntityView) -> Option<GroupDataSt
 
 /// A player's raid entity and its raid's other group entities on this sim
 /// (`nw_social` raids).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 struct RaidEntities {
     /// The raid entity's number for the player's slots.
     number: u64,
@@ -163,6 +192,9 @@ pub(super) struct PlayerSocial {
     groups_seen: u64,
     /// The vitals last told to the social service.
     vitals_sent: Option<(u8, u8, bool)>,
+    /// The place last told to the social service (metres: east, north, up) and when, in
+    /// milliseconds of the sim's clock.
+    place_sent: Option<([f32; 3], u64)>,
     /// The company the player is in, from its company state (`guildId`; all zero is none).
     company: Option<[u8; RAW_ID_LEN]>,
 }
@@ -237,14 +269,12 @@ impl PlayerSocial {
                 .find(|group| group.number == number)?
                 .bundle_group(slot);
         }
-        if slot.new {
-            raid.sent = None;
-        }
-        let state = match &raid.sent {
-            None => raid.state.clone(),
-            Some(sent) => raid.state.change_from(sent)?,
-        };
-        raid.sent = Some(raid.state.clone());
+        let state = state_to_send(
+            &raid.state,
+            &mut raid.sent,
+            slot.new,
+            RaidDataState::change_from,
+        )?;
         Some(BundleGroup {
             interest: u64::from(slot.interest),
             members: raid_entity_members(raid.entity, state, slot.new),
@@ -260,15 +290,10 @@ impl PlayerSocial {
             return;
         };
         match &mut self.group_entity {
-            Some(entity) if entity.group == view.group => entity.update(state),
+            Some(entity) if entity.group == view.group => entity.state = state,
             _ => {
                 let number = self.next_number();
-                self.group_entity = Some(GroupEntity {
-                    number,
-                    group: view.group,
-                    state,
-                    changed: true,
-                });
+                self.group_entity = Some(GroupEntity::new(number, view.group, state));
             }
         }
     }
@@ -325,17 +350,12 @@ impl PlayerSocial {
             {
                 Some(index) => {
                     let mut group = known.swap_remove(index);
-                    group.update(group_state);
+                    group.state = group_state;
                     groups.push(group);
                 }
                 None => {
                     let number = self.next_number();
-                    groups.push(GroupEntity {
-                        number,
-                        group: group_view.group,
-                        state: group_state,
-                        changed: true,
-                    });
+                    groups.push(GroupEntity::new(number, group_view.group, group_state));
                 }
             }
         }
@@ -484,18 +504,57 @@ impl SimWorld {
         }
         inputs
     }
+
+    /// The places of this sim's players for the social service at `now_ms` (milliseconds of the
+    /// sim's clock):
+    /// a player's place goes when it moved since its last one and at least
+    /// [`GROUP_PLACE_INTERVAL_MS`] after it.
+    pub fn social_places(&mut self, now_ms: u64) -> Vec<SocialInput> {
+        let mut inputs = Vec::new();
+        for entity in self.by_connection.values().copied() {
+            let Some(at) = self
+                .world
+                .get::<Body>(entity)
+                .map(|body| body.motion.position())
+            else {
+                continue;
+            };
+            let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+                continue;
+            };
+            let position = [at.x, at.y, at.z];
+            let due = player.social.place_sent.is_none_or(|(sent, sent_ms)| {
+                sent != position && now_ms.saturating_sub(sent_ms) >= GROUP_PLACE_INTERVAL_MS
+            });
+            if !due {
+                continue;
+            }
+            player.social.place_sent = Some((position, now_ms));
+            inputs.push(SocialInput::Place(PlayerPlace {
+                character: player.character,
+                position,
+            }));
+        }
+        inputs
+    }
 }
 
 #[cfg(test)]
 pub(super) mod tests {
     use nw_bus::RaidEntityView;
+    use nw_messages::SlotRead;
     use nw_messages::appearance::PlayerIconData;
-    use nw_messages::social::group_data::{GROUP_CARD_COMPONENT, GroupMemberView};
+    use nw_messages::client_input::InputPosition;
+    use nw_messages::social::group_data::{GROUP_CARD_COMPONENT, GroupMemberView, GroupPlace};
     use nw_messages::social::states::{GroupsState, GuildsState};
     use nw_messages::wire::Writer;
 
     use super::*;
-    use crate::world::tests::{NOW, SERVER_TIME, admit_at, world_with_spawns};
+    use crate::world::tests::{
+        CELL_M, NOW, SERVER_TIME, admit_at, bundle_in, connection, join, table, tick,
+        world_with_spawns,
+    };
+    use crate::world::{Motion, OWN_CARD_DELAY_MS, Position, REPLICATION_CHANNEL};
 
     const PLAYER: u64 = 3;
     const GROUP: u128 = 77;
@@ -509,7 +568,7 @@ pub(super) mod tests {
     }
 
     fn entity_view(character: Uuid, health: u8) -> GroupEntityView {
-        group_view(character, health, GROUP)
+        group_view(character, health, GROUP, GroupPlace::default())
     }
 
     /// Puts player `character` into the group of id `group`, as the social service does.
@@ -517,15 +576,20 @@ pub(super) mod tests {
         world.apply_social_states(&SocialDeliveries {
             group_entities: vec![GroupEntityDelivery {
                 character,
-                view: Some(group_view(character, FULL_PERCENT, group)),
+                view: Some(group_view(
+                    character,
+                    FULL_PERCENT,
+                    group,
+                    GroupPlace::default(),
+                )),
             }],
             ..SocialDeliveries::default()
         });
     }
 
     /// The entity view of the group of id `group` with `character` as its one member, at
-    /// `health` percent.
-    fn group_view(character: Uuid, health: u8, group: u128) -> GroupEntityView {
+    /// `health` percent and at the place `place`.
+    fn group_view(character: Uuid, health: u8, group: u128, place: GroupPlace) -> GroupEntityView {
         let member = GroupMemberView {
             character: *character.as_bytes(),
             name: "Ann".to_owned(),
@@ -541,7 +605,8 @@ pub(super) mod tests {
             faction: 0,
             level: 1,
         };
-        let state = GroupDataState::whole(*Uuid::from_u128(group).as_bytes(), &[member]);
+        let state = GroupDataState::whole(*Uuid::from_u128(group).as_bytes(), &[member])
+            .with_places(|_| place);
         let mut writer = Writer::new();
         state.write(&mut writer).expect("writes");
         GroupEntityView {
@@ -783,5 +848,121 @@ pub(super) mod tests {
         assert_eq!(percent(1, 1000), 1);
         assert_eq!(percent(1000, 1000), FULL_PERCENT);
         assert_eq!(percent(0, 0), 0);
+    }
+
+    /// Puts the player at `at` (metres: east, north, up).
+    fn move_player(world: &mut SimWorld, at: [f32; 3]) {
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let limits = world.settings.limits;
+        let [x, y, z] = at;
+        world.world.get_mut::<Body>(entity).expect("body").motion =
+            Motion::new(Position { x, y, z }, NOW, &limits);
+    }
+
+    #[test]
+    fn a_place_goes_to_the_social_service_at_most_every_interval_and_only_when_moved() {
+        /// A test place in metres (east, north, up).
+        const MOVED: [f32; 3] = [12.0, 34.0, 56.0];
+        let (mut world, character) = admitted();
+        let first = world.social_places(NOW);
+        let [SocialInput::Place(place)] = first.as_slice() else {
+            panic!("one place input: {first:?}");
+        };
+        assert_eq!(place.character, character);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let at = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        assert_eq!(place.position, [at.x, at.y, at.z]);
+        assert!(
+            world
+                .social_places(NOW + GROUP_PLACE_INTERVAL_MS)
+                .is_empty(),
+            "not moved"
+        );
+        move_player(&mut world, MOVED);
+        assert!(
+            world
+                .social_places(NOW + GROUP_PLACE_INTERVAL_MS - 1)
+                .is_empty(),
+            "too soon"
+        );
+        let moved = world.social_places(NOW + GROUP_PLACE_INTERVAL_MS);
+        let [SocialInput::Place(place)] = moved.as_slice() else {
+            panic!("one place input: {moved:?}");
+        };
+        assert_eq!(place.position, MOVED);
+    }
+
+    #[test]
+    fn the_client_bundle_carries_the_member_place_then_its_change_alone() {
+        /// Ticks to wait for the group entity in a bundle.
+        const TICKS: u64 = 30;
+        /// Milliseconds of one test tick.
+        const TICK_MS: u64 = 33;
+        let mut world = world_with_spawns(Vec::new());
+        world.set_table(&table(&["sim-a"])).expect("table");
+        // In the world, so the client gets other entities than its own player.
+        join(&mut world, PLAYER, CELL_M / 2.0);
+        let who = connection(PLAYER);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let character = world.world.get::<Player>(entity).expect("player").character;
+        let anchor = InputPosition::from_metres(100.0, 200.0, 30.0).expect("finite");
+        let first = GroupPlace::default().moved_to(anchor);
+        let walked =
+            first.moved_to(InputPosition::from_metres(101.0, 200.0, 30.0).expect("finite"));
+        let mut now = NOW + OWN_CARD_DELAY_MS;
+        let mut group_data_in_bundles = |world: &mut SimWorld| {
+            let mut found = Vec::new();
+            for _ in 0..TICKS {
+                now += TICK_MS;
+                let messages = tick(world, now).messages;
+                let bundles = messages
+                    .iter()
+                    .filter(|out| out.connection == who && out.channel == REPLICATION_CHANNEL)
+                    .flat_map(|out| &out.envelopes)
+                    .map(|bytes| bundle_in(bytes));
+                for bundle in bundles {
+                    for update in SlotRead::of(&bundle).expect("read").updates {
+                        found.extend(update.members.into_iter().filter_map(|member| {
+                            match member.state {
+                                MemberState::GroupData(state) => Some(*state),
+                                _ => None,
+                            }
+                        }));
+                    }
+                }
+                if !found.is_empty() {
+                    break;
+                }
+            }
+            found
+        };
+        world.apply_social_states(&SocialDeliveries {
+            group_entities: vec![GroupEntityDelivery {
+                character,
+                view: Some(group_view(character, FULL_PERCENT, GROUP, first)),
+            }],
+            ..SocialDeliveries::default()
+        });
+        let card = group_data_in_bundles(&mut world);
+        let [card] = card.as_slice() else {
+            panic!("one group data: {card:?}");
+        };
+        assert_eq!(card.places[0].place, first, "the whole place in the card");
+        world.apply_social_states(&SocialDeliveries {
+            group_entities: vec![GroupEntityDelivery {
+                character,
+                view: Some(group_view(character, FULL_PERCENT, GROUP, walked)),
+            }],
+            ..SocialDeliveries::default()
+        });
+        let change = group_data_in_bundles(&mut world);
+        let mut expected = GroupDataState::default();
+        expected.places[0].place.relative = walked.relative;
+        assert_eq!(change, [expected], "the relative place alone");
     }
 }

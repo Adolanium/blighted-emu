@@ -109,6 +109,8 @@ pub enum SocialInput {
     },
     /// A player's health, mana or life changed (its group shows them).
     Vitals(PlayerVitals),
+    /// A player moved (its group's map shows it).
+    Place(PlayerPlace),
     /// A social call of a player's client: its type index and whole body (header first).
     Call {
         /// The character.
@@ -313,6 +315,15 @@ pub struct PlayerVitals {
     pub mana_percent: u8,
     /// The player is dead.
     pub dead: bool,
+}
+
+/// Where a player is, for its group's map.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PlayerPlace {
+    /// The character.
+    pub character: Uuid,
+    /// The position in metres (east, north, up).
+    pub position: [f32; 3],
 }
 
 /// A sim's inputs of one tick, in order.
@@ -562,6 +573,10 @@ mod tests {
                     health_percent: 50,
                     mana_percent: 100,
                     dead: false,
+                }),
+                SocialInput::Place(PlayerPlace {
+                    character,
+                    position: [10.0, 20.0, 30.0],
                 }),
                 SocialInput::Left {
                     character,

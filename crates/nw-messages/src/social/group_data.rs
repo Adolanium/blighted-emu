@@ -46,10 +46,16 @@
 //! (child 7, `groupMemberPingTargetPosition`, [`GroupMemberPingTarget`]) is its last 3490 and a
 //! count.
 //!
-//! Positions, the leader's ping, waypoints and houses are not sent by this server and read as
-//! [`MessageError::Unsized`].
+//! A member's place (member slot children 0 and 1, `groupMemberWorldPositionRelative` and
+//! `groupMemberWorldPositionAbsolute`, [`GroupPlace`]) is its world position, delta-compressed as
+//! the own player's `worldPosRel` and `worldPosAbs` (Observed, see [`GroupPlace`]).
+//!
+//! The leader's positions, the leader's ping, waypoints and houses are not sent by this server
+//! and read as [`MessageError::Unsized`].
 
+use crate::alc::{POS3_LEN, offset_from};
 use crate::appearance::PlayerIconData;
+use crate::client_input::InputPosition;
 use crate::gde::{AssetId, GDE_ID_LEN, GdeMetadataReplicatedState};
 use crate::payload::{BundleMember, MemberState};
 use crate::slots::{read_children_64, read_slot_byte, write_children_64};
@@ -131,6 +137,8 @@ const ICON_INDEX: usize = 2;
 const COLOR_INDEX: usize = 3;
 const JOIN_QUEUE_THROTTLE: u8 = 48;
 /// Member slot children.
+const MEMBER_PLACE_RELATIVE: u8 = 0;
+const MEMBER_PLACE_ABSOLUTE: u8 = 1;
 const MEMBER_FACTION: u8 = 3;
 const MEMBER_LEVEL: u8 = 4;
 const MEMBER_PING: u8 = 6;
@@ -306,9 +314,71 @@ pub struct GroupMemberPings {
     pub target: Option<GroupMemberPingTarget>,
 }
 
+/// A member's place on the group entity (`groupMemberWorldPositionRelative` and
+/// `groupMemberWorldPositionAbsolute`). The absolute part is the field kind of the own player's
+/// `worldPosAbs` (Observed: vtable `PTR_FUN_148100618` in both constructors, `FUN_1433d9c40` and
+/// `FUN_142a36d50`), the relative part 3 bytes (client layout table, class 3451).
+///
+/// Retail (Observed, `raid_group_influence_race`, 17,070 group data bodies): every member slot
+/// of the player's own group, its own slot too, gets places; a member's place changes about
+/// every 0.83 s; a body with the absolute part has the relative part `7f7f7f` (no offset, 575 of
+/// 575), and else only the relative part changes, as the offset from the last absolute part in
+/// `worldPosRel` steps ([`offset_from`]). [`Self::moved_to`] keeps that rule.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct GroupPlace {
+    /// `groupMemberWorldPositionRelative`: the offset from the absolute part.
+    pub relative: Option<[u8; POS3_LEN]>,
+    /// `groupMemberWorldPositionAbsolute`: x, y and the raw height, as `pos10`.
+    pub absolute: Option<InputPosition>,
+}
+
+impl GroupPlace {
+    /// The place at `at` after this one: the same absolute part with the offset to `at` while
+    /// `at` is in reach of it, else `at` as the new absolute part with no offset.
+    #[must_use]
+    pub fn moved_to(self, at: InputPosition) -> Self {
+        let kept = self.absolute.and_then(|anchor| {
+            Some(Self {
+                relative: Some(offset_from(anchor, at)?),
+                absolute: Some(anchor),
+            })
+        });
+        kept.unwrap_or(Self {
+            relative: offset_from(at, at),
+            absolute: Some(at),
+        })
+    }
+
+    /// The change from `sent` to this place: both parts after a new absolute part (retail sends
+    /// them together, see the type doc), else the relative part when it changed.
+    fn change_from(self, sent: Self) -> Self {
+        if self.absolute == sent.absolute {
+            Self {
+                relative: changed(&self.relative, &sent.relative),
+                absolute: None,
+            }
+        } else {
+            self
+        }
+    }
+
+    /// The member slot children it sets.
+    fn children(self) -> u64 {
+        u64::from(self.relative.is_some()) << MEMBER_PLACE_RELATIVE
+            | u64::from(self.absolute.is_some()) << MEMBER_PLACE_ABSOLUTE
+    }
+}
+
+/// `now` when it differs from `sent`, else `None`: one child of a change.
+fn changed<T: Clone + PartialEq>(now: &Option<T>, sent: &Option<T>) -> Option<T> {
+    now.as_ref().filter(|_| now != sent).cloned()
+}
+
 /// One member slot (slots 1 to 5): the children this server sends.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct GroupMemberPlace {
+    /// `groupMemberWorldPositionRelative` and `groupMemberWorldPositionAbsolute`.
+    pub place: GroupPlace,
     /// `groupMemberFaction`.
     pub faction: Option<u8>,
     /// `groupMemberLevel`.
@@ -320,7 +390,7 @@ pub struct GroupMemberPlace {
 }
 
 /// `Javelin::GroupDataComponentReplicatedState`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct GroupDataState {
     /// The member blocks of slot 0.
     pub members: [GroupMemberBlock; GROUP_SIZE],
@@ -422,8 +492,7 @@ impl GroupDataState {
             *place = GroupMemberPlace {
                 faction: Some(member.faction),
                 level: Some(member.level),
-                ping: None,
-                ping_target: None,
+                ..GroupMemberPlace::default()
             };
         }
         state
@@ -458,6 +527,62 @@ impl GroupDataState {
         self
     }
 
+    /// The state with the members' places: each member slot whose block names a character gets
+    /// `place_of` it.
+    #[must_use]
+    pub fn with_places(mut self, place_of: impl Fn([u8; RAW_ID_LEN]) -> GroupPlace) -> Self {
+        for (block, slot) in self.members.iter().zip(&mut self.places) {
+            if let Some(character) = block.card.as_ref().and_then(|card| card.character.0) {
+                slot.place = place_of(character);
+            }
+        }
+        self
+    }
+
+    /// The change from `sent` (what the client has) to `self`: each child whose value differs,
+    /// a member's places as [`GroupPlace`] sends them; `None` when nothing changed (Observed:
+    /// retail bodies after the first carry the changed children alone, as the health and flag
+    /// changes of the tests).
+    pub fn change_from(&self, sent: &Self) -> Option<Self> {
+        let mut change = Self::default();
+        for ((block, now), was) in change
+            .members
+            .iter_mut()
+            .zip(&self.members)
+            .zip(&sent.members)
+        {
+            *block = GroupMemberBlock {
+                role: changed(&now.role, &was.role),
+                matchmaking_role: changed(&now.matchmaking_role, &was.matchmaking_role),
+                health: changed(&now.health, &was.health),
+                mana: changed(&now.mana, &was.mana),
+                flags: changed(&now.flags, &was.flags),
+                card: changed(&now.card, &was.card),
+            };
+        }
+        for ((slot, now), was) in change.places.iter_mut().zip(&self.places).zip(&sent.places) {
+            *slot = GroupMemberPlace {
+                place: now.place.change_from(was.place),
+                faction: changed(&now.faction, &was.faction),
+                level: changed(&now.level, &was.level),
+                ping: changed(&now.ping, &was.ping),
+                ping_target: changed(&now.ping_target, &was.ping_target),
+            };
+        }
+        change.group_id = changed(&self.group_id, &sent.group_id);
+        change.dungeon_time_ns = changed(&self.dungeon_time_ns, &sent.dungeon_time_ns);
+        for ((index, now), was) in change
+            .indexes
+            .iter_mut()
+            .zip(&self.indexes)
+            .zip(&sent.indexes)
+        {
+            *index = changed(now, was);
+        }
+        change.join_queue_throttle = changed(&self.join_queue_throttle, &sent.join_queue_throttle);
+        (change != Self::default()).then_some(change)
+    }
+
     /// Reads the state.
     ///
     /// # Errors
@@ -477,6 +602,10 @@ impl GroupDataState {
             }
             read_children_64(reader, FIELD, MEMBER_SLOT_CHILDREN, |reader, child| {
                 match child {
+                    MEMBER_PLACE_RELATIVE => place.place.relative = Some(reader.array()?),
+                    MEMBER_PLACE_ABSOLUTE => {
+                        place.place.absolute = Some(InputPosition::read(reader)?);
+                    }
                     MEMBER_FACTION => place.faction = Some(reader.u8()?),
                     MEMBER_LEVEL => place.level = Some(reader.u8()?),
                     MEMBER_PING => place.ping = Some(GroupMemberPing::read(reader)?),
@@ -645,7 +774,8 @@ impl GroupDataState {
             .places
             .iter()
             .map(|place| {
-                u64::from(place.faction.is_some()) << MEMBER_FACTION
+                place.place.children()
+                    | u64::from(place.faction.is_some()) << MEMBER_FACTION
                     | u64::from(place.level.is_some()) << MEMBER_LEVEL
                     | u64::from(place.ping.is_some()) << MEMBER_PING
                     | u64::from(place.ping_target.is_some()) << MEMBER_PING_TARGET
@@ -673,6 +803,14 @@ impl GroupDataState {
                 MEMBER_SLOT_CHILDREN,
                 |writer, child| {
                     match child {
+                        MEMBER_PLACE_RELATIVE => {
+                            place.place.relative.map(|offset| writer.bytes(&offset));
+                        }
+                        MEMBER_PLACE_ABSOLUTE => {
+                            if let Some(position) = place.place.absolute {
+                                position.write(writer);
+                            }
+                        }
                         MEMBER_FACTION => {
                             place.faction.map(|value| writer.u8(value));
                         }
@@ -835,6 +973,157 @@ mod tests {
             ..ping
         };
         assert_eq!(last.next(ping.data).count, 0, "the count byte wraps");
+    }
+
+    #[test]
+    fn a_retail_member_place_with_its_ping_reads_and_writes_back() {
+        /// The relative place of [`RETAIL_PING_BODY`].
+        const RETAIL_RELATIVE: [u8; POS3_LEN] = [0xba, 0x4f, 0x7c];
+        let bytes = hex(RETAIL_PING_BODY);
+        let mut reader = Reader::new(&bytes);
+        let state = GroupDataState::read(&mut reader).expect("reads");
+        reader.finish().expect("whole body");
+        assert_eq!(
+            state.places[1].place,
+            GroupPlace {
+                relative: Some(RETAIL_RELATIVE),
+                absolute: None,
+            }
+        );
+        let mut writer = Writer::new();
+        state.write(&mut writer).expect("writes");
+        assert_eq!(writer.finish(), bytes);
+    }
+
+    /// A test place in metres.
+    fn test_position(x: f32, y: f32) -> InputPosition {
+        /// A test height in metres.
+        const HEIGHT_M: f32 = 30.0;
+        InputPosition::from_metres(x, y, HEIGHT_M).expect("finite")
+    }
+
+    #[test]
+    fn a_place_keeps_its_absolute_part_while_in_reach() {
+        /// Metres of a step in reach of the absolute part.
+        const NEAR_M: f32 = 1.0;
+        /// Metres of a step out of reach of the absolute part.
+        const FAR_M: f32 = 3.0;
+        let start = test_position(100.0, 200.0);
+        let first = GroupPlace::default().moved_to(start);
+        let zero = offset_from(start, start).expect("in reach");
+        assert_eq!(
+            first,
+            GroupPlace {
+                relative: Some(zero),
+                absolute: Some(start),
+            }
+        );
+        let near = test_position(100.0 + NEAR_M, 200.0);
+        let walked = first.moved_to(near);
+        assert_eq!(walked.absolute, Some(start), "the same absolute part");
+        assert_eq!(walked.relative, offset_from(start, near));
+        assert_ne!(walked.relative, Some(zero));
+        let change = walked.change_from(first);
+        assert_eq!(change.absolute, None, "the relative part alone");
+        assert_eq!(change.relative, walked.relative);
+        let far = test_position(100.0 + FAR_M, 200.0);
+        let jumped = walked.moved_to(far);
+        assert_eq!(jumped.absolute, Some(far), "a new absolute part");
+        assert_eq!(jumped.relative, Some(zero));
+        assert_eq!(jumped.change_from(walked), jumped, "both parts together");
+        assert_eq!(walked.change_from(walked), GroupPlace::default());
+    }
+
+    #[test]
+    fn member_places_round_trip_and_the_leader_places_stay_unsized() {
+        let member = |id: u8| GroupMemberView {
+            character: [id; RAW_ID_LEN],
+            name: format!("M{id}"),
+            icon: PlayerIconData::default(),
+            role: ROLE_NONE,
+            health: FULL_PERCENT,
+            mana: FULL_PERCENT,
+            connected: true,
+            dead: false,
+            leader: id == 1,
+            raid_leader: false,
+            raid_assistant: false,
+            faction: 0,
+            level: 5,
+        };
+        let first = GroupPlace::default().moved_to(test_position(10.0, 20.0));
+        let second = GroupPlace::default().moved_to(test_position(-30.0, 40.0));
+        let state = GroupDataState::whole([9; RAW_ID_LEN], &[member(1), member(2)]).with_places(
+            |character| {
+                if character == [1; RAW_ID_LEN] {
+                    first
+                } else {
+                    second
+                }
+            },
+        );
+        assert_eq!(state.places[0].place, first);
+        assert_eq!(state.places[1].place, second);
+        assert_eq!(
+            state.places[2].place,
+            GroupPlace::default(),
+            "no member, no place"
+        );
+        let mut writer = Writer::new();
+        state.write(&mut writer).expect("writes");
+        let bytes = writer.finish();
+        let mut reader = Reader::new(&bytes);
+        assert_eq!(GroupDataState::read(&mut reader).expect("reads"), state);
+        reader.finish().expect("whole body");
+        // Slot 0 (slot byte 01) with child 0 or child 1 alone: the leader's places.
+        for body in ["0101", "0102"] {
+            let bytes = hex(body);
+            assert!(
+                matches!(
+                    GroupDataState::read(&mut Reader::new(&bytes)),
+                    Err(MessageError::Unsized { .. })
+                ),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_change_carries_only_the_children_that_changed() {
+        let member = GroupMemberView {
+            character: [1; RAW_ID_LEN],
+            name: "M1".to_owned(),
+            icon: PlayerIconData::default(),
+            role: ROLE_NONE,
+            health: FULL_PERCENT,
+            mana: FULL_PERCENT,
+            connected: true,
+            dead: false,
+            leader: true,
+            raid_leader: false,
+            raid_assistant: false,
+            faction: 0,
+            level: 5,
+        };
+        let start = test_position(10.0, 20.0);
+        let place = GroupPlace::default().moved_to(start);
+        let sent = GroupDataState::whole([9; RAW_ID_LEN], std::slice::from_ref(&member))
+            .with_places(|_| place);
+        assert_eq!(sent.change_from(&sent), None, "nothing changed");
+        let walked = place.moved_to(test_position(10.5, 20.0));
+        let now = GroupDataState::whole(
+            [9; RAW_ID_LEN],
+            &[GroupMemberView {
+                health: FULL_PERCENT / 2,
+                ..member
+            }],
+        )
+        .with_places(|_| walked);
+        let change = now.change_from(&sent).expect("a change");
+        let mut expected = GroupDataState::default();
+        expected.members[0].health = Some(FULL_PERCENT / 2);
+        expected.places[0].place.relative = walked.relative;
+        assert_eq!(change, expected);
     }
 
     #[test]

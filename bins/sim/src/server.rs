@@ -2492,6 +2492,8 @@ impl Loop {
         self.flush_outputs();
         let vitals = self.world.social_vitals();
         self.pending_social.extend(vitals);
+        let places = self.world.social_places(self.now_ms());
+        self.pending_social.extend(places);
         let inputs = self.world.take_social_inputs();
         self.pending_social.extend(inputs);
         if !self.pending_social.is_empty() {
