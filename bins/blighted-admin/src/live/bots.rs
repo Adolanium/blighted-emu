@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Bot batches (admin tools spec section 5.3): each batch is one `client-bot swarm` process
+//! Bot batches (admin tools spec section 5.3): each batch is one `client-bot fleet` process (the light bot)
 //! that runs until its standard input closes. The page sends only a size from [`BATCH_SIZES`]
 //! and a batch number; the program, its config and its secrets come from `[live]`.
 //!
@@ -18,8 +18,8 @@ use axum::extract::{Path as UrlPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
+use client_bot::fleet::BOTS_STARTED_MARK;
 use nw_common::time::unix_ms;
-use old_client_bot::fleet::BOTS_STARTED_MARK;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -42,12 +42,12 @@ pub const STOP_ALL_ROUTE: &str = "/api/live/bots/stop-all";
 const SECRET_PREFIX: &str = "NW_SECRET_";
 const COMMENT: char = '#';
 const CONFIG_ARG: &str = "--config";
-const SWARM_COMMAND: &str = "swarm";
+const FLEET_COMMAND: &str = "fleet";
 const BOTS_ARG: &str = "--bots";
-const DURATION_ENV: &str = "NW_BOT_SWARM__DURATION_SECONDS";
-const ACCOUNT_PREFIX_ENV: &str = "NW_BOT_SWARM__ACCOUNT_PREFIX";
-const CHARACTER_PREFIX_ENV: &str = "NW_BOT_SWARM__CHARACTER_PREFIX";
-/// `duration_seconds = 0`: the swarm runs until its standard input closes.
+const DURATION_ENV: &str = "NW_BOT_FLEET__DURATION_SECONDS";
+const ACCOUNT_PREFIX_ENV: &str = "NW_BOT_FLEET__ACCOUNT_PREFIX";
+const CHARACTER_PREFIX_ENV: &str = "NW_BOT_FLEET__CHARACTER_PREFIX";
+/// `duration_seconds = 0`: the fleet runs until its standard input closes.
 const UNTIL_STOPPED: &str = "0";
 const LETTERS: u32 = 26;
 const FIRST_LETTER: u8 = b'a';
@@ -364,7 +364,7 @@ impl Bots {
         let child = Command::new(&self.settings.bot_bin)
             .arg(CONFIG_ARG)
             .arg(&self.settings.bot_config)
-            .arg(SWARM_COMMAND)
+            .arg(FLEET_COMMAND)
             .arg(BOTS_ARG)
             .arg(size.to_string())
             .env(DURATION_ENV, UNTIL_STOPPED)
@@ -588,7 +588,7 @@ mod tests {
 
     use axum::body::Body;
     use axum::http::{Method, Request, StatusCode, header};
-    use old_client_bot::fleet::started_line;
+    use client_bot::fleet::started_line;
     use tower::ServiceExt;
 
     use super::*;
@@ -610,9 +610,9 @@ mod tests {
     const FAKE_SECRET: &str = "fake-test-secret";
     const PRINTING: &str = r#"#!/bin/sh
 echo "args: $*"
-echo "account: $NW_BOT_SWARM__ACCOUNT_PREFIX"
-echo "character: $NW_BOT_SWARM__CHARACTER_PREFIX"
-echo "duration: $NW_BOT_SWARM__DURATION_SECONDS"
+echo "account: $NW_BOT_FLEET__ACCOUNT_PREFIX"
+echo "character: $NW_BOT_FLEET__CHARACTER_PREFIX"
+echo "duration: $NW_BOT_FLEET__DURATION_SECONDS"
 echo "secret: ${NW_SECRET_TEST_PASSWORD:-none}"
 echo "other: ${OTHER_TEST_VALUE:-none}"
 echo "to stderr" >&2
@@ -727,7 +727,7 @@ echo "input closed"
     }
 
     #[tokio::test]
-    async fn a_batch_runs_the_swarm_with_its_prefixes() {
+    async fn a_batch_runs_the_fleet_with_its_prefixes() {
         let fixture = fixture(PRINTING);
         let batch = start(&fixture, MAX_BOTS).expect("start");
         assert_eq!((batch.batch, batch.size), (0, MAX_BOTS));
@@ -735,7 +735,7 @@ echo "input closed"
         wait_for(
             &fixture.state,
             &[
-                &format!("batch 0: args: --config {config} swarm --bots {MAX_BOTS}"),
+                &format!("batch 0: args: --config {config} fleet --bots {MAX_BOTS}"),
                 "batch 0: account: adminbota",
                 "batch 0: character: Adminbota",
                 "batch 0: duration: 0",
