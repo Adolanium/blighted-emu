@@ -57,6 +57,7 @@ mod travel;
 mod wars;
 mod world_audit;
 mod world_clock;
+mod world_map;
 
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_db;
@@ -211,6 +212,7 @@ pub use wars::{
 };
 pub use world_audit::{WorldAuditEntry, WorldAuditKind, insert_world_audit};
 pub use world_clock::{set_world_clock, world_clock_start};
+pub use world_map::{WorldMapPoint, store_world_map_points, world_map_points};
 
 /// What Discord says about a user at one login.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,6 +262,9 @@ pub struct Character {
     /// The armor look the character select screen shows (migration 0032): per armor slot the
     /// CRC-32 of the appearance worn there, 0 for none; `None` before its first item save.
     pub published_look: Option<Vec<u32>>,
+    /// Unix time it was last in the world, seconds: its newest position save; its creation
+    /// before its first time in the world.
+    pub last_played_unix: i64,
 }
 
 /// A character to insert.

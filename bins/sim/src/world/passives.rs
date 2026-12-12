@@ -24,8 +24,11 @@
 //! effects and its distance are read the same way, and an ability's effect on the other side
 //! goes on that player.
 //!
-//! Not run: the passives of mobs (`AIAbilityTable`), a knockback of a player (Unknown), and a
-//! hit on a mob of another sim gives no effect to that mob.
+//! A mob holds the abilities that its status effects equip (`EquipAbility`): a player's hit
+//! on it fires those of `OnHitTaken` ([`SimWorld::run_mob_hit_taken`]).
+//!
+//! Not run: the passives of the mobs' own tables (`AIAbilityTable`), a knockback of a player
+//! (Unknown), and a hit on a mob of another sim gives no effect to that mob.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -36,6 +39,7 @@ use nw_content::passive_abilities::{
     Vital,
 };
 use nw_content::status_effects::{RowKey, StatusEffectRules};
+use nw_formats::mannequin::CastKind;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_sim_core::EquipLoad;
 use nw_sim_core::cage_runner::CageRunner;
@@ -744,6 +748,19 @@ impl SimWorld {
                             );
                         }
                     }
+                    Effect::CastSpell(id) => {
+                        // A spell cast by id has no projectile, so its area gives its hits
+                        // later ([`SimWorld::tick_spell_areas`]) and the cast returns none.
+                        if let Some(spell) = data.spell_by_id(id) {
+                            self.cast_ability_spell(
+                                entity,
+                                &ability.id,
+                                &spell.row,
+                                CastKind::Plain,
+                                now_ms,
+                            );
+                        }
+                    }
                     Effect::DamageShare(_)
                     | Effect::TakenShare(_)
                     | Effect::CritChance(_)
@@ -758,6 +775,153 @@ impl SimWorld {
         }
         if knockback_m > 0.0 && spawn_index(mob).is_some() {
             self.knock_back_mob(entity, mob, knockback_m);
+        }
+    }
+
+    /// The abilities that the status effects mob `mob` holds equip (`EquipAbility`) and that
+    /// the hit of player `attacker` (damage row `row`; `dealt` whether it dealt damage) fires as
+    /// a hit the mob took (`OnHitTaken`) at `now_ms`, by `content`. Client data (build
+    /// 25810808): `VoidGauntlet_EssenceRupture` equips `VoidGauntlet_EssenceRupture_HealAttacker`
+    /// (`OnHitTaken`, `OtherApplyStatusEffect` `VoidGauntlet_EssenceRupture_Heal`): each hit on
+    /// the ruptured mob heals its attacker.
+    fn fired_on_mob<'a>(
+        &self,
+        content: &'a PlayerContent,
+        (mob, attacker): (u64, Entity),
+        (row, dealt): (Option<RowKey>, bool),
+        now_ms: u64,
+    ) -> Vec<Fired<'a>> {
+        let Some(effects) = self.mob_effects.get(&mob) else {
+            return Vec::new();
+        };
+        let held = effects.equip_abilities(&content.status_effects);
+        if held.is_empty() {
+            return Vec::new();
+        }
+        let (Some(holder), Some(player)) = (self.mob_view(mob), self.world.get::<Player>(attacker))
+        else {
+            return Vec::new();
+        };
+        let event = PassiveEvent {
+            triggers: &[Trigger::HitTaken],
+            row,
+            dealt,
+            distance_m: self.distance_to_other(attacker, mob),
+            holder,
+            other: self.player_facts(attacker, content).map(|facts| facts.view),
+            weapon_tags: &[],
+            equip_load: None,
+            game_mode: self.instance_run.as_ref().map(|run| run.game_mode()),
+            mutated: self.instance_mutation().is_some(),
+            cause: EventCause::default(),
+        };
+        let unfired = PassiveReady::default();
+        fired(
+            &content.passive_abilities,
+            &held,
+            self.mob_passives.get(&mob).unwrap_or(&unfired),
+            &event,
+            (
+                &content.status_effects,
+                (Some(effects), Some(&player.status_effects)),
+            ),
+            now_ms,
+        )
+    }
+
+    /// The share of the hit of player `attacker` (damage row `row`) on mob `mob` at `now_ms`
+    /// that the abilities of the mob's effects let through ([`Self::fired_on_mob`]).
+    pub(super) fn mob_taken_scale(
+        &self,
+        (mob, attacker): (u64, Entity),
+        row: Option<RowKey>,
+        now_ms: u64,
+    ) -> f64 {
+        let content = Arc::clone(&self.content);
+        HitMods::of(&self.fired_on_mob(&content, (mob, attacker), (row, true), now_ms))
+            .taken_scale()
+    }
+
+    /// Runs the abilities of the effects mob `mob` holds that the landed hit of player
+    /// `attacker` (damage row `row`, `amount` dealt) fires at `now_ms` ([`Self::fired_on_mob`]):
+    /// their effects on the mob and on the attacker (an effect on the attacker takes `amount`
+    /// as its hit: the heal of `HealthModifierDamageBased`), the mob effects they end, and
+    /// their cooldowns. Their hit changes ran before the hit ([`Self::mob_taken_scale`]).
+    pub(super) fn run_mob_hit_taken(
+        &mut self,
+        (mob, attacker): (u64, Entity),
+        (row, amount): (Option<RowKey>, u32),
+        now_ms: u64,
+    ) {
+        let content = Arc::clone(&self.content);
+        let fired = self.fired_on_mob(&content, (mob, attacker), (row, amount > 0), now_ms);
+        let Some(number) = self
+            .world
+            .get::<Player>(attacker)
+            .map(|player| player.number)
+        else {
+            return;
+        };
+        let rules = &content.status_effects;
+        let server_ms = self.server_ms;
+        let data = Arc::clone(&self.combat.data);
+        let hit = (number, f64::from(amount));
+        for Fired { ability, .. } in &fired {
+            for effect in &ability.effects {
+                match effect {
+                    Effect::Apply {
+                        side: Side::Holder,
+                        ids,
+                    } => {
+                        let effects = self.mob_effects.entry(mob).or_default();
+                        for id in ids {
+                            effects.add_by_id(rules, id, PASSIVE_POTENCY, mob, server_ms);
+                        }
+                    }
+                    Effect::Apply {
+                        side: Side::Other,
+                        ids,
+                    } => {
+                        if let Some(mut player) = self.world.get_mut::<Player>(attacker) {
+                            for id in ids {
+                                player.status_effects.add_by_hit(rules, id, hit, server_ms);
+                            }
+                        }
+                    }
+                    Effect::RemoveOwn(ids) => {
+                        if let Some(effects) = self.mob_effects.get_mut(&mob) {
+                            for id in ids {
+                                effects.remove(lowercase_crc32(id));
+                            }
+                        }
+                    }
+                    Effect::CastSpell(id) => {
+                        if let Some(spell) = data.spell_by_id(id)
+                            && let Some(at) = self.mobs.get(mob).map(|state| state.position)
+                        {
+                            self.cast_mob_spell(mob, spell, None, (at, now_ms));
+                        }
+                    }
+                    // A mob holds no mana, stamina or cooldowns of the player tables, and a mob's
+                    // knockback of its attacker is not run (module text); the hit changes ran
+                    // before the hit.
+                    Effect::Knockback(_)
+                    | Effect::LifeSteal(_)
+                    | Effect::ManaShare(_)
+                    | Effect::Stamina(_)
+                    | Effect::Cooldown { .. }
+                    | Effect::DamageShare(_)
+                    | Effect::TakenShare(_)
+                    | Effect::CritChance(_)
+                    | Effect::CritDamage(_)
+                    | Effect::HeadshotShare(_)
+                    | Effect::BehindShare(_) => {}
+                }
+            }
+            self.mob_passives
+                .entry(mob)
+                .or_default()
+                .fired(ability, now_ms);
         }
     }
 

@@ -45,6 +45,22 @@ const AMMO_OPTIONS: usize = 2;
 pub(crate) const MAX_STACK_QUANTITY: u32 = i32::MAX as u32;
 /// The main-hand option selected at login (retail first paperdoll: active map slots 24 and 27).
 const FIRST_ACTIVE_OPTION: u32 = slot::MAIN_HAND_OPTION_1;
+/// How long after a log out a log in still gets the option selected then, ns. Observed (retail
+/// relogs): a log in within about a minute came back on the weapon option of the log out,
+/// sheathed; one 61 s or more after it came back on the first option. Inferred: the limit is a
+/// whole minute.
+const RELOG_KEEPS_OPTION_NS: u64 = 60 * NS_PER_S;
+/// Nanoseconds per second.
+const NS_PER_S: u64 = 1_000 * NS_PER_MS;
+
+/// The main-hand option slot a log in `away_ns` after the save of `saved` selects: the saved one
+/// within [`RELOG_KEEPS_OPTION_NS`], else none (the first, [`FIRST_ACTIVE_OPTION`]). A log in
+/// draws nothing: the option comes back sheathed.
+pub(super) fn relog_option(saved: Option<u32>, away_ns: u64) -> Option<u32> {
+    saved
+        .filter(|option| (slot::MAIN_HAND_OPTION_1..=slot::MAIN_HAND_OPTION_3).contains(option))
+        .filter(|_| away_ns < RELOG_KEEPS_OPTION_NS)
+}
 
 /// The ns since 1970-01-01 at server time `server_ms` (ms since
 /// [`crate::server::SERVER_EPOCH_UNIX_MS`]): retail sends Unix time in ns for a loaded-ammo state
@@ -249,9 +265,6 @@ pub(super) struct Gear {
     /// The hands the own client was last told of: a change of the hands alone goes out as the
     /// children that differ from them ([`Gear::take_change`]).
     told: Hands,
-    /// The option slot the server put away while the inventory is open, to give back as it
-    /// closes ([`Gear::put_away_for_inventory`]).
-    stowed: Option<u32>,
     /// The sheathe action puts the drawn weapon away at this time ([`Gear::sheathe`]).
     sheathe_at_ms: Option<u64>,
     /// The tool slot whose tool is in the gather hand ([`Gear::hold_tool`]).
@@ -291,7 +304,6 @@ impl Gear {
             ammo: [Ammo::default(); AMMO_OPTIONS],
             armed: [None, None],
             told: Hands::default(),
-            stowed: None,
             sheathe_at_ms: None,
             tool_in_hand: None,
             holdings: Holdings::default(),
@@ -351,7 +363,6 @@ impl Gear {
             ammo: [Ammo::default(); AMMO_OPTIONS],
             armed: [None, None],
             told: Hands::default(),
-            stowed: None,
             sheathe_at_ms: None,
             tool_in_hand: None,
             holdings: Holdings::default(),
@@ -673,7 +684,6 @@ impl Gear {
         }
         self.drawn = Some(picked);
         self.active = picked;
-        self.stowed = None;
         self.sheathe_at_ms = None;
         self.attached = false;
         self.attach_at_ms = Some(now_ms.saturating_add(ATTACH_MS));
@@ -728,7 +738,6 @@ impl Gear {
         if self.drawn.is_some() {
             return false;
         }
-        self.stowed = None;
         self.draw_at_once(self.active, time_ns)
     }
 
@@ -765,19 +774,6 @@ impl Gear {
         self.attached = false;
         self.attach_at_ms = None;
         self.stamp(sheathed, time_ns);
-        self.stowed = None;
-        true
-    }
-
-    /// The inventory opens (3970 on) at `time_ns`: the drawn weapon is put away as by
-    /// [`Gear::put_away`] and comes back as it closes ([`Gear::give_back_after_inventory`]).
-    /// Whether a weapon was put away.
-    pub(super) fn put_away_for_inventory(&mut self, time_ns: u64) -> bool {
-        let option = self.drawn;
-        if !self.put_away(time_ns) {
-            return false;
-        }
-        self.stowed = option;
         true
     }
 
@@ -796,21 +792,6 @@ impl Gear {
         }
         self.sheathe_at_ms = Some(now_ms.saturating_add(after_ms));
         true
-    }
-
-    /// The inventory closes at `now_ms`: the option it put away comes back when nothing was
-    /// drawn since, as by its weapon key (retail, 721 ledgers: attached [`ATTACH_MS`] later,
-    /// both options stamped, 361 of 369; 68 ms after the 3970 close). A change to prone is no
-    /// put-away of the server's: the player's own prone actions put the weapon away and draw it
-    /// again ([`Gear::take_hands`]). Whether it came back.
-    pub(super) fn give_back_after_inventory(&mut self, now_ms: u64, time_ns: u64) -> bool {
-        let Some(option) = self.stowed.take() else {
-            return false;
-        };
-        self.drawn.is_none()
-            && option
-                .checked_sub(slot::MAIN_HAND_OPTION_1)
-                .is_some_and(|key| self.draw(key, now_ms, time_ns))
     }
 
     /// The weapon of main-hand option slot `slot_id` is in the client's hand already (its attack
@@ -2725,8 +2706,6 @@ pub(crate) mod tests {
     fn a_put_away_sheathes_the_weapon_and_stamps_its_option() {
         const DRAWN_NS: u64 = 1;
         const AWAY_NS: u64 = 2;
-        const BACK_NS: u64 = 3;
-        const NOW: u64 = 10;
         let stamps = |gear: &Gear| gear.hands().ammo.map(|ammo| ammo.map(|ammo| ammo.time_ns));
         let mut gear = starter_gear().expect("gear");
         assert!(gear.draw_to_attack(DRAWN_NS));
@@ -2740,10 +2719,6 @@ pub(crate) mod tests {
             stamps(&gear),
             [Some(AWAY_NS), Some(DRAWN_NS)],
             "the put-away option"
-        );
-        assert!(
-            !gear.give_back_after_inventory(NOW, BACK_NS),
-            "away for good"
         );
         assert_eq!(gear.hands().drawn, None);
         assert!(!gear.put_away(AWAY_NS), "nothing drawn");
@@ -2773,37 +2748,6 @@ pub(crate) mod tests {
             "from all sheathed: a draw, no swap"
         );
         assert_eq!(gear.main_weapon().map(|(item, _)| item), Some(STAFF));
-    }
-
-    #[test]
-    fn the_inventory_gives_the_weapon_back_as_its_weapon_key() {
-        const AWAY_NS: u64 = 2;
-        const BACK_NS: u64 = 3;
-        const NOW: u64 = 10;
-        let mut gear = starter_gear().expect("gear");
-        assert!(gear.draw_to_attack(1));
-        assert!(gear.put_away_for_inventory(AWAY_NS));
-        assert!(gear.give_back_after_inventory(NOW, BACK_NS));
-        let hands = gear.hands();
-        assert_eq!(hands.drawn, Some(slot::MAIN_HAND_OPTION_1));
-        assert!(!hands.attached, "attached later");
-        assert_eq!(
-            hands.ammo.map(|ammo| ammo.map(|ammo| ammo.time_ns)),
-            [Some(BACK_NS), Some(BACK_NS)],
-            "both options stamped"
-        );
-        gear.tick_hands(NOW + ATTACH_MS, 0);
-        assert!(gear.hands().attached);
-        // Put away for good, or drawn again by the player meanwhile: nothing comes back.
-        assert!(gear.put_away(AWAY_NS));
-        assert!(!gear.give_back_after_inventory(NOW, BACK_NS));
-        assert!(gear.draw(0, NOW, BACK_NS), "the player draws");
-        assert!(gear.put_away_for_inventory(AWAY_NS));
-        assert!(gear.draw(0, NOW, BACK_NS));
-        assert!(
-            !gear.give_back_after_inventory(NOW, BACK_NS),
-            "the player drew it"
-        );
     }
 
     #[test]

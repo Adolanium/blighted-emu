@@ -20,17 +20,21 @@ type CharacterRow = (
     i64,
     i64,
     Option<Vec<i32>>,
+    i64,
 );
 
-/// The level is the one the social save keeps from the character's last time online.
+/// The level is the one the social save keeps from the character's last time online. The last
+/// play time is its newest position save (every 10 s in the world and at a departure), its
+/// creation before its first time in the world.
 const CHARACTER_COLUMNS: &str = "character_id, account_id, name, appearance, \
      CAST(EXTRACT(EPOCH FROM created_at) AS BIGINT), \
      COALESCE((SELECT social.level FROM character_social social \
                WHERE social.character_id = player_character.character_id), 0), \
-     published_look";
+     published_look, \
+     CAST(EXTRACT(EPOCH FROM COALESCE(position_saved_at, created_at)) AS BIGINT)";
 
 fn character_from_row(
-    (id, account_id, name, appearance, created_at_unix, level, published_look): CharacterRow,
+    (id, account_id, name, appearance, created_at_unix, level, published_look, last_played_unix): CharacterRow,
 ) -> Result<Character, DbError> {
     Ok(Character {
         id,
@@ -40,6 +44,7 @@ fn character_from_row(
         created_at_unix,
         level: narrow(level, LEVEL_FIELD)?,
         published_look: published_look.map(|look| look.into_iter().map(crc_of_column).collect()),
+        last_played_unix,
     })
 }
 
@@ -267,6 +272,41 @@ mod tests {
         assert_eq!(listed, vec![inserted.clone()]);
         assert!(other.is_empty());
         assert_eq!(loaded, Some(inserted));
+    }
+
+    #[tokio::test]
+    async fn the_last_play_time_is_the_newest_position_save() {
+        /// 2027-01-01 00:00:00.200 UTC.
+        const SAVED_AT_MS: u64 = 1_798_761_600_200;
+        const SAVED_AT_UNIX: i64 = 1_798_761_600;
+        let (inserted, after) = with_test_schema(async |pool| {
+            WORLD_MIGRATOR.run(pool).await.expect("migrate");
+            let inserted = insert_character(pool, &new_character(Uuid::new_v4()))
+                .await
+                .expect("insert");
+            let position = crate::SavedPosition {
+                level: "newworld_vitaeeterna".to_owned(),
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+                yaw: 0.0,
+                saved_at_ms: SAVED_AT_MS,
+            };
+            crate::save_character_position(pool, inserted.id, &position)
+                .await
+                .expect("save");
+            let after = character_by_id(pool, inserted.id)
+                .await
+                .expect("load")
+                .expect("character");
+            (inserted, after)
+        })
+        .await;
+        assert_eq!(
+            inserted.last_played_unix, inserted.created_at_unix,
+            "before its first time in the world it counts from its creation"
+        );
+        assert_eq!(after.last_played_unix, SAVED_AT_UNIX);
     }
 
     #[tokio::test]

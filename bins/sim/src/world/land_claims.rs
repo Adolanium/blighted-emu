@@ -10,8 +10,8 @@
 //! all three ([`WORLD_ENTITY_ASSET`]); members sent to slot 2 without the card reach no entity
 //! (live 2026-11-06: the claims alone changed nothing). The retail state has the 13
 //! claims, their positions and one tax rate set for all ([`CLAIM_KEYS`], [`CLAIM_POSITIONS`],
-//! [`TERRITORY_GOVERNANCE`]). The global map data goes with them as an empty list of map points
-//! ([`NO_MAP_POINTS`]); the war data (component 5) follows them ([`super::wars`]).
+//! [`TERRITORY_GOVERNANCE`]). The global map data follows them ([`super::world_map`]), then the
+//! war data (component 5, [`super::wars`]).
 //!
 //! **Owners** (territory ownership study 2026-11-11, every retail 3086 body of the capture
 //! index): companies own every retail claim; each owner entry is the company's id, name, crest
@@ -110,17 +110,6 @@ const WORLD_ENTITY_POSITION: WorldPosition = WorldPosition {
 };
 /// The component of its position (Observed).
 const POSITION_COMPONENT: u64 = 4;
-/// The component and the class of its global map data
-/// (`Javelin::GlobalMapDataManagerComponentReplicatedState`; Observed: component 1 of the same
-/// group in 1,171 retail ledgers).
-const MAP_DATA_COMPONENT: u64 = 1;
-const MAP_DATA_TYPE_INDEX: u64 = 3780;
-/// The global map data of a world with no map points: slot 0, child 0, the full form, the
-/// first version, no entries. Observed (player state study 2026-11-11): the state is a list of
-/// live world map points (corruption breaches and world events: a key, a place, a type, a
-/// number and a flag); it holds no territory owner. Inferred: the empty list (no retail ledger
-/// has one: retail always runs breaches); this server runs none yet.
-const NO_MAP_POINTS: [u8; 6] = [0x01, 0x01, 0x00, 0x01, 0x03, 0x00];
 
 /// The taxes and fees of every claim: the only rates of `playerbaseattributes.pbadb` (each
 /// lowest rate equals its highest), and the governance of all 13 claims in every retail
@@ -555,8 +544,8 @@ impl Territories {
     }
 
     /// The slot-2 members a client with the claims version `sent` needs, in retail order (after
-    /// the mutations): for a client without the entity (`None`) the position, the card, the
-    /// claims and the global map data; for one with older claims the claims alone. Sets `sent`.
+    /// the mutations): for a client without the entity (`None`) the position, the card and the
+    /// claims; for one with older claims the claims alone. Sets `sent`.
     ///
     /// # Errors
     ///
@@ -583,13 +572,6 @@ impl Territories {
                     }),
                 },
                 self.state().member()?,
-                BundleMember {
-                    component: MAP_DATA_COMPONENT,
-                    state: MemberState::Recorded {
-                        class: MAP_DATA_TYPE_INDEX,
-                        body: NO_MAP_POINTS.to_vec(),
-                    },
-                },
             ])),
             Some(version) if version != self.version => Ok(Some(vec![self.state().member()?])),
             Some(_) => Ok(None),
@@ -933,17 +915,8 @@ mod tests {
             [
                 POSITION_COMPONENT,
                 CARD_COMPONENT,
-                LAND_CLAIM_MANAGER_COMPONENT,
-                MAP_DATA_COMPONENT
+                LAND_CLAIM_MANAGER_COMPONENT
             ]
-        );
-        assert_eq!(
-            members[3].state,
-            MemberState::Recorded {
-                class: MAP_DATA_TYPE_INDEX,
-                body: NO_MAP_POINTS.to_vec()
-            },
-            "an empty list of map points"
         );
         let MemberState::GdeMetadata(card) = &members[1].state else {
             panic!("card");

@@ -33,9 +33,9 @@ use nw_content::mutations::MutationCatalog;
 use nw_content::recipe_cooldowns::{CooldownCount, RecipeCooldownCounts};
 use nw_formats::mannequin_motion::Traversal;
 use nw_messages::client_input::{
-    CRAFTING_STATION_KIND, GATHER_KIND, LOOT_KIND, LORE_KIND, PLAY_CINEMATIC_VIDEO_KIND,
-    PLAY_INTERACTION_ANIMATION_KIND, REVIVE_PLAYER_KIND, TALK_KIND, TOWN_BOARD_KIND, TRIGGER_KIND,
-    WAR_BOARD_KIND, WATER_GATHER_KIND,
+    ADD_TO_JOURNAL_KIND, CRAFTING_STATION_KIND, GATHER_KIND, LOOT_KIND, LORE_KIND,
+    PLAY_CINEMATIC_VIDEO_KIND, PLAY_INTERACTION_ANIMATION_KIND, REVIVE_PLAYER_KIND, TALK_KIND,
+    TOWN_BOARD_KIND, TRIGGER_KIND, WAR_BOARD_KIND, WATER_GATHER_KIND,
 };
 use nw_messages::entity_ids::IdHolder;
 use nw_messages::items::{FIRST_VERSION, FullList};
@@ -207,6 +207,7 @@ mod war_fight;
 mod wars;
 #[cfg(test)]
 mod world_event_doors;
+pub(crate) mod world_map;
 
 use asset_script::Step;
 use combat_status::CombatTimer;
@@ -1095,6 +1096,11 @@ struct Player {
     /// The pronoun type it chose (4751), and whether its client was not told of it yet.
     pronoun: u8,
     pronoun_changed: bool,
+    /// The chat message type it types in (2507; [`nw_messages::NOT_CHATTING`] when it does
+    /// not type), until when (sim ms) it shows, and whether its client was not told of it yet.
+    chatting: u32,
+    chatting_until_ms: u64,
+    chatting_changed: bool,
     /// The barber change of its look that its client was not sent yet, and the change flag its
     /// look has now ([`barber`]; Inferred: a new sim starts it again from the first body's).
     look_change: Option<nw_messages::PlayerAppearanceState>,
@@ -1244,6 +1250,8 @@ struct Player {
     /// The claims version its client has; `None` while it has not the slot-2 world entity
     /// ([`land_claims`]).
     claims_sent: Option<u64>,
+    /// The world map list version its client has ([`world_map`]).
+    map_sent: Option<u64>,
     /// The governor's desk it has open ([`governance`]).
     desk: governance::PlayerDesk,
     frozen: bool,
@@ -1313,6 +1321,7 @@ impl Player {
             rested_experience: self.rested.experience(),
             // A handoff counts no time away.
             away_ns: 0,
+            held_weapon_option: self.gear.as_ref().map(Gear::active),
         }
     }
 
@@ -1445,6 +1454,8 @@ pub struct SimWorld {
     dungeon_gates: Option<gates::LevelGates>,
     /// The encounters of the open world, on the sim of its level.
     world_events: Option<dungeon_script::DungeonRun>,
+    /// The world map points of every sim ([`world_map`]).
+    world_map: world_map::WorldMap,
     /// The schedules a game master opened on this sim, by lower case id: until when, Unix ms
     /// ([`schedule_gate`]).
     schedule_openings: std::collections::HashMap<String, u64>,
@@ -1610,6 +1621,9 @@ pub struct SimWorld {
     economy: economy::Economy,
     /// The status effects of the mobs that have any, by entity number.
     mob_effects: HashMap<u64, status_effects::StatusEffects>,
+    /// When the abilities of each mob's status effects fire again ([`passives`]), by entity
+    /// number of the mobs that hold effects.
+    mob_passives: HashMap<u64, passives::PassiveReady>,
     /// The server time of the last tick (ms since 2000-01-01).
     server_ms: u64,
 }
@@ -1857,6 +1871,7 @@ impl SimWorld {
             live_stats: live_stats::LiveStats::default(),
             economy: economy::Economy::default(),
             mob_effects: HashMap::new(),
+            mob_passives: HashMap::new(),
             server_ms: 0,
             instance_sim: settings.instance_role,
             instance_run: None,
@@ -1871,6 +1886,7 @@ impl SimWorld {
             dungeon_run: None,
             dungeon_gates: None,
             world_events: None,
+            world_map: world_map::WorldMap::default(),
             schedule_openings: std::collections::HashMap::new(),
             seasonal: seasonal_spawns::SeasonalRuns::default(),
             enemy_spawns: quest_walk::EnemySpawns::default(),
@@ -2015,7 +2031,10 @@ impl SimWorld {
             items: admit.items.clone(),
             inventory: admit.inventory.clone(),
             drawn_weapon: None,
-            active_weapon: None,
+            active_weapon: gear::relog_option(
+                admit.progression.held_weapon_option,
+                admit.progression.away_ns,
+            ),
             progression: admit.progression.clone(),
             saved: true,
             mastery_versions: (0, 0),
@@ -2842,6 +2861,14 @@ impl SimWorld {
             // `AimDownSightsAbility` mark as with the walk key.
             let ability_aims = player.abilities.aims();
             input.character.intent.walk |= ability_aims;
+            // The body takes the posture the lists' `ToggleCrouch` and `ToggleProne` set, not
+            // the key: their gates hold the press (live 2026-12-12: a crouch key pressed with
+            // the inventory open crouched the body alone, and it ran at the crouch pace,
+            // 2.5 m/s, for minutes while the client stood and ran).
+            input.character.intent = input
+                .character
+                .intent
+                .toward_posture(player.tracked.posture(), player.slayer.desired_posture());
             // A drawn weapon faces the camera: the body strafes, and the automatic step-up
             // climbs only what it moves into facing it ([`nw_sim_core::Character::set_faces_camera`]).
             player
@@ -3580,6 +3607,7 @@ impl SimWorld {
         self.tick_queue();
         groups.play(PlayGroup::Modes);
         self.tick_afk(now_ms);
+        self.tick_chatting(now_ms);
         self.tick_max_health();
         self.tick_status_effects(now_ms);
         self.tick_deaths_door(now_ms);
@@ -4754,7 +4782,7 @@ impl SimWorld {
             request.kind,
             CRAFTING_STATION_KIND | REVIVE_PLAYER_KIND | TRIGGER_KIND
         ) {
-            self.put_weapon_away(connection, Gear::put_away);
+            self.put_weapon_away(connection);
         }
     }
 
@@ -4796,29 +4824,16 @@ impl SimWorld {
         }
     }
 
-    /// The server puts the drawn weapon of the player of `connection` away now with `put` (its
-    /// [`Gear`] and the server time, ns: [`Gear::put_away`] or
-    /// [`Gear::put_away_for_inventory`]).
-    fn put_weapon_away(&mut self, connection: &ConnectionRef, put: fn(&mut Gear, u64) -> bool) {
+    /// The server puts the drawn weapon of the player of `connection` away now
+    /// ([`Gear::put_away`]).
+    fn put_weapon_away(&mut self, connection: &ConnectionRef) {
         let time_ns = unix_ns(self.server_ms);
         if let Some(entity) = self.by_connection.get(connection).copied()
             && let Some(mut player) = self.world.get_mut::<Player>(entity)
             && let Some(gear) = player.gear.as_mut()
-            && put(gear, time_ns)
+            && gear.put_away(time_ns)
         {
             tracing::debug!(player = player.number, "weapon put away");
-        }
-    }
-
-    /// The inventory of player `entity` closes at `now_ms`: the weapon it put away comes back
-    /// ([`Gear::give_back_after_inventory`]).
-    fn give_weapon_back(&mut self, entity: Entity, now_ms: u64) {
-        let time_ns = unix_ns(self.server_ms);
-        if let Some(mut player) = self.world.get_mut::<Player>(entity)
-            && let Some(gear) = player.gear.as_mut()
-            && gear.give_back_after_inventory(now_ms, time_ns)
-        {
-            tracing::debug!(player = player.number, "weapon given back");
         }
     }
 
@@ -4923,7 +4938,9 @@ impl SimWorld {
                     self.open_governor_desk(entity, number, request, name);
                 }
                 CRAFTING_STATION_KIND => self.open_station(entity, number, request),
-                LORE_KIND => self.read_lore(entity, number, request, name, now_ms),
+                LORE_KIND | ADD_TO_JOURNAL_KIND => {
+                    self.read_lore(entity, number, request, name, now_ms);
+                }
                 GATHER_KIND => {
                     if !self.outpost_rush_portal_gather(entity, number, request, now_ms) {
                         self.gather_open_world(entity, number, request, name, now_ms);
@@ -5149,7 +5166,7 @@ impl SimWorld {
             }
             // A cutscene and the load of a new level put the weapon away; the flow answers them.
             ClientFacetMsg::RequestCutscene { .. } | ClientFacetMsg::AckLevelInfo { .. } => {
-                self.put_weapon_away(connection, Gear::put_away);
+                self.put_weapon_away(connection);
             }
             ClientFacetMsg::SetObjectiveAutoPin { flags, .. } => {
                 if let Some(mut player) = self.world.get_mut::<Player>(entity) {
@@ -5178,11 +5195,13 @@ impl SimWorld {
                 return Ok(());
             }
             ClientFacetMsg::LookingThroughLoadout { looking, .. } => {
+                // The weapon goes away and comes back through the inventory's own actions (its
+                // `Sheathe`, then its `AutoUnsheathe` after the exit), as on the client: a draw
+                // of the server's at the close came while the `Inventory` action still played,
+                // whose state activity then unset the drawn hand's paper doll tags for good
+                // (live 2026-12-12: every block after it played the bare one-handed rows).
                 if *looking {
                     self.mount_inventory_opened(entity, now_ms);
-                    self.put_weapon_away(connection, Gear::put_away_for_inventory);
-                } else {
-                    self.give_weapon_back(entity, now_ms);
                 }
                 if let Some(mut player) = self.world.get_mut::<Player>(entity) {
                     player.camera_held_until_ms = Some(if *looking {
@@ -5945,6 +5964,7 @@ impl SimWorld {
             mutations: &content.mutations,
             mutation_unix_s: self.unix_s(),
             territories: &self.territories,
+            world_map: &self.world_map,
             charting: &content.charting,
             territory_projects: &content.territory_projects,
             wars: &self.wars,
@@ -6182,6 +6202,9 @@ impl SimWorld {
                     title_changed: false,
                     pronoun: arrival.progression.pronoun,
                     pronoun_changed: false,
+                    chatting: nw_messages::NOT_CHATTING,
+                    chatting_until_ms: 0,
+                    chatting_changed: false,
                     look_change: None,
                     look_flag: nw_messages::appearance::LOOK_UNCHANGED,
                     afk: afk::AfkWatch::default(),
@@ -6291,6 +6314,7 @@ impl SimWorld {
                     queue: queue::QueuePlayer::default(),
                     mutation_view: mutations::ScheduleView::default(),
                     claims_sent: None,
+                    map_sent: None,
                     desk: governance::PlayerDesk::default(),
                     frozen: false,
                     handoffs,
@@ -6648,6 +6672,8 @@ struct Neighbourhood<'a> {
     mutation_unix_s: u64,
     /// The territory claims and their owners.
     territories: &'a land_claims::Territories,
+    /// The world map points ([`world_map`]).
+    world_map: &'a world_map::WorldMap,
     /// The area map of the content, for the claim a player is in.
     charting: &'a crate::charting::ChartRules,
     /// The town projects of the content, for the planning boards.
@@ -6970,6 +6996,11 @@ impl Neighbourhood<'_> {
                         component: nw_messages::SOCIAL_COMPONENT,
                         state: nw_messages::pronoun_state(player.pronoun),
                     }),
+                    // The chatting state (2507; title choice module).
+                    std::mem::take(&mut player.chatting_changed).then(|| BundleMember {
+                        component: nw_messages::SOCIAL_COMPONENT,
+                        state: nw_messages::chatting_state(player.chatting),
+                    }),
                     // A barber change of the look (6420; barber module).
                     player.look_change.take().map(|change| BundleMember {
                         component: nw_messages::appearance::PLAYER_APPEARANCE_COMPONENT,
@@ -7267,6 +7298,11 @@ impl Neighbourhood<'_> {
                     )?;
                     if let Some(spawn) = self.territories.members_due(&mut player.claims_sent)? {
                         slot_2 = Some(land_claims::with_slot_2_members(slot_2, spawn));
+                    }
+                    if player.claims_sent.is_some()
+                        && let Some(map) = self.world_map.member_due(&mut player.map_sent)?
+                    {
+                        slot_2 = Some(land_claims::with_slot_2_members(slot_2, vec![map]));
                     }
                     if let Some(wars) = self.wars.member_due(&mut player.war, self.war_unix_ms) {
                         slot_2 = Some(land_claims::with_slot_2_members(slot_2, vec![wars]));
@@ -9897,7 +9933,7 @@ mod tests {
     }
 
     #[test]
-    fn interactions_and_the_inventory_put_the_drawn_weapon_away_and_give_it_back() {
+    fn interactions_put_the_drawn_weapon_away_and_the_inventory_facet_keeps_it() {
         use nw_messages::client_input::{EXIT_DUNGEON_KIND, GATHER_KIND, TALK_KIND};
         use nw_messages::paperdoll::slot::MAIN_HAND_OPTION_1;
         /// Retail flint (`GatheringType` None) and an iron vein (`Mining`): by hand and with a
@@ -9992,18 +10028,19 @@ mod tests {
         }
         let mut player = world.world.get_mut::<Player>(entity).expect("player");
         assert!(player.gear.as_mut().expect("gear").put_away(0));
-        // The inventory: put away while open, back when it closes.
+        // The inventory keeps it here: the player's own `Inventory` puts it away and gives it
+        // back (`abilities` test `a_block_after_the_inventory_or_a_sheathe_plays_the_shield_rows`).
         draw(&mut world);
         let loadout = |looking| ClientFacetMsg::LookingThroughLoadout {
             header: nw_messages::FacetHeader::of(nw_messages::facet::component::PLAYER, 1),
             looking,
         };
-        world.facet_message(&who, loadout(true), NOW).expect("open");
-        assert_eq!(drawn(&world), None);
-        world
-            .facet_message(&who, loadout(false), NOW)
-            .expect("closed");
-        assert_eq!(drawn(&world), Some(MAIN_HAND_OPTION_1));
+        for looking in [true, false] {
+            world
+                .facet_message(&who, loadout(looking), NOW)
+                .expect("loadout");
+            assert_eq!(drawn(&world), Some(MAIN_HAND_OPTION_1), "looking {looking}");
+        }
     }
 
     #[test]
@@ -14057,6 +14094,41 @@ mod tests {
             departure.progression,
             Some(changed),
             "a logout saves the whole progression"
+        );
+    }
+
+    #[test]
+    fn a_login_within_a_minute_selects_the_saved_option_sheathed_and_a_later_one_the_first() {
+        use nw_messages::paperdoll::slot::{MAIN_HAND_OPTION_1, MAIN_HAND_OPTION_2};
+        const SOON_NS: u64 = 59 * NS_PER_SECOND;
+        const LATE_NS: u64 = 61 * NS_PER_SECOND;
+        let kits = gear::tests::kits();
+        let items = Gear::starter(&kits, gear::tests::CHARACTER, Some(gear::tests::BACKSTORY))
+            .expect("starter gear")
+            .carried();
+        let logged_in = |away_ns: u64| {
+            let mut admit = admit_at(1, CELL_M / 2.0, true);
+            admit.items = Some(items.clone());
+            admit.progression = PlayerProgression {
+                held_weapon_option: Some(MAIN_HAND_OPTION_2),
+                away_ns,
+                ..saved_progression()
+            };
+            let world = kit_world_with(settings(MANY, MAX_PLAYERS).level, admit);
+            let player = world.world.get::<Player>(world.by_connection[&connection(1)]);
+            let player = player.expect("player");
+            let gear = player.gear.as_ref().expect("gear");
+            (gear.active(), gear.drawn(), player.progression().held_weapon_option)
+        };
+        assert_eq!(
+            logged_in(SOON_NS),
+            (MAIN_HAND_OPTION_2, None, Some(MAIN_HAND_OPTION_2)),
+            "within a minute: the option of the log out, sheathed, and saved again"
+        );
+        assert_eq!(
+            logged_in(LATE_NS),
+            (MAIN_HAND_OPTION_1, None, Some(MAIN_HAND_OPTION_1)),
+            "after a minute: the first option"
         );
     }
 

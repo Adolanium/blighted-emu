@@ -388,6 +388,9 @@ pub struct StatusEffectRule {
     /// less of a hit's stagger (`AI_Staggered_StaggerDamageResist`, the effect after a mob's
     /// stagger, "Reduce stagger damage taken for a period after being staggered": 0.5).
     pub stagger_reduction: f64,
+    /// `EquipAbility`: the ability its holder holds while it holds the effect
+    /// (`VoidGauntlet_EssenceRupture` equips `VoidGauntlet_EssenceRupture_HealAttacker`).
+    pub equip_ability: Option<String>,
     /// The `MOD*` columns: the points added to each attribute, in
     /// [`crate::character_points::ATTRIBUTE_NAMES`] order (the `Food*` meals 10 to 24).
     pub attribute_mods: [i64; ATTRIBUTE_COUNT],
@@ -604,6 +607,8 @@ pub struct EffectSourceRow {
     pub block_stamina_mod: Option<f64>,
     /// `StaggerDamageReduction` of the `AbilityData` row its `EquipAbility` names.
     pub stagger_reduction: Option<f64>,
+    /// `EquipAbility`.
+    pub equip_ability: Option<String>,
     /// The `MOD*` columns, in [`crate::character_points::ATTRIBUTE_NAMES`] order.
     pub attribute_mods: [Option<i64>; ATTRIBUTE_COUNT],
     /// `CritChanceModifier`.
@@ -775,6 +780,12 @@ impl EffectSourceRow {
             block_stamina_mod: row.stamina_damage_modifier,
             // Its equip ability's: the row alone does not have it ([`StatusEffectSource`]).
             stagger_reduction: None,
+            equip_ability: row
+                .equip_ability
+                .as_deref()
+                .map(str::trim)
+                .filter(|ability| !ability.is_empty())
+                .map(str::to_owned),
             attribute_mods: [
                 row.mod_constitution,
                 row.mod_focus,
@@ -1053,6 +1064,7 @@ fn rule(
         stamina_rate: row.stamina_rate.unwrap_or(0.0),
         block_stamina_mod: row.block_stamina_mod.unwrap_or(0.0),
         stagger_reduction: row.stagger_reduction.unwrap_or(0.0),
+        equip_ability: row.equip_ability.clone(),
         attribute_mods: row.attribute_mods.map(Option::unwrap_or_default),
         crit_chance: row.crit_chance.unwrap_or(0.0),
         crit_damage: row.crit_damage.unwrap_or(0.0),

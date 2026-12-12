@@ -892,6 +892,23 @@ impl DungeonRun {
             .is_none_or(|group| group.choice() == Some(index))
     }
 
+    /// Whether encounter `index` shows as a world map point and, if so, whether players fight
+    /// at it (`Some(true)`): a breach (an encounter of a spawn group) shows from its group's pick
+    /// until its end, another encounter while it runs (Inferred: retail breach points lived a
+    /// median 5 to 6 min, the world event points 25 s to 40 min, findings 2026-11-11 player
+    /// states; only the flag changed in place).
+    pub(super) fn map_point(&self, index: usize) -> Option<bool> {
+        let run = self.encounters.get(index)?;
+        let grouped = self.group_of.get(index).copied().flatten().is_some();
+        let running = run.status == EncounterStatus::Running;
+        let shown = if grouped {
+            self.chosen(index) && run.status != EncounterStatus::Done
+        } else {
+            running
+        };
+        shown.then_some(running)
+    }
+
     /// The reward of encounter `index` at its difficulty: its place, the radius and its
     /// difficulty's game event, or the list's one event (module text).
     pub(super) fn rewards_of(&self, index: usize) -> Option<([f32; 3], f32, &str)> {
@@ -6464,6 +6481,31 @@ mod tests {
             1,
             "the group picked its next choice"
         );
+    }
+
+    /// A breach shows on the world map from its group's pick to its end, flagged while it is
+    /// fought; the group's other breach and an encounter of no group that does not run show
+    /// none.
+    #[test]
+    fn a_breach_is_a_map_point_from_its_pick_to_its_end() {
+        let other = [PLACE[0] + 150.0, PLACE[1], PLACE[2]];
+        let mut run = DungeonRun::of_open_world(
+            script(vec![breach(PLACE, 2), breach(other, 2), boss_encounter()]),
+            open_rules(),
+            &|_| false,
+        );
+        let picked = usize::from(!run.chosen(0));
+        let at = if picked == 0 { PLACE } else { other };
+        assert_eq!(run.map_point(picked), Some(false), "picked, not fought");
+        assert_eq!(run.map_point(1 - picked), None, "not picked");
+        assert_eq!(run.map_point(2), None, "no group and not running");
+        let mut host = Host::default();
+        run.tick(&mut host, &view(&[at]), &[], T0);
+        run.tick(&mut host, &view(&[at]), &[], T0 + 1);
+        assert_eq!(run.map_point(picked), Some(true), "fought");
+        host.kill(SWARMER_DT2);
+        run.tick(&mut host, &view(&[at]), &[], T0 + 2);
+        assert_eq!(run.map_point(picked), None, "ended");
     }
 
     #[test]

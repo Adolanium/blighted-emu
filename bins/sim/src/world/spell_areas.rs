@@ -24,6 +24,7 @@
 
 use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
+use nw_content::combat::MobSpell;
 use nw_content::player_abilities::SpellRow;
 use nw_content::town_props::ASSET_ID_LEN;
 use nw_formats::objectstream::lowercase_crc32;
@@ -39,7 +40,7 @@ use nw_sim_core::{Position, mob_hit};
 use super::abilities::{Caster, ENEMY_TARGETS, FRIEND_TARGETS, SELF_TARGET};
 use super::attack::Pace;
 use super::crafting::{CARD_COMPONENT, Station, dynamic_ref, unowned};
-use super::{Player, SimWorld};
+use super::{Body, Player, SimWorld};
 use crate::combat::{AttackOutcome, AttackRefusal};
 use crate::mob_ai::SpellCast;
 
@@ -349,31 +350,59 @@ impl SimWorld {
     /// out (Observed: 21 of the 765 names of the creature clips have none).
     pub(super) fn cast_mob_spells(&mut self, now_ms: u64) {
         for (mob, cast) in self.mobs.take_casts() {
-            let Some(spell) = self.combat.data.mob_spell(&cast.spell).cloned() else {
+            let Some(spell) = self.combat.data.spell_by_id(&cast.spell).cloned() else {
                 tracing::debug!(mob, spell = %cast.spell, "mob spell without a row");
                 continue;
             };
             let Some(state) = self.mobs.get(mob) else {
                 continue;
             };
-            let at = state.position;
-            let hit_amount = f64::from(mob_hit(&state.attack, NO_ARMOR_SHARE).amount);
-            let yaw = self.mobs.facing(mob).unwrap_or_default();
-            let (centre, starts_ms) = mob_spell_place(at, &cast, &spell.row, spell.flies, now_ms);
-            let table = self
-                .combat
-                .data
-                .mob_spell_table(cast.table.as_deref(), &spell)
-                .map(str::to_owned);
-            self.open_spell_area(SpellArea::of_mob(
-                mob,
-                table,
-                &spell.row,
-                (centre, yaw),
-                starts_ms,
-                hit_amount,
-            ));
+            let (centre, starts_ms) =
+                mob_spell_place(state.position, &cast, &spell.row, spell.flies, now_ms);
+            self.cast_mob_spell(mob, &spell, cast.table.as_deref(), (centre, starts_ms));
         }
+    }
+
+    /// Opens the area of `spell` of mob `mob` at `centre` from `starts_ms`: it hits with the
+    /// table of [`nw_content::combat::CombatData::mob_spell_table`] (`table` the cast's own) and
+    /// the mob's attack.
+    pub(super) fn cast_mob_spell(
+        &mut self,
+        mob: u64,
+        spell: &MobSpell,
+        table: Option<&str>,
+        (centre, starts_ms): (Position, u64),
+    ) {
+        let Some(state) = self.mobs.get(mob) else {
+            return;
+        };
+        let hit_amount = f64::from(mob_hit(&state.attack, NO_ARMOR_SHARE).amount);
+        let yaw = self.mobs.facing(mob).unwrap_or_default();
+        let table = self
+            .combat
+            .data
+            .mob_spell_table(table, spell)
+            .map(str::to_owned);
+        self.open_spell_area(SpellArea::of_mob(
+            mob,
+            table,
+            &spell.row,
+            (centre, yaw),
+            starts_ms,
+            hit_amount,
+        ));
+    }
+
+    /// Where the owner of `area` stands now: its player, its mob, or the player a game mode
+    /// cast it on. An `AttachToOwner` area moves with it (`Rune_SpinningSwords_AttachedToPlayer`,
+    /// `VoidGauntlet_SiphonAura_AoE`).
+    fn area_owner_at(&mut self, area: &SpellArea) -> Option<Position> {
+        let entity = match &area.caster {
+            AreaCaster::Player { entity, .. } => *entity,
+            AreaCaster::Mob { .. } => return self.mobs.get(area.source).map(|mob| mob.position),
+            AreaCaster::GameMode => self.player_by_number(area.source)?,
+        };
+        Some(self.world.get::<Body>(entity)?.motion.position())
     }
 
     /// Opens `area`; it takes effect from its start ([`SimWorld::tick_spell_areas`]).
@@ -410,6 +439,11 @@ impl SimWorld {
                     area.entity = Some(spawned.number);
                     evicted.extend(spawned.evicted);
                 }
+            }
+            if area.spell.attach_to_owner
+                && let Some(at) = self.area_owner_at(&area)
+            {
+                area.centre = at;
             }
             results.extend(self.area_pass(&mut area, now_ms));
             if now_ms < area.ends_ms {
@@ -1071,7 +1105,62 @@ mod tests {
             clear_on_exit: false,
             clear_on_end: false,
             secondary: None,
+            tertiary: None,
+            slice_lasting_ms: None,
+            attach_to_owner: false,
         }
+    }
+
+    /// Client data: `Rune_SpinningSwords_AttachedToPlayer` and `VoidGauntlet_SiphonAura_AoE`
+    /// hold `AttachToOwner` 1. The area of such a spell moves with its player; another stays
+    /// where it opened.
+    #[test]
+    fn an_attached_area_moves_with_its_player() {
+        use nw_formats::mannequin::CastKind;
+        use nw_sim_core::Motion;
+
+        use crate::world::tests::{join, world_with_spawns};
+        const PLAYER: u64 = 1;
+        const MOVED_X: f32 = 30.0;
+        let mut world = world_with_spawns(Vec::new());
+        join(&mut world, PLAYER, 0.0);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let swords = SpellRow {
+            cast_distance_m: Some(0.0),
+            duration_ms: Some(i64::try_from(10 * NOW).expect("ms")),
+            ..bomb("Enemy")
+        };
+        let attached = SpellRow {
+            attach_to_owner: true,
+            ..swords.clone()
+        };
+        for spell in [&swords, &attached] {
+            world.cast_ability_spell(entity, "Test", spell, CastKind::Plain, NOW);
+        }
+        let limits = world.settings.limits;
+        let z = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position()
+            .z;
+        world.world.get_mut::<Body>(entity).expect("body").motion = Motion::new(
+            Position {
+                x: MOVED_X,
+                y: 0.0,
+                z,
+            },
+            NOW,
+            &limits,
+        );
+        world.tick_spell_areas(NOW + 1);
+        let xs: Vec<(bool, f32)> = world
+            .spell_areas
+            .iter()
+            .map(|area| (area.spell.attach_to_owner, area.centre.x))
+            .collect();
+        assert_eq!(xs, [(false, 0.0), (true, MOVED_X)], "{xs:?}");
     }
 
     /// A game mode's area of a one-pass spell (`Duration` -1, `UseStatusEffectDuration`) lasts

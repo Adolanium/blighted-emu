@@ -223,12 +223,26 @@ impl MountDash {
         }
     }
 
-    /// One tick of `dt_s` seconds of a body that `moving`, `riding` or not: the dash starts and
-    /// ends (`MountDash`: from [`DASH_MIN_STAMINA`] up, until the stamina is 0 or the key lets
-    /// go) and drains the stamina on the move (Observed: retail flags 0x05, a dash at full
-    /// stamina, for 8 s before the rider ran); without a dash the stamina regenerates after its
-    /// delay. The changed own children go into `change`. Gives whether the dash changed.
-    pub fn tick(&mut self, dt_s: f32, moving: bool, riding: bool, change: &mut MountState) -> bool {
+    /// One tick of `dt_s` seconds of a body that `moving`, `grounded` and `riding` or not: the
+    /// dash starts and ends (`MountDash`: from [`DASH_MIN_STAMINA`] up, until the stamina is 0
+    /// or the key lets go) and drains the stamina on the move on the ground (Observed: retail
+    /// flags 0x05, a dash at full stamina, for 8 s before the rider ran); without a dash the
+    /// stamina regenerates after its delay. The changed own children go into `change`. Gives
+    /// whether the dash changed.
+    ///
+    /// Off the ground the dash drains nothing: retail `MountDash` ends when `MountNav` is no
+    /// longer installed, and `MountJump` and `MountFall` take the `FullBody` scope of
+    /// `MountNav`'s fragments (`playeractions_mount.actionlist`, Observed); a retail rider's
+    /// stamina went down again only on landing (Observed). Inferred: the dash comes back on the
+    /// landing with the key still down, so the server keeps it over the jump.
+    pub fn tick(
+        &mut self,
+        dt_s: f32,
+        moving: bool,
+        grounded: bool,
+        riding: bool,
+        change: &mut MountState,
+    ) -> bool {
         self.moving = moving;
         let was_dashing = self.dashing;
         self.dashing = riding
@@ -239,7 +253,7 @@ impl MountDash {
                 self.stamina >= DASH_MIN_STAMINA
             };
         if self.dashing {
-            if moving {
+            if moving && grounded {
                 self.stamina = (self.stamina - self.drain_rate * dt_s).max(0.0);
                 change.stamina = Some(self.stamina);
             }
@@ -638,11 +652,11 @@ impl PlayerMount {
         Some(self.phase)
     }
 
-    /// One tick of `dt_s` seconds for a body that `moving` ([`MountDash::tick`]). Gives whether
-    /// the dash changed.
-    fn tick(&mut self, dt_s: f32, moving: bool) -> bool {
+    /// One tick of `dt_s` seconds for a body that `moving` and `grounded` or not
+    /// ([`MountDash::tick`]). Gives whether the dash changed.
+    fn tick(&mut self, dt_s: f32, moving: bool, grounded: bool) -> bool {
         let riding = self.riding().is_some();
-        self.dash.tick(dt_s, moving, riding, &mut self.change)
+        self.dash.tick(dt_s, moving, grounded, riding, &mut self.change)
     }
 
     /// A hit of `share` of the rider's health ([`MountDash::hit`]). Gives whether the stamina
@@ -814,7 +828,8 @@ impl SimWorld {
             player.mount.last_tick_ms = Some(now_ms);
             player.mount.clear_ended_cooldown(now_ms);
             let [vx, vy] = player.tracked.velocity();
-            if player.mount.tick(dt_s, vx.hypot(vy) > 0.0) {
+            let grounded = player.tracked.is_grounded();
+            if player.mount.tick(dt_s, vx.hypot(vy) > 0.0, grounded) {
                 player.tracked.set_mount_dash(player.mount.dash.dashing);
             }
             let swimming = player.tracked.is_swimming();
@@ -1505,6 +1520,8 @@ mod tests {
     }
     /// One tick at 30 Hz.
     const TICK_S: f32 = 1.0 / 30.0;
+    /// The ticks of a mounted jump: retail `MountJump` is 700 ms long.
+    const JUMP_TICKS: usize = 21;
     const CLOSE: f32 = 1e-3;
 
     fn rider() -> PlayerMount {
@@ -1549,7 +1566,7 @@ mod tests {
         );
         // Held dash on the move: 20 per second.
         mount.dash.dash_held = true;
-        assert!(mount.tick(TICK_S, true), "the dash starts");
+        assert!(mount.tick(TICK_S, true, true), "the dash starts");
         assert!((mount.dash.stamina - (100.0 - 20.0 * TICK_S)).abs() < CLOSE);
         assert_eq!(
             RemoteFlags(mount.remote().flags),
@@ -1557,11 +1574,11 @@ mod tests {
         );
         // Dashing in place drains nothing.
         let before = mount.dash.stamina;
-        assert!(!mount.tick(TICK_S, false));
+        assert!(!mount.tick(TICK_S, false, true));
         assert_eq!(mount.dash.stamina, before);
         // Until empty: the dash ends with the regen delay.
         while mount.dash.stamina > 0.0 {
-            mount.tick(TICK_S, true);
+            mount.tick(TICK_S, true, true);
         }
         assert!(!mount.dash.dashing);
         assert!((mount.dash.regen_delay_s - 1.0).abs() < CLOSE);
@@ -1569,17 +1586,31 @@ mod tests {
         let empty = state_of(&mount.take_own_member(false).expect("change"));
         assert_eq!((empty.stamina, empty.regen_delay), (Some(0.0), Some(1.0)));
         // The held key does not start the dash again below 15.
-        assert!(!mount.tick(TICK_S, true));
+        assert!(!mount.tick(TICK_S, true, true));
         assert!(!mount.dash.dashing);
         // One second of delay, then 10 per second.
         mount.dash.dash_held = false;
         for _ in 0..31 {
-            mount.tick(TICK_S, true);
+            mount.tick(TICK_S, true, true);
         }
         assert_eq!(mount.dash.regen_delay_s, 0.0);
         let before = mount.dash.stamina;
-        mount.tick(TICK_S, true);
+        mount.tick(TICK_S, true, true);
         assert!((mount.dash.stamina - before - 10.0 * TICK_S).abs() < CLOSE);
+    }
+
+    #[test]
+    fn a_dash_drains_nothing_in_the_air_and_drains_again_on_landing() {
+        let mut mount = rider();
+        mount.dash.dash_held = true;
+        assert!(mount.tick(TICK_S, true, true), "the dash starts");
+        let lifted = mount.dash.stamina;
+        for _ in 0..JUMP_TICKS {
+            assert!(!mount.tick(TICK_S, true, false), "the dash holds over the jump");
+        }
+        assert_eq!(mount.dash.stamina, lifted, "nothing drained in the air");
+        mount.tick(TICK_S, true, true);
+        assert!(mount.dash.stamina < lifted, "it drains again on landing");
     }
 
     #[test]
@@ -1587,10 +1618,10 @@ mod tests {
         let mut mount = rider();
         mount.dash.dash_toggle = true;
         mount.dash.auto_dash = true;
-        assert!(mount.tick(TICK_S, true));
+        assert!(mount.tick(TICK_S, true, true));
         assert!(mount.dash.dashing);
         mount.dash.auto_dash = false;
-        assert!(mount.tick(TICK_S, true));
+        assert!(mount.tick(TICK_S, true, true));
         assert!(!mount.dash.dashing);
     }
 
@@ -1745,7 +1776,7 @@ mod tests {
         mount.read_keys(&record(1, JUMP, UP));
         assert_eq!(mount.dash.regen_delay_s, JUMP_REGEN_DELAY_S);
         assert_eq!(mount.change.regen_delay, Some(JUMP_REGEN_DELAY_S));
-        mount.tick(0.5, true);
+        mount.tick(0.5, true, true);
         let waited = mount.dash.regen_delay_s;
         mount.read_keys(&record(2, JUMP, JUMP));
         assert_eq!(mount.dash.regen_delay_s, waited, "a held key is one jump");

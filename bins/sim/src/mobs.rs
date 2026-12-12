@@ -2947,7 +2947,7 @@ mod tests {
         true
     }
 
-    fn tick(mobs: &mut Mobs, players: &[Seen], now: u64) -> Vec<MobAttackIntent> {
+    pub(super) fn tick(mobs: &mut Mobs, players: &[Seen], now: u64) -> Vec<MobAttackIntent> {
         mobs.tick(players, now, &Flat, 1)
     }
 
@@ -4850,7 +4850,9 @@ mod retail_tests {
     use nw_content::combat::{CombatRows, MobType};
     use nw_formats::objectstream::lowercase_crc32;
 
-    use super::tests::{Flat, HEIGHT, PLAYER, SPAWN_X, TICK_MS, at, every, player_at, spawn_at};
+    use super::tests::{
+        Flat, HEIGHT, PLAYER, SPAWN_X, TICK_MS, at, every, player_at, spawn_at, tick,
+    };
     use super::*;
     use crate::combat::test_support::{TEST_LEVEL, test_source};
     use crate::combat::tests::test_combat;
@@ -5975,17 +5977,17 @@ mod retail_tests {
             &[(ID, asset(ASSET))],
         );
         mobs.set_bodies(Arc::new(MobBodies::new(
+            [],
             [(
-                asset(ASSET),
+                lowercase_crc32(ID),
                 MobBody {
                     radius_m: RADIUS_M,
                     offset_m: [0.0, AHEAD_M],
                 },
             )],
-            [],
         )));
         mobs.set_cells(every);
-        tick(&mut mobs, &[], 0);
+        mobs.tick(&[], 0, &Flat, 1);
         let mob = mob_entity(0);
         let scale = mobs.model_scale(mob);
         assert!((mobs.capsule(mob).radius_m - RADIUS_M * scale).abs() < 1e-5);

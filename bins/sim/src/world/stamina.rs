@@ -9,7 +9,8 @@
 //! block key is held (newchar-retail: `cur` stayed 54.79 from 418195 to 421256 with block held).
 //! Raising a block costs nothing (no `cur` drop at the block starts at 410572 and 418156,
 //! although `StaminaData` lists `Block` 10). Attacks, sprinting and swimming cost nothing;
-//! `winded`, `max` and the rates never change.
+//! `winded`, `max` and `multMax` never change. `multRegen` is the regen multiple of the held
+//! effects ([`Stamina::tick`]).
 //!
 //! [`Stamina::tick`] runs once per server tick; [`Stamina::take_change`] gives the children
 //! that changed since the last bundle, as retail sends them: `cur` and `regen` at a spend, `regen`
@@ -18,7 +19,7 @@
 use nw_messages::StaminaState;
 
 /// Full stamina of a player (vitals row `Player`, `StaminaBaseMax`).
-const MAX_STAMINA: f32 = 100.0;
+pub(super) const MAX_STAMINA: f32 = 100.0;
 /// The stamina a dodge on land takes (`StaminaData` `Dodge`; retail 42 of 42 land dodges).
 pub(super) const DODGE_STAMINA: f32 = 45.0;
 /// The stamina a dash in the water takes (`StaminaData` `Swim_Dash`; retail 3 of 3).
@@ -43,6 +44,8 @@ const DODGE_RESTART_MS: u64 = 500;
 const REGEN_PER_SECOND: f32 = 100.0 / 3.0;
 /// Milliseconds per second.
 const MS_PER_SECOND: f32 = 1_000.0;
+/// The regen multiple with no effect that changes it (`multRegen` of the first state).
+const PLAIN_REGEN_SCALE: f32 = 1.0;
 
 /// What a blocked hit does to the guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +94,8 @@ pub(super) struct Stamina {
     /// A spend took the stamina to [`EXHAUSTED_AT_STAMINA`] and it is not full again yet: the
     /// player is exhausted and does not dodge.
     exhausted: bool,
+    /// The regen multiple the client has (`multRegen`).
+    regen_scale: f32,
     /// The children that changed since the last [`Stamina::take_change`].
     change: StaminaState,
 }
@@ -106,6 +111,7 @@ impl Default for Stamina {
             block_held: false,
             regen_held_until_ms: None,
             exhausted: false,
+            regen_scale: PLAIN_REGEN_SCALE,
             change: StaminaState::default(),
         }
     }
@@ -164,6 +170,13 @@ impl Stamina {
         !self.exhausted && self.cur > DODGE_MIN_STAMINA
     }
 
+    /// Whether the block key may raise the block now: the stamina is above 0 and the player is
+    /// not exhausted (`playeractions_block.actionlist` `Block_UpperBody`: `IfStaminaValue`
+    /// `GreaterThan` 0 and `Not IfMannequinTag Exhausted`).
+    pub(super) fn may_block(&self) -> bool {
+        !self.exhausted && self.cur > 0.0
+    }
+
     /// A mob hit on the blocking player takes `loss`, at most all the stamina; the hit that
     /// takes the last of it breaks the guard (newchar-retail 422387: `cur` 24.265 to 0).
     pub(super) fn blocked_hit(&mut self, loss: f32) -> Guard {
@@ -218,8 +231,15 @@ impl Stamina {
     }
 
     /// One server tick at `now_ms`: the second start of a dodge's delay, the delay counting down,
-    /// or regen at `regen_scale` times the plain rate (the held effects' `StaminaRate`).
+    /// or regen at `regen_scale` times the plain rate (the held effects' `StaminaRate`). A new
+    /// `regen_scale` goes to the client as `multRegen`. Retail (ledger `98_m_01_combatprowess`,
+    /// component 42): `multRegen` 1.2 in 23 states and 1.0 in 20; client data: the effect
+    /// `Attack_Regen_Bonus` holds `StaminaRate` 0.2.
     pub(super) fn tick(&mut self, now_ms: u64, regen_scale: f32) {
+        if (regen_scale - self.regen_scale).abs() > f32::EPSILON {
+            self.regen_scale = regen_scale;
+            self.change.mult_regen = Some(regen_scale);
+        }
         let elapsed_ms = self
             .last_tick_ms
             .map_or(0, |last| now_ms.saturating_sub(last));
@@ -428,6 +448,35 @@ mod tests {
         assert!(!stamina.dodge(Dodge::Roll, NOW + 3 * TICK), "0 is not");
         assert_eq!(stamina.take_change(), None);
         assert_eq!(stamina.current(), 0.0);
+    }
+
+    #[test]
+    fn a_new_regen_multiple_goes_to_the_client_once() {
+        /// `Attack_Regen_Bonus` (`StaminaRate` 0.2) held.
+        const BONUS_SCALE: f32 = 1.2;
+        let mut stamina = Stamina::default();
+        stamina.tick(NOW, PLAIN_REGEN);
+        assert_eq!(
+            stamina.take_change(),
+            None,
+            "the plain multiple is the first state's"
+        );
+        stamina.tick(NOW + TICK, BONUS_SCALE);
+        assert_eq!(
+            stamina.take_change(),
+            Some(StaminaState {
+                mult_regen: Some(BONUS_SCALE),
+                ..StaminaState::default()
+            })
+        );
+        stamina.tick(NOW + 2 * TICK, BONUS_SCALE);
+        assert_eq!(stamina.take_change(), None, "sent once");
+        stamina.tick(NOW + 3 * TICK, PLAIN_REGEN);
+        assert_eq!(
+            stamina.take_change().and_then(|change| change.mult_regen),
+            Some(PLAIN_REGEN),
+            "the bonus ends"
+        );
     }
 
     #[test]
