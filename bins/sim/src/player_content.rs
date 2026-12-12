@@ -1516,6 +1516,10 @@ pub struct QuestObject {
     /// capital's scale, in metres: a player inside it sets off its game event (Observed:
     /// GothicTorch capitals scale 1.5, entries at 9.1-11.4 m of a 7 m sphere).
     pub detection_m: Option<f32>,
+    /// The quest tags of its gatherable's damageable variants
+    /// ([`nw_content::interact_tags::damageable_quest_tags`]): a hit breaks it while an active
+    /// task of the player names one, whether or not a task counts its game event.
+    pub quest_tags: Vec<String>,
 }
 
 /// The parts of a slice name (lower case) that mark an object with a damage receiver at its
@@ -1706,7 +1710,7 @@ pub struct QuestObjects {
 
 impl QuestObjects {
     /// The quest objects among the level's gatherable `points` whose game event is one of
-    /// `counted` ([`Self::with_drops`] with no drop sources).
+    /// `counted` ([`Self::with_drops`] with no drop sources and no quest tags).
     pub fn build(
         points: &[GatherablePoint],
         gatherables: &Gatherables,
@@ -1720,6 +1724,7 @@ impl QuestObjects {
             spheres,
             counted,
             &HashSet::new(),
+            &HashMap::new(),
             capitals,
         )
     }
@@ -1754,8 +1759,9 @@ impl QuestObjects {
     }
 
     /// The quest objects among the level's gatherable `points`: those of a gatherable in
-    /// `gatherables` whose game event is one of `counted` (lowercase ids), and those of a
-    /// gatherable of `drop_sources` (lowercase ids) on a damageable capital, each with the GDE id
+    /// `gatherables` whose game event is one of `counted` (lowercase ids), those of a gatherable
+    /// of `drop_sources` (lowercase ids) on a damageable capital, and those of a gatherable with
+    /// tags in `quest_tags` (by lowercase id, [`QuestObject::quest_tags`]), each with the GDE id
     /// of the capital of `capitals` on its point and its sphere of `spheres`.
     pub fn with_drops(
         points: &[GatherablePoint],
@@ -1763,6 +1769,7 @@ impl QuestObjects {
         spheres: &DetectionSpheres,
         counted: &HashSet<String>,
         drop_sources: &HashSet<String>,
+        quest_tags: &HashMap<String, Vec<String>>,
         capitals: &[Capital],
     ) -> Self {
         let on_points = CapitalsOnPoints::of(capitals);
@@ -1794,7 +1801,11 @@ impl QuestObjects {
                     .or_else(|| on_point.first().copied());
                 let drops =
                     damageable.is_some() && drop_sources.contains(&gatherable.id.to_lowercase());
-                (drops || counted.contains(&event.to_lowercase())).then(|| {
+                let tags = quest_tags
+                    .get(&gatherable.id.to_lowercase())
+                    .cloned()
+                    .unwrap_or_default();
+                (drops || !tags.is_empty() || counted.contains(&event.to_lowercase())).then(|| {
                     let [x, y, z] = point.position;
                     QuestObject {
                         gatherable: gatherable.id.clone(),
@@ -1811,6 +1822,7 @@ impl QuestObjects {
                                     .and_then(|capital| capital.scale)
                                     .unwrap_or(UNSCALED)
                         }),
+                        quest_tags: tags,
                     }
                 })
             })
@@ -1938,6 +1950,7 @@ impl PlayerContent {
             &DetectionSpheres::from_tables(tables),
             &counted_game_events(&rows),
             &quest_drop_sources(&rows),
+            &nw_content::interact_tags::damageable_quest_tags(tables),
             &level.capitals,
         )
         .with_spawned_ids(&level.spawned);

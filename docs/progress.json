@@ -3675,6 +3675,10 @@
               "proof": "tests"
             },
             {
+              "check": "A damageable quest-only object breaks on a hit while an active task names its tag, so optional quest objects can be broken, as retail (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
               "check": "A higher tier of a unique item takes the lower tiers the player holds away, worn or in the bag, as retail (2026-12-12, tests).",
               "proof": "tests"
             },

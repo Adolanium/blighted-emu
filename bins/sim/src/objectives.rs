@@ -6207,6 +6207,7 @@ pub(crate) mod tests {
             &nw_content::gathering::DetectionSpheres::from_tables(&bundle.tables),
             &counted_game_events(&rows),
             &quest_drop_sources(&rows),
+            &HashMap::new(),
             &world.capitals,
         );
         let (_, tablet) = objects
