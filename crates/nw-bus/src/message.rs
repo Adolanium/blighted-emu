@@ -992,7 +992,8 @@ pub struct PlayerTravel {
     pub homes: Vec<OwnedHome>,
     /// Its played time before this session, ms (the player time state, type 3290).
     pub played_ms: u64,
-    /// When it last recalled to its inn (3713 to its inn), Unix ms; 0 for never.
+    /// When it last recalled to its inn (3713 to its inn), or before any inn to its start beach's
+    /// watchtower, Unix ms; 0 for never.
     pub inn_recalled_ms: u64,
     /// The camp it placed (2236).
     pub placed_camp: Option<PlacedCamp>,

@@ -88,7 +88,7 @@ use nw_messages::{
     InteractionRequest, MemberState, NS_PER_MS, RAW_ID_LEN, ServerMessage,
     TeleportWithLoadingScreenMsg, TravelClientMsg, TravelServerMsg,
 };
-use nw_sim_core::{Ground, Position};
+use nw_sim_core::{Ground, Position, StartBeach};
 
 use crate::charting::CHART_EVENT;
 use crate::objectives::Event;
@@ -220,6 +220,8 @@ const SPIRIT_SHRINE_POINT_NAME: &[u8] = b"@ui_spirit_shrine";
 const TOWN_POINT_NAME: &[u8] = b"@Respawn_OutpostName";
 /// The index of a single home point of an entity (every inn, house and camp of retail).
 const SINGLE_POINT: u32 = 0;
+/// The cooldown of a start beach's watchtower point (Observed: 30 s in each retail element).
+const BEACH_POINT_COOLDOWN_MS: u64 = 30_000;
 /// `lastHouseRequestResponse` (0 in every retail body).
 const NO_HOUSE_RESPONSE: u8 = 0;
 /// The house flags retail sets on 756 of 804 owned houses.
@@ -705,25 +707,34 @@ impl SimWorld {
     }
 
     /// A recall of player `number` (`entity`) to the inn it checked in at, in front of its
-    /// innkeeper ([`TravelRules::inn_landing`]): refused without one or while the inn's cooldown
-    /// runs.
+    /// innkeeper ([`TravelRules::inn_landing`]); before any inn, to its start beach's watchtower
+    /// ([`StartBeach::home_position`]; retail answered such a recall as an inn recall). Refused
+    /// without either or while the point's cooldown runs.
     fn inn_recall(&mut self, entity: Entity, number: u64, now_ms: u64) {
         let unix_ms = self.unix_ms();
-        let cooldown_ms = self.content.travel.inn_cooldown_ms;
-        let inn = self.world.get::<Player>(entity).and_then(|player| {
+        let rules = &self.content.travel;
+        let landing = self.world.get::<Player>(entity).and_then(|player| {
             let saved = &player.travel.saved;
+            let (landing, cooldown_ms) = match saved.inn {
+                Some(inn) => (rules.inn_landing(inn), rules.inn_cooldown_ms),
+                None => (
+                    start_beach(&player.done_quests, self.quests_of_player(number))
+                        .map(StartBeach::home_position),
+                    BEACH_POINT_COOLDOWN_MS,
+                ),
+            };
             let ready = saved.inn_recalled_ms.saturating_add(cooldown_ms) <= unix_ms
                 || saved.inn_recalled_ms == 0;
-            saved.inn.filter(|_| ready)
+            landing.filter(|_| ready)
         });
-        match inn.and_then(|inn| self.content.travel.inn_landing(inn)) {
+        match landing {
             Some([x, y, z]) => {
                 self.start_channel(entity, number, Position { x, y, z }, now_ms, Purpose::Inn);
             }
             None => {
                 tracing::info!(
                     player = number,
-                    "inn recall refused (no inn or its cooldown runs)"
+                    "inn recall refused (no inn nor start beach, or its cooldown runs)"
                 );
                 self.send_travel(entity, &[housing(number, fast_travel_failed)]);
             }
@@ -1099,9 +1110,14 @@ impl SimWorld {
         let unix_ms = self.unix_ms();
         let rules = &self.content.travel;
         let achievement_rules = &self.achievement_rules;
+        let quests = &self.quests;
         let mut query = self.world.query::<&mut Player>();
         for mut player in query.iter_mut(&mut self.world) {
             let number = player.number;
+            let beach = start_beach(
+                &player.done_quests,
+                quests.get(&number).map_or(&[][..], Vec::as_slice),
+            );
             let travel = &mut player.travel;
             let (start_ms, played_at_start_ms) = *travel
                 .session
@@ -1133,7 +1149,7 @@ impl SimWorld {
                 let shrines = rules.charted_shrine_points(|achievement| {
                     player.flow.has_achievement(achievement_rules, achievement)
                 });
-                let body = home_state(&player.travel, rules, &shrines).body();
+                let body = home_state(&player.travel, rules, &shrines, beach).body();
                 members.push((PLAYER_HOME_COMPONENT, PLAYER_HOME_TYPE_INDEX, body));
             }
             if due.camping {
@@ -2353,7 +2369,17 @@ fn housing_state(travel: &TravelState, rules: &TravelRules, unix_ms: u64) -> Pla
     }
 }
 
-/// The home points of `travel`: its bound inn, its houses, its camp's respawn point, the spirit
+/// The start beach of a player that finished the objectives `done` and runs `active`: the beach
+/// whose first quest it holds or finished ([`StartBeach::objective`]).
+fn start_beach(done: &[String], active: &[super::ActiveQuest]) -> Option<StartBeach> {
+    done.iter()
+        .map(String::as_str)
+        .chain(active.iter().map(|quest| quest.def.id.as_str()))
+        .find_map(StartBeach::of_objective)
+}
+
+/// The home points of `travel`: its bound inn, else the watchtower of its start beach `beach`,
+/// its houses, its camp's respawn point, the spirit
 /// shrines and crow's nests it charted (`shrines`) and the towns and outposts it has been in. The
 /// state names no used point ([`PlayerHomeState::home_point_id`]): a named inn starts its 900 s
 /// recall cooldown again in the client at each send (live 2026-11-08: the end was the login's
@@ -2362,6 +2388,7 @@ fn home_state(
     travel: &TravelState,
     rules: &TravelRules,
     shrines: &[ShrinePoint],
+    beach: Option<StartBeach>,
 ) -> PlayerHomeState {
     let saved = &travel.saved;
     let point =
@@ -2393,6 +2420,18 @@ fn home_state(
             inn_cooldown_end_ns(saved.inn_recalled_ms, rules.inn_cooldown_ms),
             home_point_kind::INN,
         ))
+    });
+    // Retail sent the watchtower point from the first open-world arrival and never after the
+    // inn check-in (Inferred: the inn takes its place).
+    let watchtower = beach.filter(|_| saved.inn.is_none()).map(|beach| {
+        point(
+            beach.home_entity(),
+            beach.home_name().as_bytes().to_vec(),
+            beach.home_position(),
+            BEACH_POINT_COOLDOWN_MS.saturating_mul(NS_PER_MS),
+            inn_cooldown_end_ns(saved.inn_recalled_ms, BEACH_POINT_COOLDOWN_MS),
+            home_point_kind::STARTING_BEACH,
+        )
     });
     let houses = saved.homes.iter().map(|home| {
         let Point { x, y, z } = home.position.point();
@@ -2459,6 +2498,7 @@ fn home_state(
             version: Some(travel.homes_version),
             elements: inn
                 .into_iter()
+                .chain(watchtower)
                 .chain(houses)
                 .chain(camp)
                 .chain(shrines)
@@ -3923,6 +3963,68 @@ mod tests {
         assert_eq!(world.content.travel.inn_cooldown_ms, INN_COOLDOWN_MS);
     }
 
+    /// Retail (`Make_Characters`): a new character with no inn recalls to its start beach's
+    /// watchtower, kind 8 of its home points, and the inn check-in takes the point's place.
+    #[test]
+    fn a_recall_before_any_inn_goes_to_the_start_beach_watchtower() {
+        let mut world = world();
+        let entity = entity(&mut world);
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .done_quests
+            .push(StartBeach::MonarchsBluffs.objective().to_owned());
+        const BEACH: Option<StartBeach> = Some(StartBeach::MonarchsBluffs);
+        let player = world.world.get::<Player>(entity).expect("player");
+        let points = home_state(&player.travel, &world.content.travel, &[], BEACH)
+            .home_points
+            .expect("list")
+            .elements;
+        assert_eq!(
+            (points[0].kind, points[0].position, points[0].cooldown_ns),
+            (
+                home_point_kind::STARTING_BEACH,
+                StartBeach::MonarchsBluffs.home_position(),
+                BEACH_POINT_COOLDOWN_MS * NS_PER_MS
+            )
+        );
+        call(
+            &mut world,
+            TravelClientMsg::FastTravelLandmark {
+                header: header(component::PLAYER_HOUSING, PLAYER),
+                landmark: LandmarkRef {
+                    territory: TERRITORY,
+                    landmark_type: INN_RESPAWN_LANDMARK,
+                    position: [INN_AT[0], INN_AT[1], 0.0],
+                },
+            },
+            NOW,
+        );
+        answers(&mut world, NOW + CHANNEL_MS + 1);
+        let at = body(&mut world);
+        let [x, y, _] = StartBeach::MonarchsBluffs.home_position();
+        assert_eq!([at.x, at.y], [x, y], "at the watchtower");
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .travel
+            .saved
+            .inn = Some(INN);
+        let player = world.world.get::<Player>(entity).expect("player");
+        let points = home_state(&player.travel, &world.content.travel, &[], BEACH)
+            .home_points
+            .expect("list")
+            .elements;
+        assert!(
+            points
+                .iter()
+                .all(|point| point.kind != home_point_kind::STARTING_BEACH),
+            "the inn takes its place"
+        );
+    }
+
     #[test]
     fn a_teleporter_and_an_inn_check_in_from_far_away_are_refused() {
         let mut world = world();
@@ -4103,7 +4205,7 @@ mod tests {
         ] {
             assert!(classes.contains(&class), "class {class}");
         }
-        let homes = home_state(&player.travel, &world.content.travel, &[]);
+        let homes = home_state(&player.travel, &world.content.travel, &[], None);
         let points = homes.home_points.expect("list").elements;
         assert_eq!(points.len(), 1);
         assert_eq!(
@@ -4225,6 +4327,7 @@ mod tests {
             &TravelState::default(),
             &TravelRules::default(),
             &[shrine, crows_nest],
+            None,
         );
         let points = state.home_points.expect("list").elements;
         assert_eq!(points.len(), 2);
@@ -4270,7 +4373,7 @@ mod tests {
             },
             ListVersions::default(),
         );
-        let points = home_state(&state, &town_rules(), &[])
+        let points = home_state(&state, &town_rules(), &[], None)
             .home_points
             .expect("list")
             .elements;

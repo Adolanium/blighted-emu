@@ -4537,6 +4537,10 @@
               "proof": "tests"
             },
             {
+              "check": "A new character with no inn recalls to its start beach's watchtower as retail (2026-12-12, tests): its home points carry the watchtower (kind 8, `@MonarchsBluffs` or `@Windsward`, 30 s cooldown) until it checks in at an inn, and the recall lands there. The beach is the one whose first quest the player holds or finished. Before, the recall was refused. Open: the exact landing spot (Inferred: the point itself).",
+              "proof": "tests"
+            },
+            {
               "check": "Live check of the inn recall (no used point named since 2026-11-08), the unstuck stand, the inn check in and a shrine in a settlement's area.",
               "proof": "none"
             },
