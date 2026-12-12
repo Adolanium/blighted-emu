@@ -5509,6 +5509,8 @@ impl SimWorld {
                 let defender = self.player_by_number(intent.target);
                 let (amount, style, at) = self.mob_intent_hit(&intent, move_hit, defender)?;
                 if waits_since_ms.is_none() {
+                    // The row and its block stamina let a guard break be checked against the
+                    // damage table (live 2026-12-12: heavy hits took 40 to 58 stamina).
                     tracing::debug!(
                         mob = intent.mob,
                         target = intent.target,
@@ -5516,6 +5518,8 @@ impl SimWorld {
                         y = at.y,
                         z = at.z,
                         amount,
+                        attack = intent.strike.as_ref().map(|strike| strike.row.as_str()),
+                        block_stamina = style.block_stamina,
                         "mob attack"
                     );
                 }

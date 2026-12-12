@@ -2896,6 +2896,19 @@ impl SimWorld {
             if hand_move == HandMove::Swapped {
                 swaps += 1;
             }
+            // The sheathe key's record: what the runner ran on the press and where the hand went,
+            // so a late sheathe is read against the action list's rules (live 2026-12-12: the
+            // weapon went away 2 to 3 s after the key, and the log held no key press).
+            if record.sheathe_pressed() {
+                tracing::debug!(
+                    player = player.number,
+                    counter,
+                    weapon_drawn = weapon.is_some_and(|w| w.drawn),
+                    ?hand_move,
+                    running = ?self.cage_runner.running(player.slayer.cage_state()),
+                    "sheathe key"
+                );
+            }
             // One line per record: the layers the runner plays, the actions it runs (an ability
             // step marked: an action with no layer, such as the void blade's `Blade_Active`, shows
             // only here) and weapon state, so a live try's log sets them against the client's
@@ -3041,6 +3054,11 @@ impl SimWorld {
             // and its record flags (the runner's game pad and camera lock tests read them).
             // The camera and the view are the record's own: a log without the view in aimed
             // records holds no aim (2026-12-03: 906 aimed records of a live play with a bow).
+            // The server body's velocity and its ground gap to the record's camera go next to
+            // its place: the record holds no place of the client's own body (its fields), so a
+            // rubber band is read against the client trace's body at the same counter (live
+            // 2026-12-12: three rollbacks whose size the log could not tell).
+            let body_velocity = player.tracked.velocity();
             tracing::debug!(
                 player = player.number,
                 counter,
@@ -3061,7 +3079,12 @@ impl SimWorld {
                 attack = ?record.attack_key(),
                 action = ?record.slayer_input(),
                 body = ?tracked.position,
+                body_velocity = ?body_velocity,
+                body_speed_mps = body_velocity[0].hypot(body_velocity[1]),
                 camera = ?seen.camera,
+                camera_gap_m = seen
+                    .camera
+                    .map(|camera| camera.horizontal_distance(tracked.position)),
                 view_yaw = seen.view.map(|view| view.yaw),
                 view_pitch = seen.view.map(|view| view.pitch),
                 inputs = ?record.slots.values,
@@ -3175,6 +3198,9 @@ impl SimWorld {
     /// lands as `placement` says. The last grounded place is the new one when it stands there,
     /// none when it drops: a later move back never goes to where it stood before (live
     /// 2026-11-07: refused moves after a fast travel put the player back at the shrine it left).
+    /// Each placement is a pull of the client: one debug line names it, its gap and the code
+    /// that asked for it.
+    #[track_caller]
     fn place_player(
         &mut self,
         entity: Entity,
@@ -3183,6 +3209,19 @@ impl SimWorld {
         placement: Placement,
         now_ms: u64,
     ) {
+        if let Some(player) = self.world.get::<Player>(entity) {
+            let from = player.tracked.position();
+            tracing::debug!(
+                player = player.number,
+                from = ?from,
+                to = ?to,
+                gap_m = from.horizontal_distance(to),
+                rise_m = to.z - from.z,
+                placement = ?placement,
+                caller = %std::panic::Location::caller(),
+                "server placed player"
+            );
+        }
         if let Some(mut body) = self.world.get_mut::<Body>(entity) {
             body.motion = Motion::new(to, now_ms, &self.settings.limits);
         }
