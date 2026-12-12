@@ -662,6 +662,10 @@
             {
               "check": "The admin Gear page (2026-12-11, tests): every item the game servers can give (the sim's item index: weapons, armour, jewellery, tools, potions and food, recipes, resources, ammunition, dyes, quest and event items, housing items) with its English name, trading group, tier, gear score, rarity, stack size and icon; search by name or id, filters by category, family, tier, rarity and gear score, 60 to a page; pick a player in the game, a quantity, and Give through the GM give route (game master rank, audited). `just item-icons` writes the icons from the install. Not yet tried on the PC stack.",
               "proof": "tests"
+            },
+            {
+              "check": "An admin teleport lands the body on the nearest dry floor with room for it (no water over the floor, not inside a solid), out to 40 m; settlements and outposts in the place list stand at their retail town point. Every open world place of the installed content has such a landing (local-data test).",
+              "proof": "tests"
             }
           ]
         },
@@ -1591,6 +1595,14 @@
             {
               "check": "A short run let go in its sprint start now stops with the stop clip, and the body slides on in it as the client's does; before, the server went to the idle at once and held the body still (live 2026-12-11: about 0.3 m of slide per stop).",
               "proof": "tests"
+            },
+            {
+              "check": "An open inventory (or another screen that plays an upper-body clip) keeps a running body at its pace, on foot and mounted, with keyboard and controller: an action list entry that reads another layer's clip gives the body no step (live 2026-12-12: the body stood and the client was pulled back after the close).",
+              "proof": "tests"
+            },
+            {
+              "check": "A move the server refuses while the body is in the air keeps the fall going from the kept place at its speed, with keyboard and controller (before, the body stood and the client took the fall and the landing over in each record).",
+              "proof": "tests"
             }
           ]
         },
@@ -2050,6 +2062,10 @@
             {
               "check": "Open: the server times action windows by each record's own frame time; across 209 retail ledgers a steady 30 Hz clock fits retail's light starts better. Not changed yet.",
               "proof": "none"
+            },
+            {
+              "check": "Mob hits name the hit volume they meet (2071), from the creature slice's volumes placed on its bind pose (needs `content-tool creature-animations`).",
+              "proof": "tests"
             }
           ]
         },
@@ -2638,6 +2654,10 @@
             {
               "check": "a heal shot stops at a wall before the friend",
               "proof": "tests"
+            },
+            {
+              "check": "Blunderbuss: the server's hand follows only the client's own weapon keys; a late shot request no longer makes the server take the back-bar weapon (live 2026-12-12).",
+              "proof": "tests"
             }
           ]
         },
@@ -3050,6 +3070,10 @@
             },
             {
               "check": "No props of held spawners at load (2026-12-12, tests): the level lists the mobs of spawners that do not stand at load: world boss arena props behind a boss schedule (6,100 tree props, 40 totems, 8 eggs), the lucky rabbit of each fast travel shrine (37), and other random encounter scenes outside a master (24). Retail showed no card of any of them near a player. The sim now leaves them out. Needs the new table: `content-tool random-encounters`.",
+              "proof": "tests"
+            },
+            {
+              "check": "Random encounters: the mobs the level lists at a master's own place stand there whatever scene is picked (needs `content-tool random-encounters`).",
               "proof": "tests"
             }
           ]
@@ -4268,6 +4292,10 @@
             {
               "check": "A kill's loot roll holds the loot tags of the killer's territory (2026-11-30, tests only). Valoth's boots need the tags `FTUE_TempestPriest` and `Monarchs`; only Monarch's Bluffs gives `Monarchs`, and retail dropped them. Before, no kill roll held a territory's tag, and the boots never dropped.",
               "proof": "tests"
+            },
+            {
+              "check": "Four config keys (`loot_uncommon_scale`, `loot_rare_scale`, `loot_epic_scale`, `loot_legendary_scale`, 1.0 = game data, 0 to 1, env override) scale the perk rarity chances of rolled loot; debug lines name each table and item roll.",
+              "proof": "tests"
             }
           ]
         },
@@ -4612,6 +4640,10 @@
             {
               "check": "A salvage by a bot (2026-11-23).",
               "proof": "bots"
+            },
+            {
+              "check": "Salvage picks its table row by the item's own rarity (its rolled perks) when the item has no forced rarity: rolled drops no longer salvage to nothing (live 2026-12-12).",
+              "proof": "tests"
             }
           ]
         },
@@ -5193,6 +5225,10 @@
             {
               "check": "A company made, an invite and a join by bots (2026-11-23).",
               "proof": "bots"
+            },
+            {
+              "check": "A new company with no crest symbol gets the retail default crest; before, both symbol indexes were 0 and the crest showed a white square.",
+              "proof": "tests"
             }
           ]
         },
@@ -6644,9 +6680,11 @@
     "**Content folder layout (2026-11-16):** log in and play on the game VM, and run one admin site Apply with a design file on the new layout.",
     "**Anti-cheat, next steps.**\n\n- Deploy order: global migration 0011 and world migrations 0050 to 0052, then the sims, director and social service, then the admin site, then its `[staff]` config section.\n- Live check: use a teleporter, check in at an inn, open town storage and move items, respawn at a shrine, and fight as normal; each must still work.\n- Send a player report from the game client and look at it on the admin site staff page.\n- Test the flag score with bots on a bad connection.",
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees.",
-    "**Jump pad content and live check:** run `content-tool effect-areas` to add the pad areas to the content, then jump on a high and a long pad with keyboard and controller and compare the flight with the client."
+    "**Jump pad content and live check:** run `content-tool effect-areas` to add the pad areas to the content, then jump on a high and a long pad with keyboard and controller and compare the flight with the client.",
+    "**Live test fixes 2026-12-12, content and live check:** run `content-tool random-encounters`, `creature-animations`, `seasonal-spawns` and `effect-areas`; then check an open inventory while running, an admin teleport to a shore town, a blunderbuss tap with a sword on the back bar, salvage of a rolled drop, and a new company crest."
   ],
   "done": [
+    "**Live test fixes (2026-12-12):** an open screen keeps the run going, refused falls keep falling, admin teleports land on dry free ground, loot rarity scales by config, salvage reads the item's own rarity, a new company gets the default crest, encounter mobs stay at their master, the blunderbuss hand follows the client's keys, mob hits name their hit volume, and free-for-all cursed chests spawn. Tests.",
     "**Jump pads (2026-12-12):** the content tool keeps the open world jump pad areas in the effect areas file, and a jump on a pad (open world or capture the flag) now launches the body by the pad's jump scale, then its fall scale. Tests.",
     "**Fall land sound and short-run stop (2026-12-12):** a run off a ledge no longer plays a landing sound in each record of the fall, and a short run let go stops with its stop clip and slides on as the client does. Tests.",
     "**Weapon option swap ammo (2026-12-12):** a swap of the two weapon options in the inventory now clears the ammo of both options, as retail does. Tests.",
@@ -7009,5 +7047,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-12",
-  "lastCommit": "033bb02a"
+  "lastCommit": "0cad177f"
 }
