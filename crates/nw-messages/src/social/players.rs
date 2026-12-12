@@ -3,7 +3,8 @@
 //! [`crate::player_data`]) and the titles. Layouts from the retail sessions `Hive Social`
 //! (blocks, mutes, a report, 22 phase look-ups), `dungeon_dynasty_tank_` (searches, friend
 //! requests), `Hive 3v3 group`, `arvaysa_raid`, `invasion` and `msq14` (phase data, online
-//! states), and the login of every session (4142, 6444, 2507).
+//! states), and the login of every session (4142, 6444). The chatting state (2507) is
+//! [`crate::title_choice`].
 //!
 //! A search (1185) is answered like a look-up: a 4140 with the search's request id, or a 1926
 //! with reason [`FAILURE_NO_DATA`] when nothing matched (retail: five searches, three answers,
@@ -25,8 +26,6 @@ pub const PLAYER_PHASE_DATA_TYPE_INDEX: u64 = 6676;
 pub const STREAMER_MODE_SYNC_TYPE_INDEX: u64 = 4142;
 /// `SocialComponentServerFacet_RequestCrossplayPermissionsDataSync`.
 pub const CROSSPLAY_SYNC_TYPE_INDEX: u64 = 6444;
-/// `SocialComponentServerFacet_RequestSetChattingState`.
-pub const SET_CHATTING_STATE_TYPE_INDEX: u64 = 2507;
 /// `SocialComponentServerFacet_SetSocialBlock`.
 pub const SET_SOCIAL_BLOCK_TYPE_INDEX: u64 = 2799;
 /// `SocialComponentServerFacet_RequestClearSocialBlock`.
@@ -48,13 +47,12 @@ pub const PHASE_ID_RESPONSE_TYPE_INDEX: u64 = 6453;
 pub const PHASE_DATA_RESPONSE_TYPE_INDEX: u64 = 6675;
 
 /// The players calls of the client.
-pub(crate) const CALL_TYPES: [u64; 10] = [
+pub(crate) const CALL_TYPES: [u64; 9] = [
     SEARCH_PLAYERS_TYPE_INDEX,
     PLAYER_PHASE_ID_TYPE_INDEX,
     PLAYER_PHASE_DATA_TYPE_INDEX,
     STREAMER_MODE_SYNC_TYPE_INDEX,
     CROSSPLAY_SYNC_TYPE_INDEX,
-    SET_CHATTING_STATE_TYPE_INDEX,
     SET_SOCIAL_BLOCK_TYPE_INDEX,
     CLEAR_SOCIAL_BLOCK_TYPE_INDEX,
     REPORT_PLAYER_TYPE_INDEX,
@@ -154,11 +152,6 @@ pub enum PlayerCall {
         /// The ten permission bytes.
         permissions: [u8; CROSSPLAY_LEN],
     },
-    /// 2507: the player types in a chat channel (1 in every retail call).
-    ChattingState {
-        /// The state value.
-        state: u32,
-    },
     /// 2799: block a player.
     Block {
         /// The character id as UUID text.
@@ -226,9 +219,6 @@ impl PlayerCall {
             CROSSPLAY_SYNC_TYPE_INDEX => reader
                 .array()
                 .map(|permissions| Self::Crossplay { permissions }),
-            SET_CHATTING_STATE_TYPE_INDEX => {
-                reader.u32().map(|state| Self::ChattingState { state })
-            }
             SET_SOCIAL_BLOCK_TYPE_INDEX => {
                 read_text(reader).map(|character| Self::Block { character })
             }
@@ -265,7 +255,6 @@ impl PlayerCall {
             Self::PhaseData { .. } => PLAYER_PHASE_DATA_TYPE_INDEX,
             Self::StreamerMode { .. } => STREAMER_MODE_SYNC_TYPE_INDEX,
             Self::Crossplay { .. } => CROSSPLAY_SYNC_TYPE_INDEX,
-            Self::ChattingState { .. } => SET_CHATTING_STATE_TYPE_INDEX,
             Self::Block { .. } => SET_SOCIAL_BLOCK_TYPE_INDEX,
             Self::Unblock { .. } => CLEAR_SOCIAL_BLOCK_TYPE_INDEX,
             Self::Report { .. } => REPORT_PLAYER_TYPE_INDEX,
@@ -301,9 +290,6 @@ impl PlayerCall {
             }
             Self::Crossplay { permissions } => {
                 writer.bytes(permissions);
-            }
-            Self::ChattingState { state } => {
-                writer.u32(*state);
             }
             Self::Block { character } | Self::Unblock { character } => {
                 write_text(&mut writer, character)?;
@@ -581,10 +567,6 @@ mod tests {
             }
         );
         assert_eq!(
-            call(SET_CHATTING_STATE_TYPE_INDEX, "00000001"),
-            PlayerCall::ChattingState { state: 1 }
-        );
-        assert_eq!(
             call(
                 FRIEND_STATUS_CHANGE_TYPE_INDEX,
                 &format!("0000000124{}", hex_of(CHARACTER))
@@ -745,7 +727,6 @@ mod tests {
             PlayerCall::Crossplay {
                 permissions: [1, 1, 2, 3, 4, 5, 6, 7, 8, 9],
             },
-            PlayerCall::ChattingState { state: 3 },
             PlayerCall::Block {
                 character: CHARACTER.to_owned(),
             },

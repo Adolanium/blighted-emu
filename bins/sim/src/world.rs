@@ -1095,6 +1095,11 @@ struct Player {
     /// The pronoun type it chose (4751), and whether its client was not told of it yet.
     pronoun: u8,
     pronoun_changed: bool,
+    /// The chat message type it types in (2507; [`nw_messages::NOT_CHATTING`] when it does
+    /// not type), until when (sim ms) it shows, and whether its client was not told of it yet.
+    chatting: u32,
+    chatting_until_ms: u64,
+    chatting_changed: bool,
     /// The barber change of its look that its client was not sent yet, and the change flag its
     /// look has now ([`barber`]; Inferred: a new sim starts it again from the first body's).
     look_change: Option<nw_messages::PlayerAppearanceState>,
@@ -3580,6 +3585,7 @@ impl SimWorld {
         self.tick_queue();
         groups.play(PlayGroup::Modes);
         self.tick_afk(now_ms);
+        self.tick_chatting(now_ms);
         self.tick_max_health();
         self.tick_status_effects(now_ms);
         self.tick_deaths_door(now_ms);
@@ -6164,6 +6170,9 @@ impl SimWorld {
                     title_changed: false,
                     pronoun: arrival.progression.pronoun,
                     pronoun_changed: false,
+                    chatting: nw_messages::NOT_CHATTING,
+                    chatting_until_ms: 0,
+                    chatting_changed: false,
                     look_change: None,
                     look_flag: nw_messages::appearance::LOOK_UNCHANGED,
                     afk: afk::AfkWatch::default(),
@@ -6951,6 +6960,11 @@ impl Neighbourhood<'_> {
                     std::mem::take(&mut player.pronoun_changed).then(|| BundleMember {
                         component: nw_messages::SOCIAL_COMPONENT,
                         state: nw_messages::pronoun_state(player.pronoun),
+                    }),
+                    // The chatting state (2507; title choice module).
+                    std::mem::take(&mut player.chatting_changed).then(|| BundleMember {
+                        component: nw_messages::SOCIAL_COMPONENT,
+                        state: nw_messages::chatting_state(player.chatting),
                     }),
                     // A barber change of the look (6420; barber module).
                     player.look_change.take().map(|change| BundleMember {
