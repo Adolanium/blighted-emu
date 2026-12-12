@@ -5245,6 +5245,14 @@ mod tests {
                     self.tags().iter().any(|own| own.eq_ignore_ascii_case(tag))
                 }
 
+                /// The player's gear has a weapon drawn.
+                fn drawn(&self) -> bool {
+                    self.player()
+                        .gear
+                        .as_ref()
+                        .is_some_and(|gear| gear.drawn().is_some())
+                }
+
                 /// The running actions that play a fragment, each with its fragment
                 /// ([`CageRunner::running`]: `name:fragment[scopes]@start`), the name without
                 /// the ability step mark ([`STEP_MARK`]).
@@ -7765,6 +7773,114 @@ mod tests {
                                 "{case}: the block plays the shield row: {sequence}"
                             );
                         }
+                    }
+                }
+            }
+
+            /// Live 2026-12-12 (PC, sim-4, 03:29:55 to 03:30:54 UTC): the server put a drawn
+            /// flail with a shield away at the inventory's open message and drew it again at
+            /// the close message, while the `Inventory` action still played its exit; its
+            /// state activity unset the drawn hand's paper doll tags (`playeractions_inventory`
+            /// `Inventory`, `SourceTags` `ACTIVE_MAIN_HAND_WEAPON` and `ACTIVE_OFF_HAND_WEAPON`,
+            /// on exit `Keep`), and every block after it played the bare one-handed rows
+            /// (`4449`, `1048`, `5007`) where the client played the shield block. The
+            /// inventory's own `Sheathe` puts the weapon away and its `AutoUnsheathe` draws it
+            /// again after the exit (retail `9401_tutorialfood` 36.336 s), so the block after it
+            /// plays the shield rows, with keyboard and controller. Live 2026-12-12 (sim-3,
+            /// 02:48:58 to 02:49:06 UTC): after the sheathe key the blocks played the bare rows
+            /// too; the block draws a sheathed weapon and sets its hands' tags (`Block_UpperBody`
+            /// `Sheathe` and `SourceTags` `PaperdollSlot` on enter), so it plays the shield rows.
+            #[test]
+            fn a_block_after_the_inventory_or_a_sheathe_plays_the_shield_rows() {
+                use nw_content::player_slayer::PlayerSlayer;
+                /// Past the sword's draw.
+                const DRAWN_MS: u64 = 2_000;
+                /// How long the inventory screen stays open.
+                const OPEN_MS: u64 = 3_000;
+                /// Past the inventory's exit and the hand's return after the close.
+                const BACK_MS: u64 = 1_500;
+                /// The client's input while the inventory screen is open.
+                const LOADOUT_OPEN: &str = "Player_LoadoutOpen";
+                /// A client record's frame, ms.
+                const FRAME_MS: u64 = 33;
+                /// The block's upper-body fragments start so.
+                const BLOCK_FRAGMENT: &str = "Block_UpperBody";
+                /// The shield's stance tag, as the slayer table writes its sequences' tags.
+                const SLAYER_SHIELD_TAG: &str = "shield_oh";
+                /// Records the block key is held.
+                const BLOCK_RECORDS: usize = 20;
+                let slayer =
+                    PlayerSlayer::load(&nw_content::layout::repo_layout()).expect("player slayer");
+                let loadout = |driven: &mut Driven, looking: bool| {
+                    let message = ClientFacetMsg::LookingThroughLoadout {
+                        header: FacetHeader::of(nw_messages::facet::component::PLAYER, PLAYER),
+                        looking,
+                    };
+                    let at = NOW + driven.now_ms();
+                    driven
+                        .world
+                        .facet_message(&connection(PLAYER), message, at)
+                        .expect("the loadout message");
+                };
+                for (device, by_inventory) in [
+                    (InputDevice::Keys, true),
+                    (InputDevice::Pad, true),
+                    (InputDevice::Keys, false),
+                    (InputDevice::Pad, false),
+                ] {
+                    let case = format!("{device:?} inventory {by_inventory}");
+                    let mut driven = Driven::new(
+                        RETAIL,
+                        &[Armed::of(SWORD, &[]).with_shield(KITE_SHIELD_CLASS)],
+                    );
+                    driven.device = device;
+                    driven.frame_s = CLIENT_FRAME_S;
+                    let open_input = (0..)
+                        .zip(driven.world.combat.data.ability_inputs_on(|_| true))
+                        .find_map(|(number, input)| (input == LOADOUT_OPEN).then_some(number))
+                        .expect("the loadout input");
+                    driven.read(&[ClientKey::Weapon1]);
+                    driven.idle_until(driven.now_ms() + DRAWN_MS);
+                    assert!(driven.drawn(), "{case}: the sword is out");
+                    if by_inventory {
+                        loadout(&mut driven, true);
+                        let opened_ms = driven.now_ms();
+                        while driven.now_ms() < opened_ms + OPEN_MS {
+                            driven.raw_step(&[open_input], FRAME_MS);
+                        }
+                        assert!(!driven.drawn(), "{case}: the inventory put the sword away");
+                        loadout(&mut driven, false);
+                        driven.idle_until(driven.now_ms() + BACK_MS);
+                        assert!(driven.drawn(), "{case}: the sword is out again");
+                    } else {
+                        driven.read(&[ClientKey::Sheathe]);
+                        driven.idle_until(driven.now_ms() + BACK_MS);
+                        assert!(!driven.drawn(), "{case}: the sheathe put the sword away");
+                    }
+                    driven.hold(RIGHT_BUTTON);
+                    let mut blocks: Vec<u32> = Vec::new();
+                    for _ in 0..BLOCK_RECORDS {
+                        driven.read(&[]);
+                        blocks.extend(
+                            driven
+                                .player()
+                                .slayer
+                                .cage_plays()
+                                .iter()
+                                .filter(|play| play.fragment.starts_with(BLOCK_FRAGMENT))
+                                .filter_map(|play| play.sequence),
+                        );
+                    }
+                    assert!(!blocks.is_empty(), "{case}: the block plays");
+                    for sequence in blocks {
+                        assert!(
+                            slayer
+                                .sequence_tags(sequence)
+                                .iter()
+                                .any(|tag| tag.eq_ignore_ascii_case(SLAYER_SHIELD_TAG)),
+                            "{case}: the block plays the shield row: {sequence} with {:?}",
+                            driven.tags()
+                        );
                     }
                 }
             }

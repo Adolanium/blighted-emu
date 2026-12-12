@@ -4754,7 +4754,7 @@ impl SimWorld {
             request.kind,
             CRAFTING_STATION_KIND | REVIVE_PLAYER_KIND | TRIGGER_KIND
         ) {
-            self.put_weapon_away(connection, Gear::put_away);
+            self.put_weapon_away(connection);
         }
     }
 
@@ -4796,29 +4796,16 @@ impl SimWorld {
         }
     }
 
-    /// The server puts the drawn weapon of the player of `connection` away now with `put` (its
-    /// [`Gear`] and the server time, ns: [`Gear::put_away`] or
-    /// [`Gear::put_away_for_inventory`]).
-    fn put_weapon_away(&mut self, connection: &ConnectionRef, put: fn(&mut Gear, u64) -> bool) {
+    /// The server puts the drawn weapon of the player of `connection` away now
+    /// ([`Gear::put_away`]).
+    fn put_weapon_away(&mut self, connection: &ConnectionRef) {
         let time_ns = unix_ns(self.server_ms);
         if let Some(entity) = self.by_connection.get(connection).copied()
             && let Some(mut player) = self.world.get_mut::<Player>(entity)
             && let Some(gear) = player.gear.as_mut()
-            && put(gear, time_ns)
+            && gear.put_away(time_ns)
         {
             tracing::debug!(player = player.number, "weapon put away");
-        }
-    }
-
-    /// The inventory of player `entity` closes at `now_ms`: the weapon it put away comes back
-    /// ([`Gear::give_back_after_inventory`]).
-    fn give_weapon_back(&mut self, entity: Entity, now_ms: u64) {
-        let time_ns = unix_ns(self.server_ms);
-        if let Some(mut player) = self.world.get_mut::<Player>(entity)
-            && let Some(gear) = player.gear.as_mut()
-            && gear.give_back_after_inventory(now_ms, time_ns)
-        {
-            tracing::debug!(player = player.number, "weapon given back");
         }
     }
 
@@ -5149,7 +5136,7 @@ impl SimWorld {
             }
             // A cutscene and the load of a new level put the weapon away; the flow answers them.
             ClientFacetMsg::RequestCutscene { .. } | ClientFacetMsg::AckLevelInfo { .. } => {
-                self.put_weapon_away(connection, Gear::put_away);
+                self.put_weapon_away(connection);
             }
             ClientFacetMsg::SetObjectiveAutoPin { flags, .. } => {
                 if let Some(mut player) = self.world.get_mut::<Player>(entity) {
@@ -5178,11 +5165,13 @@ impl SimWorld {
                 return Ok(());
             }
             ClientFacetMsg::LookingThroughLoadout { looking, .. } => {
+                // The weapon goes away and comes back through the inventory's own actions (its
+                // `Sheathe`, then its `AutoUnsheathe` after the exit), as on the client: a draw
+                // of the server's at the close came while the `Inventory` action still played,
+                // whose state activity then unset the drawn hand's paper doll tags for good
+                // (live 2026-12-12: every block after it played the bare one-handed rows).
                 if *looking {
                     self.mount_inventory_opened(entity, now_ms);
-                    self.put_weapon_away(connection, Gear::put_away_for_inventory);
-                } else {
-                    self.give_weapon_back(entity, now_ms);
                 }
                 if let Some(mut player) = self.world.get_mut::<Player>(entity) {
                     player.camera_held_until_ms = Some(if *looking {
@@ -9879,7 +9868,7 @@ mod tests {
     }
 
     #[test]
-    fn interactions_and_the_inventory_put_the_drawn_weapon_away_and_give_it_back() {
+    fn interactions_put_the_drawn_weapon_away_and_the_inventory_facet_keeps_it() {
         use nw_messages::client_input::{EXIT_DUNGEON_KIND, GATHER_KIND, TALK_KIND};
         use nw_messages::paperdoll::slot::MAIN_HAND_OPTION_1;
         /// Retail flint (`GatheringType` None) and an iron vein (`Mining`): by hand and with a
@@ -9974,18 +9963,19 @@ mod tests {
         }
         let mut player = world.world.get_mut::<Player>(entity).expect("player");
         assert!(player.gear.as_mut().expect("gear").put_away(0));
-        // The inventory: put away while open, back when it closes.
+        // The inventory keeps it here: the player's own `Inventory` puts it away and gives it
+        // back (`abilities` test `a_block_after_the_inventory_or_a_sheathe_plays_the_shield_rows`).
         draw(&mut world);
         let loadout = |looking| ClientFacetMsg::LookingThroughLoadout {
             header: nw_messages::FacetHeader::of(nw_messages::facet::component::PLAYER, 1),
             looking,
         };
-        world.facet_message(&who, loadout(true), NOW).expect("open");
-        assert_eq!(drawn(&world), None);
-        world
-            .facet_message(&who, loadout(false), NOW)
-            .expect("closed");
-        assert_eq!(drawn(&world), Some(MAIN_HAND_OPTION_1));
+        for looking in [true, false] {
+            world
+                .facet_message(&who, loadout(looking), NOW)
+                .expect("loadout");
+            assert_eq!(drawn(&world), Some(MAIN_HAND_OPTION_1), "looking {looking}");
+        }
     }
 
     #[test]
