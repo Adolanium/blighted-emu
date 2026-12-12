@@ -4817,6 +4817,10 @@
             {
               "check": "sim honors turned-off duel, trade and music invites (227/3407)",
               "proof": "tests"
+            },
+            {
+              "check": "The convert-to-raid vote end goes out as server time since 2000, the client's TimePoint",
+              "proof": "tests"
             }
           ]
         },
@@ -6332,6 +6336,7 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "Convert-to-raid vote end time in server time",
     "done",
     "done",
     "done",
@@ -6672,5 +6677,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-12",
-  "lastCommit": "c4f8c806"
+  "lastCommit": "57df1fa9"
 }

@@ -174,6 +174,7 @@ impl BodyCodec for SyncDayPhaseMsg {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SERVER_EPOCH_UNIX_MS;
 
     const BODY_LEN: usize = 20;
 
@@ -193,8 +194,6 @@ mod tests {
 
     /// The anchor of the retail ledger `12-1_getoffbeach-Soul-Survivor`.
     const RETAIL_ANCHOR_NS: u64 = 842_804_996_850_616_895;
-    /// Unix ms of 2000-01-01.
-    const SERVER_EPOCH_UNIX_MS: u64 = 946_684_800_000;
     /// Its time answer (day) and its lone night change, Unix ms.
     const RETAIL_ANSWER_UNIX_MS: u64 = 1_790_513_756_231;
     const RETAIL_NIGHT_UNIX_MS: u64 = 1_790_513_972_453;

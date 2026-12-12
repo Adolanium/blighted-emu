@@ -110,8 +110,7 @@ use nw_world::script::LevelDesign;
 
 /// Time between checks of the tick clock.
 pub const POLL: Duration = Duration::from_millis(5);
-/// Unix milliseconds of 2000-01-01, the epoch of the server clock in time messages.
-pub const SERVER_EPOCH_UNIX_MS: u64 = 946_684_800_000;
+pub use nw_messages::SERVER_EPOCH_UNIX_MS;
 /// Handoff answers that may wait for the loop.
 const RESULT_QUEUE: usize = 1024;
 /// Handoff messages (offers and cancels) that may wait for the loop.

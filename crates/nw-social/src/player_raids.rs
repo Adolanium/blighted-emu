@@ -65,7 +65,6 @@ use std::collections::HashMap;
 
 use nw_bus::RaidSpec;
 use nw_db::PlayerRaidRecord;
-use nw_messages::as_dynamic_raw_id;
 use nw_messages::social::groups::{
     CONVERT_TO_RAID_ALREADY_VOTED, CONVERT_TO_RAID_CONVERTED, CONVERT_TO_RAID_NOT_CONVERTED,
     CONVERT_TO_RAID_TOO_FREQUENT, CONVERT_TO_RAID_VOTE_IN_PROGRESS,
@@ -74,6 +73,7 @@ use nw_messages::social::groups::{
 };
 use nw_messages::social::raid_data::{PLAYER_RAID_GROUPS, RAID_TYPE_PLAYER};
 use nw_messages::social::{CharacterRef, GroupPush, SocialPush};
+use nw_messages::{NS_PER_MS, SERVER_EPOCH_UNIX_MS, as_dynamic_raw_id};
 use uuid::Uuid;
 
 use crate::effects::{Effect, StoreOp};
@@ -97,8 +97,6 @@ pub(crate) const PLAYER_RAID_SIZE: usize = PLAYER_RAID_GROUPS * GROUP_MEMBER_LIM
 const NO_OPPOSING_RAID: u64 = 0;
 /// The raid group a converted group fills.
 const CONVERTED_GROUP: u8 = 0;
-/// Nanoseconds in a millisecond: the vote's end goes out in Unix nanoseconds.
-const NANOS_PER_MS: u64 = 1_000_000;
 /// How long a players' raid leader may stand still before it loses the lead (Inferred, module
 /// doc): the `DisconnectSeconds` 300 of the `Expedition` AFK row (`javelindata_afkmodes`), the
 /// AFK time of retail group content.
@@ -116,6 +114,14 @@ pub(crate) struct RaidVote {
     pub(crate) ends_ms: u64,
     /// Each member's vote so far (`true` accepts); the initiator's is an accept.
     pub(crate) votes: HashMap<Uuid, bool>,
+}
+
+/// Unix ms `unix_ms` as a client `TimePoint`: server nanoseconds since 2000-01-01 (the unit of
+/// a vote's end, [`GroupPush::ConvertToRaidVoteInitiated`]).
+pub(crate) const fn server_time_ns(unix_ms: u64) -> u64 {
+    unix_ms
+        .saturating_sub(SERVER_EPOCH_UNIX_MS)
+        .saturating_mul(NS_PER_MS)
 }
 
 /// The permission `member` has in `raid`.
@@ -237,7 +243,7 @@ impl SocialWorld {
         );
         let push = GroupPush::ConvertToRaidVoteInitiated {
             initiator: CharacterRef(Some(*character.as_bytes())),
-            ends_ns: ends_ms.saturating_mul(NANOS_PER_MS),
+            ends_ns: server_time_ns(ends_ms),
         };
         self.push(&members, SocialPush::Group(push));
         self.settle_raid_vote(group, false);
@@ -800,7 +806,7 @@ mod tests {
             started[0].1,
             GroupPush::ConvertToRaidVoteInitiated {
                 initiator: CharacterRef(Some(*character(2).as_bytes())),
-                ends_ns: (NOW_MS + RAID_VOTE_MS) * NANOS_PER_MS,
+                ends_ns: (NOW_MS + RAID_VOTE_MS - SERVER_EPOCH_UNIX_MS) * NS_PER_MS,
             }
         );
         assert!(

@@ -491,7 +491,11 @@ pub enum GroupPush {
     ConvertToRaidVoteInitiated {
         /// The player that started it.
         initiator: CharacterRef,
-        /// When the vote ends. Inferred: Unix nanoseconds, the unit of the group invite times.
+        /// When the vote ends: server nanoseconds since 2000-01-01. `socialscreen.luac` takes it
+        /// as a `TimePoint` and subtracts `TimePoint:Now()`, as `socialmenu.luac` does with the
+        /// generic invite's `expiryTimePoint`, which retail sends in that unit
+        /// ([`crate::generic_invite::InviteExpiry`], Observed); the group invite's Unix
+        /// `timeStamp` goes with `WallClockTimePoint:Now()` instead. Inferred: the same unit.
         ends_ns: u64,
     },
 }
