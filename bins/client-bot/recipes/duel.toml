@@ -1,0 +1,4 @@
+name = "duel"
+action = "duel"
+status = "unknown"
+unknown = "no retail capture holds a duel challenge and its accept (Unknown: the duel messages)"

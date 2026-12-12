@@ -1,0 +1,4 @@
+name = "sprint"
+action = "sprint"
+status = "unknown"
+unknown = "the key reader has no sprint key: nw-messages client_keys names no sprint input set, so a retail sprint frame does not read (Unknown: the sprint input numbers)"

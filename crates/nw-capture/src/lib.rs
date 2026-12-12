@@ -25,5 +25,6 @@ pub use ledger::{
 };
 pub use names::TypeNames;
 pub use raw::{
-    ConnectionId, ConnectionMessages, ConnectionSpan, RawMessage, connection_messages, connections,
+    CONNECTION_SEPARATOR, ConnectionId, ConnectionMessages, ConnectionSpan, NOT_RETAIL_PARTS,
+    RawMessage, connection_messages, connections, is_retail_capture_path,
 };

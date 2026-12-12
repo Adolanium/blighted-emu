@@ -1,38 +1,27 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! What `swarm` and `hunt` share (M5 spec section 11, M6-B spec section 9): the bot accounts, the
-//! login of every bot at a steady rate, its REP run with the bot's own logic on each tick, the
-//! sim metrics before and after the run, and the checks of those metrics.
+//! Many bots in one process (plan step 6): the bot accounts, the login of every bot at a steady
+//! rate, its REP run with the bot's own logic on each tick, the sim metrics before and after
+//! the run, and the memory and CPU time of the bot process.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nw_common::net::bind_udp;
+use nw_common::prometheus::Scrape;
 use nw_common::sim_metrics::{
     DEAD_REASON, HANDOFF_MOVED, HANDOFF_REFUSED, HANDOFF_TIMEOUT, KIND_LABEL, METRIC_DEATHS,
     METRIC_HANDOFF_SECONDS, METRIC_HANDOFFS, METRIC_REFUSED_MOVES, METRIC_TICK_SECONDS, MOB_KIND,
     ONE_TICK_SECONDS, REASON_LABEL, RESULT_LABEL,
 };
 use nw_reflect::LoginToken;
-use nw_sim_core::TICKS_PER_SECOND;
+use nw_rep_client::login::{WalkSettings, login_token, walk};
+use nw_rep_client::rep::{RepClient, RepError};
+use nw_rep_client::udp::{ANY_LOCAL, Hold, RepOutcome, RunError, TickFailure, run_rep_on};
 use reqwest::Client;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use crate::bot_error::BotError;
-use crate::pair::Check;
-use crate::play::send_time_sync;
-use crate::rep::RepClient;
-use crate::udp::{ANY_LOCAL, Hold, RepOutcome, RunError, run_rep_on};
-use crate::walk::{WalkSettings, login_token, walk};
-use nw_common::prometheus::Scrape;
-
-/// Check: every bot got registration status 0.
-pub const BOTS_REGISTERED: &str = "every bot registered";
-/// Check: no bot was closed by the server.
-pub const BOTS_CONNECTED: &str = "no bot was closed";
-/// Check: no gap between two own bundles was longer than the limit.
-pub const BUNDLES_STEADY: &str = "the bundles never stopped";
 /// Check: 99 % of the ticks took at most one tick.
 pub const TICKS_FAST: &str = "tick p99 within one tick";
 /// Check: no sim refused a move.
@@ -54,6 +43,26 @@ const COUNT_SUFFIX: &str = "_count";
 const SNMP_UDP_ROW: &str = "Udp:";
 /// The counter of datagrams dropped for a full receive buffer.
 const SNMP_RECEIVE_ERRORS: &str = "RcvbufErrors";
+/// The resident memory line of `/proc/self/status`.
+const STATUS_RESIDENT: &str = "VmRSS:";
+/// Bytes in a kibibyte (`/proc/self/status` counts memory in kB of 1024 bytes).
+const BYTES_PER_KIB: u64 = 1024;
+/// The clock ticks of a second in `/proc/<pid>/stat` (`USER_HZ`, 100 on Linux).
+const USER_HZ: f64 = 100.0;
+/// The 1-based fields of `/proc/<pid>/stat` after the command name that hold the user and the
+/// system CPU time (fields 14 and 15 of the whole line; the name is field 2).
+const STAT_USER_TIME_AFTER_NAME: usize = 11;
+/// See [`STAT_USER_TIME_AFTER_NAME`].
+const STAT_SYSTEM_TIME_AFTER_NAME: usize = 12;
+
+/// One named check and its result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Check {
+    /// What it checks.
+    pub name: &'static str,
+    /// Whether it passed.
+    pub passed: bool,
+}
 
 /// The bots of a run and how they log in.
 #[derive(Debug, Clone, PartialEq)]
@@ -84,26 +93,24 @@ pub struct FleetSettings {
     pub udp_buffer_bytes: usize,
 }
 
-/// The logic of one bot of a scenario.
+/// The logic of one bot of a run.
 pub trait FleetBot: Send + 'static {
     /// What the bot reports at the end.
     type Report: Send + 'static;
+    /// What fails in a tick.
+    type Error: Into<TickFailure>;
 
     /// One tick of the REP run, `since` the registration.
     ///
     /// # Errors
     ///
-    /// Returns [`BotError`] when a message cannot be sent; the run stops.
+    /// Returns [`Self::Error`] when a message cannot be sent; the run stops.
     fn tick(
         &mut self,
         client: &mut RepClient,
         outcome: &mut RepOutcome,
         since: Duration,
-    ) -> Result<(), BotError>;
-
-    /// The own number once, when the first time sync request is due
-    /// ([`crate::view::OwnView::time_sync_due`]); the run sends it after the tick.
-    fn time_sync_due(&mut self) -> Option<u64>;
+    ) -> Result<(), Self::Error>;
 
     /// The report of a run that ended.
     fn report(self, outcome: &RepOutcome) -> Self::Report;
@@ -113,7 +120,7 @@ pub trait FleetBot: Send + 'static {
 }
 
 /// Makes the REP client of a bot.
-pub type NewClient = Arc<dyn Fn(LoginToken) -> Result<RepClient, BotError> + Send + Sync>;
+pub type NewClient = Arc<dyn Fn(LoginToken) -> Result<RepClient, RepError> + Send + Sync>;
 
 /// Makes bot `n`.
 pub type NewBot<B> = Arc<dyn Fn(usize) -> B + Send + Sync>;
@@ -207,62 +214,6 @@ pub fn ratio(part: f64, whole: f64) -> f64 {
     if whole > 0.0 { part / whole } else { 0.0 }
 }
 
-/// When a bot's own bundles came, from its registration on.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct BundleClock {
-    first: Option<Duration>,
-    last: Option<Duration>,
-    received: u64,
-    max_gap: Duration,
-}
-
-impl BundleClock {
-    /// No bundle yet.
-    pub const fn new() -> Self {
-        Self {
-            first: None,
-            last: None,
-            received: 0,
-            max_gap: Duration::ZERO,
-        }
-    }
-
-    /// `count` own bundles arrived `since` the registration.
-    pub fn saw(&mut self, count: usize, since: Duration) {
-        if count == 0 {
-            return;
-        }
-        if let Some(last) = self.last {
-            self.max_gap = self.max_gap.max(since.saturating_sub(last));
-        }
-        self.first.get_or_insert(since);
-        self.last = Some(since);
-        self.received += count as u64;
-    }
-
-    /// Own bundles received, and those the ticks from the first one to `end` (the end of the
-    /// bot's run, after its registration) hold.
-    pub fn bundles(&self, end: Duration) -> (u64, u64) {
-        let expected = match self.first {
-            Some(first) => {
-                let ticks = end.saturating_sub(first).as_secs_f64() * TICKS_PER_SECOND as f64;
-                // A run is minutes long, so the tick count fits u64.
-                ticks.round() as u64 + 1
-            }
-            None => 0,
-        };
-        (self.received, expected)
-    }
-
-    /// The longest time without an own bundle, also from the last one to `end`.
-    pub fn max_gap(&self, end: Duration) -> Duration {
-        let tail = self
-            .last
-            .map_or(Duration::ZERO, |last| end.saturating_sub(last));
-        self.max_gap.max(tail)
-    }
-}
-
 /// Every bot report and the sim totals of a run.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FleetRun<R> {
@@ -306,6 +257,48 @@ pub fn udp_receive_errors(snmp: &str) -> Option<u64> {
         .split_whitespace()
         .position(|name| name == SNMP_RECEIVE_ERRORS)?;
     values.split_whitespace().nth(column)?.parse().ok()
+}
+
+/// The memory and CPU time of the bot process (the step 6 report).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ProcessUse {
+    /// Resident memory, bytes.
+    pub resident_bytes: u64,
+    /// User and system CPU time, s.
+    pub cpu_seconds: f64,
+}
+
+impl ProcessUse {
+    /// The use read from the text of `/proc/self/status` and `/proc/self/stat`.
+    pub fn parse(status: &str, stat: &str) -> Option<Self> {
+        let resident_kib: u64 = status
+            .lines()
+            .find_map(|line| line.strip_prefix(STATUS_RESIDENT))?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()?;
+        // The command name is in brackets and may hold spaces: the fields count after it.
+        let after_name = &stat[stat.rfind(')')? + 1..];
+        let mut fields = after_name.split_whitespace();
+        let user: f64 = fields
+            .clone()
+            .nth(STAT_USER_TIME_AFTER_NAME)?
+            .parse()
+            .ok()?;
+        let system: f64 = fields.nth(STAT_SYSTEM_TIME_AFTER_NAME)?.parse().ok()?;
+        Some(Self {
+            resident_bytes: resident_kib * BYTES_PER_KIB,
+            cpu_seconds: (user + system) / USER_HZ,
+        })
+    }
+
+    /// The use of this process now; `None` off Linux.
+    pub fn now() -> Option<Self> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+        Self::parse(&status, &stat)
+    }
 }
 
 /// The part of the line that says every bot of a run is started; the admin panel reads it to
@@ -365,7 +358,7 @@ async fn run_bot<B: FleetBot>(
     http: &Client,
     fleet: &FleetSettings,
     n: usize,
-    new_client: &(dyn Fn(LoginToken) -> Result<RepClient, BotError> + Send + Sync),
+    new_client: &(dyn Fn(LoginToken) -> Result<RepClient, RepError> + Send + Sync),
     mut bot: B,
     hold: Hold,
 ) -> B::Report {
@@ -396,11 +389,7 @@ async fn run_bot<B: FleetBot>(
         client,
         hold,
         fleet.registration_timeout,
-        |client, outcome, since| {
-            bot.tick(client, outcome, since)?;
-            bot.time_sync_due()
-                .map_or(Ok(()), |own| send_time_sync(client, own))
-        },
+        |client, outcome, since| bot.tick(client, outcome, since),
     )
     .await;
     match ran {
@@ -450,17 +439,17 @@ async fn scrape(http: &Client, urls: &[String], report: &mut impl FnMut(String))
 }
 
 /// Fleet settings for tests.
-#[cfg(test)]
-pub(crate) mod test_support {
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_support {
     use super::*;
 
-    /// Two bots for `duration`, with one metrics URL.
-    pub(crate) fn test_fleet(duration: Duration) -> FleetSettings {
+    /// Two bots for `duration`, with one metrics URL; the login fails (no login URL).
+    pub fn test_fleet(duration: Duration) -> FleetSettings {
         FleetSettings {
             bots: 2,
             account_prefix: "bot".to_owned(),
             character_prefix: "Swarm".to_owned(),
-            creation_params: crate::walk::CHARACTER_CREATION_PARAMS.to_owned(),
+            creation_params: nw_rep_client::login::CHARACTER_CREATION_PARAMS.to_owned(),
             password: "password-ok".to_owned(),
             login_url: String::new(),
             game_url: String::new(),
@@ -476,6 +465,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::convert::Infallible;
 
     use super::test_support::test_fleet;
     use super::*;
@@ -484,18 +474,15 @@ mod tests {
 
     impl FleetBot for Idle {
         type Report = String;
+        type Error = Infallible;
 
         fn tick(
             &mut self,
             _: &mut RepClient,
             _: &mut RepOutcome,
             _: Duration,
-        ) -> Result<(), BotError> {
+        ) -> Result<(), Infallible> {
             Ok(())
-        }
-
-        fn time_sync_due(&mut self) -> Option<u64> {
-            None
         }
 
         fn report(self, _: &RepOutcome) -> String {
@@ -505,6 +492,11 @@ mod tests {
         fn failed(error: String) -> String {
             error
         }
+    }
+
+    /// No bot of these tests gets past its login (the settings hold no login URL).
+    fn no_client() -> NewClient {
+        Arc::new(|_| unreachable!("the login fails first"))
     }
 
     #[test]
@@ -525,13 +517,11 @@ mod tests {
         fleet.metrics_urls = Vec::new();
         let (stop, stopped) = watch::channel(false);
         drop(stop);
-        let new_client: NewClient =
-            Arc::new(|_| Err(BotError::Route(crate::route::RouteError::TooShort)));
         let started = Instant::now();
         let run = run_fleet(
             &Client::new(),
             Arc::new(fleet),
-            new_client,
+            no_client(),
             Arc::new(|_| Idle),
             stopped,
             |_| {},
@@ -553,14 +543,12 @@ mod tests {
         fleet.duration = None;
         fleet.metrics_urls = Vec::new();
         let (_stop, stopped) = watch::channel(true);
-        let new_client: NewClient =
-            Arc::new(|_| Err(BotError::Route(crate::route::RouteError::TooShort)));
         let run = tokio::time::timeout(
             WAIT,
             run_fleet(
                 &Client::new(),
                 Arc::new(fleet),
-                new_client,
+                no_client(),
                 Arc::new(|_| Idle),
                 stopped,
                 |_| {},
@@ -588,33 +576,6 @@ mod tests {
         );
     }
 
-    const TICK: Duration = Duration::from_millis(33);
-
-    #[test]
-    fn bundles_are_counted_against_the_ticks() {
-        let mut clock = BundleClock::new();
-        let second = Duration::from_secs(1);
-        clock.saw(1, second);
-        for tick in 1..TICKS_PER_SECOND {
-            clock.saw(1, second + TICK * tick as u32);
-        }
-        let end = second + TICK * (TICKS_PER_SECOND - 1) as u32;
-        assert_eq!(clock.bundles(end), (TICKS_PER_SECOND, TICKS_PER_SECOND));
-        assert!(clock.max_gap(end) <= TICK);
-        // The bundles stop halfway through the run: they count as lost, and as a gap.
-        let later = end + Duration::from_secs(1);
-        let (received, expected) = clock.bundles(later);
-        assert_eq!(received, TICKS_PER_SECOND);
-        assert!(expected >= 2 * TICKS_PER_SECOND - 1);
-        assert!(clock.max_gap(later) >= Duration::from_secs(1));
-        clock.saw(0, later * 2);
-        assert_eq!(
-            clock.bundles(later).0,
-            TICKS_PER_SECOND,
-            "no bundle, no count"
-        );
-    }
-
     #[test]
     fn bot_errors_are_counted_by_kind() {
         const REFUSED: &str = "no registration response";
@@ -633,6 +594,19 @@ mod tests {
                     Udp: 147 1 50 123 49 0\n";
         assert_eq!(udp_receive_errors(snmp), Some(49));
         assert_eq!(udp_receive_errors("nothing"), None);
+    }
+
+    #[test]
+    fn the_process_use_is_read() {
+        const STATUS: &str = "Name:\tclient-bot\nVmPeak:\t  900 kB\nVmRSS:\t  2048 kB\n";
+        // pid (name with spaces) state ppid pgrp session tty tpgid flags minflt cminflt majflt
+        // cmajflt utime stime ...
+        const STAT: &str = "42 (client bot) S 1 42 42 0 -1 4194560 10 0 0 0 250 50 0 0 20 0";
+        let used = ProcessUse::parse(STATUS, STAT).expect("the use reads");
+        assert_eq!(used.resident_bytes, 2048 * BYTES_PER_KIB);
+        assert!((used.cpu_seconds - 3.0).abs() < f64::EPSILON);
+        assert_eq!(ProcessUse::parse("", STAT), None);
+        assert!(ProcessUse::now().is_some(), "the test runs on Linux");
     }
 
     #[test]

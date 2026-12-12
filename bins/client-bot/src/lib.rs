@@ -1,42 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `client-bot` (M3 spec section 8): the client side of the REP connection, used by the test
-//! client program and by the `rep-gateway` tests.
+//! `client-bot`, the light client bot (plan `2026-12-09-light-client-bot.md` of the research
+//! repo): it acts as the retail client acts and uses no server code. [`scan`] reads the client
+//! side of a recorded retail connection; [`recipe`] holds the action recipes, each checked
+//! against its retail stretch (plan step 3); [`body`] sends the inputs and reads the server's
+//! answers (step 4); [`brain`] picks the next recipe or target (step 5); [`fleet`] runs many
+//! bots in one process and reports their memory and CPU (step 6).
 
-pub mod achievements;
-pub mod activity;
-pub mod arena;
-pub mod bot_error;
-pub mod chat;
+pub mod body;
+pub mod bot;
+pub mod brain;
+pub mod camera;
 pub mod config;
-pub mod crossing_state;
-pub mod elite_chest;
-pub mod faction_board;
-pub mod ffa_zone;
-pub mod findings;
-pub mod fishing;
 pub mod fleet;
-pub mod gather;
-pub mod gm_help;
-pub mod group;
-pub mod group_finder;
-pub mod housing;
-pub mod hunt;
-pub mod influence_tower;
-pub mod mob_trees;
-pub mod pair;
-pub mod play;
-pub mod random_queue;
-pub mod record_walk;
-pub mod respawn;
-pub mod retail_compare;
-pub mod road_route;
-pub mod route;
-pub mod store;
-pub mod swarm;
-pub mod sync;
-pub mod systems;
-pub mod view;
-pub mod voice;
-
-pub use nw_rep_client::login as walk;
-pub use nw_rep_client::{rep, udp};
+pub mod recipe;
+pub mod scan;
+pub mod sends;
+pub mod world;

@@ -1,0 +1,4 @@
+name = "group_invite_and_accept"
+action = "group_invite_and_accept"
+status = "unknown"
+unknown = "no retail capture holds a group invite and its accept (Unknown: the invite messages)"
