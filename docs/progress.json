@@ -2764,7 +2764,11 @@
               "proof": "tests"
             },
             {
-              "check": "Free-for-all zone death: the share of cursed items that drops for the killer, the conversion of the rest at the death, and the killer's loot roll from the kill.",
+              "check": "Free-for-all zone death ends the flag at once (tests only, 2026-12-12): a flagged player that dies loses the free-for-all flag at its death, and the zone's PvP flag with it unless its own PvP flag is on, with no 5 s countdown (retail `FFA_KillNamedThenDie` and `FFA_BallLightningDeath`); the cursed items in its bag become their normal items with no items-converted call (retail sent none at a death); no 30 s countdown starts on its body. A death during the 30 s countdown keeps the countdown until the player leaves the area (`FFA_LightningStrikeDeath`). Before, the flag held until the respawn plus 5 s. Open: a live death in the zone.",
+              "proof": "tests"
+            },
+            {
+              "check": "Free-for-all zone death: the share of cursed items that drops for the killer and the killer's loot roll from the kill.",
               "proof": "none"
             },
             {

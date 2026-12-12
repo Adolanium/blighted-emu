@@ -46,11 +46,14 @@
 //! Inferred: a flagged player that comes back during the off countdown keeps its flags (the
 //! end time 0); a player whose own PvP flag was on keeps `pvpFlag` when the free-for-all flag
 //! goes off, and the change names `ffaFlag` alone (as at its entry; no retail exit of such a
-//! player); a handoff starts the watch again. Not built (Unknown rules): the anti-grouping
-//! curse (`ffaAntiGroupingIsCursing`, `ffaAntiGroupingCurseStacks`, effect `FFA_PvP_Curse`), the
-//! zone's balance table (`FFAZoneBalanceData`), and a death in the zone (the cursed share that
-//! drops for the killer, the conversion of the rest at the death and the killer's loot roll;
-//! findings note 2026-11-11 `ffa-zone-rest`).
+//! player); a handoff starts the watch again.
+//!
+//! A death ends the free-for-all flag at once, with no countdown ([`FfaWatch::died`], Observed
+//! in two retail deaths), and the bag's cursed items become their normal items with no 6526.
+//! Not built (Unknown rules): the anti-grouping curse (`ffaAntiGroupingIsCursing`,
+//! `ffaAntiGroupingCurseStacks`, effect `FFA_PvP_Curse`), the zone's balance table
+//! (`FFAZoneBalanceData`), and the cursed share of a death that drops for the killer and the
+//! killer's loot roll (findings note 2026-11-11 `ffa-zone-rest`).
 
 use bevy_ecs::entity::Entity;
 use nw_content::factions::{NO_FACTION, joinable};
@@ -58,7 +61,7 @@ use nw_messages::faction_state::{FactionChange, FactionStateChange, PublicFactio
 use nw_messages::{ItemsConvertedMsg, ServerMessage};
 
 use super::gear::unix_ns;
-use super::{Body, Player, SimWorld, send_now};
+use super::{Body, Player, SimWorld, Vitals, send_now};
 use nw_world::metadata::SHRINE_LANDMARK_TYPE;
 
 /// The status effect a player holds while a PvP flag is on (Observed, see the module note).
@@ -161,6 +164,26 @@ impl FfaWatch {
         };
         Some(change)
     }
+
+    /// A death of the player; `pvp_flagged` is its own PvP flag. A flagged player loses the
+    /// free-for-all flag at once, with no countdown, and the zone's PvP flag with it: retail
+    /// `FFA_KillNamedThenDie` sent `04 0a 00 00` (`pvpFlag` and `ffaFlag` 0) 40 ms after its
+    /// death recap, and `FFA_BallLightningDeath` sent `04 08 00` (`ffaFlag` 0 alone, the player's own
+    /// PvP flag was on) 30 ms after its death recap. An unflagged player's countdown runs on
+    /// (`FFA_LightningStrikeDeath`: a death 0.6 s into the countdown kept it until its respawn
+    /// left the area).
+    fn died(&mut self, pvp_flagged: bool) -> Option<FactionStateChange> {
+        if !self.flagged {
+            return None;
+        }
+        self.flagged = false;
+        self.changes_ms = None;
+        Some(FactionStateChange {
+            pvp_flag: (!pvp_flagged).then_some(false),
+            ffa_flag: Some(false),
+            ..FactionStateChange::default()
+        })
+    }
 }
 
 /// A player's PvP flag on its way on.
@@ -239,6 +262,24 @@ impl SimWorld {
 }
 
 impl SimWorld {
+    /// Player `entity` died: its free-for-all flag ends at once ([`FfaWatch::died`]) and the
+    /// cursed items in its bag become their normal items, with no 6526 (retail: no 6526 at any
+    /// of three deaths in the zone; `FFA_KillNamedThenDie` found 6 more doubloons at sync 40 in
+    /// the bag after a death in the zone. The share that drops for the killer is not built).
+    pub(super) fn ffa_died(&mut self, entity: Entity) {
+        let content = &self.content;
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+            return;
+        };
+        let pvp_flagged = player.pvp_flagged;
+        if let Some(change) = player.ffa.died(pvp_flagged) {
+            push_state(&mut player, &change);
+            if let Some(gear) = player.gear.as_mut() {
+                gear.convert(&content.kits, &content.ffa_conversions);
+            }
+        }
+    }
+
     /// 2525: player `entity` toggles its PvP flag at sim ms `now_ms`.
     pub(super) fn toggle_pvp_flag(&mut self, entity: Entity, now_ms: u64) {
         let end_ns = unix_ns(self.server_ms.saturating_add(PVP_FLAG_DELAY_MS));
@@ -289,8 +330,8 @@ impl SimWorld {
         let ffa_areas = &content.ffa_areas;
         let effects = &content.status_effects;
         let mut converted = Vec::new();
-        let mut query = self.world.query::<(&mut Player, &Body)>();
-        for (mut player, body) in query.iter_mut(&mut self.world) {
+        let mut query = self.world.query::<(&mut Player, &Body, Option<&Vitals>)>();
+        for (mut player, body, vitals) in query.iter_mut(&mut self.world) {
             let at = body.motion.position();
             let inside = settlements.nearest(at.x, at.y).is_some()
                 || travel.landmark_within(
@@ -345,7 +386,13 @@ impl SimWorld {
                 .iter()
                 .any(|area| ffa_areas.contains(area));
             let pvp_flagged = player.pvp_flagged;
-            if let Some(change) = player.ffa.step(in_ffa, pvp_flagged, now_ms, server_ms) {
+            // A dead player's watch waits for its respawn: no countdown starts on its body
+            // (retail `FFA_KillNamedThenDie`: no change in the 3 s between the death that ended
+            // the flag and the respawn) and a running one is left as it is ([`FfaWatch::died`]).
+            let dead = vitals.is_some_and(|vitals| vitals.health.is_dead());
+            if !dead
+                && let Some(change) = player.ffa.step(in_ffa, pvp_flagged, now_ms, server_ms)
+            {
                 push_state(&mut player, &change);
                 if change.ffa_flag == Some(false)
                     && player
@@ -887,5 +934,107 @@ mod tests {
         world.after_bundles.clear();
         world.tick_pvp_flags(left_ms + FFA_OFF_DELAY_MS * 2);
         assert!(world.after_bundles.is_empty(), "one 6526 per flag end");
+    }
+
+    /// Retail `FFA_KillNamedThenDie` (`04 0a 00 00` 40 ms after the death recap) and
+    /// `FFA_BallLightningDeath` (`04 08 00`, the player's own PvP flag on): a death ends the
+    /// zone's flags at once; a countdown still running stays (`FFA_LightningStrikeDeath`).
+    #[test]
+    fn a_death_ends_the_free_for_all_flag_at_once() {
+        const NOW_MS: u64 = 10_000;
+        const SERVER_MS: u64 = 800_000_000_000;
+        let flagged = |own_pvp: bool| {
+            let mut watch = FfaWatch::default();
+            watch.step(true, own_pvp, NOW_MS, SERVER_MS);
+            watch.step(true, own_pvp, NOW_MS + FFA_ON_DELAY_MS, SERVER_MS);
+            assert!(watch.flagged());
+            watch
+        };
+        let body = |change: FactionStateChange| {
+            let MemberState::Recorded { body, .. } = change.member().expect("encode").state else {
+                panic!("a recorded faction state");
+            };
+            body
+        };
+        let mut zone_flag = flagged(false);
+        let off = zone_flag.died(false).expect("the flags off");
+        assert_eq!(body(off), [0x04, 0x0a, 0x00, 0x00]);
+        assert!(!zone_flag.flagged());
+        assert_eq!(zone_flag.died(false), None, "nothing left to end");
+        let mut own_flag = flagged(true);
+        let off = own_flag.died(true).expect("the zone flag off");
+        assert_eq!(body(off), [0x04, 0x08, 0x00]);
+        let mut counting = FfaWatch::default();
+        counting.step(true, false, NOW_MS, SERVER_MS);
+        assert_eq!(counting.died(false), None);
+        let left = counting
+            .step(false, false, NOW_MS + 1_000, SERVER_MS)
+            .expect("the countdown runs until the player leaves");
+        assert_eq!(left.ffa_pending_end_ns, Some(0));
+    }
+
+    /// A flagged player that dies in the zone: its flags go off with the death, the cursed
+    /// doubloons in its bag become doubloons with no 6526 (retail sent none at a death), and no
+    /// countdown starts while its body lies in the zone.
+    #[test]
+    fn a_death_in_the_zone_converts_the_bag_and_starts_no_countdown_on_the_body() {
+        const CURSED_COIN: &str = "CK_PVPResource_DoubloonToken";
+        const COIN: &str = "CK_PVEResource_DoubloonToken";
+        const STACK: Option<u32> = Some(10_000);
+        const CURSED_COINS: u32 = 13;
+        const ENTERED_MS: u64 = 1_000;
+        /// A free-for-all area (the retail client's 2297 named 0x23f5).
+        const FFA_AREA: u16 = 0x23f5;
+        let (mut world, entity) = world();
+        let kits = crate::world::gear::tests::kits_with_stacks(&[
+            (CURSED_COIN, "Resource", STACK),
+            (COIN, "Resource", STACK),
+        ]);
+        {
+            let content = Arc::make_mut(&mut world.content);
+            content.ffa_areas = [FFA_AREA].into_iter().collect();
+            content.ffa_conversions = [(CURSED_COIN.to_owned(), COIN.to_owned())]
+                .into_iter()
+                .collect();
+            content.kits = kits.clone();
+        }
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            let mut gear = crate::world::gear::tests::gear_with_staff();
+            let cursed = kits.item(CURSED_COIN).expect("item").clone();
+            assert!(gear.add(&cursed, CURSED_COINS, ItemReason::GmGive));
+            player.gear = Some(gear);
+            player.territories = vec![FFA_AREA];
+        }
+        world.tick_pvp_flags(ENTERED_MS);
+        let flagged_ms = ENTERED_MS + FFA_ON_DELAY_MS;
+        world.tick_pvp_flags(flagged_ms);
+        assert!(world.world.get::<Player>(entity).expect("player").ffa.flagged());
+        faction_bodies(&mut world, entity);
+        world.after_bundles.clear();
+        {
+            let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
+            let max = vitals.health.max();
+            vitals.health = nw_sim_core::Health::at(0, max);
+        }
+        world.ffa_died(entity);
+        assert_eq!(
+            faction_bodies(&mut world, entity),
+            [vec![0x04, 0x0a, 0x00, 0x00]]
+        );
+        {
+            let player = world.world.get::<Player>(entity).expect("player");
+            assert!(!player.ffa.flagged());
+            let gear = player.gear.as_ref().expect("gear");
+            assert_eq!(gear.bag_count(COIN), CURSED_COINS);
+            assert_eq!(gear.bag_count(CURSED_COIN), 0);
+        }
+        assert!(world.after_bundles.is_empty(), "no 6526 at a death");
+        world.tick_pvp_flags(flagged_ms + 1);
+        world.tick_pvp_flags(flagged_ms + 1 + FFA_ON_DELAY_MS);
+        assert!(
+            faction_bodies(&mut world, entity).is_empty(),
+            "no countdown on the body"
+        );
     }
 }
