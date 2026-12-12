@@ -18,8 +18,9 @@
 //! barbershop token, which the barber spends (6420), and the boost tokens whose status effects
 //! the sim applies (the 5818 debit starts the effect, [`EffectTokens`]): gathering experience,
 //! weapon experience, territory standing and gathering yield. Not sold: the season experience
-//! boost (the sim has no season pass), the premium emotes (it has no emote system), the dyes
-//! and the season pass tiers (Observed, catalog of `buy_barbertoken_and_change_style`).
+//! boost (the sim has no season pass), the emote entitlements (the sim plays a free emote, or
+//! one that an account holds: [`crate::emotes`]), the dyes and the season pass tiers (Observed,
+//! catalog of `buy_barbertoken_and_change_style`).
 
 use std::collections::{BTreeMap, HashMap};
 

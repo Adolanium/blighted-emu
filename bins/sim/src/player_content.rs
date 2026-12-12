@@ -14,6 +14,7 @@ use nw_content::creature_animations::CreatureAnimations;
 use nw_content::deaths_door::DeathsDoorRules;
 use nw_content::drop_rolls::DropRolls;
 use nw_content::dungeon_entrances::{EntranceDoor, entrance_rest};
+use nw_content::emotes::EmoteTable;
 use nw_content::equip_load::EquipLoads;
 use nw_content::fishing::FishingRules;
 use nw_content::game_mode_rewards::ModeRewards;
@@ -1152,6 +1153,8 @@ pub struct PlayerContent {
     pub effect_tokens: EffectTokens,
     /// The bit of each entitlement in the client's entitlement state.
     pub entitlement_indexes: EntitlementIndexes,
+    /// The emotes a player may play, by the emote id of its input records.
+    pub emotes: EmoteTable,
     /// The quick course paths; empty until the sim loads the quick course file.
     pub quick_course_paths: QuickCoursePaths,
     /// The settlement and fort props the server spawns; empty until the sim loads their file.
@@ -2060,6 +2063,7 @@ impl PlayerContent {
             shop: ShopConfig::default(),
             effect_tokens: EffectTokens::from_tables(tables),
             entitlement_indexes: EntitlementIndexes::from_tables(tables),
+            emotes: EmoteTable::from_tables(tables),
             quick_course_paths: QuickCoursePaths::default(),
             town_props: nw_content::town_props::TownProps::default(),
             town_stations: nw_content::town_stations::TownStations::default(),

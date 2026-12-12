@@ -1831,6 +1831,48 @@
               "proof": "none"
             }
           ]
+        },
+        {
+          "name": "Emotes",
+          "proof": "tests",
+          "checks": [
+            {
+              "check": "The emote the client asks for (chat command or emote wheel, keys or pad) plays through the game's own `Emote` action: the input record names the emote (retail: 127 of 127 emote starts with records), and the server plays its fragment in retail's emote state, which goes to the player and to players near it (tests only, 2026-12-12).",
+              "proof": "tests"
+            },
+            {
+              "check": "A free emote plays for every player; an emote of an entitlement plays only for an account that holds it (tests only).",
+              "proof": "tests"
+            },
+            {
+              "check": "A one-shot emote ends at its end and does not start again from records still in flight; a looping emote loops until a move with keys or a pad, another action, or the end of the request (tests only).",
+              "proof": "tests"
+            },
+            {
+              "check": "A moving emote moves the body along its clip's root on the server, slowed to 0.3 when encumbered and 0.72 when the player cannot sprint, so the client is not pulled back (tests only).",
+              "proof": "tests"
+            },
+            {
+              "check": "A moving emote off a ledge ends in a fall (tests only).",
+              "proof": "tests"
+            },
+            {
+              "check": "No emote plays while an action blocks emotes (the Azoth staff barrier) (tests only).",
+              "proof": "tests"
+            },
+            {
+              "check": "The rows and roots of every emote fragment need a new run of `content-tool player-cage`; until then only the action's own wave has a row.",
+              "proof": "none"
+            },
+            {
+              "check": "The emote's `ApplyMoveSpeedMultiplier MoveSpeedMod` (at most 1.0) does not scale its root motion: the sim keeps no `MoveSpeedMod` stat for any player move yet.",
+              "proof": "none"
+            },
+            {
+              "check": "No live client has played an emote on this server yet.",
+              "proof": "none"
+            }
+          ]
         }
       ]
     },
@@ -4598,7 +4640,7 @@
               "proof": "tests"
             },
             {
-              "check": "Not sold: the season boost (no season pass), the premium emotes (no emote system), the dyes and the season pass tiers.",
+              "check": "Not sold: the season boost (no season pass), the emote entitlements, the dyes and the season pass tiers.",
               "proof": "none"
             },
             {

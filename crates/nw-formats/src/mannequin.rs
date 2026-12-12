@@ -379,6 +379,18 @@ const REACTION_FRAGMENT_ELEMENT: &str = "SetReactionFragment";
 const REACTION_TABLE_PATH_ATTRIBUTE: &str = "ReactionTablePath";
 /// `ClearDamaged`: an activity with no settings (no `<Default>`); the hit is gone.
 const CLEAR_DAMAGED_ELEMENT: &str = "ClearDamaged";
+/// `PlayerEmoteController`: an activity with no settings; its action plays the emote of the
+/// input record ([`StateCase::EmoteController`]).
+const EMOTE_CONTROLLER_ELEMENT: &str = "PlayerEmoteController";
+/// `BlockEmotes`: an activity with no settings; no emote plays while it is on
+/// ([`StateCase::BlockEmotes`]).
+const BLOCK_EMOTES_ELEMENT: &str = "BlockEmotes";
+/// The activities with no settings: each is its own single case.
+const ENTRYLESS_ELEMENTS: [&str; 3] = [
+    CLEAR_DAMAGED_ELEMENT,
+    EMOTE_CONTROLLER_ELEMENT,
+    BLOCK_EMOTES_ELEMENT,
+];
 /// `DisableInteractor` and `DisableInteractions`: both activities set the can-interact flag of
 /// the character's interactor component (Observed: `NewWorld.exe` build 25810808, both classes'
 /// enter and exit functions `FUN_142ae20c0` and `FUN_142ae2280` call its method 0x108,
@@ -2292,6 +2304,16 @@ impl ManaCompare {
     }
 }
 
+/// The emote an input record asks the character to play.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmoteRequest {
+    /// The emote id of the record: the CRC-32 of the emote's lowercase `UniqueTagID`.
+    pub id: u32,
+    /// The emote's `FragmentName`; `None` when the character may not play it (no enabled emote
+    /// has the id, or its account holds no entitlement for it).
+    pub fragment: Option<String>,
+}
+
 /// What the tests of an action list read from a character. A test this world does not know is
 /// false.
 pub trait CageWorld {
@@ -2358,6 +2380,10 @@ pub trait CageWorld {
     /// in place of the action's own (`InteractingGatherable`: the gatherable's
     /// `GatheringFragment`); none for a source that gives none.
     fn source_fragment(&self, _source: &str) -> Option<String> {
+        None
+    }
+    /// The emote the input record asks for; `None` when it asks for none.
+    fn emote(&self) -> Option<EmoteRequest> {
         None
     }
     /// The mana compares with cost `cost` as `compare` says.
@@ -3272,6 +3298,22 @@ pub enum StateCase {
     /// damage tests read no hit (Observed comment of `playeractions_reaction`: "This needs to be
     /// after SetReactionFragment").
     ClearDamaged,
+    /// `PlayerEmoteController` (`playeractions_social.actionlist`, action `Emote`): as the
+    /// activity comes on, its action plays the fragment of the emote the input record names, in
+    /// place of its own. Observed (`NewWorld.exe` build 25810808): the activity's enter
+    /// `FUN_142b495f0` (slot 12 of its vtable `0x148114be8`) reads the emote id at `+0x474` of
+    /// the current input record (context slot 0x70), takes the emote's fragment name from the
+    /// static emote data (`FUN_1430396a0`) and gives the action that fragment (action slot
+    /// 0x108) when the action's fragment table holds its CRC-32; its exit `FUN_142b491c0` ends
+    /// the emote on the character's emote controller (`FUN_143042040`).
+    EmoteController,
+    /// `BlockEmotes` (`playeractions_interact.actionlist`, action `AzothStaff_Barrier`): while
+    /// the activity is on, the character plays no emote. Observed (`NewWorld.exe` build
+    /// 25810808, class registered at `FUN_142a8d9d0`, vtable `0x1481075d0`): its enter
+    /// `FUN_142a926d0` calls `FUN_14304e590(controller, 1)`, which ends the playing emote and
+    /// sets the controller's block flag (`+0xde`); its exit `FUN_142a92080` clears the flag. The
+    /// `IsEmoteEnabled` test (`FUN_142c5c4e0`) is false while the flag is set.
+    BlockEmotes,
     /// `DisableInteractor` or `DisableInteractions`: the character can interact (`Enable`) or
     /// cannot (`Disable`) from the change on, until another change; `None` is `NoEffect`.
     Interactor {
@@ -3991,6 +4033,8 @@ fn state_activities(action: &Node) -> Vec<StateActivity> {
                 table: entry.attribute(REACTION_TABLE_PATH_ATTRIBUTE)?.to_owned(),
             },
             CLEAR_DAMAGED_ELEMENT => StateCase::ClearDamaged,
+            EMOTE_CONTROLLER_ELEMENT => StateCase::EmoteController,
+            BLOCK_EMOTES_ELEMENT => StateCase::BlockEmotes,
             _ if INTERACTOR_ELEMENTS.contains(&kind) => {
                 let can_interact = |key| match entry.attribute(key) {
                     Some(INTERACTOR_DISABLE_VALUE) => Some(false),
@@ -4016,10 +4060,10 @@ fn state_activities(action: &Node) -> Vec<StateActivity> {
             ACTIVE_WEAPON_ELEMENT,
             MODIFY_STATUS_EFFECTS_ELEMENT,
             REACTION_FRAGMENT_ELEMENT,
-            CLEAR_DAMAGED_ELEMENT,
         ]
         .contains(&kind)
             && !INTERACTOR_ELEMENTS.contains(&kind)
+            && !ENTRYLESS_ELEMENTS.contains(&kind)
         {
             return false;
         }
@@ -4032,7 +4076,7 @@ fn state_activities(action: &Node) -> Vec<StateActivity> {
             .chain(
                 entryless
                     .into_iter()
-                    .filter(|_| kind == CLEAR_DAMAGED_ELEMENT),
+                    .filter(|_| ENTRYLESS_ELEMENTS.contains(&kind)),
             )
             .map(|entry| case(kind, entry));
         found.push(StateActivity {
@@ -6976,6 +7020,37 @@ mod tests {
                 .to_owned(),
         };
         assert_eq!(cases, [Some(&table), Some(&StateCase::ClearDamaged)]);
+    }
+
+    /// `PlayerEmoteController` (`playeractions_social.actionlist`, build 25810808) and
+    /// `BlockEmotes` (`playeractions_interact.actionlist`) have no settings: each is its own
+    /// case, in file order with the action's other state activities.
+    #[test]
+    fn the_emote_activities_are_state_activities_of_their_own() {
+        let text = r#"<ActionList><Actions><Action Name="Emote" FragmentName="Emote_Wave"><Activities>
+  <PlayerEmoteController/>
+  <SetToggleInput><Default InputName="block" OnEnter="ToggleOff" OnExit="NoEffect"/></SetToggleInput>
+  <BlockEmotes/>
+ </Activities></Action></Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let cases: Vec<Option<&StateCase>> = list
+            .action("Emote")
+            .expect("action")
+            .state_activities
+            .iter()
+            .map(|activity| activity.default.as_ref())
+            .collect();
+        let toggle = StateCase::ToggleOff {
+            input: "block".to_owned(),
+        };
+        assert_eq!(
+            cases,
+            [
+                Some(&StateCase::EmoteController),
+                Some(&toggle),
+                Some(&StateCase::BlockEmotes)
+            ]
+        );
     }
 
     /// A cut of `player_male.chrparams` (build 25810808): its include and folders stay in file
