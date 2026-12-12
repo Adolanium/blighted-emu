@@ -17,7 +17,7 @@ use crate::Tables;
 use crate::character_points::{ATTRIBUTE_COUNT, DEXTERITY, FOCUS, INTELLIGENCE, STRENGTH};
 use crate::fragment_states::FragmentStates;
 use crate::gameplay_config::ITEM_CLASS_SEPARATOR;
-use crate::generated::VitalsBaseData;
+use crate::generated::{SpellData, VitalsBaseData};
 use crate::player_abilities::{PlayerAbilities, SpellRow};
 use crate::player_attacks::{PlayerAttacks, Stance, stance_key, stance_tags};
 use crate::player_cage::PlayerCage;
@@ -29,10 +29,47 @@ const EFFECT_SEPARATOR: char = '+';
 /// Health and damage mod of a type without them.
 const PLAIN_MOD: f64 = 1.0;
 
+/// Every `SpellData` row of `tables` as a spell cast by id (a creature's clip, a passive's or
+/// a status effect's `CastSpell`), with its secondary and tertiary spells (`SecondarySpellID`,
+/// `TertiarySpellID`; theirs left out). Client data: `VoidGauntlet_SiphonAura_AoE` casts
+/// `VoidGauntlet_SiphonAura_DoT` and `VoidGauntlet_SiphonAura_Heal` in its area.
+fn spells_by_id(tables: &Tables) -> Vec<MobSpell> {
+    let rows: HashMap<String, &SpellData> = tables
+        .spell_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .map(|row| (row.spell_id.to_lowercase(), row))
+        .collect();
+    let plain = |row: &SpellData| SpellRow::of_data(row, None, None, [None, None], None);
+    let inner = |id: Option<&str>| rows.get(&id?.trim().to_lowercase()).map(|row| plain(row));
+    tables
+        .spell_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .map(|row| MobSpell {
+            row: SpellRow::of_data(
+                row,
+                None,
+                None,
+                [
+                    inner(row.secondary_spell_id.as_deref()),
+                    inner(row.tertiary_spell_id.as_deref()),
+                ],
+                None,
+            ),
+            flies: row.ranged_attack_profile.is_some(),
+            table: row.damage_table.clone(),
+        })
+        .collect()
+}
+
 /// The player row of `VitalsBaseData` (M6-A spec section 9).
 pub const DEFAULT_PLAYER_VITALS_ID: &str = "Player";
 /// The player sword of `WeaponItemDefinitions`.
 pub const DEFAULT_WEAPON_ID: &str = "SwordT1";
+/// The `WeaponItemDefinitions` row of a player's bare hands (`BaseDamage` 175 in build
+/// 25810808; the damage rows `Unarmed_Punch_Attack1` and on).
+const UNARMED_WEAPON_ID: &str = "Unarmed";
 /// The `RangedAttackProfile` of a weapon that fires spread shots.
 const SPREAD_SHOT_PROFILE: &str = "Blunderbuss";
 /// The end of the name of the slash twin of a damage row (`Damned_1H_Melee_Heavy_Slash` beside
@@ -1045,16 +1082,7 @@ impl CombatSource {
                     )
                 })
                 .collect(),
-            mob_spells: tables
-                .spell_data
-                .iter()
-                .flat_map(|table| &table.rows)
-                .map(|row| MobSpell {
-                    row: SpellRow::of_data(row, None, None, None),
-                    flies: row.ranged_attack_profile.is_some(),
-                    table: row.damage_table.clone(),
-                })
-                .collect(),
+            mob_spells: spells_by_id(tables),
             equip_abilities: tables
                 .weapon_item_definitions
                 .iter()
@@ -1227,6 +1255,8 @@ pub struct CombatData {
     mob_types: HashMap<u32, MobType>,
     levels: HashMap<u32, LevelRow>,
     weapon: WeaponRow,
+    /// The row of the bare hands ([`UNARMED_WEAPON_ID`]); `None` when the tables lack it.
+    unarmed: Option<WeaponRow>,
     /// The weapon row of each item that is a weapon, by lower-case item id.
     item_weapons: HashMap<String, WeaponRow>,
     /// The armor row of each item that is armor, by lower-case item id.
@@ -1300,6 +1330,11 @@ impl CombatData {
             .find(|(id, _)| *id == rows.weapon_id)
             .map(|(_, weapon)| *weapon)
             .ok_or_else(|| CombatDataError::MissingWeapon(rows.weapon_id.clone()))?;
+        let unarmed = source
+            .weapons
+            .iter()
+            .find(|(id, _)| id == UNARMED_WEAPON_ID)
+            .map(|(_, weapon)| *weapon);
         let mut table_attacks: HashMap<(String, String), AttackRow> = HashMap::new();
         for row in &source.attacks {
             let key = (row.table.to_lowercase(), row.damage_id.to_lowercase());
@@ -1489,6 +1524,7 @@ impl CombatData {
             mob_types,
             levels: source.levels.into_iter().collect(),
             weapon,
+            unarmed,
             item_weapons,
             item_armors,
             item_ranged_profiles,
@@ -1719,8 +1755,9 @@ impl CombatData {
             .map(String::as_str)
     }
 
-    /// The spell `name` (any case) a creature's `CAGE-CastSpell` clip casts.
-    pub fn mob_spell(&self, name: &str) -> Option<&MobSpell> {
+    /// The spell `name` (any case): one a creature's `CAGE-CastSpell` clip, a passive's or a
+    /// status effect's `CastSpell` casts ([`spells_by_id`]).
+    pub fn spell_by_id(&self, name: &str) -> Option<&MobSpell> {
         self.mob_spells.get(&name.to_lowercase())
     }
 
@@ -1746,6 +1783,11 @@ impl CombatData {
     /// The stance of a character with no weapon.
     pub fn unarmed_stance(&self) -> Option<&Stance> {
         self.stance(stance_key(""))
+    }
+
+    /// The weapon row of a player's bare hands (`Unarmed`); `None` when the tables lack it.
+    pub const fn unarmed_weapon(&self) -> Option<&WeaponRow> {
+        self.unarmed.as_ref()
     }
 
     /// The out-of-combat vision offset of `creature_type`; 0 without a row.
@@ -2358,7 +2400,7 @@ mod tests {
         }))
         .expect("row");
         MobSpell {
-            row: SpellRow::of_data(&row, None, None, None),
+            row: SpellRow::of_data(&row, None, None, [None, None], None),
             flies: row.ranged_attack_profile.is_some(),
             table: row.damage_table.clone(),
         }
@@ -2367,12 +2409,12 @@ mod tests {
     #[test]
     fn a_creature_clip_finds_its_spell_by_name_in_any_case() {
         let data = CombatData::build(source(), &rows()).expect("data");
-        let spell = data.mob_spell("dryad_bomb").expect("spell");
+        let spell = data.spell_by_id("dryad_bomb").expect("spell");
         assert!(spell.flies);
         assert_eq!(spell.row.damage_row.as_deref(), Some(MOB_SPELL_ROW));
         assert_eq!(spell.row.radius_m, Some(MOB_SPELL_RADIUS_M));
         assert_eq!(spell.row.status_effects, ["Slow", "Rooted"]);
-        assert!(data.mob_spell("Dryad_Unknown").is_none());
+        assert!(data.spell_by_id("Dryad_Unknown").is_none());
     }
 
     /// A tower shield's weapon row (made-up ids) and its `OffHandMannequinTag` cell.

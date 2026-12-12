@@ -173,6 +173,12 @@ impl OwnStateReader {
     pub fn states(&self) -> &[OwnState] {
         &self.states
     }
+
+    /// Takes the own states read since the last take, in order: a reader of a long live run
+    /// keeps none of them. The kept values stay for the next state.
+    pub fn take_states(&mut self) -> Vec<OwnState> {
+        std::mem::take(&mut self.states)
+    }
 }
 
 /// The envelopes of one server payload.

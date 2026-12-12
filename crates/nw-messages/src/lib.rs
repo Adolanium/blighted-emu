@@ -296,7 +296,8 @@ pub use time_change::{
 };
 pub use time_synch::{NS_PER_MS, TimeSynchMsg};
 pub use title_choice::{
-    PRONOUN_TYPE_COUNT, SOCIAL_COMPONENT, SetPronounRequest, SetTitleRequest, ShownSocial,
+    NOT_CHATTING, PRONOUN_TYPE_COUNT, SET_CHATTING_STATE_TYPE_INDEX, SOCIAL_COMPONENT,
+    SetChattingStateRequest, SetPronounRequest, SetTitleRequest, ShownSocial, chatting_state,
     pronoun_state, title_state,
 };
 pub use titles::{AvailableTitlesMsg, TitleRequest};
@@ -378,6 +379,10 @@ pub mod mutation_scheduler;
 pub use mutation_scheduler::{
     MUTATION_SCHEDULER_COMPONENT, MUTATION_SCHEDULER_INTEREST, MUTATION_SCHEDULER_TYPE_INDEX,
     MutationSchedulerState, MutationSetEntry,
+};
+pub mod global_map_data;
+pub use global_map_data::{
+    GLOBAL_MAP_DATA_COMPONENT, GLOBAL_MAP_DATA_TYPE_INDEX, GlobalMapDataState, MapPoint,
 };
 pub mod land_claim;
 pub use land_claim::{

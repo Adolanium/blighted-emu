@@ -156,6 +156,30 @@ const HALF: f32 = 0.5;
 pub const GATHERABLE_CONTROLLER_TYPE: [u8; UUID_SIZE] = [
     0x0b, 0x38, 0x2a, 0xf4, 0x79, 0x46, 0x46, 0x98, 0x92, 0x23, 0x20, 0x6d, 0x11, 0x87, 0xb6, 0x12,
 ];
+/// `m_gatherableEntryId`: the field of a [`GATHERABLE_CONTROLLER_TYPE`] component that names its
+/// gatherable (the lower-case CRC-32 of that client string).
+pub const GATHERABLE_ENTRY_NAME: u32 = 0x2d69_6003;
+/// `Javelin::VariationDataComponent` (`{4A2D9C0A-B147-4186-A9E0-5805B610D3CC}` in the client's
+/// reflection, `FUN_1442dbfb0`): the variation table and variant of a slice.
+pub const VARIATION_DATA_TYPE: [u8; UUID_SIZE] = [
+    0x4a, 0x2d, 0x9c, 0x0a, 0xb1, 0x47, 0x41, 0x86, 0xa9, 0xe0, 0x58, 0x05, 0xb6, 0x10, 0xd3, 0xcc,
+];
+/// The field of a [`VARIATION_DATA_TYPE`] component that names its variation table (field name
+/// Unknown; `Gatherable_Trees`, `Gatherable_Quest`).
+pub const VARIATION_TABLE_NAME: u32 = 0x095a_1d04;
+/// `m_selectedVariant`: the field of a [`VARIATION_DATA_TYPE`] component that names its variant
+/// (the lower-case CRC-32 of that client string; `98_Syndicate_01_WolfLure`).
+pub const SELECTED_VARIANT_NAME: u32 = 0xcd0e_5c71;
+/// `{DEE3F31F-BD45-481B-B8E4-F18F57465DA8}`: the component of an encounter root that names the
+/// type of its world map point (Observed: on the root entity of each corrupted breach slice;
+/// its class name is Unknown).
+pub const MAP_POINT_TYPE: [u8; UUID_SIZE] = [
+    0xde, 0xe3, 0xf3, 0x1f, 0xbd, 0x45, 0x48, 0x1b, 0xb8, 0xe4, 0xf1, 0x8f, 0x57, 0x46, 0x5d, 0xa8,
+];
+/// The name CRC of a [`MAP_POINT_TYPE`] component's map type, a number as text (Observed:
+/// `8001` in `enc_darkness_minor_monolith_00`, `8006` in `enc_darkness_major_portal_00`; the
+/// field name is Unknown).
+pub const MAP_TYPE_NAME: u32 = 0x2c5a_65b9;
 /// `{6C2FC842-F451-4B45-9D7D-A6EE954DF025}`: the component whose replica is the position state
 /// (class 13) of a level object (Observed: its replica index is the position member's component
 /// in the Amrine gates; its name is Unknown).
@@ -357,6 +381,9 @@ pub enum LevelScriptError {
     /// An asset reference is shorter than its hint length says.
     #[error("level script: an asset reference of {0} bytes")]
     Asset(usize),
+    /// A map point component names a map type that is not a number.
+    #[error("level script: map type {0:?} is not a number")]
+    MapType(String),
 }
 
 /// An asset a slice names: its GUID and its pak path (lower case, `/`, `.dynamicslice` for a
@@ -723,6 +750,14 @@ pub struct ScriptEntity {
     /// The box its [`GAME_RIGID_BODY_TYPE`] of filter [`DAMAGEABLE_STRUCTURE_FILTER`] takes hits
     /// on; `None` without one.
     pub damage_box: Option<DamageBox>,
+    /// The gatherable its gatherable controller names ([`GATHERABLE_ENTRY_NAME`]); `None`
+    /// without one, or when it names none.
+    pub gatherable: Option<String>,
+    /// The world map type its [`MAP_POINT_TYPE`] component names; `None` without one.
+    pub map_type: Option<u16>,
+    /// The variation table and selected variant its [`VARIATION_DATA_TYPE`] component names;
+    /// `None` without one, or when it names no table or no variant.
+    pub variation: Option<(String, String)>,
 }
 
 /// The hit box of a damageable structure, in its entity's frame.
@@ -905,6 +940,29 @@ impl SliceScript {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The gatherable of the slice's first gatherable controller that names one.
+    pub fn gatherable(&self) -> Option<&str> {
+        self.entities
+            .iter()
+            .find_map(|entity| entity.gatherable.as_deref())
+    }
+
+    /// The variation table and selected variant of the slice's first variation data component
+    /// that names both.
+    pub fn selected_variant(&self) -> Option<(&str, &str)> {
+        self.entities.iter().find_map(|entity| {
+            entity
+                .variation
+                .as_ref()
+                .map(|(table, variant)| (table.as_str(), variant.as_str()))
+        })
+    }
+
+    /// The world map type of the slice's first map point component.
+    pub fn map_type(&self) -> Option<u16> {
+        self.entities.iter().find_map(|entity| entity.map_type)
     }
 
     /// The loot table of the slice's loot container, when it is one.
@@ -1326,6 +1384,17 @@ fn difficulty_rewards(component: &Element) -> Result<Option<DifficultyRewards>, 
         events,
         global_event: text(component, GLOBAL_SUCCESS_EVENT_NAME, FIELD_DEPTH)?,
     }))
+}
+
+/// The map type of map point component `component`; `None` when it names none.
+fn map_type(component: &Element) -> Result<Option<u16>, LevelScriptError> {
+    let Some(value) = component.child(MAP_TYPE_NAME) else {
+        return Ok(None);
+    };
+    let text = value.as_string()?;
+    text.parse()
+        .map(Some)
+        .map_err(|_| LevelScriptError::MapType(text.to_owned()))
 }
 
 /// The id an entity reference holds: `EntityId` → `Id`, or the `Id` right in it.
@@ -1777,6 +1846,15 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
                     .map(|data| entity_event(data, names))
                     .transpose()?
                     .flatten();
+                let gatherable = text(component, GATHERABLE_ENTRY_NAME, FIELD_DEPTH)?;
+                read.gatherable = (!gatherable.is_empty()).then_some(gatherable);
+            }
+            MAP_POINT_TYPE => read.map_type = map_type(component)?,
+            VARIATION_DATA_TYPE => {
+                let table = text(component, VARIATION_TABLE_NAME, FIELD_DEPTH)?;
+                let variant = text(component, SELECTED_VARIANT_NAME, FIELD_DEPTH)?;
+                read.variation =
+                    (!table.is_empty() && !variant.is_empty()).then_some((table, variant));
             }
             TIMELINE_TYPE => read.timeline_layers = timeline_layers(component, names)?,
             GAME_RIGID_BODY_TYPE => read.damage_box = damage_box(component, names)?,
@@ -2937,6 +3015,59 @@ mod tests {
         let plain =
             slice_script(&slice(vec![entity(ENCOUNTER, "Plain", Vec::new())])).expect("script");
         assert!(plain.rewards().is_none());
+    }
+
+    /// The lure of `io_worldevent_syndicate01_wolflure` (Observed layout): its gatherable
+    /// controller names `98_Syndicate_01_WolfLure`, the gatherable the retail client gathered
+    /// (`factionintro_syndicate_01` 101.407 s, kind 14 of CRC 1577925192); the breach root
+    /// `enc_darkness_minor_monolith_00` names its map type `8001`.
+    #[test]
+    fn a_slice_names_its_gatherable_and_its_map_type() {
+        const LURE: &str = "98_Syndicate_01_WolfLure";
+        const MINOR_MONOLITH_MAP_TYPE: u16 = 8001;
+        let controller = typed(
+            named(
+                "element",
+                vec![Element::with_value(
+                    GATHERABLE_ENTRY_NAME,
+                    LURE.as_bytes().to_vec(),
+                )],
+            ),
+            GATHERABLE_CONTROLLER_TYPE,
+        );
+        let variation = typed(
+            named(
+                "element",
+                vec![
+                    Element::with_value(VARIATION_TABLE_NAME, b"Gatherable_Quest".to_vec()),
+                    Element::with_value(SELECTED_VARIANT_NAME, LURE.as_bytes().to_vec()),
+                ],
+            ),
+            VARIATION_DATA_TYPE,
+        );
+        let lure = slice_script(&slice(vec![entity(1, "Lure", vec![controller, variation])]))
+            .expect("script");
+        assert_eq!(lure.gatherable(), Some(LURE));
+        assert_eq!(lure.selected_variant(), Some(("Gatherable_Quest", LURE)));
+        assert_eq!(lure.map_type(), None);
+        let map_point = |text: &str| {
+            typed(
+                named(
+                    "element",
+                    vec![Element::with_value(MAP_TYPE_NAME, text.as_bytes().to_vec())],
+                ),
+                MAP_POINT_TYPE,
+            )
+        };
+        let breach = slice_script(&slice(vec![entity(1, "Breach", vec![map_point("8001")])]))
+            .expect("script");
+        assert_eq!(breach.map_type(), Some(MINOR_MONOLITH_MAP_TYPE));
+        assert_eq!(breach.gatherable(), None);
+        assert_eq!(breach.selected_variant(), None);
+        assert_eq!(
+            slice_script(&slice(vec![entity(1, "Bad", vec![map_point("north")])])),
+            Err(LevelScriptError::MapType("north".to_owned()))
+        );
     }
 
     /// The success event of the quest encounter `enc_quest_04a_side02_obeliskdefenders_01`

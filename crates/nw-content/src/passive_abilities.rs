@@ -400,6 +400,8 @@ pub enum Effect {
     /// Metres the holder's hit knocks its target back (`Knockback`; Inferred unit: the player
     /// rows hold 1 to 4, the warhammer's 4).
     Knockback(f64),
+    /// The spell its holder casts (`CastSpell`), a `SpellID`.
+    CastSpell(String),
     /// Seconds added to cooldowns (`CooldownTimer`; below 0 shorter).
     Cooldown {
         /// Which cooldowns.
@@ -768,6 +770,9 @@ fn effects_of(row: &AbilityData) -> Vec<Effect> {
             .into_iter()
             .filter_map(|(value, effect)| nonzero(value).map(effect)),
     );
+    if let Some(spell) = filled(row.cast_spell.as_deref()) {
+        effects.push(Effect::CastSpell(spell.to_owned()));
+    }
     if let Some(seconds) = nonzero(row.cooldown_timer) {
         let id = filled(row.cooldown_id.as_deref()).map(str::to_owned);
         let scope = match (filled(row.cdr_immediately_options.as_deref()), id) {
@@ -886,7 +891,6 @@ const UNREAD_EFFECTS: &[Filled] = &[
     ("HealScalingValueMultiplier", |row| {
         number(row.heal_scaling_value_multiplier)
     }),
-    ("CastSpell", |row| text(&row.cast_spell)),
     ("StatusEffectDurationMult", |row| {
         number(row.status_effect_duration_mult)
     }),
@@ -1216,6 +1220,26 @@ mod tests {
                 ids: vec!["Status_Dagger_Stealth_Surprised_Slow".to_owned()],
             }]
         );
+        assert!(ability.fires());
+    }
+
+    #[test]
+    fn a_cast_spell_row_fires_its_spell() {
+        // Retail row: Defensive Strike's second upgrade chains on a hit.
+        let ability = PassiveAbility::of_row(&row(serde_json::json!({
+            "ability_id": "Upgrade_Flail_DefensiveStrike_Upgrade2",
+            "on_hit": true,
+            "require_reaction": true,
+            "cast_spell": "Spell_Flail_DefensiveStrike_ConnectChain"
+        })))
+        .expect("passive");
+        assert_eq!(
+            ability.effects,
+            [Effect::CastSpell(
+                "Spell_Flail_DefensiveStrike_ConnectChain".to_owned()
+            )]
+        );
+        assert!(ability.unread_effects.is_empty());
         assert!(ability.fires());
     }
 

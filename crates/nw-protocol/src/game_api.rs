@@ -151,6 +151,13 @@ pub struct CharacterSummary {
     /// character has no saved settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published_data: Option<String>,
+    /// Seconds since the character was last in the world. The select screen starts on the
+    /// character with the smallest value (Inferred: the menu script's
+    /// `GetLastPlayedCharacterIndex` walks the characters with `GetMaxNum` and
+    /// `publishedElapsedSeconds`). Observed: retail login lists gave the character played last
+    /// 18 to 91 seconds and the others thousands to millions.
+    #[serde(default)]
+    pub published_elapsed_seconds: i64,
 }
 
 /// One name record (JSON note section 5.1.2).
@@ -312,6 +319,7 @@ mod tests {
             persona_id: ACCOUNT_ID.to_owned(),
             world_id: WORLD_ID.to_owned(),
             published_data: None,
+            published_elapsed_seconds: 0,
         }
     }
 
@@ -416,6 +424,7 @@ mod tests {
                 "Name",
                 "NormalizedName",
                 "PersonaId",
+                "PublishedElapsedSeconds",
                 "WorldId"
             ]
         );

@@ -294,6 +294,11 @@ pub const PLAY_INTERACTION_ANIMATION_KIND: u8 = 64;
 /// The interaction kind of a lore note the player reads (retail 2026-09-18: Kubikiri's
 /// Occupation and La Rousette's Manifest on the start beach).
 pub const LORE_KIND: u8 = 47;
+/// The interaction kind of a lore note the player adds to the journal without the reading view
+/// (`InteractionUIActions` value 50, `AddToJournal`, the T key). Retail answers it as
+/// [`LORE_KIND`]: 3743 status 1 with the title, the `Lore_unlock_` achievement and its game
+/// event (175 of 175 requests in 53 retail ledgers).
+pub const ADD_TO_JOURNAL_KIND: u8 = 50;
 /// The interaction kind of a town's war board (retail `sign_up_for_invasion` 26.047 s, name
 /// `@ui_territory_board_war`).
 pub const WAR_BOARD_KIND: u8 = 61;

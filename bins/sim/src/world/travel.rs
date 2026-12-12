@@ -24,8 +24,10 @@
 //!   [`super::cage`]).
 //! - A map marker (2728) comes back as the waypoints state (4321) in the next bundle.
 //! - Binding a respawn camp (interaction 73) demolishes the player's own camp (6760, every one of
-//!   8 retail binds; its entity goes and the save forgets it) and is accepted (3743); checking in
-//!   at an inn (70, then 18) is accepted.
+//!   8 retail binds; its entity goes and the save forgets it) and is accepted (3743), and its
+//!   `BindCamp` game event fires as a built own camp's does (retail `06a_msq_08_rescuegideon`:
+//!   a bind to a permanent camp at 88.937 s, its quest's `BindCamp` task complete at 89.006 s);
+//!   checking in at an inn (70, then 18) is accepted.
 //!   The bound ids are the ids a respawn request (1938) names.
 //! - A door (67) is accepted and the server puts the player on its other side
 //!   ([`nw_world::door_frames`]); a war gate's door the same way in the gate's frame, only for the
@@ -1487,6 +1489,7 @@ impl SimWorld {
                     header: header(component::CAMPING, number),
                 });
                 self.send_travel(entity, &[demolish, accepted]);
+                self.fire_game_event(number, BIND_CAMP_EVENT, now_ms);
             }
             kind::OPEN_INN => self.send_travel(entity, &[accepted]),
             APPLY_ALL_RESOURCES_KIND => self.ask_camp_build(entity, number, request, now_ms),
@@ -3479,6 +3482,13 @@ mod tests {
             Some(ServerMessage::Travel(TravelServerMsg::DemolishCamp { .. }))
         ));
         assert_eq!(validated(&messages), [(kind::BIND_TO_CAMP, ACCEPTED)]);
+        assert!(
+            world
+                .stat_events
+                .iter()
+                .any(|event| event.game_mode == BIND_CAMP_EVENT),
+            "a bind moves a camp step as a built camp does"
+        );
         stand_at(&mut world, INN_AT, NOW);
         assert!(world.travel_interaction(
             entity,

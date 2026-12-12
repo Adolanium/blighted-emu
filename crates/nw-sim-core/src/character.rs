@@ -564,6 +564,19 @@ impl Intent {
         }
     }
 
+    /// This intent with the toggles that take a body held in `body` to `desired`, and no other
+    /// (each posture change is one toggle: [`Posture::crouch_toggled`],
+    /// [`Posture::prone_toggled`]).
+    #[must_use]
+    pub fn toward_posture(self, body: Posture, desired: Posture) -> Self {
+        let crouch_toggle = body != desired && body.crouch_toggled() == desired;
+        Self {
+            crouch_toggle,
+            prone_toggle: body != desired && !crouch_toggle,
+            ..self
+        }
+    }
+
     /// This intent with the left stick `stick` (`None` at rest): its move replaces the keys',
     /// and its axes stand in for the direction keys where the rules ask for a key (back,
     /// block, dodge): an axis with at least [`STICK_AXIS_SHARE`] of the tilt.
@@ -1810,9 +1823,9 @@ fn wall_ahead(
 /// when `free` (a floor within the plain step there) holds at the slide's end; else at `from`.
 /// With no face on the way the rise is a top beside the path that the floor search reads (the
 /// body passes a structure's corner): the body goes on to `to`, as before the slide, when its
-/// capsule fits there ([`capsule_fits`]); else it stays at `from`: a top over the probe with
-/// open space under it, such as a table, holds the body's upper part. The height stays
-/// `from`'s. Observed (live 2026-12-09 17:12 UTC, an iron supply cart's table, top 0.77 m over
+/// capsule fits there ([`capsule_fits`]) or it leaves a solid it is in at `from` and goes no
+/// deeper ([`leaves_solid`]); else it stays at `from`: a top over the probe with open space
+/// under it, such as a table, holds the body's upper part. The height stays `from`'s. Observed (live 2026-12-09 17:12 UTC, an iron supply cart's table, top 0.77 m over
 /// the feet; client trace records 6748 to 6772): the client stopped at the table, while ours
 /// walked 1.13 m on under its top, pulled the client 0.92 m into it and then stepped onto a
 /// part of it. Observed (live 2026-12-03 17:33:04 UTC, a loot crate 0.50 m high, sim player
@@ -1830,7 +1843,9 @@ fn slide_off_rise(
     let probe_z = from.z + (STEP_UP_M + rise) / 2.0;
     let Some(normal) = wall_ahead(ground, from, to, probe_z) else {
         let feet = Position { z: from.z, ..to };
-        return if capsule_fits(ground, feet, CapsuleShape::Default) {
+        return if capsule_fits(ground, feet, CapsuleShape::Default)
+            || leaves_solid(ground, from, to, CapsuleShape::Default)
+        {
             to
         } else {
             from
@@ -1904,8 +1919,9 @@ fn stop_at_side_in_air(
 }
 
 /// `to`, the end of a step from `from`, when the body has head room there ([`has_head_room`],
-/// the feet at the higher of the two heights); else `from`'s place at `to`'s height: the body
-/// stays out from under a solid lower than itself, as it stays out of a rise. Live 2026-12-10
+/// the feet at the higher of the two heights) or the step leaves a solid the body is in
+/// ([`leaves_solid`]); else `from`'s place at `to`'s height: the body stays out from under a
+/// solid lower than itself, as it stays out of a rise. Live 2026-12-10
 /// 02:52:38 UTC (sim records 5834 to 5852 at 9585.4 2559.4): the floors under the feet let a
 /// walking, then falling body go on under a rock's overhang 0.5 to 0.8 m over its feet, into
 /// the hill, where the client stood beside the rock.
@@ -1919,7 +1935,10 @@ fn keep_head_room(
         z: from.z.max(to.z),
         ..to
     };
-    if from.horizontal_distance(to) <= f32::EPSILON || has_head_room(ground, feet, shape) {
+    if from.horizontal_distance(to) <= f32::EPSILON
+        || has_head_room(ground, feet, shape)
+        || leaves_solid(ground, from, to, shape)
+    {
         to
     } else {
         Position {
@@ -1928,6 +1947,27 @@ fn keep_head_room(
             ..to
         }
     }
+}
+
+/// Whether a body at `from` with no head room there ([`has_head_room`]: it stands in a solid)
+/// steps to `to` no deeper into it: the floor over its feet there (the floor search from the
+/// feet, a solid's top) is no higher than at `from`. A body set down in a solid (an unstuck or
+/// a teleport) is not held in it, as the client's body leaves it (live 2026-12-11, an unstuck
+/// into rocks: the client's body moved out at 0.3 to 0.5 m/s; the client's push-out rule is
+/// Unknown), and one that is in a solid goes no further in. The same rule as a character's
+/// body ([`crate::AmongCharacters`]).
+fn leaves_solid(
+    ground: &(impl Ground + ?Sized),
+    from: Position,
+    to: Position,
+    shape: CapsuleShape,
+) -> bool {
+    let top_over_feet = |at: Position| {
+        ground
+            .floor_at(at.x, at.y, from.z)
+            .map_or(from.z, |floor| floor.max(from.z))
+    };
+    !has_head_room(ground, from, shape) && top_over_feet(to) <= top_over_feet(from)
 }
 
 /// Whether a body at `from` whose step to `to` meets a floor more than the plain step
@@ -4280,6 +4320,73 @@ mod tests {
         }
     }
 
+    /// Flat ground at 0 m, and north of [`Boulder::EDGE_Y`] a rock from the ground to
+    /// [`Boulder::LOW_TOP_M`], and north of [`Boulder::HIGH_Y`] to [`Boulder::HIGH_TOP_M`]: too
+    /// high to step onto, with no face that the walls see (a rounded rock's gentle top).
+    struct Boulder;
+
+    impl Boulder {
+        const EDGE_Y: f32 = 1.0;
+        const HIGH_Y: f32 = 3.0;
+        const LOW_TOP_M: f32 = 1.0;
+        const HIGH_TOP_M: f32 = 1.2;
+
+        fn top(y: f32) -> Option<f32> {
+            if y > Self::HIGH_Y {
+                Some(Self::HIGH_TOP_M)
+            } else if y > Self::EDGE_Y {
+                Some(Self::LOW_TOP_M)
+            } else {
+                None
+            }
+        }
+    }
+
+    impl Ground for Boulder {
+        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+            Some(0.0)
+        }
+
+        fn floor_at(&self, _: f32, y: f32, _: f32) -> Option<f32> {
+            Some(Self::top(y).unwrap_or(0.0))
+        }
+
+        fn first_solid(&self, from: Position, to: Position) -> Option<(Position, Option<u64>)> {
+            let low = from.z.min(to.z);
+            Self::top(from.y.min(to.y))
+                .filter(|top| low < *top)
+                .map(|_| (Position { z: low, ..to }, None))
+        }
+    }
+
+    /// Live 2026-12-11 (an unstuck into rocks): the client's body set down in a rock left it, so
+    /// the server's is not held there; live 2026-12-12 (a mountain climb): ours walked from the
+    /// edge of a rock 1.3 m deep into it, under its rising top. A body in a rock goes no deeper,
+    /// and a body outside does not walk in.
+    #[test]
+    fn a_body_in_a_rock_walks_out_but_not_deeper_and_one_outside_stays_out() {
+        const IN_ROCK_Y: f32 = 2.0;
+        let walk = |start_y: f32, forward: i8| {
+            let mut character = Character::new(Position {
+                y: start_y,
+                ..origin()
+            });
+            for _ in 0..30 {
+                character.step(input(forward, 0), &Boulder, SEA);
+            }
+            character.position()
+        };
+        let out = walk(IN_ROCK_Y, -1);
+        assert!(out.y < Boulder::EDGE_Y && out.z.abs() < CLOSE, "{out:?}");
+        let deeper = walk(IN_ROCK_Y, 1);
+        assert!(
+            deeper.y > IN_ROCK_Y && deeper.y <= Boulder::HIGH_Y,
+            "{deeper:?}"
+        );
+        let outside = walk(0.0, 1);
+        assert!(outside.y <= Boulder::EDGE_Y, "{outside:?}");
+    }
+
     #[test]
     fn the_keys_move_it_along_the_camera_yaw_at_the_action_list_speeds() {
         // A second of each key: the speed reaches its top within 0.28 s.
@@ -6026,6 +6133,24 @@ mod tests {
             character.step(keys, &Flat, SEA);
         }
         speed(character)
+    }
+
+    /// Each pair of postures takes the one toggle that changes the first to the second.
+    #[test]
+    fn the_toggles_toward_a_posture_take_the_body_there() {
+        const ALL: [Posture; 3] = [Posture::Stand, Posture::Crouch, Posture::Prone];
+        for body in ALL {
+            for desired in ALL {
+                let intent = Intent::default().toward_posture(body, desired);
+                let after = match (intent.crouch_toggle, intent.prone_toggle) {
+                    (false, false) => body,
+                    (true, false) => body.crouch_toggled(),
+                    (false, true) => body.prone_toggled(),
+                    (true, true) => panic!("two toggles from {body:?} to {desired:?}"),
+                };
+                assert_eq!(after, desired, "from {body:?}");
+            }
+        }
     }
 
     #[test]

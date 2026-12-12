@@ -564,6 +564,10 @@ pub struct ClientControls {
     pub stick: Option<[f32; 2]>,
     /// The activity.
     pub activity: ClientActivity,
+    /// Inputs written as one retail record held them, besides the keys, the stick and the
+    /// activity (numbers of the client's input list, for example 107 `rotate_yaw_mouse` while
+    /// the mouse turns the view).
+    pub recorded: Vec<u32>,
 }
 
 impl ClientControls {
@@ -596,6 +600,13 @@ impl ClientControls {
         self
     }
 
+    /// The same controls with the inputs `recorded` written besides the keys.
+    #[must_use]
+    pub fn with_recorded(mut self, recorded: &[u32]) -> Self {
+        self.recorded = recorded.to_vec();
+        self
+    }
+
     /// Whether `key` goes down in this record after `before`.
     pub fn presses(&self, key: ClientKey, before: &Self) -> bool {
         self.keys.contains(&key) && !before.keys.contains(&key)
@@ -604,11 +615,13 @@ impl ClientControls {
     /// The action slots the client writes for this record after the record `before`: the
     /// activity's inputs; each key down here its press set (down in `before` too: its hold
     /// set) and [`ATTACK_PRESS_VIRTUAL`] with an attack press without block; each key down in
-    /// `before` only its release set (of `before`'s device); the stick's bytes and inputs.
+    /// `before` only its release set (of `before`'s device); the stick's bytes and inputs; the
+    /// recorded inputs.
     pub fn slots_after(&self, before: &Self) -> InputSlots {
         let mut slots = InputSlots::no_action();
         let mut set = |inputs: &[u32]| inputs.iter().for_each(|&input| slots.set_input(input));
         set(&self.activity.inputs());
+        set(&self.recorded);
         for &key in &self.keys {
             let phase = if before.keys.contains(&key) {
                 KeyPhase::Hold
@@ -711,6 +724,23 @@ mod tests {
         assert!(
             !inputs_of(attack.steady_slots()).contains(&ATTACK_PRESS_VIRTUAL),
             "a held attack"
+        );
+    }
+
+    #[test]
+    fn recorded_inputs_are_written_besides_the_keys() {
+        /// The client's inputs 107 `rotate_yaw_mouse` and 171 `rotate_pitch_mouse`.
+        const TURNING: [u32; 2] = [107, 171];
+        let rest = ClientControls::new(InputDevice::Keys);
+        let turning = rest.clone().with_recorded(&TURNING);
+        assert_eq!(
+            inputs_of(turning.slots_after(&rest)),
+            sorted(AT_REST.into_iter().chain(TURNING))
+        );
+        assert_eq!(
+            inputs_of(rest.slots_after(&turning)),
+            AT_REST,
+            "no release set"
         );
     }
 

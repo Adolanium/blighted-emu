@@ -1,0 +1,4 @@
+name = "interact"
+action = "interact"
+status = "unknown"
+unknown = "a scan of the retail captures with the client-bot key reader found 934 interaction frames; in 1,131 frames of the activity changes retail did not write the stop inputs 475, 497, 506 and 569 that the activity sets give (Unknown: when the client writes them)"

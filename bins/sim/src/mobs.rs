@@ -5977,17 +5977,17 @@ mod retail_tests {
             &[(ID, asset(ASSET))],
         );
         mobs.set_bodies(Arc::new(MobBodies::new(
+            [],
             [(
-                asset(ASSET),
+                lowercase_crc32(ID),
                 MobBody {
                     radius_m: RADIUS_M,
                     offset_m: [0.0, AHEAD_M],
                 },
             )],
-            [],
         )));
         mobs.set_cells(every);
-        tick(&mut mobs, &[], 0);
+        mobs.tick(&[], 0, &Flat, 1);
         let mob = mob_entity(0);
         let scale = mobs.model_scale(mob);
         assert!((mobs.capsule(mob).radius_m - RADIUS_M * scale).abs() < 1e-5);

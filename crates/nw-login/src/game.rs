@@ -18,6 +18,7 @@ use axum::http::request::Parts;
 use axum::http::{Method, Uri};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use nw_common::time::unix_seconds;
 use nw_db::{Character, NewCharacter};
 use nw_protocol::game_api::{
     AUTH_STACK_STAGE, AUTH_STACK_TAG, CHARACTER_PATH, CHARACTERS_SEGMENT, ChannelDocument,
@@ -42,7 +43,6 @@ use crate::queue::{QueueAction, QueueSettings, QueueStore, QueueTime, queue_repl
 use crate::secrets::SigningKey;
 use crate::store::{CharacterStore, GameSessionStore, RateLimiter};
 use crate::time::http_date;
-use nw_common::time::unix_seconds;
 
 pub use nw_protocol::game_api::SESSION_PREFIX;
 
@@ -374,7 +374,12 @@ async fn world_models<G, C, R, Q: QueueStore>(
 
 /// The character summary the client shows (JSON note section 5.1.1). Its `currentLevel` is
 /// zero-based, as the client's own create request (`"currentLevel":0`) and the saved level are.
-pub(crate) fn character_summary(world_id: Uuid, character: &Character) -> CharacterSummary {
+/// The summary of `character` of world `world_id` at Unix time `now_unix` (seconds).
+pub(crate) fn character_summary(
+    world_id: Uuid,
+    character: &Character,
+    now_unix: i64,
+) -> CharacterSummary {
     CharacterSummary {
         published_data: look::published_data(
             &character.appearance,
@@ -387,6 +392,7 @@ pub(crate) fn character_summary(world_id: Uuid, character: &Character) -> Charac
         normalized_name: character.name.to_lowercase(),
         persona_id: character.account_id.to_string(),
         world_id: world_id.to_string(),
+        published_elapsed_seconds: now_unix.saturating_sub(character.last_played_unix).max(0),
     }
 }
 
@@ -410,10 +416,11 @@ where
 {
     let mut characters = Vec::new();
     let mut name_reservations = Vec::new();
+    let now_unix = unix_seconds();
     for world in &state.config.worlds {
         for character in state.characters.characters(world.id, account).await? {
             name_reservations.push(name_record(&character));
-            characters.push(character_summary(world.id, &character));
+            characters.push(character_summary(world.id, &character, now_unix));
         }
     }
     Ok(Json(LoginInfoReply {
@@ -478,7 +485,7 @@ where
     };
     let character = state.characters.create(world.id, &new).await?;
     Ok(Json(CreateCharacterReply {
-        character: character_summary(world.id, &character),
+        character: character_summary(world.id, &character, unix_seconds()),
     }))
 }
 
@@ -802,6 +809,8 @@ pub(crate) mod tests {
     const FEW_REQUESTS: u32 = 2;
     const FIRST_IN_LINE: i64 = 1;
     const NAME: &str = "Ada";
+    /// The longest a test call may take, seconds.
+    const MAX_TEST_SECONDS: i64 = 60;
     const SECOND_NAME: &str = "Bea";
     const THIRD_NAME: &str = "Cid";
     const STEAM_TICKET: &str = "ticket";
@@ -1113,7 +1122,16 @@ pub(crate) mod tests {
             assert_eq!(status, StatusCode::OK, "{method}");
             let reply: LoginInfoReply = serde_json::from_slice(&body).expect("login info");
             let list = reply.login_info_list;
-            assert_eq!(list.characters, vec![character_summary(world_id, &created)]);
+            let elapsed = list.characters[0].published_elapsed_seconds;
+            assert!(
+                (0..=MAX_TEST_SECONDS).contains(&elapsed),
+                "a new character was played just now: {elapsed}"
+            );
+            let now_unix = created.last_played_unix + elapsed;
+            assert_eq!(
+                list.characters,
+                vec![character_summary(world_id, &created, now_unix)]
+            );
             assert_eq!(list.characters[0].name, NAME);
             let slots: u32 = fixture
                 .state
@@ -1153,12 +1171,41 @@ pub(crate) mod tests {
             created_at_unix: 0,
             level: SAVED_LEVEL,
             published_look: None,
+            last_played_unix: 0,
         };
-        let summary = character_summary(Uuid::new_v4(), &character);
+        let summary = character_summary(Uuid::new_v4(), &character, 0);
         let published = summary.published_data.expect("published");
         let text = crate::look::tests::published_text(&published);
         let level = format!(r#""currentLevel":{SAVED_LEVEL}}}"#);
         assert!(text.ends_with(level.as_bytes()), "the saved level is shown");
+    }
+
+    #[test]
+    fn the_character_played_last_has_the_fewest_elapsed_seconds() {
+        const NOW: i64 = 10_000;
+        const PLAYED_LAST: i64 = 9_980;
+        const PLAYED_BEFORE: i64 = 4_000;
+        const SAVED_AHEAD: i64 = 10_005;
+        let character = |last_played_unix| Character {
+            id: Uuid::new_v4(),
+            account_id: Uuid::new_v4(),
+            name: NAME.to_owned(),
+            appearance: serde_json::json!({}),
+            created_at_unix: 0,
+            level: 0,
+            published_look: None,
+            last_played_unix,
+        };
+        let world = Uuid::new_v4();
+        let elapsed = |last_played| {
+            character_summary(world, &character(last_played), NOW).published_elapsed_seconds
+        };
+        assert_eq!(elapsed(PLAYED_LAST), NOW - PLAYED_LAST);
+        assert_eq!(elapsed(PLAYED_BEFORE), NOW - PLAYED_BEFORE);
+        assert_eq!(elapsed(SAVED_AHEAD), 0, "a save ahead of this clock is now");
+        let json = serde_json::to_value(character_summary(world, &character(PLAYED_LAST), NOW))
+            .expect("json");
+        assert_eq!(json["PublishedElapsedSeconds"], NOW - PLAYED_LAST);
     }
 
     #[tokio::test]
