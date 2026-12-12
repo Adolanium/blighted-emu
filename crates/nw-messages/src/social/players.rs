@@ -3,7 +3,8 @@
 //! [`crate::player_data`]) and the titles. Layouts from the retail sessions `Hive Social`
 //! (blocks, mutes, a report, 22 phase look-ups), `dungeon_dynasty_tank_` (searches, friend
 //! requests), `Hive 3v3 group`, `arvaysa_raid`, `invasion` and `msq14` (phase data, online
-//! states), and the login of every session (4142, 6444, 2507).
+//! states), and the login of every session (4142, 6444). The chatting state (2507) is
+//! [`crate::title_choice`].
 //!
 //! A search (1185) is answered like a look-up: a 4140 with the search's request id, or a 1926
 //! with reason [`FAILURE_NO_DATA`] when nothing matched (retail: five searches, three answers,
@@ -25,8 +26,6 @@ pub const PLAYER_PHASE_DATA_TYPE_INDEX: u64 = 6676;
 pub const STREAMER_MODE_SYNC_TYPE_INDEX: u64 = 4142;
 /// `SocialComponentServerFacet_RequestCrossplayPermissionsDataSync`.
 pub const CROSSPLAY_SYNC_TYPE_INDEX: u64 = 6444;
-/// `SocialComponentServerFacet_RequestSetChattingState`.
-pub const SET_CHATTING_STATE_TYPE_INDEX: u64 = 2507;
 /// `SocialComponentServerFacet_SetSocialBlock`.
 pub const SET_SOCIAL_BLOCK_TYPE_INDEX: u64 = 2799;
 /// `SocialComponentServerFacet_RequestClearSocialBlock`.
@@ -42,19 +41,24 @@ pub const PLAYER_DATA_RESPONSE_TYPE_INDEX: u64 =
 pub const REQUEST_FAILED_TYPE_INDEX: u64 = 1926;
 /// `SocialComponentClientFacet_OnPlayerOnlineStateChange`.
 pub const ONLINE_STATE_CHANGE_TYPE_INDEX: u64 = 4128;
+/// `SocialComponentClientFacet_OnFriendInviteRejected`: the facet header and the text of the
+/// player who rejected the invite (reader `FUN_14294ef60` -> `FUN_14087a570`, Observed;
+/// `socialmenu.luac` looks the player up by it and shows `friendInviteRejectedInviter`,
+/// Observed; that the text is the rejecter's character id is Inferred). No retail capture
+/// holds one.
+pub const FRIEND_INVITE_REJECTED_TYPE_INDEX: u64 = 4138;
 /// `SocialComponentClientFacet_PlayersPhaseIdResponse`.
 pub const PHASE_ID_RESPONSE_TYPE_INDEX: u64 = 6453;
 /// `SocialComponentClientFacet_PlayersPhaseDataResponse`.
 pub const PHASE_DATA_RESPONSE_TYPE_INDEX: u64 = 6675;
 
 /// The players calls of the client.
-pub(crate) const CALL_TYPES: [u64; 10] = [
+pub(crate) const CALL_TYPES: [u64; 9] = [
     SEARCH_PLAYERS_TYPE_INDEX,
     PLAYER_PHASE_ID_TYPE_INDEX,
     PLAYER_PHASE_DATA_TYPE_INDEX,
     STREAMER_MODE_SYNC_TYPE_INDEX,
     CROSSPLAY_SYNC_TYPE_INDEX,
-    SET_CHATTING_STATE_TYPE_INDEX,
     SET_SOCIAL_BLOCK_TYPE_INDEX,
     CLEAR_SOCIAL_BLOCK_TYPE_INDEX,
     REPORT_PLAYER_TYPE_INDEX,
@@ -154,11 +158,6 @@ pub enum PlayerCall {
         /// The ten permission bytes.
         permissions: [u8; CROSSPLAY_LEN],
     },
-    /// 2507: the player types in a chat channel (1 in every retail call).
-    ChattingState {
-        /// The state value.
-        state: u32,
-    },
     /// 2799: block a player.
     Block {
         /// The character id as UUID text.
@@ -226,9 +225,6 @@ impl PlayerCall {
             CROSSPLAY_SYNC_TYPE_INDEX => reader
                 .array()
                 .map(|permissions| Self::Crossplay { permissions }),
-            SET_CHATTING_STATE_TYPE_INDEX => {
-                reader.u32().map(|state| Self::ChattingState { state })
-            }
             SET_SOCIAL_BLOCK_TYPE_INDEX => {
                 read_text(reader).map(|character| Self::Block { character })
             }
@@ -265,7 +261,6 @@ impl PlayerCall {
             Self::PhaseData { .. } => PLAYER_PHASE_DATA_TYPE_INDEX,
             Self::StreamerMode { .. } => STREAMER_MODE_SYNC_TYPE_INDEX,
             Self::Crossplay { .. } => CROSSPLAY_SYNC_TYPE_INDEX,
-            Self::ChattingState { .. } => SET_CHATTING_STATE_TYPE_INDEX,
             Self::Block { .. } => SET_SOCIAL_BLOCK_TYPE_INDEX,
             Self::Unblock { .. } => CLEAR_SOCIAL_BLOCK_TYPE_INDEX,
             Self::Report { .. } => REPORT_PLAYER_TYPE_INDEX,
@@ -301,9 +296,6 @@ impl PlayerCall {
             }
             Self::Crossplay { permissions } => {
                 writer.bytes(permissions);
-            }
-            Self::ChattingState { state } => {
-                writer.u32(*state);
             }
             Self::Block { character } | Self::Unblock { character } => {
                 write_text(&mut writer, character)?;
@@ -392,6 +384,11 @@ pub enum PlayerPush {
         /// [`ONLINE_STATE_ONLINE`] or [`ONLINE_STATE_OFFLINE`].
         state: u8,
     },
+    /// 4138: the player the friend invite went to rejected it; the inviter gets it.
+    FriendInviteRejected {
+        /// The character id of the player who rejected it, as UUID text.
+        character: String,
+    },
     /// 6453: the phase a player is in (no request id; retail answered each 6454 with the
     /// character's id).
     PhaseId {
@@ -432,6 +429,7 @@ impl PlayerPush {
             Self::SearchResults(_) => PLAYER_DATA_RESPONSE_TYPE_INDEX,
             Self::RequestFailed(_) => REQUEST_FAILED_TYPE_INDEX,
             Self::OnlineState { .. } => ONLINE_STATE_CHANGE_TYPE_INDEX,
+            Self::FriendInviteRejected { .. } => FRIEND_INVITE_REJECTED_TYPE_INDEX,
             Self::PhaseId { .. } => PHASE_ID_RESPONSE_TYPE_INDEX,
             Self::PhaseData { .. } => PHASE_DATA_RESPONSE_TYPE_INDEX,
         }
@@ -448,6 +446,7 @@ impl PlayerPush {
                 write_text(writer, character)?;
                 writer.u8(*state);
             }
+            Self::FriendInviteRejected { character } => write_text(writer, character)?,
             Self::PhaseId {
                 character,
                 phase,
@@ -497,6 +496,9 @@ impl PlayerPush {
                     state: reader.u8()?,
                 })
             })(),
+            FRIEND_INVITE_REJECTED_TYPE_INDEX => {
+                read_text(reader).map(|character| Self::FriendInviteRejected { character })
+            }
             PHASE_ID_RESPONSE_TYPE_INDEX => (|| -> Result<Self, MessageError> {
                 Ok(Self::PhaseId {
                     character: CharacterRef::read(reader)?,
@@ -579,10 +581,6 @@ mod tests {
             PlayerCall::Crossplay {
                 permissions: [1, 1, 0, 0, 0, 0, 0, 0, 0, 0]
             }
-        );
-        assert_eq!(
-            call(SET_CHATTING_STATE_TYPE_INDEX, "00000001"),
-            PlayerCall::ChattingState { state: 1 }
         );
         assert_eq!(
             call(
@@ -676,14 +674,30 @@ mod tests {
             ),
         ];
         for (push, expected) in cases {
-            let push = SocialPush::Player(push);
-            let args = push.encode_args().expect("encode");
-            assert_eq!(args, hex(&expected));
-            assert_eq!(
-                SocialPush::decode_args(push.type_index(), &args),
-                Some(Ok(push))
-            );
+            check_push(push, &expected);
         }
+    }
+
+    /// Encodes `push` to the arguments `expected` (hex) and reads them back.
+    fn check_push(push: PlayerPush, expected: &str) {
+        let push = SocialPush::Player(push);
+        let args = push.encode_args().expect("encode");
+        assert_eq!(args, hex(expected));
+        assert_eq!(
+            SocialPush::decode_args(push.type_index(), &args),
+            Some(Ok(push))
+        );
+    }
+
+    /// No retail capture holds a 4138: the bytes follow its reader (`FUN_14087a570`: a
+    /// packed length, then the text), the same text form as the retail 4128.
+    #[test]
+    fn a_friend_invite_rejection_carries_the_rejecters_id() {
+        let push = PlayerPush::FriendInviteRejected {
+            character: CHARACTER.to_owned(),
+        };
+        assert_eq!(push.type_index(), FRIEND_INVITE_REJECTED_TYPE_INDEX);
+        check_push(push, &format!("24{}", hex_of(CHARACTER)));
     }
 
     /// The retail 1926 of `dungeon_dynasty_tank_` (a search that found nobody), whole body.
@@ -745,7 +759,6 @@ mod tests {
             PlayerCall::Crossplay {
                 permissions: [1, 1, 2, 3, 4, 5, 6, 7, 8, 9],
             },
-            PlayerCall::ChattingState { state: 3 },
             PlayerCall::Block {
                 character: CHARACTER.to_owned(),
             },

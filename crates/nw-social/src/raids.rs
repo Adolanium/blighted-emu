@@ -552,9 +552,15 @@ impl SocialWorld {
         std::mem::take(&mut self.out)
     }
 
-    /// The group entity of `group` of `raid`: its members in join order, the group's lead
-    /// (module doc), a players' raid's leader and assistants marked.
-    fn raid_group_entity(&self, raid: &Raid, group: u8) -> Option<(Uuid, GroupDataState)> {
+    /// The group entity of `group` of `raid` as `viewer` gets it: its members in join order, the
+    /// group's lead (module doc), a players' raid's leader and assistants marked, the members'
+    /// pings ([`SocialWorld::pings_seen_by`]).
+    fn raid_group_entity(
+        &self,
+        raid: &Raid,
+        group: u8,
+        viewer: Uuid,
+    ) -> Option<(Uuid, GroupDataState)> {
         let id = *raid.spec.groups.get(usize::from(group))?;
         let members: Vec<GroupMemberView> = raid
             .members_of(group)
@@ -570,14 +576,16 @@ impl SocialWorld {
             .collect();
         Some((
             id,
-            GroupDataState::whole(*id.as_bytes(), &members).in_raid_group(group),
+            GroupDataState::whole(*id.as_bytes(), &members)
+                .with_pings(&self.pings_seen_by(viewer, &members))
+                .in_raid_group(group),
         ))
     }
 
     /// The group entity of the raid group of `character`; `None` outside a raid.
     pub(crate) fn own_raid_group_entity(&self, character: Uuid) -> Option<(Uuid, GroupDataState)> {
         let (raid, group) = self.raid_seat(character)?;
-        self.raid_group_entity(raid, group)
+        self.raid_group_entity(raid, group, character)
     }
 
     /// The raid entity of `character` with the raid's other groups; `None` outside a raid.
@@ -586,7 +594,7 @@ impl SocialWorld {
         let groups = (0..raid.spec.groups.len())
             .filter_map(|index| u8::try_from(index).ok())
             .filter(|index| *index != own)
-            .filter_map(|index| self.raid_group_entity(raid, index))
+            .filter_map(|index| self.raid_group_entity(raid, index, character))
             .collect();
         let members = u8::try_from(raid.seats.len()).unwrap_or(u8::MAX);
         Some(RaidView {

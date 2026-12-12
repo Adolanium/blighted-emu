@@ -119,31 +119,37 @@ impl<'a> AbilityRows<'a> {
         self.mana.get(&cost.to_lowercase()).map(|(_, cost)| *cost)
     }
 
-    /// The spell row `id`, with its projectile from `sources` and its secondary spell (when
-    /// `with_secondary`); a ranged spell without its ranged attack or flight, and a secondary
-    /// spell without a row, go into `skipped`.
+    /// The spell row `id`, with its projectile from `sources`, its slice's lasting and its
+    /// secondary and tertiary spells (when `with_inner`); a ranged spell without its ranged
+    /// attack or flight, and an inner spell without a row, go into `skipped`.
     fn spell(
         &self,
         id: &str,
         sources: &AnimationSources,
         skipped: &mut Vec<(String, String)>,
-        with_secondary: bool,
+        with_inner: bool,
     ) -> Option<SpellRow> {
         let row = self.spells.get(&id.to_lowercase())?;
-        let secondary = row
-            .secondary_spell_id
+        let mut inner = |kind: &str, inner_id: Option<&str>| {
+            let inner_id = inner_id.filter(|own| with_inner && !own.is_empty())?;
+            let spell = self.spell(inner_id, sources, skipped, false);
+            if spell.is_none() {
+                skipped.push((
+                    row.spell_id.clone(),
+                    format!("{kind} spell {inner_id}: no row"),
+                ));
+            }
+            spell
+        };
+        let inner_spells = [
+            inner("secondary", row.secondary_spell_id.as_deref()),
+            inner("tertiary", row.tertiary_spell_id.as_deref()),
+        ];
+        let slice_lasting_ms = row
+            .spell_prefab_path
             .as_deref()
-            .filter(|secondary| with_secondary && !secondary.is_empty())
-            .and_then(|secondary| {
-                let spell = self.spell(secondary, sources, skipped, false);
-                if spell.is_none() {
-                    skipped.push((
-                        row.spell_id.clone(),
-                        format!("secondary spell {secondary}: no row"),
-                    ));
-                }
-                spell
-            });
+            .and_then(|prefab| sources.slice_lastings.get(&prefab.to_lowercase()))
+            .copied();
         let projectile = match (&row.ranged_attack_profile, &row.ranged_attack_name) {
             (Some(profile), Some(name)) => {
                 let projectile = spell_projectile(sources, profile, name, row);
@@ -161,7 +167,8 @@ impl<'a> AbilityRows<'a> {
             row,
             row.mana_cost.as_deref().and_then(|cost| self.mana_of(cost)),
             projectile,
-            secondary,
+            inner_spells,
+            slice_lasting_ms,
         ))
     }
 }
@@ -1017,6 +1024,7 @@ mod tests {
                 ),
             ]),
             flights: HashMap::from([(PREFAB.to_lowercase(), FLIGHT)]),
+            slice_lastings: HashMap::new(),
             input_files: HashMap::new(),
             bodies: crate::melee_shapes::test_support::bodies(),
             player_settings: Vec::new(),
@@ -1537,6 +1545,57 @@ mod tests {
         assert_eq!(skipped.len(), 1, "{skipped:?}");
     }
 
+    /// An area spell that does not fly keeps its slice's lasting, and its tertiary spell comes
+    /// with its secondary (Oblivion's `VoidGauntlet_NullChamber_AoE`).
+    #[test]
+    fn an_area_spell_keeps_its_slice_lasting_and_its_tertiary_spell() {
+        const AREA: &str = "Spell_Area";
+        const ENEMIES: &str = "Spell_Area_Enemies";
+        const FRIENDS: &str = "Spell_Area_Friends";
+        const PREFAB: &str = "Items/Weapons/Spell_Area";
+        const LASTING_MS: u64 = 6_000;
+        let area: SpellData = serde_json::from_value(serde_json::json!({
+            "spell_id": AREA,
+            "duration": -1,
+            "spell_prefab_path": PREFAB,
+            "secondary_spell_id": ENEMIES,
+            "tertiary_spell_id": FRIENDS,
+        }))
+        .expect("row");
+        let row = |id: &str| -> SpellData {
+            serde_json::from_value(serde_json::json!({ "spell_id": id, "duration": -1 }))
+                .expect("row")
+        };
+        let (enemies, friends) = (row(ENEMIES), row(FRIENDS));
+        let data = AbilityRows {
+            cooldowns: HashMap::new(),
+            mana: HashMap::new(),
+            spells: HashMap::from([
+                (AREA.to_lowercase(), &area),
+                (ENEMIES.to_lowercase(), &enemies),
+                (FRIENDS.to_lowercase(), &friends),
+            ]),
+        };
+        let mut sources = sources();
+        sources
+            .slice_lastings
+            .insert(PREFAB.to_lowercase(), LASTING_MS);
+        let mut skipped = Vec::new();
+        let spell = data
+            .spell(AREA, &sources, &mut skipped, true)
+            .expect("spell");
+        assert_eq!(spell.lasting_ms(), Some(LASTING_MS));
+        assert_eq!(
+            spell.secondary.as_ref().map(|own| own.id.as_str()),
+            Some(ENEMIES)
+        );
+        assert_eq!(
+            spell.tertiary.as_ref().map(|own| own.id.as_str()),
+            Some(FRIENDS)
+        );
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
     #[test]
     fn a_stance_whose_tags_name_the_class_wins_over_a_tool_of_that_class() {
         let classes = |list: &[&str]| -> BTreeSet<String> {
@@ -1743,6 +1802,41 @@ mod tests {
             .map(|fragment| fragment.name.as_str())
             .collect();
         assert_eq!(names, BTreeSet::from([AIM, AIM_LONG]));
+    }
+
+    /// Oblivion's area (`VoidGauntlet_NullChamber_AoE`, `Duration` -1, no projectile) lasts as
+    /// long as its slice keeps its detection volume on: 6 s (client data, build 25810808:
+    /// `voidgauntlet_spell_aoe_nullchamber.dynamicslice` turns `DetectionVolume` off at 6.0 s and
+    /// triggers `Destroy` at 7.0 s). Its damage over time and its empower open in that area for
+    /// that time.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn oblivion_lasts_as_long_as_its_slice_keeps_its_area() {
+        const OBLIVION: &str = "VoidGauntlet_NullChamber_AoE";
+        const DOT: &str = "VoidGauntlet_NullChamber_DoT";
+        const EMPOWER: &str = "VoidGauntlet_NullChamber_Empower";
+        const LASTING_MS: u64 = 6_000;
+        const RADIUS_M: f32 = 5.0;
+        let source = crate::source::GameSource::open(&nw_formats::local_data::game_dir())
+            .expect("the install");
+        let tables = nw_content::ContentBundle::load(&nw_content::layout::repo_layout())
+            .expect("the bundle")
+            .tables;
+        let sources = crate::player_attacks::read_sources(&source, &BundleRows::of(&tables))
+            .expect("the sources");
+        let mut skipped = Vec::new();
+        let oblivion = AbilityRows::of(&tables)
+            .spell(OBLIVION, &sources, &mut skipped, true)
+            .expect("the spell");
+        assert_eq!(oblivion.lasting_ms(), Some(LASTING_MS));
+        let inner: Vec<SpellRow> = oblivion.inner_spells().collect();
+        let ids: Vec<&str> = inner.iter().map(|spell| spell.id.as_str()).collect();
+        assert_eq!(ids, [DOT, EMPOWER]);
+        for spell in &inner {
+            assert_eq!(spell.lasting_ms(), Some(LASTING_MS), "{}", spell.id);
+            assert_eq!(spell.radius_m, Some(RADIUS_M), "{}", spell.id);
+        }
+        assert!(skipped.is_empty(), "{skipped:?}");
     }
 
     /// The cage of the install (as `content-tool player-cage` builds it): the attack list

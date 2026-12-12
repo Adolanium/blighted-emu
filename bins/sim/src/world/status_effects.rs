@@ -404,6 +404,14 @@ impl StatusEffects {
         std::mem::take(&mut self.applied)
     }
 
+    /// The abilities its held effects equip (`EquipAbility`), one per held effect.
+    pub(super) fn equip_abilities<'a>(&self, rules: &'a StatusEffectRules) -> Vec<&'a str> {
+        self.held
+            .iter()
+            .filter_map(|held| rules.get(held.crc)?.equip_ability.as_deref())
+            .collect()
+    }
+
     /// When the held effect `crc` ends (server ms); `None` when it is not held or has no end.
     pub(super) fn ends_ms(&self, crc: u32) -> Option<u64> {
         self.held
@@ -575,6 +583,23 @@ impl StatusEffects {
         id: &str,
         source: u64,
         hit_amount: f64,
+        now_ms: u64,
+    ) -> bool {
+        let application = Application {
+            hit_amount,
+            ..Application::plain(source)
+        };
+        self.add_named(rules, id, application, now_ms)
+    }
+
+    /// Adds the effect named `id` of `source` that a hit of `hit_amount` set off at server time
+    /// `now_ms` ([`Self::add`]): an effect with `HealthModifierDamageBased` changes the health by
+    /// its share of that hit. `false` for an id the data does not have.
+    pub(super) fn add_by_hit(
+        &mut self,
+        rules: &StatusEffectRules,
+        id: &str,
+        (source, hit_amount): (u64, f64),
         now_ms: u64,
     ) -> bool {
         let application = Application {
@@ -1385,12 +1410,12 @@ impl SimWorld {
         }
     }
 
-    /// Mob `mob` hit player `entity` for `amount` with the attack row `row`: the player took a
-    /// hit, and holds the effects the row puts on its target.
-    pub(super) fn mob_hit_effects(
+    /// `attacker` (a mob or a PvP foe) hit player `entity` for `amount` with the attack row
+    /// `row`: the player holds the effects and the affliction the row puts on its target.
+    pub(super) fn player_hit_effects_taken(
         &mut self,
         entity: Entity,
-        mob: u64,
+        attacker: u64,
         row: Option<RowKey>,
         amount: u32,
     ) {
@@ -1401,7 +1426,7 @@ impl SimWorld {
         };
         let application = Application {
             hit_amount: f64::from(amount),
-            ..Application::plain(mob)
+            ..Application::plain(attacker)
         };
         for crc in row.map_or(&[][..], |row| rules.on_hit(row)) {
             player.status_effects.add(rules, *crc, application, now_ms);
@@ -1620,9 +1645,13 @@ impl SimWorld {
     /// food heal at 1015.028 s); damage as an over-time 3601 (retail flags `08 00`), or as a hit
     /// when it kills, which runs the death.
     fn player_vitals_tick(&mut self, entity: Entity, number: u64, tick: VitalsTick, now_ms: u64) {
-        let source_at = self.mobs.get(tick.source).map_or([0.0; 3], |mob| {
-            [mob.position.x, mob.position.y, mob.position.z]
-        });
+        // The number shows at its source: a mob, or the player whose effect it is.
+        let source_at = self
+            .mobs
+            .get(tick.source)
+            .map(|mob| mob.position)
+            .or_else(|| self.target_at(tick.source))
+            .map_or([0.0; 3], |at| [at.x, at.y, at.z]);
         let Some(connection) = self.world.get_mut::<Player>(entity).map(|mut player| {
             // Stamina values of a few dozen.
             player.stamina.gain(tick.stamina as f32);
@@ -1688,6 +1717,8 @@ impl SimWorld {
             let alive = mobs.get(*mob).is_some_and(|mob| !mob.health.is_dead());
             alive && !effects.held.is_empty()
         });
+        let holders = &self.mob_effects;
+        self.mob_passives.retain(|mob, _| holders.contains_key(mob));
         let mut due: Vec<(u64, VitalsTick)> = Vec::new();
         for (mob, effects) in &mut self.mob_effects {
             // Mobs run no passives of the player tables (the AI tables are not built).
@@ -1915,6 +1946,38 @@ mod tests {
         world.world.entity_mut(entity).remove::<GodMode>();
         world.player_vitals_tick(entity, PLAYER, burn, NOW);
         assert!(health(&world) < full, "without it the effect hurts");
+    }
+
+    /// The number of a damage tick shows at its source; a player's effect on another player
+    /// names the place of that player, not 0, 0, 0.
+    #[test]
+    fn a_players_damage_tick_names_the_place_of_its_source_player() {
+        use crate::world::tests::{NOW, join, messages_to, world_with_spawns};
+        const TARGET: u64 = 41;
+        const SOURCE: u64 = 42;
+        const SOURCE_X: f32 = 5.0;
+        const BURN: f64 = -50.0;
+        let mut world = world_with_spawns(Vec::new());
+        join(&mut world, TARGET, 0.0);
+        join(&mut world, SOURCE, SOURCE_X);
+        let entity = world.player_by_number(TARGET).expect("player");
+        let source_at = world.target_at(SOURCE).expect("source place");
+        world.take_messages();
+        let burn = VitalsTick {
+            source: SOURCE,
+            health: BURN,
+            stamina: 0.0,
+            damage_type: None,
+        };
+        world.player_vitals_tick(entity, TARGET, burn, NOW);
+        let sent = messages_to(&world.take_messages(), TARGET);
+        let Some(ServerMessage::OnDamage(message)) = sent.first() else {
+            panic!("a damage number: {sent:?}");
+        };
+        assert_eq!(
+            message.triple,
+            [source_at.x, source_at.y, source_at.z].map(f32::to_bits)
+        );
     }
 
     #[test]

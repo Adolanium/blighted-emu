@@ -619,6 +619,9 @@ pub struct RunnerMotion {
     pub newest_frame_s: f32,
     /// The player's settings mask (message 2515).
     pub settings: u32,
+    /// The client climbs and vaults on its own (message 4272, sent once per spawn).
+    #[serde(default)]
+    pub auto_traverse: bool,
 }
 
 /// A player's mount stamina and dash at a handoff, with the mount settings its client sent.
@@ -771,6 +774,10 @@ pub struct PlayerProgression {
     /// its rested experience; 0 on a handoff, which counts no time away.
     #[serde(default)]
     pub away_ns: u64,
+    /// The main-hand option slot it had selected at the save; `None` for none saved (world
+    /// migration 0055).
+    #[serde(default)]
+    pub held_weapon_option: Option<u32>,
 }
 
 /// A player's season pass state (world migration 0041), as a join, a handoff and a save carry
@@ -1214,9 +1221,11 @@ pub const MAX_GHOST_BYTES: usize = 211
     + OPTION_F32_BYTES
     + OPTION_U64_PAIR_BYTES
     + GHOST_PROFILE_BYTES;
-/// Most `postcard` bytes of a player ghost's public profile: the title (a `u32`), the pronoun
-/// and the faction (a `u8` each, one byte) and the three [`GhostPvpFlags`] (one byte each).
-const GHOST_PROFILE_BYTES: usize = U32_BYTES + U8_BYTES + U8_BYTES + GHOST_PVP_FLAGS * BOOL_BYTES;
+/// Most `postcard` bytes of a player ghost's public profile: the title and the chatting state (a
+/// `u32` each), the pronoun and the faction (a `u8` each, one byte) and the three
+/// [`GhostPvpFlags`] (one byte each).
+const GHOST_PROFILE_BYTES: usize =
+    U32_BYTES + U32_BYTES + U8_BYTES + U8_BYTES + GHOST_PVP_FLAGS * BOOL_BYTES;
 /// `postcard` bytes of a `u8`.
 const U8_BYTES: usize = 1;
 /// `postcard` bytes of a `bool`.
@@ -1367,6 +1376,9 @@ pub struct PlayerGhost {
     /// Its pronoun type, which its card shows.
     #[serde(default)]
     pub pronoun: u8,
+    /// Its chatting state (2507; 0 when it does not type), which its card shows.
+    #[serde(default)]
+    pub chatting: u32,
     /// Its faction, which its card shows.
     #[serde(default)]
     pub faction: u8,
@@ -1955,6 +1967,7 @@ mod tests {
             },
             rested_experience: u32::MAX,
             away_ns: u64::MAX,
+            held_weapon_option: Some(u32::MAX),
         }
     }
 
@@ -2218,6 +2231,7 @@ mod tests {
                     body_start_s: 0.033,
                     newest_frame_s: 0.034,
                     settings: 2,
+                    auto_traverse: true,
                 },
                 mount: MountMotion {
                     stamina: 80.0,
@@ -2411,6 +2425,7 @@ mod tests {
                 looking_through_loadout: true,
                 title: u32::MAX,
                 pronoun: 2,
+                chatting: u32::MAX,
                 faction: 3,
                 pvp_flags: GhostPvpFlags {
                     pvp: true,

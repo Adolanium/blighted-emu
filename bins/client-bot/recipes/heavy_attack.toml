@@ -1,0 +1,4 @@
+name = "heavy_attack"
+action = "heavy_attack"
+status = "unknown"
+unknown = "a scan of the retail captures with the client-bot key reader reads a held Attack; the hold length at which the client starts a heavy attack is Unknown (no client function traced)"

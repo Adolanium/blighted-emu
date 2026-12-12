@@ -118,6 +118,13 @@ pub struct TargetSlice {
     /// `CATACOMBS5` and `CATACOMBS6`, no card of the minion's asset `631c64ab...`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spawned_slices: Vec<String>,
+    /// The gatherable its gatherable controller names (`m_gatherableEntryId`): a start
+    /// object's gather. Observed: `io_worldevent_syndicate01_wolflure` names
+    /// `98_Syndicate_01_WolfLure`, the gatherable the retail client gathered
+    /// (`factionintro_syndicate_01` 101.407 s), which its slice name does not give. `None`
+    /// without one, or in an older table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gatherable: Option<String>,
     /// The `Family` of its mob's vitals row (`VitalsBaseData`); empty when it has no mob or the
     /// row names none. An encounter keeps one family ([`Encounter`] runs in the sim).
     /// Observed: each catacomb room's mobs were of one family, though the rooms' aliases
@@ -505,6 +512,11 @@ pub struct Encounter {
     /// Its rewards by difficulty (a corrupted breach's root).
     #[serde(default)]
     pub rewards: Option<DifficultyRewards>,
+    /// The type of its world map point, as its root names it (Observed: the corrupted breach
+    /// roots, 8001 minor monolith to 8009 the small major portals); `None` for an encounter
+    /// without one, or in an older table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map_type: Option<u16>,
     /// The component number of its root's objectives component (class 3857 on the wire,
     /// `{A42A47DB-4F14-41C6-81D1-19A95BA99F84}` in the slice); `None` for a root without one.
     /// Observed: the replica index of that component is the retail member's component number
@@ -766,6 +778,18 @@ impl DungeonScripts {
             .map(|task| task.task.as_str())
     }
 
+    /// The gatherable that spawned slice `path` names ([`TargetSlice::gatherable`]), in any
+    /// game mode's script.
+    pub fn slice_gatherable(&self, path: &str) -> Option<&str> {
+        self.game_modes
+            .values()
+            .flat_map(|script| &script.encounters)
+            .flat_map(|encounter| &encounter.targets)
+            .flat_map(|target| &target.slices)
+            .filter(|slice| slice.path == path)
+            .find_map(|slice| slice.gatherable.as_deref())
+    }
+
     /// Whether a game mode on level `folder` has a script.
     pub fn has_level(&self, folder: &str) -> bool {
         self.game_modes
@@ -781,6 +805,8 @@ mod tests {
     const BUILD: &str = "25810808";
     const LEVEL: &str = "nw_dungeon_windsward_00";
     const MODE: &str = "DungeonAmrine";
+    const BOSS_GATHERABLE: &str = "Boss_Start";
+    const BOSS_MAP_TYPE: u16 = 8005;
 
     fn scripts() -> DungeonScripts {
         let encounter = Encounter {
@@ -829,6 +855,7 @@ mod tests {
                     refill: None,
                     alias_mobs: Vec::new(),
                     spawned_slices: vec!["slices/characters/undead_brute.dynamicslice".to_owned()],
+                    gatherable: Some(BOSS_GATHERABLE.to_owned()),
                     family: "Lost".to_owned(),
                     timed_mobs: vec![TimedMob {
                         delay_s: 2.0,
@@ -887,6 +914,7 @@ mod tests {
                     }],
                 }],
             }],
+            map_type: Some(BOSS_MAP_TYPE),
             ..Encounter::default()
         };
         DungeonScripts {
@@ -951,6 +979,14 @@ mod tests {
         );
         assert!(read.game_mode("QuestCaerDun").is_none());
         assert!(read.has_level(LEVEL) && !read.has_level("newworld_vitaeeterna"));
+        assert_eq!(read.slice_gatherable("boss"), Some(BOSS_GATHERABLE));
+        assert_eq!(read.slice_gatherable("no_such_slice"), None);
+        assert_eq!(
+            read.game_mode(MODE)
+                .and_then(|script| script.encounters.first())
+                .and_then(|encounter| encounter.map_type),
+            Some(BOSS_MAP_TYPE)
+        );
     }
 
     fn objective(kind: ObjectiveSpec, time_limit_s: u32) -> StageObjective {
