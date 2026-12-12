@@ -1531,6 +1531,10 @@
             {
               "check": "Open: the sheathe key puts the weapon away on both sides in the same record, but the owner saw the weapon stay in the hand on screen (2026-12-11). A client trace of the own paperdoll maps is ready for the next live test.",
               "proof": "none"
+            },
+            {
+              "check": "The auto traversal option (2026-12-12, tests with keyboard and controller): with the option on, a walk into a fence or a step vaults or steps up with no jump key, as the retail client does. Before, the server ignored the option and each auto vault pulled the player back.",
+              "proof": "tests"
             }
           ]
         },
@@ -3956,6 +3960,10 @@
             {
               "check": "A worn bag and its weight perks raise the carry limit as retail (2026-12-11, tests): the bag adds its weight for its gear score, each weight perk adds 500 scaled by gear score, as the retail bag counts of 106 ledgers (11,862 for three bags and their perks).",
               "proof": "tests"
+            },
+            {
+              "check": "A log in within a minute of the log out comes back on the weapon option of the log out, sheathed; a later one on the first option (2026-12-12). Before, every log in came back on the first option.",
+              "proof": "tests"
             }
           ]
         },
@@ -4667,6 +4675,10 @@
             {
               "check": "A horse jump on a slope moves as the client's: the client blends the jump by the slope, the server always takes the level-ground jump.",
               "proof": "none"
+            },
+            {
+              "check": "A mounted dash drains no stamina in the air (2026-12-12): it drains again on landing, as retail. Before, a jump or a fall during a dash drained it.",
+              "proof": "tests"
             }
           ]
         },
@@ -6300,6 +6312,9 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "**Auto traversal option (2026-12-12):** the server now follows the client's auto vault and step-up option. Tests.",
+    "**Weapon option on a quick relog (2026-12-12):** a log in within a minute keeps the weapon option of the log out, sheathed, as retail. Tests.",
+    "**Mount dash in the air (2026-12-12):** a jump or a fall during a mounted dash no longer drains stamina. Tests.",
     "**Chat typing marker (2026-12-12):** a player that types in chat now shows it to itself and to the players near it, and the marker ends 5 s after the last key, as retail does. Tests.",
     "**Character select starts on the last played character (2026-12-12):** the login list now gives each character the seconds since it was last in the world, so the screen picks the one played last. Tests.",
     "**Combat fixes (2026-12-12):** spell shots open their second spell where they stop (on the ground too); Oblivion's area lasts its 6 s and its damage over time and empower open in it; a hit on an Essence Rupture mob heals its attacker; sword combo steps are no longer refused as too fast; no block while exhausted; PvP hits put their row's status effects on the foe; damage-over-time numbers show at the player who caused them; mana waits 2 s before it refills from empty. Tests.",
@@ -6632,5 +6647,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-12",
-  "lastCommit": "5870ec28"
+  "lastCommit": "b8799a4e"
 }
