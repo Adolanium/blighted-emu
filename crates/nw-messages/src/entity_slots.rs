@@ -205,6 +205,7 @@ fn position_of(member: &BundleMember) -> Option<WorldPosition> {
         | MemberState::Abilities(_)
         | MemberState::ObjectiveInteractor(_)
         | MemberState::GameEvents(_)
+        | MemberState::StatMultiplierTable(_)
         | MemberState::TemporaryAffiliation(_)
         | MemberState::Mount(_)
         | MemberState::P2PTrade(_)
