@@ -3249,6 +3249,10 @@
               "proof": "tests"
             },
             {
+              "check": "A mob whose spawn place or path point is inside a rock, on a navigation mark or in deep water starts at the nearest place near it where a mob may stand, with or without the walk map (2026-12-12, tests). Before, only the places the walk map closed were moved, so with the map off, or where the map was open, a mob spawned in a rock stood in it until it walked.",
+              "proof": "tests"
+            },
+            {
               "check": "A patrol visits the points of its spawner's own list in the order of its path policy: a loop, back and forth, or a random point other than the one it is at, as retail wolves (loop), rats (back and forth) and lynxes (random) do (2026-12-07, tests). Before, every patrol looped, in the order of its point names.",
               "proof": "tests"
             },
