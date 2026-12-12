@@ -463,7 +463,7 @@ impl SimWorld {
             };
         };
         match gear.unequip(slot_id, ANY_BAG_SLOT) {
-            Ok(()) | Err(EquipRefusal::NotWorn) => AdminReply::Done,
+            Ok(_) | Err(EquipRefusal::NotWorn) => AdminReply::Done,
             Err(refusal) => AdminReply::Failed {
                 reason: format!("slot {slot_id} not taken off: {refusal:?}"),
             },

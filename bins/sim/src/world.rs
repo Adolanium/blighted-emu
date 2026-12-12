@@ -5332,11 +5332,23 @@ impl SimWorld {
                 instance,
                 ..
             } => player.gear.as_mut().and_then(|gear| {
+                let replaced = gear.worn_item(equip_slot).map(str::to_owned);
                 gear::slot_unlocked(equip_slot, shown_level)
                     .and_then(|()| {
                         gear.equip(bag_slot, equip_slot, quantity, instance, |item_id| {
                             self.content.is_item_disabled(item_id)
                         })
+                    })
+                    .inspect(|item_id| {
+                        // The item put on, the one taken off, and what its bag slot holds now.
+                        tracing::debug!(
+                            item_id,
+                            bag_slot,
+                            equip_slot,
+                            ?replaced,
+                            bag_slot_now = ?gear.bag_item(bag_slot).map(|(now, _)| now),
+                            "equip done"
+                        );
                     })
                     .inspect_err(|refusal| {
                         tracing::debug!(?refusal, bag_slot, equip_slot, "equip refused");
@@ -5364,10 +5376,16 @@ impl SimWorld {
                 None
             }
             ClientFacetMsg::UnequipItem { slot, bag_slot, .. } => {
-                if let Some(gear) = player.gear.as_mut()
-                    && let Err(refusal) = gear.unequip(slot, bag_slot)
-                {
-                    tracing::debug!(?refusal, slot, bag_slot, "unequip refused");
+                if let Some(gear) = player.gear.as_mut() {
+                    let item_id = gear.worn_item(slot).map(str::to_owned);
+                    match gear.unequip(slot, bag_slot) {
+                        Ok(into) => {
+                            tracing::debug!(?item_id, slot, bag_slot, into, "unequip done");
+                        }
+                        Err(refusal) => {
+                            tracing::debug!(?refusal, slot, bag_slot, "unequip refused");
+                        }
+                    }
                 }
                 None
             }
