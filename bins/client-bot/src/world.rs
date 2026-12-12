@@ -2,15 +2,17 @@
 //! What one light bot reads from the server's messages, as the client reads them (plan hard rule
 //! 3): its own entity (`ClientAddEntryMsg`), its own states (place, state number, throttle flag:
 //! `nw_rep_client::own_state`), its own life (its vitals), the level and phasing messages it
-//! answers, the entities in view with their last place, and the answers to its interactions.
+//! answers, the entities in view with their last place, the answers to its interactions, and
+//! the invites to it (its own groups and generic invite states).
 //! Everything is read with `nw-messages`; nothing is computed by a server rule.
 
 use std::collections::BTreeMap;
 
 use nw_messages::entity_ids::IdHolder;
+use nw_messages::social::states::GroupsState;
 use nw_messages::{
     EntitySlots, InputPosition, LOCAL_PLAYER_INTEREST, MemberState, MessageError, PLAYER_VITALS_ID,
-    ServerMessage, SlotRead, SlotUpdate, VitalsData, WorldPosition, facet_of_raw_id,
+    RAW_ID_LEN, ServerMessage, SlotRead, SlotUpdate, VitalsData, WorldPosition, facet_of_raw_id,
     number_of_seen_raw_id, release_raw_id,
 };
 use nw_rep_client::own_state::{KeptState, OwnStateReader};
@@ -103,6 +105,10 @@ pub struct World {
     entities: BTreeMap<u64, Seen>,
     entries: u32,
     interactions: Vec<InteractionAnswer>,
+    /// The invites to the own player's group, from the last full list of the own groups state.
+    group_invites: Vec<[u8; RAW_ID_LEN]>,
+    /// Whether the own generic invite state names an invite (its id is not all zero).
+    generic_invite: bool,
     received: u64,
 }
 
@@ -184,6 +190,7 @@ impl World {
                 if let Some(dead) = vitals_dead(update) {
                     self.own_dead = Some(dead);
                 }
+                self.read_own_invites(update);
                 self.own_states
                     .add_members(0, self.received, &update.members)
                     .map_err(WorldError::OwnState)?;
@@ -205,6 +212,37 @@ impl World {
             }
         }
         Ok(())
+    }
+
+    /// Keeps the invites of the own groups state (a full list replaces the last one) and of the
+    /// own generic invite state (all zero: none) of `update`.
+    fn read_own_invites(&mut self, update: &SlotUpdate) {
+        for member in &update.members {
+            match &member.state {
+                MemberState::Groups(GroupsState {
+                    inbound_invites: Some(invites),
+                    ..
+                }) => {
+                    self.group_invites = invites.elements.iter().map(|data| data.invite).collect();
+                }
+                MemberState::GenericInvite(state) => {
+                    if let Some(id) = state.invite_id {
+                        self.generic_invite = id != [0; RAW_ID_LEN];
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The first invite to the own player's group, from the own groups state.
+    pub fn group_invite(&self) -> Option<[u8; RAW_ID_LEN]> {
+        self.group_invites.first().copied()
+    }
+
+    /// Whether the own generic invite state names an invite (a duel challenge to the bot).
+    pub const fn generic_invite(&self) -> bool {
+        self.generic_invite
     }
 
     /// The own entity of the facet headers, once the entry named it.
@@ -304,4 +342,65 @@ pub fn vitals_dead(update: &SlotUpdate) -> Option<bool> {
             _ => None,
         })
         .reduce(|dead, also| dead || also)
+}
+
+#[cfg(test)]
+mod tests {
+    use nw_messages::generic_invite::GenericInviteState;
+    use nw_messages::social::CharacterRef;
+    use nw_messages::social::states::GroupInviteData;
+    use nw_messages::{BundleMember, FullList};
+
+    use super::*;
+
+    const INVITE: [u8; RAW_ID_LEN] = [7; RAW_ID_LEN];
+
+    fn own_update(states: Vec<MemberState>) -> SlotUpdate {
+        SlotUpdate {
+            interest: LOCAL_PLAYER_INTEREST,
+            entity: None,
+            card: None,
+            position: None,
+            members: states
+                .into_iter()
+                .map(|state| BundleMember {
+                    component: 0,
+                    state,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn the_own_invites_come_from_the_groups_and_generic_invite_states() {
+        let mut world = World::default();
+        let invite = GroupInviteData::plain(
+            INVITE,
+            [0; RAW_ID_LEN],
+            CharacterRef(None),
+            CharacterRef(None),
+            0,
+        );
+        world.read_own_invites(&own_update(vec![
+            MemberState::Groups(GroupsState {
+                inbound_invites: Some(FullList::first(vec![invite])),
+                ..GroupsState::default()
+            }),
+            MemberState::GenericInvite(GenericInviteState {
+                invite_id: Some(INVITE),
+                details: None,
+            }),
+        ]));
+        assert_eq!(world.group_invite(), Some(INVITE));
+        assert!(world.generic_invite());
+        world.read_own_invites(&own_update(vec![
+            MemberState::Groups(GroupsState {
+                inbound_invites: Some(FullList::first(Vec::new())),
+                ..GroupsState::default()
+            }),
+            MemberState::GenericInvite(GenericInviteState::cleared()),
+        ]));
+        assert_eq!(world.group_invite(), None);
+        assert!(!world.generic_invite());
+    }
 }

@@ -23,8 +23,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::scan::{
-    ALL_KEYS, ClientSend, FRAME_MS, FrameRead, client_sends, frames, inputs_of, is_answer_type,
-    read_frames,
+    ALL_KEYS, ClientSend, FrameRead, client_sends, frames, inputs_of, is_answer_type, read_frames,
 };
 
 /// The file extension of a recipe.
@@ -118,6 +117,10 @@ pub enum Step {
         /// client's input list; the proof's note names them).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         recorded: Vec<u32>,
+        /// Inputs the keys, the stick or the activity give that the retail frames left out (the
+        /// proof's note names them).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        left_out: Vec<u32>,
         /// Whether the bot may hold the run longer or shorter than the retail one (a held key or
         /// a still stretch: each frame of it is the same).
         #[serde(default)]
@@ -359,6 +362,7 @@ impl Recipe {
                 activity,
                 interaction,
                 recorded,
+                left_out,
                 ..
             } = step
             else {
@@ -380,7 +384,8 @@ impl Recipe {
             let mut controls = ClientControls::new(device)
                 .with_keys(&keys)
                 .with_activity(activity)
-                .with_recorded(recorded);
+                .with_recorded(recorded)
+                .with_left_out(left_out);
             controls.stick = *stick;
             for _ in 0..*count {
                 frames.push(RecipeFrame {
@@ -443,12 +448,13 @@ pub fn draft(reads: &[FrameRead], sends: &[ClientSend]) -> Vec<Step> {
             .collect();
         let activity = activity_name(read.controls.activity).to_owned();
         let same_run = matches!(steps.last(), Some(Step::Frames {
-            keys: run_keys, stick, activity: run_activity, interaction, recorded, ..
+            keys: run_keys, stick, activity: run_activity, interaction, recorded, left_out, ..
         }) if *run_keys == keys
             && *stick == read.controls.stick
             && *run_activity == activity
             && *interaction == read.frame.interaction
-            && *recorded == read.extra);
+            && *recorded == read.extra
+            && *left_out == read.missing);
         if same_run {
             if let Some(Step::Frames { frames, .. }) = steps.last_mut() {
                 *frames += 1;
@@ -461,6 +467,7 @@ pub fn draft(reads: &[FrameRead], sends: &[ClientSend]) -> Vec<Step> {
                 activity,
                 interaction: read.frame.interaction,
                 recorded: read.extra.clone(),
+                left_out: read.missing.clone(),
                 stretch: false,
             });
         }
@@ -635,14 +642,12 @@ pub fn check(recipe: &Recipe, reads: &[FrameRead], sends: &[ClientSend]) -> Vec<
         mismatches.push(whole(format!(
             "sends {ours_types:?}, retail {retail_types:?}"
         )));
-    } else if let Some(start_ms) = reads.first().map(|read| read.frame.time_ms) {
+    } else {
         for ((_, _, after_frame), send) in ours.iter().zip(sends) {
-            let ours_ms = u64::from(*after_frame) * FRAME_MS;
-            let retail_ms = send.time_ms.saturating_sub(start_ms);
-            if ours_ms.abs_diff(retail_ms) > FRAME_MS + frame_drift_ms(reads, *after_frame) {
+            if !sent_after_frame(reads, *after_frame, send.time_ms) {
                 mismatches.push(whole(format!(
-                    "send {} at {ours_ms} ms, retail {retail_ms} ms",
-                    send.type_index
+                    "send {} after frame {after_frame}, retail at {} ms",
+                    send.type_index, send.time_ms
                 )));
             }
         }
@@ -650,18 +655,18 @@ pub fn check(recipe: &Recipe, reads: &[FrameRead], sends: &[ClientSend]) -> Vec<
     mismatches
 }
 
-/// How far the retail frames up to `frame` ran from the client's frame time, ms: the retail
-/// client's frames are not evenly spaced in time (the input step runs on its frame clock), so a
-/// send's gap is held against the retail time of the frame it follows.
-fn frame_drift_ms(reads: &[FrameRead], frame: u32) -> u64 {
-    let Some(start) = reads.first() else {
-        return 0;
-    };
+/// Whether a retail message sent at `time_ms` went out after the retail frame `frame` and before
+/// the frame after it: the order of the stream, at any frame rate (the client throttles its
+/// frames while a screen is open).
+fn sent_after_frame(reads: &[FrameRead], frame: u32, time_ms: u64) -> bool {
     let index = usize::try_from(frame).unwrap_or(usize::MAX);
-    reads.get(index).map_or(0, |read| {
-        let retail = read.frame.time_ms.saturating_sub(start.frame.time_ms);
-        retail.abs_diff(u64::from(frame) * FRAME_MS)
-    })
+    let after = reads
+        .get(index)
+        .is_some_and(|read| read.frame.time_ms <= time_ms);
+    let before_next = reads
+        .get(index + 1)
+        .is_none_or(|next| time_ms < next.frame.time_ms);
+    after && before_next
 }
 
 /// `numbers` as one short text.
@@ -750,6 +755,43 @@ mod tests {
         let text = recipe.to_toml().expect("toml");
         let back: Recipe = toml::from_str(&text).expect("reads back");
         assert_eq!(back, recipe);
+    }
+
+    #[test]
+    fn a_send_after_another_frame_fails_the_gate_at_any_frame_rate() {
+        let reads = read_frames(&jump_stretch());
+        let respawn = |time_ms| ClientSend {
+            record: 9,
+            time_ms,
+            channel: 0,
+            reliable: true,
+            type_index: 1938,
+            body: Vec::new(),
+            payload: Vec::new(),
+        };
+        let recipe = recipe_of(draft(&reads, &[respawn(1_070)]));
+        assert_eq!(check(&recipe, &reads, &[respawn(1_099)]), Vec::new());
+        assert_eq!(check(&recipe, &reads, &[respawn(1_100)]).len(), 1);
+        assert_eq!(check(&recipe, &reads, &[respawn(1_065)]).len(), 1);
+    }
+
+    #[test]
+    fn a_left_out_input_is_drafted_and_played_as_retail_left_it_out() {
+        let rest = ClientControls::new(InputDevice::Keys);
+        let after_respawn = rest
+            .clone()
+            .with_left_out(&nw_messages::client_keys::AT_REST);
+        let frames = vec![
+            frame_of(1, 1_000, &rest, &rest),
+            frame_of(2, 1_033, &after_respawn, &rest),
+        ];
+        let reads = read_frames(&frames);
+        let recipe = recipe_of(draft(&reads, &[]));
+        assert_eq!(check(&recipe, &reads, &[]), Vec::new());
+        assert_eq!(
+            recipe.frames().expect("frames")[1].controls.left_out.len(),
+            4
+        );
     }
 
     #[test]

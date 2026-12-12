@@ -456,6 +456,10 @@
               "proof": "tests"
             },
             {
+              "check": "A mob kill credits players of another sim too (2026-12-12, tests): a border player whose hits credit the kill, or who made the killing hit, counts as one of the credited players, its loot bag drops at the mob, and its own sim gets a kill credit message with the quest kill, the experience and the game event under the credit modifier of every credited player, and the killer's meta achievement and season count. Before, a quest mob of the next sim that died lost the hitting player's quest credit.",
+              "proof": "tests"
+            },
+            {
               "check": "Open (outside report 2026-12-11): group members do not see each other on the map. Retail facts: plain open-world groups never send member places in the group entity (73,600 group bodies of two playthroughs), and other players stay in view only to about 108 m, as ours (100 m); open-world raids send every member's place, the viewer's own too, about every 0.8 s while they move. The server rule for member places and the map marker's source for members out of view are Unknown; a two-client check near and far is next.",
               "proof": "none"
             }
@@ -1522,6 +1526,10 @@
             },
             {
               "check": "The level's rocks, roofs and ledges stop the player's capsule in the live sim as in the tests: the ground among the mob bodies lost the level's solids, so the head room and capsule tests found none, and the body walked in under a rock's top and then snapped up onto it (live 2026-12-11 and 2026-12-12: mountain climb rollbacks and a 2 s slide loop, a cliff snap of 1.26 m, a house plot entered 1.1 m deep, the body walking freely in rocks after an unstuck). A body set down in a rock walks out of it but goes no deeper (tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A walk at a solid that meets the player's capsule under the wall test's height (a table's or a rail's edge or a sloped plank, open under it) walks up to the solid and slides along it, and the standing shape fits all the way: before, ours walked on until the standing shape no longer fitted and the inventory screen closed at once (live 2026-12-12: the stop 0.06 m past the client's, which keeps a gap to the solid; tests, one on the real level).",
               "proof": "tests"
             },
             {
@@ -2908,6 +2916,14 @@
             },
             {
               "check": "The sim logs each mob health send to each player (debug), to set against the client trace when a health bar stops again (2026-12-11, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "One mob per alias spawner (2026-12-12, tests): the level lists such a spawner once per alias entry, so 1,144 open world spawners stood 2 to 7 mobs on one place (for example two axe throwers where retail has one). The sim keeps one spawn per spawner and picks one of its looks at each spawn, as retail does. Needs the new table: `content-tool alias-spawners`.",
+              "proof": "tests"
+            },
+            {
+              "check": "One scene per random encounter spawner (2026-12-12, tests): 212 open world random encounter spawners stood the mobs of all their listed scenes at once, 20 to 69 mobs, where retail showed 0 to 6. The sim now keeps one scene per spawner, picked by weight (the same pick in every sim of one day), and adds the scenes the level file does not list, so every scene can come up. Needs the new table: `content-tool random-encounters`.",
               "proof": "tests"
             }
           ]
@@ -4541,6 +4557,10 @@
               "proof": "tests"
             },
             {
+              "check": "A new character with no inn recalls to its start beach's watchtower as retail (2026-12-12, tests): its home points carry the watchtower (kind 8, `@MonarchsBluffs` or `@Windsward`, 30 s cooldown) until it checks in at an inn, and the recall lands there. The beach is the one whose first quest the player holds or finished. Before, the recall was refused. Open: the exact landing spot (Inferred: the point itself).",
+              "proof": "tests"
+            },
+            {
               "check": "Live check of the inn recall (no used point named since 2026-11-08), the unstuck stand, the inn check in and a shrine in a settlement's area.",
               "proof": "none"
             },
@@ -5159,8 +5179,16 @@
               "proof": "none"
             },
             {
-              "check": "Open: at the Lost Legacy trial door retail answered the entry in 12 ms; ours waited 5.7 s for a free instance sim (2026-12-08), and the client then cancelled its entry. The client's time limit for that answer is **Unknown**. A live try of the 2026-12-08 door fixes is open.",
-              "proof": "none"
+              "check": "A trial or expedition entry answers its client within 124 ms (2026-12-12, tests): when the director has not granted the instance by then (a cold instance sim), the client gets the activation `Success` and the queued state at once, its 946 waits, and the grant takes the player in; a later refusal reaches the client. Retail answered every 5037 in 39 to 124 ms and then took up to 15.1 s to move the player after the 946 with no cancel. Before, ours waited 5.7 s for a free instance sim (2026-12-08) and the client cancelled its entry. Open: the client's own time limit for the answer is Unknown, and a live try is open.",
+              "proof": "tests"
+            },
+            {
+              "check": "An expedition has respawn points as retail (2026-12-12, tests): the level's type 0 landmarks of its own level are the points (they equal retail's to 0.01 m); each run gives them new ids; a living player within 9 m of one gets it as its only home point (kind 10, `@Respawn_EntranceName` for the point nearest the group's spot, else `@Respawn_ShrineName`); a respawn lands on it, names it as used and starts its 30 s cooldown. Before, a death in an expedition respawned at the open world's nearest point. Open: the activation radius (Inferred 9 to 10 m) and the respawn before the first point (the entrance, Inferred).",
+              "proof": "tests"
+            },
+            {
+              "check": "The daily soul trial opens again after its daily reset (2026-12-12, tests): its reward counts on the reward's loot limit (`DailySoloTrialLimit`, 1 a day) and a second firing that day gives the limit's reached event; the done flag clears once that limit's count ended. Before, the done flag never cleared. Open: retail's own reset rule is Inferred from the data (no capture has one character on two days).",
+              "proof": "tests"
             },
             {
               "check": "Dead world mobs of an expedition stay dead as retail (2026-12-11, tests): in 46 retail expedition ledgers no world mob came back on its own timer; only waves, boss summons and one scripted group did.",
@@ -6376,7 +6404,9 @@
     "**Group map pings (2026-12-12):** a ping now shows on the map of the other group and raid group members, in the group state as retail sends it. Tests.",
     "**Chat typing marker (2026-12-12):** a player that types in chat now shows it to itself and to the players near it, and the marker ends 5 s after the last key, as retail does. Tests.",
     "**Character select starts on the last played character (2026-12-12):** the login list now gives each character the seconds since it was last in the world, so the screen picks the one played last. Tests.",
-    "**Light client bot steps 3 to 7 (2026-12-12):** `client-bot` has 30 action recipes (16 built from retail stretches and checked frame by frame against them, 14 Unknown with the missing fact), the body with retail mouse-turn inputs, the brain (activities in plan order, each naming its missing fact), and the fleet runner with memory and CPU in its report. The admin batch, the gateway tests and the docs use it; the old bot is `old-client-bot`. Live gates wait for the owner's go. Tests.",
+    "**One scene per random encounter (2026-12-12):** the random encounter spots of the open world no longer stand every scene's mobs at once (20 to 69 mobs); each stands one scene, picked by weight, as on retail (0 to 6 mobs seen). Tests only until a live check; needs `content-tool random-encounters`.",
+    "**One mob per alias spawner (2026-12-12):** open world camps no longer stand two or more of the same mob on one place; each such spawner runs one mob, of a look picked at each spawn (male or female, and so on), as on retail. Tests only until a live check; needs `content-tool alias-spawners`.",
+    "**Light client bot steps 3 to 7 (2026-12-12):** `client-bot` has 32 action recipes, all built from retail stretches and checked frame by frame against them, each recorded message read and written back to the same bytes; the bots of a fleet are pairs, so a duel challenge or a group invite names the partner's character id from its login and a group accept names the invite of the bot's own groups state, the body with retail mouse-turn inputs, the brain (activities in plan order, each naming its missing fact), and the fleet runner with memory and CPU in its report. The admin batch, the gateway tests and the docs use it; the old bot is `old-client-bot`. Live gates wait for the owner's go. Tests.",
     "**Attack starts from the action lists (2026-12-11):** melee attacks and their lunge start in the client's record; staggers end at the stun time. Tests.",
     "**Ice gauntlet heavy, Whirlwind and bison trample (2026-12-11):** an ice gauntlet heavy no longer adds a light cast after it, the keys move the body through a great axe Whirlwind on the server as on the client, and a fleeing bison no longer tramples a player beside it each tick. Tests; the bison fix also live on the PC.",
     "**Flail block after a swap and horse jump (2026-12-11):** a swap from a staff straight to a flail with a shield now blocks with the shield, and a horse jump moves forward on the server as on the client. Tests only until a live check.",
@@ -6707,5 +6737,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-12",
-  "lastCommit": "5b9314ca"
+  "lastCommit": "49f41b53"
 }

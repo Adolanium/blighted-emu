@@ -18,7 +18,7 @@ use nw_messages::{ClientControls, ClientKey};
 use crate::body::{Body, BodyError, LOOK_AHEAD_PITCH, Steady};
 use crate::camera::yaw_toward;
 use crate::recipe::{Recipe, RecipeStatus};
-use crate::sends::PreparedSends;
+use crate::sends::{Known, PreparedSends};
 
 /// The player actions of plan step 3, in plan order: the `action` of each recipe.
 pub const ACTIONS: [&str; 30] = [
@@ -88,8 +88,8 @@ pub const EXPEDITION_QUEUE: &str = "expedition_queue";
 pub const WAR_JOIN: &str = "war_join";
 /// Respawn.
 pub const RESPAWN: &str = "respawn";
-/// Duel invite and accept (plan step 3: no message of its own was found yet; checked in the
-/// input record and the general invite messages).
+/// Duel challenge and answer: the generic invite calls (3404 and 3406), the challenge to the
+/// partner bot ([`crate::pairs`]).
 pub const DUEL: &str = "duel";
 
 /// The fight actions every fighting activity needs.
@@ -338,7 +338,9 @@ impl Brain {
         self.course.is_empty() && (self.target.is_none() || self.arrived)
     }
 
-    /// Gives the body its next recipe when it is idle, or steers it toward the target.
+    /// Gives the body its next recipe when it is idle, or steers it toward the target. A recipe
+    /// whose message names the other player waits until the bot knows that one: its partner's
+    /// character id (`partner`), or the invite in its own state.
     ///
     /// # Errors
     ///
@@ -348,20 +350,29 @@ impl Brain {
         body: &mut Body,
         recipes: &[Recipe],
         sends: &PreparedSends,
+        partner: Option<String>,
     ) -> Result<(), BodyError> {
         if !body.idle() || !body.world().in_game() {
             return Ok(());
         }
-        if let Some(name) = self.course.pop_front() {
+        if let Some(name) = self.course.front() {
             let recipe = recipes
                 .iter()
-                .find(|recipe| recipe.name == name)
+                .find(|recipe| &recipe.name == name)
                 .ok_or_else(|| BodyError::Play {
                     recipe: name.clone(),
                     reason: "no recipe has this name".to_owned(),
                 })?;
-            body.play(recipe, sends, None)?;
-            self.played.push(name);
+            let known = Known {
+                partner_character: partner,
+                group_invite: body.world().group_invite(),
+                generic_invite: body.world().generic_invite(),
+            };
+            if sends.ready(recipe, &known) {
+                body.play(recipe, sends, &known, None)?;
+                self.played.push(recipe.name.clone());
+                self.course.pop_front();
+            }
             return Ok(());
         }
         let (Some(target), Some(place)) = (self.target, body.world().own_place()) else {
@@ -440,7 +451,7 @@ mod tests {
         let mut body = Body::new(InputDevice::Keys, InputHead::default());
         let mut brain = Brain::with_course([STAND.to_owned()]);
         brain
-            .think(&mut body, &[], &PreparedSends::default())
+            .think(&mut body, &[], &PreparedSends::default(), None)
             .expect("no recipe is looked up before the game");
         assert!(brain.played().is_empty());
         assert!(!brain.done());
