@@ -3883,6 +3883,10 @@ impl SimWorld {
         // A stun keeps the block down and the dodge back; a root or tether only the dodge.
         let control = self.player_control(entity);
         let effect_control = self.effect_control(entity);
+        let may_block = self
+            .world
+            .get::<Player>(entity)
+            .is_some_and(|player| player.stamina.may_block());
         let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) else {
             return;
         };
@@ -3893,7 +3897,7 @@ impl SimWorld {
         // 1,046 of 1,118 downs started its aim within 1 s, 70 nothing and 2 a block (a swap to a
         // staff); no block started with it drawn.
         let aims = stance.as_ref().is_some_and(|stance| stance.aimed.is_some());
-        let block_key = newest.blocking() && control.may_fight() && !aims;
+        let block_key = newest.blocking() && control.may_fight() && !aims && may_block;
         let block_released = vitals.block_key && !block_key;
         if block_key != vitals.block_key {
             tracing::debug!(player = number, block_key, "block key");
@@ -10892,7 +10896,26 @@ mod tests {
         );
         world.attack_input(&connection(1), &block(5, Key::Release), free_ms);
         world.attack_input(&connection(1), &block(6, Key::Press), free_ms + TICK_MS);
-        assert!(vitals(&mut world).blocking(), "a new press raises it");
+        assert!(
+            !vitals(&mut world).blocking(),
+            "an exhausted player raises no block"
+        );
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .stamina
+            .gain(super::super::stamina::MAX_STAMINA);
+        world.attack_input(
+            &connection(1),
+            &block(7, Key::Release),
+            free_ms + 2 * TICK_MS,
+        );
+        world.attack_input(&connection(1), &block(8, Key::Press), free_ms + 3 * TICK_MS);
+        assert!(
+            vitals(&mut world).blocking(),
+            "a press at full stamina raises it"
+        );
     }
 
     #[test]
