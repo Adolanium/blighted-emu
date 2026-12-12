@@ -558,6 +558,77 @@ pub fn retail_head(recipe: &Recipe, captures: &Path) -> Result<InputHead, String
         .ok_or_else(|| format!("recipe {}: no input in its retail stretch", recipe.name))
 }
 
+/// Where a recipe of a course is in a recorded bot connection ([`find_played`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Played {
+    /// Its frames and messages start at the frame of `time_ms` and equal the recipe.
+    At {
+        /// The Unix ms of its first frame.
+        time_ms: u64,
+    },
+    /// No start after the recipe before it equals it.
+    Missing {
+        /// The Unix ms of the start with the fewest differences; `None` when the connection has
+        /// too few frames left.
+        nearest_ms: Option<u64>,
+        /// The differences at that start.
+        mismatches: Vec<Mismatch>,
+    },
+}
+
+/// The recipes `course`, in order, in the frame reads `reads` and the other client messages
+/// `sends` of a recorded bot connection (plan step 4 gate): each one is where a stretch of the
+/// connection after the one before passes the recipe gate ([`check`]), the messages being those
+/// sent from the stretch's first frame to the frame after its last.
+pub fn find_played(course: &[&Recipe], reads: &[FrameRead], sends: &[ClientSend]) -> Vec<Played> {
+    let mut from = 0_usize;
+    let mut played = Vec::with_capacity(course.len());
+    for recipe in course {
+        let length = recipe.frames().map_or(0, |frames| frames.len());
+        let mut nearest: Option<(u64, Vec<Mismatch>)> = None;
+        let mut found = None;
+        for start in from..=reads.len().saturating_sub(length) {
+            let Some(window) = reads.get(start..start + length) else {
+                break;
+            };
+            let first_ms = window.first().map_or(0, |read| read.frame.time_ms);
+            let end_ms = reads
+                .get(start + length)
+                .map_or(u64::MAX, |read| read.frame.time_ms);
+            let within: Vec<ClientSend> = sends
+                .iter()
+                .filter(|send| (first_ms..end_ms).contains(&send.time_ms))
+                .cloned()
+                .collect();
+            let mismatches = check(recipe, window, &within);
+            if mismatches.is_empty() {
+                found = Some((start, first_ms));
+                break;
+            }
+            if nearest
+                .as_ref()
+                .is_none_or(|(_, best)| mismatches.len() < best.len())
+            {
+                nearest = Some((first_ms, mismatches));
+            }
+        }
+        played.push(match found {
+            Some((start, time_ms)) => {
+                from = start + length;
+                Played::At { time_ms }
+            }
+            None => {
+                let (nearest_ms, mismatches) = nearest.unzip();
+                Played::Missing {
+                    nearest_ms,
+                    mismatches: mismatches.unwrap_or_default(),
+                }
+            }
+        });
+    }
+    played
+}
+
 /// One way a recipe differs from its retail stretch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mismatch {
@@ -792,6 +863,26 @@ mod tests {
             recipe.frames().expect("frames")[1].controls.left_out.len(),
             4
         );
+    }
+
+    #[test]
+    fn a_played_course_is_found_in_order_in_a_recorded_connection() {
+        let rest = ClientControls::new(InputDevice::Keys);
+        let jumping = rest.clone().with_keys(&[ClientKey::Jump]);
+        let jump = recipe_of(draft(&read_frames(&jump_stretch()), &[]));
+        let recorded = vec![
+            frame_of(1, 900, &rest, &rest),
+            frame_of(2, 933, &rest, &rest),
+            frame_of(3, 966, &rest, &rest),
+            frame_of(4, 1_000, &jumping, &rest),
+            frame_of(5, 1_033, &jumping, &jumping),
+            frame_of(6, 1_066, &rest, &jumping),
+            frame_of(7, 1_100, &rest, &rest),
+        ];
+        let reads = read_frames(&recorded);
+        let played = find_played(&[&jump, &jump], &reads, &[]);
+        assert_eq!(played[0], Played::At { time_ms: 966 });
+        assert!(matches!(played[1], Played::Missing { .. }), "{played:?}");
     }
 
     #[test]

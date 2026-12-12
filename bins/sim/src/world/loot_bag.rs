@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_bus::ItemState;
-use nw_bus::LootLimitCount;
+use nw_bus::{CarriedLoot, CarriedLootRange, LootLimitCount, Point, StoredPoint};
 use nw_content::loot::{LootContext, LootRoll};
 use nw_content::loot_limits::{LimitCount, LootLimitCounts, LootLimitRules};
 use nw_content::perks::{chance_hit, rarity};
@@ -26,10 +26,10 @@ use nw_content::resets::{ResetClock, ResetCycle};
 use nw_content::starter::KitItem;
 use nw_messages::gde::LOOT_BAG_ASSET;
 use nw_messages::items::{ITEM_BOUND, SYNC_MOVED, SYNC_OWNED};
+use nw_messages::keyed_list::{KeyedList, MapChange};
 use nw_messages::loot::{
     GLOBAL_STORAGE_COMPONENT, GlobalStorageState, LOOT_CREATURE, LOOT_DROPPED, LOOT_POI,
-    LOOT_ROLLED, LOOT_TAKEN, LOOT_TRACKER_COMPONENT, LootLimitEntry, LootTrackerState, StoredItems,
-    TrackedLoot,
+    LOOT_ROLLED, LOOT_TAKEN, LOOT_TRACKER_COMPONENT, LootLimitEntry, LootTrackerState, TrackedLoot,
 };
 use nw_messages::position::{PositionInTheWorldReplicatedState, WorldPosition};
 use nw_messages::wire::RAW_ID_LEN;
@@ -453,6 +453,15 @@ impl LootBags {
 /// The bags of one player's loot tracker and the replicated lists that name them, and the
 /// counts of its loot limits, which the same component sends as `m_lootLimitDataMap` (retail:
 /// with the bag at a kill whose drop counted, and with the login state).
+///
+/// The entries go with the player through a handoff and a log out ([`Self::carried`]).
+/// Observed (the 982 states of the login bundles of the 308 retail ledgers with one,
+/// `local-data/scratch-work/quest-recheck/groupC/login_tracker.py`): the login state of
+/// `arvaysa_empyrean_m1_first_time_4` listed a bag rolled 33.3 s before the login with its reset
+/// 266.7 s after it, that of `learning_a_recipe` a bag of dropped items of 176.2 s before it, and
+/// that of `drop_equipped_item` one of 60.4 s before it; and a looted object's lock holds while
+/// its looter moves away and back (finding D9 below). Before: a join or a sim change began
+/// with an empty tracker, so a gathered instanced object or an opened chest could be looted again.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct PlayerLoot {
     /// The entries of the replicated list.
@@ -520,9 +529,10 @@ pub(super) enum LimitsSent {
 }
 
 impl PlayerLoot {
-    /// The loot of a player that arrives with loot limit counts `counts` (a join or a handoff).
-    pub(super) fn with_limits(counts: &[LootLimitCount]) -> Self {
-        Self {
+    /// The loot of a player that arrives (a join or a handoff) with loot limit counts `counts`
+    /// and the tracker entries `tracker` ([`Self::carried`]).
+    pub(super) fn arriving(counts: &[LootLimitCount], tracker: &[CarriedLoot]) -> Self {
+        let mut loot = Self {
             limits: LootLimitCounts::from_counts(counts.iter().map(|count| LimitCount {
                 id: count.limit_id.clone(),
                 count: count.count,
@@ -530,7 +540,64 @@ impl PlayerLoot {
                 ends_ns: count.ends_ns,
             })),
             ..Self::default()
+        };
+        for carried in tracker {
+            let point = carried.position.point();
+            let entry = TrackedLoot {
+                bag: carried.bag,
+                state: carried.state,
+                kind: carried.kind,
+                reset_ns: carried.reset_ns,
+                looted_ns: carried.looted_ns,
+                privileged: carried.privileged,
+                position: [point.x, point.y, point.z],
+                interact_tag: carried.interact_tag,
+                rarity: carried.rarity,
+            };
+            if let Some(range) = carried.range {
+                loot.ranges.insert(
+                    carried.bag,
+                    EntryRange {
+                        radius_m: f32::from_bits(range.radius_bits),
+                        daily_reset: range.daily_reset,
+                    },
+                );
+            }
+            if carried.away {
+                loot.away.push(entry);
+            } else {
+                loot.tracked.push(entry);
+            }
         }
+        loot
+    }
+
+    /// Its tracker entries, listed and away, with their ranges, for a save or a handoff.
+    pub(super) fn carried(&self) -> Vec<CarriedLoot> {
+        let listed = self.tracked.iter().map(|entry| (entry, false));
+        let away = self.away.iter().map(|entry| (entry, true));
+        listed
+            .chain(away)
+            .map(|(entry, away)| {
+                let [x, y, z] = entry.position;
+                CarriedLoot {
+                    bag: entry.bag,
+                    state: entry.state,
+                    kind: entry.kind,
+                    reset_ns: entry.reset_ns,
+                    looted_ns: entry.looted_ns,
+                    privileged: entry.privileged,
+                    position: StoredPoint::of(Point { x, y, z }),
+                    interact_tag: entry.interact_tag,
+                    rarity: entry.rarity,
+                    away,
+                    range: self.ranges.get(&entry.bag).map(|range| CarriedLootRange {
+                        radius_bits: range.radius_m.to_bits(),
+                        daily_reset: range.daily_reset,
+                    }),
+                }
+            })
+            .collect()
     }
 
     /// Its loot limit counts, for a save or a handoff.
@@ -587,8 +654,10 @@ impl PlayerLoot {
         }
     }
 
-    /// The tracker member with only the loot limit counts at version `version`, when `sent`
-    /// calls for it: after a change, or at a spawn with counts to show.
+    /// The tracker member with the loot limit counts at version `version`, when `sent` calls
+    /// for it: after a change, or at a spawn with counts or entries to show. A spawn's member
+    /// also lists the entries the player came with, as the retail login states do
+    /// ([`PlayerLoot`]).
     fn limits_member(
         &mut self,
         rules: &LootLimitRules,
@@ -596,11 +665,12 @@ impl PlayerLoot {
         version: u64,
     ) -> Option<BundleMember> {
         let changed = self.limits.take_changed();
+        let entries = sent == LimitsSent::Spawn && !self.tracked.is_empty();
         let due = match sent {
             LimitsSent::Changed => changed,
-            LimitsSent::Spawn => !self.limits.shown(rules).is_empty(),
+            LimitsSent::Spawn => entries || !self.limits.shown(rules).is_empty(),
         };
-        due.then(|| self.member(false, Some(rules), version))
+        due.then(|| self.member(entries, Some(rules), version))
     }
 
     /// The killer gets bag `bag`, rolled at server time `server_ms` for a mob spawned at
@@ -916,13 +986,7 @@ pub(super) fn storage_of(
             ..ItemRecord::EMPTY_SLOT
         })
         .collect();
-    storage_member(
-        vec![StoredItems {
-            storage: bag,
-            items: records,
-        }],
-        version,
-    )
+    storage_member(vec![(bag, records)], version)
 }
 
 /// The global storage member with version `version` that lists nothing (retail at the take).
@@ -930,16 +994,78 @@ pub(super) fn storage_emptied(version: u64) -> BundleMember {
     storage_member(Vec::new(), version)
 }
 
-/// The global storage member with version `version` that lists `storages`.
-pub(super) fn storage_member(storages: Vec<StoredItems>, version: u64) -> BundleMember {
+/// The global storage member with version `version` that lists `storages` (each one's id and
+/// item records) as the whole item map. Our choice for the answer to a storage request (387):
+/// retail sent that answer whole and as a delta, onto an empty and onto a held map, and what
+/// decides between the two is Unknown (proof `quest-recheck/wire-2932-2938.md`, section 2).
+pub(super) fn storage_member(
+    storages: Vec<([u8; RAW_ID_LEN], Vec<ItemRecord>)>,
+    version: u64,
+) -> BundleMember {
+    global_storage_member(GlobalStorageState {
+        storages: Some(KeyedList::full(version, storages)),
+        ..GlobalStorageState::default()
+    })
+}
+
+/// The global storage member of the own card (retail login, `SQ-Everfall-1 ...
+/// Salting-the-Earth` 51.404 s): the item map whole and empty at `version`, and the weight and
+/// the stack count of each storage of `loads` (id, weight, stacks) whole at `counts_version`.
+/// The overflow count (child 1) is never sent: one retail ledger has it, and what it counts is
+/// Inferred only.
+pub(super) fn storage_card(
+    loads: &[([u8; RAW_ID_LEN], u32, u32)],
+    version: u64,
+    counts_version: u64,
+) -> BundleMember {
+    let counts = |count: fn(&([u8; RAW_ID_LEN], u32, u32)) -> u32| {
+        KeyedList::full(
+            counts_version,
+            loads.iter().map(|load| (load.0, count(load))).collect(),
+        )
+    };
+    global_storage_member(GlobalStorageState {
+        storages: Some(KeyedList::full(version, Vec::new())),
+        overflow: None,
+        weights: Some(counts(|load| load.1)),
+        slot_counts: Some(counts(|load| load.2)),
+    })
+}
+
+/// The global storage member after the items of the storages of `loads` (id, weight, stacks)
+/// changed: one changed entry of each in the weight and the stack count maps, the first with
+/// `version` and the others with 0, as retail's list deltas. Retail: one entry after each
+/// deposit, take or transfer, at the version of the storage container change
+/// (`Playthrough_Part_19` 113.582 s).
+pub(super) fn storage_counts_change(
+    loads: &[([u8; RAW_ID_LEN], u32, u32)],
+    version: u64,
+) -> BundleMember {
+    let changes = |count: fn(&([u8; RAW_ID_LEN], u32, u32)) -> u32| {
+        KeyedList::Changes(
+            loads
+                .iter()
+                .enumerate()
+                .map(|(position, load)| MapChange {
+                    key: load.0,
+                    version: Some(if position == 0 { version } else { 0 }),
+                    value: Some(count(load)),
+                })
+                .collect(),
+        )
+    };
+    global_storage_member(GlobalStorageState {
+        weights: Some(changes(|load| load.1)),
+        slot_counts: Some(changes(|load| load.2)),
+        ..GlobalStorageState::default()
+    })
+}
+
+/// The own global storage member of `state`.
+fn global_storage_member(state: GlobalStorageState) -> BundleMember {
     BundleMember {
         component: GLOBAL_STORAGE_COMPONENT,
-        state: MemberState::GlobalStorage(GlobalStorageState {
-            storages: Some(FullList {
-                version: Some(version),
-                elements: storages,
-            }),
-        }),
+        state: MemberState::GlobalStorage(state),
     }
 }
 

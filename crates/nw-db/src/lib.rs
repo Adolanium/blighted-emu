@@ -30,6 +30,7 @@ mod invasions;
 mod items;
 mod log_out_state;
 mod login_ban;
+mod loot_tracker;
 mod meta_achievements;
 mod migrate;
 mod mounts;
@@ -130,6 +131,7 @@ pub use login_ban::{
     BanKey, BanKind, LoginBanRow, account_login_refused, add_login_ban, login_ban_hit, login_bans,
     remove_login_ban,
 };
+pub use loot_tracker::SavedTrackedLoot;
 pub use meta_achievements::SavedSlot;
 pub use migrate::{GLOBAL_MIGRATOR, WORLD_MIGRATOR, check_schema};
 pub use mounts::{DYE_LEN, SavedMount, SavedMounts};
@@ -197,9 +199,10 @@ pub use trading_post::AUDIT_TRADE as ECONOMY_KIND_PLAYER_TRADE;
 pub use trading_post::{
     CharacterOrders, Completed, Delivery, DeliveryNotice, MAX_COUNTED_MATCHES, NewOrder, Order,
     OrderEnd, OrderItem, OrderKind, OrderPage, OrderRefusal, OrderSearch, OrderStatus,
-    TakenDelivery, TradeSide, cancel_order, character_orders, claim_shop_purchase, complete_order,
-    expire_orders, orders_by_id, owe_deliveries, post_order, record_trade, release_shop_purchase,
-    return_deliveries, search_orders, take_deliveries, tax_of,
+    ShopPurchase, TakenDelivery, TradeSide, cancel_order, character_orders, claim_shop_purchase,
+    complete_order, expire_orders, orders_by_id, owe_deliveries, post_order, record_trade,
+    release_shop_purchase, return_deliveries, search_orders, shop_purchases_of, take_deliveries,
+    tax_of,
 };
 pub use travel::{
     PLOT_ID_LEN, SavedCamp, SavedHome, SavedHomeRecord, SavedHousingItem, SavedTravel,

@@ -1544,6 +1544,43 @@ pub async fn claim_shop_purchase(
         .transpose()
 }
 
+/// The last purchase of one shop offer with a cooldown by a character (a `shop_purchase` row).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShopPurchase {
+    /// The offer's `ConversionID`.
+    pub conversion_id: String,
+    /// When it was bought, Unix ms.
+    pub bought_ms: u64,
+}
+
+/// The last purchase of each shop offer with a cooldown that `character` bought, by
+/// `ConversionID`.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when PostgreSQL fails, [`DbError::OutOfRange`] for a purchase
+/// before 1970.
+pub async fn shop_purchases_of(
+    world: &PgPool,
+    character: Uuid,
+) -> Result<Vec<ShopPurchase>, DbError> {
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT conversion_id, (EXTRACT(EPOCH FROM bought_at) * 1000)::BIGINT \
+         FROM shop_purchase WHERE character_id = $1 ORDER BY conversion_id",
+    )
+    .bind(character)
+    .fetch_all(world)
+    .await?;
+    rows.into_iter()
+        .map(|(conversion_id, bought_ms)| {
+            Ok(ShopPurchase {
+                conversion_id,
+                bought_ms: unsigned(bought_ms, "bought_at")?,
+            })
+        })
+        .collect()
+}
+
 /// Gives back a purchase that [`claim_shop_purchase`] claimed at `claimed_ms` and that did not
 /// go through: the purchase before (`previous_ms`) is the last again, or none.
 ///
@@ -2203,6 +2240,42 @@ mod infra_tests {
             Some(None),
             "a released first purchase leaves no row"
         );
+    }
+
+    #[tokio::test]
+    async fn a_character_s_shop_purchases_read_back_by_offer() {
+        const DAILY: &str = "S_ChromaticSeal";
+        const WEEKLY: &str = "C_GypsumOrb1";
+        let (bought, other) = with_test_schema(async |pool| {
+            WORLD_MIGRATOR.run(pool).await.expect("migrate");
+            let buyer = character(pool, "Shopper").await;
+            let stranger = character(pool, "Stranger").await;
+            for (offer, at_ms) in [(DAILY, NOW_MS + DAY_MS), (WEEKLY, NOW_MS)] {
+                claim_shop_purchase(pool, buyer, offer, at_ms, DAY_MS)
+                    .await
+                    .expect("claim");
+            }
+            (
+                shop_purchases_of(pool, buyer).await.expect("read"),
+                shop_purchases_of(pool, stranger).await.expect("read"),
+            )
+        })
+        .await;
+        assert_eq!(
+            bought,
+            [
+                ShopPurchase {
+                    conversion_id: WEEKLY.to_owned(),
+                    bought_ms: NOW_MS,
+                },
+                ShopPurchase {
+                    conversion_id: DAILY.to_owned(),
+                    bought_ms: NOW_MS + DAY_MS,
+                },
+            ],
+            "by `ConversionID`"
+        );
+        assert!(other.is_empty(), "another character bought nothing");
     }
 
     /// The whole state of `character` with `coins` and one `quantity` stack of `item` in bag

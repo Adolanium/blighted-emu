@@ -26,7 +26,7 @@ use nw_messages::items::SYNC_OWNED;
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
     AdjustFxScriptsMsg, ConsumableCooldown, InteractionRequest, ItemCallMsg, LoadoutStatusMsg,
-    ServerMessage, StoredItems,
+    ServerMessage,
 };
 use nw_world::capitals::capital_of_facet;
 
@@ -1004,13 +1004,9 @@ impl SimWorld {
             .iter()
             .map(|item| record(item, SYNC_OWNED, None))
             .collect();
-        player.extra_members.push(storage_member(
-            vec![StoredItems {
-                storage: *storage,
-                items: records,
-            }],
-            version,
-        ));
+        player
+            .extra_members
+            .push(storage_member(vec![(*storage, records)], version));
         true
     }
 }
@@ -1018,7 +1014,8 @@ impl SimWorld {
 /// Starts the cooldown `cooldown` (`CooldownId`, seconds) of consumable `consumable_id` in
 /// `cooldowns` at `now_us` (µs since 2000-01-01), the ended ones gone; `false`, changing
 /// nothing, while one of its cooldown id runs (xp-potion-exit note, section 2.3: the entry names
-/// the consumable, the end and the cooldown id). A consumable without a cooldown always starts.
+/// the consumable, the end and the cooldown id). The entry's consumable started the cooldown. A
+/// consumable without a cooldown always starts.
 pub(super) fn start_cooldown(
     cooldowns: &mut Vec<ConsumableCooldown>,
     consumable_id: &str,
@@ -1036,10 +1033,12 @@ pub(super) fn start_cooldown(
     let cooldown_us = u64::from(seconds)
         .saturating_mul(MS_PER_SECOND)
         .saturating_mul(US_PER_MS);
+    let consumable = lowercase_crc32(consumable_id);
     cooldowns.push(ConsumableCooldown {
-        consumable: lowercase_crc32(consumable_id),
+        consumable,
         end_us: now_us.saturating_add(cooldown_us),
         group,
+        started_by: consumable,
     });
     true
 }
@@ -1082,6 +1081,7 @@ mod tests {
                 consumable: lowercase_crc32("PotionHealthT1"),
                 end_us: NOW_US + u64::from(COOLDOWN_S) * 1_000_000,
                 group: lowercase_crc32("SurvivalPotion"),
+                started_by: lowercase_crc32("PotionHealthT1"),
             }]
         );
         assert!(
@@ -1142,15 +1142,20 @@ mod tests {
         };
 
         use crate::player_content::PlayerContent;
+        use crate::world::OWN_CARD_DELAY_MS;
         use crate::world::attack::Vitals;
         use crate::world::gear::tests::{BACKSTORY, CHARACTER, FLINT, POTION, kits};
         use crate::world::gear::{Gear, ItemReason};
         use crate::world::item_calls::UsedFrom;
         use crate::world::tests::{
-            NOW, SERVER_TIME, connection, join, messages_to, tick, world_with_spawns,
+            NOW, SERVER_TIME, connection, join, messages_to, own_member_states, tick,
+            world_with_spawns,
         };
         use crate::world::{Player, SimWorld, item_calls::OPEN_STORAGE_KIND};
+        use nw_content::equip_load::EquipLoads;
         use nw_messages::item_calls::LOCATION_BAG;
+        use nw_messages::keyed_list::{KeyedList, MapChange};
+        use nw_messages::{GlobalStorageState, MemberState, StorageCounts};
 
         const HEAL: f64 = 300.0;
         const HURT: u32 = 500;
@@ -1694,6 +1699,90 @@ mod tests {
                 entity: 0,
                 extra: 0,
             }
+        }
+
+        /// Proof `quest-recheck/wire-2932-2938.md`, section 2: the own card lists each storage the
+        /// player used with its weight and stack count, and a deposit sends the storage's new ones
+        /// at the version of the container change (retail `Playthrough_Part_19` 112.498 s: 34 units
+        /// of `PotionHealthT5`, `Weight` 5, added 170 and one stack).
+        #[test]
+        fn the_own_card_lists_the_storage_loads_and_a_deposit_sends_its_change() {
+            const WEIGHT: f64 = 5.0;
+            const DEPOSITED: u32 = 34;
+            const DEPOSITED_WEIGHT: u32 = 170;
+            const ONE_STACK: u32 = 1;
+            let mut world = world_of(PlayerContent {
+                equip_loads: EquipLoads::new([(FLINT, Some(WEIGHT), None)], [], None),
+                ..PlayerContent::default()
+            });
+            let entity = world.by_connection[&connection(1)];
+            let added = world
+                .world
+                .get_mut::<Player>(entity)
+                .and_then(|mut player| {
+                    let flint = kits().item(FLINT).cloned()?;
+                    player
+                        .gear
+                        .as_mut()
+                        .map(|gear| gear.add(&flint, DEPOSITED - FLINTS, ItemReason::GmGive))
+                });
+            assert_eq!(added, Some(true));
+            open_storage(&mut world);
+            tick(&mut world, NOW);
+            let storage_state = |world: &mut SimWorld, now: u64| {
+                let messages = tick(world, now).messages;
+                own_member_states(&messages, &connection(1))
+                    .into_iter()
+                    .find_map(|state| match state {
+                        MemberState::GlobalStorage(state)
+                            if state != GlobalStorageState::default() =>
+                        {
+                            Some(state)
+                        }
+                        _ => None,
+                    })
+            };
+            let card_at = NOW + OWN_CARD_DELAY_MS;
+            let card = storage_state(&mut world, card_at).expect("with the own card");
+            let whole = |map: Option<StorageCounts>| match map {
+                Some(KeyedList::Full(list)) => list.elements,
+                other => panic!("a whole map: {other:?}"),
+            };
+            assert!(
+                matches!(&card.storages, Some(KeyedList::Full(list)) if list.elements.is_empty()),
+                "the item map whole and empty"
+            );
+            assert_eq!(card.overflow, None, "the overflow count is never sent");
+            assert_eq!(
+                whole(card.weights),
+                [(STORAGE, 0)],
+                "an opened storage weighs 0"
+            );
+            assert_eq!(whole(card.slot_counts), [(STORAGE, 0)]);
+            deposit_flint(&mut world);
+            let change = storage_state(&mut world, card_at + crate::config::TICK_MS)
+                .expect("after the deposit");
+            let version = gear_of(&world).version();
+            let entry = |count| {
+                Some(KeyedList::Changes(vec![MapChange {
+                    key: STORAGE,
+                    version: Some(version),
+                    value: Some(count),
+                }]))
+            };
+            assert_eq!(
+                change,
+                GlobalStorageState {
+                    weights: entry(DEPOSITED_WEIGHT),
+                    slot_counts: entry(ONE_STACK),
+                    ..GlobalStorageState::default()
+                }
+            );
+            assert_eq!(
+                storage_state(&mut world, card_at + 2 * crate::config::TICK_MS),
+                None,
+                "sent once"
+            );
         }
 
         #[test]

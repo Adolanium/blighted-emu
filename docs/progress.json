@@ -2780,8 +2780,16 @@
               "proof": "tests"
             },
             {
-              "check": "Free-for-all zone death: the share of cursed items that drops for the killer, the conversion of the rest at the death, and the killer's loot roll from the kill.",
+              "check": "Free-for-all zone death ends the flag at once (tests only, 2026-12-12): a flagged player that dies loses the free-for-all flag at its death, and the zone's PvP flag with it unless its own PvP flag is on, with no 5 s countdown (retail `FFA_KillNamedThenDie` and `FFA_BallLightningDeath`); the cursed items in its bag become their normal items with no items-converted call (retail sent none at a death); no 30 s countdown starts on its body. A death during the 30 s countdown keeps the countdown until the player leaves the area (`FFA_LightningStrikeDeath`). Before, the flag held until the respawn plus 5 s. Open: a live death in the zone.",
+              "proof": "tests"
+            },
+            {
+              "check": "Free-for-all zone death: the share of cursed items that drops for the killer and the killer's loot roll from the kill.",
               "proof": "none"
+            },
+            {
+              "check": "Cursed gather nodes ask for the free-for-all flag (tests only, 2026-12-12): a gather of a gatherable with `IsFFARestricted` is refused to a player without the free-for-all flag (client: the interact card shows `@ui_gather_ffa_required`; Inferred: the server refuses as the client warns). Before, any player gathered them. Open: a live gather of a cursed node with and without the flag.",
+              "proof": "tests"
             },
             {
               "check": "Free-for-all zone anti-grouping curse (the curse flag, its stacks and its status effect): the rule is not known.",
@@ -3273,6 +3281,10 @@
               "proof": "tests"
             },
             {
+              "check": "A mob whose spawn place or path point is inside a rock, on a navigation mark or in deep water starts at the nearest place near it where a mob may stand, with or without the walk map (2026-12-12, tests). Before, only the places the walk map closed were moved, so with the map off, or where the map was open, a mob spawned in a rock stood in it until it walked.",
+              "proof": "tests"
+            },
+            {
               "check": "A patrol visits the points of its spawner's own list in the order of its path policy: a loop, back and forth, or a random point other than the one it is at, as retail wolves (loop), rats (back and forth) and lynxes (random) do (2026-12-07, tests). Before, every patrol looped, in the order of its point names.",
               "proof": "tests"
             },
@@ -3720,6 +3732,58 @@
             },
             {
               "check": "Binding to a camp that already stands moves a quest's make camp step, as retail (2026-12-12, tests): the bind fires the camp's game event. Before, only a newly built camp counted.",
+              "proof": "tests"
+            },
+            {
+              "check": "A resource node's gather puts its items in the bag with sync reason 1 (a loot container keeps 6), and a new bag slot past the end of the list comes after an empty reason-17 record, in the retail order (2026-12-12, tests, retail bytes). A hand gather (action None, Cutting or Dressing) sets the gatherer's name tag to 1 at its accept and back to 0 at the client's end, seen by other players too; a card holds the name tag only after the first such gather since login (Inferred) (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "The own cooldowns state carries the shop purchase cooldowns and the next daily and weekly resets, with the reset push alone at each daily reset; a consumable cooldown entry keeps the consumable that started its group (2026-12-12, tests, retail bytes). The global storage state carries each storage's weight and stack count, whole with the first card and one changed entry per deposit, take or transfer (2026-12-12, tests, retail bytes).",
+              "proof": "tests"
+            },
+            {
+              "check": "A house quest step waits for the decoration score of the player's best house to reach its target, not for a house count (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A town mission names the claim of the board it was taken at as its origin, not its row's territory, as retail (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A damageable quest-only object breaks on a hit while an active task names its tag, so optional quest objects can be broken, as retail (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A higher tier of a unique item takes the lower tiers the player holds away, worn or in the bag, as retail (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "Reaching a tradeskill rank that names a game event fires it, so the riding rank rewards come, as retail (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A food effect with a potency per level scales with the eater's level, as retail (2026-12-12, tests): potency = base + zero-based level x PotencyPerLevel. At login the current level is used (our choice; retail keeps no use level we know of).",
+              "proof": "tests"
+            },
+            {
+              "check": "An equip or swap into a quick or bag slot that the player's level has not opened is refused, at the retail unlock levels (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "New items fill the stack of the same item in a quick slot first, then the bag stacks, then a new bag stack, as retail (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A game event puts its status effect on the player after it ends the effects of its listed categories, and a fort or tower take fires its takeover event with its PvP XP and azoth salt (2026-12-12, tests). Open: the retail fort take gave 1,100 PvP XP where the row says 1,000; the multiplier is Unknown.",
+              "proof": "tests"
+            },
+            {
+              "check": "A finished daily, weekly or hourly repeatable quest cools down until the next reset of its schedule and its achievement bit clears at the reset (world migration 0061) (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A player's loot tracker entries and their locks are saved and carried over a relog and a sim crossing (world migration 0060), so an opened chest or a gathered instanced object stays locked, as retail login states list them (2026-12-12, tests).",
               "proof": "tests"
             },
             {
@@ -4726,6 +4790,10 @@
             },
             {
               "check": "A second and a third summon at rest play the mount-up and then the mount's idle, as the first (2026-12-11, tests on the real tables with keyboard and controller). Live 2026-12-10: after the first ride the rider stayed in the foot idle.",
+              "proof": "tests"
+            },
+            {
+              "check": "A rider who leaves a road keeps the road speed for 1 s and then slows to the off road speed over 1 s, as the client (2026-12-12, tests across a road edge and across a sim handoff): the client's rule (`FUN_145c50570`) holds the road speeds for `javelin.mount-remain-onroad-when-offroad-seconds` and then blends to the off road speeds over `javelin.mount-lerp-to-offroad-from-onroad-seconds`; a road or water entry changes the speeds at once. The two values are Inferred: no client file, config or default call holds them; 22 clean retail road leaves held a median 1.045 s and eased a median 0.95 s. Before, the server slowed at the road edge at once and pulled back the client for about 1.4 s (live 2026-12-11, 0.3 m a record). Open: a live ride over a road edge.",
               "proof": "tests"
             },
             {

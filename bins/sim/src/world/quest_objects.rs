@@ -296,7 +296,8 @@ impl SimWorld {
     }
 
     /// Fires game event `event` for player `number`: its whisper plays on the client (5070),
-    /// its coins, experience, territory standing and item go to the player, it counts on the leaderboards it feeds,
+    /// its coins, experience, territory standing and item go to the player, its status effect
+    /// goes on the player ([`Self::add_event_effect`]), it counts on the leaderboards it feeds,
     /// and it is an event of the quest.
     pub(super) fn fire_game_event(&mut self, number: u64, event: &str, now_ms: u64) {
         let dice = &mut self.dice;
@@ -325,6 +326,7 @@ impl SimWorld {
         }
         tracing::info!(player = number, event, whisper = ?reward.whisper, "game event");
         self.grant_event_standing(number, event);
+        self.add_event_effect(number, event);
         self.give_loot(
             number,
             reward.item.into_iter().collect(),
@@ -403,12 +405,13 @@ impl SimWorld {
     }
 
     /// Player `entity` attacks at `now_ms` (`strike`, reaching `reach_m`): the nearest quest
-    /// object in reach whose game event its quest counts, or whose gatherable a waiting item task
-    /// drops from, takes the hits. A broken one is that game event for the quest and gives the
-    /// drops of its gatherable (retail `12a_msq_08_destroyrune` 133.92 s: the tablet's 2071 and
-    /// 2724, then `12A_MSQ_08_RuneShards` in the bag). The client is told when the object's
-    /// capital is known (2071 and 2724 to it), and the break is a whole gather of it
-    /// ([`Self::quest_object_gathered`]). A broken object stays broken for the player for its
+    /// object in reach whose game event its quest counts, whose quest tag an active task of its
+    /// quest names ([`crate::player_content::QuestObject::quest_tags`]), or whose gatherable a
+    /// waiting item task drops from, takes the hits. A broken one is that game event for the
+    /// quest and gives the drops of its gatherable (retail `12a_msq_08_destroyrune` 133.92 s: the
+    /// tablet's 2071 and 2724, then `12A_MSQ_08_RuneShards` in the bag). The client is told when
+    /// the object's capital is known (2071 and 2724 to it), and the break is a whole gather of
+    /// it ([`Self::quest_object_gathered`]). A broken object stays broken for the player for its
     /// lock, else (a shared object) for its gatherable's `MinRespawnRate` (Inferred).
     fn strike_quest_objects(&mut self, entity: Entity, strike: Strike, reach_m: f32, now_ms: u64) {
         let Some(at) = self
@@ -443,6 +446,10 @@ impl SimWorld {
                     || (!broken
                         && quests.iter().any(|quest| {
                             quest.run.counts_game_event(&object.event)
+                                || object
+                                    .quest_tags
+                                    .iter()
+                                    .any(|tag| quest.run.enables_interact(tag))
                                 || (object.drops
                                     && !quest.run.gather_drops(&object.gatherable).is_empty())
                         }))
@@ -901,6 +908,7 @@ mod tests {
             &DetectionSpheres::default(),
             &counted_game_events(&rows),
             &quest_drop_sources(&rows),
+            &HashMap::new(),
             &[capital],
         );
         let mut content = PlayerContent {
@@ -958,6 +966,144 @@ mod tests {
                 .first()
                 .is_some_and(|quest| quest.run.is_done(STEP)),
             "the step is done"
+        );
+    }
+
+    #[test]
+    fn a_hit_breaks_a_damageable_object_whose_tag_an_active_task_names() {
+        use nw_content::gathering::{DetectionSpheres, Gatherable, Gatherables};
+        use nw_world::records::{Capital, GatherablePoint};
+
+        use crate::objectives::{TaskBook, TaskRow, counted_game_events, quest_drop_sources};
+        use crate::player_content::{ObjectiveRow, QuestBook};
+        // Build 25810808 `99A_MSQ_01_LearnSoulwardens`, cut to the first plaque: the fake vines'
+        // only task is a hidden `TaskTriggerArea` that names their tag; no task counts their game
+        // event. Retail 100.999 s: the hit put them in the loot tracker with that tag.
+        const QUEST: &str = "99A_MSQ_01_LearnSoulwardens";
+        const ROOT: &str = "99A_MSQ_01_01B_container_Plaque_01_Vines_optional";
+        const DUMMY_TASK: &str = "99A_MSQ_01_01B_vines_Hidden_Optional_Interact";
+        const DUMMY_VOLUME: &str = "TriggerVol_MSQ_DummyTask";
+        const ACTUAL_TASK: &str = "99A_MSQ_01_01B_vines_Interact";
+        const ACTUAL_EVENT: &str = "99A_MSQ_01_01_Vine_Actual_Interact";
+        const VINES: &str = "99A_MSQ_01_01_Vines_Fake";
+        const VINES_EVENT: &str = "99A_MSQ_01_01_Vines_Fake_Interact";
+        const VINES_TAG: &str = "IO_99A_MSQ_01_01_Vines_Fake";
+        const VINES_GUID: &str = "0b71b7eb-2ff8-a6af-ee73-a96ac4ccb5a5";
+        const RESPAWN_MS: u64 = 200_000;
+        const GATHER_MS: u64 = 1_000;
+        let rows = vec![
+            TaskRow {
+                task_id: ROOT.to_owned(),
+                kind: "PartialTaskContainer".to_owned(),
+                sub_tasks: vec![ACTUAL_TASK.to_owned(), DUMMY_TASK.to_owned()],
+                ..TaskRow::default()
+            },
+            TaskRow {
+                task_id: ACTUAL_TASK.to_owned(),
+                kind: "TaskGameEvent".to_owned(),
+                item_name: Some(ACTUAL_EVENT.to_owned()),
+                target_qty: Some(1),
+                ..TaskRow::default()
+            },
+            TaskRow {
+                task_id: DUMMY_TASK.to_owned(),
+                kind: "TaskTriggerArea".to_owned(),
+                target_tag: Some(DUMMY_VOLUME.to_owned()),
+                interact_tag: Some(VINES_TAG.to_owned()),
+                target_qty: Some(1),
+                ..TaskRow::default()
+            },
+        ];
+        let gatherables = Gatherables::build([Gatherable {
+            id: VINES.to_owned(),
+            gather_ms: GATHER_MS,
+            respawn_ms: (RESPAWN_MS, RESPAWN_MS),
+            loot_table: None,
+            loot_container: true,
+            tradeskill: Some("None".to_owned()),
+            tool_required: false,
+            by_hand: true,
+            game_event: Some(VINES_EVENT.to_owned()),
+            action: None,
+            fragment: None,
+        }]);
+        let mut world = world_with_spawns(Vec::new());
+        world
+            .admit(&admit_at(PLAYER, 0.0, true), NOW, SERVER_TIME)
+            .expect("admit");
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let at = world
+            .world
+            .get::<Body>(entity)
+            .map(|body| body.motion.position())
+            .expect("body");
+        let quest_tags = HashMap::from([(VINES.to_lowercase(), vec![VINES_TAG.to_owned()])]);
+        let quest_objects = QuestObjects::with_drops(
+            &[GatherablePoint {
+                gatherable_id: lowercase_crc32(VINES),
+                position: [at.x, at.y, at.z],
+                ..GatherablePoint::default()
+            }],
+            &gatherables,
+            &DetectionSpheres::default(),
+            &counted_game_events(&rows),
+            &quest_drop_sources(&rows),
+            &quest_tags,
+            &[Capital {
+                id: VINES_GUID.to_owned(),
+                slice_name: "WorldEvent_Object_MSQ_0008_ObscuringVine_Fake".to_owned(),
+                position: [at.x, at.y, at.z],
+                ..Capital::default()
+            }],
+        );
+        let mut content = PlayerContent {
+            quests: QuestBook::build(
+                [ObjectiveRow {
+                    id: QUEST.to_owned(),
+                    root: ROOT.to_owned(),
+                    ..ObjectiveRow::default()
+                }],
+                TaskBook::new(rows),
+            ),
+            gatherables,
+            quest_objects,
+            instanced_gathers: quest_instanced(VINES_GUID),
+            interact_tags: InteractTags::build(&HashMap::new(), [], []).with_gatherables([(
+                lowercase_crc32(VINES),
+                VariantTag {
+                    tag: VINES_TAG.to_owned(),
+                    only_on_quest: true,
+                },
+            )]),
+            ..(*world.content).clone()
+        };
+        with_resets(&mut content);
+        world.content = Arc::new(content);
+        let vines = gde_ref_of(capital_id(VINES_GUID).expect("guid"));
+        let looted = |world: &SimWorld| {
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .loot
+                .listed(&vines)
+                .map(|entry| entry.interact_tag)
+        };
+        world.strike_quest_objects(entity, Strike::Swing, SWING_REACH_M, NOW);
+        assert_eq!(looted(&world), None, "no quest names their tag");
+        world.start_quest(PLAYER, QUEST, NOW).expect("accepted");
+        world.strike_quest_objects(entity, Strike::Swing, SWING_REACH_M, NOW);
+        assert_eq!(
+            looted(&world),
+            Some(lowercase_crc32(VINES_TAG)),
+            "the active hidden task names their tag"
+        );
+        assert!(
+            world
+                .quests_of_player(PLAYER)
+                .first()
+                .is_some_and(|quest| !quest.run.is_done(ACTUAL_TASK)),
+            "the broken fake vines are not the plaque's vines"
         );
     }
 

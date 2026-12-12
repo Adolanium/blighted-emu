@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 
 use crate::Tables;
+use crate::carry_bonus::whole;
 
 /// Separates the classes of an `ItemClass` cell (`Resource+Ore`).
 const CLASS_SEPARATOR: char = '+';
@@ -194,6 +195,20 @@ impl EquipLoads {
         self.weight(&id) * (FULL_WEIGHT + share).max(0.0)
     }
 
+    /// The weight of the stored `stacks` (item id, any case, and quantity) in the item table's
+    /// unit, a tenth of the shown kg: a storage's 2938 `m_weightMap` value (Observed:
+    /// `PotionHealthT5`, `Weight` 5, added 170 for 34 and 500 for 100 to the retail weight,
+    /// `Playthrough_Part_19` 112.0 to 113.6 s). A fractional sum is rounded down: our choice,
+    /// retail Unknown.
+    pub fn stored_weight<'a>(&self, stacks: impl IntoIterator<Item = (&'a str, u32)>) -> u32 {
+        whole(
+            stacks
+                .into_iter()
+                .map(|(item, quantity)| self.weight(item) * f64::from(quantity))
+                .sum(),
+        )
+    }
+
     /// The equip load of the equipped `items`: the sum of their weights.
     pub fn load<'a>(&self, items: impl IntoIterator<Item = &'a str>) -> f64 {
         items.into_iter().map(|item| self.weight(item)).sum()
@@ -242,6 +257,24 @@ mod tests {
         assert!(loads.weight("Unknown").abs() < CLOSE);
         let load = loads.load(["SwordsmanArchetypeChest", "1hSwordT2_FTUE"]);
         assert!((load - 146.555_807_775).abs() < CLOSE);
+    }
+
+    /// Retail `Playthrough_Part_19`: 34 then 100 `PotionHealthT5` (`Weight` 5) took the storage
+    /// from 6538 to 6708 and 7208; an override's fraction is rounded down.
+    #[test]
+    fn a_storage_weighs_its_stacks_in_the_table_unit() {
+        const POTION: &str = "PotionHealthT5";
+        let loads = EquipLoads::new([(POTION, Some(5.0), None)], [], None);
+        assert_eq!(loads.stored_weight([(POTION, 34)]), 170);
+        assert_eq!(
+            loads.stored_weight([("potionhealtht5", 100), (POTION, 34)]),
+            670
+        );
+        assert_eq!(loads.stored_weight([("Unknown", 7)]), 0);
+        assert_eq!(
+            swordsman().stored_weight([("SwordsmanArchetypeChest", 1)]),
+            110
+        );
     }
 
     /// The Strength 150 shares (`ATB_Str_Bonus_150_2_Effect`) lighten the classes they name in

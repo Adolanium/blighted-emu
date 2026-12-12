@@ -318,6 +318,14 @@ pub struct StatusEffectRule {
     pub refresh_duration: bool,
     /// `PotencyMax`: the most its stacks give.
     pub potency_max: Option<f64>,
+    /// `PotencyPerLevel`: the potency a consumable's application of it gains per level
+    /// (zero-based) of its user. Observed (retail held effects, 18 ledgers, users at the top
+    /// level, 69): `SpringtideBloom_SpringtideCrumble` (0.7385) held 51.96875,
+    /// `SummerMedley_GrilledFishPlate` and `WCConsumable_ConvergenceCake` (0.55) 38.9375: the
+    /// half floats of 1 (the food's potency) + 69 x it; the `FoodRecoveryT3` of the same food
+    /// (none) held 1. The client's item tooltip adds level x it to the potency the same way
+    /// (`FUN_145c42bb0`).
+    pub potency_per_level: Option<f64>,
     /// `EffectCategories`, lowercase.
     pub categories: Vec<String>,
     /// `RemoveStatusEffectCategories`: its application ends the effects of these categories.
@@ -585,6 +593,8 @@ pub struct EffectSourceRow {
     pub refresh_duration: Option<bool>,
     /// `PotencyMax`.
     pub potency_max: Option<f64>,
+    /// `PotencyPerLevel`.
+    pub potency_per_level: Option<f64>,
     /// `EffectCategories`.
     pub categories: Option<String>,
     /// `RemoveStatusEffectCategories`.
@@ -762,6 +772,7 @@ impl EffectSourceRow {
             stack_max: row.stack_max,
             refresh_duration: row.refresh_duration,
             potency_max: row.potency_max,
+            potency_per_level: row.potency_per_level,
             categories: row.effect_categories.clone(),
             remove_categories: row.remove_status_effect_categories.clone(),
             remove_effects: row.remove_status_effects.clone(),
@@ -1086,6 +1097,7 @@ fn rule(
             .unwrap_or(DEFAULT_STACK_MAX),
         refresh_duration: row.refresh_duration != Some(false),
         potency_max: row.potency_max.filter(|max| *max > 0.0),
+        potency_per_level: row.potency_per_level.filter(|per_level| *per_level != 0.0),
         categories: names(row.categories.as_deref()),
         remove_categories: names(row.remove_categories.as_deref()),
         remove_effects: ids(row.remove_effects.as_deref()),

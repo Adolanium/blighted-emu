@@ -1015,6 +1015,7 @@ impl SimWorld {
         let content = Arc::clone(&self.content);
         let grade = content.music.grade(score);
         let multiplier = grade.map_or(1.0, |(_, grade)| grade.score_multiplier);
+        let mut rank_events = Vec::new();
         if let Some((id, base)) = content
             .event_grants
             .get(&song.completion_event)
@@ -1029,7 +1030,7 @@ impl SimWorld {
                 ONCE,
                 content.gameplay.xp.progression(&id) * multiplier,
             );
-            gain_progression(&mut player, &content, mastery, gain);
+            rank_events = gain_progression(&mut player, &content, mastery, gain);
             tracing::debug!(
                 player = number,
                 song = %song.id,
@@ -1047,6 +1048,7 @@ impl SimWorld {
                     .map(str::to_owned),
             );
         }
+        events.extend(rank_events);
         // Each event gives what its `GameEventData` row grants (coins, experience, item) and
         // counts for the quest: the picked reward's event of the grade is the reward itself.
         for event in events {

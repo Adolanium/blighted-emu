@@ -77,6 +77,11 @@ pub fn input_records(bytes: &[u8]) -> Vec<(u64, InputRecord, sim::camera::Record
     out
 }
 
+/// The replay's ride runs with no body across its windows, so its mount stays on the ground: a
+/// dash drains on every moving record, also in a mounted jump (retail drains nothing in the air,
+/// [`MountDash::tick`]).
+const RIDE_GROUNDED: bool = true;
+
 /// A ride of the replay: retail's own mount states and the mount's speeds and stamina. The body
 /// gets on and off as retail's `m_isMounted` says; the dash comes from the keys
 /// ([`Self::states`]).
@@ -136,7 +141,7 @@ impl Riding<'_> {
                 let moving = sim::camera::track_input(record, *view, false)
                     .is_some_and(|input| input.character.intent.moves());
                 dash.read_keys(record, mounted, &mut change);
-                dash.tick(view.frame_s(), moving, mounted, &mut change);
+                dash.tick(view.frame_s(), moving, RIDE_GROUNDED, mounted, &mut change);
                 RideState {
                     mounted,
                     dashing: dash.dashing(),

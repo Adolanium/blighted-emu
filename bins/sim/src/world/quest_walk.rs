@@ -1817,9 +1817,9 @@ impl SimWorld {
                     None => broken(format!("no path of quick course {course}")),
                 }
             }
-            TaskKind::OwnHouses(houses) => StepPlan::Stop(
+            TaskKind::HouseScore(target) => StepPlan::Stop(
                 Outcome::NotWalked,
-                format!("owns {houses} houses: the walk does not buy houses"),
+                format!("house decoration score {target}: the walk does not buy or furnish houses"),
             ),
             TaskKind::Die { count } => event(FlowEvent::Died, *count),
             TaskKind::ControlPoint { territory, count } => {
@@ -6407,6 +6407,7 @@ mod tests {
             GatherRule {
                 required_rank: 0,
                 required_item: Some((WATER_ITEM.to_owned(), WATER_FOR_A_FIRE)),
+                ffa_flag_required: false,
             },
         )]);
         world.content = Arc::new(content);
@@ -7542,6 +7543,7 @@ mod tests {
             nw_content::gathering::GatherRule {
                 required_rank: 1,
                 required_item: None,
+                ffa_flag_required: false,
             },
         )]);
         world.content = Arc::new(content);
