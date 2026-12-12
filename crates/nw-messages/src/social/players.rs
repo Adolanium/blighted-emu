@@ -77,6 +77,28 @@ pub const PHASE_ID_TRAILER: u8 = 0;
 const CROSSPLAY_LEN: usize = 10;
 /// Bytes of the 4142 streamer-mode settings.
 const STREAMER_MODE_LEN: usize = 2;
+/// The 4142 bits, low byte first. Observed: the client's sync `FUN_143eff270` reads
+/// `Hud.LocalPlayer.Options.Social.StreamerModeServer.Main`, `.Friend`, `.Group` and `.Guild`
+/// and sets them with `FUN_143f70270` (bit 0x01), `FUN_143f70290` (0x02), `FUN_143f702b0`
+/// (0x04) and `FUN_143f702d0` (0x08) in a value it masks with 0x1ff; retail sends `00 00` and
+/// `09 00` (main and guild). `options.luac` turns each category switch off while `Main` is off.
+pub const STREAMER_MODE_MAIN: u16 = 0x01;
+/// See [`STREAMER_MODE_MAIN`]: friend requests are blocked.
+pub const STREAMER_MODE_FRIEND: u16 = 0x02;
+/// See [`STREAMER_MODE_MAIN`]: group invites are blocked.
+pub const STREAMER_MODE_GROUP: u16 = 0x04;
+/// See [`STREAMER_MODE_MAIN`]: company invites are blocked.
+pub const STREAMER_MODE_GUILD: u16 = 0x08;
+/// The bits the client sends.
+const STREAMER_MODE_MASK: u16 = 0x1ff;
+
+/// Whether 4142 `settings` block invites of `category` ([`STREAMER_MODE_FRIEND`] and the
+/// others): streamer mode is on and the category is set (Inferred from the options screen: a
+/// category counts only under `Main`).
+pub fn streamer_mode_blocks(settings: [u8; STREAMER_MODE_LEN], category: u16) -> bool {
+    let bits = u16::from_le_bytes(settings) & STREAMER_MODE_MASK;
+    bits & STREAMER_MODE_MAIN != 0 && bits & category != 0
+}
 
 /// Bytes of a player icon on the wire (seven look bytes and a big-endian `u16` background).
 pub const ICON_LEN: usize = 9;
@@ -148,7 +170,7 @@ pub enum PlayerCall {
         /// The character id as UUID text.
         character: String,
     },
-    /// 4142: the streamer-mode settings (`00 00` in every retail call; meaning Unknown).
+    /// 4142: the streamer-mode settings ([`streamer_mode_blocks`]).
     StreamerMode {
         /// The two setting bytes.
         settings: [u8; STREAMER_MODE_LEN],
@@ -559,6 +581,25 @@ mod tests {
 
     /// The retail forms (dungeon_dynasty_tank_, Hive Social, every login), names and ids
     /// replaced.
+    #[test]
+    fn streamer_mode_blocks_a_category_only_under_main() {
+        /// The retail settings with main and guild on.
+        const RETAIL_MAIN_AND_GUILD: [u8; STREAMER_MODE_LEN] = [0x09, 0x00];
+
+        assert!(streamer_mode_blocks(
+            RETAIL_MAIN_AND_GUILD,
+            STREAMER_MODE_GUILD
+        ));
+        assert!(!streamer_mode_blocks(
+            RETAIL_MAIN_AND_GUILD,
+            STREAMER_MODE_GROUP
+        ));
+        assert!(
+            !streamer_mode_blocks(STREAMER_MODE_GUILD.to_le_bytes(), STREAMER_MODE_GUILD),
+            "main off"
+        );
+    }
+
     #[test]
     fn the_retail_calls_read() {
         assert_eq!(

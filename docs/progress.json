@@ -4805,6 +4805,10 @@
             {
               "check": "A refused group finder application gets 3463 with the client's error value",
               "proof": "tests"
+            },
+            {
+              "check": "Streamer mode blocks friend requests and company invites",
+              "proof": "tests"
             }
           ]
         },
@@ -6322,6 +6326,7 @@
   "done": [
     "done",
     "done",
+    "done",
     "**PvP flag with open group invites (2026-12-12):** the server now ends a player's sent group invites when the client asks before a PvP flag change, so the flag can change. Tests.",
     "**Friend invite rejection notice (2026-12-12):** the player who sent a friend invite now gets the game's notice when the other player rejects it. Tests.",
     "**Group map pings (2026-12-12):** a ping now shows on the map of the other group and raid group members, in the group state as retail sends it. Tests.",
@@ -6657,5 +6662,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-12",
-  "lastCommit": "7f543d8d"
+  "lastCommit": "2146ea48"
 }
