@@ -4,9 +4,13 @@
 //! the invite, as the `Trade` row says) and how far apart the two players may stand
 //! (`MaxDistance`, metres), by the CRC-32 of the lowercase `ActivityCrc` the client sends; and
 //! who may take part: the lowest level (`MinLevel`), whether a player in a sanctuary may
-//! (`AllowInSanctuary`), and the game modes whose players may not (`DisallowInGameModes`).
+//! (`AllowInSanctuary`), the game modes whose players may not (`DisallowInGameModes`) and the
+//! water depths whose players may not (`DisallowedWaterDepths`, names of the client's
+//! `WaterDepth` enum).
 //! Observed (build 25810808 `Duel` row): 10 s, 20 m, level 10, no sanctuary, not in a dungeon,
-//! an Outpost Rush, a duel, an arena, a capture the flag, a battle royale or a catacombs run.
+//! an Outpost Rush, a duel, an arena, a capture the flag, a battle royale or a catacombs run,
+//! and not in `Deep` water (the only row with a water depth; the client's refusal text
+//! `ui_duel_failmessage_waterdepth`: "You cannot Duel while in deep water.").
 
 use std::collections::HashMap;
 
@@ -15,8 +19,9 @@ use nw_formats::objectstream::lowercase_crc32;
 
 /// Milliseconds per second.
 const MS_PER_SECOND: u64 = 1_000;
-/// The separator of the `DisallowInGameModes` list (Observed: `Dungeon,OutpostRush,...,`).
-const GAME_MODE_SEPARATOR: char = ',';
+/// The separator of the `DisallowInGameModes` and `DisallowedWaterDepths` lists (Observed:
+/// `Dungeon,OutpostRush,...,` and `Deep,`).
+const LIST_SEPARATOR: char = ',';
 
 /// One invite activity.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -33,15 +38,35 @@ pub struct InviteActivity {
     pub allow_in_sanctuary: bool,
     /// `DisallowInGameModes`: the `GameModeId`s whose players may not take part.
     pub disallowed_game_modes: Vec<String>,
+    /// `DisallowedWaterDepths`: the water depths (`WaterDepth` names) whose players may not
+    /// take part.
+    pub disallowed_water_depths: Vec<String>,
 }
 
 impl InviteActivity {
     /// Whether a player in the game mode `game_mode` (its `GameModeId`) may not take part.
     pub fn disallows_game_mode(&self, game_mode: &str) -> bool {
-        self.disallowed_game_modes
-            .iter()
-            .any(|disallowed| disallowed.eq_ignore_ascii_case(game_mode))
+        lists(&self.disallowed_game_modes, game_mode)
     }
+
+    /// Whether a player in water of the depth `depth` (its `WaterDepth` name) may not take part.
+    pub fn disallows_water_depth(&self, depth: &str) -> bool {
+        lists(&self.disallowed_water_depths, depth)
+    }
+}
+
+/// Whether the list `names` holds `name` in any case.
+fn lists(names: &[String], name: &str) -> bool {
+    names.iter().any(|listed| listed.eq_ignore_ascii_case(name))
+}
+
+/// The names of the datasheet list `text`.
+fn list_of(text: &str) -> Vec<String> {
+    text.split(LIST_SEPARATOR)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The invite activities by the CRC-32 of their lowercase name.
@@ -70,13 +95,12 @@ impl InviteRules {
                             .and_then(|level| u32::try_from(level).ok())
                             .unwrap_or_default(),
                         allow_in_sanctuary: row.allow_in_sanctuary,
-                        disallowed_game_modes: row
-                            .disallow_in_game_modes
-                            .split(GAME_MODE_SEPARATOR)
-                            .map(str::trim)
-                            .filter(|mode| !mode.is_empty())
-                            .map(str::to_owned)
-                            .collect(),
+                        disallowed_game_modes: list_of(&row.disallow_in_game_modes),
+                        disallowed_water_depths: row
+                            .disallowed_water_depths
+                            .as_deref()
+                            .map(list_of)
+                            .unwrap_or_default(),
                     })
                 }),
         )
@@ -127,8 +151,21 @@ mod tests {
         assert!(!duel.disallows_game_mode("OpenWorld"));
     }
 
+    /// A datasheet list: its names without the empty end (`Deep,`), in any case.
+    #[test]
+    fn a_listed_water_depth_is_disallowed_in_any_case() {
+        let duel = InviteActivity {
+            disallowed_water_depths: list_of("Deep,"),
+            ..InviteActivity::default()
+        };
+        assert_eq!(duel.disallowed_water_depths, ["Deep"]);
+        assert!(duel.disallows_water_depth("deep"));
+        assert!(!duel.disallows_water_depth("Shallow"));
+    }
+
     /// The client's `Duel` row (build 25810808): its invite waits 10 s, and its players stand
-    /// within 20 m, are level 10 or more, out of a sanctuary and out of the listed game modes.
+    /// within 20 m, are level 10 or more, out of a sanctuary, out of the listed game modes and
+    /// out of deep water.
     #[test]
     #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
     fn the_real_duel_row_holds_its_entry_rules() {
@@ -148,8 +185,11 @@ mod tests {
             assert!(duel.disallows_game_mode(mode), "{mode}");
         }
         assert!(!duel.disallows_game_mode("OpenWorld"));
+        assert!(duel.disallows_water_depth("Deep"));
+        assert!(!duel.disallows_water_depth("Shallow"));
         let trade = rules.activity(lowercase_crc32("Trade")).expect("trade");
         assert_eq!(trade.min_level, 0, "no lowest level");
         assert!(trade.allow_in_sanctuary);
+        assert!(trade.disallowed_water_depths.is_empty());
     }
 }

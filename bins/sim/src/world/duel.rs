@@ -33,20 +33,53 @@
 //! up to a group's five); a duelist that goes down is out (status 11 at once) and a team whose
 //! every duelist is out loses.
 //!
-//! The forfeit: the HUD's forfeit button sends the client event `DuelRequest_Forfeit`
-//! (`bcbb9c5e`, a 1980). No retail capture holds one (searched: the 1980s of every ledger in the
-//! capture index, none of them a duel's). Inferred: the duelist is out as if it went down, but
-//! stands; in the countdown or the fight, a team whose every duelist is out loses at once.
+//! The duel's script is in the client (`DuelState`, a `SlayerScriptTemplate`; sweep functions
+//! `FUN_1471fa650` to `FUN_1471fd5b0`; its HUD is `duelhud.luac`). Observed in that code:
 //!
-//! Inferred: a duel whose timer runs out is a draw; it ends with no `WinningTeamIdx`, so no
-//! player sees a false victory or defeat. Unknown: the script state of the HUD's `Draw` and
-//! `Interference` (the client writes the HUD's `State` from the script's own list of state
-//! names, `FUN_143268ae0`; that list is in no client action list or file named for duels, and
-//! no retail duel ended by a timeout or an interference), the duel area and what retail sends when a duelist leaves it or a third
-//! player hurts a duelist, the meaning of the participant flag bits and of the status values,
-//! the names of the timers, and the rule of the team ids (a pair of numbers one apart; this
-//! server takes them from the game mode entity's slot key). Inferred: a duel ends when one of
-//! its players leaves the sim.
+//! - its states (`FUN_1471fb100`) by the CRC-32 the HUD names them with: `PreDuel` (the
+//!   countdown), `Dueling` (the fight), `Finished`, `Interference` and `Draw`; its timers: the
+//!   countdown (6 s, `0x147efb380`), the fight (90 s, `0x147f41160`), the end (3 s, `0x147efb378`:
+//!   then the duelists stand up), the leave (5 s more, `0x147efb37c`), and a check every 3 s in
+//!   the fight (`0xb5c09b28`, a call whose meaning is Unknown).
+//! - the countdown's end (`FUN_1471fc1e0`): the fight when both teams have a player; `Draw` when
+//!   neither has; else `Finished`.
+//! - a hit between two duelists sets the fight's timer again; a hit between a duelist and one
+//!   that is no participant in the fight is `Interference` (`FUN_1471fb7b0`, `FUN_1471fb950`,
+//!   `FUN_1471fb8d0`).
+//! - the fight's timer runs out: `Draw`.
+//! - the forfeit event (`FUN_1471fb690`: `0xbcbc6c5e`, the HUD's `DuelRequest_Forfeit`) and an
+//!   area event named `sanctuary` (`FUN_1471fb750`: the CRC-32 `4bf9648d`) put the duelist out;
+//!   in the fight, a team with no player left is beaten (`FUN_1471fbf70`): `Finished`.
+//! - a duelist that leaves in the fight (`FUN_1471fbaa0`): out when its team has another player
+//!   and the other team a player, else `Draw`.
+//! - `Finished` (`FUN_1471fcda0`) sets `WinningTeamIdx` to the team that is not beaten; `Draw`
+//!   (`FUN_1471fc7a0`) and `Interference` (`FUN_1471fd320`) set none, and the HUD shows their
+//!   own texts (`ui_duel_resolution_draw`, `ui_duel_resolution_interference`).
+//!
+//! The retail ends: 5 of 5 ends that a participant saw came from a health loss, each with
+//! the winner's `WinningTeamIdx` (the 4 above and one of `opr_que_and_lost`, its loser on team 0).
+//! Searched for an end with no winner: the 13 ledgers with the duel's mode CRC and the 4 with
+//! its slice; the only other views are bystanders' (`retail-2026-11-19-towns-duels`: 36 duels),
+//! and a bystander gets no game mode state. Two of them may be a timeout (116 s from the
+//! fight's first flags to the end) and a duelist that left (its participant state names no
+//! mode at the other's end); their script states are Unknown.
+//!
+//! The script states on the wire: Observed `PreDuel` 1, `Dueling` 3, `Finished` 0. Inferred:
+//! `Interference` 2 and `Draw` 4. The client keeps the states in a hash map with a power of two
+//! buckets (`FUN_14607a840`, hash `FUN_1414a1220`) and numbers them in its order; with 16
+//! buckets the order of the five CRCs gives the three observed ids and these two (with 8 or 32
+//! buckets it gives none of them). No retail capture holds either.
+//!
+//! Inferred: a duelist that stands in a sanctuary is out (the script's area event); a duelist
+//! that was out already and leaves changes nothing; a duelist that leaves in the countdown is
+//! out, and the countdown's end decides. Unknown: the duel area. Searched: the `Duel` rows of
+//! `GameModeData` (no radius; `AllowMounts` 0) and `GenericInviteData` (only the invite's
+//! 20 m), the duel slice, the en-us localization (no leave-area text), the client's lua
+//! (`duelhud.luac`, `genericinvitecommon.luac`: no area or out-of-bounds warning), the client's
+//! cvars (only `javelin.enable-game-mode-duels`) and the sweep (only the 3 s check above, whose
+//! call `0xc88` is not resolved). Also Unknown: the meaning of the participant flag bits and of
+//! the status values, the names of the timers, and the rule of the team ids (a pair of numbers
+//! one apart; this server takes them from the game mode entity's slot key).
 
 use bevy_ecs::entity::Entity;
 use nw_formats::objectstream::lowercase_crc32;
@@ -73,8 +106,9 @@ pub(super) const DUEL_GAME_MODE: &str = "Duel";
 
 /// The `GameModeId` of a duel, and the activity of its invite.
 pub(super) const DUEL_MODE: &str = "Duel";
-/// The client event of a duelist that forfeits (the HUD's `DuelRequest_Forfeit`).
-pub(super) const FORFEIT_EVENT: u32 = 0xbcbb_9c5e;
+/// The client event of a duelist that forfeits (Observed: the HUD's `DuelRequest_Forfeit`
+/// 3166465118, and the script's forfeit handler `FUN_1471fb690`).
+pub(super) const FORFEIT_EVENT: u32 = 0xbcbc_6c5e;
 /// The teams of a duel.
 pub(super) const TEAMS: usize = 2;
 /// The most duelists on a team: a whole group (Observed: the client's begin text names up to
@@ -86,10 +120,14 @@ const DUEL_MODE_ASSET: [u8; RAW_ID_LEN] = [
 ];
 /// The namespace of the `GdeRef`s of duel entities ("duelmode").
 const DUEL_NAMESPACE: u64 = 0x6475_656c_6d6f_6465;
-/// The script states of a duel: the countdown, the fight, the end.
+/// The script states of a duel: the countdown (`PreDuel`), the fight (`Dueling`), a won end
+/// (`Finished`), an end by a third party (`Interference`, Inferred) and a draw (`Draw`,
+/// Inferred).
 const COUNTDOWN_STATE: u8 = 1;
 const FIGHT_STATE: u8 = 3;
-const ENDED_STATE: u8 = 0;
+const FINISHED_STATE: u8 = 0;
+const INTERFERENCE_STATE: u8 = 2;
+const DRAW_STATE: u8 = 4;
 /// The status of a duelist that is out, until the duel's end lets it stand up.
 const LOST_STATUS: u8 = 11;
 /// The keys of the duel's timers: the countdown's end and the fight's end.
@@ -132,8 +170,30 @@ enum Phase {
 enum Outcome {
     /// The team of this index won.
     Won(usize),
-    /// The fight's timer ran out.
+    /// The fight's timer ran out, no team had a player at the countdown's end, or a lone
+    /// duelist left its fight.
     Draw,
+    /// A player that is no duelist of the fight hit one of its duelists, or one of them hit it.
+    Interference,
+}
+
+impl Outcome {
+    /// The script state of the end.
+    const fn script_state(self) -> u8 {
+        match self {
+            Self::Won(_) => FINISHED_STATE,
+            Self::Draw => DRAW_STATE,
+            Self::Interference => INTERFERENCE_STATE,
+        }
+    }
+
+    /// The winning team, if one won.
+    const fn winner(self) -> Option<usize> {
+        match self {
+            Self::Won(team) => Some(team),
+            Self::Draw | Self::Interference => None,
+        }
+    }
 }
 
 /// One player of a duel.
@@ -143,8 +203,10 @@ struct Duelist {
     entity: Entity,
     /// Its team index.
     team: usize,
-    /// It went down or forfeited.
+    /// It went down, forfeited, stood in a sanctuary or left.
     out: bool,
+    /// It left the sim.
+    left: bool,
 }
 
 /// One duel.
@@ -177,11 +239,11 @@ impl Duels {
         self.running.iter().any(|duel| duel.fights(first, second))
     }
 
-    /// Whether player `number` is in a duel.
+    /// Whether player `number` is in a duel it did not leave.
     pub(super) fn dueling(&self, number: u64) -> bool {
         self.running
             .iter()
-            .any(|duel| duel.duelist(number).is_some())
+            .any(|duel| duel.duelist(number).is_some_and(|duelist| !duelist.left))
     }
 }
 
@@ -208,14 +270,24 @@ impl Duel {
                 .is_some_and(|(first, second)| first.team != second.team)
     }
 
+    /// The duelists of team `team` that are not out.
+    fn standing(&self, team: usize) -> usize {
+        self.duelists
+            .iter()
+            .filter(|duelist| duelist.team == team && !duelist.out)
+            .count()
+    }
+
     /// The team that lost because its every duelist is out, if one did.
     fn beaten_team(&self) -> Option<usize> {
-        (0..TEAMS).find(|team| {
-            self.duelists
-                .iter()
-                .filter(|duelist| duelist.team == *team)
-                .all(|duelist| duelist.out)
-        })
+        (0..TEAMS).find(|team| self.standing(*team) == 0)
+    }
+
+    /// Whether the duel is in its fight and exactly one of players `first` and `second` is
+    /// one of its duelists: a hit between them is an interference.
+    fn interfered(&self, first: u64, second: u64) -> bool {
+        matches!(self.phase, Phase::Fight { .. })
+            && self.duelist(first).is_some() != self.duelist(second).is_some()
     }
 }
 
@@ -388,6 +460,7 @@ impl SimWorld {
                 entity: *entity,
                 team: *team,
                 out: false,
+                left: false,
             })
             .collect();
         let numbers: Vec<u64> = duelists.iter().map(|duelist| duelist.number).collect();
@@ -420,10 +493,16 @@ impl SimWorld {
         )
     }
 
-    /// A hit of player `attacker` on player `target` landed: the fight of their duel goes on
-    /// [`FIGHT_MS`] more; a target that went down is out, and the duel ends when its team is.
+    /// A hit of player `attacker` on player `target` landed: a fight that only one of them
+    /// duels in ends as an interference; else the fight of their duel goes on [`FIGHT_MS`]
+    /// more, a target that went down is out, and the duel ends when its team is.
     pub(super) fn duel_hit(&mut self, attacker: u64, target: u64) {
         let now_ms = self.server_ms;
+        for index in 0..self.duels.running.len() {
+            if self.duels.running[index].interfered(attacker, target) {
+                self.end_duel(index, Outcome::Interference, now_ms);
+            }
+        }
         let Some(index) = self
             .duels
             .running
@@ -459,9 +538,8 @@ impl SimWorld {
     }
 
     /// Player `number` forfeits its duel (the client event [`FORFEIT_EVENT`]): in the countdown
-    /// or the fight it is out, and its team loses once its every duelist is.
+    /// or the fight it is out ([`SimWorld::put_duelist_out`]).
     pub(super) fn forfeit_duel(&mut self, number: u64) {
-        let now_ms = self.server_ms;
         let Some((index, at)) = self
             .duels
             .running
@@ -475,9 +553,18 @@ impl SimWorld {
         else {
             return;
         };
-        self.duels.running[index].duelists[at].out = true;
         tracing::info!(player = number, "duel forfeited");
-        if let Some(beaten) = self.duels.running[index].beaten_team() {
+        self.put_duelist_out(index, at);
+    }
+
+    /// The duelist at `at` of the duel at `index` is out: in the fight its team loses once its
+    /// every duelist is; in the countdown the countdown's end decides.
+    fn put_duelist_out(&mut self, index: usize, at: usize) {
+        let now_ms = self.server_ms;
+        self.duels.running[index].duelists[at].out = true;
+        if matches!(self.duels.running[index].phase, Phase::Fight { .. })
+            && let Some(beaten) = self.duels.running[index].beaten_team()
+        {
             self.end_duel(index, Outcome::Won(other_team(beaten)), now_ms);
             return;
         }
@@ -493,8 +580,8 @@ impl SimWorld {
         );
     }
 
-    /// Ends the duel at `index` at `now_ms` with `outcome`: each duelist that is out gets the
-    /// lost status, a won duel names the winning team.
+    /// Ends the duel at `index` at `now_ms` with `outcome`: the script state of the outcome, each
+    /// duelist that is out gets the lost status, a won duel names the winning team.
     fn end_duel(&mut self, index: usize, outcome: Outcome, now_ms: u64) {
         let timers = self.fight_timer(index);
         let duel = &mut self.duels.running[index];
@@ -512,16 +599,13 @@ impl SimWorld {
             .collect();
         let entities: Vec<Entity> = duel.duelists.iter().map(|duelist| duelist.entity).collect();
         let list_version = duel.list_version;
-        let winner = match outcome {
-            Outcome::Won(team) => Some(team),
-            Outcome::Draw => None,
-        };
         self.change_duel_state(
             index,
             GameModeState {
-                script_state: Some(ENDED_STATE),
+                script_state: Some(outcome.script_state()),
                 statuses: status_changes(&out, version),
-                values: winner
+                values: outcome
+                    .winner()
                     .map(|team| full(version, vec![(WINNING_TEAM, u64::from(wire_index(team)))])),
                 timers: Some(timers),
                 ..GameModeState::default()
@@ -540,26 +624,23 @@ impl SimWorld {
         tracing::info!(?outcome, "duel ended");
     }
 
-    /// Runs the duels: a countdown that ended starts its fight, a fight whose timer ran out
-    /// ends in a draw, the duelists that were out stand up, and the players leave an ended
-    /// duel. A duel one of whose players is gone ends at once.
+    /// Runs the duels: a duelist that left or stands in a sanctuary is out
+    /// ([`SimWorld::duelists_gone`]), a countdown that ended starts its fight or ends the duel,
+    /// a fight whose timer ran out ends in a draw, the duelists that were out stand up, and the
+    /// players leave an ended duel. A duel whose every player left goes at once.
     pub(super) fn tick_duels(&mut self) {
         let now_ms = self.server_ms;
         let mut index = 0;
         while index < self.duels.running.len() {
+            self.duelists_gone(index);
             let duel = self.duels.running[index].clone();
-            let here = duel.duelists.iter().all(|duelist| {
-                self.world
-                    .get::<Player>(duelist.entity)
-                    .is_some_and(|player| player.number == duelist.number)
-            });
             match duel.phase {
-                _ if !here => {
+                _ if duel.duelists.iter().all(|duelist| duelist.left) => {
                     self.leave_duel(index);
                     continue;
                 }
                 Phase::Countdown { fight_ms } if now_ms >= fight_ms => {
-                    self.start_fight(index, now_ms)
+                    self.end_countdown(index, now_ms)
                 }
                 Phase::Fight { ends_ms } if now_ms >= ends_ms => {
                     self.end_duel(index, Outcome::Draw, now_ms)
@@ -576,6 +657,58 @@ impl SimWorld {
                 Phase::Countdown { .. } | Phase::Fight { .. } => {}
             }
             index += 1;
+        }
+    }
+
+    /// The duelists of the duel at `index` that left the sim or stand in a sanctuary. In its
+    /// countdown or its fight, one that stands in a sanctuary is out; one that left is out when
+    /// it was not and the duel is in its countdown, or in its fight with another duelist of its
+    /// team and one of the other team standing; a lone duelist that leaves the fight ends it in
+    /// a draw. After the end a duelist that leaves only leaves.
+    fn duelists_gone(&mut self, index: usize) {
+        let now_ms = self.server_ms;
+        for at in 0..self.duels.running[index].duelists.len() {
+            let duelist = self.duels.running[index].duelists[at];
+            if duelist.left {
+                continue;
+            }
+            let ended = matches!(self.duels.running[index].phase, Phase::Ended { .. });
+            let player = self
+                .world
+                .get::<Player>(duelist.entity)
+                .filter(|player| player.number == duelist.number);
+            let Some(player) = player else {
+                self.duels.running[index].duelists[at].left = true;
+                let duel = &self.duels.running[index];
+                let lone = matches!(duel.phase, Phase::Fight { .. })
+                    && !duelist.out
+                    && (duel.standing(duelist.team) <= 1
+                        || duel.standing(other_team(duelist.team)) == 0);
+                if lone {
+                    self.end_duel(index, Outcome::Draw, now_ms);
+                } else if !ended && !duelist.out {
+                    self.put_duelist_out(index, at);
+                }
+                continue;
+            };
+            if !ended && !duelist.out && player.pvp_wait.in_sanctuary() {
+                tracing::info!(player = duelist.number, "duelist in a sanctuary");
+                self.put_duelist_out(index, at);
+            }
+        }
+    }
+
+    /// The countdown of the duel at `index` ended at `now_ms`: the fight starts when both teams
+    /// have a duelist that is not out; else the duel ends, a draw when neither has one.
+    fn end_countdown(&mut self, index: usize, now_ms: u64) {
+        let duel = &self.duels.running[index];
+        let beaten: Vec<usize> = (0..TEAMS)
+            .filter(|team| duel.standing(*team) == 0)
+            .collect();
+        match beaten.as_slice() {
+            [] => self.start_fight(index, now_ms),
+            [team] => self.end_duel(index, Outcome::Won(other_team(*team)), now_ms),
+            _ => self.end_duel(index, Outcome::Draw, now_ms),
         }
     }
 
@@ -681,6 +814,7 @@ pub(super) mod tests {
     use nw_messages::{FacetHeader, GameModeClientMsg, MemberState};
 
     use super::*;
+    use crate::trading_post::{Settlement, Settlements};
     use crate::world::tests::{MANY, connection, join, settings, world_with_spawns_in};
 
     /// The players of the test duels, in a row two metres apart.
@@ -779,7 +913,7 @@ pub(super) mod tests {
             },
         );
         assert!(!world.duels.fighting(FIRST, SECOND), "the duel ended");
-        assert_eq!(duel_state(&world).script_state, Some(ENDED_STATE));
+        assert_eq!(duel_state(&world).script_state, Some(FINISHED_STATE));
         assert_eq!(winner(&world), Some(1), "the second player's team");
         assert_eq!(statuses(&world), [LOST_STATUS, PLAYING_STATUS]);
         world.server_ms += STAND_UP_MS;
@@ -790,24 +924,113 @@ pub(super) mod tests {
         assert!(!world.duels.dueling(FIRST) && !world.duels.dueling(SECOND));
     }
 
-    /// A forfeit in the countdown ends the duel before its fight; the first team wins when the
-    /// second forfeits; a later forfeit changes nothing.
+    /// The HUD's `DuelRequest_Forfeit` (3166465118) is the event the script's forfeit handler
+    /// takes (`FUN_1471fb690`).
     #[test]
-    fn a_forfeit_in_the_countdown_ends_the_duel_before_its_fight() {
-        let mut world = world_of(&[FIRST, SECOND]);
-        let teams = [
-            vec![entity(&mut world, FIRST)],
-            vec![entity(&mut world, SECOND)],
-        ];
+    fn the_forfeit_event_is_the_huds() {
+        const HUD_FORFEIT: u32 = 3_166_465_118;
+        assert_eq!(FORFEIT_EVENT, HUD_FORFEIT);
+    }
+
+    /// Starts the duel of the lone players `first` and `second`.
+    fn counting_down(world: &mut SimWorld, first: u64, second: u64) {
+        let teams = [vec![entity(world, first)], vec![entity(world, second)]];
         assert!(world.start_duel(teams));
+    }
+
+    /// A forfeit in the countdown puts the player out; the countdown's end then ends the duel
+    /// before its fight, and the first team wins when the second forfeited.
+    #[test]
+    fn a_forfeit_in_the_countdown_ends_the_duel_at_the_countdowns_end() {
+        let mut world = world_of(&[FIRST, SECOND]);
+        counting_down(&mut world, FIRST, SECOND);
         world.forfeit_duel(SECOND);
-        assert_eq!(winner(&world), Some(0));
-        world.forfeit_duel(FIRST);
-        assert_eq!(winner(&world), Some(0), "an ended duel takes no forfeit");
+        assert_eq!(statuses(&world), [PLAYING_STATUS, LOST_STATUS]);
+        assert_eq!(duel_state(&world).script_state, Some(COUNTDOWN_STATE));
         world.server_ms += COUNTDOWN_MS;
         world.tick_duels();
         assert!(!world.duels.fighting(FIRST, SECOND), "no fight starts");
-        assert_eq!(duel_state(&world).script_state, Some(ENDED_STATE));
+        assert_eq!(duel_state(&world).script_state, Some(FINISHED_STATE));
+        assert_eq!(winner(&world), Some(0));
+        world.forfeit_duel(FIRST);
+        assert_eq!(winner(&world), Some(0), "an ended duel takes no forfeit");
+    }
+
+    /// Both players forfeit in the countdown: no team has a player at its end, a draw.
+    #[test]
+    fn a_countdown_with_no_team_left_ends_in_a_draw() {
+        let mut world = world_of(&[FIRST, SECOND]);
+        counting_down(&mut world, FIRST, SECOND);
+        world.forfeit_duel(FIRST);
+        world.forfeit_duel(SECOND);
+        world.server_ms += COUNTDOWN_MS;
+        world.tick_duels();
+        assert_eq!(duel_state(&world).script_state, Some(DRAW_STATE));
+        assert_eq!(winner(&world), None);
+    }
+
+    /// A hit between a duelist and a player of no duel in the fight is an interference: the
+    /// duel ends with no `WinningTeamIdx`; the players leave as after any end.
+    #[test]
+    fn a_third_players_hit_ends_the_duel_as_an_interference() {
+        let mut world = world_of(&[FIRST, SECOND, THIRD]);
+        fighting(&mut world, [&[FIRST], &[SECOND]]);
+        world.duel_hit(FIRST, SECOND);
+        assert!(world.duels.fighting(FIRST, SECOND), "a duel hit goes on");
+        world.duel_hit(THIRD, SECOND);
+        assert!(!world.duels.fighting(FIRST, SECOND), "the duel ended");
+        assert_eq!(duel_state(&world).script_state, Some(INTERFERENCE_STATE));
+        assert_eq!(winner(&world), None);
+        world.server_ms += LEAVE_MS;
+        world.tick_duels();
+        assert!(!world.duels.dueling(FIRST) && !world.duels.dueling(SECOND));
+    }
+
+    /// A lone duelist that leaves the sim in the fight ends the duel in a draw.
+    #[test]
+    fn a_lone_duelist_that_leaves_the_fight_ends_it_in_a_draw() {
+        let mut world = world_of(&[FIRST, SECOND]);
+        fighting(&mut world, [&[FIRST], &[SECOND]]);
+        assert!(world.leave(&connection(SECOND)).is_some(), "it leaves");
+        world.tick_duels();
+        assert!(!world.duels.dueling(SECOND), "it left");
+        assert!(world.duels.dueling(FIRST), "the other is still in the mode");
+        assert_eq!(duel_state(&world).script_state, Some(DRAW_STATE));
+        assert_eq!(winner(&world), None);
+    }
+
+    /// A duelist that leaves a group duel's fight with a mate standing is out; the duel goes on.
+    #[test]
+    fn a_duelist_that_leaves_with_a_mate_standing_is_out() {
+        let mut world = world_of(&[FIRST, SECOND, THIRD, FOURTH]);
+        fighting(&mut world, [&[FIRST, THIRD], &[SECOND, FOURTH]]);
+        assert!(world.leave(&connection(THIRD)).is_some(), "it leaves");
+        world.tick_duels();
+        assert!(!world.duels.dueling(THIRD));
+        assert!(world.duels.fighting(FIRST, SECOND), "the duel goes on");
+        assert_eq!(
+            statuses(&world),
+            [PLAYING_STATUS, LOST_STATUS, PLAYING_STATUS, PLAYING_STATUS]
+        );
+    }
+
+    /// A duelist in a sanctuary is out (the script's area event `sanctuary`): the first team,
+    /// whose lone duelist is the first in the participant order, loses.
+    #[test]
+    fn a_duelist_in_a_sanctuary_is_out() {
+        const SETTLEMENT: u64 = 1;
+        let mut world = world_of(&[FIRST, SECOND]);
+        fighting(&mut world, [&[FIRST], &[SECOND]]);
+        std::sync::Arc::make_mut(&mut world.content).settlements =
+            Settlements::of(vec![Settlement {
+                id: SETTLEMENT,
+                x: 0.0,
+                y: 0.0,
+            }]);
+        world.tick_pvp_flags(world.server_ms);
+        world.tick_duels();
+        assert_eq!(duel_state(&world).script_state, Some(FINISHED_STATE));
+        assert_eq!(winner(&world), Some(1));
     }
 
     /// A fight whose timer runs out is a draw: the duel ends with no `WinningTeamIdx`, so no
@@ -818,7 +1041,7 @@ pub(super) mod tests {
         fighting(&mut world, [&[FIRST], &[SECOND]]);
         world.server_ms += FIGHT_MS;
         world.tick_duels();
-        assert_eq!(duel_state(&world).script_state, Some(ENDED_STATE));
+        assert_eq!(duel_state(&world).script_state, Some(DRAW_STATE));
         assert_eq!(winner(&world), None);
         assert_eq!(statuses(&world), [PLAYING_STATUS; 2]);
     }
@@ -849,7 +1072,7 @@ pub(super) mod tests {
         );
         world.forfeit_duel(FOURTH);
         assert_eq!(winner(&world), Some(0));
-        assert_eq!(duel_state(&world).script_state, Some(ENDED_STATE));
+        assert_eq!(duel_state(&world).script_state, Some(FINISHED_STATE));
     }
 
     #[test]

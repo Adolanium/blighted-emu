@@ -3068,12 +3068,35 @@ impl SimWorld {
     /// ground with the solids shown to it ([`Footing`]): what its next own state tells its
     /// client when it changed.
     fn footing_of(&self, entity: Entity) -> Option<Footing> {
+        self.over_player_ground(entity, |ground, at, sea_level_m| {
+            Footing::of(ground, at, sea_level_m)
+        })
+    }
+
+    /// Whether player `entity` is in deep water: its body's feet are at the swim height of the
+    /// water there or under it, the rule of its body's swim
+    /// ([`nw_sim_core::character::swim_floor_at`]).
+    fn in_deep_water(&self, entity: Entity) -> bool {
+        self.over_player_ground(entity, |ground, at, sea_level_m| {
+            nw_sim_core::character::swim_floor_at(ground, at.x, at.y, sea_level_m)
+                .is_some_and(|swim_floor| at.z <= swim_floor)
+        })
+        .unwrap_or(false)
+    }
+
+    /// `look` at player `entity`'s body where the server has it, over its ground with the
+    /// solids shown to it, with the sea level.
+    fn over_player_ground<T>(
+        &self,
+        entity: Entity,
+        look: impl FnOnce(&dyn Ground, Position, f32) -> T,
+    ) -> Option<T> {
         let at = self.world.get::<Body>(entity)?.motion.position();
         let solids = self.world.get::<Player>(entity)?.solids.clone();
         let sea_level_m = self.settings.ocean_level_m;
         Some(match solids {
-            Some(solids) => Footing::of(&LevelGround::new(&*self.ground, solids), at, sea_level_m),
-            None => Footing::of(&*self.ground, at, sea_level_m),
+            Some(solids) => look(&LevelGround::new(&*self.ground, solids), at, sea_level_m),
+            None => look(&*self.ground, at, sea_level_m),
         })
     }
 
