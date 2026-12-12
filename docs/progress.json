@@ -4705,6 +4705,10 @@
               "proof": "tests"
             },
             {
+              "check": "A rider who leaves a road keeps the road speed for 1 s and then slows to the off road speed over 1 s, as the client (2026-12-12, tests across a road edge and across a sim handoff): the client's rule (`FUN_145c50570`) holds the road speeds for `javelin.mount-remain-onroad-when-offroad-seconds` and then blends to the off road speeds over `javelin.mount-lerp-to-offroad-from-onroad-seconds`; a road or water entry changes the speeds at once. The two values are Inferred: no client file, config or default call holds them; 22 clean retail road leaves held a median 1.045 s and eased a median 0.95 s. Before, the server slowed at the road edge at once and pulled back the client for about 1.4 s (live 2026-12-11, 0.3 m a record). Open: a live ride over a road edge.",
+              "proof": "tests"
+            },
+            {
               "check": "A rider turns at the horse's own turn rate, as the client does: the rate comes from the mount's movement table by speed, with its own game pad rates and walk rate; a backwards mount turns round (2026-12-11, tests on the real tables with keyboard and controller). Live 2026-12-11: before this fix the server's horse took the camera's way at once and 10 to 30 % of mounted records were pulled back over 0.3 m.",
               "proof": "tests"
             },

@@ -28,4 +28,5 @@ workspace = true
 
 [dev-dependencies]
 nw-content = { workspace = true, features = ["test-util"] }
+postcard.workspace = true
 proptest.workspace = true
