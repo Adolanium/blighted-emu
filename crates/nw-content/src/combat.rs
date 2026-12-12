@@ -67,6 +67,9 @@ fn spells_by_id(tables: &Tables) -> Vec<MobSpell> {
 pub const DEFAULT_PLAYER_VITALS_ID: &str = "Player";
 /// The player sword of `WeaponItemDefinitions`.
 pub const DEFAULT_WEAPON_ID: &str = "SwordT1";
+/// The `WeaponItemDefinitions` row of a player's bare hands (`BaseDamage` 175 in build
+/// 25810808; the damage rows `Unarmed_Punch_Attack1` and on).
+const UNARMED_WEAPON_ID: &str = "Unarmed";
 /// The `RangedAttackProfile` of a weapon that fires spread shots.
 const SPREAD_SHOT_PROFILE: &str = "Blunderbuss";
 /// The end of the name of the slash twin of a damage row (`Damned_1H_Melee_Heavy_Slash` beside
@@ -1252,6 +1255,8 @@ pub struct CombatData {
     mob_types: HashMap<u32, MobType>,
     levels: HashMap<u32, LevelRow>,
     weapon: WeaponRow,
+    /// The row of the bare hands ([`UNARMED_WEAPON_ID`]); `None` when the tables lack it.
+    unarmed: Option<WeaponRow>,
     /// The weapon row of each item that is a weapon, by lower-case item id.
     item_weapons: HashMap<String, WeaponRow>,
     /// The armor row of each item that is armor, by lower-case item id.
@@ -1325,6 +1330,11 @@ impl CombatData {
             .find(|(id, _)| *id == rows.weapon_id)
             .map(|(_, weapon)| *weapon)
             .ok_or_else(|| CombatDataError::MissingWeapon(rows.weapon_id.clone()))?;
+        let unarmed = source
+            .weapons
+            .iter()
+            .find(|(id, _)| id == UNARMED_WEAPON_ID)
+            .map(|(_, weapon)| *weapon);
         let mut table_attacks: HashMap<(String, String), AttackRow> = HashMap::new();
         for row in &source.attacks {
             let key = (row.table.to_lowercase(), row.damage_id.to_lowercase());
@@ -1514,6 +1524,7 @@ impl CombatData {
             mob_types,
             levels: source.levels.into_iter().collect(),
             weapon,
+            unarmed,
             item_weapons,
             item_armors,
             item_ranged_profiles,
@@ -1772,6 +1783,11 @@ impl CombatData {
     /// The stance of a character with no weapon.
     pub fn unarmed_stance(&self) -> Option<&Stance> {
         self.stance(stance_key(""))
+    }
+
+    /// The weapon row of a player's bare hands (`Unarmed`); `None` when the tables lack it.
+    pub const fn unarmed_weapon(&self) -> Option<&WeaponRow> {
+        self.unarmed.as_ref()
     }
 
     /// The out-of-combat vision offset of `creature_type`; 0 without a row.

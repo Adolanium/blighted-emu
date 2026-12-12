@@ -1612,7 +1612,7 @@ impl SimWorld {
     /// takes it times its healer's scaling ([`SimWorld::healer_scaling`]).
     pub(super) fn spell_heal_base(&self, caster: Entity) -> f64 {
         self.held_weapon(caster).map_or_else(
-            || self.combat.data.weapon().base_damage,
+            || self.bare_hands(caster).base_damage,
             |(weapon, gear_score)| weapon.base_damage * weapon_damage_scale(gear_score),
         )
     }
@@ -1625,9 +1625,7 @@ impl SimWorld {
     /// `HealthModifierDamageBased` -0.17, so a tick takes what the storm's first hit takes
     /// before the target's armor.
     pub(super) fn spell_damage_base(&self, caster: Entity) -> f64 {
-        let weapon = self
-            .held_weapon(caster)
-            .map_or_else(|| *self.combat.data.weapon(), |(weapon, _)| weapon);
+        let weapon = self.hand_weapon(caster);
         self.spell_heal_base(caster) * self.damage_scaling(caster, &weapon)
     }
 
