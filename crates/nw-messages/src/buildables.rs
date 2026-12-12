@@ -461,6 +461,42 @@ impl GuildCrest {
         foreground_color: NO_GUILD_COLOR,
     };
 
+    /// The crest a new company gets when its creator gave one with no symbol: the crest of the
+    /// retail company create (`creating_a_company`: background 236, foreground 28 and their
+    /// colours, Observed). A company crest with both indexes 0 ([`Self::NONE`]) showed as a
+    /// plain white block over the company's settlement on the map (live 2026-12-12).
+    pub const COMPANY_DEFAULT: Self = Self {
+        background: 0xec,
+        background_color: [
+            f32::from_bits(0x3f07_8788),
+            f32::from_bits(0x3e48_c8ca),
+            f32::from_bits(0x3f53_d3d5),
+            f32::from_bits(0x3f80_0000),
+        ],
+        foreground: 0x1c,
+        foreground_color: [
+            f32::from_bits(0x3eb0_b0b1),
+            f32::from_bits(0x3ef8_f8fa),
+            f32::from_bits(0x3f3c_bcbd),
+            f32::from_bits(0x3f80_0000),
+        ],
+    };
+
+    /// Whether it shows a symbol: one of its indexes is not 0.
+    pub const fn shows_a_symbol(&self) -> bool {
+        self.background != 0 || self.foreground != 0
+    }
+
+    /// It as a new company's crest: [`Self::COMPANY_DEFAULT`] in place of one with no symbol.
+    #[must_use]
+    pub const fn for_a_new_company(self) -> Self {
+        if self.shows_a_symbol() {
+            self
+        } else {
+            Self::COMPANY_DEFAULT
+        }
+    }
+
     pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
         let color = |reader: &mut Reader<'_>| -> Result<[f32; COLOR_COMPONENTS], MessageError> {
             Ok([reader.f32()?, reader.f32()?, reader.f32()?, reader.f32()?])

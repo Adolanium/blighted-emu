@@ -595,6 +595,21 @@ mod tests {
         assert_eq!(name, "Test");
         assert_eq!((crest.background, crest.foreground), (0xec, 0x1c));
         assert_eq!(
+            crest,
+            GuildCrest::COMPANY_DEFAULT,
+            "the default is the retail create's crest"
+        );
+        assert_eq!(
+            crest.for_a_new_company(),
+            crest,
+            "a crest with a symbol stays"
+        );
+        assert_eq!(
+            GuildCrest::NONE.for_a_new_company(),
+            GuildCrest::COMPANY_DEFAULT,
+            "a crest with no symbol takes the default"
+        );
+        assert_eq!(
             call(LIST_BY_NAME_TYPE_INDEX, &format!("{REQUEST}00001400")),
             GuildCall::List {
                 order: ListOrder::Name,
