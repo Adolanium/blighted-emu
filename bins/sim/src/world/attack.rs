@@ -13837,6 +13837,7 @@ mod tests {
                 vitals_id: 0,
                 category_id: 0,
                 level: 0,
+                asset: None,
             }),
             player: None,
         }

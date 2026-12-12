@@ -2889,6 +2889,10 @@
             {
               "check": "The sim logs each mob health send to each player (debug), to set against the client trace when a health bar stops again (2026-12-11, tests).",
               "proof": "tests"
+            },
+            {
+              "check": "One mob per alias spawner (2026-12-12, tests): the level lists such a spawner once per alias entry, so 1,144 open world spawners stood 2 to 7 mobs on one place (for example two axe throwers where retail has one). The sim keeps one spawn per spawner and picks one of its looks at each spawn, as retail does. Needs the new table: `content-tool alias-spawners`.",
+              "proof": "tests"
             }
           ]
         },
@@ -6284,6 +6288,7 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "**One mob per alias spawner (2026-12-12):** open world camps no longer stand two or more of the same mob on one place; each such spawner runs one mob, of a look picked at each spawn (male or female, and so on), as on retail. Tests only until a live check; needs `content-tool alias-spawners`.",
     "**Attack starts from the action lists (2026-12-11):** melee attacks and their lunge start in the client's record; staggers end at the stun time. Tests.",
     "**Ice gauntlet heavy, Whirlwind and bison trample (2026-12-11):** an ice gauntlet heavy no longer adds a light cast after it, the keys move the body through a great axe Whirlwind on the server as on the client, and a fleeing bison no longer tramples a player beside it each tick. Tests; the bison fix also live on the PC.",
     "**Flail block after a swap and horse jump (2026-12-11):** a swap from a staff straight to a flail with a shield now blocks with the shield, and a horse jump moves forward on the server as on the client. Tests only until a live check.",
@@ -6612,6 +6617,6 @@
     "Mob recheck (2026-12-11, tests): one hit per swing per DamageKey per target; Flee config pick (MotionKind::Flight) for 58 of 59 fleeing archetypes; mob body from config 0 or own capsule, x CharacterScale, offset by facing (creature table collider_offset_mm); mob stop = radius x scale + player radius from the body middle (2,076 sim tests in both walk map modes, clippy -D warnings)."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-12-11",
+  "updated": "2026-12-12",
   "lastCommit": "6d708f07"
 }
