@@ -3675,6 +3675,10 @@
               "proof": "tests"
             },
             {
+              "check": "Reaching a tradeskill rank that names a game event fires it, so the riding rank rewards come, as retail (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
               "check": "A deposit into storage fills the stored stack of its item that is not full first, the rest as a new stack (2026-12-12, tests), as retail did; gear never stacks. Before, each deposit opened a new slot.",
               "proof": "tests"
             },

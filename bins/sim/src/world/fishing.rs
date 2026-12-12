@@ -1509,6 +1509,7 @@ impl SimWorld {
             return;
         };
         let number = player.number;
+        let mut rank_events = Vec::new();
         if let Some(mastery) = content.progression.tradeskill(FISHING_TRADESKILL) {
             // The held effects' share (`EXP_Fishing`: the summer medley foods) is Inferred, in
             // the form the gathers have (`Token_Gather_1`, `Playthrough_Part_02`).
@@ -1522,9 +1523,12 @@ impl SimWorld {
                 ONCE,
                 content.gameplay.xp.progression(FISHING_TRADESKILL) * bonus,
             );
-            gain_progression(&mut player, &content, mastery, gain);
+            rank_events = gain_progression(&mut player, &content, mastery, gain);
         }
         tracing::info!(target: PLAY_TARGET, player = number, item = %fight.item, "fish caught");
+        for rank_event in rank_events {
+            self.fire_game_event(number, &rank_event, now_ms);
+        }
         self.give_loot(
             number,
             vec![(fight.item.clone(), ONCE)],

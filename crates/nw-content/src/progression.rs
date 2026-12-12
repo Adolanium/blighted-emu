@@ -141,6 +141,11 @@ pub struct Mastery {
     /// for a progression whose rank table has none (only the territory standing table has
     /// them in content bundle 25810808: 0, 100, 150, 200, ...).
     rank_rewards: Vec<u32>,
+    /// The game event reaching each rank fires (`GameEventId` of a `TradeskillRankData` row),
+    /// by rank; empty for a progression whose rank table names none (content bundle 25810808:
+    /// only `Riding` names them, `Reward_Mounts_RidingTradeskill_10` at rank 10 to `_240` at
+    /// rank 250).
+    rank_events: BTreeMap<u16, String>,
 }
 
 impl Mastery {
@@ -288,6 +293,11 @@ impl Mastery {
             .unwrap_or_default()
     }
 
+    /// The game event reaching rank `rank` fires; `None` for a rank without one.
+    pub fn rank_event(&self, rank: u16) -> Option<&str> {
+        self.rank_events.get(&rank).map(String::as_str)
+    }
+
     /// What the rank of a total of `experience` gives; the default for a mastery without
     /// perks.
     pub fn perks(&self, experience: u32) -> RankPerks {
@@ -407,6 +417,7 @@ impl Progression {
         .with_reputations(reputation_sources(tables))
         .with_respec_costs(respec_costs)
         .with_rank_rewards(rank_reward_sources(tables))
+        .with_rank_events(rank_event_sources(tables))
         .with_camp_tier_levels(camp_tier_levels(tables))
     }
 
@@ -462,6 +473,29 @@ impl Progression {
         self
     }
 
+    /// This progression with the tradeskill rank events `events` (tradeskill id, rank,
+    /// `GameEventId`): an event of a tradeskill it does not know, or of a rank out of range, is
+    /// left out.
+    #[must_use]
+    pub fn with_rank_events(
+        mut self,
+        events: impl IntoIterator<Item = (String, i64, String)>,
+    ) -> Self {
+        for (id, rank, event) in events {
+            let Ok(rank) = u16::try_from(rank) else {
+                continue;
+            };
+            if let Some(mastery) = self
+                .tradeskills
+                .iter_mut()
+                .find(|mastery| mastery.id.eq_ignore_ascii_case(&id))
+            {
+                mastery.rank_events.insert(rank, event);
+            }
+        }
+        self
+    }
+
     /// This progression with the other ranked progressions and currencies of `sources`; a
     /// source without ranks, or with the id of a weapon mastery or tradeskill, is left out.
     #[must_use]
@@ -491,6 +525,7 @@ impl Progression {
                     kind,
                     perks: Vec::new(),
                     rank_rewards: Vec::new(),
+                    rank_events: BTreeMap::new(),
                 }
             })
             .collect();
@@ -586,6 +621,7 @@ impl Progression {
                     kind: MasteryKind::Tradeskill,
                     perks: source.ranks.iter().map(|row| row.perks).collect(),
                     rank_rewards: Vec::new(),
+                    rank_events: BTreeMap::new(),
                 }
             })
             .collect();
@@ -616,6 +652,7 @@ impl Progression {
                     kind: MasteryKind::Weapon,
                     perks: Vec::new(),
                     rank_rewards: Vec::new(),
+                    rank_events: BTreeMap::new(),
                 })
                 .collect(),
             tradeskills: Vec::new(),
@@ -796,6 +833,37 @@ fn rank_reward_sources(tables: &Tables) -> Vec<(String, i64, i64)> {
         .flat_map(|(id, rows)| {
             rows.iter()
                 .map(move |(rank, reward)| (id.clone(), *rank, *reward))
+        })
+        .collect()
+}
+
+/// The `GameEventId` of every rank of every tradeskill's rank table (tradeskill id, rank,
+/// event); a rank without one is left out.
+fn rank_event_sources(tables: &Tables) -> Vec<(String, i64, String)> {
+    let rank_tables: HashMap<String, Vec<(i64, String)>> = tables
+        .tradeskill_rank_data
+        .iter()
+        .map(|table| {
+            let rows = table
+                .rows
+                .iter()
+                .filter_map(|row| Some((row.level, row.game_event_id.clone()?)))
+                .filter(|(_, event)| !event.is_empty())
+                .collect();
+            (table.unique_id.to_lowercase(), rows)
+        })
+        .collect();
+    tables
+        .categorical_progression_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            let rows = rank_tables.get(&row.rank_table_id.as_deref()?.to_lowercase())?;
+            Some((row.categorical_progression_id.clone(), rows))
+        })
+        .flat_map(|(id, rows)| {
+            rows.iter()
+                .map(move |(rank, event)| (id.clone(), *rank, event.clone()))
         })
         .collect()
 }
@@ -984,6 +1052,25 @@ pub(crate) mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn a_tradeskill_rank_names_the_game_event_reaching_it_fires() {
+        // Content bundle 25810808: `Riding` row `Level` 10 names
+        // `Reward_Mounts_RidingTradeskill_10`.
+        const EVENT: &str = "Reward_Mounts_RidingTradeskill_10";
+        const EVENT_RANK: i64 = 3;
+        let progression = progression()
+            .with_tradeskills([skinning()])
+            .with_rank_events([
+                ("SKINNING".to_owned(), EVENT_RANK, EVENT.to_owned()),
+                ("Unknown".to_owned(), EVENT_RANK, EVENT.to_owned()),
+                ("Skinning".to_owned(), -1, EVENT.to_owned()),
+            ]);
+        let skinning = progression.tradeskill("Skinning").expect("tradeskill");
+        let rank = u16::try_from(EVENT_RANK).expect("rank");
+        assert_eq!(skinning.rank_event(rank), Some(EVENT));
+        assert_eq!(skinning.rank_event(rank + 1), None, "a rank without one");
     }
 
     #[test]
