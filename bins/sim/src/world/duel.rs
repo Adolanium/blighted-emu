@@ -10,7 +10,8 @@
 //!   state (3312) names the mode, with the join flags and its team.
 //! - 73.315: script state 3 and a new timer 90 s later; each player's participant flags change
 //!   and its temporary affiliation (3563) names its own team (kind 1) and the other (kind 4).
-//!   From here the two can hurt each other.
+//!   From here the two can hurt each other; in the countdown before, they cannot, whatever
+//!   their open-world flags (Inferred: no hit between the two in either countdown).
 //! - each hit between the two: the timer again, 90 s after the hit.
 //! - 83.896: one player's health reaches 0. It goes down (the incapacitated state), it does
 //!   not die. Script state 0, its status 11, an end value 0, the timer again; each player's
@@ -122,6 +123,15 @@ impl Duels {
     pub(super) fn fighting(&self, first: u64, second: u64) -> bool {
         self.running.iter().any(|duel| {
             matches!(duel.phase, Phase::Fight { .. })
+                && duel.index_of(first).is_some()
+                && duel.index_of(second).is_some()
+        })
+    }
+
+    /// Whether players `first` and `second` wait in the countdown of one duel (module doc).
+    pub(super) fn counting_down(&self, first: u64, second: u64) -> bool {
+        self.running.iter().any(|duel| {
+            matches!(duel.phase, Phase::Countdown { .. })
                 && duel.index_of(first).is_some()
                 && duel.index_of(second).is_some()
         })

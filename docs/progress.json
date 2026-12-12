@@ -2770,6 +2770,10 @@
             {
               "check": "A bot takes and ends faction missions (2026-11-24, bots): it opens the faction board, reads the offered missions from its own state as a client does, and takes a PvE mission by its place in the list and a PvP mission by its id. A kill mission and a PvP dead drop mission each ended with a turn-in and gave territory standing, faction reputation and faction tokens; the PvP mission gave its faction 100 influence in its territory. Not checked: whether retail asks for the PvP flag in a PvP mission.",
               "proof": "bots"
+            },
+            {
+              "check": "duelists cannot hurt each other in the countdown",
+              "proof": "tests"
             }
           ]
         }
@@ -6348,6 +6352,7 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "Duel countdown blocks hits",
     "Group kick vote",
     "Group cancel and target pings",
     "Streamer mode blocks whispers, trades and duels",
@@ -6692,5 +6697,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-12",
-  "lastCommit": "5db4838a"
+  "lastCommit": "06b5915e"
 }

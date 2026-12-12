@@ -1807,11 +1807,13 @@ impl SimWorld {
     /// the match's rule holds ([`super::arena_match`]: two teams, in a round; Inferred).
     pub(super) fn pvp_foes(&self, entity: Entity, other: Entity) -> bool {
         let number = |entity: Entity| self.world.get::<Player>(entity).map(|player| player.number);
-        if number(entity)
-            .zip(number(other))
-            .is_some_and(|(first, second)| first != second && self.duels.fighting(first, second))
+        let pair = number(entity).zip(number(other));
+        if pair.is_some_and(|(first, second)| first != second && self.duels.fighting(first, second))
         {
             return true;
+        }
+        if pair.is_some_and(|(first, second)| self.duels.counting_down(first, second)) {
+            return false;
         }
         if self.in_arena_match() {
             return number(entity)
@@ -13409,6 +13411,31 @@ mod tests {
         world.tick_duels();
         assert!(!world.duels.dueling(1) && !world.duels.dueling(PLAYER_2));
         assert!(world.start_duel(first, second), "a new duel can start");
+    }
+
+    /// The duelists cannot hurt each other in the countdown even when open-world PvP would let
+    /// them (the duel module doc).
+    #[test]
+    fn flagged_duelists_cannot_hurt_each_other_in_the_countdown() {
+        const PLAYER_2: u64 = 2;
+        const COUNTDOWN_MS: u64 = 6_000;
+        let mut world = fight();
+        join(&mut world, PLAYER_2, MOB_X + 3.0);
+        flag(&mut world, 1);
+        flag(&mut world, PLAYER_2);
+        let first = world.player_by_number(1).expect("player");
+        let second = world.player_by_number(PLAYER_2).expect("player");
+        assert!(world.pvp_foes(first, second), "open-world foes");
+        assert!(world.start_duel(first, second));
+        assert!(!world.pvp_foes(first, second) && !world.pvp_foes(second, first));
+        assert_eq!(
+            world.attack(&connection(1), PLAYER_2, LIGHT, NOW),
+            Err(AttackRefusal::UnknownTarget),
+            "no hit in the countdown"
+        );
+        world.server_ms += COUNTDOWN_MS;
+        world.tick_duels();
+        assert!(world.pvp_foes(first, second), "the fight");
     }
 
     #[test]
