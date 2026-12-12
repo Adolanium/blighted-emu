@@ -205,6 +205,29 @@ impl Salvage {
     pub fn of(&self, item: &str) -> Option<&SalvageRule> {
         self.by_item.get(&item.to_lowercase())
     }
+
+    /// The lowercase id of an item whose salvage sets achievement `achievement` (any case): its
+    /// `SalvageAchievement` (the sheet `Waltz_Guitar_Part1_Page1` sets
+    /// `MP_Waltz_Guitar_Part1_Page1`), or its `SalvageGameEventID` when `event_sets` says that
+    /// event's grant sets it (the box `MountItem_MountReward_Box_1` fires
+    /// `Reward_MountReward_Box_1`, whose `AchievementId` is `AwardAchievement_Mount_Horse_1`). Of
+    /// several, the lowest id.
+    pub fn item_setting(
+        &self,
+        achievement: &str,
+        event_sets: impl Fn(&str) -> bool,
+    ) -> Option<&str> {
+        self.by_item
+            .iter()
+            .filter(|(_, rule)| {
+                rule.achievement
+                    .as_deref()
+                    .is_some_and(|set| set.eq_ignore_ascii_case(achievement))
+                    || rule.event.as_deref().is_some_and(&event_sets)
+            })
+            .map(|(item, _)| item.as_str())
+            .min()
+    }
 }
 
 #[cfg(test)]
@@ -339,5 +362,23 @@ mod tests {
         assert_eq!(schematic.source, None, "a schematic gives no items");
         let chest = salvage.of("SoldierArchetypeChest_Upgrade").expect("chest");
         assert_eq!(chest.achievement, None);
+    }
+
+    #[test]
+    fn the_item_whose_salvage_sets_an_achievement_is_found_by_it() {
+        let salvage = salvage();
+        let no_event = |_: &str| false;
+        assert_eq!(
+            salvage.item_setting("SHATTERSLASHT4", no_event),
+            Some("schematic_shatterslasht4"),
+            "its own salvage achievement"
+        );
+        let juniper = |event: &str| event.eq_ignore_ascii_case("EventBagofJuniperBerriesLVL30");
+        assert_eq!(
+            salvage.item_setting("Event_Achievement", juniper),
+            Some("concealedvaultlvl30"),
+            "its salvage event sets it"
+        );
+        assert_eq!(salvage.item_setting("Unknown", no_event), None);
     }
 }

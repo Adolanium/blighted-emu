@@ -168,6 +168,39 @@ fn tool_slot_of(classes: &[String]) -> Option<u32> {
     })
 }
 
+/// The hidden paperdoll slot of an amulet: the client enum `PaperdollSlotTypes`
+/// (`FUN_145cac380`, build 25810808) gives `AMULET_SLOT` 5; Observed: retail
+/// `equipping_gear-items` equipped item index 400 into slot 5 (`Artifact_Set1_Amulet2` in the
+/// build 25810808 item order).
+const AMULET_SLOT: u32 = 5;
+/// The hidden paperdoll slot of an earring (`EquippableToken`): the same enum gives `TOKEN_SLOT`
+/// 6; the slot opens at level 40 ([`SLOT_UNLOCK_LEVELS`]), as `RewardMilestoneData`
+/// `EarringSlot`.
+const EARRING_SLOT: u32 = 6;
+/// The hidden paperdoll slot of a ring: the same enum gives `RING_SLOT` 7; the slot opens at
+/// level 20, as `RewardMilestoneData` `RingSlot`.
+const RING_SLOT: u32 = 7;
+
+/// The jewelry classes (an `ItemClass` part) and the slot each goes into. Build 25810808:
+/// `Artifact_Set1_Amulet1` is `Artifact+EquippableAmulet+Jewelry`, `Artifact_Set1_Ring1`
+/// `Artifact+EquippableRing+Jewelry`, `Artifact_Set1_Earring1` `Artifact+EquippableToken+Jewelry`.
+const JEWELRY_CLASSES: [(&str, u32); 3] = [
+    ("EquippableAmulet", AMULET_SLOT),
+    ("EquippableToken", EARRING_SLOT),
+    ("EquippableRing", RING_SLOT),
+];
+
+/// The jewelry slot of an item whose `ItemClass` parts are `classes`; `None` for an item that is
+/// no jewelry.
+fn jewelry_slot_of(classes: &[String]) -> Option<u32> {
+    classes.iter().find_map(|class| {
+        JEWELRY_CLASSES
+            .iter()
+            .find(|(jewelry, _)| class.eq_ignore_ascii_case(jewelry))
+            .map(|(_, slot_id)| *slot_id)
+    })
+}
+
 /// One item stack of a player.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Stack {
@@ -226,8 +259,8 @@ pub(super) enum EquipRefusal {
 /// character (shown level 1, `newchar-retail-2026-09-18` 1792695868408 ms) equipped its second
 /// weapon into slot 25.
 const SLOT_UNLOCK_LEVELS: [(u32, u32); 10] = [
-    (7, 20),
-    (6, 40),
+    (RING_SLOT, 20),
+    (EARRING_SLOT, 40),
     (slot::MAIN_HAND_OPTION_2, 1),
     (slot::MAIN_HAND_OPTION_3, 999),
     (slot::QUICK_SLOTS[1], 0),
@@ -1486,8 +1519,8 @@ impl Gear {
 
     /// Where a client equips item `item_id` (any case; its `ItemClass` parts `classes`) from the
     /// bag: the bag slot and instance of its first stack and the paperdoll slot it goes into
-    /// (the first slot of its worn kind, else its tool slot); `None` when the bag holds none or
-    /// the item has no slot.
+    /// (the first slot of its worn kind, else its tool slot, else its jewelry slot); `None` when
+    /// the bag holds none or the item has no slot.
     pub(super) fn equip_place(
         &self,
         item_id: &str,
@@ -1502,7 +1535,8 @@ impl Gear {
         let slot_id = stack
             .kind
             .map(first_slot)
-            .or_else(|| tool_slot_of(classes))?;
+            .or_else(|| tool_slot_of(classes))
+            .or_else(|| jewelry_slot_of(classes))?;
         Some((u32::try_from(index).ok()?, stack.item.instance, slot_id))
     }
 
@@ -1809,6 +1843,45 @@ pub(crate) mod tests {
         assert!(worn.contains(&PICK.to_owned()) && worn.contains(&KNIFE.to_owned()));
         assert_eq!(gear.worn_item(MINING_SLOT), Some(PICK));
         assert_eq!(gear.worn_item(SKINNING_SLOT), Some(KNIFE));
+    }
+
+    /// Build 25810808 artifact jewelry: an amulet goes into 5, an earring (`EquippableToken`)
+    /// into 6, a ring into 7 (the client enum `PaperdollSlotTypes`).
+    #[test]
+    fn a_jewelry_item_in_the_bag_is_equipped_into_its_jewelry_slot() {
+        let jewelry = [
+            (
+                "Artifact_Set1_Amulet1",
+                "Artifact+EquippableAmulet+Jewelry",
+                AMULET_SLOT,
+            ),
+            (
+                "Artifact_Set1_Earring1",
+                "Artifact+EquippableToken+Jewelry",
+                EARRING_SLOT,
+            ),
+            (
+                "Artifact_Set1_Ring1",
+                "Artifact+EquippableRing+Jewelry",
+                RING_SLOT,
+            ),
+        ];
+        let kits = kits_with(&jewelry.map(|(item, class, _)| (item, class)));
+        for (item, class, wanted) in jewelry {
+            // One gear each: a player wears one artifact at a time.
+            let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("kit");
+            let classes: Vec<String> = class.split('+').map(str::to_owned).collect();
+            assert!(gear.add(kits.item(item).expect("item"), 1, ItemReason::GmGive));
+            let (bag_slot, instance, slot_id) =
+                gear.equip_place(item, &classes).expect("in the bag");
+            assert_eq!(slot_id, wanted, "{item}");
+            assert_eq!(
+                gear.equip(bag_slot, slot_id, 1, instance, none_disabled),
+                Ok(item.to_owned()),
+                "the server takes the place the plan names"
+            );
+        }
+        assert_eq!(jewelry_slot_of(&["Resource".to_owned()]), None);
     }
 
     #[test]

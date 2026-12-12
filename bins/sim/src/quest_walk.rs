@@ -474,6 +474,13 @@ pub(crate) mod tests {
     /// config folder.
     #[cfg(feature = "local-data")]
     pub(crate) fn retail_world(name: &str) -> (LoadedLevel, SimWorld) {
+        let (_, level, world) = retail_config_and_world(name);
+        (level, world)
+    }
+
+    /// [`retail_world`] with the sim config it was loaded with.
+    #[cfg(feature = "local-data")]
+    fn retail_config_and_world(name: &str) -> (SimConfig, LoadedLevel, SimWorld) {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut config = load_sim_config(&repo.join("config/sim.toml")).expect("config");
         config.client_build_config = repo.join(&config.client_build_config);
@@ -488,7 +495,92 @@ pub(crate) mod tests {
         let level =
             load_level(&config, nw_content::layout::repo_layout().content_dir()).expect("level");
         let world = offline_world(&config, &level).expect("world");
-        (level, world)
+        (config, level, world)
+    }
+
+    /// The quests of the 2026-12-11 recheck whose walk faults came from the walk, walked on the
+    /// retail level as `quest-walk` walks them, each to its proven outcome (proof in
+    /// `local-data/scratch-work/quest-recheck/groupG`): a faction rank quest stops at the
+    /// handoff objective that has no row; a courier template no row gives is not offered; an
+    /// artifact quest passes its craft step by the craft of its recipe and its equip step by
+    /// the equip into its slot (its perk steps have faults of their own); the song sheet quest
+    /// passes its
+    /// achievement step by the sheet's salvage and stops at the bait no table of the data
+    /// has; the mount tour ends by the reward box's salvage; a kill at the Empyrean Forge
+    /// needs a run of its expedition; the altar puzzle ends by the altars' gathers.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_rechecked_quests_walk_to_their_proven_outcomes() {
+        const ARTIFACT_PREFIX: &str = "objective_artifact_";
+        const ARTIFACT_QUESTS: usize = 73;
+        const NO_HANDOFF: &str = "which has no objective row";
+        const NEEDS_RUN: &str = "needs a run of game mode DungeonGreatCleave01";
+        const NO_BAIT: &str = "no source of BaitMaudlinbugT1";
+        const ARTIFACT_CRAFT_STEP: &str = "Task_Craft_";
+        const ARTIFACT_EQUIP_STEP: &str = "Task_Equip_";
+        let wanted: [(&str, Outcome, Option<&str>); 13] = [
+            ("9804_C_0001_RankUp", Outcome::Broken, Some(NO_HANDOFF)),
+            ("9804_M_0001_RankUp", Outcome::Broken, Some(NO_HANDOFF)),
+            ("9809_C_0001_RankUp", Outcome::Broken, Some(NO_HANDOFF)),
+            ("9809_M_0001_RankUp", Outcome::Broken, Some(NO_HANDOFF)),
+            ("M_delivery", Outcome::NotOffered, None),
+            ("M_merchant_transport_item", Outcome::NotOffered, None),
+            ("CM_merchant_transport_item", Outcome::NotOffered, None),
+            ("13_Summer_02_Maudlinbugs", Outcome::Broken, Some(NO_BAIT)),
+            ("EF_Tour_0", Outcome::Completed, None),
+            ("FM_Raid_0314", Outcome::NotWalked, Some(NEEDS_RUN)),
+            ("FM_C_Raid_0314", Outcome::NotWalked, Some(NEEDS_RUN)),
+            ("FM_S_Raid_0314", Outcome::NotWalked, Some(NEEDS_RUN)),
+            ("99G_MSQ_SM_AttackMentally", Outcome::Completed, None),
+        ];
+        let (config, level, mut world) = retail_config_and_world("rechecked-quests");
+        let guide = QuestGuide {
+            instance_spawns: instance_spawns(&config, &level).expect("instance spawns"),
+            ..level.content.quest_guide.clone()
+        };
+        let artifacts: Vec<String> = level
+            .content
+            .quests
+            .listing()
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| id.to_lowercase().starts_with(ARTIFACT_PREFIX))
+            .collect();
+        assert_eq!(artifacts.len(), ARTIFACT_QUESTS);
+        let gateway = BusId::try_from(WALK_GATEWAY.to_owned()).expect("id");
+        let mut now_ms = START_MS;
+        let mut wrong = Vec::new();
+        let mut number = 0;
+        for (quest, outcome, stop) in wanted {
+            number += 1;
+            let walked = world.walk_quest(&guide, &gateway, number, quest, &mut now_ms);
+            let stop_fits = stop.is_none_or(|stop| {
+                walked
+                    .stop
+                    .as_deref()
+                    .is_some_and(|said| said.contains(stop))
+            });
+            if walked.outcome != outcome || !stop_fits {
+                wrong.push(format!("{walked:?}"));
+            }
+        }
+        for quest in artifacts {
+            number += 1;
+            let walked = world.walk_quest(&guide, &gateway, number, &quest, &mut now_ms);
+            println!(
+                "{}\t{:?}\t{}",
+                walked.quest,
+                walked.outcome,
+                walked.stop.as_deref().unwrap_or("")
+            );
+            let at_own_step = walked.stop.as_deref().is_some_and(|said| {
+                said.contains(ARTIFACT_CRAFT_STEP) || said.contains(ARTIFACT_EQUIP_STEP)
+            });
+            if at_own_step {
+                wrong.push(format!("{walked:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]

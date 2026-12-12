@@ -461,6 +461,21 @@ impl Recipes {
             .find(|recipe| recipe.item.eq_ignore_ascii_case(item))
     }
 
+    /// The recipe whose craft sets achievement `achievement` (any case,
+    /// [`RecipeDetails::craft_achievements`]): `Artifact_Set1_1hFlail` sets its
+    /// `FirstCraftAchievementId` `FC_Artifact_Set1_1hFlail`. Of several, the lowest id.
+    pub fn setting(&self, achievement: &str) -> Option<&Recipe> {
+        self.details
+            .iter()
+            .filter(|(_, details)| {
+                details
+                    .craft_achievements()
+                    .any(|set| set.eq_ignore_ascii_case(achievement))
+            })
+            .filter_map(|(crc, _)| self.by_crc.get(crc))
+            .min_by(|a, b| a.id.cmp(&b.id))
+    }
+
     /// The ingredients of every recipe made at a station whose type name, without its tier
     /// digits, has the lowercase CRC-32 `station` (the 7044 storage search: retail `smelting`
     /// for the `smelting1..5` stations).
@@ -581,6 +596,47 @@ mod tests {
         };
         assert!(!hidden.open_to(|id| id == "Upgrade_Done"));
         assert!(RecipeDetails::default().open_to(|_| false));
+    }
+
+    #[test]
+    fn the_recipe_whose_craft_sets_an_achievement_is_found_by_it() {
+        use super::{Recipe, RecipeDetails, Recipes};
+        // Rows of build 25810808: the artifact flail's first craft and a house's unlock.
+        const ARTIFACT: &str = "Artifact_Set1_1hFlail";
+        const FIRST_CRAFT: &str = "FC_Artifact_Set1_1hFlail";
+        const HOUSE: &str = "House_Recipe";
+        const UNLOCK: &str = "House_Made";
+        let recipe = |id: &str| Recipe {
+            id: id.to_owned(),
+            item: id.to_owned(),
+            quantity: 1,
+            ingredients: Vec::new(),
+            stations: Vec::new(),
+        };
+        let recipes = Recipes::build([recipe(ARTIFACT), recipe(HOUSE)], []).with_details([
+            (
+                ARTIFACT.to_owned(),
+                RecipeDetails {
+                    first_craft_achievement: Some(FIRST_CRAFT.to_owned()),
+                    ..RecipeDetails::default()
+                },
+            ),
+            (
+                HOUSE.to_owned(),
+                RecipeDetails {
+                    unlocks: Some(UNLOCK.to_owned()),
+                    ..RecipeDetails::default()
+                },
+            ),
+        ]);
+        let found = |achievement: &str| {
+            recipes
+                .setting(achievement)
+                .map(|recipe| recipe.id.as_str())
+        };
+        assert_eq!(found(&FIRST_CRAFT.to_lowercase()), Some(ARTIFACT));
+        assert_eq!(found(UNLOCK), Some(HOUSE));
+        assert_eq!(found("FC_Unknown"), None);
     }
 
     use super::*;

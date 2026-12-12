@@ -3795,6 +3795,14 @@
               "proof": "tests"
             },
             {
+              "check": "Quest walk recheck: 28 quests move from fault to work. The walk names waiting steps at its round limit, plays the puzzle use at a gather end, runs game-mode quests in their mode, finds achievements set by a craft or salvage, and equips by the real call; town board goal templates with no mission row count as not offered (2026-12-12, tests). Open: FM_12_EXP_02 elite raid encounter has no data.",
+              "proof": "tests"
+            },
+            {
+              "check": "Jewelry equips into its paperdoll slot: amulet 5, earring (token) 6, ring 7, from the client PaperdollSlotTypes enum; amulet also seen in a retail equip (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
               "check": "A resource node's gather puts its items in the bag with sync reason 1 (a loot container keeps 6), and a new bag slot past the end of the list comes after an empty reason-17 record, in the retail order (2026-12-12, tests, retail bytes). A hand gather (action None, Cutting or Dressing) sets the gatherer's name tag to 1 at its accept and back to 0 at the client's end, seen by other players too; a card holds the name tag only after the first such gather since login (Inferred) (2026-12-12, tests).",
               "proof": "tests"
             },
