@@ -41,8 +41,11 @@
 //! the class; `nw_social` raids module doc). The other bits seen (`0x40` of the first byte,
 //! `0x04` and `0x08` of the second) are not sent.
 //!
-//! Positions, pings, waypoints and houses are not sent by this server and read as
-//! [`MessageError::Unsized`].
+//! A member's ping (member slot child 6, `groupMemberPingData`, [`GroupMemberPing`]) is its
+//! last 2407 ([`PingData`]) and a count (Observed, see [`GroupMemberPing`]).
+//!
+//! Positions, the leader's ping, ping targets, waypoints and houses are not sent by this server
+//! and read as [`MessageError::Unsized`].
 
 use crate::appearance::PlayerIconData;
 use crate::gde::{AssetId, GDE_ID_LEN, GdeMetadataReplicatedState};
@@ -128,6 +131,7 @@ const JOIN_QUEUE_THROTTLE: u8 = 48;
 /// Member slot children.
 const MEMBER_FACTION: u8 = 3;
 const MEMBER_LEVEL: u8 = 4;
+const MEMBER_PING: u8 = 6;
 const FIELD: &str = "GroupDataComponentReplicatedState";
 
 /// A member card (`groupMemberBaseData`, `FUN_145ce7c40`).
@@ -158,6 +162,101 @@ pub struct GroupMemberBlock {
     pub card: Option<GroupMemberCard>,
 }
 
+/// A ping as the client sends it (the 14 bytes after the header of a 2407) and as the group
+/// data holds it: the client's debug print `FUN_1433dd860` (Observed) prints `PingType` (byte at
+/// `+0x10`), `WorldPos` (`+0x20`) and `Shout?` (bool at `+0x30`) in this order. Retail 2407
+/// bodies with data (Observed): `opr_match_4` 874.784 s type 6, `genesis_and_lazarus`
+/// 721.288 s type 2, `nightaven` 5705.742 s type 1, each a big-endian `f32` world position and
+/// shout 0. Every other retail 2407 is all zero (Observed: 573 of 580 in the owned captures).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PingData {
+    /// `PingType`.
+    pub kind: u8,
+    /// The `f32` bits of `WorldPos` (east, north, up), so the state compares by its bytes.
+    pub position_bits: [u32; 3],
+    /// `Shout?`.
+    pub shout: bool,
+}
+
+impl PingData {
+    /// The world position in metres (east, north, up).
+    #[must_use]
+    pub fn position(&self) -> [f32; 3] {
+        self.position_bits.map(f32::from_bits)
+    }
+
+    /// Reads a ping.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when the bytes end early or the shout byte is not a boolean.
+    pub fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
+        let kind = reader.u8()?;
+        let mut position_bits = [0; 3];
+        for bits in &mut position_bits {
+            *bits = reader.f32()?.to_bits();
+        }
+        Ok(Self {
+            kind,
+            position_bits,
+            shout: reader.boolean()?,
+        })
+    }
+
+    /// Writes the ping.
+    pub fn write(&self, writer: &mut Writer) {
+        writer.u8(self.kind);
+        for bits in self.position_bits {
+            writer.f32(f32::from_bits(bits));
+        }
+        writer.boolean(self.shout);
+    }
+}
+
+/// `groupMemberPingData` (member slot child 6, 15 bytes): the member's last ping, then its
+/// `Count` byte (`FUN_1433dd860` prints it after `Shout?`, byte at `+0x40`, Observed).
+///
+/// Retail (Observed, every 3451 body of `raid_group_influence_race`, `genesis_and_lazarus`
+/// and `dungeon_great_cleave-springs`): a member's count rises by one with each of its 2407
+/// calls, an all-zero call included, and the data is the call's (`raid_group_influence_race`
+/// slot 2: counts 2, 3 and 4 at 160.279 s, 311.239 s and 465.447 s after the calls of
+/// 159.315 s, 310.636 s and 464.875 s; the call of 1776.235 s with data gives count 13 at
+/// 1776.919 s, the next all-zero call count 14 at 1839.921 s). The last ping stays with no
+/// clear (`genesis_and_lazarus` slot 1: type 5 at count 21 from 155.092 s to 370.251 s).
+/// A member that never pinged shows zeros and count 0 (`raid_group_influence_race` 160.279 s).
+/// The count of `dungeon_great_cleave-springs` slot 3 fell from 4 (487.124 s) to 1
+/// (696.844 s): why is Unknown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GroupMemberPing {
+    /// The ping.
+    pub data: PingData,
+    /// `Count`: the member's pings so far, wrapping at 256 (Inferred: a byte).
+    pub count: u8,
+}
+
+impl GroupMemberPing {
+    fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
+        Ok(Self {
+            data: PingData::read(reader)?,
+            count: reader.u8()?,
+        })
+    }
+
+    fn write(&self, writer: &mut Writer) {
+        self.data.write(writer);
+        writer.u8(self.count);
+    }
+
+    /// The ping after `data`: this data, the count one more.
+    #[must_use]
+    pub fn next(self, data: PingData) -> Self {
+        Self {
+            data,
+            count: self.count.wrapping_add(1),
+        }
+    }
+}
+
 /// One member slot (slots 1 to 5): the children this server sends.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GroupMemberPlace {
@@ -165,6 +264,8 @@ pub struct GroupMemberPlace {
     pub faction: Option<u8>,
     /// `groupMemberLevel`.
     pub level: Option<u8>,
+    /// `groupMemberPingData`.
+    pub ping: Option<GroupMemberPing>,
 }
 
 /// `Javelin::GroupDataComponentReplicatedState`.
@@ -270,6 +371,7 @@ impl GroupDataState {
             *place = GroupMemberPlace {
                 faction: Some(member.faction),
                 level: Some(member.level),
+                ping: None,
             };
         }
         state
@@ -283,6 +385,22 @@ impl GroupDataState {
     pub fn in_raid_group(mut self, index: u8) -> Self {
         for child in [RAID_GROUP_INDEX, ICON_INDEX, COLOR_INDEX] {
             self.indexes[child] = Some(index);
+        }
+        self
+    }
+
+    /// The state with the members' pings `pings`, in the order of [`Self::whole`]'s members:
+    /// one per member slot that holds a member (its level is set), `None` for a slot without
+    /// its ping child; more are left out. A member slot sends its ping, one that never pinged
+    /// zeros with count 0 (Observed:
+    /// `raid_group_influence_race` 160.279 s sends slots 1 and 3 so), and a ping that did not
+    /// change may be sent again (Observed: `genesis_and_lazarus` slot 1 at 156.494 s and
+    /// 306.733 s).
+    #[must_use]
+    pub fn with_pings(mut self, pings: &[Option<GroupMemberPing>]) -> Self {
+        let members = self.places.iter_mut().filter(|place| place.level.is_some());
+        for (place, ping) in members.zip(pings) {
+            place.ping = *ping;
         }
         self
     }
@@ -308,6 +426,7 @@ impl GroupDataState {
                 match child {
                     MEMBER_FACTION => place.faction = Some(reader.u8()?),
                     MEMBER_LEVEL => place.level = Some(reader.u8()?),
+                    MEMBER_PING => place.ping = Some(GroupMemberPing::read(reader)?),
                     _ => {
                         return Err(MessageError::Unsized {
                             field: FIELD,
@@ -472,6 +591,7 @@ impl GroupDataState {
             .map(|place| {
                 u64::from(place.faction.is_some()) << MEMBER_FACTION
                     | u64::from(place.level.is_some()) << MEMBER_LEVEL
+                    | u64::from(place.ping.is_some()) << MEMBER_PING
             })
             .collect();
         let mut slots = u8::from(slot_0 != 0);
@@ -495,12 +615,19 @@ impl GroupDataState {
                 children,
                 MEMBER_SLOT_CHILDREN,
                 |writer, child| {
-                    let value = if child == MEMBER_FACTION {
-                        place.faction
-                    } else {
-                        place.level
-                    };
-                    value.map(|value| writer.u8(value));
+                    match child {
+                        MEMBER_FACTION => {
+                            place.faction.map(|value| writer.u8(value));
+                        }
+                        MEMBER_LEVEL => {
+                            place.level.map(|value| writer.u8(value));
+                        }
+                        _ => {
+                            if let Some(ping) = place.ping {
+                                ping.write(writer);
+                            }
+                        }
+                    }
                     Ok(())
                 },
             )?;
@@ -604,6 +731,84 @@ mod tests {
             state.write(&mut writer).expect("writes");
             assert_eq!(writer.finish(), bytes, "{body}");
         }
+    }
+
+    /// Retail `raid_group_influence_race` 1776.919 s: member slot 2 (slot byte `04`) with its
+    /// relative position (child 0) and its ping (child 6), 0.684 s after the player's 2407 of
+    /// 1776.235 s (`0245e7c8a44449337342240c1e00`).
+    const RETAIL_PING_BODY: &str = "0441ba4f7c0245e7c8a44449337342240c1e000d";
+    /// The same body without the position child, which this server does not send: child byte
+    /// `40` (child 6 only) and the retail ping child.
+    const RETAIL_PING_CHILD_BODY: &str = "04400245e7c8a44449337342240c1e000d";
+
+    #[test]
+    fn a_retail_member_ping_reads_and_writes_back() {
+        let bytes = hex(RETAIL_PING_CHILD_BODY);
+        let mut reader = Reader::new(&bytes);
+        let state = GroupDataState::read(&mut reader).expect("reads");
+        reader.finish().expect("whole body");
+        let ping = state.places[1].ping.expect("slot 2 ping");
+        assert_eq!(ping.count, 13);
+        assert_eq!(ping.data.kind, 2);
+        assert!(!ping.data.shout);
+        assert_eq!(
+            ping.data.position(),
+            [
+                f32::from_be_bytes([0x45, 0xe7, 0xc8, 0xa4]),
+                f32::from_be_bytes([0x44, 0x49, 0x33, 0x73]),
+                f32::from_be_bytes([0x42, 0x24, 0x0c, 0x1e]),
+            ]
+        );
+        let mut writer = Writer::new();
+        state.write(&mut writer).expect("writes");
+        assert_eq!(writer.finish(), bytes);
+        assert!(
+            RETAIL_PING_BODY.ends_with(&RETAIL_PING_CHILD_BODY[4..]),
+            "the ping child is the retail one"
+        );
+        let next = ping.next(PingData::default());
+        assert_eq!((next.data, next.count), (PingData::default(), 14));
+        let last = GroupMemberPing {
+            count: u8::MAX,
+            ..ping
+        };
+        assert_eq!(last.next(ping.data).count, 0, "the count byte wraps");
+    }
+
+    #[test]
+    fn pings_go_to_the_member_slots_in_order() {
+        let member = GroupMemberView {
+            character: [1; RAW_ID_LEN],
+            name: "M1".to_owned(),
+            icon: PlayerIconData::default(),
+            role: ROLE_NONE,
+            health: FULL_PERCENT,
+            mana: FULL_PERCENT,
+            connected: true,
+            dead: false,
+            leader: true,
+            raid_leader: false,
+            raid_assistant: false,
+            faction: 0,
+            level: 5,
+        };
+        let ping = GroupMemberPing {
+            data: PingData {
+                kind: 2,
+                ..PingData::default()
+            },
+            count: 1,
+        };
+        let state =
+            GroupDataState::whole([9; RAW_ID_LEN], &[member]).with_pings(&[Some(ping), Some(ping)]);
+        assert_eq!(state.places[0].ping, Some(ping));
+        assert_eq!(state.places[1].ping, None, "no member, no ping");
+        let mut writer = Writer::new();
+        state.write(&mut writer).expect("writes");
+        let bytes = writer.finish();
+        let mut reader = Reader::new(&bytes);
+        assert_eq!(GroupDataState::read(&mut reader).expect("reads"), state);
+        reader.finish().expect("whole body");
     }
 
     #[test]

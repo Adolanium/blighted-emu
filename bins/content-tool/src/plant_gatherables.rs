@@ -20,16 +20,14 @@ use std::collections::{BTreeSet, HashMap};
 use nw_content::Tables;
 use nw_formats::objectstream::{Element, lowercase_crc32};
 use nw_world::WorldFile;
-use nw_world::level_script::GATHERABLE_CONTROLLER_TYPE;
+use nw_world::level_script::{
+    GATHERABLE_CONTROLLER_TYPE, GATHERABLE_ENTRY_NAME, VARIATION_TABLE_NAME,
+};
 use nw_world::records::GatherablePoint;
 
-use crate::collision::{VARIATION_TABLE_FIELD, types::VARIATION_DATA};
+use crate::collision::types::VARIATION_DATA;
 use crate::distribution::{Distribution, region_origin};
 use crate::slice_meta::slice_key;
-
-/// `m_gatherableEntryId`: the field of a `GatherableControllerComponent` that names its
-/// gatherable.
-pub(crate) const GATHERABLE_ENTRY_FIELD: u32 = 0x2d69_6003;
 
 /// What a plant slice gives: its own gatherable and its variation table.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -54,10 +52,10 @@ impl PlantSlice {
                     .map(str::to_owned)
             };
             if element.type_id == GATHERABLE_CONTROLLER_TYPE && slice.gatherable.is_none() {
-                slice.gatherable = text(GATHERABLE_ENTRY_FIELD);
+                slice.gatherable = text(GATHERABLE_ENTRY_NAME);
             }
             if element.type_id == VARIATION_DATA && slice.table.is_none() {
-                slice.table = text(VARIATION_TABLE_FIELD);
+                slice.table = text(VARIATION_TABLE_NAME);
             }
             pending.extend(element.children.iter().rev());
         }
@@ -241,9 +239,9 @@ mod tests {
                 children: vec![
                     component(
                         GATHERABLE_CONTROLLER_TYPE,
-                        text(GATHERABLE_ENTRY_FIELD, "BushLarge"),
+                        text(GATHERABLE_ENTRY_NAME, "BushLarge"),
                     ),
-                    component(VARIATION_DATA, text(VARIATION_TABLE_FIELD, BUSH_TABLE)),
+                    component(VARIATION_DATA, text(VARIATION_TABLE_NAME, BUSH_TABLE)),
                 ],
                 ..Element::default()
             }],

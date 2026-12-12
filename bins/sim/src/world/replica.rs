@@ -177,6 +177,7 @@ impl ReplicaSource {
             looking_through_loadout: self.looking_through_loadout,
             title: self.social.title,
             pronoun: self.social.pronoun,
+            chatting: self.social.chatting,
             faction: self.faction.faction,
             pvp_flags: GhostPvpFlags {
                 pvp: self.faction.pvp_flag,
@@ -289,6 +290,7 @@ impl ReplicaSource {
             social: ShownSocial {
                 title: ghost.title,
                 pronoun: ghost.pronoun,
+                chatting: ghost.chatting,
             },
             faction: PublicFaction {
                 faction: ghost.faction,
@@ -425,8 +427,9 @@ pub(super) struct Replica {
     loadout_change: Option<bool>,
     /// The change of its mount state as others see it.
     mount_change: Option<BundleMember>,
-    /// The change of the title or the pronoun type it shows.
-    social_change: Option<ShownSocial>,
+    /// The change of the title, the pronoun type or the chatting state it shows: only what
+    /// changed.
+    social_change: Option<MemberState>,
     /// The change of its look (a barber change).
     look_change: Option<PlayerAppearanceState>,
     /// The change of its faction or PvP flags as others see them.
@@ -580,9 +583,7 @@ impl Replica {
             .filter(|seen| seen.looking_through_loadout != source.looking_through_loadout)
             .map(|_| source.looking_through_loadout);
         let mount_change = seen.and_then(|seen| remote_member(Some(seen.mount), source.mount));
-        let social_change = seen
-            .filter(|seen| seen.social != source.social)
-            .map(|_| source.social);
+        let social_change = seen.and_then(|seen| source.social.change_from(seen.social));
         let look_flag = seen.map_or(LOOK_UNCHANGED, |seen| seen.look_flag);
         let look_change = seen
             .filter(|seen| seen.look != source.look)
@@ -866,10 +867,10 @@ impl Replica {
             put_looking_through_loadout(&mut members, looking);
         }
         members.extend(self.mount_change.clone());
-        if let Some(social) = self.social_change {
+        if let Some(social) = self.social_change.clone() {
             members.push(BundleMember {
                 component: SOCIAL_COMPONENT,
-                state: social.state(),
+                state: social,
             });
         }
         if let Some(change) = self.look_change {
@@ -1322,10 +1323,46 @@ pub(super) mod tests {
             },
             ..source()
         };
-        for source in [source(), aiming(), jumping] {
+        let typing = ReplicaSource {
+            social: ShownSocial {
+                chatting: TYPING,
+                ..ShownSocial::default()
+            },
+            ..source()
+        };
+        for source in [source(), aiming(), jumping, typing] {
             let back = ReplicaSource::of_ghost(&source.ghost());
             assert_eq!(back, source);
         }
+    }
+
+    /// The chat message type of every retail 2507.
+    const TYPING: u32 = 1;
+
+    #[test]
+    fn viewers_get_the_chatting_state_alone_when_it_changes() {
+        let quiet = source();
+        let (_, seen) = Replica::new(quiet.clone(), AT, None, SPAWNED_MS + 10);
+        let typing = ReplicaSource {
+            social: ShownSocial {
+                chatting: TYPING,
+                ..quiet.social
+            },
+            ..quiet.clone()
+        };
+        let (first, seen) = Replica::new(typing.clone(), AT, Some(&seen), SPAWNED_MS + 20);
+        assert!(first.changed(), "every viewer gets the change now");
+        assert_eq!(
+            first.social_change,
+            Some(nw_messages::chatting_state(TYPING))
+        );
+        let (still, seen) = Replica::new(typing, AT, Some(&seen), SPAWNED_MS + 30);
+        assert_eq!(still.social_change, None);
+        let (ended, _) = Replica::new(quiet, AT, Some(&seen), SPAWNED_MS + 40);
+        assert_eq!(
+            ended.social_change,
+            Some(nw_messages::chatting_state(nw_messages::NOT_CHATTING))
+        );
     }
 
     #[test]

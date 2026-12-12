@@ -26,7 +26,7 @@ pub struct CharacterBody {
 
 impl CharacterBody {
     /// Whether its capsule reaches into the heights from `low_m` to `high_m`.
-    fn spans(&self, low_m: f32, high_m: f32) -> bool {
+    pub fn spans(&self, low_m: f32, high_m: f32) -> bool {
         self.feet_m <= high_m && self.feet_m + self.height_m >= low_m
     }
 }

@@ -1,0 +1,45 @@
+[package]
+name = "old-client-bot"
+version = "0.1.0"
+description = "Client bot: acts as the game client acts (keys, view and camera) on the live servers; the server moves its body."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+client-bot.workspace = true
+data-encoding.workspace = true
+mimalloc.workspace = true
+nw-capture.workspace = true
+nw-carrier.workspace = true
+nw-common.workspace = true
+nw-content.workspace = true
+nw-dtls.workspace = true
+nw-formats.workspace = true
+nw-messages.workspace = true
+nw-protocol.workspace = true
+nw-reflect.workspace = true
+nw-rep-client.workspace = true
+nw-sim-core.workspace = true
+nw-world.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+client-bot = { workspace = true, features = ["test-util"] }
+nw-messages = { workspace = true, features = ["test-util"] }
+nw-sim-core = { workspace = true, features = ["test-util"] }
+nw-content = { workspace = true, features = ["test-util"] }
+nw-rep-client = { workspace = true, features = ["test-util"] }
+
+[features]
+# Tests that walk the real levels of local-data/content (NW_CONTENT_DIR).
+local-data = []
+
+[lints]
+workspace = true

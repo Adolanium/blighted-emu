@@ -1,0 +1,4 @@
+name = "fast_travel"
+action = "fast_travel"
+status = "unknown"
+unknown = "the fast travel request message and its answer are not read by the bot; the travel capture holds the stretch, but the message fields are Unknown"

@@ -319,9 +319,7 @@ fn skin_gatherable(all: &[&Element]) -> Option<String> {
         return None;
     }
     all.iter()
-        .filter(|element| {
-            element.name_crc == Some(crate::plant_gatherables::GATHERABLE_ENTRY_FIELD)
-        })
+        .filter(|element| element.name_crc == Some(nw_world::level_script::GATHERABLE_ENTRY_NAME))
         .find_map(|element| string_of(element).filter(|id| !id.is_empty()))
 }
 
@@ -1033,7 +1031,7 @@ mod tests {
                 text(ENTITY_NAME_FIELD, GATHERABLE_STATES_ENTITY),
                 gatherable_remains(),
                 Element::with_value(
-                    crate::plant_gatherables::GATHERABLE_ENTRY_FIELD,
+                    nw_world::level_script::GATHERABLE_ENTRY_NAME,
                     b"Boar".to_vec(),
                 ),
             ],
@@ -1116,7 +1114,7 @@ mod tests {
         // controller's `m_gatherableEntryId`.
         let entry = || {
             Element::with_value(
-                crate::plant_gatherables::GATHERABLE_ENTRY_FIELD,
+                nw_world::level_script::GATHERABLE_ENTRY_NAME,
                 b"PigDomestic".to_vec(),
             )
         };

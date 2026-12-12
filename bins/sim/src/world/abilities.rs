@@ -60,6 +60,9 @@ pub(super) const MANA_REGEN_PER_S: f32 = RETAIL_MANA_REGEN_PER_S / (1.0 + RETAIL
 pub(super) const MANA_MAX: f32 = 100.0;
 /// Retail sends the mana every 50 ms while it changes (Observed).
 const MANA_STEP_MS: u64 = 50;
+/// The wait before mana comes back after it hit 0: `VitalsBaseData` row `Player`,
+/// `ManaRegenDelayOnEmpty` 2 s (its `ManaRegenDelay` is 0).
+const MANA_REGEN_DELAY_ON_EMPTY_MS: u64 = 2_000;
 /// Milliseconds per second.
 const MS_PER_S: f32 = 1_000.0;
 /// Microseconds per millisecond.
@@ -282,6 +285,8 @@ pub(super) struct Mana {
     sent: Option<f32>,
     /// The time of its last regen step.
     regen_ms: Option<u64>,
+    /// The time a regen step first found it empty; `None` while it holds mana.
+    empty_ms: Option<u64>,
     /// Mana back per second.
     regen_per_s: f32,
 }
@@ -293,6 +298,7 @@ impl Default for Mana {
             max: MANA_MAX,
             sent: None,
             regen_ms: None,
+            empty_ms: None,
             regen_per_s: MANA_REGEN_PER_S,
         }
     }
@@ -310,8 +316,16 @@ impl Mana {
         self.current = self.current.min(self.max);
     }
 
-    /// Gives back mana for the steps of [`MANA_STEP_MS`] since the last one, up to the max.
+    /// Gives back mana for the steps of [`MANA_STEP_MS`] since the last one, up to the max; an
+    /// empty mana waits [`MANA_REGEN_DELAY_ON_EMPTY_MS`] first.
     fn regen(&mut self, now_ms: u64) {
+        if self.current <= 0.0 {
+            let refill_ms = *self.empty_ms.get_or_insert(now_ms) + MANA_REGEN_DELAY_ON_EMPTY_MS;
+            if now_ms < refill_ms {
+                self.regen_ms = Some(refill_ms);
+                return;
+            }
+        }
         let from = *self.regen_ms.get_or_insert(now_ms);
         let steps = now_ms.saturating_sub(from) / MANA_STEP_MS;
         if steps == 0 {
@@ -322,6 +336,7 @@ impl Mana {
         #[allow(clippy::cast_precision_loss)]
         let back = self.regen_per_s * (steps * MANA_STEP_MS) as f32 / MS_PER_S;
         self.current = (self.current + back).min(self.max);
+        self.empty_ms = None;
     }
 
     /// Sets the mana a saved player had, from 0 to the max (a login).
@@ -1404,8 +1419,10 @@ impl SimWorld {
             (caster.from, aim),
             now_ms,
         );
-        let end =
-            reaches_enemies.then(|| self.shot_stop(&shot, (caster.from, aim), met_mob, &places));
+        // Where the shot stops: the mob it met, a solid or the ground before it, or nowhere.
+        // A spell on friends only flies to the same stop, where its secondary opens.
+        let stop = self.shot_stop(&shot, (caster.from, aim), met_mob, &places);
+        let end = reaches_enemies.then_some(stop);
         // The line and the end of each spell shot, to check them against the crosshair (live
         // 2026-12-08: light casts with the crosshair on a mob 14.7 m away hurt nothing).
         tracing::debug!(
@@ -1464,16 +1481,14 @@ impl SimWorld {
                 land_ms: now_ms.saturating_add(flight_ms(flight_s)),
             });
         }
-        if let Some(secondary) = &spell.secondary {
-            let (at, flight_s) = self.shot_end(caster, &shot, aim, met_mob, met_friend);
-            let area = SpellArea::new(
-                caster,
-                secondary,
-                at,
-                now_ms.saturating_add(flight_ms(flight_s)),
-                self.spell_heal_base(caster.entity),
-            );
-            self.open_spell_area(area);
+        let inner: Vec<SpellRow> = spell.inner_spells().collect();
+        if !inner.is_empty() {
+            let (at, flight_s) = self.shot_end(caster, &shot, aim, stop, met_friend);
+            let opens_ms = now_ms.saturating_add(flight_ms(flight_s));
+            let heal_base = self.spell_heal_base(caster.entity);
+            for inner in &inner {
+                self.open_spell_area(SpellArea::new(caster, inner, at, opens_ms, heal_base));
+            }
         }
         results
     }
@@ -1494,17 +1509,25 @@ impl SimWorld {
             .collect()
     }
 
-    /// Where `shot` of `caster` along `aim` ends, and after how long (seconds): at the mob or
-    /// player it meets first, else at its end ([`Shot::end`]).
+    /// Where `shot` of `caster` along `aim` ends, and after how long (seconds): at the friend it
+    /// meets first, else at its `stop` ([`SimWorld::shot_stop`]: the mob, or the solid or ground
+    /// in front of it), else at its end ([`Shot::end`]). Retail `general-other-01`: an Orb of
+    /// Protection cast at the caster's feet spawned its impact (80.743 s) and the caster got its
+    /// heal (80.826 s). Live 2026-12-12 03:27:55.356 (sim-4): the Orb stopped on the ground
+    /// 1.17 m away and its heal area opened at the end of its reach, 48 m away.
     fn shot_end(
         &mut self,
         caster: &Caster,
         shot: &Shot,
         aim: AimLine,
-        met_mob: Option<(u64, f32)>,
+        stop: ShotEnd,
         met_friend: Option<(u64, f32)>,
     ) -> (Position, f32) {
-        let mob = met_mob.and_then(|(mob, flight_s)| Some((self.target_at(mob)?, flight_s)));
+        let stopped = match stop {
+            ShotEnd::Body { target, flight_s } => self.target_at(target).map(|at| (at, flight_s)),
+            ShotEnd::Level { stop, flight_s } => Some((stop.at, flight_s)),
+            ShotEnd::Free => None,
+        };
         let friend = met_friend.and_then(|(bits, flight_s)| {
             let at = self
                 .world
@@ -1513,8 +1536,12 @@ impl SimWorld {
                 .position();
             Some((at, flight_s))
         });
-        let first = match (mob, friend) {
-            (Some(mob), Some(friend)) => Some(if friend.1 < mob.1 { friend } else { mob }),
+        let first = match (stopped, friend) {
+            (Some(stopped), Some(friend)) => Some(if friend.1 < stopped.1 {
+                friend
+            } else {
+                stopped
+            }),
             (one, other) => one.or(other),
         };
         first.unwrap_or_else(|| {
@@ -1524,7 +1551,8 @@ impl SimWorld {
     }
 
     /// Opens the area `spell` of `caster` at `now_ms` where the caster aims ([`aimed_point`])
-    /// ([`super::spell_areas`]), and its secondary spell's area at the same place. Observed in
+    /// ([`super::spell_areas`]), and its secondary and tertiary spells' areas at the same place,
+    /// within its own area ([`SpellRow::inner_spells`]). Observed in
     /// the data: the Slam upgrade `Spell_Flail_Slam_AOE_Upgrade` holds no status effect, and its
     /// damage over time is its secondary `Spell_Flail_Slam_AOE_DoT`'s `Status_Flail_HexDoT`
     /// (live 2026-11-12: without it the upgraded Slam left no damage over time). Inferred: an
@@ -1569,8 +1597,8 @@ impl SimWorld {
         };
         let heal_base = self.spell_heal_base(caster.entity);
         self.open_spell_area(SpellArea::new(caster, spell, at, now_ms, heal_base));
-        if let Some(secondary) = &spell.secondary {
-            self.open_spell_area(SpellArea::new(caster, secondary, at, now_ms, heal_base));
+        for inner in spell.inner_spells() {
+            self.open_spell_area(SpellArea::new(caster, &inner, at, now_ms, heal_base));
         }
     }
 
@@ -1584,7 +1612,7 @@ impl SimWorld {
     /// takes it times its healer's scaling ([`SimWorld::healer_scaling`]).
     pub(super) fn spell_heal_base(&self, caster: Entity) -> f64 {
         self.held_weapon(caster).map_or_else(
-            || self.combat.data.weapon().base_damage,
+            || self.bare_hands(caster).base_damage,
             |(weapon, gear_score)| weapon.base_damage * weapon_damage_scale(gear_score),
         )
     }
@@ -1597,9 +1625,7 @@ impl SimWorld {
     /// `HealthModifierDamageBased` -0.17, so a tick takes what the storm's first hit takes
     /// before the target's armor.
     pub(super) fn spell_damage_base(&self, caster: Entity) -> f64 {
-        let weapon = self
-            .held_weapon(caster)
-            .map_or_else(|| *self.combat.data.weapon(), |(weapon, _)| weapon);
+        let weapon = self.hand_weapon(caster);
         self.spell_heal_base(caster) * self.damage_scaling(caster, &weapon)
     }
 
@@ -2396,11 +2422,11 @@ mod tests {
             mana_rate: f64::from(RETAIL_MANA_RATE_SHARE),
             ..stats
         });
-        run.mana.current = 0.0;
+        run.mana.current = 1.0;
         run.mana.regen(0);
         run.mana.regen(REGEN_PROBE_MS);
         assert!(
-            (run.mana.current - RETAIL_MANA_REGEN_PER_S).abs() < 1e-3,
+            (run.mana.current - 1.0 - RETAIL_MANA_REGEN_PER_S).abs() < 1e-3,
             "the retail rate at Focus 250: {}",
             run.mana.current
         );
@@ -2428,6 +2454,9 @@ mod tests {
             clear_on_exit: false,
             clear_on_end: false,
             secondary: None,
+            tertiary: None,
+            slice_lasting_ms: None,
+            attach_to_owner: false,
         }
     }
 
@@ -2453,6 +2482,54 @@ mod tests {
         world.tick_spell_areas(NOW);
         let held = world.mob_effects.get(&mob_entity(0)).expect("effects");
         assert!(holds_effect(held, &world.content.status_effects, GROUND));
+    }
+
+    /// Oblivion (`VoidGauntlet_NullChamber_AoE`, client data): an area whose slice keeps it
+    /// opens its secondary and its tertiary in its own area, with its radius, for as long as it
+    /// lasts. Before, the damage over time took a point and one pass, and the empower never
+    /// opened.
+    #[test]
+    fn an_area_opens_its_inner_spells_in_its_own_area_for_its_whole_life() {
+        /// Off the aim, past a point's reach and inside the area.
+        const OFF_AIM_M: f32 = 2.5;
+        const LASTING_MS: u64 = 6_000;
+        let (mut world, caster) = spell_fight(&[MOB_X, MOB_X + OFF_AIM_M]);
+        with_ground_effect(&mut world);
+        let inner = |id: &str, targets: &str| SpellRow {
+            id: id.to_owned(),
+            shape: None,
+            radius_m: None,
+            duration_ms: Some(-1),
+            status_effects: vec![GROUND.to_owned()],
+            target_types: Some(targets.to_owned()),
+            ..spell()
+        };
+        let oblivion = SpellRow {
+            radius_m: Some(SPLASH_M),
+            cast_distance_m: Some(CASTER_X - MOB_X),
+            duration_ms: Some(-1),
+            target_types: Some("All".to_owned()),
+            slice_lasting_ms: Some(LASTING_MS),
+            secondary: Some(Box::new(inner("Dot", "Enemy"))),
+            tertiary: Some(Box::new(inner("Empower", "Friend"))),
+            ..spell()
+        };
+        world.cast_ability_spell(caster, "Test", &oblivion, CastKind::Plain, NOW);
+        world.tick_spell_areas(NOW);
+        assert_eq!(
+            world.spell_areas.len(),
+            3,
+            "the area, its secondary and tertiary"
+        );
+        let rules = &world.content.status_effects;
+        for mob in [mob_entity(0), mob_entity(1)] {
+            let held = world.mob_effects.get(&mob).expect("effects");
+            assert!(holds_effect(held, rules, GROUND), "mob {mob}");
+        }
+        world.tick_spell_areas(NOW + LASTING_MS - 1);
+        assert_eq!(world.spell_areas.len(), 3, "open through its life");
+        world.tick_spell_areas(NOW + LASTING_MS);
+        assert!(world.spell_areas.is_empty(), "closed at its end");
     }
 
     #[test]
@@ -2503,6 +2580,28 @@ mod tests {
         assert_eq!(mana.take_change(), None, "sent");
         mana.regen(100_000);
         assert!((mana.current - MANA_MAX).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn an_empty_mana_waits_its_delay_before_it_comes_back() {
+        const EMPTY_AT_MS: u64 = 10_000;
+        let mut mana = Mana {
+            current: 0.0,
+            ..Mana::default()
+        };
+        mana.regen(EMPTY_AT_MS);
+        mana.regen(EMPTY_AT_MS + MANA_REGEN_DELAY_ON_EMPTY_MS - 1);
+        assert_eq!(mana.current, 0.0, "in the delay");
+        mana.regen(EMPTY_AT_MS + MANA_REGEN_DELAY_ON_EMPTY_MS + 1_000);
+        assert!(
+            (mana.current - MANA_REGEN_PER_S).abs() < 1e-3,
+            "one second after the delay: {}",
+            mana.current
+        );
+        mana.add(-mana.current);
+        mana.regen(EMPTY_AT_MS + 2 * MANA_REGEN_DELAY_ON_EMPTY_MS);
+        mana.regen(EMPTY_AT_MS + 3 * MANA_REGEN_DELAY_ON_EMPTY_MS - 1);
+        assert_eq!(mana.current, 0.0, "a new delay at each empty");
     }
 
     /// A world with mobs at `xs` (the test spawns' line) and player 1 at [`CASTER_X`] looking
@@ -3654,6 +3753,49 @@ mod tests {
         world.tick_spell_areas(landed);
         let held = world.mob_effects.get(&mob_entity(0)).expect("effects");
         assert!(holds_effect(held, &world.content.status_effects, GROUND));
+    }
+
+    /// Live 2026-12-12 03:27:55.356 (sim-4): an Orb of Protection cast 0.72 rad down met the
+    /// ground 1.17 m ahead and its heal area opened 48 m away, at the end of its reach, so the
+    /// lone caster got no heal. Retail `general-other-01`: the impact spawned at 80.743 s and
+    /// the caster got its heal at 80.826 s. The area opens where the shot meets the ground.
+    #[test]
+    fn a_projectile_into_the_ground_opens_its_secondary_spell_there() {
+        /// The Orb's look down of the live cast.
+        const LIVE_PITCH: f32 = 0.719_472_6;
+        let (mut world, caster) = spell_fight(&[]);
+        with_ground_effect(&mut world);
+        let feet = world
+            .world
+            .get::<super::super::Body>(caster)
+            .expect("body")
+            .motion
+            .position();
+        world.ground = Arc::new(super::super::projectile::tests::SolidFloor(feet.z));
+        world.world.get_mut::<Player>(caster).expect("player").view = Some(LookDir {
+            yaw: FACING_WEST,
+            pitch: LIVE_PITCH,
+        });
+        let heal_area = SpellRow {
+            radius_m: Some(SPLASH_M),
+            damage_row: None,
+            status_effects: vec![GROUND.to_owned()],
+            target_types: Some("Friend".to_owned()),
+            ..spell()
+        };
+        let orb = SpellRow {
+            target_types: Some("All".to_owned()),
+            secondary: Some(Box::new(heal_area)),
+            ..bolt(None)
+        };
+        world.cast_ability_spell(caster, "Test", &orb, CastKind::Plain, NOW);
+        let landed = NOW + BOLT_FLIGHT_MS;
+        world.player_swings_due(landed);
+        world.tick_spell_areas(landed);
+        assert!(
+            holds_ground(&mut world, 1),
+            "the caster stands in its heal (live: the area opened 48 m away)"
+        );
     }
 
     /// The ability tests on the sim's own path: a test player joins a test world and sends its
@@ -5245,6 +5387,26 @@ mod tests {
                     self.tags().iter().any(|own| own.eq_ignore_ascii_case(tag))
                 }
 
+                /// The player's gear has a weapon drawn.
+                fn drawn(&self) -> bool {
+                    self.player()
+                        .gear
+                        .as_ref()
+                        .is_some_and(|gear| gear.drawn().is_some())
+                }
+
+                /// The player's drawn weapon goes away with no action of the runner's, so the
+                /// next draw is the player's own.
+                fn put_away(&mut self) {
+                    let mut player = self
+                        .world
+                        .world
+                        .get_mut::<Player>(self.entity)
+                        .expect("player");
+                    let gear = player.gear.as_mut().expect("gear");
+                    assert!(gear.put_away(unix_ns(SERVER_TIME)), "sheathed");
+                }
+
                 /// The running actions that play a fragment, each with its fragment
                 /// ([`CageRunner::running`]: `name:fragment[scopes]@start`), the name without
                 /// the ability step mark ([`STEP_MARK`]).
@@ -5962,6 +6124,57 @@ mod tests {
                 );
             }
 
+            /// `VoidGauntlet_Blade_Active` ends only when `VoidGauntlet` or `TEMP_WeaponMaster`
+            /// goes, and `VoidGauntlet_Blade_Stop` starts at a second press, at a sheathe, or
+            /// when the blade is not out and no attack plays. The blade stays out through light
+            /// and heavy attacks and a still stand, and the second press puts it away.
+            #[test]
+            fn the_void_blade_stays_out_through_attacks_until_its_second_press() {
+                const BLADE: &str = "Ability_VoidGauntlet_VoidBlade";
+                const BLADE_ACTIVE: &str = "VoidGauntlet_Blade_Active";
+                const BLADE_STOP: &str = "VoidGauntlet_Blade_Stop";
+                /// A second after the press: the blade is out.
+                const OUT_MS: u64 = 1_000;
+                /// The records of a light attack, and of a still stand after one.
+                const LIGHT_RECORDS: usize = 30;
+                /// The records the attack key stays down for a heavy attack.
+                const HEAVY_HOLD_RECORDS: usize = 30;
+                /// The ability's cooldown (10 s) and more: a press after it is a second press.
+                const STAND_MS: u64 = 12_000;
+                let mut driven = Driven::new(RETAIL, &[Armed::of(VOID_GAUNTLET, &[BLADE])]);
+                driven.read(&[Q]);
+                driven.idle_until(OUT_MS);
+                assert!(driven.runs(BLADE_ACTIVE), "out: {:?}", driven.running());
+                for _ in 0..2 {
+                    driven.read(&[CLICK]);
+                    for _ in 0..LIGHT_RECORDS {
+                        driven.read(&[]);
+                        assert!(driven.runs(BLADE_ACTIVE), "light: {:?}", driven.running());
+                    }
+                }
+                driven.keys_up();
+                driven.hold(CLICK);
+                for _ in 0..HEAVY_HOLD_RECORDS {
+                    driven.read(&[]);
+                }
+                driven.let_go(CLICK);
+                for _ in 0..LIGHT_RECORDS {
+                    driven.read(&[]);
+                    assert!(driven.runs(BLADE_ACTIVE), "heavy: {:?}", driven.running());
+                }
+                let stand_ms = driven.now_ms() + STAND_MS;
+                driven.idle_until(stand_ms);
+                assert!(driven.runs(BLADE_ACTIVE), "stand: {:?}", driven.running());
+                driven.read(&[Q]);
+                let mut stopped = driven.runs(BLADE_STOP);
+                for _ in 0..LIGHT_RECORDS {
+                    driven.read(&[]);
+                    stopped |= driven.runs(BLADE_STOP);
+                }
+                assert!(stopped, "second press: {:?}", driven.running());
+                assert!(!driven.runs(BLADE_ACTIVE), "{:?}", driven.running());
+            }
+
             /// Flame Thrower's loop sets `ForceStrafeNav` from its start
             /// (`playeractions_ability_firemagic` `Ability_Fire_Staff_FlameThrower`): while it
             /// runs, its player moves in the strafe.
@@ -6044,6 +6257,91 @@ mod tests {
                     thrown.hit
                 );
                 assert!(throws(&[]).is_none(), "no point, no throw");
+            }
+
+            /// Live 2026-12-12 02:47:53 UTC (records 21237, 21260 and 21278): a player stood on
+            /// a road after a sprint, with the road boost on, and opened the inventory. The client
+            /// started its inventory turn (`Inventory_UpperBody_Turn`, 2773) on the key's record;
+            /// ours started no inventory action, and the client took our state and closed the
+            /// screen. The road boost ran at each of those keys, not at the good open (record
+            /// 21355), but it does not hold the inventory back: the place did (the standing
+            /// capsule did not fit there, `IfCanResizeCharacterController`). The inventory starts
+            /// on its key's record while the road boost runs, with keyboard and controller.
+            #[test]
+            fn the_inventory_opens_on_a_road_with_keyboard_and_controller() {
+                const ROAD_BOOST: &str = "Traversal_Road_Sprint_Speed_Boost";
+                const INVENTORY: &str = "Inventory_UI";
+                const INVENTORY_TURN: &str = "Inventory_UpperBody";
+                /// The record of the key (live record 21237).
+                const TOGGLE: &str = "toggleInventoryWindow";
+                /// The record after the key (live record 21238): the screen is open.
+                const SCREEN_OPEN: [&str; 2] = ["PlayerActionMapDisabled", "Player_LoadoutOpen"];
+                /// The inputs that are on in every live record of a standing player.
+                const STANDING: [&str; 3] = [
+                    "Stop_Committed_Interaction",
+                    "Test_AlwaysTrue",
+                    "Stop_Gathering",
+                ];
+                /// Past the road boost's sprint time on a road (`Sprint_TravelMode` 3 s).
+                const SPRINT_RECORDS: usize = 110;
+                /// The records the player stands before the key (live: the boost ran 0.1 to
+                /// 0.4 s before each key).
+                const STAND_RECORDS: usize = 6;
+                const FORWARD_STICK: [f32; 2] = [0.0, 1.0];
+                let table =
+                    PlayerAbilities::load(&nw_content::layout::repo_layout()).expect("abilities");
+                let numbers = |names: &[&str]| -> Vec<u32> {
+                    names
+                        .iter()
+                        .chain(STANDING.iter())
+                        .map(|name| {
+                            let at = table
+                                .inputs
+                                .iter()
+                                .position(|input| input == name)
+                                .unwrap_or_else(|| panic!("no input {name}"));
+                            u32::try_from(at).expect("input number")
+                        })
+                        .collect()
+                };
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
+                    let feet = driven
+                        .world
+                        .world
+                        .get::<Body>(driven.entity)
+                        .expect("body")
+                        .motion
+                        .position();
+                    driven.world.ground = Arc::new(nw_sim_core::test_support::FlatRoad(feet.z));
+                    driven.device = device;
+                    match device {
+                        InputDevice::Keys => driven.hold(ClientKey::Forward),
+                        _ => driven.tilt(FORWARD_STICK),
+                    }
+                    for _ in 0..SPRINT_RECORDS {
+                        driven.read(&[]);
+                    }
+                    driven.let_go(ClientKey::Forward);
+                    driven.stick = None;
+                    for _ in 0..STAND_RECORDS {
+                        driven.raw_step(&numbers(&[]), TICK_MS);
+                    }
+                    assert!(
+                        driven.runs(ROAD_BOOST),
+                        "{device:?}: {:?}",
+                        driven.running()
+                    );
+                    driven.raw_step(&numbers(&[TOGGLE]), TICK_MS);
+                    assert!(driven.runs(INVENTORY), "{device:?}: {:?}", driven.running());
+                    assert!(
+                        driven.runs(INVENTORY_TURN),
+                        "{device:?}: {:?}",
+                        driven.running()
+                    );
+                    driven.raw_step(&numbers(&SCREEN_OPEN), TICK_MS);
+                    assert!(driven.runs(INVENTORY), "{device:?}: {:?}", driven.running());
+                }
             }
 
             /// Live 2026-12-08 10:42:09 UTC (a hatchet, records 827 and 828): with the forward key
@@ -6448,13 +6746,7 @@ mod tests {
                     for (from_key, from_stick, to_key, to_stick, turn) in sides {
                         let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
                         if !drawn {
-                            let mut player = driven
-                                .world
-                                .world
-                                .get_mut::<Player>(driven.entity)
-                                .expect("player");
-                            let gear = player.gear.as_mut().expect("gear");
-                            assert!(gear.put_away(unix_ns(SERVER_TIME)), "sheathed");
+                            driven.put_away();
                         }
                         driven
                             .world
@@ -7673,6 +7965,79 @@ mod tests {
                 }
             }
 
+            /// Live 2026-12-12 (PC, sim-3, 02:49:07.618 UTC; patched client trace
+            /// `ownaction-slayer-20261211c`): the sheathe key put a drawn sword with a shield
+            /// away while the player ran; the client played the shield's sheathe (`3298`,
+            /// `Offhand` and `From_Shield_OH`), ours the plain one (`2191`), which took the
+            /// client's over, and the player saw no sheathe. The sheathe of a weapon with a
+            /// shield plays the shield's rows, standing or on the move, with keyboard and
+            /// controller; with no shield it plays the plain rows.
+            #[test]
+            fn a_sheathe_with_a_shield_plays_the_shield_rows() {
+                use nw_content::player_slayer::PlayerSlayer;
+                /// The off-hand scope's tag and the tag of the shield a sheathe puts away.
+                const SHIELD_SHEATHE_TAGS: [&str; 2] = ["offhand", "from_shield_oh"];
+                const SHEATHE_FRAGMENT: &str = "Sheathe_UpperBody";
+                /// Past the draw.
+                const DRAWN_MS: u64 = 2_000;
+                /// More records than the sheathe plays.
+                const RECORDS: usize = 40;
+                /// The pad's left stick straight ahead.
+                const STICK_AHEAD: [f32; 2] = [0.0, 1.0];
+                let slayer =
+                    PlayerSlayer::load(&nw_content::layout::repo_layout()).expect("player slayer");
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    for moving in [false, true] {
+                        for shield in [true, false] {
+                            let case = format!("{device:?} moving {moving} shield {shield}");
+                            let mut armed = Armed::of(SWORD, &[]);
+                            if shield {
+                                armed = armed.with_shield(KITE_SHIELD_CLASS);
+                            }
+                            let mut driven = Driven::new(RETAIL, &[armed]);
+                            driven.device = device;
+                            driven.frame_s = CLIENT_FRAME_S;
+                            // The player's own draw, as live: its `Unsheathe_MainHand_1_UB`
+                            // sets the off-hand slot's tags that the sheathe reads.
+                            driven.put_away();
+                            driven.read(&[ClientKey::Weapon1]);
+                            driven.idle_until(driven.now_ms() + DRAWN_MS);
+                            assert!(driven.drawn(), "{case}: the sword is out");
+                            if moving {
+                                match device {
+                                    InputDevice::Pad => driven.tilt(STICK_AHEAD),
+                                    InputDevice::Keys => driven.hold(ClientKey::Forward),
+                                }
+                            }
+                            driven.read(&[ClientKey::Sheathe]);
+                            let mut sheathes: Vec<u32> = Vec::new();
+                            for _ in 0..RECORDS {
+                                for play in driven.player().slayer.cage_plays() {
+                                    if play.fragment == SHEATHE_FRAGMENT
+                                        && let Some(sequence) = play.sequence
+                                        && !sheathes.contains(&sequence)
+                                    {
+                                        sheathes.push(sequence);
+                                    }
+                                }
+                                driven.read(&[]);
+                            }
+                            assert!(!sheathes.is_empty(), "{case}: the sheathe plays");
+                            for sequence in sheathes {
+                                let tags = slayer.sequence_tags(sequence);
+                                assert_eq!(
+                                    SHIELD_SHEATHE_TAGS.iter().all(|own| tags
+                                        .iter()
+                                        .any(|tag| tag.eq_ignore_ascii_case(own))),
+                                    shield,
+                                    "{case}: {sequence} {tags:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
             /// Live 2026-12-11 (VM, a player with a flail and shield in the first weapon slot and
             /// a life staff in the second; client trace `ownaction-body-20261211a`, 18:26:13 UTC,
             /// record 5319): from the drawn staff the first weapon key drew the flail, and the
@@ -7766,6 +8131,175 @@ mod tests {
                             );
                         }
                     }
+                }
+            }
+
+            /// Live 2026-12-12 (PC, sim-4, 03:29:55 to 03:30:54 UTC): the server put a drawn
+            /// flail with a shield away at the inventory's open message and drew it again at
+            /// the close message, while the `Inventory` action still played its exit; its
+            /// state activity unset the drawn hand's paper doll tags (`playeractions_inventory`
+            /// `Inventory`, `SourceTags` `ACTIVE_MAIN_HAND_WEAPON` and `ACTIVE_OFF_HAND_WEAPON`,
+            /// on exit `Keep`), and every block after it played the bare one-handed rows
+            /// (`4449`, `1048`, `5007`) where the client played the shield block. The
+            /// inventory's own `Sheathe` puts the weapon away and its `AutoUnsheathe` draws it
+            /// again after the exit (retail `9401_tutorialfood` 36.336 s), so the block after it
+            /// plays the shield rows, with keyboard and controller. Live 2026-12-12 (sim-3,
+            /// 02:48:58 to 02:49:06 UTC): after the sheathe key the blocks played the bare rows
+            /// too; the block draws a sheathed weapon and sets its hands' tags (`Block_UpperBody`
+            /// `Sheathe` and `SourceTags` `PaperdollSlot` on enter), so it plays the shield rows.
+            #[test]
+            fn a_block_after_the_inventory_or_a_sheathe_plays_the_shield_rows() {
+                use nw_content::player_slayer::PlayerSlayer;
+                /// Past the sword's draw.
+                const DRAWN_MS: u64 = 2_000;
+                /// How long the inventory screen stays open.
+                const OPEN_MS: u64 = 3_000;
+                /// Past the inventory's exit and the hand's return after the close.
+                const BACK_MS: u64 = 1_500;
+                /// The client's input while the inventory screen is open.
+                const LOADOUT_OPEN: &str = "Player_LoadoutOpen";
+                /// A client record's frame, ms.
+                const FRAME_MS: u64 = 33;
+                /// The block's upper-body fragments start so.
+                const BLOCK_FRAGMENT: &str = "Block_UpperBody";
+                /// The shield's stance tag, as the slayer table writes its sequences' tags.
+                const SLAYER_SHIELD_TAG: &str = "shield_oh";
+                /// Records the block key is held.
+                const BLOCK_RECORDS: usize = 20;
+                let slayer =
+                    PlayerSlayer::load(&nw_content::layout::repo_layout()).expect("player slayer");
+                let loadout = |driven: &mut Driven, looking: bool| {
+                    let message = ClientFacetMsg::LookingThroughLoadout {
+                        header: FacetHeader::of(nw_messages::facet::component::PLAYER, PLAYER),
+                        looking,
+                    };
+                    let at = NOW + driven.now_ms();
+                    driven
+                        .world
+                        .facet_message(&connection(PLAYER), message, at)
+                        .expect("the loadout message");
+                };
+                for (device, by_inventory) in [
+                    (InputDevice::Keys, true),
+                    (InputDevice::Pad, true),
+                    (InputDevice::Keys, false),
+                    (InputDevice::Pad, false),
+                ] {
+                    let case = format!("{device:?} inventory {by_inventory}");
+                    let mut driven = Driven::new(
+                        RETAIL,
+                        &[Armed::of(SWORD, &[]).with_shield(KITE_SHIELD_CLASS)],
+                    );
+                    driven.device = device;
+                    driven.frame_s = CLIENT_FRAME_S;
+                    let open_input = (0..)
+                        .zip(driven.world.combat.data.ability_inputs_on(|_| true))
+                        .find_map(|(number, input)| (input == LOADOUT_OPEN).then_some(number))
+                        .expect("the loadout input");
+                    driven.read(&[ClientKey::Weapon1]);
+                    driven.idle_until(driven.now_ms() + DRAWN_MS);
+                    assert!(driven.drawn(), "{case}: the sword is out");
+                    if by_inventory {
+                        loadout(&mut driven, true);
+                        let opened_ms = driven.now_ms();
+                        while driven.now_ms() < opened_ms + OPEN_MS {
+                            driven.raw_step(&[open_input], FRAME_MS);
+                        }
+                        assert!(!driven.drawn(), "{case}: the inventory put the sword away");
+                        loadout(&mut driven, false);
+                        driven.idle_until(driven.now_ms() + BACK_MS);
+                        assert!(driven.drawn(), "{case}: the sword is out again");
+                    } else {
+                        driven.read(&[ClientKey::Sheathe]);
+                        driven.idle_until(driven.now_ms() + BACK_MS);
+                        assert!(!driven.drawn(), "{case}: the sheathe put the sword away");
+                    }
+                    driven.hold(RIGHT_BUTTON);
+                    let mut blocks: Vec<u32> = Vec::new();
+                    for _ in 0..BLOCK_RECORDS {
+                        driven.read(&[]);
+                        blocks.extend(
+                            driven
+                                .player()
+                                .slayer
+                                .cage_plays()
+                                .iter()
+                                .filter(|play| play.fragment.starts_with(BLOCK_FRAGMENT))
+                                .filter_map(|play| play.sequence),
+                        );
+                    }
+                    assert!(!blocks.is_empty(), "{case}: the block plays");
+                    for sequence in blocks {
+                        assert!(
+                            slayer
+                                .sequence_tags(sequence)
+                                .iter()
+                                .any(|tag| tag.eq_ignore_ascii_case(SLAYER_SHIELD_TAG)),
+                            "{case}: the block plays the shield row: {sequence} with {:?}",
+                            driven.tags()
+                        );
+                    }
+                }
+            }
+
+            /// Live 2026-12-12 (PC, sim-3 02:30:17.725 UTC record 9360, sim-4 03:17:35.524 and
+            /// 03:22:20.194): a crouch press with the inventory open crouched our body alone;
+            /// the client's `ToggleCrouch` does not start with the loadout open
+            /// (`playeractions_postureinput.actionlist`: `Not IfIsLoadoutOpen`), and the player
+            /// ran on at the crouch pace, 2.5 m/s, for minutes. The body takes the posture the
+            /// lists set: a press with the inventory open keeps it standing, a press after it
+            /// crouches, with keyboard and controller.
+            #[test]
+            fn a_crouch_press_with_the_inventory_open_keeps_the_body_standing() {
+                use nw_sim_core::Posture;
+                /// The client's input while the inventory screen is open, and the crouch press
+                /// that each device's crouch key sets.
+                const LOADOUT_OPEN: &str = "Player_LoadoutOpen";
+                const CROUCH_PRESS: &str = "crouch_toggle_virtual";
+                /// A client record's frame, ms.
+                const FRAME_MS: u64 = 33;
+                /// Records the inventory stays open after the press, and past the change.
+                const SETTLE_RECORDS: usize = 30;
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
+                    driven.device = device;
+                    driven.frame_s = CLIENT_FRAME_S;
+                    let number = |driven: &Driven, name: &str| {
+                        (0..)
+                            .zip(driven.world.combat.data.ability_inputs_on(|_| true))
+                            .find_map(|(number, input)| (input == name).then_some(number))
+                            .unwrap_or_else(|| panic!("no input {name}"))
+                    };
+                    let (open, crouch) =
+                        (number(&driven, LOADOUT_OPEN), number(&driven, CROUCH_PRESS));
+                    let posture = |driven: &Driven| driven.player().tracked.posture();
+                    let message = |looking: bool| ClientFacetMsg::LookingThroughLoadout {
+                        header: FacetHeader::of(nw_messages::facet::component::PLAYER, PLAYER),
+                        looking,
+                    };
+                    let at = NOW + driven.now_ms();
+                    driven
+                        .world
+                        .facet_message(&connection(PLAYER), message(true), at)
+                        .expect("the open");
+                    driven.raw_step(&[open, crouch], FRAME_MS);
+                    for _ in 0..SETTLE_RECORDS {
+                        driven.raw_step(&[open], FRAME_MS);
+                    }
+                    assert_eq!(posture(&driven), Posture::Stand, "{device:?}: open");
+                    let at = NOW + driven.now_ms();
+                    driven
+                        .world
+                        .facet_message(&connection(PLAYER), message(false), at)
+                        .expect("the close");
+                    for _ in 0..SETTLE_RECORDS {
+                        driven.raw_step(&[], FRAME_MS);
+                    }
+                    driven.raw_step(&[crouch], FRAME_MS);
+                    for _ in 0..SETTLE_RECORDS {
+                        driven.raw_step(&[], FRAME_MS);
+                    }
+                    assert_eq!(posture(&driven), Posture::Crouch, "{device:?}: closed");
                 }
             }
 
@@ -8458,6 +8992,121 @@ mod tests {
                 }
             }
 
+            /// A press kept from a staff cast's buffer window starts the charge and the next light
+            /// cast in the record that the window's instant clip opens, with keyboard and
+            /// controller. Retail (own ledgers, findings `2026-12-01-staff-held-heavy.md`): the
+            /// life staff's next cast came 26 records after a heavy cast's start (instant clip
+            /// 900 ms) and 28 after a light cast's (967 ms), the charge and the light in the same
+            /// input record. Live (client trace 2026-12-11, records 6129 to 6159): the client
+            /// started both 26 records after the heavy; ours started the charge 2 records later and
+            /// the light 3, and the client played the cast again. The first cast, from a fresh
+            /// press, is not checked: its start record is Unknown (no retail record of it).
+            #[test]
+            fn a_staff_press_in_a_cast_window_starts_the_next_cast_with_its_instant_clip() {
+                const LIGHT: &str = "Magic_Staff_Cast_Primary_C1";
+                const HEAVY: &str = "Magic_Staff_Cast_Primary_C2";
+                const CHARGE: &str = "Attack_Start_Charge_Upperbody";
+                /// The upper layer.
+                const UPPER: u8 = 1;
+                /// The records from a cast's start to the press: inside its buffer window.
+                const PRESS_AFTER_RECORDS: usize = 12;
+                /// Retail's records from a cast's start to the next cast's start.
+                const AFTER_LIGHT_RECORDS: usize = 28;
+                const AFTER_HEAVY_RECORDS: usize = 26;
+                /// The first hold that gives a heavy cast: past the 0.667 s charge.
+                const HEAVY_HOLD_RECORDS: usize = 25;
+                /// The casts whose next cast is checked.
+                const CASTS: usize = 3;
+                const RUN_RECORDS: usize = 200;
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    for heavy_first in [false, true] {
+                        let mut driven = Driven::new(RETAIL, &[Armed::of(LIFE_STAFF, &[])]);
+                        driven.device = device;
+                        driven.frame_s = CLIENT_FRAME_S;
+                        let first_hold = if heavy_first {
+                            HEAVY_HOLD_RECORDS
+                        } else {
+                            tap_records(device)
+                        };
+                        driven.press(CLICK, Some(first_hold));
+                        let mut last: Option<(String, u64)> = None;
+                        let mut starts: Vec<(usize, String)> = Vec::new();
+                        let mut pressed_for = None;
+                        for record in 0..RUN_RECORDS {
+                            driven.read(&[]);
+                            let play = driven
+                                .player()
+                                .slayer
+                                .cage_plays()
+                                .iter()
+                                .find(|play| play.layer == UPPER)
+                                .map(|play| (play.fragment.clone(), play.started_ms))
+                                .unwrap_or_default();
+                            if !play.0.is_empty() && last.as_ref() != Some(&play) {
+                                starts.push((record, play.0.clone()));
+                            }
+                            last = Some(play);
+                            let cast_start = starts
+                                .iter()
+                                .rev()
+                                .find(|(_, fragment)| fragment == LIGHT || fragment == HEAVY)
+                                .map(|(at, _)| *at);
+                            let key_up = !driven.down.iter().any(|(key, _)| *key == CLICK)
+                                && !driven.controls.keys.contains(&CLICK);
+                            if let Some(at) = cast_start
+                                && record >= at + PRESS_AFTER_RECORDS
+                                && pressed_for != Some(at)
+                                && key_up
+                            {
+                                driven.press(CLICK, Some(tap_records(device)));
+                                pressed_for = Some(at);
+                            }
+                        }
+                        let mut casts: Vec<&(usize, String)> = starts
+                            .iter()
+                            .filter(|(_, fragment)| fragment == LIGHT || fragment == HEAVY)
+                            .collect();
+                        // The fresh press's cast shows its asked step in the record after its
+                        // own start: the first cast counts from its first record.
+                        if let [first, second, ..] = casts.as_slice()
+                            && second.0 == first.0 + 1
+                            && second.1 == first.1
+                        {
+                            casts.remove(1);
+                        }
+                        assert!(
+                            casts.len() > CASTS,
+                            "{device:?} heavy first {heavy_first}: {starts:?}"
+                        );
+                        let first_cast = if heavy_first { HEAVY } else { LIGHT };
+                        assert_eq!(casts[0].1, first_cast, "{device:?}: {starts:?}");
+                        for pair in casts.windows(2).take(CASTS) {
+                            let (at, fragment) = pair[0];
+                            let gap = if fragment == HEAVY {
+                                AFTER_HEAVY_RECORDS
+                            } else {
+                                AFTER_LIGHT_RECORDS
+                            };
+                            assert_eq!(
+                                (pair[1].0 - at, pair[1].1.as_str()),
+                                (gap, LIGHT),
+                                "{device:?} heavy first {heavy_first}: after {fragment} at \
+                                 {at}: {starts:?}"
+                            );
+                        }
+                        assert!(
+                            !starts
+                                .iter()
+                                .skip_while(|(at, _)| *at <= casts[0].0)
+                                .take_while(|(at, _)| *at <= casts[CASTS].0)
+                                .any(|(_, fragment)| fragment == CHARGE),
+                            "{device:?} heavy first {heavy_first}: the charge and the light \
+                             start in one record: {starts:?}"
+                        );
+                    }
+                }
+            }
+
             /// The ice gauntlet's heavy (`Ability_IceMagic_Heavy`, 1,030 ms, ended by
             /// `IfFragmentDone` 0.2 s before its end) plays to its fragment's end, 31 records,
             /// when nothing follows it; a press of the key after its start gives the next charge
@@ -8796,6 +9445,57 @@ mod tests {
                         played.contains(&aimed),
                         "{device:?}: the aimed shot's action plays: {played:?}"
                     );
+                }
+            }
+
+            /// A death plays the lists' `Death` (`playeractions_death`, `IfDead`; its own end is
+            /// never), and the respawn ends it. A player sprints and swings after each of two
+            /// deaths in a row, as after the first.
+            #[test]
+            fn a_player_sprints_and_swings_after_each_of_two_deaths() {
+                use crate::world::Vitals;
+                const DEATH: &str = "Death";
+                const SPRINT: &str = "Sprint";
+                const DEATHS: usize = 2;
+                /// The records a sprint takes to start from a still stand.
+                const SPRINT_RECORDS: usize = 90;
+                /// The records a light attack takes to start its swing.
+                const SWING_RECORDS: usize = 30;
+                let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
+                let min_respawn_ms = driven.world.combat.min_respawn_ms;
+                for death in 1..=DEATHS {
+                    let health = driven
+                        .world
+                        .world
+                        .get::<Vitals>(driven.entity)
+                        .expect("vitals")
+                        .health
+                        .current();
+                    let died_ms = driven.now_ms();
+                    driven
+                        .world
+                        .apply_hit(PLAYER, PLAYER, health, 0, NOW + died_ms)
+                        .expect("the death");
+                    driven.idle_until(died_ms + min_respawn_ms + TICK_MS);
+                    assert!(driven.runs(DEATH), "death {death}: {:?}", driven.running());
+                    driven
+                        .world
+                        .request_respawn(&connection(PLAYER), None, NOW + driven.now_ms())
+                        .expect("the respawn");
+                    driven.hold(ClientKey::Forward);
+                    for _ in 0..SPRINT_RECORDS {
+                        driven.read(&[]);
+                    }
+                    assert!(!driven.runs(DEATH), "death {death}: {:?}", driven.running());
+                    assert!(driven.runs(SPRINT), "death {death}: {:?}", driven.running());
+                    driven.let_go(ClientKey::Forward);
+                    driven.read(&[]);
+                    let mut swung = !driven.read(&[CLICK]).swings.is_empty();
+                    for _ in 0..SWING_RECORDS {
+                        swung |= !driven.read(&[]).swings.is_empty();
+                    }
+                    assert!(swung, "death {death}: {:?}", driven.running());
+                    driven.keys_up();
                 }
             }
         }

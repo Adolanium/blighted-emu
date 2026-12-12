@@ -143,9 +143,9 @@ mod tests {
 
     #[test]
     fn the_walk_finds_a_forbidden_package_when_there_is_one() {
-        let path = forbidden_path(&metadata(), "client-bot", &FORBIDDEN)
+        let path = forbidden_path(&metadata(), "old-client-bot", &FORBIDDEN)
             .expect("the client bot reads the game data");
-        assert_eq!(path.first().map(String::as_str), Some("client-bot"));
+        assert_eq!(path.first().map(String::as_str), Some("old-client-bot"));
         assert!(FORBIDDEN.contains(&path.last().expect("a path").as_str()));
     }
 }

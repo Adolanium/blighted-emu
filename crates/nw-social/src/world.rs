@@ -13,7 +13,7 @@ use nw_db::{
     WarRequest,
 };
 use nw_messages::FacetHeader;
-use nw_messages::social::group_data::ROLE_NONE;
+use nw_messages::social::group_data::{GroupMemberPing, ROLE_NONE};
 use nw_messages::social::players::{ONLINE_STATE_OFFLINE, ONLINE_STATE_ONLINE};
 use nw_messages::social::{ICON_LEN, PlayerPush, SocialCall, SocialFacet, SocialPush};
 use uuid::Uuid;
@@ -97,6 +97,9 @@ pub(crate) struct Person {
     pub(crate) vitals: GroupVitals,
     /// The role it chose for its groups (5390, [`crate::groups`]); kept for the service's run.
     pub(crate) group_role: u8,
+    /// Its last group ping and the count of its pings (2407, [`crate::groups`]); kept for the
+    /// service's run.
+    pub(crate) group_ping: GroupMemberPing,
     /// The raid it is in, by raid entity id ([`crate::raids`]).
     pub(crate) raid: Option<[u8; 16]>,
     /// When it last moved [`RAID_LEADER_AFK_MOVE_M`] from [`Self::moved_at`] or came online,
@@ -129,6 +132,7 @@ impl Person {
             reports: Throttle::default(),
             vitals: GroupVitals::default(),
             group_role: ROLE_NONE,
+            group_ping: GroupMemberPing::default(),
             raid: None,
             moved_ms: 0,
             moved_at: [0.0; 2],
