@@ -11,6 +11,7 @@
 //! [`ERROR_INVITEE_OFFLINE`] and the invitee.
 
 use crate::facet::FacetHeader;
+use crate::social::group_data::PingData;
 use crate::social::text::{CharacterRef, read_text, write_text};
 use crate::wire::{MessageError, RAW_ID_LEN, Reader, Writer};
 
@@ -106,10 +107,6 @@ pub const PRE_RAID_PERMISSION_DEMOTED: u32 = 3;
 /// See [`PRE_RAID_SELECTED`]: the war ended.
 pub const PRE_RAID_WAR_ENDED: u32 = 4;
 
-/// Bytes after the header of every retail 2407 (all zero in the war, raid and healer
-/// ledgers; meaning Unknown).
-pub const PING_DATA_LEN: usize = 14;
-
 /// The group calls of the client.
 pub(crate) const CALL_TYPES: [u64; 13] = [
     GROUP_INVITE_TYPE_INDEX,
@@ -188,11 +185,11 @@ pub enum GroupCall {
         /// The member's character id as UUID text.
         character: String,
     },
-    /// 2407: place a group ping. The bytes after the header are kept whole (all zero in
-    /// retail; meaning Unknown).
+    /// 2407: place a group ping ([`PingData`]; the server shows it in the member's ping of its
+    /// group entity, [`crate::social::group_data::GroupMemberPing`]).
     Ping {
-        /// The ping bytes.
-        data: [u8; PING_DATA_LEN],
+        /// The ping.
+        ping: PingData,
     },
     /// 3501: move a raid member to another group of the raid (retail
     /// `raid_group_influence_race`: the member as UUID text, then the group index).
@@ -273,7 +270,7 @@ impl GroupCall {
                 read_text(reader).map(|character| Self::SetLeader { character })
             }
             KICK_VOTE_TYPE_INDEX => read_text(reader).map(|character| Self::KickVote { character }),
-            GROUP_PING_TYPE_INDEX => reader.array().map(|data| Self::Ping { data }),
+            GROUP_PING_TYPE_INDEX => PingData::read(reader).map(|ping| Self::Ping { ping }),
             MOVE_RAID_MEMBER_TYPE_INDEX => (|| -> Result<Self, MessageError> {
                 Ok(Self::MoveRaidMember {
                     character: read_text(reader)?,
@@ -353,9 +350,7 @@ impl GroupCall {
             | Self::RemoveRaidMember { character } => {
                 write_text(&mut writer, character)?;
             }
-            Self::Ping { data } => {
-                writer.bytes(data);
-            }
+            Self::Ping { ping } => ping.write(&mut writer),
             Self::MoveRaidMember { character, group } => {
                 write_text(&mut writer, character)?;
                 writer.u8(*group);
@@ -415,11 +410,6 @@ pub enum GroupPush {
         error: u32,
         /// The player it is about.
         character: CharacterRef,
-    },
-    /// 2407: a group ping of another member, sent on as it came.
-    Ping {
-        /// The ping bytes.
-        data: [u8; PING_DATA_LEN],
     },
     /// 715: the pre-raid status (Observed in 13 ledgers: a `u32` status, then the war id, the
     /// same 16 bytes as the 3454 of the war and the activity of its raid invite; reader
@@ -485,7 +475,6 @@ impl GroupPush {
             Self::MemberRemoved { .. } => MEMBER_REMOVED_TYPE_INDEX,
             Self::InviteRemoved { .. } => INVITE_REMOVED_TYPE_INDEX,
             Self::Error { .. } => GROUP_ERROR_TYPE_INDEX,
-            Self::Ping { .. } => GROUP_PING_TYPE_INDEX,
             Self::PreRaidStatus { .. } => PRE_RAID_STATUS_TYPE_INDEX,
             Self::SiegeWarfareStarted { .. } => SIEGE_WARFARE_STARTED_TYPE_INDEX,
             Self::SiegeWarfareEnded { .. } => SIEGE_WARFARE_ENDED_TYPE_INDEX,
@@ -522,9 +511,6 @@ impl GroupPush {
             Self::Error { error, character } => {
                 writer.u32(*error);
                 character.write(writer);
-            }
-            Self::Ping { data } => {
-                writer.bytes(data);
             }
             Self::PreRaidStatus { status, raid } => {
                 writer.u32(*status).bytes(raid);
@@ -578,7 +564,6 @@ impl GroupPush {
                     character: CharacterRef::read(reader)?,
                 })
             })(),
-            GROUP_PING_TYPE_INDEX => reader.array().map(|data| Self::Ping { data }),
             PRE_RAID_STATUS_TYPE_INDEX => (|| -> Result<Self, MessageError> {
                 Ok(Self::PreRaidStatus {
                     status: reader.u32()?,
@@ -622,6 +607,9 @@ impl GroupPush {
 mod tests {
     use super::*;
     use crate::social::{SocialCall, SocialPush};
+
+    /// The all-zero 2407 body of every retail ledger (573 of 580 calls).
+    const ZERO_PING: &str = "0000000000000000000000000000";
 
     fn text_bytes(text: &str) -> Vec<u8> {
         let mut writer = Writer::new();
@@ -726,12 +714,29 @@ mod tests {
             call(CHOOSE_ROLE_TYPE_INDEX, &[3]),
             GroupCall::ChooseRole { role: 3 }
         );
+        // The all-zero 2407 of every ledger, and retail `opr_match_4` 874.784 s: type 6, a
+        // big-endian world position, no shout.
         assert_eq!(
-            call(GROUP_PING_TYPE_INDEX, &[0; PING_DATA_LEN]),
+            call(GROUP_PING_TYPE_INDEX, &hex(ZERO_PING)),
             GroupCall::Ping {
-                data: [0; PING_DATA_LEN]
+                ping: PingData::default()
             }
         );
+        let GroupCall::Ping { ping } =
+            call(GROUP_PING_TYPE_INDEX, &hex("0644734d3e4487f531430b284200"))
+        else {
+            panic!("a ping");
+        };
+        assert_eq!(ping.kind, 6);
+        assert_eq!(
+            ping.position(),
+            [
+                f32::from_be_bytes([0x44, 0x73, 0x4d, 0x3e]),
+                f32::from_be_bytes([0x44, 0x87, 0xf5, 0x31]),
+                f32::from_be_bytes([0x43, 0x0b, 0x28, 0x42]),
+            ]
+        );
+        assert!(!ping.shout);
         let raid = [9; RAW_ID_LEN];
         for (push, expected) in [
             (
@@ -922,7 +927,11 @@ mod tests {
                 character: CHARACTER.to_owned(),
             },
             GroupCall::Ping {
-                data: [5; PING_DATA_LEN],
+                ping: PingData {
+                    kind: 5,
+                    position_bits: [1.5_f32.to_bits(), 2.5_f32.to_bits(), 3.5_f32.to_bits()],
+                    shout: true,
+                },
             },
             GroupCall::MoveRaidMember {
                 character: CHARACTER.to_owned(),

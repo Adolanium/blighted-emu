@@ -4785,6 +4785,10 @@
             {
               "check": "Other players see that a player types in chat (tests only, 2026-12-12): its typing call shows in its social state for itself and for the players who see it, and ends 5 s after its last call, as retail does.",
               "proof": "tests"
+            },
+            {
+              "check": "Group members see each other's map pings (tests only, 2026-12-12): a ping goes into the pinger's member slot of the group state with its count one more, for every other member; the server no longer sends the ping message back, as retail never does.",
+              "proof": "tests"
             }
           ]
         },
@@ -6300,6 +6304,7 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "**Group map pings (2026-12-12):** a ping now shows on the map of the other group and raid group members, in the group state as retail sends it. Tests.",
     "**Chat typing marker (2026-12-12):** a player that types in chat now shows it to itself and to the players near it, and the marker ends 5 s after the last key, as retail does. Tests.",
     "**Character select starts on the last played character (2026-12-12):** the login list now gives each character the seconds since it was last in the world, so the screen picks the one played last. Tests.",
     "**Combat fixes (2026-12-12):** spell shots open their second spell where they stop (on the ground too); Oblivion's area lasts its 6 s and its damage over time and empower open in it; a hit on an Essence Rupture mob heals its attacker; sword combo steps are no longer refused as too fast; no block while exhausted; PvP hits put their row's status effects on the foe; damage-over-time numbers show at the player who caused them; mana waits 2 s before it refills from empty. Tests.",
@@ -6632,5 +6637,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-12",
-  "lastCommit": "5870ec28"
+  "lastCommit": "cc60471a"
 }
