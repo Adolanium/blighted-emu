@@ -13559,6 +13559,89 @@ mod tests {
         }
     }
 
+    /// A short run let go in its `Sprint_Start` stops with `Nav_Stop`, and the body slides on
+    /// in it, as the client's own does: the stop's `Keys` motion brakes the body (12 m/s² with
+    /// the weapon away is the `1H`/`2H` row; 40 m/s² by default). Observed (patched client trace
+    /// and sim log 2026-12-11, records 15520, 352 and 32 of two plays): the client played
+    /// `Nav_Stop` (`2767`) at the key release and went on 0.26 to 0.39 m; ours went from
+    /// `Sprint_Start` to `Idle` and held the body still. With the keyboard and with the pad.
+    #[test]
+    fn a_short_run_let_go_in_its_sprint_start_stops_with_the_stop_and_slides() {
+        use nw_content::fragment_states::FragmentStates;
+        /// The slayer state child (slayer note).
+        const STATE: usize = 13;
+        const FIRST: u16 = 40;
+        const STAND_RECORDS: u16 = 5;
+        /// Within the sprint start (the live releases came 6 to 8 records into it).
+        const RUN_RECORDS: u16 = 7;
+        const STOP_RECORDS: u16 = 20;
+        const FRAME_MS: u64 = 33;
+        /// The least slide after the release: the client's own went on 0.26 m and more.
+        const LEAST_SLIDE_M: f32 = 0.1;
+        let layout = nw_content::layout::repo_layout();
+        let states = FragmentStates::load(&layout).expect("fragment states");
+        let wire_state = |fragment: &str| {
+            let (_, state) = states.of(fragment).expect("state");
+            vec![state + 1]
+        };
+        let (start, stop) = (wire_state("Sprint_Start"), wire_state("Nav_Stop"));
+        for (device, moving) in [("keyboard", running()), ("pad", pad_running())] {
+            let mut world = runner_world();
+            join(&mut world, 1, 0.0);
+            let a = connection(1);
+            let entity = world.by_connection[&a];
+            let position = |world: &SimWorld| {
+                world
+                    .world
+                    .get::<Body>(entity)
+                    .expect("body")
+                    .motion
+                    .position()
+            };
+            let at = position(&world);
+            let view = LookDir {
+                yaw: 0.0,
+                pitch: 0.3,
+            };
+            let mut now = NOW;
+            let mut sent: Vec<Vec<u8>> = Vec::new();
+            let mut before = standing();
+            let release = FIRST + STAND_RECORDS + RUN_RECORDS;
+            let mut released_at = at;
+            for counter in FIRST..release + STOP_RECORDS {
+                let run = (FIRST + STAND_RECORDS..release).contains(&counter);
+                let controls = if run { moving.clone() } else { standing() };
+                let record = camera_record(counter, at, view, [0.0; 2], &controls, &before);
+                before = controls;
+                if counter == release {
+                    released_at = position(&world);
+                }
+                let _ = world.move_from_input(&a, &[record], now);
+                now += FRAME_MS;
+                let out = tick(&mut world, now);
+                sent.extend(
+                    alc_children(&states_of(&world, &out.messages, &a, 1))
+                        .into_iter()
+                        .filter(|(child, _)| *child == STATE)
+                        .map(|(_, value)| value),
+                );
+            }
+            let started = sent.iter().position(|state| *state == start);
+            let after_start = started
+                .and_then(|from| sent[from..].iter().find(|state| **state != start).cloned());
+            assert_eq!(
+                after_start.as_ref(),
+                Some(&stop),
+                "{device}: the sprint start, then the stop: {sent:?}"
+            );
+            let slide_m = position(&world).horizontal_distance(released_at);
+            assert!(
+                slide_m >= LEAST_SLIDE_M,
+                "{device}: the body slides on in the stop: {slide_m} m"
+            );
+        }
+    }
+
     /// The gather and crafting station sequences the runner plays from the game data, against
     /// the retail sequences mined from the captures (`player-sequences.json` `gathers` and
     /// `stations`, wire numbers): a tool gather of a `Mining` vein with the pick in the gather
