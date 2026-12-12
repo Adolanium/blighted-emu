@@ -6105,6 +6105,57 @@ mod tests {
                 );
             }
 
+            /// `VoidGauntlet_Blade_Active` ends only when `VoidGauntlet` or `TEMP_WeaponMaster`
+            /// goes, and `VoidGauntlet_Blade_Stop` starts at a second press, at a sheathe, or
+            /// when the blade is not out and no attack plays. The blade stays out through light
+            /// and heavy attacks and a still stand, and the second press puts it away.
+            #[test]
+            fn the_void_blade_stays_out_through_attacks_until_its_second_press() {
+                const BLADE: &str = "Ability_VoidGauntlet_VoidBlade";
+                const BLADE_ACTIVE: &str = "VoidGauntlet_Blade_Active";
+                const BLADE_STOP: &str = "VoidGauntlet_Blade_Stop";
+                /// A second after the press: the blade is out.
+                const OUT_MS: u64 = 1_000;
+                /// The records of a light attack, and of a still stand after one.
+                const LIGHT_RECORDS: usize = 30;
+                /// The records the attack key stays down for a heavy attack.
+                const HEAVY_HOLD_RECORDS: usize = 30;
+                /// The ability's cooldown (10 s) and more: a press after it is a second press.
+                const STAND_MS: u64 = 12_000;
+                let mut driven = Driven::new(RETAIL, &[Armed::of(VOID_GAUNTLET, &[BLADE])]);
+                driven.read(&[Q]);
+                driven.idle_until(OUT_MS);
+                assert!(driven.runs(BLADE_ACTIVE), "out: {:?}", driven.running());
+                for _ in 0..2 {
+                    driven.read(&[CLICK]);
+                    for _ in 0..LIGHT_RECORDS {
+                        driven.read(&[]);
+                        assert!(driven.runs(BLADE_ACTIVE), "light: {:?}", driven.running());
+                    }
+                }
+                driven.keys_up();
+                driven.hold(CLICK);
+                for _ in 0..HEAVY_HOLD_RECORDS {
+                    driven.read(&[]);
+                }
+                driven.let_go(CLICK);
+                for _ in 0..LIGHT_RECORDS {
+                    driven.read(&[]);
+                    assert!(driven.runs(BLADE_ACTIVE), "heavy: {:?}", driven.running());
+                }
+                let stand_ms = driven.now_ms() + STAND_MS;
+                driven.idle_until(stand_ms);
+                assert!(driven.runs(BLADE_ACTIVE), "stand: {:?}", driven.running());
+                driven.read(&[Q]);
+                let mut stopped = driven.runs(BLADE_STOP);
+                for _ in 0..LIGHT_RECORDS {
+                    driven.read(&[]);
+                    stopped |= driven.runs(BLADE_STOP);
+                }
+                assert!(stopped, "second press: {:?}", driven.running());
+                assert!(!driven.runs(BLADE_ACTIVE), "{:?}", driven.running());
+            }
+
             /// Flame Thrower's loop sets `ForceStrafeNav` from its start
             /// (`playeractions_ability_firemagic` `Ability_Fire_Staff_FlameThrower`): while it
             /// runs, its player moves in the strafe.
@@ -8939,6 +8990,57 @@ mod tests {
                         played.contains(&aimed),
                         "{device:?}: the aimed shot's action plays: {played:?}"
                     );
+                }
+            }
+
+            /// A death plays the lists' `Death` (`playeractions_death`, `IfDead`; its own end is
+            /// never), and the respawn ends it. A player sprints and swings after each of two
+            /// deaths in a row, as after the first.
+            #[test]
+            fn a_player_sprints_and_swings_after_each_of_two_deaths() {
+                use crate::world::Vitals;
+                const DEATH: &str = "Death";
+                const SPRINT: &str = "Sprint";
+                const DEATHS: usize = 2;
+                /// The records a sprint takes to start from a still stand.
+                const SPRINT_RECORDS: usize = 90;
+                /// The records a light attack takes to start its swing.
+                const SWING_RECORDS: usize = 30;
+                let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
+                let min_respawn_ms = driven.world.combat.min_respawn_ms;
+                for death in 1..=DEATHS {
+                    let health = driven
+                        .world
+                        .world
+                        .get::<Vitals>(driven.entity)
+                        .expect("vitals")
+                        .health
+                        .current();
+                    let died_ms = driven.now_ms();
+                    driven
+                        .world
+                        .apply_hit(PLAYER, PLAYER, health, 0, NOW + died_ms)
+                        .expect("the death");
+                    driven.idle_until(died_ms + min_respawn_ms);
+                    assert!(driven.runs(DEATH), "death {death}: {:?}", driven.running());
+                    driven
+                        .world
+                        .request_respawn(&connection(PLAYER), None, NOW + driven.now_ms())
+                        .expect("the respawn");
+                    driven.hold(ClientKey::Forward);
+                    for _ in 0..SPRINT_RECORDS {
+                        driven.read(&[]);
+                    }
+                    assert!(!driven.runs(DEATH), "death {death}: {:?}", driven.running());
+                    assert!(driven.runs(SPRINT), "death {death}: {:?}", driven.running());
+                    driven.let_go(ClientKey::Forward);
+                    driven.read(&[]);
+                    let mut swung = !driven.read(&[CLICK]).swings.is_empty();
+                    for _ in 0..SWING_RECORDS {
+                        swung |= !driven.read(&[]).swings.is_empty();
+                    }
+                    assert!(swung, "death {death}: {:?}", driven.running());
+                    driven.keys_up();
                 }
             }
         }
