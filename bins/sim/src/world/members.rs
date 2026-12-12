@@ -26,12 +26,12 @@ use nw_messages::{
     DYNAMIC_SLICE_SUB_ID, DamageReceiverState, EffectMap, GATHERABLE_CONTROLLER_TYPE_INDEX,
     GDE_METADATA_COMPONENT, GatherableControllerState, GdeMetadataReplicatedState, InputPosition,
     LOCAL_PLAYER_INTEREST, LookDir, LookTargetingState, MAX_BUNDLE_INDEXES, MemberState,
-    MessageError, MobStep, PLAYER_SLICE_ASSET, POS3_LEN, PlayerStates,
+    MessageError, MobStep, OwnMigration, PLAYER_SLICE_ASSET, POS3_LEN, PlayerStates,
     PositionInTheWorldReplicatedState, RemoteEffect, RemoteMoveFlags, ReplicatedStateBundle,
-    SPAWN_MOVEMENT, SPAWN_STATE_ID, SPAWN_STATE_MS, SPAWN_TELEPORT, STATUS_EFFECTS_TYPE_INDEX,
-    ServerMessage, StatusEffectsState, StepPlace, TeleportStep, VitalsData, VitalsSlot0,
-    VitalsState, WorldPosition, boss_phase_change, change_members, offset_from, player_members,
-    raw_id_of_entity, remote_player_members,
+    SPAWN_MOVEMENT, SPAWN_STATE_ID, SPAWN_STATE_MS, STATUS_EFFECTS_TYPE_INDEX, ServerMessage,
+    StatusEffectsState, StepPlace, TeleportStep, VitalsData, VitalsSlot0, VitalsState,
+    WorldPosition, boss_phase_change, change_members, offset_from, player_members,
+    raw_id_of_entity, remote_player_members, teleport_and_migration_id,
 };
 use nw_sim_core::Position;
 
@@ -318,8 +318,8 @@ pub(super) fn entity_group(
 }
 
 /// Makes the position of `group` (its last member) the full first state at `position` that
-/// `first` builds ([`AlcState::spawn`] or [`AlcState::taken_spawn`] for the client's own player,
-/// [`AlcState::remote_spawn`] for an entity it only sees): a client places a new entity only
+/// `first` builds ([`AlcState::spawn`] for the client's own player, [`AlcState::remote_spawn`]
+/// for an entity it only sees): a client places a new entity only
 /// from such a state; from a lone `pos10` it stays at the grid origin (own-player-position
 /// note).
 ///
@@ -1012,12 +1012,17 @@ pub(super) struct OwnTick {
 }
 
 impl OwnTeleport {
-    /// The `count`-th server move on the own clock `clock`, with the teleport number on from the
-    /// first state's 1.
-    pub(super) fn of(count: u8, clock: OwnClock, facing: Option<f32>, step: TeleportStep) -> Self {
+    /// The `count`-th server move on the own clock `clock` after `migrations` sim changes
+    /// ([`teleport_and_migration_id`]).
+    pub(super) fn of(
+        (count, migrations): (u8, u8),
+        clock: OwnClock,
+        facing: Option<f32>,
+        step: TeleportStep,
+    ) -> Self {
         Self {
             stamp: clock.stamp(),
-            number: SPAWN_TELEPORT.wrapping_add(count),
+            number: teleport_and_migration_id(count, migrations),
             facing,
             step,
         }
@@ -1025,7 +1030,7 @@ impl OwnTeleport {
 }
 
 /// Which card goes with the client's own player in one bundle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum OwnCard {
     /// No card: only the position.
     Without,
@@ -1033,13 +1038,9 @@ pub(super) enum OwnCard {
     /// ([`AlcState::spawn`]).
     Spawn,
     /// The first card of this sim for a player its client has in the world already (a take at
-    /// a border): the full first state with what it plays now ([`AlcState::taken_spawn`]).
-    Taken {
-        /// The slayer state and sequence of its first slot.
-        movement: (u64, u64),
-        /// How its body holds itself.
-        posture: AlcPosture,
-    },
+    /// a border): the state of a sim change, on the own clock of the sim before
+    /// ([`AlcState::migration`]).
+    Migrated(OwnMigration),
 }
 
 impl OwnCard {
@@ -1080,10 +1081,12 @@ pub(super) fn own_group(
     };
     if card == OwnCard::Spawn {
         full_first_position(&mut group, position, tick.clock.stamp(), AlcState::spawn)?;
-    } else if let OwnCard::Taken { movement, posture } = card {
-        full_first_position(&mut group, position, tick.clock.stamp(), |place, stamp| {
-            AlcState::taken_spawn(place, stamp, movement, posture)
-        })?;
+    } else if let (OwnCard::Migrated(migration), Some(pos), Some(alc)) = (
+        card,
+        InputPosition::from_metres(position.x, position.y, position.z),
+        group.members.last_mut(),
+    ) {
+        alc.state = MemberState::Alc(AlcState::migration(tick.clock.stamp(), pos, migration));
     } else if let (Some(teleport), Some(pos), Some(alc)) = (
         teleport,
         InputPosition::from_metres(position.x, position.y, position.z),
@@ -1184,7 +1187,7 @@ fn group_bytes(group: &BundleGroup) -> Result<usize, MessageError> {
 mod tests {
     use nw_messages::{
         EntitySlots, GDE_ID_LEN, LOGIN_CLIENT_CONTEXT, PLAYER_COMPONENT_TYPE_INDEX, POS_REL_CHILD,
-        PlayerLook, SlotRead, TemporaryAffiliationState,
+        PlayerLook, SPAWN_TELEPORT, SlotRead, TemporaryAffiliationState,
     };
     use nw_reflect::Envelope;
     use uuid::Uuid;
@@ -1470,8 +1473,16 @@ mod tests {
             spawn_ms: SPAWN_MS,
             number: None,
         };
-        let teleport = OwnTeleport::of(1, clock, Some(FACING), TeleportStep::Confirm);
+        /// Sim changes before the move: the high half of the number.
+        const MIGRATIONS: u8 = 2;
+        let teleport = OwnTeleport::of((1, 0), clock, Some(FACING), TeleportStep::Confirm);
         assert_eq!(teleport.number, SPAWN_TELEPORT + 1, "retail: 1, then 2");
+        let migrated = OwnTeleport::of((1, MIGRATIONS), clock, Some(FACING), TeleportStep::Confirm);
+        assert_eq!(
+            migrated.number,
+            teleport_and_migration_id(1, MIGRATIONS),
+            "a move after sim changes keeps their number"
+        );
         assert_eq!(
             teleport.stamp.id,
             SPAWN_STATE_ID + (SINCE_SPAWN_MS / OWN_STATE_MS) as u16
@@ -1639,7 +1650,7 @@ mod tests {
             alc(None),
             plain.with_footing(SWIM_FOOTING.0, SWIM_FOOTING.1)
         );
-        let teleport = OwnTeleport::of(1, SPAWN_CLOCK, None, TeleportStep::Place);
+        let teleport = OwnTeleport::of((1, 0), SPAWN_CLOCK, None, TeleportStep::Place);
         let moved = alc(Some(teleport));
         assert_eq!(
             moved.bytes.first().map(|mask| mask & SLOT_1_BIT),

@@ -2022,15 +2022,36 @@ impl AlcState {
     }
 
     /// A body of slot 0 alone with `children` (child index and bytes, in any order).
-    fn of_slot0(mut children: Vec<(usize, Vec<u8>)>, pos10: Option<InputPosition>) -> Self {
-        children.sort_unstable_by_key(|(child, _)| *child);
-        let present = children
-            .iter()
-            .fold(0_u64, |mask, (child, _)| mask | 1 << child);
+    fn of_slot0(children: Vec<(usize, Vec<u8>)>, pos10: Option<InputPosition>) -> Self {
+        Self::of_slots(children, Vec::new(), pos10)
+    }
+
+    /// A body with the children `slot0` and, when there are any, `slot1` (child index and
+    /// bytes, in any order).
+    fn of_slots(
+        slot0: Vec<(usize, Vec<u8>)>,
+        slot1: Vec<(usize, Vec<u8>)>,
+        pos10: Option<InputPosition>,
+    ) -> Self {
         let mut writer = Writer::new();
-        writer.u8(SLOT_BITS[0]).wide_prefixed(present);
-        for (_, value) in &children {
-            writer.bytes(value);
+        let slots = if slot1.is_empty() {
+            SLOT_BITS[0]
+        } else {
+            SLOT_BITS[0] | SLOT_BITS[1]
+        };
+        writer.u8(slots);
+        for mut children in [slot0, slot1]
+            .into_iter()
+            .filter(|children| !children.is_empty())
+        {
+            children.sort_unstable_by_key(|(child, _)| *child);
+            let present = children
+                .iter()
+                .fold(0_u64, |mask, (child, _)| mask | 1 << child);
+            writer.wide_prefixed(present);
+            for (_, value) in &children {
+                writer.bytes(value);
+            }
         }
         Self {
             bytes: writer.finish(),
@@ -2124,32 +2145,42 @@ impl AlcState {
         )
     }
 
-    /// The first own state of a player that a sim takes at a border ([`Self::spawn`]'s slots and
-    /// children): its client is in the world already, so the state carries what the player plays
-    /// now (`movement`, children 13 and 15), how its body holds itself (`posture`, child 43) and
-    /// the input unthrottled ([`DATA_BITS_ACTIVE`]). Observed (live 2026-12-11, border x 7168):
-    /// with the spawn's stand and throttle bit, the client acked the throttle (998 `01`) in the
-    /// take's first 40 ms, sent one 20 Hz record, and its camera jumped while it ran on. Retail
-    /// sends no own card after the spawn (its servers hand a player over without one), so these
-    /// values are the ones the client already has.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MessageError`] when a prefix value cannot be encoded.
-    pub fn taken_spawn(
-        place: CardPlace,
-        stamp: AlcStamp,
-        movement: (u64, u64),
-        posture: AlcPosture,
-    ) -> Result<Self, MessageError> {
-        Self::first_state(
-            place,
-            stamp,
-            FirstStateSlots::OwnerAndPublic,
-            movement,
-            posture,
-            DATA_BITS_ACTIVE,
-        )
+    /// The first own state of a sim that took the player at a border, at `pos`, with the number
+    /// and time of `stamp` (the own clock of the sim before, on) and the anchor. Observed
+    /// (`Playthrough_Part_21`, 695,389 ms, the state at a sim change while the player ran on):
+    /// both slots; the next state number and the same time; `teleportAndMigrationId` with the
+    /// migration number one on and the teleport number kept; a new `pos10` with the relative
+    /// place at it; the `rotation` and `lookDir` of the states before; no slayer slot and no
+    /// sequence time (the next state sent them all again, each with the record it started in);
+    /// `dataBits` `d3`; the ground byte in slot 1. The client re-times its records at a new
+    /// migration number and keeps them (`FUN_14486e790`); the full spawn state with teleport
+    /// number 1 that this server sent before reset them, pulled the client 0.7 m back and
+    /// turned it (live 2026-12-11, sim-2 to sim-3 at 21:36:40.54).
+    pub fn migration(stamp: AlcStamp, pos: InputPosition, migration: OwnMigration) -> Self {
+        let mut slot0: Vec<(usize, Vec<u8>)> = stamp_children(stamp).into();
+        slot0.extend(position_children(pos));
+        if let Some(view) = migration.view {
+            slot0.push((ROTATION_CHILD, rotation_bytes(view.yaw)));
+            slot0.push((LOOK_DIR_CHILD, view.bytes()));
+        }
+        slot0.push((TELEPORT_CHILD, vec![migration.teleport_id]));
+        slot0.push((TIME_ANCHOR_CHILD, stamp.anchor_us.to_be_bytes().to_vec()));
+        slot0.push((POSTURE_CHILD, vec![migration.posture.byte()]));
+        slot0.extend(
+            MIGRATION_SLOT0
+                .iter()
+                .map(|(child, value)| (*child, value.to_vec())),
+        );
+        let mut slot1 = vec![
+            (DIST_GROUND_CHILD, vec![migration.ground_distance]),
+            (WATER_DEPTH_CHILD, vec![migration.water_depth]),
+        ];
+        slot1.extend(
+            MIGRATION_SLOT1_REST
+                .iter()
+                .map(|(child, value)| (*child, value.to_vec())),
+        );
+        Self::of_slots(slot0, slot1, Some(pos))
     }
 
     /// The first state of an entity at `place` that a client sees but does not control (another
@@ -2421,6 +2452,71 @@ const SPAWN_STARTED_BEFORE: u16 = 1;
 pub const SPAWN_STATE_MS: u16 = 9;
 /// The teleport number of the first own state.
 pub const SPAWN_TELEPORT: u8 = 1;
+/// `teleportAndMigrationId` (child 31) holds two 4-bit numbers: the teleport number in the low
+/// half and the migration number in the high half. Observed: `FUN_14486e790` reads them as two
+/// bytes (`+0xb` and `+0xc` of the client's state); retail's own states counted the high half on
+/// at each sim change with the low half kept (`raid_group_influence_race`: `41`, `51`, `52`,
+/// `53`, `63`), and from `f` back to `0` (`e8`, `f8`, `08`).
+const TELEPORT_NUMBER_BITS: u8 = 4;
+/// The bits of one number of `teleportAndMigrationId`.
+const TELEPORT_NUMBER_MASK: u8 = 0x0f;
+
+/// The `teleportAndMigrationId` byte of a client's own player after `teleports` moves by the
+/// server and `migrations` sim changes since its first own state.
+pub const fn teleport_and_migration_id(teleports: u8, migrations: u8) -> u8 {
+    (migrations & TELEPORT_NUMBER_MASK) << TELEPORT_NUMBER_BITS
+        | (SPAWN_TELEPORT.wrapping_add(teleports) & TELEPORT_NUMBER_MASK)
+}
+
+/// `dataBits` high byte (child 42) of the own state at a sim change (Observed: `03` in it).
+const MIGRATION_DATA_BITS_HIGH: u8 = 0x03;
+/// The `float` 2.0 of child 53 in every first own state and every state at a sim change.
+const CHILD_53_VALUE: [u8; 4] = 2.0_f32.to_be_bytes();
+/// The fixed slot-0 children of the own state at a sim change, as retail sent them
+/// (`Playthrough_Part_21`, 695,389 ms: `29=00 32=00 33=00 34=<12 zero bytes> 35=00000000
+/// 36=0000 37=0000 41=d3 42=03 44=14 45=00 46=f3dfc6f61d 47=00 53=40000000`).
+const MIGRATION_SLOT0: [(usize, &[u8]); 14] = [
+    (SCOPE_TIME_EX_CHILD, &EMPTY_BLOB),
+    (SCOPE_DATA_CHILD, &[0]),
+    (SCOPE_INFO_CHILD, &EMPTY_BLOB),
+    (FRAG_TAGS_CHILD, &ZERO_FRAG),
+    (FACING_GAP_CHILD, &[0; 4]),
+    (FRESH_CARD_HALVES[0], &[0; 2]),
+    (FRESH_CARD_HALVES[1], &[0; 2]),
+    (DATA_BITS_CHILD, &[DATA_BITS_ACTIVE]),
+    (DATA_BITS_HIGH_CHILD, &[MIGRATION_DATA_BITS_HIGH]),
+    (STAMINA_SEGMENTS_CHILD, &[PLAYER_STAMINA_SEGMENTS]),
+    (45, &[0]),
+    (46, &[0xf3, 0xdf, 0xc6, 0xf6, 0x1d]),
+    (47, &[0]),
+    (CHILD_53, &CHILD_53_VALUE),
+];
+/// The slot-1 children of the own state at a sim change after the ground and water bytes: the
+/// two empty blobs and three zero bytes (Observed: `7f 01 00 00 00 00 00 00`).
+const MIGRATION_SLOT1_REST: [(usize, &[u8]); 5] = [
+    (2, &EMPTY_BLOB),
+    (3, &EMPTY_BLOB),
+    (4, &[0]),
+    (5, &[0]),
+    (6, &[0]),
+];
+/// Child 53 of the own state at a sim change.
+const CHILD_53: usize = 53;
+
+/// What the own state at a sim change says of the player ([`AlcState::migration`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OwnMigration {
+    /// `teleportAndMigrationId` ([`teleport_and_migration_id`]).
+    pub teleport_id: u8,
+    /// The view of the client's newest input: the `rotation` and `lookDir` the own states sent.
+    pub view: Option<LookDir>,
+    /// How the body holds itself (child 43).
+    pub posture: AlcPosture,
+    /// The `distGround` byte (slot 1 child 0).
+    pub ground_distance: u8,
+    /// The `waterDepth` byte (slot 1 child 1).
+    pub water_depth: u8,
+}
 
 /// Slot-0 children of the first own state (child index and value), from the most common retail
 /// first own ALC: id and time parts, the four slayer slots, zero relative position, a facing,
@@ -3371,74 +3467,6 @@ mod tests {
         let slot1_at = state.bytes.len() - SLOT1_BODY_LEN;
         let mut slot1 = Reader::new(&state.bytes[slot1_at..]);
         assert_eq!(slot1.wide_prefixed().expect("slot 1"), RETAIL_FIRST_SLOT1);
-    }
-
-    /// A taken player's first own state is the spawn state with its input unthrottled and, in
-    /// slot 0, what it plays.
-    #[test]
-    fn a_taken_player_s_first_state_is_the_spawn_with_its_movement_and_no_throttle() {
-        /// A run (made up) that is not the spawn's stand.
-        const RUN_MOVEMENT: (u64, u64) = (26, 3_050);
-        let place = CardPlace {
-            anchor: None,
-            at: InputPosition {
-                x: POS10_X,
-                y: POS10_Y,
-                z_raw: POS10_Z_RAW,
-            },
-        };
-        let stamp = AlcStamp {
-            id: SPAWN_STATE_ID,
-            anchor_us: 0x0003_01af_d01e_e5a5,
-            offset_ms: SPAWN_STATE_MS,
-        };
-        let spawn = AlcState::spawn(place, stamp).expect("spawn");
-        let child = |state: &AlcState, index: usize| -> Option<Vec<u8>> {
-            state
-                .slot0_children()
-                .expect("children")
-                .into_iter()
-                .find(|(child, _)| *child == index)
-                .map(|(_, value)| value)
-        };
-        assert_eq!(
-            child(&spawn, DATA_BITS_CHILD),
-            Some(vec![DATA_BITS_THROTTLED])
-        );
-        let standing = AlcState::taken_spawn(place, stamp, SPAWN_MOVEMENT, AlcPosture::Stand)
-            .expect("taken spawn");
-        let unthrottled: Vec<(usize, Vec<u8>)> = spawn
-            .slot0_children()
-            .expect("children")
-            .into_iter()
-            .map(|(index, value)| {
-                if index == DATA_BITS_CHILD {
-                    (index, vec![DATA_BITS_ACTIVE])
-                } else {
-                    (index, value)
-                }
-            })
-            .collect();
-        assert_eq!(standing.slot0_children().expect("children"), unthrottled);
-        assert_eq!(
-            standing.pos10, spawn.pos10,
-            "it places the client as the spawn does"
-        );
-        let running = AlcState::taken_spawn(place, stamp, RUN_MOVEMENT, AlcPosture::Stand)
-            .expect("taken spawn");
-        assert_ne!(
-            child(&running, SLAYER_STATE_CHILD),
-            child(&spawn, SLAYER_STATE_CHILD),
-            "the run, not the stand"
-        );
-        assert_ne!(
-            child(&running, SLAYER_SEQUENCE_CHILD),
-            child(&spawn, SLAYER_SEQUENCE_CHILD)
-        );
-        assert_eq!(
-            child(&running, DATA_BITS_CHILD),
-            Some(vec![DATA_BITS_ACTIVE])
-        );
     }
 
     #[test]
@@ -5081,6 +5109,99 @@ mod tests {
             }
             .slot0_fields()
             .is_err()
+        );
+    }
+
+    /// The own state at a sim change of a rider who rode on (`Playthrough_Part_21`, 695,389 ms).
+    const RETAIL_MIGRATION: &str = concat!(
+        "03fe031c00ae3fff20ab3cffffff46021077594262461002d0458c05c036ef0044000000000000000000",
+        "00000000000000000000000000000302759f45230bd303201400f3dfc6f61d00400000007f0100000000",
+        "0000",
+    );
+
+    #[test]
+    fn the_state_at_a_sim_change_has_the_retail_children() {
+        const RETAIL_ID: u16 = 0x42ab;
+        const RETAIL_OFFSET_MS: u16 = 0x623c;
+        const RETAIL_ANCHOR_US: u64 = 0x0003_0275_9f45_230b;
+        /// Four teleports and four sim changes before.
+        const RETAIL_TELEPORT_ID: u8 = 0x44;
+        const RETAIL_GROUND: u8 = 1;
+        const RETAIL_WATER: u8 = 0;
+        /// Slot 1 of the retail state: all seven children, the ground byte 1.
+        const RETAIL_SLOT1: &str = "7f01000000000000";
+        const VIEW: LookDir = LookDir {
+            yaw: -1.5,
+            pitch: 0.2,
+        };
+        let bytes = hex(RETAIL_MIGRATION);
+        let retail = AlcState::read(&mut Reader::new(&bytes)).expect("read");
+        assert_eq!(retail.bytes, bytes, "the retail state walks whole");
+        let pos = retail.pos10.expect("the retail pos10");
+        let migration = OwnMigration {
+            teleport_id: RETAIL_TELEPORT_ID,
+            view: None,
+            posture: AlcPosture::Riding,
+            ground_distance: RETAIL_GROUND,
+            water_depth: RETAIL_WATER,
+        };
+        let stamp = AlcStamp {
+            id: RETAIL_ID,
+            anchor_us: RETAIL_ANCHOR_US,
+            offset_ms: RETAIL_OFFSET_MS,
+        };
+        let ours = AlcState::migration(stamp, pos, migration);
+        let viewless: Vec<(usize, Vec<u8>)> = children_of(&retail)
+            .into_iter()
+            .filter(|(child, _)| ![ROTATION_CHILD, LOOK_DIR_CHILD].contains(child))
+            .collect();
+        assert_eq!(children_of(&ours), viewless, "every child but the view");
+        assert!(ours.bytes.ends_with(&hex(RETAIL_SLOT1)), "slot 1");
+        assert!(bytes.ends_with(&hex(RETAIL_SLOT1)), "retail's slot 1");
+        assert_eq!(ours.pos10, Some(pos));
+        let viewed = AlcState::migration(
+            stamp,
+            pos,
+            OwnMigration {
+                view: Some(VIEW),
+                ..migration
+            },
+        );
+        assert_eq!(
+            child(&viewed, ROTATION_CHILD),
+            Some(rotation_bytes(VIEW.yaw))
+        );
+        assert_eq!(child(&viewed, LOOK_DIR_CHILD), Some(VIEW.bytes()));
+        assert_eq!(
+            children_of(&viewed).len(),
+            children_of(&retail).len(),
+            "the retail children"
+        );
+    }
+
+    #[test]
+    fn the_teleport_and_migration_numbers_are_four_bits_each() {
+        assert_eq!(
+            teleport_and_migration_id(0, 0),
+            SPAWN_TELEPORT,
+            "the first state's"
+        );
+        assert_eq!(teleport_and_migration_id(3, 4), 0x44);
+        assert_eq!(
+            teleport_and_migration_id(3, 5),
+            0x54,
+            "a sim change keeps the teleports"
+        );
+        assert_eq!(teleport_and_migration_id(14, 0), 0x0f);
+        assert_eq!(
+            teleport_and_migration_id(15, 0),
+            0x00,
+            "the teleport half wraps alone"
+        );
+        assert_eq!(
+            teleport_and_migration_id(0, 16),
+            SPAWN_TELEPORT,
+            "so does the migration half"
         );
     }
 }

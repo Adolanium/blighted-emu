@@ -25,8 +25,8 @@ use bevy_ecs::world::World;
 use nw_bus::{
     AccountBalances, Admit, BusId, CarriedItem, CellTable, ConnectionRef, Ghost, GhostName,
     HandoffMotion, HandoffOffer, ItemPlace, ListVersions, MOB_STATES, MissionTake, MobGhost,
-    PlayerGhost, PlayerInventory, PlayerProgression, PlayerQuests, Point, QuestRun, ScriptLogLine,
-    SimSlot, SnapMob, SnapPlayer,
+    OwnStream, PlayerGhost, PlayerInventory, PlayerProgression, PlayerQuests, Point, QuestRun,
+    ScriptLogLine, SimSlot, SnapMob, SnapPlayer,
 };
 use nw_common::logging::PLAY_TARGET;
 use nw_content::mutations::MutationCatalog;
@@ -45,11 +45,11 @@ use nw_messages::{
     ClientInputMsg, ConsumableCooldown, CooldownChange, CooldownMap, CooldownsState, CurrencyState,
     DisableCollisionMsg, GatheringInterruptedMsg, Hands, HealthChange, InputRecord,
     InteractionEndedMsg, InteractionRequest, InteractionValidatedMsg, LOGIN_CLIENT_CONTEXT,
-    LevelSpec, LookDir, LookupRequest, MeleeHitMsg, MemberState, MessageError, PlayerIdentity,
-    PlayerLook, PlayerSeenByAiMsg, PlayerStates, ProgressionState, RemoteMoveFlags,
+    LevelSpec, LookDir, LookupRequest, MeleeHitMsg, MemberState, MessageError, OwnMigration,
+    PlayerIdentity, PlayerLook, PlayerSeenByAiMsg, PlayerStates, ProgressionState, RemoteMoveFlags,
     SelectedAsTargetMsg, ServerMessage, ShownItem, TUTORIAL_LEVEL, TargetMsg, TeleportStep,
     TimeSynchMsg, UnselectedAsTargetMsg, VitalsData, WorldPosition, facet_entity,
-    put_looking_through_loadout, put_member,
+    put_looking_through_loadout, put_member, teleport_and_migration_id,
 };
 use nw_messages::{SyncExecuteEntitiesMsg, TriggerAddress};
 use nw_sim_core::cage_runner::CageRunner;
@@ -1058,6 +1058,8 @@ struct Player {
     own_spawned_ms: Option<u64>,
     /// Moves of the player by the server so far.
     teleports: u8,
+    /// Sim changes of the player since its first own state.
+    migrations: u8,
     /// The quest tracker of its tutorial or active quest.
     quest: Option<QuestTracker>,
     /// The objectives it finished.
@@ -2318,6 +2320,15 @@ impl SimWorld {
                 .slayer
                 .go_on_from(motion.runner.clone(), motion.counter);
             player.mount.go_on_from(motion.mount);
+            if let Some(own) = motion.own {
+                player.own_spawned_ms = Some(own.spawn_ms);
+                player.state_number = own
+                    .number
+                    .map(|(number, since_ms)| StateNumber { number, since_ms });
+                player.teleports = own.teleports;
+                player.migrations = own.migrations.wrapping_add(1);
+                player.view = own.view.map(|[yaw, pitch]| LookDir { yaw, pitch });
+            }
         }
         self.ride_on_after_handoff(entity, now_ms);
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
@@ -6102,6 +6113,7 @@ impl SimWorld {
                     loadout_change_due: false,
                     own_spawned_ms: None,
                     teleports: 0,
+                    migrations: 0,
                     quest: None,
                     done_quests: arrival.quests.done.clone(),
                     quests_unsaved: !arrival.saved,
@@ -6759,25 +6771,30 @@ impl Neighbourhood<'_> {
             // (newchar-retail-2026-09-18: 27 cards in the 9 s before the spawn, 6 at the
             // tutorial exit, none in the 17.5 min after).
             let first_card = !player.own_card_sent && self.now_ms >= player.own_card_due_ms;
-            // A player this sim took at a border is in its client's world already: its first
-            // card carries what it plays, not the stand of a spawn ([`OwnCard::Taken`]).
-            let own_card = match (first_card, vitals.spawned) {
+            // A player this sim took at a border has the own clock of the sim before: its client
+            // is in the world already and gets the state of a sim change ([`OwnCard::Migrated`]).
+            let own_card = match (first_card, player.own_spawned_ms) {
                 (false, _) => OwnCard::Without,
-                (true, false) => OwnCard::Spawn,
-                (true, true) => OwnCard::Taken {
-                    movement: player.slayer.card_movement(),
+                (true, None) => OwnCard::Spawn,
+                (true, Some(_)) => OwnCard::Migrated(OwnMigration {
+                    teleport_id: teleport_and_migration_id(player.teleports, player.migrations),
+                    view: player.view,
                     posture: player.slayer.remote_posture(),
-                },
+                    ground_distance: player.footing.ground_distance,
+                    water_depth: player.footing.water.wire(),
+                }),
             };
             if first_card {
                 player.own_card_sent = true;
-                player.own_spawned_ms = Some(self.server_time);
                 player.life_ms = self.server_time;
-                let card_movement = match own_card {
-                    OwnCard::Taken { movement, .. } => movement,
-                    OwnCard::Spawn | OwnCard::Without => nw_messages::SPAWN_MOVEMENT,
-                };
-                player.slayer.spawned(card_movement);
+                if let OwnCard::Migrated(migration) = own_card {
+                    player.view_sent = migration.view;
+                    player.footing_sent = player.footing;
+                    player.slayer.migrated();
+                } else {
+                    player.own_spawned_ms = Some(self.server_time);
+                    player.slayer.spawned();
+                }
             }
             let own_sent = first_card || vitals.spawned;
             // A move by the server goes once the client has spawned, in three states, one per
@@ -6801,7 +6818,12 @@ impl Neighbourhood<'_> {
                     ?step,
                     "own teleport"
                 );
-                OwnTeleport::of(player.teleports, clock, player.move_facing, step)
+                OwnTeleport::of(
+                    (player.teleports, player.migrations),
+                    clock,
+                    player.move_facing,
+                    step,
+                )
             });
             let mut groups: Vec<BundleGroup> = Vec::new();
             // The slot-2 entity's groups go last: the claims state is larger than a datagram
@@ -7631,6 +7653,15 @@ fn handoff_offer(
             body: player.tracked.carried(),
             runner: player.slayer.carried(),
             mount: player.mount.carried_motion(),
+            own: player.own_spawned_ms.map(|spawn_ms| OwnStream {
+                spawn_ms,
+                number: player
+                    .state_number
+                    .map(|state| (state.number, state.since_ms)),
+                teleports: player.teleports,
+                migrations: player.migrations,
+                view: player.view.map(|view| [view.yaw, view.pitch]),
+            }),
         }),
     }
 }
@@ -15520,8 +15551,8 @@ mod tests {
 
     /// Live 2026-12-11 (border x 7168, both ways): each take's first own state carried the
     /// spawn's throttle bit; the client acked it (998 `01`) and sent a 20 Hz record before the
-    /// next state cleared it, and the run jerked. A taken player's first own state keeps its
-    /// input at 30 Hz.
+    /// next state cleared it, and the run jerked. A taken player whose client has own states of
+    /// the sim before keeps its input at 30 Hz.
     #[test]
     fn a_taken_player_s_first_own_state_does_not_throttle_its_input() {
         /// The ALC child of `dataBits`.
@@ -15529,7 +15560,16 @@ mod tests {
         const TICK_MS: u64 = 33;
         let (mut old, _, _) = border_world();
         tick(&mut old, NOW);
-        let offer = tick_offer(&mut old);
+        let mut offer = tick_offer(&mut old);
+        if let Some(motion) = offer.motion.as_mut() {
+            motion.own = Some(OwnStream {
+                spawn_ms: SERVER_TIME,
+                number: None,
+                teleports: 0,
+                migrations: 0,
+                view: None,
+            });
+        }
         let mut new = world_of("sim-b", settings(MANY, MAX_PLAYERS));
         new.set_table(&table(&["sim-a", "sim-b"])).expect("table");
         new.take(&offer, NOW, SERVER_TIME).expect("take");
