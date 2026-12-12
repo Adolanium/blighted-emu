@@ -60,6 +60,9 @@ pub(super) const MANA_REGEN_PER_S: f32 = RETAIL_MANA_REGEN_PER_S / (1.0 + RETAIL
 pub(super) const MANA_MAX: f32 = 100.0;
 /// Retail sends the mana every 50 ms while it changes (Observed).
 const MANA_STEP_MS: u64 = 50;
+/// The wait before mana comes back after it hit 0: `VitalsBaseData` row `Player`,
+/// `ManaRegenDelayOnEmpty` 2 s (its `ManaRegenDelay` is 0).
+const MANA_REGEN_DELAY_ON_EMPTY_MS: u64 = 2_000;
 /// Milliseconds per second.
 const MS_PER_S: f32 = 1_000.0;
 /// Microseconds per millisecond.
@@ -282,6 +285,8 @@ pub(super) struct Mana {
     sent: Option<f32>,
     /// The time of its last regen step.
     regen_ms: Option<u64>,
+    /// The time a regen step first found it empty; `None` while it holds mana.
+    empty_ms: Option<u64>,
     /// Mana back per second.
     regen_per_s: f32,
 }
@@ -293,6 +298,7 @@ impl Default for Mana {
             max: MANA_MAX,
             sent: None,
             regen_ms: None,
+            empty_ms: None,
             regen_per_s: MANA_REGEN_PER_S,
         }
     }
@@ -310,8 +316,16 @@ impl Mana {
         self.current = self.current.min(self.max);
     }
 
-    /// Gives back mana for the steps of [`MANA_STEP_MS`] since the last one, up to the max.
+    /// Gives back mana for the steps of [`MANA_STEP_MS`] since the last one, up to the max; an
+    /// empty mana waits [`MANA_REGEN_DELAY_ON_EMPTY_MS`] first.
     fn regen(&mut self, now_ms: u64) {
+        if self.current <= 0.0 {
+            let refill_ms = *self.empty_ms.get_or_insert(now_ms) + MANA_REGEN_DELAY_ON_EMPTY_MS;
+            if now_ms < refill_ms {
+                self.regen_ms = Some(refill_ms);
+                return;
+            }
+        }
         let from = *self.regen_ms.get_or_insert(now_ms);
         let steps = now_ms.saturating_sub(from) / MANA_STEP_MS;
         if steps == 0 {
@@ -322,6 +336,7 @@ impl Mana {
         #[allow(clippy::cast_precision_loss)]
         let back = self.regen_per_s * (steps * MANA_STEP_MS) as f32 / MS_PER_S;
         self.current = (self.current + back).min(self.max);
+        self.empty_ms = None;
     }
 
     /// Sets the mana a saved player had, from 0 to the max (a login).
@@ -2409,11 +2424,11 @@ mod tests {
             mana_rate: f64::from(RETAIL_MANA_RATE_SHARE),
             ..stats
         });
-        run.mana.current = 0.0;
+        run.mana.current = 1.0;
         run.mana.regen(0);
         run.mana.regen(REGEN_PROBE_MS);
         assert!(
-            (run.mana.current - RETAIL_MANA_REGEN_PER_S).abs() < 1e-3,
+            (run.mana.current - 1.0 - RETAIL_MANA_REGEN_PER_S).abs() < 1e-3,
             "the retail rate at Focus 250: {}",
             run.mana.current
         );
@@ -2566,6 +2581,28 @@ mod tests {
         assert_eq!(mana.take_change(), None, "sent");
         mana.regen(100_000);
         assert!((mana.current - MANA_MAX).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn an_empty_mana_waits_its_delay_before_it_comes_back() {
+        const EMPTY_AT_MS: u64 = 10_000;
+        let mut mana = Mana {
+            current: 0.0,
+            ..Mana::default()
+        };
+        mana.regen(EMPTY_AT_MS);
+        mana.regen(EMPTY_AT_MS + MANA_REGEN_DELAY_ON_EMPTY_MS - 1);
+        assert_eq!(mana.current, 0.0, "in the delay");
+        mana.regen(EMPTY_AT_MS + MANA_REGEN_DELAY_ON_EMPTY_MS + 1_000);
+        assert!(
+            (mana.current - MANA_REGEN_PER_S).abs() < 1e-3,
+            "one second after the delay: {}",
+            mana.current
+        );
+        mana.add(-mana.current);
+        mana.regen(EMPTY_AT_MS + 2 * MANA_REGEN_DELAY_ON_EMPTY_MS);
+        mana.regen(EMPTY_AT_MS + 3 * MANA_REGEN_DELAY_ON_EMPTY_MS - 1);
+        assert_eq!(mana.current, 0.0, "a new delay at each empty");
     }
 
     /// A world with mobs at `xs` (the test spawns' line) and player 1 at [`CASTER_X`] looking
