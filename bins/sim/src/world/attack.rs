@@ -10393,6 +10393,88 @@ mod tests {
         world.content = Arc::new(content);
     }
 
+    /// Client data: `Upgrade_WarHammer_ClearOut_FortifyAOE` (`OnHit`) casts
+    /// `WarHammer_Spell_ClearOut_Fortify`, an area of `WarHammer_ClearOut_FortifyBuff` on
+    /// friends around its holder. A fired passive's `CastSpell` opens its spell's area at the
+    /// holder; before, the column was not read.
+    #[test]
+    fn a_fired_passive_casts_its_spell_at_its_holder() {
+        use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
+        const AURA_SPELL: &str = "Spell_Test_Aura";
+        const AURA: &str = "Status_Test_Aura";
+        const AURA_S: f64 = 10.0;
+        const AURA_MS: i64 = 5_000;
+        const AURA_RADIUS_M: f32 = 6.0;
+        let mut world = fight();
+        let mut source = crate::combat::test_support::test_source();
+        source.mob_spells.push(nw_content::combat::MobSpell {
+            row: nw_content::player_abilities::SpellRow {
+                id: AURA_SPELL.to_owned(),
+                types: None,
+                shape: Some("Sphere".to_owned()),
+                radius_m: Some(AURA_RADIUS_M),
+                cast_distance_m: None,
+                duration_ms: Some(AURA_MS),
+                damage_row: None,
+                status_effects: vec![AURA.to_owned()],
+                target_types: Some("Friend".to_owned()),
+                mana_cost: None,
+                projectile: None,
+                clear_on_exit: false,
+                clear_on_end: false,
+                secondary: None,
+                tertiary: None,
+                slice_lasting_ms: None,
+                attach_to_owner: true,
+            },
+            flies: false,
+            table: None,
+        });
+        world.combat.data = Arc::new(crate::combat::test_support::with_runner_tables(
+            nw_content::combat::CombatData::build(
+                source,
+                &nw_content::combat::CombatRows::default(),
+            )
+            .expect("rows")
+            .with_player_attacks(crate::combat::test_support::test_player_attacks()),
+        ));
+        Arc::make_mut(&mut world.content).status_effects =
+            StatusEffectRules::build(StatusEffectSource {
+                effects: vec![EffectSourceRow {
+                    status_id: AURA.to_owned(),
+                    base_duration_s: Some(AURA_S),
+                    ..EffectSourceRow::default()
+                }],
+                ..StatusEffectSource::default()
+            });
+        let caster: nw_content::generated::AbilityData =
+            serde_json::from_value(serde_json::json!({
+                "ability_id": "Passive_Test_CastOnHit",
+                "on_hit": true,
+                "cast_spell": AURA_SPELL
+            }))
+            .expect("row");
+        holding(&mut world, &[caster]);
+        assert!(world.spell_areas.is_empty());
+        assert!(matches!(
+            world.attack(&connection(1), mob(), LIGHT, NOW),
+            Ok(AttackOutcome::Hit { .. })
+        ));
+        assert_eq!(world.spell_areas.len(), 1, "the passive's spell");
+        world.tick_spell_areas(NOW);
+        let entity = world.player_by_number(1).expect("player");
+        let aura = world.content.status_effects.by_id(AURA).expect("rule").crc;
+        assert!(
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .status_effects
+                .holds(aura),
+            "the holder stands in its friend area"
+        );
+    }
+
     /// A passive that `column` fires and that gives `STAMINA_POINTS` stamina back.
     fn stamina_passive(column: &str) -> nw_content::generated::AbilityData {
         serde_json::from_value(serde_json::json!({

@@ -17,7 +17,7 @@ use crate::Tables;
 use crate::character_points::{ATTRIBUTE_COUNT, DEXTERITY, FOCUS, INTELLIGENCE, STRENGTH};
 use crate::fragment_states::FragmentStates;
 use crate::gameplay_config::ITEM_CLASS_SEPARATOR;
-use crate::generated::VitalsBaseData;
+use crate::generated::{SpellData, VitalsBaseData};
 use crate::player_abilities::{PlayerAbilities, SpellRow};
 use crate::player_attacks::{PlayerAttacks, Stance, stance_key, stance_tags};
 use crate::player_cage::PlayerCage;
@@ -28,6 +28,40 @@ use crate::status_effects::{DAMAGE_TYPE_COLUMNS, RowKey};
 const EFFECT_SEPARATOR: char = '+';
 /// Health and damage mod of a type without them.
 const PLAIN_MOD: f64 = 1.0;
+
+/// Every `SpellData` row of `tables` as a spell cast by id (a creature's clip, a passive's or
+/// a status effect's `CastSpell`), with its secondary and tertiary spells (`SecondarySpellID`,
+/// `TertiarySpellID`; theirs left out). Client data: `VoidGauntlet_SiphonAura_AoE` casts
+/// `VoidGauntlet_SiphonAura_DoT` and `VoidGauntlet_SiphonAura_Heal` in its area.
+fn spells_by_id(tables: &Tables) -> Vec<MobSpell> {
+    let rows: HashMap<String, &SpellData> = tables
+        .spell_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .map(|row| (row.spell_id.to_lowercase(), row))
+        .collect();
+    let plain = |row: &SpellData| SpellRow::of_data(row, None, None, [None, None], None);
+    let inner = |id: Option<&str>| rows.get(&id?.trim().to_lowercase()).map(|row| plain(row));
+    tables
+        .spell_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .map(|row| MobSpell {
+            row: SpellRow::of_data(
+                row,
+                None,
+                None,
+                [
+                    inner(row.secondary_spell_id.as_deref()),
+                    inner(row.tertiary_spell_id.as_deref()),
+                ],
+                None,
+            ),
+            flies: row.ranged_attack_profile.is_some(),
+            table: row.damage_table.clone(),
+        })
+        .collect()
+}
 
 /// The player row of `VitalsBaseData` (M6-A spec section 9).
 pub const DEFAULT_PLAYER_VITALS_ID: &str = "Player";
@@ -1045,16 +1079,7 @@ impl CombatSource {
                     )
                 })
                 .collect(),
-            mob_spells: tables
-                .spell_data
-                .iter()
-                .flat_map(|table| &table.rows)
-                .map(|row| MobSpell {
-                    row: SpellRow::of_data(row, None, None, [None, None], None),
-                    flies: row.ranged_attack_profile.is_some(),
-                    table: row.damage_table.clone(),
-                })
-                .collect(),
+            mob_spells: spells_by_id(tables),
             equip_abilities: tables
                 .weapon_item_definitions
                 .iter()
@@ -1719,8 +1744,9 @@ impl CombatData {
             .map(String::as_str)
     }
 
-    /// The spell `name` (any case) a creature's `CAGE-CastSpell` clip casts.
-    pub fn mob_spell(&self, name: &str) -> Option<&MobSpell> {
+    /// The spell `name` (any case): one a creature's `CAGE-CastSpell` clip, a passive's or a
+    /// status effect's `CastSpell` casts ([`spells_by_id`]).
+    pub fn spell_by_id(&self, name: &str) -> Option<&MobSpell> {
         self.mob_spells.get(&name.to_lowercase())
     }
 
@@ -2367,12 +2393,12 @@ mod tests {
     #[test]
     fn a_creature_clip_finds_its_spell_by_name_in_any_case() {
         let data = CombatData::build(source(), &rows()).expect("data");
-        let spell = data.mob_spell("dryad_bomb").expect("spell");
+        let spell = data.spell_by_id("dryad_bomb").expect("spell");
         assert!(spell.flies);
         assert_eq!(spell.row.damage_row.as_deref(), Some(MOB_SPELL_ROW));
         assert_eq!(spell.row.radius_m, Some(MOB_SPELL_RADIUS_M));
         assert_eq!(spell.row.status_effects, ["Slow", "Rooted"]);
-        assert!(data.mob_spell("Dryad_Unknown").is_none());
+        assert!(data.spell_by_id("Dryad_Unknown").is_none());
     }
 
     /// A tower shield's weapon row (made-up ids) and its `OffHandMannequinTag` cell.
