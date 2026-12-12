@@ -318,10 +318,19 @@ pub struct SpellRow {
     /// `ClearOnEnd`: the targets in its area lose its status effects when it ends.
     #[serde(default)]
     pub clear_on_end: bool,
-    /// `SecondarySpellId`: the spell its projectile casts where it ends (its own secondary left
-    /// out).
+    /// `SecondarySpellId`: the spell its projectile casts where it ends, or its area casts in
+    /// itself (its own secondary and tertiary left out).
     #[serde(default)]
     pub secondary: Option<Box<SpellRow>>,
+    /// `TertiarySpellId`: the spell it casts with its secondary, in the same place (its own
+    /// secondary and tertiary left out).
+    #[serde(default)]
+    pub tertiary: Option<Box<SpellRow>>,
+    /// How long the slice of its `SpellPrefabPath` keeps its area, ms: the first timed event of
+    /// the slice that turns off its detection volume ([`SpellRow::lasting_ms`]); for a spell its
+    /// parent casts in the parent's area, the parent's lasting ([`SpellRow::inner_spells`]).
+    #[serde(default)]
+    pub slice_lasting_ms: Option<u64>,
 }
 
 /// The separator of a spell row's status effects (`A,B`).
@@ -331,12 +340,14 @@ const CELL_TRUE: &str = "1";
 
 impl SpellRow {
     /// The spell of the `SpellData` row `row`: its `ManaCost` id costs `mana_cost`, it flies as
-    /// `projectile` and its projectile casts `secondary` where it ends.
+    /// `projectile`, it casts `secondary` and `tertiary` (`inner`) where it ends, and its slice
+    /// keeps its area `slice_lasting_ms`.
     pub fn of_data(
         row: &SpellData,
         mana_cost: Option<f32>,
         projectile: Option<SpellProjectile>,
-        secondary: Option<SpellRow>,
+        [secondary, tertiary]: [Option<SpellRow>; 2],
+        slice_lasting_ms: Option<u64>,
     ) -> Self {
         Self {
             id: row.spell_id.clone(),
@@ -361,14 +372,38 @@ impl SpellRow {
             clear_on_exit: row.clear_on_exit.as_deref() == Some(CELL_TRUE),
             clear_on_end: row.clear_on_end == Some(true),
             secondary: secondary.map(Box::new),
+            tertiary: tertiary.map(Box::new),
+            slice_lasting_ms,
         }
     }
 
-    /// Whether its area lasts: a `Duration` above 0 (-1 and 0 are one pass).
+    /// How long its area lasts: a `Duration` above 0; else, when it does not fly, as long as its
+    /// slice keeps it ([`SpellRow::slice_lasting_ms`]); else one pass (`None`). Observed in the
+    /// client data: `VoidGauntlet_NullChamber_AoE` (Oblivion, `Duration` -1) turns off its
+    /// detection volume 6 s after its slice starts and removes the slice at 7 s.
     pub fn lasting_ms(&self) -> Option<u64> {
         self.duration_ms
             .and_then(|duration| u64::try_from(duration).ok())
             .filter(|duration| *duration > 0)
+            .or(self.slice_lasting_ms.filter(|_| self.projectile.is_none()))
+    }
+
+    /// The spells it casts in its own area where it ends: its secondary and its tertiary, each
+    /// with this spell's shape, radius and lasting where the row has none. Observed in the data:
+    /// Oblivion's `VoidGauntlet_NullChamber_DoT` and `_Empower`, the Slam upgrade's
+    /// `Spell_Flail_Slam_AOE_DoT` and `_Support`, and Ice Shower's `IceMagic_Spell_Shower_Frostbite`
+    /// and `_Quick` have no `Radius` and no `Duration` above 0, and only their parent's area
+    /// holds the targets they apply to.
+    pub fn inner_spells(&self) -> impl Iterator<Item = Self> + '_ {
+        [&self.secondary, &self.tertiary]
+            .into_iter()
+            .flatten()
+            .map(|inner| Self {
+                shape: inner.shape.clone().or_else(|| self.shape.clone()),
+                radius_m: inner.radius_m.or(self.radius_m),
+                slice_lasting_ms: inner.lasting_ms().or_else(|| self.lasting_ms()),
+                ..(**inner).clone()
+            })
     }
 }
 
@@ -640,6 +675,8 @@ mod tests {
                         clear_on_exit: false,
                         clear_on_end: false,
                         secondary: None,
+                        tertiary: None,
+                        slice_lasting_ms: None,
                     },
                 }],
             }],
@@ -663,6 +700,92 @@ mod tests {
             mana_costs: BTreeMap::from([("LifeStaff_Smite".to_owned(), 16.0)]),
             tag_groups: Vec::new(),
         }
+    }
+
+    /// A `SpellData` row of `fields`.
+    fn spell_row(fields: serde_json::Value) -> SpellRow {
+        let row: SpellData = serde_json::from_value(fields).expect("row");
+        SpellRow::of_data(&row, None, None, [None, None], None)
+    }
+
+    #[test]
+    fn an_area_lasts_its_duration_else_its_slice_when_it_does_not_fly() {
+        const DURATION_MS: i64 = 8_000;
+        const SLICE_MS: u64 = 6_000;
+        let timed = spell_row(serde_json::json!({ "spell_id": "Timed", "duration": DURATION_MS }));
+        assert_eq!(timed.lasting_ms(), u64::try_from(DURATION_MS).ok());
+        let slice = SpellRow {
+            slice_lasting_ms: Some(SLICE_MS),
+            ..spell_row(serde_json::json!({ "spell_id": "Slice", "duration": -1 }))
+        };
+        assert_eq!(slice.lasting_ms(), Some(SLICE_MS));
+        let flying = SpellRow {
+            projectile: Some(SpellProjectile {
+                range_m: 20.0,
+                radius_m: 0.5,
+                flight: None,
+            }),
+            ..slice.clone()
+        };
+        assert_eq!(
+            flying.lasting_ms(),
+            None,
+            "a flying spell's -1 is its flight"
+        );
+        assert_eq!(
+            spell_row(serde_json::json!({ "spell_id": "Once", "duration": -1 })).lasting_ms(),
+            None
+        );
+    }
+
+    /// Oblivion's rows (client data): its area has a sphere of 5 m and its secondary and
+    /// tertiary have neither shape nor radius nor a lasting of their own.
+    #[test]
+    fn the_inner_spells_take_the_area_lasting_shape_and_radius_they_lack() {
+        const LASTING_MS: u64 = 6_000;
+        const RADIUS_M: f32 = 5.0;
+        const OWN_RADIUS_M: f32 = 2.0;
+        let dot = spell_row(serde_json::json!({ "spell_id": "Dot", "duration": -1 }));
+        let empower = spell_row(serde_json::json!({
+            "spell_id": "Empower",
+            "duration": -1,
+            "radius": OWN_RADIUS_M,
+        }));
+        let area = SpellRow {
+            slice_lasting_ms: Some(LASTING_MS),
+            secondary: Some(Box::new(dot)),
+            tertiary: Some(Box::new(empower)),
+            ..spell_row(serde_json::json!({
+                "spell_id": "Area",
+                "duration": -1,
+                "radius": RADIUS_M,
+                "shape_types": "Sphere",
+            }))
+        };
+        let inner: Vec<SpellRow> = area.inner_spells().collect();
+        let facts: Vec<(&str, Option<f32>, Option<&str>, Option<u64>)> = inner
+            .iter()
+            .map(|spell| {
+                (
+                    spell.id.as_str(),
+                    spell.radius_m,
+                    spell.shape.as_deref(),
+                    spell.lasting_ms(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            facts,
+            [
+                ("Dot", Some(RADIUS_M), Some("Sphere"), Some(LASTING_MS)),
+                (
+                    "Empower",
+                    Some(OWN_RADIUS_M),
+                    Some("Sphere"),
+                    Some(LASTING_MS)
+                ),
+            ]
+        );
     }
 
     #[test]

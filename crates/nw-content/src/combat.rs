@@ -1050,7 +1050,7 @@ impl CombatSource {
                 .iter()
                 .flat_map(|table| &table.rows)
                 .map(|row| MobSpell {
-                    row: SpellRow::of_data(row, None, None, None),
+                    row: SpellRow::of_data(row, None, None, [None, None], None),
                     flies: row.ranged_attack_profile.is_some(),
                     table: row.damage_table.clone(),
                 })
@@ -2358,7 +2358,7 @@ mod tests {
         }))
         .expect("row");
         MobSpell {
-            row: SpellRow::of_data(&row, None, None, None),
+            row: SpellRow::of_data(&row, None, None, [None, None], None),
             flies: row.ranged_attack_profile.is_some(),
             table: row.damage_table.clone(),
         }

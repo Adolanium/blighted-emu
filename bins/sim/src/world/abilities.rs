@@ -1466,16 +1466,14 @@ impl SimWorld {
                 land_ms: now_ms.saturating_add(flight_ms(flight_s)),
             });
         }
-        if let Some(secondary) = &spell.secondary {
+        let inner: Vec<SpellRow> = spell.inner_spells().collect();
+        if !inner.is_empty() {
             let (at, flight_s) = self.shot_end(caster, &shot, aim, stop, met_friend);
-            let area = SpellArea::new(
-                caster,
-                secondary,
-                at,
-                now_ms.saturating_add(flight_ms(flight_s)),
-                self.spell_heal_base(caster.entity),
-            );
-            self.open_spell_area(area);
+            let opens_ms = now_ms.saturating_add(flight_ms(flight_s));
+            let heal_base = self.spell_heal_base(caster.entity);
+            for inner in &inner {
+                self.open_spell_area(SpellArea::new(caster, inner, at, opens_ms, heal_base));
+            }
         }
         results
     }
@@ -1538,7 +1536,8 @@ impl SimWorld {
     }
 
     /// Opens the area `spell` of `caster` at `now_ms` where the caster aims ([`aimed_point`])
-    /// ([`super::spell_areas`]), and its secondary spell's area at the same place. Observed in
+    /// ([`super::spell_areas`]), and its secondary and tertiary spells' areas at the same place,
+    /// within its own area ([`SpellRow::inner_spells`]). Observed in
     /// the data: the Slam upgrade `Spell_Flail_Slam_AOE_Upgrade` holds no status effect, and its
     /// damage over time is its secondary `Spell_Flail_Slam_AOE_DoT`'s `Status_Flail_HexDoT`
     /// (live 2026-11-12: without it the upgraded Slam left no damage over time). Inferred: an
@@ -1583,8 +1582,8 @@ impl SimWorld {
         };
         let heal_base = self.spell_heal_base(caster.entity);
         self.open_spell_area(SpellArea::new(caster, spell, at, now_ms, heal_base));
-        if let Some(secondary) = &spell.secondary {
-            self.open_spell_area(SpellArea::new(caster, secondary, at, now_ms, heal_base));
+        for inner in spell.inner_spells() {
+            self.open_spell_area(SpellArea::new(caster, &inner, at, now_ms, heal_base));
         }
     }
 
@@ -2442,6 +2441,8 @@ mod tests {
             clear_on_exit: false,
             clear_on_end: false,
             secondary: None,
+            tertiary: None,
+            slice_lasting_ms: None,
         }
     }
 
@@ -2467,6 +2468,54 @@ mod tests {
         world.tick_spell_areas(NOW);
         let held = world.mob_effects.get(&mob_entity(0)).expect("effects");
         assert!(holds_effect(held, &world.content.status_effects, GROUND));
+    }
+
+    /// Oblivion (`VoidGauntlet_NullChamber_AoE`, client data): an area whose slice keeps it
+    /// opens its secondary and its tertiary in its own area, with its radius, for as long as it
+    /// lasts. Before, the damage over time took a point and one pass, and the empower never
+    /// opened.
+    #[test]
+    fn an_area_opens_its_inner_spells_in_its_own_area_for_its_whole_life() {
+        /// Off the aim, past a point's reach and inside the area.
+        const OFF_AIM_M: f32 = 2.5;
+        const LASTING_MS: u64 = 6_000;
+        let (mut world, caster) = spell_fight(&[MOB_X, MOB_X + OFF_AIM_M]);
+        with_ground_effect(&mut world);
+        let inner = |id: &str, targets: &str| SpellRow {
+            id: id.to_owned(),
+            shape: None,
+            radius_m: None,
+            duration_ms: Some(-1),
+            status_effects: vec![GROUND.to_owned()],
+            target_types: Some(targets.to_owned()),
+            ..spell()
+        };
+        let oblivion = SpellRow {
+            radius_m: Some(SPLASH_M),
+            cast_distance_m: Some(CASTER_X - MOB_X),
+            duration_ms: Some(-1),
+            target_types: Some("All".to_owned()),
+            slice_lasting_ms: Some(LASTING_MS),
+            secondary: Some(Box::new(inner("Dot", "Enemy"))),
+            tertiary: Some(Box::new(inner("Empower", "Friend"))),
+            ..spell()
+        };
+        world.cast_ability_spell(caster, "Test", &oblivion, CastKind::Plain, NOW);
+        world.tick_spell_areas(NOW);
+        assert_eq!(
+            world.spell_areas.len(),
+            3,
+            "the area, its secondary and tertiary"
+        );
+        let rules = &world.content.status_effects;
+        for mob in [mob_entity(0), mob_entity(1)] {
+            let held = world.mob_effects.get(&mob).expect("effects");
+            assert!(holds_effect(held, rules, GROUND), "mob {mob}");
+        }
+        world.tick_spell_areas(NOW + LASTING_MS - 1);
+        assert_eq!(world.spell_areas.len(), 3, "open through its life");
+        world.tick_spell_areas(NOW + LASTING_MS);
+        assert!(world.spell_areas.is_empty(), "closed at its end");
     }
 
     #[test]
