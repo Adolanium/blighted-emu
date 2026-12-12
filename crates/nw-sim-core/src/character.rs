@@ -2257,6 +2257,65 @@ pub fn capsule_fits(ground: &(impl Ground + ?Sized), feet: Position, shape: Caps
     capsule_hit(ground, feet, shape).is_none()
 }
 
+/// How far from an asked place [`landing_place`] looks for a free floor, m.
+const LANDING_SEARCH_M: f32 = 40.0;
+/// The step between the rings of [`landing_place`] and between the places on a ring, m.
+const LANDING_STEP_M: f32 = 1.0;
+/// How far over the asked place a floor may lie and still be the one a body set down there
+/// lands on, m.
+const LANDING_ABOVE_M: f32 = 3.0;
+
+/// Where a body set down at `asked` (a game master's teleport) stands: the nearest place, on
+/// rings [`LANDING_STEP_M`] apart out to [`LANDING_SEARCH_M`], with a floor of `ground` at most
+/// [`LANDING_ABOVE_M`] over the asked height, no water over that floor (the sea at
+/// `sea_level_m` where the ground knows no water map), no solid round the knee or the middle
+/// of the body ([`Ground::inside_solid`]: the capsule's lines start inside such a solid and do
+/// not meet it) and room for a standing capsule ([`capsule_fits`]); `None` when no place within
+/// the search has one.
+///
+/// Live 2026-12-12: three admin teleports to landmark points dropped the body 25 m into the
+/// sea, held it inside a tree, and set it in a creek bed.
+pub fn landing_place(
+    ground: &(impl Ground + ?Sized),
+    asked: Position,
+    sea_level_m: f32,
+) -> Option<Position> {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "a few dozen rings of a few hundred places"
+    )]
+    let mut places = (0..=(LANDING_SEARCH_M / LANDING_STEP_M) as u32).flat_map(move |ring| {
+        let radius_m = ring as f32 * LANDING_STEP_M;
+        let count = ((std::f32::consts::TAU * radius_m / LANDING_STEP_M).ceil() as u32).max(1);
+        (0..count).map(move |at| {
+            let angle = std::f32::consts::TAU * at as f32 / count as f32;
+            (
+                asked.x + radius_m * angle.cos(),
+                asked.y + radius_m * angle.sin(),
+            )
+        })
+    });
+    places.find_map(|(x, y)| {
+        let floor = ground.floor_at(x, y, asked.z + LANDING_ABOVE_M)?;
+        let dry = ground
+            .water_surface(x, y, sea_level_m)
+            .is_none_or(|surface| floor >= surface);
+        let feet = Position { x, y, z: floor };
+        let body_inside_solid = [STEP_UP_M, CapsuleShape::Default.height_m() / 2.0]
+            .into_iter()
+            .any(|over_m| {
+                ground.inside_solid(Position {
+                    z: floor + over_m,
+                    ..feet
+                })
+            });
+        (dry && !body_inside_solid && capsule_fits(ground, feet, CapsuleShape::Default))
+            .then_some(feet)
+    })
+}
+
 /// The lowest solid of `ground` in the capsule of `shape` with its feet at `feet`, on the lines
 /// of [`capsule_fits`]: its height, and the unit direction in the ground plane of the edge line
 /// that meets it (`None` for the middle line); `None` where the capsule fits.
@@ -5856,60 +5915,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_sprint_jump_lands_into_the_sprint_landing_with_keyboard_and_controller() {
-        let landing_m =
-            LAND_SPRINT_ROOT[LAND_SPRINT_ROOT.len() - 1].1 * LAND_SPRINT_MOTION_MULTIPLIER;
-        let landing_records = usize::from(LAND_SPRINT_ROOT[LAND_SPRINT_ROOT.len() - 1].0);
-        for (run_keys, jump_keys) in devices(1, 0, |_| ())
-            .into_iter()
-            .zip(devices(1, 0, |keys| keys.jump = true))
-        {
-            let mut character = Character::new(origin());
-            assert!((settle(&mut character, run_keys) - SPRINT_SPEED_MPS).abs() < CLOSE);
-            character.step(jump_keys, &Flat, SEA);
-            for in_air in jump_to_landing(&mut character, jump_keys) {
-                assert!((in_air - SPRINT_SPEED_MPS).abs() < CLOSE, "{in_air}");
-            }
-            let landed = character.position();
-            for _ in 0..landing_records {
-                character.step(run_keys, &Flat, SEA);
-            }
-            let gone = character.position().y - landed.y;
-            assert!(
-                (gone - landing_m).abs() < CLOSE,
-                "{gone} against {landing_m}"
-            );
-            assert!(
-                (settle(&mut character, run_keys) - SPRINT_SPEED_MPS).abs() < CLOSE,
-                "the sprint goes on"
-            );
-        }
-    }
-
-    #[test]
-    fn a_moving_jump_keeps_its_way_when_the_keys_turn_or_let_go_in_the_air() {
-        for (run_keys, jump_keys) in devices(1, 0, |_| ())
-            .into_iter()
-            .zip(devices(1, 0, |keys| keys.jump = true))
-        {
-            let [side_keys, _] = devices(0, 1, |_| ());
-            let mut character = Character::new(origin());
-            settle(&mut character, run_keys);
-            character.step(jump_keys, &Flat, SEA);
-            let way = character.velocity();
-            for keys in [side_keys, input(0, 0), side_keys] {
-                character.step(keys, &Flat, SEA);
-                assert!(character.is_jumping());
-                let now = character.velocity();
-                assert!(
-                    (now[0] - way[0]).abs() < CLOSE && (now[1] - way[1]).abs() < CLOSE,
-                    "{now:?} against {way:?}"
-                );
-            }
-        }
-    }
-
     /// The peak height, the speed on the ground plane in the air and the height of a second
     /// plain jump of a body that ran `run` and pressed `jump` holding the jump pad scale `pad`;
     /// the pad's effect goes at once after the press (the body left the pad's area).
@@ -6078,6 +6083,60 @@ mod tests {
                 near(pull, FALL_GRAVITY_MPS2),
                 "pull {pull} against {FALL_GRAVITY_MPS2}"
             );
+        }
+    }
+
+    #[test]
+    fn a_sprint_jump_lands_into_the_sprint_landing_with_keyboard_and_controller() {
+        let landing_m =
+            LAND_SPRINT_ROOT[LAND_SPRINT_ROOT.len() - 1].1 * LAND_SPRINT_MOTION_MULTIPLIER;
+        let landing_records = usize::from(LAND_SPRINT_ROOT[LAND_SPRINT_ROOT.len() - 1].0);
+        for (run_keys, jump_keys) in devices(1, 0, |_| ())
+            .into_iter()
+            .zip(devices(1, 0, |keys| keys.jump = true))
+        {
+            let mut character = Character::new(origin());
+            assert!((settle(&mut character, run_keys) - SPRINT_SPEED_MPS).abs() < CLOSE);
+            character.step(jump_keys, &Flat, SEA);
+            for in_air in jump_to_landing(&mut character, jump_keys) {
+                assert!((in_air - SPRINT_SPEED_MPS).abs() < CLOSE, "{in_air}");
+            }
+            let landed = character.position();
+            for _ in 0..landing_records {
+                character.step(run_keys, &Flat, SEA);
+            }
+            let gone = character.position().y - landed.y;
+            assert!(
+                (gone - landing_m).abs() < CLOSE,
+                "{gone} against {landing_m}"
+            );
+            assert!(
+                (settle(&mut character, run_keys) - SPRINT_SPEED_MPS).abs() < CLOSE,
+                "the sprint goes on"
+            );
+        }
+    }
+
+    #[test]
+    fn a_moving_jump_keeps_its_way_when_the_keys_turn_or_let_go_in_the_air() {
+        for (run_keys, jump_keys) in devices(1, 0, |_| ())
+            .into_iter()
+            .zip(devices(1, 0, |keys| keys.jump = true))
+        {
+            let [side_keys, _] = devices(0, 1, |_| ());
+            let mut character = Character::new(origin());
+            settle(&mut character, run_keys);
+            character.step(jump_keys, &Flat, SEA);
+            let way = character.velocity();
+            for keys in [side_keys, input(0, 0), side_keys] {
+                character.step(keys, &Flat, SEA);
+                assert!(character.is_jumping());
+                let now = character.velocity();
+                assert!(
+                    (now[0] - way[0]).abs() < CLOSE && (now[1] - way[1]).abs() < CLOSE,
+                    "{now:?} against {way:?}"
+                );
+            }
         }
     }
 
@@ -7870,7 +7929,51 @@ mod tests {
         let wall_against = walled(4.0, PLAYER_RADIUS_M, 0.0);
         assert_eq!(fits(&wall_against, feet), [true; 4], "against a wall");
         let wall_in = walled(4.0, 0.3, 0.0);
-        assert_eq!(fits(&wall_in, feet), [false; 4], "a wall in the round bottom");
+        assert_eq!(
+            fits(&wall_in, feet),
+            [false; 4],
+            "a wall in the round bottom"
+        );
+    }
+
+    #[test]
+    fn a_landing_stands_on_the_nearest_dry_floor_with_room_for_the_body() {
+        /// A sea far under the ground, and one over it.
+        const SEA_UNDER_M: f32 = -100.0;
+        const SEA_OVER_M: f32 = 1.0;
+        /// A trunk 1 m across and 6 m high round the asked place.
+        const TRUNK_HALF_M: f32 = 0.5;
+        const TRUNK_TOP_M: f32 = 6.0;
+        let asked = origin();
+        let open = crate::test_support::FlatGround(0.0);
+        assert_eq!(
+            landing_place(&open, asked, SEA_UNDER_M),
+            Some(asked),
+            "open ground"
+        );
+        assert_eq!(
+            landing_place(&open, asked, SEA_OVER_M),
+            None,
+            "all under the sea"
+        );
+        let trunk = blocks(&[Block {
+            face: [0.0, -TRUNK_HALF_M],
+            turn: 0.0,
+            half_width_m: TRUNK_HALF_M,
+            half_depth_m: TRUNK_HALF_M,
+            bottom_m: 0.0,
+            top_m: TRUNK_TOP_M,
+        }]);
+        let landed = landing_place(&trunk, asked, SEA_UNDER_M).expect("a free floor");
+        assert!(capsule_fits(&trunk, landed, CapsuleShape::Default));
+        assert!(
+            landed.x.abs().max(landed.y.abs()) > TRUNK_HALF_M,
+            "out of the trunk: {landed:?}"
+        );
+        assert!(
+            landed.horizontal_distance(asked) <= 2.0 * LANDING_STEP_M,
+            "the nearest ring: {landed:?}"
+        );
     }
 
     /// `ConfigMountRiding_0` (`javelindata_mount_movement`): the run and walk of each surface,

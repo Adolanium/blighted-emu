@@ -196,11 +196,16 @@ impl SimWorld {
         let Some(target) = self.player_by_number(entity) else {
             return AdminReply::NotMine;
         };
-        let position = nw_sim_core::Position {
+        let drop_start = nw_sim_core::Position {
             x: to.x,
             y: to.y,
             z: self.teleport_drop_start(to),
         };
+        // The body lands on the nearest dry floor with room for it; a place with none in
+        // reach keeps the drop.
+        let position =
+            nw_sim_core::landing_place(&*self.ground, drop_start, self.settings.ocean_level_m)
+                .unwrap_or(drop_start);
         self.place_player(target, position, None, Placement::Drop, now_ms);
         AdminReply::Done
     }
@@ -716,6 +721,38 @@ mod tests {
                 .expect("player");
             assert_eq!(player.z, TARGET.z - lands_m);
         }
+    }
+
+    /// A point over the sea with a shore 5 m east (live 2026-12-12, the admin place of Moonbay
+    /// Hamlet: the body fell 25 m into the sea): the teleport lands on the nearest dry floor.
+    #[test]
+    fn a_teleport_over_the_sea_lands_on_the_nearest_shore() {
+        const SHORE_EAST_M: f32 = 5.0;
+        const SHORE_M: f32 = 25.0;
+        const SEA_BED_M: f32 = 10.0;
+        struct Shore;
+        impl nw_sim_core::Ground for Shore {
+            fn height_at(&self, x: f32, _: f32) -> Option<f32> {
+                Some(if x >= TARGET.x + SHORE_EAST_M {
+                    SHORE_M
+                } else {
+                    SEA_BED_M
+                })
+            }
+        }
+        let mut world = admitted();
+        world.ground = std::sync::Arc::new(Shore);
+        assert_eq!(
+            world.admin(&teleport(PLAYER, TARGET), NOW),
+            AdminReply::Done
+        );
+        let (players, _, _) = world.snapshot();
+        let player = players
+            .iter()
+            .find(|player| player.entity == PLAYER)
+            .expect("player");
+        assert!(player.x >= TARGET.x + SHORE_EAST_M, "{}", player.x);
+        assert_eq!(player.z, SHORE_M);
     }
 
     /// The z of player [`PLAYER`] in `world`'s snapshot.

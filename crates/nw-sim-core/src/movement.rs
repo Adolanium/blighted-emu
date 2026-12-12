@@ -105,6 +105,12 @@ pub trait Ground {
         None
     }
 
+    /// Whether `_at` is inside a solid of the level (a closed body of its collision). Never where
+    /// the implementation knows only the terrain.
+    fn inside_solid(&self, _at: Position) -> bool {
+        false
+    }
+
     /// Whether a mob may not stand with its feet at `_feet`: inside a solid, on a floor that a
     /// level designer's navigation mark takes away, or in water deeper than a body wades. Never
     /// where the implementation knows only the terrain.
@@ -173,6 +179,10 @@ impl<T: Ground + ?Sized> Ground for &T {
         (**self).water_flags(x, y)
     }
 
+    fn inside_solid(&self, at: Position) -> bool {
+        (**self).inside_solid(at)
+    }
+
     fn no_stand(&self, feet: Position) -> bool {
         (**self).no_stand(feet)
     }
@@ -230,6 +240,10 @@ impl<T: Ground + ?Sized> Ground for std::sync::Arc<T> {
 
     fn water_flags(&self, x: f32, y: f32) -> Option<u32> {
         (**self).water_flags(x, y)
+    }
+
+    fn inside_solid(&self, at: Position) -> bool {
+        (**self).inside_solid(at)
     }
 
     fn no_stand(&self, feet: Position) -> bool {

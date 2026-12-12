@@ -41,6 +41,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 png.workspace = true
+nw-content = { workspace = true, features = ["test-util"] }
 nw-capture = { workspace = true, features = ["test-util"] }
 nw-login = { workspace = true, features = ["test-util"] }
 nw-messages.workspace = true
@@ -53,6 +54,8 @@ tower.workspace = true
 [features]
 # Tests that need the Docker Compose NATS (`just test-infra`).
 infra = ["nw-bus/infra"]
+# Tests that read the installed content of local-data/content.
+local-data = []
 
 [lints]
 workspace = true

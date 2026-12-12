@@ -38,7 +38,7 @@ pub use cells::{
 };
 pub use character::{
     Character, CharacterInput, Intent, JumpScale, MountPace, MountPaces, Posture, Sprint180Root,
-    TraversalClip,
+    TraversalClip, landing_place,
 };
 pub use combat::{
     Damage, Dice, Health, Hit, MIN_HIT, MobAttack, PlayerAttack, Threat, armor_rating, armor_share,
