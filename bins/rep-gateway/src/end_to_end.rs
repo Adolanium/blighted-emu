@@ -6,16 +6,20 @@
 //!   second time.
 //! - M4 (M4 spec section 1.2, criteria 3.1 to 3.5) through M5 (M5 spec section 13):
 //!   `world-director` and two `sim` processes serve the world over NATS. Two clients are in the
-//!   world together and see each other; the first walks across the border of the two sims and
-//!   back, which the second sees the whole way; its far move is refused, and a client that logs
-//!   in again appears at its saved position. A client of a sim that stops goes on, connected, on
-//!   the other sim.
+//!   world together as light bots (`client-bot`) and see each other; the first walks across
+//!   the border of the two sims and back with the forward key, which the second sees, and a
+//!   client that logs in again appears at its saved position. A client of a sim that stops goes
+//!   on, connected, on the other sim. The sim's own tests refuse a far move; a light bot sends
+//!   only the client's keys, never a place.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use client_bot::body::{Body, Steady};
+use client_bot::brain::steer;
 use nw_bus::test_support::test_bus;
 use nw_bus::{BusId, CellTable, GatewayOutput, OutputBatch, SimHeartbeat, subject};
 use nw_common::time::{unix_ms, unix_seconds};
@@ -29,18 +33,13 @@ use nw_login::install_crypto_provider;
 use nw_login::queue::{EntryRecord, QueueStore};
 use nw_login::test_support::{edge_app, test_valkey_url};
 use nw_login::valkey::Valkey;
-use nw_messages::{BodyCodec, ClientInputMsg, InputPosition, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX};
-use nw_messages::{InputDevice, WorldPosition};
-use nw_reflect::{REGISTRATION_STATUS_AUTHORIZED, REGISTRATION_STATUS_REFUSED};
+use nw_messages::{ClientControls, InputDevice, InputHead, WorldPosition};
+use nw_reflect::{LoginToken, REGISTRATION_STATUS_AUTHORIZED, REGISTRATION_STATUS_REFUSED};
 use nw_rep_client::login::{CHARACTER_CREATION_PARAMS, WalkSettings, login_token, walk};
-use nw_rep_client::udp::{Hold, run_rep};
+use nw_rep_client::rep::RepClient;
+use nw_rep_client::udp::{Hold, RepOutcome, run_rep, run_rep_with};
 use nw_sim_core::test_support::NoGround;
 use nw_sim_core::{CellGrid, Position};
-use old_client_bot::pair::{
-    INPUT_CHANNEL, PairSettings, RecordWalk, SEND_INTERVAL, horizontal_distance, run_pair, session,
-    session_with,
-};
-use old_client_bot::route::Route;
 use sim::combat::test_support::test_data;
 use sim::config::{SimConfig, load_sim_config};
 use sim::server::{Databases, LoopSettings, serve as serve_sim};
@@ -100,15 +99,16 @@ const FIRST_MOB_ID_BLOCK: u16 = 1;
 const GATEWAY_WORKERS: usize = 2;
 /// Resumes in flight of the end-to-end gateway.
 const RESUMES_IN_FLIGHT: usize = 64;
-/// Time in the world per session: the walk (about 5.6 s), the settle time and the far move
-/// (0.5 s each), and many bundles at 30 Hz after them.
-const PAIR_HOLD: Duration = Duration::from_secs(8);
+/// Time in the world per session: the own card (1 s after the login), the walk of 28 m at the
+/// run the server gives the forward key, and many bundles at 30 Hz after it.
+const PAIR_HOLD: Duration = Duration::from_secs(15);
 /// Time in the world of the last check: the sim sends the own spawn card 1 s after a login (its
 /// `OWN_CARD_DELAY_MS`), and the own position comes with that card.
 const SHORT_HOLD: Duration = Duration::from_secs(2);
-/// The walk: 14 m east, past the border and the margin, and back, at a run below the limit.
-const ROUTE_M: [[f32; 2]; 3] = [[0.0, 0.0], [14.0, 0.0], [0.0, 0.0]];
-const WALK_SPEED_MPS: f32 = 5.0;
+/// The walk: 14 m east, past the border and the margin, and back.
+const ROUTE_M: [[f32; 2]; 2] = [[14.0, 0.0], [0.0, 0.0]];
+/// How near a walk target counts as reached: a little more than one frame of a run.
+const ARRIVE_M: f32 = 0.5;
 /// One handoff east, one back.
 const HANDOFFS: usize = 2;
 /// Time in the world of the client whose sim stops.
@@ -119,10 +119,6 @@ const STOP_AFTER: Duration = Duration::from_millis(1500);
 const RESUMED_AFTER: Duration = Duration::from_millis(3500);
 /// The move after the resume, east of the start.
 const RESUME_STEP_M: f32 = 1.0;
-/// The far move: farther than a full distance budget reaches (`config/sim.toml`: 13 m/s for an
-/// 8 s burst, 104 m), as the real teleports of the retail captures (400 m or more). A jump
-/// within the budget is an honest move that the walk's spare budget allows.
-const JUMP_M: f32 = 400.0;
 /// M4 spec section 1.2 criterion 3.3.
 const PATH_TOLERANCE_M: f32 = 1.0;
 /// M4 spec section 1.2 criterion 3.5.
@@ -462,41 +458,108 @@ async fn start_sim(
     sim
 }
 
+/// One light bot session (`client-bot`): its body reads the server and sends what the client
+/// sends; `each_tick` steers it from what it knows, `since` the registration.
+async fn light_session(
+    gateway: SocketAddr,
+    rep: RepClient,
+    hold: Duration,
+    mut each_tick: impl FnMut(&mut Body, Duration),
+) -> (RepOutcome, Body) {
+    let mut body = Body::new(InputDevice::Keys, InputHead::default());
+    let outcome = run_rep_with(
+        gateway,
+        rep,
+        Hold::For(hold),
+        WAIT,
+        |client, outcome, since| {
+            for received in outcome.messages.drain(..) {
+                body.receive(client, &received)?;
+            }
+            each_tick(&mut body, since);
+            body.tick(client, u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
+        },
+    )
+    .await
+    .expect("session");
+    (outcome, body)
+}
+
+/// Steers `body` to the first of `targets` (east and north, m) and drops each target it
+/// reaches; it stands once none is left.
+fn walk_targets(body: &mut Body, targets: &mut VecDeque<[f32; 2]>) {
+    let Some(place) = body.world().own_place() else {
+        return;
+    };
+    while let Some(target) = targets.front() {
+        if let Some(steady) = steer([place.x, place.y], *target, ARRIVE_M, body) {
+            body.steer(steady);
+            return;
+        }
+        targets.pop_front();
+    }
+    let view = body.steady().view;
+    body.steer(Steady {
+        controls: ClientControls::new(body.device()),
+        view,
+    });
+}
+
+/// The login token of a new session of `account`.
+async fn token_of(http: &reqwest::Client, account: &WalkSettings) -> LoginToken {
+    let admission = walk(http, account, |_| {}).await.expect("walk");
+    login_token(&admission.token)
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn two_clients_see_each_other_across_the_border_and_a_saved_position_returns() {
+async fn two_light_bots_see_each_other_across_the_border_and_a_saved_position_returns() {
     with_schemas(async |global, world_pool| {
         let mut stack = Stack::start(global, world_pool).await;
+        let first = stack.edge.new_account(FIRST_CHARACTER_NAME);
         let second = stack.edge.new_account(SECOND_CHARACTER_NAME);
-        let settings = PairSettings {
-            first: stack.edge.new_account(FIRST_CHARACTER_NAME),
-            second: second.clone(),
-            route: Route::new(ROUTE_M.to_vec(), WALK_SPEED_MPS).expect("route"),
-            jump_m: JUMP_M,
-            hold: PAIR_HOLD,
-            registration_timeout: WAIT,
-        };
-        let report = run_pair(
-            &stack.edge.http,
-            &settings,
-            &RecordWalk {
-                device: InputDevice::Keys,
-            },
-            |token| Ok(client(token)),
-            |_| {},
-        )
-        .await
-        .expect("pair");
+        let first_token = token_of(&stack.edge.http, &first).await;
+        let second_token = token_of(&stack.edge.http, &second).await;
+        let mut route: VecDeque<[f32; 2]> = ROUTE_M
+            .iter()
+            .map(|[east, north]| [START.x + east, START.y + north])
+            .collect();
+        let mut seen: Vec<WorldPosition> = Vec::new();
+        let ((walker, _), (watcher, _)) = tokio::join!(
+            light_session(stack.gateway, client(first_token), PAIR_HOLD, |body, _| {
+                walk_targets(body, &mut route);
+            }),
+            light_session(stack.gateway, client(second_token), PAIR_HOLD, |body, _| {
+                seen.extend(
+                    body.world()
+                        .entities()
+                        .values()
+                        .filter(|other| !other.mob)
+                        .filter_map(|other| other.place),
+                );
+            }),
+        );
+        for outcome in [&walker, &watcher] {
+            assert_eq!(outcome.status, Some(REGISTRATION_STATUS_AUTHORIZED));
+            assert!(!outcome.closed_by_server, "both stay connected");
+        }
         assert!(
-            report.passed(PATH_TOLERANCE_M, TOLERANCE_M),
-            "{:?}",
-            report.checks(PATH_TOLERANCE_M, TOLERANCE_M)
+            route.is_empty(),
+            "the walker walked east and back: {route:?}"
+        );
+        assert!(
+            seen.iter().any(|place| place.x > BORDER_X),
+            "the watcher saw the walker east of the border"
+        );
+        assert!(
+            seen.iter()
+                .all(|place| (place.y - START.y).abs() <= PATH_TOLERANCE_M),
+            "the watcher saw the walker on its line"
         );
         assert!(stack.handoffs().await >= HANDOFFS, "east and back");
 
-        // The second client left before the first one's second session (one hold ago), so its
-        // last save is done. A position written now is what its next login must show.
-        let admission = walk(&stack.edge.http, &second, |_| {}).await.expect("walk");
-        let token = login_token(&admission.token);
+        // The second bot left before the first one's second session, so its last save is done.
+        // A position written now is what its next login must show.
+        let token = token_of(&stack.edge.http, &second).await;
         let character = String::from_utf8(token.character_id.clone()).expect("text");
         let character = Uuid::parse_str(&character).expect("character id");
         let saved = SavedPosition {
@@ -510,13 +573,10 @@ async fn two_clients_see_each_other_across_the_border_and_a_saved_position_retur
         save_character_position(world_pool, character, &saved)
             .await
             .expect("save");
-        let back = session(stack.gateway, client(token), SHORT_HOLD, WAIT)
-            .await
-            .expect("session");
-        let expected =
-            WorldPosition::from_metres(START.x + SAVED_OFFSET_M, START.y, START.z).expect("finite");
-        let own = back.view.own_position().expect("own position");
-        assert!(horizontal_distance(own, expected) <= TOLERANCE_M);
+        let (_, back) = light_session(stack.gateway, client(token), SHORT_HOLD, |_, _| {}).await;
+        let own = back.world().own_place().expect("own position");
+        let off = (own.x - (START.x + SAVED_OFFSET_M)).hypot(own.y - START.y);
+        assert!(off <= TOLERANCE_M, "{off} m from the saved position");
     })
     .await;
 }
@@ -526,48 +586,34 @@ async fn a_player_of_a_stopped_sim_continues_on_the_other() {
     with_schemas(async |global, world_pool| {
         let mut stack = Stack::start(global, world_pool).await;
         let account = stack.edge.new_account(FIRST_CHARACTER_NAME);
-        let admission = walk(&stack.edge.http, &account, |_| {})
-            .await
-            .expect("walk");
-        let token = login_token(&admission.token);
+        let token = token_of(&stack.edge.http, &account).await;
         // The start is in the west, so "sim-a" has the player.
         let west = &stack.sims[0];
         let mut stopped = false;
-        let mut last_sent: Option<Duration> = None;
-        let moved =
-            InputPosition::from_metres(START.x + RESUME_STEP_M, START.y, START.z).expect("finite");
-        let ran = session_with(
-            stack.gateway,
-            client(token),
-            STOP_HOLD,
-            WAIT,
-            |client, _, since| {
+        let mut resume_step: VecDeque<[f32; 2]> =
+            VecDeque::from([[START.x + RESUME_STEP_M, START.y]]);
+        let (outcome, body) =
+            light_session(stack.gateway, client(token), STOP_HOLD, |body, since| {
                 if since >= STOP_AFTER && !stopped {
                     west.abort();
                     stopped = true;
                 }
-                let due = last_sent.is_none_or(|sent| since.saturating_sub(sent) >= SEND_INTERVAL);
-                if since >= RESUMED_AFTER && due {
-                    last_sent = Some(since);
-                    let body = ClientInputMsg::position(moved).encode()?;
-                    client.send_message(
-                        INPUT_CHANNEL,
-                        false,
-                        RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
-                        body,
-                    )?;
+                if since >= RESUMED_AFTER {
+                    walk_targets(body, &mut resume_step);
                 }
-                Ok(())
-            },
-        )
-        .await
-        .expect("session");
-        assert_eq!(ran.outcome.status, Some(REGISTRATION_STATUS_AUTHORIZED));
-        assert!(!ran.outcome.closed_by_server, "the player stays connected");
-        let own = ran.view.own_position().expect("own position");
+            })
+            .await;
+        assert_eq!(outcome.status, Some(REGISTRATION_STATUS_AUTHORIZED));
+        assert!(!outcome.closed_by_server, "the player stays connected");
         assert!(
-            (own.x - (START.x + RESUME_STEP_M)).abs() <= TOLERANCE_M,
+            resume_step.is_empty(),
             "the same entity moves after the resume"
+        );
+        let own = body.world().own_place().expect("own position");
+        assert!(
+            (own.x - (START.x + RESUME_STEP_M)).abs() <= ARRIVE_M + PATH_TOLERANCE_M,
+            "it stands at the step: {}",
+            own.x
         );
         assert!(
             stack.sends_from(SIM_NAMES[1]).await,
