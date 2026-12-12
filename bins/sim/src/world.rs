@@ -2691,13 +2691,11 @@ impl SimWorld {
             .as_ref()
             .and_then(|gear| HandWeapon::of(&combat, gear));
         let mut swaps = 0_usize;
-        if let Some(load) = player.gear.as_ref().and_then(|gear| {
-            self.content.equip_load(
-                EQUIP_LOAD_SLOTS
-                    .iter()
-                    .filter_map(|slot| gear.worn_item(*slot)),
-            )
-        }) {
+        if let Some(load) = player
+            .gear
+            .as_ref()
+            .and_then(|gear| self.content.equip_load(gear.worn_in(&EQUIP_LOAD_SLOTS)))
+        {
             player.tracked.set_equip_load(load);
         }
         // A held `NoSprint` effect (130 status effect rows) turns the sprint into a run, and so

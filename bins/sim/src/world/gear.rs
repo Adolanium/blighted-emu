@@ -602,6 +602,16 @@ impl Gear {
             .map(|(_, stack)| stack.item_id.as_str())
     }
 
+    /// The item ids and the perks of the items worn in the paperdoll slots `slots`.
+    pub(super) fn worn_in<'a>(
+        &'a self,
+        slots: &'a [u32],
+    ) -> impl Iterator<Item = (&'a str, &'a [String])> {
+        self.worn_stacks()
+            .filter(move |(slot_id, _)| slots.contains(slot_id))
+            .map(|(_, stack)| (stack.item_id.as_str(), stack.perks.as_slice()))
+    }
+
     /// The perks of the worn items that apply, each with its item's gear score: those of every
     /// worn item but the weapons of the main-hand and off-hand options not in the hand (an
     /// off-hand option goes with its main-hand option: [`off_hand_of`]).

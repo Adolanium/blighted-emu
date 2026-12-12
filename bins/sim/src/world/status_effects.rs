@@ -1654,13 +1654,10 @@ impl SimWorld {
             let player = &mut *player;
             let dead = vitals.health.is_dead();
             player.status_effects.set_dead(rules, dead, server_ms);
-            let load = player.gear.as_ref().and_then(|gear| {
-                content.equip_load(
-                    EQUIP_LOAD_SLOTS
-                        .iter()
-                        .filter_map(|slot| gear.worn_item(*slot)),
-                )
-            });
+            let load = player
+                .gear
+                .as_ref()
+                .and_then(|gear| content.equip_load(gear.worn_in(&EQUIP_LOAD_SLOTS)));
             if let Some(load) = load {
                 let number = player.number;
                 player

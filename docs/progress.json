@@ -3675,6 +3675,10 @@
               "proof": "tests"
             },
             {
+              "check": "A worn item's weight in the equip load takes the WeightMultiplier of its perks (the set 1 artifact perks) (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
               "check": "The movement test for encumbrance weighs the bag against the carry limit (1x, or 1.5x for the immobilized test), not the worn equip load (2026-12-12, tests).",
               "proof": "tests"
             },
