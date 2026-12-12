@@ -31,9 +31,10 @@ use nw_bus::GroupAnswer;
 use nw_db::SocialGroup;
 use nw_messages::social::group_data::{CHOOSABLE_ROLES, PingData};
 use nw_messages::social::groups::{
-    ERROR_INVITEE_OFFLINE, INVITE_ENDED_ACCEPTED, INVITE_ENDED_REJECTED, INVITE_ENDED_WITHDRAWN,
-    REMOVED_LEFT, REPLY_ACCEPT,
+    ERROR_INVITEE_OFFLINE, INVITE_ENDED_ACCEPTED, INVITE_ENDED_REJECTED,
+    INVITE_ENDED_STREAMER_BLOCK, INVITE_ENDED_WITHDRAWN, REMOVED_LEFT, REPLY_ACCEPT,
 };
+use nw_messages::social::players::STREAMER_MODE_GROUP;
 use nw_messages::social::{CharacterRef, GroupCall, GroupPush, SocialPush};
 use uuid::Uuid;
 
@@ -182,6 +183,19 @@ impl SocialWorld {
             self.push(&[inviter], SocialPush::Group(push));
             return;
         }
+        if self.streamer_blocks(target, STREAMER_MODE_GROUP) {
+            // Retail ends it as blocked by streamer mode; the client shows the inviter alone a
+            // text ([`INVITE_ENDED_STREAMER_BLOCK`]).
+            metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
+            let push = invite_removed(
+                *Uuid::new_v4().as_bytes(),
+                target,
+                INVITE_ENDED_STREAMER_BLOCK,
+                true,
+            );
+            self.push(&[inviter], push);
+            return;
+        }
         if self.player_raid_of(inviter).is_some() {
             self.invite_to_player_raid(inviter, target, raid_group, now_ms);
             return;
@@ -261,15 +275,7 @@ impl SocialWorld {
             (invite.inviter, invite.invitee, true),
             (invite.invitee, invite.inviter, false),
         ] {
-            let push = GroupPush::InviteRemoved {
-                invite: id,
-                other: reference(other),
-                kind,
-                second: CharacterRef(None),
-                outbound,
-                flag: INVITE_REMOVED_FLAG,
-            };
-            self.push(&[told], SocialPush::Group(push));
+            self.push(&[told], invite_removed(id, other, kind, outbound));
         }
     }
 
@@ -411,6 +417,19 @@ impl SocialWorld {
         let saved = group.clone();
         self.store(StoreOp::SaveGroup(saved));
     }
+}
+
+/// The 1677 that tells a player of invite `id` with `other` that it ended for reason `kind`;
+/// `outbound` for the inviter.
+fn invite_removed(id: [u8; 16], other: Uuid, kind: u32, outbound: bool) -> SocialPush {
+    SocialPush::Group(GroupPush::InviteRemoved {
+        invite: id,
+        other: reference(other),
+        kind,
+        second: CharacterRef(None),
+        outbound,
+        flag: INVITE_REMOVED_FLAG,
+    })
 }
 
 #[cfg(test)]
@@ -902,6 +921,35 @@ pub(crate) mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn streamer_mode_with_the_group_bit_ends_an_invite_for_the_inviter_alone() {
+        use nw_messages::social::groups::INVITE_ENDED_STREAMER_BLOCK;
+        use nw_messages::social::players::{STREAMER_MODE_GROUP, STREAMER_MODE_MAIN};
+
+        let mut world = world();
+        join(&mut world, 1, "Ann", "sim-a");
+        join(&mut world, 2, "Bob", "sim-a");
+        world
+            .people
+            .get_mut(&character(2))
+            .expect("Bob")
+            .settings
+            .streamer_mode = (STREAMER_MODE_MAIN | STREAMER_MODE_GROUP).to_le_bytes();
+        let effects = call(
+            &mut world,
+            1,
+            "sim-a",
+            GROUP_INVITE_TYPE_INDEX,
+            &invite_args(2),
+            NOW_MS,
+        );
+        assert!(world.group_invites.is_empty());
+        let removed = pushes(&effects, INVITE_REMOVED_TYPE_INDEX);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].0, [character(1)]);
+        assert_eq!(removed_kinds(&effects), [INVITE_ENDED_STREAMER_BLOCK]);
     }
 
     #[test]
