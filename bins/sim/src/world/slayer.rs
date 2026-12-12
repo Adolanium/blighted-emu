@@ -29,6 +29,7 @@ use nw_messages::{
     AlcPosture, RemoteUpper, RemoteUpperClocks, SPAWN_MOVEMENT, SequenceClock, SequenceTime,
     SlayerInput, SlayerState, SlotChange, UPPER_SLOTS, UpperSequenceTimes, UpperSlots,
 };
+use nw_sim_core::Posture;
 use nw_sim_core::cage_body::Damage;
 use nw_sim_core::cage_runner::{
     AbilityEffect, CageFrame, CageRunner, EffectChange, LayerPlay, MainHand, RunnerState,
@@ -118,6 +119,10 @@ const MOUNT_TAG: &str = "Mount";
 /// The tags of the `Posture` group (the player's tag definition) that the posture actions set.
 const PRONE_TAG: &str = "Prone";
 const CROUCH_TAG: &str = "Crouch";
+/// The tags of the `DesiredPosture` group that `ToggleCrouch` and `ToggleProne` set
+/// (`playeractions_postureinput.actionlist`); `Stand_Desired` is the rest of the group.
+const CROUCH_DESIRED_TAG: &str = "Crouch_Desired";
+const PRONE_DESIRED_TAG: &str = "Prone_Desired";
 
 /// The power level of the hit that a mob's pull is to the player's lists. Inferred from the list
 /// data and a retail capture: retail started the grab pull (newchar 2026-09-12, the tutorial
@@ -257,6 +262,17 @@ fn posture_of(tags: &[String]) -> AlcPosture {
         AlcPosture::Crouch
     } else {
         AlcPosture::Stand
+    }
+}
+
+/// The posture the runner's tag state `tags` asks the body for: its `DesiredPosture` tag.
+fn desired_posture_of(tags: &[String]) -> Posture {
+    if holds_tag(tags, PRONE_DESIRED_TAG) {
+        Posture::Prone
+    } else if holds_tag(tags, CROUCH_DESIRED_TAG) {
+        Posture::Crouch
+    } else {
+        Posture::Stand
     }
 }
 
@@ -865,6 +881,13 @@ impl SlayerTrack {
         posture_of(self.cage.state.tags())
     }
 
+    /// The posture the player's lists ask the body for ([`desired_posture_of`]): the
+    /// `ToggleCrouch` and `ToggleProne` that the record started, with their gates (no change
+    /// with the inventory open, in an attack, a gather, a block or on a mount).
+    pub(super) fn desired_posture(&self) -> Posture {
+        desired_posture_of(self.cage.state.tags())
+    }
+
     /// The upper slots of this tick's own state, for the players who see this one: retail's
     /// remote states echoed them as the own ones (arena capture 2026-09-13, a remote aim
     /// `16=24 18=9837 19=2e 21=9606 48=28` in 3 to 4 states, then without them).
@@ -1211,6 +1234,18 @@ mod tests {
         assert_eq!(posture_of(&tags(&["Crouch"])), AlcPosture::Crouch);
         assert_eq!(posture_of(&tags(&["prone"])), AlcPosture::Prone);
         assert_eq!(posture_of(&tags(&["Stand", "Mount"])), AlcPosture::Riding);
+        assert_eq!(
+            desired_posture_of(&tags(&["Stand_Desired"])),
+            Posture::Stand
+        );
+        assert_eq!(
+            desired_posture_of(&tags(&["crouch_desired"])),
+            Posture::Crouch
+        );
+        assert_eq!(
+            desired_posture_of(&tags(&["Prone_Desired"])),
+            Posture::Prone
+        );
         assert_eq!(
             accuracy_of(body_state::SPRINT, &tags(&["ForwardNav"])),
             Some(RUN_ACCURACY)

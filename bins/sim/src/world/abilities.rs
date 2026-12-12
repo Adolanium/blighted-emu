@@ -7885,6 +7885,67 @@ mod tests {
                 }
             }
 
+            /// Live 2026-12-12 (PC, sim-3 02:30:17.725 UTC record 9360, sim-4 03:17:35.524 and
+            /// 03:22:20.194): a crouch press with the inventory open crouched our body alone;
+            /// the client's `ToggleCrouch` does not start with the loadout open
+            /// (`playeractions_postureinput.actionlist`: `Not IfIsLoadoutOpen`), and the player
+            /// ran on at the crouch pace, 2.5 m/s, for minutes. The body takes the posture the
+            /// lists set: a press with the inventory open keeps it standing, a press after it
+            /// crouches, with keyboard and controller.
+            #[test]
+            fn a_crouch_press_with_the_inventory_open_keeps_the_body_standing() {
+                use nw_sim_core::Posture;
+                /// The client's input while the inventory screen is open, and the crouch press
+                /// that each device's crouch key sets.
+                const LOADOUT_OPEN: &str = "Player_LoadoutOpen";
+                const CROUCH_PRESS: &str = "crouch_toggle_virtual";
+                /// A client record's frame, ms.
+                const FRAME_MS: u64 = 33;
+                /// Records the inventory stays open after the press, and past the change.
+                const SETTLE_RECORDS: usize = 30;
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
+                    driven.device = device;
+                    driven.frame_s = CLIENT_FRAME_S;
+                    let number = |driven: &Driven, name: &str| {
+                        (0..)
+                            .zip(driven.world.combat.data.ability_inputs_on(|_| true))
+                            .find_map(|(number, input)| (input == name).then_some(number))
+                            .unwrap_or_else(|| panic!("no input {name}"))
+                    };
+                    let (open, crouch) =
+                        (number(&driven, LOADOUT_OPEN), number(&driven, CROUCH_PRESS));
+                    let posture = |driven: &Driven| driven.player().tracked.posture();
+                    let message = |looking: bool| ClientFacetMsg::LookingThroughLoadout {
+                        header: FacetHeader::of(nw_messages::facet::component::PLAYER, PLAYER),
+                        looking,
+                    };
+                    let at = NOW + driven.now_ms();
+                    driven
+                        .world
+                        .facet_message(&connection(PLAYER), message(true), at)
+                        .expect("the open");
+                    driven.raw_step(&[open, crouch], FRAME_MS);
+                    for _ in 0..SETTLE_RECORDS {
+                        driven.raw_step(&[open], FRAME_MS);
+                    }
+                    assert_eq!(posture(&driven), Posture::Stand, "{device:?}: open");
+                    let at = NOW + driven.now_ms();
+                    driven
+                        .world
+                        .facet_message(&connection(PLAYER), message(false), at)
+                        .expect("the close");
+                    for _ in 0..SETTLE_RECORDS {
+                        driven.raw_step(&[], FRAME_MS);
+                    }
+                    driven.raw_step(&[crouch], FRAME_MS);
+                    for _ in 0..SETTLE_RECORDS {
+                        driven.raw_step(&[], FRAME_MS);
+                    }
+                    assert_eq!(posture(&driven), Posture::Crouch, "{device:?}: closed");
+                }
+            }
+
             /// Live 2026-12-11 (VM, client trace `ownaction-body-20261211a`, 18:29:19 UTC,
             /// records 10860 to 10914): through the great axe's Whirlwind the client body went
             /// about 3 m with the forward key held, ours stood, and the client was taken back

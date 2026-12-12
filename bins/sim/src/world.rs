@@ -2842,6 +2842,14 @@ impl SimWorld {
             // `AimDownSightsAbility` mark as with the walk key.
             let ability_aims = player.abilities.aims();
             input.character.intent.walk |= ability_aims;
+            // The body takes the posture the lists' `ToggleCrouch` and `ToggleProne` set, not
+            // the key: their gates hold the press (live 2026-12-12: a crouch key pressed with
+            // the inventory open crouched the body alone, and it ran at the crouch pace,
+            // 2.5 m/s, for minutes while the client stood and ran).
+            input.character.intent = input
+                .character
+                .intent
+                .toward_posture(player.tracked.posture(), player.slayer.desired_posture());
             // A drawn weapon faces the camera: the body strafes, and the automatic step-up
             // climbs only what it moves into facing it ([`nw_sim_core::Character::set_faces_camera`]).
             player
