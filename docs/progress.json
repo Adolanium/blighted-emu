@@ -2694,6 +2694,10 @@
             {
               "check": "A hit reaction's stagger ends at the hit's stun time, as on retail (2026-12-11, tests: the retail stagger `r_R2_F` ended at 536 ms, not at its 800 ms clip end).",
               "proof": "tests"
+            },
+            {
+              "check": "a perk ability's effects take the worn perk's potency",
+              "proof": "tests"
             }
           ]
         },
@@ -2853,6 +2857,10 @@
             },
             {
               "check": "a musket trap catches a PvP foe",
+              "proof": "tests"
+            },
+            {
+              "check": "a backstab on a foe from behind crits",
               "proof": "tests"
             }
           ]
@@ -6592,6 +6600,8 @@
     "**Weapon option on a quick relog (2026-12-12):** a log in within a minute keeps the weapon option of the log out, sheathed, as retail. Tests.",
     "**Mount dash in the air (2026-12-12):** a jump or a fall during a mounted dash no longer drains stamina. Tests.",
     "**Combat fixes (2026-12-12):** spell shots open their second spell where they stop (on the ground too); Oblivion's area lasts its 6 s and its damage over time and empower open in it; a hit on an Essence Rupture mob heals its attacker; sword combo steps are no longer refused as too fast; no block while exhausted; PvP hits put their row's status effects on the foe; damage-over-time numbers show at the player who caused them; mana waits 2 s before it refills from empty. Spell areas with AttachToOwner move with their caster; passives with CastSpell cast their spell (with its second and third spells); a player with no weapon in hand fights with the Unarmed row and stance. Tests.",
+    "Perk ability effects scale with gear score",
+    "PvP backstab crits",
     "Musket trap holds PvP foes",
     "Foes cannot revive",
     "Shield armor counts",

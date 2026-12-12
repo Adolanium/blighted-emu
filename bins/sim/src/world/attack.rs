@@ -1994,9 +1994,25 @@ impl SimWorld {
         // The attacker's passives the hit fires add to the sum of its modifiers (a crit fires
         // its own); the target's passives that a hit taken fires lower it.
         let row_key = RowKey::of(&row.table, &row.damage_id);
-        let mods = self.passive_hit_mods(entity, target, &[Trigger::Hit], Some(row_key), now_ms);
+        // A backstab from behind the foe's facing crits and fires its passives, as on a mob.
+        let facing = self
+            .world
+            .get::<Player>(target_entity)
+            .and_then(|player| player.facing.yaw);
+        let aim = HitAim {
+            headshot: false,
+            behind: row.backstab && self.stands_behind(entity, facing, at),
+        };
+        let hit_triggers: Vec<Trigger> = std::iter::once(Trigger::Hit)
+            .chain(aim.triggers())
+            .collect();
+        let mods = self.passive_hit_mods(entity, target, &hit_triggers, Some(row_key), now_ms);
         let attack = PlayerAttack {
-            crit_chance: (attack.crit_chance + mods.crit_chance).clamp(0.0, 1.0),
+            crit_chance: if aim.behind {
+                CERTAIN_CRIT
+            } else {
+                (attack.crit_chance + mods.crit_chance).clamp(0.0, 1.0)
+            },
             crit_multiplier: attack.crit_multiplier + mods.crit_damage,
             ..attack
         };
@@ -2007,8 +2023,8 @@ impl SimWorld {
             HitMods::default()
         };
         let modifier = self.equip_load_damage(entity)
-            + mods.dealt_share_for(HitAim::default())
-            + crit_mods.dealt_share_for(HitAim::default());
+            + mods.dealt_share_for(aim)
+            + crit_mods.dealt_share_for(aim);
         let mut hit = player_hit(&attack, crit, modifier, armor_share);
         let taken_triggers: Vec<Trigger> = std::iter::once(Trigger::HitTaken)
             .chain(crit.then_some(Trigger::CritTaken))
@@ -2335,7 +2351,8 @@ impl SimWorld {
         let row_key = RowKey::of(&row.table, &row.damage_id);
         let aim = HitAim {
             headshot: headshot && row.headshot,
-            behind: row.backstab && self.stands_behind(entity, target, view.position),
+            behind: row.backstab
+                && self.stands_behind(entity, self.mobs.facing(target), view.position),
         };
         // The passives that the hit fires change its crit before the roll.
         let hit_triggers: Vec<Trigger> = std::iter::once(Trigger::Hit)
@@ -2565,12 +2582,12 @@ impl SimWorld {
         tracing::debug!(mob, metres = pull_m, ?landed, "mob pulled");
     }
 
-    /// Whether player `entity` stands behind mob `mob` at `at` ([`HitSide::of`]; a mob of
-    /// another sim faces Unknown: not from behind).
-    fn stands_behind(&self, entity: Entity, mob: u64, at: Position) -> bool {
-        self.world.get::<Body>(entity).is_some_and(|body| {
-            HitSide::of(at, self.mobs.facing(mob), body.motion.position()) == HitSide::Back
-        })
+    /// Whether player `entity` stands behind a body at `at` facing `facing` ([`HitSide::of`];
+    /// an Unknown facing, as of a mob of another sim: not from behind).
+    fn stands_behind(&self, entity: Entity, facing: Option<f32>, at: Position) -> bool {
+        self.world
+            .get::<Body>(entity)
+            .is_some_and(|body| HitSide::of(at, facing, body.motion.position()) == HitSide::Back)
     }
 
     /// The guard stamina of mob `mob` of this sim in whole segments of its guard's max
@@ -13827,6 +13844,65 @@ mod tests {
         world.server_ms += COUNTDOWN_MS;
         world.tick_duels();
         assert!(world.pvp_foes(first, second), "the fight");
+    }
+
+    /// A backstab row from behind a foe's facing crits, as it does on a mob; from in front it
+    /// does not (a weapon with no crit chance).
+    #[test]
+    fn a_backstab_on_a_foe_from_behind_crits() {
+        const PLAYER_2: u64 = 2;
+        const BACKSTAB: &str = "Test_Backstab";
+        const CRIT_MULTIPLIER: f64 = 1.5;
+        /// Player 2's yaw away from player 1 (east, +x) and toward it (west).
+        const FACING_AWAY: f32 = -std::f32::consts::FRAC_PI_2;
+        const FACING_TOWARD: f32 = std::f32::consts::FRAC_PI_2;
+        let hit_from = |yaw: f32| {
+            let mut source = crate::combat::test_support::test_source();
+            let sword = source.weapons[0].1;
+            source.weapons[0].1 = WeaponRow {
+                crit_chance: 0.0,
+                crit_multiplier: CRIT_MULTIPLIER,
+                ..sword
+            };
+            let mut row = source.attacks[0].clone();
+            row.damage_id = BACKSTAB.to_owned();
+            row.can_crit = true;
+            row.backstab = true;
+            source.attacks.push(row);
+            let mut world = fight();
+            replace_combat(
+                &mut world,
+                committed().combat_settings(
+                    Arc::new(test_data_of(source)),
+                    Arc::from([]),
+                    crate::combat::tests::test_mob_ai(),
+                ),
+            );
+            join(&mut world, PLAYER_2, MOB_X + 5.0);
+            flag(&mut world, 1);
+            flag(&mut world, PLAYER_2);
+            let target = world.player_by_number(PLAYER_2).expect("player");
+            world
+                .world
+                .get_mut::<Player>(target)
+                .expect("player")
+                .facing
+                .yaw = Some(yaw);
+            match world.hit_paced(
+                &connection(1),
+                PLAYER_2,
+                BACKSTAB,
+                None,
+                Pace::of(false),
+                NOW,
+            ) {
+                Ok(AttackOutcome::Hit { amount, .. }) => amount,
+                other => panic!("{other:?}"),
+            }
+        };
+        let behind = f64::from(hit_from(FACING_AWAY));
+        let front = f64::from(hit_from(FACING_TOWARD));
+        assert!(behind > front, "behind {behind}, front {front}");
     }
 
     #[test]

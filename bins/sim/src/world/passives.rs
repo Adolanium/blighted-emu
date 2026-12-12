@@ -38,6 +38,7 @@ use nw_content::passive_abilities::{
     Condition, CooldownScope, Effect, EffectMatch, PassiveAbilities, PassiveAbility, Side, Trigger,
     Vital,
 };
+use nw_content::perk_effects::PerkEffects;
 use nw_content::status_effects::{RowKey, StatusEffectRules};
 use nw_formats::mannequin::CastKind;
 use nw_formats::objectstream::lowercase_crc32;
@@ -54,8 +55,23 @@ use crate::player_content::PlayerContent;
 
 /// The vitals category of every player (`VitalsCategories` of `Player`), lowercase.
 const PLAYER_CATEGORY: &str = "player";
-/// The potency of an effect a passive applies.
+/// The potency of an effect a passive applies when no worn perk scales it ([`perk_potency`]).
 const PASSIVE_POTENCY: f64 = 1.0;
+
+/// The potency of the effects that passive `ability` applies, from the worn perks `worn` (perk,
+/// item gear score): the highest of the perks that turn it on
+/// ([`nw_content::perk_effects::PerkEffects::ability_potency`]; Inferred: the highest, when two
+/// perks turn one ability on); [`PASSIVE_POTENCY`] for an ability no worn perk turns on.
+fn perk_potency(perks: &PerkEffects, worn: &[(&str, u32)], ability: &str) -> f64 {
+    worn.iter()
+        .filter(|(perk, _)| {
+            perks
+                .ability_of(perk)
+                .is_some_and(|held| held.eq_ignore_ascii_case(ability))
+        })
+        .map(|(perk, gear_score)| perks.ability_potency(perk, *gear_score))
+        .fold(PASSIVE_POTENCY, f64::max)
+}
 /// The copies of a helper ability: one with its helped ability.
 const ONE_HELPER: u32 = 1;
 /// An `ExcludeFromGameModes` entry that names every mutated instance.
@@ -619,6 +635,17 @@ impl SimWorld {
         ))
     }
 
+    /// The potency of the effects that passive `ability` of player `entity` applies
+    /// ([`perk_potency`] of its worn perks).
+    fn worn_perk_potency(&self, entity: Entity, ability: &str) -> f64 {
+        self.world
+            .get::<Player>(entity)
+            .and_then(|player| player.gear.as_ref())
+            .map_or(PASSIVE_POTENCY, |gear| {
+                perk_potency(&self.content.perk_effects, &gear.worn_perks(), ability)
+            })
+    }
+
     /// Runs the passives of player `entity` that `triggers` of a landed hit between it and mob
     /// `mob` fire at `now_ms`: the hit was of damage row `row` and dealt `amount` (0: none). Their
     /// effects other than the hit's changes run, and their cooldowns start.
@@ -679,6 +706,7 @@ impl SimWorld {
         let mut knockback_m = 0.0;
         for Fired { ability, copies } in &fired {
             let copies_f = f64::from(*copies);
+            let potency = self.worn_perk_potency(entity, &ability.id);
             for effect in &ability.effects {
                 match effect {
                     Effect::Knockback(metres) => {
@@ -692,13 +720,9 @@ impl SimWorld {
                     } => {
                         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
                             for id in ids {
-                                player.status_effects.add_by_id(
-                                    rules,
-                                    id,
-                                    PASSIVE_POTENCY,
-                                    number,
-                                    server_ms,
-                                );
+                                player
+                                    .status_effects
+                                    .add_by_id(rules, id, potency, number, server_ms);
                             }
                         }
                     }
@@ -720,7 +744,7 @@ impl SimWorld {
                             continue;
                         };
                         for id in ids {
-                            effects.add_by_id(rules, id, PASSIVE_POTENCY, number, server_ms);
+                            effects.add_by_id(rules, id, potency, number, server_ms);
                         }
                     }
                     Effect::RemoveOwn(ids) => {
@@ -1146,6 +1170,26 @@ mod tests {
         .into_iter()
         .map(|fired| (fired.ability.id.clone(), fired.copies))
         .collect()
+    }
+
+    /// `PerkID_Weapon_Melee_ChargedHeavy_Rend` (build 25810808, `ScalingPerGearScore`
+    /// `0.005,550:0.00`) on an item of gear score 500: its ability's effects take potency 3; an
+    /// ability no worn perk turns on keeps potency 1.
+    #[test]
+    fn a_perk_ability_s_effects_take_the_worn_perk_s_potency() {
+        use nw_content::perk_effects::PerkAbility;
+        const PERK: &str = "PerkID_Weapon_Melee_ChargedHeavy_Rend";
+        const ABILITY: &str = "Global_Weapon_Melee_ChargedHeavy_Rend";
+        const GEAR_SCORE: u32 = 500;
+        let perks = PerkEffects::build([]).with_abilities(std::collections::HashMap::from([(
+            PERK.to_lowercase(),
+            PerkAbility::new(ABILITY, Some("0.005,550:0.00")),
+        )]));
+        let worn = [(PERK, GEAR_SCORE), ("PerkID_Other", GEAR_SCORE)];
+        let potency = 1.0 + 0.005 * f64::from(GEAR_SCORE - 100);
+        assert!((perk_potency(&perks, &worn, ABILITY) - potency).abs() < 1e-9);
+        assert!((perk_potency(&perks, &[], ABILITY) - PASSIVE_POTENCY).abs() < 1e-12);
+        assert!((perk_potency(&perks, &worn, EXECUTE) - PASSIVE_POTENCY).abs() < 1e-12);
     }
 
     #[test]
