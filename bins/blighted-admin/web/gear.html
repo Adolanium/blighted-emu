@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gear · Blighted Emu</title>
+  <link rel="stylesheet" href="/web/style.css">
+  <script src="/web/theme.js"></script>
+</head>
+<body class="gear-page game">
+  <nav class="rail" aria-label="Pages">
+    <span class="brand">Blighted Emu</span>
+    <a href="/">Home</a>
+    <a href="/live">Live</a>
+    <a href="/live3d">Live 3D</a>
+    <a href="/studio">Studio</a>
+    <a href="/records">Records</a>
+    <a href="/scripts">Scripts</a>
+    <a href="/todo">To-do</a>
+    <a href="/gm">GM</a>
+    <a href="/gear" aria-current="page">Gear</a>
+    <a href="/staff">Staff</a>
+    <a href="/web/map.html">Map</a>
+    <a href="/web/captures.html">Captures</a>
+    <span class="bar-end">
+      <span class="status" id="me"></span>
+      <button type="button" class="theme" id="theme"></button>
+    </span>
+  </nav>
+  <main class="work sheet">
+    <h1 class="unseen">Blighted Emu · Gear</h1>
+    <div class="gm-board">
+      <div class="gm-column">
+        <section class="game-panel" aria-label="Player">
+          <h2>Player <span class="status" id="player-count"></span></h2>
+          <p class="hint">The player who gets the items. Only a player in the game now can get them: the server puts them in the bag.</p>
+          <form class="gm gear-form">
+            <select id="player" aria-label="player"></select>
+            <label class="bots-toggle"><input type="checkbox" id="show-bots"> Show bots</label>
+          </form>
+        </section>
+        <section class="game-panel" aria-label="Filters">
+          <h2>Find items <span class="status" id="item-total"></span></h2>
+          <p class="hint">Every item of the game data. Type a part of a name or an id, or pick a group.</p>
+          <form class="gm gear-form" id="filters">
+            <input type="search" id="text" aria-label="name or id" placeholder="name or id" class="wide">
+            <select id="category" aria-label="category"><option value="">Every category</option></select>
+            <select id="family" aria-label="family"><option value="">Every family</option></select>
+            <select id="tier" aria-label="tier"><option value="">Every tier</option></select>
+            <select id="rarity" aria-label="rarity"><option value="">Every rarity</option></select>
+            <span class="gear-range">
+              <input type="text" id="min-gear-score" inputmode="numeric" aria-label="lowest gear score" placeholder="gear score from">
+              <input type="text" id="max-gear-score" inputmode="numeric" aria-label="highest gear score" placeholder="to">
+            </span>
+            <button type="submit">Find</button>
+            <button type="button" id="clear">Clear</button>
+          </form>
+        </section>
+        <section class="game-panel picked" aria-label="Picked item" id="picked" hidden>
+          <h2 id="picked-name"></h2>
+          <p class="hint" id="picked-facts"></p>
+          <form class="gm gear-form" id="give">
+            <input type="text" id="quantity" inputmode="numeric" aria-label="quantity" placeholder="quantity" value="1">
+            <button type="submit">Give</button>
+          </form>
+        </section>
+        <p class="status game-note" id="status" role="status"></p>
+      </div>
+      <div class="gm-column gm-main">
+        <section class="game-panel gear-list" aria-label="Items">
+          <h2>Items <span class="status" id="page-label"></span></h2>
+          <ul class="list gear-items" id="items"></ul>
+          <div class="gear-pager">
+            <button type="button" id="previous">Previous</button>
+            <button type="button" id="next">Next</button>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+  <script type="module" src="/web/gear-page.js"></script>
+</body>
+</html>

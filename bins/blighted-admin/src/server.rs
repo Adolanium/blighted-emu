@@ -19,6 +19,7 @@ use crate::captures::api::capture_routes;
 use crate::captures::catalog::search;
 use crate::gm::Commands;
 use crate::gm::api::gm_routes;
+use crate::gm::gear::gear_routes;
 use crate::guard::{AdminOrigin, admin_guard};
 use crate::host::{HOST_ROUTE, host};
 use crate::live::Live;
@@ -55,12 +56,15 @@ pub const LIVE3D_PAGE_ROUTE: &str = "/live3d";
 const STUDIO_PAGE: &str = "studio.html";
 const LOGIN_PAGE: &str = "login.html";
 const GM_PAGE: &str = "gm.html";
+const GEAR_PAGE: &str = "gear.html";
 const RECORDS_PAGE: &str = "records.html";
 const TODO_PAGE: &str = "todo.html";
 const SCRIPTS_PAGE: &str = "scripts.html";
 const STAFF_PAGE: &str = "staff.html";
 /// The GM page.
 pub const GM_PAGE_ROUTE: &str = "/gm";
+/// The gear page: every item of the game, given to a player online.
+pub const GEAR_PAGE_ROUTE: &str = "/gear";
 /// The studio page.
 pub const STUDIO_PAGE_ROUTE: &str = "/studio";
 /// The record editor page.
@@ -85,6 +89,8 @@ pub struct AppState {
     pub(crate) commands: Option<Commands>,
     pub(crate) shapes: Option<LevelShapes>,
     pub(crate) staff: Option<Staff>,
+    /// The folder of the item icons (`content-tool item-icons`).
+    pub(crate) item_icons: Option<Arc<PathBuf>>,
 }
 
 impl AppState {
@@ -108,6 +114,7 @@ impl AppState {
             commands: None,
             shapes: None,
             staff: None,
+            item_icons: None,
         }
     }
 
@@ -115,6 +122,14 @@ impl AppState {
     pub fn with_shapes(self, shapes: LevelShapes) -> Self {
         Self {
             shapes: Some(shapes),
+            ..self
+        }
+    }
+
+    /// The same state with the item icons of the folder `dir`.
+    pub fn with_item_icons(self, dir: PathBuf) -> Self {
+        Self {
+            item_icons: Some(Arc::new(dir)),
             ..self
         }
     }
@@ -167,6 +182,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route(GM_PAGE_ROUTE, get(|| web_file(UrlPath(GM_PAGE.to_owned()))))
         .route(
+            GEAR_PAGE_ROUTE,
+            get(|| web_file(UrlPath(GEAR_PAGE.to_owned()))),
+        )
+        .route(
             RECORDS_PAGE_ROUTE,
             get(|| web_file(UrlPath(RECORDS_PAGE.to_owned()))),
         )
@@ -208,6 +227,7 @@ pub fn router(state: AppState) -> Router {
         .merge(todo_routes())
         .merge(access_routes())
         .merge(gm_routes())
+        .merge(gear_routes())
         .merge(staff_routes())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -423,7 +443,7 @@ async fn type_label(State(state): State<AppState>, UrlPath(idx): UrlPath<u64>) -
     Json(state.captures.labels.label(idx)).into_response()
 }
 
-fn png_response(bytes: Vec<u8>) -> Response {
+pub(crate) fn png_response(bytes: Vec<u8>) -> Response {
     ([(header::CONTENT_TYPE, PNG)], bytes).into_response()
 }
 
@@ -559,6 +579,18 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(String::from_utf8_lossy(&body).contains("/web/gm-page.js"));
         for file in ["gm-page.js", "gm.js"] {
+            let (status, _, _) = get(app(dir.path()), &format!("/web/{file}")).await;
+            assert_eq!(status, StatusCode::OK, "{file}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_gear_page_is_served_at_gear() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (status, _, body) = get(app(dir.path()), GEAR_PAGE_ROUTE).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&body).contains("/web/gear-page.js"));
+        for file in ["gear-page.js", "gear.js"] {
             let (status, _, _) = get(app(dir.path()), &format!("/web/{file}")).await;
             assert_eq!(status, StatusCode::OK, "{file}");
         }
