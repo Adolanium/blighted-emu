@@ -456,6 +456,10 @@
               "proof": "tests"
             },
             {
+              "check": "A mob kill credits players of another sim too (2026-12-12, tests): a border player whose hits credit the kill, or who made the killing hit, counts as one of the credited players, its loot bag drops at the mob, and its own sim gets a kill credit message with the quest kill, the experience and the game event under the credit modifier of every credited player, and the killer's meta achievement and season count. Before, a quest mob of the next sim that died lost the hitting player's quest credit.",
+              "proof": "tests"
+            },
+            {
               "check": "Open (outside report 2026-12-11): group members do not see each other on the map. Retail facts: plain open-world groups never send member places in the group entity (73,600 group bodies of two playthroughs), and other players stay in view only to about 108 m, as ours (100 m); open-world raids send every member's place, the viewer's own too, about every 0.8 s while they move. The server rule for member places and the map marker's source for members out of view are Unknown; a two-client check near and far is next.",
               "proof": "none"
             }

@@ -37,14 +37,14 @@ pub use message::{
     GhostName, GhostPosture, GhostPvpFlags, GhostSlayer, GhostSlotChange, GhostUpperSlots, Ghosts,
     HandoffMessage, HandoffMotion, HandoffOffer, HandoffReply, Heartbeat, Hit, HomeRecord,
     HousingItem, InputBatch, ItemLookState, ItemPlace, ItemState, Join, JoinCancel, JoinReply,
-    ListVersions, LootLimitCount, MAX_BATCH_BYTES, MAX_BUS_MESSAGE_BYTES, MAX_GHOST_BYTES,
-    MISSION_BOARD_ID_LEN, MOB_ENTITY_BASE, MOUNT_DYE_LEN, MissionTake, MobGhost, MountMotion,
-    OutputBatch, OwnStream, OwnedHome, PlacedCamp, PlayerAbilityCooldown, PlayerActivityCard,
-    PlayerConsumableCooldown, PlayerFaction, PlayerGhost, PlayerInventory, PlayerMounts,
-    PlayerMusic, PlayerProgression, PlayerQuests, PlayerSeason, PlayerStatusEffect, PlayerTravel,
-    Point, QuestRun, QuestTask, RecipeCooldownCount, Release, ReleaseReply, ResumeOf, RunnerMotion,
-    SavedLoadout, SimHeartbeat, SimInput, SimSlot, StaffHolds, StoredItem, StoredPoint,
-    VitalsAtSave, decode, encode, heartbeat_silence, split_batches,
+    KillCredit, ListVersions, LootLimitCount, MAX_BATCH_BYTES, MAX_BUS_MESSAGE_BYTES,
+    MAX_GHOST_BYTES, MISSION_BOARD_ID_LEN, MOB_ENTITY_BASE, MOUNT_DYE_LEN, MissionTake, MobGhost,
+    MountMotion, OutputBatch, OwnStream, OwnedHome, PlacedCamp, PlayerAbilityCooldown,
+    PlayerActivityCard, PlayerConsumableCooldown, PlayerFaction, PlayerGhost, PlayerInventory,
+    PlayerMounts, PlayerMusic, PlayerProgression, PlayerQuests, PlayerSeason, PlayerStatusEffect,
+    PlayerTravel, Point, QuestRun, QuestTask, RecipeCooldownCount, Release, ReleaseReply, ResumeOf,
+    RunnerMotion, SavedLoadout, SimHeartbeat, SimInput, SimSlot, StaffHolds, StoredItem,
+    StoredPoint, VitalsAtSave, decode, encode, heartbeat_silence, split_batches,
 };
 pub use publisher::Publisher;
 pub use snapshot::{

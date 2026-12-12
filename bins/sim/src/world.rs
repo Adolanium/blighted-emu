@@ -1506,6 +1506,9 @@ pub struct SimWorld {
     throttle_window: input_throttle::ThrottleWindow,
     /// The players' hits on each mob that credit them for its kill.
     kill_credits: kill_rewards::KillCredits,
+    /// The kills of this sim's mobs that credit players of other sims, each with its sim, for
+    /// the server to send.
+    kill_credits_out: Vec<(BusId, nw_bus::KillCredit)>,
     /// The scripts of the level and their runs.
     scripts: scripts::Scripts,
     /// The events of the level and the running ones.
@@ -1804,6 +1807,7 @@ impl SimWorld {
             last_now_ms: 0,
             throttle_window: input_throttle::ThrottleWindow::default(),
             kill_credits: kill_rewards::KillCredits::default(),
+            kill_credits_out: Vec::new(),
             scripts: scripts::Scripts::default(),
             events: events::Events::default(),
             mob_timelines: MobTimelines::default(),

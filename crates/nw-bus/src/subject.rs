@@ -119,6 +119,11 @@ pub fn sim_hit(world: Uuid, sim: &BusId) -> String {
     format!("nw.{world}.sim.{sim}.hit")
 }
 
+/// Sim to sim: kills of the sender's mobs that credit the receiver's players.
+pub fn sim_kill_credit(world: Uuid, sim: &BusId) -> String {
+    format!("nw.{world}.sim.{sim}.kill_credit")
+}
+
 /// Every sim heartbeat of a world (a NATS wildcard), for the director.
 pub fn all_sim_heartbeats(world: Uuid) -> String {
     format!("nw.{world}.sim.*.heartbeat")
@@ -214,6 +219,10 @@ mod tests {
             format!("{prefix}.sim.sim-1.ghosts")
         );
         assert_eq!(sim_hit(world, &sim), format!("{prefix}.sim.sim-1.hit"));
+        assert_eq!(
+            sim_kill_credit(world, &sim),
+            format!("{prefix}.sim.sim-1.kill_credit")
+        );
         assert_eq!(
             all_sim_heartbeats(world),
             format!("{prefix}.sim.*.heartbeat")

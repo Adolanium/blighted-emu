@@ -4778,7 +4778,7 @@ impl SimWorld {
 
     /// Where `attacker` (a mob, a player of this sim, a ghost or a start object that hits) is;
     /// `None` when it is not known here.
-    fn attacker_at(&mut self, attacker: u64) -> Option<Position> {
+    pub(super) fn attacker_at(&mut self, attacker: u64) -> Option<Position> {
         match self.mobs.get(attacker) {
             Some(mob) => Some(mob.position),
             None => self
