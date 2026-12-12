@@ -3675,6 +3675,10 @@
               "proof": "tests"
             },
             {
+              "check": "A finished daily, weekly or hourly repeatable quest cools down until the next reset of its schedule and its achievement bit clears at the reset (world migration 0061) (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
               "check": "A player's loot tracker entries and their locks are saved and carried over a relog and a sim crossing (world migration 0060), so an opened chest or a gathered instanced object stays locked, as retail login states list them (2026-12-12, tests).",
               "proof": "tests"
             },

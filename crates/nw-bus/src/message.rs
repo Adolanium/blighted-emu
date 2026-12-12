@@ -659,6 +659,10 @@ pub struct PlayerQuests {
     pub active: Vec<(String, QuestRun)>,
     /// The ids of the finished objectives.
     pub done: Vec<String>,
+    /// The end of the cooldown of each finished repeatable objective whose `ScheduleId` is a
+    /// reset point: (objective id, Unix ms; world migration 0061).
+    #[serde(default)]
+    pub cooldowns: Vec<(String, u64)>,
     /// The version of the newest quest tracker lists the client has; the next sim's lists go on
     /// above it, with or without an active quest (live 2026-09-18: the tutorial's lists ended at
     /// version 44 and the beach sim started at 2, so the client dropped every beach quest list,
@@ -2282,7 +2286,8 @@ mod tests {
                         }),
                     },
                 )],
-                done: vec!["01_SoleSurvivor2".to_owned()],
+                done: vec!["01_SoleSurvivor2".to_owned(), "C10A_Q5R_Souls".to_owned()],
+                cooldowns: vec![("C10A_Q5R_Souls".to_owned(), 1_798_786_800_000)],
                 tracker_version: 7,
             },
             motion: Some(HandoffMotion {

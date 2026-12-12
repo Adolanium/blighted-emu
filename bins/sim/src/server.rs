@@ -2856,6 +2856,7 @@ fn saved_quests(quests: &PlayerQuests) -> SavedQuests {
             })
             .collect(),
         done: quests.done.clone(),
+        cooldowns: quests.cooldowns.clone(),
     }
 }
 
@@ -4477,8 +4478,8 @@ mod tests {
             assert_eq!(
                 character_quests(db, ada.1).await.expect("load"),
                 Some(SavedQuests {
-                    active: Vec::new(),
                     done: vec![DONE_QUEST.to_owned()],
+                    ..SavedQuests::default()
                 })
             );
         })

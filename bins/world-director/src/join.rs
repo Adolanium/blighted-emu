@@ -614,6 +614,7 @@ fn player_quests(saved: SavedQuests) -> PlayerQuests {
     PlayerQuests {
         active,
         done: saved.done,
+        cooldowns: saved.cooldowns,
         ..PlayerQuests::default()
     }
 }
@@ -1158,13 +1159,18 @@ mod tests {
                 "12_GetOffBeach".to_owned(),
                 serde_json::to_value(&run).expect("json"),
             )],
-            done: vec!["01_SoleSurvivor2".to_owned()],
+            done: vec!["01_SoleSurvivor2".to_owned(), "C10A_Q5R_Souls".to_owned()],
+            cooldowns: vec![("C10A_Q5R_Souls".to_owned(), 1_798_786_800_000)],
         });
         assert_eq!(good.active, [("12_GetOffBeach".to_owned(), run)]);
-        assert_eq!(good.done, ["01_SoleSurvivor2"]);
+        assert_eq!(good.done, ["01_SoleSurvivor2", "C10A_Q5R_Souls"]);
+        assert_eq!(
+            good.cooldowns,
+            [("C10A_Q5R_Souls".to_owned(), 1_798_786_800_000)]
+        );
         let bad = player_quests(SavedQuests {
             active: vec![("Q".to_owned(), serde_json::json!({"tasks": "no"}))],
-            done: Vec::new(),
+            ..SavedQuests::default()
         });
         assert!(bad.active.is_empty());
     }
