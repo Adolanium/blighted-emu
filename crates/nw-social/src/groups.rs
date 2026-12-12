@@ -17,6 +17,9 @@
 //! Retail sends no 2407 to a client (0 server 2407 in the captures): the call is a server-facet
 //! call only.
 //!
+//! A withdraw (3471) ends every group invite the player sent; the client sends it before a PvP
+//! flag change and waits for its outbound invites to be removed.
+//!
 //! A role choice (5390) sets the role child of the player's member block in its group entity
 //! (Observed, `raid_group_influence_race` 71.624 s and 75.675 s). A group grows into a players'
 //! raid by the convert-to-raid vote (5317, 5318); the raid calls (moves 3501, swaps 541,
@@ -121,6 +124,9 @@ impl SocialWorld {
                 permission,
             } => self.set_raid_permission(character, &member, permission),
             GroupCall::InitiateConvertToRaid => self.initiate_convert_to_raid(character, now_ms),
+            GroupCall::WithdrawInvites => {
+                self.end_group_invites(|invite| invite.inviter == character);
+            }
             GroupCall::ConvertToRaidVote { accept } => {
                 self.vote_convert_to_raid(character, accept, now_ms);
             }
@@ -261,10 +267,15 @@ impl SocialWorld {
 
     /// Ends the open invites of `character` (it went offline).
     pub(crate) fn drop_group_invites_of(&mut self, character: Uuid) {
+        self.end_group_invites(|invite| invite.inviter == character || invite.invitee == character);
+    }
+
+    /// Ends every open invite that `ends` picks.
+    fn end_group_invites(&mut self, ends: impl Fn(&GroupInvite) -> bool) {
         let ended: Vec<([u8; 16], GroupInvite)> = self
             .group_invites
             .iter()
-            .filter(|(_, invite)| invite.inviter == character || invite.invitee == character)
+            .filter(|(_, invite)| ends(invite))
             .map(|(id, invite)| (*id, *invite))
             .collect();
         for (id, invite) in ended {
@@ -822,6 +833,53 @@ pub(crate) mod tests {
             NOW_MS,
         );
         assert_eq!(world.people[&character(1)].group_role, ROLE_NONE, "refused");
+    }
+
+    #[test]
+    fn a_withdraw_ends_only_the_invites_the_player_sent() {
+        use nw_messages::social::groups::WITHDRAW_INVITES_TYPE_INDEX;
+
+        let mut world = world();
+        join(&mut world, 1, "Ann", "sim-a");
+        join(&mut world, 2, "Bob", "sim-a");
+        join(&mut world, 3, "Cid", "sim-a");
+        for (inviter, invitee) in [(1, 2), (3, 1)] {
+            call(
+                &mut world,
+                inviter,
+                "sim-a",
+                GROUP_INVITE_TYPE_INDEX,
+                &invite_args(invitee),
+                NOW_MS,
+            );
+        }
+        assert_eq!(world.group_invites.len(), 2);
+        let effects = call(
+            &mut world,
+            1,
+            "sim-a",
+            WITHDRAW_INVITES_TYPE_INDEX,
+            &[],
+            NOW_MS,
+        );
+        let removed = pushes(&effects, INVITE_REMOVED_TYPE_INDEX);
+        let mut told: Vec<Uuid> = removed.iter().flat_map(|(to, _)| to.clone()).collect();
+        told.sort();
+        assert_eq!(
+            told,
+            [character(1), character(2)],
+            "both sides of its invite"
+        );
+        let left: Vec<(Uuid, Uuid)> = world
+            .group_invites
+            .values()
+            .map(|invite| (invite.inviter, invite.invitee))
+            .collect();
+        assert_eq!(
+            left,
+            [(character(3), character(1))],
+            "the invite it got stays"
+        );
     }
 
     #[test]

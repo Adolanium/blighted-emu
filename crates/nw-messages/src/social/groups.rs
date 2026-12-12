@@ -25,6 +25,8 @@ pub const LEAVE_GROUP_TYPE_INDEX: u64 = 2252;
 pub const SET_GROUP_LEADER_TYPE_INDEX: u64 = 3502;
 /// `GroupsComponentServerFacet_RequestInitiateKickVotePlayer`.
 pub const KICK_VOTE_TYPE_INDEX: u64 = 3498;
+/// `GroupsComponentServerFacet_RequestWithdrawInvites`.
+pub const WITHDRAW_INVITES_TYPE_INDEX: u64 = 3471;
 /// `GroupsComponentClientFacet_OnReceivedGroupMemberRemoved`.
 pub const MEMBER_REMOVED_TYPE_INDEX: u64 = 5283;
 /// `GroupsComponentClientFacet_OnReceivedGroupInviteRemoved`.
@@ -108,7 +110,7 @@ pub const PRE_RAID_PERMISSION_DEMOTED: u32 = 3;
 pub const PRE_RAID_WAR_ENDED: u32 = 4;
 
 /// The group calls of the client.
-pub(crate) const CALL_TYPES: [u64; 13] = [
+pub(crate) const CALL_TYPES: [u64; 14] = [
     GROUP_INVITE_TYPE_INDEX,
     REPLY_TO_INVITE_TYPE_INDEX,
     LEAVE_GROUP_TYPE_INDEX,
@@ -122,6 +124,7 @@ pub(crate) const CALL_TYPES: [u64; 13] = [
     SET_RAID_PERMISSION_TYPE_INDEX,
     INITIATE_CONVERT_TO_RAID_TYPE_INDEX,
     CONVERT_TO_RAID_VOTE_TYPE_INDEX,
+    WITHDRAW_INVITES_TYPE_INDEX,
 ];
 
 /// The answer of an accepted invite (27 of 27 retail answers; the client sends no other in the
@@ -237,6 +240,11 @@ pub enum GroupCall {
     /// `RequestInitiateConvertToRaid` `FUN_1434239e0` takes no argument and its reader
     /// `FUN_14259f180` reads the header alone).
     InitiateConvertToRaid,
+    /// 3471: end every group invite the player sent (Observed: the reader `FUN_14259f180` reads
+    /// the header alone; the client sends it from `RequestWithdrawInvites` `FUN_143426fd0`, and
+    /// `actionbar_pvp.luac` sends it before a PvP flag change and changes the flag once all its
+    /// outbound group invites are removed).
+    WithdrawInvites,
     /// 5318: the player's vote (Observed: the reader `FUN_1425a30b0` reads one byte as a
     /// boolean; `socialscreen.luac` sends the result of the vote notification, whose choices are
     /// accept and deny).
@@ -294,6 +302,7 @@ impl GroupCall {
                 })
             })(),
             INITIATE_CONVERT_TO_RAID_TYPE_INDEX => Ok(Self::InitiateConvertToRaid),
+            WITHDRAW_INVITES_TYPE_INDEX => Ok(Self::WithdrawInvites),
             CONVERT_TO_RAID_VOTE_TYPE_INDEX => reader
                 .boolean()
                 .map(|accept| Self::ConvertToRaidVote { accept }),
@@ -317,6 +326,7 @@ impl GroupCall {
             Self::ChooseRole { .. } => CHOOSE_ROLE_TYPE_INDEX,
             Self::SetRaidPermission { .. } => SET_RAID_PERMISSION_TYPE_INDEX,
             Self::InitiateConvertToRaid => INITIATE_CONVERT_TO_RAID_TYPE_INDEX,
+            Self::WithdrawInvites => WITHDRAW_INVITES_TYPE_INDEX,
             Self::ConvertToRaidVote { .. } => CONVERT_TO_RAID_VOTE_TYPE_INDEX,
         }
     }
@@ -369,7 +379,7 @@ impl GroupCall {
                 write_text(&mut writer, character)?;
                 writer.u8(*permission);
             }
-            Self::InitiateConvertToRaid => {}
+            Self::InitiateConvertToRaid | Self::WithdrawInvites => {}
             Self::ConvertToRaidVote { accept } => {
                 writer.boolean(*accept);
             }
@@ -798,6 +808,11 @@ mod tests {
             "the header alone"
         );
         assert_eq!(
+            call(WITHDRAW_INVITES_TYPE_INDEX, &[]),
+            GroupCall::WithdrawInvites,
+            "the header alone"
+        );
+        assert_eq!(
             call(CONVERT_TO_RAID_VOTE_TYPE_INDEX, &[1]),
             GroupCall::ConvertToRaidVote { accept: true }
         );
@@ -947,6 +962,7 @@ mod tests {
                 permission: RAID_PERMISSION_ASSISTANT,
             },
             GroupCall::InitiateConvertToRaid,
+            GroupCall::WithdrawInvites,
             GroupCall::ConvertToRaidVote { accept: false },
         ]
         .map(SocialCall::Group);
