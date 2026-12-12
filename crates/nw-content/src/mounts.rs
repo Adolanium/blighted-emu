@@ -28,7 +28,7 @@ use crate::generated::{MountData, MountMovementData, MountTypeData};
 pub const DYE_CHANNELS: usize = 4;
 
 /// What a mount moves on (client enum `MountMovementSurfaces`, `FUN_143922ba0`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MountSurface {
     /// A road.
     OnRoad = 0,

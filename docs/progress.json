@@ -2768,8 +2768,16 @@
               "proof": "tests"
             },
             {
-              "check": "Free-for-all zone death: the share of cursed items that drops for the killer, the conversion of the rest at the death, and the killer's loot roll from the kill.",
+              "check": "Free-for-all zone death ends the flag at once (tests only, 2026-12-12): a flagged player that dies loses the free-for-all flag at its death, and the zone's PvP flag with it unless its own PvP flag is on, with no 5 s countdown (retail `FFA_KillNamedThenDie` and `FFA_BallLightningDeath`); the cursed items in its bag become their normal items with no items-converted call (retail sent none at a death); no 30 s countdown starts on its body. A death during the 30 s countdown keeps the countdown until the player leaves the area (`FFA_LightningStrikeDeath`). Before, the flag held until the respawn plus 5 s. Open: a live death in the zone.",
+              "proof": "tests"
+            },
+            {
+              "check": "Free-for-all zone death: the share of cursed items that drops for the killer and the killer's loot roll from the kill.",
               "proof": "none"
+            },
+            {
+              "check": "Cursed gather nodes ask for the free-for-all flag (tests only, 2026-12-12): a gather of a gatherable with `IsFFARestricted` is refused to a player without the free-for-all flag (client: the interact card shows `@ui_gather_ffa_required`; Inferred: the server refuses as the client warns). Before, any player gathered them. Open: a live gather of a cursed node with and without the flag.",
+              "proof": "tests"
             },
             {
               "check": "Free-for-all zone anti-grouping curse (the curse flag, its stacks and its status effect): the rule is not known.",
@@ -4766,6 +4774,10 @@
             },
             {
               "check": "A second and a third summon at rest play the mount-up and then the mount's idle, as the first (2026-12-11, tests on the real tables with keyboard and controller). Live 2026-12-10: after the first ride the rider stayed in the foot idle.",
+              "proof": "tests"
+            },
+            {
+              "check": "A rider who leaves a road keeps the road speed for 1 s and then slows to the off road speed over 1 s, as the client (2026-12-12, tests across a road edge and across a sim handoff): the client's rule (`FUN_145c50570`) holds the road speeds for `javelin.mount-remain-onroad-when-offroad-seconds` and then blends to the off road speeds over `javelin.mount-lerp-to-offroad-from-onroad-seconds`; a road or water entry changes the speeds at once. The two values are Inferred: no client file, config or default call holds them; 22 clean retail road leaves held a median 1.045 s and eased a median 0.95 s. Before, the server slowed at the road edge at once and pulled back the client for about 1.4 s (live 2026-12-11, 0.3 m a record). Open: a live ride over a road edge.",
               "proof": "tests"
             },
             {

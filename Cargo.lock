@@ -3662,6 +3662,7 @@ dependencies = [
  "nw-formats",
  "nw-messages",
  "nw-world",
+ "postcard",
  "proptest",
  "serde",
  "thiserror 2.0.21",
