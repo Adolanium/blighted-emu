@@ -9,8 +9,8 @@
 //! block key is held (newchar-retail: `cur` stayed 54.79 from 418195 to 421256 with block held).
 //! Raising a block costs nothing (no `cur` drop at the block starts at 410572 and 418156,
 //! although `StaminaData` lists `Block` 10). Attacks, sprinting and swimming cost nothing;
-//! `winded`, `max` and `multMax` never change. `multRegen` is the regen multiple of the held
-//! effects ([`Stamina::tick`]).
+//! `max` and `multMax` never change. `multRegen` is the regen multiple of the held effects, and
+//! `winded` counts the seconds of an exhaustion down ([`Stamina::tick`]).
 //!
 //! [`Stamina::tick`] runs once per server tick; [`Stamina::take_change`] gives the children
 //! that changed since the last bundle, as retail sends them: `cur` and `regen` at a spend, `regen`
@@ -46,6 +46,12 @@ const REGEN_PER_SECOND: f32 = 100.0 / 3.0;
 const MS_PER_SECOND: f32 = 1_000.0;
 /// The regen multiple with no effect that changes it (`multRegen` of the first state).
 const PLAIN_REGEN_SCALE: f32 = 1.0;
+/// How long `winded` counts down after a spend that exhausts the player. Observed (component 42
+/// of 60 open world ledgers): every one of the 100 exhaustions sent `cur` 0 with `winded` 2.0,
+/// which then fell by 1/30 a 33 ms tick to 0 (`CATACOMBS6`, 136.121 s to 138.125 s). Inferred:
+/// the sum of the vitals row `Player`'s `StaminaFullyDepletedDelay` (1 s) and
+/// `StaminaRegenDelayOnEmpty` (1 s).
+const WINDED_MS: u64 = 2_000;
 
 /// What a blocked hit does to the guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +102,8 @@ pub(super) struct Stamina {
     exhausted: bool,
     /// The regen multiple the client has (`multRegen`).
     regen_scale: f32,
+    /// What is left of the exhaustion's `winded` countdown.
+    winded_ms: u64,
     /// The children that changed since the last [`Stamina::take_change`].
     change: StaminaState,
 }
@@ -112,6 +120,7 @@ impl Default for Stamina {
             regen_held_until_ms: None,
             exhausted: false,
             regen_scale: PLAIN_REGEN_SCALE,
+            winded_ms: 0,
             change: StaminaState::default(),
         }
     }
@@ -223,7 +232,11 @@ impl Stamina {
 
     fn spend(&mut self, amount: f32, delay_ms: u64) {
         self.cur -= amount;
-        self.exhausted |= self.cur <= EXHAUSTED_AT_STAMINA;
+        if self.cur <= EXHAUSTED_AT_STAMINA {
+            self.exhausted = true;
+            self.winded_ms = WINDED_MS;
+            self.change.winded = Some(seconds(self.winded_ms));
+        }
         self.delay_ms = delay_ms;
         self.regen_starting = false;
         self.change.cur = Some(self.cur);
@@ -244,6 +257,10 @@ impl Stamina {
             .last_tick_ms
             .map_or(0, |last| now_ms.saturating_sub(last));
         self.last_tick_ms = Some(now_ms);
+        if self.winded_ms > 0 && elapsed_ms > 0 {
+            self.winded_ms = self.winded_ms.saturating_sub(elapsed_ms);
+            self.change.winded = Some(seconds(self.winded_ms));
+        }
         if self.restart_at_ms.is_some_and(|at| now_ms >= at) {
             self.restart_at_ms = None;
             self.block_released();
@@ -282,7 +299,10 @@ impl Stamina {
     }
 }
 
-#[allow(clippy::cast_precision_loss, reason = "the delay is at most a second")]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "the delay is at most a few seconds"
+)]
 fn seconds(ms: u64) -> f32 {
     ms as f32 / MS_PER_SECOND
 }
@@ -444,10 +464,54 @@ mod tests {
             stamina.dodge(Dodge::Roll, NOW + 2 * TICK),
             "10 is above zero too"
         );
-        assert_eq!(stamina.take_change(), change(Some(0.0), Some(1.0)));
+        assert_eq!(
+            stamina.take_change(),
+            Some(StaminaState {
+                winded: Some(seconds(WINDED_MS)),
+                ..change(Some(0.0), Some(1.0)).expect("a change")
+            }),
+            "the last stamina winds the player"
+        );
         assert!(!stamina.dodge(Dodge::Roll, NOW + 3 * TICK), "0 is not");
         assert_eq!(stamina.take_change(), None);
         assert_eq!(stamina.current(), 0.0);
+    }
+
+    /// Retail (`CATACOMBS6`, component 42, 136.121 s): the exhausting spend sends `cur` 0 and
+    /// `winded` 2.0, then `winded` falls each tick to 0 and stops.
+    #[test]
+    fn an_exhausting_spend_sends_winded_and_counts_it_down() {
+        let mut stamina = Stamina::default();
+        stamina.blocked_hit(MAX_STAMINA);
+        let first = stamina.take_change().expect("the spend");
+        assert_eq!(
+            (first.cur, first.winded),
+            (Some(0.0), Some(seconds(WINDED_MS)))
+        );
+        stamina.tick(NOW, PLAIN_REGEN);
+        stamina.take_change();
+        stamina.tick(NOW + TICK, PLAIN_REGEN);
+        let winded = stamina.take_change().and_then(|change| change.winded);
+        assert!(
+            winded.is_some_and(|winded| (winded - seconds(WINDED_MS - TICK)).abs() < CLOSE),
+            "{winded:?}"
+        );
+        let end = run(&mut stamina, NOW + 2 * TICK, NOW + WINDED_MS);
+        stamina.tick(end, PLAIN_REGEN);
+        assert_eq!(
+            stamina.take_change().and_then(|change| change.winded),
+            Some(0.0),
+            "it ends at 0"
+        );
+        stamina.tick(end + TICK, PLAIN_REGEN);
+        assert_eq!(stamina.take_change().and_then(|change| change.winded), None);
+        let mut held = Stamina::default();
+        held.blocked_hit(MAX_STAMINA / 2.0);
+        assert_eq!(
+            held.take_change().and_then(|change| change.winded),
+            None,
+            "not exhausted"
+        );
     }
 
     #[test]
