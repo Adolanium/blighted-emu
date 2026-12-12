@@ -2745,8 +2745,18 @@ impl SimWorld {
             .map(nw_sim_core::JumpScale::of);
         player.tracked.set_jump_pad(jump_pad);
         if player.tracked.position() != server_at {
-            // The server moved the player, or kept it at its last good place.
-            player.tracked.stand_at(server_at);
+            // The server kept the player at its last good place (a refused move; a placement
+            // puts the tracked body there too). A body in the air goes on in its jump or fall
+            // from there: stood on a floor, it ended its fall in each refused record, and the
+            // client took `Fall` and the landing over again and again (fall helper 2026-12-12:
+            // a run off a ledge flipped `Fall` and `Sprint_Start` in each record; retail falls
+            // never flip, seqmine `attackseq3`).
+            if player.tracked.is_lifted() {
+                let carried = player.tracked.carried();
+                player.tracked.go_on_as(carried, server_at);
+            } else {
+                player.tracked.stand_at(server_at);
+            }
         }
         let mut next = None;
         let mut walked = Vec::new();
@@ -12980,6 +12990,186 @@ mod tests {
             assert!(
                 (on / (beside * up) - 1.0).abs() < SCALE_TOLERANCE,
                 "{device:?}: on the pad {on} m against {beside} m times {up}"
+            );
+        }
+    }
+
+    /// A run off a ledge falls to the ground below, with the keys and with a pad (fall helper
+    /// 2026-12-12: the body flipped `Fall` and `Sprint_Start` at the edge in each record).
+    #[test]
+    fn a_run_off_a_ledge_falls_to_the_ground_below() {
+        use nw_sim_core::{CharacterInput, Intent};
+        const LAST_RECORD: u16 = 120;
+        /// The ledge top: the test players' height.
+        const TOP_M: f32 = 50.0;
+        /// The ground under the ledge.
+        const BOTTOM_M: f32 = 40.0;
+        /// How far north of the spawn the ledge ends.
+        const EDGE_M: f32 = 1.5;
+        /// The spawn's distance from the test cell's west border: a fall step west of it is out
+        /// of the cell.
+        const SPAWN_X: f32 = 5.0;
+        /// How near the low ground the body lands.
+        const LANDED_M: f32 = 0.1;
+        const VIEW: LookDir = LookDir {
+            yaw: 0.0,
+            pitch: 0.3,
+        };
+        /// The ledge: its top south of `edge_y`, the low ground north of it.
+        struct Ledge {
+            edge_y: f32,
+        }
+        impl Ground for Ledge {
+            fn height_at(&self, _x: f32, y: f32) -> Option<f32> {
+                Some(if y <= self.edge_y { TOP_M } else { BOTTOM_M })
+            }
+        }
+        let keys_run = Intent::of_keys(true, false, false, false);
+        let pad_run = Intent::default().with_stick(Some(STICK_FORWARD));
+        for (device, moving, intent) in [
+            ("keys", running(), keys_run),
+            ("pad", pad_running(), pad_run),
+        ] {
+            let spawn = admit_at(1, SPAWN_X, true);
+            let ledge = Arc::new(Ledge {
+                edge_y: spawn.position.y + EDGE_M,
+            });
+            let mut world = SimWorld::new(
+                settings(MANY, MAX_PLAYERS),
+                WorldIds::random(0).expect("ids"),
+                ledge.clone(),
+                slot("sim-a"),
+                test_combat(),
+                Arc::default(),
+            );
+            join(&mut world, 1, SPAWN_X);
+            let a = connection(1);
+            let entity = world.by_connection[&a];
+            let start = world
+                .world
+                .get::<Body>(entity)
+                .expect("body")
+                .motion
+                .position();
+            let mut client = nw_sim_core::Character::new(start);
+            let mut before = ClientControls::new(moving.device);
+            for counter in 1..=LAST_RECORD {
+                let input_at = NOW + u64::from(counter) * u64::from(attack::INPUT_RECORD_MS);
+                client.step(
+                    CharacterInput {
+                        intent,
+                        yaw: VIEW.yaw,
+                        dt_s: f32::from(attack::INPUT_RECORD_MS) / 1_000.0,
+                    },
+                    &*ledge,
+                    OCEAN_LEVEL_M,
+                );
+                let record = camera_record(
+                    counter,
+                    client.position(),
+                    VIEW,
+                    client.velocity(),
+                    &moving,
+                    &before,
+                );
+                before = moving.clone();
+                let _ = world.move_from_input(&a, &[record], input_at);
+                tick(&mut world, input_at);
+            }
+            let landed_z = world
+                .world
+                .get::<Body>(entity)
+                .expect("body")
+                .motion
+                .position()
+                .z;
+            assert!(
+                (landed_z - BOTTOM_M).abs() < LANDED_M,
+                "{device}: the body fell to the low ground: {landed_z}"
+            );
+        }
+    }
+
+    /// A falling body the server keeps at its last good place (a refused move) falls on from
+    /// there at its fall's speed, with the keys and with a pad: stood on a floor, its fall ended
+    /// and began again from rest in each refused record (fall helper 2026-12-12).
+    #[test]
+    fn a_falling_body_the_server_keeps_back_falls_on_at_its_speed() {
+        /// How high over the test ground the body drops in.
+        const DROP_M: f32 = 30.0;
+        const FALL_RECORDS: u16 = 10;
+        /// A fall 0.3 s old steps far more in a record than a fall from rest.
+        const KEPT_SPEED_RATIO: f32 = 5.0;
+        const VIEW: LookDir = LookDir {
+            yaw: 0.0,
+            pitch: 0.3,
+        };
+        /// The floor: the test players' height.
+        const FLOOR_M: f32 = 50.0;
+        struct Floor;
+        impl Ground for Floor {
+            fn height_at(&self, _x: f32, _y: f32) -> Option<f32> {
+                Some(FLOOR_M)
+            }
+        }
+        for at_rest in [standing(), ClientControls::new(InputDevice::Pad)] {
+            let device = at_rest.device;
+            let mut world = SimWorld::new(
+                settings(MANY, MAX_PLAYERS),
+                WorldIds::random(0).expect("ids"),
+                Arc::new(Floor),
+                slot("sim-a"),
+                test_combat(),
+                Arc::default(),
+            );
+            let a = connection(1);
+            join(&mut world, 1, CELL_M / 2.0);
+            let entity = world.by_connection[&a];
+            let ground = world
+                .world
+                .get::<Body>(entity)
+                .expect("body")
+                .motion
+                .position();
+            let high = Position {
+                z: ground.z + DROP_M,
+                ..ground
+            };
+            world.place_player(entity, high, None, Placement::Drop, NOW);
+            let tracked_at = |world: &SimWorld| {
+                world
+                    .world
+                    .get::<Player>(entity)
+                    .expect("player")
+                    .tracked
+                    .position()
+            };
+            // One record at rest; how far the body fell in it, m.
+            let fall_step = |world: &mut SimWorld, counter: u16| -> f32 {
+                let before = tracked_at(world);
+                let input_at = NOW + u64::from(counter) * u64::from(attack::INPUT_RECORD_MS);
+                let record = camera_record(counter, before, VIEW, [0.0; 2], &at_rest, &at_rest);
+                let _ = world.move_from_input(&a, &[record], input_at);
+                before.z - tracked_at(world).z
+            };
+            let from_rest_m = fall_step(&mut world, 1);
+            let mut last_good = tracked_at(&world);
+            for counter in 2..FALL_RECORDS {
+                last_good = tracked_at(&world);
+                fall_step(&mut world, counter);
+            }
+            // The server refused the last step: its body is at the place before it.
+            let limits = world.settings.limits;
+            world.world.get_mut::<Body>(entity).expect("body").motion =
+                Motion::new(last_good, NOW, &limits);
+            fall_step(&mut world, FALL_RECORDS);
+            // How far it fell in the record from the kept place, m.
+            let kept_m = last_good.z - tracked_at(&world).z;
+            let player = world.world.get::<Player>(entity).expect("player");
+            assert!(player.tracked.is_lifted(), "{device:?}: it still falls");
+            assert!(
+                kept_m > from_rest_m * KEPT_SPEED_RATIO,
+                "{device:?}: it falls on at its speed: {kept_m} m, from rest {from_rest_m} m"
             );
         }
     }
