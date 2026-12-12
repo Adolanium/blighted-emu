@@ -137,14 +137,13 @@ type Scene = (String, u32, Vec<SceneMob>);
 /// itself when it holds mobs, else the scenes of the slices its spawners name (an alias's entries
 /// weigh their `Percent` times `percent`).
 fn scenes_of(
-    slices: &mut PakSlices,
+    source: &mut impl ScriptSource,
     path: &str,
     frame: &Transform,
     percent: u32,
     depth: usize,
-    missing: &mut Vec<String>,
 ) -> Result<Vec<Scene>, ToolError> {
-    let Some(script) = read_script(slices, path, missing)? else {
+    let Some(script) = source.script(path)? else {
         return Ok(Vec::new());
     };
     let mobs = scene_mobs(&script, frame);
@@ -160,21 +159,27 @@ fn scenes_of(
             continue;
         };
         let at = frame.then(&script.placement_of(entity.id));
-        for (slice, weight) in named_slices(slices, spawner, missing)? {
+        for (slice, weight) in source.named(spawner)? {
             let weight = percent.saturating_mul(weight);
-            scenes.extend(scenes_of(slices, &slice, &at, weight, depth - 1, missing)?);
+            scenes.extend(scenes_of(source, &slice, &at, weight, depth - 1)?);
         }
     }
     Ok(scenes)
 }
 
 /// The master of `script` (a master slice) placed at `capital`: each scene of its area spawner's
-/// alias at each of its locations; `None` when it has no area spawner with an alias.
+/// slices at each of its locations, and the mobs of every scene at the spawner's own place;
+/// `None` when it has no area spawner or the spawner names no slice.
+///
+/// Observed (data, build 25810808, live 2026-12-12, the two masters at x 6582.9, y 8248.0 of
+/// Brimstone Sands): the level lists the mobs of every scene of a master at the spawner's own
+/// place, not at its locations. The 44 mobs that stood piled there were the scenes' mobs
+/// shifted by one fixed step per location (location 1 of both masters: 15.7 m, -73.2 m, 1.2 m)
+/// from the places the scenes take at the locations.
 fn master_of(
-    slices: &mut PakSlices,
+    source: &mut impl ScriptSource,
     script: &SliceScript,
     capital: &Transform,
-    missing: &mut Vec<String>,
 ) -> Result<Option<RandomEncounter>, ToolError> {
     let Some((entity, _)) = area_spawner(script) else {
         return Ok(None);
@@ -182,31 +187,38 @@ fn master_of(
     let Some(spawner) = &entity.spawner else {
         return Ok(None);
     };
-    let Some(alias) = &spawner.alias else {
+    let entries = source.named(spawner)?;
+    if entries.is_empty() {
         return Ok(None);
-    };
-    let alias_path = slices.asset_path(alias)?;
-    let entries = read_alias(slices, &alias_path, missing)?;
+    }
+    let own_place = std::iter::once((None, entity.id));
+    let locations = spawner
+        .locations
+        .iter()
+        .enumerate()
+        .map(|(location, id)| (Some(location), *id));
     let mut choices = Vec::new();
-    for (location, id) in spawner.locations.iter().enumerate() {
-        let frame = capital.then(&script.placement_of(*id));
-        for entry in &entries {
-            let slice = slices.asset_path(&entry.slice)?;
-            for (scene, percent, mobs) in
-                scenes_of(slices, &slice, &frame, entry.percent, SCENE_DEPTH, missing)?
-            {
-                choices.push(EncounterChoice {
-                    scene,
-                    location,
-                    percent,
-                    mobs,
-                });
+    let mut listed = Vec::new();
+    for (location, id) in own_place.chain(locations) {
+        let frame = capital.then(&script.placement_of(id));
+        for (slice, weight) in &entries {
+            for (scene, percent, mobs) in scenes_of(source, slice, &frame, *weight, SCENE_DEPTH)? {
+                match location {
+                    Some(location) => choices.push(EncounterChoice {
+                        scene,
+                        location,
+                        percent,
+                        mobs,
+                    }),
+                    None => listed.extend(mobs),
+                }
             }
         }
     }
     Ok(Some(RandomEncounter {
         capital: position_of(capital),
         choices,
+        listed,
     }))
 }
 
@@ -386,7 +398,11 @@ pub fn build_random_encounters(
             report.skipped += 1;
             continue;
         };
-        match master_of(&mut slices, &script, &capital, &mut report.missing_slices)? {
+        let mut source = PakScripts {
+            slices: &mut slices,
+            missing: &mut report.missing_slices,
+        };
+        match master_of(&mut source, &script, &capital)? {
             Some(master) if !master.choices.is_empty() => {
                 report.choices += master.choices.len();
                 report.mobs += master
@@ -693,5 +709,54 @@ mod tests {
             held.iter()
                 .all(|spawner| spawner.capital == [100.0, 200.0, 30.0])
         );
+    }
+
+    /// A master's choices stand at its locations; the level lists the same scenes' mobs at its
+    /// spawner's own place, and the file keeps those places too.
+    #[test]
+    fn a_master_lists_its_scenes_at_each_location_and_at_its_spawners_own_place() {
+        let mut area = spawner(SPAWNER_ID, SCENE);
+        area.rules = Some(nw_world::level_script::SpawnerRules {
+            kind: nw_world::level_script::SpawnerKind::Area,
+            live_count: 1,
+            respawn_s: [120.0, 120.0],
+            spawn_on_enable: true,
+            respawn_after_death: true,
+            maintain_population: false,
+        });
+        if let Some(rules) = &mut area.spawner {
+            rules.locations = vec![LOCATION_ID];
+        }
+        let location = ScriptEntity {
+            id: LOCATION_ID,
+            parent: Some(ROOT_ID),
+            local: at(LOCATION),
+            ..ScriptEntity::default()
+        };
+        let master_script = SliceScript {
+            entities: vec![root(), area, location],
+        };
+
+        let master = master_of(&mut scripts(), &master_script, &at(CAPITAL))
+            .expect("walk")
+            .expect("a master");
+
+        let choices: Vec<(usize, [f32; 3])> = master
+            .choices
+            .iter()
+            .flat_map(|choice| {
+                choice
+                    .mobs
+                    .iter()
+                    .map(|mob| (choice.location, mob.position))
+            })
+            .collect();
+        assert_eq!(choices, vec![(0, [97.06, 200.07, 29.71])]);
+        let listed: Vec<(&str, [f32; 3])> = master
+            .listed
+            .iter()
+            .map(|mob| (mob.vitals_id.as_str(), mob.position))
+            .collect();
+        assert_eq!(listed, vec![(RABBIT, [100.0, 200.0, 30.0])]);
     }
 }
