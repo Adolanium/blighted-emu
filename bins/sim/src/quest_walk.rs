@@ -45,10 +45,11 @@ const WALK_LOG_FILTER: &str = "warn";
 pub fn walk(config_path: &Path, report_path: &Path, only: Option<&str>) -> Result<(), RunError> {
     let config = load_sim_config(config_path)?;
     let _log_flush = init_logging(WALK_LOG_FILTER)?;
-    let level = load_level(&config, &nw_content::layout::content_dir())?;
+    let content_dir = nw_content::layout::content_dir();
+    let level = load_level(&config, &content_dir)?;
     let gateway = BusId::try_from(WALK_GATEWAY.to_owned()).map_err(RunError::WalkId)?;
     let guide = QuestGuide {
-        instance_spawns: instance_spawns(&config, &level)?,
+        instance_spawns: instance_spawns(&config, &level, &content_dir)?,
         ..level.content.quest_guide.clone()
     };
     let mut world = offline_world(&config, &level)?;
@@ -87,13 +88,14 @@ pub fn walk(config_path: &Path, report_path: &Path, only: Option<&str>) -> Resul
 
 /// The vitals spawns of the level of each instance game mode of `level`'s content, by lowercase
 /// `GameModeID`: a kill step of a game mode is checked against them. A game mode whose level
-/// the content folder does not hold has no entry.
+/// content folder `content_dir` does not hold has no entry.
 fn instance_spawns(
     config: &SimConfig,
     level: &LoadedLevel,
+    content_dir: &Path,
 ) -> Result<HashMap<String, Vec<VitalsSpawn>>, RunError> {
     let build = load_client_build(&config.client_build_config).map_err(RunError::ClientBuild)?;
-    let layout = ContentLayout::open(nw_content::layout::content_dir(), &build)?;
+    let layout = ContentLayout::open(content_dir, &build)?;
     let mut by_folder: HashMap<&str, Vec<VitalsSpawn>> = HashMap::new();
     by_folder.insert(
         config.level.as_str(),
@@ -535,7 +537,12 @@ pub(crate) mod tests {
         ];
         let (config, level, mut world) = retail_config_and_world("rechecked-quests");
         let guide = QuestGuide {
-            instance_spawns: instance_spawns(&config, &level).expect("instance spawns"),
+            instance_spawns: instance_spawns(
+                &config,
+                &level,
+                nw_content::layout::repo_layout().content_dir(),
+            )
+            .expect("instance spawns"),
             ..level.content.quest_guide.clone()
         };
         let artifacts: Vec<String> = level
