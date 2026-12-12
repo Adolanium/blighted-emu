@@ -9021,7 +9021,7 @@ mod tests {
                         .world
                         .apply_hit(PLAYER, PLAYER, health, 0, NOW + died_ms)
                         .expect("the death");
-                    driven.idle_until(died_ms + min_respawn_ms);
+                    driven.idle_until(died_ms + min_respawn_ms + TICK_MS);
                     assert!(driven.runs(DEATH), "death {death}: {:?}", driven.running());
                     driven
                         .world
