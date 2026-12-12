@@ -33,7 +33,8 @@ use nw_content::mutations::MutationCatalog;
 use nw_content::recipe_cooldowns::{CooldownCount, RecipeCooldownCounts};
 use nw_formats::mannequin_motion::Traversal;
 use nw_messages::client_input::{
-    CRAFTING_STATION_KIND, GATHER_KIND, LOOT_KIND, LORE_KIND, PLAY_CINEMATIC_VIDEO_KIND,
+    ADD_TO_JOURNAL_KIND, CRAFTING_STATION_KIND, GATHER_KIND, LOOT_KIND, LORE_KIND,
+    PLAY_CINEMATIC_VIDEO_KIND,
     PLAY_INTERACTION_ANIMATION_KIND, REVIVE_PLAYER_KIND, TALK_KIND, TOWN_BOARD_KIND, TRIGGER_KIND,
     WAR_BOARD_KIND, WATER_GATHER_KIND,
 };
@@ -4923,7 +4924,9 @@ impl SimWorld {
                     self.open_governor_desk(entity, number, request, name);
                 }
                 CRAFTING_STATION_KIND => self.open_station(entity, number, request),
-                LORE_KIND => self.read_lore(entity, number, request, name, now_ms),
+                LORE_KIND | ADD_TO_JOURNAL_KIND => {
+                    self.read_lore(entity, number, request, name, now_ms);
+                }
                 GATHER_KIND => {
                     if !self.outpost_rush_portal_gather(entity, number, request, now_ms) {
                         self.gather_open_world(entity, number, request, name, now_ms);
