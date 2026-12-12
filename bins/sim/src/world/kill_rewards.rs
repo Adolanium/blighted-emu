@@ -62,6 +62,7 @@ use nw_messages::paperdoll::slot;
 use super::game_event_log::{GrantedEvent, UMBRAL_CURRENCY, WHOLE_SHARE};
 use super::gear::{Gear, ItemReason};
 use super::meta_achievements::MetaEvent;
+use super::passives::EventCause;
 use super::quest_objects::{gain_experience, grant};
 use super::seasons::SeasonEvent;
 use super::status_effects::GainKind;
@@ -73,8 +74,6 @@ use crate::player_content::PlayerContent;
 
 /// One firing of a gain.
 const ONCE: u32 = 1;
-/// The hit amount of a kill credit's passive event: it carries no hit.
-const NO_AMOUNT: u32 = 0;
 /// The share of a kill's game event of each player of a catacombs run, by the run's players
 /// (one, two, three; module text, Observed).
 const CATACOMB_KILL_SHARES: [f32; 3] = [1.0, 0.7, 0.6];
@@ -244,10 +243,9 @@ impl SimWorld {
         }
         for (taker, _) in &here {
             self.give_kill_experience(*taker, vitals, mob_level, tutorial_mob, credit);
-            self.run_passives(
-                (*taker, mob),
-                &[Trigger::ContributedKill],
-                (None, NO_AMOUNT),
+            self.run_own_passives(
+                *taker,
+                (Trigger::ContributedKill, EventCause::default()),
                 self.last_now_ms,
             );
         }
@@ -335,6 +333,11 @@ impl SimWorld {
         }
         let modifier = event_credit(usize::try_from(credit.credited).unwrap_or(usize::MAX));
         self.give_kill_experience(entity, credit.vitals, credit.level, false, modifier);
+        self.run_own_passives(
+            entity,
+            (Trigger::ContributedKill, EventCause::default()),
+            now_ms,
+        );
         if let Some(fired) = content.kill_rewards.kill_event(credit.vitals, credit.level) {
             let fired = modifier.event(&fired);
             self.give_kill_event(entity, credit.player, &fired, WHOLE_SHARE);

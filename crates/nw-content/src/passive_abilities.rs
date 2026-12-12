@@ -157,7 +157,6 @@ impl Trigger {
                 | Self::HeadShot
                 | Self::HitBehind
                 | Self::Executed
-                | Self::ContributedKill
         )
     }
 }
@@ -1180,7 +1179,10 @@ mod tests {
             contributed.triggers,
             [Trigger::Executed, Trigger::ContributedKill]
         );
-        assert!(Trigger::ContributedKill.by_holder(), "the holder's hits");
+        assert!(
+            !Trigger::ContributedKill.by_holder(),
+            "an own event: the kill may be another player's"
+        );
         assert!(Trigger::Executed.by_holder(), "the holder's kill");
         assert_eq!(
             healed.effects,

@@ -26,6 +26,7 @@ use nw_content::perk_effects::PerkEffects;
 use nw_content::status_effects::{Control, RowKey, StatusEffectRule, StatusEffectRules};
 use nw_formats::mannequin::StatusTest;
 use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::keyed_list::KeyedList;
 use nw_messages::{
     BundleMember, DamageDealtMsg, DamageItem, EffectMap, HIT_TAG, LocalEffect, MemberState,
     NEUTRAL_SCALE, OnDamageMsg, RemoteEffect, STATUS_EFFECTS_COMPONENT, ServerMessage,
@@ -35,6 +36,7 @@ use nw_sim_core::EquipLoad;
 
 use super::attack::Vitals;
 use super::gear::{server_ms_of, unix_ns};
+use super::governance::claim_of;
 use super::tradeskill::ONE_FIRING;
 use super::{EQUIP_LOAD_SLOTS, Player, SimWorld, send_now};
 use crate::combat::AttackOutcome;
@@ -209,6 +211,9 @@ pub(super) struct StatusEffects {
     /// The newest state, and whether its client has not got it yet.
     state: Option<StatusEffectsState>,
     state_due: bool,
+    /// The running lifestyle buffs of the territory the holder is in (CRC-32 of the lowercase
+    /// buff id, end in ns since 1970-01-01), by end; `None` outside every territory.
+    territory_effects: Option<Vec<(u32, u64)>>,
     /// The maps of the newest state were not empty: an emptied map is sent once more, empty.
     local_shown: bool,
     lightweight_shown: bool,
@@ -1115,6 +1120,15 @@ impl StatusEffects {
         }
     }
 
+    /// The running lifestyle buffs of the territory the holder is in are `buffs` (`None`
+    /// outside every territory); the next state carries them when they changed.
+    pub(super) fn set_territory_effects(&mut self, buffs: Option<Vec<(u32, u64)>>) {
+        if self.territory_effects != buffs {
+            self.territory_effects = buffs;
+            self.changed = true;
+        }
+    }
+
     /// Keeps the held perk effects those of `wanted` (effect, potency, by effect), added by
     /// `holder` at server time `now_ms`: an effect whose potency changed goes and comes back,
     /// and one that something else ended (a death) comes back.
@@ -1221,6 +1235,10 @@ impl StatusEffects {
         StatusEffectsState {
             local: send_local.then(|| EffectMap::full(version, local)),
             lightweight: send_lightweight.then(|| EffectMap::full(version, lightweight)),
+            territory: self
+                .territory_effects
+                .clone()
+                .map(|buffs| KeyedList::full(version, buffs)),
             remote: None,
         }
     }
@@ -1649,6 +1667,7 @@ impl SimWorld {
         let content = std::sync::Arc::clone(&self.content);
         let rules = &content.status_effects;
         let mut due: Vec<(Entity, u64, Vec<VitalsTick>)> = Vec::new();
+        let projects = self.territories.dominion().projects();
         let mut query = self.world.query::<(Entity, &mut Player, &Vitals)>();
         for (entity, mut player, vitals) in query.iter_mut(&mut self.world) {
             let player = &mut *player;
@@ -1671,6 +1690,9 @@ impl SimWorld {
             player
                 .status_effects
                 .set_perk_effects(rules, perks, number, server_ms);
+            let buffs = claim_of(&player.territories, &content.charting)
+                .map(|territory| projects.running_buffs(territory, unix_ns(server_ms)));
+            player.status_effects.set_territory_effects(buffs);
             let max_health = f64::from(vitals.health.max());
             let ticks = player.status_effects.tick(rules, server_ms, max_health);
             if !ticks.is_empty() {
@@ -2862,6 +2884,47 @@ mod tests {
         effects.add(&rules, crc(&rules, STUN), hit_by(MOB), START_MS);
         let stun = &effects.held[effects.index(crc(&rules, STUN)).expect("stun")];
         assert_eq!(stun.ends_ms, Some(START_MS + 1_600), "2 s x (1 - 0.2)");
+    }
+
+    /// Retail own bodies (component 44 of open world ledgers): every own state carries the
+    /// territory's running lifestyle buffs in full, empty where none runs, with the state's
+    /// version; outside every territory the group is not sent.
+    #[test]
+    fn the_owner_state_carries_the_territory_s_lifestyle_buffs() {
+        const CHEFS_PASSION: u32 = 0xc36a_43b4;
+        const ENDS_NS: u64 = 0x18d4_731c_5867_a230;
+        let rules = rules();
+        let mut effects = StatusEffects::default();
+        let clock = EffectClock {
+            spawned_ms: Some(START_MS),
+        };
+        let mut version = 0;
+        let territory_of = |effects: &mut StatusEffects, version: &mut u64| {
+            effects.refresh_state(&rules, version, clock);
+            let member = effects.take_member(false)?;
+            let MemberState::StatusEffects(state) = member.state else {
+                panic!("status effects member");
+            };
+            Some(state.territory)
+        };
+        assert_eq!(
+            territory_of(&mut effects, &mut version),
+            Some(None),
+            "no territory"
+        );
+        effects.set_territory_effects(Some(vec![(CHEFS_PASSION, ENDS_NS)]));
+        assert_eq!(
+            territory_of(&mut effects, &mut version),
+            Some(Some(KeyedList::full(2, vec![(CHEFS_PASSION, ENDS_NS)])))
+        );
+        effects.set_territory_effects(Some(vec![(CHEFS_PASSION, ENDS_NS)]));
+        assert_eq!(territory_of(&mut effects, &mut version), None, "no change");
+        effects.set_territory_effects(Some(Vec::new()));
+        assert_eq!(
+            territory_of(&mut effects, &mut version),
+            Some(Some(KeyedList::full(3, Vec::new()))),
+            "the buff ended: an empty map"
+        );
     }
 
     #[test]
