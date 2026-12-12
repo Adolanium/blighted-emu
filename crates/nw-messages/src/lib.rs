@@ -296,7 +296,8 @@ pub use time_change::{
 };
 pub use time_synch::{NS_PER_MS, TimeSynchMsg};
 pub use title_choice::{
-    PRONOUN_TYPE_COUNT, SOCIAL_COMPONENT, SetPronounRequest, SetTitleRequest, ShownSocial,
+    NOT_CHATTING, PRONOUN_TYPE_COUNT, SET_CHATTING_STATE_TYPE_INDEX, SOCIAL_COMPONENT,
+    SetChattingStateRequest, SetPronounRequest, SetTitleRequest, ShownSocial, chatting_state,
     pronoun_state, title_state,
 };
 pub use titles::{AvailableTitlesMsg, TitleRequest};

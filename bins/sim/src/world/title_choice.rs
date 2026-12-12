@@ -4,15 +4,23 @@
 //! or none (0). The next own bundle carries it in the social state (type 4176), and the save
 //! keeps it. The pronoun type a player chooses (4751) takes the same way: the social state and
 //! the save; the social service gets it with the player's view and answers player data calls
-//! with it.
+//! with it. The chat message type a player types in (2507) shows in the social state too, for its
+//! own client and for the players who see it, until [`CHATTING_SHOWN_MS`] after its last call.
 
 use nw_bus::ConnectionRef;
-use nw_messages::{PRONOUN_TYPE_COUNT, SetPronounRequest, SetTitleRequest, ShownSocial};
+use nw_messages::{
+    NOT_CHATTING, PRONOUN_TYPE_COUNT, SetChattingStateRequest, SetPronounRequest, SetTitleRequest,
+    ShownSocial,
+};
 
 use super::{Player, SimWorld};
 
 /// The title id that shows none.
 const NO_TITLE: u32 = 0;
+/// How long a chatting state shows after its last 2507 (Inferred, `3v3` 409.704 to 615.814 s:
+/// the state showed 0.13 s after each call and ended 5.149 to 5.168 s after the last one, six
+/// times; the 0.15 s past 5 s is the same send delay).
+pub(super) const CHATTING_SHOWN_MS: u64 = 5_000;
 
 impl Player {
     /// The title and the pronoun type the player shows: its card has them for its own client
@@ -21,6 +29,7 @@ impl Player {
         ShownSocial {
             title: self.title.unwrap_or(NO_TITLE),
             pronoun: self.pronoun,
+            chatting: self.chatting,
         }
     }
 }
@@ -70,6 +79,39 @@ impl SimWorld {
         player.pronoun = request.pronoun;
         player.pronoun_changed = true;
     }
+
+    /// The client of `connection` types in chat message type `request.state` at sim ms
+    /// `now_ms`: it shows until [`CHATTING_SHOWN_MS`] after this call.
+    pub fn set_chatting_state(
+        &mut self,
+        connection: &ConnectionRef,
+        request: &SetChattingStateRequest,
+        now_ms: u64,
+    ) {
+        let Some(&entity) = self.by_connection.get(connection) else {
+            return;
+        };
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+            return;
+        };
+        if player.chatting != request.state {
+            player.chatting = request.state;
+            player.chatting_changed = true;
+        }
+        player.chatting_until_ms = now_ms.saturating_add(CHATTING_SHOWN_MS);
+    }
+
+    /// Ends the chatting state of each player whose last 2507 is [`CHATTING_SHOWN_MS`] old at
+    /// sim ms `now_ms`.
+    pub(super) fn tick_chatting(&mut self, now_ms: u64) {
+        let mut query = self.world.query::<&mut Player>();
+        for mut player in query.iter_mut(&mut self.world) {
+            if player.chatting != NOT_CHATTING && now_ms >= player.chatting_until_ms {
+                player.chatting = NOT_CHATTING;
+                player.chatting_changed = true;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -114,6 +156,52 @@ mod tests {
             .find_map(|departure| departure.progression)
             .expect("the saved progression");
         assert_eq!(saved.pronoun, CHOSEN);
+    }
+
+    fn chatting(world: &mut SimWorld) -> (u32, bool) {
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let player = world.world.get::<Player>(entity).expect("player");
+        (player.chatting, player.chatting_changed)
+    }
+
+    #[test]
+    fn a_chatting_state_shows_until_five_seconds_after_the_last_call() {
+        /// The chat message type of every retail 2507.
+        const TYPING: u32 = 1;
+        /// The retail calls came about every 2 s while the player typed.
+        const NEXT_CALL_MS: u64 = 2_000;
+        let mut world = world_with_spawns(Vec::new());
+        world
+            .admit(&admit_at(PLAYER, 0.0, true), NOW, SERVER_TIME)
+            .expect("admit");
+        let call = SetChattingStateRequest {
+            header: HEADER,
+            state: TYPING,
+        };
+        world.set_chatting_state(&connection(PLAYER), &call, NOW);
+        assert_eq!(chatting(&mut world), (TYPING, true));
+        let entity = world.player_by_number(PLAYER).expect("player");
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .chatting_changed = false;
+        world.set_chatting_state(&connection(PLAYER), &call, NOW + NEXT_CALL_MS);
+        assert_eq!(
+            chatting(&mut world),
+            (TYPING, false),
+            "the same state is no change"
+        );
+        world.tick_chatting(NOW + CHATTING_SHOWN_MS);
+        assert_eq!(
+            chatting(&mut world),
+            (TYPING, false),
+            "the second call keeps it"
+        );
+        world.tick_chatting(NOW + NEXT_CALL_MS + CHATTING_SHOWN_MS);
+        assert_eq!(chatting(&mut world), (NOT_CHATTING, true));
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert_eq!(player.shown_social().chatting, NOT_CHATTING);
     }
 
     fn shown(world: &mut SimWorld) -> (Option<u32>, bool) {

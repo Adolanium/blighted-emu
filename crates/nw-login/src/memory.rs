@@ -477,6 +477,7 @@ impl CharacterStore for MemoryCharacters {
             created_at_unix: unix_seconds(),
             level: NEW_CHARACTER_LEVEL,
             published_look: None,
+            last_played_unix: unix_seconds(),
         };
         characters.names.insert(name_key, new.id);
         characters
