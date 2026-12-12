@@ -6395,7 +6395,11 @@ mod tests {
             "the nearest place: {out:?}"
         );
         assert!((out.z - GROUND_Z).abs() < 1e-3, "on the floor: {out:?}");
-        assert_eq!(on_map_near(&Boulder, inside), inside, "the map closes nothing");
+        assert_eq!(
+            on_map_near(&Boulder, inside),
+            inside,
+            "the map closes nothing"
+        );
         let free = east(5.0);
         assert_eq!(placed(&Boulder, free), free, "a free spawn stays");
     }
