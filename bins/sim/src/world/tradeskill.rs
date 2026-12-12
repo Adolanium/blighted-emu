@@ -38,6 +38,7 @@ use nw_content::rewards::{EventGrant, Reward};
 use nw_content::tradeskill_xp::{NEUTRAL_MODIFIER, gather_reward};
 
 use super::game_event_log::GrantedEvent;
+use super::gear::ItemReason;
 use super::quest_objects::{gain_experience, grant};
 use super::seasons::SeasonEvent;
 use super::status_effects::GainKind;
@@ -147,7 +148,8 @@ impl SimWorld {
 
     /// Player `number` fires game event `event` `times` times, each scaled by `scale`: the
     /// categorical progression it names gains its experience, the territory the player is in
-    /// its standing, its coins (each firing rolled) go to the wallet, the player earns its
+    /// its standing, its coins (each firing rolled) go to the wallet, its item reward (each
+    /// firing) goes into the bag, its whisper plays once, the player earns its
     /// achievement, and the grant goes into the player's game event log as one entry
     /// ([`super::game_event_log`]; Observed: one entry for each gather and salvage; Inferred: one
     /// entry with the totals for several firings at once). An event with a loot limit counts each firing on it; a firing at the limit
@@ -221,10 +223,40 @@ impl SimWorld {
             );
             granted.coins = coins;
         }
+        self.give_event_reward(number, event, times, &mut granted, now_ms);
         if let Some(achievement) = &event_grant.achievement {
             self.earn_achievement(number, achievement, now_ms);
         }
         self.log_game_event(number, &granted);
+    }
+
+    /// Player `number` gets the `ItemReward` of game event `event` `times` times into the bag,
+    /// listed in `granted`, and hears its whisper once. Retail: the gather of
+    /// `ExploreVista_NorthReekwater01` put its painting
+    /// (`House_HousingItem_ExploreVista_Painting_NorthReekwater01`) into the bag and named it as
+    /// the reward item of the event's log entry in the same bundle (c61 + c68, 32 ms after the
+    /// 3746); the gather of `Dunwood_LostMemory_34` gave `17_CQ_SoulFragment` the same way; the
+    /// gather of the Edengrove crystal cave A played its whisper (5070
+    /// `99E_CrystalCave_Whisper_01`) in the tick of the 3746.
+    fn give_event_reward(
+        &mut self,
+        number: u64,
+        event: &str,
+        times: u32,
+        granted: &mut GrantedEvent,
+        now_ms: u64,
+    ) {
+        let content = Arc::clone(&self.content);
+        let Some(reward) = content.rewards.reward_of(event) else {
+            return;
+        };
+        if let Some(whisper) = &reward.whisper {
+            self.start_whisper(number, whisper);
+        }
+        if let Some((item, quantity)) = &reward.item {
+            let loot = vec![(item.clone(), quantity.saturating_mul(times))];
+            granted.items = self.give_loot_listed(number, loot, ItemReason::GameEvent, now_ms);
+        }
     }
 
     /// Player `number` gets the territory standing of game event `event` once (a quest's turn-in
@@ -482,12 +514,18 @@ pub(super) fn gain_progression(
 #[cfg(test)]
 mod tests {
     use nw_content::progression::{Progression, ProgressionSource};
-    use nw_content::rewards::{EventGrant, EventGrants};
+    use nw_content::rewards::{EventGrant, EventGrants, Rewards};
+    use nw_messages::ServerMessage;
 
     use super::*;
-    use crate::world::tests::{NOW, SERVER_TIME, admit_at, world_with_spawns};
+    use crate::world::tests::{
+        NOW, SERVER_TIME, admit_at, connection, messages_for, world_with_spawns,
+    };
+    use crate::world::turrets::tests::bag_count;
 
     const PLAYER: u64 = 3;
+    /// The item class of a resource.
+    const RESOURCE_CLASS: &str = "Resource";
     /// The azoth wallet's cap (`Azoth_Currency` rank 0 `MaximumInfluence`, content bundle
     /// 25810808).
     const AZOTH_CAP: u32 = 2_500;
@@ -797,6 +835,136 @@ mod tests {
     /// A world whose content holds the `Azoth_Currency` wallet (rank 0 `MaximumInfluence`
     /// 2,500, content bundle 25810808) and story success event `event` of azoth `azoth`, with
     /// the player admitted at azoth `start`.
+    /// A world whose content gives `reward` for game event `event` (an event grant without
+    /// gains of its own) and knows the resource `item`, with the player (and its bag) in it and
+    /// no message sent yet.
+    fn world_with_event_reward(event: &str, reward: Reward, item: &str) -> SimWorld {
+        let mut world = world_with_spawns(Vec::new());
+        world.content = Arc::new(PlayerContent {
+            kits: crate::world::gear::tests::kits_with_resources(&[(item, RESOURCE_CLASS)]),
+            event_grants: EventGrants::build([(event.to_owned(), EventGrant::default())]),
+            rewards: Rewards::build([(event.to_owned(), reward)]),
+            ..PlayerContent::default()
+        });
+        let mut admit = admit_at(PLAYER, 0.0, true);
+        admit.backstory = Some(crate::world::gear::tests::BACKSTORY.to_owned());
+        world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+        world.take_messages();
+        world
+    }
+
+    #[test]
+    fn a_gather_event_gives_its_item_into_the_bag_and_the_log_and_plays_its_whisper() {
+        // Retail MOUNT capture 3, 863.794 s: the gather of `ExploreVista_NorthReekwater01`
+        // ended (3746); 32 ms later one bundle put the painting into the bag (c61) and named it
+        // as the reward item of the event's log entry (c68 `RewardItem` 3969195757, quantity
+        // 1). Retail `99e_msq_02_myrddinclues`, 719.019 s: the crystal cave gather played
+        // whisper 0x7852a6c9 (`99E_CrystalCave_Whisper_01`) in the tick of its 3746.
+        const VISTA_EVENT: &str = "ExploreVista_NorthReekwater01";
+        const PAINTING: &str = "House_HousingItem_ExploreVista_Painting_NorthReekwater01";
+        const PAINTING_CRC: u32 = 3_969_195_757;
+        const WHISPER: &str = "99E_CrystalCave_Whisper_01";
+        const WHISPER_CRC: u32 = 0x7852_a6c9;
+        let reward = Reward {
+            item: Some((PAINTING.to_owned(), ONE_FIRING)),
+            whisper: Some(WHISPER.to_owned()),
+            ..Reward::default()
+        };
+        let mut world = world_with_event_reward(VISTA_EVENT, reward, PAINTING);
+        world.grant_scaled_event(PLAYER, VISTA_EVENT, ONE_FIRING, EventScale::PLAIN, NOW);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        assert_eq!(bag_count(&world, entity, PAINTING), ONE_FIRING);
+        let whispers: Vec<u32> = messages_for(&world.take_messages(), &connection(PLAYER))
+            .into_iter()
+            .filter_map(|message| match message {
+                ServerMessage::StartWhisper(start) => Some(start.whisper),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(whispers, [WHISPER_CRC]);
+        let mut log = world
+            .world
+            .get::<Player>(entity)
+            .expect("player")
+            .game_events
+            .clone();
+        let member = log.take_member(1).expect("an entry");
+        let nw_messages::MemberState::GameEvents(state) = member.state else {
+            panic!("a game event member");
+        };
+        let Some(nw_messages::ReplicatedList::Full(list)) = state.game_events else {
+            panic!("the first entry goes in full");
+        };
+        let rewards: Vec<(u32, u32)> = list
+            .elements
+            .iter()
+            .flat_map(|entry| &entry.rewards)
+            .map(|reward| (reward.item, reward.quantity))
+            .collect();
+        assert_eq!(rewards, [(PAINTING_CRC, ONE_FIRING)]);
+    }
+
+    #[test]
+    fn an_event_fired_several_times_gives_its_item_each_time() {
+        // Datasheet row `EVENT_MushroomFlaskT1_Consumed`: `ItemReward` `MushroomFlaskT1`,
+        // `ItemRewardQty` 1, without a whisper.
+        const FLASK_EVENT: &str = "EVENT_MushroomFlaskT1_Consumed";
+        const FLASK: &str = "MushroomFlaskT1";
+        const FIRINGS: u32 = 2;
+        let reward = Reward {
+            item: Some((FLASK.to_owned(), ONE_FIRING)),
+            ..Reward::default()
+        };
+        let mut world = world_with_event_reward(FLASK_EVENT, reward, FLASK);
+        world.grant_event(PLAYER, FLASK_EVENT, FIRINGS, NOW);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        assert_eq!(bag_count(&world, entity, FLASK), FIRINGS);
+        let whispers = messages_for(&world.take_messages(), &connection(PLAYER))
+            .into_iter()
+            .filter(|message| matches!(message, ServerMessage::StartWhisper(_)))
+            .count();
+        assert_eq!(whispers, 0, "an event without a whisper plays none");
+    }
+
+    #[test]
+    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
+    fn every_gather_event_item_is_an_item_or_a_loot_table_the_server_knows() {
+        const VISTA_PREFIX: &str = "ExploreVista_";
+        /// The vista easels of the bundle: 30 `ExploreVista_*` gatherables, each with its own
+        /// painting.
+        const VISTAS: usize = 30;
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let tables = &bundle.tables;
+        let rewards = Rewards::from_tables(tables);
+        let kits = nw_content::starter::StarterKits::from_tables(tables);
+        let loot = nw_content::loot::LootTables::from_tables(tables);
+        let gatherables = nw_content::gathering::Gatherables::from_tables(tables);
+        let mut vistas = 0;
+        for gatherable in gatherables.iter() {
+            let Some(event) = gatherable.game_event.as_deref() else {
+                continue;
+            };
+            let Some((item, _)) = rewards
+                .reward_of(event)
+                .and_then(|reward| reward.item.as_ref())
+            else {
+                continue;
+            };
+            let known = match item.strip_prefix(nw_content::loot::TABLE_PREFIX) {
+                Some(table) => loot.contains(table),
+                None => kits.item(item).is_some(),
+            };
+            assert!(
+                known,
+                "{} fires {event}, whose {item} is unknown",
+                gatherable.id
+            );
+            vistas += usize::from(gatherable.id.starts_with(VISTA_PREFIX));
+        }
+        assert_eq!(vistas, VISTAS);
+    }
+
     fn world_with_azoth_event(event: &str, azoth: u32, start: u32) -> SimWorld {
         let mut world = world_with_spawns(Vec::new());
         world.content = Arc::new(PlayerContent {

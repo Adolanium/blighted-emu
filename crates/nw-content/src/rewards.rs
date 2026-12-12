@@ -105,10 +105,16 @@ impl Rewards {
             .map_or(0, |(reward, _)| reward.experience)
     }
 
+    /// The fixed part of event `id`'s (any case) reward: its item and whisper as the data names
+    /// them, its coins at the low end of their range (unrolled); `None` for an unknown event.
+    pub fn reward_of(&self, id: &str) -> Option<&Reward> {
+        self.by_id.get(&id.to_lowercase()).map(|(reward, _)| reward)
+    }
+
     /// The item that event `id` (any case) gives (`ItemReward`); `None` for an event without
     /// one.
     pub fn item_of(&self, id: &str) -> Option<&str> {
-        let (reward, _) = self.by_id.get(&id.to_lowercase())?;
+        let reward = self.reward_of(id)?;
         reward.item.as_ref().map(|(item, _)| item.as_str())
     }
 
@@ -401,6 +407,13 @@ mod tests {
             Some("QuestReward_MB_Meat_Pouch")
         );
         assert_eq!(rewards.item_of("other"), None);
+        assert_eq!(
+            rewards
+                .reward_of("01_SkinningKnife_SUCCESS")
+                .map(|reward| reward.experience),
+            Some(275)
+        );
+        assert!(rewards.reward_of("other").is_none());
     }
 
     #[test]
