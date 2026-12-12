@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The respawn points inside an expedition (retail ledgers with a 946 and a 1938, catalog facts
-//! of 2026-12-12).
+//! The respawn points inside an expedition (retail ledgers with a 946 and a 1938).
 //!
 //! Observed:
 //!
@@ -12,7 +11,7 @@
 //!   each run, and its tag bits (`id & 7`) were 0, 2, 4 or 6, never a capital's 3
 //!   ([`point_id`]).
 //! - The player's home point list becomes one point, kind 10 ([`DUNGEON_POINT_KIND`]), when
-//!   the player comes near it, with no message of the client: `EXP-Starstone-Barrows` added its
+//!   the player comes near it, with no message of the client: one retail run added its
 //!   points with the player at 8.57 m, 6.3 m and 8.6 m and not at 10.2 m in 3.5 s or at 9.2 m
 //!   ([`DUNGEON_POINT_REACH_M`]). A later point takes the place of the earlier one, and the
 //!   list after the arrival is still the open world's.
@@ -42,7 +41,7 @@ pub(super) const DUNGEON_POINT_KIND: u32 = 10;
 /// How near the player comes before a point becomes its home point (horizontal metres;
 /// module text: added at 8.6 m, not at 9.2 m).
 pub(super) const DUNGEON_POINT_REACH_M: f32 = 9.0;
-/// A point's cooldown after a respawn at it (Observed: `EXP-Starstone-Barrows` 181.010 s, the
+/// A point's cooldown after a respawn at it (Observed: a retail run at 181.010 s, the
 /// cooldown end 30.01 s after the 1938).
 pub(super) const DUNGEON_POINT_COOLDOWN_MS: u64 = 30_000;
 /// The name of the entrance point (Observed).
@@ -252,7 +251,7 @@ impl SimWorld {
 mod tests {
     use super::*;
 
-    /// Retail's Starstone entrance and two shrines (module text).
+    /// The entrance and two shrines of `nw_dungeon_everfall_00` (module text).
     const ENTRANCE: [f32; 3] = [956.0, 577.0, 317.0];
     const SHRINE: [f32; 3] = [820.76, 636.0, 317.03];
     const FAR_SHRINE: [f32; 3] = [701.02, 485.33, 325.19];

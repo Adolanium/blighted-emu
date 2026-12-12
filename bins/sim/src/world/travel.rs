@@ -4256,7 +4256,11 @@ mod tests {
         );
         world.admit(&diver, NOW, SERVER_TIME).expect("admit");
         let entity = world.player_by_number(DIVER).expect("player");
-        world.world.get_mut::<Vitals>(entity).expect("vitals").spawned = true;
+        world
+            .world
+            .get_mut::<Vitals>(entity)
+            .expect("vitals")
+            .spawned = true;
         let near = Position {
             x: POINT[0] + DUNGEON_POINT_REACH_M - 1.0,
             y: POINT[1],
