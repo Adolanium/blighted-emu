@@ -2744,7 +2744,11 @@
               "proof": "bots"
             },
             {
-              "check": "Open in duels: the duel area and a forfeit by leaving it, and the stat changes retail sends during a duel (Unknown).",
+              "check": "Duel end, forfeit and entry rules (tests only, 2026-12-12): the end names the winner's team in `winningTeamIdx` (retail: 4 of 4 duel ends; before, it was always 0, so a loser on team 1 saw a victory); the HUD's forfeit event (1980 `0xbcbb9c5e`) ends the duel in the countdown or the fight and the other team wins; a timeout is a draw with no winner; a team loses when all its duelists are out. Group duels (retail: 2 of 19 duels in a town capture were 2 v 2): each side is the leader and its group mates on this sim within 20 m, up to 5. The invite and its accept check the `GenericInviteData` Duel row: level 10, no sanctuary, not in a listed game mode; a refusal answers 2454 reason 1 (Inferred). Open: a live duel, a live forfeit and a live group duel.",
+              "proof": "tests"
+            },
+            {
+              "check": "Open in duels: the script state of a draw and of an interference (no retail duel ended so), the duel area and its interference rule, the deep-water rule, the retail answer to a forfeit, and the stat changes retail sends during a duel (Unknown).",
               "proof": "none"
             },
             {
@@ -2780,11 +2784,11 @@
               "proof": "tests"
             },
             {
-              "check": "Free-for-all zone anti-grouping curse (the curse flag, its stacks and its status effect): the rule is not known.",
+              "check": "Free-for-all zone anti-grouping curse (the curse flag, its stacks and its status effect): the rule is not known (searched 2026-12-12): the effect row `FFA_PvP_Curse` gives the stack's strength (stack max 10, damage taken from players +10%, damage dealt to players -6%, removed at death), the client names a detection volume of the faction component (`m_ffaAntiGroupingDetectionVolume`, reflected by `FUN_1430be810`) but no radius, and no data row, client config or decompiled function gives the pace of the stacks. Of 13 retail free-for-all ledgers only `FFA_KillPlayerAndLoot` sets `ffaAntiGroupingIsCursing` (1 at the flag, never 0 again), and none sets a stack.",
               "proof": "none"
             },
             {
-              "check": "Free-for-all zone damage balance table: how retail applies it to hits is not known.",
+              "check": "Free-for-all zone damage balance table (searched 2026-12-12): the client takes the balance table of the player's game mode (`pvpbalancetooltiphelper.luac`, `GetPvpBalanceDataForGameMode`, the free-for-all area is one mode), and `FFAZonePvpBalanceTable` holds the same 591 bytes as `OpenWorldPvpBalanceTable` in build 25810808, whose weapon class rows the server already applies to every PvP hit. Open: the `Healing` row's `SelfHealAdjustment` -0.3 of every PvP table: when it applies is not known.",
               "proof": "none"
             },
             {

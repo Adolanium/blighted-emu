@@ -15,6 +15,15 @@
 //! [`end::ELIGIBILITY_FAILED`] to the caller (retail: 1 to an accept that failed). An invite
 //! that runs out is cleared at the next economy round.
 //!
+//! The invite and the accept check the activity's entry rules ([`InviteActivity`]) on both
+//! players: the lowest level, no sanctuary when the row allows none, and not in a game mode the
+//! row lists (Observed: the client's `Duel` row; the client's own checks name each refusal,
+//! `genericinvitecommon.luac`). Inferred: retail refuses such a call with the same 2454.
+//!
+//! A duel invite with the group forward type ([`GROUP_FORWARD`]) starts a group duel: each
+//! side is its player and that player's group mates here that pass the entry rules and stand
+//! within the activity's distance of it ([`super::duel`]).
+//!
 //! The other activities (musical performance, shard) are not served here: their invite is
 //! refused with [`end::SYSTEM_ERROR`].
 
@@ -29,12 +38,17 @@ use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{BundleMember, EconomyMessage, FacetHeader, MemberState, ServerMessage};
 use uuid::Uuid;
 
-use super::duel::DUEL_MODE;
+use super::attack::Vitals;
+use super::duel::{DUEL_MODE, MAX_TEAM_SIZE};
 use super::{Body, Player, SimWorld, send_now};
+use crate::invite_rules::InviteActivity;
 
 /// The activities this sim serves (`GenericInvites` `ActivityCrc`).
 const TRADE_ACTIVITY: &str = "Trade";
 const SERVED_ACTIVITIES: [&str; 2] = [TRADE_ACTIVITY, DUEL_MODE];
+/// The forward type of a group invite (`eForwardType_Group`). Inferred: 2, the value after
+/// `eForwardType_Solo`'s 1 (Observed: 1 in 5 of 5 retail duel invites, each a lone duel).
+const GROUP_FORWARD: u8 = 2;
 /// Nanoseconds per millisecond: the expiry is server nanoseconds since 2000-01-01.
 const NS_PER_MS: u64 = 1_000_000;
 /// The activity of a failure that names no invite.
@@ -45,6 +59,8 @@ const NO_ACTIVITY: u32 = 0;
 struct PendingInvite {
     /// The CRC-32 of the lowercase activity.
     activity: u32,
+    /// The forward type of the invite.
+    forward: u8,
     /// The inviter's number and entity.
     inviter: (u64, Entity),
     /// The invited player's number and entity.
@@ -110,6 +126,7 @@ impl SimWorld {
                     .iter()
                     .any(|served| rules.name.eq_ignore_ascii_case(served))
             })
+            .cloned()
             .ok_or(end::SYSTEM_ERROR)?;
         let (duration_ms, max_distance_m) = (rules.duration_ms, rules.max_distance_m);
         let character = std::str::from_utf8(target)
@@ -129,7 +146,12 @@ impl SimWorld {
                 || world.trading(number)
                 || world.duels.dueling(number)
         };
-        if invitee_number == number || busy(self, number) || busy(self, invitee_number) {
+        if invitee_number == number
+            || busy(self, number)
+            || busy(self, invitee_number)
+            || !self.may_take_part(entity, &rules)
+            || !self.may_take_part(invitee, &rules)
+        {
             return Err(end::ELIGIBILITY_FAILED);
         }
         if !self.within(entity, invitee, max_distance_m) {
@@ -146,6 +168,7 @@ impl SimWorld {
             id,
             PendingInvite {
                 activity,
+                forward,
                 inviter: (number, entity),
                 invitee: (invitee_number, invitee),
                 expires_ms,
@@ -211,15 +234,28 @@ impl SimWorld {
             );
             return;
         }
-        let rules = self.content.invites.activity(invite.activity);
-        let max_distance_m = rules.map_or(0.0, |rules| rules.max_distance_m);
-        let duel = rules.is_some_and(|rules| rules.name.eq_ignore_ascii_case(DUEL_MODE));
-        let started = self.within(inviter, entity, max_distance_m)
-            && if duel {
-                self.start_duel(inviter, entity)
+        let rules = self.content.invites.activity(invite.activity).cloned();
+        let started = rules.is_some_and(|rules| {
+            let max_distance_m = rules.max_distance_m;
+            let duel = rules.name.eq_ignore_ascii_case(DUEL_MODE);
+            if !self.within(inviter, entity, max_distance_m)
+                || !self.may_take_part(inviter, &rules)
+                || !self.may_take_part(entity, &rules)
+            {
+                return false;
+            }
+            if !duel {
+                return self.start_trade(inviter, entity);
+            }
+            let teams = if invite.forward == GROUP_FORWARD {
+                let first = self.duel_side(inviter, &rules, &[entity]);
+                let second = self.duel_side(entity, &rules, &first);
+                [first, second]
             } else {
-                self.start_trade(inviter, entity)
+                [vec![inviter], vec![entity]]
             };
+            self.start_duel(teams)
+        });
         if !started {
             self.invite_failed(entity, number, invite.activity, end::ELIGIBILITY_FAILED);
         }
@@ -254,6 +290,60 @@ impl SimWorld {
             self.put_invite_state(invite.inviter.1, GenericInviteState::cleared());
             self.put_invite_state(invite.invitee.1, GenericInviteState::cleared());
         }
+    }
+
+    /// Whether player `entity` passes the entry rules of `rules`: its shown level is at least
+    /// the lowest one, it is out of a sanctuary unless the row allows one, and this sim does not
+    /// run a game mode the row lists.
+    fn may_take_part(&self, entity: Entity, rules: &InviteActivity) -> bool {
+        let Some(player) = self.world.get::<Player>(entity) else {
+            return false;
+        };
+        let level = self.content.progression.shown_level_of(player.experience);
+        let game_mode_allowed = self
+            .instance_run
+            .as_ref()
+            .is_none_or(|run| !rules.disallows_game_mode(run.game_mode()));
+        level >= rules.min_level
+            && (rules.allow_in_sanctuary || !player.pvp_wait.in_sanctuary())
+            && game_mode_allowed
+    }
+
+    /// The side of player `leader` in a group duel of `rules`: the leader, then its group
+    /// mates here that are not in `taken`, stand, duel with no one, pass the entry rules and
+    /// stand within the activity's distance of it, by player number; at most
+    /// [`MAX_TEAM_SIZE`].
+    fn duel_side(&self, leader: Entity, rules: &InviteActivity, taken: &[Entity]) -> Vec<Entity> {
+        let Some(group) = self
+            .world
+            .get::<Player>(leader)
+            .and_then(|player| player.social.group())
+        else {
+            return vec![leader];
+        };
+        let mut mates: Vec<(u64, Entity)> = self
+            .by_connection
+            .values()
+            .filter_map(|mate| {
+                let player = self.world.get::<Player>(*mate)?;
+                let joins = *mate != leader
+                    && !taken.contains(mate)
+                    && player.social.group() == Some(group)
+                    && !self.duels.dueling(player.number)
+                    && self
+                        .world
+                        .get::<Vitals>(*mate)
+                        .is_some_and(|vitals| !vitals.fallen())
+                    && self.may_take_part(*mate, rules)
+                    && self.within(leader, *mate, rules.max_distance_m);
+                joins.then_some((player.number, *mate))
+            })
+            .collect();
+        mates.sort_unstable_by_key(|(number, _)| *number);
+        std::iter::once(leader)
+            .chain(mates.into_iter().map(|(_, mate)| mate))
+            .take(MAX_TEAM_SIZE)
+            .collect()
     }
 
     /// Whether players `first` and `second` stand within `max_m` of each other on the ground.
@@ -303,45 +393,106 @@ mod tests {
     use nw_messages::p2p_trade::TradeMessage;
 
     use super::*;
-    use crate::invite_rules::{InviteActivity, InviteRules};
+    use crate::invite_rules::InviteRules;
     use crate::player_content::PlayerContent;
-    use crate::world::tests::{NOW, SERVER_TIME, admit_at, messages_to, world_with_spawns};
+    use crate::trading_post::{Settlement, Settlements};
+    use crate::world::social_states::tests::join_group;
+    use crate::world::tests::{
+        MANY, NOW, SERVER_TIME, admit_at, messages_to, settings, world_with_spawns_in,
+    };
 
     const INVITER: u64 = 1;
     const INVITEE: u64 = 2;
+    /// The group mates of the group duel test: the inviter's, then the invited player's.
+    const INVITER_MATE: u64 = 3;
+    const INVITEE_MATE: u64 = 4;
+    /// A group mate of the inviter too far from it to join its side.
+    const FAR_MATE: u64 = 5;
+    /// The ids of the inviter's group and of the invited player's.
+    const INVITER_GROUP: u128 = 11;
+    const INVITEE_GROUP: u128 = 12;
     /// The CRC-32 of `trade` and of `duel`.
     const TRADE: u32 = 0x7e1a_4366;
     const DUEL: u32 = 0x9bb4_a762;
     /// The client's `Trade` row.
     const TRADE_SECONDS_MS: u64 = 10_000;
     const TRADE_DISTANCE_M: f32 = 10.0;
+    /// The client's `Duel` row.
+    const DUEL_SECONDS_MS: u64 = 10_000;
+    const DUEL_DISTANCE_M: f32 = 20.0;
+    /// The shown level of a new test player (no experience, no level table).
+    const NEW_PLAYER_LEVEL: u32 = 1;
     /// Retail forward type.
     const FORWARD: u8 = 1;
     const NEAR_X: f32 = 1.0;
     const FAR_X: f32 = 50.0;
+    /// The id of the test settlement, a sanctuary at the origin.
+    const SETTLEMENT: u64 = 1;
+
+    /// The client's `Trade` row.
+    fn trade_row() -> InviteActivity {
+        InviteActivity {
+            name: TRADE_ACTIVITY.to_owned(),
+            duration_ms: TRADE_SECONDS_MS,
+            max_distance_m: TRADE_DISTANCE_M,
+            allow_in_sanctuary: true,
+            ..InviteActivity::default()
+        }
+    }
+
+    /// The client's `Duel` row with the lowest level `min_level`.
+    fn duel_row(min_level: u32) -> InviteActivity {
+        InviteActivity {
+            name: DUEL_MODE.to_owned(),
+            duration_ms: DUEL_SECONDS_MS,
+            max_distance_m: DUEL_DISTANCE_M,
+            min_level,
+            allow_in_sanctuary: false,
+            disallowed_game_modes: vec![DUEL_MODE.to_owned()],
+        }
+    }
+
+    /// A world with the rules `rows` and the players `places` (number, x).
+    fn players(rows: Vec<InviteActivity>, places: &[(u64, f32)]) -> SimWorld {
+        let cap = u32::try_from(places.len()).expect("a few players");
+        let mut world = world_with_spawns_in(settings(MANY, cap), Vec::new());
+        world.content = Arc::new(PlayerContent {
+            invites: InviteRules::of(rows),
+            ..PlayerContent::default()
+        });
+        for (number, at) in places {
+            world
+                .admit(&admit_at(*number, *at, true), NOW, SERVER_TIME)
+                .expect("admit");
+        }
+        world
+    }
 
     /// A world with the trade rules, the inviter at x 0 and the invited player at `x`.
     fn two_players(x: f32) -> (SimWorld, Entity, Entity) {
-        let mut world = world_with_spawns(Vec::new());
-        world.content = Arc::new(PlayerContent {
-            invites: InviteRules::of([InviteActivity {
-                name: TRADE_ACTIVITY.to_owned(),
-                duration_ms: TRADE_SECONDS_MS,
-                max_distance_m: TRADE_DISTANCE_M,
-            }]),
-            ..PlayerContent::default()
-        });
-        for (number, at) in [(INVITER, 0.0), (INVITEE, x)] {
-            world
-                .admit(&admit_at(number, at, true), NOW, SERVER_TIME)
-                .expect("admit");
-        }
+        let mut world = players(vec![trade_row()], &[(INVITER, 0.0), (INVITEE, x)]);
+        let inviter = world.player_by_number(INVITER).expect("inviter");
+        let invitee = world.player_by_number(INVITEE).expect("invitee");
+        (world, inviter, invitee)
+    }
+
+    /// A world with the duel rule of the lowest level `min_level` and two players near.
+    fn two_duelists(min_level: u32) -> (SimWorld, Entity, Entity) {
+        let mut world = players(
+            vec![duel_row(min_level)],
+            &[(INVITER, 0.0), (INVITEE, NEAR_X)],
+        );
         let inviter = world.player_by_number(INVITER).expect("inviter");
         let invitee = world.player_by_number(INVITEE).expect("invitee");
         (world, inviter, invitee)
     }
 
     fn invite(world: &mut SimWorld, from: Entity, to: Entity, activity: u32) {
+        invite_as(world, from, to, activity, FORWARD);
+    }
+
+    /// Player `from` invites player `to` to `activity` with the forward type `forward`.
+    fn invite_as(world: &mut SimWorld, from: Entity, to: Entity, activity: u32, forward: u8) {
         let target = world
             .world
             .get::<Player>(to)
@@ -353,7 +504,7 @@ mod tests {
         let call = InviteCall::Send {
             header: FacetHeader::of(GENERIC_INVITE_COMPONENT, INVITER),
             activity,
-            forward: FORWARD,
+            forward,
             target,
         };
         world.invite_call(from, &call);
@@ -470,5 +621,79 @@ mod tests {
         );
         reply(&mut world, invitee, true);
         assert_eq!(failures(&mut world, INVITEE), vec![end::ELIGIBILITY_FAILED]);
+    }
+
+    /// The `Duel` row's `MinLevel` (10 in the client's data): a player below it can neither
+    /// invite nor be invited.
+    #[test]
+    fn a_duel_invite_below_the_lowest_level_is_refused() {
+        let (mut world, inviter, invitee) = two_duelists(NEW_PLAYER_LEVEL + 1);
+        invite(&mut world, inviter, invitee, DUEL);
+        assert_eq!(failures(&mut world, INVITER), vec![end::ELIGIBILITY_FAILED]);
+        assert!(invite_states(&world, invitee).is_empty());
+        let (mut world, inviter, invitee) = two_duelists(NEW_PLAYER_LEVEL);
+        invite(&mut world, inviter, invitee, DUEL);
+        reply(&mut world, invitee, true);
+        assert!(world.duels.dueling(INVITER) && world.duels.dueling(INVITEE));
+    }
+
+    /// The `Duel` row's `AllowInSanctuary` false (client tip: no duel in a settlement); the
+    /// `Trade` row allows a sanctuary.
+    #[test]
+    fn a_duel_invite_in_a_sanctuary_is_refused_and_a_trade_is_not() {
+        let mut world = players(
+            vec![trade_row(), duel_row(NEW_PLAYER_LEVEL)],
+            &[(INVITER, 0.0), (INVITEE, NEAR_X)],
+        );
+        Arc::make_mut(&mut world.content).settlements = Settlements::of(vec![Settlement {
+            id: SETTLEMENT,
+            x: 0.0,
+            y: 0.0,
+        }]);
+        world.tick_pvp_flags(NOW);
+        let inviter = world.player_by_number(INVITER).expect("inviter");
+        let invitee = world.player_by_number(INVITEE).expect("invitee");
+        invite(&mut world, inviter, invitee, DUEL);
+        assert_eq!(failures(&mut world, INVITER), vec![end::ELIGIBILITY_FAILED]);
+        invite(&mut world, inviter, invitee, TRADE);
+        assert!(failures(&mut world, INVITER).is_empty());
+        assert!(!invite_states(&world, invitee).is_empty());
+    }
+
+    /// A group duel: each side is its player and its group mates near it; a solo invite
+    /// between the same players is a duel of the two.
+    #[test]
+    fn a_group_duel_invite_puts_each_group_on_a_side() {
+        for (forward, joined) in [(GROUP_FORWARD, true), (FORWARD, false)] {
+            let mut world = players(
+                vec![duel_row(NEW_PLAYER_LEVEL)],
+                &[
+                    (INVITER, 0.0),
+                    (INVITEE, NEAR_X),
+                    (INVITER_MATE, -NEAR_X),
+                    (INVITEE_MATE, NEAR_X * 2.0),
+                    (FAR_MATE, FAR_X),
+                ],
+            );
+            for (number, group) in [
+                (INVITER, INVITER_GROUP),
+                (INVITER_MATE, INVITER_GROUP),
+                (FAR_MATE, INVITER_GROUP),
+                (INVITEE, INVITEE_GROUP),
+                (INVITEE_MATE, INVITEE_GROUP),
+            ] {
+                let entity = world.player_by_number(number).expect("player");
+                let character = world.world.get::<Player>(entity).expect("player").character;
+                join_group(&mut world, character, group);
+            }
+            let inviter = world.player_by_number(INVITER).expect("inviter");
+            let invitee = world.player_by_number(INVITEE).expect("invitee");
+            invite_as(&mut world, inviter, invitee, DUEL, forward);
+            reply(&mut world, invitee, true);
+            assert!(world.duels.dueling(INVITER) && world.duels.dueling(INVITEE));
+            assert_eq!(world.duels.dueling(INVITER_MATE), joined);
+            assert_eq!(world.duels.dueling(INVITEE_MATE), joined);
+            assert!(!world.duels.dueling(FAR_MATE), "too far from its leader");
+        }
     }
 }
