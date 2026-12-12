@@ -189,46 +189,59 @@ impl StaticViews {
 /// is empty (`PlayerTradeComponent - CanTakeItems - Invalid parameters`, live run of
 /// 2026-09-14), so the bag cannot be looted until this state is out.
 pub(super) fn bag_loot(character: Uuid, items: &[KitItem]) -> Vec<BundleMember> {
+    let records = items
+        .iter()
+        .enumerate()
+        .map(|(slot, item)| container_item(character, slot as u16, item))
+        .collect();
     vec![
-        BundleMember {
-            component: BAG_CONTAINER_COMPONENT,
-            state: MemberState::Container(ContainerState {
-                items: Some(ReplicatedList::Full(FullList {
-                    version: Some(BAG_FILLED_VERSION),
-                    elements: items
-                        .iter()
-                        .enumerate()
-                        .map(|(slot, item)| container_item(character, slot as u16, item))
-                        .collect(),
-                })),
-                bonus_max_encumbrance: Some(0),
-                was_emptied: Some(false),
-                ..ContainerState::default()
-            }),
-        },
-        BundleMember {
-            component: BAG_LOOT_COMPONENT,
-            state: MemberState::Recorded {
-                class: LOOT_DROP_TYPE_INDEX,
-                body: LOOT_DROP_ON.to_vec(),
-            },
-        },
+        filled_bag(records, BAG_FILLED_VERSION),
+        bag_glow(LOOT_DROP_ON),
     ]
 }
 
-/// The bag group of a take (retail): the emptied container, the interact flag off, the glow
-/// off, and the two delayed events' bodies.
-pub(super) fn bag_emptied(item_count: usize) -> Vec<BundleMember> {
+/// The container member of a lootable bag entity that lists `records` at list version
+/// `version` (retail: the beach bag's fill and a free-for-all death's drop of cursed items).
+pub(super) fn filled_bag(records: Vec<ItemRecord>, version: u64) -> BundleMember {
+    BundleMember {
+        component: BAG_CONTAINER_COMPONENT,
+        state: MemberState::Container(ContainerState {
+            items: Some(ReplicatedList::Full(FullList {
+                version: Some(version),
+                elements: records,
+            })),
+            bonus_max_encumbrance: Some(0),
+            was_emptied: Some(false),
+            ..ContainerState::default()
+        }),
+    }
+}
+
+/// The loot glow member of a lootable bag entity with body `body`.
+pub(super) fn bag_glow(body: &[u8]) -> BundleMember {
+    BundleMember {
+        component: BAG_LOOT_COMPONENT,
+        state: MemberState::Recorded {
+            class: LOOT_DROP_TYPE_INDEX,
+            body: body.to_vec(),
+        },
+    }
+}
+
+/// The members of a take of a lootable bag entity whose container held `item_count` records:
+/// the container emptied at list version `version`, the interact flag off and the glow off
+/// (retail: the beach bag's take and a free-for-all drop's take).
+pub(super) fn bag_taken(item_count: usize, version: u64) -> [BundleMember; 3] {
     let emptied = ItemRecord {
         sync_reason: SYNC_MOVED,
         ..ItemRecord::EMPTY_SLOT
     };
-    vec![
+    [
         BundleMember {
             component: BAG_CONTAINER_COMPONENT,
             state: MemberState::Container(ContainerState {
                 items: Some(ReplicatedList::Full(FullList {
-                    version: Some(BAG_EMPTIED_VERSION),
+                    version: Some(version),
                     elements: vec![emptied; item_count],
                 })),
                 was_emptied: Some(true),
@@ -239,28 +252,28 @@ pub(super) fn bag_emptied(item_count: usize) -> Vec<BundleMember> {
             component: BAG_INTERACT_COMPONENT,
             state: MemberState::Interact(INTERACT_TAKEN),
         },
-        BundleMember {
-            component: BAG_LOOT_COMPONENT,
-            state: MemberState::Recorded {
-                class: LOOT_DROP_TYPE_INDEX,
-                body: LOOT_DROP_OFF.to_vec(),
-            },
-        },
+        bag_glow(LOOT_DROP_OFF),
     ]
-    .into_iter()
-    .chain(
-        BAG_EVENT_COMPONENTS
-            .into_iter()
-            .zip(BAG_EVENT_BODIES)
-            .map(|(component, body)| BundleMember {
-                component,
-                state: MemberState::Recorded {
-                    class: DELAYED_EVENT_TYPE_INDEX,
-                    body: body.to_vec(),
-                },
-            }),
-    )
-    .collect()
+}
+
+/// The bag group of a take (retail): the emptied container, the interact flag off, the glow
+/// off, and the two delayed events' bodies.
+pub(super) fn bag_emptied(item_count: usize) -> Vec<BundleMember> {
+    bag_taken(item_count, BAG_EMPTIED_VERSION)
+        .into_iter()
+        .chain(
+            BAG_EVENT_COMPONENTS
+                .into_iter()
+                .zip(BAG_EVENT_BODIES)
+                .map(|(component, body)| BundleMember {
+                    component,
+                    state: MemberState::Recorded {
+                        class: DELAYED_EVENT_TYPE_INDEX,
+                        body: body.to_vec(),
+                    },
+                }),
+        )
+        .collect()
 }
 
 /// The facet entity of the static entity whose `GdeRef` starts with `prefix`: the prefix in

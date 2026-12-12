@@ -53,6 +53,10 @@ pub const SYNC_CRAFTED: u8 = 3;
 /// added to (retail `FFA_ExitFFAAndCleanse` 246.447 s and `FFA_KillPlayerAndLoot` 237.905 s: 5
 /// of 5 stacks); the slot of a stack it took shows [`SYNC_CRAFT_USED`].
 pub const SYNC_CONVERTED: u8 = 40;
+/// Sync reason of an item in the bag of cursed items a free-for-all death dropped (retail
+/// `FFA_KillPlayerAndLoot` 183.924 s: 3 of 3 stacks; `FFA_KillNamedThenDie` 326.666 s and
+/// 629.012 s, `FFA_BallLightningDeath` 108.698 s: 1 of 1 each).
+pub const SYNC_FFA_DROPPED: u8 = 41;
 /// Sync reason of the bag stack a salvage took from, or of its emptied slot (retail
 /// `MSQ6-lv28` 888.480 s, `Playthrough_Part_03` 218.774 s, `20261008-145727-200` 699.612 s: 20 of
 /// 20 salvages).

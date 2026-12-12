@@ -4759,8 +4759,8 @@ impl SimWorld {
             );
         }
         self.meta_event(entity, super::meta_achievements::MetaEvent::Died);
-        self.ffa_died(entity);
         let now_ms = self.last_now_ms;
+        self.ffa_died(entity, now_ms);
         self.quest_event(target, crate::objectives::Event::Died, now_ms);
         // A death wears the worn items (durability loss, [`super::repair`]); a player killer
         // makes it a PvP death.

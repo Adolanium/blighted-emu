@@ -2796,7 +2796,11 @@
               "proof": "tests"
             },
             {
-              "check": "Free-for-all zone death: the share of cursed items that drops for the killer and the killer's loot roll from the kill.",
+              "check": "Free-for-all zone death drop (tests only, 2026-12-12): a flagged player's death drops half of each cursed stack, rounded up (Inferred, n=3: retail 13 cursed doubloons gave a drop of 7, 1 gave 1), in a bag at its body of the retail form (asset `23124d17`, the dead player's ownership, the container with sync 41; `FFA_KillPlayerAndLoot`, `FFA_KillNamedThenDie`, `FFA_BallLightningDeath`); any player takes it with Take All (2939) and gets the retail take group; the rest converts as before. An untaken drop fades after 300 s (the loot bag rule; Unknown on retail). Before, a death dropped nothing. Open: a live death with cursed items.",
+              "proof": "tests"
+            },
+            {
+              "check": "Free-for-all zone death: the killer's own loot roll from the kill, the 6526 the killer gets at the kill, and the drop rate of cursed resources (no sample).",
               "proof": "none"
             },
             {

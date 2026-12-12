@@ -34,7 +34,7 @@ use super::anti_cheat::Suspect;
 use super::attack::Vitals;
 use super::gathering::{GATHER_ACCEPTED, GATHER_BUSY};
 use super::gear::{Gear, ItemReason, ItemRefusal, MovedStack};
-use super::loot_bag::{bag_namespace, storage_emptied, storage_member};
+use super::loot_bag::{bag_contents, bag_namespace, storage_emptied, storage_member};
 use super::passives::EventCause;
 use super::stamina::Stamina;
 use super::statics::interactor_target;
@@ -175,7 +175,10 @@ fn apply(
 }
 
 /// `items` with the own `values` of each as stacks that move (a missing entry is `None`).
-fn moved_stacks(items: &[(String, u32)], values: &[Option<ItemState>]) -> Vec<MovedStack> {
+pub(super) fn moved_stacks(
+    items: &[(String, u32)],
+    values: &[Option<ItemState>],
+) -> Vec<MovedStack> {
     items
         .iter()
         .zip(values.iter().cloned().chain(std::iter::repeat(None)))
@@ -708,10 +711,7 @@ impl SimWorld {
             return;
         };
         let namespace = bag_namespace(self.me.generation);
-        let (items, values) = dropped
-            .into_iter()
-            .map(|stack| ((stack.item_id, stack.quantity), stack.values))
-            .unzip();
+        let (items, values) = bag_contents(dropped);
         let bag = self
             .bags
             .drop_bag(namespace, at, number, items, values, now_ms);
