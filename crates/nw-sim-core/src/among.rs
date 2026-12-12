@@ -4,20 +4,31 @@
 //! [`nw_content::creature_animations::CreatureAnimation::collider_radius_m`]), and the player's
 //! capsule does not walk or attack through one. A step meets a body where the player's capsule
 //! along the whole step first touches the body's capsule; a step that starts in a body leaves
-//! it freely and goes no deeper in.
+//! it freely and goes no deeper in. A body above or under the player's capsule is not met.
 
 use crate::character::PLAYER_RADIUS_M;
 use crate::movement::{Ground, Position};
 
-/// One character's body on the ground plane: the centre of its capsule and its radius.
+/// One character's body: its upright capsule, from its feet.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CharacterBody {
     /// East, m.
     pub x: f32,
     /// North, m.
     pub y: f32,
+    /// The height of its feet, m.
+    pub feet_m: f32,
     /// The capsule's radius, m.
     pub radius_m: f32,
+    /// The capsule's height from its feet, m.
+    pub height_m: f32,
+}
+
+impl CharacterBody {
+    /// Whether its capsule reaches into the heights from `low_m` to `high_m`.
+    fn spans(&self, low_m: f32, high_m: f32) -> bool {
+        self.feet_m <= high_m && self.feet_m + self.height_m >= low_m
+    }
 }
 
 /// A ground with `characters` standing on it.
@@ -27,6 +38,9 @@ pub struct AmongCharacters<'a, G: ?Sized> {
     pub ground: &'a G,
     /// The characters on it.
     pub characters: &'a [CharacterBody],
+    /// The height of the player's capsule from its feet, m
+    /// ([`crate::character::CapsuleShape::height_m`]).
+    pub player_height_m: f32,
 }
 
 impl<G: Ground + ?Sized> AmongCharacters<'_, G> {
@@ -42,6 +56,13 @@ impl<G: Ground + ?Sized> AmongCharacters<'_, G> {
     /// (retail, 22 own ledgers of the main story, 2026-12-10): the own place of a player stood a
     /// median 0.47 m off the capsule of the nearest standing mob, with most of the near ones
     /// from 0.40 to 0.45 m: the player's capsule stops at the mob's.
+    ///
+    /// A body counts only where its capsule reaches into the heights of the player's capsule
+    /// on the step. Before, every body counted at any height. Observed (live 2026-12-11
+    /// 21:09:57.6 to 21:10:00.2, patched client trace and sim log, a house roof at 10072.3,
+    /// 9144.5, z 560.1): seven mobs inside the house, 4.9 m under the roof, held the server's
+    /// body on the roof with both keys held while the client walked on; the client was pulled
+    /// back 0.4 to 0.95 m along the roof four times a second.
     fn character_wall(&self, from: Position, to: Position) -> Option<[f32; 2]> {
         let line = [to.x - from.x, to.y - from.y];
         let line_m = line[0].hypot(line[1]);
@@ -50,8 +71,10 @@ impl<G: Ground + ?Sized> AmongCharacters<'_, G> {
         }
         let way = [line[0] / line_m, line[1] / line_m];
         let step_m = (line_m - PLAYER_RADIUS_M).max(0.0);
+        let (low_m, high_m) = (from.z.min(to.z), from.z.max(to.z) + self.player_height_m);
         self.characters
             .iter()
+            .filter(|body| body.spans(low_m, high_m))
             .filter_map(|body| {
                 let touch_m = body.radius_m + PLAYER_RADIUS_M;
                 let off = [from.x - body.x, from.y - body.y];
@@ -90,6 +113,14 @@ impl<G: Ground + ?Sized> Ground for AmongCharacters<'_, G> {
         self.ground.floor_at(x, y, z)
     }
 
+    fn round_floor_at(&self, x: f32, y: f32, z: f32, radius_m: f32, rise_m: f32) -> Option<f32> {
+        self.ground.round_floor_at(x, y, z, radius_m, rise_m)
+    }
+
+    fn round_height_at(&self, x: f32, y: f32, radius_m: f32) -> Option<f32> {
+        self.ground.round_height_at(x, y, radius_m)
+    }
+
     fn blocked(&self, from: Position, to: Position) -> bool {
         self.ground.blocked(from, to)
     }
@@ -120,6 +151,7 @@ impl<G: Ground + ?Sized> Ground for AmongCharacters<'_, G> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::character::CapsuleShape;
 
     struct Flat;
 
@@ -142,17 +174,25 @@ mod tests {
     const BODY: CharacterBody = CharacterBody {
         x: 2.0,
         y: 0.0,
+        feet_m: 0.0,
         radius_m: 0.5,
+        height_m: 1.8,
     };
+
+    /// The ground with `BODY` on it, for a standing player.
+    fn among_body(characters: &[CharacterBody]) -> AmongCharacters<'_, Flat> {
+        AmongCharacters {
+            ground: &Flat,
+            characters,
+            player_height_m: CapsuleShape::Default.height_m(),
+        }
+    }
 
     /// A wall test of a step from `from` to `to`, with the capsule's radius ahead of it as
     /// `crate::character::wall_between` asks.
     fn step_wall(from: Position, to: Position) -> Option<[f32; 2]> {
         let characters = [BODY];
-        let ground = AmongCharacters {
-            ground: &Flat,
-            characters: &characters,
-        };
+        let ground = among_body(&characters);
         let (dx, dy) = (to.x - from.x, to.y - from.y);
         let length = dx.hypot(dy);
         let reach = (length + PLAYER_RADIUS_M) / length;
@@ -182,11 +222,38 @@ mod tests {
         assert_eq!(step_wall(AT, to(1.0, 0.0)), None, "short of it");
         assert_eq!(step_wall(AT, to(0.0, 1.0)), None, "beside it");
         let characters = [BODY];
-        let ground = AmongCharacters {
-            ground: &Flat,
-            characters: &characters,
+        assert_eq!(
+            among_body(&characters).height_at(5.0, 5.0),
+            Some(0.0),
+            "the level's ground"
+        );
+    }
+
+    /// The house roof of the live run of 2026-12-11: mobs inside the house, 4.9 m under the
+    /// roof, held the player on it.
+    #[test]
+    fn a_character_above_or_under_the_player_s_capsule_is_not_met() {
+        const UNDER_ROOF_M: f32 = 4.9;
+        let step = |feet_m: f32| {
+            let characters = [CharacterBody { feet_m, ..BODY }];
+            let ground = among_body(&characters);
+            ground.wall(
+                Position {
+                    z: UNDER_ROOF_M,
+                    ..AT
+                },
+                Position {
+                    x: 4.0,
+                    y: 0.0,
+                    z: UNDER_ROOF_M,
+                },
+            )
         };
-        assert_eq!(ground.height_at(5.0, 5.0), Some(0.0), "the level's ground");
+        assert_eq!(step(0.0), None, "under the roof");
+        let over_head_m = UNDER_ROOF_M + CapsuleShape::Default.height_m() + 0.1;
+        assert_eq!(step(over_head_m), None, "over the head");
+        assert_normal(step(UNDER_ROOF_M - 1.0), [-1.0, 0.0]);
+        assert_normal(step(UNDER_ROOF_M + 1.0), [-1.0, 0.0]);
     }
 
     /// Before, only the step's end counted, inside the body's own radius: these steps went

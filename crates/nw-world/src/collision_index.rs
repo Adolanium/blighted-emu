@@ -99,6 +99,11 @@ impl Bounds {
         })
     }
 
+    /// Whether the two boxes share a point.
+    fn meets(&self, other: &Self) -> bool {
+        (0..AXES).all(|axis| self.min[axis] <= other.max[axis] && self.max[axis] >= other.min[axis])
+    }
+
     fn grow(&mut self, point: Vec3) {
         for ((min, max), value) in self.min.iter_mut().zip(&mut self.max).zip(point) {
             *min = min.min(value);
@@ -638,6 +643,164 @@ impl CollisionIndex {
         best
     }
 
+    /// The feet of a body whose round bottom, a sphere of radius `radius`, rests on the
+    /// structures over (`x`, `y`): let down from above, the sphere's lowest point where it first
+    /// touches a surface, at most [`FLOOR_SEARCH_ABOVE_M`] over the feet `z`; or `None` where no
+    /// surface is under it. It touches a face that faces up at most [`MAX_WALKABLE_SLOPE_DEG`]
+    /// from level, or an edge or a corner of one, where the contact pushes it up as steeply at
+    /// most; a rest on an edge or a corner counts only with its feet at most `tops.rim_feet` and
+    /// that rim at most `tops.rim`. A round primitive (sphere, capsule, cylinder) gives the floor
+    /// right under the centre ([`Self::floor_body_at`]'s).
+    ///
+    /// Observed (recheck 2026-12-11, 60 retail open world ledgers, 71,811 own places, tool
+    /// `floorat` of the walk map tools): retail's own place stands over our floor right under
+    /// the feet by as much as a sphere of the player capsule's radius rises there: binned by that
+    /// rise, the median of the place over the line floor goes from +0.03 m (no rise) to +0.13 m
+    /// (rise 0.10 to 0.15 m) and +0.42 m (rise 0.25 to 1 m) on structures, while the place over
+    /// the rest of the round bottom stays at +0.01 to +0.03 m in every bin (on the terrain, the
+    /// mounted places and the client's own stairs on a horse alike: patched client trace
+    /// 2026-12-11 21:33:17 to 21:33:19, 0.10 to 0.11 m over the line floor, 0.00 to 0.01 m over
+    /// the round bottom's rest). The character controller's capsule rests its round bottom on
+    /// the floor: on a slope and on a stair's nose it stands higher than the floor under its
+    /// centre.
+    ///
+    /// Observed (live 2026-12-11 21:09:55.9 to 21:09:56.1, patched client trace, a house roof
+    /// at 10074.8, 9144.6): beside a ledge 0.7 m over the roof, 0.2 to 0.4 m from the centre,
+    /// the client stood 0.07 to 0.21 m over the floor under its centre; a rest on the ledge's
+    /// edge would put its feet 0.43 to 0.58 m higher. The capsule's side meets such a rim; its
+    /// bottom does not rest on it. Observed (live 2026-12-03 17:33:04, a loot crate
+    /// 0.50 m high): strafing along it the client stayed on the ground; a rest on its top edge,
+    /// over the centre of the capsule's bottom sphere at the feet, would put the feet 0.26 m up.
+    /// Such a rim meets the sphere's upper half, which a floor does not. Observed (the 71,811
+    /// retail places above): with these two rules no place matches the rest worse than with the
+    /// first alone, and 6 more match it within 0.08 m; a cap on the rests on faces too lost 137
+    /// matching places. The caller gives the tops ([`RestTops`]).
+    pub fn round_floor_at(
+        &self,
+        x: f32,
+        y: f32,
+        z: f32,
+        radius: f32,
+        tops: RestTops,
+    ) -> Option<f32> {
+        if self.grid.columns == 0 || self.grid.rows == 0 {
+            return None;
+        }
+        let search_top = z + FLOOR_SEARCH_ABOVE_M;
+        let top = search_top;
+        let min_up = MAX_WALKABLE_SLOPE_DEG.to_radians().cos();
+        let (first_column, last_column) = self.grid.cell_range(
+            x - radius,
+            x + radius,
+            self.grid.origin[0],
+            self.grid.columns,
+        );
+        let (first_row, last_row) =
+            self.grid
+                .cell_range(y - radius, y + radius, self.grid.origin[1], self.grid.rows);
+        let mut candidates: Vec<u32> = (first_row..=last_row)
+            .flat_map(|row| {
+                (first_column..=last_column)
+                    .flat_map(move |column| self.grid.bodies_in(column, row).iter().copied())
+            })
+            .collect();
+        candidates.sort_unstable();
+        candidates.dedup();
+        let mut best: Option<f32> = None;
+        for index in candidates {
+            let placed = &self.bodies[index as usize];
+            let bounds = &placed.bounds;
+            if x + radius < bounds.min[0]
+                || x - radius > bounds.max[0]
+                || y + radius < bounds.min[1]
+                || y - radius > bounds.max[1]
+                || bounds.min[UP] > top
+                || best.is_some_and(|floor| bounds.max[UP] <= floor)
+            {
+                continue;
+            }
+            if let Some(feet) = self.round_rest_on_body(placed, [x, y], radius, (top, tops), min_up)
+                && best.is_none_or(|floor| feet > floor)
+            {
+                best = Some(feet);
+            }
+        }
+        best
+    }
+
+    /// The highest rest of a round bottom of radius `radius` over `centre` on the body `placed`
+    /// ([`Self::round_floor_at`]), its feet at most `top`, on a rim under `tops`.
+    fn round_rest_on_body(
+        &self,
+        placed: &PlacedBody,
+        centre: [f32; GROUND_AXES],
+        radius: f32,
+        (top, tops): (f32, RestTops),
+        min_up: f32,
+    ) -> Option<f32> {
+        let inverse = invert(&placed.body.place)?;
+        let geometry = self.shapes.geometries.get(placed.body.geometry as usize)?;
+        let mut best: Option<f32> = None;
+        let mut touch = |corners: [Vec3; 3]| {
+            let normal = world_normal(
+                &inverse,
+                cross(sub(corners[1], corners[0]), sub(corners[2], corners[0])),
+            );
+            if normal[UP] < min_up {
+                return;
+            }
+            let world = corners.map(|corner| transform_point(&placed.body.place, corner));
+            if let Some(feet) = triangle_rest(world, normal, centre, radius, min_up, (top, tops))
+                && best.is_none_or(|floor| feet > floor)
+            {
+                best = Some(feet);
+            }
+        };
+        match geometry {
+            Geometry::Mesh { points, triangles } => {
+                let Some(Some(tree)) = self.shapes.trees.get(placed.body.geometry as usize) else {
+                    return None;
+                };
+                let column = Bounds {
+                    min: [
+                        centre[0] - radius,
+                        centre[1] - radius,
+                        placed.bounds.min[UP],
+                    ],
+                    max: [centre[0] + radius, centre[1] + radius, top + radius],
+                };
+                let local = column.placed(&inverse);
+                for triangle in tree_triangles_in(tree, &local) {
+                    touch(triangles[triangle as usize].map(|corner| points[corner as usize]));
+                }
+            }
+            Geometry::Box { .. } | Geometry::Convex { .. } => {
+                let (points, triangles) = local_triangles(geometry);
+                for triangle in triangles {
+                    touch(triangle.map(|corner| points[corner as usize]));
+                }
+            }
+            Geometry::Sphere { .. } | Geometry::Capsule { .. } | Geometry::Cylinder { .. } => {
+                let origin = [centre[0], centre[1], top];
+                let reach = top - placed.bounds.min[UP];
+                let hits = self.hits_in_body(
+                    placed,
+                    origin,
+                    [0.0, 0.0, -1.0],
+                    reach,
+                    Faces::Entering,
+                    Some(min_up),
+                );
+                best = hits
+                    .into_iter()
+                    .filter(|(_, normal)| normal[UP] >= min_up)
+                    .map(|(t, _)| top - t)
+                    .reduce(f32::max);
+            }
+        }
+        best
+    }
+
     /// The first solid surface on the line from `from` to `to`, either side of it.
     pub fn raycast(&self, from: Vec3, to: Vec3) -> Option<RayHit> {
         self.first_hit(from, to, Faces::Both)
@@ -901,6 +1064,134 @@ fn mesh_hits(
             }
         }
     }
+}
+
+/// The triangles of a mesh's tree whose bounds meet `bounds` (the mesh's own space).
+fn tree_triangles_in(tree: &MeshTree, bounds: &Bounds) -> Vec<u32> {
+    let mut found = Vec::new();
+    let mut stack = vec![0_usize];
+    while let Some(index) = stack.pop() {
+        let Some(node) = tree.nodes.get(index) else {
+            continue;
+        };
+        if !node.bounds.meets(bounds) {
+            continue;
+        }
+        if node.count == 0 {
+            stack.push(node.first as usize);
+            stack.push(node.first as usize + 1);
+            continue;
+        }
+        let first = node.first as usize;
+        found.extend_from_slice(&tree.order[first..first + node.count as usize]);
+    }
+    found
+}
+
+/// The highest a round bottom's rest may be ([`CollisionIndex::round_floor_at`]), m.
+#[derive(Debug, Clone, Copy)]
+pub struct RestTops {
+    /// The feet of a rest on an edge or a corner.
+    pub rim_feet: f32,
+    /// The rim (an edge or a corner) a rest on it sits on.
+    pub rim: f32,
+}
+
+/// The feet of a round bottom of radius `radius` over `centre`, let down onto the world
+/// triangle `corners` whose outward unit normal is `normal` (facing up): the highest of its
+/// rests on the face, on each edge and on each corner where the contact pushes it up at least
+/// `min_up` (the up part of the contact's normal), its feet at most `top` and on a rim under
+/// `tops`; `None` where it touches none.
+fn triangle_rest(
+    corners: [Vec3; 3],
+    normal: Vec3,
+    centre: [f32; GROUND_AXES],
+    radius: f32,
+    min_up: f32,
+    (top, tops): (f32, RestTops),
+) -> Option<f32> {
+    let [x, y] = centre;
+    let mut best: Option<f32> = None;
+    // A rest counts with its feet at most `top` and, on a rim, under `tops`.
+    let mut keep = |centre_z: f32, rim: Option<f32>| {
+        let feet = centre_z - radius;
+        if feet <= top
+            && rim.is_none_or(|rim| feet <= tops.rim_feet && rim <= tops.rim)
+            && best.is_none_or(|known| feet > known)
+        {
+            best = Some(feet);
+        }
+    };
+    // The face: the centre a radius off its plane, the contact inside the triangle.
+    let a = corners[0];
+    let face_z = a[UP] + (radius - normal[0] * (x - a[0]) - normal[1] * (y - a[1])) / normal[UP];
+    let contact = [
+        x - radius * normal[0],
+        y - radius * normal[1],
+        face_z - radius * normal[UP],
+    ];
+    let inside = (0..3).all(|edge| {
+        let (from, to) = (corners[edge], corners[(edge + 1) % 3]);
+        dot(cross(sub(to, from), sub(contact, from)), normal) >= -FACE_TOLERANCE_M
+    });
+    if inside {
+        keep(face_z, None);
+    }
+    for edge in 0..3 {
+        if let Some(centre_z) = edge_rest(corners[edge], corners[(edge + 1) % 3], centre, radius) {
+            let along = edge_contact(corners[edge], corners[(edge + 1) % 3], [x, y, centre_z]);
+            if (centre_z - along[UP]) / radius >= min_up {
+                keep(centre_z, Some(along[UP]));
+            }
+        }
+    }
+    for corner in corners {
+        let apart = (x - corner[0]).powi(2) + (y - corner[1]).powi(2);
+        if apart <= radius * radius {
+            let rise = (radius * radius - apart).sqrt();
+            if rise / radius >= min_up {
+                keep(corner[UP] + rise, Some(corner[UP]));
+            }
+        }
+    }
+    best
+}
+
+/// The highest centre height over `centre` at which a sphere of radius `radius` touches the
+/// segment from `from` to `to` at a point between its ends, or `None` (an upright segment, or
+/// one out of reach).
+fn edge_rest(from: Vec3, to: Vec3, centre: [f32; GROUND_AXES], radius: f32) -> Option<f32> {
+    let span = sub(to, from);
+    let span_m = length(span);
+    if span_m <= f32::EPSILON {
+        return None;
+    }
+    let way = scale(span, span_m.recip());
+    let level = 1.0 - way[UP] * way[UP];
+    if level <= f32::EPSILON {
+        return None;
+    }
+    // The centre's offset from `from` is (dx, dy, t) with t the height over `from`; its
+    // distance to the line is the radius: level t² - 2 b w t + (a - b² - r²) = 0.
+    let (dx, dy) = (centre[0] - from[0], centre[1] - from[1]);
+    let flat = dx * dx + dy * dy;
+    let ground_along = dx * way[0] + dy * way[1];
+    let half_b = ground_along * way[UP];
+    let c = flat - ground_along * ground_along - radius * radius;
+    let reach = half_b * half_b - level * c;
+    if reach < 0.0 {
+        return None;
+    }
+    let t = (half_b + reach.sqrt()) / level;
+    let along = ground_along + t * way[UP];
+    (0.0..=span_m).contains(&along).then_some(from[UP] + t)
+}
+
+/// The point of the segment from `from` to `to` nearest `point`.
+fn edge_contact(from: Vec3, to: Vec3, point: Vec3) -> Vec3 {
+    let span = sub(to, from);
+    let share = (dot(sub(point, from), span) / dot(span, span)).clamp(0.0, 1.0);
+    add(from, scale(span, share))
 }
 
 /// Where the line meets the triangle `corners` (Möller-Trumbore), with the triangle's normal
@@ -1716,6 +2007,151 @@ mod tests {
             bodies,
             ..LevelCollision::default()
         })
+    }
+
+    /// The player capsule's radius ([`CollisionIndex::round_floor_at`]'s callers).
+    const ROUND_RADIUS_M: f32 = 0.41;
+    /// Tops high enough to count every rest.
+    const ANY_TOPS: RestTops = RestTops {
+        rim_feet: 10.0,
+        rim: 10.0,
+    };
+
+    /// The deck at height 0 with a step on it: a box 2 m long, 0.2 m high, from x 0 to 2.
+    fn deck_and_step() -> CollisionIndex {
+        index(
+            vec![
+                deck(),
+                Geometry::Box {
+                    half_extents: [1.0, 1.0, 0.1],
+                },
+            ],
+            vec![
+                Body {
+                    geometry: 0,
+                    place: moved(0.0, 0.0, 0.0),
+                },
+                Body {
+                    geometry: 1,
+                    place: moved(1.0, 0.0, 0.1),
+                },
+            ],
+        )
+    }
+
+    #[test]
+    fn a_round_bottom_rests_on_a_level_floor_at_its_top() {
+        let rest = deck_and_step().round_floor_at(-2.0, 0.0, 0.5, ROUND_RADIUS_M, ANY_TOPS);
+        assert!(rest.is_some_and(|rest| rest.abs() < TOLERANCE), "{rest:?}");
+    }
+
+    #[test]
+    fn a_round_bottom_stands_higher_on_a_ramp_by_its_slope() {
+        const SLOPE_DEG: f32 = 30.0;
+        let rise = SLOPE_DEG.to_radians().tan() * 5.0;
+        let ramp = Geometry::Mesh {
+            points: vec![
+                [-5.0, -5.0, -rise],
+                [5.0, -5.0, rise],
+                [5.0, 5.0, rise],
+                [-5.0, 5.0, -rise],
+            ],
+            triangles: vec![[0, 1, 2], [0, 2, 3]],
+        };
+        let index = index(
+            vec![ramp],
+            vec![Body {
+                geometry: 0,
+                place: moved(0.0, 0.0, 0.0),
+            }],
+        );
+        let expected = ROUND_RADIUS_M * (1.0 / SLOPE_DEG.to_radians().cos() - 1.0);
+        let rest = index.round_floor_at(0.0, 0.0, 0.5, ROUND_RADIUS_M, ANY_TOPS);
+        assert!(
+            rest.is_some_and(|rest| (rest - expected).abs() < TOLERANCE),
+            "{rest:?} against {expected}"
+        );
+        assert!(
+            index
+                .floor_at(0.0, 0.0, 0.5)
+                .is_some_and(|floor| floor.abs() < TOLERANCE),
+            "the floor under the centre"
+        );
+    }
+
+    #[test]
+    fn a_round_bottom_rests_on_a_stair_nose_beside_its_centre() {
+        // The centre 0.2 m off the step's edge: the sphere touches the edge, 0.2 m high.
+        const OFF_EDGE_M: f32 = 0.2;
+        const EDGE_M: f32 = 0.2;
+        let expected = EDGE_M + (ROUND_RADIUS_M * ROUND_RADIUS_M - OFF_EDGE_M * OFF_EDGE_M).sqrt()
+            - ROUND_RADIUS_M;
+        let index = deck_and_step();
+        let rest = index.round_floor_at(-OFF_EDGE_M, 0.0, 0.0, ROUND_RADIUS_M, ANY_TOPS);
+        assert!(
+            rest.is_some_and(|rest| (rest - expected).abs() < TOLERANCE),
+            "{rest:?} against {expected}"
+        );
+        // A rim feet top under the rest: the deck under it.
+        let low = index.round_floor_at(
+            -OFF_EDGE_M,
+            0.0,
+            0.0,
+            ROUND_RADIUS_M,
+            RestTops {
+                rim_feet: expected / 2.0,
+                ..ANY_TOPS
+            },
+        );
+        assert!(
+            low.is_some_and(|rest| rest.abs() < TOLERANCE),
+            "a rest over the feet's top: the deck under it, {low:?}"
+        );
+        // A rim top over the feet but under the edge: the edge is an obstacle's top.
+        let under_edge = (expected + EDGE_M) / 2.0;
+        let capped = index.round_floor_at(
+            -OFF_EDGE_M,
+            0.0,
+            0.0,
+            ROUND_RADIUS_M,
+            RestTops {
+                rim: under_edge,
+                ..ANY_TOPS
+            },
+        );
+        assert!(
+            capped.is_some_and(|rest| rest.abs() < TOLERANCE),
+            "an edge over the top is the obstacle's side: the deck under it, {capped:?}"
+        );
+    }
+
+    #[test]
+    fn a_round_bottom_does_not_rest_on_an_edge_it_meets_too_steeply() {
+        // 0.4 m off the edge, the contact's normal rises 13 degrees over level: too steep.
+        const OFF_EDGE_M: f32 = 0.4;
+        let rest = deck_and_step().round_floor_at(-OFF_EDGE_M, 0.0, 0.0, ROUND_RADIUS_M, ANY_TOPS);
+        assert!(rest.is_some_and(|rest| rest.abs() < TOLERANCE), "{rest:?}");
+    }
+
+    #[test]
+    fn a_round_primitive_gives_the_floor_under_the_centre() {
+        const SPHERE_RADIUS_M: f32 = 1.0;
+        const OFF_CENTRE_M: f32 = 0.5;
+        let index = index(
+            vec![Geometry::Sphere {
+                radius: SPHERE_RADIUS_M,
+            }],
+            vec![Body {
+                geometry: 0,
+                place: moved(0.0, 0.0, 0.0),
+            }],
+        );
+        let expected = (SPHERE_RADIUS_M * SPHERE_RADIUS_M - OFF_CENTRE_M * OFF_CENTRE_M).sqrt();
+        let rest = index.round_floor_at(OFF_CENTRE_M, 0.0, 0.5, ROUND_RADIUS_M, ANY_TOPS);
+        assert!(
+            rest.is_some_and(|rest| (rest - expected).abs() < TOLERANCE),
+            "{rest:?} against {expected}"
+        );
     }
 
     #[test]

@@ -20,7 +20,7 @@ use nw_content::layout::ContentLayout;
 use nw_world::WorldFile;
 use nw_world::collision::LevelCollision;
 use nw_world::collision_index::{
-    CollisionIndex, FLOOR_SEARCH_ABOVE_M, MAX_WALKABLE_SLOPE_DEG, NavMarkIndex,
+    CollisionIndex, FLOOR_SEARCH_ABOVE_M, MAX_WALKABLE_SLOPE_DEG, NavMarkIndex, RestTops,
 };
 use nw_world::roads::RoadMap;
 use nw_world::water::WaterMap;
@@ -149,6 +149,35 @@ impl<T: Ground> Ground for LevelGround<T> {
             (Some(structure), _) => Some(structure),
             (None, terrain) => terrain,
         }
+    }
+
+    /// [`Self::floor_at`] for a round bottom of radius `radius_m`: the structures' rest
+    /// ([`CollisionIndex::round_floor_at`]) when it is above the terrain's, else the terrain's,
+    /// the structures' rest on an edge or a corner with its feet at most `rise_m` over the floor
+    /// under the centre and that rim at most a radius over the feet `z` (the centre of the bottom
+    /// sphere there); never under the floor under the centre.
+    fn round_floor_at(&self, x: f32, y: f32, z: f32, radius_m: f32, rise_m: f32) -> Option<f32> {
+        let under_centre = self.floor_at(x, y, z);
+        let tops = RestTops {
+            rim_feet: under_centre.map_or(z + FLOOR_SEARCH_ABOVE_M, |floor| floor + rise_m),
+            rim: z + radius_m,
+        };
+        let terrain = self.terrain.round_floor_at(x, y, z, radius_m, rise_m);
+        let rest = match (
+            self.collision.round_floor_at(x, y, z, radius_m, tops),
+            terrain,
+        ) {
+            (Some(structure), Some(terrain)) if terrain <= z + FLOOR_SEARCH_ABOVE_M => {
+                Some(structure.max(terrain))
+            }
+            (Some(structure), _) => Some(structure),
+            (None, terrain) => terrain,
+        };
+        under_centre.into_iter().chain(rest).reduce(f32::max)
+    }
+
+    fn round_height_at(&self, x: f32, y: f32, radius_m: f32) -> Option<f32> {
+        self.terrain.round_height_at(x, y, radius_m)
     }
 
     /// A wall: a wall of the terrain's ground, or the first solid surface of the structures on
@@ -311,6 +340,96 @@ mod tests {
         assert!(mob.no_stand(feet(1.0, DECK_Z)), "on the marked deck's top");
         assert!(mob.no_stand(feet(40.0, TERRAIN_Z)), "in the gate volume");
         assert!(!mob.no_stand(feet(20.0, TERRAIN_Z)), "on the open terrain");
+    }
+
+    /// A box step 10 m square, `height_m` high, from x -5 to 5 on the flat terrain.
+    fn step_on_terrain(height_m: f32) -> LevelGround<FlatGround> {
+        let mut place = IDENTITY_AFFINE;
+        place[2][3] = TERRAIN_Z + height_m / 2.0;
+        let collision = CollisionIndex::new(LevelCollision {
+            level: "lv".to_owned(),
+            geometries: vec![Geometry::Box {
+                half_extents: [5.0, 5.0, height_m / 2.0],
+            }],
+            bodies: vec![Body { geometry: 0, place }],
+            ..LevelCollision::default()
+        });
+        LevelGround::new(FlatGround(TERRAIN_Z), Arc::new(collision))
+    }
+
+    /// The round bottom 0.2 m off the step's west edge rests on the edge when the step is
+    /// lower than a plain step, and on the terrain beside a taller one; it never stands under
+    /// the floor under its centre.
+    #[test]
+    fn a_round_bottom_rests_on_an_edge_only_within_a_plain_step() {
+        use crate::character::PLAYER_RADIUS_M;
+        const OFF_EDGE_M: f32 = 0.2;
+        const LOW_STEP_M: f32 = 0.2;
+        const TALL_STEP_M: f32 = 0.6;
+        let edge_rise =
+            (PLAYER_RADIUS_M * PLAYER_RADIUS_M - OFF_EDGE_M * OFF_EDGE_M).sqrt() - PLAYER_RADIUS_M;
+        let x = -5.0 - OFF_EDGE_M;
+        let rest = |ground: &LevelGround<FlatGround>, x: f32, z: f32| {
+            ground
+                .round_floor_at(x, 0.0, z, PLAYER_RADIUS_M, STEP_UP_M)
+                .expect("a rest")
+        };
+        let low = rest(&step_on_terrain(LOW_STEP_M), x, TERRAIN_Z);
+        assert!(
+            (low - (TERRAIN_Z + LOW_STEP_M + edge_rise)).abs() < TOLERANCE,
+            "on the low step's edge: {low}"
+        );
+        let tall = step_on_terrain(TALL_STEP_M);
+        assert!(
+            (rest(&tall, x, TERRAIN_Z) - TERRAIN_Z).abs() < TOLERANCE,
+            "beside the tall step: its edge is its side's top"
+        );
+        let on_top = TERRAIN_Z + TALL_STEP_M;
+        assert!(
+            (rest(&tall, 0.0, on_top) - on_top).abs() < TOLERANCE,
+            "on its top: the floor under the centre"
+        );
+    }
+
+    /// The client's own places at the faults of the live run of 2026-12-11 (patched client
+    /// trace, retail correction limits): the server's floor under the centre stood 0.05 to
+    /// 0.32 m under the client on stairs, a rock and a roof; the round bottom's rest stands
+    /// within 0.02 m of it. Beside the roof's 0.7 m ledge the rest stays under the client's
+    /// feet.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_round_floor_meets_the_client_at_the_live_fault_places() {
+        use crate::character::PLAYER_RADIUS_M;
+        /// The most the rest may lie off the client's feet, m.
+        const MATCH_M: f32 = 0.02;
+        /// The places: client x, y, feet; the place's fault.
+        const ON_THE_FLOOR: [(f32, f32, f32, &str); 6] = [
+            (6802.602, 1360.011, 65.822, "stairs, mounted, 21:33:17.522"),
+            (6806.092, 1358.144, 68.770, "stairs, mounted, 21:33:18.119"),
+            (6844.906, 1349.504, 68.656, "stairs, mounted, 21:33:27.350"),
+            (6866.417, 1418.742, 63.678, "rock top, 21:31:59.525"),
+            (6861.89, 1411.89, 62.916, "rock top, 21:32:00.992"),
+            (10072.411, 9146.087, 560.081, "house roof, 21:09:57.170"),
+        ];
+        const BESIDE_THE_LEDGE: (f32, f32, f32) = (10074.851, 9144.617, 560.537);
+        let layout = nw_content::layout::repo_layout();
+        let (ground, _) = player_level_ground(&layout, nw_content::layout::OPEN_WORLD_LEVEL)
+            .expect("the open world");
+        let rest = |x: f32, y: f32, z: f32| {
+            ground
+                .round_floor_at(x, y, z, PLAYER_RADIUS_M, STEP_UP_M)
+                .expect("a floor")
+        };
+        for (x, y, z, place) in ON_THE_FLOOR {
+            let floor = rest(x, y, z);
+            assert!(
+                (floor - z).abs() <= MATCH_M,
+                "{place}: rest {floor}, client {z}"
+            );
+        }
+        let (x, y, z) = BESIDE_THE_LEDGE;
+        let floor = rest(x, y, z);
+        assert!(floor <= z, "beside the ledge: rest {floor}, client {z}");
     }
 
     #[test]

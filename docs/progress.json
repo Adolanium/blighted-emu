@@ -1509,6 +1509,14 @@
               "proof": "tests"
             },
             {
+              "check": "The body stands where the round bottom of the player's capsule rests on the floor, as the client's does: higher on a slope, a roof and a stair's nose than the floor under its centre, never on a rim that lifts it more than a plain step over that floor or stands over its bottom sphere's centre, nor on a terrain slope steeper than 70 degrees (recheck 2026-12-11: 71,811 retail places of 60 ledgers stand within 0.01 to 0.04 m of it in every slope bin; the live stairs, rock and roof places within 0.02 m; tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A mob's body stops the player only where its capsule meets the heights of the player's capsule: mobs inside a house no longer hold a player on its roof (live 2026-12-11 roof pull-backs of 0.4 to 0.95 m; tests).",
+              "proof": "tests"
+            },
+            {
               "check": "Open (live 2026-12-11): after a GM teleport into a spirit shrine the server held the body out of a small spot the client walked through, and after an unstuck into rocks the client was pushed out slowly while the server body walked freely. Cause Unknown: a collision difference between the client and the server.",
               "proof": "none"
             },

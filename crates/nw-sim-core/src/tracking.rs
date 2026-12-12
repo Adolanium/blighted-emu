@@ -32,7 +32,9 @@ use std::sync::Arc;
 use nw_content::player_attacks::AttackMotion;
 
 use crate::among::CharacterBody;
-use crate::character::{Character, CharacterInput, Intent, MountPaces, Posture, yaw_axes};
+use crate::character::{
+    CapsuleShape, Character, CharacterInput, Intent, MountPaces, Posture, yaw_axes,
+};
 use crate::equip_load::EquipLoad;
 use crate::movement::{Ground, Position};
 
@@ -777,6 +779,11 @@ impl TrackedBody {
         self.character.posture()
     }
 
+    /// The shape of its capsule now ([`Character::capsule_shape`]).
+    pub const fn capsule_shape(&self) -> CapsuleShape {
+        self.character.capsule_shape()
+    }
+
     /// Whether it falls and is not in a jump or a swim.
     pub const fn is_falling(&self) -> bool {
         !self.character.is_grounded()
@@ -857,6 +864,8 @@ mod tests {
     const SEA: f32 = -100.0;
     /// The height of the flat ground.
     const GROUND_Z: f32 = 10.0;
+    /// The height of a target's capsule.
+    const TARGET_HEIGHT_M: f32 = 1.8;
 
     struct Flat;
 
@@ -1485,7 +1494,9 @@ mod tests {
         let target = crate::CharacterBody {
             x: start().x + target[0],
             y: start().y + target[1],
+            feet_m: start().z,
             radius_m: TARGET_RADIUS_M,
+            height_m: TARGET_HEIGHT_M,
         };
         let mut body = TrackedBody::new(start());
         body.start_attack(lunge(), (NO_KEYS_MS, None), Some(target), 0.0, &Flat, SEA);
@@ -1534,7 +1545,9 @@ mod tests {
             let target = crate::CharacterBody {
                 x: start().x,
                 y: start().y + TARGET_AHEAD_M,
+                feet_m: start().z,
                 radius_m: TARGET_RADIUS_M,
+                height_m: TARGET_HEIGHT_M,
             };
             let mut body = TrackedBody::new(start());
             body.start_attack(lunge(), (NO_KEYS_MS, None), Some(target), 0.0, &Flat, SEA);
@@ -1580,11 +1593,14 @@ mod tests {
         let characters = [crate::CharacterBody {
             x: start().x,
             y: start().y + 1.2,
+            feet_m: start().z,
             radius_m: 0.4,
+            height_m: TARGET_HEIGHT_M,
         }];
         let ground = crate::AmongCharacters {
             ground: &Flat,
             characters: &characters,
+            player_height_m: crate::character::CapsuleShape::Default.height_m(),
         };
         let mut body = TrackedBody::new(start());
         body.start_attack(lunge(), (NO_KEYS_MS, None), None, 0.0, &ground, SEA);

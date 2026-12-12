@@ -481,14 +481,15 @@ fn key_messages<'a>(
 /// The mobs of a ledger as bodies on the ground ([`AmongCharacters`]): each one's places until
 /// its death (its first `Death` fragment) or its last state, with its creature's capsule radius,
 /// or the sim's default capsule for a creature without one
-/// ([`sim::mobs::DEFAULT_MOB_CAPSULE`]), as the sim's own mobs stand.
+/// ([`sim::mobs::DEFAULT_MOB_CAPSULE`]), and the default capsule's height (the creature table
+/// keeps the radius only), as the sim's own mobs stand.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MobBodies {
     mobs: Vec<(f32, MobPlaces)>,
 }
 
-/// One mob's places on the ground plane, by time (ms from the first ledger record).
-type MobPlaces = Vec<(u64, [f32; 2])>;
+/// One mob's places, by time (ms from the first ledger record).
+type MobPlaces = Vec<(u64, Position)>;
 
 /// The fragment names of a creature's deaths hold this.
 const DEATH_FRAGMENT: &str = "Death";
@@ -516,7 +517,11 @@ impl MobBodies {
                                 .is_some_and(|name| name.contains(DEATH_FRAGMENT))
                         })
                     })
-                    .filter_map(|sample| sample.position.map(|at| (sample.time_ms, [at[0], at[1]])))
+                    .filter_map(|sample| {
+                        sample
+                            .position
+                            .map(|[x, y, z]| (sample.time_ms, Position { x, y, z }))
+                    })
                     .collect();
                 (radius_m, places)
             })
@@ -534,11 +539,13 @@ impl MobBodies {
                     return None;
                 }
                 let index = places.partition_point(|(at_ms, _)| *at_ms <= time_ms);
-                let (_, [x, y]) = places.get(index.checked_sub(1)?)?;
+                let (_, at) = places.get(index.checked_sub(1)?)?;
                 Some(CharacterBody {
-                    x: *x,
-                    y: *y,
+                    x: at.x,
+                    y: at.y,
+                    feet_m: at.z,
                     radius_m: *radius_m,
+                    height_m: sim::mobs::DEFAULT_MOB_CAPSULE.height_m,
                 })
             })
             .collect()
@@ -631,6 +638,7 @@ pub fn key_windows(
             let ground = AmongCharacters {
                 ground,
                 characters: &characters,
+                player_height_m: body.capsule_shape().height_m(),
             };
             let ground = &ground;
             let key_moved =
