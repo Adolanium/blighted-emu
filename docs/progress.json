@@ -3675,6 +3675,10 @@
               "proof": "tests"
             },
             {
+              "check": "A built PvP camp has its blueprint health and its owner's company and faction; PvP foes of its owner can damage it, it heals 1% each second, and at 0 it falls and goes, leaving its owner a bind cooldown, as retail (2026-12-12, tests). Open: committed resources lost in a raid, and the server's camp destroy duration (120 s used, from the retail cooldown).",
+              "proof": "tests"
+            },
+            {
               "check": "A resource node's gather puts its items in the bag with sync reason 1 (a loot container keeps 6), and a new bag slot past the end of the list comes after an empty reason-17 record, in the retail order (2026-12-12, tests, retail bytes). A hand gather (action None, Cutting or Dressing) sets the gatherer's name tag to 1 at its accept and back to 0 at the client's end, seen by other players too; a card holds the name tag only after the first such gather since login (Inferred) (2026-12-12, tests).",
               "proof": "tests"
             },

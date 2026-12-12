@@ -81,6 +81,7 @@ mod boss_phases;
 mod boss_plan;
 mod boss_scripts;
 mod cage;
+mod camp_raids;
 mod camps;
 mod capture_the_flag;
 mod catacombs;

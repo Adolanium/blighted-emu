@@ -1867,8 +1867,9 @@ impl SimWorld {
     }
 
     /// Everything an attack of player `entity` can meet: the mobs ([`SimWorld::target_places`])
-    /// and its PvP foes ([`SimWorld::foe_places`]), and in a war the siege structures of the
-    /// other side ([`SimWorld::structure_places`]). A mob with a hit box (a damageable
+    /// and its PvP foes ([`SimWorld::foe_places`]), in a war the siege structures of the
+    /// other side ([`SimWorld::structure_places`]), and the PvP camps of its PvP foes
+    /// ([`SimWorld::camp_places`]). A mob with a hit box (a damageable
     /// structure, [`crate::mobs::HitBox`]) stands as the point of its box nearest the player
     /// ([`crate::mobs::HitBox::stand_in`]), so a homing turns and a lunge goes to its face; a
     /// swing and a shot then test the box itself ([`SimWorld::sweep`], [`SimWorld::shot_places`]).
@@ -1888,6 +1889,7 @@ impl SimWorld {
         places.extend(self.foe_places(entity));
         places.extend(self.structure_places(entity));
         places.extend(self.object_places());
+        places.extend(self.camp_places(entity));
         places
     }
 
@@ -2165,6 +2167,10 @@ impl SimWorld {
             return outcome;
         }
         if let Some(outcome) = self.object_hit(attacker, number, target, damage_id, now_ms) {
+            return outcome;
+        }
+        if let Some(outcome) = self.camp_hit((entity, number, attacker), target, damage_id, now_ms)
+        {
             return outcome;
         }
         if self
