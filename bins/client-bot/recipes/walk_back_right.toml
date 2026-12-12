@@ -1,0 +1,4 @@
+name = "walk_back_right"
+action = "walk_back_right"
+status = "unknown"
+unknown = "a scan of the retail captures with the client-bot key reader found Back with Right in 12 runs of at most 8 frames, none between still frames without inputs the key sets leave out"

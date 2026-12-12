@@ -28,6 +28,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+client-bot.workspace = true
 nw-bus = { workspace = true, features = ["test-util"] }
 nw-content.workspace = true
 nw-db = { workspace = true, features = ["test-util"] }
@@ -35,7 +36,6 @@ nw-login = { workspace = true, features = ["test-util"] }
 nw-messages.workspace = true
 nw-rep-client = { workspace = true, features = ["test-util"] }
 nw-sim-core = { workspace = true, features = ["test-util"] }
-client-bot.workspace = true
 reqwest.workspace = true
 sim = { workspace = true, features = ["test-util"] }
 world-director.workspace = true

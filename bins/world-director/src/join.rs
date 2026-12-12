@@ -735,6 +735,7 @@ fn player_progression(saved: SavedProgression, now_ns: u64) -> PlayerProgression
         pvp_wanted: saved.log_out_state.pvp_wanted,
         cyclic_turns: saved.log_out_state.cyclic_turns,
         fishing_bait: saved.log_out_state.fishing_bait,
+        held_weapon_option: saved.log_out_state.held_weapon_option,
         // The account's, put in by [`with_account_season`].
         season: nw_bus::PlayerSeason::default(),
         rested_experience: saved.rested.experience,
@@ -1300,6 +1301,7 @@ mod tests {
                 pvp_wanted: true,
                 cyclic_turns: std::collections::BTreeMap::from([("puzzlestone_a".to_owned(), 3)]),
                 fishing_bait: Some("FishingBaitT2".to_owned()),
+                held_weapon_option: Some(25),
             },
             rested: nw_db::SavedRested {
                 experience: RESTED_EXPERIENCE,
@@ -1435,6 +1437,7 @@ mod tests {
                 season: nw_bus::PlayerSeason::default(),
                 rested_experience: RESTED_EXPERIENCE,
                 away_ns: AWAY_NS,
+                held_weapon_option: Some(25),
             }
         );
     }

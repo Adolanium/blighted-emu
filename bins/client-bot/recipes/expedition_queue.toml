@@ -1,0 +1,4 @@
+name = "expedition_queue"
+action = "expedition_queue"
+status = "unknown"
+unknown = "no retail capture holds an expedition queue (Unknown: the queue messages)"

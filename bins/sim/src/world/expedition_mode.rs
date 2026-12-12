@@ -1776,7 +1776,7 @@ impl SimWorld {
                 let Some(row) = self
                     .combat
                     .data
-                    .mob_spell(spell)
+                    .spell_by_id(spell)
                     .map(|spell| spell.row.clone())
                 else {
                     tracing::warn!(spell = %spell, "the curse's spell has no row");
@@ -2075,6 +2075,7 @@ pub(super) mod tests {
                 secondary: None,
                 tertiary: None,
                 slice_lasting_ms: None,
+                attach_to_owner: false,
             },
             flies: false,
             table: None,

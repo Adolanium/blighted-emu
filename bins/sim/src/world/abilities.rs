@@ -1612,7 +1612,7 @@ impl SimWorld {
     /// takes it times its healer's scaling ([`SimWorld::healer_scaling`]).
     pub(super) fn spell_heal_base(&self, caster: Entity) -> f64 {
         self.held_weapon(caster).map_or_else(
-            || self.combat.data.weapon().base_damage,
+            || self.bare_hands(caster).base_damage,
             |(weapon, gear_score)| weapon.base_damage * weapon_damage_scale(gear_score),
         )
     }
@@ -1625,9 +1625,7 @@ impl SimWorld {
     /// `HealthModifierDamageBased` -0.17, so a tick takes what the storm's first hit takes
     /// before the target's armor.
     pub(super) fn spell_damage_base(&self, caster: Entity) -> f64 {
-        let weapon = self
-            .held_weapon(caster)
-            .map_or_else(|| *self.combat.data.weapon(), |(weapon, _)| weapon);
+        let weapon = self.hand_weapon(caster);
         self.spell_heal_base(caster) * self.damage_scaling(caster, &weapon)
     }
 
@@ -2458,6 +2456,7 @@ mod tests {
             secondary: None,
             tertiary: None,
             slice_lasting_ms: None,
+            attach_to_owner: false,
         }
     }
 
@@ -6260,6 +6259,91 @@ mod tests {
                 assert!(throws(&[]).is_none(), "no point, no throw");
             }
 
+            /// Live 2026-12-12 02:47:53 UTC (records 21237, 21260 and 21278): a player stood on
+            /// a road after a sprint, with the road boost on, and opened the inventory. The client
+            /// started its inventory turn (`Inventory_UpperBody_Turn`, 2773) on the key's record;
+            /// ours started no inventory action, and the client took our state and closed the
+            /// screen. The road boost ran at each of those keys, not at the good open (record
+            /// 21355), but it does not hold the inventory back: the place did (the standing
+            /// capsule did not fit there, `IfCanResizeCharacterController`). The inventory starts
+            /// on its key's record while the road boost runs, with keyboard and controller.
+            #[test]
+            fn the_inventory_opens_on_a_road_with_keyboard_and_controller() {
+                const ROAD_BOOST: &str = "Traversal_Road_Sprint_Speed_Boost";
+                const INVENTORY: &str = "Inventory_UI";
+                const INVENTORY_TURN: &str = "Inventory_UpperBody";
+                /// The record of the key (live record 21237).
+                const TOGGLE: &str = "toggleInventoryWindow";
+                /// The record after the key (live record 21238): the screen is open.
+                const SCREEN_OPEN: [&str; 2] = ["PlayerActionMapDisabled", "Player_LoadoutOpen"];
+                /// The inputs that are on in every live record of a standing player.
+                const STANDING: [&str; 3] = [
+                    "Stop_Committed_Interaction",
+                    "Test_AlwaysTrue",
+                    "Stop_Gathering",
+                ];
+                /// Past the road boost's sprint time on a road (`Sprint_TravelMode` 3 s).
+                const SPRINT_RECORDS: usize = 110;
+                /// The records the player stands before the key (live: the boost ran 0.1 to
+                /// 0.4 s before each key).
+                const STAND_RECORDS: usize = 6;
+                const FORWARD_STICK: [f32; 2] = [0.0, 1.0];
+                let table =
+                    PlayerAbilities::load(&nw_content::layout::repo_layout()).expect("abilities");
+                let numbers = |names: &[&str]| -> Vec<u32> {
+                    names
+                        .iter()
+                        .chain(STANDING.iter())
+                        .map(|name| {
+                            let at = table
+                                .inputs
+                                .iter()
+                                .position(|input| input == name)
+                                .unwrap_or_else(|| panic!("no input {name}"));
+                            u32::try_from(at).expect("input number")
+                        })
+                        .collect()
+                };
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
+                    let feet = driven
+                        .world
+                        .world
+                        .get::<Body>(driven.entity)
+                        .expect("body")
+                        .motion
+                        .position();
+                    driven.world.ground = Arc::new(nw_sim_core::test_support::FlatRoad(feet.z));
+                    driven.device = device;
+                    match device {
+                        InputDevice::Keys => driven.hold(ClientKey::Forward),
+                        _ => driven.tilt(FORWARD_STICK),
+                    }
+                    for _ in 0..SPRINT_RECORDS {
+                        driven.read(&[]);
+                    }
+                    driven.let_go(ClientKey::Forward);
+                    driven.stick = None;
+                    for _ in 0..STAND_RECORDS {
+                        driven.raw_step(&numbers(&[]), TICK_MS);
+                    }
+                    assert!(
+                        driven.runs(ROAD_BOOST),
+                        "{device:?}: {:?}",
+                        driven.running()
+                    );
+                    driven.raw_step(&numbers(&[TOGGLE]), TICK_MS);
+                    assert!(driven.runs(INVENTORY), "{device:?}: {:?}", driven.running());
+                    assert!(
+                        driven.runs(INVENTORY_TURN),
+                        "{device:?}: {:?}",
+                        driven.running()
+                    );
+                    driven.raw_step(&numbers(&SCREEN_OPEN), TICK_MS);
+                    assert!(driven.runs(INVENTORY), "{device:?}: {:?}", driven.running());
+                }
+            }
+
             /// Live 2026-12-08 10:42:09 UTC (a hatchet, records 827 and 828): with the forward key
             /// held the client ended its sprint (`Sprint_1H_Melee`, 1566) in the record after the
             /// aim started and played the aim strafe (3176); ours sprinted on and took the client
@@ -8908,6 +8992,121 @@ mod tests {
                 }
             }
 
+            /// A press kept from a staff cast's buffer window starts the charge and the next light
+            /// cast in the record that the window's instant clip opens, with keyboard and
+            /// controller. Retail (own ledgers, findings `2026-12-01-staff-held-heavy.md`): the
+            /// life staff's next cast came 26 records after a heavy cast's start (instant clip
+            /// 900 ms) and 28 after a light cast's (967 ms), the charge and the light in the same
+            /// input record. Live (client trace 2026-12-11, records 6129 to 6159): the client
+            /// started both 26 records after the heavy; ours started the charge 2 records later and
+            /// the light 3, and the client played the cast again. The first cast, from a fresh
+            /// press, is not checked: its start record is Unknown (no retail record of it).
+            #[test]
+            fn a_staff_press_in_a_cast_window_starts_the_next_cast_with_its_instant_clip() {
+                const LIGHT: &str = "Magic_Staff_Cast_Primary_C1";
+                const HEAVY: &str = "Magic_Staff_Cast_Primary_C2";
+                const CHARGE: &str = "Attack_Start_Charge_Upperbody";
+                /// The upper layer.
+                const UPPER: u8 = 1;
+                /// The records from a cast's start to the press: inside its buffer window.
+                const PRESS_AFTER_RECORDS: usize = 12;
+                /// Retail's records from a cast's start to the next cast's start.
+                const AFTER_LIGHT_RECORDS: usize = 28;
+                const AFTER_HEAVY_RECORDS: usize = 26;
+                /// The first hold that gives a heavy cast: past the 0.667 s charge.
+                const HEAVY_HOLD_RECORDS: usize = 25;
+                /// The casts whose next cast is checked.
+                const CASTS: usize = 3;
+                const RUN_RECORDS: usize = 200;
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    for heavy_first in [false, true] {
+                        let mut driven = Driven::new(RETAIL, &[Armed::of(LIFE_STAFF, &[])]);
+                        driven.device = device;
+                        driven.frame_s = CLIENT_FRAME_S;
+                        let first_hold = if heavy_first {
+                            HEAVY_HOLD_RECORDS
+                        } else {
+                            tap_records(device)
+                        };
+                        driven.press(CLICK, Some(first_hold));
+                        let mut last: Option<(String, u64)> = None;
+                        let mut starts: Vec<(usize, String)> = Vec::new();
+                        let mut pressed_for = None;
+                        for record in 0..RUN_RECORDS {
+                            driven.read(&[]);
+                            let play = driven
+                                .player()
+                                .slayer
+                                .cage_plays()
+                                .iter()
+                                .find(|play| play.layer == UPPER)
+                                .map(|play| (play.fragment.clone(), play.started_ms))
+                                .unwrap_or_default();
+                            if !play.0.is_empty() && last.as_ref() != Some(&play) {
+                                starts.push((record, play.0.clone()));
+                            }
+                            last = Some(play);
+                            let cast_start = starts
+                                .iter()
+                                .rev()
+                                .find(|(_, fragment)| fragment == LIGHT || fragment == HEAVY)
+                                .map(|(at, _)| *at);
+                            let key_up = !driven.down.iter().any(|(key, _)| *key == CLICK)
+                                && !driven.controls.keys.contains(&CLICK);
+                            if let Some(at) = cast_start
+                                && record >= at + PRESS_AFTER_RECORDS
+                                && pressed_for != Some(at)
+                                && key_up
+                            {
+                                driven.press(CLICK, Some(tap_records(device)));
+                                pressed_for = Some(at);
+                            }
+                        }
+                        let mut casts: Vec<&(usize, String)> = starts
+                            .iter()
+                            .filter(|(_, fragment)| fragment == LIGHT || fragment == HEAVY)
+                            .collect();
+                        // The fresh press's cast shows its asked step in the record after its
+                        // own start: the first cast counts from its first record.
+                        if let [first, second, ..] = casts.as_slice()
+                            && second.0 == first.0 + 1
+                            && second.1 == first.1
+                        {
+                            casts.remove(1);
+                        }
+                        assert!(
+                            casts.len() > CASTS,
+                            "{device:?} heavy first {heavy_first}: {starts:?}"
+                        );
+                        let first_cast = if heavy_first { HEAVY } else { LIGHT };
+                        assert_eq!(casts[0].1, first_cast, "{device:?}: {starts:?}");
+                        for pair in casts.windows(2).take(CASTS) {
+                            let (at, fragment) = pair[0];
+                            let gap = if fragment == HEAVY {
+                                AFTER_HEAVY_RECORDS
+                            } else {
+                                AFTER_LIGHT_RECORDS
+                            };
+                            assert_eq!(
+                                (pair[1].0 - at, pair[1].1.as_str()),
+                                (gap, LIGHT),
+                                "{device:?} heavy first {heavy_first}: after {fragment} at \
+                                 {at}: {starts:?}"
+                            );
+                        }
+                        assert!(
+                            !starts
+                                .iter()
+                                .skip_while(|(at, _)| *at <= casts[0].0)
+                                .take_while(|(at, _)| *at <= casts[CASTS].0)
+                                .any(|(_, fragment)| fragment == CHARGE),
+                            "{device:?} heavy first {heavy_first}: the charge and the light \
+                             start in one record: {starts:?}"
+                        );
+                    }
+                }
+            }
+
             /// The ice gauntlet's heavy (`Ability_IceMagic_Heavy`, 1,030 ms, ended by
             /// `IfFragmentDone` 0.2 s before its end) plays to its fragment's end, 31 records,
             /// when nothing follows it; a press of the key after its start gives the next charge
@@ -9277,7 +9476,7 @@ mod tests {
                         .world
                         .apply_hit(PLAYER, PLAYER, health, 0, NOW + died_ms)
                         .expect("the death");
-                    driven.idle_until(died_ms + min_respawn_ms);
+                    driven.idle_until(died_ms + min_respawn_ms + TICK_MS);
                     assert!(driven.runs(DEATH), "death {death}: {:?}", driven.running());
                     driven
                         .world

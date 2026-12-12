@@ -45,6 +45,22 @@ const AMMO_OPTIONS: usize = 2;
 pub(crate) const MAX_STACK_QUANTITY: u32 = i32::MAX as u32;
 /// The main-hand option selected at login (retail first paperdoll: active map slots 24 and 27).
 const FIRST_ACTIVE_OPTION: u32 = slot::MAIN_HAND_OPTION_1;
+/// How long after a log out a log in still gets the option selected then, ns. Observed (retail
+/// relogs): a log in within about a minute came back on the weapon option of the log out,
+/// sheathed; one 61 s or more after it came back on the first option. Inferred: the limit is a
+/// whole minute.
+const RELOG_KEEPS_OPTION_NS: u64 = 60 * NS_PER_S;
+/// Nanoseconds per second.
+const NS_PER_S: u64 = 1_000 * NS_PER_MS;
+
+/// The main-hand option slot a log in `away_ns` after the save of `saved` selects: the saved one
+/// within [`RELOG_KEEPS_OPTION_NS`], else none (the first, [`FIRST_ACTIVE_OPTION`]). A log in
+/// draws nothing: the option comes back sheathed.
+pub(super) fn relog_option(saved: Option<u32>, away_ns: u64) -> Option<u32> {
+    saved
+        .filter(|option| (slot::MAIN_HAND_OPTION_1..=slot::MAIN_HAND_OPTION_3).contains(option))
+        .filter(|_| away_ns < RELOG_KEEPS_OPTION_NS)
+}
 
 /// The ns since 1970-01-01 at server time `server_ms` (ms since
 /// [`crate::server::SERVER_EPOCH_UNIX_MS`]): retail sends Unix time in ns for a loaded-ammo state

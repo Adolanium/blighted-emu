@@ -56,8 +56,8 @@ scrape_interval_ms = 1000
 state_interval_ms = 250
 # The programs that the CPU tile shows.
 processes = ["sim", "rep-gateway", "world-director", "edge-http", "client-bot"]
-# The bot batches. Each batch is `client-bot swarm`, running until you stop it. The program
-# and its settings file come only from here, never from the page. A batch gets only the
+# The bot batches. Each batch is `client-bot fleet` (the light bot), running until you stop
+# it. The program and its settings file come only from here, never from the page. A batch gets only the
 # NW_SECRET_ lines of bot_env_file.
 bot_bin = "target/release/client-bot"
 bot_config = "local-data/client-bot.toml"

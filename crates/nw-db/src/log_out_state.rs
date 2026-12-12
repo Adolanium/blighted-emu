@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! What a character had at its last save besides its progression (world migration 0034): its
-//! vitals, running ability cooldowns, PvP flag wish, puzzle-stone turns and fishing bait. It is
+//! vitals, running ability cooldowns, PvP flag wish, puzzle-stone turns, fishing bait and
+//! selected weapon option (world migration 0055). It is
 //! part of the progression ([`crate::SavedProgression`]): it loads and saves with it, in the
 //! same transaction.
 
@@ -11,7 +12,10 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::error::DbError;
-use crate::progression::{from_column, to_column};
+use crate::progression::{from_column, small_column, to_column};
+
+/// The column of the selected weapon option (world migration 0055).
+const HELD_WEAPON_OPTION: &str = "held_weapon_option";
 
 /// A character's health, mana and stamina; mana and stamina in thousandths.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -50,6 +54,9 @@ pub struct SavedLogOutState {
     pub cyclic_turns: BTreeMap<String, u32>,
     /// The bait on its fishing pole: its item id.
     pub fishing_bait: Option<String>,
+    /// The main-hand option slot it had selected; `None` for a character saved before
+    /// migration 0055.
+    pub held_weapon_option: Option<u32>,
 }
 
 type StateRow = (
@@ -59,6 +66,7 @@ type StateRow = (
     bool,
     Json<BTreeMap<String, u32>>,
     Option<String>,
+    Option<i16>,
 );
 
 /// The log out state of a character that exists.
@@ -67,13 +75,13 @@ pub(crate) async fn character_log_out_state(
     character_id: Uuid,
 ) -> Result<SavedLogOutState, DbError> {
     let row: Option<StateRow> = sqlx::query_as(
-        "SELECT health, mana_milli, stamina_milli, pvp_wanted, cyclic_turns, fishing_bait \
-         FROM player_character WHERE character_id = $1",
+        "SELECT health, mana_milli, stamina_milli, pvp_wanted, cyclic_turns, fishing_bait, \
+         held_weapon_option FROM player_character WHERE character_id = $1",
     )
     .bind(character_id)
     .fetch_optional(world)
     .await?;
-    let (health, mana, stamina, pvp_wanted, Json(cyclic_turns), fishing_bait) =
+    let (health, mana, stamina, pvp_wanted, Json(cyclic_turns), fishing_bait, held_option) =
         row.ok_or(DbError::NoSuchCharacter)?;
     let vitals = match (health, mana, stamina) {
         (Some(health), Some(mana), Some(stamina)) => Some(SavedVitals {
@@ -106,6 +114,9 @@ pub(crate) async fn character_log_out_state(
         pvp_wanted,
         cyclic_turns,
         fishing_bait,
+        held_weapon_option: held_option
+            .map(|option| from_column(i64::from(option), HELD_WEAPON_OPTION))
+            .transpose()?,
     })
 }
 
@@ -118,7 +129,8 @@ pub(crate) async fn save_character_log_out_state(
 ) -> Result<(), DbError> {
     sqlx::query(
         "UPDATE player_character SET health = $2, mana_milli = $3, stamina_milli = $4, \
-         pvp_wanted = $5, cyclic_turns = $6, fishing_bait = $7 WHERE character_id = $1",
+         pvp_wanted = $5, cyclic_turns = $6, fishing_bait = $7, held_weapon_option = $8 \
+         WHERE character_id = $1",
     )
     .bind(character_id)
     .bind(state.vitals.map(|vitals| i64::from(vitals.health)))
@@ -127,6 +139,12 @@ pub(crate) async fn save_character_log_out_state(
     .bind(state.pvp_wanted)
     .bind(Json(&state.cyclic_turns))
     .bind(state.fishing_bait.as_deref())
+    .bind(
+        state
+            .held_weapon_option
+            .map(|option| small_column(option, HELD_WEAPON_OPTION))
+            .transpose()?,
+    )
     .execute(&mut **transaction)
     .await?;
     sqlx::query("DELETE FROM character_ability_cooldown WHERE character_id = $1")

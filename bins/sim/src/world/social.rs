@@ -55,8 +55,12 @@ impl SimWorld {
                 player.slayer.set_settings(*bits);
                 tracing::debug!(player = player.number, bits, "player settings");
             }
-            ClientOptionMsg::AutoTraversal { .. }
-            | ClientOptionMsg::SpectatePublic { .. }
+            ClientOptionMsg::AutoTraversal { enabled, .. } => {
+                // The player script runner's `IfAutoTraverse` reads it.
+                player.slayer.set_auto_traverse(*enabled);
+                tracing::debug!(player = player.number, enabled, "auto traversal");
+            }
+            ClientOptionMsg::SpectatePublic { .. }
             | ClientOptionMsg::BandwidthMode { .. }
             | ClientOptionMsg::TelemetryOptions { .. } => {
                 tracing::debug!(player = player.number, ?option, "client option");
@@ -252,6 +256,31 @@ mod tests {
                 percent: FULL_CULL_LIMIT_PERCENT,
             },
         );
+    }
+
+    #[test]
+    fn the_auto_traversal_option_reaches_the_runner_and_goes_with_a_handoff() {
+        let mut world = world();
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let auto_traverse = |world: &SimWorld| {
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .slayer
+                .auto_traverse()
+        };
+        assert!(!auto_traverse(&world), "off before the option comes");
+        world.client_option(
+            &connection(PLAYER),
+            &ClientOptionMsg::AutoTraversal {
+                header: HEADER,
+                enabled: true,
+            },
+        );
+        assert!(auto_traverse(&world));
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert!(player.slayer.carried().auto_traverse, "a handoff carries it");
     }
 
     /// The default `max_visible_players` (replication note, section 3).
