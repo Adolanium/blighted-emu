@@ -17,6 +17,7 @@ use nw_formats::asset_catalog::{
 use nw_formats::azcs::{AzcsError, decode_azcs, is_azcs};
 use nw_formats::heightmap::{HeightmapError, parse_heightmap};
 use nw_formats::objectstream::{Element, ObjectStreamError, lowercase_crc32, parse_object_stream};
+use nw_world::alias_spawners::SPAWN_ON_CAPITAL_M;
 use nw_world::capitals::parse_capitals_and_cookies;
 use nw_world::height::{TerrainCookie, VERIFIED_MOUNTAIN_HEIGHTS, rescaled_sample};
 use nw_world::instanced_loot::{InstancedGather, instanced_object};
@@ -640,9 +641,6 @@ struct CapitalSlices {
     instanced: HashMap<AssetKey, InstancedObject>,
 }
 
-/// The largest difference on each axis between a spawner capital and its level vitals spawn, m
-/// (Observed: 0 on the beach's graze and patrol spawners; a float's rounding).
-const SPAWN_ON_CAPITAL_M: f32 = 0.01;
 /// The id of the path of a spawner capital: this prefix, then the capital's GUID.
 const SPAWNER_PATH_PREFIX: &str = "spawner:";
 

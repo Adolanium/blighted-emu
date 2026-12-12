@@ -87,6 +87,11 @@ const IN_HOUSING_PLOT_TEST: &str = "IfIsInHousingPlot";
 /// unstuck waits.
 const FAST_TRAVEL_TEST: &str = "IfFastTravelTeleporting";
 const UNSTUCK_TEST: &str = "IfUnstuckTeleporting";
+/// `IfAutoTraverse` (no attributes): the client climbs and vaults on its own. Retail
+/// `playeractions_traversal` `Vault`, `Mantle` and `StepUp` take it in place of the jump input,
+/// and the client sends the option in 4272 (`SyncIsAutoTraversalEnabled`). Inferred: the test
+/// reads that option (its test function is in no sweep function).
+const AUTO_TRAVERSE_TEST: &str = "IfAutoTraverse";
 /// `IfPlayerIsLoggedOff` (`FUN_142c46d00`). Inferred false: the runner steps only on the
 /// input records of a connected client.
 const LOGGED_OFF_TEST: &str = "IfPlayerIsLoggedOff";
@@ -111,7 +116,19 @@ const LOCAL_PLAYER_TESTS: [&str; 6] = [
 /// `CancelPendingAbilityCooldownsRequested`, `EnablePlayerToPlayerCollision`); no game mode
 /// here sets one.
 const GAME_MODE_FLAG_TEST: &str = "IfGameModeFlag";
+/// `IfEncumbered`: the bag weighs more than the encumbrance limit times a scale (client text
+/// `inv_equipLoadEncumberedTooltip`: encumbered "when the inventory weight limit is exceeded").
+/// Client `FUN_142c10d90` reads the attributes `scaleMaxEncumbrance`, `immobilized` and
+/// `maxLimit`; `FUN_142c0faf0` gives `immobilized` the global setting `Encumbrance
+/// Immobilization Modifier` (`playerbaseattributes.pbadb`: 1.5) in place of the scale 1. Build
+/// 25810808 lists give `immobilized true` (35 tests, the attacks a heavier bag stops) or no
+/// attribute (2,337 tests); none gives the other two.
 const ENCUMBERED_TEST: &str = "IfEncumbered";
+const IMMOBILIZED_ATTRIBUTE: &str = "immobilized";
+/// The limit scale of a plain `IfEncumbered` (`FUN_142c0b720`: `scaleMaxEncumbrance` 1).
+const ENCUMBERED_SCALE: f64 = 1.0;
+/// The limit scale of `IfEncumbered immobilized` (`Encumbrance Immobilization Modifier`).
+const IMMOBILIZED_SCALE: f64 = 1.5;
 /// `HeightToGround ActivationHeight`: the feet are more than `ActivationHeight` metres over the
 /// floor under them. Inferred from the attribute's name and the values the lists give it (`Fall`
 /// starts past 0.60 and ends at 0.01; 2,784 tests of 0.5 keep abilities on the floor); the
@@ -356,8 +373,9 @@ pub struct BodyFacts {
     pub control: Control,
     /// It rides a mount.
     pub mounted: bool,
-    /// Its gear is past its heaviest load.
-    pub overburdened: bool,
+    /// The weight of its bag as a share of its encumbrance limit; 0 with no limit
+    /// ([`ENCUMBERED_TEST`]).
+    pub encumbrance: f64,
     /// How far its feet are over the floor under them while it is off the floor and does not
     /// swim, metres; 0 on the floor ([`HEIGHT_TO_GROUND_TEST`]).
     pub height_to_ground_m: f32,
@@ -414,6 +432,8 @@ pub struct BodyFacts {
     pub fast_travel: bool,
     /// An accepted unstuck waits (`IfUnstuckTeleporting`).
     pub unstuck: bool,
+    /// Its client climbs and vaults on its own (`IfAutoTraverse`, message 4272).
+    pub auto_traverse: bool,
     /// The raycast state of the newest ability's spell place (`SpellSpawnLocationState`).
     pub spell_spawn: SpellSpawnState,
     /// The capsule sizes that fit where it stands (`IfCanResizeCharacterController`).
@@ -615,7 +635,17 @@ impl BodyFacts {
             STUNNED_TEST => control.stunned,
             SILENCED_TEST => control.silenced,
             MOUNTED_TEST => self.mounted,
-            ENCUMBERED_TEST => self.overburdened,
+            ENCUMBERED_TEST => {
+                let immobilized = test
+                    .attribute(IMMOBILIZED_ATTRIBUTE)
+                    .is_some_and(|value| value.eq_ignore_ascii_case(TRUE_TEXT));
+                let scale = if immobilized {
+                    IMMOBILIZED_SCALE
+                } else {
+                    ENCUMBERED_SCALE
+                };
+                self.encumbrance > scale
+            }
             HEIGHT_TO_GROUND_TEST => test
                 .attribute(ACTIVATION_HEIGHT_ATTRIBUTE)
                 .and_then(|value| value.trim().parse::<f32>().ok())
@@ -721,6 +751,7 @@ impl BodyFacts {
             IN_HOUSING_PLOT_TEST => self.in_house,
             FAST_TRAVEL_TEST => self.fast_travel,
             UNSTUCK_TEST => self.unstuck,
+            AUTO_TRAVERSE_TEST => self.auto_traverse,
             LOGGED_OFF_TEST | GAME_MODE_FLAG_TEST => false,
             _ if CLIENT_FALSE_TESTS.contains(&name) || LOCAL_PLAYER_TESTS.contains(&name) => false,
             _ => return None,
@@ -1323,6 +1354,38 @@ mod tests {
         );
     }
 
+    /// A bag past the limit stops the run, dodge and jump (`IfEncumbered`); one past 1.5 times
+    /// the limit stops the attacks too (`IfEncumbered immobilized true`).
+    #[test]
+    fn the_encumbered_test_weighs_the_bag_against_its_scaled_limit() {
+        let plain = engine_test(ENCUMBERED_TEST, &[]);
+        let immobilized = engine_test(ENCUMBERED_TEST, &[(IMMOBILIZED_ATTRIBUTE, "true")]);
+        let carrying = |encumbrance| BodyFacts {
+            encumbrance,
+            ..BodyFacts::default()
+        };
+        for (share, past_limit, past_immobilized) in [
+            (0.0, false, false),
+            (1.0, false, false),
+            (1.2, true, false),
+            (1.5, true, false),
+            (1.6, true, true),
+        ] {
+            let body = carrying(share);
+            assert_eq!(body.answer(&plain), Some(past_limit), "{share}");
+            assert_eq!(body.answer(&immobilized), Some(past_immobilized), "{share}");
+        }
+        let overburdened_gear = BodyFacts {
+            equip_load: EquipLoad::Overburdened,
+            ..BodyFacts::default()
+        };
+        assert_eq!(
+            overburdened_gear.answer(&plain),
+            Some(false),
+            "worn weight is the equip load, not the bag"
+        );
+    }
+
     #[test]
     fn the_mount_tests_read_the_rider() {
         let riding = BodyFacts {
@@ -1405,6 +1468,7 @@ mod tests {
             in_house: true,
             fast_travel: true,
             unstuck: true,
+            auto_traverse: true,
             ..BodyFacts::default()
         };
         for name in CLIENT_FALSE_TESTS
@@ -1419,6 +1483,7 @@ mod tests {
             IN_HOUSING_PLOT_TEST,
             FAST_TRAVEL_TEST,
             UNSTUCK_TEST,
+            AUTO_TRAVERSE_TEST,
         ] {
             assert_eq!(body.answer(&engine_test(name, &[])), Some(true), "{name}");
         }

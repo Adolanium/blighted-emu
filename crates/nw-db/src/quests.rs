@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The quests of a character (admin studio spec section 6.3): the running quests and the
-//! finished objectives. `sim` saves them; the director loads them at a join. The run is the sim's own
-//! value, kept as JSON.
+//! The quests of a character (admin studio spec section 6.3): the running quests, the
+//! finished objectives and the cooldowns of the finished repeatable ones (world migration 0061).
+//! `sim` saves them; the director loads them at a join. The run is the sim's own value, kept as
+//! JSON.
 //!
 //! Each save carries the time its state was taken; an older state never overwrites a newer one.
 
@@ -10,11 +11,14 @@ use uuid::Uuid;
 
 use crate::error::DbError;
 use crate::position::SaveOutcome;
+use crate::progression::{from_column, to_column};
 
 /// Milliseconds per second, for the stored time.
 const MILLIS_PER_SECOND: f64 = 1000.0;
 const ACTIVE: &str = "active";
 const DONE: &str = "done";
+
+type QuestRow = (String, String, Option<serde_json::Value>, Option<i64>);
 
 /// A character's quests.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -23,6 +27,9 @@ pub struct SavedQuests {
     pub active: Vec<(String, serde_json::Value)>,
     /// The finished objectives, sorted.
     pub done: Vec<String>,
+    /// The end of the cooldown of finished objectives, Unix ms, sorted; one of an objective
+    /// not in `done` is not saved.
+    pub cooldowns: Vec<(String, u64)>,
 }
 
 /// The saved quests of a character: `Ok(None)` when it exists and never saved quests.
@@ -44,15 +51,21 @@ pub async fn character_quests(
     if !ever_saved {
         return Ok(None);
     }
-    let rows: Vec<(String, String, Option<serde_json::Value>)> = sqlx::query_as(
-        "SELECT objective_id, state, run FROM character_quest WHERE character_id = $1 \
-         ORDER BY objective_id",
+    let rows: Vec<QuestRow> = sqlx::query_as(
+        "SELECT objective_id, state, run, cooldown_ends_ms FROM character_quest \
+         WHERE character_id = $1 ORDER BY objective_id",
     )
     .bind(character_id)
     .fetch_all(world)
     .await?;
     let mut quests = SavedQuests::default();
-    for (objective, state, run) in rows {
+    for (objective, state, run, cooldown_ends_ms) in rows {
+        if let Some(ends_ms) = cooldown_ends_ms {
+            quests.cooldowns.push((
+                objective.clone(),
+                from_column(ends_ms, "quest cooldown end")?,
+            ));
+        }
         match (state.as_str(), run) {
             (ACTIVE, Some(run)) => quests.active.push((objective, run)),
             _ => quests.done.push(objective),
@@ -100,20 +113,35 @@ pub async fn save_character_quests(
         .bind(character_id)
         .execute(&mut *transaction)
         .await?;
+    let cooldown_of = |objective: &String| {
+        quests
+            .cooldowns
+            .iter()
+            .find(|(id, _)| id == objective)
+            .map(|(_, ends_ms)| to_column(*ends_ms, "quest cooldown end"))
+            .transpose()
+    };
     let rows = quests
         .active
         .iter()
-        .map(|(objective, run)| (objective, ACTIVE, Some(run)))
-        .chain(quests.done.iter().map(|objective| (objective, DONE, None)));
-    for (objective, state, run) in rows {
+        .map(|(objective, run)| (objective, ACTIVE, Some(run), None))
+        .chain(
+            quests
+                .done
+                .iter()
+                .map(|objective| (objective, DONE, None, Some(objective))),
+        );
+    for (objective, state, run, cooled) in rows {
+        let cooldown_ends_ms = cooled.map(cooldown_of).transpose()?.flatten();
         sqlx::query(
-            "INSERT INTO character_quest (character_id, objective_id, state, run) \
-             VALUES ($1, $2, $3, $4)",
+            "INSERT INTO character_quest (character_id, objective_id, state, run, \
+             cooldown_ends_ms) VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(character_id)
         .bind(objective)
         .bind(state)
         .bind(run)
+        .bind(cooldown_ends_ms)
         .execute(&mut *transaction)
         .await?;
     }
@@ -145,7 +173,13 @@ mod tests {
                     serde_json::json!({"tasks": ["Idle"], "listed": [], "tracker_version": 4}),
                 ),
             ],
-            done: vec!["01_Tutorial".to_owned(), "12_GetOffBeach".to_owned()],
+            done: vec![
+                "01_Tutorial".to_owned(),
+                "0699_0101_Barkimedes_v2".to_owned(),
+                "12_GetOffBeach".to_owned(),
+            ],
+            // The daily reset after the retail completion of 2026-06-13 16:49:22 UTC.
+            cooldowns: vec![("0699_0101_Barkimedes_v2".to_owned(), 1_781_406_000_000)],
         }
     }
 

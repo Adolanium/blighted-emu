@@ -104,6 +104,14 @@ const MOUNT_CAPSULE_HALF_LINE_M: f32 = 1.0;
 /// The upright lines at the capsule's radius on which [`capsule_fits`] looks for a solid.
 /// Inferred: an own choice, one each 45° around the middle line.
 const CAPSULE_RING_LINES: u8 = 8;
+/// How far out from the capsule's middle [`slide_off_capsule_hit`] looks for the face of the
+/// solid an edge line met, m: the capsule's width. Inferred: a line that ends just at the radius
+/// misses a sloped face whose lowest point on the edge line is the line's end (live 2026-12-12:
+/// a face sloped 71°, met at 0.6 m over the feet).
+const CAPSULE_FACE_REACH_M: f32 = 2.0 * PLAYER_RADIUS_M;
+/// How many times [`capsule_contact`] halves a step to find where the capsule meets a solid:
+/// within 1/256 of the step. Inferred: an own choice, under 1 mm at a sprint's frame.
+const CAPSULE_CONTACT_HALVINGS: u8 = 8;
 /// How high above the feet a solid is a wall to a walking body, m: the character controller's
 /// highest step-up detection (`slices/player.dynamicslice` `m_stepUpMaxDetectionHeight` 1.3); a
 /// solid lower than that is stepped onto or slid over. The level collision of the tutorial beach
@@ -253,6 +261,16 @@ pub const ROAD_HEIGHT_THRESHOLD_M: f32 = 1.0;
 /// `Sprint_TravelMode` installed for 3 s; retail `walk_running_crouch_prone_2_freedom`: the boost
 /// 3.1 to 3.3 s after the motion started, twice).
 pub const ROAD_SPRINT_DELAY_S: f32 = 3.0;
+/// How long a mount keeps its road speeds after it leaves a road, s
+/// (`javelin.mount-remain-onroad-when-offroad-seconds`, read by `FUN_145c50570`). Inferred: no
+/// client file, config or default call holds the value; retail ledgers, 22 clean mounted road
+/// leaves: the road speed held a median 1.045 s (quartiles 0.75 and 1.11 s).
+pub const MOUNT_ROAD_HOLD_S: f32 = 1.0;
+/// How long a mount's speeds then go from the road's to the off road ones, s
+/// (`javelin.mount-lerp-to-offroad-from-onroad-seconds`, `FUN_145c50570`). Inferred as
+/// [`MOUNT_ROAD_HOLD_S`]: the same 22 leaves eased a median 0.95 s (quartiles 0.74 and 1.15 s);
+/// the hold and the ease together a median 2.05 s (quartiles 1.90 and 2.11 s).
+pub const MOUNT_ROAD_EASE_S: f32 = 1.0;
 /// The road boost's `SprintSpeedMod` (`javelindata_statuseffects_common.datasheet`
 /// `Traversal_RoadSprintBoost_Haste`; retail `walk_running_crouch_prone`: 6.32 m/s on a road
 /// against 5.50 m/s before the boost, 1.15 times).
@@ -893,6 +911,29 @@ impl MountPace {
         }
     }
 
+    /// These speeds and turn rates moved a `share` (0 to 1) of the way to `to`'s.
+    fn toward(self, to: Self, share: f32) -> Self {
+        let blend = |from: f32, to: f32| from + (to - from) * share;
+        let turn = |from: MountTurn, to: MountTurn| MountTurn {
+            speeds_mps: std::array::from_fn(|index| {
+                blend(from.speeds_mps[index], to.speeds_mps[index])
+            }),
+            rates: std::array::from_fn(|index| blend(from.rates[index], to.rates[index])),
+        };
+        Self {
+            run_mps: blend(self.run_mps, to.run_mps),
+            walk_mps: blend(self.walk_mps, to.walk_mps),
+            slow_walk_mps: blend(self.slow_walk_mps, to.slow_walk_mps),
+            acceleration_mps2: blend(self.acceleration_mps2, to.acceleration_mps2),
+            deceleration_mps2: blend(self.deceleration_mps2, to.deceleration_mps2),
+            walk_acceleration_mps2: blend(self.walk_acceleration_mps2, to.walk_acceleration_mps2),
+            walk_deceleration_mps2: blend(self.walk_deceleration_mps2, to.walk_deceleration_mps2),
+            turn: turn(self.turn, to.turn),
+            turn_gamepad: turn(self.turn_gamepad, to.turn_gamepad),
+            walk_turn_rate: blend(self.walk_turn_rate, to.walk_turn_rate),
+        }
+    }
+
     /// The share of the angle left that its rider's body turns in 1/30 s at the mount's speed
     /// `speed_mps` (`FUN_142b27320`, Observed: the client's turn rate of an
     /// `InputRelativeFacing` with `UseMountTurnRate`): the walk's rate while it walks (Inferred:
@@ -930,6 +971,36 @@ impl MountPaces {
             * self.dash_speed_scale.max(1.0)
     }
 
+    /// The speeds of `surface`.
+    const fn on(&self, surface: MountSurface) -> MountPace {
+        match surface {
+            MountSurface::OnRoad => self.on_road,
+            MountSurface::OffRoad => self.off_road,
+            MountSurface::InVeryShallowWater => self.very_shallow_water,
+            MountSurface::InShallowWater => self.shallow_water,
+            MountSurface::InDeepWater => self.deep_water,
+        }
+    }
+
+    /// The speeds of a mount `on_s` s on `surface` after it came from `left` (`FUN_145c50570`,
+    /// Observed): off the roads right after a road, the road's speeds for [`MOUNT_ROAD_HOLD_S`],
+    /// then linear to the off road speeds over [`MOUNT_ROAD_EASE_S`]; else the surface's own
+    /// speeds at once.
+    fn after(&self, surface: MountSurface, left: MountSurface, on_s: f32) -> MountPace {
+        let own = self.on(surface);
+        if surface != MountSurface::OffRoad || left != MountSurface::OnRoad {
+            return own;
+        }
+        if on_s <= MOUNT_ROAD_HOLD_S {
+            self.on_road
+        } else if on_s < MOUNT_ROAD_HOLD_S + MOUNT_ROAD_EASE_S {
+            self.on_road
+                .toward(own, (on_s - MOUNT_ROAD_HOLD_S) / MOUNT_ROAD_EASE_S)
+        } else {
+            own
+        }
+    }
+
     /// The speeds of the movement row `movement`.
     #[allow(clippy::cast_possible_truncation, reason = "dash scales near 1")]
     pub fn of(movement: &MountMovement) -> Self {
@@ -952,6 +1023,12 @@ struct Mounted {
     paces: MountPaces,
     /// The speeds of the surface under the mount now.
     pace: MountPace,
+    /// The surface under the mount now.
+    surface: MountSurface,
+    /// The surface it was on before.
+    left: MountSurface,
+    /// How long it has been on `surface`, s.
+    surface_s: f32,
     dashing: bool,
     slow_walk: bool,
     /// The velocity the running mount action keeps, from the start of its fragment.
@@ -2071,31 +2148,129 @@ pub fn stop_at_walls(ground: &(impl Ground + ?Sized), from: Position, to: Positi
 /// a solid whose top is a floor within the floor search at a ring line (a crate the body stands
 /// against: the floor search stops a walk into it short of its face) is not tested there.
 pub fn capsule_fits(ground: &(impl Ground + ?Sized), feet: Position, shape: CapsuleShape) -> bool {
+    capsule_hit(ground, feet, shape).is_none()
+}
+
+/// The lowest solid of `ground` in the capsule of `shape` with its feet at `feet`, on the lines
+/// of [`capsule_fits`]: its height, and the unit direction in the ground plane of the edge line
+/// that meets it (`None` for the middle line); `None` where the capsule fits.
+fn capsule_hit(
+    ground: &(impl Ground + ?Sized),
+    feet: Position,
+    shape: CapsuleShape,
+) -> Option<(f32, Option<[f32; 2]>)> {
     let line_top = feet.z + PLAYER_RADIUS_M + 2.0 * shape.half_line_m();
-    let free = |x: f32, y: f32, from: f32, to: f32| {
-        from >= to
-            || ground
-                .first_solid(Position { x, y, z: from }, Position { x, y, z: to })
-                .is_none()
+    let hit = |x: f32, y: f32, from: f32, to: f32| {
+        (from < to)
+            .then(|| ground.first_solid(Position { x, y, z: from }, Position { x, y, z: to }))
+            .flatten()
+            .map(|(at, _)| at.z)
     };
-    has_head_room(ground, feet, shape)
-        && (0..CAPSULE_RING_LINES).all(|line| {
-            let turn = f32::from(line) * std::f32::consts::TAU / f32::from(CAPSULE_RING_LINES);
-            let (sin, cos) = turn.sin_cos();
-            let (x, y) = (
-                feet.x + cos * PLAYER_RADIUS_M,
-                feet.y + sin * PLAYER_RADIUS_M,
-            );
-            let floor = ground
-                .floor_at(x, y, feet.z)
-                .map_or(feet.z, |floor| floor.max(feet.z));
-            free(
-                x,
-                y,
-                (floor + STEP_UP_M).max(feet.z + PLAYER_RADIUS_M),
-                line_top,
-            )
-        })
+    let ring = (0..CAPSULE_RING_LINES).filter_map(|line| {
+        let turn = f32::from(line) * std::f32::consts::TAU / f32::from(CAPSULE_RING_LINES);
+        let (sin, cos) = turn.sin_cos();
+        let (x, y) = (
+            feet.x + cos * PLAYER_RADIUS_M,
+            feet.y + sin * PLAYER_RADIUS_M,
+        );
+        let floor = ground
+            .floor_at(x, y, feet.z)
+            .map_or(feet.z, |floor| floor.max(feet.z));
+        hit(
+            x,
+            y,
+            (floor + STEP_UP_M).max(feet.z + PLAYER_RADIUS_M),
+            line_top,
+        )
+        .map(|z| (z, Some([cos, sin])))
+    });
+    hit(
+        feet.x,
+        feet.y,
+        feet.z + STEP_UP_M,
+        feet.z + shape.height_m(),
+    )
+    .map(|z| (z, None))
+    .into_iter()
+    .chain(ring)
+    .min_by(|a, b| a.0.total_cmp(&b.0))
+}
+
+/// Where a body at `from`, whose capsule fits there, stops on its step to `to` on the ground
+/// when its capsule does not fit at `to` ([`capsule_fits`]): it walks the part of the step on
+/// which the capsule still fits, up to the solid ([`capsule_contact`]), then slides the rest of
+/// the step along the face of the solid, found on the way from the capsule's middle out along
+/// the edge line that meets it, at the height where it meets it ([`Ground::wall`]), onto a floor
+/// within the plain step [`STEP_UP_M`] of its feet, where the capsule fits; else it stays at the
+/// solid. The wall test looks [`WALL_HEIGHT_M`] over the feet, above a table's or a rail's top,
+/// and the floor search sees no rise under a top with open space under it. Live 2026-12-12 (sim
+/// records 21024 to 21035): strafing toward a sloped plank 0.6 to 1.14 m over the feet, the
+/// client walked up to it and slid along it, while ours walked on until 3 of its 8 edge lines
+/// were in the plank, where the standing shape no longer fits and the inventory screen closed.
+fn slide_off_capsule_hit(
+    ground: &(impl Ground + ?Sized),
+    from: Position,
+    to: Position,
+    shape: CapsuleShape,
+) -> Position {
+    let Some((hit_z, edge)) = capsule_hit(ground, to, shape) else {
+        return to;
+    };
+    if capsule_hit(ground, from, shape).is_some() {
+        return to;
+    }
+    let contact = capsule_contact(ground, from, to, shape);
+    let normal = edge.and_then(|[cos, sin]| {
+        ground.wall(
+            Position { z: hit_z, ..to },
+            Position {
+                x: to.x + cos * CAPSULE_FACE_REACH_M,
+                y: to.y + sin * CAPSULE_FACE_REACH_M,
+                z: hit_z,
+            },
+        )
+    });
+    let Some(normal) = normal else {
+        return contact;
+    };
+    let rest = [to.x - contact.x, to.y - contact.y];
+    let into = (rest[0] * normal[0] + rest[1] * normal[1]).min(0.0);
+    let (x, y) = (
+        contact.x + rest[0] - into * normal[0],
+        contact.y + rest[1] - into * normal[1],
+    );
+    ground
+        .floor_at(x, y, contact.z)
+        .filter(|floor| (floor - contact.z).abs() <= STEP_UP_M)
+        .map(|z| Position { x, y, z })
+        .filter(|slid| capsule_fits(ground, *slid, shape))
+        .unwrap_or(contact)
+}
+
+/// The farthest place on the step from `from`, where the capsule of `shape` fits, to `to`,
+/// where it does not, at which the capsule still fits: halved [`CAPSULE_CONTACT_HALVINGS`]
+/// times, the feet's height in step with the step.
+fn capsule_contact(
+    ground: &(impl Ground + ?Sized),
+    from: Position,
+    to: Position,
+    shape: CapsuleShape,
+) -> Position {
+    let at = |part: f32| Position {
+        x: from.x + (to.x - from.x) * part,
+        y: from.y + (to.y - from.y) * part,
+        z: from.z + (to.z - from.z) * part,
+    };
+    let (mut fits, mut meets) = (0.0, 1.0);
+    for _ in 0..CAPSULE_CONTACT_HALVINGS {
+        let middle = (fits + meets) / 2.0;
+        if capsule_fits(ground, at(middle), shape) {
+            fits = middle;
+        } else {
+            meets = middle;
+        }
+    }
+    at(fits)
 }
 
 /// Whether the middle line of the capsule of `shape` with its feet at `feet` is free of the
@@ -2208,6 +2383,9 @@ impl Character {
         self.mount = Some(Mounted {
             paces,
             pace: paces.off_road,
+            surface: MountSurface::OffRoad,
+            left: MountSurface::OffRoad,
+            surface_s: 0.0,
             dashing: false,
             slow_walk: false,
             kept: None,
@@ -2598,7 +2776,7 @@ impl Character {
         // Where no water is, no floor of water holds the body.
         let swim = surface.map_or(f32::NEG_INFINITY, swim_floor);
         let wading = self.is_wading(surface);
-        self.update_mount_pace(ground, surface);
+        self.update_mount_pace(ground, surface, dt_s);
         let posture = self.posture;
         self.change_posture(intent, wading);
         if self.posture != posture {
@@ -3740,26 +3918,40 @@ impl Character {
         near_terrain && ground.road_share(x, y) >= ROAD_SHARE_MIN
     }
 
-    /// The speeds of the surface under its mount, with the water `surface` there: deep water
+    /// The surface under its mount after `dt_s`, with the water `surface` there: deep water
     /// while it swims, else the depth over its feet ([`WaterDepth`]), else a road
     /// ([`Self::on_road`], Inferred: the client's road surface, as for the sprint's road boost)
-    /// or off the roads.
-    fn update_mount_pace(&mut self, ground: &(impl Ground + ?Sized), surface: Option<f32>) {
-        let Some(mounted) = self.mount else {
+    /// or off the roads; and its speeds there ([`MountPaces::after`]).
+    fn update_mount_pace(
+        &mut self,
+        ground: &(impl Ground + ?Sized),
+        surface: Option<f32>,
+        dt_s: f32,
+    ) {
+        let Some(mut mounted) = self.mount else {
             return;
         };
         let depth = surface.map_or(WaterDepth::None, |surface| {
             WaterDepth::of(surface - self.position.z)
         });
-        let paces = mounted.paces;
-        let pace = match depth {
-            _ if self.swimming => paces.deep_water,
-            WaterDepth::Shallow => paces.shallow_water,
-            WaterDepth::VeryShallow => paces.very_shallow_water,
-            WaterDepth::None if self.on_road(ground) => paces.on_road,
-            WaterDepth::None => paces.off_road,
+        let now = match depth {
+            _ if self.swimming => MountSurface::InDeepWater,
+            WaterDepth::Shallow => MountSurface::InShallowWater,
+            WaterDepth::VeryShallow => MountSurface::InVeryShallowWater,
+            WaterDepth::None if self.on_road(ground) => MountSurface::OnRoad,
+            WaterDepth::None => MountSurface::OffRoad,
         };
-        self.mount = Some(Mounted { pace, ..mounted });
+        if now == mounted.surface {
+            mounted.surface_s += dt_s;
+        } else {
+            mounted.left = mounted.surface;
+            mounted.surface = now;
+            mounted.surface_s = 0.0;
+        }
+        mounted.pace = mounted
+            .paces
+            .after(mounted.surface, mounted.left, mounted.surface_s);
+        self.mount = Some(mounted);
     }
 
     /// The keys' way `way` as a moving body in a fall off an edge follows it in `dt_s`: turned
@@ -4011,7 +4203,8 @@ impl Character {
     /// tutorial, a climb or descent 0.026 m worse; level-collision note 2026-09-20.)
     /// One record on the ground ([`Self::walk_floor`]); a step that ends under a solid lower
     /// than the body is not taken: the body stays at its place and on its footing
-    /// ([`keep_head_room`]).
+    /// ([`keep_head_room`]); one that ends where its capsule meets a solid slides along it
+    /// ([`slide_off_capsule_hit`]).
     fn walk(
         &mut self,
         next: &mut Position,
@@ -4021,9 +4214,15 @@ impl Character {
     ) {
         let (start, vertical) = (self.position, self.vertical);
         self.walk_floor(next, distance, ground, swim_climbs);
-        let kept = keep_head_room(ground, start, *next, self.capsule_shape());
+        let shape = self.capsule_shape();
+        let kept = keep_head_room(ground, start, *next, shape);
+        let kept = if kept == *next {
+            slide_off_capsule_hit(ground, start, kept, shape)
+        } else {
+            start
+        };
         if kept != *next {
-            *next = start;
+            *next = kept;
             self.vertical = vertical;
         }
     }
@@ -4385,6 +4584,70 @@ mod tests {
         );
         let outside = walk(0.0, 1);
         assert!(outside.y <= Boulder::EDGE_Y, "{outside:?}");
+    }
+
+    /// Flat ground at 0 m, and north of [`Table::EDGE_Y`] a table: a solid from
+    /// [`Table::UNDER_M`] to [`Table::TOP_M`] over the ground, open under it, too high to step
+    /// onto and under the wall test's height, whose face the walls see only between those.
+    struct Table;
+
+    impl Table {
+        const EDGE_Y: f32 = 1.0;
+        const UNDER_M: f32 = 0.67;
+        const TOP_M: f32 = 1.14;
+
+        fn spans(z: f32) -> bool {
+            (Self::UNDER_M..=Self::TOP_M).contains(&z)
+        }
+    }
+
+    impl Ground for Table {
+        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+            Some(0.0)
+        }
+
+        fn wall(&self, from: Position, to: Position) -> Option<[f32; 2]> {
+            (from.y <= Self::EDGE_Y && to.y > Self::EDGE_Y && Self::spans(from.z))
+                .then_some([0.0, -1.0])
+        }
+
+        fn first_solid(&self, from: Position, to: Position) -> Option<(Position, Option<u64>)> {
+            let (low, high) = (from.z.min(to.z), from.z.max(to.z));
+            (from.y.max(to.y) > Self::EDGE_Y && low <= Self::TOP_M && high >= Self::UNDER_M)
+                .then_some((
+                    Position {
+                        z: low.max(Self::UNDER_M),
+                        ..to
+                    },
+                    None,
+                ))
+        }
+    }
+
+    /// Live 2026-12-12 (sim records 21024 to 21035): strafing at a table's edge, the client
+    /// stopped short of it and slid along it, while ours walked on under its edge until the
+    /// standing shape no longer fitted. A body slides along a solid its capsule meets.
+    #[test]
+    fn a_body_slides_along_a_table_edge_its_capsule_meets_and_keeps_its_fit() {
+        const NORTH_EAST: f32 = -std::f32::consts::FRAC_PI_4;
+        let mut character = Character::new(origin());
+        for _ in 0..30 {
+            character.step(
+                CharacterInput {
+                    yaw: NORTH_EAST,
+                    ..input(1, 0)
+                },
+                &Table,
+                SEA,
+            );
+            assert!(
+                capsule_fits(&Table, character.position(), CapsuleShape::Default),
+                "{:?}",
+                character.position()
+            );
+        }
+        let at = character.position();
+        assert!(at.x > 1.0 && at.y <= Table::EDGE_Y, "slid along: {at:?}");
     }
 
     #[test]
@@ -7543,6 +7806,162 @@ mod tests {
         assert!(!rider.is_mounted());
         ride(&mut rider, forward, &Flat, SEA);
         assert!((speed(&rider) - SPRINT_SPEED_MPS).abs() < CLOSE);
+    }
+
+    /// Flat ground at height 0 that is road up to `edge_y` and off the roads after it.
+    struct RoadEnd {
+        edge_y: f32,
+    }
+
+    impl Ground for RoadEnd {
+        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+            Some(0.0)
+        }
+
+        fn road_share(&self, _: f32, y: f32) -> f32 {
+            if y < self.edge_y { 1.0 } else { 0.0 }
+        }
+    }
+
+    /// One input record of a rider on `ground` with the forward key.
+    fn ride_forward(rider: &mut Character, ground: &impl Ground) {
+        rider.step(
+            CharacterInput {
+                intent: Intent {
+                    forward: 1,
+                    ..Intent::default()
+                },
+                yaw: 0.0,
+                dt_s: DT,
+            },
+            ground,
+            SEA,
+        );
+    }
+
+    /// The run the mount's speeds ask for now.
+    fn mount_run(rider: &Character) -> f32 {
+        rider.mount.expect("on a mount").pace.run_mps
+    }
+
+    #[test]
+    fn a_mount_holds_its_road_speed_past_a_road_edge_then_eases_off() {
+        const EDGE_Y: f32 = 30.0;
+        const HOLD_STEPS: usize = 30;
+        const HALF_EASE_STEPS: usize = 45;
+        const EASE_END_STEPS: usize = 60;
+        const AFTER_STEPS: usize = 90;
+        // One record of the eased target falls 0.075 m/s; the body follows within a record.
+        const FOLLOW_MPS: f32 = 0.1;
+        let paces = riding_paces();
+        let on_road = paces.on_road.run_mps;
+        let off_road = paces.off_road.run_mps;
+        let ground = RoadEnd { edge_y: EDGE_Y };
+        let mut rider = Character::new(origin());
+        rider.mount(paces);
+        while rider.position().y < EDGE_Y {
+            ride_forward(&mut rider, &ground);
+        }
+        assert!((rider.velocity()[1] - on_road).abs() < CLOSE, "on the road");
+        // A record reads the surface where it starts: the one after the crossing is 0 s off road.
+        let mut curve = Vec::new();
+        while curve.len() <= AFTER_STEPS {
+            ride_forward(&mut rider, &ground);
+            curve.push((mount_run(&rider), rider.velocity()[1]));
+        }
+        for (step, (run, speed)) in curve.iter().enumerate().take(HOLD_STEPS + 1) {
+            assert!((run - on_road).abs() < CLOSE, "held at {step}: {run}");
+            assert!((speed - on_road).abs() < CLOSE, "held at {step}: {speed}");
+        }
+        let half = f32::midpoint(on_road, off_road);
+        assert!(
+            (curve[HALF_EASE_STEPS].0 - half).abs() < CLOSE,
+            "half eased"
+        );
+        for pair in curve[HOLD_STEPS..=EASE_END_STEPS].windows(2) {
+            assert!(pair[1].0 < pair[0].0, "eases down: {pair:?}");
+        }
+        for (step, (run, speed)) in curve.iter().enumerate().skip(HOLD_STEPS) {
+            assert!(
+                speed - run < FOLLOW_MPS,
+                "follows at {step}: {speed} to {run}"
+            );
+        }
+        for (step, (run, _)) in curve.iter().enumerate().skip(EASE_END_STEPS) {
+            assert!((run - off_road).abs() < CLOSE, "off road at {step}: {run}");
+        }
+        assert!(
+            (curve[AFTER_STEPS].1 - off_road).abs() < CLOSE,
+            "off road speed"
+        );
+    }
+
+    #[test]
+    fn a_mount_takes_the_road_speed_at_once_and_water_ends_the_hold() {
+        // The water 0.5 m over the feet is very shallow.
+        const VERY_SHALLOW_SEA_M: f32 = 0.5;
+        let paces = riding_paces();
+        let mut rider = Character::new(origin());
+        rider.mount(paces);
+        ride_forward(&mut rider, &Flat);
+        assert!((mount_run(&rider) - paces.off_road.run_mps).abs() < CLOSE);
+        ride_forward(&mut rider, &WholeRoad);
+        assert!(
+            (mount_run(&rider) - paces.on_road.run_mps).abs() < CLOSE,
+            "road at once"
+        );
+        ride_forward(&mut rider, &Flat);
+        assert!(
+            (mount_run(&rider) - paces.on_road.run_mps).abs() < CLOSE,
+            "held"
+        );
+        rider.step(
+            CharacterInput {
+                intent: Intent::default(),
+                yaw: 0.0,
+                dt_s: DT,
+            },
+            &Flat,
+            VERY_SHALLOW_SEA_M,
+        );
+        assert!(
+            (mount_run(&rider) - paces.very_shallow_water.run_mps).abs() < CLOSE,
+            "water at once"
+        );
+    }
+
+    #[test]
+    fn a_road_hold_goes_on_across_a_sim_handoff() {
+        const HELD_STEPS: usize = 15;
+        const AFTER_STEPS: usize = 75;
+        let paces = riding_paces();
+        let mut giver = Character::new(origin());
+        giver.mount(paces);
+        ride(
+            &mut giver,
+            Intent {
+                forward: 1,
+                ..Intent::default()
+            },
+            &WholeRoad,
+            SEA,
+        );
+        for _ in 0..HELD_STEPS {
+            ride_forward(&mut giver, &Flat);
+        }
+        let bytes = postcard::to_allocvec(&giver).expect("the body encodes");
+        let mut taker: Character = postcard::from_bytes(&bytes).expect("the body decodes");
+        assert!(
+            (mount_run(&taker) - paces.on_road.run_mps).abs() < CLOSE,
+            "still held"
+        );
+        for step in 0..AFTER_STEPS {
+            ride_forward(&mut giver, &Flat);
+            ride_forward(&mut taker, &Flat);
+            assert_eq!(taker.velocity(), giver.velocity(), "record {step}");
+            assert_eq!(taker.position(), giver.position(), "record {step}");
+        }
+        assert!((mount_run(&taker) - paces.off_road.run_mps).abs() < CLOSE);
     }
 
     #[test]

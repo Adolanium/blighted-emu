@@ -100,6 +100,10 @@ pub trait FleetBot: Send + 'static {
     /// What fails in a tick.
     type Error: Into<TickFailure>;
 
+    /// The login answer admitted the bot as the character `character` (UUID text, when the
+    /// answer names one). A bot that needs no character id ignores it.
+    fn admitted(&mut self, _character: Option<&str>) {}
+
     /// One tick of the REP run, `since` the registration.
     ///
     /// # Errors
@@ -375,6 +379,7 @@ async fn run_bot<B: FleetBot>(
         Ok(admission) => admission,
         Err(error) => return B::failed(error.to_string()),
     };
+    bot.admitted(admission.token.character_id.as_deref());
     let client = match new_client(login_token(&admission.token)) {
         Ok(client) => client,
         Err(error) => return B::failed(error.to_string()),

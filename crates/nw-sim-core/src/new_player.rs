@@ -86,6 +86,40 @@ impl StartBeach {
         }
     }
 
+    /// The beach whose first quest is `objective` (any case).
+    pub fn of_objective(objective: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|beach| beach.objective().eq_ignore_ascii_case(objective))
+    }
+
+    /// The level entity of the beach's watchtower home point (retail kind 8: a new character's
+    /// recall point before its first inn; Observed, `Make_Characters` and
+    /// `own/newchar-retail-2026-09-18`: `[10093799988565398083]0`, `[2250018344340155867]0`).
+    pub const fn home_entity(self) -> u64 {
+        match self {
+            Self::MonarchsBluffs => 10_093_799_988_565_398_083,
+            Self::Windsward => 2_250_018_344_340_155_867,
+        }
+    }
+
+    /// The name of that home point (Observed).
+    pub const fn home_name(self) -> &'static str {
+        match self {
+            Self::MonarchsBluffs => "@MonarchsBluffs",
+            Self::Windsward => "@Windsward",
+        }
+    }
+
+    /// The position of that home point, where a recall to it lands (Observed; the landing is
+    /// Inferred: the retail player came into the watchtower's point of interest after it).
+    pub const fn home_position(self) -> [f32; 3] {
+        match self {
+            Self::MonarchsBluffs => [7301.87, 3092.48, 44.94],
+            Self::Windsward => [9608.18, 2366.53, 44.64],
+        }
+    }
+
     /// The beach whose start is nearest to `position`: the beach of a player who enters the
     /// open world there.
     pub fn nearest(position: Position) -> Self {

@@ -88,15 +88,17 @@ use nw_messages::{
     InteractionRequest, MemberState, NS_PER_MS, RAW_ID_LEN, ServerMessage,
     TeleportWithLoadingScreenMsg, TravelClientMsg, TravelServerMsg,
 };
-use nw_sim_core::{Ground, Position};
+use nw_sim_core::{Ground, Position, StartBeach};
 
 use crate::charting::CHART_EVENT;
 use crate::objectives::Event;
 use crate::travel_rules::{HousingRules, ShrinePoint, TravelRules};
 
+use super::camp_raids::CAMP_LOST_COOLDOWN_MS;
 use super::camps::{
     APPLY_ALL_RESOURCES_KIND, CampBuild, CampEntity, CampPlacement, placed_deployables,
 };
+use super::dungeon_respawns::{DungeonPoint, ReachedPoint, dungeon_home_state};
 use super::gear::ItemReason;
 use super::housing_states::{HouseViews, decoration_points, house_decoration};
 use super::quest_objects::gain_experience;
@@ -150,6 +152,8 @@ const LOADING_SCREEN: bool = true;
 /// object may stand some metres from its capital's place; generous, so that only a use from far
 /// away is refused.
 const CAPITAL_USE_REACH_M: f32 = 50.0;
+/// The bag weight share of a bag exactly at the encumbrance limit.
+const FULL_ENCUMBRANCE: f64 = 1.0;
 /// The decoration result of a done change (`eHousingDecorationResult_Success`, retail 0).
 const DECORATION_SUCCESS: u8 = 0;
 /// `eHousingDecorationResult_NotOwner` (the client's enum order, Inferred from success 0).
@@ -204,6 +208,9 @@ const UNSTUCK_LIFT_M: f32 = 0.2;
 /// How long after a camp's placement its owner may not bind to it (Observed: retail `Hivecamp`
 /// 1292 with the camp at 1781367544.712, `campBindCooldownEndTime` 60 s after the placement).
 const CAMP_BIND_COOLDOWN_MS: u64 = 60_000;
+/// The facet entity of the zero camp id that names no camp after a camp went (Observed:
+/// `enemy_pvp_destroying_camp` 32.289 s, 1292 `currentCampRef` the zero id and `0xffffffff`).
+const NO_CAMP_FACET: u64 = 0xffff_ffff;
 /// The farthest a player may die from its camp and respawn there, m (Inferred: the New World
 /// community wiki gives 500 m; the client takes the value of a camp point from its
 /// `PlayerDataManager`, client `FUN_1434fe630`, and its respawn screen shows a camp farther than
@@ -219,7 +226,9 @@ const SPIRIT_SHRINE_POINT_NAME: &[u8] = b"@ui_spirit_shrine";
 /// The name of a town or outpost home point (Observed: 22 of 22 retail points).
 const TOWN_POINT_NAME: &[u8] = b"@Respawn_OutpostName";
 /// The index of a single home point of an entity (every inn, house and camp of retail).
-const SINGLE_POINT: u32 = 0;
+pub(super) const SINGLE_POINT: u32 = 0;
+/// The cooldown of a start beach's watchtower point (Observed: 30 s in each retail element).
+const BEACH_POINT_COOLDOWN_MS: u64 = 30_000;
 /// `lastHouseRequestResponse` (0 in every retail body).
 const NO_HOUSE_RESPONSE: u8 = 0;
 /// The house flags retail sets on 756 of 804 owned houses.
@@ -335,6 +344,9 @@ pub(super) struct TravelState {
     pub(super) camp_build: Option<CampBuild>,
     /// The 5361 of that camp waits for its group to reach the client ([`super::camps`]).
     pub(super) camp_blocked_due: bool,
+    /// When its camp fell to a raid and went (unix ms; [`super::camp_raids`]): the camping
+    /// state names no camp with the bind cooldown from then on, until a new placement.
+    camp_lost_ms: Option<u64>,
     /// The versions of the owned house and home point lists its client has.
     houses_version: u64,
     homes_version: u64,
@@ -342,6 +354,8 @@ pub(super) struct TravelState {
     session: Option<(u64, u64)>,
     /// Its replicated housing states ([`super::housing_states`]).
     pub(super) houses: HouseViews,
+    /// Its home point inside the running expedition ([`super::dungeon_respawns`]).
+    dungeon_point: Option<ReachedPoint>,
 }
 
 impl TravelState {
@@ -363,6 +377,32 @@ impl TravelState {
         }
     }
 
+    /// The player came near `point`: it becomes its only home point.
+    pub(super) fn reach_dungeon_point(&mut self, point: DungeonPoint) {
+        if self
+            .dungeon_point
+            .is_some_and(|reached| reached.point.id == point.id)
+        {
+            return;
+        }
+        self.dungeon_point = Some(ReachedPoint {
+            point,
+            cooldown_end_ms: 0,
+            used: false,
+        });
+        self.due.homes = true;
+    }
+
+    /// The player respawns at its point inside the expedition: the point's cooldown runs to Unix
+    /// ms `cooldown_end_ms`. Gives the point's place.
+    pub(super) fn use_dungeon_point(&mut self, cooldown_end_ms: u64) -> Option<[f32; 3]> {
+        let reached = self.dungeon_point.as_mut()?;
+        reached.used = true;
+        reached.cooldown_end_ms = cooldown_end_ms;
+        self.due.homes = true;
+        Some(reached.point.position)
+    }
+
     /// The versions of the newest house and home point lists the client has, for the next sim.
     pub(super) fn list_versions(&self) -> ListVersions {
         ListVersions {
@@ -382,6 +422,28 @@ impl TravelState {
         carried
     }
 
+    /// The camping state goes out again: its camp's raid changed ([`super::camp_raids`]).
+    pub(super) fn camping_changed(&mut self) {
+        self.due.camping = true;
+    }
+
+    /// Its camp fell to a raid: the save and the home points forget it, and the camping state
+    /// goes out ([`super::camp_raids`]).
+    pub(super) fn camp_fell(&mut self) {
+        self.saved.placed_camp = None;
+        self.due.camping = true;
+        self.due.homes = true;
+    }
+
+    /// Its fallen camp went at `unix_ms`: the camping state names no camp with the bind
+    /// cooldown ([`CAMP_LOST_COOLDOWN_MS`]) and the builder state counts no placed camp
+    /// ([`super::camp_raids`]).
+    pub(super) fn camp_lost(&mut self, unix_ms: u64) {
+        self.camp_lost_ms = Some(unix_ms);
+        self.due.camping = true;
+        self.builder_changed(placed_deployables(false));
+    }
+
     /// The builder state changes by `change`: its set slots go out with the next travel states.
     pub(super) fn builder_changed(&mut self, change: BuilderState) {
         let due = self.due.builder.get_or_insert_default();
@@ -389,9 +451,14 @@ impl TravelState {
         due.placed = change.placed.or(due.placed);
     }
 
-    /// How many houses the player owns.
-    pub(super) fn houses(&self) -> u32 {
-        u32::try_from(self.saved.homes.len()).unwrap_or(u32::MAX)
+    /// The decoration score of the player's best house at `unix_ms` with the furniture of
+    /// `rules` ([`house_decoration`]); 0 without a house.
+    pub(super) fn best_decoration_score(&self, rules: &TravelRules, unix_ms: u64) -> f32 {
+        self.saved
+            .homes
+            .iter()
+            .map(|home| house_decoration(home, rules, unix_ms).score)
+            .fold(0.0, f32::max)
     }
 
     /// The homes it owns.
@@ -491,7 +558,7 @@ pub(super) fn id_of_raw(raw: &[u8; RAW_ID_LEN]) -> u64 {
 
 /// The reference of level entity `id` (the open world's zero phase; the third id, which only a
 /// client names, is 0).
-fn entity_ref(id: u64) -> PlotRef {
+pub(super) fn entity_ref(id: u64) -> PlotRef {
     let mut raw = [0; RAW_ID_LEN];
     raw[..size_of::<u64>()].copy_from_slice(&id.to_le_bytes());
     PlotRef {
@@ -705,25 +772,34 @@ impl SimWorld {
     }
 
     /// A recall of player `number` (`entity`) to the inn it checked in at, in front of its
-    /// innkeeper ([`TravelRules::inn_landing`]): refused without one or while the inn's cooldown
-    /// runs.
+    /// innkeeper ([`TravelRules::inn_landing`]); before any inn, to its start beach's watchtower
+    /// ([`StartBeach::home_position`]; retail answered such a recall as an inn recall). Refused
+    /// without either or while the point's cooldown runs.
     fn inn_recall(&mut self, entity: Entity, number: u64, now_ms: u64) {
         let unix_ms = self.unix_ms();
-        let cooldown_ms = self.content.travel.inn_cooldown_ms;
-        let inn = self.world.get::<Player>(entity).and_then(|player| {
+        let rules = &self.content.travel;
+        let landing = self.world.get::<Player>(entity).and_then(|player| {
             let saved = &player.travel.saved;
+            let (landing, cooldown_ms) = match saved.inn {
+                Some(inn) => (rules.inn_landing(inn), rules.inn_cooldown_ms),
+                None => (
+                    start_beach(&player.done_quests, self.quests_of_player(number))
+                        .map(StartBeach::home_position),
+                    BEACH_POINT_COOLDOWN_MS,
+                ),
+            };
             let ready = saved.inn_recalled_ms.saturating_add(cooldown_ms) <= unix_ms
                 || saved.inn_recalled_ms == 0;
-            saved.inn.filter(|_| ready)
+            landing.filter(|_| ready)
         });
-        match inn.and_then(|inn| self.content.travel.inn_landing(inn)) {
+        match landing {
             Some([x, y, z]) => {
                 self.start_channel(entity, number, Position { x, y, z }, now_ms, Purpose::Inn);
             }
             None => {
                 tracing::info!(
                     player = number,
-                    "inn recall refused (no inn or its cooldown runs)"
+                    "inn recall refused (no inn nor start beach, or its cooldown runs)"
                 );
                 self.send_travel(entity, &[housing(number, fast_travel_failed)]);
             }
@@ -924,11 +1000,17 @@ impl SimWorld {
         }
     }
 
+    /// The weight of the bag of `entity` as a share of the player's encumbrance limit; 0
+    /// without the limit (the `IfEncumbered` test of its action lists).
+    pub(super) fn encumbrance_share(&self, entity: Entity) -> f64 {
+        self.encumbrance_limit(entity)
+            .map_or(0.0, |limit| self.bag_load(entity) / limit)
+    }
+
     /// Whether the bag of `entity` weighs more than the player's encumbrance limit
     /// (`eCanFastTravelToSettlementResults_IsEncumbered`).
     fn encumbered(&self, entity: Entity) -> bool {
-        self.encumbrance_limit(entity)
-            .is_some_and(|limit| self.bag_load(entity) > limit)
+        self.encumbrance_share(entity) > FULL_ENCUMBRANCE
     }
 
     /// Ends the channel of player `number` (`entity`), when it has one, with 3042.
@@ -1027,8 +1109,10 @@ impl SimWorld {
     /// The channels, unstuck moves and markers due at `now_ms`, the travel states due, and the
     /// breadcrumbs of the players who stand somewhere new.
     pub(super) fn tick_travel(&mut self, now_ms: u64) {
+        self.reach_dungeon_points();
         self.tick_housing_states();
         self.tick_camps(now_ms);
+        self.tick_camp_raids(now_ms);
         self.send_travel_states();
         if self.is_tutorial() {
             return;
@@ -1099,9 +1183,14 @@ impl SimWorld {
         let unix_ms = self.unix_ms();
         let rules = &self.content.travel;
         let achievement_rules = &self.achievement_rules;
+        let quests = &self.quests;
         let mut query = self.world.query::<&mut Player>();
         for mut player in query.iter_mut(&mut self.world) {
             let number = player.number;
+            let beach = start_beach(
+                &player.done_quests,
+                quests.get(&number).map_or(&[][..], Vec::as_slice),
+            );
             let travel = &mut player.travel;
             let (start_ms, played_at_start_ms) = *travel
                 .session
@@ -1133,21 +1222,43 @@ impl SimWorld {
                 let shrines = rules.charted_shrine_points(|achievement| {
                     player.flow.has_achievement(achievement_rules, achievement)
                 });
-                let body = home_state(&player.travel, rules, &shrines).body();
+                let body = home_state(&player.travel, rules, &shrines, beach).body();
                 members.push((PLAYER_HOME_COMPONENT, PLAYER_HOME_TYPE_INDEX, body));
             }
             if due.camping {
                 let travel = &player.travel;
+                let lost = || {
+                    travel.camp_lost_ms.map(|lost_ms| {
+                        (
+                            CampRef {
+                                id: [0; RAW_ID_LEN],
+                                facet: NO_CAMP_FACET,
+                            },
+                            lost_ms.saturating_add(CAMP_LOST_COOLDOWN_MS),
+                        )
+                    })
+                };
                 let body = CampingState {
-                    current_camp: travel.camp.map(|camp| CampRef {
-                        id: camp.gde_ref,
-                        facet: camp.facet(),
-                    }),
+                    current_camp: travel
+                        .camp
+                        .map(|camp| CampRef {
+                            id: camp.gde_ref,
+                            facet: camp.facet(),
+                        })
+                        .or_else(|| lost().map(|(none, _)| none)),
                     camp_skin: travel.saved.camp_skin,
-                    under_attack: None,
-                    bind_cooldown_end_ns: travel.saved.placed_camp.map(|camp| {
-                        unix_ms_ns(camp.placed_ms.saturating_add(CAMP_BIND_COOLDOWN_MS))
-                    }),
+                    // Retail sends it for a camp that takes hits (`enemy_pvp_destroying_camp`
+                    // 0.478 s, 11.024 s and 29.288 s).
+                    under_attack: travel
+                        .camp
+                        .and_then(|camp| camp.health)
+                        .map(|health| health.under_attack),
+                    bind_cooldown_end_ns: travel
+                        .saved
+                        .placed_camp
+                        .map(|camp| camp.placed_ms.saturating_add(CAMP_BIND_COOLDOWN_MS))
+                        .or_else(|| lost().map(|(_, end_ms)| end_ms))
+                        .map(unix_ms_ns),
                 }
                 .body();
                 members.push((CAMPING_COMPONENT, CAMPING_TYPE_INDEX, Ok(body)));
@@ -2174,6 +2285,7 @@ impl SimWorld {
             let spawned = self.spawn_camp(entity, camp, false);
             if let Some(mut player) = self.world.get_mut::<Player>(entity) {
                 player.travel.camp = spawned;
+                player.travel.camp_lost_ms = None;
                 player.travel.saved.placed_camp = Some(PlacedCamp {
                     position: stored(camp.position),
                     tier: u8::try_from(camp.tier).unwrap_or(u8::MAX),
@@ -2353,7 +2465,17 @@ fn housing_state(travel: &TravelState, rules: &TravelRules, unix_ms: u64) -> Pla
     }
 }
 
-/// The home points of `travel`: its bound inn, its houses, its camp's respawn point, the spirit
+/// The start beach of a player that finished the objectives `done` and runs `active`: the beach
+/// whose first quest it holds or finished ([`StartBeach::objective`]).
+fn start_beach(done: &[String], active: &[super::ActiveQuest]) -> Option<StartBeach> {
+    done.iter()
+        .map(String::as_str)
+        .chain(active.iter().map(|quest| quest.def.id.as_str()))
+        .find_map(StartBeach::of_objective)
+}
+
+/// The home points of `travel`: its bound inn, else the watchtower of its start beach `beach`,
+/// its houses, its camp's respawn point, the spirit
 /// shrines and crow's nests it charted (`shrines`) and the towns and outposts it has been in. The
 /// state names no used point ([`PlayerHomeState::home_point_id`]): a named inn starts its 900 s
 /// recall cooldown again in the client at each send (live 2026-11-08: the end was the login's
@@ -2362,7 +2484,11 @@ fn home_state(
     travel: &TravelState,
     rules: &TravelRules,
     shrines: &[ShrinePoint],
+    beach: Option<StartBeach>,
 ) -> PlayerHomeState {
+    if let Some(reached) = travel.dungeon_point {
+        return dungeon_home_state(travel.homes_version, reached);
+    }
     let saved = &travel.saved;
     let point =
         |entity: u64, name: Vec<u8>, position: [f32; 3], cooldown_ns, cooldown_end_ns, kind| {
@@ -2393,6 +2519,18 @@ fn home_state(
             inn_cooldown_end_ns(saved.inn_recalled_ms, rules.inn_cooldown_ms),
             home_point_kind::INN,
         ))
+    });
+    // Retail sent the watchtower point from the first open-world arrival and never after the
+    // inn check-in (Inferred: the inn takes its place).
+    let watchtower = beach.filter(|_| saved.inn.is_none()).map(|beach| {
+        point(
+            beach.home_entity(),
+            beach.home_name().as_bytes().to_vec(),
+            beach.home_position(),
+            BEACH_POINT_COOLDOWN_MS.saturating_mul(NS_PER_MS),
+            inn_cooldown_end_ns(saved.inn_recalled_ms, BEACH_POINT_COOLDOWN_MS),
+            home_point_kind::STARTING_BEACH,
+        )
     });
     let houses = saved.homes.iter().map(|home| {
         let Point { x, y, z } = home.position.point();
@@ -2459,6 +2597,7 @@ fn home_state(
             version: Some(travel.homes_version),
             elements: inn
                 .into_iter()
+                .chain(watchtower)
                 .chain(houses)
                 .chain(camp)
                 .chain(shrines)
@@ -3923,6 +4062,68 @@ mod tests {
         assert_eq!(world.content.travel.inn_cooldown_ms, INN_COOLDOWN_MS);
     }
 
+    /// Retail (`Make_Characters`): a new character with no inn recalls to its start beach's
+    /// watchtower, kind 8 of its home points, and the inn check-in takes the point's place.
+    #[test]
+    fn a_recall_before_any_inn_goes_to_the_start_beach_watchtower() {
+        let mut world = world();
+        let entity = entity(&mut world);
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .done_quests
+            .push(StartBeach::MonarchsBluffs.objective().to_owned());
+        const BEACH: Option<StartBeach> = Some(StartBeach::MonarchsBluffs);
+        let player = world.world.get::<Player>(entity).expect("player");
+        let points = home_state(&player.travel, &world.content.travel, &[], BEACH)
+            .home_points
+            .expect("list")
+            .elements;
+        assert_eq!(
+            (points[0].kind, points[0].position, points[0].cooldown_ns),
+            (
+                home_point_kind::STARTING_BEACH,
+                StartBeach::MonarchsBluffs.home_position(),
+                BEACH_POINT_COOLDOWN_MS * NS_PER_MS
+            )
+        );
+        call(
+            &mut world,
+            TravelClientMsg::FastTravelLandmark {
+                header: header(component::PLAYER_HOUSING, PLAYER),
+                landmark: LandmarkRef {
+                    territory: TERRITORY,
+                    landmark_type: INN_RESPAWN_LANDMARK,
+                    position: [INN_AT[0], INN_AT[1], 0.0],
+                },
+            },
+            NOW,
+        );
+        answers(&mut world, NOW + CHANNEL_MS + 1);
+        let at = body(&mut world);
+        let [x, y, _] = StartBeach::MonarchsBluffs.home_position();
+        assert_eq!([at.x, at.y], [x, y], "at the watchtower");
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .travel
+            .saved
+            .inn = Some(INN);
+        let player = world.world.get::<Player>(entity).expect("player");
+        let points = home_state(&player.travel, &world.content.travel, &[], BEACH)
+            .home_points
+            .expect("list")
+            .elements;
+        assert!(
+            points
+                .iter()
+                .all(|point| point.kind != home_point_kind::STARTING_BEACH),
+            "the inn takes its place"
+        );
+    }
+
     #[test]
     fn a_teleporter_and_an_inn_check_in_from_far_away_are_refused() {
         let mut world = world();
@@ -4069,6 +4270,100 @@ mod tests {
         );
     }
 
+    /// Inside an expedition a respawn point near the player becomes its only home point (kind
+    /// 10, as retail's); a death respawns on it and names it as used, with its 30 s cooldown.
+    #[test]
+    fn an_expedition_respawn_point_is_the_home_point_and_the_respawn_lands_on_it() {
+        use super::super::dungeon_respawns::{
+            DUNGEON_POINT_COOLDOWN_MS, DUNGEON_POINT_KIND, DUNGEON_POINT_REACH_M,
+        };
+        use crate::world::tests::{SERVER_TIME, admit_at, settings, slot};
+        /// Players the test sim takes.
+        const PLAYERS: usize = 4;
+        /// The test run's phase.
+        const RUN_PHASE: u64 = 3;
+        /// The test player.
+        const DIVER: u64 = 77;
+        const POINT: [f32; 3] = [40.0, 30.0, 5.0];
+        let mode = crate::world::instances::tests::trial();
+        let map = mode.map.clone();
+        let mut settings = settings(PLAYERS, PLAYERS as u32);
+        settings.instance_role = true;
+        settings.level = nw_messages::LevelSpec::instance(
+            &map.folder,
+            &map.map_name,
+            &map.coatlicue_path,
+            map.frame,
+        );
+        let content = Arc::new(crate::player_content::PlayerContent {
+            instances: nw_content::instances::InstanceCatalog::build([mode.clone()]),
+            dungeon_landmarks: vec![POINT],
+            ..crate::player_content::PlayerContent::default()
+        });
+        let mut world = SimWorld::new(
+            settings,
+            crate::login::WorldIds::random(0).expect("ids"),
+            Arc::new(nw_sim_core::test_support::NoGround),
+            slot("inst-1"),
+            crate::combat::tests::test_combat(),
+            content,
+        );
+        let diver = admit_at(DIVER, 0.0, true);
+        assert_eq!(
+            world.open_instance(
+                uuid::Uuid::from_u128(5),
+                &mode.id,
+                RUN_PHASE,
+                vec![diver.character],
+                None,
+                NOW
+            ),
+            nw_bus::InstanceOpened::Opened
+        );
+        world.admit(&diver, NOW, SERVER_TIME).expect("admit");
+        let entity = world.player_by_number(DIVER).expect("player");
+        world
+            .world
+            .get_mut::<Vitals>(entity)
+            .expect("vitals")
+            .spawned = true;
+        let near = Position {
+            x: POINT[0] + DUNGEON_POINT_REACH_M - 1.0,
+            y: POINT[1],
+            z: POINT[2],
+        };
+        world.place_player(entity, near, None, Placement::Drop, NOW);
+        world.reach_dungeon_points();
+        let player = world.world.get::<Player>(entity).expect("player");
+        let homes = home_state(&player.travel, &world.content.travel, &[], None);
+        let points = homes.home_points.expect("list").elements;
+        assert_eq!(points.len(), 1, "the open world's points are gone");
+        assert_eq!(
+            (points[0].kind, points[0].position),
+            (DUNGEON_POINT_KIND, POINT)
+        );
+        assert!(homes.home_point_id.is_none(), "not used yet");
+        {
+            let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
+            let max = vitals.health.max();
+            vitals.health.take(max);
+            vitals.dead_since_ms = Some(NOW);
+        }
+        let later = NOW + world.combat.min_respawn_ms;
+        let at = world
+            .request_respawn(&connection(DIVER), None, later)
+            .expect("respawn");
+        assert_eq!((at.x, at.y), (POINT[0], POINT[1]));
+        let player = world.world.get::<Player>(entity).expect("player");
+        let homes = home_state(&player.travel, &world.content.travel, &[], None);
+        let point = &homes.home_points.expect("list").elements[0];
+        assert_eq!(homes.home_point_id.as_ref(), Some(&point.id));
+        assert_eq!(
+            point.cooldown_end_ns,
+            (world.unix_ms() + DUNGEON_POINT_COOLDOWN_MS) * NS_PER_MS
+        );
+    }
+
     #[test]
     fn the_travel_states_go_out_after_the_card_and_list_the_home_points() {
         let mut world = world();
@@ -4103,7 +4398,7 @@ mod tests {
         ] {
             assert!(classes.contains(&class), "class {class}");
         }
-        let homes = home_state(&player.travel, &world.content.travel, &[]);
+        let homes = home_state(&player.travel, &world.content.travel, &[], None);
         let points = homes.home_points.expect("list").elements;
         assert_eq!(points.len(), 1);
         assert_eq!(
@@ -4225,6 +4520,7 @@ mod tests {
             &TravelState::default(),
             &TravelRules::default(),
             &[shrine, crows_nest],
+            None,
         );
         let points = state.home_points.expect("list").elements;
         assert_eq!(points.len(), 2);
@@ -4270,7 +4566,7 @@ mod tests {
             },
             ListVersions::default(),
         );
-        let points = home_state(&state, &town_rules(), &[])
+        let points = home_state(&state, &town_rules(), &[], None)
             .home_points
             .expect("list")
             .elements;
@@ -4399,6 +4695,10 @@ mod tests {
         assert!((world.bag_load(entity) - full_weight).abs() < 1e-9);
         assert_eq!(world.encumbrance_limit(entity), Some(BASE_LIMIT));
         assert!(world.encumbered(entity), "20 over the base limit 15");
+        assert!(
+            (world.encumbrance_share(entity) - full_weight / BASE_LIMIT).abs() < 1e-9,
+            "the share the action lists weigh"
+        );
         let mut content = (*world.content).clone();
         content.attribute_bonuses = AttributeBonuses::build(
             [(
@@ -4420,6 +4720,10 @@ mod tests {
             "+25 encumbrance"
         );
         assert!(!world.encumbered(entity));
+        assert!(
+            (world.encumbrance_share(entity) - full_weight * 0.9 / (BASE_LIMIT + 250.0)).abs()
+                < 1e-9
+        );
     }
 
     /// Game VM 2026-11-29 (`sim-1.log`): the rock of the unstuck bug, its floor and the terrain
@@ -4481,9 +4785,11 @@ mod tests {
         use super::*;
         use nw_messages::keyed_list::KeyedList;
         use nw_messages::{
-            BUILDER_BUILDING, BUILDER_IDLE, BuildableControllerState, InteractState,
+            BUILDER_BUILDING, BUILDER_IDLE, BuildableControllerState, DelayedEventState,
+            InteractState,
         };
 
+        use crate::combat::{AttackOutcome, AttackRefusal};
         use crate::world::camps::tests::{
             RETAIL_AT, RETAIL_SPAWN_POINT, SPAWN_POINT_TOLERANCE_M, costs, pvp_slice,
             retail_rotation,
@@ -4571,6 +4877,12 @@ mod tests {
         fn skin_slice() -> CampSlice {
             let pvp = pvp_slice();
             CampSlice {
+                slice: "slices/structures/camps/campvariants/campskin_metalfest02_a.dynamicslice"
+                    .to_owned(),
+                asset: [
+                    0x2b, 0x42, 0x53, 0xbb, 0x58, 0x2c, 0x57, 0xe0, 0xa3, 0xb1, 0xa1, 0xae, 0x2d,
+                    0xac, 0xff, 0x8f,
+                ],
                 station: StationSlice {
                     structure: CAMP_SKIN_ID.to_owned(),
                     ownership: Some((7, 1)),
@@ -5547,6 +5859,307 @@ mod tests {
                     builder: None,
                     placed: Some(1),
                 })
+            );
+        }
+
+        /// The foe of the raid tests and the factions of the two.
+        const FOE: u64 = 9;
+        const OWNER_FACTION: u8 = 1;
+        const FOE_FACTION: u8 = 2;
+        /// A player weapon attack row of the test combat data.
+        const SWORD: &str = "1H_Sword_Attack1";
+        /// The level of a player with no experience.
+        const FOE_LEVEL: u32 = 1;
+        /// The test blueprint's `HP` ([`content`]) and a heal of it (a hundredth).
+        const TEST_CAMP_HP: u16 = 300;
+        const TEST_CAMP_HEAL: u16 = 3;
+        /// The slice's own delayed event and its hit events ([`pvp_slice`]).
+        const FALL_EVENT: u64 = 4;
+        const SLOW_HIT_EVENT: u64 = 13;
+        const QUICK_HIT_EVENT: u64 = 14;
+        /// The quick hit event's delay, the heal interval and the fall event's delay (retail).
+        const QUICK_EVENT_MS: u64 = 50;
+        const HEAL_MS: u64 = 1_000;
+        const FALL_EVENT_MS: u64 = 3_000;
+
+        /// The camper's built PvP camp, a foe in the world and the base damage of its level.
+        fn raid_world() -> (SimWorld, Entity, CampEntity, u64) {
+            let (mut world, entity) = camp_world(true, 0);
+            let mut source = crate::combat::test_support::test_source();
+            let (_, level_row) = source.levels[0];
+            source.levels.push((FOE_LEVEL, level_row));
+            crate::world::tests::replace_combat_data(
+                &mut world,
+                Arc::new(crate::combat::test_support::with_runner_tables(
+                    nw_content::combat::CombatData::build(
+                        source,
+                        &nw_content::combat::CombatRows::default(),
+                    )
+                    .expect("data")
+                    .with_player_attacks(crate::combat::test_support::test_player_attacks()),
+                )),
+            );
+            world
+                .world
+                .get_mut::<Player>(entity)
+                .expect("player")
+                .faction
+                .faction = OWNER_FACTION;
+            place(&mut world, NOW);
+            let built_ms = build_whole_camp(&mut world, entity);
+            world
+                .admit(&admit_at(FOE, START_X, true), built_ms, SERVER_TIME)
+                .expect("admit");
+            let camp = camp_of(&world, entity).expect("camp");
+            (world, entity, camp, built_ms)
+        }
+
+        fn flag(world: &mut SimWorld, number: u64, faction: u8) {
+            let entity = world.player_by_number(number).expect("player");
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.pvp_flagged = true;
+            player.faction.faction = faction;
+        }
+
+        fn delay_of(members: &[BundleMember], component: u64) -> Option<DelayedEventState> {
+            members.iter().find_map(|member| match &member.state {
+                MemberState::DelayedEvent(state) if member.component == component => Some(*state),
+                _ => None,
+            })
+        }
+
+        fn camp_vitals(members: &[BundleMember]) -> nw_messages::VitalsSlot0 {
+            members
+                .iter()
+                .find_map(|member| match &member.state {
+                    MemberState::Vitals(state) => state.slot_0,
+                    _ => None,
+                })
+                .expect("vitals")
+        }
+
+        #[test]
+        fn a_built_pvp_camp_has_its_blueprint_health_and_its_owner_faction() {
+            let (world, entity, camp, _) = raid_world();
+            assert_eq!(
+                camp.health.map(|health| (health.max, health.under_attack)),
+                Some((TEST_CAMP_HP, false))
+            );
+            let members = group_of(&world, &camp);
+            let vitals = camp_vitals(&members);
+            assert_eq!(
+                (
+                    vitals.health_amount,
+                    vitals.health_max,
+                    vitals.max_health,
+                    vitals.health_change_flags
+                ),
+                (
+                    Some(f32::from(TEST_CAMP_HP)),
+                    Some(f32::from(TEST_CAMP_HP)),
+                    Some(TEST_CAMP_HP),
+                    Some(crate::world::camps::BUILT_HEALTH_CHANGE_FLAGS)
+                )
+            );
+            let faction = members.iter().find_map(|member| match &member.state {
+                MemberState::Ownership(state) => state.faction_type,
+                _ => None,
+            });
+            assert_eq!(faction, Some(OWNER_FACTION));
+            let travel = &world.world.get::<Player>(entity).expect("player").travel;
+            assert!(travel.saved.placed_camp.is_some());
+        }
+
+        #[test]
+        fn only_a_pvp_foe_of_the_owner_hits_its_camp() {
+            let (mut world, _, camp, built_ms) = raid_world();
+            let foe = world.player_by_number(FOE).expect("foe");
+            assert!(world.camp_places(foe).is_empty(), "no flags: no target");
+            assert_eq!(
+                world.hit(&connection(FOE), camp.number, SWORD, None, built_ms + 1),
+                Err(AttackRefusal::OwnSide)
+            );
+            flag(&mut world, CAMPER, OWNER_FACTION);
+            flag(&mut world, FOE, OWNER_FACTION);
+            assert_eq!(
+                world.hit(&connection(FOE), camp.number, SWORD, None, built_ms + 2),
+                Err(AttackRefusal::OwnSide),
+                "a flagged player of the owner's faction"
+            );
+            flag(&mut world, FOE, FOE_FACTION);
+            assert_eq!(
+                world
+                    .camp_places(foe)
+                    .into_iter()
+                    .map(|(number, _, _)| number)
+                    .collect::<Vec<_>>(),
+                [camp.number]
+            );
+        }
+
+        #[test]
+        fn a_pvp_foe_hurts_the_camp_which_heals_and_falls_and_goes_as_retail() {
+            let (mut world, entity, camp, built_ms) = raid_world();
+            flag(&mut world, CAMPER, OWNER_FACTION);
+            flag(&mut world, FOE, FOE_FACTION);
+            let at = built_ms + 1;
+            let Ok(AttackOutcome::Hit { amount, .. }) =
+                world.hit(&connection(FOE), camp.number, SWORD, None, at)
+            else {
+                panic!("a hit");
+            };
+            let amount = u16::try_from(amount).expect("a hit below the camp's health");
+            assert!(amount > 0);
+            let health = camp_of(&world, entity)
+                .and_then(|camp| camp.health)
+                .expect("health");
+            assert!(health.under_attack, "the camping state says it");
+            let members = group_of(&world, &camp);
+            assert_eq!(
+                camp_vitals(&members).health_amount,
+                Some(f32::from(TEST_CAMP_HP - amount))
+            );
+            assert_eq!(
+                delay_of(&members, SLOW_HIT_EVENT).and_then(|event| event.total_delay_s),
+                Some(0.8)
+            );
+            assert_eq!(
+                delay_of(&members, QUICK_HIT_EVENT).and_then(|event| event.total_delay_s),
+                Some(0.05)
+            );
+            tick(&mut world, at + QUICK_EVENT_MS);
+            let members = group_of(&world, &camp);
+            assert_eq!(
+                delay_of(&members, QUICK_HIT_EVENT).and_then(|event| event.total_delay_s),
+                Some(0.0),
+                "the quick event ends"
+            );
+            tick(&mut world, at + HEAL_MS);
+            assert_eq!(
+                camp_vitals(&group_of(&world, &camp)).health_amount,
+                Some(f32::from(TEST_CAMP_HP - amount + TEST_CAMP_HEAL)),
+                "a hundredth of the most a second"
+            );
+            let mut now = at + HEAL_MS + 1;
+            while camp_of(&world, entity)
+                .and_then(|camp| camp.health)
+                .is_some_and(|health| health.standing())
+            {
+                now += 1;
+                world
+                    .hit(&connection(FOE), camp.number, SWORD, None, now)
+                    .expect("a hit");
+            }
+            assert_eq!(
+                world.hit(&connection(FOE), camp.number, SWORD, None, now + 1),
+                Err(AttackRefusal::TargetDead)
+            );
+            let members = group_of(&world, &camp);
+            let fallen = buildable(&members);
+            assert_eq!(
+                (fallen.current_state, fallen.ruin_damage_type),
+                (
+                    Some(crate::world::camp_raids::FALLEN),
+                    Some(crate::world::camp_raids::FALLEN_RUIN_DAMAGE_TYPE)
+                )
+            );
+            assert!(matches!(
+                fallen.committed_resources,
+                Some(KeyedList::Full(ref list)) if list.elements.is_empty()
+            ));
+            let vitals = camp_vitals(&members);
+            assert_eq!(vitals.health_amount, Some(0.0));
+            assert_eq!(
+                vitals.vitals_data.map(|data| data.head),
+                Some(1),
+                "the dead head"
+            );
+            assert_eq!(
+                delay_of(&members, FALL_EVENT),
+                Some(DelayedEventState {
+                    total_delay_s: Some(3.0),
+                    completed: None,
+                })
+            );
+            let player = world.world.get::<Player>(entity).expect("player");
+            assert!(
+                player.travel.saved.placed_camp.is_none(),
+                "the save forgets it"
+            );
+            assert!(
+                !player
+                    .travel
+                    .camp
+                    .and_then(|camp| camp.health)
+                    .expect("health")
+                    .under_attack
+            );
+            tick(&mut world, now + FALL_EVENT_MS);
+            assert_eq!(
+                delay_of(&group_of(&world, &camp), FALL_EVENT),
+                Some(DelayedEventState {
+                    total_delay_s: Some(3.0),
+                    completed: Some(true),
+                })
+            );
+            let unix_ms = world.unix_ms();
+            tick_keeping_due(&mut world, entity, now + FALL_EVENT_MS + 1);
+            assert!(camp_of(&world, entity).is_none(), "the camp went");
+            assert!(!shown(&world, &camp));
+            let travel = &world.world.get::<Player>(entity).expect("player").travel;
+            assert_eq!(
+                travel
+                    .camp_lost_ms
+                    .map(|lost| lost.saturating_sub(unix_ms) < 1_000),
+                Some(true)
+            );
+            assert_eq!(
+                take_builder_due(&mut world, entity),
+                Some(BuilderState {
+                    builder: None,
+                    placed: Some(0),
+                }),
+                "retail 32.289 s: no placed camp"
+            );
+        }
+
+        #[test]
+        fn a_lost_camp_leaves_the_zero_camp_and_the_cooldown_in_the_camping_state() {
+            let (mut world, entity) = camp_world(false, 0);
+            let lost_ms = world.unix_ms();
+            {
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                player.extra_members.clear();
+                player.travel.camp_lost(lost_ms);
+            }
+            world.tick_travel(NOW + 1);
+            let player = world.world.get::<Player>(entity).expect("player");
+            let camping = player
+                .extra_members
+                .iter()
+                .find_map(|member| match &member.state {
+                    MemberState::Recorded { class, body } if *class == CAMPING_TYPE_INDEX => {
+                        Some(body.clone())
+                    }
+                    _ => None,
+                })
+                .expect("1292");
+            let camping = CampingState::read(&mut Reader::new(&camping)).expect("camping state");
+            assert_eq!(
+                (
+                    camping.current_camp,
+                    camping.under_attack,
+                    camping.bind_cooldown_end_ns
+                ),
+                (
+                    Some(CampRef {
+                        id: [0; RAW_ID_LEN],
+                        facet: NO_CAMP_FACET,
+                    }),
+                    None,
+                    Some(unix_ms_ns(lost_ms + CAMP_LOST_COOLDOWN_MS)),
+                ),
+                "retail 32.289 s"
             );
         }
     }

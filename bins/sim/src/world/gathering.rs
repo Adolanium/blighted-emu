@@ -72,7 +72,8 @@ use nw_content::passive_abilities::Trigger;
 use nw_content::resets::ResetCycle;
 use nw_content::tradeskill_xp::NEUTRAL_MODIFIER;
 use nw_formats::objectstream::lowercase_crc32;
-use nw_messages::items::SYNC_MOVED;
+use nw_messages::items::{SYNC_GATHERED, SYNC_MOVED};
+use nw_messages::player_components::{NAME_TAG_GATHERING, NAME_TAG_IDLE, name_tag_member};
 use nw_messages::timeline_state::TimelineState;
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
@@ -238,6 +239,24 @@ pub(super) fn tradeskill_tool_slot(tradeskill: &str) -> Option<u32> {
         .map(|(_, slot)| *slot)
 }
 
+/// The `GatheringAction`s whose accepted gathers set the gatherer's name tag to
+/// [`NAME_TAG_GATHERING`] ([`hides_name_tag`]). Retail, 9 sessions: `None` 69 of 70 gathers
+/// (`gathering_respawning_flint` 1781489176554 ms the first), `Cutting` 1 of 1
+/// (`gather_node_20260912_233136` 1789248579588 ms), `Dressing` 3 of 3
+/// (`newchar-retail-2026-09-18` 1792696324216 ms the first); `Chopping` (12), `Mining` (5),
+/// `Handcrafting` (1) and
+/// `LootContainer` (1) never, nor a refused gather (20 of 20) or another committed interaction
+/// such as a station (22 of 22). An empty action and the actions no capture gathered: Unknown.
+const NAME_TAG_ACTIONS: [&str; 3] = ["None", "Cutting", "Dressing"];
+
+/// Whether an accepted gather of `gatherable` sets the gatherer's name tag ([`NAME_TAG_ACTIONS`]).
+fn hides_name_tag(gatherable: &Gatherable) -> bool {
+    gatherable
+        .action
+        .as_deref()
+        .is_some_and(|action| NAME_TAG_ACTIONS.contains(&action))
+}
+
 /// The roll of a quest drop's chance, in percent.
 const PERCENT: u32 = 100;
 /// The firings of a gatherable's game event per gather.
@@ -312,6 +331,9 @@ enum GatherRefusal {
     Opened,
     /// The object is only on quest and no active task of the player's quests names its tag.
     NotOnQuest,
+    /// The gatherable asks for the free-for-all flag (`IsFFARestricted`) and the player has
+    /// none.
+    NoFfaFlag,
 }
 
 /// A gather that runs.
@@ -359,6 +381,19 @@ impl OpenGather {
             now_ms.saturating_sub(self.started_ms),
             self.efficiency,
         ))
+    }
+
+    /// The sync reason of the bag stacks its end gives. Retail: a resource node's gather gives
+    /// [`SYNC_GATHERED`] (113 entries in 9 of 9 sessions, `gathering_attempt_while_node_is_busy`
+    /// 1781818123037 ms the first), a loot container's [`SYNC_MOVED`] (5 of 5,
+    /// `newchar-retail-2026-09-18` 1792695905840 ms the first). A water gather keeps
+    /// [`SYNC_MOVED`]: no retail capture holds the reason of its water (Unknown).
+    const fn sync_reason(&self) -> u8 {
+        if self.gatherable.loot_container || self.water {
+            SYNC_MOVED
+        } else {
+            SYNC_GATHERED
+        }
     }
 
     /// The own done state of the gather that ends (or stops) with the player's counters
@@ -719,6 +754,14 @@ impl SimWorld {
         };
         let accept = gather_answer(number, request, GATHER_ACCEPTED, NO_NAME);
         send_now(&mut self.combat_messages, &player.connection, &[accept]);
+        // The name tag goes with the next bundle (retail: 20 to 74 ms after the accept).
+        if hides_name_tag(&gatherable) {
+            player.name_tag_gather = Some(request.interaction);
+            player.name_tag_set = true;
+            player
+                .extra_members
+                .push(name_tag_member(NAME_TAG_GATHERING));
+        }
         // A tool gather holds its tool in the gather hand until it ends ([`Gear::hold_tool`]).
         //
         // [`Gear::hold_tool`]: super::gear::Gear::hold_tool
@@ -992,8 +1035,10 @@ impl SimWorld {
     }
 
     /// Whether player `entity` meets the gather rule of `gatherable` (named by `crc` in the
-    /// request): its tradeskill's rank at the rule's rank, and the rule's item in the bag
-    /// (Unknown whether the gather takes the item; it stays in the bag here).
+    /// request): its tradeskill's rank at the rule's rank, the free-for-all flag when the rule
+    /// asks for it (Inferred: the server refuses as the client's interact card warns), and the
+    /// rule's item in the bag (Unknown whether the gather takes the item; it stays in the bag
+    /// here).
     fn meets_gather_rule(
         &self,
         entity: Entity,
@@ -1009,6 +1054,13 @@ impl SimWorld {
             .map_or(0, |tradeskill| self.tradeskill_perks(entity, tradeskill).0);
         if u32::from(rank) < rule.required_rank {
             return Err(GatherRefusal::Rank);
+        }
+        let ffa_flagged = self
+            .world
+            .get::<Player>(entity)
+            .is_some_and(|player| player.ffa.flagged());
+        if rule.ffa_flag_required && !ffa_flagged {
+            return Err(GatherRefusal::NoFfaFlag);
         }
         let holds_item = rule.required_item.as_ref().is_none_or(|(item, quantity)| {
             self.world
@@ -1439,7 +1491,7 @@ impl SimWorld {
         self.give_drops(
             gather.number,
             items.into_iter().zip(rolls).collect(),
-            (SYNC_MOVED, ItemReason::Gather),
+            (gather.sync_reason(), ItemReason::Gather),
             now_ms,
         );
         for (item, quantity) in &gathered {
@@ -1927,11 +1979,20 @@ impl SimWorld {
     /// after a gather's own end the client's cancel is its acknowledgement and changes nothing.
     /// Both get the gatherable's 2724, as retail sends it (loot note: after 98 of 126 retail
     /// cancels of a running gather and 1,561 of 3,042 after the end; why not after the others
-    /// is Unknown).
+    /// is Unknown). The end of the interaction of a gather that set the name tag sets it back to
+    /// [`NAME_TAG_IDLE`], for a stop and for an end alike (retail: 72 of 72 own changes to 0
+    /// came 50 to 150 ms after the client's 2473; `gathering_attempt_while_node_is_busy`
+    /// 1781818126373 ms, 88 ms after a cancel).
     pub(super) fn cancel_gather(&mut self, entity: Entity, interaction: u64, now_ms: u64) {
         let Some(number) = self.world.get::<Player>(entity).map(|player| player.number) else {
             return;
         };
+        if let Some(mut player) = self.world.get_mut::<Player>(entity)
+            && player.name_tag_gather == Some(interaction)
+        {
+            player.name_tag_gather = None;
+            player.extra_members.push(name_tag_member(NAME_TAG_IDLE));
+        }
         let mut running = self.running_gather(number, interaction);
         // A cancel at or after the gather's end time comes as the client's own end, before the
         // tick that ends it here: the gather ends, it is not stopped, and the cancel is its
@@ -1985,6 +2046,23 @@ impl SimWorld {
                 &player.connection,
                 &[interrupted],
             );
+        }
+    }
+}
+
+impl Player {
+    /// Its name tag's `replicatedHideLevel` for its cards, own and others'
+    /// ([`super::replica::ReplicaSource::name_tag`]): [`NAME_TAG_GATHERING`] from the accept of
+    /// a gather that sets it ([`hides_name_tag`]) to its client's end of that interaction, else
+    /// [`NAME_TAG_IDLE`]; `None` before the first such gather since its login, when its cards
+    /// hold no name tag (Inferred, [`NAME_TAG_IDLE`]).
+    pub(super) const fn name_tag(&self) -> Option<u32> {
+        if !self.name_tag_set {
+            None
+        } else if self.name_tag_gather.is_some() {
+            Some(NAME_TAG_GATHERING)
+        } else {
+            Some(NAME_TAG_IDLE)
         }
     }
 }
@@ -3088,6 +3166,7 @@ pub(crate) mod tests {
                     GatherRule {
                         required_rank: 5,
                         required_item: None,
+                        ffa_flag_required: false,
                     },
                 ),
                 (
@@ -3095,6 +3174,7 @@ pub(crate) mod tests {
                     GatherRule {
                         required_rank: 0,
                         required_item: Some((KEY.to_owned(), 1)),
+                        ffa_flag_required: false,
                     },
                 ),
             ]),
@@ -4024,6 +4104,38 @@ pub(crate) mod tests {
             NOW + VEIN_MS.div_ceil(GATHER_TICK_MS) * GATHER_TICK_MS + GATHER_TICK_MS,
             "by hand: the tick after its time"
         );
+    }
+
+    /// A gatherable with `IsFFARestricted` (the free-for-all zone's cursed nodes) is gathered
+    /// only with the free-for-all flag (client: `@ui_gather_ffa_required` on its interact card).
+    #[test]
+    fn a_cursed_node_asks_for_the_free_for_all_flag() {
+        /// A free-for-all area (the retail client's 2297 named 0x23f5).
+        const FFA_AREA: u16 = 0x23f5;
+        let (mut world, entity) = admitted();
+        {
+            let content = Arc::make_mut(&mut world.content);
+            content.gather_rules = GatherRules::build([(
+                BARREL.to_owned(),
+                GatherRule {
+                    ffa_flag_required: true,
+                    ..GatherRule::default()
+                },
+            )]);
+            content.ffa_areas = [FFA_AREA].into_iter().collect();
+        }
+        world.gather_open_world(entity, NUMBER, request(1, 0x13, BARREL), &[], NOW);
+        assert!(world.open_gathers.is_empty(), "no free-for-all flag");
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .territories = vec![FFA_AREA];
+        world.tick_pvp_flags(NOW);
+        let flagged_ms = NOW + crate::world::faction::FFA_ON_DELAY_MS;
+        world.tick_pvp_flags(flagged_ms);
+        world.gather_open_world(entity, NUMBER, request(2, 0x13, BARREL), &[], flagged_ms);
+        assert_eq!(world.open_gathers.len(), 1, "the flagged player gathers it");
     }
 
     /// Bug, live 2026-11-27 (`12A_MSQ_15_DefeatNavigator`): the altar's task was done, the
@@ -5094,6 +5206,267 @@ pub(crate) mod tests {
             0,
             "no layout, no card"
         );
+    }
+
+    /// A node taken by hand whose `GatheringAction` is `None`.
+    const HAND_NODE: &str = "SingleStone";
+    /// A tree, `GatheringAction` `Chopping`.
+    const TREE: &str = "TreeHardwoodSmall";
+    /// A loot container, `GatheringAction` `LootContainer`.
+    const CHEST: &str = "LootSmallT1";
+    const NONE_ACTION: &str = "None";
+    const CHOPPING_ACTION: &str = "Chopping";
+    const CHEST_ACTION: &str = "LootContainer";
+    /// An interaction of the player that is no gather (a station's).
+    const STATION_INTERACTION: u64 = 9;
+
+    /// The test level gets, besides the vein, the gatherables `hand` at the player's feet:
+    /// (id, `GatheringAction`, `IsLootContainer`), each taken by hand and giving one [`KEY`].
+    fn with_hand_gatherables(world: &mut SimWorld, hand: &[(&str, &str, bool)]) {
+        use nw_content::loot::{LootRow, LootSource, LootTables};
+        const TABLE: &str = "HandGatherLoot";
+        const ALWAYS: &str = "0";
+        const MAX_ROLL: i64 = 100;
+        const ONE_ITEM: &str = "1";
+        let row = |id: &str, cell: &str, and_or: Option<&str>, max_roll: Option<i64>| LootRow {
+            id: id.to_owned(),
+            and_or: and_or.map(str::to_owned),
+            max_roll,
+            cells: [(1, cell.to_owned())].into(),
+            ..LootRow::default()
+        };
+        let mut content = (*world.content).clone();
+        content.loot = LootTables::build(LootSource {
+            rows: vec![
+                row(TABLE, KEY, Some("AND"), None),
+                row(&format!("{TABLE}_Qty"), ONE_ITEM, None, None),
+                row(&format!("{TABLE}_Probs"), ALWAYS, None, Some(MAX_ROLL)),
+            ],
+            bucket_items: Vec::new(),
+        });
+        content.gatherables = Gatherables::build(
+            hand.iter()
+                .map(|(id, action, loot_container)| Gatherable {
+                    loot_table: Some(TABLE.to_owned()),
+                    loot_container: *loot_container,
+                    action: Some((*action).to_owned()),
+                    ..gatherable(id, true)
+                })
+                .chain([gatherable(VEIN, false)]),
+        );
+        world.content = Arc::new(content);
+        let kinds: Vec<&str> = hand.iter().map(|(id, _, _)| *id).chain([VEIN]).collect();
+        place_nodes(world, NUMBER, &kinds);
+    }
+
+    /// Player `entity` gathers `gatherable` (interaction `interaction` of target `target`) at
+    /// `now_ms` to its end; the time of the end.
+    fn gather_to_end(
+        world: &mut SimWorld,
+        entity: Entity,
+        (interaction, target): (u64, u8),
+        gatherable: &str,
+        now_ms: u64,
+    ) -> u64 {
+        world.gather_open_world(
+            entity,
+            NUMBER,
+            request(interaction, target, gatherable),
+            &[],
+            now_ms,
+        );
+        let end_ms = world.open_gathers.first().expect("the gather runs").end_ms;
+        world.gathers_due(end_ms);
+        end_ms
+    }
+
+    /// The sync reason of the bag record of `item_id` in the gear states of player `entity`.
+    fn bag_reason(world: &SimWorld, entity: Entity, item_id: &str) -> Option<u8> {
+        let gear = world.world.get::<Player>(entity)?.gear.as_ref()?;
+        let slot = usize::try_from(gear.bag_slot_of(item_id)?).ok()?;
+        let states = gear.states();
+        states
+            .bag
+            .items
+            .as_ref()?
+            .full()?
+            .elements
+            .get(slot)
+            .map(|record| record.sync_reason)
+    }
+
+    /// The name tag states the own states of player `entity` carry, in send order.
+    fn name_tags_sent(world: &SimWorld, entity: Entity) -> Vec<BundleMember> {
+        use nw_messages::player_components::NAME_TAG_COMPONENT;
+        world
+            .world
+            .get::<Player>(entity)
+            .map(|player| {
+                player
+                    .extra_members
+                    .iter()
+                    .filter(|member| member.component == NAME_TAG_COMPONENT)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Retail: a resource node's gather puts its items in with sync reason 1, a new stack and a
+    /// stack it adds to alike (`gathering_attempt_while_node_is_busy` 1781818123037 and
+    /// 1781818130321 ms).
+    #[test]
+    fn a_node_gather_puts_its_drop_in_the_bag_with_sync_reason_1() {
+        const STACK_AFTER_TWO_GATHERS: u32 = 2;
+        let (mut world, entity) = admitted();
+        with_hand_gatherables(&mut world, &[(HAND_NODE, NONE_ACTION, false)]);
+        let bag_slot = |world: &SimWorld| {
+            world
+                .world
+                .get::<Player>(entity)
+                .and_then(|player| player.gear.as_ref()?.bag_slot_of(KEY))
+        };
+        assert_eq!(bag_slot(&world), None, "no stack before the gather");
+        let end_ms = gather_to_end(&mut world, entity, (1, 0x21), HAND_NODE, NOW);
+        assert_eq!(
+            bag_reason(&world, entity, KEY),
+            Some(SYNC_GATHERED),
+            "a new stack"
+        );
+        let new_slot = bag_slot(&world);
+        world.cancel_gather(entity, 1, end_ms + CLIENT_CANCEL_MS);
+        gather_to_end(&mut world, entity, (2, 0x22), HAND_NODE, end_ms + VEIN_MS);
+        assert_eq!(
+            bag_slot(&world),
+            new_slot,
+            "the second gather adds to the stack"
+        );
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert_eq!(
+            player.gear.as_ref().expect("gear").bag_count(KEY),
+            STACK_AFTER_TWO_GATHERS
+        );
+        assert_eq!(
+            bag_reason(&world, entity, KEY),
+            Some(SYNC_GATHERED),
+            "a stack added to"
+        );
+    }
+
+    /// Retail: a loot container's gather puts its items in with sync reason 6 (5 of 5,
+    /// `newchar-retail-2026-09-18` 1792695905840 ms the first).
+    #[test]
+    fn a_loot_container_gather_keeps_sync_reason_6() {
+        let (mut world, entity) = admitted();
+        with_hand_gatherables(&mut world, &[(CHEST, CHEST_ACTION, true)]);
+        gather_to_end(&mut world, entity, (1, 0x21), CHEST, NOW);
+        assert_eq!(bag_reason(&world, entity, KEY), Some(SYNC_MOVED));
+        assert!(
+            name_tags_sent(&world, entity).is_empty(),
+            "a loot container leaves the tag"
+        );
+    }
+
+    /// Retail `newchar-retail-2026-09-18` (a `SingleStone` at 1792696195591): the name tag 1
+    /// 49 ms after the accept, 0 77 ms after the client's end (2473) that came after the
+    /// gather's end; `gathering_attempt_while_node_is_busy` 1781818126373: 0 88 ms after the
+    /// client's cancel of a running gather.
+    #[test]
+    fn a_hand_gather_sets_the_name_tag_at_its_start_and_clears_it_at_the_clients_end() {
+        let (mut world, entity) = admitted();
+        with_hand_gatherables(&mut world, &[(HAND_NODE, NONE_ACTION, false)]);
+        let name_tag = |world: &SimWorld| {
+            world
+                .world
+                .get::<Player>(entity)
+                .map(Player::name_tag)
+                .expect("player")
+        };
+        assert_eq!(
+            name_tag(&world),
+            None,
+            "no name tag on a card before a gather"
+        );
+        world.gather_open_world(entity, NUMBER, request(1, 0x21, HAND_NODE), &[], NOW);
+        assert_eq!(
+            name_tags_sent(&world, entity),
+            [name_tag_member(NAME_TAG_GATHERING)]
+        );
+        assert_eq!(
+            name_tag(&world),
+            Some(NAME_TAG_GATHERING),
+            "a card mid-gather carries 1"
+        );
+        let end_ms = world.open_gathers.first().expect("the gather runs").end_ms;
+        world.gathers_due(end_ms);
+        assert_eq!(
+            name_tags_sent(&world, entity).len(),
+            1,
+            "the gather's end waits for the client's"
+        );
+        world.cancel_gather(entity, STATION_INTERACTION, end_ms + CLIENT_CANCEL_MS);
+        assert_eq!(
+            name_tags_sent(&world, entity).len(),
+            1,
+            "the end of another interaction leaves it"
+        );
+        world.cancel_gather(entity, 1, end_ms + CLIENT_CANCEL_MS);
+        assert_eq!(
+            name_tags_sent(&world, entity),
+            [
+                name_tag_member(NAME_TAG_GATHERING),
+                name_tag_member(NAME_TAG_IDLE)
+            ]
+        );
+        assert_eq!(
+            name_tag(&world),
+            Some(NAME_TAG_IDLE),
+            "a card after a gather carries 0"
+        );
+        let restart_ms = end_ms + VEIN_MS;
+        world.gather_open_world(entity, NUMBER, request(2, 0x22, HAND_NODE), &[], restart_ms);
+        world.cancel_gather(entity, 2, restart_ms + GATHER_TICK_MS);
+        assert!(world.open_gathers.is_empty(), "stopped before its end");
+        assert_eq!(
+            name_tags_sent(&world, entity),
+            [
+                NAME_TAG_GATHERING,
+                NAME_TAG_IDLE,
+                NAME_TAG_GATHERING,
+                NAME_TAG_IDLE
+            ]
+            .map(name_tag_member),
+            "a stop sets it back too"
+        );
+    }
+
+    /// Retail: no `Chopping` (12 of 12) or `Mining` (5 of 5) gather changed the name tag.
+    #[test]
+    fn a_chopping_or_mining_gather_leaves_the_name_tag() {
+        let (mut world, entity) = admitted();
+        with_hand_gatherables(&mut world, &[(TREE, CHOPPING_ACTION, false)]);
+        let end_ms = gather_to_end(&mut world, entity, (1, 0x21), TREE, NOW);
+        world.cancel_gather(entity, 1, end_ms + CLIENT_CANCEL_MS);
+        let end_ms = gather_to_end(&mut world, entity, (2, 0x11), VEIN, end_ms + VEIN_MS);
+        world.cancel_gather(entity, 2, end_ms + CLIENT_CANCEL_MS);
+        assert!(mining(&world, entity) > 0, "the vein was gathered");
+        assert!(name_tags_sent(&world, entity).is_empty());
+    }
+
+    /// Retail `gathering_attempt_while_node_is_busy`: no refused gather (3743 status 2, 20 of
+    /// 20) changed the name tag.
+    #[test]
+    fn a_refused_gather_leaves_the_name_tag() {
+        let (mut world, entity) = admitted();
+        with_hand_gatherables(&mut world, &[(HAND_NODE, NONE_ACTION, false)]);
+        // The level holds the vein alone: the node is out of reach.
+        place_nodes(&mut world, NUMBER, &[VEIN]);
+        world.gather_open_world(entity, NUMBER, request(1, 0x21, HAND_NODE), &[], NOW);
+        assert!(world.open_gathers.is_empty(), "refused");
+        world.cancel_gather(entity, 1, NOW + CLIENT_CANCEL_MS);
+        assert!(name_tags_sent(&world, entity).is_empty());
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert_eq!(player.name_tag(), None, "its cards still hold no name tag");
     }
 
     #[test]

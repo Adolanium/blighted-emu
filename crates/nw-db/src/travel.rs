@@ -17,7 +17,7 @@ use crate::progression::{from_column, to_column};
 /// Bytes of a plot's raw id.
 pub const PLOT_ID_LEN: usize = 16;
 /// Coordinates of a position.
-const POSITION_LEN: usize = 3;
+pub(crate) const POSITION_LEN: usize = 3;
 /// Parts of a rotation quaternion.
 const ROTATION_LEN: usize = 4;
 
@@ -133,12 +133,12 @@ type HomeRow = (
 type ItemRow = (Vec<u8>, i32, i64, Vec<i32>, Vec<i32>);
 
 /// A `u32` as the `INTEGER` with the same bits.
-const fn bits_column(value: u32) -> i32 {
+pub(crate) const fn bits_column(value: u32) -> i32 {
     i32::from_be_bytes(value.to_be_bytes())
 }
 
 /// The `u32` with the bits of an `INTEGER`.
-const fn bits_value(column: i32) -> u32 {
+pub(crate) const fn bits_value(column: i32) -> u32 {
     u32::from_be_bytes(column.to_be_bytes())
 }
 

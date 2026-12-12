@@ -269,6 +269,10 @@ pub struct GatherRule {
     /// `ItemRestrictionId` and `ItemRestrictionQuantity`: an item the bag must hold (a quest
     /// item: `0402_GruelBarrel` asks for one `0402_0401_BileSoakedMeat`).
     pub required_item: Option<(String, u32)>,
+    /// `IsFFARestricted`: only a player with the free-for-all flag may gather it. Observed
+    /// (client `gatheringtooladditionalinfo.luac`): the interact card of such a gatherable shows
+    /// `@ui_gather_ffa_required` to a player whose `FFAFlag` is not `eFfaFlag_On`.
+    pub ffa_flag_required: bool,
 }
 
 /// The item a gather asks for: `ItemRestrictionId` (`quantity` of it, at least one), unless the
@@ -292,7 +296,7 @@ pub struct GatherRules {
 }
 
 impl GatherRules {
-    /// The rules of `tables`: the gatherables with a required rank or item.
+    /// The rules of `tables`: the gatherables with a required rank, item or free-for-all flag.
     pub fn from_tables(tables: &Tables) -> Self {
         Self::build(
             tables
@@ -314,6 +318,7 @@ impl GatherRules {
                         GatherRule {
                             required_rank: count(row.required_tradeskill_level),
                             required_item,
+                            ffa_flag_required: row.is_ffa_restricted.unwrap_or(false),
                         },
                     )
                 }),
@@ -1042,13 +1047,27 @@ mod tests {
                 GatherRule {
                     required_rank: 0,
                     required_item: Some(("0402_0401_BileSoakedMeat".to_owned(), 1)),
+                    ffa_flag_required: false,
                 },
             ),
             ("FlintSmall".to_owned(), GatherRule::default()),
+            (
+                "Cursed10ws_HempT1".to_owned(),
+                GatherRule {
+                    ffa_flag_required: true,
+                    ..GatherRule::default()
+                },
+            ),
         ]);
         assert_eq!(
             rules.of(lowercase_crc32("0402_gruelbarrel")).required_item,
             Some(("0402_0401_BileSoakedMeat".to_owned(), 1))
+        );
+        assert!(
+            rules
+                .of(lowercase_crc32("cursed10ws_hempt1"))
+                .ffa_flag_required,
+            "a rule of the flag alone is kept"
         );
         assert_eq!(
             rules.of(lowercase_crc32("FlintSmall")),

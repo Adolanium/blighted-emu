@@ -224,8 +224,9 @@ pub struct MissionRow {
     pub id: String,
     /// `ObjectiveID`: the template.
     pub objective: String,
-    /// `AvailableTerritoryID`: the record's `m_originTerritoryId` (Inferred: retail
-    /// `FM_C_16_*` missions had 16, `FM_98_03_*` 3).
+    /// `AvailableTerritoryID`: the territory whose town project the mission's points raise
+    /// (Inferred: retail `FM_C_16_*` missions had 16, `FM_98_03_*` 3). The record's origin is
+    /// the claim of the board it was taken at ([`crate::world`] missions).
     pub territory: u16,
     /// `SuccessGameEventIdOverride`.
     pub success_event: Option<String>,
@@ -1116,6 +1117,9 @@ pub struct PlayerContent {
     /// The camp slices, for a placed camp's spawn group; empty until the sim loads the camp
     /// slice file.
     pub camp_slices: CampSlices,
+    /// The alias spawners laid over the level's vitals spawns: one spawn per spawner, with its
+    /// looks; none until the sim loads their file.
+    pub spawn_looks: Arc<nw_world::alias_spawners::SpawnLooks>,
     /// The seasonal spawn groups of the open world; empty until the sim loads their file.
     pub seasonal_spawns: nw_world::seasonal_spawns::SeasonalSpawns,
     /// The hit boxes of the open world's damageable structures; empty until the sim loads their
@@ -1264,6 +1268,9 @@ pub struct PlayerContent {
     /// What each cursed item becomes when its holder's free-for-all flag goes off: item id to
     /// `MasterItemDefinitions.FFAConvertedItemId` (the cursed resources and doubloons).
     pub ffa_conversions: HashMap<String, String>,
+    /// The tiers of the unique items: a higher tier given replaces the lower ones the player
+    /// holds ([`nw_content::unique_tiers`]).
+    pub unique_tiers: nw_content::unique_tiers::UniqueTiers,
     /// The status effects worn perks hold ([`nw_content::perk_effects`]).
     pub perk_effects: PerkEffects,
     /// The carry weight that worn bags and their perks add ([`nw_content::carry_bonus`]).
@@ -1286,6 +1293,8 @@ pub struct PlayerContent {
     pub travel: TravelRules,
     /// The influence towers ([`nw_world::control_point_rules`]).
     pub control_points: ControlPointRules,
+    /// The respawn points of an expedition's level ([`crate::world::dungeon_respawns`]).
+    pub dungeon_landmarks: Vec<[f32; 3]>,
     /// The chartable areas, the territory of each area and what a chart and a standing rank
     /// give.
     pub charting: ChartRules,
@@ -1513,6 +1522,10 @@ pub struct QuestObject {
     /// capital's scale, in metres: a player inside it sets off its game event (Observed:
     /// GothicTorch capitals scale 1.5, entries at 9.1-11.4 m of a 7 m sphere).
     pub detection_m: Option<f32>,
+    /// The quest tags of its gatherable's damageable variants
+    /// ([`nw_content::interact_tags::damageable_quest_tags`]): a hit breaks it while an active
+    /// task of the player names one, whether or not a task counts its game event.
+    pub quest_tags: Vec<String>,
 }
 
 /// The parts of a slice name (lower case) that mark an object with a damage receiver at its
@@ -1703,7 +1716,7 @@ pub struct QuestObjects {
 
 impl QuestObjects {
     /// The quest objects among the level's gatherable `points` whose game event is one of
-    /// `counted` ([`Self::with_drops`] with no drop sources).
+    /// `counted` ([`Self::with_drops`] with no drop sources and no quest tags).
     pub fn build(
         points: &[GatherablePoint],
         gatherables: &Gatherables,
@@ -1717,6 +1730,7 @@ impl QuestObjects {
             spheres,
             counted,
             &HashSet::new(),
+            &HashMap::new(),
             capitals,
         )
     }
@@ -1751,8 +1765,9 @@ impl QuestObjects {
     }
 
     /// The quest objects among the level's gatherable `points`: those of a gatherable in
-    /// `gatherables` whose game event is one of `counted` (lowercase ids), and those of a
-    /// gatherable of `drop_sources` (lowercase ids) on a damageable capital, each with the GDE id
+    /// `gatherables` whose game event is one of `counted` (lowercase ids), those of a gatherable
+    /// of `drop_sources` (lowercase ids) on a damageable capital, and those of a gatherable with
+    /// tags in `quest_tags` (by lowercase id, [`QuestObject::quest_tags`]), each with the GDE id
     /// of the capital of `capitals` on its point and its sphere of `spheres`.
     pub fn with_drops(
         points: &[GatherablePoint],
@@ -1760,6 +1775,7 @@ impl QuestObjects {
         spheres: &DetectionSpheres,
         counted: &HashSet<String>,
         drop_sources: &HashSet<String>,
+        quest_tags: &HashMap<String, Vec<String>>,
         capitals: &[Capital],
     ) -> Self {
         let on_points = CapitalsOnPoints::of(capitals);
@@ -1791,7 +1807,11 @@ impl QuestObjects {
                     .or_else(|| on_point.first().copied());
                 let drops =
                     damageable.is_some() && drop_sources.contains(&gatherable.id.to_lowercase());
-                (drops || counted.contains(&event.to_lowercase())).then(|| {
+                let tags = quest_tags
+                    .get(&gatherable.id.to_lowercase())
+                    .cloned()
+                    .unwrap_or_default();
+                (drops || !tags.is_empty() || counted.contains(&event.to_lowercase())).then(|| {
                     let [x, y, z] = point.position;
                     QuestObject {
                         gatherable: gatherable.id.clone(),
@@ -1808,6 +1828,7 @@ impl QuestObjects {
                                     .and_then(|capital| capital.scale)
                                     .unwrap_or(UNSCALED)
                         }),
+                        quest_tags: tags,
                     }
                 })
             })
@@ -1935,6 +1956,7 @@ impl PlayerContent {
             &DetectionSpheres::from_tables(tables),
             &counted_game_events(&rows),
             &quest_drop_sources(&rows),
+            &nw_content::interact_tags::damageable_quest_tags(tables),
             &level.capitals,
         )
         .with_spawned_ids(&level.spawned);
@@ -2020,6 +2042,7 @@ impl PlayerContent {
             structure_costs: StructureCosts::from_tables(tables),
             camps: CampRules::from_tables(tables),
             camp_slices: CampSlices::default(),
+            spawn_looks: Arc::default(),
             seasonal_spawns: nw_world::seasonal_spawns::SeasonalSpawns::default(),
             structure_boxes: nw_world::structure_boxes::StructureBoxes::default(),
             catacomb_tiles: nw_world::catacomb_tiles::CatacombTiles::default(),
@@ -2119,6 +2142,7 @@ impl PlayerContent {
                     Some((row.item_id.clone(), into.clone()))
                 })
                 .collect(),
+            unique_tiers: nw_content::unique_tiers::UniqueTiers::from_tables(tables),
             perk_effects: PerkEffects::from_tables(tables),
             carry_bonuses: CarryBonuses::from_tables(tables),
             attribute_bonuses: AttributeBonuses::from_tables(tables),
@@ -2147,6 +2171,7 @@ impl PlayerContent {
             invites: InviteRules::from_tables(tables),
             travel,
             control_points: ControlPointRules::of(tables, level),
+            dungeon_landmarks: crate::world::dungeon_respawns::respawn_landmarks(level),
             charting,
             phasing_areas: phasing_areas(tables),
             event_grants: EventGrants::from_tables(tables),
@@ -2178,9 +2203,12 @@ impl PlayerContent {
         }
     }
 
-    /// The equip load category of a character wearing `items`; `None` without the player's
-    /// limits ([`nw_sim_core::equip_load::category_of`]).
-    pub fn equip_load<'a>(&self, items: impl IntoIterator<Item = &'a str>) -> Option<EquipLoad> {
+    /// The equip load category of a character wearing `items` (item ids and their perks);
+    /// `None` without the player's limits ([`nw_sim_core::equip_load::category_of`]).
+    pub fn equip_load<'a>(
+        &self,
+        items: impl IntoIterator<Item = (&'a str, &'a [String])>,
+    ) -> Option<EquipLoad> {
         nw_sim_core::equip_load::category_of(&self.equip_loads, items)
     }
 
@@ -2763,10 +2791,11 @@ mod tests {
             "SwordsmanArchetypeLegs",
             "SwordsmanArchetypeFeet",
             "1hSwordT2_FTUE",
-        ];
+        ]
+        .map(|item| (item, &[][..]));
         assert_eq!(content.equip_load(worn), Some(EquipLoad::Slow));
         assert_eq!(
-            content.equip_load(["1hSwordT2_FTUE"]),
+            content.equip_load([("1hSwordT2_FTUE", &[][..])]),
             Some(EquipLoad::Fast)
         );
         assert_eq!(PlayerContent::default().equip_load(worn), None);

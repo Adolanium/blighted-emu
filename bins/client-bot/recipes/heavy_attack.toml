@@ -1,4 +1,56 @@
 name = "heavy_attack"
 action = "heavy_attack"
-status = "unknown"
-unknown = "a scan of the retail captures with the client-bot key reader reads a held Attack; the hold length at which the client starts a heavy attack is Unknown (no client function traced)"
+status = "built"
+pad = false
+
+[proof]
+ledger = "own/target-lock-test/send/ledger.bin"
+connection = "1074019088:0"
+from_ms = 1793191933824
+to_ms = 1793191934616
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "action slots: the key sets of nw-messages client_keys, each checked frame by frame against this stretch by the recipe gate (Observed)",
+]
+note = "one Attack hold of 19 frames: the retail heavy attack hold of most weapons is 19 records (research note 2026-11-11 attack sequences, Observed); recorded inputs: 171 rotate_pitch_mouse, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 17
+keys = ["Attack"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Attack"]
+activity = "idle"
+interaction = false
+recorded = [171, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Attack"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

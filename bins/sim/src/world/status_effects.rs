@@ -153,7 +153,8 @@ struct Held {
 /// `Playthrough_Part_02` held a `Token_Proficiency_1` from an earlier session).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Kept {
-    /// The `ConsumableID` of the consumable that added it, or the entitlement of the token.
+    /// The `ConsumableID` of the consumable that added it, the entitlement of the token, or
+    /// the game event ([`SimWorld::add_event_effect`]).
     consumable_id: String,
     /// Its `StatusID`.
     status_id: String,
@@ -512,13 +513,14 @@ impl StatusEffects {
         true
     }
 
-    /// Adds the effect `id` (a `StatusID`) that the token `entitlement` starts, applied by
-    /// `holder` at server time `now_ms` ([`Self::add`]); a save and a handoff keep it. `false`
-    /// for an id the data does not have.
-    pub(super) fn add_token(
+    /// Adds the effect `id` (a `StatusID`) that `source` starts (the entitlement of a spent
+    /// token, or a game event: [`SimWorld::add_event_effect`]), applied by `holder` at server
+    /// time `now_ms` ([`Self::add`]); a save and a handoff keep it as `source`'s. `false` for
+    /// an id the data does not have.
+    pub(super) fn add_kept(
         &mut self,
         rules: &StatusEffectRules,
-        entitlement: &str,
+        source: &str,
         id: &str,
         holder: u64,
         now_ms: u64,
@@ -528,7 +530,7 @@ impl StatusEffects {
         };
         let added = self.add(rules, rule.crc, Application::plain(holder), now_ms);
         if added {
-            self.keep(rule, entitlement);
+            self.keep(rule, source);
         }
         added
     }
@@ -1291,10 +1293,21 @@ fn equip_load_effects(rules: &StatusEffectRules, load: EquipLoad) -> Vec<u32> {
         .collect()
 }
 
+/// The potency `consumable` gives effect `rule` on a user of zero-based level `level`: its
+/// `StatusEffectMod`, plus `level` times the effect's `PotencyPerLevel`
+/// ([`StatusEffectRule::potency_per_level`]; an effect without one keeps the plain potency).
+fn consumable_potency(consumable: &Consumable, rule: Option<&StatusEffectRule>, level: u32) -> f64 {
+    rule.and_then(|rule| rule.potency_per_level)
+        .map_or(consumable.potency, |per_level| {
+            consumable.potency + f64::from(level) * per_level
+        })
+}
+
 impl SimWorld {
     /// Player `entity` used `consumable` at `now_ms` (sim ms): the held effects of the
     /// consumable's remove categories end, and it holds the effects the consumable adds, of its
-    /// potency and duration override, from the server time now. Each
+    /// potency at the player's level ([`consumable_potency`]) and duration override, from the
+    /// server time now. Each
     /// added effect with a game event fires it: its grant (a mount food's riding experience) and
     /// the quest steps that count it (`9401_TutorialFood`).
     pub(super) fn add_consumable_effects(
@@ -1310,6 +1323,7 @@ impl SimWorld {
             return;
         };
         let mut fired = Vec::new();
+        let level = content.progression.level_of(player.experience);
         let application = Application {
             source: player.number,
             origin: Origin::Consumable,
@@ -1322,6 +1336,10 @@ impl SimWorld {
             .status_effects
             .remove_categories(rules, &consumable.remove_categories);
         for crc in &consumable.status_effects {
+            let application = Application {
+                potency: consumable_potency(consumable, rules.get(*crc), level),
+                ..application
+            };
             let added = player
                 .status_effects
                 .add(rules, *crc, application, server_ms);
@@ -1346,11 +1364,44 @@ impl SimWorld {
         }
     }
 
-    /// Player `entity` holds again the used consumables' and the spent tokens' effects `kept`
-    /// that it had (at a login, from the save; at a handoff, from the sim before), with the
-    /// repeats of the consumables' vitals changes, from the server time now. An effect whose
-    /// consumable the data does not have, or that its consumable or token does not add, is
-    /// dropped.
+    /// Player `number` fired game event `event`: its held effects of the event's
+    /// `RemoveStatusEffectCategories` end and it holds the event's `StatusEffectId` from the
+    /// server time now ([`nw_content::rewards::EventGrant::status_effect`]; Observed, retail
+    /// `20261010-113829-464`: a song's reward buff 1 h, its grade's celebration 3 s). A save and
+    /// a handoff keep the effect as the event's (the `MusicBuff_*` rows have
+    /// `ReapplyAfterPersistenceReload`). The categories end first, so the new effect of such a
+    /// category stays (Observed: the second song's buff held, the first one's ended 52 ms
+    /// later).
+    pub(super) fn add_event_effect(&mut self, number: u64, event: &str) {
+        let content = Arc::clone(&self.content);
+        let Some(grant) = content.event_grants.get(event) else {
+            return;
+        };
+        let server_ms = self.server_ms;
+        let Some(mut player) = self
+            .player_by_number(number)
+            .and_then(|entity| self.world.get_mut::<Player>(entity))
+        else {
+            return;
+        };
+        let rules = &content.status_effects;
+        player
+            .status_effects
+            .remove_categories(rules, &grant.removes_categories);
+        if let Some(effect) = &grant.status_effect {
+            let added = player
+                .status_effects
+                .add_kept(rules, event, effect, number, server_ms);
+            tracing::debug!(player = number, event, effect, added, "game event effect");
+        }
+    }
+
+    /// Player `entity` holds again the used consumables', the spent tokens' and the game events'
+    /// effects `kept` that it had (at a login, from the save; at a handoff, from the sim before),
+    /// with the repeats of the consumables' vitals changes, from the server time now; a
+    /// consumable's effect of its potency at the player's level now ([`consumable_potency`]). An
+    /// effect whose consumable the data does not have, or that its consumable, token or game event
+    /// does not add, is dropped.
     pub(super) fn restore_consumable_effects(
         &mut self,
         entity: Entity,
@@ -1360,15 +1411,22 @@ impl SimWorld {
         let rules = &self.content.status_effects;
         let items = &self.content.item_rules;
         let tokens = &self.content.effect_tokens;
+        let events = &self.content.event_grants;
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
         let player = &mut *player;
+        let level = self.content.progression.level_of(player.experience);
         for effect in kept {
             let crc = lowercase_crc32(&effect.status_id);
             let Some(consumable) = items.consumable(&effect.consumable_id) else {
                 let started = tokens
                     .effect_of(&effect.consumable_id)
+                    .or_else(|| {
+                        events
+                            .get(&effect.consumable_id)
+                            .and_then(|grant| grant.status_effect.as_deref())
+                    })
                     .is_some_and(|id| id.eq_ignore_ascii_case(&effect.status_id));
                 if !started
                     || !player.status_effects.restore(
@@ -1379,7 +1437,7 @@ impl SimWorld {
                         now_ms,
                     )
                 {
-                    tracing::debug!(player = player.number, consumable = %effect.consumable_id, "kept effect of an unknown consumable or token");
+                    tracing::debug!(player = player.number, consumable = %effect.consumable_id, "kept effect of an unknown consumable, token or game event");
                 }
                 continue;
             };
@@ -1387,7 +1445,7 @@ impl SimWorld {
                 || !player.status_effects.restore(
                     rules,
                     effect,
-                    consumable.potency,
+                    consumable_potency(consumable, rules.get(crc), level),
                     player.number,
                     now_ms,
                 )
@@ -1596,13 +1654,10 @@ impl SimWorld {
             let player = &mut *player;
             let dead = vitals.health.is_dead();
             player.status_effects.set_dead(rules, dead, server_ms);
-            let load = player.gear.as_ref().and_then(|gear| {
-                content.equip_load(
-                    EQUIP_LOAD_SLOTS
-                        .iter()
-                        .filter_map(|slot| gear.worn_item(*slot)),
-                )
-            });
+            let load = player
+                .gear
+                .as_ref()
+                .and_then(|gear| content.equip_load(gear.worn_in(&EQUIP_LOAD_SLOTS)));
             if let Some(load) = load {
                 let number = player.number;
                 player
@@ -1946,6 +2001,75 @@ mod tests {
         world.world.entity_mut(entity).remove::<GodMode>();
         world.player_vitals_tick(entity, PLAYER, burn, NOW);
         assert!(health(&world) < full, "without it the effect hurts");
+    }
+
+    /// Retail `20261010-113829-464`: a song's reward event put its 1 h buff on the performer
+    /// (134.328 s); the next song's reward event put another `MusicBuff` on and ended the first
+    /// (223.289 s and 223.341 s). The `MusicBuff_*` rows have `ReapplyAfterPersistenceReload`:
+    /// a handoff keeps the buff as the event's and the next sim holds it again.
+    #[test]
+    fn a_game_event_puts_its_effect_on_the_player_and_ends_its_categories() {
+        use nw_content::rewards::{EventGrant, EventGrants};
+
+        use crate::player_content::PlayerContent;
+        use crate::world::tests::{NOW, join, world_with_spawns};
+        const YIELD_EVENT: &str = "MusicReward_Amazing_Buff_05";
+        const SPEED_EVENT: &str = "MusicReward_Amazing_Buff_07";
+        const YIELD: &str = "MusicBuff_GatheringYield_T4_Amazing";
+        const SPEED: &str = "MusicBuff_GatheringSpeed_T4_Amazing";
+        const CATEGORY: &str = "MusicBuff";
+        const YIELD_S: f64 = 3_600.0;
+        const SPEED_S: f64 = 5_400.0;
+        let buff = |id: &str, duration_s: f64| EffectSourceRow {
+            base_duration_s: Some(duration_s),
+            categories: Some(CATEGORY.to_owned()),
+            ..row(id)
+        };
+        let reward = |effect: &str| EventGrant {
+            status_effect: Some(effect.to_owned()),
+            removes_categories: vec![CATEGORY.to_lowercase()],
+            ..EventGrant::default()
+        };
+        let mut world = world_with_spawns(Vec::new());
+        world.content = Arc::new(PlayerContent {
+            status_effects: StatusEffectRules::build(StatusEffectSource {
+                effects: vec![buff(YIELD, YIELD_S), buff(SPEED, SPEED_S)],
+                ..StatusEffectSource::default()
+            }),
+            event_grants: EventGrants::build([
+                (YIELD_EVENT.to_owned(), reward(YIELD)),
+                (SPEED_EVENT.to_owned(), reward(SPEED)),
+            ]),
+            ..(*world.content).clone()
+        });
+        join(&mut world, PLAYER, 0.0);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let holds = |world: &SimWorld, entity: Entity, id: &str| {
+            let player = world.world.get::<Player>(entity).expect("player");
+            player.status_effects.holds(lowercase_crc32(id))
+        };
+        world.fire_game_event(PLAYER, YIELD_EVENT, NOW);
+        assert!(holds(&world, entity, YIELD));
+        world.fire_game_event(PLAYER, SPEED_EVENT, NOW);
+        assert!(holds(&world, entity, SPEED), "the new buff stays");
+        assert!(!holds(&world, entity, YIELD), "the buff before ends");
+        let kept = world
+            .world
+            .get::<Player>(entity)
+            .expect("player")
+            .status_effects
+            .kept(|_| None);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(
+            (kept[0].consumable_id.as_str(), kept[0].status_id.as_str()),
+            (SPEED_EVENT, SPEED)
+        );
+        let mut next = world_with_spawns(Vec::new());
+        next.content = Arc::clone(&world.content);
+        join(&mut next, PLAYER, 0.0);
+        let arrived = next.player_by_number(PLAYER).expect("player");
+        next.restore_consumable_effects(arrived, &kept);
+        assert!(holds(&next, arrived, SPEED), "the next sim holds it again");
     }
 
     /// The number of a damage tick shows at its source; a player's effect on another player
@@ -2470,12 +2594,12 @@ mod tests {
         assert_eq!(effects.luck(&rules, None), 0);
         // A token use adds its time to what is left (retail: 3,469 s left + 5,400 s).
         const LEFT_MS: u64 = 3_469_000;
-        assert!(effects.add_token(&rules, ENTITLEMENT, PROFICIENCY, PLAYER, START_MS));
+        assert!(effects.add_kept(&rules, ENTITLEMENT, PROFICIENCY, PLAYER, START_MS));
         assert!((effects.yield_scale(&rules, "Mining") - 1.1).abs() < 1e-12);
         let first_end = START_MS + PROFICIENCY_MS;
         assert_eq!(effects.ends_ms(crc(&rules, PROFICIENCY)), Some(first_end));
         let later = first_end - LEFT_MS;
-        assert!(effects.add_token(&rules, ENTITLEMENT, PROFICIENCY, PLAYER, later));
+        assert!(effects.add_kept(&rules, ENTITLEMENT, PROFICIENCY, PLAYER, later));
         assert_eq!(
             effects.ends_ms(crc(&rules, PROFICIENCY)),
             Some(later + LEFT_MS + PROFICIENCY_MS)

@@ -13,13 +13,14 @@ use nw_db::{
     WarRequest,
 };
 use nw_messages::FacetHeader;
-use nw_messages::social::group_data::{GroupMemberPing, ROLE_NONE};
+use nw_messages::social::group_data::{GroupMemberPings, ROLE_NONE};
 use nw_messages::social::players::{ONLINE_STATE_OFFLINE, ONLINE_STATE_ONLINE};
 use nw_messages::social::{ICON_LEN, PlayerPush, SocialCall, SocialFacet, SocialPush};
 use uuid::Uuid;
 
 use crate::companies::CompanyRules;
 use crate::effects::{Effect, StoreOp};
+use crate::kick_votes::KickVote;
 use crate::player_raids::{RAID_LEADER_AFK_MOVE_M, RaidVote, stored_player_raids};
 use crate::privacy::PrivacyByAccount;
 use crate::profanity::ProfanityFilter;
@@ -97,9 +98,9 @@ pub(crate) struct Person {
     pub(crate) vitals: GroupVitals,
     /// The role it chose for its groups (5390, [`crate::groups`]); kept for the service's run.
     pub(crate) group_role: u8,
-    /// Its last group ping and the count of its pings (2407, [`crate::groups`]); kept for the
-    /// service's run.
-    pub(crate) group_ping: GroupMemberPing,
+    /// Its last group ping and ping target with their counts (2407, 3486, 3490,
+    /// [`crate::groups`]); kept for the service's run.
+    pub(crate) group_pings: GroupMemberPings,
     /// The raid it is in, by raid entity id ([`crate::raids`]).
     pub(crate) raid: Option<[u8; 16]>,
     /// When it last moved [`RAID_LEADER_AFK_MOVE_M`] from [`Self::moved_at`] or came online,
@@ -132,7 +133,7 @@ impl Person {
             reports: Throttle::default(),
             vitals: GroupVitals::default(),
             group_role: ROLE_NONE,
-            group_ping: GroupMemberPing::default(),
+            group_pings: GroupMemberPings::default(),
             raid: None,
             moved_ms: 0,
             moved_at: [0.0; 2],
@@ -243,6 +244,10 @@ pub struct SocialWorld {
     pub(crate) raid_votes: HashMap<Uuid, RaidVote>,
     /// When each group last started a convert-to-raid vote, Unix milliseconds.
     pub(crate) raid_vote_starts: HashMap<Uuid, u64>,
+    /// The open kick votes by group id ([`crate::kick_votes`]).
+    pub(crate) kick_votes: HashMap<Uuid, KickVote>,
+    /// When each group last started a kick vote, Unix milliseconds.
+    pub(crate) kick_vote_starts: HashMap<Uuid, u64>,
     /// The raid id of the next players' raid.
     pub(crate) next_player_raid: u64,
     /// The war declarations the database has now, by ticket ([`crate::war_declaration`]).
@@ -387,6 +392,8 @@ impl SocialWorld {
             raid_invites: HashMap::new(),
             raid_votes: HashMap::new(),
             raid_vote_starts: HashMap::new(),
+            kick_votes: HashMap::new(),
+            kick_vote_starts: HashMap::new(),
             next_player_raid,
             war_requests: HashMap::new(),
             project_starts: HashMap::new(),
@@ -573,7 +580,10 @@ impl SocialWorld {
         self.sent.remove(&character);
         self.touch(character);
         self.tell_watchers(character, ONLINE_STATE_OFFLINE);
-        self.drop_group_invites_of(character);
+        self.drop_group_invites_of(
+            character,
+            nw_messages::social::groups::INVITE_ENDED_DISCONNECTED,
+        );
         self.drop_raid_invites(character, None);
         self.group_finder_went_offline(character);
         // A players' raid keeps an offline member, as a group does ([`crate::player_raids`]).

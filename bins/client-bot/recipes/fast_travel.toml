@@ -1,4 +1,87 @@
 name = "fast_travel"
 action = "fast_travel"
-status = "unknown"
-unknown = "the fast travel request message and its answer are not read by the bot; the travel capture holds the stretch, but the message fields are Unknown"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/fast_travel_spam-89a8b7ff1b7db29b/fast_travel_spam/dtls/ledger.bin"
+connection = "2866286952528:0"
+from_ms = 1782873765032
+to_ms = 1782873765428
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "action slots: the key sets of nw-messages client_keys, each checked frame by frame against this stretch by the recipe gate (Observed)",
+    "messages: nw-messages reads each body and writes the same bytes back, or the rewrite sends the type as recorded (checked by the gate)",
+]
+note = "the fast travel request (3713) from the map; recorded inputs: 7 rotateyaw, 59 ui_click, 107 rotate_yaw_mouse, 159 fishing_primary_release, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character, 567 attack_primary_release, 585 rotatepitch, 590 aim_shoot_release"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3713
+record = 1221
+after_frame = 2
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 1226
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [59, 159, 567, 590]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171, 585]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 1241
+after_frame = 7
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false

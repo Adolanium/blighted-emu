@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use nw_messages::{LOOK_CHOICES, RAW_ID_LEN};
+use nw_messages::{GDE_ID_LEN, LOOK_CHOICES, RAW_ID_LEN};
 use nw_sim_core::cage_runner::{LayerPlay, RunnerState};
 use nw_sim_core::{Character, Position};
 use serde::de::DeserializeOwned;
@@ -619,6 +619,9 @@ pub struct RunnerMotion {
     pub newest_frame_s: f32,
     /// The player's settings mask (message 2515).
     pub settings: u32,
+    /// The client climbs and vaults on its own (message 4272, sent once per spawn).
+    #[serde(default)]
+    pub auto_traverse: bool,
 }
 
 /// A player's mount stamina and dash at a handoff, with the mount settings its client sent.
@@ -659,6 +662,10 @@ pub struct PlayerQuests {
     pub active: Vec<(String, QuestRun)>,
     /// The ids of the finished objectives.
     pub done: Vec<String>,
+    /// The end of the cooldown of each finished repeatable objective whose `ScheduleId` is a
+    /// reset point: (objective id, Unix ms; world migration 0061).
+    #[serde(default)]
+    pub cooldowns: Vec<(String, u64)>,
     /// The version of the newest quest tracker lists the client has; the next sim's lists go on
     /// above it, with or without an active quest (live 2026-09-18: the tutorial's lists ended at
     /// version 44 and the beach sim started at 2, so the client dropped every beach quest list,
@@ -679,6 +686,9 @@ pub struct PlayerProgression {
     pub achievements: Vec<u32>,
     /// Its loot limit counts, ended ones too, by limit id.
     pub loot_limits: Vec<LootLimitCount>,
+    /// Its loot tracker entries, listed and away (world migration 0060).
+    #[serde(default)]
+    pub loot_tracker: Vec<CarriedLoot>,
     /// The total experience of each weapon mastery, by its `CategoricalProgressionData` id
     /// (world migration 0007).
     pub masteries: BTreeMap<String, u32>,
@@ -745,6 +755,10 @@ pub struct PlayerProgression {
     /// Its running consumable cooldowns, by group (world migration 0029).
     #[serde(default)]
     pub consumable_cooldowns: Vec<PlayerConsumableCooldown>,
+    /// The last purchase of each shop offer with a cooldown, by `ConversionID` (world migration
+    /// 0016): a join reads them, a claim stores them, a save does not.
+    #[serde(default)]
+    pub shop_purchases: Vec<PlayerShopPurchase>,
     /// Its vitals at the save; `None` for a character that never saved them, which comes back
     /// full (world migration 0034).
     #[serde(default)]
@@ -771,6 +785,10 @@ pub struct PlayerProgression {
     /// its rested experience; 0 on a handoff, which counts no time away.
     #[serde(default)]
     pub away_ns: u64,
+    /// The main-hand option slot it had selected at the save; `None` for none saved (world
+    /// migration 0055).
+    #[serde(default)]
+    pub held_weapon_option: Option<u32>,
 }
 
 /// A player's season pass state (world migration 0041), as a join, a handoff and a save carry
@@ -839,15 +857,27 @@ pub struct PlayerAbilityCooldown {
     pub end_us: u64,
 }
 
+/// The last purchase of one shop offer with a cooldown by a player (the 2932 `gencds` entry of
+/// the offer).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayerShopPurchase {
+    /// The offer's `ConversionID`.
+    pub conversion_id: String,
+    /// When it was bought, Unix ms.
+    pub bought_ms: u64,
+}
+
 /// One running consumable cooldown of a player (the item component's ccdmap entry).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlayerConsumableCooldown {
     /// The CRC-32 of the lowercase `CooldownId`: the consumables that share it.
     pub group: u32,
-    /// The CRC-32 of the lowercase `ConsumableID` that started it.
+    /// The CRC-32 of the lowercase `ConsumableID` it holds back.
     pub consumable: u32,
     /// When it ends, microseconds since 2000-01-01.
     pub end_us: u64,
+    /// The CRC-32 of the lowercase `ConsumableID` whose use started it.
+    pub started_by: u32,
 }
 
 /// A player's faction (world migration 0025), as a join, a handoff and a save carry it: the
@@ -985,7 +1015,8 @@ pub struct PlayerTravel {
     pub homes: Vec<OwnedHome>,
     /// Its played time before this session, ms (the player time state, type 3290).
     pub played_ms: u64,
-    /// When it last recalled to its inn (3713 to its inn), Unix ms; 0 for never.
+    /// When it last recalled to its inn (3713 to its inn), or before any inn to its start beach's
+    /// watchtower, Unix ms; 0 for never.
     pub inn_recalled_ms: u64,
     /// The camp it placed (2236).
     pub placed_camp: Option<PlacedCamp>,
@@ -1074,6 +1105,43 @@ pub struct LootLimitCount {
     pub counted_ns: u64,
     /// Unix nanoseconds when it goes back to 0.
     pub ends_ns: u64,
+}
+
+/// One entry of a player's loot tracker (`m_lootTrackerEntries`), as a join, a handoff and a
+/// save carry it: a bag it may loot or a looted object it may not open again before the reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarriedLoot {
+    /// The bag's or object's entity id.
+    pub bag: [u8; 16],
+    /// `m_lootState`.
+    pub state: u32,
+    /// `m_lootType`.
+    pub kind: u32,
+    /// `m_resetTime`, Unix ns.
+    pub reset_ns: u64,
+    /// `m_lootedTime`, Unix ns.
+    pub looted_ns: u64,
+    /// `m_requiresPrivilegedLooters`.
+    pub privileged: bool,
+    /// `m_position`.
+    pub position: StoredPoint,
+    /// `m_interactTag`.
+    pub interact_tag: u32,
+    /// The byte after `m_interactTag`: the best rarity of the bag's items.
+    pub rarity: u8,
+    /// It is off the replicated list: its looter was beyond its range.
+    pub away: bool,
+    /// The range by which it follows its looter, when it has one.
+    pub range: Option<CarriedLootRange>,
+}
+
+/// How a looted object's tracker entry follows its looter, as [`CarriedLoot`] carries it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarriedLootRange {
+    /// The object's slice's `m_aoiRadius`, as the bit pattern of its metres (`f32::to_bits`).
+    pub radius_bits: u32,
+    /// The entry ends at the world's daily reset.
+    pub daily_reset: bool,
 }
 
 /// One recipe cooldown count of a player (`nw_content::recipe_cooldowns`).
@@ -1204,7 +1272,8 @@ pub const MOB_ENTITY_BASE: u64 = 1 << 34;
 /// player's ([`PlayerGhost`]: about 169 bytes with its view, target, action and mount, and per
 /// visible item 7 bytes for its slot and index ([`GHOST_ITEM_BYTES`]) and 13 for its look: a
 /// 5-byte skin and two 4-byte dyes), its upper slayer slots ([`GHOST_UPPER_SLOTS_BYTES`]) and their sequence times
-/// (an optional float each), and its public profile ([`GHOST_PROFILE_BYTES`]).
+/// (an optional float each), its public profile ([`GHOST_PROFILE_BYTES`]) and its name tag (an
+/// optional `u32`).
 pub const MAX_GHOST_BYTES: usize = 211
     + GHOST_VISIBLE_ITEMS * (GHOST_ITEM_BYTES + GHOST_ITEM_LOOK_BYTES)
     + GHOST_UPPER_SLOTS_BYTES
@@ -1213,7 +1282,8 @@ pub const MAX_GHOST_BYTES: usize = 211
     + U32_BYTES
     + OPTION_F32_BYTES
     + OPTION_U64_PAIR_BYTES
-    + GHOST_PROFILE_BYTES;
+    + GHOST_PROFILE_BYTES
+    + OPTION_U32_BYTES;
 /// Most `postcard` bytes of a player ghost's public profile: the title and the chatting state (a
 /// `u32` each), the pronoun and the faction (a `u8` each, one byte) and the three
 /// [`GhostPvpFlags`] (one byte each).
@@ -1227,6 +1297,10 @@ const BOOL_BYTES: usize = 1;
 const GHOST_PVP_FLAGS: usize = 3;
 /// Most `postcard` bytes of an optional pair of `u64`: the option tag and two 10-byte varints.
 const OPTION_U64_PAIR_BYTES: usize = 21;
+/// `postcard` bytes of an option's tag.
+const OPTION_TAG_BYTES: usize = 1;
+/// Most `postcard` bytes of an optional `u32`: the option tag and a 5-byte varint.
+const OPTION_U32_BYTES: usize = OPTION_TAG_BYTES + U32_BYTES;
 /// Most `postcard` bytes of an optional `f32`: the option tag and 4 bytes.
 const OPTION_F32_BYTES: usize = 5;
 /// Most bytes of a character name (the character name rule: 3 to 16 letters).
@@ -1363,6 +1437,11 @@ pub struct PlayerGhost {
     pub off_hand: Option<u32>,
     /// It has its inventory open (`lookingThroughLoadout`).
     pub looking_through_loadout: bool,
+    /// Its name tag's `replicatedHideLevel` (`nw_messages::player_components::name_tag_member`),
+    /// which its card shows and its changes send; `None` before its name tag was first set since
+    /// its login (its card then holds no name tag).
+    #[serde(default)]
+    pub name_tag: Option<u32>,
     /// The title it shows (0 for none), which its card shows.
     #[serde(default)]
     pub title: u32,
@@ -1493,6 +1572,9 @@ pub struct MobGhost {
     pub category_id: u32,
     /// The spawn level.
     pub level: u32,
+    /// The slice asset of its look, when it has its own (an alias spawner's mob, a personal,
+    /// summoned or GM mob spawned with one); `None`: its vitals id's most seen look.
+    pub asset: Option<[u8; GDE_ID_LEN]>,
 }
 
 /// A read-only copy of an entity near a border.
@@ -1549,6 +1631,25 @@ pub struct Hit {
     /// thousandths ([`Hit::block_stamina_milli`]'s unit); 0 for a hit on a mob.
     #[serde(default)]
     pub breakout_milli: u32,
+}
+
+/// A kill of a mob that credits a player of another sim (the mob's sim gives each credited
+/// player of its own its rewards; this goes to the sim of each other one): the player's sim
+/// gives it the quest kill, the experience and the game event of the kill.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KillCredit {
+    /// The credited player's entity number.
+    pub player: u64,
+    /// The mob's vitals type.
+    pub vitals: u32,
+    /// The mob's level.
+    pub level: u32,
+    /// The mob's spawn category, if it has one.
+    pub spawn_category: Option<u32>,
+    /// How many players the kill credits, on every sim (the credit modifier's count).
+    pub credited: u32,
+    /// The player made the killing hit.
+    pub killer: bool,
 }
 
 /// Thousandths per unit of [`Hit::block_stamina_milli`].
@@ -1871,6 +1972,39 @@ mod tests {
                 counted_ns: 1_792_696_951_894_621_000,
                 ends_ns: 1_793_091_600_894_621_000,
             }],
+            // The retail entry that a login state of `arvaysa_empyrean_m1_first_time_4` listed
+            // (rolled 33 s before the login), and a looted object that follows its looter.
+            loot_tracker: vec![
+                CarriedLoot {
+                    bag: [0x3c; 16],
+                    state: 1,
+                    kind: 1,
+                    reset_ns: 1_782_920_592_215_169_300,
+                    looted_ns: 1_782_920_292_215_169_000,
+                    privileged: true,
+                    position: StoredPoint::of(POINT),
+                    interact_tag: 0,
+                    rarity: 4,
+                    away: false,
+                    range: None,
+                },
+                CarriedLoot {
+                    bag: [u8::MAX; 16],
+                    state: u32::MAX,
+                    kind: u32::MAX,
+                    reset_ns: u64::MAX,
+                    looted_ns: u64::MAX,
+                    privileged: false,
+                    position: StoredPoint::of(POINT),
+                    interact_tag: u32::MAX,
+                    rarity: u8::MAX,
+                    away: true,
+                    range: Some(CarriedLootRange {
+                        radius_bits: 100.0_f32.to_bits(),
+                        daily_reset: true,
+                    }),
+                },
+            ],
             masteries: BTreeMap::from([("GreatSwordAbilityTable".to_owned(), 20)]),
             attributes: vec![(2, 15)],
             weapon_points: vec![("Ability_Greatsword_Combo".to_owned(), 1)],
@@ -1914,6 +2048,11 @@ mod tests {
                 group: u32::MAX,
                 consumable: u32::MAX,
                 end_us: u64::MAX,
+                started_by: u32::MAX,
+            }],
+            shop_purchases: vec![PlayerShopPurchase {
+                conversion_id: "S_ChromaticSeal".to_owned(),
+                bought_ms: u64::MAX,
             }],
             status_effects: vec![PlayerStatusEffect {
                 consumable_id: "FoodRecoveryT2".to_owned(),
@@ -1960,6 +2099,7 @@ mod tests {
             },
             rested_experience: u32::MAX,
             away_ns: u64::MAX,
+            held_weapon_option: Some(u32::MAX),
         }
     }
 
@@ -2209,7 +2349,8 @@ mod tests {
                         }),
                     },
                 )],
-                done: vec!["01_SoleSurvivor2".to_owned()],
+                done: vec!["01_SoleSurvivor2".to_owned(), "C10A_Q5R_Souls".to_owned()],
+                cooldowns: vec![("C10A_Q5R_Souls".to_owned(), 1_798_786_800_000)],
                 tracker_version: 7,
             },
             motion: Some(HandoffMotion {
@@ -2223,6 +2364,7 @@ mod tests {
                     body_start_s: 0.033,
                     newest_frame_s: 0.034,
                     settings: 2,
+                    auto_traverse: true,
                 },
                 mount: MountMotion {
                     stamina: 80.0,
@@ -2368,6 +2510,7 @@ mod tests {
                 vitals_id: u32::MAX,
                 category_id: u32::MAX,
                 level: u32::MAX,
+                asset: None,
             }),
             player: None,
         };
@@ -2414,6 +2557,7 @@ mod tests {
                 attached: true,
                 off_hand: Some(u32::MAX),
                 looking_through_loadout: true,
+                name_tag: Some(u32::MAX),
                 title: u32::MAX,
                 pronoun: 2,
                 chatting: u32::MAX,
@@ -2457,6 +2601,18 @@ mod tests {
         round_trip(Ghost {
             position: POINT,
             ..player
+        });
+    }
+
+    #[test]
+    fn kill_credits_round_trip() {
+        round_trip(KillCredit {
+            player: CONNECTION,
+            vitals: 0x1234_5678,
+            level: 12,
+            spawn_category: Some(7),
+            credited: 2,
+            killer: true,
         });
     }
 

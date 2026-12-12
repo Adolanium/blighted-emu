@@ -456,6 +456,10 @@
               "proof": "tests"
             },
             {
+              "check": "A mob kill credits players of another sim too (2026-12-12, tests): a border player whose hits credit the kill, or who made the killing hit, counts as one of the credited players, its loot bag drops at the mob, and its own sim gets a kill credit message with the quest kill, the experience and the game event under the credit modifier of every credited player, and the killer's meta achievement and season count. Before, a quest mob of the next sim that died lost the hitting player's quest credit.",
+              "proof": "tests"
+            },
+            {
               "check": "Open (outside report 2026-12-11): group members do not see each other on the map. Retail facts: plain open-world groups never send member places in the group entity (73,600 group bodies of two playthroughs), and other players stay in view only to about 108 m, as ours (100 m); open-world raids send every member's place, the viewer's own too, about every 0.8 s while they move. The server rule for member places and the map marker's source for members out of view are Unknown; a two-client check near and far is next.",
               "proof": "none"
             }
@@ -1525,6 +1529,10 @@
               "proof": "tests"
             },
             {
+              "check": "A walk at a solid that meets the player's capsule under the wall test's height (a table's or a rail's edge or a sloped plank, open under it) walks up to the solid and slides along it, and the standing shape fits all the way: before, ours walked on until the standing shape no longer fitted and the inventory screen closed at once (live 2026-12-12: the stop 0.06 m past the client's, which keeps a gap to the solid; tests, one on the real level).",
+              "proof": "tests"
+            },
+            {
               "check": "Open (live 2026-12-11): after a GM teleport into a spirit shrine the server held the body out of a small spot the client walked through. Cause Unknown: a collision difference between the client and the server.",
               "proof": "none"
             },
@@ -1533,8 +1541,20 @@
               "proof": "none"
             },
             {
-              "check": "Open: the sheathe key puts the weapon away on both sides in the same record, but the owner saw the weapon stay in the hand on screen (2026-12-11). A client trace of the own paperdoll maps is ready for the next live test.",
-              "proof": "none"
+              "check": "A sheathe of a one-handed weapon with a shield plays the shield sheathe animation that the client plays (2026-12-12, tests with keyboard and controller, standing and moving). Before, the server played the plain sheathe over the client's, so the player saw no sheathe (live 2026-12-11 and 2026-12-12).",
+              "proof": "tests"
+            },
+            {
+              "check": "The auto traversal option (2026-12-12, tests with keyboard and controller): with the option on, a walk into a fence or a step vaults or steps up with no jump key, as the retail client does. Before, the server ignored the option and each auto vault pulled the player back.",
+              "proof": "tests"
+            },
+            {
+              "check": "The inventory puts the weapon away and gives it back only through the game's own inventory actions, so a block after the inventory keeps the shield animation (2026-12-12, tests with keyboard and controller). Before, the server's own draw at the close removed the weapon's stance, and every block after it played the plain one-handed block (live 2026-12-12).",
+              "proof": "tests"
+            },
+            {
+              "check": "The body crouches and goes prone only when the game's own crouch and prone actions allow it (2026-12-12, tests with keyboard and controller). Before, a crouch key pressed with the inventory open crouched only the server's body, and the player ran at the crouch speed, 2.5 m/s, for minutes (live 2026-12-12).",
+              "proof": "tests"
             }
           ]
         },
@@ -2724,7 +2744,11 @@
               "proof": "bots"
             },
             {
-              "check": "Open in duels: the duel area and a forfeit by leaving it, and the stat changes retail sends during a duel (Unknown).",
+              "check": "Duel end, forfeit and entry rules (tests only, 2026-12-12): the end names the winner's team in `winningTeamIdx` (retail: 4 of 4 duel ends; before, it was always 0, so a loser on team 1 saw a victory); the HUD's forfeit event (1980 `0xbcbb9c5e`) ends the duel in the countdown or the fight and the other team wins; a timeout is a draw with no winner; a team loses when all its duelists are out. Group duels (retail: 2 of 19 duels in a town capture were 2 v 2): each side is the leader and its group mates on this sim within 20 m, up to 5. The invite and its accept check the `GenericInviteData` Duel row: level 10, no sanctuary, not in a listed game mode; a refusal answers 2454 reason 1 (Inferred). Open: a live duel, a live forfeit and a live group duel.",
+              "proof": "tests"
+            },
+            {
+              "check": "Open in duels: the script state of a draw and of an interference (no retail duel ended so), the duel area and its interference rule, the deep-water rule, the retail answer to a forfeit, and the stat changes retail sends during a duel (Unknown).",
               "proof": "none"
             },
             {
@@ -2748,15 +2772,23 @@
               "proof": "tests"
             },
             {
-              "check": "Free-for-all zone death: the share of cursed items that drops for the killer, the conversion of the rest at the death, and the killer's loot roll from the kill.",
+              "check": "Free-for-all zone death ends the flag at once (tests only, 2026-12-12): a flagged player that dies loses the free-for-all flag at its death, and the zone's PvP flag with it unless its own PvP flag is on, with no 5 s countdown (retail `FFA_KillNamedThenDie` and `FFA_BallLightningDeath`); the cursed items in its bag become their normal items with no items-converted call (retail sent none at a death); no 30 s countdown starts on its body. A death during the 30 s countdown keeps the countdown until the player leaves the area (`FFA_LightningStrikeDeath`). Before, the flag held until the respawn plus 5 s. Open: a live death in the zone.",
+              "proof": "tests"
+            },
+            {
+              "check": "Free-for-all zone death: the share of cursed items that drops for the killer and the killer's loot roll from the kill.",
               "proof": "none"
             },
             {
-              "check": "Free-for-all zone anti-grouping curse (the curse flag, its stacks and its status effect): the rule is not known.",
+              "check": "Cursed gather nodes ask for the free-for-all flag (tests only, 2026-12-12): a gather of a gatherable with `IsFFARestricted` is refused to a player without the free-for-all flag (client: the interact card shows `@ui_gather_ffa_required`; Inferred: the server refuses as the client warns). Before, any player gathered them. Open: a live gather of a cursed node with and without the flag.",
+              "proof": "tests"
+            },
+            {
+              "check": "Free-for-all zone anti-grouping curse (the curse flag, its stacks and its status effect): the rule is not known (searched 2026-12-12): the effect row `FFA_PvP_Curse` gives the stack's strength (stack max 10, damage taken from players +10%, damage dealt to players -6%, removed at death), the client names a detection volume of the faction component (`m_ffaAntiGroupingDetectionVolume`, reflected by `FUN_1430be810`) but no radius, and no data row, client config or decompiled function gives the pace of the stacks. Of 13 retail free-for-all ledgers only `FFA_KillPlayerAndLoot` sets `ffaAntiGroupingIsCursing` (1 at the flag, never 0 again), and none sets a stack.",
               "proof": "none"
             },
             {
-              "check": "Free-for-all zone damage balance table: how retail applies it to hits is not known.",
+              "check": "Free-for-all zone damage balance table (searched 2026-12-12): the client takes the balance table of the player's game mode (`pvpbalancetooltiphelper.luac`, `GetPvpBalanceDataForGameMode`, the free-for-all area is one mode), and `FFAZonePvpBalanceTable` holds the same 591 bytes as `OpenWorldPvpBalanceTable` in build 25810808, whose weapon class rows the server already applies to every PvP hit. Open: the `Healing` row's `SelfHealAdjustment` -0.3 of every PvP table: when it applies is not known.",
               "proof": "none"
             },
             {
@@ -2896,6 +2928,14 @@
             },
             {
               "check": "The sim logs each mob health send to each player (debug), to set against the client trace when a health bar stops again (2026-12-11, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "One mob per alias spawner (2026-12-12, tests): the level lists such a spawner once per alias entry, so 1,144 open world spawners stood 2 to 7 mobs on one place (for example two axe throwers where retail has one). The sim keeps one spawn per spawner and picks one of its looks at each spawn, as retail does. Needs the new table: `content-tool alias-spawners`.",
+              "proof": "tests"
+            },
+            {
+              "check": "One scene per random encounter spawner (2026-12-12, tests): 212 open world random encounter spawners stood the mobs of all their listed scenes at once, 20 to 69 mobs, where retail showed 0 to 6. The sim now keeps one scene per spawner, picked by weight (the same pick in every sim of one day), and adds the scenes the level file does not list, so every scene can come up. Needs the new table: `content-tool random-encounters`.",
               "proof": "tests"
             }
           ]
@@ -3230,6 +3270,10 @@
             },
             {
               "check": "Patrol mobs walk their paths with the walk map as well as without it, with each kind's own body size: 191 of 200 sample mobs with the map, 188 without (2026-12-07, tests). A path point that the map moves off a ledge counts where the mob goes for it.",
+              "proof": "tests"
+            },
+            {
+              "check": "A mob whose spawn place or path point is inside a rock, on a navigation mark or in deep water starts at the nearest place near it where a mob may stand, with or without the walk map (2026-12-12, tests). Before, only the places the walk map closed were moved, so with the map off, or where the map was open, a mob spawned in a rock stood in it until it walked.",
               "proof": "tests"
             },
             {
@@ -3683,6 +3727,78 @@
               "proof": "tests"
             },
             {
+              "check": "A worn item's weight in the equip load takes the WeightMultiplier of its perks (the set 1 artifact perks) (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "The movement test for encumbrance weighs the bag against the carry limit (1x, or 1.5x for the immobilized test), not the worn equip load (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A consumable use puts the other held consumables of its cooldown group on 80% of their own cooldown, each entry naming the used item, as retail (725 of 725 entries); saved per consumable (world migration 0070) (2026-12-12, tests). A group member not held at the use waits while the group runs (our choice).",
+              "proof": "tests"
+            },
+            {
+              "check": "Town lifestyle projects run: one starts with no tier, takes mission points, and at its end its buff runs; the board lists the running buffs by end time (world migration 0080) (2026-12-12, tests). Open: what the buff does to players (no retail player state holds one).",
+              "proof": "tests"
+            },
+            {
+              "check": "A built PvP camp has its blueprint health and its owner's company and faction; PvP foes of its owner can damage it, it heals 1% each second, and at 0 it falls and goes, leaving its owner a bind cooldown, as retail (2026-12-12, tests). Open: committed resources lost in a raid, and the server's camp destroy duration (120 s used, from the retail cooldown).",
+              "proof": "tests"
+            },
+            {
+              "check": "A resource node's gather puts its items in the bag with sync reason 1 (a loot container keeps 6), and a new bag slot past the end of the list comes after an empty reason-17 record, in the retail order (2026-12-12, tests, retail bytes). A hand gather (action None, Cutting or Dressing) sets the gatherer's name tag to 1 at its accept and back to 0 at the client's end, seen by other players too; a card holds the name tag only after the first such gather since login (Inferred) (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "The own cooldowns state carries the shop purchase cooldowns and the next daily and weekly resets, with the reset push alone at each daily reset; a consumable cooldown entry keeps the consumable that started its group (2026-12-12, tests, retail bytes). The global storage state carries each storage's weight and stack count, whole with the first card and one changed entry per deposit, take or transfer (2026-12-12, tests, retail bytes).",
+              "proof": "tests"
+            },
+            {
+              "check": "A house quest step waits for the decoration score of the player's best house to reach its target, not for a house count (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A town mission names the claim of the board it was taken at as its origin, not its row's territory, as retail (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A damageable quest-only object breaks on a hit while an active task names its tag, so optional quest objects can be broken, as retail (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A higher tier of a unique item takes the lower tiers the player holds away, worn or in the bag, as retail (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "Reaching a tradeskill rank that names a game event fires it, so the riding rank rewards come, as retail (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A food effect with a potency per level scales with the eater's level, as retail (2026-12-12, tests): potency = base + zero-based level x PotencyPerLevel. At login the current level is used (our choice; retail keeps no use level we know of).",
+              "proof": "tests"
+            },
+            {
+              "check": "An equip or swap into a quick or bag slot that the player's level has not opened is refused, at the retail unlock levels (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "New items fill the stack of the same item in a quick slot first, then the bag stacks, then a new bag stack, as retail (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A game event puts its status effect on the player after it ends the effects of its listed categories, and a fort or tower take fires its takeover event with its PvP XP and azoth salt (2026-12-12, tests). Open: the retail fort take gave 1,100 PvP XP where the row says 1,000; the multiplier is Unknown.",
+              "proof": "tests"
+            },
+            {
+              "check": "A finished daily, weekly or hourly repeatable quest cools down until the next reset of its schedule and its achievement bit clears at the reset (world migration 0061) (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A player's loot tracker entries and their locks are saved and carried over a relog and a sim crossing (world migration 0060), so an opened chest or a gathered instanced object stays locked, as retail login states list them (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
               "check": "A deposit into storage fills the stored stack of its item that is not full first, the rest as a new stack (2026-12-12, tests), as retail did; gear never stacks. Before, each deposit opened a new slot.",
               "proof": "tests"
             },
@@ -3979,6 +4095,10 @@
             },
             {
               "check": "A worn bag and its weight perks raise the carry limit as retail (2026-12-11, tests): the bag adds its weight for its gear score, each weight perk adds 500 scaled by gear score, as the retail bag counts of 106 ledgers (11,862 for three bags and their perks).",
+              "proof": "tests"
+            },
+            {
+              "check": "A log in within a minute of the log out comes back on the weapon option of the log out, sheathed; a later one on the first option (2026-12-12). Before, every log in came back on the first option.",
               "proof": "tests"
             }
           ]
@@ -4517,6 +4637,10 @@
               "proof": "tests"
             },
             {
+              "check": "A new character with no inn recalls to its start beach's watchtower as retail (2026-12-12, tests): its home points carry the watchtower (kind 8, `@MonarchsBluffs` or `@Windsward`, 30 s cooldown) until it checks in at an inn, and the recall lands there. The beach is the one whose first quest the player holds or finished. Before, the recall was refused. Open: the exact landing spot (Inferred: the point itself).",
+              "proof": "tests"
+            },
+            {
               "check": "Live check of the inn recall (no used point named since 2026-11-08), the unstuck stand, the inn check in and a shrine in a settlement's area.",
               "proof": "none"
             },
@@ -4681,6 +4805,10 @@
               "proof": "tests"
             },
             {
+              "check": "A rider who leaves a road keeps the road speed for 1 s and then slows to the off road speed over 1 s, as the client (2026-12-12, tests across a road edge and across a sim handoff): the client's rule (`FUN_145c50570`) holds the road speeds for `javelin.mount-remain-onroad-when-offroad-seconds` and then blends to the off road speeds over `javelin.mount-lerp-to-offroad-from-onroad-seconds`; a road or water entry changes the speeds at once. The two values are Inferred: no client file, config or default call holds them; 22 clean retail road leaves held a median 1.045 s and eased a median 0.95 s. Before, the server slowed at the road edge at once and pulled back the client for about 1.4 s (live 2026-12-11, 0.3 m a record). Open: a live ride over a road edge.",
+              "proof": "tests"
+            },
+            {
               "check": "A rider turns at the horse's own turn rate, as the client does: the rate comes from the mount's movement table by speed, with its own game pad rates and walk rate; a backwards mount turns round (2026-12-11, tests on the real tables with keyboard and controller). Live 2026-12-11: before this fix the server's horse took the camera's way at once and 10 to 30 % of mounted records were pulled back over 0.3 m.",
               "proof": "tests"
             },
@@ -4691,6 +4819,10 @@
             {
               "check": "A horse jump on a slope moves as the client's: the client blends the jump by the slope, the server always takes the level-ground jump.",
               "proof": "none"
+            },
+            {
+              "check": "A mounted dash drains no stamina in the air (2026-12-12): it drains again on landing, as retail. Before, a jump or a fall during a dash drained it.",
+              "proof": "tests"
             }
           ]
         },
@@ -4820,6 +4952,42 @@
             },
             {
               "check": "A player can turn on its PvP flag while it has group invites out (tests only, 2026-12-12): the client's withdraw call ends every group invite the player sent, and the client waits for that before the flag change.",
+              "proof": "tests"
+            },
+            {
+              "check": "Group invites end with the client's reason: a decline 1, a withdraw 9, a disconnect 6",
+              "proof": "tests"
+            },
+            {
+              "check": "A refused group finder application gets 3463 with the client's error value",
+              "proof": "tests"
+            },
+            {
+              "check": "Streamer mode blocks friend requests and company invites",
+              "proof": "tests"
+            },
+            {
+              "check": "Streamer mode blocks group invites; the inviter gets the streamer-mode end reason",
+              "proof": "tests"
+            },
+            {
+              "check": "sim honors turned-off duel, trade and music invites (227/3407)",
+              "proof": "tests"
+            },
+            {
+              "check": "The convert-to-raid vote end goes out as server time since 2000, the client's TimePoint",
+              "proof": "tests"
+            },
+            {
+              "check": "A streamer blocking direct messages, trades or duels gets no whisper, trade or duel invite",
+              "proof": "tests"
+            },
+            {
+              "check": "Cancel ping (3486) and target ping (3490) show in every member's group entity",
+              "proof": "tests"
+            },
+            {
+              "check": "Group kick vote: start, vote, kick by majority, time out, cooldown",
               "proof": "tests"
             }
           ]
@@ -5131,8 +5299,16 @@
               "proof": "none"
             },
             {
-              "check": "Open: at the Lost Legacy trial door retail answered the entry in 12 ms; ours waited 5.7 s for a free instance sim (2026-12-08), and the client then cancelled its entry. The client's time limit for that answer is **Unknown**. A live try of the 2026-12-08 door fixes is open.",
-              "proof": "none"
+              "check": "A trial or expedition entry answers its client within 124 ms (2026-12-12, tests): when the director has not granted the instance by then (a cold instance sim), the client gets the activation `Success` and the queued state at once, its 946 waits, and the grant takes the player in; a later refusal reaches the client. Retail answered every 5037 in 39 to 124 ms and then took up to 15.1 s to move the player after the 946 with no cancel. Before, ours waited 5.7 s for a free instance sim (2026-12-08) and the client cancelled its entry. Open: the client's own time limit for the answer is Unknown, and a live try is open.",
+              "proof": "tests"
+            },
+            {
+              "check": "An expedition has respawn points as retail (2026-12-12, tests): the level's type 0 landmarks of its own level are the points (they equal retail's to 0.01 m); each run gives them new ids; a living player within 9 m of one gets it as its only home point (kind 10, `@Respawn_EntranceName` for the point nearest the group's spot, else `@Respawn_ShrineName`); a respawn lands on it, names it as used and starts its 30 s cooldown. Before, a death in an expedition respawned at the open world's nearest point. Open: the activation radius (Inferred 9 to 10 m) and the respawn before the first point (the entrance, Inferred).",
+              "proof": "tests"
+            },
+            {
+              "check": "The daily soul trial opens again after its daily reset (2026-12-12, tests): its reward counts on the reward's loot limit (`DailySoloTrialLimit`, 1 a day) and a second firing that day gives the limit's reached event; the done flag clears once that limit's count ended. Before, the done flag never cleared. Open: retail's own reset rule is Inferred from the data (no capture has one character on two days).",
+              "proof": "tests"
             },
             {
               "check": "Dead world mobs of an expedition stay dead as retail (2026-12-11, tests): in 46 retail expedition ledgers no world mob came back on its own timer; only waves, boss summons and one scripted group did.",
@@ -6336,13 +6512,24 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "**Sheathe, inventory stance and crouch (2026-12-12):** a sword and shield sheathe now shows on screen, blocks after the inventory keep the shield animation, and a crouch key held back by the game no longer slows the run. Tests.",
+    "**Auto traversal option (2026-12-12):** the server now follows the client's auto vault and step-up option. Tests.",
+    "**Weapon option on a quick relog (2026-12-12):** a log in within a minute keeps the weapon option of the log out, sheathed, as retail. Tests.",
+    "**Mount dash in the air (2026-12-12):** a jump or a fall during a mounted dash no longer drains stamina. Tests.",
     "**Combat fixes (2026-12-12):** spell shots open their second spell where they stop (on the ground too); Oblivion's area lasts its 6 s and its damage over time and empower open in it; a hit on an Essence Rupture mob heals its attacker; sword combo steps are no longer refused as too fast; no block while exhausted; PvP hits put their row's status effects on the foe; damage-over-time numbers show at the player who caused them; mana waits 2 s before it refills from empty. Spell areas with AttachToOwner move with their caster; passives with CastSpell cast their spell (with its second and third spells); a player with no weapon in hand fights with the Unarmed row and stance. Tests.",
+    "Group kick vote",
+    "Group cancel and target pings",
+    "Streamer mode blocks whispers, trades and duels",
+    "Convert-to-raid vote end time in server time",
+    "done",
     "**PvP flag with open group invites (2026-12-12):** the server now ends a player's sent group invites when the client asks before a PvP flag change, so the flag can change. Tests.",
     "**Friend invite rejection notice (2026-12-12):** the player who sent a friend invite now gets the game's notice when the other player rejects it. Tests.",
     "**Group map pings (2026-12-12):** a ping now shows on the map of the other group and raid group members, in the group state as retail sends it. Tests.",
     "**Chat typing marker (2026-12-12):** a player that types in chat now shows it to itself and to the players near it, and the marker ends 5 s after the last key, as retail does. Tests.",
     "**Character select starts on the last played character (2026-12-12):** the login list now gives each character the seconds since it was last in the world, so the screen picks the one played last. Tests.",
-    "**Light client bot steps 3 to 7 (2026-12-12):** `client-bot` has 30 action recipes (16 built from retail stretches and checked frame by frame against them, 14 Unknown with the missing fact), the body with retail mouse-turn inputs, the brain (activities in plan order, each naming its missing fact), and the fleet runner with memory and CPU in its report. The admin batch, the gateway tests and the docs use it; the old bot is `old-client-bot`. Live gates wait for the owner's go. Tests.",
+    "**One scene per random encounter (2026-12-12):** the random encounter spots of the open world no longer stand every scene's mobs at once (20 to 69 mobs); each stands one scene, picked by weight, as on retail (0 to 6 mobs seen). Tests only until a live check; needs `content-tool random-encounters`.",
+    "**One mob per alias spawner (2026-12-12):** open world camps no longer stand two or more of the same mob on one place; each such spawner runs one mob, of a look picked at each spawn (male or female, and so on), as on retail. Tests only until a live check; needs `content-tool alias-spawners`.",
+    "**Light client bot steps 3 to 7 (2026-12-12):** `client-bot` has 32 action recipes, all built from retail stretches and checked frame by frame against them, each recorded message read and written back to the same bytes; the bots of a fleet are pairs, so a duel challenge or a group invite names the partner's character id from its login and a group accept names the invite of the bot's own groups state, the body with retail mouse-turn inputs, the brain (activities in plan order, each naming its missing fact), and the fleet runner with memory and CPU in its report. The admin batch, the gateway tests and the docs use it; the old bot is `old-client-bot`. Live gates wait for the owner's go. Tests.",
     "**Attack starts from the action lists (2026-12-11):** melee attacks and their lunge start in the client's record; staggers end at the stun time. Tests.",
     "**Ice gauntlet heavy, Whirlwind and bison trample (2026-12-11):** an ice gauntlet heavy no longer adds a light cast after it, the keys move the body through a great axe Whirlwind on the server as on the client, and a fleeing bison no longer tramples a player beside it each tick. Tests; the bison fix also live on the PC.",
     "**Flail block after a swap and horse jump (2026-12-11):** a swap from a staff straight to a flail with a shield now blocks with the shield, and a horse jump moves forward on the server as on the client. Tests only until a live check.",
@@ -6673,5 +6860,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-12",
-  "lastCommit": "3d73bcd0"
+  "lastCommit": "49f41b53"
 }

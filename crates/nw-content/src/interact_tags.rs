@@ -84,6 +84,59 @@ pub fn gatherable_tags(tables: &Tables) -> Vec<(u32, VariantTag)> {
         .collect()
 }
 
+/// The `MarkerCreatureTypeOverride` of a variant whose object weapon hits break (with
+/// `ForceDisplayHealthBar`: the vines of `99A_MSQ_01_LearnSoulwardens`, the gongs of
+/// `PuzzleMSQGong`).
+const DAMAGEABLE_MARKER: &str = "DamageableGatherable";
+
+/// The quest tags of the damageable gatherables: for each gatherable (lowercase
+/// `GatherableEntryID`) with a variant that is only on quest and marked
+/// [`DAMAGEABLE_MARKER`], the tags of those variants. A weapon hit breaks such an object for a
+/// player while an active objective task names one of them (Observed: retail
+/// `99a_msq_01_learnsoulwardens` 100.999 s, 123.616 s and the fake vines of the other plaques:
+/// each hit at an `IO_99A_MSQ_01_0*_Vines_Fake` object put it in the loot tracker as looted with
+/// that tag, while only the hidden `TaskTriggerArea` of its plaque, `TriggerVol_MSQ_DummyTask`,
+/// named the tag; no task counts the game event of the plaques 1, 2 and 4).
+pub fn damageable_quest_tags(tables: &Tables) -> HashMap<String, Vec<String>> {
+    damageable_quest_tags_of(
+        tables
+            .variation_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .map(|row| {
+                (
+                    row.gatherable_entry_id.as_deref(),
+                    row.marker_creature_type_override.as_deref(),
+                    variant_tag(row),
+                )
+            }),
+    )
+}
+
+/// [`damageable_quest_tags`] of `variants` (`GatherableEntryID`, `MarkerCreatureTypeOverride`,
+/// variant tag).
+fn damageable_quest_tags_of<'a>(
+    variants: impl IntoIterator<Item = (Option<&'a str>, Option<&'a str>, Option<VariantTag>)>,
+) -> HashMap<String, Vec<String>> {
+    let mut tags: HashMap<String, Vec<String>> = HashMap::new();
+    for (gatherable, marker, variant) in variants {
+        let (Some(gatherable), Some(variant)) = (gatherable.filter(|id| !id.is_empty()), variant)
+        else {
+            continue;
+        };
+        let damageable =
+            marker.is_some_and(|marker| marker.eq_ignore_ascii_case(DAMAGEABLE_MARKER));
+        if !damageable || !variant.only_on_quest {
+            continue;
+        }
+        let known = tags.entry(gatherable.to_lowercase()).or_default();
+        if !known.contains(&variant.tag) {
+            known.push(variant.tag);
+        }
+    }
+    tags
+}
+
 /// The variant tag of each `VariationData` row that has one, by lowercase `VariantID`.
 pub fn variant_tags(tables: &Tables) -> HashMap<String, VariantTag> {
     tables
@@ -279,6 +332,52 @@ mod tests {
             tag: tag.to_owned(),
             only_on_quest,
         }
+    }
+
+    #[test]
+    fn a_damageable_quest_only_variant_names_its_gatherable_s_quest_tags() {
+        // Build 25810808 `VariationData`: `99A_MSQ_01_01_Vines_Fake` (DamageableGatherable,
+        // only on quest) and the lighthouse lure (only on quest, no marker).
+        const VINES: &str = "99A_MSQ_01_01_Vines_Fake";
+        const VINES_TAG: &str = "IO_99A_MSQ_01_01_Vines_Fake";
+        const OTHER_MARKER: &str = "Other";
+        let tags = damageable_quest_tags_of([
+            (
+                Some(VINES),
+                Some(DAMAGEABLE_MARKER),
+                Some(tag_of(VINES_TAG, true)),
+            ),
+            (
+                Some(VINES),
+                Some(DAMAGEABLE_MARKER),
+                Some(tag_of(VINES_TAG, true)),
+            ),
+            (
+                Some("0513_LighthouseLure"),
+                None,
+                Some(tag_of("IO_0513_LighthouseLure", true)),
+            ),
+            (
+                Some("Open"),
+                Some(DAMAGEABLE_MARKER),
+                Some(tag_of("IO_Open", false)),
+            ),
+            (
+                Some("Marked"),
+                Some(OTHER_MARKER),
+                Some(tag_of("IO_Marked", true)),
+            ),
+            (
+                None,
+                Some(DAMAGEABLE_MARKER),
+                Some(tag_of("IO_NoGatherable", true)),
+            ),
+            (Some("Untagged"), Some(DAMAGEABLE_MARKER), None),
+        ]);
+        assert_eq!(
+            tags,
+            HashMap::from([(VINES.to_lowercase(), vec![VINES_TAG.to_owned()])])
+        );
     }
 
     #[test]

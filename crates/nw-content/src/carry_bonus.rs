@@ -133,7 +133,7 @@ impl CarryBonuses {
     clippy::cast_sign_loss,
     reason = "weights of a few thousand, floored and clamped at 0"
 )]
-fn whole(weight: f64) -> u32 {
+pub(crate) fn whole(weight: f64) -> u32 {
     weight.max(0.0).floor() as u32
 }
 

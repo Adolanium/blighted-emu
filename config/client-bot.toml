@@ -52,6 +52,10 @@ udp_buffer_bytes = 4194304
 metrics_urls = ["http://127.0.0.1:9102/metrics"]
 # The recipes each bot plays in order once in the game (`client-bot recipes check` lists them).
 course = ["stand", "walk_forward", "stand"]
+# The course of the second bot of each pair (bots 1, 3, 5, ...), the answer to its partner's
+# invite; left out, every bot plays `course`. A duel pair: course = ["stand", "duel"] and
+# partner_course = ["stand", "duel_accept"].
+# partner_course = ["stand", "duel_accept"]
 # Where each bot walks after its course, metres east and north. Left out, the bot stands.
 # walk_to = [east, north]
 # How near the place of walk_to counts as there, in metres.

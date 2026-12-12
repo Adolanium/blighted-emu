@@ -15,9 +15,9 @@ use nw_messages::FullList;
 use nw_messages::lookups::LOBBY_COUNT_SLOTS;
 use nw_messages::social::group_data::GROUP_SIZE;
 use nw_messages::social::group_finder::{
-    GroupFinderCall, GroupFinderGroupDataState, GroupFinderGroupListEntry,
-    GroupFinderGroupMetadata, GroupFinderListEntryTail, GroupFinderMemberBlob, GroupFinderPush,
-    NO_PLATFORM_ID_KIND,
+    GROUP_FINDER_ERROR_INVALID_REQUEST, GROUP_FINDER_ERROR_NOT_FOUND, GroupFinderCall,
+    GroupFinderGroupDataState, GroupFinderGroupListEntry, GroupFinderGroupMetadata,
+    GroupFinderListEntryTail, GroupFinderMemberBlob, GroupFinderPush, NO_PLATFORM_ID_KIND,
 };
 use nw_messages::social::{CharacterRef, ICON_LEN, SocialPush};
 use uuid::Uuid;
@@ -140,18 +140,22 @@ impl SocialWorld {
                 self.group_finder_get_group(character, Uuid::from_bytes(group_id));
             }
             GroupFinderCall::SubmitApplication { group_id, role } => {
-                if self
-                    .submit_group_finder_application(character, Uuid::from_bytes(group_id), role, 0)
-                    .is_some()
-                {
-                    metrics::counter!(METRIC_CALLS, RESULT_LABEL => TAKEN).increment(1);
-                    self.push(
-                        &[character],
-                        SocialPush::GroupFinder(GroupFinderPush::SubmitApplicationSuccess),
-                    );
-                } else {
-                    metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
-                }
+                let push = match self.submit_group_finder_application(
+                    character,
+                    Uuid::from_bytes(group_id),
+                    role,
+                    0,
+                ) {
+                    Ok(_) => {
+                        metrics::counter!(METRIC_CALLS, RESULT_LABEL => TAKEN).increment(1);
+                        GroupFinderPush::SubmitApplicationSuccess
+                    }
+                    Err(error) => {
+                        metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
+                        GroupFinderPush::SubmitApplicationFailed { error }
+                    }
+                };
+                self.push(&[character], SocialPush::GroupFinder(push));
             }
             GroupFinderCall::AcceptApplication {
                 group_id,
@@ -414,22 +418,32 @@ impl SocialWorld {
     }
 
     /// Submits an application from `applicant` to `lobby_id` (`3510`).
+    ///
+    /// # Errors
+    ///
+    /// The 3463 `eGroupFinderError`: [`GROUP_FINDER_ERROR_NOT_FOUND`] for a lobby that is gone,
+    /// and [`GROUP_FINDER_ERROR_INVALID_REQUEST`] for an applicant that is offline, in a lobby or
+    /// applied already, or a full lobby (Inferred: no retail 3463 is captured; these two are the
+    /// errors whose client texts fit).
     pub fn submit_group_finder_application(
         &mut self,
         applicant: Uuid,
         lobby_id: Uuid,
         role: u8,
         gear_score: u32,
-    ) -> Option<Uuid> {
+    ) -> Result<Uuid, u8> {
         if !self.is_online(applicant) || self.group_finder_lobby_of(applicant).is_some() {
-            return None;
+            return Err(GROUP_FINDER_ERROR_INVALID_REQUEST);
         }
         let app_id = {
-            let lobby = self.group_finder_lobbies.get_mut(&lobby_id)?;
+            let lobby = self
+                .group_finder_lobbies
+                .get_mut(&lobby_id)
+                .ok_or(GROUP_FINDER_ERROR_NOT_FOUND)?;
             if lobby.members.len() >= GROUP_SIZE
                 || lobby.applications.iter().any(|a| a.applicant == applicant)
             {
-                return None;
+                return Err(GROUP_FINDER_ERROR_INVALID_REQUEST);
             }
             let app_id = Uuid::new_v4();
             lobby.applications.push(GroupFinderApplication {
@@ -442,7 +456,7 @@ impl SocialWorld {
             app_id
         };
         self.touch_lobby(lobby_id);
-        Some(app_id)
+        Ok(app_id)
     }
 
     /// Leader accepts `application_id` in `lobby_id` (`3515`) and pushes `3485` to the applicant.
@@ -1117,6 +1131,22 @@ mod tests {
             pushes_for(&effects, bob),
             [GroupFinderPush::SubmitApplicationSuccess]
         );
+        // A second application and one to a gone lobby are refused with 3463.
+        for (group_id, error) in [
+            (*lobby_id.as_bytes(), GROUP_FINDER_ERROR_INVALID_REQUEST),
+            ([0xee; 16], GROUP_FINDER_ERROR_NOT_FOUND),
+        ] {
+            let effects = send(
+                &mut world,
+                2,
+                GroupFinderCall::SubmitApplication { group_id, role: 3 },
+            );
+            assert_eq!(
+                pushes_for(&effects, bob),
+                [GroupFinderPush::SubmitApplicationFailed { error }]
+            );
+        }
+        assert_eq!(world.group_finder_lobbies[&lobby_id].applications.len(), 1);
         let app1 = world.group_finder_lobbies[&lobby_id].applications[0].id;
         let effects = send(
             &mut world,

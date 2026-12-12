@@ -568,6 +568,9 @@ pub struct ClientControls {
     /// activity (numbers of the client's input list, for example 107 `rotate_yaw_mouse` while
     /// the mouse turns the view).
     pub recorded: Vec<u32>,
+    /// Inputs left out as one retail record left them out, though the keys, the stick or the
+    /// activity give them (for example the at-rest inputs in the records after a respawn).
+    pub left_out: Vec<u32>,
 }
 
 impl ClientControls {
@@ -607,6 +610,13 @@ impl ClientControls {
         self
     }
 
+    /// The same controls with the inputs `left_out` left out of the record.
+    #[must_use]
+    pub fn with_left_out(mut self, left_out: &[u32]) -> Self {
+        self.left_out = left_out.to_vec();
+        self
+    }
+
     /// Whether `key` goes down in this record after `before`.
     pub fn presses(&self, key: ClientKey, before: &Self) -> bool {
         self.keys.contains(&key) && !before.keys.contains(&key)
@@ -616,7 +626,7 @@ impl ClientControls {
     /// activity's inputs; each key down here its press set (down in `before` too: its hold
     /// set) and [`ATTACK_PRESS_VIRTUAL`] with an attack press without block; each key down in
     /// `before` only its release set (of `before`'s device); the stick's bytes and inputs; the
-    /// recorded inputs.
+    /// recorded inputs; then the left-out inputs turned off.
     pub fn slots_after(&self, before: &Self) -> InputSlots {
         let mut slots = InputSlots::no_action();
         let mut set = |inputs: &[u32]| inputs.iter().for_each(|&input| slots.set_input(input));
@@ -642,6 +652,9 @@ impl ClientControls {
         if let Some(axes) = self.stick {
             set(&stick_inputs(axes));
             slots.set_left_stick(axes);
+        }
+        for &input in &self.left_out {
+            slots.clear_input(input);
         }
         slots
     }
@@ -742,6 +755,12 @@ mod tests {
             AT_REST,
             "no release set"
         );
+    }
+
+    #[test]
+    fn left_out_inputs_are_turned_off_after_the_others() {
+        let after_respawn = ClientControls::new(InputDevice::Keys).with_left_out(&AT_REST);
+        assert!(inputs_of(after_respawn.steady_slots()).is_empty());
     }
 
     #[test]

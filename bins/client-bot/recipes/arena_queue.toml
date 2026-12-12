@@ -1,4 +1,88 @@
 name = "arena_queue"
 action = "arena_queue"
-status = "unknown"
-unknown = "no retail capture holds an arena queue (Unknown: the queue messages)"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/3v3-dca09bb2aac4aa87/ledger.bin"
+connection = "844558944:0"
+from_ms = 1789910848413
+to_ms = 1789910848762
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "action slots: the key sets of nw-messages client_keys, each checked frame by frame against this stretch by the recipe gate (Observed)",
+    "messages: nw-messages reads each body and writes the same bytes back, or the rewrite sends the type as recorded (checked by the gate)",
+]
+note = "the 3v3 arena queue request (6254) and the matchmaking setting (6272); recorded inputs: 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6254
+record = 61022
+after_frame = 2
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171, 344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6272
+record = 61035
+after_frame = 5
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 61035
+after_frame = 5
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

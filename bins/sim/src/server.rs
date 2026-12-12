@@ -24,7 +24,7 @@ use nw_bus::InstanceCommand;
 use nw_bus::{
     AdminAction, AdminCommand, AdminReply, Admit, AdmitReply, Bus, BusError, BusId, CarriedItem,
     CellTable, ConnectionRef, GatewayOutput, Ghost, Ghosts, HandoffMessage, HandoffReply,
-    Heartbeat, Hit, Incoming, InputBatch, ItemPlace, OutputBatch, PlayerInventory,
+    Heartbeat, Hit, Incoming, InputBatch, ItemPlace, KillCredit, OutputBatch, PlayerInventory,
     PlayerProgression, PlayerQuests, Point, Publisher, Release, ReleaseReply, ScriptLog,
     SimHeartbeat, SimInput, SimSlot, SimSnapshot, snapshot_parts, split_batches, subject,
 };
@@ -58,7 +58,7 @@ use nw_messages::EconomyCall;
 use nw_messages::TransmogClientMsg;
 use nw_messages::facet::TIME_SYNC_REQUEST_TYPE_INDEX;
 use nw_messages::guild_lookup::REQUEST_GET_GUILDS_TYPE_INDEX;
-use nw_messages::social::SocialCall;
+use nw_messages::social::{PlayerCall, SocialCall};
 use nw_messages::{
     BodyCodec, ClientFacetMsg, ClientInputMsg, ConversationClientMsg, GmClientMsg, LookupRequest,
     MetaAchievementRequest, MountClientMsg, NS_PER_MS, ObjectiveInteractorClientMsg,
@@ -111,8 +111,7 @@ use nw_world::script::LevelDesign;
 
 /// Time between checks of the tick clock.
 pub const POLL: Duration = Duration::from_millis(5);
-/// Unix milliseconds of 2000-01-01, the epoch of the server clock in time messages.
-pub const SERVER_EPOCH_UNIX_MS: u64 = 946_684_800_000;
+pub use nw_messages::SERVER_EPOCH_UNIX_MS;
 /// Handoff answers that may wait for the loop.
 const RESULT_QUEUE: usize = 1024;
 /// Handoff messages (offers and cancels) that may wait for the loop.
@@ -460,6 +459,8 @@ struct Inbox {
     handoffs: mpsc::Receiver<ArrivedHandoff>,
     ghosts: nw_bus::Subscription<Ghosts>,
     hits: nw_bus::Subscription<Hit>,
+    /// Kills of other sims' mobs that credit this sim's players.
+    kill_credits: nw_bus::Subscription<KillCredit>,
     tables: nw_bus::Subscription<CellTable>,
     beats: nw_bus::Subscription<Heartbeat>,
     admin: nw_bus::Subscription<AdminCommand>,
@@ -489,6 +490,9 @@ impl Inbox {
             handoffs: arrivals(bus.subscribe(subject::sim_handoff(world_id, sim)).await?),
             ghosts: bus.subscribe(subject::sim_ghosts(world_id, sim)).await?,
             hits: bus.subscribe(subject::sim_hit(world_id, sim)).await?,
+            kill_credits: bus
+                .subscribe(subject::sim_kill_credit(world_id, sim))
+                .await?,
             tables: bus.subscribe(subject::director_table(world_id)).await?,
             beats: bus
                 .subscribe(subject::all_gateway_heartbeats(world_id))
@@ -531,6 +535,7 @@ struct Loop {
     /// The parts of other sims' ghost rounds that came so far.
     ghost_assembly: GhostAssembly,
     hits: Publisher<Hit>,
+    kill_credits: Publisher<KillCredit>,
     cancels: Publisher<HandoffMessage>,
     beats: Publisher<SimHeartbeat>,
     snapshots: Publisher<SimSnapshot>,
@@ -647,6 +652,7 @@ pub async fn serve(
         ghost_round: 0,
         ghost_assembly: GhostAssembly::default(),
         hits: Publisher::start(bus.clone(), SIM_QUEUE),
+        kill_credits: Publisher::start(bus.clone(), SIM_QUEUE),
         cancels: Publisher::start(bus.clone(), SIM_QUEUE),
         beats: Publisher::start(bus.clone(), HEARTBEAT_QUEUE),
         snapshots: Publisher::start(bus.clone(), SIM_QUEUE),
@@ -752,6 +758,10 @@ pub async fn serve(
             Some(hit) = inbox.hits.next() => times.time(LoopPart::Hits, || match hit {
                 Ok(hit) => state.hit_in(&hit.message),
                 Err(error) => tracing::warn!(%error, "bad hit message"),
+            }),
+            Some(credit) = inbox.kill_credits.next() => times.time(LoopPart::Hits, || match credit {
+                Ok(credit) => state.kill_credit_in(&credit.message),
+                Err(error) => tracing::warn!(%error, "bad kill credit"),
             }),
             Some(table) = inbox.tables.next() => times.time(LoopPart::Rest, || match table {
                 Ok(table) => state.table(&table.message),
@@ -1296,6 +1306,13 @@ impl Loop {
                     None if index == nw_messages::social::groups::LEAVE_GROUP_TYPE_INDEX
                         && self.world.leave_war(connection) => {}
                     None => {
+                        if let Some(Ok((
+                            _,
+                            SocialCall::Player(PlayerCall::StreamerMode { settings }),
+                        ))) = SocialCall::decode(index, &envelope.body)
+                        {
+                            self.world.note_streamer_mode(connection, settings);
+                        }
                         if let Some(character) = self.world.character_of(connection) {
                             self.pending_social.push(SocialInput::Call {
                                 character,
@@ -1835,6 +1852,22 @@ impl Loop {
         metrics::counter!(METRIC_REMOTE_HITS, RESULT_LABEL => result).increment(1);
     }
 
+    /// A kill of another sim's mob that credits a player of this sim.
+    fn kill_credit_in(&mut self, credit: &KillCredit) {
+        let now_ms = self.now_ms();
+        self.world.remote_kill_credit(credit, now_ms);
+    }
+
+    /// Sends each kill credit for a player of another sim to that sim.
+    fn send_kill_credits(&mut self) {
+        for (sim, credit) in self.world.take_kill_credits() {
+            let subject = subject::sim_kill_credit(self.settings.world_id, &sim);
+            if !self.kill_credits.send(subject, credit) {
+                metrics::counter!(METRIC_DROPPED_OUTPUTS).increment(1);
+            }
+        }
+    }
+
     /// Counts an attack of a player or a mob; a hit on a target of another sim goes there.
     fn attack_result(&self, result: Result<AttackOutcome, AttackRefusal>) {
         let label = match &result {
@@ -2158,6 +2191,7 @@ impl Loop {
             metrics::counter!(METRIC_DEATHS, KIND_LABEL => PLAYER_KIND).increment(1);
             self.save(death);
         }
+        self.send_kill_credits();
         self.add_stats();
         self.write_audit(now_ms);
         self.run_economy_jobs();
@@ -2856,6 +2890,7 @@ fn saved_quests(quests: &PlayerQuests) -> SavedQuests {
             })
             .collect(),
         done: quests.done.clone(),
+        cooldowns: quests.cooldowns.clone(),
     }
 }
 
@@ -2894,6 +2929,25 @@ fn saved_progression(progression: &PlayerProgression, taken_at_ms: u64) -> Saved
                 count: limit.count,
                 counted_ns: limit.counted_ns,
                 ends_ns: limit.ends_ns,
+            })
+            .collect(),
+        loot_tracker: progression
+            .loot_tracker
+            .iter()
+            .map(|entry| nw_db::SavedTrackedLoot {
+                bag: entry.bag,
+                state: entry.state,
+                kind: entry.kind,
+                reset_ns: entry.reset_ns,
+                looted_ns: entry.looted_ns,
+                privileged: entry.privileged,
+                position: entry.position.bits(),
+                interact_tag: entry.interact_tag,
+                rarity: entry.rarity,
+                away: entry.away,
+                range: entry
+                    .range
+                    .map(|range| (range.radius_bits, range.daily_reset)),
             })
             .collect(),
         // The season experience is the account's ([`saved_account_season`]).
@@ -2954,6 +3008,7 @@ fn saved_progression(progression: &PlayerProgression, taken_at_ms: u64) -> Saved
                 group: cooldown.group,
                 consumable: cooldown.consumable,
                 end_us: cooldown.end_us,
+                started_by: cooldown.started_by,
             })
             .collect(),
         log_out_state: nw_db::SavedLogOutState {
@@ -2975,6 +3030,7 @@ fn saved_progression(progression: &PlayerProgression, taken_at_ms: u64) -> Saved
             pvp_wanted: progression.pvp_wanted,
             cyclic_turns: progression.cyclic_turns.clone(),
             fishing_bait: progression.fishing_bait.clone(),
+            held_weapon_option: progression.held_weapon_option,
         },
         // The next join counts the time away from this save.
         rested: nw_db::SavedRested {
@@ -4458,8 +4514,8 @@ mod tests {
             assert_eq!(
                 character_quests(db, ada.1).await.expect("load"),
                 Some(SavedQuests {
-                    active: Vec::new(),
                     done: vec![DONE_QUEST.to_owned()],
+                    ..SavedQuests::default()
                 })
             );
         })

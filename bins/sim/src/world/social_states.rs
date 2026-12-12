@@ -487,7 +487,7 @@ impl SimWorld {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use nw_bus::RaidEntityView;
     use nw_messages::appearance::PlayerIconData;
     use nw_messages::social::group_data::{GROUP_CARD_COMPONENT, GroupMemberView};
@@ -509,6 +509,23 @@ mod tests {
     }
 
     fn entity_view(character: Uuid, health: u8) -> GroupEntityView {
+        group_view(character, health, GROUP)
+    }
+
+    /// Puts player `character` into the group of id `group`, as the social service does.
+    pub(in crate::world) fn join_group(world: &mut SimWorld, character: Uuid, group: u128) {
+        world.apply_social_states(&SocialDeliveries {
+            group_entities: vec![GroupEntityDelivery {
+                character,
+                view: Some(group_view(character, FULL_PERCENT, group)),
+            }],
+            ..SocialDeliveries::default()
+        });
+    }
+
+    /// The entity view of the group of id `group` with `character` as its one member, at
+    /// `health` percent.
+    fn group_view(character: Uuid, health: u8, group: u128) -> GroupEntityView {
         let member = GroupMemberView {
             character: *character.as_bytes(),
             name: "Ann".to_owned(),
@@ -524,11 +541,11 @@ mod tests {
             faction: 0,
             level: 1,
         };
-        let state = GroupDataState::whole(*Uuid::from_u128(GROUP).as_bytes(), &[member]);
+        let state = GroupDataState::whole(*Uuid::from_u128(group).as_bytes(), &[member]);
         let mut writer = Writer::new();
         state.write(&mut writer).expect("writes");
         GroupEntityView {
-            group: Uuid::from_u128(GROUP),
+            group: Uuid::from_u128(group),
             body: writer.finish(),
         }
     }

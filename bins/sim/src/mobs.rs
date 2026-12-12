@@ -38,7 +38,9 @@ use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_sim_core::{
     BrainAction, ChaseBrain, ChaseSettings, Dice, Gait, Ground, Health, MobAttack, MobState,
     Position, Seen, SpatialGrid, TUTORIAL_FOLDER, mob_base_hit, mob_max_health, walk_within,
+    weighted,
 };
+use nw_world::alias_spawners::SpawnLooks;
 pub use nw_world::records::VitalsSpawn;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -214,10 +216,11 @@ pub struct Mob {
 }
 
 impl Mob {
-    /// Puts it on the floor of `ground` under its spawn place once ([`Mob::grounded`]).
+    /// Puts it where it may stand on the floor of `ground` at its spawn place once
+    /// ([`Mob::grounded`], [`crate::mob_ai::placed`]).
     fn land(&mut self, ground: &dyn Ground) {
         if !self.grounded {
-            self.position = crate::mob_ai::on_floor(ground, self.position);
+            self.position = crate::mob_ai::placed(ground, self.position);
             self.grounded = true;
         }
     }
@@ -414,6 +417,9 @@ impl MobBodies {
 /// How far a structure box's spawn place may be from the level's vitals spawn it belongs to
 /// (Observed: the two Demon Storm veils stand 0.00 m from their spawn groups' capitals).
 const SAME_SPAWN_M: f32 = 1.0;
+/// The least weight of an alias entry in the pick of a spawn's look: an entry of `Percent` 0
+/// still spawns (Inferred: the dungeon scripts' alias picks count such an entry the same way).
+const MIN_LOOK_WEIGHT: u32 = 1;
 /// Milliseconds per second.
 const MS_PER_S: f32 = 1_000.0;
 /// The radius of the body that stands for a hit box ([`HitBox::stand_in`]): a point, with a
@@ -716,6 +722,10 @@ pub struct Mobs {
     /// The slice assets of the GM mobs shown with their own slice (an invasion's cow launcher
     /// grunt), by spawn index; the others show their vitals id's most seen look.
     gm_assets: BTreeMap<u32, [u8; ASSET_ID_LEN]>,
+    /// The looks of the world spawns of the alias spawners ([`Mobs::set_spawn_looks`]).
+    spawn_looks: Arc<SpawnLooks>,
+    /// The slice asset each world mob of an alias spawner was last made with, by spawn index.
+    rolled_looks: FxHashMap<u32, [u8; ASSET_ID_LEN]>,
     /// The capital places of the area spawn groups ([`Mobs::set_area_groups`]).
     area_groups: Vec<Position>,
     /// The vitals ids of the objects of the area spawn groups ([`Mobs::set_area_groups`]).
@@ -1070,6 +1080,8 @@ impl Mobs {
             gm: BTreeMap::new(),
             gm_ai: BTreeMap::new(),
             gm_assets: BTreeMap::new(),
+            spawn_looks: Arc::default(),
+            rolled_looks: FxHashMap::default(),
             area_groups: Vec::new(),
             area_group_vitals: Vec::new(),
             summoned: FxHashMap::default(),
@@ -1395,6 +1407,35 @@ impl Mobs {
         self.bodies = bodies;
     }
 
+    /// Gives the world spawns of the alias spawners their looks: each mob of such a spawn shows
+    /// one entry of its alias, picked anew (by `Percent`) each time it spawns.
+    pub fn set_spawn_looks(&mut self, looks: Arc<SpawnLooks>) {
+        self.spawn_looks = looks;
+    }
+
+    /// The look of a new mob of world spawn `index`: one entry of its alias spawner, picked
+    /// anew; `None` for a spawn without one. Observed (retail captures): after a death the next
+    /// mob of 8 two-entry spawners showed the other slice 4 times and the same one 4 times.
+    fn new_look(&mut self, index: u32) -> Option<[u8; ASSET_ID_LEN]> {
+        let spawn = self.spawns.get(index as usize)?;
+        let looks = self.spawn_looks.looks(spawn)?;
+        let dice = &mut self.dice;
+        let look = weighted(
+            |total| dice.below(total),
+            looks,
+            |look| look.percent.max(MIN_LOOK_WEIGHT),
+        )?;
+        self.rolled_looks.insert(index, look.asset);
+        Some(look.asset)
+    }
+
+    /// A new mob of spawn `index` (`spawn`), with a new look when it is a world spawn of an
+    /// alias spawner ([`Mobs::new_look`]).
+    fn make_world(&mut self, index: u32, spawn: &VitalsSpawn) -> Option<Mob> {
+        let look = self.new_look(index);
+        self.make(index, spawn, look)
+    }
+
     /// The capitals of the area spawn groups whose objects the world keeps standing at the
     /// groups' locations (`world::seasonal_spawns`): the level file lists such a group's vitals
     /// spawns at its capital, where no retail object stands, so these spawns get no mob (the
@@ -1547,7 +1588,7 @@ impl Mobs {
     }
 
     /// The slice asset of mob `entity`'s retail card, when it has its own (a personal, summoned
-    /// or GM mob spawned with one).
+    /// or GM mob spawned with one, or a world mob of an alias spawner).
     pub fn asset(&self, entity: u64) -> Option<[u8; ASSET_ID_LEN]> {
         let index = spawn_index(entity)?;
         self.personal
@@ -1555,6 +1596,7 @@ impl Mobs {
             .and_then(|personal| personal.asset)
             .or_else(|| self.summoned.get(&index).map(|summoned| summoned.asset))
             .or_else(|| self.gm_assets.get(&index).copied())
+            .or_else(|| self.rolled_looks.get(&index).copied())
     }
 
     /// The state of mob `entity`, when it lives here.
@@ -1962,7 +2004,7 @@ impl Mobs {
                 if self.in_area_group(spawn) {
                     continue;
                 }
-                match self.make(index, spawn, None) {
+                match self.make_world(index, spawn) {
                     Some(mob) => {
                         // A patrolling mob walks away from its spawn, where the wake scan looks:
                         // it stays awake.
@@ -2021,7 +2063,7 @@ impl Mobs {
             } else if !live
                 && holds(spawn, false)
                 && !self.in_area_group(spawn)
-                && let Some(mob) = self.make(index, spawn, None)
+                && let Some(mob) = self.make_world(index, spawn)
             {
                 let at = position_of(spawn);
                 if let Some(grid) = &mut self.spawn_grid
@@ -2269,7 +2311,7 @@ impl Mobs {
             let Some(spawn) = self.spawn_of(index).cloned() else {
                 continue;
             };
-            if let Some(mut mob) = self.make(index, &spawn, None) {
+            if let Some(mut mob) = self.make_world(index, &spawn) {
                 mob.awake = self.awake.contains(&index);
                 self.live.insert(index, mob);
                 self.respawned.push(mob_entity(index));
@@ -2384,7 +2426,9 @@ impl Mobs {
         let Some(spawn) = self.spawn_of(index).cloned() else {
             return;
         };
-        if let Some(mob) = self.make(index, &spawn, None) {
+        // The same mob comes home: it keeps its look.
+        let look = self.asset(mob_entity(index));
+        if let Some(mob) = self.make(index, &spawn, look) {
             tracing::debug!(mob = mob_entity(index), "mob made anew at its spawn");
             self.live.insert(index, mob);
             self.awake.remove(&index);
@@ -2743,6 +2787,7 @@ impl Mobs {
                     vitals_id: spawn.vitals_id,
                     category_id: spawn.category_id,
                     level: spawn.level,
+                    asset: self.asset(mob_entity(*index)),
                 },
             ))
         })
@@ -2947,7 +2992,7 @@ mod tests {
         true
     }
 
-    pub(super) fn tick(mobs: &mut Mobs, players: &[Seen], now: u64) -> Vec<MobAttackIntent> {
+    fn tick(mobs: &mut Mobs, players: &[Seen], now: u64) -> Vec<MobAttackIntent> {
         mobs.tick(players, now, &Flat, 1)
     }
 
@@ -4313,6 +4358,60 @@ mod tests {
         assert_eq!(mob.health.current(), mob.health.max());
     }
 
+    /// The level lists an alias spawner once per alias entry; the sim runs one mob for it, of
+    /// one entry's look, picked anew at each spawn.
+    #[test]
+    fn an_alias_spawner_runs_one_mob_whose_look_is_picked_at_each_spawn() {
+        use nw_world::alias_spawners::{AliasSpawner, AliasSpawners, SpawnLook};
+        const LEVEL: &str = "newworld_vitaeeterna";
+        const LOOKS: [[u8; ASSET_ID_LEN]; 2] = [[1; ASSET_ID_LEN], [2; ASSET_ID_LEN]];
+        const RESPAWNS: u64 = 20;
+        let spawner = spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL);
+        let other = spawn_at(SPAWN_X + 50.0, TEST_MOB, TEST_LEVEL);
+        let level_spawns = vec![spawner.clone(), spawner.clone(), other];
+        let table = AliasSpawners {
+            level: LEVEL.to_owned(),
+            spawners: vec![AliasSpawner {
+                capital: spawner.position,
+                vitals_id: TEST_MOB.to_owned(),
+                looks: LOOKS
+                    .iter()
+                    .map(|asset| SpawnLook {
+                        slice: String::new(),
+                        asset: *asset,
+                        percent: 100,
+                    })
+                    .collect(),
+            }],
+        };
+        let looks = SpawnLooks::of(&table, LEVEL, &level_spawns);
+        let mut mobs = mobs(looks.kept(&level_spawns));
+        mobs.set_spawn_looks(Arc::new(looks));
+        assert_eq!(mobs.set_cells(every).spawned, 2);
+        let entity = mob_entity(0);
+        assert_eq!(mobs.asset(mob_entity(1)), None);
+        mobs.wake(entity);
+        let ghost = mobs
+            .awake_states()
+            .find(|(awake, _, _)| *awake == entity)
+            .map(|(_, _, state)| state.asset);
+        assert_eq!(ghost, Some(mobs.asset(entity)));
+        let respawn_ms = test_combat().mob_respawn_ms;
+        let mut seen = BTreeSet::new();
+        for respawn in 0..RESPAWNS {
+            let look = mobs.asset(entity).expect("a look");
+            assert!(LOOKS.contains(&look));
+            seen.insert(look);
+            let mob = mobs.get_mut(entity).expect("mob");
+            mob.health.take(mob.health.max());
+            let died_ms = respawn * respawn_ms;
+            mobs.died(entity, died_ms);
+            tick(&mut mobs, &[], died_ms + respawn_ms);
+            assert_eq!(mobs.take_respawned(), [entity]);
+        }
+        assert_eq!(seen.len(), LOOKS.len());
+    }
+
     /// An expedition's instance sim: a dead world mob stays dead
     /// ([`CombatSettings::world_mobs_respawn`]).
     #[test]
@@ -4850,9 +4949,7 @@ mod retail_tests {
     use nw_content::combat::{CombatRows, MobType};
     use nw_formats::objectstream::lowercase_crc32;
 
-    use super::tests::{
-        Flat, HEIGHT, PLAYER, SPAWN_X, TICK_MS, at, every, player_at, spawn_at, tick,
-    };
+    use super::tests::{Flat, HEIGHT, PLAYER, SPAWN_X, TICK_MS, at, every, player_at, spawn_at};
     use super::*;
     use crate::combat::test_support::{TEST_LEVEL, test_source};
     use crate::combat::tests::test_combat;
@@ -5977,17 +6074,17 @@ mod retail_tests {
             &[(ID, asset(ASSET))],
         );
         mobs.set_bodies(Arc::new(MobBodies::new(
+            [],
             [(
-                asset(ASSET),
+                lowercase_crc32(ID),
                 MobBody {
                     radius_m: RADIUS_M,
                     offset_m: [0.0, AHEAD_M],
                 },
             )],
-            [],
         )));
         mobs.set_cells(every);
-        tick(&mut mobs, &[], 0);
+        mobs.tick(&[], 0, &Flat, 1);
         let mob = mob_entity(0);
         let scale = mobs.model_scale(mob);
         assert!((mobs.capsule(mob).radius_m - RADIUS_M * scale).abs() < 1e-5);

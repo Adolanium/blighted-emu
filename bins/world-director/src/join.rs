@@ -19,7 +19,7 @@ use nw_db::{
     SavedQuests, SavedStatusEffect, SavedTravel, account_by_id, account_consumables,
     account_entitlements, account_holds, account_season, admin_rank, character_by_id,
     character_inventory, character_items, character_position, character_progression,
-    character_quests, next_entity_number, wallet,
+    character_quests, next_entity_number, shop_purchases_of, wallet,
 };
 use nw_login::look::{saved_backstory, saved_look};
 use nw_sim_core::{Position, TUTORIAL_FOLDER, TUTORIAL_START};
@@ -313,11 +313,18 @@ pub async fn place_join(
                 .map_err(database)?
                 .map(player_quests)
                 .unwrap_or_default(),
-            character_progression(&context.db, join.character)
-                .await
-                .map_err(database)?
-                .map(|saved| player_progression(saved, unix_now_ns()))
-                .unwrap_or_default(),
+            PlayerProgression {
+                shop_purchases: player_shop_purchases(
+                    shop_purchases_of(&context.db, join.character)
+                        .await
+                        .map_err(database)?,
+                ),
+                ..character_progression(&context.db, join.character)
+                    .await
+                    .map_err(database)?
+                    .map(|saved| player_progression(saved, unix_now_ns()))
+                    .unwrap_or_default()
+            },
         ),
     };
     // The season is the account's (global migration 0010); a world with no global database
@@ -614,6 +621,7 @@ fn player_quests(saved: SavedQuests) -> PlayerQuests {
     PlayerQuests {
         active,
         done: saved.done,
+        cooldowns: saved.cooldowns,
         ..PlayerQuests::default()
     }
 }
@@ -632,6 +640,28 @@ fn player_progression(saved: SavedProgression, now_ns: u64) -> PlayerProgression
                 count: limit.count,
                 counted_ns: limit.counted_ns,
                 ends_ns: limit.ends_ns,
+            })
+            .collect(),
+        loot_tracker: saved
+            .loot_tracker
+            .into_iter()
+            .map(|entry| nw_bus::CarriedLoot {
+                bag: entry.bag,
+                state: entry.state,
+                kind: entry.kind,
+                reset_ns: entry.reset_ns,
+                looted_ns: entry.looted_ns,
+                privileged: entry.privileged,
+                position: nw_bus::StoredPoint::from_bits(entry.position),
+                interact_tag: entry.interact_tag,
+                rarity: entry.rarity,
+                away: entry.away,
+                range: entry
+                    .range
+                    .map(|(radius_bits, daily_reset)| nw_bus::CarriedLootRange {
+                        radius_bits,
+                        daily_reset,
+                    }),
             })
             .collect(),
         masteries: saved.masteries,
@@ -677,8 +707,11 @@ fn player_progression(saved: SavedProgression, now_ns: u64) -> PlayerProgression
                 group: cooldown.group,
                 consumable: cooldown.consumable,
                 end_us: cooldown.end_us,
+                started_by: cooldown.started_by,
             })
             .collect(),
+        // Not in the saved progression: the join reads them ([`player_shop_purchases`]).
+        shop_purchases: Vec::new(),
         vitals: saved
             .log_out_state
             .vitals
@@ -703,6 +736,7 @@ fn player_progression(saved: SavedProgression, now_ns: u64) -> PlayerProgression
         pvp_wanted: saved.log_out_state.pvp_wanted,
         cyclic_turns: saved.log_out_state.cyclic_turns,
         fishing_bait: saved.log_out_state.fishing_bait,
+        held_weapon_option: saved.log_out_state.held_weapon_option,
         // The account's, put in by [`with_account_season`].
         season: nw_bus::PlayerSeason::default(),
         rested_experience: saved.rested.experience,
@@ -713,6 +747,17 @@ fn player_progression(saved: SavedProgression, now_ns: u64) -> PlayerProgression
             now_ns.saturating_sub(saved.rested.saved_ns)
         },
     }
+}
+
+/// The shop purchases `saved` as a sim keeps them.
+fn player_shop_purchases(saved: Vec<nw_db::ShopPurchase>) -> Vec<nw_bus::PlayerShopPurchase> {
+    saved
+        .into_iter()
+        .map(|purchase| nw_bus::PlayerShopPurchase {
+            conversion_id: purchase.conversion_id,
+            bought_ms: purchase.bought_ms,
+        })
+        .collect()
 }
 
 /// `progression` with the account's season `saved`: its season pass state, and its season
@@ -1136,13 +1181,18 @@ mod tests {
                 "12_GetOffBeach".to_owned(),
                 serde_json::to_value(&run).expect("json"),
             )],
-            done: vec!["01_SoleSurvivor2".to_owned()],
+            done: vec!["01_SoleSurvivor2".to_owned(), "C10A_Q5R_Souls".to_owned()],
+            cooldowns: vec![("C10A_Q5R_Souls".to_owned(), 1_798_786_800_000)],
         });
         assert_eq!(good.active, [("12_GetOffBeach".to_owned(), run)]);
-        assert_eq!(good.done, ["01_SoleSurvivor2"]);
+        assert_eq!(good.done, ["01_SoleSurvivor2", "C10A_Q5R_Souls"]);
+        assert_eq!(
+            good.cooldowns,
+            [("C10A_Q5R_Souls".to_owned(), 1_798_786_800_000)]
+        );
         let bad = player_quests(SavedQuests {
             active: vec![("Q".to_owned(), serde_json::json!({"tasks": "no"}))],
-            done: Vec::new(),
+            ..SavedQuests::default()
         });
         assert!(bad.active.is_empty());
     }
@@ -1158,6 +1208,20 @@ mod tests {
                 count: 1,
                 counted_ns: 1_793_091_600_894_621_000,
                 ends_ns: 1_793_091_600_894_621_000,
+            }],
+            // A looted object off the list, with the 100 m range of `master_quest_instanced`.
+            loot_tracker: vec![nw_db::SavedTrackedLoot {
+                bag: [0xf7; 16],
+                state: 2,
+                kind: 4,
+                reset_ns: 1_781_380_181_546_513_170,
+                looted_ns: 1_781_379_985_371_577_600,
+                privileged: false,
+                position: [1.5_f32.to_bits(), 2.0_f32.to_bits(), 3.0_f32.to_bits()],
+                interact_tag: 0xf8ba_e10a,
+                rarity: 0,
+                away: true,
+                range: Some((100.0_f32.to_bits(), true)),
             }],
             masteries: std::collections::BTreeMap::from([("BowAbilityTable".to_owned(), 30)]),
             attributes: vec![(2, 15)],
@@ -1215,6 +1279,7 @@ mod tests {
                 group: 0x7a1d_2c34,
                 consumable: 0x0b6e_19f2,
                 end_us: 846_118_020_000_000,
+                started_by: 0x0b6e_19f2,
             }],
             status_effects: vec![
                 saved_food(false),
@@ -1238,6 +1303,7 @@ mod tests {
                 pvp_wanted: true,
                 cyclic_turns: std::collections::BTreeMap::from([("puzzlestone_a".to_owned(), 3)]),
                 fishing_bait: Some("FishingBaitT2".to_owned()),
+                held_weapon_option: Some(25),
             },
             rested: nw_db::SavedRested {
                 experience: RESTED_EXPERIENCE,
@@ -1255,6 +1321,26 @@ mod tests {
                     count: 1,
                     counted_ns: 1_793_091_600_894_621_000,
                     ends_ns: 1_793_091_600_894_621_000,
+                }],
+                loot_tracker: vec![nw_bus::CarriedLoot {
+                    bag: [0xf7; 16],
+                    state: 2,
+                    kind: 4,
+                    reset_ns: 1_781_380_181_546_513_170,
+                    looted_ns: 1_781_379_985_371_577_600,
+                    privileged: false,
+                    position: nw_bus::StoredPoint::of(nw_bus::Point {
+                        x: 1.5,
+                        y: 2.0,
+                        z: 3.0,
+                    }),
+                    interact_tag: 0xf8ba_e10a,
+                    rarity: 0,
+                    away: true,
+                    range: Some(nw_bus::CarriedLootRange {
+                        radius_bits: 100.0_f32.to_bits(),
+                        daily_reset: true,
+                    }),
                 }],
                 masteries: std::collections::BTreeMap::from([("BowAbilityTable".to_owned(), 30)]),
                 attributes: vec![(2, 15)],
@@ -1313,7 +1399,9 @@ mod tests {
                     group: 0x7a1d_2c34,
                     consumable: 0x0b6e_19f2,
                     end_us: 846_118_020_000_000,
+                    started_by: 0x0b6e_19f2,
                 }],
+                shop_purchases: Vec::new(),
                 status_effects: vec![
                     nw_bus::PlayerStatusEffect {
                         consumable_id: "FoodRecoveryT2".to_owned(),
@@ -1352,6 +1440,7 @@ mod tests {
                 season: nw_bus::PlayerSeason::default(),
                 rested_experience: RESTED_EXPERIENCE,
                 away_ns: AWAY_NS,
+                held_weapon_option: Some(25),
             }
         );
     }

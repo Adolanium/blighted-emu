@@ -16,11 +16,16 @@
 //! Other channels (announcements, system, war, raid, lobby, game mode) are the server's own;
 //! a client line on them is refused. A listener who blocks or mutes the sender does not hear it,
 //! nor one whose privacy settings, or the sender's, close the channel to the other
-//! ([`crate::privacy`]).
+//! ([`crate::privacy`]). A whisper to a player whose streamer mode blocks direct messages
+//! ([`STREAMER_MODE_CHAT`]) reaches no one; the sender gets the system line
+//! [`WHISPER_STREAMER_BLOCK`] with the player's name. Inferred: the key is in the client's text
+//! table ("{playerName} has do not disturb mode enabled") and in no client script or code, so the
+//! server sends it; 1886 is the client's one message for a server line of a key.
 
 use nw_messages::social::chat::{
     MESSAGE_RESERVED, MESSAGE_TRAILER, MUTE_FOREVER, MuteNotice, SENDER_KIND,
 };
+use nw_messages::social::players::STREAMER_MODE_CHAT;
 use nw_messages::social::{ChatCall, ChatChannel, ChatMessage, ChatPush, SocialPush};
 use uuid::Uuid;
 
@@ -39,6 +44,10 @@ const PLAYER_LINE_FLAG: bool = true;
 const MUTE_FLAG: u8 = 0;
 /// Metric: chat lines by `result`.
 const METRIC_LINES: &str = "social_chat_lines_total";
+/// The key of the line a whisper to a streamer gets (module doc).
+const WHISPER_STREAMER_BLOCK: &str = "@ui_error_whisper_streamermodeblock";
+/// The CRC-32 of the lower-case parameter name `playerName` (as `crate::territory_news`).
+const PLAYER_NAME: u32 = 0x6e69_26df;
 /// A line over the rate limit.
 const THROTTLED: &str = "throttled";
 
@@ -145,6 +154,22 @@ impl SocialWorld {
         };
         if body.trim().is_empty() {
             metrics::counter!(METRIC_LINES, RESULT_LABEL => REFUSED).increment(1);
+            return;
+        }
+        if kind == ChatChannel::Whisper
+            && let Some(target) = self.online_named(recipient_name)
+            && self.streamer_blocks(target, STREAMER_MODE_CHAT)
+        {
+            metrics::counter!(METRIC_LINES, RESULT_LABEL => REFUSED).increment(1);
+            let name = self.people.get(&target).map(|heard| heard.name.clone());
+            let line = ChatPush::LocalizedSystem {
+                message: ChatMessage::system(
+                    ChatChannel::System,
+                    WHISPER_STREAMER_BLOCK.to_owned(),
+                ),
+                parameters: vec![(PLAYER_NAME, name.unwrap_or_default())],
+            };
+            self.push(&[sender], SocialPush::Chat(line));
             return;
         }
         let Some(listeners) = self.listeners(sender, kind, recipient_name) else {
@@ -389,6 +414,45 @@ mod tests {
         assert_eq!(
             (for_bob.1.body.as_str(), for_bob.1.filtered_body.as_str()),
             ("a bad day", "a *** day")
+        );
+    }
+
+    #[test]
+    fn a_whisper_to_a_streamer_blocking_direct_messages_gets_the_sender_a_system_line() {
+        use nw_messages::social::chat::RECEIVE_LOCALIZED_SYSTEM_MESSAGE_TYPE_INDEX;
+        use nw_messages::social::players::STREAMER_MODE_MAIN;
+
+        let mut world = world();
+        join(&mut world, 1, "Ann", "sim-a");
+        join(&mut world, 2, "Bob", "sim-a");
+        world
+            .people
+            .get_mut(&character(2))
+            .expect("Bob")
+            .settings
+            .streamer_mode = (STREAMER_MODE_MAIN | STREAMER_MODE_CHAT).to_le_bytes();
+        let effects = call(
+            &mut world,
+            1,
+            "sim-a",
+            SEND_CHAT_MESSAGE_TYPE_INDEX,
+            &line(ChatChannel::Whisper, "psst", "bob"),
+            NOW_MS,
+        );
+        assert!(pushes(&effects, RECEIVE_BATCHED_CHAT_MESSAGES_TYPE_INDEX).is_empty());
+        let told = pushes(&effects, RECEIVE_LOCALIZED_SYSTEM_MESSAGE_TYPE_INDEX);
+        assert_eq!(
+            told,
+            [(
+                vec![character(1)],
+                SocialPush::Chat(ChatPush::LocalizedSystem {
+                    message: ChatMessage::system(
+                        ChatChannel::System,
+                        WHISPER_STREAMER_BLOCK.to_owned()
+                    ),
+                    parameters: vec![(PLAYER_NAME, "Bob".to_owned())],
+                })
+            )]
         );
     }
 

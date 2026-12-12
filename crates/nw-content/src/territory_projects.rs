@@ -16,6 +16,11 @@
 //! - A town board mission names the first project of its category (`CookingProjectId`); retail's
 //!   client then sends the type's running project (`CookingProjectId3`) with the mission (3819).
 //!
+//! - A lifestyle project names its buff (`LifestyleBuffEffectId`, a `*LSB` status effect) and
+//!   how long it runs (`LifestyleBuffEffectDuration`, minutes); the planning board lists the
+//!   running buffs of the territory by the CRC-32 of the lowercase effect id with their ends
+//!   (`Hivetownboardmissions` 1781378033421: `EngineersPatienceLSB` and three more).
+//!
 //! Inferred: `Cost` is in the wallet's unit (hundredths of a coin, as the upkeep cost of the same
 //! governance data); `CompletionTimeMinutes` is how long a started project runs.
 
@@ -96,6 +101,17 @@ pub struct TerritoryProject {
     pub needed: u32,
     /// `CompletionTimeMinutes` in ms: how long it runs.
     pub run_ms: u64,
+    /// The buff of a lifestyle project.
+    pub buff: Option<LifestyleBuff>,
+}
+
+/// The buff a completed lifestyle project gives its territory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LifestyleBuff {
+    /// The CRC-32 of the lowercase `LifestyleBuffEffectId`.
+    pub crc: u32,
+    /// `LifestyleBuffEffectDuration` in ms: how long it runs.
+    pub duration_ms: u64,
 }
 
 /// What a town board mission adds to a project.
@@ -134,6 +150,13 @@ impl TerritoryProjects {
                     row.territory_progression_needed,
                     row.completion_time_minutes,
                 )
+                .map(|project| TerritoryProject {
+                    buff: lifestyle_buff(
+                        row.lifestyle_buff_effect_id.as_deref(),
+                        row.lifestyle_buff_effect_duration,
+                    ),
+                    ..project
+                })
             });
         let missions = tables
             .mission_data
@@ -228,6 +251,15 @@ fn project_of(
         cost: u64::try_from(cost).ok()?,
         needed: u32::try_from(needed).ok()?,
         run_ms: u64::try_from(minutes).ok()?.checked_mul(MS_PER_MINUTE)?,
+        buff: None,
+    })
+}
+
+/// The lifestyle buff of effect `id` that runs `minutes`; `None` without both.
+fn lifestyle_buff(id: Option<&str>, minutes: Option<i64>) -> Option<LifestyleBuff> {
+    Some(LifestyleBuff {
+        crc: lowercase_crc32(id.filter(|id| !id.is_empty())?),
+        duration_ms: u64::try_from(minutes?).ok()?.checked_mul(MS_PER_MINUTE)?,
     })
 }
 
@@ -315,6 +347,24 @@ mod tests {
             .expect("lifestyle");
         assert_eq!((lifestyle.kind, lifestyle.upgrade), (LIFESTYLE, None));
         assert!(table.project(lowercase_crc32("BadType")).is_none());
+    }
+
+    #[test]
+    fn a_lifestyle_buff_names_its_effect_and_how_long_it_runs() {
+        // `EngineersPatienceProjectId`: `EngineersPatienceLSB`, 4320 minutes; its CRC-32 is the
+        // one of the retail board's buff list (`Hivetownboardmissions` 1781378033421).
+        const RETAIL_BUFF_CRC: u32 = 1_962_006_076;
+        const BUFF_MINUTES: i64 = 4_320;
+        assert_eq!(
+            lifestyle_buff(Some("EngineersPatienceLSB"), Some(BUFF_MINUTES)),
+            Some(LifestyleBuff {
+                crc: RETAIL_BUFF_CRC,
+                duration_ms: 3 * DAY_MS,
+            })
+        );
+        assert_eq!(lifestyle_buff(None, Some(BUFF_MINUTES)), None);
+        assert_eq!(lifestyle_buff(Some(""), Some(BUFF_MINUTES)), None);
+        assert_eq!(lifestyle_buff(Some("EngineersPatienceLSB"), None), None);
     }
 
     #[test]

@@ -6,14 +6,18 @@
 //! condition admits a player with the daily entry flag and without its done flag.
 //!
 //! **Inferred** (no capture shows how the server's scheduler grants the flags, nor a daily
-//! reset): a player who holds a trial's story end achievement and asks to enter that trial gets
-//! its daily entry flag, unless it holds the daily done flag; the end of a daily run sets the
-//! done flag, takes the entry flag back and fires the reward game event
-//! (`DailyTrialIsabellaReward`). **Not built**: the daily reset of the done flag (Unknown).
+//! reset; no ledger has one character on two days): a player who holds a trial's story end
+//! achievement and asks to enter that trial gets its daily entry flag, unless it holds the daily
+//! done flag; the end of a daily run sets the done flag, takes the entry flag back and fires the
+//! reward game event (`DailyTrialIsabellaReward`) through its loot limit. Each reward event
+//! counts on `DailySoloTrialLimit` (count 1, `LimitExpireSeconds` 86400) and, at the limit,
+//! fires `SoloTrial_DailyDone` instead (data, content bundle 25810808). The done flag clears
+//! when the count on the reward's loot limit has ended (the limit's daily reset): the client
+//! shows "You can open this Daily Soul Trial in {timeRemaining}".
 
 use bevy_ecs::entity::Entity;
 
-use super::{Player, SimWorld};
+use super::{Player, SimWorld, unix_ns};
 
 impl SimWorld {
     /// Player `entity` asks to enter game mode `crc`: a soul trial it may play today opens for
@@ -27,6 +31,20 @@ impl SimWorld {
         else {
             return;
         };
+        let Some(player) = self.world.get::<Player>(entity) else {
+            return;
+        };
+        let rules = &self.achievement_rules;
+        let done_ended = player.flow.has_achievement(rules, &trial.done)
+            && self.reward_limit_ended(player, &trial.reward_event);
+        if done_ended {
+            tracing::info!(player = player.number, trial = %trial.game_mode, "soul trial done flag reset");
+            if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+                player
+                    .flow
+                    .clear_achievement(&self.achievement_rules, &trial.done);
+            }
+        }
         let Some(player) = self.world.get::<Player>(entity) else {
             return;
         };
@@ -75,10 +93,44 @@ impl SimWorld {
                     .flow
                     .clear_achievement(&self.achievement_rules, &trial.entry);
             }
-            self.fire_game_event(number, &trial.reward_event, now_ms);
+            self.fire_limited_game_event(number, &trial.reward_event, now_ms);
+        }
+    }
+
+    /// The count of `player` on the loot limit of reward event `event` has ended (its reset
+    /// passed); false for an event without a loot limit or without the limit rules.
+    fn reward_limit_ended(&self, player: &Player, event: &str) -> bool {
+        let Some(limit) = self
+            .content
+            .event_grants
+            .get(event)
+            .and_then(|grant| grant.loot_limit.as_deref())
+        else {
+            return false;
+        };
+        self.content.loot_limits.is_some()
+            && player.loot.limit_count(limit, unix_ns(self.server_ms)) == 0
+    }
+
+    /// Fires game event `event` for player `number` through its loot limit: a firing at the
+    /// limit fires the limit's reached event instead ([`Self::limited_firings`]).
+    fn fire_limited_game_event(&mut self, number: u64, event: &str, now_ms: u64) {
+        let content = std::sync::Arc::clone(&self.content);
+        let grant = content.event_grants.get(event);
+        let Some(limit) = grant.and_then(|grant| grant.loot_limit.as_deref()) else {
+            self.fire_game_event(number, event, now_ms);
+            return;
+        };
+        if self.limited_firings(number, limit, ONE_FIRING) == ONE_FIRING {
+            self.fire_game_event(number, event, now_ms);
+        } else if let Some(reached) = grant.and_then(|grant| grant.limit_reached.as_deref()) {
+            self.fire_game_event(number, reached, now_ms);
         }
     }
 }
+
+/// One firing of a reward event.
+const ONE_FIRING: u32 = 1;
 
 #[cfg(test)]
 mod tests {
@@ -169,6 +221,66 @@ mod tests {
         set(&mut world, entity, STORY_DONE);
         world.open_soul_trial(entity, crc);
         assert!(has(&world, entity, ENTRY), "the daily trial opens");
+    }
+
+    /// The daily reward counts on its loot limit; a second firing that day fires the limit's
+    /// reached event, and after the limit's reset the done flag clears and the trial opens again.
+    #[test]
+    fn the_done_flag_clears_when_the_reward_limit_resets() {
+        use nw_content::loot_limits::{LimitRow, LootLimitRules, LootLimits};
+        use nw_content::resets::{ResetClock, ServerRegion};
+        use nw_content::rewards::{EventGrant, EventGrants};
+        // Retail rows (content bundle 25810808).
+        const REWARD: &str = "DailyTrialIsabellaReward";
+        const LIMIT: &str = "DailySoloTrialLimit";
+        const REACHED: &str = "SoloTrial_DailyDone";
+        const DAILY_COUNT: i64 = 1;
+        const DAILY_EXPIRE_S: i64 = 86_400;
+        /// Past the next daily reset.
+        const TWO_DAYS_MS: u64 = 2 * 86_400_000;
+        let (mut world, entity, crc) = world();
+        let content = Arc::make_mut(&mut world.content);
+        content.event_grants = EventGrants::build([(
+            REWARD.to_owned(),
+            EventGrant {
+                loot_limit: Some(LIMIT.to_owned()),
+                limit_reached: Some(REACHED.to_owned()),
+                ..EventGrant::default()
+            },
+        )]);
+        content.loot_limits = Some(LootLimitRules {
+            limits: LootLimits::build([LimitRow {
+                id: LIMIT,
+                count_limit: DAILY_COUNT,
+                expire_seconds: DAILY_EXPIRE_S,
+                max_limit_mult: 0,
+                replicated: true,
+            }]),
+            clock: ResetClock {
+                region: ServerRegion::EuCentral,
+            },
+        });
+        set(&mut world, entity, STORY_DONE);
+        set(&mut world, entity, DONE);
+        let now_ms = world.server_ms;
+        world.fire_limited_game_event(PLAYER, REWARD, now_ms);
+        world.fire_limited_game_event(PLAYER, REWARD, now_ms);
+        let now_ns = unix_ns(world.server_ms);
+        let count = |world: &SimWorld, now_ns| {
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .loot
+                .limit_count(LIMIT, now_ns)
+        };
+        assert_eq!(count(&world, now_ns), 1, "the second firing is held back");
+        world.open_soul_trial(entity, crc);
+        assert!(has(&world, entity, DONE) && !has(&world, entity, ENTRY));
+        world.server_ms += TWO_DAYS_MS;
+        world.open_soul_trial(entity, crc);
+        assert!(!has(&world, entity, DONE), "the done flag reset");
+        assert!(has(&world, entity, ENTRY), "the daily trial opens again");
     }
 
     #[test]

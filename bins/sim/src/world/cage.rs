@@ -17,7 +17,6 @@ use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::client_input::PLAY_INTERACTION_ANIMATION_KIND;
 use nw_messages::paperdoll::slot;
 use nw_messages::{InputRecord, MAX_MAPPED_SLOTS};
-use nw_sim_core::EquipLoad;
 use nw_sim_core::cage_body::{
     Belonging, BodyFacts, ControllerFits, FishingFacts, GritLevel, MountFacts, SpellSpawnState,
 };
@@ -66,6 +65,9 @@ pub(super) struct CageHealth<'a> {
     pub(super) road_share: f64,
     /// Its open gather ([`super::gathering::cage_gather`]).
     pub(super) gather: Option<CageGather<'a>>,
+    /// The weight of its bag as a share of its encumbrance limit
+    /// ([`super::SimWorld::encumbrance_share`], `IfEncumbered`).
+    pub(super) encumbrance: f64,
 }
 
 /// The server's answers to the tests the player's action lists do not hold for themselves: the
@@ -270,7 +272,7 @@ pub(super) fn step(
         centi_mps: (right.hypot(forward) * CENTI_PER_UNIT).round() as i32,
         control: player.status_effects.control(&content.status_effects),
         mounted: player.tracked.is_mounted(),
-        overburdened: equip_load == EquipLoad::Overburdened,
+        encumbrance: health.encumbrance,
         height_to_ground_m,
         swimming: player.tracked.is_swimming(),
         health_share: health.share,
@@ -309,6 +311,7 @@ pub(super) fn step(
         in_house: player.travel.inside().is_some(),
         fast_travel: player.travel.fast_travel_channels(),
         unstuck: player.travel.unstuck_due(),
+        auto_traverse: player.slayer.auto_traverse(),
         spell_spawn: if player.abilities.spell_placed() {
             SpellSpawnState::Passed
         } else {

@@ -23,6 +23,7 @@ use nw_db::{
     PRIVACY_VOICE,
 };
 use nw_messages::social::ChatChannel;
+use nw_messages::social::players::streamer_mode_blocks;
 use uuid::Uuid;
 
 use crate::world::SocialWorld;
@@ -111,6 +112,14 @@ impl SocialWorld {
             .and_then(|account| self.privacy.get(&account))
             .copied()
             .unwrap_or_default()
+    }
+
+    /// Whether the streamer mode of `character` blocks invites of `category`
+    /// ([`streamer_mode_blocks`]).
+    pub(crate) fn streamer_blocks(&self, character: Uuid, category: u16) -> bool {
+        self.people
+            .get(&character)
+            .is_some_and(|person| streamer_mode_blocks(person.settings.streamer_mode, category))
     }
 
     /// Whether `audience` of `owner` lets `other` in.

@@ -184,7 +184,7 @@ pub use containers::{
 };
 pub use cooldowns::{
     AbilityCooldown, COOLDOWNS_COMPONENT, COOLDOWNS_TYPE_INDEX, ConsumableCooldown, CooldownChange,
-    CooldownMap, CooldownsState,
+    CooldownMap, CooldownsState, GeneralCooldown, RETAIL_GENERAL_COUNT,
 };
 pub use day_phase::{
     DAY_PHASE, DayCycle, NIGHT_PHASE, SYNC_DAY_PHASE_MSG_TYPE_INDEX, SyncDayPhaseMsg,
@@ -240,7 +240,7 @@ pub use lookups::{
 pub use loot::{
     GLOBAL_STORAGE_COMPONENT, GLOBAL_STORAGE_TYPE_INDEX, GlobalStorageState, LOOT_CREATURE,
     LOOT_DROPPED, LOOT_QUEST_OBJECT, LOOT_ROLLED, LOOT_TAKEN, LOOT_TRACKER_COMPONENT,
-    LOOT_TRACKER_TYPE_INDEX, LootTrackerState, StoredItems, TrackedLoot,
+    LOOT_TRACKER_TYPE_INDEX, LootTrackerState, StorageCounts, StorageMap, TrackedLoot,
 };
 pub use meta_achievements::{
     MetaAchievementProgressMsg, MetaAchievementRequest, MetaAchievementSummaryMsg, MetaProgress,
@@ -294,7 +294,7 @@ pub use time_change::{
     OBSERVED_TIME_CHANGE_F32S_AT_16, OBSERVED_TIME_CHANGE_F32S_AT_60,
     OBSERVED_TIME_CHANGE_U32S_AT_28, SYNC_TIME_CHANGE_MSG_TYPE_INDEX, SyncTimeChangeMsg,
 };
-pub use time_synch::{NS_PER_MS, TimeSynchMsg};
+pub use time_synch::{NS_PER_MS, SERVER_EPOCH_UNIX_MS, TimeSynchMsg};
 pub use title_choice::{
     NOT_CHATTING, PRONOUN_TYPE_COUNT, SET_CHATTING_STATE_TYPE_INDEX, SOCIAL_COMPONENT,
     SetChattingStateRequest, SetPronounRequest, SetTitleRequest, ShownSocial, chatting_state,

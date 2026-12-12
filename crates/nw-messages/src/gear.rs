@@ -541,7 +541,7 @@ impl PlayerGear {
         };
         Self {
             paperdoll,
-            bag: ContainerState::change(before.map(|gear| &gear.bag), &now.bag, version),
+            bag: ContainerState::bag_change(before.map(|gear| &gear.bag), &now.bag, version),
             second_container: ContainerState::change(
                 before.map(|gear| &gear.second_container),
                 &now.second_container,

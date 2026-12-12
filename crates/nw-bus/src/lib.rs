@@ -32,19 +32,20 @@ pub use instance::{
 };
 pub use matchmaking::{MatchPlace, QueueCall, QueueJoin, QueueNews, QueueNewsKind};
 pub use message::{
-    AccountBalances, Admit, AdmitReply, CarriedItem, CarriedMount, CellTable, ConnectionRef,
-    DYE_CHANNELS, EffectRepeat, GHOST_VISIBLE_ITEMS, GatewayOutput, Ghost, GhostItem, GhostMount,
-    GhostName, GhostPosture, GhostPvpFlags, GhostSlayer, GhostSlotChange, GhostUpperSlots, Ghosts,
-    HandoffMessage, HandoffMotion, HandoffOffer, HandoffReply, Heartbeat, Hit, HomeRecord,
-    HousingItem, InputBatch, ItemLookState, ItemPlace, ItemState, Join, JoinCancel, JoinReply,
-    ListVersions, LootLimitCount, MAX_BATCH_BYTES, MAX_BUS_MESSAGE_BYTES, MAX_GHOST_BYTES,
-    MISSION_BOARD_ID_LEN, MOB_ENTITY_BASE, MOUNT_DYE_LEN, MissionTake, MobGhost, MountMotion,
-    OutputBatch, OwnStream, OwnedHome, PlacedCamp, PlayerAbilityCooldown, PlayerActivityCard,
-    PlayerConsumableCooldown, PlayerFaction, PlayerGhost, PlayerInventory, PlayerMounts,
-    PlayerMusic, PlayerProgression, PlayerQuests, PlayerSeason, PlayerStatusEffect, PlayerTravel,
-    Point, QuestRun, QuestTask, RecipeCooldownCount, Release, ReleaseReply, ResumeOf, RunnerMotion,
-    SavedLoadout, SimHeartbeat, SimInput, SimSlot, StaffHolds, StoredItem, StoredPoint,
-    VitalsAtSave, decode, encode, heartbeat_silence, split_batches,
+    AccountBalances, Admit, AdmitReply, CarriedItem, CarriedLoot, CarriedLootRange, CarriedMount,
+    CellTable, ConnectionRef, DYE_CHANNELS, EffectRepeat, GHOST_VISIBLE_ITEMS, GatewayOutput,
+    Ghost, GhostItem, GhostMount, GhostName, GhostPosture, GhostPvpFlags, GhostSlayer,
+    GhostSlotChange, GhostUpperSlots, Ghosts, HandoffMessage, HandoffMotion, HandoffOffer,
+    HandoffReply, Heartbeat, Hit, HomeRecord, HousingItem, InputBatch, ItemLookState, ItemPlace,
+    ItemState, Join, JoinCancel, JoinReply, KillCredit, ListVersions, LootLimitCount,
+    MAX_BATCH_BYTES, MAX_BUS_MESSAGE_BYTES, MAX_GHOST_BYTES, MISSION_BOARD_ID_LEN, MOB_ENTITY_BASE,
+    MOUNT_DYE_LEN, MissionTake, MobGhost, MountMotion, OutputBatch, OwnStream, OwnedHome,
+    PlacedCamp, PlayerAbilityCooldown, PlayerActivityCard, PlayerConsumableCooldown, PlayerFaction,
+    PlayerGhost, PlayerInventory, PlayerMounts, PlayerMusic, PlayerProgression, PlayerQuests,
+    PlayerSeason, PlayerShopPurchase, PlayerStatusEffect, PlayerTravel, Point, QuestRun, QuestTask,
+    RecipeCooldownCount, Release, ReleaseReply, ResumeOf, RunnerMotion, SavedLoadout, SimHeartbeat,
+    SimInput, SimSlot, StaffHolds, StoredItem, StoredPoint, VitalsAtSave, decode, encode,
+    heartbeat_silence, split_batches,
 };
 pub use publisher::Publisher;
 pub use snapshot::{
@@ -57,5 +58,5 @@ pub use social::{
     RaidEntityDelivery, RaidEntityView, RaidInviteAnswer, RaidSpec, ReportPlace, ReportProofAnswer,
     ReportProofQuery, ReportRefusal, SocialBatch, SocialDeliveries, SocialDelivery,
     SocialFacetKind, SocialHeader, SocialInput, SocialPlayer, SocialStateKind, TownProjectAnswer,
-    TownProjectCancel, TownProjectStart, UpkeepAnswer, UpkeepPayment,
+    TownProjectBuff, TownProjectCancel, TownProjectStart, UpkeepAnswer, UpkeepPayment,
 };

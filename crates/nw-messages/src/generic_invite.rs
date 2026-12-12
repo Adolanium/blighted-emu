@@ -24,6 +24,16 @@ use crate::wire::{MessageError, RAW_ID_LEN, Reader, Writer};
 pub const SEND_NEW_INVITE_TYPE_INDEX: u64 = 3404;
 /// `PlayerGenericInviteComponentServerFacet_RequestReplyToInvite`.
 pub const REPLY_TO_INVITE_TYPE_INDEX: u64 = 3406;
+/// `PlayerGenericInviteComponentServerFacet_SyncDisabledOptions` (Observed: reader
+/// `FUN_143387fc0`: a prefix-coded count of at most [`MAX_SYNCED_OPTIONS`], then that many
+/// big-endian `u32` activity keys; the client sends it from `OnEnable` (`FUN_1433bb670`) with the
+/// activities whose invite option is off, and none when all are on).
+pub const SYNC_DISABLED_OPTIONS_TYPE_INDEX: u64 = 227;
+/// `PlayerGenericInviteComponentServerFacet_OnOptionChanged` (Observed: reader
+/// `FUN_143388a80`: a big-endian `u32` activity key and a bool, the option's new value).
+pub const OPTION_CHANGED_TYPE_INDEX: u64 = 3407;
+/// Most keys of one 227 (`FUN_143387fc0` refuses a count above 8).
+pub const MAX_SYNCED_OPTIONS: u64 = 8;
 /// `PlayerGenericInviteComponentClientFacet_OnInviteFailed`.
 pub const INVITE_FAILED_TYPE_INDEX: u64 = 2454;
 /// `Javelin::PlayerGenericInviteReplicatedState`.
@@ -36,8 +46,8 @@ pub const GENERIC_INVITE_STATE_KEY: u64 = 58;
 /// The platform `u32` of a participant without platform data (as `PlayerDataView`).
 pub const NO_PLATFORM: u32 = u32::MAX;
 
-/// The reasons of 2454: `eGenericInviteEnd` in client order (`FUN_1433be9f0`; the values are
-/// Inferred from the order). Retail sent 1 to an accept that failed, 6 to an inviter about one
+/// The reasons of 2454: `eGenericInviteEnd` (Observed: `FUN_1433be9f0` registers each name
+/// with a value function that returns its number). Retail sent 1 to an accept that failed, 6 to an inviter about one
 /// second after its invite, and 5 once (`trading_between_players_2` and `_3`).
 pub mod end {
     /// `eGenericInviteEnd_Success`.
@@ -91,6 +101,25 @@ pub enum InviteCall {
         /// Whether it is accepted.
         accept: bool,
     },
+    /// 227: the activities whose invites the player turned off, sent once on entering the world.
+    SyncDisabledOptions {
+        /// The header.
+        header: FacetHeader,
+        /// The activity keys: the CRC-32 of the lowercase activity, as in [`Self::Send`]
+        /// (Observed: the client keys its options by the `GenericInvites` `ActivityCrc`
+        /// (`FUN_1445c8af0`), whose values are the CRC-32 of `duel`, `trade` and
+        /// `musicalperformance`).
+        activities: Vec<u32>,
+    },
+    /// 3407: the player turned the invites of one activity on or off.
+    OptionChanged {
+        /// The header.
+        header: FacetHeader,
+        /// The activity key ([`Self::SyncDisabledOptions`]).
+        activity: u32,
+        /// Whether invites of the activity are allowed now.
+        enabled: bool,
+    },
 }
 
 impl InviteCall {
@@ -105,6 +134,24 @@ impl InviteCall {
                     forward: reader.u8()?,
                     target: read_string(reader)?,
                 },
+                SYNC_DISABLED_OPTIONS_TYPE_INDEX => {
+                    let count = reader.prefixed()?;
+                    if count > MAX_SYNCED_OPTIONS {
+                        return Err(MessageError::CountTooLarge {
+                            count,
+                            limit: MAX_SYNCED_OPTIONS,
+                        });
+                    }
+                    Self::SyncDisabledOptions {
+                        header,
+                        activities: (0..count).map(|_| reader.u32()).collect::<Result<_, _>>()?,
+                    }
+                }
+                OPTION_CHANGED_TYPE_INDEX => Self::OptionChanged {
+                    header,
+                    activity: reader.u32()?,
+                    enabled: reader.boolean()?,
+                },
                 _ => Self::Reply {
                     header,
                     accept: reader.boolean()?,
@@ -112,7 +159,10 @@ impl InviteCall {
             })
         };
         match type_index {
-            SEND_NEW_INVITE_TYPE_INDEX | REPLY_TO_INVITE_TYPE_INDEX => {
+            SEND_NEW_INVITE_TYPE_INDEX
+            | REPLY_TO_INVITE_TYPE_INDEX
+            | SYNC_DISABLED_OPTIONS_TYPE_INDEX
+            | OPTION_CHANGED_TYPE_INDEX => {
                 let mut reader = Reader::new(body);
                 Some(read(&mut reader).and_then(|call| {
                     reader.finish()?;
@@ -126,7 +176,10 @@ impl InviteCall {
     /// The header of the call.
     pub const fn header(&self) -> FacetHeader {
         match self {
-            Self::Send { header, .. } | Self::Reply { header, .. } => *header,
+            Self::Send { header, .. }
+            | Self::Reply { header, .. }
+            | Self::SyncDisabledOptions { header, .. }
+            | Self::OptionChanged { header, .. } => *header,
         }
     }
 
@@ -135,6 +188,8 @@ impl InviteCall {
         match self {
             Self::Send { .. } => SEND_NEW_INVITE_TYPE_INDEX,
             Self::Reply { .. } => REPLY_TO_INVITE_TYPE_INDEX,
+            Self::SyncDisabledOptions { .. } => SYNC_DISABLED_OPTIONS_TYPE_INDEX,
+            Self::OptionChanged { .. } => OPTION_CHANGED_TYPE_INDEX,
         }
     }
 
@@ -142,7 +197,8 @@ impl InviteCall {
     ///
     /// # Errors
     ///
-    /// Returns [`MessageError::CountTooLarge`] for a target text that is too long.
+    /// Returns [`MessageError::CountTooLarge`] for a target text that is too long or more than
+    /// [`MAX_SYNCED_OPTIONS`] activities.
     pub fn encode(&self) -> Result<Vec<u8>, MessageError> {
         let mut writer = Writer::new();
         match self {
@@ -159,6 +215,28 @@ impl InviteCall {
             Self::Reply { header, accept } => {
                 header.write(&mut writer);
                 writer.boolean(*accept);
+            }
+            Self::SyncDisabledOptions { header, activities } => {
+                header.write(&mut writer);
+                let count = activities.len() as u64;
+                if count > MAX_SYNCED_OPTIONS {
+                    return Err(MessageError::CountTooLarge {
+                        count,
+                        limit: MAX_SYNCED_OPTIONS,
+                    });
+                }
+                writer.prefixed(count)?;
+                for activity in activities {
+                    writer.u32(*activity);
+                }
+            }
+            Self::OptionChanged {
+                header,
+                activity,
+                enabled,
+            } => {
+                header.write(&mut writer);
+                writer.u32(*activity).boolean(*enabled);
             }
         }
         Ok(writer.finish())
@@ -458,6 +536,42 @@ mod tests {
             GenericInviteState::read(&mut Reader::new(&bytes)).expect("read"),
             state
         );
+    }
+
+    #[test]
+    fn option_calls_read_and_write_back() {
+        /// A 227 with the duel and trade keys and a 3407 that turns trade back on (made-up
+        /// header; the layouts of the client's readers).
+        const SYNC: &str = "0a9c297a95dfb3fa2896c8c14210296e029bb4a7627e1a4366";
+        const CHANGED: &str = "0a9c297a95dfb3fa2896c8c14210296e7e1a436601";
+        let Some(Ok(InviteCall::SyncDisabledOptions { activities, .. })) =
+            InviteCall::decode(SYNC_DISABLED_OPTIONS_TYPE_INDEX, &hex_bytes(SYNC))
+        else {
+            panic!("sync");
+        };
+        assert_eq!(activities, [0x9bb4_a762, 0x7e1a_4366], "duel and trade");
+        let Some(Ok(InviteCall::OptionChanged {
+            activity, enabled, ..
+        })) = InviteCall::decode(OPTION_CHANGED_TYPE_INDEX, &hex_bytes(CHANGED))
+        else {
+            panic!("changed");
+        };
+        assert_eq!((activity, enabled), (0x7e1a_4366, true));
+        for (type_index, hex) in [
+            (SYNC_DISABLED_OPTIONS_TYPE_INDEX, SYNC),
+            (OPTION_CHANGED_TYPE_INDEX, CHANGED),
+        ] {
+            let call = InviteCall::decode(type_index, &hex_bytes(hex))
+                .expect("a call")
+                .expect("decodes");
+            assert_eq!(call.encode().expect("encode"), hex_bytes(hex));
+        }
+        let mut too_many = hex_bytes(SYNC);
+        too_many[RAW_ID_LEN] = 9;
+        assert!(matches!(
+            InviteCall::decode(SYNC_DISABLED_OPTIONS_TYPE_INDEX, &too_many),
+            Some(Err(MessageError::CountTooLarge { .. }))
+        ));
     }
 
     #[test]

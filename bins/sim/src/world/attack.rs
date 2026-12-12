@@ -1867,8 +1867,9 @@ impl SimWorld {
     }
 
     /// Everything an attack of player `entity` can meet: the mobs ([`SimWorld::target_places`])
-    /// and its PvP foes ([`SimWorld::foe_places`]), and in a war the siege structures of the
-    /// other side ([`SimWorld::structure_places`]). A mob with a hit box (a damageable
+    /// and its PvP foes ([`SimWorld::foe_places`]), in a war the siege structures of the
+    /// other side ([`SimWorld::structure_places`]), and the PvP camps of its PvP foes
+    /// ([`SimWorld::camp_places`]). A mob with a hit box (a damageable
     /// structure, [`crate::mobs::HitBox`]) stands as the point of its box nearest the player
     /// ([`crate::mobs::HitBox::stand_in`]), so a homing turns and a lunge goes to its face; a
     /// swing and a shot then test the box itself ([`SimWorld::sweep`], [`SimWorld::shot_places`]).
@@ -1888,6 +1889,7 @@ impl SimWorld {
         places.extend(self.foe_places(entity));
         places.extend(self.structure_places(entity));
         places.extend(self.object_places());
+        places.extend(self.camp_places(entity));
         places
     }
 
@@ -2161,6 +2163,10 @@ impl SimWorld {
             return outcome;
         }
         if let Some(outcome) = self.object_hit(attacker, number, target, damage_id, now_ms) {
+            return outcome;
+        }
+        if let Some(outcome) = self.camp_hit((entity, number, attacker), target, damage_id, now_ms)
+        {
             return outcome;
         }
         if self
@@ -2852,7 +2858,13 @@ impl SimWorld {
         };
         let now_us = server_ms.saturating_mul(US_PER_MS);
         let cooldown = Some((heal.cooldown_id.as_str(), heal.cooldown_s));
-        if !super::item_calls::start_cooldown(&mut player.cooldowns, &item, cooldown, now_us) {
+        let held = super::item_calls::held_of_cooldown(
+            &self.content.item_rules,
+            Some(&*gear),
+            &heal.cooldown_id,
+        );
+        if !super::item_calls::start_cooldown(&mut player.cooldowns, &item, cooldown, &held, now_us)
+        {
             tracing::debug!(player = number, item, "drink: the cooldown runs");
             return;
         }
@@ -2947,6 +2959,8 @@ impl SimWorld {
             self.tutorials
                 .get(&number)
                 .map_or(TUTORIAL_START, Tutorial::respawn_at)
+        } else if let Some(at) = self.dungeon_respawn(entity) {
+            at
         } else {
             // A point no capture shows is a capital of the level: an inn or a respawn camp the
             // player bound (travel study: retail's 1938 named the bound ids).
@@ -4734,6 +4748,7 @@ impl SimWorld {
             );
         }
         self.meta_event(entity, super::meta_achievements::MetaEvent::Died);
+        self.ffa_died(entity);
         let now_ms = self.last_now_ms;
         self.quest_event(target, crate::objectives::Event::Died, now_ms);
         // A death wears the worn items (durability loss, [`super::repair`]); a player killer
@@ -4778,7 +4793,7 @@ impl SimWorld {
 
     /// Where `attacker` (a mob, a player of this sim, a ghost or a start object that hits) is;
     /// `None` when it is not known here.
-    fn attacker_at(&mut self, attacker: u64) -> Option<Position> {
+    pub(super) fn attacker_at(&mut self, attacker: u64) -> Option<Position> {
         match self.mobs.get(attacker) {
             Some(mob) => Some(mob.position),
             None => self
@@ -5648,6 +5663,8 @@ mod tests {
     use crate::combat::tests::test_combat;
     use crate::config::tests::committed;
     use crate::mobs::{VitalsSpawn, mob_entity};
+    use crate::world::duel::tests::{statuses, winner};
+    use crate::world::game_mode_entity::PLAYING_STATUS;
     use crate::world::gear::{self, Gear, HandMove};
     use crate::world::tests::{
         BORDER_X, CELL_M, MANY, MAX_PLAYERS, NOW, RUN_DONE_MS, SERVER_TIME, admit_at,
@@ -13592,8 +13609,11 @@ mod tests {
         join(&mut world, PLAYER_2, MOB_X + 3.0);
         let first = world.player_by_number(1).expect("player");
         let second = world.player_by_number(PLAYER_2).expect("player");
-        assert!(world.start_duel(first, second));
-        assert!(!world.start_duel(first, second), "one duel at a time");
+        assert!(world.start_duel([vec![first], vec![second]]));
+        assert!(
+            !world.start_duel([vec![first], vec![second]]),
+            "one duel at a time"
+        );
         assert_eq!(
             world.attack(&connection(1), PLAYER_2, LIGHT, NOW),
             Err(AttackRefusal::UnknownTarget),
@@ -13622,6 +13642,7 @@ mod tests {
         );
         assert!(!world.pvp_foes(first, second), "the duel ended");
         assert!(world.duels.dueling(1), "the players are still in the mode");
+        assert_eq!(winner(&world), Some(0), "the team left standing wins");
         world.server_ms += STAND_UP_MS;
         world.tick_duels();
         let vitals = *world.world.get::<Vitals>(second).expect("vitals");
@@ -13630,7 +13651,95 @@ mod tests {
         world.server_ms += LEAVE_MS - STAND_UP_MS;
         world.tick_duels();
         assert!(!world.duels.dueling(1) && !world.duels.dueling(PLAYER_2));
-        assert!(world.start_duel(first, second), "a new duel can start");
+        assert!(
+            world.start_duel([vec![first], vec![second]]),
+            "a new duel can start"
+        );
+    }
+
+    /// The status of a duelist that is out (Observed: retail `duel_capture`).
+    const DUEL_LOST_STATUS: u8 = 11;
+
+    /// Takes player `target`'s health to 1 and lands player `attacker`'s hit on it at `at_ms`.
+    fn last_hit(world: &mut SimWorld, attacker: u64, target: u64, at_ms: u64) {
+        let entity = world.player_by_number(target).expect("player");
+        let max = health_of(world, target).max();
+        world
+            .world
+            .get_mut::<Vitals>(entity)
+            .expect("vitals")
+            .health = Health::at(1, max);
+        world
+            .attack(&connection(attacker), target, LIGHT, at_ms)
+            .expect("the last hit");
+    }
+
+    /// Retail (4 of 4 duel ends by health, 2 losers on each team): `WinningTeamIdx` is the team
+    /// of the player left standing; before, it was always 0, so a loser of team 0 saw a victory.
+    #[test]
+    fn a_duel_won_by_the_second_team_names_it_the_winner() {
+        const PLAYER_2: u64 = 2;
+        const COUNTDOWN_MS: u64 = 6_000;
+        let mut world = fight();
+        join(&mut world, PLAYER_2, MOB_X + 3.0);
+        let first = world.player_by_number(1).expect("player");
+        let second = world.player_by_number(PLAYER_2).expect("player");
+        assert!(world.start_duel([vec![first], vec![second]]));
+        world.server_ms += COUNTDOWN_MS;
+        world.tick_duels();
+        last_hit(&mut world, PLAYER_2, 1, NOW);
+        assert!(world.world.get::<Vitals>(first).expect("vitals").downed());
+        assert_eq!(winner(&world), Some(1));
+        assert_eq!(
+            statuses(&world),
+            [DUEL_LOST_STATUS, PLAYING_STATUS],
+            "the loser's status"
+        );
+    }
+
+    /// A group duel: a duelist that goes down is out (status 11) and its mate fights on; the
+    /// duel ends when the whole team is down.
+    #[test]
+    fn a_group_duel_ends_when_its_last_standing_foe_goes_down() {
+        const PLAYERS: [u64; 4] = [1, 2, 3, 4];
+        const COUNTDOWN_MS: u64 = 6_000;
+        let cap = u32::try_from(PLAYERS.len()).expect("four players");
+        let mut world = fight_in(
+            world_with_spawns_in(settings(MANY, cap), vec![test_spawn(MOB_X)]),
+            MOB_X + 2.0,
+        );
+        for number in &PLAYERS[1..] {
+            join(&mut world, *number, MOB_X + 3.0);
+        }
+        let [one, two, three, four] =
+            PLAYERS.map(|number| world.player_by_number(number).expect("player"));
+        assert!(world.start_duel([vec![one, three], vec![two, four]]));
+        world.server_ms += COUNTDOWN_MS;
+        world.tick_duels();
+        last_hit(&mut world, 1, 2, NOW);
+        assert!(!world.pvp_foes(one, two), "it is out");
+        assert!(world.pvp_foes(one, four), "its mate fights on");
+        assert_eq!(winner(&world), None);
+        assert_eq!(
+            statuses(&world),
+            [
+                PLAYING_STATUS,
+                PLAYING_STATUS,
+                DUEL_LOST_STATUS,
+                PLAYING_STATUS
+            ]
+        );
+        last_hit(&mut world, 1, 4, NOW + 1_000);
+        assert_eq!(winner(&world), Some(0));
+        assert_eq!(
+            statuses(&world),
+            [
+                PLAYING_STATUS,
+                PLAYING_STATUS,
+                DUEL_LOST_STATUS,
+                DUEL_LOST_STATUS
+            ]
+        );
     }
 
     #[test]
@@ -14298,6 +14407,7 @@ mod tests {
                 vitals_id: 0,
                 category_id: 0,
                 level: 0,
+                asset: None,
             }),
             player: None,
         }

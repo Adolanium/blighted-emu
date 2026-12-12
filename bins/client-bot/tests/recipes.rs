@@ -35,8 +35,8 @@ fn every_plan_action_has_a_recipe_and_each_unknown_one_says_why() {
     }
 }
 
-/// The gate of every built recipe against the retail captures of `NW_CAPTURES_DIR` (default:
-/// the main checkout's `local-data/captures`).
+/// The gate of every built recipe, and of the fields of its messages, against the retail
+/// captures of `NW_CAPTURES_DIR` (default: the main checkout's `local-data/captures`).
 #[cfg(feature = "local-data")]
 #[test]
 fn every_built_recipe_equals_its_retail_stretch() {
@@ -55,4 +55,6 @@ fn every_built_recipe_equals_its_retail_stretch() {
         let mismatches = check_against_capture(recipe, &captures).expect("the proof reads");
         assert!(mismatches.is_empty(), "{}: {mismatches:?}", recipe.name);
     }
+    client_bot::sends::PreparedSends::prepare(&recipes, &captures)
+        .expect("every message of the built recipes has known fields");
 }

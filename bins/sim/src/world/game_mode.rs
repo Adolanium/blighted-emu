@@ -25,8 +25,10 @@
 //! (3310), which no capture holds (its layout is Unknown); 1234 is the captured message that
 //! ends a queue.
 //!
+//! A duelist's client event `DuelRequest_Forfeit` (1980) forfeits its duel ([`super::duel`]).
+//!
 //! Calls with no server answer in any capture: a client event other than the arena's `Leave`
-//! (1980), the war board receipt (5953), the remote board use (2791, after which the client
+//! and the duel's forfeit (1980), the war board receipt (5953), the remote board use (2791, after which the client
 //! itself asks for the counts), and the spectator stop (6845, a client camera call; this
 //! server has no spectator state). Their arms only take the call.
 //!
@@ -48,6 +50,7 @@ use nw_messages::{
 };
 
 use super::arena_match::LEAVE_EVENT;
+use super::duel::FORFEIT_EVENT;
 use super::{Player, SimWorld, send_now};
 
 /// The 6254 flag of a group's queue join (Observed: 1 in the 6 group joins, 0 in the 10 solo
@@ -76,11 +79,11 @@ impl SimWorld {
             GameModeClientMsg::ModifyGroupEligibilitySubscription { subscribed, .. } => {
                 self.group_eligibility(entity, subscribed);
             }
-            GameModeClientMsg::ReceivedClientEvent { event, .. } => {
-                if event == LEAVE_EVENT {
-                    self.leave_arena(entity);
-                }
-            }
+            GameModeClientMsg::ReceivedClientEvent { event, .. } => match event {
+                LEAVE_EVENT => self.leave_arena(entity),
+                FORFEIT_EVENT => self.forfeit_duel(number),
+                _ => {}
+            },
             GameModeClientMsg::JoinQueueForActivities { activities, .. } => {
                 let answer = activities.first().and_then(|activity| {
                     self.join_queue(
