@@ -3675,6 +3675,10 @@
               "proof": "tests"
             },
             {
+              "check": "A quest's start object takes the gatherable its slice names in the dungeon scripts before the slice-name rule and the points near it (2026-12-12, tests): the wolf lure of the Syndicate join quest is 98_Syndicate_01_WolfLure, as the retail client gathered it.",
+              "proof": "tests"
+            },
+            {
               "check": "The content tool reads each start object's own gatherable (its selected variant's row, else its gatherable controller) and each encounter's world map type into the dungeon scripts (2026-12-12, tests). Before, a start object's gatherable came only from its slice name, so 22 of 34 world event start objects had none. The dungeon scripts file must be built again to carry them.",
               "proof": "tests"
             },
