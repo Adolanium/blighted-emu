@@ -30,6 +30,7 @@ mod invasions;
 mod items;
 mod log_out_state;
 mod login_ban;
+mod loot_tracker;
 mod meta_achievements;
 mod migrate;
 mod mounts;
@@ -130,6 +131,7 @@ pub use login_ban::{
     BanKey, BanKind, LoginBanRow, account_login_refused, add_login_ban, login_ban_hit, login_bans,
     remove_login_ban,
 };
+pub use loot_tracker::SavedTrackedLoot;
 pub use meta_achievements::SavedSlot;
 pub use migrate::{GLOBAL_MIGRATOR, WORLD_MIGRATOR, check_schema};
 pub use mounts::{DYE_LEN, SavedMount, SavedMounts};

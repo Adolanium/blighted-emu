@@ -1261,13 +1261,14 @@ struct Player {
 }
 
 impl Player {
-    /// Its experience, coins, achievement bits and loot limit counts.
+    /// Its experience, coins, achievement bits, loot limit counts and loot tracker entries.
     fn progression(&self) -> PlayerProgression {
         PlayerProgression {
             experience: self.experience,
             coins: self.coins,
             achievements: self.flow.achievement_bits(),
             loot_limits: self.loot.limit_counts(),
+            loot_tracker: self.loot.carried(),
             masteries: self.masteries.carried(),
             attributes: self.attributes.carried(),
             weapon_points: self.masteries.carried_points(),
@@ -6152,7 +6153,10 @@ impl SimWorld {
                     coins: arrival.progression.coins,
                     coins_changed: false,
                     coin_changes: Vec::new(),
-                    loot: loot_bag::PlayerLoot::with_limits(&arrival.progression.loot_limits),
+                    loot: loot_bag::PlayerLoot::arriving(
+                        &arrival.progression.loot_limits,
+                        &arrival.progression.loot_tracker,
+                    ),
                     progression_saved: arrival.saved.then(|| arrival.progression.clone()),
                     masteries: progression::Masteries::of(
                         &arrival_masteries,
@@ -14074,6 +14078,67 @@ mod tests {
             Some(changed),
             "a logout saves the whole progression"
         );
+    }
+
+    /// Retail login states list the loot tracker entries of before the login
+    /// (`arvaysa_empyrean_m1_first_time_4`: a bag rolled 33.3 s before it), and a looted
+    /// object's lock holds while its looter is away (finding D9): a login and a handoff
+    /// (both [`Player::progression`]) keep both kinds.
+    #[test]
+    fn a_login_keeps_the_loot_tracker_entries_and_their_locks() {
+        const JOINER: u64 = 2;
+        const LISTED: [u8; 16] = [0x3c; 16];
+        const AWAY: [u8; 16] = [0xf7; 16];
+        /// The `m_lootType` of an instanced gather object (retail `master_quest_instanced`).
+        const QUEST_INSTANCED: u32 = 4;
+        /// Its slice's `m_aoiRadius`.
+        const RANGE_M: f32 = 100.0;
+        const AHEAD_NS: u64 = 3_600 * NS_PER_SECOND;
+        let looted_ns = gear::unix_ns(SERVER_TIME);
+        let entry = |bag, away| nw_bus::CarriedLoot {
+            bag,
+            state: nw_messages::loot::LOOT_TAKEN,
+            kind: QUEST_INSTANCED,
+            reset_ns: looted_ns + AHEAD_NS,
+            looted_ns,
+            privileged: false,
+            position: nw_bus::StoredPoint::of(nw_bus::Point {
+                x: CELL_M / 2.0,
+                y: 0.0,
+                z: 0.0,
+            }),
+            interact_tag: 0,
+            rarity: 0,
+            away,
+            range: Some(nw_bus::CarriedLootRange {
+                radius_bits: RANGE_M.to_bits(),
+                daily_reset: true,
+            }),
+        };
+        let tracker = vec![entry(LISTED, false), entry(AWAY, true)];
+        let mut world = limited_flint_world();
+        world.server_ms = SERVER_TIME;
+        let mut admit = admit_at(JOINER, CELL_M / 2.0, true);
+        admit.progression = PlayerProgression {
+            loot_tracker: tracker.clone(),
+            ..saved_progression()
+        };
+        world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+        let entity = world.player_by_number(JOINER).expect("player");
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert!(player.loot.opened(&LISTED), "the listed lock holds");
+        assert!(player.loot.opened(&AWAY), "the lock off the list holds");
+        assert_eq!(player.progression().loot_tracker, tracker);
+        let listed: Vec<_> = player
+            .extra_members
+            .iter()
+            .filter_map(|member| match &member.state {
+                MemberState::LootTracker(state) => state.loot.as_ref(),
+                _ => None,
+            })
+            .flat_map(|list| list.elements.iter().map(|loot| loot.bag))
+            .collect();
+        assert_eq!(listed, [LISTED], "the login state lists the listed entry");
     }
 
     #[test]

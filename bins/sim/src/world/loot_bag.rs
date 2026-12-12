@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_bus::ItemState;
-use nw_bus::LootLimitCount;
+use nw_bus::{CarriedLoot, CarriedLootRange, LootLimitCount, Point, StoredPoint};
 use nw_content::loot::{LootContext, LootRoll};
 use nw_content::loot_limits::{LimitCount, LootLimitCounts, LootLimitRules};
 use nw_content::perks::{chance_hit, rarity};
@@ -453,6 +453,15 @@ impl LootBags {
 /// The bags of one player's loot tracker and the replicated lists that name them, and the
 /// counts of its loot limits, which the same component sends as `m_lootLimitDataMap` (retail:
 /// with the bag at a kill whose drop counted, and with the login state).
+///
+/// The entries go with the player through a handoff and a log out ([`Self::carried`]).
+/// Observed (the 982 states of the login bundles of the 308 retail ledgers with one,
+/// `local-data/scratch-work/quest-recheck/groupC/login_tracker.py`): the login state of
+/// `arvaysa_empyrean_m1_first_time_4` listed a bag rolled 33.3 s before the login with its reset
+/// 266.7 s after it, that of `learning_a_recipe` a bag of dropped items of 176.2 s before it, and
+/// that of `drop_equipped_item` one of 60.4 s before it; and a looted object's lock holds while
+/// its looter moves away and back (finding D9 below). Before: a join or a sim change began
+/// with an empty tracker, so a gathered instanced object or an opened chest could be looted again.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct PlayerLoot {
     /// The entries of the replicated list.
@@ -520,9 +529,10 @@ pub(super) enum LimitsSent {
 }
 
 impl PlayerLoot {
-    /// The loot of a player that arrives with loot limit counts `counts` (a join or a handoff).
-    pub(super) fn with_limits(counts: &[LootLimitCount]) -> Self {
-        Self {
+    /// The loot of a player that arrives (a join or a handoff) with loot limit counts `counts`
+    /// and the tracker entries `tracker` ([`Self::carried`]).
+    pub(super) fn arriving(counts: &[LootLimitCount], tracker: &[CarriedLoot]) -> Self {
+        let mut loot = Self {
             limits: LootLimitCounts::from_counts(counts.iter().map(|count| LimitCount {
                 id: count.limit_id.clone(),
                 count: count.count,
@@ -530,7 +540,64 @@ impl PlayerLoot {
                 ends_ns: count.ends_ns,
             })),
             ..Self::default()
+        };
+        for carried in tracker {
+            let point = carried.position.point();
+            let entry = TrackedLoot {
+                bag: carried.bag,
+                state: carried.state,
+                kind: carried.kind,
+                reset_ns: carried.reset_ns,
+                looted_ns: carried.looted_ns,
+                privileged: carried.privileged,
+                position: [point.x, point.y, point.z],
+                interact_tag: carried.interact_tag,
+                rarity: carried.rarity,
+            };
+            if let Some(range) = carried.range {
+                loot.ranges.insert(
+                    carried.bag,
+                    EntryRange {
+                        radius_m: f32::from_bits(range.radius_bits),
+                        daily_reset: range.daily_reset,
+                    },
+                );
+            }
+            if carried.away {
+                loot.away.push(entry);
+            } else {
+                loot.tracked.push(entry);
+            }
         }
+        loot
+    }
+
+    /// Its tracker entries, listed and away, with their ranges, for a save or a handoff.
+    pub(super) fn carried(&self) -> Vec<CarriedLoot> {
+        let listed = self.tracked.iter().map(|entry| (entry, false));
+        let away = self.away.iter().map(|entry| (entry, true));
+        listed
+            .chain(away)
+            .map(|(entry, away)| {
+                let [x, y, z] = entry.position;
+                CarriedLoot {
+                    bag: entry.bag,
+                    state: entry.state,
+                    kind: entry.kind,
+                    reset_ns: entry.reset_ns,
+                    looted_ns: entry.looted_ns,
+                    privileged: entry.privileged,
+                    position: StoredPoint::of(Point { x, y, z }),
+                    interact_tag: entry.interact_tag,
+                    rarity: entry.rarity,
+                    away,
+                    range: self.ranges.get(&entry.bag).map(|range| CarriedLootRange {
+                        radius_bits: range.radius_m.to_bits(),
+                        daily_reset: range.daily_reset,
+                    }),
+                }
+            })
+            .collect()
     }
 
     /// Its loot limit counts, for a save or a handoff.
@@ -582,8 +649,10 @@ impl PlayerLoot {
         }
     }
 
-    /// The tracker member with only the loot limit counts at version `version`, when `sent`
-    /// calls for it: after a change, or at a spawn with counts to show.
+    /// The tracker member with the loot limit counts at version `version`, when `sent` calls
+    /// for it: after a change, or at a spawn with counts or entries to show. A spawn's member
+    /// also lists the entries the player came with, as the retail login states do
+    /// ([`PlayerLoot`]).
     fn limits_member(
         &mut self,
         rules: &LootLimitRules,
@@ -591,11 +660,12 @@ impl PlayerLoot {
         version: u64,
     ) -> Option<BundleMember> {
         let changed = self.limits.take_changed();
+        let entries = sent == LimitsSent::Spawn && !self.tracked.is_empty();
         let due = match sent {
             LimitsSent::Changed => changed,
-            LimitsSent::Spawn => !self.limits.shown(rules).is_empty(),
+            LimitsSent::Spawn => entries || !self.limits.shown(rules).is_empty(),
         };
-        due.then(|| self.member(false, Some(rules), version))
+        due.then(|| self.member(entries, Some(rules), version))
     }
 
     /// The killer gets bag `bag`, rolled at server time `server_ms` for a mob spawned at

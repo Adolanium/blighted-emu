@@ -3675,6 +3675,10 @@
               "proof": "tests"
             },
             {
+              "check": "A player's loot tracker entries and their locks are saved and carried over a relog and a sim crossing (world migration 0060), so an opened chest or a gathered instanced object stays locked, as retail login states list them (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
               "check": "A deposit into storage fills the stored stack of its item that is not full first, the rest as a new stack (2026-12-12, tests), as retail did; gear never stacks. Before, each deposit opened a new slot.",
               "proof": "tests"
             },
