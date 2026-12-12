@@ -40,10 +40,13 @@
 //! - The 1746's single entry stays zero (as in every retail body); the always available slot of
 //!   the board has no end time (retail's was in the past; its meaning is Unknown).
 //!
-//! **Unknown**: what a running buff does to the territory's players. No retail player state
-//! holds a `*LSB` effect: the player of `Hivetownboardmissions` at the board of a territory with
-//! four running buffs had none in its local or lightweight status effects, so this server puts
-//! none on a player.
+//! - Each own status effects state (4236, territory group child 0) names the running lifestyle
+//!   buffs of the territory the player is in, with their ends, empty where none runs
+//!   (component 44 of 60 open world ledgers: 38 send it; a player that left a territory with two
+//!   buffs got an empty map, and two again when it came back). The local and lightweight maps
+//!   hold no `*LSB` effect.
+//!
+//! **Unknown**: what a running buff does to the territory's players beyond that map.
 
 use std::collections::BTreeMap;
 
@@ -177,6 +180,19 @@ impl ProjectSlots {
                 .collect(),
             buffs: by_territory,
         }
+    }
+
+    /// The lifestyle buffs of `territory` that run at Unix ns `now_ns`: the CRC-32 of each
+    /// buff's lowercase id and its end in Unix ns, by end (module doc; a player's status
+    /// effects carry them, [`super::status_effects::StatusEffects::set_territory_effects`]).
+    pub(crate) fn running_buffs(&self, territory: u16, now_ns: u64) -> Vec<(u32, u64)> {
+        self.buffs
+            .get(&territory)
+            .into_iter()
+            .flatten()
+            .filter(|buff| buff.time_ns > now_ns)
+            .map(|buff| (buff.project, buff.time_ns))
+            .collect()
     }
 
     /// The project of `territory`'s slot of type `kind`.
@@ -815,5 +831,35 @@ mod tests {
                 time_ns: buff.ends_ms * NS_PER_MS,
             })
         );
+    }
+
+    #[test]
+    fn a_territory_s_running_buffs_leave_out_the_ended_and_the_other_territories() {
+        let first = LifestyleBuff {
+            territory: TERRITORY,
+            buff: 0x65b7_9ff1,
+            ends_ms: NOW_MS + 1,
+        };
+        let second = LifestyleBuff {
+            buff: LIFESTYLE_BUFF.crc,
+            ends_ms: NOW_MS + LIFESTYLE_BUFF.duration_ms,
+            ..first
+        };
+        let elsewhere = LifestyleBuff {
+            territory: TERRITORY + 1,
+            ..first
+        };
+        let slots = ProjectSlots::of(Vec::new(), vec![first, second, elsewhere]);
+        let entry = |buff: LifestyleBuff| (buff.buff, buff.ends_ms * NS_PER_MS);
+        assert_eq!(
+            slots.running_buffs(TERRITORY, NOW_MS * NS_PER_MS),
+            [entry(first), entry(second)]
+        );
+        assert_eq!(
+            slots.running_buffs(TERRITORY, (NOW_MS + 1) * NS_PER_MS),
+            [entry(second)],
+            "the first ended"
+        );
+        assert!(slots.running_buffs(TERRITORY + 2, 0).is_empty());
     }
 }

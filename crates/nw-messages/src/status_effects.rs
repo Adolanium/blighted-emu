@@ -9,8 +9,11 @@
 //! - group 1 (`0x02`, the owner): child 0 `m_localEffectsMap` (key `u16`: [`LocalEffect`]),
 //!   child 1 `m_lightweightLocalEffectsMap` (key `u16`: a `u64`, [`LightweightValue`]), child 2
 //!   `m_activeTrayIcons` (never sent by retail);
-//! - group 2 (`0x04`): territory effects, dynamic scaling and two update-count maps (retail sends
-//!   them only in the open world and on mobs; not read here);
+//! - group 2 (`0x04`): child 0 the territory effects (key `u32`: the CRC-32 of the lowercase
+//!   status id; value: the end in ns since 1970-01-01), then dynamic scaling and two update-count
+//!   maps (not read here). Observed (component 44 of 60 open world ledgers, 38 with it): every
+//!   own body sends child 0 in full, the running town lifestyle buffs (`*LSB`) of the territory
+//!   the player is in, empty where none runs;
 //! - group 3 (`0x08`, everyone else): child 0 `m_effectsMap` (never sent), child 1
 //!   `m_remoteEffectsMap` (key `u16`: one byte, bits 0-6 the stacks, bit 7 a potency above 0).
 //!
@@ -40,10 +43,13 @@ const REMOTE_GROUP: u8 = 0x08;
 const GROUPS: u8 = 4;
 /// Children of each group.
 const OWNER_CHILDREN: u8 = 3;
+const TERRITORY_CHILDREN: u8 = 4;
 const REMOTE_CHILDREN: u8 = 2;
 /// Children of the owner group.
 const LOCAL_CHILD: u8 = 0;
 const LIGHTWEIGHT_CHILD: u8 = 1;
+/// Children of the territory group.
+const TERRITORY_EFFECTS_CHILD: u8 = 0;
 /// Children of the remote group.
 const REMOTE_EFFECTS_CHILD: u8 = 1;
 /// A remote entry: the stacks bits and the potency bit.
@@ -144,6 +150,9 @@ pub struct StatusEffectsState {
     pub local: Option<EffectMap<LocalEffect>>,
     /// The owner's lightweight effects (`m_lightweightLocalEffectsMap`).
     pub lightweight: Option<EffectMap<LightweightValue>>,
+    /// The territory effects: by CRC-32 of the lowercase status id, the end in ns since
+    /// 1970-01-01.
+    pub territory: Option<KeyedList<u32, u64>>,
     /// The effects others see (`m_remoteEffectsMap`).
     pub remote: Option<EffectMap<RemoteEffect>>,
 }
@@ -153,12 +162,11 @@ impl StatusEffectsState {
     ///
     /// # Errors
     ///
-    /// Returns [`MessageError`] when the body ends early, or sends the territory group, the tray
-    /// icons or `m_effectsMap` (never sent by retail to a player of a fresh character; not sized
-    /// here).
+    /// Returns [`MessageError`] when the body ends early, or sends the territory group's other
+    /// children, the tray icons or `m_effectsMap` (not sized here).
     pub fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
         let groups = read_slot_byte(reader, FIELD, GROUPS)?;
-        if groups & (TERRITORY_GROUP | 1) != 0 {
+        if groups & 1 != 0 {
             return Err(MessageError::Unsized {
                 field: FIELD,
                 byte: groups,
@@ -179,6 +187,18 @@ impl StatusEffectsState {
                         });
                     }
                 }
+                Ok(())
+            })?;
+        }
+        if groups & TERRITORY_GROUP != 0 {
+            read_children(reader, FIELD, TERRITORY_CHILDREN, |reader, child| {
+                if child != TERRITORY_EFFECTS_CHILD {
+                    return Err(MessageError::Unsized {
+                        field: FIELD,
+                        byte: child,
+                    });
+                }
+                state.territory = Some(KeyedList::read(reader, |reader| reader.u64())?);
                 Ok(())
             })?;
         }
@@ -205,12 +225,17 @@ impl StatusEffectsState {
     pub fn write(&self, writer: &mut Writer) -> Result<(), MessageError> {
         let owner = self.local.is_some() || self.lightweight.is_some();
         let owner_bit = if owner { OWNER_GROUP } else { 0 };
+        let territory_bit = if self.territory.is_some() {
+            TERRITORY_GROUP
+        } else {
+            0
+        };
         let remote_bit = if self.remote.is_some() {
             REMOTE_GROUP
         } else {
             0
         };
-        writer.u8(owner_bit | remote_bit);
+        writer.u8(owner_bit | territory_bit | remote_bit);
         let mut result = Ok(());
         if owner {
             let children = (u16::from(self.local.is_some()) << LOCAL_CHILD)
@@ -231,6 +256,22 @@ impl StatusEffectsState {
                     result = written;
                 }
             });
+        }
+        if let Some(map) = &self.territory {
+            write_known_children(
+                writer,
+                1 << TERRITORY_EFFECTS_CHILD,
+                TERRITORY_CHILDREN,
+                |writer, _| {
+                    let written = map.write(writer, |writer, end| {
+                        writer.u64(*end);
+                        Ok(())
+                    });
+                    if result.is_ok() {
+                        result = written;
+                    }
+                },
+            );
         }
         if let Some(map) = &self.remote {
             write_known_children(
@@ -322,6 +363,48 @@ mod tests {
         assert_eq!(&body[body.len() - 4..], &[0x40, 0x00, 2, 2]);
     }
 
+    /// Two own bodies of retail open world ledgers: the owner group and the territory group,
+    /// one with a running hunter's lifestyle buff, one with none.
+    #[test]
+    fn retail_territory_effects_read_and_write_the_same_bytes() {
+        const ONE_BUFF: &str = "06030001c72f04060f2f0000000000000000400e010101e800000000000000003c\
+            00010100a20000000000000000401a0101114918d5e7ef580d19943c0001010f43000000000000000040\
+            1a0101031d18d5e74b2eea38383c0001010001c72f04040217000000000000004508550000000000000045\
+            106b000000000000000006b50000000000000000010001c72f0401ae0e043f18d67ee38b67f778";
+        const NO_BUFF: &str = "0603000199550301e800000000000000003c0001010c7f000000000000000040ff\
+            0101034100000000000000003f4601010001995504072800000000000004af010f00000000000004af106b\
+            00000000000000000f520000000000000000010001995500";
+        /// `HuntersBountyLSB` (CRC-32 of the lowercase id) and its end.
+        const HUNTERS_BOUNTY: u32 = 0xae0e_043f;
+        const HUNTERS_BOUNTY_END_NS: u64 = 0x18d6_7ee3_8b67_f778;
+        let bytes = |hex: &str| -> Vec<u8> {
+            (0..hex.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).expect("hex"))
+                .collect()
+        };
+        let read = |body: &[u8]| {
+            let mut reader = Reader::new(body);
+            let state = StatusEffectsState::read(&mut reader).expect("read");
+            reader.finish().expect("whole");
+            state
+        };
+        let one = bytes(ONE_BUFF);
+        let state = read(&one);
+        let Some(KeyedList::Full(map)) = &state.territory else {
+            panic!("a full territory map: {:?}", state.territory);
+        };
+        assert_eq!(map.elements, [(HUNTERS_BOUNTY, HUNTERS_BOUNTY_END_NS)]);
+        assert_eq!(round(&state), one);
+        let none = bytes(NO_BUFF);
+        let state = read(&none);
+        let Some(KeyedList::Full(map)) = &state.territory else {
+            panic!("a full territory map: {:?}", state.territory);
+        };
+        assert!(map.elements.is_empty());
+        assert_eq!(round(&state), none);
+    }
+
     #[test]
     fn a_delta_removes_an_entry_with_its_mask_bit_clear() {
         let state = StatusEffectsState {
@@ -383,8 +466,14 @@ mod tests {
     }
 
     #[test]
-    fn the_territory_group_is_not_read() {
+    fn only_the_territory_effects_child_of_its_group_is_read() {
         let mut reader = Reader::new(&[TERRITORY_GROUP, 0x01, 0x00, 0x01, 0x05, 0x00]);
-        assert!(StatusEffectsState::read(&mut reader).is_err());
+        let state = StatusEffectsState::read(&mut reader).expect("child 0");
+        assert_eq!(state.territory, Some(KeyedList::full(5, Vec::new())));
+        let mut reader = Reader::new(&[TERRITORY_GROUP, 0x02, 0x00, 0x01, 0x05, 0x00]);
+        assert!(
+            StatusEffectsState::read(&mut reader).is_err(),
+            "dynamic scaling is not sized"
+        );
     }
 }
