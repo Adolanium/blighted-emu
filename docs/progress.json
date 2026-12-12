@@ -3667,6 +3667,10 @@
               "proof": "tests"
             },
             {
+              "check": "Binding to a camp that already stands moves a quest's make camp step, as retail (2026-12-12, tests): the bind fires the camp's game event. Before, only a newly built camp counted.",
+              "proof": "tests"
+            },
+            {
               "check": "Two side quest steps have no source on this server: no object fires the encounter success event of `04A_Side02_02`, and nothing gives `04aSide04_06_Flowers` (`04A_Side04_06`): not done.",
               "proof": "none"
             },
