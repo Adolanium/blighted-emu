@@ -29,6 +29,7 @@ pub mod outpost_rush_maps;
 pub mod position;
 pub mod quest_volumes;
 pub mod quick_courses;
+pub mod random_encounters;
 pub mod records;
 pub mod roads;
 pub mod script;

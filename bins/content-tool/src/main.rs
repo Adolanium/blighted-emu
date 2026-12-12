@@ -55,6 +55,7 @@ use content_tool::player_cage::{PlayerCageReport, build_cage, read_source_tags};
 use content_tool::player_slayer::{PlayerSlayerReport, build_slayer};
 use content_tool::quest_volumes::{QuestVolumesReport, build_quest_volumes};
 use content_tool::quick_courses::build_quick_courses;
+use content_tool::random_encounters::build_random_encounters;
 use content_tool::realm_pack::install::{TableOutcome, install_pack};
 use content_tool::realm_pack::make::make_pack;
 use content_tool::roads::{RoadsReport, build_level_roads};
@@ -79,10 +80,10 @@ use nw_content::layout::{
     ContentLayout, DEFAULT_CONTENT_DIR, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS,
     FTUE_ENTITIES, FileRef, INTERACTION_ANIMATIONS, LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS,
     LevelFile, MOB_PREFABS, MUSIC_CHARTS, OPEN_WORLD_LEVEL, PLAYER_ABILITIES, PLAYER_ATTACKS,
-    PLAYER_CAGE, PLAYER_SLAYER, QUEST_VOLUMES, QUEST_VOLUMES_LEVELS, QUICK_COURSES, RETAIL_BUNDLE,
-    RETAIL_WORLD, ROADS, ROADS_LEVELS, SEASONAL_SPAWNS, SLAYER_RECIPES, STEPS, STORE,
-    STRUCTURE_BOXES, Step, StepLevels, StepSpec, TERRITORY_NAMES, WATER, WATER_LEVELS,
-    write_atomic,
+    PLAYER_CAGE, PLAYER_SLAYER, QUEST_VOLUMES, QUEST_VOLUMES_LEVELS, QUICK_COURSES,
+    RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS, ROADS_LEVELS, SEASONAL_SPAWNS,
+    SLAYER_RECIPES, STEPS, STORE, STRUCTURE_BOXES, Step, StepLevels, StepSpec, TERRITORY_NAMES,
+    WATER, WATER_LEVELS, write_atomic,
 };
 use nw_content::manifest::{record, record_made_from};
 use nw_content::mob_prefabs::MobPrefabs;
@@ -342,6 +343,10 @@ enum Command {
     /// `Percent`) of each open world point spawner capital that spawns one of several slices of
     /// an alias, from the game paks and the open world file.
     AliasSpawners,
+    /// Writes the random encounter file: every scene each open world random encounter master
+    /// may spawn at each of its locations, with the world place and vitals row of each mob of
+    /// the scene there, from the game paks.
+    RandomEncounters,
     /// Writes the seasonal spawn group file: the area spawner, the spawned slice and the world
     /// place of each location of every seasonal spawn group capital of the open world (the
     /// Winter Convergence lost presents) and of every gimmick spawn group capital (the explosive
@@ -835,6 +840,21 @@ fn run_step(
             );
             vec![FileRef::build(ALIAS_SPAWNERS)]
         }
+        Step::RandomEncounters => {
+            let report = build_random_encounters(&paks()?, layout)?;
+            println!(
+                "{}: {} random encounters with {} choices of {} mobs, of {} capitals ({} skipped, \
+                 missing {:?})",
+                report.path.display(),
+                report.encounters,
+                report.choices,
+                report.mobs,
+                report.capitals,
+                report.skipped,
+                report.missing_slices
+            );
+            vec![FileRef::build(RANDOM_ENCOUNTERS)]
+        }
         Step::SeasonalSpawns => {
             let report = build_seasonal_spawns(&paks()?, layout)?;
             println!(
@@ -1045,6 +1065,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::CampSlices => with_build_levels(Step::CampSlices)?,
         Command::InteractionAnimations => with_build_levels(Step::InteractionAnimations)?,
         Command::AliasSpawners => with_build_levels(Step::AliasSpawners)?,
+        Command::RandomEncounters => with_build_levels(Step::RandomEncounters)?,
         Command::SeasonalSpawns => with_build_levels(Step::SeasonalSpawns)?,
         Command::StructureBoxes => with_build_levels(Step::StructureBoxes)?,
         Command::ClaimPlots => with_build_levels(Step::ClaimPlots)?,

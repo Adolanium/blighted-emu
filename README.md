@@ -203,6 +203,7 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `open-world/camp-slices.json` | install | `content-tool camp-slices` | No camp can be placed |
 | `open-world/interaction-animations.json` | install | `content-tool interaction-animations` (reads the open world file) | The sim does not start: the player script runner needs it |
 | `open-world/alias-spawners.json` | install | `content-tool alias-spawners` (reads the open world file) | An alias point spawner spawns one mob per alias entry on one place (two axe throwers where retail has one), all with the row's most seen look |
+| `open-world/random-encounters.json` | install | `content-tool random-encounters` | A random encounter master stands the mobs of all its scenes at once (20 to 69 mobs where retail shows one scene) |
 | `open-world/seasonal-spawns.json` | install | `content-tool seasonal-spawns` | No seasonal spawn group (the Winter Convergence lost presents) spawns |
 | `open-world/structure-boxes.json` | install | `content-tool structure-boxes` | A damageable structure (the Demon Storm veil) takes hits on a small body at its spawn point only, not on its own box |
 | `wars/war-forts.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`warforts` of the capture tools) | No war instance runs on this sim |

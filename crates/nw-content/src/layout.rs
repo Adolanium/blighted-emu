@@ -390,6 +390,8 @@ content_files! {
     INTERACTION_ANIMATIONS: BuildFile = "interaction-animations", OpenWorld, "interaction-animations.json", Scope::Build, Install;
     /// The alias point spawners of the open world: one mob per spawner, of one of its slices.
     ALIAS_SPAWNERS: BuildFile = "alias-spawners", OpenWorld, "alias-spawners.json", Scope::Build, Install;
+    /// The random encounter masters of the open world: one scene each, of its choices.
+    RANDOM_ENCOUNTERS: BuildFile = "random-encounters", OpenWorld, "random-encounters.json", Scope::Build, Install;
     /// The seasonal spawn groups.
     SEASONAL_SPAWNS: BuildFile = "seasonal-spawns", OpenWorld, "seasonal-spawns.json", Scope::Build, Install;
     /// The hit boxes of the damageable structures that the open world's spawn groups spawn.
@@ -485,6 +487,8 @@ pub enum Step {
     InteractionAnimations,
     /// `alias-spawners`.
     AliasSpawners,
+    /// `random-encounters`.
+    RandomEncounters,
     /// `seasonal-spawns`.
     SeasonalSpawns,
     /// `structure-boxes`.
@@ -595,7 +599,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 31] = [
+pub const STEPS: [StepSpec; 32] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -749,6 +753,13 @@ pub const STEPS: [StepSpec; 31] = [
         StepLevels::Named(&ALIAS_SPAWNERS_LEVELS),
         &[StepFile::Build(ALIAS_SPAWNERS)],
         &[StepFile::Level(WORLD)],
+    ),
+    install_step(
+        Step::RandomEncounters,
+        "random-encounters",
+        StepLevels::None,
+        &[StepFile::Build(RANDOM_ENCOUNTERS)],
+        &[],
     ),
     install_step(
         Step::SeasonalSpawns,
