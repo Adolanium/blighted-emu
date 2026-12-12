@@ -949,7 +949,8 @@ impl SimWorld {
 
     /// Runs the passives of player `entity` that `trigger`, an event of its own with no other
     /// side, fires at `now_ms`: a consumable's use (`OnUsedConsumable`), a weapon swap
-    /// (`OnWeaponSwap`), a gather's end (`OnGatheringComplete`).
+    /// (`OnWeaponSwap`), a gather's end (`OnGatheringComplete`), a credited kill
+    /// (`OnContributedKill`, [`SimWorld::reward_kill`]).
     pub(super) fn run_own_passives(
         &mut self,
         entity: Entity,

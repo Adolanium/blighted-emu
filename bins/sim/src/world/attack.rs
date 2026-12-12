@@ -10629,7 +10629,8 @@ mod tests {
     }
 
     /// `AbilityData.OnContributedKill` (`Foc_Bonus_250_1`): another player's kill of a mob
-    /// fires it for a player whose hits earned credit on the mob, and not for one that never hit.
+    /// fires it for a player whose hits earned credit on the mob, here or by a credit from
+    /// another sim, and not for one that never hit.
     #[test]
     fn a_kill_fires_the_contributed_kill_passives_of_the_credited_players() {
         /// More than the credit share of any test mob's health.
@@ -10651,6 +10652,21 @@ mod tests {
         assert!(
             (with - plain).abs() < 1e-3,
             "no hit, no credit: {plain} then {with}"
+        );
+        let (plain, with) = stamina_after("on_contributed_kill", |world| {
+            let credit = nw_bus::KillCredit {
+                player: 1,
+                vitals: world.mobs.vitals_of(mob()).expect("vitals"),
+                level: 1,
+                spawn_category: None,
+                credited: 2,
+                killer: false,
+            };
+            world.remote_kill_credit(&credit, NOW);
+        });
+        assert!(
+            (with - plain - back).abs() < 1e-3,
+            "a credit from another sim: {plain} then {with}"
         );
     }
 
