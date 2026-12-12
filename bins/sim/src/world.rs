@@ -34,9 +34,8 @@ use nw_content::recipe_cooldowns::{CooldownCount, RecipeCooldownCounts};
 use nw_formats::mannequin_motion::Traversal;
 use nw_messages::client_input::{
     ADD_TO_JOURNAL_KIND, CRAFTING_STATION_KIND, GATHER_KIND, LOOT_KIND, LORE_KIND,
-    PLAY_CINEMATIC_VIDEO_KIND,
-    PLAY_INTERACTION_ANIMATION_KIND, REVIVE_PLAYER_KIND, TALK_KIND, TOWN_BOARD_KIND, TRIGGER_KIND,
-    WAR_BOARD_KIND, WATER_GATHER_KIND,
+    PLAY_CINEMATIC_VIDEO_KIND, PLAY_INTERACTION_ANIMATION_KIND, REVIVE_PLAYER_KIND, TALK_KIND,
+    TOWN_BOARD_KIND, TRIGGER_KIND, WAR_BOARD_KIND, WATER_GATHER_KIND,
 };
 use nw_messages::entity_ids::IdHolder;
 use nw_messages::items::{FIRST_VERSION, FullList};
