@@ -4000,6 +4000,10 @@
             {
               "check": "An item taken off the paperdoll (an equip over it, an unequip, the GM gear-up) shows in the bag at once, marked as retail marks it: \"Item Unequipped\", in the bag slot the new item left (2026-12-12, tests).",
               "proof": "tests"
+            },
+            {
+              "check": "A swap of the two weapon options clears the ammo of both options, as retail does (2026-12-12, 8 swaps in 5 retail captures). Before, the old ammo times stayed.",
+              "proof": "tests"
             }
           ]
         },
@@ -6360,6 +6364,7 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "**Weapon option swap ammo (2026-12-12):** a swap of the two weapon options in the inventory now clears the ammo of both options, as retail does. Tests.",
     "**Weapon taken off shows in the bag (2026-12-12):** a weapon an equip replaced was saved in the bag but the client did not show it there. The server now marks it as retail does (\"Item Unequipped\", in the bag slot the new item left). Tests.",
     "**Sheathe, inventory stance and crouch (2026-12-12):** a sword and shield sheathe now shows on screen, blocks after the inventory keep the shield animation, and a crouch key held back by the game no longer slows the run. Tests.",
     "**Auto traversal option (2026-12-12):** the server now follows the client's auto vault and step-up option. Tests.",

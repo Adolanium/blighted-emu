@@ -534,11 +534,17 @@ impl Gear {
             self.attach_at_ms = None;
             self.sheathe_at_ms = None;
         }
+        self.unload(slot_id);
+        was_drawn.then_some(slot_id)
+    }
+
+    /// Clears the ammo of main-hand option slot `slot_id` (options 1 and 2): no shots, time 0;
+    /// [`Gear::arm`] loads the weapon there again.
+    fn unload(&mut self, slot_id: u32) {
         if let Some(option) = ammo_index(slot_id) {
             self.ammo[option] = Ammo::default();
             self.armed[option] = None;
         }
-        was_drawn.then_some(slot_id)
     }
 
     /// The ammo of main-hand option slot `slot_id` (options 1 and 2) takes the time it is loaded
@@ -1036,6 +1042,9 @@ impl Gear {
                 *slot_id = slot_a;
             }
         }
+        // retail clears the ammo of both swapped weapon options (8 swaps in 5 ledgers)
+        self.unload(slot_a);
+        self.unload(slot_b);
         self.changed = true;
         self.unsaved = true;
         Ok(())
@@ -2936,6 +2945,38 @@ pub(crate) mod tests {
             (staff.item_index, SYNC_UNEQUIPPED, Some(SALVAGED_SLOT))
         );
         assert_eq!((gear.bag_count(STAFF), gear.bag_count(SWORD)), (1, 1));
+    }
+
+    /// Retail (8 slot swaps in 5 ledgers): a swap of the two weapon options sends both items
+    /// at their new slots and clears the ammo of both options (no shots, time 0).
+    #[test]
+    fn a_weapon_option_swap_clears_the_ammo_of_both_options() {
+        const SECOND_OPTION: u32 = slot::MAIN_HAND_OPTION_1 + 1;
+        const DRAWN_NS: u64 = 5;
+        const CLEARED: Option<LoadedAmmo> = Some(LoadedAmmo {
+            count: 0,
+            time_ns: 0,
+        });
+        let mut gear = gear_with_staff();
+        assert!(gear.draw(0, 0, DRAWN_NS));
+        assert!(gear.put_away(DRAWN_NS));
+        assert!(gear.take_change().is_some());
+        assert_ne!(gear.hands().ammo, [CLEARED; AMMO_OPTIONS], "stamped before");
+        gear.swap(
+            slot::MAIN_HAND_OPTION_1,
+            SECOND_OPTION,
+            instance(SWORD),
+            instance(STAFF),
+        )
+        .expect("swapped");
+        let change = gear.take_change().expect("the client is told");
+        let owner = change.paperdoll.owner.as_ref().expect("owner");
+        assert_eq!(
+            (owner.main_hand_ammo_1, owner.main_hand_ammo_2),
+            (CLEARED, CLEARED)
+        );
+        assert_eq!(gear.worn_item(slot::MAIN_HAND_OPTION_1), Some(STAFF));
+        assert_eq!(gear.worn_item(SECOND_OPTION), Some(SWORD));
     }
 
     #[test]
