@@ -89,7 +89,7 @@ pub(super) const NO_GUILD_ID: [u8; nw_messages::buildables::GUILD_ID_LEN] =
     [0; nw_messages::buildables::GUILD_ID_LEN];
 pub(super) const NO_RAID: u64 = 0;
 pub(super) const NO_FACTION: u8 = 0;
-const NO_PERMISSION_OPTIONS: u8 = 0;
+pub(super) const NO_PERMISSION_OPTIONS: u8 = 0;
 
 /// A crafting station: one of the level's, or a player's camp.
 #[derive(Debug, Clone, PartialEq)]

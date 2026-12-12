@@ -1341,6 +1341,48 @@ impl Gear {
         left == 0
     }
 
+    /// Takes the share `share(quantity)` out of every bag stack of an item that `conversions`
+    /// maps (the free-for-all zone's cursed items), in the bag's slot order: the stacks taken,
+    /// one per bag stack, with their own values. Each stack it takes from, or the slot it
+    /// empties, shows [`SYNC_CRAFT_USED`] (Inferred: as the conversion that follows it in the
+    /// same bundle, [`Gear::convert`]; the dead player's own record of the take is Unknown).
+    pub(super) fn take_share(
+        &mut self,
+        conversions: &HashMap<String, String>,
+        share: impl Fn(u32) -> u32,
+    ) -> Vec<MovedStack> {
+        let shares: Vec<(u32, MovedStack)> = (0_u32..)
+            .zip(&self.bag)
+            .filter_map(|(bag_slot, stack)| {
+                let stack = stack
+                    .as_ref()
+                    .filter(|stack| conversions.contains_key(&stack.item_id))?;
+                let quantity = share(stack.item.quantity).min(stack.item.quantity);
+                (quantity > 0).then(|| {
+                    (
+                        bag_slot,
+                        MovedStack {
+                            item_id: stack.item_id.clone(),
+                            quantity,
+                            values: stack.own_values(),
+                        },
+                    )
+                })
+            })
+            .collect();
+        shares
+            .into_iter()
+            .filter(|(bag_slot, taken)| {
+                self.take_from_slot_as(
+                    *bag_slot,
+                    (taken.quantity, SYNC_CRAFT_USED),
+                    ItemReason::Pvp,
+                )
+            })
+            .map(|(_, taken)| taken)
+            .collect()
+    }
+
     /// Turns every bag stack of an item that `conversions` maps (item id to the id it becomes,
     /// `MasterItemDefinitions.FFAConvertedItemId`) into the item it becomes, the same quantity;
     /// an item `kits` does not know stays as it is. Whether a stack changed.

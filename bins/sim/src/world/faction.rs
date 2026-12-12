@@ -49,11 +49,16 @@
 //! player); a handoff starts the watch again.
 //!
 //! A death ends the free-for-all flag at once, with no countdown ([`FfaWatch::died`], Observed
-//! in two retail deaths), and the bag's cursed items become their normal items with no 6526.
+//! in two retail deaths): a share of each cursed stack ([`FFA_REMOVAL_RATE_DIVISOR`]) drops at
+//! the body for any player to take ([`super::loot_bag`]'s free-for-all drop), and the rest of
+//! the bag's cursed items become their normal items with no 6526.
+//! The zone's balance table (`FFAZonePvpBalanceTable`) holds the same bytes as the open-world
+//! table in build 25810808, so the open-world weapon rows that every PvP hit takes apply.
 //! Not built (Unknown rules): the anti-grouping curse (`ffaAntiGroupingIsCursing`,
-//! `ffaAntiGroupingCurseStacks`, effect `FFA_PvP_Curse`), the zone's balance table
-//! (`FFAZoneBalanceData`), and the cursed share of a death that drops for the killer and the
-//! killer's loot roll (findings note 2026-11-11 `ffa-zone-rest`).
+//! `ffaAntiGroupingCurseStacks`, effect `FFA_PvP_Curse`) and the killer's loot roll (findings
+//! note 2026-11-11 `ffa-zone-rest`).
+
+use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_content::factions::{NO_FACTION, joinable};
@@ -87,6 +92,22 @@ pub(super) const FFA_ON_DELAY_MS: u64 = 30_000;
 /// in `FFA_ExitFFAAndCleanse` (241.429 s to 246.447 s) and `FFA_KillPlayerAndLoot` (232.873 s
 /// to 237.905 s).
 const FFA_OFF_DELAY_MS: u64 = 5_000;
+
+/// The share of each cursed stack that a death with the free-for-all flag on drops at the body:
+/// its quantity over this divisor, rounded up (a removal rate of 0.5). Inferred (n = 3): the
+/// client names the server settings `javelin-server.ffa-restricted-tokens-removal-rate` and
+/// `ffa-restricted-resource-removal-rate`, whose values are in neither the client nor
+/// Server.pak; 0.5 rounded up fits each retail drop: 13 cursed doubloons left 7 at the body and
+/// 6 converted (`FFA_KillNamedThenDie` 259.165 s in the bag, 326.666 s at the body), and 1 left 1
+/// (`FFA_KillNamedThenDie` 629.012 s, `FFA_BallLightningDeath` 108.698 s). Every sample is of
+/// doubloons (tokens); the resource rate is Unknown and takes the token rate.
+const FFA_REMOVAL_RATE_DIVISOR: u32 = 2;
+
+/// The part of a cursed stack of `quantity` that a flagged death drops
+/// ([`FFA_REMOVAL_RATE_DIVISOR`]).
+const fn ffa_dropped_share(quantity: u32) -> u32 {
+    quantity.div_ceil(FFA_REMOVAL_RATE_DIVISOR)
+}
 
 /// A player's free-for-all flag and its countdown.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -262,22 +283,34 @@ impl SimWorld {
 }
 
 impl SimWorld {
-    /// Player `entity` died: its free-for-all flag ends at once ([`FfaWatch::died`]) and the
-    /// cursed items in its bag become their normal items, with no 6526 (retail: no 6526 at any
-    /// of three deaths in the zone; `FFA_KillNamedThenDie` found 6 more doubloons at sync 40 in
-    /// the bag after a death in the zone. The share that drops for the killer is not built).
-    pub(super) fn ffa_died(&mut self, entity: Entity) {
-        let content = &self.content;
+    /// Player `entity` died at `now_ms`: its free-for-all flag ends at once
+    /// ([`FfaWatch::died`]); with the flag on, the dropped share of each cursed stack
+    /// ([`ffa_dropped_share`]) leaves its bag and lies at its body as a free-for-all drop for
+    /// any player ([`SimWorld::drop_cursed_bag`]), and then the rest of its cursed items become
+    /// their normal items, with no 6526 (retail: no 6526 at any of three deaths in the zone;
+    /// `FFA_KillNamedThenDie` found 6 more doubloons at sync 40 in the bag after a death in the
+    /// zone with 13 cursed doubloons, and the drop at its body held the other 7). A death
+    /// without the flag drops nothing.
+    pub(super) fn ffa_died(&mut self, entity: Entity, now_ms: u64) {
+        let content = Arc::clone(&self.content);
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
         let pvp_flagged = player.pvp_flagged;
-        if let Some(change) = player.ffa.died(pvp_flagged) {
-            push_state(&mut player, &change);
-            if let Some(gear) = player.gear.as_mut() {
+        let Some(change) = player.ffa.died(pvp_flagged) else {
+            return;
+        };
+        push_state(&mut player, &change);
+        let dropped = player
+            .gear
+            .as_mut()
+            .map(|gear| {
+                let dropped = gear.take_share(&content.ffa_conversions, ffa_dropped_share);
                 gear.convert(&content.kits, &content.ffa_conversions);
-            }
-        }
+                dropped
+            })
+            .unwrap_or_default();
+        self.drop_cursed_bag(entity, dropped, now_ms);
     }
 
     /// 2525: player `entity` toggles its PvP flag at sim ms `now_ms`.
@@ -481,8 +514,6 @@ fn push_faction(player: &mut Player, switched: Option<(u64, u16)>) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use nw_content::factions::{COVENANT, NO_FACTION, SYNDICATE};
     use nw_messages::MemberState;
     use nw_messages::faction_state::FACTION_TYPE_INDEX;
@@ -859,18 +890,12 @@ mod tests {
     /// conversion stays, and the client gets 6526 after the bundle.
     #[test]
     fn the_flag_off_converts_the_cursed_items_and_tells_the_client() {
-        const CURSED_COIN: &str = "CK_PVPResource_DoubloonToken";
-        const COIN: &str = "CK_PVEResource_DoubloonToken";
-        const CURSED_HIDE: &str = "Cursed10ws_RawhideT52";
-        const HIDE: &str = "RawhideT52";
         const KEEP: &str = "MadeUpKeepsake";
         const STACK: Option<u32> = Some(10_000);
         const COINS_HELD: u32 = 1_218;
+        /// The cursed stacks of retail `FFA_ExitFFAAndCleanse` 246.447 s.
         const CURSED_COINS: u32 = 27;
         const CURSED_HIDES: u32 = 39;
-        const ENTERED_MS: u64 = 1_000;
-        /// A free-for-all area (the retail client's 2297 named 0x23f5).
-        const FFA_AREA: u16 = 0x23f5;
         let (mut world, entity) = world();
         let kits = crate::world::gear::tests::kits_with_stacks(&[
             (CURSED_COIN, "Resource", STACK),
@@ -973,68 +998,281 @@ mod tests {
         assert_eq!(left.ffa_pending_end_ns, Some(0));
     }
 
-    /// A flagged player that dies in the zone: its flags go off with the death, the cursed
-    /// doubloons in its bag become doubloons with no 6526 (retail sent none at a death), and no
-    /// countdown starts while its body lies in the zone.
-    #[test]
-    fn a_death_in_the_zone_converts_the_bag_and_starts_no_countdown_on_the_body() {
-        const CURSED_COIN: &str = "CK_PVPResource_DoubloonToken";
-        const COIN: &str = "CK_PVEResource_DoubloonToken";
-        const STACK: Option<u32> = Some(10_000);
-        const CURSED_COINS: u32 = 13;
-        const ENTERED_MS: u64 = 1_000;
-        /// A free-for-all area (the retail client's 2297 named 0x23f5).
-        const FFA_AREA: u16 = 0x23f5;
+    const CURSED_COIN: &str = "CK_PVPResource_DoubloonToken";
+    const COIN: &str = "CK_PVEResource_DoubloonToken";
+    const CURSED_HIDE: &str = "Cursed10ws_RawhideT52";
+    const HIDE: &str = "RawhideT52";
+    /// The cursed doubloons of the dying player (retail `FFA_KillNamedThenDie` 259.165 s) and
+    /// one cursed hide.
+    const CURSED_COINS: u32 = 13;
+    const CURSED_HIDES: u32 = 1;
+    /// What a flagged death of them drops (retail 7 of 13 doubloons) and what converts.
+    const DROPPED_COINS: u32 = 7;
+    const DROPPED_HIDES: u32 = 1;
+    const CONVERTED_COINS: u32 = CURSED_COINS - DROPPED_COINS;
+    /// The player that takes the drop, next to the body.
+    const LOOTER: u64 = 2;
+    const LOOTER_X: f32 = 3.0;
+    const ENTERED_MS: u64 = 1_000;
+    const FLAGGED_MS: u64 = ENTERED_MS + FFA_ON_DELAY_MS;
+    /// A free-for-all area (the retail client's 2297 named 0x23f5).
+    const FFA_AREA: u16 = 0x23f5;
+    /// The interest radius the test views look with.
+    const VIEW_RADIUS_M: f32 = 100.0;
+
+    /// A world whose player [`PLAYER`] holds [`CURSED_COINS`] cursed doubloons and
+    /// [`CURSED_HIDES`] cursed hide in a free-for-all area, its flag on when `flagged`, with
+    /// player [`LOOTER`] next to it; the player's queued faction states and 6526 are cleared.
+    fn zone_world(flagged: bool) -> (SimWorld, Entity) {
         let (mut world, entity) = world();
-        let kits = crate::world::gear::tests::kits_with_stacks(&[
-            (CURSED_COIN, "Resource", STACK),
-            (COIN, "Resource", STACK),
+        let kits = crate::world::gear::tests::kits_with_resources(&[
+            (CURSED_COIN, "Resource"),
+            (COIN, "Resource"),
+            (CURSED_HIDE, "Resource"),
+            (HIDE, "Resource"),
         ]);
         {
             let content = Arc::make_mut(&mut world.content);
             content.ffa_areas = [FFA_AREA].into_iter().collect();
-            content.ffa_conversions = [(CURSED_COIN.to_owned(), COIN.to_owned())]
+            content.ffa_conversions = [(CURSED_COIN, COIN), (CURSED_HIDE, HIDE)]
                 .into_iter()
+                .map(|(from, into)| (from.to_owned(), into.to_owned()))
                 .collect();
             content.kits = kits.clone();
         }
         {
+            let item = |id: &str| kits.item(id).expect("item").clone();
             let mut player = world.world.get_mut::<Player>(entity).expect("player");
             let mut gear = crate::world::gear::tests::gear_with_staff();
-            let cursed = kits.item(CURSED_COIN).expect("item").clone();
-            assert!(gear.add(&cursed, CURSED_COINS, ItemReason::GmGive));
+            assert!(gear.add(&item(CURSED_COIN), CURSED_COINS, ItemReason::GmGive));
+            assert!(gear.add(&item(CURSED_HIDE), CURSED_HIDES, ItemReason::GmGive));
             player.gear = Some(gear);
             player.territories = vec![FFA_AREA];
         }
-        world.tick_pvp_flags(ENTERED_MS);
-        let flagged_ms = ENTERED_MS + FFA_ON_DELAY_MS;
-        world.tick_pvp_flags(flagged_ms);
-        assert!(world.world.get::<Player>(entity).expect("player").ffa.flagged());
+        world
+            .admit(&admit_at(LOOTER, LOOTER_X, true), NOW, SERVER_TIME)
+            .expect("admit the looter");
+        let looter = world.by_connection[&connection(LOOTER)];
+        world.world.get_mut::<Player>(looter).expect("looter").gear =
+            Some(crate::world::gear::tests::gear_with_staff());
+        if flagged {
+            world.tick_pvp_flags(ENTERED_MS);
+            world.tick_pvp_flags(FLAGGED_MS);
+            assert!(
+                world
+                    .world
+                    .get::<Player>(entity)
+                    .expect("player")
+                    .ffa
+                    .flagged()
+            );
+        }
         faction_bodies(&mut world, entity);
         world.after_bundles.clear();
+        (world, entity)
+    }
+
+    /// The bag count of `item` of player `entity`.
+    fn held(world: &SimWorld, entity: Entity, item: &str) -> u32 {
+        world
+            .world
+            .get::<Player>(entity)
+            .and_then(|player| player.gear.as_ref())
+            .map_or(0, |gear| gear.bag_count(item))
+    }
+
+    /// The spawn members of each bag lying near player `entity`.
+    fn bags_near(world: &SimWorld, entity: Entity) -> Vec<Vec<nw_messages::BundleMember>> {
+        let at = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        let new = crate::world::slots::Slot {
+            interest: 0,
+            new: true,
+        };
+        world
+            .bags
+            .numbers_near(at, VIEW_RADIUS_M)
+            .filter_map(|number| {
+                world
+                    .bags
+                    .group(number, new, &mut std::collections::HashMap::new())
+            })
+            .map(|group| group.members)
+            .collect()
+    }
+
+    /// The bag id a group's card names.
+    fn card_id(members: &[nw_messages::BundleMember]) -> [u8; nw_messages::wire::RAW_ID_LEN] {
+        members
+            .iter()
+            .find_map(|member| match &member.state {
+                MemberState::GdeMetadata(card) => card.gde_ref,
+                _ => None,
+            })
+            .expect("a card")
+    }
+
+    /// Inferred from three retail drops (13 doubloons left 7 at the body, 1 left 1): a flagged
+    /// death drops each cursed stack's quantity over 2, rounded up.
+    #[test]
+    fn a_flagged_death_drops_half_of_each_cursed_stack_rounded_up() {
+        assert_eq!(ffa_dropped_share(13), 7);
+        assert_eq!(ffa_dropped_share(1), 1);
+        assert_eq!(ffa_dropped_share(2), 1);
+        assert_eq!(ffa_dropped_share(0), 0);
+        let (mut world, entity) = zone_world(true);
+        world.ffa_died(entity, FLAGGED_MS);
+        assert_eq!(
+            held(&world, entity, COIN),
+            CONVERTED_COINS,
+            "the rest converts"
+        );
+        assert_eq!(held(&world, entity, HIDE), CURSED_HIDES - DROPPED_HIDES);
+        assert_eq!(
+            held(&world, entity, CURSED_COIN) + held(&world, entity, CURSED_HIDE),
+            0
+        );
+        let bags = bags_near(&world, entity);
+        assert_eq!(bags.len(), 1, "one drop at the body");
+        let left = world
+            .bags
+            .cursed_takeable(&card_id(&bags[0]))
+            .expect("lies");
+        assert_eq!(
+            left.items,
+            [
+                (CURSED_COIN.to_owned(), DROPPED_COINS),
+                (CURSED_HIDE.to_owned(), DROPPED_HIDES)
+            ]
+        );
+    }
+
+    /// Retail `FFA_KillPlayerAndLoot` 183.924 s: the drop lies at the body with the dead
+    /// player's ownership (its character and name, its faction, permission rule 1, the PvP flag
+    /// on and the free-for-all flag off) and a container of the dropped stacks (sync reason 41,
+    /// flags 1, list version 4). The dead player's flags go off with the death, it gets no
+    /// 6526, and no countdown starts while its body lies in the zone.
+    #[test]
+    fn a_flagged_death_drops_the_cursed_share_in_a_bag_of_the_retail_form() {
+        let (mut world, entity) = zone_world(true);
         {
             let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
             let max = vitals.health.max();
             vitals.health = nw_sim_core::Health::at(0, max);
         }
-        world.ffa_died(entity);
+        world.ffa_died(entity, FLAGGED_MS);
         assert_eq!(
             faction_bodies(&mut world, entity),
             [vec![0x04, 0x0a, 0x00, 0x00]]
         );
-        {
+        assert!(world.after_bundles.is_empty(), "no 6526 at a death");
+        let bags = bags_near(&world, entity);
+        let members = bags.first().expect("a drop");
+        let (character, name, faction) = {
             let player = world.world.get::<Player>(entity).expect("player");
             assert!(!player.ffa.flagged());
-            let gear = player.gear.as_ref().expect("gear");
-            assert_eq!(gear.bag_count(COIN), CURSED_COINS);
-            assert_eq!(gear.bag_count(CURSED_COIN), 0);
+            (
+                player.character.hyphenated().to_string().into_bytes(),
+                player.name.clone().into_bytes(),
+                player.faction.faction,
+            )
+        };
+        let mut card = None;
+        let mut owner = None;
+        let mut records = None;
+        for member in members {
+            match &member.state {
+                MemberState::GdeMetadata(state) => card = state.asset,
+                MemberState::Ownership(state) => owner = Some(state.clone()),
+                MemberState::Container(state) => {
+                    records = state.items.as_ref().and_then(|list| list.full().cloned());
+                }
+                _ => {}
+            }
         }
-        assert!(world.after_bundles.is_empty(), "no 6526 at a death");
-        world.tick_pvp_flags(flagged_ms + 1);
-        world.tick_pvp_flags(flagged_ms + 1 + FFA_ON_DELAY_MS);
+        assert_eq!(card, Some(nw_messages::gde::CURSED_DROP_ASSET));
+        let owner = owner.expect("ownership");
+        let identification = owner.owner.expect("owner");
+        assert_eq!(
+            (identification.first, identification.second),
+            (character, name)
+        );
+        assert_eq!(
+            (
+                owner.permission_rule,
+                owner.faction_type,
+                owner.owner_pvp,
+                owner.owner_ffa
+            ),
+            (Some(1), Some(faction), Some(true), Some(false))
+        );
+        let records = records.expect("a container");
+        assert_eq!(records.version, Some(4));
+        assert_eq!(
+            records
+                .elements
+                .iter()
+                .map(|record| (record.quantity, record.sync_reason, record.flags))
+                .collect::<Vec<_>>(),
+            [
+                (DROPPED_COINS, nw_messages::items::SYNC_FFA_DROPPED, 1),
+                (DROPPED_HIDES, nw_messages::items::SYNC_FFA_DROPPED, 1)
+            ]
+        );
+        world.tick_pvp_flags(FLAGGED_MS + 1);
+        world.tick_pvp_flags(FLAGGED_MS + 1 + FFA_ON_DELAY_MS);
         assert!(
             faction_bodies(&mut world, entity).is_empty(),
             "no countdown on the body"
         );
+    }
+
+    /// Retail `FFA_KillPlayerAndLoot` 189.66 s: another player takes the whole drop with 2939
+    /// naming it, and the items go into its bag; the client's interaction of kind 28 with the
+    /// drop gets no answer (189.655 s); a second take finds nothing.
+    #[test]
+    fn another_player_takes_the_cursed_drop_with_take_all() {
+        let (mut world, entity) = zone_world(true);
+        world.ffa_died(entity, FLAGGED_MS);
+        let id = card_id(bags_near(&world, entity).first().expect("a drop"));
+        let looter = world.by_connection[&connection(LOOTER)];
+        world.combat_messages.clear();
+        world.take_loot_bag(
+            looter,
+            LOOTER,
+            nw_messages::InteractionRequest {
+                target: id,
+                target_entity: 0,
+                interaction: 1,
+                kind: nw_messages::client_input::LOOT_KIND,
+                gatherable: None,
+            },
+            FLAGGED_MS,
+        );
+        assert!(world.combat_messages.is_empty(), "no answer to kind 28");
+        assert!(world.take_cursed_drop(looter, LOOTER, &id, FLAGGED_MS));
+        assert_eq!(held(&world, looter, CURSED_COIN), DROPPED_COINS);
+        assert_eq!(held(&world, looter, CURSED_HIDE), DROPPED_HIDES);
+        assert!(
+            !world.take_cursed_drop(looter, LOOTER, &id, FLAGGED_MS),
+            "taken once"
+        );
+        assert_eq!(held(&world, looter, CURSED_COIN), DROPPED_COINS);
+    }
+
+    /// Retail `FFA_LightningStrikeDeath`: a death before the flag went on ends nothing, so its
+    /// cursed items stay in the bag and nothing drops.
+    #[test]
+    fn a_death_without_the_free_for_all_flag_drops_nothing() {
+        let (mut world, entity) = zone_world(false);
+        world.ffa_died(entity, FLAGGED_MS);
+        assert!(bags_near(&world, entity).is_empty(), "no drop");
+        assert_eq!(held(&world, entity, CURSED_COIN), CURSED_COINS);
+        assert_eq!(held(&world, entity, CURSED_HIDE), CURSED_HIDES);
+        assert_eq!(held(&world, entity, COIN), 0);
     }
 }

@@ -5061,6 +5061,11 @@ impl SimWorld {
             {
                 return Ok(());
             }
+            ClientFacetMsg::TakeAllItems { container, .. }
+                if self.take_cursed_drop(entity, number, container, now_ms) =>
+            {
+                return Ok(());
+            }
             ClientFacetMsg::TakeAllItems { .. }
                 if !self.tutorials.contains_key(&number)
                     && self.take_all_open(entity, number, now_ms) =>

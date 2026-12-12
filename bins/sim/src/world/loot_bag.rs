@@ -12,6 +12,25 @@
 //! 7,827 bags lived 6.0 to 6.5 s) starts its fade 4,967 ms after it spawned and goes 1.25 s
 //! later. Only the killer rolls: how retail shares a group's loot is Unknown. The 7,827 bags are
 //! the scans of 695 ledgers (`local-data/scratch-work/loot/bagtime`).
+//!
+//! **A free-for-all drop** ([`BagForm::Cursed`]): a player that dies with the free-for-all flag
+//! on drops a share of its cursed items at its body ([`super::faction`]). Observed (retail
+//! `FFA_KillPlayerAndLoot`, kill at 183.924 s; the same form in `FFA_KillNamedThenDie` 326.666 s
+//! and 629.012 s and `FFA_BallLightningDeath` 108.698 s): a spawn group of the card of asset
+//! [`CURSED_DROP_ASSET`] (its `GdeRef` the bag id), the position, the dead player's ownership
+//! (its character, company and faction), a loot glow, two delayed events (its life, 180 s, and
+//! its fade) and its own container of the dropped stacks (sync reason [`SYNC_FFA_DROPPED`], flags
+//! 1, container slot and counter its index, list version 4). No loot tracker lists it (the
+//! killer's tracker named only its own roll's bag, 183.940 s) and no 3743 answers the client's
+//! interaction of kind 28 with it (189.655 s); the killer took it 5.7 s after the kill with
+//! 2939 naming the bag (189.66 s): the items went into its bag (sync reason 6), and in the next
+//! bundle (189.739 s) the container was emptied (an empty record of sync reason 6 per stack,
+//! version 5, `was_emptied`), the interact went off, the glow went off and the fade ran its
+//! 1.25 s (completed 190.990 s); the bag went 20 ms later. Inferred: any player may take it (the
+//! ownership's permission rule is 1 as on 4 of 4 drops, no tracker entry gives a looter rights,
+//! and the killer that took it is not the owner). Unknown: the end of a bag nobody takes (no
+//! retail drop was seen to its end: each left the view when its viewer respawned); it lies as
+//! long as a loot bag with an owner ([`LOOT_RIGHTS_MS`]) and fades as one.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -24,8 +43,10 @@ use nw_content::loot_limits::{LimitCount, LootLimitCounts, LootLimitRules};
 use nw_content::perks::{chance_hit, rarity};
 use nw_content::resets::{ResetClock, ResetCycle};
 use nw_content::starter::KitItem;
-use nw_messages::gde::LOOT_BAG_ASSET;
-use nw_messages::items::{ITEM_BOUND, SYNC_MOVED, SYNC_OWNED};
+use nw_content::starter::StarterKits;
+use nw_messages::buildables::GuildCrest;
+use nw_messages::gde::{AssetId, CURSED_DROP_ASSET, LOOT_BAG_ASSET};
+use nw_messages::items::{ITEM_BOUND, SYNC_FFA_DROPPED, SYNC_MOVED, SYNC_OWNED};
 use nw_messages::loot::{
     GLOBAL_STORAGE_COMPONENT, GlobalStorageState, LOOT_CREATURE, LOOT_DROPPED, LOOT_POI,
     LOOT_ROLLED, LOOT_TAKEN, LOOT_TRACKER_COMPONENT, LootLimitEntry, LootTrackerState, StoredItems,
@@ -35,15 +56,17 @@ use nw_messages::position::{PositionInTheWorldReplicatedState, WorldPosition};
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
     BundleGroup, BundleMember, DelayedEventState, FullList, GdeMetadataReplicatedState,
-    InteractState, InteractionRequest, ItemRecord, MemberState,
+    InteractState, InteractionRequest, ItemRecord, MemberState, OwnershipState,
 };
 use nw_sim_core::Position;
 use uuid::Uuid;
 
+use super::crafting::{NO_GUILD_ID, NO_PERMISSION_OPTIONS, NO_RAID};
 use super::gathering::{GATHER_ACCEPTED, GATHER_BUSY};
-use super::gear::{BagEntry, ItemReason, unix_ns};
+use super::gear::{BagEntry, ItemReason, MovedStack, unix_ns};
+use super::item_calls::moved_stacks;
 use super::slots::Slot;
-use super::statics::interactor_target;
+use super::statics::{bag_glow, bag_taken, filled_bag, interactor_target};
 use super::{Body, Player, SimWorld, gather_answer, send_now};
 use crate::objectives::ObjectiveRun;
 
@@ -115,6 +138,30 @@ const TUTORIAL_CHEST_RANGE: EntryRange = EntryRange {
     daily_reset: false,
 };
 
+/// The components of a free-for-all drop's group that a loot bag's do not name (Observed, see the
+/// module doc; retail spawn order c6, c8, c0, c1, c5, c2, c7): its ownership, and its delayed
+/// events of life (180 s) and fade. Its container (c2), interact (c3) and loot glow (c6) are the
+/// beach bag's ([`super::statics::filled_bag`]).
+const CURSED_OWNERSHIP_COMPONENT: u64 = 5;
+const CURSED_LIFE_EVENT_COMPONENT: u64 = 7;
+const CURSED_FADE_EVENT_COMPONENT: u64 = 8;
+/// The loot glow of a free-for-all drop: `m_rarityLevel` 4 (Observed on 4 of 4 drops, of cursed
+/// doubloons alone or with cursed resources; why 4 is Unknown).
+const CURSED_GLOW: &[u8] = &[0x01, 0x01, 0x00, 0x00, 0x00, 0x04];
+/// The list versions of a free-for-all drop's container as it lies (Observed on 4 of 4 drops)
+/// and after its take (Observed: `FFA_KillPlayerAndLoot` 189.739 s).
+const CURSED_FILLED_VERSION: u64 = 4;
+const CURSED_EMPTIED_VERSION: u64 = 5;
+/// The flags of each stack of a free-for-all drop (Observed: 1 on 5 of 5 stacks of 4 drops).
+const CURSED_ITEM_FLAGS: u8 = ITEM_BOUND;
+/// The ownership values of a free-for-all drop that do not name its owner (Observed on 4 of 4
+/// drops): permission rule 1, no structure name and raid, the owner's PvP flag on and its
+/// free-for-all flag off (also where the death had taken the dead player's PvP flag off,
+/// `FFA_KillNamedThenDie`).
+const CURSED_PERMISSION_RULE: u8 = 1;
+const CURSED_OWNER_PVP: bool = true;
+const CURSED_OWNER_FFA: bool = false;
+
 /// Where a bag is in its life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -135,8 +182,10 @@ enum Stage {
 struct LootBag {
     id: [u8; RAW_ID_LEN],
     position: Position,
-    /// The player whose loot it holds; `None` when nobody may loot it.
+    /// The player whose loot it holds; `None` when nobody may loot it, and for a free-for-all
+    /// drop, which any player may take.
     owner: Option<u64>,
+    form: BagForm,
     items: Vec<(String, u32)>,
     /// The own values of each entry of `items` (one item each: its rolls, or a dropped stack's
     /// values); `None`: an item of its data values.
@@ -151,33 +200,83 @@ struct LootBag {
     version: u32,
 }
 
+/// What a bag shows and who takes it.
+#[derive(Debug, Clone, PartialEq)]
+enum BagForm {
+    /// A kill's loot or a player's dropped items: its owner's loot tracker lists it and its items
+    /// show in the owner's global storage.
+    Loot,
+    /// The cursed items a free-for-all death dropped (module doc).
+    Cursed(Box<CursedDrop>),
+}
+
+/// What a free-for-all drop shows beyond a loot bag.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct CursedDrop {
+    /// The dead player's ownership.
+    pub(super) ownership: OwnershipState,
+    /// The records of its container as it lies.
+    pub(super) records: Vec<ItemRecord>,
+}
+
+/// Who asks to take a bag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TakeBy {
+    /// Its owner, by its loot tracker: a loot bag.
+    Owner(u64),
+    /// Any player: a free-for-all drop.
+    AnyPlayer,
+}
+
+/// The delayed event member of `component` with `total_delay` s, completed as `completed` says.
+const fn event_member(component: u64, total_delay: f32, completed: Option<bool>) -> BundleMember {
+    BundleMember {
+        component,
+        state: MemberState::DelayedEvent(DelayedEventState {
+            total_delay_s: Some(total_delay),
+            completed,
+        }),
+    }
+}
+
 impl LootBag {
-    fn enter(&mut self, stage: Stage, now_ms: u64) {
-        self.stage = stage;
-        self.stage_ms = now_ms;
-        self.version += 1;
-        if matches!(stage, Stage::Taken | Stage::Fading) {
-            self.faded_at_ms = Some(now_ms.saturating_add(FADE_MS));
+    /// Whether `by` may take bag `id` now: it lies, and it is the owner's loot bag or a
+    /// free-for-all drop that any player takes.
+    fn open_to(&self, id: &[u8; RAW_ID_LEN], by: TakeBy) -> bool {
+        self.id == *id
+            && self.stage == Stage::Lying
+            && match (&self.form, by) {
+                (BagForm::Loot, TakeBy::Owner(player)) => self.owner == Some(player),
+                (BagForm::Cursed(_), TakeBy::AnyPlayer) => true,
+                (BagForm::Loot, TakeBy::AnyPlayer) | (BagForm::Cursed(_), TakeBy::Owner(_)) => {
+                    false
+                }
+            }
+    }
+
+    /// How long it lies untaken before it fades.
+    const fn lies_ms(&self) -> u64 {
+        match (&self.form, self.owner) {
+            (BagForm::Loot, None) => UNCLAIMED_FADE_AFTER_MS,
+            (BagForm::Loot, Some(_)) | (BagForm::Cursed(_), _) => LOOT_RIGHTS_MS,
         }
     }
 
-    /// Its spawn members (retail order).
-    fn spawn_members(&self) -> Vec<BundleMember> {
-        let event = |component, total_delay| BundleMember {
-            component,
-            state: MemberState::DelayedEvent(DelayedEventState {
-                total_delay_s: Some(total_delay),
-                completed: Some(false),
-            }),
-        };
-        vec![
-            event(LIFE_EVENT_COMPONENT, LIFE_DELAY),
-            event(FADE_EVENT_COMPONENT, NO_DELAY),
-            event(SPARE_EVENT_COMPONENT, NO_DELAY),
+    /// The component of its fade event.
+    const fn fade_component(&self) -> u64 {
+        match self.form {
+            BagForm::Loot => FADE_EVENT_COMPONENT,
+            BagForm::Cursed(_) => CURSED_FADE_EVENT_COMPONENT,
+        }
+    }
+
+    /// Its card (of asset `asset`) and position members.
+    fn place_members(&self, asset: AssetId) -> [BundleMember; 2] {
+        [
             BundleMember {
                 component: CARD_COMPONENT,
                 state: MemberState::GdeMetadata(GdeMetadataReplicatedState {
-                    asset: Some(LOOT_BAG_ASSET),
+                    asset: Some(asset),
                     gde_ref: Some(self.id),
                 }),
             },
@@ -195,15 +294,48 @@ impl LootBag {
         ]
     }
 
+    fn enter(&mut self, stage: Stage, now_ms: u64) {
+        self.stage = stage;
+        self.stage_ms = now_ms;
+        self.version += 1;
+        if matches!(stage, Stage::Taken | Stage::Fading) {
+            self.faded_at_ms = Some(now_ms.saturating_add(FADE_MS));
+        }
+    }
+
+    /// Its spawn members (retail order).
+    fn spawn_members(&self) -> Vec<BundleMember> {
+        match &self.form {
+            BagForm::Loot => {
+                let [card, position] = self.place_members(LOOT_BAG_ASSET);
+                vec![
+                    event_member(LIFE_EVENT_COMPONENT, LIFE_DELAY, Some(false)),
+                    event_member(FADE_EVENT_COMPONENT, NO_DELAY, Some(false)),
+                    event_member(SPARE_EVENT_COMPONENT, NO_DELAY, Some(false)),
+                    card,
+                    position,
+                ]
+            }
+            BagForm::Cursed(drop) => {
+                let [card, position] = self.place_members(CURSED_DROP_ASSET);
+                vec![
+                    bag_glow(CURSED_GLOW),
+                    event_member(CURSED_FADE_EVENT_COMPONENT, NO_DELAY, Some(false)),
+                    card,
+                    position,
+                    BundleMember {
+                        component: CURSED_OWNERSHIP_COMPONENT,
+                        state: MemberState::Ownership(drop.ownership.clone()),
+                    },
+                    filled_bag(drop.records.clone(), CURSED_FILLED_VERSION),
+                    event_member(CURSED_LIFE_EVENT_COMPONENT, LIFE_DELAY, Some(false)),
+                ]
+            }
+        }
+    }
+
     /// The members of its current stage (retail bodies of the take and of the fades).
     fn stage_members(&self) -> Vec<BundleMember> {
-        let event = |component, total_delay, completed| BundleMember {
-            component,
-            state: MemberState::DelayedEvent(DelayedEventState {
-                total_delay_s: Some(total_delay),
-                completed,
-            }),
-        };
         let interactors = |count| BundleMember {
             component: INTERACT_COMPONENT,
             state: MemberState::Interact(InteractState {
@@ -211,19 +343,26 @@ impl LootBag {
                 has_interactors: Some(count),
             }),
         };
-        match self.stage {
-            Stage::Lying => Vec::new(),
-            Stage::Taken => vec![
-                event(LIFE_EVENT_COMPONENT, NO_DELAY, None),
-                event(FADE_EVENT_COMPONENT, FADE_DELAY, None),
+        let fade = self.fade_component();
+        match (self.stage, &self.form) {
+            (Stage::Lying, _) | (Stage::Settled, BagForm::Cursed(_)) => Vec::new(),
+            (Stage::Taken, BagForm::Loot) => vec![
+                event_member(LIFE_EVENT_COMPONENT, NO_DELAY, None),
+                event_member(fade, FADE_DELAY, None),
                 interactors(ONE_INTERACTOR),
             ],
-            Stage::Settled => vec![
-                event(LIFE_EVENT_COMPONENT, LIFE_DELAY, None),
+            (Stage::Taken, BagForm::Cursed(drop)) => {
+                bag_taken(drop.records.len(), CURSED_EMPTIED_VERSION)
+                    .into_iter()
+                    .chain([event_member(fade, FADE_DELAY, None)])
+                    .collect()
+            }
+            (Stage::Settled, BagForm::Loot) => vec![
+                event_member(LIFE_EVENT_COMPONENT, LIFE_DELAY, None),
                 interactors(NO_INTERACTOR),
             ],
-            Stage::Fading => vec![event(FADE_EVENT_COMPONENT, FADE_DELAY, None)],
-            Stage::Faded => vec![event(FADE_EVENT_COMPONENT, NO_DELAY, Some(true))],
+            (Stage::Fading, _) => vec![event_member(fade, FADE_DELAY, None)],
+            (Stage::Faded, _) => vec![event_member(fade, NO_DELAY, Some(true))],
         }
     }
 }
@@ -258,21 +397,56 @@ impl LootBags {
         position: Position,
         owner: u64,
         items: Vec<(String, u32)>,
-        mut values: Vec<Option<ItemState>>,
+        values: Vec<Option<ItemState>>,
+        now_ms: u64,
+    ) -> [u8; RAW_ID_LEN] {
+        let owner = (!items.is_empty()).then_some(owner);
+        self.insert(sim, position, owner, (items, values), BagForm::Loot, now_ms)
+    }
+
+    /// Drops the free-for-all drop `drop` of `items` with their own `values` (as
+    /// [`Self::drop_bag`]) at `position` at `now_ms`, for any player to take; its id is
+    /// [`Self::next_id`] of `sim`.
+    pub(super) fn drop_cursed(
+        &mut self,
+        sim: Uuid,
+        position: Position,
+        (items, values): (Vec<(String, u32)>, Vec<Option<ItemState>>),
+        drop: CursedDrop,
+        now_ms: u64,
+    ) -> [u8; RAW_ID_LEN] {
+        let form = BagForm::Cursed(Box::new(drop));
+        self.insert(sim, position, None, (items, values), form, now_ms)
+    }
+
+    /// The id that the next bag dropped on sim `sim` gets.
+    pub(super) fn next_id(&self, sim: Uuid) -> [u8; RAW_ID_LEN] {
+        // A dynamic spawn: retail gives dynamic entities an even first id byte (GDE id note).
+        nw_messages::as_dynamic_raw_id(*Uuid::new_v5(&sim, &self.next.to_be_bytes()).as_bytes())
+    }
+
+    /// Drops a bag of form `form` with `items` and their own `values` for `owner` at
+    /// `position` at `now_ms` ([`Self::drop_bag`]); its id.
+    fn insert(
+        &mut self,
+        sim: Uuid,
+        position: Position,
+        owner: Option<u64>,
+        (items, mut values): (Vec<(String, u32)>, Vec<Option<ItemState>>),
+        form: BagForm,
         now_ms: u64,
     ) -> [u8; RAW_ID_LEN] {
         values.resize(items.len(), None);
+        let id = self.next_id(sim);
         let serial = self.next;
         self.next += 1;
-        // A dynamic spawn: retail gives dynamic entities an even first id byte (GDE id note).
-        let id =
-            nw_messages::as_dynamic_raw_id(*Uuid::new_v5(&sim, &serial.to_be_bytes()).as_bytes());
         self.bags.insert(
             BAG_ENTITY_BASE + serial,
             LootBag {
                 id,
                 position,
-                owner: (!items.is_empty()).then_some(owner),
+                owner,
+                form,
                 items,
                 values,
                 spawned_ms: now_ms,
@@ -297,9 +471,26 @@ impl LootBags {
 
     /// The bag `id` that `player` may take now; `None` for another bag.
     pub(super) fn takeable(&self, id: &[u8; RAW_ID_LEN], player: u64) -> Option<Takeable> {
+        self.takeable_by(id, TakeBy::Owner(player))
+    }
+
+    /// The free-for-all drop `id` while any player may take it; `None` for another bag.
+    pub(super) fn cursed_takeable(&self, id: &[u8; RAW_ID_LEN]) -> Option<Takeable> {
+        self.takeable_by(id, TakeBy::AnyPlayer)
+    }
+
+    /// Whether bag `id` is a free-for-all drop.
+    pub(super) fn is_cursed(&self, id: &[u8; RAW_ID_LEN]) -> bool {
         self.bags
             .values()
-            .find(|bag| bag.id == *id && bag.owner == Some(player) && bag.stage == Stage::Lying)
+            .any(|bag| bag.id == *id && matches!(bag.form, BagForm::Cursed(_)))
+    }
+
+    /// The bag `id` that `by` may take now.
+    fn takeable_by(&self, id: &[u8; RAW_ID_LEN], by: TakeBy) -> Option<Takeable> {
+        self.bags
+            .values()
+            .find(|bag| bag.open_to(id, by))
             .map(|bag| Takeable {
                 id: bag.id,
                 items: bag.items.clone(),
@@ -315,10 +506,27 @@ impl LootBags {
         player: u64,
         now_ms: u64,
     ) -> Option<Vec<TakenItem>> {
-        let bag = self
-            .bags
-            .values_mut()
-            .find(|bag| bag.id == *id && bag.owner == Some(player) && bag.stage == Stage::Lying)?;
+        self.take_by(id, TakeBy::Owner(player), now_ms)
+    }
+
+    /// A player takes the free-for-all drop `id` at `now_ms`: it starts to fade. Returns its
+    /// items with their own values, or `None` when it is no such drop or no longer lies.
+    pub(super) fn take_cursed(
+        &mut self,
+        id: &[u8; RAW_ID_LEN],
+        now_ms: u64,
+    ) -> Option<Vec<TakenItem>> {
+        self.take_by(id, TakeBy::AnyPlayer, now_ms)
+    }
+
+    /// `by` takes bag `id` at `now_ms` ([`Self::take`]).
+    fn take_by(
+        &mut self,
+        id: &[u8; RAW_ID_LEN],
+        by: TakeBy,
+        now_ms: u64,
+    ) -> Option<Vec<TakenItem>> {
+        let bag = self.bags.values_mut().find(|bag| bag.open_to(id, by))?;
         bag.enter(Stage::Taken, now_ms);
         let values = std::mem::take(&mut bag.values)
             .into_iter()
@@ -357,7 +565,7 @@ impl LootBags {
         let bag = self
             .bags
             .values_mut()
-            .find(|bag| bag.id == *id && bag.owner == Some(player) && bag.stage == Stage::Lying)?;
+            .find(|bag| bag.open_to(id, TakeBy::Owner(player)))?;
         let values = bag.values.get(index).cloned().flatten();
         let (item_id, held) = bag.items.get_mut(index)?;
         let taken = if quantity == 0 || quantity >= *held {
@@ -385,19 +593,22 @@ impl LootBags {
             let faded = bag.faded_at_ms.is_some_and(|at| now_ms >= at);
             match bag.stage {
                 Stage::Lying => {
-                    let fade_after = if bag.owner.is_some() {
-                        LOOT_RIGHTS_MS
-                    } else {
-                        UNCLAIMED_FADE_AFTER_MS
-                    };
-                    if now_ms.saturating_sub(bag.spawned_ms) >= fade_after {
+                    if now_ms.saturating_sub(bag.spawned_ms) >= bag.lies_ms() {
                         bag.enter(Stage::Fading, now_ms);
                     }
                 }
-                Stage::Taken if now_ms.saturating_sub(bag.stage_ms) >= TAKE_SETTLE_MS => {
+                // A free-for-all drop's take sends no second group (Observed: retail
+                // `FFA_KillPlayerAndLoot` sent nothing new between the take at 189.739 s and
+                // the fade's end at 190.990 s).
+                Stage::Taken
+                    if matches!(bag.form, BagForm::Loot)
+                        && now_ms.saturating_sub(bag.stage_ms) >= TAKE_SETTLE_MS =>
+                {
                     bag.enter(Stage::Settled, now_ms);
                 }
-                Stage::Settled | Stage::Fading if faded => bag.enter(Stage::Faded, now_ms),
+                Stage::Taken | Stage::Settled | Stage::Fading if faded => {
+                    bag.enter(Stage::Faded, now_ms);
+                }
                 Stage::Faded => return now_ms <= bag.stage_ms,
                 Stage::Taken | Stage::Settled | Stage::Fading => {}
             }
@@ -894,27 +1105,9 @@ pub(super) fn storage_of(
     items: &[(&KitItem, u32, Option<RolledRecord>)],
     version: u64,
 ) -> BundleMember {
-    let namespace = Uuid::from_bytes(bag);
     let records = (0_u64..)
         .zip(items)
-        .map(|(index, (item, quantity, rolled))| ItemRecord {
-            quantity: *quantity,
-            sync_reason: SYNC_OWNED,
-            container_slot: None,
-            item_index: item.item_index,
-            durability: rolled
-                .and_then(|rolled| rolled.durability)
-                .map_or(item.durability, |durability| {
-                    durability.min(item.durability)
-                }),
-            max_durability: item.durability,
-            counter: STORED_COUNTER,
-            gear_score: rolled.map_or(item.gear_score, |rolled| rolled.gear_score),
-            perks: rolled.map_or(item.perks, |rolled| rolled.perks),
-            instance: *Uuid::new_v5(&namespace, &index.to_be_bytes()).as_bytes(),
-            flags: if item.bound { ITEM_BOUND } else { 0 },
-            ..ItemRecord::EMPTY_SLOT
-        })
+        .map(|(index, listed)| stored_record(bag, index, listed))
         .collect();
     storage_member(
         vec![StoredItems {
@@ -923,6 +1116,88 @@ pub(super) fn storage_of(
         }],
         version,
     )
+}
+
+/// The stored record of entry `index` of bag `bag`: its master row, quantity and own values
+/// (retail: sync reason 17, in no container, counter 0, a new instance id).
+fn stored_record(
+    bag: [u8; RAW_ID_LEN],
+    index: u64,
+    (item, quantity, rolled): &(&KitItem, u32, Option<RolledRecord>),
+) -> ItemRecord {
+    ItemRecord {
+        quantity: *quantity,
+        sync_reason: SYNC_OWNED,
+        container_slot: None,
+        item_index: item.item_index,
+        durability: rolled
+            .and_then(|rolled| rolled.durability)
+            .map_or(item.durability, |durability| {
+                durability.min(item.durability)
+            }),
+        max_durability: item.durability,
+        counter: STORED_COUNTER,
+        gear_score: rolled.map_or(item.gear_score, |rolled| rolled.gear_score),
+        perks: rolled.map_or(item.perks, |rolled| rolled.perks),
+        instance: *Uuid::new_v5(&Uuid::from_bytes(bag), &index.to_be_bytes()).as_bytes(),
+        flags: if item.bound { ITEM_BOUND } else { 0 },
+        ..ItemRecord::EMPTY_SLOT
+    }
+}
+
+/// The container records of the free-for-all drop `bag` that holds `items` (their master rows,
+/// quantities and own values): each a stored record ([`stored_record`]) with sync reason
+/// [`SYNC_FFA_DROPPED`], its index as container slot and counter, and flags
+/// [`CURSED_ITEM_FLAGS`] (Observed, module doc).
+pub(super) fn cursed_records(
+    bag: [u8; RAW_ID_LEN],
+    items: &[(&KitItem, u32, Option<RolledRecord>)],
+) -> Vec<ItemRecord> {
+    (0_u16..)
+        .zip(items)
+        .map(|(slot, listed)| ItemRecord {
+            sync_reason: SYNC_FFA_DROPPED,
+            container_slot: Some(slot),
+            counter: u32::from(slot),
+            flags: CURSED_ITEM_FLAGS,
+            ..stored_record(bag, u64::from(slot), listed)
+        })
+        .collect()
+}
+
+/// The master rows of `items` with their quantities and the record values of the own `values`
+/// of each (an item `kits` does not know is left out; a missing entry is `None`).
+fn rolled_items<'a>(
+    kits: &'a StarterKits,
+    items: &[(String, u32)],
+    values: &[Option<ItemState>],
+) -> Vec<(&'a KitItem, u32, Option<RolledRecord>)> {
+    items
+        .iter()
+        .zip(values.iter().chain(std::iter::repeat(&None)))
+        .filter_map(|((item, quantity), values)| {
+            let kit = kits.item(item)?;
+            let rolled = values.as_ref().map(|values| RolledRecord {
+                gear_score: values.gear_score.unwrap_or(kit.gear_score),
+                perks: values
+                    .perks
+                    .as_ref()
+                    .map_or(kit.perks, |perks| kits.perk_slots(perks)),
+                durability: values.durability,
+            });
+            Some((kit, *quantity, rolled))
+        })
+        .collect()
+}
+
+/// The items and the own values of each of `stacks`, as a bag keeps them.
+pub(super) fn bag_contents(
+    stacks: Vec<MovedStack>,
+) -> (Vec<(String, u32)>, Vec<Option<ItemState>>) {
+    stacks
+        .into_iter()
+        .map(|stack| ((stack.item_id, stack.quantity), stack.values))
+        .unzip()
 }
 
 /// The global storage member with version `version` that lists nothing (retail at the take).
@@ -1175,24 +1450,7 @@ impl SimWorld {
             return;
         };
         let content = Arc::clone(&self.content);
-        let values = bag.values.iter().chain(std::iter::repeat(&None));
-        let items: Vec<(&KitItem, u32, Option<RolledRecord>)> = bag
-            .items
-            .iter()
-            .zip(values)
-            .filter_map(|((item, quantity), values)| {
-                let kit = content.kits.item(item)?;
-                let rolled = values.as_ref().map(|values| RolledRecord {
-                    gear_score: values.gear_score.unwrap_or(kit.gear_score),
-                    perks: values
-                        .perks
-                        .as_ref()
-                        .map_or(kit.perks, |perks| content.kits.perk_slots(perks)),
-                    durability: values.durability,
-                });
-                Some((kit, *quantity, rolled))
-            })
-            .collect();
+        let items = rolled_items(&content.kits, &bag.items, &bag.values);
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             player.list_version += 1;
             let version = player.list_version;
@@ -1215,6 +1473,12 @@ impl SimWorld {
         request: InteractionRequest,
         now_ms: u64,
     ) {
+        // A free-for-all drop opens in the client and is taken with 2939
+        // ([`SimWorld::take_cursed_drop`]): retail answered no interaction of kind 28 with one
+        // (`FFA_KillPlayerAndLoot` 189.655 s to 189.859 s, module doc).
+        if self.bags.is_cursed(&request.target) {
+            return;
+        }
         let fits = self
             .bags
             .takeable(&request.target, number)
@@ -1257,6 +1521,96 @@ impl SimWorld {
             storage_emptied(version),
         ]);
         self.give_drops(number, items, (SYNC_MOVED, ItemReason::Loot), now_ms);
+    }
+
+    /// Player `entity` died with the free-for-all flag on at `now_ms` and gave up `dropped`, its
+    /// share of its cursed stacks ([`SimWorld::ffa_died`]): a free-for-all drop of them lies at
+    /// its body for any player to take, with its ownership ([`SimWorld::cursed_ownership`]) and
+    /// its container's records ([`cursed_records`]; module doc). Nothing dropped drops no bag.
+    pub(super) fn drop_cursed_bag(
+        &mut self,
+        entity: Entity,
+        dropped: Vec<MovedStack>,
+        now_ms: u64,
+    ) {
+        if dropped.is_empty() {
+            return;
+        }
+        let Some(at) = self
+            .world
+            .get::<Body>(entity)
+            .map(|body| body.motion.position())
+        else {
+            return;
+        };
+        let Some(ownership) = self.cursed_ownership(entity) else {
+            return;
+        };
+        let content = Arc::clone(&self.content);
+        let namespace = bag_namespace(self.me.generation);
+        let (items, values) = bag_contents(dropped);
+        let records = cursed_records(
+            self.bags.next_id(namespace),
+            &rolled_items(&content.kits, &items, &values),
+        );
+        self.bags.drop_cursed(
+            namespace,
+            at,
+            (items, values),
+            CursedDrop { ownership, records },
+            now_ms,
+        );
+    }
+
+    /// The ownership of a free-for-all drop of player `entity`: its character and name (as
+    /// [`SimWorld::owner_of`]), its company's id, name and crest (none without a company or a
+    /// known look) and its faction, with the values every drop shows (module doc). Observed:
+    /// the faction was the dead player's in `FFA_KillNamedThenDie` and `FFA_BallLightningDeath`
+    /// (3, its own faction state); the company is Inferred to be the dead player's as well.
+    fn cursed_ownership(&self, entity: Entity) -> Option<OwnershipState> {
+        let faction = self.world.get::<Player>(entity)?.faction.faction;
+        let (guild_id, guild_owner, guild_crest) = self
+            .company_look_of(entity)
+            .map_or((NO_GUILD_ID, Vec::new(), GuildCrest::NONE), |(id, look)| {
+                (id, look.name, look.crest)
+            });
+        Some(OwnershipState {
+            guild_id: Some(guild_id),
+            guild_owner: Some(guild_owner),
+            guild_crest: Some(guild_crest),
+            owner: self.owner_of(entity),
+            permission_rule: Some(CURSED_PERMISSION_RULE),
+            structure_name: Some(Vec::new()),
+            raid_id: Some(NO_RAID),
+            faction_type: Some(faction),
+            owner_pvp: Some(CURSED_OWNER_PVP),
+            owner_ffa: Some(CURSED_OWNER_FFA),
+            permission_options: Some(NO_PERMISSION_OPTIONS),
+        })
+    }
+
+    /// Player `number` (`entity`) takes every item of the free-for-all drop `bag` (2939 naming
+    /// it) at `now_ms`: the items go into its bag (sync reason 6, Observed: the killer's bag at
+    /// `FFA_KillPlayerAndLoot` 189.739 s) and the drop's take shows to all who see it (module
+    /// doc). A bag with no room for them all takes nothing (as a loot bag's take,
+    /// [`SimWorld::take_all_open`]). Whether `bag` is a free-for-all drop that still lies.
+    pub(super) fn take_cursed_drop(
+        &mut self,
+        entity: Entity,
+        number: u64,
+        bag: &[u8; RAW_ID_LEN],
+        now_ms: u64,
+    ) -> bool {
+        let Some(left) = self.bags.cursed_takeable(bag) else {
+            return false;
+        };
+        if !self.has_room(entity, &moved_stacks(&left.items, &left.values)) {
+            tracing::info!(player = number, "a full bag: the cursed items stay");
+            return true;
+        }
+        let taken = self.bags.take_cursed(bag, now_ms).unwrap_or_default();
+        self.give_drops(number, taken, (SYNC_MOVED, ItemReason::Loot), now_ms);
+        true
     }
 
     /// The loot tracker entries whose reset time came at server time `server_ms` leave their
@@ -1488,6 +1842,139 @@ mod tests {
         assert!(bags.takeable(&id, KILLER).is_some());
         bags.tick(NOW + LOOT_RIGHTS_MS);
         assert_eq!(bags.takeable(&id, KILLER), None);
+    }
+
+    /// A free-for-all drop of three cursed stacks (the retail drop of `FFA_KillPlayerAndLoot`
+    /// 183.924 s held 120, 1 and 39), with the owner `KILLER` named in its ownership.
+    fn cursed_bags() -> (LootBags, [u8; RAW_ID_LEN]) {
+        const STACKS: [(&str, u32); 3] = [
+            ("Cursed10ws_RawhideT52", 120),
+            ("CK_PVPResource_DoubloonToken", 1),
+            ("Cursed10ws_WoodT52", 39),
+        ];
+        let kits =
+            crate::world::gear::tests::kits_with_resources(&STACKS.map(|(id, _)| (id, "Resource")));
+        let items: Vec<(String, u32)> = STACKS
+            .iter()
+            .map(|(id, quantity)| ((*id).to_owned(), *quantity))
+            .collect();
+        let values = vec![None; items.len()];
+        let mut bags = LootBags::default();
+        let namespace = bag_namespace(1);
+        let records = cursed_records(
+            bags.next_id(namespace),
+            &rolled_items(&kits, &items, &values),
+        );
+        let ownership = OwnershipState {
+            permission_rule: Some(CURSED_PERMISSION_RULE),
+            ..OwnershipState::default()
+        };
+        let id = bags.drop_cursed(
+            namespace,
+            AT,
+            (items, values),
+            CursedDrop { ownership, records },
+            NOW,
+        );
+        (bags, id)
+    }
+
+    /// Retail `FFA_KillPlayerAndLoot`: the drop spawns with its glow (rarity 4), its fade event,
+    /// its card of asset `23124d17...`, and its life event of 180 s last; its container lists
+    /// each stack with sync reason 41, its index as slot and counter, and flags 1.
+    #[test]
+    fn a_cursed_drop_spawns_with_the_retail_members() {
+        let (bags, id) = cursed_bags();
+        let number = bags.numbers_near(AT, RADIUS_M).next().expect("shown");
+        let group = bags.group(number, NEW, &mut HashMap::new()).expect("spawn");
+        let container = group.members.iter().find_map(|member| match &member.state {
+            MemberState::Container(state) => state.items.as_ref()?.full().cloned(),
+            _ => None,
+        });
+        let records = container.expect("a container").elements;
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| (
+                    record.quantity,
+                    record.sync_reason,
+                    record.container_slot,
+                    record.counter,
+                    record.flags
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (120, SYNC_FFA_DROPPED, Some(0), 0, ITEM_BOUND),
+                (1, SYNC_FFA_DROPPED, Some(1), 1, ITEM_BOUND),
+                (39, SYNC_FFA_DROPPED, Some(2), 2, ITEM_BOUND),
+            ]
+        );
+        assert!(
+            group
+                .members
+                .iter()
+                .any(|member| member.component == CURSED_OWNERSHIP_COMPONENT
+                    && matches!(&member.state, MemberState::Ownership(state)
+                    if state.permission_rule == Some(CURSED_PERMISSION_RULE))),
+            "the dead player's ownership"
+        );
+        let bytes = hex(&encoded(group));
+        let retail_start = format!(
+            "340706ab1f0101000000040883310103000000000a010323124d17957755898878d71ca5a5cf5d\
+             00000002{}010d01",
+            hex(&id)
+        );
+        assert!(bytes.starts_with(&retail_start), "{bytes}");
+        assert!(bytes.ends_with("078331010359a000"), "{bytes}");
+    }
+
+    /// Retail `FFA_KillPlayerAndLoot` 189.739 s: any player takes the drop, not as a loot bag's
+    /// owner; its take group empties the container (version 5), turns the interact and the glow
+    /// off and runs the fade, with no second group; the fade completes 1.25 s later and the bag
+    /// goes.
+    #[test]
+    fn a_cursed_drop_is_taken_by_any_player_and_sends_the_retail_take_group() {
+        let (mut bags, id) = cursed_bags();
+        let number = BAG_ENTITY_BASE;
+        let mut sent = HashMap::new();
+        bags.group(number, NEW, &mut sent);
+        assert_eq!(bags.takeable(&id, KILLER), None, "no owner's loot bag");
+        assert_eq!(bags.take(&id, KILLER, NOW), None, "no owner's loot bag");
+        assert!(bags.is_cursed(&id));
+        let left = bags.cursed_takeable(&id).expect("lies");
+        assert_eq!(left.items.len(), 3);
+        let taken = bags.take_cursed(&id, NOW).expect("taken");
+        assert_eq!(taken.len(), 3);
+        assert_eq!(bags.take_cursed(&id, NOW), None, "taken once");
+        let group = bags.group(number, KEPT, &mut sent).expect("take");
+        // Retail slot 44 at 189.739 s: c2, c3, c6, c8.
+        let retail_container = "029b1b01110001050300001ace2f9000000000000000000000000000000000000000000000000000\
+            000000000000000000000000000000001ace2f900000000000000000000000000000000000000000\
+            0000000000000000000000000000000000000000001ace2f90000000000000000000000000000000\
+            00000000000000000000000000000000000000000000000001";
+        assert_eq!(
+            hex(&encoded(group)),
+            format!("3404{retail_container}03b22d01010006ab1f01010000000008833101013d00")
+        );
+        bags.tick(NOW + TAKE_SETTLE_MS);
+        assert_eq!(bags.group(number, KEPT, &mut sent), None, "no settle group");
+        bags.tick(NOW + FADE_MS);
+        let faded = bags.group(number, KEPT, &mut sent).expect("faded");
+        // Retail 190.990 s: c8 completed.
+        assert_eq!(hex(&encoded(faded)), "34010883310103000001");
+        bags.tick(NOW + FADE_MS + 1);
+        assert_eq!(bags.numbers_near(AT, RADIUS_M).count(), 0);
+    }
+
+    /// No retail drop was seen to its end: an untaken drop lies as long as a loot bag with an
+    /// owner and then fades.
+    #[test]
+    fn an_untaken_cursed_drop_fades_when_a_loot_bags_rights_would_end() {
+        let (mut bags, id) = cursed_bags();
+        bags.tick(NOW + LOOT_RIGHTS_MS - 1);
+        assert!(bags.cursed_takeable(&id).is_some());
+        bags.tick(NOW + LOOT_RIGHTS_MS);
+        assert_eq!(bags.cursed_takeable(&id), None);
     }
 
     #[test]

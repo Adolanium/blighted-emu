@@ -76,6 +76,17 @@ pub const LOOT_BAG_ASSET: AssetId = AssetId {
     sub_id: 2,
 };
 
+/// The slice asset of the bag of cursed items a free-for-all death drops at the body, whose
+/// `GdeRef` is the bag id (Observed: retail `FFA_KillPlayerAndLoot` 183.924 s,
+/// `FFA_KillNamedThenDie` 326.666 s and 629.012 s, `FFA_BallLightningDeath` 108.698 s).
+pub const CURSED_DROP_ASSET: AssetId = AssetId {
+    id: [
+        0x23, 0x12, 0x4d, 0x17, 0x95, 0x77, 0x55, 0x89, 0x88, 0x78, 0xd7, 0x1c, 0xa5, 0xa5, 0xcf,
+        0x5d,
+    ],
+    sub_id: 2,
+};
+
 /// The spawn card of an entity.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GdeMetadataReplicatedState {
