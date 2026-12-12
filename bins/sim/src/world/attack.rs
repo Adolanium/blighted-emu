@@ -4323,16 +4323,17 @@ impl SimWorld {
         touched
             .into_iter()
             .map(|(target, key, damage_id)| {
-                // The first hit of an attack key's attack keeps the attack interval; an
-                // ability's hit passed the ability engine's tests when its action started.
-                let paced = swing.hits.is_empty() && swing.kind.is_some();
+                // A swing keeps no attack interval: the script runner started its attack at
+                // the time the lists allow, and an ability's action passed the ability engine's
+                // tests. The sword's light combo hits 367 ms apart (C1 hits at 333 ms, links to
+                // C2 at 533 ms, C2 hits 167 ms in); the interval refused its C2.
                 swing.hits.push((key, target));
                 self.hit_paced(
                     &swing.attacker,
                     target,
                     &damage_id,
                     None,
-                    Pace::of(paced),
+                    Pace::of(false),
                     now_ms,
                 )
             })
@@ -7948,6 +7949,28 @@ mod tests {
             "the second light attack of the combo came in the same message"
         );
         assert_eq!(world.player_swings.len(), 1);
+    }
+
+    /// A swing's hit keeps no attack interval: the script runner starts each combo step at its
+    /// link (the retail sword's C2 hits 367 ms after its C1: `player-attacks.json`, C1 window
+    /// from 333 ms, link start 533 ms, C2 window from 167 ms). With an interval longer than the
+    /// whole combo, both steps of a linked combo land on the mob.
+    #[test]
+    fn both_steps_of_a_linked_combo_land_whatever_the_attack_interval() {
+        /// Longer than the two steps together.
+        const LONG_INTERVAL_MS: u64 = 60_000;
+        let buffered = sword().light.expect("light").links[0];
+        let mut world = sword_fight();
+        world.combat.min_attack_interval_ms = LONG_INTERVAL_MS;
+        tap_then_buffered_press(&mut world, &buffered, play_record_ms);
+        let second = world.player_swings.last().expect("second swing");
+        let end_ms = second.started_ms + second.attack.length_ms;
+        let results = through(&mut world, NOW, end_ms);
+        let hits = results
+            .iter()
+            .filter(|result| matches!(result, Ok(AttackOutcome::Hit { .. })))
+            .count();
+        assert_eq!(hits, 2, "{results:?}");
     }
 
     #[test]
