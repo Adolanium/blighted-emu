@@ -90,6 +90,7 @@ mod crafting;
 pub(crate) mod day_night;
 mod duel;
 mod dungeon_entrances;
+pub(crate) mod dungeon_respawns;
 mod dungeon_script;
 pub mod economy;
 mod effect_areas;

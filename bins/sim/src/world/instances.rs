@@ -39,6 +39,7 @@ use nw_sim_core::Position;
 use uuid::Uuid;
 
 use super::catacombs::{CatacombRun, open_run};
+use super::dungeon_respawns::DungeonRespawns;
 use super::expedition_mode::ExpeditionMode;
 use super::gear::ItemReason;
 use super::mutations::{FIRST_RANK, InstanceMutation, difficulty_of_request};
@@ -320,6 +321,8 @@ pub(crate) struct InstanceRun {
     /// The game mode entity of the expedition it runs ([`super::expedition_mode`]); `None` for
     /// every other instance.
     expedition: Option<ExpeditionMode>,
+    /// Its respawn points ([`super::dungeon_respawns`]); none outside an expedition level.
+    pub(super) respawns: DungeonRespawns,
 }
 
 impl InstanceRun {
@@ -1289,6 +1292,7 @@ impl SimWorld {
                 reason: format!("game mode {game_mode} has no layout"),
             };
         }
+        let respawns = self.respawns_of(mode, instance);
         self.end_instance_run();
         self.instance_run = Some(InstanceRun {
             instance,
@@ -1304,6 +1308,7 @@ impl SimWorld {
             war: None,
             catacomb,
             expedition: None,
+            respawns,
         });
         self.spawn_instance_mobs(true);
         self.place_catacomb_tiles();
@@ -1415,6 +1420,7 @@ impl SimWorld {
             war: Some(fight),
             catacomb: None,
             expedition: None,
+            respawns: DungeonRespawns::default(),
         });
         tracing::info!(%instance, war = %war.war, territory = war.territory, "war instance opened");
         InstanceOpened::Opened

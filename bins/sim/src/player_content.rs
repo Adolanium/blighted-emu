@@ -1286,6 +1286,8 @@ pub struct PlayerContent {
     pub travel: TravelRules,
     /// The influence towers ([`nw_world::control_point_rules`]).
     pub control_points: ControlPointRules,
+    /// The respawn points of an expedition's level ([`crate::world::dungeon_respawns`]).
+    pub dungeon_landmarks: Vec<[f32; 3]>,
     /// The chartable areas, the territory of each area and what a chart and a standing rank
     /// give.
     pub charting: ChartRules,
@@ -2147,6 +2149,7 @@ impl PlayerContent {
             invites: InviteRules::from_tables(tables),
             travel,
             control_points: ControlPointRules::of(tables, level),
+            dungeon_landmarks: crate::world::dungeon_respawns::respawn_landmarks(level),
             charting,
             phasing_areas: phasing_areas(tables),
             event_grants: EventGrants::from_tables(tables),

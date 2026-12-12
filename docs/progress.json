@@ -5163,6 +5163,10 @@
               "proof": "tests"
             },
             {
+              "check": "An expedition has respawn points as retail (2026-12-12, tests): the level's type 0 landmarks of its own level are the points (they equal retail's to 0.01 m); each run gives them new ids; a living player within 9 m of one gets it as its only home point (kind 10, `@Respawn_EntranceName` for the point nearest the group's spot, else `@Respawn_ShrineName`); a respawn lands on it, names it as used and starts its 30 s cooldown. Before, a death in an expedition respawned at the open world's nearest point. Open: the activation radius (Inferred 9 to 10 m) and the respawn before the first point (the entrance, Inferred).",
+              "proof": "tests"
+            },
+            {
               "check": "The daily soul trial opens again after its daily reset (2026-12-12, tests): its reward counts on the reward's loot limit (`DailySoloTrialLimit`, 1 a day) and a second firing that day gives the limit's reached event; the done flag clears once that limit's count ended. Before, the done flag never cleared. Open: retail's own reset rule is Inferred from the data (no capture has one character on two days).",
               "proof": "tests"
             },

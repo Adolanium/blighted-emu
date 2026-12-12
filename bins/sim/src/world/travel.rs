@@ -97,6 +97,7 @@ use crate::travel_rules::{HousingRules, ShrinePoint, TravelRules};
 use super::camps::{
     APPLY_ALL_RESOURCES_KIND, CampBuild, CampEntity, CampPlacement, placed_deployables,
 };
+use super::dungeon_respawns::{DungeonPoint, ReachedPoint, dungeon_home_state};
 use super::gear::ItemReason;
 use super::housing_states::{HouseViews, decoration_points, house_decoration};
 use super::quest_objects::gain_experience;
@@ -219,7 +220,7 @@ const SPIRIT_SHRINE_POINT_NAME: &[u8] = b"@ui_spirit_shrine";
 /// The name of a town or outpost home point (Observed: 22 of 22 retail points).
 const TOWN_POINT_NAME: &[u8] = b"@Respawn_OutpostName";
 /// The index of a single home point of an entity (every inn, house and camp of retail).
-const SINGLE_POINT: u32 = 0;
+pub(super) const SINGLE_POINT: u32 = 0;
 /// The cooldown of a start beach's watchtower point (Observed: 30 s in each retail element).
 const BEACH_POINT_COOLDOWN_MS: u64 = 30_000;
 /// `lastHouseRequestResponse` (0 in every retail body).
@@ -344,6 +345,8 @@ pub(super) struct TravelState {
     session: Option<(u64, u64)>,
     /// Its replicated housing states ([`super::housing_states`]).
     pub(super) houses: HouseViews,
+    /// Its home point inside the running expedition ([`super::dungeon_respawns`]).
+    dungeon_point: Option<ReachedPoint>,
 }
 
 impl TravelState {
@@ -363,6 +366,32 @@ impl TravelState {
             homes_version: versions.homes.max(FIRST_VERSION),
             ..Self::default()
         }
+    }
+
+    /// The player came near `point`: it becomes its only home point.
+    pub(super) fn reach_dungeon_point(&mut self, point: DungeonPoint) {
+        if self
+            .dungeon_point
+            .is_some_and(|reached| reached.point.id == point.id)
+        {
+            return;
+        }
+        self.dungeon_point = Some(ReachedPoint {
+            point,
+            cooldown_end_ms: 0,
+            used: false,
+        });
+        self.due.homes = true;
+    }
+
+    /// The player respawns at its point inside the expedition: the point's cooldown runs to Unix
+    /// ms `cooldown_end_ms`. Gives the point's place.
+    pub(super) fn use_dungeon_point(&mut self, cooldown_end_ms: u64) -> Option<[f32; 3]> {
+        let reached = self.dungeon_point.as_mut()?;
+        reached.used = true;
+        reached.cooldown_end_ms = cooldown_end_ms;
+        self.due.homes = true;
+        Some(reached.point.position)
     }
 
     /// The versions of the newest house and home point lists the client has, for the next sim.
@@ -493,7 +522,7 @@ pub(super) fn id_of_raw(raw: &[u8; RAW_ID_LEN]) -> u64 {
 
 /// The reference of level entity `id` (the open world's zero phase; the third id, which only a
 /// client names, is 0).
-fn entity_ref(id: u64) -> PlotRef {
+pub(super) fn entity_ref(id: u64) -> PlotRef {
     let mut raw = [0; RAW_ID_LEN];
     raw[..size_of::<u64>()].copy_from_slice(&id.to_le_bytes());
     PlotRef {
@@ -1038,6 +1067,7 @@ impl SimWorld {
     /// The channels, unstuck moves and markers due at `now_ms`, the travel states due, and the
     /// breadcrumbs of the players who stand somewhere new.
     pub(super) fn tick_travel(&mut self, now_ms: u64) {
+        self.reach_dungeon_points();
         self.tick_housing_states();
         self.tick_camps(now_ms);
         self.send_travel_states();
@@ -2390,6 +2420,9 @@ fn home_state(
     shrines: &[ShrinePoint],
     beach: Option<StartBeach>,
 ) -> PlayerHomeState {
+    if let Some(reached) = travel.dungeon_point {
+        return dungeon_home_state(travel.homes_version, reached);
+    }
     let saved = &travel.saved;
     let point =
         |entity: u64, name: Vec<u8>, position: [f32; 3], cooldown_ns, cooldown_end_ns, kind| {
@@ -4168,6 +4201,96 @@ mod tests {
                 .saved
                 .placed_camp
                 .is_none()
+        );
+    }
+
+    /// Inside an expedition a respawn point near the player becomes its only home point (kind
+    /// 10, as retail's); a death respawns on it and names it as used, with its 30 s cooldown.
+    #[test]
+    fn an_expedition_respawn_point_is_the_home_point_and_the_respawn_lands_on_it() {
+        use super::super::dungeon_respawns::{
+            DUNGEON_POINT_COOLDOWN_MS, DUNGEON_POINT_KIND, DUNGEON_POINT_REACH_M,
+        };
+        use crate::world::tests::{SERVER_TIME, admit_at, settings, slot};
+        /// Players the test sim takes.
+        const PLAYERS: usize = 4;
+        /// The test run's phase.
+        const RUN_PHASE: u64 = 3;
+        /// The test player.
+        const DIVER: u64 = 77;
+        const POINT: [f32; 3] = [40.0, 30.0, 5.0];
+        let mode = crate::world::instances::tests::trial();
+        let map = mode.map.clone();
+        let mut settings = settings(PLAYERS, PLAYERS as u32);
+        settings.instance_role = true;
+        settings.level = nw_messages::LevelSpec::instance(
+            &map.folder,
+            &map.map_name,
+            &map.coatlicue_path,
+            map.frame,
+        );
+        let content = Arc::new(crate::player_content::PlayerContent {
+            instances: nw_content::instances::InstanceCatalog::build([mode.clone()]),
+            dungeon_landmarks: vec![POINT],
+            ..crate::player_content::PlayerContent::default()
+        });
+        let mut world = SimWorld::new(
+            settings,
+            crate::login::WorldIds::random(0).expect("ids"),
+            Arc::new(nw_sim_core::test_support::NoGround),
+            slot("inst-1"),
+            crate::combat::tests::test_combat(),
+            content,
+        );
+        let diver = admit_at(DIVER, 0.0, true);
+        assert_eq!(
+            world.open_instance(
+                uuid::Uuid::from_u128(5),
+                &mode.id,
+                RUN_PHASE,
+                vec![diver.character],
+                None,
+                NOW
+            ),
+            nw_bus::InstanceOpened::Opened
+        );
+        world.admit(&diver, NOW, SERVER_TIME).expect("admit");
+        let entity = world.player_by_number(DIVER).expect("player");
+        world.world.get_mut::<Vitals>(entity).expect("vitals").spawned = true;
+        let near = Position {
+            x: POINT[0] + DUNGEON_POINT_REACH_M - 1.0,
+            y: POINT[1],
+            z: POINT[2],
+        };
+        world.place_player(entity, near, None, Placement::Drop, NOW);
+        world.reach_dungeon_points();
+        let player = world.world.get::<Player>(entity).expect("player");
+        let homes = home_state(&player.travel, &world.content.travel, &[], None);
+        let points = homes.home_points.expect("list").elements;
+        assert_eq!(points.len(), 1, "the open world's points are gone");
+        assert_eq!(
+            (points[0].kind, points[0].position),
+            (DUNGEON_POINT_KIND, POINT)
+        );
+        assert!(homes.home_point_id.is_none(), "not used yet");
+        {
+            let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
+            let max = vitals.health.max();
+            vitals.health.take(max);
+            vitals.dead_since_ms = Some(NOW);
+        }
+        let later = NOW + world.combat.min_respawn_ms;
+        let at = world
+            .request_respawn(&connection(DIVER), None, later)
+            .expect("respawn");
+        assert_eq!((at.x, at.y), (POINT[0], POINT[1]));
+        let player = world.world.get::<Player>(entity).expect("player");
+        let homes = home_state(&player.travel, &world.content.travel, &[], None);
+        let point = &homes.home_points.expect("list").elements[0];
+        assert_eq!(homes.home_point_id.as_ref(), Some(&point.id));
+        assert_eq!(
+            point.cooldown_end_ns,
+            (world.unix_ms() + DUNGEON_POINT_COOLDOWN_MS) * NS_PER_MS
         );
     }
 
