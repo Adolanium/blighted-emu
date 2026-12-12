@@ -1784,6 +1784,7 @@ impl SimWorld {
         level_doors::add_to(&mut stations, &content.level_doors);
         let mut mobs = Mobs::new(Arc::clone(&combat.spawns), &combat);
         mobs.set_structure_boxes(&content.structure_boxes);
+        mobs.set_spawn_looks(Arc::clone(&content.spawn_looks));
         mobs.set_bodies(Arc::new(
             content.mob_looks.bodies(&content.creature_animations),
         ));
@@ -5788,7 +5789,6 @@ impl SimWorld {
             }
             let owner = self.mobs.owner(entity);
             let mut card = card_of(entity, position, state, owner);
-            card.asset = self.mobs.asset(entity);
             card.rotation = self
                 .mobs
                 .hit_box(entity)
@@ -15837,6 +15837,7 @@ mod tests {
                 vitals_id: 1,
                 category_id: 2,
                 level: 3,
+                asset: None,
             }),
             player: None,
         };

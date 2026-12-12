@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use nw_messages::{LOOK_CHOICES, RAW_ID_LEN};
+use nw_messages::{GDE_ID_LEN, LOOK_CHOICES, RAW_ID_LEN};
 use nw_sim_core::cage_runner::{LayerPlay, RunnerState};
 use nw_sim_core::{Character, Position};
 use serde::de::DeserializeOwned;
@@ -1501,6 +1501,9 @@ pub struct MobGhost {
     pub category_id: u32,
     /// The spawn level.
     pub level: u32,
+    /// The slice asset of its look, when it has its own (an alias spawner's mob, a personal,
+    /// summoned or GM mob spawned with one); `None`: its vitals id's most seen look.
+    pub asset: Option<[u8; GDE_ID_LEN]>,
 }
 
 /// A read-only copy of an entity near a border.
@@ -2397,6 +2400,7 @@ mod tests {
                 vitals_id: u32::MAX,
                 category_id: u32::MAX,
                 level: u32::MAX,
+                asset: None,
             }),
             player: None,
         };

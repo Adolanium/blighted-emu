@@ -86,7 +86,7 @@
 
 use bevy_ecs::entity::Entity;
 use nw_bus::Point;
-use nw_sim_core::Position;
+use nw_sim_core::{Position, weighted};
 use nw_world::catacomb_tiles::turned_point;
 use nw_world::collision::Geometry;
 use nw_world::dungeon_scripts::{
@@ -2371,7 +2371,9 @@ fn spawn_one(
         return;
     }
     for number in 0..spawn.count {
-        let Some(&(slice, mob, _)) = weighted(host, &mobs, |(_, _, weight)| *weight) else {
+        let Some(&(slice, mob, _)) =
+            weighted(|total| host.pick(total), &mobs, |(_, _, weight)| *weight)
+        else {
             continue;
         };
         let at = at_of(number);
@@ -2452,7 +2454,9 @@ fn in_family<'a>(
         // A target only of another family than the encounter's: all its mobs.
         Some(_) if families.len() == 1 => return mobs,
         kept => {
-            let Some((picked, _)) = weighted(host, &families, |(_, weight)| *weight) else {
+            let Some((picked, _)) =
+                weighted(|total| host.pick(total), &families, |(_, weight)| *weight)
+            else {
                 return mobs;
             };
             let picked = (*picked).to_owned();
@@ -3000,23 +3004,6 @@ fn of_difficulty(target: &Target, slice: &TargetSlice, difficulty: Option<u32>) 
     }
 }
 
-/// One of `items`, rolled by the weight `weight_of` gives each (the alias `Percent`); `None`
-/// when `items` is empty.
-fn weighted<'a, T>(
-    host: &mut impl ScriptHost,
-    items: &'a [T],
-    weight_of: impl Fn(&T) -> u32,
-) -> Option<&'a T> {
-    let total: u32 = items.iter().map(&weight_of).sum();
-    let mut roll = host.pick(total);
-    items.iter().find(|item| {
-        let weight = weight_of(item);
-        let hit = roll < weight;
-        roll = roll.saturating_sub(weight);
-        hit
-    })
-}
-
 /// The mob one spawned mob of `slice` is: one of its spawner alias's mobs rolled by weight
 /// ([`nw_world::dungeon_scripts::TargetSlice::alias_mobs`]), else `mob` (also for a slice with
 /// a mob of its own at `difficulty`).
@@ -3031,8 +3018,12 @@ fn alias_rolled<'a>(
     if own_difficulty {
         return mob;
     }
-    weighted(host, &slice.alias_mobs, |entry| entry.percent.max(ONE))
-        .map_or(mob, |entry| &entry.mob)
+    weighted(
+        |total| host.pick(total),
+        &slice.alias_mobs,
+        |entry| entry.percent.max(ONE),
+    )
+    .map_or(mob, |entry| &entry.mob)
 }
 
 /// The mob `slice` spawns at `difficulty`: its nested slices' mob of that difficulty, else its
