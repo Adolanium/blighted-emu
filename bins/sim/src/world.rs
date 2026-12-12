@@ -15073,6 +15073,106 @@ mod tests {
         );
     }
 
+    /// Retail held effects at the top level (zero-based 69): the food effect with a
+    /// `PotencyPerLevel` (`SpringtideBloom_SpringtideCrumble`, 0.7385, `MODConstitution` 1) held
+    /// 51.96875 (1 + 69 x 0.7385 as a half float), the `FoodRecoveryT3` of the same food 1.
+    #[test]
+    fn a_food_effect_with_a_potency_per_level_scales_with_its_user() {
+        use nw_content::character_points::{ATTRIBUTE_COUNT, CONSTITUTION};
+        use nw_content::item_rules::Consumable;
+        use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
+        use nw_formats::objectstream::lowercase_crc32;
+        const SCALED: &str = "SpringtideBloom_SpringtideCrumble";
+        const PLAIN: &str = "FoodRecoveryT3";
+        const PER_LEVEL: f64 = 0.7385;
+        const ONE_POINT: i64 = 1;
+        const PLAIN_ATTRIBUTE: usize = 1;
+        const TOP_LEVEL: i64 = 69;
+        /// 1 + 69 x 0.7385 = 51.96, rounded.
+        const SCALED_POINTS: u32 = 52;
+        const PLAIN_POINTS: u32 = 1;
+        /// The food's `StatusEffectMod` (none: plain).
+        const FOOD_POTENCY: f64 = 1.0;
+        let attribute = |index: usize| {
+            let mut mods = [None; ATTRIBUTE_COUNT];
+            mods[index] = Some(ONE_POINT);
+            mods
+        };
+        let constitution = CONSTITUTION as usize;
+        let status_effects = StatusEffectRules::build(StatusEffectSource {
+            effects: vec![
+                EffectSourceRow {
+                    status_id: SCALED.to_owned(),
+                    potency_per_level: Some(PER_LEVEL),
+                    attribute_mods: attribute(constitution),
+                    ..EffectSourceRow::default()
+                },
+                EffectSourceRow {
+                    status_id: PLAIN.to_owned(),
+                    attribute_mods: attribute(PLAIN_ATTRIBUTE),
+                    ..EffectSourceRow::default()
+                },
+            ],
+            ..StatusEffectSource::default()
+        });
+        let progression = Progression::build(
+            (0..=TOP_LEVEL).map(|level| (level, level)),
+            std::iter::empty(),
+            std::iter::empty::<(&str, i64)>(),
+        );
+        let mut world = SimWorld::new(
+            settings(MANY, MAX_PLAYERS),
+            WorldIds::random(0).expect("ids"),
+            Arc::new(NoGround),
+            slot("sim-a"),
+            test_combat(),
+            Arc::new(PlayerContent {
+                kits: gear::tests::kits(),
+                status_effects,
+                progression,
+                ..PlayerContent::default()
+            }),
+        );
+        world.set_table(&table(&["sim-a"])).expect("table");
+        world
+            .admit(&admit_at(1, CELL_M / 2.0, true), NOW, SERVER_TIME)
+            .expect("admit");
+        tick(&mut world, NOW);
+        let entity = world.by_connection[&connection(1)];
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .experience = u32::try_from(TOP_LEVEL).expect("experience");
+        let food = Consumable {
+            id: "SBConsumable_SpringtideCrumble".to_owned(),
+            cooldown: None,
+            effects: Vec::new(),
+            disabled_in_combat: false,
+            status_effects: vec![lowercase_crc32(SCALED), lowercase_crc32(PLAIN)],
+            potency: FOOD_POTENCY,
+            duration_override_ms: None,
+            use_tag: None,
+            mount_only: false,
+            required_inactive_limit: None,
+            remove_categories: Vec::new(),
+        };
+        world.add_consumable_effects(entity, &food, NOW);
+        let player = world.world.get::<Player>(entity).expect("player");
+        let rules = &world.content.status_effects;
+        assert_eq!(
+            player.status_effects.attribute_bonus(rules, constitution),
+            SCALED_POINTS
+        );
+        assert_eq!(
+            player
+                .status_effects
+                .attribute_bonus(rules, PLAIN_ATTRIBUTE),
+            PLAIN_POINTS,
+            "an effect without a potency per level keeps the food's potency"
+        );
+    }
+
     #[test]
     fn a_quest_starts_runs_out_gives_its_reward_and_is_done() {
         let mut world = quest_world();

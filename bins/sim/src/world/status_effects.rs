@@ -1291,10 +1291,21 @@ fn equip_load_effects(rules: &StatusEffectRules, load: EquipLoad) -> Vec<u32> {
         .collect()
 }
 
+/// The potency `consumable` gives effect `rule` on a user of zero-based level `level`: its
+/// `StatusEffectMod`, plus `level` times the effect's `PotencyPerLevel`
+/// ([`StatusEffectRule::potency_per_level`]; an effect without one keeps the plain potency).
+fn consumable_potency(consumable: &Consumable, rule: Option<&StatusEffectRule>, level: u32) -> f64 {
+    rule.and_then(|rule| rule.potency_per_level)
+        .map_or(consumable.potency, |per_level| {
+            consumable.potency + f64::from(level) * per_level
+        })
+}
+
 impl SimWorld {
     /// Player `entity` used `consumable` at `now_ms` (sim ms): the held effects of the
     /// consumable's remove categories end, and it holds the effects the consumable adds, of its
-    /// potency and duration override, from the server time now. Each
+    /// potency at the player's level ([`consumable_potency`]) and duration override, from the
+    /// server time now. Each
     /// added effect with a game event fires it: its grant (a mount food's riding experience) and
     /// the quest steps that count it (`9401_TutorialFood`).
     pub(super) fn add_consumable_effects(
@@ -1310,6 +1321,7 @@ impl SimWorld {
             return;
         };
         let mut fired = Vec::new();
+        let level = content.progression.level_of(player.experience);
         let application = Application {
             source: player.number,
             origin: Origin::Consumable,
@@ -1322,6 +1334,10 @@ impl SimWorld {
             .status_effects
             .remove_categories(rules, &consumable.remove_categories);
         for crc in &consumable.status_effects {
+            let application = Application {
+                potency: consumable_potency(consumable, rules.get(*crc), level),
+                ..application
+            };
             let added = player
                 .status_effects
                 .add(rules, *crc, application, server_ms);
@@ -1348,7 +1364,8 @@ impl SimWorld {
 
     /// Player `entity` holds again the used consumables' and the spent tokens' effects `kept`
     /// that it had (at a login, from the save; at a handoff, from the sim before), with the
-    /// repeats of the consumables' vitals changes, from the server time now. An effect whose
+    /// repeats of the consumables' vitals changes, from the server time now; a consumable's
+    /// effect of its potency at the player's level now ([`consumable_potency`]). An effect whose
     /// consumable the data does not have, or that its consumable or token does not add, is
     /// dropped.
     pub(super) fn restore_consumable_effects(
@@ -1364,6 +1381,7 @@ impl SimWorld {
             return;
         };
         let player = &mut *player;
+        let level = self.content.progression.level_of(player.experience);
         for effect in kept {
             let crc = lowercase_crc32(&effect.status_id);
             let Some(consumable) = items.consumable(&effect.consumable_id) else {
@@ -1387,7 +1405,7 @@ impl SimWorld {
                 || !player.status_effects.restore(
                     rules,
                     effect,
-                    consumable.potency,
+                    consumable_potency(consumable, rules.get(crc), level),
                     player.number,
                     now_ms,
                 )
