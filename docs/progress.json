@@ -6394,7 +6394,6 @@
     "**Group map pings (2026-12-12):** a ping now shows on the map of the other group and raid group members, in the group state as retail sends it. Tests.",
     "**Chat typing marker (2026-12-12):** a player that types in chat now shows it to itself and to the players near it, and the marker ends 5 s after the last key, as retail does. Tests.",
     "**Character select starts on the last played character (2026-12-12):** the login list now gives each character the seconds since it was last in the world, so the screen picks the one played last. Tests.",
-    "**Light client bot steps 3 to 7 (2026-12-12):** `client-bot` has 30 action recipes (16 built from retail stretches and checked frame by frame against them, 14 Unknown with the missing fact), the body with retail mouse-turn inputs, the brain (activities in plan order, each naming its missing fact), and the fleet runner with memory and CPU in its report. The admin batch, the gateway tests and the docs use it; the old bot is `old-client-bot`. Live gates wait for the owner's go. Tests.",
     "**One scene per random encounter (2026-12-12):** the random encounter spots of the open world no longer stand every scene's mobs at once (20 to 69 mobs); each stands one scene, picked by weight, as on retail (0 to 6 mobs seen). Tests only until a live check; needs `content-tool random-encounters`.",
     "**One mob per alias spawner (2026-12-12):** open world camps no longer stand two or more of the same mob on one place; each such spawner runs one mob, of a look picked at each spawn (male or female, and so on), as on retail. Tests only until a live check; needs `content-tool alias-spawners`.",
     "**Light client bot steps 3 to 7 (2026-12-12):** `client-bot` has 32 action recipes, all built from retail stretches and checked frame by frame against them, each recorded message read and written back to the same bytes; the bots of a fleet are pairs, so a duel challenge or a group invite names the partner's character id from its login and a group accept names the invite of the bot's own groups state, the body with retail mouse-turn inputs, the brain (activities in plan order, each naming its missing fact), and the fleet runner with memory and CPU in its report. The admin batch, the gateway tests and the docs use it; the old bot is `old-client-bot`. Live gates wait for the owner's go. Tests.",
@@ -6728,5 +6727,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-12",
-  "lastCommit": "5b9314ca"
+  "lastCommit": "49f41b53"
 }
