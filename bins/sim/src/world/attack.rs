@@ -13826,7 +13826,7 @@ mod tests {
         let first = world.player_by_number(1).expect("player");
         let second = world.player_by_number(PLAYER_2).expect("player");
         assert!(world.pvp_foes(first, second), "open-world foes");
-        assert!(world.start_duel(first, second));
+        assert!(world.start_duel([vec![first], vec![second]]));
         assert!(!world.pvp_foes(first, second) && !world.pvp_foes(second, first));
         assert_eq!(
             world.attack(&connection(1), PLAYER_2, LIGHT, NOW),
