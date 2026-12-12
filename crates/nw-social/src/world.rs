@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use crate::companies::CompanyRules;
 use crate::effects::{Effect, StoreOp};
+use crate::kick_votes::KickVote;
 use crate::player_raids::{RAID_LEADER_AFK_MOVE_M, RaidVote, stored_player_raids};
 use crate::privacy::PrivacyByAccount;
 use crate::profanity::ProfanityFilter;
@@ -243,6 +244,10 @@ pub struct SocialWorld {
     pub(crate) raid_votes: HashMap<Uuid, RaidVote>,
     /// When each group last started a convert-to-raid vote, Unix milliseconds.
     pub(crate) raid_vote_starts: HashMap<Uuid, u64>,
+    /// The open kick votes by group id ([`crate::kick_votes`]).
+    pub(crate) kick_votes: HashMap<Uuid, KickVote>,
+    /// When each group last started a kick vote, Unix milliseconds.
+    pub(crate) kick_vote_starts: HashMap<Uuid, u64>,
     /// The raid id of the next players' raid.
     pub(crate) next_player_raid: u64,
     /// The war declarations the database has now, by ticket ([`crate::war_declaration`]).
@@ -387,6 +392,8 @@ impl SocialWorld {
             raid_invites: HashMap::new(),
             raid_votes: HashMap::new(),
             raid_vote_starts: HashMap::new(),
+            kick_votes: HashMap::new(),
+            kick_vote_starts: HashMap::new(),
             next_player_raid,
             war_requests: HashMap::new(),
             project_starts: HashMap::new(),

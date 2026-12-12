@@ -25,6 +25,16 @@ pub const LEAVE_GROUP_TYPE_INDEX: u64 = 2252;
 pub const SET_GROUP_LEADER_TYPE_INDEX: u64 = 3502;
 /// `GroupsComponentServerFacet_RequestInitiateKickVotePlayer`.
 pub const KICK_VOTE_TYPE_INDEX: u64 = 3498;
+/// `GroupsComponentServerFacet_RequestKickVotePlayer`.
+pub const KICK_VOTE_ANSWER_TYPE_INDEX: u64 = 3499;
+/// `GroupsComponentClientFacet_OnKickVoteInitiated`.
+pub const KICK_VOTE_INITIATED_TYPE_INDEX: u64 = 3456;
+/// `GroupsComponentClientFacet_OnInitiateKickVoteFailed`.
+pub const INITIATE_KICK_VOTE_FAILED_TYPE_INDEX: u64 = 3457;
+/// `GroupsComponentClientFacet_OnSubmitKickVoteFailed`.
+pub const SUBMIT_KICK_VOTE_FAILED_TYPE_INDEX: u64 = 1151;
+/// `GroupsComponentClientFacet_OnKickVoteEnded`.
+pub const KICK_VOTE_ENDED_TYPE_INDEX: u64 = 3458;
 /// `GroupsComponentServerFacet_RequestWithdrawInvites`.
 pub const WITHDRAW_INVITES_TYPE_INDEX: u64 = 3471;
 /// `GroupsComponentClientFacet_OnReceivedGroupMemberRemoved`.
@@ -88,6 +98,28 @@ pub const CONVERT_TO_RAID_TOO_FREQUENT: u8 = 4;
 /// See [`CONVERT_TO_RAID_CONVERTED`]: the player voted already.
 pub const CONVERT_TO_RAID_ALREADY_VOTED: u8 = 5;
 
+/// The client's `eGroupVoteKickError` values: the `u32` of 3457, 1151 and 3458. Observed: in
+/// `FUN_144f418b0` each name's value function returns its number (`ReceiverOffline` also 3, two
+/// names on one value); `socialscreen.luac` shows `InProgress`,
+/// `InvalidTarget` and `TooFrequent` for a failed start (3457), `NotInProgress` and
+/// `AlreadyVoted` for a failed vote (1151), and `NotKicked` and `TimedOut` for an ended vote
+/// (3458).
+pub const KICK_VOTE_KICKED: u32 = 0;
+/// See [`KICK_VOTE_KICKED`]: the member stays.
+pub const KICK_VOTE_NOT_KICKED: u32 = 1;
+/// See [`KICK_VOTE_KICKED`]: a kick vote of the group is open.
+pub const KICK_VOTE_IN_PROGRESS: u32 = 2;
+/// See [`KICK_VOTE_KICKED`]: the group has no open kick vote.
+pub const KICK_VOTE_NOT_IN_PROGRESS: u32 = 3;
+/// See [`KICK_VOTE_KICKED`]: the vote's time ran out.
+pub const KICK_VOTE_TIMED_OUT: u32 = 4;
+/// See [`KICK_VOTE_KICKED`]: the last start of the group was too recent.
+pub const KICK_VOTE_TOO_FREQUENT: u32 = 5;
+/// See [`KICK_VOTE_KICKED`]: the player cannot be kicked.
+pub const KICK_VOTE_INVALID_TARGET: u32 = 6;
+/// See [`KICK_VOTE_KICKED`]: the player voted already.
+pub const KICK_VOTE_ALREADY_VOTED: u32 = 7;
+
 /// The client's `eRaidPermission` values (Observed: names in this order in `FUN_144f418b0`;
 /// `playerflyouthandler.luac` compares them as numbers, `Normal` < `Assistant` < `Leader`, and a
 /// promote adds 1). The byte of 2422: the retail call (`Hive gorgon raid third boss` 230.534 s)
@@ -114,7 +146,7 @@ pub const PRE_RAID_PERMISSION_DEMOTED: u32 = 3;
 pub const PRE_RAID_WAR_ENDED: u32 = 4;
 
 /// The group calls of the client.
-pub(crate) const CALL_TYPES: [u64; 16] = [
+pub(crate) const CALL_TYPES: [u64; 17] = [
     GROUP_INVITE_TYPE_INDEX,
     REPLY_TO_INVITE_TYPE_INDEX,
     LEAVE_GROUP_TYPE_INDEX,
@@ -131,6 +163,7 @@ pub(crate) const CALL_TYPES: [u64; 16] = [
     WITHDRAW_INVITES_TYPE_INDEX,
     CANCEL_PING_TYPE_INDEX,
     TARGET_PING_TYPE_INDEX,
+    KICK_VOTE_ANSWER_TYPE_INDEX,
 ];
 
 /// The answer of an accepted invite (27 of 27 retail answers; the client sends no other in the
@@ -287,6 +320,13 @@ pub enum GroupCall {
         /// Inferred: `true` accepts.
         accept: bool,
     },
+    /// 3499: the player's kick vote (Observed: reader `FUN_1425a30b0` reads one boolean, sender
+    /// `FUN_143423fd0`; `socialscreen.luac` sends the answer of the kick choice, whose choices
+    /// are yes and no).
+    KickVoteAnswer {
+        /// Inferred: `true` is yes.
+        accept: bool,
+    },
 }
 
 impl GroupCall {
@@ -343,6 +383,9 @@ impl GroupCall {
             CONVERT_TO_RAID_VOTE_TYPE_INDEX => reader
                 .boolean()
                 .map(|accept| Self::ConvertToRaidVote { accept }),
+            KICK_VOTE_ANSWER_TYPE_INDEX => reader
+                .boolean()
+                .map(|accept| Self::KickVoteAnswer { accept }),
             _ => return None,
         };
         Some(call)
@@ -367,6 +410,7 @@ impl GroupCall {
             Self::InitiateConvertToRaid => INITIATE_CONVERT_TO_RAID_TYPE_INDEX,
             Self::WithdrawInvites => WITHDRAW_INVITES_TYPE_INDEX,
             Self::ConvertToRaidVote { .. } => CONVERT_TO_RAID_VOTE_TYPE_INDEX,
+            Self::KickVoteAnswer { .. } => KICK_VOTE_ANSWER_TYPE_INDEX,
         }
     }
 
@@ -422,7 +466,7 @@ impl GroupCall {
                 writer.u8(*permission);
             }
             Self::InitiateConvertToRaid | Self::WithdrawInvites | Self::CancelPing => {}
-            Self::ConvertToRaidVote { accept } => {
+            Self::ConvertToRaidVote { accept } | Self::KickVoteAnswer { accept } => {
                 writer.boolean(*accept);
             }
         }
@@ -522,6 +566,34 @@ pub enum GroupPush {
         /// `timeStamp` goes with `WallClockTimePoint:Now()` instead. Inferred: the same unit.
         ends_ns: u64,
     },
+    /// 3456: a kick vote started (Observed: reader `FUN_1434126d0`: two character references
+    /// (`FUN_14087ac50`), then a big-endian `u64` (`FUN_14087af30`); `socialscreen.luac` shows
+    /// the starter its text and the others the kick choice until the time).
+    KickVoteInitiated {
+        /// The player that started it.
+        initiator: CharacterRef,
+        /// The member to kick.
+        target: CharacterRef,
+        /// When the vote ends: server nanoseconds since 2000-01-01, the unit of
+        /// [`Self::ConvertToRaidVoteInitiated`] (the Lua takes both as a `TimePoint`).
+        ends_ns: u64,
+    },
+    /// 3457: the start of a kick vote failed (Observed: one big-endian `u32` after the header).
+    InitiateKickVoteFailed {
+        /// [`KICK_VOTE_IN_PROGRESS`], [`KICK_VOTE_TOO_FREQUENT`] or
+        /// [`KICK_VOTE_INVALID_TARGET`].
+        error: u32,
+    },
+    /// 1151: the player's kick vote failed (Observed: one big-endian `u32` after the header).
+    SubmitKickVoteFailed {
+        /// [`KICK_VOTE_NOT_IN_PROGRESS`] or [`KICK_VOTE_ALREADY_VOTED`].
+        error: u32,
+    },
+    /// 3458: the kick vote ended (Observed: reader `FUN_1426d6530`, one big-endian `u32`).
+    KickVoteEnded {
+        /// [`KICK_VOTE_KICKED`], [`KICK_VOTE_NOT_KICKED`] or [`KICK_VOTE_TIMED_OUT`].
+        result: u32,
+    },
 }
 
 impl GroupPush {
@@ -541,6 +613,10 @@ impl GroupPush {
                 SUBMIT_CONVERT_TO_RAID_VOTE_FAILED_TYPE_INDEX
             }
             Self::ConvertToRaidVoteInitiated { .. } => CONVERT_TO_RAID_VOTE_INITIATED_TYPE_INDEX,
+            Self::KickVoteInitiated { .. } => KICK_VOTE_INITIATED_TYPE_INDEX,
+            Self::InitiateKickVoteFailed { .. } => INITIATE_KICK_VOTE_FAILED_TYPE_INDEX,
+            Self::SubmitKickVoteFailed { .. } => SUBMIT_KICK_VOTE_FAILED_TYPE_INDEX,
+            Self::KickVoteEnded { .. } => KICK_VOTE_ENDED_TYPE_INDEX,
         }
     }
 
@@ -577,8 +653,11 @@ impl GroupPush {
             Self::SiegeWarfareEnded { flag, value } => {
                 writer.u8(*flag).u64(*value);
             }
-            Self::SiegeWarfareCompleted { value } => {
-                writer.u32(*value);
+            Self::SiegeWarfareCompleted { value: code }
+            | Self::InitiateKickVoteFailed { error: code }
+            | Self::SubmitKickVoteFailed { error: code }
+            | Self::KickVoteEnded { result: code } => {
+                writer.u32(*code);
             }
             Self::InitiateConvertToRaidFailed { error: code }
             | Self::ConvertToRaidVoteEnded { result: code }
@@ -587,6 +666,15 @@ impl GroupPush {
             }
             Self::ConvertToRaidVoteInitiated { initiator, ends_ns } => {
                 initiator.write(writer);
+                writer.u64(*ends_ns);
+            }
+            Self::KickVoteInitiated {
+                initiator,
+                target,
+                ends_ns,
+            } => {
+                initiator.write(writer);
+                target.write(writer);
                 writer.u64(*ends_ns);
             }
         }
@@ -653,6 +741,20 @@ impl GroupPush {
                     ends_ns: reader.u64()?,
                 })
             })(),
+            KICK_VOTE_INITIATED_TYPE_INDEX => (|| -> Result<Self, MessageError> {
+                Ok(Self::KickVoteInitiated {
+                    initiator: CharacterRef::read(reader)?,
+                    target: CharacterRef::read(reader)?,
+                    ends_ns: reader.u64()?,
+                })
+            })(),
+            INITIATE_KICK_VOTE_FAILED_TYPE_INDEX => reader
+                .u32()
+                .map(|error| Self::InitiateKickVoteFailed { error }),
+            SUBMIT_KICK_VOTE_FAILED_TYPE_INDEX => reader
+                .u32()
+                .map(|error| Self::SubmitKickVoteFailed { error }),
+            KICK_VOTE_ENDED_TYPE_INDEX => reader.u32().map(|result| Self::KickVoteEnded { result }),
             _ => return None,
         };
         Some(push)
@@ -891,6 +993,36 @@ mod tests {
                 format!("05{}18c066e76a1b6afc", "33".repeat(RAW_ID_LEN)),
             ),
             (
+                GroupPush::KickVoteInitiated {
+                    initiator: CharacterRef(Some(initiator)),
+                    target: CharacterRef(Some([0x44; RAW_ID_LEN])),
+                    ends_ns,
+                },
+                format!(
+                    "05{}05{}18c066e76a1b6afc",
+                    "33".repeat(RAW_ID_LEN),
+                    "44".repeat(RAW_ID_LEN)
+                ),
+            ),
+            (
+                GroupPush::InitiateKickVoteFailed {
+                    error: KICK_VOTE_TOO_FREQUENT,
+                },
+                "00000005".to_owned(),
+            ),
+            (
+                GroupPush::SubmitKickVoteFailed {
+                    error: KICK_VOTE_ALREADY_VOTED,
+                },
+                "00000007".to_owned(),
+            ),
+            (
+                GroupPush::KickVoteEnded {
+                    result: KICK_VOTE_TIMED_OUT,
+                },
+                "00000004".to_owned(),
+            ),
+            (
                 GroupPush::PreRaidStatus {
                     status: PRE_RAID_PERMISSION_DEMOTED,
                     raid: initiator,
@@ -1014,6 +1146,7 @@ mod tests {
             GroupCall::InitiateConvertToRaid,
             GroupCall::WithdrawInvites,
             GroupCall::ConvertToRaidVote { accept: false },
+            GroupCall::KickVoteAnswer { accept: true },
         ]
         .map(SocialCall::Group);
         crate::social::assert_calls_round_trip(ROUND_TRIP_HEADER, &calls);

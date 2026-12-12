@@ -8,9 +8,8 @@
 //!
 //! The client shows a group from the `GroupsComponentReplicatedState` (`groupId`,
 //! `inboundGroupInvites`, `outboundGroupInvites`) and the group entity
-//! (`GroupDataComponentReplicatedState`), which [`crate::views`] sends. The kick vote (3498)
-//! stays refused: no capture holds a vote, and its messages (`OnKickVoteInitiated`,
-//! `OnKickVoteEnded`) have no captured layout.
+//! (`GroupDataComponentReplicatedState`), which [`crate::views`] sends. The kick vote (3498,
+//! 3499) is in [`crate::kick_votes`].
 //!
 //! A ping (2407) becomes the player's last ping in its member slot of the group entity, its count
 //! one more ([`nw_messages::social::group_data::GroupMemberPing`]); every member sees it there.
@@ -37,7 +36,8 @@ use nw_db::SocialGroup;
 use nw_messages::social::group_data::{CHOOSABLE_ROLES, GroupMemberPings, PingData};
 use nw_messages::social::groups::{
     ERROR_INVITEE_OFFLINE, INVITE_ENDED_ACCEPTED, INVITE_ENDED_REJECTED,
-    INVITE_ENDED_STREAMER_BLOCK, INVITE_ENDED_WITHDRAWN, REMOVED_LEFT, REPLY_ACCEPT,
+    INVITE_ENDED_STREAMER_BLOCK, INVITE_ENDED_WITHDRAWN, REMOVED_KICKED, REMOVED_LEFT,
+    REPLY_ACCEPT,
 };
 use nw_messages::social::players::STREAMER_MODE_GROUP;
 use nw_messages::social::{CharacterRef, GroupCall, GroupPush, SocialPush};
@@ -108,9 +108,8 @@ impl SocialWorld {
                 }
             }
             GroupCall::SetLeader { character: leader } => self.set_leader(character, &leader),
-            GroupCall::KickVote { .. } => {
-                // The vote messages are not in the captures, so there is no vote.
-                metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
+            GroupCall::KickVote { character: target } => {
+                self.initiate_kick_vote(character, &target, now_ms);
             }
             GroupCall::Ping { ping } => {
                 self.change_group_pings(character, |pings| GroupMemberPings {
@@ -154,6 +153,7 @@ impl SocialWorld {
             GroupCall::ConvertToRaidVote { accept } => {
                 self.vote_convert_to_raid(character, accept, now_ms);
             }
+            GroupCall::KickVoteAnswer { accept } => self.vote_kick(character, accept, now_ms),
         }
     }
 
@@ -378,6 +378,14 @@ impl SocialWorld {
     }
 
     pub(crate) fn leave_group(&mut self, character: Uuid) {
+        self.remove_from_group(character, REMOVED_LEFT);
+    }
+
+    /// `character` leaves its group for `reason`: one that left ([`REMOVED_LEFT`]) gets a 5283
+    /// for each other member and they one for it; a kicked one ([`REMOVED_KICKED`]) and the
+    /// others get one 5283 naming it (the form of the raid kick, `crate::player_raids`). A group
+    /// left with one member ends.
+    pub(crate) fn remove_from_group(&mut self, character: Uuid, reason: u32) {
         let Some(group_id) = self.people.get(&character).and_then(|person| person.group) else {
             return;
         };
@@ -397,18 +405,23 @@ impl SocialWorld {
         }
         // Its group entity goes and its group id clears.
         self.touch(character);
-        for other in &others {
-            let push = GroupPush::MemberRemoved {
-                character: reference(*other),
-                reason: REMOVED_LEFT,
-            };
-            self.push(&[character], SocialPush::Group(push));
-        }
-        let push = GroupPush::MemberRemoved {
+        let gone = GroupPush::MemberRemoved {
             character: reference(character),
-            reason: REMOVED_LEFT,
+            reason,
         };
-        self.push(&others, SocialPush::Group(push));
+        if reason == REMOVED_KICKED {
+            let everyone: Vec<Uuid> = others.iter().copied().chain([character]).collect();
+            self.push(&everyone, SocialPush::Group(gone));
+        } else {
+            for other in &others {
+                let push = GroupPush::MemberRemoved {
+                    character: reference(*other),
+                    reason,
+                };
+                self.push(&[character], SocialPush::Group(push));
+            }
+            self.push(&others, SocialPush::Group(gone));
+        }
         if others.len() <= 1 {
             for other in &others {
                 if let Some(person) = self.people.get_mut(other) {
