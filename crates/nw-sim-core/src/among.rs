@@ -90,6 +90,14 @@ impl<G: Ground + ?Sized> Ground for AmongCharacters<'_, G> {
         self.ground.floor_at(x, y, z)
     }
 
+    fn round_floor_at(&self, x: f32, y: f32, z: f32, radius_m: f32, rise_m: f32) -> Option<f32> {
+        self.ground.round_floor_at(x, y, z, radius_m, rise_m)
+    }
+
+    fn round_height_at(&self, x: f32, y: f32, radius_m: f32) -> Option<f32> {
+        self.ground.round_height_at(x, y, radius_m)
+    }
+
     fn blocked(&self, from: Position, to: Position) -> bool {
         self.ground.blocked(from, to)
     }

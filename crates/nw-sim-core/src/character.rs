@@ -52,6 +52,7 @@ use nw_formats::mannequin_motion::Traversal;
 use crate::equip_load::EquipLoad;
 use crate::footing::WaterDepth;
 use crate::movement::{Ground, Position};
+use crate::round_bottom::RoundBottom;
 use crate::steering::turn_toward;
 use crate::traversal::{TraversalFacts, edge_between, high_cast_free, top_holds_body};
 
@@ -2501,7 +2502,10 @@ impl Character {
         self.advance(input, Some(driven), ground, sea_level_m)
     }
 
-    /// One input record: by the keys, or by `driven` when an action's animation drives it.
+    /// One input record: by the keys, or by `driven` when an action's animation drives it. The
+    /// body stands where its capsule's round bottom rests on the floors of `ground`
+    /// ([`RoundBottom`]): on a rim at most a plain step ([`STEP_UP_M`]) over the floor under its
+    /// centre and no higher than its bottom sphere's centre; a higher rim is an obstacle's side.
     fn advance(
         &mut self,
         input: CharacterInput,
@@ -2509,6 +2513,7 @@ impl Character {
         ground: &(impl Ground + ?Sized),
         sea_level_m: f32,
     ) -> [f32; 2] {
+        let ground = &RoundBottom::new(ground, PLAYER_RADIUS_M, STEP_UP_M);
         let CharacterInput { intent, yaw, dt_s } = input;
         let intent = if self.mount.is_some() {
             intent.mounted()
@@ -4168,6 +4173,59 @@ mod tests {
         for _ in 0..records {
             character.step(input(forward, right), &Flat, SEA);
         }
+    }
+
+    /// Flat ground at 0 m whose round bottom's rest, for the player's capsule and a plain
+    /// step's rise, stands [`RoundRest::LIFT_M`] higher.
+    struct RoundRest;
+
+    impl RoundRest {
+        const LIFT_M: f32 = 0.05;
+
+        fn rest(radius_m: f32, rise_m: f32) -> f32 {
+            if (radius_m - PLAYER_RADIUS_M).abs() <= f32::EPSILON
+                && (rise_m - STEP_UP_M).abs() <= f32::EPSILON
+            {
+                Self::LIFT_M
+            } else {
+                0.0
+            }
+        }
+    }
+
+    impl Ground for RoundRest {
+        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+            Some(0.0)
+        }
+
+        fn round_floor_at(
+            &self,
+            _: f32,
+            _: f32,
+            _: f32,
+            radius_m: f32,
+            rise_m: f32,
+        ) -> Option<f32> {
+            Some(Self::rest(radius_m, rise_m))
+        }
+
+        fn round_height_at(&self, _: f32, _: f32, radius_m: f32) -> Option<f32> {
+            Some(Self::rest(radius_m, STEP_UP_M))
+        }
+    }
+
+    /// The body stands where its capsule's round bottom rests, not on the floor under its
+    /// centre (recheck 2026-12-11, `crate::round_bottom`).
+    #[test]
+    fn a_walking_body_stands_where_its_round_bottom_rests() {
+        const RECORDS: usize = 10;
+        let mut character = Character::new(origin());
+        for _ in 0..RECORDS {
+            character.step(input(1, 0), &RoundRest, SEA);
+        }
+        let at = character.position();
+        assert!(at.y > 0.0, "it walked: {at:?}");
+        assert!((at.z - RoundRest::LIFT_M).abs() < CLOSE, "{at:?}");
     }
 
     /// Flat ground at 0 m, and north of [`Overhang::EDGE_Y`] a slab of rock whose underside

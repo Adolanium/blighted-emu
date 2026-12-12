@@ -17,6 +17,7 @@
 //! client sends: a client time would let a client make its own budget.
 
 use nw_world::WorldFile;
+use nw_world::collision_index::MAX_WALKABLE_SLOPE_DEG;
 pub use nw_world::position::Position;
 use thiserror::Error;
 
@@ -42,6 +43,22 @@ pub trait Ground {
     /// ground's, unless the implementation knows other floors there (the level's structures:
     /// [`crate::LevelGround`]).
     fn floor_at(&self, x: f32, y: f32, _z: f32) -> Option<f32> {
+        self.height_at(x, y)
+    }
+
+    /// The feet of a body over (`x`, `y`) whose round bottom, a sphere of radius `_radius_m`,
+    /// rests on the floor, for feet at height `z` ([`Self::floor_at`]'s search): on a slope or a
+    /// stair's nose higher than the floor under its centre
+    /// (`nw_world::collision_index::CollisionIndex::round_floor_at`). A rest on an edge or a corner
+    /// counts only with its feet up to `_rise_m` over the floor under the centre and the rim at
+    /// most a radius over the feet `z`. The floor under the centre where the
+    /// implementation knows no shapes.
+    fn round_floor_at(&self, x: f32, y: f32, z: f32, _radius_m: f32, _rise_m: f32) -> Option<f32> {
+        self.floor_at(x, y, z)
+    }
+
+    /// [`Self::round_floor_at`] on the ground alone ([`Self::height_at`]).
+    fn round_height_at(&self, x: f32, y: f32, _radius_m: f32) -> Option<f32> {
         self.height_at(x, y)
     }
 
@@ -124,6 +141,14 @@ impl<T: Ground + ?Sized> Ground for &T {
         (**self).floor_at(x, y, z)
     }
 
+    fn round_floor_at(&self, x: f32, y: f32, z: f32, radius_m: f32, rise_m: f32) -> Option<f32> {
+        (**self).round_floor_at(x, y, z, radius_m, rise_m)
+    }
+
+    fn round_height_at(&self, x: f32, y: f32, radius_m: f32) -> Option<f32> {
+        (**self).round_height_at(x, y, radius_m)
+    }
+
     fn blocked(&self, from: Position, to: Position) -> bool {
         (**self).blocked(from, to)
     }
@@ -175,6 +200,14 @@ impl<T: Ground + ?Sized> Ground for std::sync::Arc<T> {
         (**self).floor_at(x, y, z)
     }
 
+    fn round_floor_at(&self, x: f32, y: f32, z: f32, radius_m: f32, rise_m: f32) -> Option<f32> {
+        (**self).round_floor_at(x, y, z, radius_m, rise_m)
+    }
+
+    fn round_height_at(&self, x: f32, y: f32, radius_m: f32) -> Option<f32> {
+        (**self).round_height_at(x, y, radius_m)
+    }
+
     fn blocked(&self, from: Position, to: Position) -> bool {
         (**self).blocked(from, to)
     }
@@ -220,6 +253,51 @@ impl Ground for WorldFile {
     fn height_at(&self, x: f32, y: f32) -> Option<f32> {
         Self::height_at(self, x, y)
     }
+
+    /// The terrain is a smooth height grid: the round bottom rests on its slope at the centre,
+    /// [`round_rest_on_slope`].
+    fn round_floor_at(&self, x: f32, y: f32, _z: f32, radius_m: f32, _rise_m: f32) -> Option<f32> {
+        self.round_height_at(x, y, radius_m)
+    }
+
+    fn round_height_at(&self, x: f32, y: f32, radius_m: f32) -> Option<f32> {
+        round_rest_on_slope(|x, y| Self::height_at(self, x, y), x, y, radius_m)
+    }
+}
+
+/// The feet of a round bottom of radius `radius_m` over (`x`, `y`) resting on the smooth
+/// surface of heights `height_at`: on the plane of the surface's slope across the bottom (the
+/// heights a radius to each side), the centre a radius off the plane, so the feet stand
+/// `radius (1 / cos slope - 1)` over the height under the centre. Inferred: the terrain's grid
+/// samples lie a metre or more apart, so its slope barely bends under a 0.41 m bottom; checked
+/// against the rest on a 5 cm grid of floor heights over the bottom (`floorat`, recheck
+/// 2026-12-11). Where a side has no height, or the slope is steeper than the capsule stands on
+/// ([`MAX_WALKABLE_SLOPE_DEG`]), the height under the centre. Observed (retail tutorial capture
+/// `newchar-retail-2026-09-18`, 337.6 s, under the ship's ramp at 496.4, 362.1): a terrain cliff
+/// of about 77 degrees gave a rest 1.4 m over the terrain and 1.02 m over the client on the
+/// ramp; the replay body stood still a second there while the client walked down.
+fn round_rest_on_slope(
+    height_at: impl Fn(f32, f32) -> Option<f32>,
+    x: f32,
+    y: f32,
+    radius_m: f32,
+) -> Option<f32> {
+    let centre = height_at(x, y)?;
+    let slope = |low: Option<f32>, high: Option<f32>| {
+        low.zip(high)
+            .map(|(low, high)| (high - low) / (2.0 * radius_m))
+    };
+    let (Some(east), Some(north)) = (
+        slope(height_at(x - radius_m, y), height_at(x + radius_m, y)),
+        slope(height_at(x, y - radius_m), height_at(x, y + radius_m)),
+    ) else {
+        return Some(centre);
+    };
+    let grade_squared = east * east + north * north;
+    if grade_squared > MAX_WALKABLE_SLOPE_DEG.to_radians().tan().powi(2) {
+        return Some(centre);
+    }
+    Some(centre + radius_m * ((1.0 + grade_squared).sqrt() - 1.0))
 }
 
 /// The ground area of one cell; a position outside it is refused.
@@ -563,6 +641,44 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The player capsule's radius, m.
+    const ROUND_RADIUS_M: f32 = 0.41;
+    const ROUND_CLOSE_M: f32 = 1e-4;
+
+    #[test]
+    fn a_round_bottom_rests_on_a_level_surface_at_its_height() {
+        let rest = round_rest_on_slope(|_, _| Some(GROUND_HEIGHT), 3.0, 4.0, ROUND_RADIUS_M);
+        assert_eq!(rest, Some(GROUND_HEIGHT));
+    }
+
+    #[test]
+    fn a_round_bottom_stands_higher_on_a_slope_by_its_slope() {
+        const SLOPE_DEG: f32 = 35.0;
+        let grade = SLOPE_DEG.to_radians().tan();
+        let rest = round_rest_on_slope(|x, _| Some(x * grade), 0.0, 0.0, ROUND_RADIUS_M)
+            .expect("a height");
+        let expected = ROUND_RADIUS_M * (1.0 / SLOPE_DEG.to_radians().cos() - 1.0);
+        assert!(
+            (rest - expected).abs() < ROUND_CLOSE_M,
+            "{rest} against {expected}"
+        );
+    }
+
+    #[test]
+    fn a_round_bottom_on_a_slope_steeper_than_it_stands_on_rests_at_the_height_under_its_centre() {
+        const SLOPE_DEG: f32 = 75.0;
+        let grade = SLOPE_DEG.to_radians().tan();
+        let rest = round_rest_on_slope(|x, _| Some(x * grade), 0.0, 0.0, ROUND_RADIUS_M);
+        assert_eq!(rest, Some(0.0));
+    }
+
+    #[test]
+    fn a_round_bottom_with_no_height_beside_it_rests_at_the_height_under_its_centre() {
+        let rest =
+            round_rest_on_slope(|x, y| (x >= 0.0).then_some(x + y), 0.0, 0.0, ROUND_RADIUS_M);
+        assert_eq!(rest, Some(0.0));
+    }
 
     const RUN_SPEED: f32 = 6.0;
     const MARGIN: f32 = 0.2;
