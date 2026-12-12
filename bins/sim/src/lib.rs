@@ -22,6 +22,7 @@ pub mod objectives;
 pub mod placed_points;
 pub mod player_content;
 pub mod quest_walk;
+pub mod random_encounters;
 pub mod retail_home_points;
 pub mod run;
 pub mod saves;

@@ -180,6 +180,12 @@ impl SpawnLooks {
         looks
     }
 
+    /// Drops the vitals spawns of `indexes` too (the unpicked choices of the random encounter
+    /// masters, [`crate::random_encounters`]).
+    pub fn drop_spawns(&mut self, indexes: impl IntoIterator<Item = usize>) {
+        self.dropped.extend(indexes);
+    }
+
     /// The items of `items` (one per vitals spawn, in spawn order) whose spawns stay.
     pub fn kept<T: Clone>(&self, items: &[T]) -> Vec<T> {
         items

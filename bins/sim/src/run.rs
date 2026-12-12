@@ -43,6 +43,7 @@ use nw_world::dungeon_scripts::{DungeonScripts, Encounter, TargetSlice};
 use nw_world::interaction_animations::{ObjectAnimations, SliceAnimations, start_fragments};
 use nw_world::quest_volumes::LevelQuestVolumes;
 use nw_world::quick_courses::QuickCoursePaths;
+use nw_world::random_encounters::{EncounterSpawns, RandomEncounters};
 use nw_world::records::VitalsSpawn;
 use nw_world::roads::RoadMap;
 use nw_world::script::{DesignData, LevelDesign};
@@ -55,6 +56,7 @@ use crate::gameplay::{GameplayError, load_gameplay, load_shop};
 use crate::mob_ai::{LookAssets, MobAi, SliceVitals, SpawnAi, resolve_ai};
 use crate::mobs::{SpawnFilter, sim_spawns, spawns_of_level};
 use crate::player_content::{MobLooks, PlayerContent};
+use crate::random_encounters::{day_seed, keep_picked_choices};
 use crate::server::{
     Databases, LATENCY_BUCKETS_SECONDS, LoopSettings, METRIC_HANDOFF_TAKE_SECONDS,
     METRIC_SNAPSHOT_SECONDS, METRIC_TICK_PART_SECONDS, ServeError, serve as serve_loop,
@@ -189,7 +191,25 @@ pub struct LoadedLevel {
 pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel, RunError> {
     let build = load_client_build(&config.client_build_config).map_err(RunError::ClientBuild)?;
     let layout = ContentLayout::open(content_dir, &build)?;
-    let world_file = Arc::new(WorldFile::load(&layout, &config.level)?);
+    let mut world_file = WorldFile::load(&layout, &config.level)?;
+    let random_encounters = match RandomEncounters::load(&layout) {
+        Ok(encounters) => {
+            let added = encounters.add_unlisted_spawns(&mut world_file);
+            tracing::info!(
+                added_spawns = added,
+                "random encounters: the scene mobs the level does not list"
+            );
+            Some(encounters)
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "no random encounters: such a master stands the mobs of all its listed scenes; make the file with `content-tool random-encounters`"
+            );
+            None
+        }
+    };
+    let world_file = Arc::new(world_file);
     let level_collision =
         LevelCollision::load(&layout, &config.level).map_err(RunError::Collision)?;
     log_memory("world file and level collision");
@@ -497,7 +517,7 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         objects = content.interaction_animations.len(),
         "interaction animations: the beds, chairs, rugs and pets a player can use"
     );
-    content.spawn_looks = Arc::new(match AliasSpawners::load(&layout) {
+    let mut spawn_looks = match AliasSpawners::load(&layout) {
         Ok(spawners) => {
             let looks = SpawnLooks::of(&spawners, &world_file.level.name, &world_file.vitals);
             tracing::info!(
@@ -515,7 +535,19 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             );
             SpawnLooks::default()
         }
-    });
+    };
+    if let Some(encounters) = &random_encounters {
+        let (masters, unmatched) =
+            EncounterSpawns::of(encounters, &world_file.level.name, &world_file.vitals);
+        let dropped = keep_picked_choices(&mut spawn_looks, &masters, day_seed());
+        tracing::info!(
+            masters = masters.len(),
+            dropped_spawns = dropped,
+            unmatched_choices = unmatched,
+            "random encounters: one scene each, picked by weight"
+        );
+    }
+    content.spawn_looks = Arc::new(spawn_looks);
     content.seasonal_spawns = match nw_world::seasonal_spawns::SeasonalSpawns::load(&layout) {
         Ok(spawns) => {
             tracing::info!(groups = spawns.groups.len(), "seasonal spawn groups");
