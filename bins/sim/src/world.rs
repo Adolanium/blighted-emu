@@ -5249,6 +5249,7 @@ impl SimWorld {
             return Ok(());
         };
         let ended_cutscene = player.flow.cutscene();
+        let shown_level = self.content.progression.shown_level_of(player.experience);
         let mut equip_fail = None;
         let equipped = match message {
             ClientFacetMsg::EquipItem {
@@ -5259,17 +5260,20 @@ impl SimWorld {
                 instance,
                 ..
             } => player.gear.as_mut().and_then(|gear| {
-                gear.equip(bag_slot, equip_slot, quantity, instance, |item_id| {
-                    self.content.is_item_disabled(item_id)
-                })
-                .inspect_err(|refusal| {
-                    tracing::debug!(?refusal, bag_slot, equip_slot, "equip refused");
-                    // Retail answers a failed equip with its slot (3626).
-                    equip_fail = Some(ServerMessage::EquipItemFail(
-                        nw_messages::EquipItemFailMsg { header, equip_slot },
-                    ));
-                })
-                .ok()
+                gear::slot_unlocked(equip_slot, shown_level)
+                    .and_then(|()| {
+                        gear.equip(bag_slot, equip_slot, quantity, instance, |item_id| {
+                            self.content.is_item_disabled(item_id)
+                        })
+                    })
+                    .inspect_err(|refusal| {
+                        tracing::debug!(?refusal, bag_slot, equip_slot, "equip refused");
+                        // Retail answers a failed equip with its slot (3626).
+                        equip_fail = Some(ServerMessage::EquipItemFail(
+                            nw_messages::EquipItemFailMsg { header, equip_slot },
+                        ));
+                    })
+                    .ok()
             }),
             ClientFacetMsg::SwapItems {
                 slot_a,
@@ -5279,7 +5283,9 @@ impl SimWorld {
                 ..
             } => {
                 if let Some(gear) = player.gear.as_mut()
-                    && let Err(refusal) = gear.swap(slot_a, slot_b, instance_a, instance_b)
+                    && let Err(refusal) = gear::slot_unlocked(slot_a, shown_level)
+                        .and_then(|()| gear::slot_unlocked(slot_b, shown_level))
+                        .and_then(|()| gear.swap(slot_a, slot_b, instance_a, instance_b))
                 {
                     tracing::debug!(?refusal, slot_a, slot_b, "swap refused");
                 }
@@ -13870,6 +13876,73 @@ mod tests {
         world
     }
 
+    /// A new character (shown level 1) may not equip into quick slot 4, which opens at 25: the
+    /// equip fails with its slot (3626) and the potions stay in the bag; quick slot 1 takes them.
+    #[test]
+    fn an_equip_into_a_locked_quick_slot_is_refused() {
+        use nw_messages::FacetHeader;
+        use nw_messages::paperdoll::slot::QUICK_SLOTS;
+        const POTIONS: u32 = 2;
+        let mut world = world_with_kit_player(settings(MANY, MAX_PLAYERS).level, CELL_M / 2.0);
+        let entity = world.by_connection[&connection(1)];
+        let header = FacetHeader::of(0, 1);
+        let (bag_slot, instance) = {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            let gear = player.gear.as_mut().expect("gear");
+            let potion = gear::tests::kits()
+                .item(gear::tests::POTION)
+                .expect("potion")
+                .clone();
+            assert!(gear.add(&potion, POTIONS, ItemReason::GmGive));
+            gear.carried()
+                .into_iter()
+                .find_map(|stack| match stack.place {
+                    ItemPlace::Bag(bag_slot) if stack.item_id == gear::tests::POTION => {
+                        Some((u32::from(bag_slot), stack.state.instance?))
+                    }
+                    _ => None,
+                })
+                .expect("the potions in the bag")
+        };
+        let equip = |equip_slot| ClientFacetMsg::EquipItem {
+            header,
+            bag_slot,
+            equip_slot,
+            quantity: POTIONS,
+            instance,
+            flag: 0,
+        };
+        let locked = QUICK_SLOTS[3];
+        world.take_messages();
+        world
+            .facet_message(&connection(1), equip(locked), NOW)
+            .expect("equip");
+        assert!(
+            messages_to(&world.take_messages(), 1).contains(&ServerMessage::EquipItemFail(
+                nw_messages::EquipItemFailMsg {
+                    header,
+                    equip_slot: locked,
+                }
+            )),
+            "a locked slot refuses the equip"
+        );
+        let worn = |world: &SimWorld, slot_id| {
+            world
+                .world
+                .get::<Player>(entity)
+                .and_then(|player| player.gear.as_ref())
+                .and_then(|gear| gear.worn_item(slot_id).map(str::to_owned))
+        };
+        assert_eq!(worn(&world, locked), None);
+        world
+            .facet_message(&connection(1), equip(QUICK_SLOTS[0]), NOW)
+            .expect("equip");
+        assert_eq!(
+            worn(&world, QUICK_SLOTS[0]).as_deref(),
+            Some(gear::tests::POTION)
+        );
+    }
+
     #[test]
     fn a_player_leaves_the_tutorial_without_the_sword_and_with_its_class_bag() {
         let mut at_exit = admit_at(1, TUTORIAL_EXIT.x, true);
@@ -15208,6 +15281,106 @@ mod tests {
         assert!(
             world.quests_of_player(1)[0].run.is_done("t_feed"),
             "the food's effect fired its game event"
+        );
+    }
+
+    /// Retail held effects at the top level (zero-based 69): the food effect with a
+    /// `PotencyPerLevel` (`SpringtideBloom_SpringtideCrumble`, 0.7385, `MODConstitution` 1) held
+    /// 51.96875 (1 + 69 x 0.7385 as a half float), the `FoodRecoveryT3` of the same food 1.
+    #[test]
+    fn a_food_effect_with_a_potency_per_level_scales_with_its_user() {
+        use nw_content::character_points::{ATTRIBUTE_COUNT, CONSTITUTION};
+        use nw_content::item_rules::Consumable;
+        use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
+        use nw_formats::objectstream::lowercase_crc32;
+        const SCALED: &str = "SpringtideBloom_SpringtideCrumble";
+        const PLAIN: &str = "FoodRecoveryT3";
+        const PER_LEVEL: f64 = 0.7385;
+        const ONE_POINT: i64 = 1;
+        const PLAIN_ATTRIBUTE: usize = 1;
+        const TOP_LEVEL: i64 = 69;
+        /// 1 + 69 x 0.7385 = 51.96, rounded.
+        const SCALED_POINTS: u32 = 52;
+        const PLAIN_POINTS: u32 = 1;
+        /// The food's `StatusEffectMod` (none: plain).
+        const FOOD_POTENCY: f64 = 1.0;
+        let attribute = |index: usize| {
+            let mut mods = [None; ATTRIBUTE_COUNT];
+            mods[index] = Some(ONE_POINT);
+            mods
+        };
+        let constitution = CONSTITUTION as usize;
+        let status_effects = StatusEffectRules::build(StatusEffectSource {
+            effects: vec![
+                EffectSourceRow {
+                    status_id: SCALED.to_owned(),
+                    potency_per_level: Some(PER_LEVEL),
+                    attribute_mods: attribute(constitution),
+                    ..EffectSourceRow::default()
+                },
+                EffectSourceRow {
+                    status_id: PLAIN.to_owned(),
+                    attribute_mods: attribute(PLAIN_ATTRIBUTE),
+                    ..EffectSourceRow::default()
+                },
+            ],
+            ..StatusEffectSource::default()
+        });
+        let progression = Progression::build(
+            (0..=TOP_LEVEL).map(|level| (level, level)),
+            std::iter::empty(),
+            std::iter::empty::<(&str, i64)>(),
+        );
+        let mut world = SimWorld::new(
+            settings(MANY, MAX_PLAYERS),
+            WorldIds::random(0).expect("ids"),
+            Arc::new(NoGround),
+            slot("sim-a"),
+            test_combat(),
+            Arc::new(PlayerContent {
+                kits: gear::tests::kits(),
+                status_effects,
+                progression,
+                ..PlayerContent::default()
+            }),
+        );
+        world.set_table(&table(&["sim-a"])).expect("table");
+        world
+            .admit(&admit_at(1, CELL_M / 2.0, true), NOW, SERVER_TIME)
+            .expect("admit");
+        tick(&mut world, NOW);
+        let entity = world.by_connection[&connection(1)];
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .experience = u32::try_from(TOP_LEVEL).expect("experience");
+        let food = Consumable {
+            id: "SBConsumable_SpringtideCrumble".to_owned(),
+            cooldown: None,
+            effects: Vec::new(),
+            disabled_in_combat: false,
+            status_effects: vec![lowercase_crc32(SCALED), lowercase_crc32(PLAIN)],
+            potency: FOOD_POTENCY,
+            duration_override_ms: None,
+            use_tag: None,
+            mount_only: false,
+            required_inactive_limit: None,
+            remove_categories: Vec::new(),
+        };
+        world.add_consumable_effects(entity, &food, NOW);
+        let player = world.world.get::<Player>(entity).expect("player");
+        let rules = &world.content.status_effects;
+        assert_eq!(
+            player.status_effects.attribute_bonus(rules, constitution),
+            SCALED_POINTS
+        );
+        assert_eq!(
+            player
+                .status_effects
+                .attribute_bonus(rules, PLAIN_ATTRIBUTE),
+            PLAIN_POINTS,
+            "an effect without a potency per level keeps the food's potency"
         );
     }
 

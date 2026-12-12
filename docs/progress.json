@@ -3703,6 +3703,18 @@
               "proof": "tests"
             },
             {
+              "check": "A food effect with a potency per level scales with the eater's level, as retail (2026-12-12, tests): potency = base + zero-based level x PotencyPerLevel. At login the current level is used (our choice; retail keeps no use level we know of).",
+              "proof": "tests"
+            },
+            {
+              "check": "An equip or swap into a quick or bag slot that the player's level has not opened is refused, at the retail unlock levels (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "New items fill the stack of the same item in a quick slot first, then the bag stacks, then a new bag stack, as retail (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
               "check": "A deposit into storage fills the stored stack of its item that is not full first, the rest as a new stack (2026-12-12, tests), as retail did; gear never stacks. Before, each deposit opened a new slot.",
               "proof": "tests"
             },
