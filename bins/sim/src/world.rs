@@ -158,6 +158,7 @@ mod points;
 mod progression;
 mod projectile;
 mod puzzles;
+mod quest_cooldowns;
 mod quest_objects;
 mod quest_tracker;
 mod quest_walk;
@@ -1070,6 +1071,9 @@ struct Player {
     quest: Option<QuestTracker>,
     /// The objectives it finished.
     done_quests: Vec<String>,
+    /// The end of the cooldown of each finished repeatable objective whose schedule is a reset
+    /// point, Unix ms ([`quest_cooldowns`]).
+    quest_cooldowns: Vec<(String, u64)>,
     /// Whether its quests changed since they were last taken for a save.
     quests_unsaved: bool,
     /// The version of the newest quest tracker lists its client got from the sim before: this
@@ -1278,13 +1282,14 @@ struct Player {
 }
 
 impl Player {
-    /// Its experience, coins, achievement bits and loot limit counts.
+    /// Its experience, coins, achievement bits, loot limit counts and loot tracker entries.
     fn progression(&self) -> PlayerProgression {
         PlayerProgression {
             experience: self.experience,
             coins: self.coins,
             achievements: self.flow.achievement_bits(),
             loot_limits: self.loot.limit_counts(),
+            loot_tracker: self.loot.carried(),
             masteries: self.masteries.carried(),
             attributes: self.attributes.carried(),
             weapon_points: self.masteries.carried_points(),
@@ -1694,6 +1699,10 @@ pub enum QuestRefusal {
     /// The player finished it and it is not repeatable.
     #[error("the player finished this quest")]
     Done,
+    /// It is repeatable and its cooldown runs: it ends at the next reset of its schedule
+    /// ([`quest_cooldowns`]).
+    #[error("the quest's cooldown runs")]
+    Cooldown,
     /// The player is not of its `RequiredFaction`, or is of the faction it excludes.
     #[error("the player's faction may not take this quest")]
     Faction,
@@ -3636,6 +3645,7 @@ impl SimWorld {
         self.bury_corpses(now_ms);
         self.bags.tick(now_ms);
         self.loot_rights_due(server_time);
+        self.quest_cooldowns_due();
         self.crafts_due(now_ms);
         self.tick_fishing(now_ms);
         self.tick_music(now_ms);
@@ -3945,6 +3955,9 @@ impl SimWorld {
         if !def.repeatable && done.iter().any(|id| id.eq_ignore_ascii_case(&def.id)) {
             return Err(QuestRefusal::Done);
         }
+        if self.quest_cooling(entity, &def.id) {
+            return Err(QuestRefusal::Cooldown);
+        }
         let owner = crate::objectives::RunOwner {
             player: number,
             quest: def.id.clone(),
@@ -4087,6 +4100,7 @@ impl SimWorld {
             player: number,
             objective: quest.def.id.clone(),
         });
+        let cooldown_ends_ms = self.quest_cooldown_end(&quest.def);
         if let Some(entity) = self.player_by_number(number)
             && let Some(mut player) = self.world.get_mut::<Player>(entity)
         {
@@ -4096,6 +4110,9 @@ impl SimWorld {
                 .any(|id| id.eq_ignore_ascii_case(&quest.def.id))
             {
                 player.done_quests.push(quest.def.id.clone());
+            }
+            if let Some(ends_ms) = cooldown_ends_ms {
+                quest_cooldowns::start(&mut player.quest_cooldowns, &quest.def.id, ends_ms);
             }
             player.quests_unsaved = true;
             if let Some(achievement) = &quest.def.achievement {
@@ -4197,7 +4214,8 @@ impl SimWorld {
     }
 
     /// Resets quest `objective` of player `number` (GM `!questreset`): a running quest leaves the
-    /// running quests and the journal as at a drop, the quest leaves the done list, and the
+    /// running quests and the journal as at a drop, the quest leaves the done list and its
+    /// cooldown ends, and the
     /// achievements of the quest and of its unlock steps are cleared, so the player can take it
     /// again from its first step. The items and rewards it gave stay with the player, and the
     /// achievements its lock steps cleared stay cleared (their state before the quest is not
@@ -4228,6 +4246,9 @@ impl SimWorld {
         player
             .done_quests
             .retain(|id| !id.eq_ignore_ascii_case(&def.id));
+        player
+            .quest_cooldowns
+            .retain(|(id, _)| !id.eq_ignore_ascii_case(&def.id));
         let was_done = player.done_quests.len() != done_before;
         if running.is_none() && !was_done {
             return Err(QuestRefusal::NotTaken);
@@ -6172,6 +6193,7 @@ impl SimWorld {
                     migrations: 0,
                     quest: None,
                     done_quests: arrival.quests.done.clone(),
+                    quest_cooldowns: arrival.quests.cooldowns.clone(),
                     quests_unsaved: !arrival.saved,
                     tracker_floor: arrival.quests.tracker_version,
                     experience: arrival.progression.experience,
@@ -6185,7 +6207,10 @@ impl SimWorld {
                     coins: arrival.progression.coins,
                     coins_changed: false,
                     coin_changes: Vec::new(),
-                    loot: loot_bag::PlayerLoot::with_limits(&arrival.progression.loot_limits),
+                    loot: loot_bag::PlayerLoot::arriving(
+                        &arrival.progression.loot_limits,
+                        &arrival.progression.loot_tracker,
+                    ),
                     progression_saved: arrival.saved.then(|| arrival.progression.clone()),
                     masteries: progression::Masteries::of(
                         &arrival_masteries,
@@ -6572,6 +6597,7 @@ fn quests_of(
             })
             .collect(),
         done: player.done_quests.clone(),
+        cooldowns: player.quest_cooldowns.clone(),
         tracker_version: player.tracker_shown(),
     }
 }
@@ -14345,6 +14371,67 @@ mod tests {
         );
     }
 
+    /// Retail login states list the loot tracker entries of before the login
+    /// (`arvaysa_empyrean_m1_first_time_4`: a bag rolled 33.3 s before it), and a looted
+    /// object's lock holds while its looter is away (finding D9): a login and a handoff
+    /// (both [`Player::progression`]) keep both kinds.
+    #[test]
+    fn a_login_keeps_the_loot_tracker_entries_and_their_locks() {
+        const JOINER: u64 = 2;
+        const LISTED: [u8; 16] = [0x3c; 16];
+        const AWAY: [u8; 16] = [0xf7; 16];
+        /// The `m_lootType` of an instanced gather object (retail `master_quest_instanced`).
+        const QUEST_INSTANCED: u32 = 4;
+        /// Its slice's `m_aoiRadius`.
+        const RANGE_M: f32 = 100.0;
+        const AHEAD_NS: u64 = 3_600 * NS_PER_SECOND;
+        let looted_ns = gear::unix_ns(SERVER_TIME);
+        let entry = |bag, away| nw_bus::CarriedLoot {
+            bag,
+            state: nw_messages::loot::LOOT_TAKEN,
+            kind: QUEST_INSTANCED,
+            reset_ns: looted_ns + AHEAD_NS,
+            looted_ns,
+            privileged: false,
+            position: nw_bus::StoredPoint::of(nw_bus::Point {
+                x: CELL_M / 2.0,
+                y: 0.0,
+                z: 0.0,
+            }),
+            interact_tag: 0,
+            rarity: 0,
+            away,
+            range: Some(nw_bus::CarriedLootRange {
+                radius_bits: RANGE_M.to_bits(),
+                daily_reset: true,
+            }),
+        };
+        let tracker = vec![entry(LISTED, false), entry(AWAY, true)];
+        let mut world = limited_flint_world();
+        world.server_ms = SERVER_TIME;
+        let mut admit = admit_at(JOINER, CELL_M / 2.0, true);
+        admit.progression = PlayerProgression {
+            loot_tracker: tracker.clone(),
+            ..saved_progression()
+        };
+        world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+        let entity = world.player_by_number(JOINER).expect("player");
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert!(player.loot.opened(&LISTED), "the listed lock holds");
+        assert!(player.loot.opened(&AWAY), "the lock off the list holds");
+        assert_eq!(player.progression().loot_tracker, tracker);
+        let listed: Vec<_> = player
+            .extra_members
+            .iter()
+            .filter_map(|member| match &member.state {
+                MemberState::LootTracker(state) => state.loot.as_ref(),
+                _ => None,
+            })
+            .flat_map(|list| list.elements.iter().map(|loot| loot.bag))
+            .collect();
+        assert_eq!(listed, [LISTED], "the login state lists the listed entry");
+    }
+
     #[test]
     fn a_login_comes_back_with_its_saved_vitals_cooldowns_pvp_wish_turns_and_bait() {
         const JOINER: u64 = 2;
@@ -15412,6 +15499,113 @@ mod tests {
         assert!(done.active.is_empty());
         assert_eq!(done.done, [QUEST]);
         assert_eq!(world.start_quest(1, QUEST, NOW), Err(QuestRefusal::Done));
+        assert_eq!(world.start_quest(1, REPEATABLE_QUEST, NOW), Ok(()));
+    }
+
+    /// A `Daily` repeatable quest finished at the retail time of `0699_0101_Barkimedes_v2`
+    /// (2026-06-13 16:49:22 UTC, an EU Central server) cools down until the daily reset
+    /// (2026-06-14 03:00 UTC): it is refused before, its `AchievementId` clears at the reset, and
+    /// the cooldown goes with a save and a handoff ([`quest_cooldowns`]).
+    #[test]
+    fn a_daily_repeatable_quest_cools_down_until_the_daily_reset() {
+        use crate::objectives::{TaskBook, TaskRow};
+        use crate::player_content::{ObjectiveRow, QuestBook};
+        use nw_content::achievements::AchievementIndexes;
+        use nw_content::generated::ScheduleData;
+        use nw_content::loot_limits::{LootLimitRules, LootLimits};
+        use nw_content::resets::{ResetClock, ServerRegion};
+        use nw_content::schedules::Schedules;
+        const DAILY: &str = "Daily";
+        const DONE_MARK: &str = "Q_Daily_Done";
+        const DONE_BIT: u32 = 100;
+        /// The server times (ms since 2000-01-01) of the completion and of the reset.
+        const DONE_SERVER_MS: u64 = 834_684_562_000;
+        const RESET_SERVER_MS: u64 = 834_721_200_000;
+        const RESET_UNIX_MS: u64 = 1_781_406_000_000;
+        let mut world = quest_world();
+        let content = Arc::make_mut(&mut world.content);
+        content.achievements = AchievementIndexes::build([(DONE_MARK.to_owned(), DONE_BIT)]);
+        content.quests = QuestBook::build(
+            [ObjectiveRow {
+                id: REPEATABLE_QUEST.to_owned(),
+                root: "d_root".to_owned(),
+                repeatable: true,
+                achievement: Some(DONE_MARK.to_owned()),
+                schedule: Some(DAILY.to_owned()),
+                ..ObjectiveRow::default()
+            }],
+            TaskBook::new(vec![
+                TaskRow {
+                    task_id: "d_root".to_owned(),
+                    kind: "ConsecutiveTaskContainer".to_owned(),
+                    sub_tasks: vec!["d_wait".to_owned()],
+                    ..TaskRow::default()
+                },
+                TaskRow {
+                    task_id: "d_wait".to_owned(),
+                    kind: "TaskTimer".to_owned(),
+                    duration: Some(QUEST_SECONDS),
+                    ..TaskRow::default()
+                },
+            ]),
+        );
+        content.schedules = Schedules::build(
+            &[ScheduleData {
+                comments: None,
+                end_date: None,
+                end_weekday: None,
+                main_menu_coat_override: None,
+                main_menu_override: None,
+                schedule_id: DAILY.to_owned(),
+                scheduled_quest_description: None,
+                start_date: Some("*-*-*TDailyCooldown".to_owned()),
+                start_weekday: None,
+                utc: None,
+            }],
+            &[],
+        );
+        content.loot_limits = Some(LootLimitRules {
+            limits: LootLimits::default(),
+            clock: ResetClock {
+                region: ServerRegion::EuCentral,
+            },
+        });
+        world.achievement_rules = AchievementRules::of(
+            &world.content.achievements,
+            &world.content.archetype_unlocks,
+        );
+        world.server_ms = DONE_SERVER_MS;
+        let entity = world.player_by_number(1).expect("player");
+        let has_mark = |world: &SimWorld| {
+            world.world.get::<Player>(entity).is_some_and(|player| {
+                player
+                    .flow
+                    .has_achievement(&world.achievement_rules, DONE_MARK)
+            })
+        };
+        world.start_quest(1, REPEATABLE_QUEST, NOW).expect("start");
+        world.tick_quests(NOW + QUEST_TIMER_MS);
+        assert!(has_mark(&world), "set at the completion");
+        let saved = world
+            .departures()
+            .pop()
+            .and_then(|departure| departure.quests)
+            .expect("quests");
+        assert_eq!(
+            saved.cooldowns,
+            [(REPEATABLE_QUEST.to_owned(), RESET_UNIX_MS)],
+            "a save and a handoff carry it"
+        );
+        world.server_ms = RESET_SERVER_MS - 1;
+        world.quest_cooldowns_due();
+        assert_eq!(
+            world.start_quest(1, REPEATABLE_QUEST, NOW),
+            Err(QuestRefusal::Cooldown)
+        );
+        assert!(has_mark(&world), "kept until the reset");
+        world.server_ms = RESET_SERVER_MS;
+        world.quest_cooldowns_due();
+        assert!(!has_mark(&world), "clear at the reset");
         assert_eq!(world.start_quest(1, REPEATABLE_QUEST, NOW), Ok(()));
     }
 

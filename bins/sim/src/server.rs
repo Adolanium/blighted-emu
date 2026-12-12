@@ -2856,6 +2856,7 @@ fn saved_quests(quests: &PlayerQuests) -> SavedQuests {
             })
             .collect(),
         done: quests.done.clone(),
+        cooldowns: quests.cooldowns.clone(),
     }
 }
 
@@ -2894,6 +2895,25 @@ fn saved_progression(progression: &PlayerProgression, taken_at_ms: u64) -> Saved
                 count: limit.count,
                 counted_ns: limit.counted_ns,
                 ends_ns: limit.ends_ns,
+            })
+            .collect(),
+        loot_tracker: progression
+            .loot_tracker
+            .iter()
+            .map(|entry| nw_db::SavedTrackedLoot {
+                bag: entry.bag,
+                state: entry.state,
+                kind: entry.kind,
+                reset_ns: entry.reset_ns,
+                looted_ns: entry.looted_ns,
+                privileged: entry.privileged,
+                position: entry.position.bits(),
+                interact_tag: entry.interact_tag,
+                rarity: entry.rarity,
+                away: entry.away,
+                range: entry
+                    .range
+                    .map(|range| (range.radius_bits, range.daily_reset)),
             })
             .collect(),
         // The season experience is the account's ([`saved_account_season`]).
@@ -4458,8 +4478,8 @@ mod tests {
             assert_eq!(
                 character_quests(db, ada.1).await.expect("load"),
                 Some(SavedQuests {
-                    active: Vec::new(),
                     done: vec![DONE_QUEST.to_owned()],
+                    ..SavedQuests::default()
                 })
             );
         })

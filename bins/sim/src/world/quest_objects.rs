@@ -296,7 +296,8 @@ impl SimWorld {
     }
 
     /// Fires game event `event` for player `number`: its whisper plays on the client (5070),
-    /// its coins, experience, territory standing and item go to the player, it counts on the leaderboards it feeds,
+    /// its coins, experience, territory standing and item go to the player, its status effect
+    /// goes on the player ([`Self::add_event_effect`]), it counts on the leaderboards it feeds,
     /// and it is an event of the quest.
     pub(super) fn fire_game_event(&mut self, number: u64, event: &str, now_ms: u64) {
         let dice = &mut self.dice;
@@ -325,6 +326,7 @@ impl SimWorld {
         }
         tracing::info!(player = number, event, whisper = ?reward.whisper, "game event");
         self.grant_event_standing(number, event);
+        self.add_event_effect(number, event);
         self.give_loot(
             number,
             reward.item.into_iter().collect(),

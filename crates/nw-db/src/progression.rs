@@ -2,8 +2,9 @@
 //! The progression of a character besides its items and quests (world migrations 0006 to
 //! 0008, 0010 for its travel state, 0012 for its mounts, 0013 for its ability slots and meta
 //! achievements, 0024 for its recipe cooldowns, 0025 for its faction, 0026 for its consumable
-//! status effects, 0034 for its log out state and 0048 for its rested experience): its experience,
-//! coins, achievement bits, loot limit counts, weapon masteries, spent points, travel state,
+//! status effects, 0034 for its log out state, 0048 for its rested experience and 0060 for its
+//! loot tracker): its experience, coins, achievement bits, loot limit counts, loot tracker
+//! entries, weapon masteries, spent points, travel state,
 //! mounts, mapped ability slots, meta achievements, recipe cooldown counts, faction, held
 //! consumable effects, vitals, ability cooldowns and rested experience. `sim` saves it; the director
 //! loads it at a join.
@@ -24,6 +25,7 @@ use crate::faction::{SavedFaction, character_faction, save_character_faction};
 use crate::log_out_state::{
     SavedLogOutState, character_log_out_state, save_character_log_out_state,
 };
+use crate::loot_tracker::{SavedTrackedLoot, character_loot_tracker, save_character_loot_tracker};
 use crate::meta_achievements::{SavedMeta, SavedSlot, character_meta, save_character_meta};
 use crate::mounts::{SavedMounts, character_mounts, save_character_mounts};
 use crate::music::{SavedMusic, character_music, save_character_music};
@@ -69,6 +71,8 @@ pub struct SavedProgression {
     pub achievements: Vec<u32>,
     /// The loot limit counts, by limit id.
     pub loot_limits: Vec<SavedLootLimit>,
+    /// The loot tracker entries, in their order (world migration 0060).
+    pub loot_tracker: Vec<SavedTrackedLoot>,
     /// The total experience of each weapon mastery, by its `CategoricalProgressionID`.
     pub masteries: BTreeMap<String, u32>,
     /// The attribute points spent on each attribute (`CharacterAttributeType` id, points), in
@@ -206,6 +210,7 @@ pub async fn character_progression(
     let consumable_cooldowns = character_consumable_cooldowns(world, character_id).await?;
     let log_out_state = character_log_out_state(world, character_id).await?;
     let rested = character_rested(world, character_id).await?;
+    let loot_tracker = character_loot_tracker(world, character_id).await?;
     Ok(Some(SavedProgression {
         experience: from_column(experience, "experience")?,
         coins: from_column(coins, "coins")?,
@@ -224,6 +229,7 @@ pub async fn character_progression(
                 })
             })
             .collect::<Result<_, DbError>>()?,
+        loot_tracker,
         masteries: masteries
             .into_iter()
             .map(|(category, experience)| Ok((category, from_column(experience, "mastery")?)))
@@ -456,6 +462,7 @@ pub(crate) async fn save_progression_in(
     .await?;
     save_character_log_out_state(transaction, character_id, &progression.log_out_state).await?;
     save_character_rested(transaction, character_id, &progression.rested).await?;
+    save_character_loot_tracker(transaction, character_id, &progression.loot_tracker).await?;
     Ok(SaveOutcome::Saved)
 }
 
@@ -515,6 +522,40 @@ mod infra_tests {
                     count: 32,
                     counted_ns: 1_792_696_951_894_621_000,
                     ends_ns: 1_792_746_000_894_621_000,
+                },
+            ],
+            // The retail bag that the login state of `arvaysa_empyrean_m1_first_time_4` listed,
+            // and a gathered object off the list with the 100 m range of `master_quest_instanced`.
+            loot_tracker: vec![
+                SavedTrackedLoot {
+                    bag: [0x3c; 16],
+                    state: 1,
+                    kind: 1,
+                    reset_ns: 1_782_920_592_215_169_300,
+                    looted_ns: 1_782_920_292_215_169_000,
+                    privileged: true,
+                    position: [
+                        1.5_f32.to_bits(),
+                        (-2.0_f32).to_bits(),
+                        300.25_f32.to_bits(),
+                    ],
+                    interact_tag: 0,
+                    rarity: 4,
+                    away: false,
+                    range: None,
+                },
+                SavedTrackedLoot {
+                    bag: [0xf7; 16],
+                    state: 2,
+                    kind: 4,
+                    reset_ns: 1_781_380_181_546_513_170,
+                    looted_ns: 1_781_379_985_371_577_600,
+                    privileged: false,
+                    position: [u32::MAX; 3],
+                    interact_tag: u32::MAX,
+                    rarity: 0,
+                    away: true,
+                    range: Some((100.0_f32.to_bits(), true)),
                 },
             ],
             masteries: BTreeMap::from([

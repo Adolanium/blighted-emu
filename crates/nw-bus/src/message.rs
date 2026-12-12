@@ -659,6 +659,10 @@ pub struct PlayerQuests {
     pub active: Vec<(String, QuestRun)>,
     /// The ids of the finished objectives.
     pub done: Vec<String>,
+    /// The end of the cooldown of each finished repeatable objective whose `ScheduleId` is a
+    /// reset point: (objective id, Unix ms; world migration 0061).
+    #[serde(default)]
+    pub cooldowns: Vec<(String, u64)>,
     /// The version of the newest quest tracker lists the client has; the next sim's lists go on
     /// above it, with or without an active quest (live 2026-09-18: the tutorial's lists ended at
     /// version 44 and the beach sim started at 2, so the client dropped every beach quest list,
@@ -679,6 +683,9 @@ pub struct PlayerProgression {
     pub achievements: Vec<u32>,
     /// Its loot limit counts, ended ones too, by limit id.
     pub loot_limits: Vec<LootLimitCount>,
+    /// Its loot tracker entries, listed and away (world migration 0060).
+    #[serde(default)]
+    pub loot_tracker: Vec<CarriedLoot>,
     /// The total experience of each weapon mastery, by its `CategoricalProgressionData` id
     /// (world migration 0007).
     pub masteries: BTreeMap<String, u32>,
@@ -1088,6 +1095,43 @@ pub struct LootLimitCount {
     pub counted_ns: u64,
     /// Unix nanoseconds when it goes back to 0.
     pub ends_ns: u64,
+}
+
+/// One entry of a player's loot tracker (`m_lootTrackerEntries`), as a join, a handoff and a
+/// save carry it: a bag it may loot or a looted object it may not open again before the reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarriedLoot {
+    /// The bag's or object's entity id.
+    pub bag: [u8; 16],
+    /// `m_lootState`.
+    pub state: u32,
+    /// `m_lootType`.
+    pub kind: u32,
+    /// `m_resetTime`, Unix ns.
+    pub reset_ns: u64,
+    /// `m_lootedTime`, Unix ns.
+    pub looted_ns: u64,
+    /// `m_requiresPrivilegedLooters`.
+    pub privileged: bool,
+    /// `m_position`.
+    pub position: StoredPoint,
+    /// `m_interactTag`.
+    pub interact_tag: u32,
+    /// The byte after `m_interactTag`: the best rarity of the bag's items.
+    pub rarity: u8,
+    /// It is off the replicated list: its looter was beyond its range.
+    pub away: bool,
+    /// The range by which it follows its looter, when it has one.
+    pub range: Option<CarriedLootRange>,
+}
+
+/// How a looted object's tracker entry follows its looter, as [`CarriedLoot`] carries it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarriedLootRange {
+    /// The object's slice's `m_aoiRadius`, as the bit pattern of its metres (`f32::to_bits`).
+    pub radius_bits: u32,
+    /// The entry ends at the world's daily reset.
+    pub daily_reset: bool,
 }
 
 /// One recipe cooldown count of a player (`nw_content::recipe_cooldowns`).
@@ -1896,6 +1940,39 @@ mod tests {
                 counted_ns: 1_792_696_951_894_621_000,
                 ends_ns: 1_793_091_600_894_621_000,
             }],
+            // The retail entry that a login state of `arvaysa_empyrean_m1_first_time_4` listed
+            // (rolled 33 s before the login), and a looted object that follows its looter.
+            loot_tracker: vec![
+                CarriedLoot {
+                    bag: [0x3c; 16],
+                    state: 1,
+                    kind: 1,
+                    reset_ns: 1_782_920_592_215_169_300,
+                    looted_ns: 1_782_920_292_215_169_000,
+                    privileged: true,
+                    position: StoredPoint::of(POINT),
+                    interact_tag: 0,
+                    rarity: 4,
+                    away: false,
+                    range: None,
+                },
+                CarriedLoot {
+                    bag: [u8::MAX; 16],
+                    state: u32::MAX,
+                    kind: u32::MAX,
+                    reset_ns: u64::MAX,
+                    looted_ns: u64::MAX,
+                    privileged: false,
+                    position: StoredPoint::of(POINT),
+                    interact_tag: u32::MAX,
+                    rarity: u8::MAX,
+                    away: true,
+                    range: Some(CarriedLootRange {
+                        radius_bits: 100.0_f32.to_bits(),
+                        daily_reset: true,
+                    }),
+                },
+            ],
             masteries: BTreeMap::from([("GreatSwordAbilityTable".to_owned(), 20)]),
             attributes: vec![(2, 15)],
             weapon_points: vec![("Ability_Greatsword_Combo".to_owned(), 1)],
@@ -2238,7 +2315,8 @@ mod tests {
                         }),
                     },
                 )],
-                done: vec!["01_SoleSurvivor2".to_owned()],
+                done: vec!["01_SoleSurvivor2".to_owned(), "C10A_Q5R_Souls".to_owned()],
+                cooldowns: vec![("C10A_Q5R_Souls".to_owned(), 1_798_786_800_000)],
                 tracker_version: 7,
             },
             motion: Some(HandoffMotion {
