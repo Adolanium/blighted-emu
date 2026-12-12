@@ -131,6 +131,11 @@ impl<G: Ground + ?Sized> Ground for AmongCharacters<'_, G> {
             .or_else(|| self.character_wall(from, to))
     }
 
+    /// The level's solids only: a character's capsule is met as a wall ([`Self::wall`]).
+    fn first_solid(&self, from: Position, to: Position) -> Option<(Position, Option<u64>)> {
+        self.ground.first_solid(from, to)
+    }
+
     fn road_share(&self, x: f32, y: f32) -> f32 {
         self.ground.road_share(x, y)
     }
@@ -145,6 +150,18 @@ impl<G: Ground + ?Sized> Ground for AmongCharacters<'_, G> {
 
     fn no_stand(&self, feet: Position) -> bool {
         self.ground.no_stand(feet)
+    }
+
+    fn closed_by_walk_map(&self, feet: Position) -> bool {
+        self.ground.closed_by_walk_map(feet)
+    }
+
+    fn no_stand_sized(&self, feet: Position, radius_m: f32) -> bool {
+        self.ground.no_stand_sized(feet, radius_m)
+    }
+
+    fn closed_by_walk_map_sized(&self, feet: Position, radius_m: f32) -> bool {
+        self.ground.closed_by_walk_map_sized(feet, radius_m)
     }
 }
 
@@ -272,6 +289,36 @@ mod tests {
             "past it, the capsules apart"
         );
         assert_normal(step_wall(AT, to(4.0, 0.0)), [-1.0, 0.0]);
+    }
+
+    /// Flat ground under a low rock: every upright line over the feet meets it.
+    struct UnderRock;
+
+    impl Ground for UnderRock {
+        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+            Some(0.0)
+        }
+
+        fn first_solid(&self, from: Position, _: Position) -> Option<(Position, Option<u64>)> {
+            Some((from, None))
+        }
+    }
+
+    /// Before, the level's solids were lost here: the live player's capsule fitted in a rock and
+    /// walked in under its top.
+    #[test]
+    fn the_level_s_solids_still_stop_the_capsule_among_the_characters() {
+        let ground = AmongCharacters {
+            ground: &UnderRock,
+            characters: &[],
+            player_height_m: CapsuleShape::Default.height_m(),
+        };
+        assert_eq!(ground.first_solid(AT, to(0.0, 0.0)), Some((AT, None)));
+        assert!(!crate::character::capsule_fits(
+            &ground,
+            AT,
+            CapsuleShape::Default
+        ));
     }
 
     #[test]
