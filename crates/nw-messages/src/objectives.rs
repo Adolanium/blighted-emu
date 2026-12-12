@@ -25,6 +25,9 @@ use crate::wire::{MessageError, Reader, Writer};
 pub const OBJECTIVES_TYPE_INDEX: u64 = 3857;
 /// The own player component of the objectives.
 pub const OBJECTIVES_COMPONENT: u64 = 22;
+/// The target-id constant of the player's `ObjectivesComponent` (Observed: the target less the
+/// entity of the 2617 and 2709 headers of 4 retail characters).
+pub const OBJECTIVES_TARGET: u64 = 0x588a_5c02_9aec_02ac;
 
 /// Slots of the class: slot 0 (`gracePeriodEndTime`) and slot 1 (the lists).
 const SLOTS: u8 = 2;
