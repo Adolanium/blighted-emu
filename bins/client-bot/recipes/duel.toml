@@ -1,4 +1,4 @@
 name = "duel"
 action = "duel"
 status = "unknown"
-unknown = "no retail capture holds a duel challenge and its accept (Unknown: the duel messages)"
+unknown = "retail holds the challenge (3404) and the reply (3406) in one stretch of one player, but the 3404 body names the retail target's character id as UUID text; a recipe sends recorded bodies only, and has no field for its partner bot's character id (Unknown: how the fleet hands a bot its partner's id)"

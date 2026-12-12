@@ -1,4 +1,1057 @@
 name = "crouch"
 action = "crouch"
-status = "unknown"
-unknown = "a scan of the retail captures with the client-bot key reader found Crouch in two captures; on its release frame retail did not write the inputs 157 and 238 that the crouch key set gives, and wrote 238 on the last held frame (Unknown: the retail crouch release set)"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/walk_run_request-4a551362351a4926/walk_run_request/dtls/ledger.bin"
+connection = "2599845125968:0"
+from_ms = 1782941725226
+to_ms = 1782941739791
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "action slots: the key sets of nw-messages client_keys, each checked frame by frame against this stretch by the recipe gate (Observed)",
+]
+note = "a run with one Crouch press in Forward with Left; recorded inputs: 7 rotateyaw, 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 439 rotate_character, 585 rotatepitch; left-out inputs: 43 move_forward, 248 move_left, 257 move_right"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward", "Right"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 11
+keys = ["Forward", "Right"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = ["Forward", "Right"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward", "Right"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward", "Right"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+left_out = [257]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 6
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 6
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+left_out = [248]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 16
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = ["Forward", "Crouch"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [171, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 8
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 10
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [171, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward", "Right"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = ["Forward", "Right"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward", "Right"]
+activity = "idle"
+interaction = false
+recorded = [171, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = ["Forward", "Right"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 29
+keys = ["Forward", "Right"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 8
+keys = ["Forward", "Right"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 11
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [171, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+recorded = [171, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+recorded = [171, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 7
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+recorded = [171, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 12
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 9
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 14
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward", "Right"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = ["Forward", "Right"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = ["Right"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 6
+keys = ["Right"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = ["Dodge", "Right"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Dodge", "Right"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Dodge", "Right"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Right"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Right"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = ["Right"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Right"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = ["Right"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = ["Right"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = ["Right"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = ["Right"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Right"]
+activity = "idle"
+interaction = false
+recorded = [171, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = ["Right"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = ["Forward", "Right"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 8
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward", "Left", "Crouch"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward", "Left", "Crouch", "SummonMount"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward", "Left", "Crouch"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = ["Forward", "Left", "Crouch"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+recorded = [171, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 7
+keys = ["Left"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = ["Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = ["Left"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Left"]
+activity = "idle"
+interaction = false
+recorded = [171, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = ["Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Left"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Left"]
+activity = "idle"
+interaction = false
+recorded = [171, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Left"]
+activity = "idle"
+interaction = false
+recorded = [171, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = ["Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Left"]
+activity = "idle"
+interaction = false
+recorded = [171, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 9
+keys = ["Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 14
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 7
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 11
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 6
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 6
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward", "Left"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 21
+keys = ["Forward"]
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+left_out = [43]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

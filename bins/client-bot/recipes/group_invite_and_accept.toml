@@ -1,4 +1,4 @@
 name = "group_invite_and_accept"
 action = "group_invite_and_accept"
 status = "unknown"
-unknown = "no retail capture holds a group invite and its accept (Unknown: the invite messages)"
+unknown = "retail holds the invite (3492) with the invitee's character id as UUID text, and the accept (3495) with the invite id from the invitee's own groups state; a recipe sends recorded bodies only, and the light bot reads no groups state (Unknown: the partner id hand-over and a groups state reader in the light bot)"
