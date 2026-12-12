@@ -882,27 +882,6 @@ impl Gear {
         true
     }
 
-    /// The weapon of main-hand option slot `slot_id` is in the client's hand already (its attack
-    /// showed it): drawn and in the hand at once, the option put away keeping the time `time_ns`.
-    /// The client is not told: a sent change makes it switch weapons (live 2026-09-18). Other
-    /// players see the new hand ([`Gear::hands`]).
-    pub(super) fn take_in_hand(&mut self, slot_id: u32, time_ns: u64) {
-        let option = slot_id.saturating_sub(slot::MAIN_HAND_OPTION_1);
-        if self.draw(option, 0, time_ns) {
-            self.attach_at_ms = None;
-            self.attached = true;
-            self.told = self.hands();
-        }
-    }
-
-    /// The lowest main-hand option slot whose item `wanted` picks.
-    pub(super) fn option_with(&self, wanted: impl Fn(&str) -> bool) -> Option<u32> {
-        self.main_hand()
-            .filter(|(_, stack)| wanted(&stack.item_id))
-            .map(|(slot_id, _)| slot_id)
-            .min()
-    }
-
     /// Gives main-hand options 1 and 2 the shots and reload time of their weapons by
     /// `weapon_of(item)`, at time `time_ns`: a new weapon in an option comes loaded.
     pub(super) fn arm(&mut self, weapon_of: impl Fn(&str) -> Option<(u8, u64)>, time_ns: u64) {
@@ -924,13 +903,6 @@ impl Gear {
                 };
             }
         }
-    }
-
-    /// The weapon in the hand has shots but none is loaded: it reloads.
-    pub(super) fn held_empty(&self) -> bool {
-        self.held_option()
-            .and_then(ammo_index)
-            .is_some_and(|index| self.ammo[index].max > 0 && self.ammo[index].loaded == 0)
     }
 
     /// The shots loaded in the weapon in the hand; `None` when the hand holds no main-hand
@@ -2075,13 +2047,15 @@ pub(crate) mod tests {
             .expect("worn");
         }
         assert_eq!(gear.hands().off_hand, None, "all sheathed");
-        gear.take_in_hand(slot::MAIN_HAND_OPTION_1, 0);
+        assert!(gear.draw(0, 0, 0));
+        gear.tick_hands(ATTACH_MS, 0);
         assert_eq!(
             gear.hands().off_hand,
             Some(slot::OFF_HAND_OPTION_1),
             "with the sword"
         );
-        gear.take_in_hand(slot::MAIN_HAND_OPTION_2, 0);
+        assert!(gear.draw(1, ATTACH_MS, 0));
+        gear.tick_hands(2 * ATTACH_MS, 0);
         assert_eq!(
             gear.hands().off_hand,
             None,
@@ -2415,7 +2389,8 @@ pub(crate) mod tests {
         const REMOVED_NS: u64 = 2;
         let kits = kits();
         let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
-        gear.take_in_hand(slot::MAIN_HAND_OPTION_1, DRAWN_NS);
+        assert!(gear.draw(0, 0, DRAWN_NS));
+        gear.tick_hands(ATTACH_MS, DRAWN_NS);
         assert!(gear.remove(SWORD, REMOVED_NS, ItemReason::GmGive));
         let after = gear.take_change().expect("change");
         let public = after.paperdoll.public.as_ref().expect("public");
@@ -3036,34 +3011,6 @@ pub(crate) mod tests {
         assert!(gear.draw(1, NOW, 1));
         gear.tick_hands(NOW + MARKER_MS, AWAY_NS);
         assert_eq!(gear.drawn(), Some(slot::MAIN_HAND_OPTION_1 + 1));
-    }
-
-    #[test]
-    fn other_players_see_the_weapon_the_hand_took_from_an_attack() {
-        let kits = kits();
-        let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
-        let items = gear.shown_version();
-        let before = gear.hands();
-        gear.take_in_hand(slot::MAIN_HAND_OPTION_1, 1);
-        assert_eq!(gear.take_change(), None, "the own client is not told");
-        assert_ne!(gear.hands(), before, "other players see the new hand");
-        assert_eq!(gear.hands().drawn, Some(slot::MAIN_HAND_OPTION_1));
-        assert_eq!(gear.shown_version(), items, "the items did not change");
-        let held = gear.hands();
-        gear.take_in_hand(slot::MAIN_HAND_OPTION_1, 2);
-        assert_eq!(gear.hands(), held, "the same weapon is no change");
-        // A later draw the own client is told of is a change of the hands alone.
-        assert!(gear.draw(1, 0, 3));
-        let change = gear.take_change().expect("the client is told");
-        assert_eq!(
-            change
-                .paperdoll
-                .owner
-                .as_ref()
-                .and_then(|owner| owner.visible_items.as_ref()),
-            None
-        );
-        assert_eq!(gear.shown_version(), items, "the version stays");
     }
 
     #[test]
