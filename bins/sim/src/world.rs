@@ -2633,6 +2633,7 @@ impl SimWorld {
         let war = self.war_kind_of(entity);
         // A field borrow: the facts hold the open gather while the player is changed below.
         let open_gathers = &self.open_gathers;
+        let encumbrance = self.encumbrance_share(entity);
         let health = self
             .world
             .get::<Vitals>(entity)
@@ -2662,6 +2663,7 @@ impl SimWorld {
                 trading: self.trading(player.number),
                 road_share: f64::from(self.ground.road_share(server_at.x, server_at.y)),
                 gather: gathering::cage_gather(open_gathers, player.number),
+                encumbrance,
             })
             .unwrap_or_default();
         let mut player = self.world.get_mut::<Player>(entity)?;

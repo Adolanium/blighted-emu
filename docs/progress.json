@@ -3675,6 +3675,10 @@
               "proof": "tests"
             },
             {
+              "check": "The movement test for encumbrance weighs the bag against the carry limit (1x, or 1.5x for the immobilized test), not the worn equip load (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
               "check": "A consumable use puts the other held consumables of its cooldown group on 80% of their own cooldown, each entry naming the used item, as retail (725 of 725 entries); saved per consumable (world migration 0070) (2026-12-12, tests). A group member not held at the use waits while the group runs (our choice).",
               "proof": "tests"
             },
