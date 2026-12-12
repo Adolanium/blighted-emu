@@ -2617,6 +2617,7 @@ impl SimWorld {
         let ground = AmongCharacters {
             ground: level,
             characters: &characters,
+            player_height_m: player.tracked.capsule_shape().height_m(),
         };
         let held = player
             .camera_held_until_ms

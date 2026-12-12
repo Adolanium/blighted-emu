@@ -719,6 +719,11 @@ impl CapsuleShape {
             Self::Mount => MOUNT_CAPSULE_HALF_LINE_M,
         }
     }
+
+    /// The shape's height from the feet to its top, m: its middle line and a radius at each end.
+    pub const fn height_m(self) -> f32 {
+        2.0 * (PLAYER_RADIUS_M + self.half_line_m())
+    }
 }
 
 /// A speed and how fast it is reached, from one action list row.
@@ -2058,7 +2063,7 @@ pub fn capsule_fits(ground: &(impl Ground + ?Sized), feet: Position, shape: Caps
 /// body steps onto) to the capsule's top: no roof, beam or rock over the feet lower than the
 /// body ([`capsule_fits`]).
 fn has_head_room(ground: &(impl Ground + ?Sized), feet: Position, shape: CapsuleShape) -> bool {
-    let top = feet.z + 2.0 * (PLAYER_RADIUS_M + shape.half_line_m());
+    let top = feet.z + shape.height_m();
     let from = Position {
         z: feet.z + STEP_UP_M,
         ..feet
@@ -3984,7 +3989,7 @@ impl Character {
     }
 
     /// The capsule shape of the body now: the mount's, else its posture's.
-    const fn capsule_shape(&self) -> CapsuleShape {
+    pub const fn capsule_shape(&self) -> CapsuleShape {
         match (self.mount, self.posture) {
             (Some(_), _) => CapsuleShape::Mount,
             (None, Posture::Stand) => CapsuleShape::Default,

@@ -75,8 +75,8 @@ use super::{Body, MESSAGE_CHANNEL, Outgoing, Placement, Player, Position, SimWor
 use crate::combat::{AttackOutcome, AttackRefusal, RemoteHit, RespawnRefusal};
 use crate::mob_ai::GuardHit;
 use crate::mobs::{
-    Capsule, DEFAULT_BLOCK_STAMINA, DEFAULT_HIT_TAG, DEFAULT_MOB_CAPSULE, MobAttackIntent,
-    MobReach, MoveHit, spawn_index,
+    Capsule, DEFAULT_BLOCK_STAMINA, DEFAULT_HIT_TAG, MobAttackIntent, MobReach, MoveHit,
+    spawn_index,
 };
 use crate::objectives::Event;
 
@@ -965,13 +965,15 @@ pub(super) fn homing_body(
     Some(CharacterBody {
         x: at.x,
         y: at.y,
+        feet_m: at.z,
         radius_m: body.radius_m,
+        height_m: body.height_m,
     })
 }
 
-/// [`homing_body`] among the bodies `characters` on the player's own floor, for a player that
-/// looks along the yaw `facing`: the replays of retail captures, which know a mob's place on
-/// the ground plane and its radius only (`content-tool` `own_replay`).
+/// [`homing_body`] among the bodies `characters`, for a player that looks along the yaw
+/// `facing`: the replays of retail captures, which know a mob's place and its capsule
+/// (`content-tool` `own_replay`).
 pub fn homing_body_among(
     attack: &BasicAttack,
     from: Position,
@@ -984,11 +986,11 @@ pub fn homing_body_among(
             let at = Position {
                 x: body.x,
                 y: body.y,
-                z: from.z,
+                z: body.feet_m,
             };
             let capsule = Capsule {
                 radius_m: body.radius_m,
-                ..DEFAULT_MOB_CAPSULE
+                height_m: body.height_m,
             };
             (index, at, capsule)
         })
@@ -2986,6 +2988,7 @@ impl SimWorld {
                     let ground = AmongCharacters {
                         ground: level,
                         characters: &characters,
+                        player_height_m: player.tracked.capsule_shape().height_m(),
                     };
                     #[allow(clippy::cast_precision_loss, reason = "a charge of a few seconds")]
                     let since_ms = played_ms as f32;
@@ -3415,6 +3418,7 @@ impl SimWorld {
             let ground = AmongCharacters {
                 ground: level,
                 characters: &characters,
+                player_height_m: player.tracked.capsule_shape().height_m(),
             };
             let started = start(&mut player.tracked, &ground, sea_level_m)?;
             (started, player.tracked.position())
@@ -3952,10 +3956,15 @@ impl SimWorld {
         living
             .into_iter()
             .filter(|(_, place)| place.horizontal_distance(at) < CHARACTER_SEARCH_M)
-            .map(|(mob, place)| CharacterBody {
-                x: place.x,
-                y: place.y,
-                radius_m: self.mobs.capsule(mob).radius_m,
+            .map(|(mob, place)| {
+                let capsule = self.mobs.capsule(mob);
+                CharacterBody {
+                    x: place.x,
+                    y: place.y,
+                    feet_m: place.z,
+                    radius_m: capsule.radius_m,
+                    height_m: capsule.height_m,
+                }
             })
             .collect()
     }
