@@ -354,6 +354,12 @@ pub enum Condition {
     BeingApplied(Vec<u32>),
     /// The ability the event used is one of these (`AbilityList`), by CRC-32 of the lowercase id.
     Performed(Vec<u32>),
+    /// The consumable the event used is one of these items (`IsConsumableIds`), by CRC-32 of
+    /// the lowercase item id (the rows write `serumregent5` and `SerumRegenT5`).
+    UsedConsumable(Vec<u32>),
+    /// The consumable the event used is none of these items (`IsNotConsumableIds`), by CRC-32
+    /// of the lowercase item id.
+    NotUsedConsumable(Vec<u32>),
 }
 
 /// Which cooldowns a cooldown effect changes (`CDRImmediatelyOptions`).
@@ -596,6 +602,14 @@ fn conditions_of(row: &AbilityData) -> Vec<Condition> {
     let used = crcs_of(row.ability_list.as_deref());
     if !used.is_empty() {
         conditions.push(Condition::Performed(used));
+    }
+    let consumables = crcs_of(row.is_consumable_ids.as_deref());
+    if !consumables.is_empty() {
+        conditions.push(Condition::UsedConsumable(consumables));
+    }
+    let not_consumables = crcs_of(row.is_not_consumable_ids.as_deref());
+    if !not_consumables.is_empty() {
+        conditions.push(Condition::NotUsedConsumable(not_consumables));
     }
     if row.damage_is_melee == Some(true) {
         conditions.push(Condition::Melee);
@@ -1110,6 +1124,24 @@ mod tests {
                 ])]
             );
         }
+        let potion = PassiveAbility::of_row(&row(serde_json::json!({
+            "ability_id": "Test_OnPotion",
+            "on_used_consumable": true,
+            "is_consumable_ids": "PotionHealthT1,serumregent5",
+            "is_not_consumable_ids": "PotionGypsumYellow",
+            "self_apply_status_effect": "Status_A"
+        })))
+        .expect("passive");
+        assert_eq!(
+            potion.conditions,
+            [
+                Condition::UsedConsumable(vec![
+                    lowercase_crc32("PotionHealthT1"),
+                    lowercase_crc32("SerumRegenT5"),
+                ]),
+                Condition::NotUsedConsumable(vec![lowercase_crc32("PotionGypsumYellow")]),
+            ]
+        );
         let healed = PassiveAbility::of_row(&row(serde_json::json!({
             "ability_id": "Test_Healed",
             "on_healed": true,
