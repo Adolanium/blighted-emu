@@ -1404,8 +1404,10 @@ impl SimWorld {
             (caster.from, aim),
             now_ms,
         );
-        let end =
-            reaches_enemies.then(|| self.shot_stop(&shot, (caster.from, aim), met_mob, &places));
+        // Where the shot stops: the mob it met, a solid or the ground before it, or nowhere.
+        // A spell on friends only flies to the same stop, where its secondary opens.
+        let stop = self.shot_stop(&shot, (caster.from, aim), met_mob, &places);
+        let end = reaches_enemies.then_some(stop);
         // The line and the end of each spell shot, to check them against the crosshair (live
         // 2026-12-08: light casts with the crosshair on a mob 14.7 m away hurt nothing).
         tracing::debug!(
@@ -1465,7 +1467,7 @@ impl SimWorld {
             });
         }
         if let Some(secondary) = &spell.secondary {
-            let (at, flight_s) = self.shot_end(caster, &shot, aim, met_mob, met_friend);
+            let (at, flight_s) = self.shot_end(caster, &shot, aim, stop, met_friend);
             let area = SpellArea::new(
                 caster,
                 secondary,
@@ -1494,17 +1496,25 @@ impl SimWorld {
             .collect()
     }
 
-    /// Where `shot` of `caster` along `aim` ends, and after how long (seconds): at the mob or
-    /// player it meets first, else at its end ([`Shot::end`]).
+    /// Where `shot` of `caster` along `aim` ends, and after how long (seconds): at the friend it
+    /// meets first, else at its `stop` ([`SimWorld::shot_stop`]: the mob, or the solid or ground
+    /// in front of it), else at its end ([`Shot::end`]). Retail `general-other-01`: an Orb of
+    /// Protection cast at the caster's feet spawned its impact (80.743 s) and the caster got its
+    /// heal (80.826 s). Live 2026-12-12 03:27:55.356 (sim-4): the Orb stopped on the ground
+    /// 1.17 m away and its heal area opened at the end of its reach, 48 m away.
     fn shot_end(
         &mut self,
         caster: &Caster,
         shot: &Shot,
         aim: AimLine,
-        met_mob: Option<(u64, f32)>,
+        stop: ShotEnd,
         met_friend: Option<(u64, f32)>,
     ) -> (Position, f32) {
-        let mob = met_mob.and_then(|(mob, flight_s)| Some((self.target_at(mob)?, flight_s)));
+        let stopped = match stop {
+            ShotEnd::Body { target, flight_s } => self.target_at(target).map(|at| (at, flight_s)),
+            ShotEnd::Level { stop, flight_s } => Some((stop.at, flight_s)),
+            ShotEnd::Free => None,
+        };
         let friend = met_friend.and_then(|(bits, flight_s)| {
             let at = self
                 .world
@@ -1513,8 +1523,12 @@ impl SimWorld {
                 .position();
             Some((at, flight_s))
         });
-        let first = match (mob, friend) {
-            (Some(mob), Some(friend)) => Some(if friend.1 < mob.1 { friend } else { mob }),
+        let first = match (stopped, friend) {
+            (Some(stopped), Some(friend)) => Some(if friend.1 < stopped.1 {
+                friend
+            } else {
+                stopped
+            }),
             (one, other) => one.or(other),
         };
         first.unwrap_or_else(|| {
@@ -3654,6 +3668,49 @@ mod tests {
         world.tick_spell_areas(landed);
         let held = world.mob_effects.get(&mob_entity(0)).expect("effects");
         assert!(holds_effect(held, &world.content.status_effects, GROUND));
+    }
+
+    /// Live 2026-12-12 03:27:55.356 (sim-4): an Orb of Protection cast 0.72 rad down met the
+    /// ground 1.17 m ahead and its heal area opened 48 m away, at the end of its reach, so the
+    /// lone caster got no heal. Retail `general-other-01`: the impact spawned at 80.743 s and
+    /// the caster got its heal at 80.826 s. The area opens where the shot meets the ground.
+    #[test]
+    fn a_projectile_into_the_ground_opens_its_secondary_spell_there() {
+        /// The Orb's look down of the live cast.
+        const LIVE_PITCH: f32 = 0.719_472_6;
+        let (mut world, caster) = spell_fight(&[]);
+        with_ground_effect(&mut world);
+        let feet = world
+            .world
+            .get::<super::super::Body>(caster)
+            .expect("body")
+            .motion
+            .position();
+        world.ground = Arc::new(super::super::projectile::tests::SolidFloor(feet.z));
+        world.world.get_mut::<Player>(caster).expect("player").view = Some(LookDir {
+            yaw: FACING_WEST,
+            pitch: LIVE_PITCH,
+        });
+        let heal_area = SpellRow {
+            radius_m: Some(SPLASH_M),
+            damage_row: None,
+            status_effects: vec![GROUND.to_owned()],
+            target_types: Some("Friend".to_owned()),
+            ..spell()
+        };
+        let orb = SpellRow {
+            target_types: Some("All".to_owned()),
+            secondary: Some(Box::new(heal_area)),
+            ..bolt(None)
+        };
+        world.cast_ability_spell(caster, "Test", &orb, CastKind::Plain, NOW);
+        let landed = NOW + BOLT_FLIGHT_MS;
+        world.player_swings_due(landed);
+        world.tick_spell_areas(landed);
+        assert!(
+            holds_ground(&mut world, 1),
+            "the caster stands in its heal (live: the area opened 48 m away)"
+        );
     }
 
     /// The ability tests on the sim's own path: a test player joins a test world and sends its
