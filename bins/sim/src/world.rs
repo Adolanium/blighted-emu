@@ -29,8 +29,11 @@ use nw_bus::{
     ScriptLogLine, SimSlot, SnapMob, SnapPlayer,
 };
 use nw_common::logging::PLAY_TARGET;
+use nw_content::equip_load::EquipLoads;
 use nw_content::mutations::MutationCatalog;
 use nw_content::recipe_cooldowns::{CooldownCount, RecipeCooldownCounts};
+use nw_content::resets::{ResetClock, ResetCycle};
+use nw_content::shop::ShopCatalog;
 use nw_formats::mannequin_motion::Traversal;
 use nw_messages::client_input::{
     ADD_TO_JOURNAL_KIND, CRAFTING_STATION_KIND, GATHER_KIND, LOOT_KIND, LORE_KIND,
@@ -155,6 +158,7 @@ mod points;
 mod progression;
 mod projectile;
 mod puzzles;
+mod quest_cooldowns;
 mod quest_objects;
 mod quest_tracker;
 mod quest_walk;
@@ -1067,6 +1071,9 @@ struct Player {
     quest: Option<QuestTracker>,
     /// The objectives it finished.
     done_quests: Vec<String>,
+    /// The end of the cooldown of each finished repeatable objective whose schedule is a reset
+    /// point, Unix ms ([`quest_cooldowns`]).
+    quest_cooldowns: Vec<(String, u64)>,
     /// Whether its quests changed since they were last taken for a save.
     quests_unsaved: bool,
     /// The version of the newest quest tracker lists its client got from the sim before: this
@@ -1138,8 +1145,8 @@ struct Player {
     /// The open-world interaction it runs and the interact tags of its object, from its start
     /// to the client's end of it (`TaskInteract`).
     open_interaction: Option<(u64, Vec<String>)>,
-    /// The raw id of the mission board it opened last.
-    open_board: Option<[u8; nw_bus::MISSION_BOARD_ID_LEN]>,
+    /// The mission board it opened last ([`missions::OpenBoard`]).
+    open_board: Option<missions::OpenBoard>,
     /// The version of its objective interactor's mission list.
     board_version: u64,
     /// The missions its faction's board offers it ([`faction_board`]).
@@ -1163,6 +1170,13 @@ struct Player {
     /// Its running consumable cooldowns, and whether they changed since the last bundle.
     cooldowns: Vec<ConsumableCooldown>,
     cooldowns_changed: bool,
+    /// The last purchase of each shop offer with a cooldown, by `ConversionID` (the 2932
+    /// `gencds`), and whether one came since the last bundle.
+    shop_purchases: Vec<nw_bus::PlayerShopPurchase>,
+    shop_purchases_changed: bool,
+    /// The next daily reset its client got (2932 `nextDailyCooldown`), Unix ns; `None` before
+    /// its first card.
+    next_daily_sent_ns: Option<u64>,
     /// The repeating vitals changes of the consumables it used.
     item_effects: item_calls::ItemEffects,
     /// Its status effects ([`status_effects`]).
@@ -1231,6 +1245,13 @@ struct Player {
     loot: loot_bag::PlayerLoot,
     /// Its last open-world gather that ended: its client's cancel of it comes after the end.
     ended_gather: Option<InteractionRequest>,
+    /// The interaction of its gather whose start set its name tag to
+    /// [`nw_messages::player_components::NAME_TAG_GATHERING`]; the client's end of that
+    /// interaction (2473) sets it back ([`gathering`]).
+    name_tag_gather: Option<u64>,
+    /// Its name tag was set since its login: from then on its cards carry the name tag
+    /// ([`Player::name_tag`]).
+    name_tag_set: bool,
     /// The tutorial's static level entities it sees.
     statics: StaticViews,
     /// The tutorial's asset entities it sees.
@@ -1261,13 +1282,14 @@ struct Player {
 }
 
 impl Player {
-    /// Its experience, coins, achievement bits and loot limit counts.
+    /// Its experience, coins, achievement bits, loot limit counts and loot tracker entries.
     fn progression(&self) -> PlayerProgression {
         PlayerProgression {
             experience: self.experience,
             coins: self.coins,
             achievements: self.flow.achievement_bits(),
             loot_limits: self.loot.limit_counts(),
+            loot_tracker: self.loot.carried(),
             masteries: self.masteries.carried(),
             attributes: self.attributes.carried(),
             weapon_points: self.masteries.carried_points(),
@@ -1305,6 +1327,7 @@ impl Player {
                     end_us: cooldown.end_us,
                 })
                 .collect(),
+            shop_purchases: self.shop_purchases.clone(),
             vitals: self.health_sent.map(|health| nw_bus::VitalsAtSave {
                 health,
                 mana_milli: to_milli(self.abilities.mana.current),
@@ -1680,6 +1703,10 @@ pub enum QuestRefusal {
     /// The player finished it and it is not repeatable.
     #[error("the player finished this quest")]
     Done,
+    /// It is repeatable and its cooldown runs: it ends at the next reset of its schedule
+    /// ([`quest_cooldowns`]).
+    #[error("the quest's cooldown runs")]
+    Cooldown,
     /// The player is not of its `RequiredFaction`, or is of the faction it excludes.
     #[error("the player's faction may not take this quest")]
     Faction,
@@ -3628,6 +3655,7 @@ impl SimWorld {
         self.bury_corpses(now_ms);
         self.bags.tick(now_ms);
         self.loot_rights_due(server_time);
+        self.quest_cooldowns_due();
         self.crafts_due(now_ms);
         self.tick_fishing(now_ms);
         self.tick_music(now_ms);
@@ -3937,6 +3965,9 @@ impl SimWorld {
         if !def.repeatable && done.iter().any(|id| id.eq_ignore_ascii_case(&def.id)) {
             return Err(QuestRefusal::Done);
         }
+        if self.quest_cooling(entity, &def.id) {
+            return Err(QuestRefusal::Cooldown);
+        }
         let owner = crate::objectives::RunOwner {
             player: number,
             quest: def.id.clone(),
@@ -4079,6 +4110,7 @@ impl SimWorld {
             player: number,
             objective: quest.def.id.clone(),
         });
+        let cooldown_ends_ms = self.quest_cooldown_end(&quest.def);
         if let Some(entity) = self.player_by_number(number)
             && let Some(mut player) = self.world.get_mut::<Player>(entity)
         {
@@ -4088,6 +4120,9 @@ impl SimWorld {
                 .any(|id| id.eq_ignore_ascii_case(&quest.def.id))
             {
                 player.done_quests.push(quest.def.id.clone());
+            }
+            if let Some(ends_ms) = cooldown_ends_ms {
+                quest_cooldowns::start(&mut player.quest_cooldowns, &quest.def.id, ends_ms);
             }
             player.quests_unsaved = true;
             if let Some(achievement) = &quest.def.achievement {
@@ -4189,7 +4224,8 @@ impl SimWorld {
     }
 
     /// Resets quest `objective` of player `number` (GM `!questreset`): a running quest leaves the
-    /// running quests and the journal as at a drop, the quest leaves the done list, and the
+    /// running quests and the journal as at a drop, the quest leaves the done list and its
+    /// cooldown ends, and the
     /// achievements of the quest and of its unlock steps are cleared, so the player can take it
     /// again from its first step. The items and rewards it gave stay with the player, and the
     /// achievements its lock steps cleared stay cleared (their state before the quest is not
@@ -4220,6 +4256,9 @@ impl SimWorld {
         player
             .done_quests
             .retain(|id| !id.eq_ignore_ascii_case(&def.id));
+        player
+            .quest_cooldowns
+            .retain(|(id, _)| !id.eq_ignore_ascii_case(&def.id));
         let was_done = player.done_quests.len() != done_before;
         if running.is_none() && !was_done {
             return Err(QuestRefusal::NotTaken);
@@ -4381,6 +4420,7 @@ impl SimWorld {
     fn tick_quests(&mut self, now_ms: u64) {
         self.reset_quests_of_closed_schedules();
         let numbers: Vec<u64> = self.quests.keys().copied().collect();
+        let unix_ms = self.unix_ms();
         for number in numbers {
             let position = self
                 .player_by_number(number)
@@ -4463,7 +4503,11 @@ impl SimWorld {
                     level: Some(&level),
                     territories: Some(&territories),
                     of_family: Some(&of_family),
-                    houses: Some(player.travel.houses()),
+                    house_score: Some(
+                        player
+                            .travel
+                            .best_decoration_score(&content.travel, unix_ms),
+                    ),
                 };
                 for quest in quests.iter_mut() {
                     effects.extend(quest.run.sync(&facts, now_ms));
@@ -5236,6 +5280,7 @@ impl SimWorld {
             return Ok(());
         };
         let ended_cutscene = player.flow.cutscene();
+        let shown_level = self.content.progression.shown_level_of(player.experience);
         let mut equip_fail = None;
         let equipped = match message {
             ClientFacetMsg::EquipItem {
@@ -5246,17 +5291,20 @@ impl SimWorld {
                 instance,
                 ..
             } => player.gear.as_mut().and_then(|gear| {
-                gear.equip(bag_slot, equip_slot, quantity, instance, |item_id| {
-                    self.content.is_item_disabled(item_id)
-                })
-                .inspect_err(|refusal| {
-                    tracing::debug!(?refusal, bag_slot, equip_slot, "equip refused");
-                    // Retail answers a failed equip with its slot (3626).
-                    equip_fail = Some(ServerMessage::EquipItemFail(
-                        nw_messages::EquipItemFailMsg { header, equip_slot },
-                    ));
-                })
-                .ok()
+                gear::slot_unlocked(equip_slot, shown_level)
+                    .and_then(|()| {
+                        gear.equip(bag_slot, equip_slot, quantity, instance, |item_id| {
+                            self.content.is_item_disabled(item_id)
+                        })
+                    })
+                    .inspect_err(|refusal| {
+                        tracing::debug!(?refusal, bag_slot, equip_slot, "equip refused");
+                        // Retail answers a failed equip with its slot (3626).
+                        equip_fail = Some(ServerMessage::EquipItemFail(
+                            nw_messages::EquipItemFailMsg { header, equip_slot },
+                        ));
+                    })
+                    .ok()
             }),
             ClientFacetMsg::SwapItems {
                 slot_a,
@@ -5266,7 +5314,9 @@ impl SimWorld {
                 ..
             } => {
                 if let Some(gear) = player.gear.as_mut()
-                    && let Err(refusal) = gear.swap(slot_a, slot_b, instance_a, instance_b)
+                    && let Err(refusal) = gear::slot_unlocked(slot_a, shown_level)
+                        .and_then(|()| gear::slot_unlocked(slot_b, shown_level))
+                        .and_then(|()| gear.swap(slot_a, slot_b, instance_a, instance_b))
                 {
                     tracing::debug!(?refusal, slot_a, slot_b, "swap refused");
                 }
@@ -5618,6 +5668,7 @@ impl SimWorld {
             target: vitals.lock_target(),
             looking_through_loadout: player.looking_through_loadout,
             mount: player.mount.remote(),
+            name_tag: player.name_tag(),
             social: player.shown_social(),
             faction: player.public_faction(),
             remote_effects: player.status_effects.remote_entries(status_effects),
@@ -5949,6 +6000,9 @@ impl SimWorld {
             cooldown_abilities: &content.cooldown_abilities,
             store: &content.store,
             entitlement_indexes: &content.entitlement_indexes,
+            reset_clock: content.loot_limits.as_ref().map(|rules| rules.clock),
+            shops: &content.shops,
+            equip_loads: &content.equip_loads,
             mutations: &content.mutations,
             mutation_unix_s: self.unix_s(),
             territories: &self.territories,
@@ -6148,6 +6202,7 @@ impl SimWorld {
                     migrations: 0,
                     quest: None,
                     done_quests: arrival.quests.done.clone(),
+                    quest_cooldowns: arrival.quests.cooldowns.clone(),
                     quests_unsaved: !arrival.saved,
                     tracker_floor: arrival.quests.tracker_version,
                     experience: arrival.progression.experience,
@@ -6161,7 +6216,10 @@ impl SimWorld {
                     coins: arrival.progression.coins,
                     coins_changed: false,
                     coin_changes: Vec::new(),
-                    loot: loot_bag::PlayerLoot::with_limits(&arrival.progression.loot_limits),
+                    loot: loot_bag::PlayerLoot::arriving(
+                        &arrival.progression.loot_limits,
+                        &arrival.progression.loot_tracker,
+                    ),
                     progression_saved: arrival.saved.then(|| arrival.progression.clone()),
                     masteries: progression::Masteries::of(
                         &arrival_masteries,
@@ -6241,9 +6299,14 @@ impl SimWorld {
                             consumable: cooldown.consumable,
                             end_us: cooldown.end_us,
                             group: cooldown.group,
+                            // The saved consumable is the one that started it.
+                            started_by: cooldown.consumable,
                         })
                         .collect(),
                     cooldowns_changed: !arrival.progression.consumable_cooldowns.is_empty(),
+                    shop_purchases: arrival.progression.shop_purchases.clone(),
+                    shop_purchases_changed: false,
+                    next_daily_sent_ns: None,
                     item_effects: item_calls::ItemEffects::default(),
                     status_effects: status_effects::StatusEffects::default(),
                     passives: passives::PassiveReady::default(),
@@ -6293,6 +6356,8 @@ impl SimWorld {
                     encounter_object_versions: HashMap::new(),
                     bag_versions: HashMap::new(),
                     ended_gather: None,
+                    name_tag_gather: None,
+                    name_tag_set: false,
                     statics: StaticViews::default(),
                     assets: AssetViews::default(),
                     solids: None,
@@ -6541,6 +6606,7 @@ fn quests_of(
             })
             .collect(),
         done: player.done_quests.clone(),
+        cooldowns: player.quest_cooldowns.clone(),
         tracker_version: player.tracker_shown(),
     }
 }
@@ -6654,6 +6720,12 @@ struct Neighbourhood<'a> {
     /// The store table and the bit of each entitlement, for the entitlement state.
     store: &'a StoreTable,
     entitlement_indexes: &'a EntitlementIndexes,
+    /// The server's resets ([`PlayerContent::loot_limits`]) and the shops' offers, for the next
+    /// resets and the shop purchase cooldowns of the cooldowns state.
+    reset_clock: Option<ResetClock>,
+    shops: &'a ShopCatalog,
+    /// The item weights, for the storages' weights of the global storage state.
+    equip_loads: &'a EquipLoads,
     /// The week's mutated expeditions.
     mutations: &'a MutationCatalog,
     /// Unix seconds of this tick, for the mutation week.
@@ -6884,6 +6956,33 @@ impl Neighbourhood<'_> {
                         gear.take_change()
                     }
                 });
+                // The weight and the stack count of each storage: whole with the first card,
+                // then one changed entry per storage whose items changed, at the version of the
+                // gear change that carries its container change (retail `Playthrough_Part_19`
+                // 113.582 s).
+                let storage_counts = match (&gear, player.gear.as_mut()) {
+                    (Some(_), Some(held)) => {
+                        let changed = held.take_storage_changes();
+                        if first {
+                            Some((held.storage_loads(self.equip_loads), held.version()))
+                        } else {
+                            let loads: Vec<_> = changed
+                                .iter()
+                                .filter_map(|storage| held.storage_load(storage, self.equip_loads))
+                                .collect();
+                            (!loads.is_empty()).then(|| (loads, held.version()))
+                        }
+                    }
+                    _ => None,
+                };
+                let storage_counts = storage_counts.map(|(loads, version)| {
+                    if first {
+                        player.list_version += 1;
+                        loot_bag::storage_card(&loads, player.list_version, version)
+                    } else {
+                        loot_bag::storage_counts_change(&loads, version)
+                    }
+                });
                 // Retail sends one storage search items (7048) per changed item before the
                 // bundle of the change, with the player's last search ([`storage_search`]).
                 let item_changes = match (&gear, &player.gear) {
@@ -7036,8 +7135,54 @@ impl Neighbourhood<'_> {
                         None => {}
                     }
                 }
-                let cooldowns = (consumables.is_some() || keys.iter().any(Option::is_some))
-                    .then_some(CooldownsState { keys, consumables });
+                // The shop purchase cooldowns and the next resets (proof
+                // `quest-recheck/wire-2932-2938.md`, section 1): with the first card, `gencds` only
+                // when it has an entry; the next resets again alone once the daily reset passed;
+                // `gencds` whole again after a purchase with a cooldown
+                // ([`economy::general_cooldowns`]).
+                let now_ns = gear::unix_ns(self.server_time);
+                let purchased = std::mem::take(&mut player.shop_purchases_changed);
+                let general = self
+                    .reset_clock
+                    .filter(|_| first || purchased)
+                    .map(|clock| {
+                        economy::general_cooldowns(self.shops, clock, &player.shop_purchases)
+                    })
+                    .filter(|elements| !elements.is_empty())
+                    .map(|elements| {
+                        player.list_version += 1;
+                        FullList {
+                            version: Some(player.list_version),
+                            elements,
+                        }
+                    });
+                let reset_passed = player
+                    .next_daily_sent_ns
+                    .is_some_and(|sent_ns| now_ns >= sent_ns);
+                let (next_daily_ns, next_weekly_ns) = self
+                    .reset_clock
+                    .filter(|_| first || reset_passed)
+                    .map(|clock| {
+                        (
+                            clock.end_ns(ResetCycle::Daily, now_ns),
+                            clock.end_ns(ResetCycle::Weekly, now_ns),
+                        )
+                    })
+                    .unzip();
+                if next_daily_ns.is_some() {
+                    player.next_daily_sent_ns = next_daily_ns;
+                }
+                let cooldowns = (consumables.is_some()
+                    || keys.iter().any(Option::is_some)
+                    || general.is_some()
+                    || next_daily_ns.is_some())
+                .then_some(CooldownsState {
+                    keys,
+                    consumables,
+                    general,
+                    next_daily_ns,
+                    next_weekly_ns,
+                });
                 // What the account holds: whole with the first card, then whole again after each
                 // change (retail sent the whole lists 0.3 s after each store purchase).
                 let entitlements = (first || std::mem::take(&mut player.entitlements_changed))
@@ -7222,6 +7367,9 @@ impl Neighbourhood<'_> {
                     for member in point_members.into_iter().flatten() {
                         put_member(&mut group.members, member);
                     }
+                    if let Some(member) = storage_counts {
+                        put_member(&mut group.members, member);
+                    }
                     if let Some(member) = player.status_effects.take_member(first) {
                         put_member(&mut group.members, member);
                     }
@@ -7241,7 +7389,8 @@ impl Neighbourhood<'_> {
                         put_member(&mut group.members, member);
                     }
                     // The card carries the faction, as retail's (a change sent before the
-                    // client took the player as its own was lost: live 2026-11-15).
+                    // client took the player as its own was lost: live 2026-11-15), and the
+                    // name tag once it was set ([`Player::name_tag`]).
                     if first {
                         put_member(
                             &mut group.members,
@@ -7249,6 +7398,12 @@ impl Neighbourhood<'_> {
                                 .own_faction_card(self.now_ms, self.server_time)
                                 .member()?,
                         );
+                        if let Some(hide_level) = player.name_tag() {
+                            put_member(
+                                &mut group.members,
+                                nw_messages::player_components::name_tag_member(hide_level),
+                            );
+                        }
                     }
                     if achievements.is_some() {
                         player.mount.achievements_changed();
@@ -8376,6 +8531,22 @@ mod tests {
         Some(bundle_in(&message.envelopes[0]))
     }
 
+    /// The member states of the own group of the bundle of `who` in `outgoing`; none without a
+    /// bundle.
+    pub(super) fn own_member_states(
+        outgoing: &[Outgoing],
+        who: &ConnectionRef,
+    ) -> Vec<MemberState> {
+        bundle_of(outgoing, who)
+            .map(|bundle| SlotRead::of(&bundle).expect("read").updates)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(SlotUpdate::is_local_player)
+            .flat_map(|update| update.members)
+            .map(|member| member.state)
+            .collect()
+    }
+
     fn bundle_in(bytes: &[u8]) -> ReplicatedStateBundle {
         let envelope = Envelope::decode(bytes).expect("envelope");
         let Some(Ok(ServerMessage::Bundle(bundle))) = ServerMessage::from_envelope(&envelope)
@@ -8781,7 +8952,64 @@ mod tests {
                 + PLAYERS * SLOT_2_SPAWN_MEMBERS,
             "3 bundles of 3 groups: the own player's card, its empty player components and its \
              position, each other player's card, the states retail shows of it and its \
-             position, and the slot-2 entity of each player"
+             position (no name tag before a gather), and the slot-2 entity of each player"
+        );
+    }
+
+    /// The name tag states of the first cards that player 1 gets of itself and of player 2,
+    /// when both players' name tags were set since their login (`gathered`) or not.
+    fn first_card_name_tags(gathered: bool) -> (Vec<MemberState>, Vec<MemberState>) {
+        use nw_messages::player_components::PLAYER_NAME_TAG_TYPE_INDEX;
+        const VIEWER: u64 = 1;
+        const OTHER: u64 = 2;
+        const APART_M: f32 = 2.0;
+        let mut world = world_with_spawns(Vec::new());
+        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        join(&mut world, VIEWER, CELL_M / 2.0);
+        join(&mut world, OTHER, CELL_M / 2.0 + APART_M);
+        for number in [VIEWER, OTHER] {
+            let entity = world.player_by_number(number).expect("player");
+            world
+                .world
+                .get_mut::<Player>(entity)
+                .expect("player")
+                .name_tag_set = gathered;
+        }
+        let messages = tick(&mut world, NOW + OWN_CARD_DELAY_MS).messages;
+        let name_tags = |entity| -> Vec<MemberState> {
+            states_of(&world, &messages, &connection(VIEWER), entity)
+                .into_iter()
+                .filter(|state| state.type_index() == PLAYER_NAME_TAG_TYPE_INDEX)
+                .collect()
+        };
+        (name_tags(VIEWER), name_tags(OTHER))
+    }
+
+    /// Inferred ([`nw_messages::player_components::NAME_TAG_IDLE`]): a card holds the name tag
+    /// only once the player's name tag was set since its login, then at 0 outside a gather.
+    /// Before, the own card sets no slot of it and another player's card leaves it out.
+    #[test]
+    fn a_card_carries_the_name_tag_at_0_only_after_the_first_gather() {
+        use nw_messages::player_components::{
+            NAME_TAG_IDLE, PLAYER_NAME_TAG_TYPE_INDEX, name_tag_member,
+        };
+        let (own, other) = first_card_name_tags(false);
+        assert_eq!(
+            own,
+            [MemberState::Empty(nw_messages::EmptyState {
+                class: PLAYER_NAME_TAG_TYPE_INDEX
+            })],
+            "the own card before a gather: no slot set"
+        );
+        assert!(
+            other.is_empty(),
+            "another player's card before a gather: none"
+        );
+        let idle = name_tag_member(NAME_TAG_IDLE).state;
+        assert_eq!(
+            first_card_name_tags(true),
+            (vec![idle.clone()], vec![idle]),
+            "both cards after a gather: 0"
         );
     }
 
@@ -8841,7 +9069,7 @@ mod tests {
         assert_eq!(
             cards[0], retail,
             "the states retail shows of another player, never its coins, bags or progression \
-             points"
+             points, and no name tag before its first gather"
         );
         /// The ALC slot byte of slot 0 alone.
         const ALC_SLOT_0: u8 = 0x01;
@@ -13683,6 +13911,73 @@ mod tests {
         world
     }
 
+    /// A new character (shown level 1) may not equip into quick slot 4, which opens at 25: the
+    /// equip fails with its slot (3626) and the potions stay in the bag; quick slot 1 takes them.
+    #[test]
+    fn an_equip_into_a_locked_quick_slot_is_refused() {
+        use nw_messages::FacetHeader;
+        use nw_messages::paperdoll::slot::QUICK_SLOTS;
+        const POTIONS: u32 = 2;
+        let mut world = world_with_kit_player(settings(MANY, MAX_PLAYERS).level, CELL_M / 2.0);
+        let entity = world.by_connection[&connection(1)];
+        let header = FacetHeader::of(0, 1);
+        let (bag_slot, instance) = {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            let gear = player.gear.as_mut().expect("gear");
+            let potion = gear::tests::kits()
+                .item(gear::tests::POTION)
+                .expect("potion")
+                .clone();
+            assert!(gear.add(&potion, POTIONS, ItemReason::GmGive));
+            gear.carried()
+                .into_iter()
+                .find_map(|stack| match stack.place {
+                    ItemPlace::Bag(bag_slot) if stack.item_id == gear::tests::POTION => {
+                        Some((u32::from(bag_slot), stack.state.instance?))
+                    }
+                    _ => None,
+                })
+                .expect("the potions in the bag")
+        };
+        let equip = |equip_slot| ClientFacetMsg::EquipItem {
+            header,
+            bag_slot,
+            equip_slot,
+            quantity: POTIONS,
+            instance,
+            flag: 0,
+        };
+        let locked = QUICK_SLOTS[3];
+        world.take_messages();
+        world
+            .facet_message(&connection(1), equip(locked), NOW)
+            .expect("equip");
+        assert!(
+            messages_to(&world.take_messages(), 1).contains(&ServerMessage::EquipItemFail(
+                nw_messages::EquipItemFailMsg {
+                    header,
+                    equip_slot: locked,
+                }
+            )),
+            "a locked slot refuses the equip"
+        );
+        let worn = |world: &SimWorld, slot_id| {
+            world
+                .world
+                .get::<Player>(entity)
+                .and_then(|player| player.gear.as_ref())
+                .and_then(|gear| gear.worn_item(slot_id).map(str::to_owned))
+        };
+        assert_eq!(worn(&world, locked), None);
+        world
+            .facet_message(&connection(1), equip(QUICK_SLOTS[0]), NOW)
+            .expect("equip");
+        assert_eq!(
+            worn(&world, QUICK_SLOTS[0]).as_deref(),
+            Some(gear::tests::POTION)
+        );
+    }
+
     #[test]
     fn a_player_leaves_the_tutorial_without_the_sword_and_with_its_class_bag() {
         let mut at_exit = admit_at(1, TUTORIAL_EXIT.x, true);
@@ -14085,6 +14380,67 @@ mod tests {
         );
     }
 
+    /// Retail login states list the loot tracker entries of before the login
+    /// (`arvaysa_empyrean_m1_first_time_4`: a bag rolled 33.3 s before it), and a looted
+    /// object's lock holds while its looter is away (finding D9): a login and a handoff
+    /// (both [`Player::progression`]) keep both kinds.
+    #[test]
+    fn a_login_keeps_the_loot_tracker_entries_and_their_locks() {
+        const JOINER: u64 = 2;
+        const LISTED: [u8; 16] = [0x3c; 16];
+        const AWAY: [u8; 16] = [0xf7; 16];
+        /// The `m_lootType` of an instanced gather object (retail `master_quest_instanced`).
+        const QUEST_INSTANCED: u32 = 4;
+        /// Its slice's `m_aoiRadius`.
+        const RANGE_M: f32 = 100.0;
+        const AHEAD_NS: u64 = 3_600 * NS_PER_SECOND;
+        let looted_ns = gear::unix_ns(SERVER_TIME);
+        let entry = |bag, away| nw_bus::CarriedLoot {
+            bag,
+            state: nw_messages::loot::LOOT_TAKEN,
+            kind: QUEST_INSTANCED,
+            reset_ns: looted_ns + AHEAD_NS,
+            looted_ns,
+            privileged: false,
+            position: nw_bus::StoredPoint::of(nw_bus::Point {
+                x: CELL_M / 2.0,
+                y: 0.0,
+                z: 0.0,
+            }),
+            interact_tag: 0,
+            rarity: 0,
+            away,
+            range: Some(nw_bus::CarriedLootRange {
+                radius_bits: RANGE_M.to_bits(),
+                daily_reset: true,
+            }),
+        };
+        let tracker = vec![entry(LISTED, false), entry(AWAY, true)];
+        let mut world = limited_flint_world();
+        world.server_ms = SERVER_TIME;
+        let mut admit = admit_at(JOINER, CELL_M / 2.0, true);
+        admit.progression = PlayerProgression {
+            loot_tracker: tracker.clone(),
+            ..saved_progression()
+        };
+        world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+        let entity = world.player_by_number(JOINER).expect("player");
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert!(player.loot.opened(&LISTED), "the listed lock holds");
+        assert!(player.loot.opened(&AWAY), "the lock off the list holds");
+        assert_eq!(player.progression().loot_tracker, tracker);
+        let listed: Vec<_> = player
+            .extra_members
+            .iter()
+            .filter_map(|member| match &member.state {
+                MemberState::LootTracker(state) => state.loot.as_ref(),
+                _ => None,
+            })
+            .flat_map(|list| list.elements.iter().map(|loot| loot.bag))
+            .collect();
+        assert_eq!(listed, [LISTED], "the login state lists the listed entry");
+    }
+
     #[test]
     fn a_login_within_a_minute_selects_the_saved_option_sheathed_and_a_later_one_the_first() {
         use nw_messages::paperdoll::slot::{MAIN_HAND_OPTION_1, MAIN_HAND_OPTION_2};
@@ -14480,23 +14836,29 @@ mod tests {
             )
             .expect("storage");
         let shown = tick(&mut world, killed_at + TICK_MS).messages;
-        let storages: Vec<nw_messages::StoredItems> = own_states(&world, &shown)
-            .into_iter()
-            .filter_map(|state| match state {
-                MemberState::GlobalStorage(storage) => storage.storages,
-                _ => None,
-            })
-            .flat_map(|list| list.elements)
-            .collect();
+        let storages: Vec<([u8; nw_messages::RAW_ID_LEN], Vec<nw_messages::ItemRecord>)> =
+            own_states(&world, &shown)
+                .into_iter()
+                .filter_map(|state| match state {
+                    MemberState::GlobalStorage(storage) => storage.storages,
+                    _ => None,
+                })
+                .flat_map(|map| match map {
+                    nw_messages::keyed_list::KeyedList::Full(list) => list.elements,
+                    nw_messages::keyed_list::KeyedList::Changes(changes) => {
+                        panic!("the answer is whole: {changes:?}")
+                    }
+                })
+                .collect();
         assert_eq!(storages.len(), 1);
-        assert_eq!(storages[0].storage, bag);
+        assert_eq!(storages[0].0, bag);
         let flint_index = gear::tests::kits()
             .item(gear::tests::FLINT)
             .expect("flint")
             .item_index;
         assert_eq!(
             storages[0]
-                .items
+                .1
                 .iter()
                 .map(|item| (item.item_index, item.quantity))
                 .collect::<Vec<_>>(),
@@ -14533,7 +14895,10 @@ mod tests {
         assert!(states.iter().any(|state| matches!(
             state,
             MemberState::GlobalStorage(storage)
-                if storage.storages.as_ref().is_some_and(|list| list.elements.is_empty())
+                if matches!(
+                    &storage.storages,
+                    Some(nw_messages::keyed_list::KeyedList::Full(list)) if list.elements.is_empty()
+                )
         )));
 
         world.interact(
@@ -14580,7 +14945,13 @@ mod tests {
     const MISSION: &str = "CookingProjectId_1_FishingSalmonLargeT1_1";
     const MISSION_CRC: u32 = 0x469e_c58c;
     const MISSION_TEMPLATE: &str = "CM_procurer_acquire_X_items";
-    const MISSION_TERRITORY: u16 = 16;
+    /// The claim of the retail town board (territory 6): the origin of the missions taken there
+    /// (retail `Hivetownboardmissions` 24.142 s).
+    const MISSION_TERRITORY: u16 = 6;
+    /// Another claim (territory 12).
+    const OTHER_CLAIM: u16 = 12;
+    /// The mission row's `AvailableTerritoryID` (territory 16).
+    const ROW_TERRITORY: u16 = 16;
     const MISSION_FLINT: u32 = 3;
     /// The retail town board's raw id (board capture 2026-06-13).
     const BOARD: [u8; nw_messages::wire::RAW_ID_LEN] =
@@ -14670,7 +15041,7 @@ mod tests {
         .with_missions([crate::player_content::MissionRow {
             id: MISSION.to_owned(),
             objective: MISSION_TEMPLATE.to_owned(),
-            territory: MISSION_TERRITORY,
+            territory: ROW_TERRITORY,
             items: Some(gear::tests::FLINT.to_owned()),
             items_count: Some(i64::from(MISSION_FLINT)),
             ..crate::player_content::MissionRow::default()
@@ -15044,6 +15415,106 @@ mod tests {
         );
     }
 
+    /// Retail held effects at the top level (zero-based 69): the food effect with a
+    /// `PotencyPerLevel` (`SpringtideBloom_SpringtideCrumble`, 0.7385, `MODConstitution` 1) held
+    /// 51.96875 (1 + 69 x 0.7385 as a half float), the `FoodRecoveryT3` of the same food 1.
+    #[test]
+    fn a_food_effect_with_a_potency_per_level_scales_with_its_user() {
+        use nw_content::character_points::{ATTRIBUTE_COUNT, CONSTITUTION};
+        use nw_content::item_rules::Consumable;
+        use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
+        use nw_formats::objectstream::lowercase_crc32;
+        const SCALED: &str = "SpringtideBloom_SpringtideCrumble";
+        const PLAIN: &str = "FoodRecoveryT3";
+        const PER_LEVEL: f64 = 0.7385;
+        const ONE_POINT: i64 = 1;
+        const PLAIN_ATTRIBUTE: usize = 1;
+        const TOP_LEVEL: i64 = 69;
+        /// 1 + 69 x 0.7385 = 51.96, rounded.
+        const SCALED_POINTS: u32 = 52;
+        const PLAIN_POINTS: u32 = 1;
+        /// The food's `StatusEffectMod` (none: plain).
+        const FOOD_POTENCY: f64 = 1.0;
+        let attribute = |index: usize| {
+            let mut mods = [None; ATTRIBUTE_COUNT];
+            mods[index] = Some(ONE_POINT);
+            mods
+        };
+        let constitution = CONSTITUTION as usize;
+        let status_effects = StatusEffectRules::build(StatusEffectSource {
+            effects: vec![
+                EffectSourceRow {
+                    status_id: SCALED.to_owned(),
+                    potency_per_level: Some(PER_LEVEL),
+                    attribute_mods: attribute(constitution),
+                    ..EffectSourceRow::default()
+                },
+                EffectSourceRow {
+                    status_id: PLAIN.to_owned(),
+                    attribute_mods: attribute(PLAIN_ATTRIBUTE),
+                    ..EffectSourceRow::default()
+                },
+            ],
+            ..StatusEffectSource::default()
+        });
+        let progression = Progression::build(
+            (0..=TOP_LEVEL).map(|level| (level, level)),
+            std::iter::empty(),
+            std::iter::empty::<(&str, i64)>(),
+        );
+        let mut world = SimWorld::new(
+            settings(MANY, MAX_PLAYERS),
+            WorldIds::random(0).expect("ids"),
+            Arc::new(NoGround),
+            slot("sim-a"),
+            test_combat(),
+            Arc::new(PlayerContent {
+                kits: gear::tests::kits(),
+                status_effects,
+                progression,
+                ..PlayerContent::default()
+            }),
+        );
+        world.set_table(&table(&["sim-a"])).expect("table");
+        world
+            .admit(&admit_at(1, CELL_M / 2.0, true), NOW, SERVER_TIME)
+            .expect("admit");
+        tick(&mut world, NOW);
+        let entity = world.by_connection[&connection(1)];
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .experience = u32::try_from(TOP_LEVEL).expect("experience");
+        let food = Consumable {
+            id: "SBConsumable_SpringtideCrumble".to_owned(),
+            cooldown: None,
+            effects: Vec::new(),
+            disabled_in_combat: false,
+            status_effects: vec![lowercase_crc32(SCALED), lowercase_crc32(PLAIN)],
+            potency: FOOD_POTENCY,
+            duration_override_ms: None,
+            use_tag: None,
+            mount_only: false,
+            required_inactive_limit: None,
+            remove_categories: Vec::new(),
+        };
+        world.add_consumable_effects(entity, &food, NOW);
+        let player = world.world.get::<Player>(entity).expect("player");
+        let rules = &world.content.status_effects;
+        assert_eq!(
+            player.status_effects.attribute_bonus(rules, constitution),
+            SCALED_POINTS
+        );
+        assert_eq!(
+            player
+                .status_effects
+                .attribute_bonus(rules, PLAIN_ATTRIBUTE),
+            PLAIN_POINTS,
+            "an effect without a potency per level keeps the food's potency"
+        );
+    }
+
     #[test]
     fn a_quest_starts_runs_out_gives_its_reward_and_is_done() {
         let mut world = quest_world();
@@ -15072,6 +15543,113 @@ mod tests {
         assert!(done.active.is_empty());
         assert_eq!(done.done, [QUEST]);
         assert_eq!(world.start_quest(1, QUEST, NOW), Err(QuestRefusal::Done));
+        assert_eq!(world.start_quest(1, REPEATABLE_QUEST, NOW), Ok(()));
+    }
+
+    /// A `Daily` repeatable quest finished at the retail time of `0699_0101_Barkimedes_v2`
+    /// (2026-06-13 16:49:22 UTC, an EU Central server) cools down until the daily reset
+    /// (2026-06-14 03:00 UTC): it is refused before, its `AchievementId` clears at the reset, and
+    /// the cooldown goes with a save and a handoff ([`quest_cooldowns`]).
+    #[test]
+    fn a_daily_repeatable_quest_cools_down_until_the_daily_reset() {
+        use crate::objectives::{TaskBook, TaskRow};
+        use crate::player_content::{ObjectiveRow, QuestBook};
+        use nw_content::achievements::AchievementIndexes;
+        use nw_content::generated::ScheduleData;
+        use nw_content::loot_limits::{LootLimitRules, LootLimits};
+        use nw_content::resets::{ResetClock, ServerRegion};
+        use nw_content::schedules::Schedules;
+        const DAILY: &str = "Daily";
+        const DONE_MARK: &str = "Q_Daily_Done";
+        const DONE_BIT: u32 = 100;
+        /// The server times (ms since 2000-01-01) of the completion and of the reset.
+        const DONE_SERVER_MS: u64 = 834_684_562_000;
+        const RESET_SERVER_MS: u64 = 834_721_200_000;
+        const RESET_UNIX_MS: u64 = 1_781_406_000_000;
+        let mut world = quest_world();
+        let content = Arc::make_mut(&mut world.content);
+        content.achievements = AchievementIndexes::build([(DONE_MARK.to_owned(), DONE_BIT)]);
+        content.quests = QuestBook::build(
+            [ObjectiveRow {
+                id: REPEATABLE_QUEST.to_owned(),
+                root: "d_root".to_owned(),
+                repeatable: true,
+                achievement: Some(DONE_MARK.to_owned()),
+                schedule: Some(DAILY.to_owned()),
+                ..ObjectiveRow::default()
+            }],
+            TaskBook::new(vec![
+                TaskRow {
+                    task_id: "d_root".to_owned(),
+                    kind: "ConsecutiveTaskContainer".to_owned(),
+                    sub_tasks: vec!["d_wait".to_owned()],
+                    ..TaskRow::default()
+                },
+                TaskRow {
+                    task_id: "d_wait".to_owned(),
+                    kind: "TaskTimer".to_owned(),
+                    duration: Some(QUEST_SECONDS),
+                    ..TaskRow::default()
+                },
+            ]),
+        );
+        content.schedules = Schedules::build(
+            &[ScheduleData {
+                comments: None,
+                end_date: None,
+                end_weekday: None,
+                main_menu_coat_override: None,
+                main_menu_override: None,
+                schedule_id: DAILY.to_owned(),
+                scheduled_quest_description: None,
+                start_date: Some("*-*-*TDailyCooldown".to_owned()),
+                start_weekday: None,
+                utc: None,
+            }],
+            &[],
+        );
+        content.loot_limits = Some(LootLimitRules {
+            limits: LootLimits::default(),
+            clock: ResetClock {
+                region: ServerRegion::EuCentral,
+            },
+        });
+        world.achievement_rules = AchievementRules::of(
+            &world.content.achievements,
+            &world.content.archetype_unlocks,
+        );
+        world.server_ms = DONE_SERVER_MS;
+        let entity = world.player_by_number(1).expect("player");
+        let has_mark = |world: &SimWorld| {
+            world.world.get::<Player>(entity).is_some_and(|player| {
+                player
+                    .flow
+                    .has_achievement(&world.achievement_rules, DONE_MARK)
+            })
+        };
+        world.start_quest(1, REPEATABLE_QUEST, NOW).expect("start");
+        world.tick_quests(NOW + QUEST_TIMER_MS);
+        assert!(has_mark(&world), "set at the completion");
+        let saved = world
+            .departures()
+            .pop()
+            .and_then(|departure| departure.quests)
+            .expect("quests");
+        assert_eq!(
+            saved.cooldowns,
+            [(REPEATABLE_QUEST.to_owned(), RESET_UNIX_MS)],
+            "a save and a handoff carry it"
+        );
+        world.server_ms = RESET_SERVER_MS - 1;
+        world.quest_cooldowns_due();
+        assert_eq!(
+            world.start_quest(1, REPEATABLE_QUEST, NOW),
+            Err(QuestRefusal::Cooldown)
+        );
+        assert!(has_mark(&world), "kept until the reset");
+        world.server_ms = RESET_SERVER_MS;
+        world.quest_cooldowns_due();
+        assert!(!has_mark(&world), "clear at the reset");
         assert_eq!(world.start_quest(1, REPEATABLE_QUEST, NOW), Ok(()));
     }
 
@@ -15405,11 +15983,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_town_board_mission_runs_its_template_and_ends_at_its_turn_in() {
+    /// Player 1, in claim `claim`, opens the town board and takes [`MISSION`]: its journal
+    /// record.
+    fn take_town_mission(world: &mut SimWorld, claim: u16) -> nw_messages::ObjectiveRecord {
         use nw_messages::{FacetHeader, ObjectiveInteractorClientMsg};
-        let mut world = quest_world();
         let who = connection(1);
+        let entity = world.player_by_number(1).expect("player");
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .territories = vec![claim];
         let board = InteractionRequest {
             target: BOARD,
             target_entity: nw_messages::facet_of_raw_id(&BOARD),
@@ -15424,6 +16008,21 @@ mod tests {
             project: 0,
         };
         world.board_call(&who, take, NOW);
+        world
+            .world
+            .get::<Player>(entity)
+            .and_then(|player| player.quest.as_ref().map(QuestTracker::first_state))
+            .and_then(|state| state.active)
+            .and_then(|active| active.elements.first().cloned())
+            .expect("the record")
+    }
+
+    #[test]
+    fn a_town_board_mission_runs_its_template_and_ends_at_its_turn_in() {
+        use nw_messages::{FacetHeader, ObjectiveInteractorClientMsg};
+        let mut world = quest_world();
+        let who = connection(1);
+        let record = take_town_mission(&mut world, MISSION_TERRITORY);
         let running: Vec<&str> = world
             .quests_of_player(1)
             .iter()
@@ -15431,13 +16030,6 @@ mod tests {
             .collect();
         assert_eq!(running, [MISSION], "the mission runs under its own id");
         let entity = world.player_by_number(1).expect("player");
-        let record = world
-            .world
-            .get::<Player>(entity)
-            .and_then(|player| player.quest.as_ref().map(QuestTracker::first_state))
-            .and_then(|state| state.active)
-            .and_then(|active| active.elements.first().cloned())
-            .expect("the record");
         assert_eq!(
             record.objective,
             nw_formats::objectstream::lowercase_crc32(MISSION_TEMPLATE)
@@ -15470,6 +16062,17 @@ mod tests {
         world.board_call(&who, turn_in, NOW);
         assert!(world.quests_of_player(1).is_empty(), "the turn-in ends it");
         assert_eq!(flint_of(&mut world), 0, "its items go back");
+    }
+
+    #[test]
+    fn a_town_mission_names_the_claim_of_its_board_as_origin() {
+        let mut world = quest_world();
+        let record = take_town_mission(&mut world, OTHER_CLAIM);
+        assert_eq!(record.mission, MISSION_CRC);
+        assert_eq!(
+            record.origin_territory, OTHER_CLAIM,
+            "the board's claim, whatever claim the row names"
+        );
     }
 
     #[test]

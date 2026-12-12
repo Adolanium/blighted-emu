@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nw_bus::{ItemLookState, ItemState, PlayerInventory, SavedLoadout, StoredItem};
+use nw_content::equip_load::EquipLoads;
 use nw_content::starter::{KitItem, StarterKits};
 use nw_messages::item_calls::{LOCATION_BAG, LOCATIONS_BY_KEY, loadout_status};
 use nw_messages::items::{SYNC_LOGIN, SYNC_MOVED};
@@ -105,6 +106,8 @@ pub(super) struct Holdings {
     next_counter: u32,
     /// Each storage chest's slots.
     storages: BTreeMap<[u8; RAW_ID_LEN], Vec<Option<Stack>>>,
+    /// The storage chests whose items changed since [`Gear::take_storage_changes`].
+    storages_changed: BTreeSet<[u8; RAW_ID_LEN]>,
     /// The saved loadouts: index 1 first.
     loadouts: Vec<SavedSet>,
     /// Whether the loadout panel is open.
@@ -559,6 +562,59 @@ impl Gear {
     fn touched(&mut self) {
         self.changed = true;
         self.unsaved = true;
+    }
+
+    /// [`Gear::touched`] for a change of the items of storage chest `storage`: its weight and
+    /// stack count go to the client too ([`Gear::take_storage_changes`]).
+    fn storage_touched(&mut self, storage: [u8; RAW_ID_LEN]) {
+        self.holdings.storages_changed.insert(storage);
+        self.touched();
+    }
+
+    /// The storage chests whose items changed since the last call, once.
+    pub(in crate::world) fn take_storage_changes(&mut self) -> BTreeSet<[u8; RAW_ID_LEN]> {
+        std::mem::take(&mut self.holdings.storages_changed)
+    }
+
+    /// Each storage chest the player used, with its weight in the item table's unit
+    /// ([`EquipLoads::stored_weight`]) and its stack count: the 2938 `m_weightMap` and
+    /// `m_slotCountMap`. A storage it emptied or only opened is listed with 0 and 0 (Observed:
+    /// retail lists entries of weight 0).
+    pub(in crate::world) fn storage_loads(
+        &self,
+        loads: &EquipLoads,
+    ) -> Vec<([u8; RAW_ID_LEN], u32, u32)> {
+        self.holdings
+            .storages
+            .keys()
+            .filter_map(|storage| self.storage_load(storage, loads))
+            .collect()
+    }
+
+    /// The weight and the stack count of storage chest `storage` ([`Gear::storage_loads`]);
+    /// `None` for a storage the player never used.
+    pub(in crate::world) fn storage_load(
+        &self,
+        storage: &[u8; RAW_ID_LEN],
+        loads: &EquipLoads,
+    ) -> Option<([u8; RAW_ID_LEN], u32, u32)> {
+        let stacks: Vec<&Stack> = self
+            .holdings
+            .storages
+            .get(storage)?
+            .iter()
+            .flatten()
+            .collect();
+        let weight = loads.stored_weight(
+            stacks
+                .iter()
+                .map(|stack| (stack.item_id.as_str(), stack.item.quantity)),
+        );
+        Some((
+            *storage,
+            weight,
+            u32::try_from(stacks.len()).unwrap_or(u32::MAX),
+        ))
     }
 
     /// The storage chests and saved loadouts, for a save and a handoff.
@@ -1017,6 +1073,14 @@ impl Gear {
         was_open
     }
 
+    /// [`Gear::storage_touched`] for the open storage chest.
+    fn open_storage_touched(&mut self) {
+        match self.open_storage_id() {
+            Some(storage) => self.storage_touched(storage),
+            None => self.touched(),
+        }
+    }
+
     /// The open storage chest's slots, when the player uses it where it stands.
     fn open_slots(&mut self) -> Result<&mut Vec<Option<Stack>>, ItemRefusal> {
         let storage = self.open_storage_id().ok_or(ItemRefusal::NoContainer)?;
@@ -1057,7 +1121,7 @@ impl Gear {
             let rest = self.stored_move(rest);
             put_in(self.open_slots()?, rest);
         }
-        self.touched();
+        self.open_storage_touched();
         Ok(())
     }
 
@@ -1074,7 +1138,7 @@ impl Gear {
         let moved = take_out(self.open_slots()?, instance, quantity)?;
         let moved = self.stored_move(moved);
         self.fill_bag(moved);
-        self.touched();
+        self.open_storage_touched();
         Ok(())
     }
 
@@ -1114,7 +1178,7 @@ impl Gear {
             put_in(self.holdings.storages.entry(storage).or_default(), new);
             left -= part;
         }
-        self.touched();
+        self.storage_touched(storage);
         self.note_items(why, &item.item_id, i64::from(quantity));
         true
     }
@@ -1139,7 +1203,7 @@ impl Gear {
         let mut stack = self.own_instance(restored);
         stack.reason = reason;
         put_in(self.holdings.storages.entry(storage).or_default(), stack);
-        self.touched();
+        self.storage_touched(storage);
         self.note_items(why, &item.item_id, i64::from(quantity));
         true
     }
@@ -1175,7 +1239,7 @@ impl Gear {
             put_in(self.open_slots()?, off);
         }
         self.put_on(slot_id, taken);
-        self.touched();
+        self.open_storage_touched();
         Ok(item_id)
     }
 
@@ -1200,7 +1264,7 @@ impl Gear {
         }
         let off = self.take_off(slot_id).ok_or(ItemRefusal::NoSuchItem)?;
         put_in(self.open_slots()?, off);
-        self.touched();
+        self.open_storage_touched();
         Ok(())
     }
 

@@ -37,7 +37,7 @@ use nw_content::progression::{Mastery, MasteryKind, RankPerks};
 use nw_content::rewards::{EventGrant, Reward};
 use nw_content::tradeskill_xp::{NEUTRAL_MODIFIER, gather_reward};
 
-use super::game_event_log::GrantedEvent;
+use super::game_event_log::{GrantedEvent, PVP_XP};
 use super::gear::ItemReason;
 use super::quest_objects::{gain_experience, grant};
 use super::seasons::SeasonEvent;
@@ -60,6 +60,9 @@ pub(super) struct EventScale {
 const ONE_UNIT: f64 = 1.0;
 /// The `CategoricalProgressionId` of azoth (`AzothMod` raises its gains).
 pub(super) const AZOTH_CURRENCY: &str = "Azoth_Currency";
+/// The `CategoricalProgressionId` of azoth salt (retail `fort_capping_pvp_flagged`: list
+/// entry 57 of the 911 at login).
+pub(super) const AZOTH_SALT_CURRENCY: &str = "AzothSalt_Currency";
 
 /// The kind of a gain of categorical progression `id` that is no standing and no faction's.
 fn kind_of(id: &str) -> GainKind {
@@ -148,7 +151,8 @@ impl SimWorld {
 
     /// Player `number` fires game event `event` `times` times, each scaled by `scale`: the
     /// categorical progression it names gains its experience, the territory the player is in
-    /// its standing, its coins (each firing rolled) go to the wallet, its item reward (each
+    /// its standing, the player's faction its reputation and tokens, the player its PvP
+    /// experience and azoth salt, its coins (each firing rolled) go to the wallet, its item reward (each
     /// firing) goes into the bag, its whisper plays once, the player earns its
     /// achievement, and the grant goes into the player's game event log as one entry
     /// ([`super::game_event_log`]; Observed: one entry for each gather and salvage; Inferred: one
@@ -193,6 +197,7 @@ impl SimWorld {
             self.gain_categorical(number, event, id, kind_of(id), points, times);
         }
         self.gain_faction(number, event, event_grant, times);
+        self.gain_pvp_rewards(number, event, event_grant, times);
         let mut granted = GrantedEvent::of(event);
         if event_grant.territory_standing > 0.0 {
             let standing = scale.standing(event_grant.territory_standing);
@@ -277,8 +282,9 @@ impl SimWorld {
         }
     }
 
-    /// Player `number` gets the categorical progression, the azoth and the achievement of game
-    /// event `event` once: the part of a quest's success event that its reward does not hold
+    /// Player `number` gets the categorical progression, the azoth, the faction's reputation and
+    /// tokens, the PvP experience, the azoth salt and the achievement of game event `event` once:
+    /// the part of a quest's success event that its reward does not hold
     /// (Observed, content bundle 25810808: `9401_BefriendHorse_Success`, the mount quest's
     /// success event, gives `Riding` 500; `99B_MSQ_01_searchwalsham_success` gives azoth 50, up
     /// to the wallet's cap). A kill pays its azoth from its own event, never through this.
@@ -295,8 +301,22 @@ impl SimWorld {
             self.gain_categorical(number, event, AZOTH_CURRENCY, kind, points, ONE_FIRING);
         }
         self.gain_faction(number, event, event_grant, ONE_FIRING);
+        self.gain_pvp_rewards(number, event, event_grant, ONE_FIRING);
         if let Some(achievement) = &event_grant.achievement {
             self.earn_achievement(number, achievement, now_ms);
+        }
+    }
+
+    /// Player `number` gains `times` firings of the PvP experience and the azoth salt of
+    /// `grant` (game event `event`), each under its remote multiplier and the player's held
+    /// effects ([`EventGrant::pvp_xp`], [`EventGrant::azoth_salt`]).
+    fn gain_pvp_rewards(&mut self, number: u64, event: &str, grant: &EventGrant, times: u32) {
+        let gains = [
+            (PVP_XP, grant.pvp_xp),
+            (AZOTH_SALT_CURRENCY, grant.azoth_salt),
+        ];
+        for (id, points) in gains.into_iter().filter(|(_, points)| *points > 0.0) {
+            self.gain_categorical(number, event, id, GainKind::Progression, points, times);
         }
     }
 
@@ -409,7 +429,7 @@ impl SimWorld {
         tracing::debug!(player = number, event, progression = %id, gain, bonus, "progression gained");
         let rank_of = |player: &Player| mastery.rank_of(player.masteries.experience(mastery)).0;
         let rank_before = rank_of(&player);
-        gain_progression(&mut player, &content, mastery, gain);
+        let rank_events = gain_progression(&mut player, &content, mastery, gain);
         let ranks = u32::from(rank_of(&player).saturating_sub(rank_before));
         let id = mastery.id.as_str();
         let progression = SeasonEvent::Progression {
@@ -418,6 +438,9 @@ impl SimWorld {
             ranks,
         };
         self.season_event(entity, progression);
+        for rank_event in rank_events {
+            self.fire_game_event(number, &rank_event, self.last_now_ms);
+        }
     }
 
     /// The territory player `number` is in: the latest territory it entered whose id is a
@@ -484,13 +507,18 @@ pub(super) fn arrival_masteries(
 /// its `XPReward`, times the territory's standing modifier for a territory's standing
 /// ([`crate::charting`]: 100 x 1.25 = 125 at Windsward's rank 1), is the event's amount of
 /// character experience. Every progression gain goes through here (tradeskills, fishing, music,
-/// standing).
+/// standing). The game events of the ranks reached, lowest first, for the caller to fire
+/// ([`Mastery::rank_event`]; Observed: retail `ef_tour_0` 373.198 s, `Riding` from rank 2 to 27,
+/// put the item rewards of `Reward_Mounts_RidingTradeskill_10` and `_20` into the bag in the
+/// bundle of the rank change; `MOUNT-cap3` 1,379.237 s, rank 143 to 151, gave none, as no rank
+/// of that span names an event).
+#[must_use]
 pub(super) fn gain_progression(
     player: &mut Player,
     content: &PlayerContent,
     mastery: &Mastery,
     gain: u32,
-) {
+) -> Vec<String> {
     let (rank_before, _) = mastery.rank_of(player.masteries.experience(mastery));
     player.masteries.gain(mastery, gain);
     let (rank_after, _) = mastery.rank_of(player.masteries.experience(mastery));
@@ -503,12 +531,15 @@ pub(super) fn gain_progression(
             territory.standing_modifier
         });
     let per_amount = content.rewards.experience(RANK_UP_EVENT);
+    let mut events = Vec::new();
     for rank in rank_before.saturating_add(1)..=rank_after {
         let amount = f64::from(mastery.rank_reward(rank)) * standing_modifier;
         let points = progression_gain(amount, ONE_FIRING, f64::from(per_amount));
         gain_experience(player, points, &content.gameplay.xp);
         tracing::debug!(progression = %mastery.id, rank, points, "rank up");
+        events.extend(mastery.rank_event(rank).map(str::to_owned));
     }
+    events
 }
 
 #[cfg(test)]
@@ -830,6 +861,65 @@ mod tests {
         let player = world.world.get::<Player>(entity).expect("player");
         assert_eq!(player.masteries.experience(&riding), 500);
         assert!(player.flow.has_achievement(&world.achievement_rules, MARK));
+    }
+
+    #[test]
+    fn a_tradeskill_rank_reached_fires_its_game_event() {
+        // Retail `ef_tour_0` 373.198 s: `Riding` from rank 2 to 27 put the items of
+        // `Reward_Mounts_RidingTradeskill_10` and `_20` into the bag in the bundle of the rank
+        // change; `MOUNT-cap3` 1,379.237 s, rank 143 to 151 (no rank event between), gave none.
+        use nw_content::progression::{TradeskillRankRow, TradeskillSource};
+        const RIDING: &str = "Riding";
+        const RIDE_EVENT: &str = "MountRace_Finish";
+        const RANK_EVENT: &str = "Reward_Mounts_RidingTradeskill_10";
+        const SHIELD: &str = "MountAttachmentItem_Shield5";
+        const RANK_CAP: f64 = 10.0;
+        const RANKS: i64 = 4;
+        const EVENT_RANK: i64 = 2;
+        const TOP_RANK: i64 = 250;
+        let mut world = world_with_spawns(Vec::new());
+        world.content = Arc::new(PlayerContent {
+            kits: crate::world::gear::tests::kits_with_resources(&[(SHIELD, RESOURCE_CLASS)]),
+            progression: Progression::default()
+                .with_tradeskills([TradeskillSource {
+                    id: RIDING.to_owned(),
+                    max_levels: vec![TOP_RANK],
+                    ranks: (0..RANKS)
+                        .map(|rank| TradeskillRankRow {
+                            rank,
+                            cap: RANK_CAP,
+                            perks: RankPerks::default(),
+                        })
+                        .collect(),
+                }])
+                .with_rank_events([(RIDING.to_owned(), EVENT_RANK, RANK_EVENT.to_owned())]),
+            event_grants: EventGrants::build([(
+                RIDE_EVENT.to_owned(),
+                EventGrant {
+                    progression: Some((RIDING.to_owned(), RANK_CAP)),
+                    ..EventGrant::default()
+                },
+            )]),
+            rewards: Rewards::build([(
+                RANK_EVENT.to_owned(),
+                Reward {
+                    item: Some((SHIELD.to_owned(), ONE_FIRING)),
+                    ..Reward::default()
+                },
+            )]),
+            ..PlayerContent::default()
+        });
+        let mut admit = admit_at(PLAYER, 0.0, true);
+        admit.backstory = Some(crate::world::gear::tests::BACKSTORY.to_owned());
+        world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let ride = |world: &mut SimWorld| {
+            world.grant_scaled_event(PLAYER, RIDE_EVENT, ONE_FIRING, EventScale::PLAIN, NOW);
+            bag_count(world, entity, SHIELD)
+        };
+        assert_eq!(ride(&mut world), 0, "rank 1 names no event");
+        assert_eq!(ride(&mut world), ONE_FIRING, "rank 2 fires its event");
+        assert_eq!(ride(&mut world), ONE_FIRING, "rank 3 names no event");
     }
 
     /// A world whose content holds the `Azoth_Currency` wallet (rank 0 `MaximumInfluence`

@@ -5,7 +5,9 @@
 //! the owned items that the loadouts name by key).
 
 use crate::items::{FULL_FORM, FullList, ItemRecord, VERSION_PRESENT};
-use crate::list_delta::{ReplicatedList, child_change, value_change};
+use crate::list_delta::{
+    ReplicatedList, changed_elements, child_change, child_changes, value_change,
+};
 use crate::slots::{
     SLOT_0, children_mask, read_children, read_slot_0, read_slot_byte, write_children,
 };
@@ -75,6 +77,48 @@ impl ContainerState {
                 now.was_emptied.as_ref(),
             ),
         }
+    }
+
+    /// The bag's children that changed from `before` (`None`: never sent) to `now` at
+    /// `version`, as [`Self::change`] gives them, except that an item in a new slot past the end
+    /// of the list goes after an empty record of its index ([`ItemRecord::NEW_SLOT`]). Retail
+    /// bag (component 61), 35 of 35 appends in 9 sessions: the changed old slots first, then the
+    /// empty record of each new slot, then the item of each new slot, each part in index order;
+    /// the first entry carries the version, the others 0 (`gathering_attempt_while_node_is_busy`
+    /// 1781818123037 ms, `gathering_S-M-L_orichalcum_nodes` 1781486101924 ms). A fill of an empty
+    /// slot inside the list sends no empty record (the starter bag's 5 slots).
+    pub(crate) fn bag_change(before: Option<&Self>, now: &Self, version: u64) -> Self {
+        let change = Self::change(before, now, version);
+        let (Some(before), Some(now_items)) = (before.and_then(Self::full_items), now.full_items())
+        else {
+            return change;
+        };
+        if now_items.len() <= before.len() {
+            return change;
+        }
+        let new_slots = (0_u32..).zip(now_items).skip(before.len());
+        Self {
+            items: child_changes(
+                version,
+                changed_elements(before, &now_items[..before.len()])
+                    .map(|(index, item)| (index, *item))
+                    .chain(
+                        new_slots
+                            .clone()
+                            .map(|(index, _)| (index, ItemRecord::NEW_SLOT)),
+                    )
+                    .chain(new_slots.map(|(index, item)| (index, *item))),
+            ),
+            ..change
+        }
+    }
+
+    /// The items of child 0 when it is a full list.
+    fn full_items(&self) -> Option<&[ItemRecord]> {
+        self.items
+            .as_ref()
+            .and_then(ReplicatedList::full)
+            .map(|list| list.elements.as_slice())
     }
 
     /// Reads the state from the bundle path.
@@ -375,6 +419,8 @@ impl ItemManagementState {
 mod tests {
     use super::*;
     use crate::gear::tests::hex;
+    use crate::items::{SYNC_GATHERED, SYNC_LOGIN, SYNC_NEW_SLOT};
+    use crate::wire::RAW_ID_LEN;
 
     /// Retail newchar 2026-09-18 at 1792695867310, the owned items 37 ms after the equip of the
     /// greatsword: key 4 set.
@@ -468,6 +514,138 @@ mod tests {
             OwnedItems::change(None, &now, version),
             Some(OwnedItems::Full(_))
         ));
+    }
+
+    /// Retail `gathering_attempt_while_node_is_busy` at 1781818123037, the bag 38 ms after a
+    /// node gather's end (3746) at 1781818122999: the list held 60 items, the empty record of
+    /// new slot 60 carries the version, then the gathered stack in slot 60 with version 0.
+    const RETAIL_GATHER_INTO_NEW_SLOT: &str = concat!(
+        "010102033c019d3800013a1688b0000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000003c0100000b820fec8ab75b00cabea600000000000000000000184c1e3926c04f5bbea4",
+        "beb35e6edb0c000000000000000000"
+    );
+    /// The list version of that change.
+    const GATHER_VERSION: u64 = 3613;
+    /// The items of the bag list before that gather: slot 60 is past its end.
+    const BAG_ITEMS_BEFORE_GATHER: u16 = 60;
+    /// The gathered stack of that change: its quantity, item index, counter and instance id.
+    const GATHERED_QUANTITY: u32 = 12;
+    const GATHERED_ITEM_INDEX: u32 = 2971;
+    const GATHERED_COUNTER: u32 = 1_365_962;
+    const GATHERED_INSTANCE: [u8; RAW_ID_LEN] = [
+        0x18, 0x4c, 0x1e, 0x39, 0x26, 0xc0, 0x4f, 0x5b, 0xbe, 0xa4, 0xbe, 0xb3, 0x5e, 0x6e, 0xdb,
+        0x0c,
+    ];
+    /// The quantity and first item index of the made-up stacks that fill a test bag.
+    const TEST_STACK_QUANTITY: u32 = 1;
+    const FIRST_TEST_ITEM_INDEX: u32 = 100;
+
+    /// A bag of `count` made-up stacks, one per slot.
+    fn test_stacks(count: u16) -> Vec<ItemRecord> {
+        (0..count)
+            .map(|slot| ItemRecord {
+                quantity: TEST_STACK_QUANTITY,
+                sync_reason: SYNC_LOGIN,
+                container_slot: Some(slot),
+                item_index: FIRST_TEST_ITEM_INDEX + u32::from(slot),
+                ..ItemRecord::EMPTY_SLOT
+            })
+            .collect()
+    }
+
+    /// The bag state that holds `items` in a full list.
+    fn bag_of(items: Vec<ItemRecord>) -> ContainerState {
+        ContainerState {
+            items: Some(ReplicatedList::Full(FullList::first(items))),
+            ..ContainerState::default()
+        }
+    }
+
+    /// The index, sync reason and version of each item change of `state`.
+    fn item_changes(state: &ContainerState) -> Vec<(u32, u8, u64)> {
+        let Some(ReplicatedList::Changes(changes)) = &state.items else {
+            panic!("item changes: {state:?}");
+        };
+        changes
+            .iter()
+            .map(|change| (change.index, change.value.sync_reason, change.version))
+            .collect()
+    }
+
+    #[test]
+    fn a_bag_append_sends_an_empty_reason_17_record_before_the_new_stack() {
+        let gathered = ItemRecord {
+            quantity: GATHERED_QUANTITY,
+            sync_reason: SYNC_GATHERED,
+            container_slot: Some(BAG_ITEMS_BEFORE_GATHER),
+            item_index: GATHERED_ITEM_INDEX,
+            counter: GATHERED_COUNTER,
+            instance: GATHERED_INSTANCE,
+            ..ItemRecord::EMPTY_SLOT
+        };
+        let before = bag_of(test_stacks(BAG_ITEMS_BEFORE_GATHER));
+        let mut now_items = test_stacks(BAG_ITEMS_BEFORE_GATHER);
+        now_items.push(gathered);
+        let change = ContainerState::bag_change(Some(&before), &bag_of(now_items), GATHER_VERSION);
+        let mut writer = Writer::new();
+        change.write(&mut writer).expect("write");
+        assert_eq!(writer.finish(), hex(RETAIL_GATHER_INTO_NEW_SLOT));
+    }
+
+    #[test]
+    fn two_bag_appends_send_both_empty_records_then_both_stacks() {
+        // Retail `gathering_S-M-L_orichalcum_nodes` 1781486101924: old slot 151 grew, new slots
+        // 155 and 156 got a stack each.
+        const ITEMS_BEFORE: u16 = 155;
+        const GROWN_SLOT: u16 = 151;
+        const NEW_STACKS: u16 = 2;
+        let before = test_stacks(ITEMS_BEFORE);
+        let mut now = test_stacks(ITEMS_BEFORE + NEW_STACKS);
+        let grown = &mut now[usize::from(GROWN_SLOT)];
+        grown.quantity += TEST_STACK_QUANTITY;
+        grown.sync_reason = SYNC_GATHERED;
+        for stack in now.iter_mut().skip(usize::from(ITEMS_BEFORE)) {
+            stack.sync_reason = SYNC_GATHERED;
+        }
+        let change =
+            ContainerState::bag_change(Some(&bag_of(before.clone())), &bag_of(now), GATHER_VERSION);
+        let (first_new, second_new) = (u32::from(ITEMS_BEFORE), u32::from(ITEMS_BEFORE) + 1);
+        assert_eq!(
+            item_changes(&change),
+            [
+                (u32::from(GROWN_SLOT), SYNC_GATHERED, GATHER_VERSION),
+                (first_new, SYNC_NEW_SLOT, 0),
+                (second_new, SYNC_NEW_SLOT, 0),
+                (first_new, SYNC_GATHERED, 0),
+                (second_new, SYNC_GATHERED, 0),
+            ]
+        );
+        let Some(ReplicatedList::Changes(changes)) = &change.items else {
+            panic!("item changes");
+        };
+        assert_eq!(changes[1].value, ItemRecord::NEW_SLOT);
+        assert_eq!(
+            ContainerState::bag_change(Some(&bag_of(before.clone())), &bag_of(before), 1).items,
+            None,
+            "no change, no record"
+        );
+    }
+
+    #[test]
+    fn a_bag_fill_of_an_empty_slot_sends_no_empty_record() {
+        // Retail starter bag of 5 slots: slots 0 to 4 filled with no empty record.
+        const SLOTS: u16 = 5;
+        const FILLED_SLOT: u16 = 2;
+        let mut before = test_stacks(SLOTS);
+        before[usize::from(FILLED_SLOT)] = ItemRecord::EMPTY_SLOT;
+        let mut now = test_stacks(SLOTS);
+        now[usize::from(FILLED_SLOT)].sync_reason = SYNC_GATHERED;
+        let change =
+            ContainerState::bag_change(Some(&bag_of(before)), &bag_of(now), GATHER_VERSION);
+        assert_eq!(
+            item_changes(&change),
+            [(u32::from(FILLED_SLOT), SYNC_GATHERED, GATHER_VERSION)]
+        );
     }
 
     #[test]

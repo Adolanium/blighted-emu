@@ -3,7 +3,8 @@
 //! status effect maps (type 4236), the war data (1739), the siege warfare data (4103) and the
 //! territory interactor's sign-ups (1880), and the resources committed to a buildable (1594,
 //! keyed by the item id text: retail `12a_msq_12_camptutorial` 290.886 s added `FlintT1` with
-//! version 14 in this delta form).
+//! version 14 in this delta form), the global storage maps (2938, keyed by the storage id) and
+//! the ability cooldown maps (2932, keyed by the ability).
 //!
 //! The full form is the version and every (key, value) entry ([`FullList`]). The delta form is a
 //! count above 0, then groups of up to 8 entries. Each group starts with a mask byte: bit `i` set
@@ -14,7 +15,7 @@
 
 use crate::items::{FULL_FORM, FullList, VERSION_PRESENT};
 use crate::list_delta::DELTA_GROUP;
-use crate::wire::{MessageError, Reader, Writer};
+use crate::wire::{MessageError, RAW_ID_LEN, Reader, Writer};
 
 /// The most delta entries of one map child.
 const MAX_CHANGES: u64 = 16_383;
@@ -66,6 +67,17 @@ impl MapKey for u64 {
 
     fn write(&self, writer: &mut Writer) -> Result<(), MessageError> {
         writer.u64(*self);
+        Ok(())
+    }
+}
+
+impl MapKey for [u8; RAW_ID_LEN] {
+    fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
+        reader.raw_id()
+    }
+
+    fn write(&self, writer: &mut Writer) -> Result<(), MessageError> {
+        writer.bytes(self);
         Ok(())
     }
 }
@@ -198,7 +210,7 @@ impl<V> IndexedList<V> {
 }
 
 /// Reads the delta form (module doc).
-fn read_changes<K: MapKey, V>(
+pub(crate) fn read_changes<K: MapKey, V>(
     reader: &mut Reader<'_>,
     mut read_value: impl FnMut(&mut Reader<'_>) -> Result<V, MessageError>,
 ) -> Result<Vec<MapChange<K, V>>, MessageError> {
@@ -235,7 +247,7 @@ fn read_changes<K: MapKey, V>(
 }
 
 /// Writes the delta form (module doc).
-fn write_changes<K: MapKey, V>(
+pub(crate) fn write_changes<K: MapKey, V>(
     writer: &mut Writer,
     changes: &[MapChange<K, V>],
     mut write_value: impl FnMut(&mut Writer, &V) -> Result<(), MessageError>,

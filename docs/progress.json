@@ -3711,6 +3711,58 @@
               "proof": "tests"
             },
             {
+              "check": "A resource node's gather puts its items in the bag with sync reason 1 (a loot container keeps 6), and a new bag slot past the end of the list comes after an empty reason-17 record, in the retail order (2026-12-12, tests, retail bytes). A hand gather (action None, Cutting or Dressing) sets the gatherer's name tag to 1 at its accept and back to 0 at the client's end, seen by other players too; a card holds the name tag only after the first such gather since login (Inferred) (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "The own cooldowns state carries the shop purchase cooldowns and the next daily and weekly resets, with the reset push alone at each daily reset; a consumable cooldown entry keeps the consumable that started its group (2026-12-12, tests, retail bytes). The global storage state carries each storage's weight and stack count, whole with the first card and one changed entry per deposit, take or transfer (2026-12-12, tests, retail bytes).",
+              "proof": "tests"
+            },
+            {
+              "check": "A house quest step waits for the decoration score of the player's best house to reach its target, not for a house count (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A town mission names the claim of the board it was taken at as its origin, not its row's territory, as retail (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A damageable quest-only object breaks on a hit while an active task names its tag, so optional quest objects can be broken, as retail (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A higher tier of a unique item takes the lower tiers the player holds away, worn or in the bag, as retail (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "Reaching a tradeskill rank that names a game event fires it, so the riding rank rewards come, as retail (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A food effect with a potency per level scales with the eater's level, as retail (2026-12-12, tests): potency = base + zero-based level x PotencyPerLevel. At login the current level is used (our choice; retail keeps no use level we know of).",
+              "proof": "tests"
+            },
+            {
+              "check": "An equip or swap into a quick or bag slot that the player's level has not opened is refused, at the retail unlock levels (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "New items fill the stack of the same item in a quick slot first, then the bag stacks, then a new bag stack, as retail (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A game event puts its status effect on the player after it ends the effects of its listed categories, and a fort or tower take fires its takeover event with its PvP XP and azoth salt (2026-12-12, tests). Open: the retail fort take gave 1,100 PvP XP where the row says 1,000; the multiplier is Unknown.",
+              "proof": "tests"
+            },
+            {
+              "check": "A finished daily, weekly or hourly repeatable quest cools down until the next reset of its schedule and its achievement bit clears at the reset (world migration 0061) (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A player's loot tracker entries and their locks are saved and carried over a relog and a sim crossing (world migration 0060), so an opened chest or a gathered instanced object stays locked, as retail login states list them (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
               "check": "A deposit into storage fills the stored stack of its item that is not full first, the rest as a new stack (2026-12-12, tests), as retail did; gear never stacks. Before, each deposit opened a new slot.",
               "proof": "tests"
             },
