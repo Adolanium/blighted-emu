@@ -6,8 +6,12 @@
 //! build's placements) is read entity by entity; each `PersistentAreaStatusEffect` component
 //! whose added or removed effects change an affliction meter ([`AfflictionRules::tick`]:
 //! `ApplyBlight`, `ApplyCurse`, `Env_SulfurPool_DoT`, `Fatigue`, `Breath`, ...) keeps those
-//! effects of its two lists (the others, such as the `Drowning` of the coastal `Damage` areas,
-//! are left out), its rules and the
+//! effects of its two lists, and so does each one whose effects change the holder's next jump
+//! ([`JUMP_PADS_CATEGORY`]: the open world jump pads' `Jump_Pad_Detection` areas, Observed in the
+//! ten slices of `slices/worldevents/universal/gimmicks/jumppads/`: `GM_JumpPad_Long` or
+//! `GM_JumpPad_High` added, `m_removeOnExit` 1, a sphere query of 1.4 m, 2.25 m on the glyph
+//! pads). The other effects, such as the `Drowning` of the coastal `Damage` areas, are left out.
+//! An area keeps its rules and the
 //! world volume of its detection entity ([`detector_volume`]). For each `SpellData` row with a
 //! `SpellPrefabPath`, the same areas of its slice are kept in the slice's own space (the
 //! Fulgoris gas and spew pools). An area whose detection entity has no readable query shape is
@@ -34,6 +38,7 @@ use std::path::PathBuf;
 use nw_content::Tables;
 use nw_content::afflictions::AfflictionRules;
 use nw_content::layout::{ContentLayout, EFFECT_AREAS};
+use nw_content::status_effects::{JUMP_PADS_CATEGORY, StatusEffectRules};
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, AssetCatalogError, AssetKey, paths_of};
 use nw_formats::objectstream::{Element, lowercase_crc32};
 use nw_formats::pak::PakError;
@@ -241,12 +246,19 @@ fn has_stage(root: &Element) -> bool {
     root.type_id == ENCOUNTER_STAGE_TYPE || root.children.iter().any(has_stage)
 }
 
-/// The CRC-32 of each effect whose ticks change an affliction meter.
-fn affliction_effects(tables: &Tables) -> HashSet<u32> {
+/// The CRC-32 of each effect an area keeps: each one whose ticks change an affliction meter and
+/// each one of [`JUMP_PADS_CATEGORY`].
+fn kept_effects(tables: &Tables) -> HashSet<u32> {
+    let jump_pads = StatusEffectRules::from_tables(tables);
     AfflictionRules::of_tables(tables)
         .ticks
         .iter()
         .map(|tick| tick.effect)
+        .chain(
+            jump_pads
+                .in_category(JUMP_PADS_CATEGORY)
+                .map(|rule| rule.crc),
+        )
         .collect()
 }
 
@@ -338,7 +350,7 @@ pub fn build_effect_areas(
     levels: &[String],
     layout: &ContentLayout,
 ) -> Result<EffectAreasReport, EffectAreasBuildError> {
-    let kept = affliction_effects(tables);
+    let kept = kept_effects(tables);
     let (catalog_path, catalog) = index
         .read_each(&[ASSET_CATALOG_ENTRY.to_owned()], |_, bytes| bytes)
         .into_iter()
@@ -709,6 +721,36 @@ mod tests {
             placed_areas(&chunk("Stunned_Afflict", &[]), &IDENTITY_AFFINE, &kept).expect("areas");
         assert!(areas.is_empty());
         assert_eq!(unread, 0);
+    }
+
+    #[test]
+    fn a_jump_pad_area_is_kept_at_its_pad_and_taken_back_on_exit() {
+        // The retail `GM_JumpPad_Long` row (`javelindata_statuseffects_jumppad`).
+        let row = serde_json::from_value(serde_json::json!({
+            "status_id": "GM_JumpPad_Long",
+            "effect_categories": "JumpPads",
+            "jump_mod_type": "Long",
+            "jump_mod_scalar": 0.85,
+        }))
+        .expect("a status effect row");
+        let tables = Tables {
+            status_effect_data: vec![nw_content::table::Table {
+                source_path: String::new(),
+                unique_id: String::new(),
+                rows: vec![row],
+            }],
+            ..Tables::default()
+        };
+        let kept = kept_effects(&tables);
+        assert!(kept.contains(&lowercase_crc32("GM_JumpPad_Long")));
+        let (areas, unread) =
+            placed_areas(&chunk("GM_JumpPad_Long", &[]), &IDENTITY_AFFINE, &kept).expect("areas");
+        assert_eq!(unread, 0);
+        let [area] = areas.as_slice() else {
+            panic!("one area: {areas:?}");
+        };
+        assert_eq!(area.effects, vec!["GM_JumpPad_Long".to_owned()]);
+        assert!(area.rules.remove_on_exit);
     }
 
     #[test]

@@ -108,6 +108,12 @@ const PROGRESSION_SHARE_SEPARATOR: char = ':';
 /// Separates the tags of a `LootTags` cell (Inferred: as the loot tables' `Conditions`; every
 /// cell of build 25810808 holds one tag).
 const LOOT_TAG_SEPARATOR: char = ',';
+/// The category of the effects that change the holder's next jump (lowercase). Observed: the
+/// client's jump conditions `FUN_1423f79d0` and `FUN_1423faab0` ask whether the player holds an
+/// effect of the category whose CRC-32 is `0x3d56ef73`, the CRC-32 of `jumppads`; every row with
+/// a `JumpModType` (`GM_JumpPad_*`, `CTF_JumpPad_*`, `CTF_Carrier_JumpPad_*`) holds
+/// `EffectCategories` `JumpPads`.
+pub const JUMP_PADS_CATEGORY: &str = "jumppads";
 
 /// The reward and tradeskill bonus columns of a status effect (status effect bonuses study
 /// 2026-11-11). Each value is a share added to 1 of the reward it names, or a bonus added to a
@@ -444,8 +450,44 @@ pub struct StatusEffectRule {
     /// 1792686639126 ended at 1792695508531, its 5,400 s after the 3,469 s the token held from an
     /// earlier session; the other four tokens, not held before, ended 7,200 s after their use).
     pub stack_duration: bool,
+    /// `JumpModType` and `JumpModScalar`: how it changes the holder's next jump.
+    pub jump: Option<JumpModifier>,
     /// Its reward and tradeskill bonuses.
     pub rewards: RewardMods,
+}
+
+/// The jump kind of a `JumpModType` cell. Observed: the client keys its jump table by the CRC-32
+/// of the lowercase type name and holds `High`, `Long` and `Super` (`FUN_1418cb800`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum JumpKind {
+    /// `Long`: far and low.
+    Long,
+    /// `High`: up.
+    High,
+    /// `Super`: far and high.
+    Super,
+}
+
+impl JumpKind {
+    /// The kind of the cell `name` (any case), if it names one.
+    pub fn of(name: &str) -> Option<Self> {
+        match name.trim().to_lowercase().as_str() {
+            "long" => Some(Self::Long),
+            "high" => Some(Self::High),
+            "super" => Some(Self::Super),
+            _ => None,
+        }
+    }
+}
+
+/// What an effect does to its holder's next jump: the kind of jump and its scalar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JumpModifier {
+    /// `JumpModType`.
+    pub kind: JumpKind,
+    /// `JumpModScalar`: the share of the kind's motion the jump takes (`GM_JumpPad_Long` 0.85,
+    /// `GM_JumpPad_Super` 0.7).
+    pub scalar: f64,
 }
 
 /// What a status effect keeps its holder from doing (the flag columns of `StatusEffectData`).
@@ -645,6 +687,10 @@ pub struct EffectSourceRow {
     pub shows_damage_text: bool,
     /// `StackDuration` is above 0.
     pub stack_duration: bool,
+    /// `JumpModType`.
+    pub jump_mod_type: Option<String>,
+    /// `JumpModScalar`.
+    pub jump_mod_scalar: Option<f64>,
     /// The reward and tradeskill bonus columns.
     pub rewards: RewardMods,
 }
@@ -818,6 +864,8 @@ impl EffectSourceRow {
             game_event: row.game_event_id.clone().filter(|event| !event.is_empty()),
             shows_damage_text: row.show_text_in_damage_numbers.unwrap_or(false),
             stack_duration: row.stack_duration.is_some_and(|stack| stack > 0.0),
+            jump_mod_type: row.jump_mod_type.clone(),
+            jump_mod_scalar: row.jump_mod_scalar,
             rewards: RewardMods::of(row),
         }
     }
@@ -986,6 +1034,16 @@ impl StatusEffectRules {
         self.on_hit.get(&row).map_or(&[], Vec::as_slice)
     }
 
+    /// The effects of category `category` (lowercase), in no set order.
+    pub fn in_category<'a>(
+        &'a self,
+        category: &'a str,
+    ) -> impl Iterator<Item = &'a StatusEffectRule> + 'a {
+        self.by_crc
+            .values()
+            .filter(move |rule| rule.has_category(category))
+    }
+
     /// The number of effects.
     pub fn len(&self) -> usize {
         self.by_crc.len()
@@ -1086,6 +1144,14 @@ fn rule(
         game_event: row.game_event.clone(),
         shows_damage_text: row.shows_damage_text,
         stack_duration: row.stack_duration,
+        jump: row
+            .jump_mod_type
+            .as_deref()
+            .and_then(JumpKind::of)
+            .map(|kind| JumpModifier {
+                kind,
+                scalar: row.jump_mod_scalar.unwrap_or(0.0),
+            }),
         rewards: row.rewards.clone(),
     }
 }
@@ -1186,6 +1252,41 @@ mod tests {
                 status_effects: "AI_Bleed_9, AI_Bleed_9".to_owned(),
             }],
         }
+    }
+
+    #[test]
+    fn a_jump_pad_row_gives_its_jump_kind_and_scalar_and_its_category() {
+        const PAD_SCALAR: f64 = 0.85;
+        let mut source = source();
+        // The retail `GM_JumpPad_Long` row (`javelindata_statuseffects_jumppad`).
+        source.effects.push(EffectSourceRow {
+            categories: Some("JumpPads".to_owned()),
+            jump_mod_type: Some("Long".to_owned()),
+            jump_mod_scalar: Some(PAD_SCALAR),
+            lightweight: true,
+            ..row("GM_JumpPad_Long")
+        });
+        source.effects.push(EffectSourceRow {
+            jump_mod_type: Some("Sideways".to_owned()),
+            ..row("NoKind")
+        });
+        let rules = StatusEffectRules::build(source);
+        assert_eq!(
+            rules.by_id("GM_JumpPad_Long").expect("rule").jump,
+            Some(JumpModifier {
+                kind: JumpKind::Long,
+                scalar: PAD_SCALAR,
+            })
+        );
+        assert_eq!(rules.by_id("NoKind").expect("rule").jump, None);
+        assert_eq!(rules.by_id("AI_Bleed_9").expect("rule").jump, None);
+        let pads: Vec<&str> = rules
+            .in_category(JUMP_PADS_CATEGORY)
+            .map(|rule| rule.id.as_str())
+            .collect();
+        assert_eq!(pads, ["GM_JumpPad_Long"]);
+        assert_eq!(JumpKind::of(" super "), Some(JumpKind::Super));
+        assert_eq!(JumpKind::of("High"), Some(JumpKind::High));
     }
 
     #[test]
