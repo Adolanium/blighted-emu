@@ -5155,8 +5155,8 @@
               "proof": "none"
             },
             {
-              "check": "Open: at the Lost Legacy trial door retail answered the entry in 12 ms; ours waited 5.7 s for a free instance sim (2026-12-08), and the client then cancelled its entry. The client's time limit for that answer is **Unknown**. A live try of the 2026-12-08 door fixes is open.",
-              "proof": "none"
+              "check": "A trial or expedition entry answers its client within 124 ms (2026-12-12, tests): when the director has not granted the instance by then (a cold instance sim), the client gets the activation `Success` and the queued state at once, its 946 waits, and the grant takes the player in; a later refusal reaches the client. Retail answered every 5037 in 39 to 124 ms and then took up to 15.1 s to move the player after the 946 with no cancel. Before, ours waited 5.7 s for a free instance sim (2026-12-08) and the client cancelled its entry. Open: the client's own time limit for the answer is Unknown, and a live try is open.",
+              "proof": "tests"
             },
             {
               "check": "Dead world mobs of an expedition stay dead as retail (2026-12-11, tests): in 46 retail expedition ledgers no world mob came back on its own timer; only waves, boss summons and one scripted group did.",

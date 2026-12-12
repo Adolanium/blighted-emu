@@ -3553,6 +3553,7 @@ impl SimWorld {
         self.ghosts
             .retain(|_, ghosts| now_ms.saturating_sub(ghosts.received_ms) <= ttl);
         self.release_ghost_ids();
+        self.answer_slow_activations(now_ms);
         let handoffs = self.start_handoffs(now_ms);
         let ghosts = self.ghosts_out();
         let ghost_seconds = ghosts_started.elapsed().as_secs_f64();
