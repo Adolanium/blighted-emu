@@ -73,9 +73,11 @@ use nw_sim_core::Position;
 use nw_world::camps::CampSlice;
 use uuid::Uuid;
 
+use super::camp_raids::CampHealth;
+use super::company_looks::CompanyLook;
 use super::crafting::{
-    CARD_COMPONENT, NO_FACTION, NO_GUILD_ID, NO_RAID, RUIN_COMPLETED, RUIN_DELAY, Station,
-    TERRITORY_REFS_SET, committed,
+    CARD_COMPONENT, NO_GUILD_ID, NO_RAID, RUIN_COMPLETED, RUIN_DELAY, Station, TERRITORY_REFS_SET,
+    committed,
 };
 use super::gear::ItemReason;
 use super::travel::BIND_CAMP_EVENT;
@@ -127,8 +129,8 @@ const INTERACT_ENABLED: bool = false;
 const CAMP_PERMISSION_OPTIONS: u8 = 3;
 /// `ownerFFAFlag` (both retail camps).
 const OWNER_FFA: bool = false;
-/// The vitals of a PvP camp's group (retail `Hivecamp` 1781367544743: no health of its own in
-/// the vitals, health 0 of 1, stamina 0 of 1, no ticks, no change flags).
+/// The vitals of a PvP camp's first group, before its health (retail `Hivecamp` 1781367544743:
+/// health 0 of 1, stamina 0 of 1, no ticks, no change flags; [`BUILT_HEALTH_CHANGE_FLAGS`]).
 const CAMP_HEALTH: f32 = 0.0;
 const CAMP_HEALTH_MAX: f32 = 1.0;
 const CAMP_MAX_HEALTH: u16 = 1;
@@ -138,6 +140,12 @@ const CAMP_HEALTH_CHANGE_FLAGS: u8 = 0;
 /// the alias's meaning is Unknown).
 const CAMP_BLOCK_ACTIVE: bool = false;
 const CAMP_BLOCK_WEAPON_SLOT_ALIAS: u32 = 52;
+/// `healthChangeFlags` of a built PvP camp's vitals: its blueprint's `HP` is its health and its
+/// most (Observed: `Hivecamp` 102.939 s, 83 ms after the built camp's group, `01 19` health
+/// 22000, flags 3, most 22000; its whole group again at 166.290 s and the
+/// `enemy_pvp_destroying_camp` login group at 0.478 s, 22000 of 22000 with flags 3; the
+/// `CampT5_PVP` row's `HP` is 22000).
+pub(super) const BUILT_HEALTH_CHANGE_FLAGS: u8 = 3;
 
 /// A player's camp entity: what its camping state, home points and respawn name.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -146,8 +154,13 @@ pub(super) struct CampEntity {
     pub(super) number: u64,
     /// Its `GdeRef`.
     pub(super) gde_ref: [u8; RAW_ID_LEN],
+    /// Where it stands.
+    pub(super) position: Position,
     /// Where its owner respawns at it.
     pub(super) spawn_point: Position,
+    /// The health of a built PvP camp ([`super::camp_raids`]); `None` for a camp that takes no
+    /// hits.
+    pub(super) health: Option<CampHealth>,
 }
 
 impl CampEntity {
@@ -179,6 +192,10 @@ pub(super) struct CampSpawn<'a> {
     pub(super) name: &'a str,
     /// The owner's PvP flag.
     pub(super) owner_pvp: bool,
+    /// The owner's faction and company.
+    pub(super) owner: &'a CampOwner,
+    /// The health of a PvP camp: its blueprint's `HP` ([`BUILT_HEALTH_CHANGE_FLAGS`]).
+    pub(super) health: Option<u16>,
     /// The server time of the placement (ms since 2000-01-01).
     pub(super) server_ms: u64,
     /// Whether it stands built (a camp that comes back with its owner) or was just placed.
@@ -193,6 +210,45 @@ impl CampSpawn<'_> {
             x: self.position.x + x,
             y: self.position.y + y,
             z: self.position.z + z,
+        }
+    }
+}
+
+/// What a camp's ownership names of its owner: its faction and its company, with the company's
+/// name and crest when this sim knows them ([`SimWorld::company_look`]).
+///
+/// Observed: both retail PvP camps name their owner's company (its id, name and crest) and
+/// faction (`Hivecamp` 102.856 s: company `NWforever`; `enemy_pvp_destroying_camp` 0.478 s:
+/// company `Open World Company`, faction 2); the camp tutorial's camp of a new character with
+/// neither names none (`12a_msq_12_camptutorial`). Inferred: a company whose look comes later
+/// shows it then ([`SimWorld::show_camp_owners`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct CampOwner {
+    /// The owner's faction (`eFactionType`).
+    pub(super) faction: u8,
+    /// The owner's company.
+    pub(super) company: Option<[u8; RAW_ID_LEN]>,
+    /// That company's name and crest.
+    pub(super) look: Option<CompanyLook>,
+}
+
+impl CampOwner {
+    /// The company and faction fields of the camp's ownership.
+    pub(super) fn ownership(&self) -> OwnershipState {
+        OwnershipState {
+            guild_id: Some(self.company.unwrap_or(NO_GUILD_ID)),
+            guild_owner: Some(
+                self.look
+                    .as_ref()
+                    .map_or_else(Vec::new, |look| look.name.clone()),
+            ),
+            guild_crest: Some(
+                self.look
+                    .as_ref()
+                    .map_or(GuildCrest::NONE, |look| look.crest),
+            ),
+            faction_type: Some(self.faction),
+            ..OwnershipState::default()
         }
     }
 }
@@ -297,20 +353,24 @@ pub(super) fn camp_members(
         ));
     }
     if let Some(vitals) = &slice.vitals {
+        let built_health = spawn.health.filter(|_| spawn.built);
         members.push(member(
             vitals.component,
             MemberState::Vitals(VitalsState {
                 slot_0: Some(VitalsSlot0 {
-                    health_amount: Some(CAMP_HEALTH),
+                    health_amount: Some(built_health.map_or(CAMP_HEALTH, f32::from)),
                     stamina_amount: Some(CAMP_HEALTH),
                     vitals_data: Some(VitalsData::alive_since(spawn.server_ms)),
-                    health_change_flags: Some(CAMP_HEALTH_CHANGE_FLAGS),
-                    health_max: Some(CAMP_HEALTH_MAX),
+                    health_change_flags: Some(
+                        built_health
+                            .map_or(CAMP_HEALTH_CHANGE_FLAGS, |_| BUILT_HEALTH_CHANGE_FLAGS),
+                    ),
+                    health_max: Some(built_health.map_or(CAMP_HEALTH_MAX, f32::from)),
                     health_tick_rate: Some(CAMP_TICK_RATE),
                     stamina_max: Some(CAMP_HEALTH_MAX),
                     stamina_tick_rate: Some(CAMP_TICK_RATE),
                     vitals_id: Some(lowercase_crc32(&vitals.row)),
-                    max_health: Some(CAMP_MAX_HEALTH),
+                    max_health: Some(built_health.unwrap_or(CAMP_MAX_HEALTH)),
                     ..VitalsSlot0::default()
                 }),
                 slot_1: None,
@@ -328,14 +388,9 @@ pub(super) fn camp_members(
         ));
     }
     if let Some((component, rule)) = station.ownership {
-        // The owner's guild, crest and faction are the social service's; this sim has none of
-        // them, so the camp is of no guild and faction.
         members.push(member(
             component,
             MemberState::Ownership(OwnershipState {
-                guild_id: Some(NO_GUILD_ID),
-                guild_owner: Some(Vec::new()),
-                guild_crest: Some(GuildCrest::NONE),
                 owner: Some(OwnerIdentification {
                     first: spawn.character.hyphenated().to_string().into_bytes(),
                     second: spawn.name.as_bytes().to_vec(),
@@ -345,10 +400,10 @@ pub(super) fn camp_members(
                 permission_rule: Some(rule),
                 structure_name: Some(station.structure_name.as_bytes().to_vec()),
                 raid_id: Some(NO_RAID),
-                faction_type: Some(NO_FACTION),
                 owner_pvp: Some(spawn.owner_pvp),
                 owner_ffa: Some(OWNER_FFA),
                 permission_options: Some(CAMP_PERMISSION_OPTIONS),
+                ..spawn.owner.ownership()
             }),
         ));
     }
@@ -386,11 +441,17 @@ impl SimWorld {
         placement: &CampPlacement,
         built: bool,
     ) -> Option<CampEntity> {
+        let owner = self.camp_owner(entity)?;
         let slice = self.content.camp_slices.get(&placement.blueprint)?;
         let player = self.world.get::<Player>(entity)?;
         let generation = self.me.generation;
         let server_ms = self.server_ms;
         let costs = self.content.structure_costs.of(&placement.blueprint);
+        let health = slice
+            .vitals
+            .as_ref()
+            .and_then(|_| self.content.camps.blueprint(&placement.blueprint))
+            .map(|blueprint| u16::try_from(blueprint.hp).unwrap_or(u16::MAX));
         let mut camp = None;
         self.stations.place_camp(|number| {
             let spawn = CampSpawn {
@@ -402,13 +463,17 @@ impl SimWorld {
                 character: player.character,
                 name: &player.name,
                 owner_pvp: player.pvp_flagged,
+                owner: &owner,
+                health,
                 server_ms,
                 built,
             };
             camp = Some(CampEntity {
                 number,
                 gde_ref: spawn.gde_ref,
+                position: placement.position,
                 spawn_point: spawn.world_point(slice.spawn_point),
+                health: health.filter(|_| built).map(CampHealth::whole),
             });
             Station {
                 gde_ref: spawn.gde_ref,
@@ -440,6 +505,22 @@ impl SimWorld {
         if let Some(camp) = camp {
             self.stations.remove_camp(camp.number);
         }
+    }
+
+    /// The faction and company of player `entity` as its camp's ownership names them; the look
+    /// of a company this sim does not know yet is asked for ([`CampOwner`]).
+    pub(super) fn camp_owner(&mut self, entity: Entity) -> Option<CampOwner> {
+        let player = self.world.get::<Player>(entity)?;
+        let (faction, company) = (player.faction.faction, player.social.company());
+        let look = company.and_then(|id| self.company_look(id));
+        if look.is_none() {
+            self.ask_company_ids(company.map(Uuid::from_bytes));
+        }
+        Some(CampOwner {
+            faction,
+            company,
+            look,
+        })
     }
 
     /// The camp of player `entity` comes with it into this sim: a saved camp stands again, of
@@ -898,15 +979,28 @@ impl SimWorld {
     }
 
     /// The camp `camp` of player `number` is built: state 5, no obstruction, its interact off,
-    /// and its `BindCamp` game event fires (the camp tutorial's `TaskGameEvent`).
+    /// a PvP camp's health its blueprint's `HP` ([`BUILT_HEALTH_CHANGE_FLAGS`]), and its
+    /// `BindCamp` game event fires (the camp tutorial's `TaskGameEvent`).
     fn complete_camp(&mut self, entity: Entity, number: u64, camp: &CampEntity, now_ms: u64) {
+        let slice = self.camp_slice_of(camp);
+        let health = slice
+            .as_ref()
+            .filter(|slice| slice.vitals.is_some())
+            .and_then(|slice| self.content.camps.blueprint(&slice.station.structure))
+            .map(|blueprint| CampHealth::whole(u16::try_from(blueprint.hp).unwrap_or(u16::MAX)));
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             player.travel.camp_build = None;
+            if let Some(own) = player.travel.camp.as_mut() {
+                own.health = health;
+            }
         }
         self.change_buildable(camp, |state| state.current_state = Some(BUILT), None);
-        let Some(slice) = self.camp_slice_of(camp) else {
+        let Some(slice) = slice else {
             return;
         };
+        if let (Some(vitals), Some(health)) = (&slice.vitals, health) {
+            self.camp_whole(camp, vitals.component, health.max);
+        }
         let mut changes = Vec::new();
         if let Some((component, _)) = slice.station.obstruction {
             changes.push(BundleMember {
@@ -931,7 +1025,7 @@ impl SimWorld {
     }
 
     /// The slice of the camp `camp`: the blueprint its card names.
-    fn camp_slice_of(&self, camp: &CampEntity) -> Option<CampSlice> {
+    pub(super) fn camp_slice_of(&self, camp: &CampEntity) -> Option<CampSlice> {
         let members = self.stations.members(camp.number)?;
         let asset = members.iter().find_map(|member| match &member.state {
             MemberState::GdeMetadata(card) => card.asset,
@@ -947,7 +1041,7 @@ impl SimWorld {
 
     /// The buildable controller of the camp `camp` changes: `merge` puts it into the group's
     /// state, `change` goes to the viewers (the merged state when `None`).
-    fn change_buildable(
+    pub(super) fn change_buildable(
         &mut self,
         camp: &CampEntity,
         merge: impl FnOnce(&mut BuildableControllerState),
@@ -1003,7 +1097,7 @@ impl SimWorld {
 
     /// The members `changes` of the camp `camp` change: each goes to the viewers and into the
     /// group's state (over the member of its component, or added).
-    fn change_camp_members(&mut self, camp: &CampEntity, changes: Vec<BundleMember>) {
+    pub(super) fn change_camp_members(&mut self, camp: &CampEntity, changes: Vec<BundleMember>) {
         if changes.is_empty() {
             return;
         }
@@ -1022,7 +1116,7 @@ impl SimWorld {
 
 /// Puts `member` into `members`: over the member of its component (its set fields over the
 /// old ones for an interact), else added in component order.
-fn put_member(members: &mut Vec<BundleMember>, member: BundleMember) {
+pub(super) fn put_member(members: &mut Vec<BundleMember>, member: BundleMember) {
     match members
         .iter_mut()
         .find(|existing| existing.component == member.component)
@@ -1143,9 +1237,31 @@ pub(super) mod tests {
         members
     }
 
+    /// The owner the retail camp's ownership names: its company, that company's look and its
+    /// faction.
+    fn retail_owner(retail: &[BundleMember]) -> CampOwner {
+        let ownership = retail
+            .iter()
+            .find_map(|member| match &member.state {
+                MemberState::Ownership(state) => Some(state.clone()),
+                _ => None,
+            })
+            .expect("retail ownership");
+        CampOwner {
+            faction: ownership.faction_type.expect("faction"),
+            company: ownership.guild_id,
+            look: Some(CompanyLook {
+                name: ownership.guild_owner.expect("company name"),
+                crest: ownership.guild_crest.expect("crest"),
+            }),
+        }
+    }
+
     #[test]
     fn the_camp_group_holds_the_retail_members() {
         let costs = costs();
+        let retail = retail_members();
+        let owner = retail_owner(&retail);
         let spawn = CampSpawn {
             gde_ref: RETAIL_CAMP,
             position: RETAIL_AT,
@@ -1155,11 +1271,13 @@ pub(super) mod tests {
             character: Uuid::parse_str(RETAIL_OWNER).expect("uuid"),
             name: RETAIL_NAME,
             owner_pvp: true,
+            owner: &owner,
+            // The retail group is the camp's first, before its health (102.939 s).
+            health: None,
             server_ms: RETAIL_SERVER_MS,
             built: true,
         };
         let members = camp_members(&pvp_slice(), &spawn, RETAIL_LIST_VERSION);
-        let retail = retail_members();
         let classes = |members: &[BundleMember]| -> Vec<(u64, u64)> {
             members
                 .iter()
@@ -1179,28 +1297,6 @@ pub(super) mod tests {
                     // Unknown: its raw height is one step below the 2236 height's.
                     assert!(ours_at.z_raw.abs_diff(theirs_at.z_raw) <= 1);
                     assert_eq!(ours.rotation, theirs.rotation);
-                }
-                (MemberState::Ownership(ours), MemberState::Ownership(theirs)) => {
-                    // The retail owner's guild, crest and faction are not this sim's.
-                    assert_eq!(ours.owner, theirs.owner);
-                    assert_eq!(
-                        (
-                            ours.permission_rule,
-                            &ours.structure_name,
-                            ours.raid_id,
-                            ours.owner_pvp,
-                            ours.owner_ffa,
-                            ours.permission_options,
-                        ),
-                        (
-                            theirs.permission_rule,
-                            &theirs.structure_name,
-                            theirs.raid_id,
-                            theirs.owner_pvp,
-                            theirs.owner_ffa,
-                            theirs.permission_options,
-                        )
-                    );
                 }
                 (MemberState::Vitals(ours), MemberState::Vitals(theirs)) => {
                     // The retail block holds the placement's server time in ns; this server's
@@ -1249,6 +1345,8 @@ pub(super) mod tests {
             character: Uuid::nil(),
             name: "",
             owner_pvp: false,
+            owner: &CampOwner::default(),
+            health: None,
             server_ms: 0,
             built: true,
         };
@@ -1263,7 +1361,9 @@ pub(super) mod tests {
         let camp = CampEntity {
             number: 0,
             gde_ref: RETAIL_CAMP,
+            position: at,
             spawn_point: at,
+            health: None,
         };
         assert_eq!(camp.facet(), 12_663_701_595_423_529_582);
     }
@@ -1384,6 +1484,8 @@ mod retail_tests {
             character: Uuid::nil(),
             name: "",
             owner_pvp: true,
+            owner: &CampOwner::default(),
+            health: None,
             server_ms: 0,
             built: true,
         };

@@ -30,12 +30,12 @@ pub const EQUIP_LOAD_SLOTS: [u32; 7] = [
     OFF_HAND_OPTION_3,
 ];
 
-/// The equip load category of a character wearing `items` (item ids), by the weights and the
-/// player's limits of `loads`; `None` without the player's limits. The server and a client's
-/// check both use it.
+/// The equip load category of a character wearing `items` (item ids and their perks), by the
+/// worn weights and the player's limits of `loads`; `None` without the player's limits. The
+/// server and a client's check both use it.
 pub fn category_of<'a>(
     loads: &EquipLoads,
-    items: impl IntoIterator<Item = &'a str>,
+    items: impl IntoIterator<Item = (&'a str, &'a [String])>,
 ) -> Option<EquipLoad> {
     let limits = EquipLoadLimits::of(loads.limits.as_ref()?);
     // A load of a few hundred.

@@ -2203,9 +2203,12 @@ impl PlayerContent {
         }
     }
 
-    /// The equip load category of a character wearing `items`; `None` without the player's
-    /// limits ([`nw_sim_core::equip_load::category_of`]).
-    pub fn equip_load<'a>(&self, items: impl IntoIterator<Item = &'a str>) -> Option<EquipLoad> {
+    /// The equip load category of a character wearing `items` (item ids and their perks);
+    /// `None` without the player's limits ([`nw_sim_core::equip_load::category_of`]).
+    pub fn equip_load<'a>(
+        &self,
+        items: impl IntoIterator<Item = (&'a str, &'a [String])>,
+    ) -> Option<EquipLoad> {
         nw_sim_core::equip_load::category_of(&self.equip_loads, items)
     }
 
@@ -2788,10 +2791,11 @@ mod tests {
             "SwordsmanArchetypeLegs",
             "SwordsmanArchetypeFeet",
             "1hSwordT2_FTUE",
-        ];
+        ]
+        .map(|item| (item, &[][..]));
         assert_eq!(content.equip_load(worn), Some(EquipLoad::Slow));
         assert_eq!(
-            content.equip_load(["1hSwordT2_FTUE"]),
+            content.equip_load([("1hSwordT2_FTUE", &[][..])]),
             Some(EquipLoad::Fast)
         );
         assert_eq!(PlayerContent::default().equip_load(worn), None);

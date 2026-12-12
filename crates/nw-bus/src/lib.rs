@@ -58,5 +58,5 @@ pub use social::{
     RaidEntityDelivery, RaidEntityView, RaidInviteAnswer, RaidSpec, ReportPlace, ReportProofAnswer,
     ReportProofQuery, ReportRefusal, SocialBatch, SocialDeliveries, SocialDelivery,
     SocialFacetKind, SocialHeader, SocialInput, SocialPlayer, SocialStateKind, TownProjectAnswer,
-    TownProjectCancel, TownProjectStart, UpkeepAnswer, UpkeepPayment,
+    TownProjectBuff, TownProjectCancel, TownProjectStart, UpkeepAnswer, UpkeepPayment,
 };

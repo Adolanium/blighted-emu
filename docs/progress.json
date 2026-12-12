@@ -3723,6 +3723,26 @@
               "proof": "tests"
             },
             {
+              "check": "A worn item's weight in the equip load takes the WeightMultiplier of its perks (the set 1 artifact perks) (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "The movement test for encumbrance weighs the bag against the carry limit (1x, or 1.5x for the immobilized test), not the worn equip load (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A consumable use puts the other held consumables of its cooldown group on 80% of their own cooldown, each entry naming the used item, as retail (725 of 725 entries); saved per consumable (world migration 0070) (2026-12-12, tests). A group member not held at the use waits while the group runs (our choice).",
+              "proof": "tests"
+            },
+            {
+              "check": "Town lifestyle projects run: one starts with no tier, takes mission points, and at its end its buff runs; the board lists the running buffs by end time (world migration 0080) (2026-12-12, tests). Open: what the buff does to players (no retail player state holds one).",
+              "proof": "tests"
+            },
+            {
+              "check": "A built PvP camp has its blueprint health and its owner's company and faction; PvP foes of its owner can damage it, it heals 1% each second, and at 0 it falls and goes, leaving its owner a bind cooldown, as retail (2026-12-12, tests). Open: committed resources lost in a raid, and the server's camp destroy duration (120 s used, from the retail cooldown).",
+              "proof": "tests"
+            },
+            {
               "check": "A resource node's gather puts its items in the bag with sync reason 1 (a loot container keeps 6), and a new bag slot past the end of the list comes after an empty reason-17 record, in the retail order (2026-12-12, tests, retail bytes). A hand gather (action None, Cutting or Dressing) sets the gatherer's name tag to 1 at its accept and back to 0 at the client's end, seen by other players too; a card holds the name tag only after the first such gather since login (Inferred) (2026-12-12, tests).",
               "proof": "tests"
             },

@@ -80,6 +80,7 @@ mod boss_phases;
 mod boss_plan;
 mod boss_scripts;
 mod cage;
+mod camp_raids;
 mod camps;
 mod capture_the_flag;
 mod catacombs;
@@ -1325,6 +1326,7 @@ impl Player {
                     group: cooldown.group,
                     consumable: cooldown.consumable,
                     end_us: cooldown.end_us,
+                    started_by: cooldown.started_by,
                 })
                 .collect(),
             shop_purchases: self.shop_purchases.clone(),
@@ -2641,6 +2643,7 @@ impl SimWorld {
         let war = self.war_kind_of(entity);
         // A field borrow: the facts hold the open gather while the player is changed below.
         let open_gathers = &self.open_gathers;
+        let encumbrance = self.encumbrance_share(entity);
         let health = self
             .world
             .get::<Vitals>(entity)
@@ -2670,6 +2673,7 @@ impl SimWorld {
                 trading: self.trading(player.number),
                 road_share: f64::from(self.ground.road_share(server_at.x, server_at.y)),
                 gather: gathering::cage_gather(open_gathers, player.number),
+                encumbrance,
             })
             .unwrap_or_default();
         let mut player = self.world.get_mut::<Player>(entity)?;
@@ -2697,13 +2701,11 @@ impl SimWorld {
             .as_ref()
             .and_then(|gear| HandWeapon::of(&combat, gear));
         let mut swaps = 0_usize;
-        if let Some(load) = player.gear.as_ref().and_then(|gear| {
-            self.content.equip_load(
-                EQUIP_LOAD_SLOTS
-                    .iter()
-                    .filter_map(|slot| gear.worn_item(*slot)),
-            )
-        }) {
+        if let Some(load) = player
+            .gear
+            .as_ref()
+            .and_then(|gear| self.content.equip_load(gear.worn_in(&EQUIP_LOAD_SLOTS)))
+        {
             player.tracked.set_equip_load(load);
         }
         // A held `NoSprint` effect (130 status effect rows) turns the sprint into a run, and so
@@ -6299,8 +6301,7 @@ impl SimWorld {
                             consumable: cooldown.consumable,
                             end_us: cooldown.end_us,
                             group: cooldown.group,
-                            // The saved consumable is the one that started it.
-                            started_by: cooldown.consumable,
+                            started_by: cooldown.started_by,
                         })
                         .collect(),
                     cooldowns_changed: !arrival.progression.consumable_cooldowns.is_empty(),
