@@ -3675,6 +3675,10 @@
               "proof": "tests"
             },
             {
+              "check": "A town mission names the claim of the board it was taken at as its origin, not its row's territory, as retail (2026-12-12, tests).",
+              "proof": "tests"
+            },
+            {
               "check": "A damageable quest-only object breaks on a hit while an active task names its tag, so optional quest objects can be broken, as retail (2026-12-12, tests).",
               "proof": "tests"
             },

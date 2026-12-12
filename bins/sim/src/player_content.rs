@@ -224,8 +224,9 @@ pub struct MissionRow {
     pub id: String,
     /// `ObjectiveID`: the template.
     pub objective: String,
-    /// `AvailableTerritoryID`: the record's `m_originTerritoryId` (Inferred: retail
-    /// `FM_C_16_*` missions had 16, `FM_98_03_*` 3).
+    /// `AvailableTerritoryID`: the territory whose town project the mission's points raise
+    /// (Inferred: retail `FM_C_16_*` missions had 16, `FM_98_03_*` 3). The record's origin is
+    /// the claim of the board it was taken at ([`crate::world`] missions).
     pub territory: u16,
     /// `SuccessGameEventIdOverride`.
     pub success_event: Option<String>,

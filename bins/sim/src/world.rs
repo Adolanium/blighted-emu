@@ -1138,8 +1138,8 @@ struct Player {
     /// The open-world interaction it runs and the interact tags of its object, from its start
     /// to the client's end of it (`TaskInteract`).
     open_interaction: Option<(u64, Vec<String>)>,
-    /// The raw id of the mission board it opened last.
-    open_board: Option<[u8; nw_bus::MISSION_BOARD_ID_LEN]>,
+    /// The mission board it opened last ([`missions::OpenBoard`]).
+    open_board: Option<missions::OpenBoard>,
     /// The version of its objective interactor's mission list.
     board_version: u64,
     /// The missions its faction's board offers it ([`faction_board`]).
@@ -14536,7 +14536,13 @@ mod tests {
     const MISSION: &str = "CookingProjectId_1_FishingSalmonLargeT1_1";
     const MISSION_CRC: u32 = 0x469e_c58c;
     const MISSION_TEMPLATE: &str = "CM_procurer_acquire_X_items";
-    const MISSION_TERRITORY: u16 = 16;
+    /// The claim of the retail town board (territory 6): the origin of the missions taken there
+    /// (retail `Hivetownboardmissions` 24.142 s).
+    const MISSION_TERRITORY: u16 = 6;
+    /// Another claim (territory 12).
+    const OTHER_CLAIM: u16 = 12;
+    /// The mission row's `AvailableTerritoryID` (territory 16).
+    const ROW_TERRITORY: u16 = 16;
     const MISSION_FLINT: u32 = 3;
     /// The retail town board's raw id (board capture 2026-06-13).
     const BOARD: [u8; nw_messages::wire::RAW_ID_LEN] =
@@ -14626,7 +14632,7 @@ mod tests {
         .with_missions([crate::player_content::MissionRow {
             id: MISSION.to_owned(),
             objective: MISSION_TEMPLATE.to_owned(),
-            territory: MISSION_TERRITORY,
+            territory: ROW_TERRITORY,
             items: Some(gear::tests::FLINT.to_owned()),
             items_count: Some(i64::from(MISSION_FLINT)),
             ..crate::player_content::MissionRow::default()
@@ -15361,11 +15367,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_town_board_mission_runs_its_template_and_ends_at_its_turn_in() {
+    /// Player 1, in claim `claim`, opens the town board and takes [`MISSION`]: its journal
+    /// record.
+    fn take_town_mission(world: &mut SimWorld, claim: u16) -> nw_messages::ObjectiveRecord {
         use nw_messages::{FacetHeader, ObjectiveInteractorClientMsg};
-        let mut world = quest_world();
         let who = connection(1);
+        let entity = world.player_by_number(1).expect("player");
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .territories = vec![claim];
         let board = InteractionRequest {
             target: BOARD,
             target_entity: nw_messages::facet_of_raw_id(&BOARD),
@@ -15380,6 +15392,21 @@ mod tests {
             project: 0,
         };
         world.board_call(&who, take, NOW);
+        world
+            .world
+            .get::<Player>(entity)
+            .and_then(|player| player.quest.as_ref().map(QuestTracker::first_state))
+            .and_then(|state| state.active)
+            .and_then(|active| active.elements.first().cloned())
+            .expect("the record")
+    }
+
+    #[test]
+    fn a_town_board_mission_runs_its_template_and_ends_at_its_turn_in() {
+        use nw_messages::{FacetHeader, ObjectiveInteractorClientMsg};
+        let mut world = quest_world();
+        let who = connection(1);
+        let record = take_town_mission(&mut world, MISSION_TERRITORY);
         let running: Vec<&str> = world
             .quests_of_player(1)
             .iter()
@@ -15387,13 +15414,6 @@ mod tests {
             .collect();
         assert_eq!(running, [MISSION], "the mission runs under its own id");
         let entity = world.player_by_number(1).expect("player");
-        let record = world
-            .world
-            .get::<Player>(entity)
-            .and_then(|player| player.quest.as_ref().map(QuestTracker::first_state))
-            .and_then(|state| state.active)
-            .and_then(|active| active.elements.first().cloned())
-            .expect("the record");
         assert_eq!(
             record.objective,
             nw_formats::objectstream::lowercase_crc32(MISSION_TEMPLATE)
@@ -15426,6 +15446,17 @@ mod tests {
         world.board_call(&who, turn_in, NOW);
         assert!(world.quests_of_player(1).is_empty(), "the turn-in ends it");
         assert_eq!(flint_of(&mut world), 0, "its items go back");
+    }
+
+    #[test]
+    fn a_town_mission_names_the_claim_of_its_board_as_origin() {
+        let mut world = quest_world();
+        let record = take_town_mission(&mut world, OTHER_CLAIM);
+        assert_eq!(record.mission, MISSION_CRC);
+        assert_eq!(
+            record.origin_territory, OTHER_CLAIM,
+            "the board's claim, whatever claim the row names"
+        );
     }
 
     #[test]

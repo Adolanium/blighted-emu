@@ -35,6 +35,19 @@ pub(super) const TURN_IN_TAGS: [&str; 2] = ["ReturnToGiver", "ReturnToAnyGiver"]
 /// use, `SQ-Monarchs-Bluffs` 39.013 s).
 const TOWN_BOARD_EXPIRATION_NS: u64 = 0;
 
+/// The origin territory a mission record names when its board stands in no claim: the 0 of a
+/// record that is no mission (retail `Hivetownboardmissions` login state, 0.507 s).
+const NO_ORIGIN_TERRITORY: u16 = 0;
+
+/// The mission board a player opened last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct OpenBoard {
+    /// The provider its objective interactor names (a zone capital plot).
+    provider: [u8; MISSION_BOARD_ID_LEN],
+    /// The claim it stands in: the origin territory of the town missions taken there.
+    claim: Option<u16>,
+}
+
 impl SimWorld {
     /// Player `number` (`entity`) opens the board of `request` (its name `name`) at `now_ms`:
     /// the interaction is accepted and the player's objective interactor names the board. A
@@ -89,7 +102,7 @@ impl SimWorld {
                 level_number,
             );
         }
-        player.open_board = Some(provider);
+        player.open_board = Some(OpenBoard { provider, claim });
         player.board_version += 1;
         let state = ObjectiveInteractorState {
             provider: Some(provider),
@@ -150,7 +163,10 @@ impl SimWorld {
     }
 
     /// Player `number` takes the mission whose lowercase id has the CRC-32 `mission` at its open
-    /// board, at `now_ms`.
+    /// board, at `now_ms`. The record's origin territory is the claim of that board, not the
+    /// row's `AvailableTerritoryID` (retail `Hivetownboardmissions` 24.142 to 27.593 s: six
+    /// takes at the board of territory 6, rows with no `AvailableTerritoryID` and one with `6`,
+    /// all named origin 6; the 2024 records name one origin per board).
     fn take_mission(&mut self, number: u64, mission: u32, now_ms: u64) {
         let Some(row) = self
             .content
@@ -165,12 +181,13 @@ impl SimWorld {
         let board = self
             .player_by_number(number)
             .and_then(|entity| self.world.get::<Player>(entity))
-            .and_then(|player| player.open_board)
-            .unwrap_or([0; MISSION_BOARD_ID_LEN]);
+            .and_then(|player| player.open_board);
         let take = MissionTake {
-            board,
+            board: board.map_or([0; MISSION_BOARD_ID_LEN], |board| board.provider),
             accepted_ns: unix_ns(self.server_ms),
-            territory: row.territory,
+            territory: board
+                .and_then(|board| board.claim)
+                .unwrap_or(NO_ORIGIN_TERRITORY),
         };
         match self.accept_quest(number, &row.id, Some(take), now_ms) {
             Ok(()) => tracing::info!(player = number, mission = %row.id, "mission taken"),
