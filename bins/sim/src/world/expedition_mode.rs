@@ -2073,6 +2073,8 @@ pub(super) mod tests {
                 clear_on_exit: true,
                 clear_on_end: true,
                 secondary: None,
+                tertiary: None,
+                slice_lasting_ms: None,
             },
             flies: false,
             table: None,

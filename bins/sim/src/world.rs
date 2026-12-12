@@ -33,7 +33,8 @@ use nw_content::mutations::MutationCatalog;
 use nw_content::recipe_cooldowns::{CooldownCount, RecipeCooldownCounts};
 use nw_formats::mannequin_motion::Traversal;
 use nw_messages::client_input::{
-    CRAFTING_STATION_KIND, GATHER_KIND, LOOT_KIND, LORE_KIND, PLAY_CINEMATIC_VIDEO_KIND,
+    ADD_TO_JOURNAL_KIND, CRAFTING_STATION_KIND, GATHER_KIND, LOOT_KIND, LORE_KIND,
+    PLAY_CINEMATIC_VIDEO_KIND,
     PLAY_INTERACTION_ANIMATION_KIND, REVIVE_PLAYER_KIND, TALK_KIND, TOWN_BOARD_KIND, TRIGGER_KIND,
     WAR_BOARD_KIND, WATER_GATHER_KIND,
 };
@@ -1095,6 +1096,11 @@ struct Player {
     /// The pronoun type it chose (4751), and whether its client was not told of it yet.
     pronoun: u8,
     pronoun_changed: bool,
+    /// The chat message type it types in (2507; [`nw_messages::NOT_CHATTING`] when it does
+    /// not type), until when (sim ms) it shows, and whether its client was not told of it yet.
+    chatting: u32,
+    chatting_until_ms: u64,
+    chatting_changed: bool,
     /// The barber change of its look that its client was not sent yet, and the change flag its
     /// look has now ([`barber`]; Inferred: a new sim starts it again from the first body's).
     look_change: Option<nw_messages::PlayerAppearanceState>,
@@ -1611,6 +1617,9 @@ pub struct SimWorld {
     economy: economy::Economy,
     /// The status effects of the mobs that have any, by entity number.
     mob_effects: HashMap<u64, status_effects::StatusEffects>,
+    /// When the abilities of each mob's status effects fire again ([`passives`]), by entity
+    /// number of the mobs that hold effects.
+    mob_passives: HashMap<u64, passives::PassiveReady>,
     /// The server time of the last tick (ms since 2000-01-01).
     server_ms: u64,
 }
@@ -1858,6 +1867,7 @@ impl SimWorld {
             live_stats: live_stats::LiveStats::default(),
             economy: economy::Economy::default(),
             mob_effects: HashMap::new(),
+            mob_passives: HashMap::new(),
             server_ms: 0,
             instance_sim: settings.instance_role,
             instance_run: None,
@@ -2846,6 +2856,14 @@ impl SimWorld {
             // `AimDownSightsAbility` mark as with the walk key.
             let ability_aims = player.abilities.aims();
             input.character.intent.walk |= ability_aims;
+            // The body takes the posture the lists' `ToggleCrouch` and `ToggleProne` set, not
+            // the key: their gates hold the press (live 2026-12-12: a crouch key pressed with
+            // the inventory open crouched the body alone, and it ran at the crouch pace,
+            // 2.5 m/s, for minutes while the client stood and ran).
+            input.character.intent = input
+                .character
+                .intent
+                .toward_posture(player.tracked.posture(), player.slayer.desired_posture());
             // A drawn weapon faces the camera: the body strafes, and the automatic step-up
             // climbs only what it moves into facing it ([`nw_sim_core::Character::set_faces_camera`]).
             player
@@ -3584,6 +3602,7 @@ impl SimWorld {
         self.tick_queue();
         groups.play(PlayGroup::Modes);
         self.tick_afk(now_ms);
+        self.tick_chatting(now_ms);
         self.tick_max_health();
         self.tick_status_effects(now_ms);
         self.tick_deaths_door(now_ms);
@@ -4758,7 +4777,7 @@ impl SimWorld {
             request.kind,
             CRAFTING_STATION_KIND | REVIVE_PLAYER_KIND | TRIGGER_KIND
         ) {
-            self.put_weapon_away(connection, Gear::put_away);
+            self.put_weapon_away(connection);
         }
     }
 
@@ -4800,29 +4819,16 @@ impl SimWorld {
         }
     }
 
-    /// The server puts the drawn weapon of the player of `connection` away now with `put` (its
-    /// [`Gear`] and the server time, ns: [`Gear::put_away`] or
-    /// [`Gear::put_away_for_inventory`]).
-    fn put_weapon_away(&mut self, connection: &ConnectionRef, put: fn(&mut Gear, u64) -> bool) {
+    /// The server puts the drawn weapon of the player of `connection` away now
+    /// ([`Gear::put_away`]).
+    fn put_weapon_away(&mut self, connection: &ConnectionRef) {
         let time_ns = unix_ns(self.server_ms);
         if let Some(entity) = self.by_connection.get(connection).copied()
             && let Some(mut player) = self.world.get_mut::<Player>(entity)
             && let Some(gear) = player.gear.as_mut()
-            && put(gear, time_ns)
+            && gear.put_away(time_ns)
         {
             tracing::debug!(player = player.number, "weapon put away");
-        }
-    }
-
-    /// The inventory of player `entity` closes at `now_ms`: the weapon it put away comes back
-    /// ([`Gear::give_back_after_inventory`]).
-    fn give_weapon_back(&mut self, entity: Entity, now_ms: u64) {
-        let time_ns = unix_ns(self.server_ms);
-        if let Some(mut player) = self.world.get_mut::<Player>(entity)
-            && let Some(gear) = player.gear.as_mut()
-            && gear.give_back_after_inventory(now_ms, time_ns)
-        {
-            tracing::debug!(player = player.number, "weapon given back");
         }
     }
 
@@ -4927,7 +4933,9 @@ impl SimWorld {
                     self.open_governor_desk(entity, number, request, name);
                 }
                 CRAFTING_STATION_KIND => self.open_station(entity, number, request),
-                LORE_KIND => self.read_lore(entity, number, request, name, now_ms),
+                LORE_KIND | ADD_TO_JOURNAL_KIND => {
+                    self.read_lore(entity, number, request, name, now_ms);
+                }
                 GATHER_KIND => {
                     if !self.outpost_rush_portal_gather(entity, number, request, now_ms) {
                         self.gather_open_world(entity, number, request, name, now_ms);
@@ -5153,7 +5161,7 @@ impl SimWorld {
             }
             // A cutscene and the load of a new level put the weapon away; the flow answers them.
             ClientFacetMsg::RequestCutscene { .. } | ClientFacetMsg::AckLevelInfo { .. } => {
-                self.put_weapon_away(connection, Gear::put_away);
+                self.put_weapon_away(connection);
             }
             ClientFacetMsg::SetObjectiveAutoPin { flags, .. } => {
                 if let Some(mut player) = self.world.get_mut::<Player>(entity) {
@@ -5182,11 +5190,13 @@ impl SimWorld {
                 return Ok(());
             }
             ClientFacetMsg::LookingThroughLoadout { looking, .. } => {
+                // The weapon goes away and comes back through the inventory's own actions (its
+                // `Sheathe`, then its `AutoUnsheathe` after the exit), as on the client: a draw
+                // of the server's at the close came while the `Inventory` action still played,
+                // whose state activity then unset the drawn hand's paper doll tags for good
+                // (live 2026-12-12: every block after it played the bare one-handed rows).
                 if *looking {
                     self.mount_inventory_opened(entity, now_ms);
-                    self.put_weapon_away(connection, Gear::put_away_for_inventory);
-                } else {
-                    self.give_weapon_back(entity, now_ms);
                 }
                 if let Some(mut player) = self.world.get_mut::<Player>(entity) {
                     player.camera_held_until_ms = Some(if *looking {
@@ -6168,6 +6178,9 @@ impl SimWorld {
                     title_changed: false,
                     pronoun: arrival.progression.pronoun,
                     pronoun_changed: false,
+                    chatting: nw_messages::NOT_CHATTING,
+                    chatting_until_ms: 0,
+                    chatting_changed: false,
                     look_change: None,
                     look_flag: nw_messages::appearance::LOOK_UNCHANGED,
                     afk: afk::AfkWatch::default(),
@@ -6955,6 +6968,11 @@ impl Neighbourhood<'_> {
                     std::mem::take(&mut player.pronoun_changed).then(|| BundleMember {
                         component: nw_messages::SOCIAL_COMPONENT,
                         state: nw_messages::pronoun_state(player.pronoun),
+                    }),
+                    // The chatting state (2507; title choice module).
+                    std::mem::take(&mut player.chatting_changed).then(|| BundleMember {
+                        component: nw_messages::SOCIAL_COMPONENT,
+                        state: nw_messages::chatting_state(player.chatting),
                     }),
                     // A barber change of the look (6420; barber module).
                     player.look_change.take().map(|change| BundleMember {
@@ -9883,7 +9901,7 @@ mod tests {
     }
 
     #[test]
-    fn interactions_and_the_inventory_put_the_drawn_weapon_away_and_give_it_back() {
+    fn interactions_put_the_drawn_weapon_away_and_the_inventory_facet_keeps_it() {
         use nw_messages::client_input::{EXIT_DUNGEON_KIND, GATHER_KIND, TALK_KIND};
         use nw_messages::paperdoll::slot::MAIN_HAND_OPTION_1;
         /// Retail flint (`GatheringType` None) and an iron vein (`Mining`): by hand and with a
@@ -9978,18 +9996,19 @@ mod tests {
         }
         let mut player = world.world.get_mut::<Player>(entity).expect("player");
         assert!(player.gear.as_mut().expect("gear").put_away(0));
-        // The inventory: put away while open, back when it closes.
+        // The inventory keeps it here: the player's own `Inventory` puts it away and gives it
+        // back (`abilities` test `a_block_after_the_inventory_or_a_sheathe_plays_the_shield_rows`).
         draw(&mut world);
         let loadout = |looking| ClientFacetMsg::LookingThroughLoadout {
             header: nw_messages::FacetHeader::of(nw_messages::facet::component::PLAYER, 1),
             looking,
         };
-        world.facet_message(&who, loadout(true), NOW).expect("open");
-        assert_eq!(drawn(&world), None);
-        world
-            .facet_message(&who, loadout(false), NOW)
-            .expect("closed");
-        assert_eq!(drawn(&world), Some(MAIN_HAND_OPTION_1));
+        for looking in [true, false] {
+            world
+                .facet_message(&who, loadout(looking), NOW)
+                .expect("loadout");
+            assert_eq!(drawn(&world), Some(MAIN_HAND_OPTION_1), "looking {looking}");
+        }
     }
 
     #[test]

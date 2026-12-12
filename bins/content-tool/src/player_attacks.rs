@@ -48,6 +48,8 @@ use nw_formats::mannequin::{
 };
 use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 use nw_formats::skeleton::Skeleton;
+use nw_world::level_script::slice_script;
+use nw_world::slice_triggers::TriggerEvent;
 
 use crate::error::ToolError;
 use crate::melee_shapes::{
@@ -269,6 +271,9 @@ pub struct AnimationSources {
     pub ranged: HashMap<(String, String), RangedShot>,
     /// The projectile flights, by lowercase prefab path.
     pub flights: HashMap<String, Flight>,
+    /// How long the area spell slices keep their areas, ms, by lowercase prefab path
+    /// ([`slice_lasting_ms`]).
+    pub slice_lastings: HashMap<String, u64>,
     /// The client's input profile files (`libs/config/*.xml` and its includes), by pak path.
     pub input_files: HashMap<String, String>,
     /// The skeletons, attachments and clips of the hit shapes.
@@ -444,6 +449,36 @@ pub(crate) fn find_field(element: &Element, crc: u32) -> Option<&Element> {
         .find_map(|child| find_field(child, crc))
 }
 
+/// How long the spell slice `root` keeps its area, ms: the first of its timed events that turns
+/// off an entity with a detection volume (`Deactivate`) or triggers an entity that removes the
+/// slice; `None` when it has neither. Observed in the client data:
+/// `voidgauntlet_spell_aoe_nullchamber` (Oblivion) turns off its `DetectionVolume` at 6.0 s and
+/// its `AreaTrigger` at 6.1 s, and triggers its `Destroy` at 7.0 s.
+pub fn slice_lasting_ms(root: &Element) -> Option<u64> {
+    let script = slice_script(root).ok()?;
+    let ends_area = |id: u64, event: TriggerEvent| {
+        script.entity(id).is_some_and(|entity| match event {
+            TriggerEvent::Deactivate => {
+                entity.detection_radius_m.is_some() || entity.detection_shape.is_some()
+            }
+            TriggerEvent::Trigger => entity.destroys_slice,
+            _ => false,
+        })
+    };
+    let delay_s = script
+        .timed_events()
+        .filter(|(_, id, event)| ends_area(*id, *event))
+        .map(|(delay_s, _, _)| delay_s)
+        .min_by(f32::total_cmp)?;
+    // A delay of seconds.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a slice's delay is a few seconds"
+    )]
+    Some((f64::from(delay_s) * MS_PER_SECOND).round() as u64)
+}
+
 /// How the projectile of the slice `root` flies; `None` when it has no projectile component.
 pub fn slice_flight(root: &Element) -> Option<Flight> {
     let float = |field: &str| find_field(root, lowercase_crc32(field))?.as_f32().ok();
@@ -492,6 +527,9 @@ pub struct BundleRows {
     pub weapon_classes: BTreeMap<String, BTreeSet<String>>,
     /// The prefabs of the `SpellData` rows with a ranged attack (the ability spells' flights).
     ranged_spell_prefabs: BTreeSet<String>,
+    /// The prefabs of the `SpellData` rows that do not fly and have no `Duration` above 0 (the
+    /// area spells whose slice keeps their area: [`slice_lasting_ms`]).
+    area_spell_prefabs: BTreeSet<String>,
 }
 
 impl BundleRows {
@@ -566,6 +604,16 @@ impl BundleRows {
             .filter(|row| row.ranged_attack_profile.is_some() && row.ranged_attack_name.is_some())
             .filter_map(|row| row.spell_prefab_path.clone())
             .collect();
+        let area_spell_prefabs = tables
+            .spell_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .filter(|row| {
+                row.ranged_attack_profile.is_none() && row.duration.is_none_or(|ms| ms <= 0)
+            })
+            .filter_map(|row| row.spell_prefab_path.clone())
+            .filter(|prefab| !prefab.trim().is_empty())
+            .collect();
         let mut weapon_classes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for item in tables
             .master_item_definitions
@@ -601,6 +649,7 @@ impl BundleRows {
             use_tags,
             weapon_classes,
             ranged_spell_prefabs,
+            area_spell_prefabs,
         }
     }
 
@@ -613,6 +662,7 @@ impl BundleRows {
             use_tags: BTreeSet::new(),
             weapon_classes,
             ranged_spell_prefabs: BTreeSet::new(),
+            area_spell_prefabs: BTreeSet::new(),
         }
     }
 
@@ -622,6 +672,7 @@ impl BundleRows {
             .values()
             .map(|(_, _, _, prefab)| prefab.clone())
             .chain(self.ranged_spell_prefabs.iter().cloned())
+            .chain(self.area_spell_prefabs.iter().cloned())
             .chain(
                 self.weapons
                     .values()
@@ -1751,6 +1802,7 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
         reactions: Vec::new(),
         ranged: HashMap::new(),
         flights: HashMap::new(),
+        slice_lastings: HashMap::new(),
         input_files: HashMap::new(),
         bodies: Bodies::default(),
         player_settings: Vec::new(),
@@ -1793,8 +1845,13 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
                     sources.player_settings = player_settings(&root);
                 }
             } else if let Some(prefab) = prefab_slices.get(path) {
-                if let Some(flight) = stream_root(&bytes).as_ref().and_then(slice_flight) {
-                    sources.flights.insert(prefab.clone(), flight);
+                if let Some(root) = stream_root(&bytes) {
+                    if let Some(flight) = slice_flight(&root) {
+                        sources.flights.insert(prefab.clone(), flight);
+                    }
+                    if let Some(lasting_ms) = slice_lasting_ms(&root) {
+                        sources.slice_lastings.insert(prefab.clone(), lasting_ms);
+                    }
                 }
             } else if path == PLAYER_DEFINITION || definitions.contains(path) {
                 if let Some(definition) =
@@ -2086,6 +2143,7 @@ mod tests {
             reactions: reaction_table(REACTIONS).expect("reactions"),
             ranged: HashMap::new(),
             flights: HashMap::new(),
+            slice_lastings: HashMap::new(),
             input_files: HashMap::new(),
             bodies: crate::melee_shapes::test_support::bodies(),
             player_settings: Vec::new(),
@@ -2108,6 +2166,7 @@ mod tests {
             spells: HashMap::new(),
             weapon_classes: BTreeMap::new(),
             ranged_spell_prefabs: BTreeSet::new(),
+            area_spell_prefabs: BTreeSet::new(),
             use_tags: BTreeSet::from(["Potion".to_owned()]),
         }
     }
@@ -2507,6 +2566,7 @@ mod tests {
                 (("Bow".to_owned(), "Basic".to_owned()), basic_shot(BOW_SHOT)),
             ]),
             flights: HashMap::new(),
+            slice_lastings: HashMap::new(),
             input_files: HashMap::new(),
             bodies: crate::melee_shapes::test_support::bodies(),
             player_settings: Vec::new(),
@@ -2519,6 +2579,7 @@ mod tests {
             spells: HashMap::new(),
             weapon_classes: BTreeMap::new(),
             ranged_spell_prefabs: BTreeSet::new(),
+            area_spell_prefabs: BTreeSet::new(),
             use_tags: BTreeSet::new(),
         };
         let (stances, _) = build_stances(&sources, &rows);

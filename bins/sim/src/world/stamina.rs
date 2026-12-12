@@ -18,7 +18,7 @@
 use nw_messages::StaminaState;
 
 /// Full stamina of a player (vitals row `Player`, `StaminaBaseMax`).
-const MAX_STAMINA: f32 = 100.0;
+pub(super) const MAX_STAMINA: f32 = 100.0;
 /// The stamina a dodge on land takes (`StaminaData` `Dodge`; retail 42 of 42 land dodges).
 pub(super) const DODGE_STAMINA: f32 = 45.0;
 /// The stamina a dash in the water takes (`StaminaData` `Swim_Dash`; retail 3 of 3).
@@ -162,6 +162,13 @@ impl Stamina {
     /// and the player is not exhausted ([`Stamina::dodge`]).
     pub(super) fn may_dodge(&self) -> bool {
         !self.exhausted && self.cur > DODGE_MIN_STAMINA
+    }
+
+    /// Whether the block key may raise the block now: the stamina is above 0 and the player is
+    /// not exhausted (`playeractions_block.actionlist` `Block_UpperBody`: `IfStaminaValue`
+    /// `GreaterThan` 0 and `Not IfMannequinTag Exhausted`).
+    pub(super) fn may_block(&self) -> bool {
+        !self.exhausted && self.cur > 0.0
     }
 
     /// A mob hit on the blocking player takes `loss`, at most all the stamina; the hit that

@@ -224,6 +224,10 @@
             {
               "check": "A login of a character that is still in the world waits up to `takeover_timeout_ms` (800 ms) while the sims end and save its old session, then goes on past a sim that did not answer (2026-12-11, tests).",
               "proof": "tests"
+            },
+            {
+              "check": "The character select screen starts on the character played last (tests only, 2026-12-12): each character in the login list carries the seconds since its last time in the world, as retail does.",
+              "proof": "tests"
             }
           ]
         },
@@ -3663,6 +3667,14 @@
               "proof": "tests"
             },
             {
+              "check": "A lore note taken with the add to journal key (T) counts like a read note, as retail (2026-12-12, tests): it unlocks its journal entry, moves its quest and gives its experience. Before, only a read with E counted.",
+              "proof": "tests"
+            },
+            {
+              "check": "Binding to a camp that already stands moves a quest's make camp step, as retail (2026-12-12, tests): the bind fires the camp's game event. Before, only a newly built camp counted.",
+              "proof": "tests"
+            },
+            {
               "check": "Two side quest steps have no source on this server: no object fires the encounter success event of `04A_Side02_02`, and nothing gives `04aSide04_06_Flowers` (`04A_Side04_06`): not done.",
               "proof": "none"
             },
@@ -4768,6 +4780,10 @@
             },
             {
               "check": "A move by the server (a recall, a fast travel, a teleport) tells the social service the new place at once (2026-12-08, tests). Bug: the voice channel list after a recall was the old place's, the joins were refused, and the client showed a voice channel failure.",
+              "proof": "tests"
+            },
+            {
+              "check": "Other players see that a player types in chat (tests only, 2026-12-12): its typing call shows in its social state for itself and for the players who see it, and ends 5 s after its last call, as retail does.",
               "proof": "tests"
             }
           ]
@@ -6284,6 +6300,9 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "**Chat typing marker (2026-12-12):** a player that types in chat now shows it to itself and to the players near it, and the marker ends 5 s after the last key, as retail does. Tests.",
+    "**Character select starts on the last played character (2026-12-12):** the login list now gives each character the seconds since it was last in the world, so the screen picks the one played last. Tests.",
+    "**Combat fixes (2026-12-12):** spell shots open their second spell where they stop (on the ground too); Oblivion's area lasts its 6 s and its damage over time and empower open in it; a hit on an Essence Rupture mob heals its attacker; sword combo steps are no longer refused as too fast; no block while exhausted; PvP hits put their row's status effects on the foe; damage-over-time numbers show at the player who caused them; mana waits 2 s before it refills from empty. Tests.",
     "**Attack starts from the action lists (2026-12-11):** melee attacks and their lunge start in the client's record; staggers end at the stun time. Tests.",
     "**Ice gauntlet heavy, Whirlwind and bison trample (2026-12-11):** an ice gauntlet heavy no longer adds a light cast after it, the keys move the body through a great axe Whirlwind on the server as on the client, and a fleeing bison no longer tramples a player beside it each tick. Tests; the bison fix also live on the PC.",
     "**Flail block after a swap and horse jump (2026-12-11):** a swap from a staff straight to a flail with a shield now blocks with the shield, and a horse jump moves forward on the server as on the client. Tests only until a live check.",
@@ -6612,6 +6631,6 @@
     "Mob recheck (2026-12-11, tests): one hit per swing per DamageKey per target; Flee config pick (MotionKind::Flight) for 58 of 59 fleeing archetypes; mob body from config 0 or own capsule, x CharacterScale, offset by facing (creature table collider_offset_mm); mob stop = radius x scale + player radius from the body middle (2,076 sim tests in both walk map modes, clippy -D warnings)."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-12-11",
-  "lastCommit": "6d708f07"
+  "updated": "2026-12-12",
+  "lastCommit": "5870ec28"
 }

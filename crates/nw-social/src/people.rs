@@ -95,11 +95,6 @@ impl SocialWorld {
                 }
                 self.store_settings(character);
             }
-            PlayerCall::ChattingState { state } => {
-                // Others see it in the `SocialReplicatedState` (`chattingStateMessageType`),
-                // whose layout is Unknown.
-                tracing::debug!(%character, state, "chatting state");
-            }
             PlayerCall::Block { character: other } => self.set_mute(character, &other, true, true),
             PlayerCall::Unblock { character: other } => {
                 self.set_mute(character, &other, false, true);

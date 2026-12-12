@@ -1221,9 +1221,11 @@ pub const MAX_GHOST_BYTES: usize = 211
     + OPTION_F32_BYTES
     + OPTION_U64_PAIR_BYTES
     + GHOST_PROFILE_BYTES;
-/// Most `postcard` bytes of a player ghost's public profile: the title (a `u32`), the pronoun
-/// and the faction (a `u8` each, one byte) and the three [`GhostPvpFlags`] (one byte each).
-const GHOST_PROFILE_BYTES: usize = U32_BYTES + U8_BYTES + U8_BYTES + GHOST_PVP_FLAGS * BOOL_BYTES;
+/// Most `postcard` bytes of a player ghost's public profile: the title and the chatting state (a
+/// `u32` each), the pronoun and the faction (a `u8` each, one byte) and the three
+/// [`GhostPvpFlags`] (one byte each).
+const GHOST_PROFILE_BYTES: usize =
+    U32_BYTES + U32_BYTES + U8_BYTES + U8_BYTES + GHOST_PVP_FLAGS * BOOL_BYTES;
 /// `postcard` bytes of a `u8`.
 const U8_BYTES: usize = 1;
 /// `postcard` bytes of a `bool`.
@@ -1374,6 +1376,9 @@ pub struct PlayerGhost {
     /// Its pronoun type, which its card shows.
     #[serde(default)]
     pub pronoun: u8,
+    /// Its chatting state (2507; 0 when it does not type), which its card shows.
+    #[serde(default)]
+    pub chatting: u32,
     /// Its faction, which its card shows.
     #[serde(default)]
     pub faction: u8,
@@ -2420,6 +2425,7 @@ mod tests {
                 looking_through_loadout: true,
                 title: u32::MAX,
                 pronoun: 2,
+                chatting: u32::MAX,
                 faction: 3,
                 pvp_flags: GhostPvpFlags {
                     pvp: true,

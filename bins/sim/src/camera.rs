@@ -75,8 +75,6 @@ pub fn track_input(
         walk_toggle: record.walk_toggle_pressed(),
         block: record.blocking(),
         dodge: record.dodging(),
-        crouch_toggle: record.crouch_toggle_pressed(),
-        prone_toggle: record.prone_toggle_pressed(),
         walk: record.walk_held(),
         ..Intent::of_keys(keys.forward, keys.back, keys.left, keys.right)
     }
@@ -257,9 +255,10 @@ mod tests {
     }
 
     #[test]
-    fn the_posture_toggles_and_the_walk_key_go_to_the_character() {
+    fn the_walk_key_goes_to_the_character_and_the_posture_keys_do_not() {
         // The walk key and the crouch and prone presses (`crouch_toggle_virtual`,
-        // `prone_toggle_virtual`, which each device's press sets).
+        // `prone_toggle_virtual`, which each device's press sets): the posture comes from the
+        // lists' `ToggleCrouch` and `ToggleProne`, which hold a press by their gates.
         let record = keys_record(&[ClientKey::Walk, ClientKey::Crouch, ClientKey::Prone], &[]);
         let seen = RecordView {
             frame_s: None,
@@ -274,7 +273,7 @@ mod tests {
             .character
             .intent;
         assert!(
-            intent.crouch_toggle && intent.prone_toggle && intent.walk,
+            !intent.crouch_toggle && !intent.prone_toggle && intent.walk,
             "{intent:?}"
         );
     }

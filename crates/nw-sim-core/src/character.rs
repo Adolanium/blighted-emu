@@ -564,6 +564,19 @@ impl Intent {
         }
     }
 
+    /// This intent with the toggles that take a body held in `body` to `desired`, and no other
+    /// (each posture change is one toggle: [`Posture::crouch_toggled`],
+    /// [`Posture::prone_toggled`]).
+    #[must_use]
+    pub fn toward_posture(self, body: Posture, desired: Posture) -> Self {
+        let crouch_toggle = body != desired && body.crouch_toggled() == desired;
+        Self {
+            crouch_toggle,
+            prone_toggle: body != desired && !crouch_toggle,
+            ..self
+        }
+    }
+
     /// This intent with the left stick `stick` (`None` at rest): its move replaces the keys',
     /// and its axes stand in for the direction keys where the rules ask for a key (back,
     /// block, dodge): an axis with at least [`STICK_AXIS_SHARE`] of the tilt.
@@ -6026,6 +6039,24 @@ mod tests {
             character.step(keys, &Flat, SEA);
         }
         speed(character)
+    }
+
+    /// Each pair of postures takes the one toggle that changes the first to the second.
+    #[test]
+    fn the_toggles_toward_a_posture_take_the_body_there() {
+        const ALL: [Posture; 3] = [Posture::Stand, Posture::Crouch, Posture::Prone];
+        for body in ALL {
+            for desired in ALL {
+                let intent = Intent::default().toward_posture(body, desired);
+                let after = match (intent.crouch_toggle, intent.prone_toggle) {
+                    (false, false) => body,
+                    (true, false) => body.crouch_toggled(),
+                    (false, true) => body.prone_toggled(),
+                    (true, true) => panic!("two toggles from {body:?} to {desired:?}"),
+                };
+                assert_eq!(after, desired, "from {body:?}");
+            }
+        }
     }
 
     #[test]

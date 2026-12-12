@@ -62,8 +62,8 @@ use nw_messages::{
     BodyCodec, ClientFacetMsg, ClientInputMsg, ConversationClientMsg, GmClientMsg, LookupRequest,
     MetaAchievementRequest, MountClientMsg, NS_PER_MS, ObjectiveInteractorClientMsg,
     PointsClientMsg, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX, REQUEST_RESPAWN_TYPE_INDEX,
-    RequestRespawnMsg, SPREADSHOT_REQUEST_TYPE_INDEX, SetPronounRequest, SetTitleRequest,
-    SpreadshotRequestMsg, TravelClientMsg,
+    RequestRespawnMsg, SPREADSHOT_REQUEST_TYPE_INDEX, SetChattingStateRequest, SetPronounRequest,
+    SetTitleRequest, SpreadshotRequestMsg, TravelClientMsg,
 };
 use nw_messages::{
     ClientOptionMsg, GuildsRequest, ItemCallMsg, ItemRepairMsg, KickClientMsg, PlayerDataRequest,
@@ -1135,6 +1135,20 @@ impl Loop {
                     Err(error) => {
                         metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
                         tracing::warn!(type_index = index, %error, "title choice does not read");
+                    }
+                }
+            }
+            Some(index)
+                if let Some(request) = SetChattingStateRequest::decode(index, &envelope.body) =>
+            {
+                match request {
+                    Ok(request) => {
+                        self.world
+                            .set_chatting_state(connection, &request, self.now_ms());
+                    }
+                    Err(error) => {
+                        metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+                        tracing::warn!(type_index = index, %error, "chatting state does not read");
                     }
                 }
             }
