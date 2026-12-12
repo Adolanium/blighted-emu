@@ -60,6 +60,9 @@ pub(super) const MANA_REGEN_PER_S: f32 = RETAIL_MANA_REGEN_PER_S / (1.0 + RETAIL
 pub(super) const MANA_MAX: f32 = 100.0;
 /// Retail sends the mana every 50 ms while it changes (Observed).
 const MANA_STEP_MS: u64 = 50;
+/// The wait before mana comes back after it hit 0: `VitalsBaseData` row `Player`,
+/// `ManaRegenDelayOnEmpty` 2 s (its `ManaRegenDelay` is 0).
+const MANA_REGEN_DELAY_ON_EMPTY_MS: u64 = 2_000;
 /// Milliseconds per second.
 const MS_PER_S: f32 = 1_000.0;
 /// Microseconds per millisecond.
@@ -282,6 +285,8 @@ pub(super) struct Mana {
     sent: Option<f32>,
     /// The time of its last regen step.
     regen_ms: Option<u64>,
+    /// The time a regen step first found it empty; `None` while it holds mana.
+    empty_ms: Option<u64>,
     /// Mana back per second.
     regen_per_s: f32,
 }
@@ -293,6 +298,7 @@ impl Default for Mana {
             max: MANA_MAX,
             sent: None,
             regen_ms: None,
+            empty_ms: None,
             regen_per_s: MANA_REGEN_PER_S,
         }
     }
@@ -310,8 +316,16 @@ impl Mana {
         self.current = self.current.min(self.max);
     }
 
-    /// Gives back mana for the steps of [`MANA_STEP_MS`] since the last one, up to the max.
+    /// Gives back mana for the steps of [`MANA_STEP_MS`] since the last one, up to the max; an
+    /// empty mana waits [`MANA_REGEN_DELAY_ON_EMPTY_MS`] first.
     fn regen(&mut self, now_ms: u64) {
+        if self.current <= 0.0 {
+            let refill_ms = *self.empty_ms.get_or_insert(now_ms) + MANA_REGEN_DELAY_ON_EMPTY_MS;
+            if now_ms < refill_ms {
+                self.regen_ms = Some(refill_ms);
+                return;
+            }
+        }
         let from = *self.regen_ms.get_or_insert(now_ms);
         let steps = now_ms.saturating_sub(from) / MANA_STEP_MS;
         if steps == 0 {
@@ -322,6 +336,7 @@ impl Mana {
         #[allow(clippy::cast_precision_loss)]
         let back = self.regen_per_s * (steps * MANA_STEP_MS) as f32 / MS_PER_S;
         self.current = (self.current + back).min(self.max);
+        self.empty_ms = None;
     }
 
     /// Sets the mana a saved player had, from 0 to the max (a login).
@@ -1404,8 +1419,10 @@ impl SimWorld {
             (caster.from, aim),
             now_ms,
         );
-        let end =
-            reaches_enemies.then(|| self.shot_stop(&shot, (caster.from, aim), met_mob, &places));
+        // Where the shot stops: the mob it met, a solid or the ground before it, or nowhere.
+        // A spell on friends only flies to the same stop, where its secondary opens.
+        let stop = self.shot_stop(&shot, (caster.from, aim), met_mob, &places);
+        let end = reaches_enemies.then_some(stop);
         // The line and the end of each spell shot, to check them against the crosshair (live
         // 2026-12-08: light casts with the crosshair on a mob 14.7 m away hurt nothing).
         tracing::debug!(
@@ -1464,16 +1481,14 @@ impl SimWorld {
                 land_ms: now_ms.saturating_add(flight_ms(flight_s)),
             });
         }
-        if let Some(secondary) = &spell.secondary {
-            let (at, flight_s) = self.shot_end(caster, &shot, aim, met_mob, met_friend);
-            let area = SpellArea::new(
-                caster,
-                secondary,
-                at,
-                now_ms.saturating_add(flight_ms(flight_s)),
-                self.spell_heal_base(caster.entity),
-            );
-            self.open_spell_area(area);
+        let inner: Vec<SpellRow> = spell.inner_spells().collect();
+        if !inner.is_empty() {
+            let (at, flight_s) = self.shot_end(caster, &shot, aim, stop, met_friend);
+            let opens_ms = now_ms.saturating_add(flight_ms(flight_s));
+            let heal_base = self.spell_heal_base(caster.entity);
+            for inner in &inner {
+                self.open_spell_area(SpellArea::new(caster, inner, at, opens_ms, heal_base));
+            }
         }
         results
     }
@@ -1494,17 +1509,25 @@ impl SimWorld {
             .collect()
     }
 
-    /// Where `shot` of `caster` along `aim` ends, and after how long (seconds): at the mob or
-    /// player it meets first, else at its end ([`Shot::end`]).
+    /// Where `shot` of `caster` along `aim` ends, and after how long (seconds): at the friend it
+    /// meets first, else at its `stop` ([`SimWorld::shot_stop`]: the mob, or the solid or ground
+    /// in front of it), else at its end ([`Shot::end`]). Retail `general-other-01`: an Orb of
+    /// Protection cast at the caster's feet spawned its impact (80.743 s) and the caster got its
+    /// heal (80.826 s). Live 2026-12-12 03:27:55.356 (sim-4): the Orb stopped on the ground
+    /// 1.17 m away and its heal area opened at the end of its reach, 48 m away.
     fn shot_end(
         &mut self,
         caster: &Caster,
         shot: &Shot,
         aim: AimLine,
-        met_mob: Option<(u64, f32)>,
+        stop: ShotEnd,
         met_friend: Option<(u64, f32)>,
     ) -> (Position, f32) {
-        let mob = met_mob.and_then(|(mob, flight_s)| Some((self.target_at(mob)?, flight_s)));
+        let stopped = match stop {
+            ShotEnd::Body { target, flight_s } => self.target_at(target).map(|at| (at, flight_s)),
+            ShotEnd::Level { stop, flight_s } => Some((stop.at, flight_s)),
+            ShotEnd::Free => None,
+        };
         let friend = met_friend.and_then(|(bits, flight_s)| {
             let at = self
                 .world
@@ -1513,8 +1536,12 @@ impl SimWorld {
                 .position();
             Some((at, flight_s))
         });
-        let first = match (mob, friend) {
-            (Some(mob), Some(friend)) => Some(if friend.1 < mob.1 { friend } else { mob }),
+        let first = match (stopped, friend) {
+            (Some(stopped), Some(friend)) => Some(if friend.1 < stopped.1 {
+                friend
+            } else {
+                stopped
+            }),
             (one, other) => one.or(other),
         };
         first.unwrap_or_else(|| {
@@ -1524,7 +1551,8 @@ impl SimWorld {
     }
 
     /// Opens the area `spell` of `caster` at `now_ms` where the caster aims ([`aimed_point`])
-    /// ([`super::spell_areas`]), and its secondary spell's area at the same place. Observed in
+    /// ([`super::spell_areas`]), and its secondary and tertiary spells' areas at the same place,
+    /// within its own area ([`SpellRow::inner_spells`]). Observed in
     /// the data: the Slam upgrade `Spell_Flail_Slam_AOE_Upgrade` holds no status effect, and its
     /// damage over time is its secondary `Spell_Flail_Slam_AOE_DoT`'s `Status_Flail_HexDoT`
     /// (live 2026-11-12: without it the upgraded Slam left no damage over time). Inferred: an
@@ -1569,8 +1597,8 @@ impl SimWorld {
         };
         let heal_base = self.spell_heal_base(caster.entity);
         self.open_spell_area(SpellArea::new(caster, spell, at, now_ms, heal_base));
-        if let Some(secondary) = &spell.secondary {
-            self.open_spell_area(SpellArea::new(caster, secondary, at, now_ms, heal_base));
+        for inner in spell.inner_spells() {
+            self.open_spell_area(SpellArea::new(caster, &inner, at, now_ms, heal_base));
         }
     }
 
@@ -2396,11 +2424,11 @@ mod tests {
             mana_rate: f64::from(RETAIL_MANA_RATE_SHARE),
             ..stats
         });
-        run.mana.current = 0.0;
+        run.mana.current = 1.0;
         run.mana.regen(0);
         run.mana.regen(REGEN_PROBE_MS);
         assert!(
-            (run.mana.current - RETAIL_MANA_REGEN_PER_S).abs() < 1e-3,
+            (run.mana.current - 1.0 - RETAIL_MANA_REGEN_PER_S).abs() < 1e-3,
             "the retail rate at Focus 250: {}",
             run.mana.current
         );
@@ -2428,6 +2456,8 @@ mod tests {
             clear_on_exit: false,
             clear_on_end: false,
             secondary: None,
+            tertiary: None,
+            slice_lasting_ms: None,
         }
     }
 
@@ -2453,6 +2483,54 @@ mod tests {
         world.tick_spell_areas(NOW);
         let held = world.mob_effects.get(&mob_entity(0)).expect("effects");
         assert!(holds_effect(held, &world.content.status_effects, GROUND));
+    }
+
+    /// Oblivion (`VoidGauntlet_NullChamber_AoE`, client data): an area whose slice keeps it
+    /// opens its secondary and its tertiary in its own area, with its radius, for as long as it
+    /// lasts. Before, the damage over time took a point and one pass, and the empower never
+    /// opened.
+    #[test]
+    fn an_area_opens_its_inner_spells_in_its_own_area_for_its_whole_life() {
+        /// Off the aim, past a point's reach and inside the area.
+        const OFF_AIM_M: f32 = 2.5;
+        const LASTING_MS: u64 = 6_000;
+        let (mut world, caster) = spell_fight(&[MOB_X, MOB_X + OFF_AIM_M]);
+        with_ground_effect(&mut world);
+        let inner = |id: &str, targets: &str| SpellRow {
+            id: id.to_owned(),
+            shape: None,
+            radius_m: None,
+            duration_ms: Some(-1),
+            status_effects: vec![GROUND.to_owned()],
+            target_types: Some(targets.to_owned()),
+            ..spell()
+        };
+        let oblivion = SpellRow {
+            radius_m: Some(SPLASH_M),
+            cast_distance_m: Some(CASTER_X - MOB_X),
+            duration_ms: Some(-1),
+            target_types: Some("All".to_owned()),
+            slice_lasting_ms: Some(LASTING_MS),
+            secondary: Some(Box::new(inner("Dot", "Enemy"))),
+            tertiary: Some(Box::new(inner("Empower", "Friend"))),
+            ..spell()
+        };
+        world.cast_ability_spell(caster, "Test", &oblivion, CastKind::Plain, NOW);
+        world.tick_spell_areas(NOW);
+        assert_eq!(
+            world.spell_areas.len(),
+            3,
+            "the area, its secondary and tertiary"
+        );
+        let rules = &world.content.status_effects;
+        for mob in [mob_entity(0), mob_entity(1)] {
+            let held = world.mob_effects.get(&mob).expect("effects");
+            assert!(holds_effect(held, rules, GROUND), "mob {mob}");
+        }
+        world.tick_spell_areas(NOW + LASTING_MS - 1);
+        assert_eq!(world.spell_areas.len(), 3, "open through its life");
+        world.tick_spell_areas(NOW + LASTING_MS);
+        assert!(world.spell_areas.is_empty(), "closed at its end");
     }
 
     #[test]
@@ -2503,6 +2581,28 @@ mod tests {
         assert_eq!(mana.take_change(), None, "sent");
         mana.regen(100_000);
         assert!((mana.current - MANA_MAX).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn an_empty_mana_waits_its_delay_before_it_comes_back() {
+        const EMPTY_AT_MS: u64 = 10_000;
+        let mut mana = Mana {
+            current: 0.0,
+            ..Mana::default()
+        };
+        mana.regen(EMPTY_AT_MS);
+        mana.regen(EMPTY_AT_MS + MANA_REGEN_DELAY_ON_EMPTY_MS - 1);
+        assert_eq!(mana.current, 0.0, "in the delay");
+        mana.regen(EMPTY_AT_MS + MANA_REGEN_DELAY_ON_EMPTY_MS + 1_000);
+        assert!(
+            (mana.current - MANA_REGEN_PER_S).abs() < 1e-3,
+            "one second after the delay: {}",
+            mana.current
+        );
+        mana.add(-mana.current);
+        mana.regen(EMPTY_AT_MS + 2 * MANA_REGEN_DELAY_ON_EMPTY_MS);
+        mana.regen(EMPTY_AT_MS + 3 * MANA_REGEN_DELAY_ON_EMPTY_MS - 1);
+        assert_eq!(mana.current, 0.0, "a new delay at each empty");
     }
 
     /// A world with mobs at `xs` (the test spawns' line) and player 1 at [`CASTER_X`] looking
@@ -3654,6 +3754,49 @@ mod tests {
         world.tick_spell_areas(landed);
         let held = world.mob_effects.get(&mob_entity(0)).expect("effects");
         assert!(holds_effect(held, &world.content.status_effects, GROUND));
+    }
+
+    /// Live 2026-12-12 03:27:55.356 (sim-4): an Orb of Protection cast 0.72 rad down met the
+    /// ground 1.17 m ahead and its heal area opened 48 m away, at the end of its reach, so the
+    /// lone caster got no heal. Retail `general-other-01`: the impact spawned at 80.743 s and
+    /// the caster got its heal at 80.826 s. The area opens where the shot meets the ground.
+    #[test]
+    fn a_projectile_into_the_ground_opens_its_secondary_spell_there() {
+        /// The Orb's look down of the live cast.
+        const LIVE_PITCH: f32 = 0.719_472_6;
+        let (mut world, caster) = spell_fight(&[]);
+        with_ground_effect(&mut world);
+        let feet = world
+            .world
+            .get::<super::super::Body>(caster)
+            .expect("body")
+            .motion
+            .position();
+        world.ground = Arc::new(super::super::projectile::tests::SolidFloor(feet.z));
+        world.world.get_mut::<Player>(caster).expect("player").view = Some(LookDir {
+            yaw: FACING_WEST,
+            pitch: LIVE_PITCH,
+        });
+        let heal_area = SpellRow {
+            radius_m: Some(SPLASH_M),
+            damage_row: None,
+            status_effects: vec![GROUND.to_owned()],
+            target_types: Some("Friend".to_owned()),
+            ..spell()
+        };
+        let orb = SpellRow {
+            target_types: Some("All".to_owned()),
+            secondary: Some(Box::new(heal_area)),
+            ..bolt(None)
+        };
+        world.cast_ability_spell(caster, "Test", &orb, CastKind::Plain, NOW);
+        let landed = NOW + BOLT_FLIGHT_MS;
+        world.player_swings_due(landed);
+        world.tick_spell_areas(landed);
+        assert!(
+            holds_ground(&mut world, 1),
+            "the caster stands in its heal (live: the area opened 48 m away)"
+        );
     }
 
     /// The ability tests on the sim's own path: a test player joins a test world and sends its
@@ -5980,6 +6123,57 @@ mod tests {
                     driven.tags(),
                     driven.running()
                 );
+            }
+
+            /// `VoidGauntlet_Blade_Active` ends only when `VoidGauntlet` or `TEMP_WeaponMaster`
+            /// goes, and `VoidGauntlet_Blade_Stop` starts at a second press, at a sheathe, or
+            /// when the blade is not out and no attack plays. The blade stays out through light
+            /// and heavy attacks and a still stand, and the second press puts it away.
+            #[test]
+            fn the_void_blade_stays_out_through_attacks_until_its_second_press() {
+                const BLADE: &str = "Ability_VoidGauntlet_VoidBlade";
+                const BLADE_ACTIVE: &str = "VoidGauntlet_Blade_Active";
+                const BLADE_STOP: &str = "VoidGauntlet_Blade_Stop";
+                /// A second after the press: the blade is out.
+                const OUT_MS: u64 = 1_000;
+                /// The records of a light attack, and of a still stand after one.
+                const LIGHT_RECORDS: usize = 30;
+                /// The records the attack key stays down for a heavy attack.
+                const HEAVY_HOLD_RECORDS: usize = 30;
+                /// The ability's cooldown (10 s) and more: a press after it is a second press.
+                const STAND_MS: u64 = 12_000;
+                let mut driven = Driven::new(RETAIL, &[Armed::of(VOID_GAUNTLET, &[BLADE])]);
+                driven.read(&[Q]);
+                driven.idle_until(OUT_MS);
+                assert!(driven.runs(BLADE_ACTIVE), "out: {:?}", driven.running());
+                for _ in 0..2 {
+                    driven.read(&[CLICK]);
+                    for _ in 0..LIGHT_RECORDS {
+                        driven.read(&[]);
+                        assert!(driven.runs(BLADE_ACTIVE), "light: {:?}", driven.running());
+                    }
+                }
+                driven.keys_up();
+                driven.hold(CLICK);
+                for _ in 0..HEAVY_HOLD_RECORDS {
+                    driven.read(&[]);
+                }
+                driven.let_go(CLICK);
+                for _ in 0..LIGHT_RECORDS {
+                    driven.read(&[]);
+                    assert!(driven.runs(BLADE_ACTIVE), "heavy: {:?}", driven.running());
+                }
+                let stand_ms = driven.now_ms() + STAND_MS;
+                driven.idle_until(stand_ms);
+                assert!(driven.runs(BLADE_ACTIVE), "stand: {:?}", driven.running());
+                driven.read(&[Q]);
+                let mut stopped = driven.runs(BLADE_STOP);
+                for _ in 0..LIGHT_RECORDS {
+                    driven.read(&[]);
+                    stopped |= driven.runs(BLADE_STOP);
+                }
+                assert!(stopped, "second press: {:?}", driven.running());
+                assert!(!driven.runs(BLADE_ACTIVE), "{:?}", driven.running());
             }
 
             /// Flame Thrower's loop sets `ForceStrafeNav` from its start
@@ -9052,6 +9246,57 @@ mod tests {
                         played.contains(&aimed),
                         "{device:?}: the aimed shot's action plays: {played:?}"
                     );
+                }
+            }
+
+            /// A death plays the lists' `Death` (`playeractions_death`, `IfDead`; its own end is
+            /// never), and the respawn ends it. A player sprints and swings after each of two
+            /// deaths in a row, as after the first.
+            #[test]
+            fn a_player_sprints_and_swings_after_each_of_two_deaths() {
+                use crate::world::Vitals;
+                const DEATH: &str = "Death";
+                const SPRINT: &str = "Sprint";
+                const DEATHS: usize = 2;
+                /// The records a sprint takes to start from a still stand.
+                const SPRINT_RECORDS: usize = 90;
+                /// The records a light attack takes to start its swing.
+                const SWING_RECORDS: usize = 30;
+                let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
+                let min_respawn_ms = driven.world.combat.min_respawn_ms;
+                for death in 1..=DEATHS {
+                    let health = driven
+                        .world
+                        .world
+                        .get::<Vitals>(driven.entity)
+                        .expect("vitals")
+                        .health
+                        .current();
+                    let died_ms = driven.now_ms();
+                    driven
+                        .world
+                        .apply_hit(PLAYER, PLAYER, health, 0, NOW + died_ms)
+                        .expect("the death");
+                    driven.idle_until(died_ms + min_respawn_ms);
+                    assert!(driven.runs(DEATH), "death {death}: {:?}", driven.running());
+                    driven
+                        .world
+                        .request_respawn(&connection(PLAYER), None, NOW + driven.now_ms())
+                        .expect("the respawn");
+                    driven.hold(ClientKey::Forward);
+                    for _ in 0..SPRINT_RECORDS {
+                        driven.read(&[]);
+                    }
+                    assert!(!driven.runs(DEATH), "death {death}: {:?}", driven.running());
+                    assert!(driven.runs(SPRINT), "death {death}: {:?}", driven.running());
+                    driven.let_go(ClientKey::Forward);
+                    driven.read(&[]);
+                    let mut swung = !driven.read(&[CLICK]).swings.is_empty();
+                    for _ in 0..SWING_RECORDS {
+                        swung |= !driven.read(&[]).swings.is_empty();
+                    }
+                    assert!(swung, "death {death}: {:?}", driven.running());
+                    driven.keys_up();
                 }
             }
         }

@@ -6302,6 +6302,7 @@
   "done": [
     "**Chat typing marker (2026-12-12):** a player that types in chat now shows it to itself and to the players near it, and the marker ends 5 s after the last key, as retail does. Tests.",
     "**Character select starts on the last played character (2026-12-12):** the login list now gives each character the seconds since it was last in the world, so the screen picks the one played last. Tests.",
+    "**Combat fixes (2026-12-12):** spell shots open their second spell where they stop (on the ground too); Oblivion's area lasts its 6 s and its damage over time and empower open in it; a hit on an Essence Rupture mob heals its attacker; sword combo steps are no longer refused as too fast; no block while exhausted; PvP hits put their row's status effects on the foe; damage-over-time numbers show at the player who caused them; mana waits 2 s before it refills from empty. Tests.",
     "**Attack starts from the action lists (2026-12-11):** melee attacks and their lunge start in the client's record; staggers end at the stun time. Tests.",
     "**Ice gauntlet heavy, Whirlwind and bison trample (2026-12-11):** an ice gauntlet heavy no longer adds a light cast after it, the keys move the body through a great axe Whirlwind on the server as on the client, and a fleeing bison no longer tramples a player beside it each tick. Tests; the bison fix also live on the PC.",
     "**Flail block after a swap and horse jump (2026-12-11):** a swap from a staff straight to a flail with a shield now blocks with the shield, and a horse jump moves forward on the server as on the client. Tests only until a live check.",
@@ -6631,5 +6632,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-12",
-  "lastCommit": "e1938f40"
+  "lastCommit": "5870ec28"
 }

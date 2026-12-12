@@ -1616,6 +1616,9 @@ pub struct SimWorld {
     economy: economy::Economy,
     /// The status effects of the mobs that have any, by entity number.
     mob_effects: HashMap<u64, status_effects::StatusEffects>,
+    /// When the abilities of each mob's status effects fire again ([`passives`]), by entity
+    /// number of the mobs that hold effects.
+    mob_passives: HashMap<u64, passives::PassiveReady>,
     /// The server time of the last tick (ms since 2000-01-01).
     server_ms: u64,
 }
@@ -1863,6 +1866,7 @@ impl SimWorld {
             live_stats: live_stats::LiveStats::default(),
             economy: economy::Economy::default(),
             mob_effects: HashMap::new(),
+            mob_passives: HashMap::new(),
             server_ms: 0,
             instance_sim: settings.instance_role,
             instance_run: None,

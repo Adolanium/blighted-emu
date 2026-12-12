@@ -1071,6 +1071,8 @@ mod tests {
             clear_on_exit: false,
             clear_on_end: false,
             secondary: None,
+            tertiary: None,
+            slice_lasting_ms: None,
         }
     }
 

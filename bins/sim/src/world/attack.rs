@@ -1366,7 +1366,7 @@ pub(super) struct MobHitStyle {
     damage_scale: f64,
     /// The stamina a block takes.
     block_stamina: f32,
-    /// Its row, for the status effects it puts on the player ([`SimWorld::mob_hit_effects`]).
+    /// Its row, for the status effects it puts on the player ([`SimWorld::player_hit_effects_taken`]).
     row: Option<RowKey>,
     /// A projectile's hit ([`SimWorld::defend`]).
     ranged: bool,
@@ -2073,6 +2073,7 @@ impl SimWorld {
         let outcome = self
             .apply_hit_with(target, number, hit.amount, 0, now_ms, Some(&style))
             .ok_or(AttackRefusal::TargetDead)?;
+        self.player_hit_effects_taken(target_entity, number, Some(row_key), hit.amount);
         self.shake(
             target_entity,
             number,
@@ -2414,8 +2415,14 @@ impl SimWorld {
         if block.is_none() && view.owner.is_none() {
             self.grit_hit(target, number, stagger, now_ms);
         }
-        // The status effects of the player and of the mob scale the hit (`Dmg*`, `Abs*`).
-        let effects_scale = self.player_hit_scale(entity, target, tag);
+        // The status effects of the player and of the mob scale the hit (`Dmg*`, `Abs*`), and so
+        // do the abilities the mob's effects equip.
+        let mob_taken = if view.owner.is_none() {
+            self.mob_taken_scale((target, entity), Some(row_key), now_ms)
+        } else {
+            1.0
+        };
+        let effects_scale = self.player_hit_scale(entity, target, tag) * mob_taken;
         let through = block.map_or(1.0, |guard| f64::from(1.0 - guard.mitigation));
         // A hit of a few thousand points.
         hit.amount =
@@ -2470,6 +2477,7 @@ impl SimWorld {
                 );
             }
             if view.owner.is_none() && block.is_none() {
+                self.run_mob_hit_taken((target, entity), (Some(row_key), hit.amount), now_ms);
                 self.player_hit_effects(target, number, row_key, hit.amount);
             }
             if view.owner.is_none() {
@@ -3876,6 +3884,10 @@ impl SimWorld {
         // A stun keeps the block down and the dodge back; a root or tether only the dodge.
         let control = self.player_control(entity);
         let effect_control = self.effect_control(entity);
+        let may_block = self
+            .world
+            .get::<Player>(entity)
+            .is_some_and(|player| player.stamina.may_block());
         let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) else {
             return;
         };
@@ -3886,7 +3898,7 @@ impl SimWorld {
         // 1,046 of 1,118 downs started its aim within 1 s, 70 nothing and 2 a block (a swap to a
         // staff); no block started with it drawn.
         let aims = stance.as_ref().is_some_and(|stance| stance.aimed.is_some());
-        let block_key = newest.blocking() && control.may_fight() && !aims;
+        let block_key = newest.blocking() && control.may_fight() && !aims && may_block;
         let block_released = vitals.block_key && !block_key;
         if block_key != vitals.block_key {
             tracing::debug!(player = number, block_key, "block key");
@@ -4316,16 +4328,17 @@ impl SimWorld {
         touched
             .into_iter()
             .map(|(target, key, damage_id)| {
-                // The first hit of an attack key's attack keeps the attack interval; an
-                // ability's hit passed the ability engine's tests when its action started.
-                let paced = swing.hits.is_empty() && swing.kind.is_some();
+                // A swing keeps no attack interval: the script runner started its attack at
+                // the time the lists allow, and an ability's action passed the ability engine's
+                // tests. The sword's light combo hits 367 ms apart (C1 hits at 333 ms, links to
+                // C2 at 533 ms, C2 hits 167 ms in); the interval refused its C2.
                 swing.hits.push((key, target));
                 self.hit_paced(
                     &swing.attacker,
                     target,
                     &damage_id,
                     None,
-                    Pace::of(paced),
+                    Pace::of(false),
                     now_ms,
                 )
             })
@@ -5566,7 +5579,7 @@ impl SimWorld {
             let outcome = self.apply_hit_with(target, mob, amount, 0, now_ms, Some(&style));
             self.shake(entity, mob, (style.blow(), guard), outcome.as_ref(), now_ms);
             if outcome.is_some() {
-                self.mob_hit_effects(entity, mob, style.row, amount);
+                self.player_hit_effects_taken(entity, mob, style.row, amount);
                 self.run_passives(
                     (entity, mob),
                     &[Trigger::HitTaken],
@@ -7941,6 +7954,28 @@ mod tests {
             "the second light attack of the combo came in the same message"
         );
         assert_eq!(world.player_swings.len(), 1);
+    }
+
+    /// A swing's hit keeps no attack interval: the script runner starts each combo step at its
+    /// link (the retail sword's C2 hits 367 ms after its C1: `player-attacks.json`, C1 window
+    /// from 333 ms, link start 533 ms, C2 window from 167 ms). With an interval longer than the
+    /// whole combo, both steps of a linked combo land on the mob.
+    #[test]
+    fn both_steps_of_a_linked_combo_land_whatever_the_attack_interval() {
+        /// Longer than the two steps together.
+        const LONG_INTERVAL_MS: u64 = 60_000;
+        let buffered = sword().light.expect("light").links[0];
+        let mut world = sword_fight();
+        world.combat.min_attack_interval_ms = LONG_INTERVAL_MS;
+        tap_then_buffered_press(&mut world, &buffered, play_record_ms);
+        let second = world.player_swings.last().expect("second swing");
+        let end_ms = second.started_ms + second.attack.length_ms;
+        let results = through(&mut world, NOW, end_ms);
+        let hits = results
+            .iter()
+            .filter(|result| matches!(result, Ok(AttackOutcome::Hit { .. })))
+            .count();
+        assert_eq!(hits, 2, "{results:?}");
     }
 
     #[test]
@@ -10524,6 +10559,103 @@ mod tests {
         assert!(!holds(&world), "removed by the second passive");
     }
 
+    /// Client data (build 25810808): Essence Rupture's hit puts `VoidGauntlet_EssenceRupture`
+    /// on the mob, which equips `VoidGauntlet_EssenceRupture_HealAttacker` (`OnHitTaken`,
+    /// `RequireReaction`, `OtherApplyStatusEffect` `VoidGauntlet_EssenceRupture_Heal`:
+    /// `HealthModifierDamageBased` 0.2). A hit on the ruptured mob heals its attacker by 0.2 of
+    /// the hit; a hit on a mob without it heals nothing. Before, mobs ran no ability of their
+    /// effects, and the rupture healed nothing (live test, 2026-11-20).
+    #[test]
+    fn a_hit_on_a_ruptured_mob_heals_its_attacker_by_the_share_of_the_hit() {
+        use nw_content::passive_abilities::PassiveAbilities;
+        use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
+        const RUPTURE: &str = "VoidGauntlet_EssenceRupture";
+        const HEAL_ATTACKER: &str = "VoidGauntlet_EssenceRupture_HealAttacker";
+        const HEAL: &str = "VoidGauntlet_EssenceRupture_Heal";
+        const HEAL_SHARE: f64 = 0.2;
+        const HEAL_DURATION_S: f64 = 0.1;
+        const HEAL_TICK_S: f64 = 1.0;
+        const RUPTURE_DURATION_S: f64 = 10.0;
+        const HURT: u32 = 500;
+        let healed = |ruptured: bool| {
+            let mut world = fight();
+            let mut content = (*world.content).clone();
+            content.status_effects = StatusEffectRules::build(StatusEffectSource {
+                effects: vec![
+                    EffectSourceRow {
+                        status_id: RUPTURE.to_owned(),
+                        base_duration_s: Some(RUPTURE_DURATION_S),
+                        equip_ability: Some(HEAL_ATTACKER.to_owned()),
+                        ..EffectSourceRow::default()
+                    },
+                    EffectSourceRow {
+                        status_id: HEAL.to_owned(),
+                        base_duration_s: Some(HEAL_DURATION_S),
+                        tick_s: Some(HEAL_TICK_S),
+                        hit_share: Some(HEAL_SHARE),
+                        ..EffectSourceRow::default()
+                    },
+                ],
+                damage_types: Vec::new(),
+                hit_effects: Vec::new(),
+            });
+            let row: nw_content::generated::AbilityData =
+                serde_json::from_value(serde_json::json!({
+                    "ability_id": HEAL_ATTACKER,
+                    "on_hit_taken": true,
+                    "require_reaction": true,
+                    "other_apply_status_effect": HEAL
+                }))
+                .expect("row");
+            // In the book, held by no player: the mob's effect equips it.
+            content.passive_abilities = PassiveAbilities::build(&[row], []);
+            world.content = Arc::new(content);
+            let rules = world.content.status_effects.clone();
+            if ruptured {
+                let server_ms = world.server_ms;
+                assert!(
+                    world
+                        .mob_effects
+                        .entry(mob())
+                        .or_default()
+                        .add_by_id(&rules, RUPTURE, 1.0, 1, server_ms)
+                );
+            }
+            let entity = world.player_by_number(1).expect("player");
+            world
+                .world
+                .get_mut::<Vitals>(entity)
+                .expect("vitals")
+                .health
+                .take(HURT);
+            let health = |world: &SimWorld| {
+                world
+                    .world
+                    .get::<Vitals>(entity)
+                    .expect("vitals")
+                    .health
+                    .current()
+            };
+            let before = health(&world);
+            let outcome = world
+                .attack(&connection(1), mob(), LIGHT, NOW)
+                .expect("hit");
+            let AttackOutcome::Hit { amount, .. } = outcome else {
+                panic!("a hit: {outcome:?}");
+            };
+            world.tick_status_effects(NOW);
+            (health(&world) - before, amount)
+        };
+        let (gained, amount) = healed(true);
+        assert!(amount > 0, "the hit dealt damage");
+        let share = (f64::from(amount) * HEAL_SHARE).round() as u32;
+        assert!(
+            gained.abs_diff(share) <= 1,
+            "healed {gained} of a {amount} hit"
+        );
+        assert_eq!(healed(false).0, 0, "no rupture, no heal");
+    }
+
     /// A passive that `trigger_cell` fires (`"column": true`, or `"ability_trigger": cell`) with
     /// `named` (its condition cell and ids), giving `STAMINA_POINTS` stamina back.
     fn named_stamina_passive(
@@ -10659,6 +10791,58 @@ mod tests {
         assert!(back_after(1).abs() < 1e-3, "itself");
     }
 
+    /// A damage row's own `StatusEffect` lands on a player it hits, as on a mob (retail rows:
+    /// `2H_Spear_Skewer_Stab` puts `Spear_Skewer_Bleed` on its target).
+    #[test]
+    fn a_pvp_hit_puts_its_rows_status_effect_on_the_foe() {
+        use nw_content::status_effects::{
+            EffectSourceRow, HitEffectRow, StatusEffectRules, StatusEffectSource,
+        };
+        const PLAYER_2: u64 = 2;
+        const BLEED: &str = "Status_Test_Bleed";
+        const BLEED_S: f64 = 10.0;
+        let mut world = fight();
+        join(&mut world, PLAYER_2, MOB_X + 3.0);
+        flag(&mut world, 1);
+        flag(&mut world, PLAYER_2);
+        let table = world
+            .combat
+            .data
+            .attack(LIGHT)
+            .expect("the light row")
+            .table
+            .clone();
+        Arc::make_mut(&mut world.content).status_effects =
+            StatusEffectRules::build(StatusEffectSource {
+                effects: vec![EffectSourceRow {
+                    status_id: BLEED.to_owned(),
+                    base_duration_s: Some(BLEED_S),
+                    ..EffectSourceRow::default()
+                }],
+                hit_effects: vec![HitEffectRow {
+                    table,
+                    damage_id: LIGHT.to_owned(),
+                    status_effects: BLEED.to_owned(),
+                }],
+                ..StatusEffectSource::default()
+            });
+        assert!(matches!(
+            world.attack(&connection(1), PLAYER_2, LIGHT, NOW),
+            Ok(AttackOutcome::Hit { .. })
+        ));
+        let foe = world.player_by_number(PLAYER_2).expect("foe");
+        let rules = &world.content.status_effects;
+        let bleed = rules.by_id(BLEED).expect("rule").crc;
+        assert!(
+            world
+                .world
+                .get::<Player>(foe)
+                .expect("foe")
+                .status_effects
+                .holds(bleed)
+        );
+    }
+
     /// `AbilityData.OnCritTaken` (12 rows: `EquipLoad_CritDmgReduction_*` and the crit perks):
     /// a crit of another player fires the target's crit-taken passives, and their damage
     /// reduction lowers the hit.
@@ -10765,7 +10949,26 @@ mod tests {
         );
         world.attack_input(&connection(1), &block(5, Key::Release), free_ms);
         world.attack_input(&connection(1), &block(6, Key::Press), free_ms + TICK_MS);
-        assert!(vitals(&mut world).blocking(), "a new press raises it");
+        assert!(
+            !vitals(&mut world).blocking(),
+            "an exhausted player raises no block"
+        );
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .stamina
+            .gain(super::super::stamina::MAX_STAMINA);
+        world.attack_input(
+            &connection(1),
+            &block(7, Key::Release),
+            free_ms + 2 * TICK_MS,
+        );
+        world.attack_input(&connection(1), &block(8, Key::Press), free_ms + 3 * TICK_MS);
+        assert!(
+            vitals(&mut world).blocking(),
+            "a press at full stamina raises it"
+        );
     }
 
     #[test]
@@ -13511,6 +13714,42 @@ mod tests {
         assert_eq!(
             world.attack(&connection(1), mob(), LIGHT, NOW),
             Err(AttackRefusal::Dead)
+        );
+    }
+
+    /// God mode stops the damage to its player only: the player's key swing still lands on the
+    /// mob, and the mob's hit on the player does nothing (live test, 2026-11-18: with god
+    /// mode on the player could not attack until a relog).
+    #[test]
+    fn a_player_in_god_mode_attacks_and_takes_no_hit() {
+        use crate::world::admin::GodMode;
+        let mut world = close_fight();
+        let entity = world.player_by_number(1).expect("player");
+        world.world.entity_mut(entity).insert(GodMode);
+        let tap = message(1, &[Key::Press, Key::Release]);
+        assert!(key_input(&mut world, &connection(1), &tap, NOW).is_empty());
+        let due = world
+            .player_swings
+            .first()
+            .expect("the light swing")
+            .due_ms();
+        let landed = world.player_swings_due(due);
+        assert!(
+            matches!(landed.as_slice(), [Ok(AttackOutcome::Hit { target, .. })] if *target == mob()),
+            "{landed:?}"
+        );
+        assert_eq!(
+            world.apply_hit(1, mob(), LETHAL, 0, due),
+            None,
+            "no hit on it"
+        );
+        assert!(
+            !world
+                .world
+                .get::<Vitals>(entity)
+                .expect("vitals")
+                .health
+                .is_dead()
         );
     }
 
