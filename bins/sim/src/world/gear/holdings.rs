@@ -478,19 +478,23 @@ impl Gear {
     }
 
     /// [`Gear::put_in_bag`] for a change of sync reason `reason`.
-    pub(super) fn put_in_bag_as(&mut self, mut stack: Stack, reason: u8) -> bool {
+    pub(super) fn put_in_bag_as(&mut self, stack: Stack, reason: u8) -> bool {
+        self.put_in_bag_at(stack, reason).is_some()
+    }
+
+    /// [`Gear::put_in_bag_as`]: the bag slot the stack went into, `None` when the bag had no
+    /// room. The slot forgets the reason it was emptied with.
+    pub(super) fn put_in_bag_at(&mut self, mut stack: Stack, reason: u8) -> Option<usize> {
         stack.reason = reason;
         self.fill_bag(stack)
     }
 
     /// Puts `stack` into the first free bag slot, a new one when none is free, and the slot
-    /// forgets the reason it was emptied with; whether the bag had room.
-    fn fill_bag(&mut self, stack: Stack) -> bool {
-        put_in(&mut self.bag, stack)
-            .inspect(|index| {
-                self.emptied.remove(index);
-            })
-            .is_some()
+    /// forgets the reason it was emptied with; the bag slot, `None` when the bag had no room.
+    fn fill_bag(&mut self, stack: Stack) -> Option<usize> {
+        put_in(&mut self.bag, stack).inspect(|index| {
+            self.emptied.remove(index);
+        })
     }
 
     /// Puts `stack` into bag slot `index`, which forgets the reason it was emptied with.

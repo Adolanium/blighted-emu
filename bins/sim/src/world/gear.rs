@@ -12,7 +12,7 @@ use nw_content::carry_bonus::CarryBonuses;
 use nw_content::starter::{EquipSlot, KitItem, StarterKits};
 
 use crate::config::StartTool;
-use nw_messages::items::{SYNC_CONVERTED, SYNC_CRAFT_USED, SYNC_MOVED};
+use nw_messages::items::{SYNC_CONVERTED, SYNC_CRAFT_USED, SYNC_MOVED, SYNC_UNEQUIPPED};
 use nw_messages::paperdoll::slot;
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
@@ -474,7 +474,7 @@ impl Gear {
         }
         let new = self.new_stack(item, 1);
         if let Some(taken_off) = self.take_off(slot_id) {
-            self.put_in_bag(taken_off);
+            self.bag_taken_off(taken_off, None);
         }
         self.put_on(slot_id, new);
         self.changed = true;
@@ -1061,8 +1061,9 @@ impl Gear {
     }
 
     /// Takes off the worn item of paperdoll slot `slot_id` into bag slot `bag_slot`, or the first
-    /// free one when that is taken or out of range ([`ANY_BAG_SLOT`]: any).
-    pub(super) fn unequip(&mut self, slot_id: u32, bag_slot: u32) -> Result<(), EquipRefusal> {
+    /// free one when that is taken or out of range ([`ANY_BAG_SLOT`]: any), marked as by
+    /// [`Gear::bag_taken_off`]. The bag slot it went into.
+    pub(super) fn unequip(&mut self, slot_id: u32, bag_slot: u32) -> Result<u32, EquipRefusal> {
         if self.worn_item(slot_id).is_none() {
             return Err(EquipRefusal::NotWorn);
         }
@@ -1073,15 +1074,27 @@ impl Gear {
             return Err(EquipRefusal::BagFull);
         }
         let stack = self.take_off(slot_id).ok_or(EquipRefusal::NotWorn)?;
-        match wanted {
-            Some(index) => self.fill_bag_slot(index, stack),
-            None => {
-                self.put_in_bag(stack);
-            }
-        }
+        let index = self
+            .bag_taken_off(stack, wanted)
+            .ok_or(EquipRefusal::BagFull)?;
         self.changed = true;
         self.unsaved = true;
-        Ok(())
+        u32::try_from(index).map_err(|_| EquipRefusal::BagFull)
+    }
+
+    /// Puts `stack`, taken off the paperdoll, into bag slot `wanted` (else the first free one)
+    /// with the client's "Item Unequipped" reason ([`SYNC_UNEQUIPPED`]), as retail marks a worn
+    /// item an equip puts back in the bag. The bag slot it went into; `None` when the bag had no
+    /// room (the callers check [`Gear::bag_has_room`] first).
+    fn bag_taken_off(&mut self, mut stack: Stack, wanted: Option<usize>) -> Option<usize> {
+        match wanted {
+            Some(index) => {
+                stack.reason = SYNC_UNEQUIPPED;
+                self.fill_bag_slot(index, stack);
+                Some(index)
+            }
+            None => self.put_in_bag_at(stack, SYNC_UNEQUIPPED),
+        }
     }
 
     /// The states after a change, once; `None` without a change. A change of the items sends the
@@ -1526,11 +1539,7 @@ impl Gear {
         if replaced.is_some()
             && let Some(taken_off) = self.take_off(slot_id)
         {
-            if whole {
-                self.fill_bag_slot(bag_index, taken_off);
-            } else {
-                self.put_in_bag(taken_off);
-            }
+            self.bag_taken_off(taken_off, whole.then_some(bag_index));
         }
         self.put_on(slot_id, put_on);
         self.changed = true;
@@ -1602,6 +1611,8 @@ pub(crate) mod tests {
     pub(crate) const FLINT: &str = "FlintT1";
     const POTION_SLOT: u32 = 14;
     const POTIONS: u32 = 2;
+    /// The first bag slot.
+    const FIRST_BAG_SLOT: u32 = 0;
 
     /// No item is disabled.
     pub(crate) fn none_disabled(_item_id: &str) -> bool {
@@ -2560,7 +2571,7 @@ pub(crate) mod tests {
         };
         assert_eq!(
             (empty.quantity, empty.sync_reason),
-            (0, nw_messages::items::SYNC_REMOVED)
+            (0, nw_messages::items::SYNC_UNEQUIPPED)
         );
         assert!(
             owner.hidden_slots.is_none(),
@@ -2912,6 +2923,77 @@ pub(crate) mod tests {
         assert!(gear.shown_version() > version);
     }
 
+    /// The bag record that `change` sets in bag slot `bag_slot`.
+    fn bag_record(change: &PlayerGear, bag_slot: u32) -> Option<nw_messages::ItemRecord> {
+        changes(change.bag.items.as_ref())
+            .into_iter()
+            .find_map(|(index, record)| (index == bag_slot).then_some(record))
+    }
+
+    #[test]
+    fn a_worn_item_taken_off_goes_to_the_bag_marked_unequipped() {
+        // Retail newchar 2026-09-18 at 1792696532378: the chest put on from bag slot 5 sent
+        // the chest it replaced back in bag slot 5, sync reason 5 ("Item Unequipped"), its
+        // container slot 5. The live client did not show the great axe that the life staff
+        // replaced while its record carried reason 6 ("Container Transfer").
+        const SALVAGED_SLOT: u32 = 1;
+        let kits = kits();
+        let mut gear = starter_gear().expect("gear");
+        let staff = kits.item(STAFF).expect("staff");
+        let potion = kits.item(POTION).expect("potion");
+        assert!(gear.add(staff, 1, ItemReason::GmGive));
+        assert!(gear.add(potion, 1, ItemReason::GmGive));
+        let _ = gear.first_states();
+        assert_eq!(
+            gear.equip(
+                FIRST_BAG_SLOT,
+                slot::MAIN_HAND_OPTION_1,
+                1,
+                instance(STAFF),
+                none_disabled
+            ),
+            Ok(STAFF.to_owned())
+        );
+        let change = gear.take_change().expect("change");
+        let sword = bag_record(&change, FIRST_BAG_SLOT).expect("the sword's record");
+        assert_eq!(
+            (
+                sword.item_index,
+                sword.sync_reason,
+                sword.container_slot.map(u32::from)
+            ),
+            (
+                kits.item(SWORD).expect("sword").item_index,
+                SYNC_UNEQUIPPED,
+                Some(FIRST_BAG_SLOT)
+            ),
+            "the sword went into the slot the staff left"
+        );
+        assert_eq!(gear.bag_count(SWORD), 1, "no item is lost");
+        // A slot a salvage emptied is the first free one: an unequip to any slot goes there.
+        assert!(gear.take_from_slot_as(
+            SALVAGED_SLOT,
+            (1, nw_messages::items::SYNC_SALVAGED),
+            ItemReason::GmGive
+        ));
+        let _ = gear.take_change();
+        assert_eq!(
+            gear.unequip(slot::MAIN_HAND_OPTION_1, ANY_BAG_SLOT),
+            Ok(SALVAGED_SLOT)
+        );
+        let change = gear.take_change().expect("change");
+        let staff_record = bag_record(&change, SALVAGED_SLOT).expect("the staff's record");
+        assert_eq!(
+            (
+                staff_record.item_index,
+                staff_record.sync_reason,
+                staff_record.container_slot.map(u32::from)
+            ),
+            (staff.item_index, SYNC_UNEQUIPPED, Some(SALVAGED_SLOT))
+        );
+        assert_eq!((gear.bag_count(STAFF), gear.bag_count(SWORD)), (1, 1));
+    }
+
     #[test]
     fn weapons_swap_slots_and_the_picked_one_is_in_the_hand() {
         const SECOND_OPTION: u32 = slot::MAIN_HAND_OPTION_1 + 1;
@@ -2955,7 +3037,11 @@ pub(crate) mod tests {
             gear.unequip(slot::MAIN_HAND_OPTION_1, ANY_BAG_SLOT),
             Err(EquipRefusal::NotWorn)
         );
-        assert_eq!(gear.unequip(SECOND_OPTION, ANY_BAG_SLOT), Ok(()));
+        // The starter bag is empty: the first free slot.
+        assert_eq!(
+            gear.unequip(SECOND_OPTION, ANY_BAG_SLOT),
+            Ok(FIRST_BAG_SLOT)
+        );
         assert_eq!(gear.main_weapon(), None);
         assert_eq!(
             gear.bag[0].as_ref().map(|stack| stack.item_id.as_str()),
@@ -3018,9 +3104,17 @@ pub(crate) mod tests {
             .expect("worn rapier");
         assert!(worn_rapier.item.bound, "equipping BoE item binds it");
         assert_eq!(worn_rapier.state().bound, Some(true));
-        assert_eq!(gear.unequip(slot::MAIN_HAND_OPTION_1, 0), Ok(()));
+        // bag slot 0 holds the starter weapon the rapier replaced
+        let into = gear
+            .unequip(slot::MAIN_HAND_OPTION_1, FIRST_BAG_SLOT)
+            .expect("unequipped");
+        let returned = &gear.bag[usize::try_from(into).expect("bag index")];
+        assert_eq!(
+            returned.as_ref().map(|stack| stack.item_id.as_str()),
+            Some(RAPIER)
+        );
         assert!(
-            gear.bag[0].as_ref().expect("returned to bag").item.bound,
+            returned.as_ref().expect("returned to bag").item.bound,
             "unequipping keeps BoE item bound"
         );
 

@@ -27,9 +27,13 @@ pub const SYNC_CONTAINER: u8 = 3;
 /// Sync reason of an item that moved mid-session: into a bag (retail potions) or out of a
 /// taken container (the beach bag's empty records).
 pub const SYNC_MOVED: u8 = 6;
-/// Sync reason of the empty record a removed worn item leaves in its visible slot (retail
-/// 2026-09-18: the tutorial sword taken after the ship's sinking).
-pub const SYNC_REMOVED: u8 = 5;
+/// Sync reason of an item taken off the paperdoll (the client's `ActionCausingSync` "Item
+/// Unequipped", `FUN_142d14b80`): the empty record a removed worn item leaves in its visible
+/// slot (retail 2026-09-18: the tutorial sword taken after the ship's sinking), and the bag
+/// record of a worn item an equip put back in the bag (retail newchar 2026-09-18 at
+/// 1792696532378, 1792696533713, 1792697155174, 1792697156523 and 1792697157673: 5 of 5, each
+/// in the bag slot the new item left, with its container slot).
+pub const SYNC_UNEQUIPPED: u8 = 5;
 /// Sync reason of an owned item at login (type 5437).
 pub const SYNC_OWNED: u8 = 17;
 /// Sync reason of a bag stack that a craft used (retail `12-2_skinningknife`, 1790514751716 ms:
@@ -368,7 +372,7 @@ mod tests {
         assert_eq!(encode(&chest())[..8], RETAIL_CHEST_PACKED);
         assert_eq!(encode(&ItemRecord::EMPTY_SLOT)[..8], RETAIL_EMPTY_PACKED);
         let removed = ItemRecord {
-            sync_reason: SYNC_REMOVED,
+            sync_reason: SYNC_UNEQUIPPED,
             ..ItemRecord::EMPTY_SLOT
         };
         assert_eq!(encode(&removed)[..8], RETAIL_REMOVED_PACKED);

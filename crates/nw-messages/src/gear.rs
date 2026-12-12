@@ -10,7 +10,7 @@
 use crate::containers::{ContainerState, ItemManagementState, OwnedItem, OwnedItems};
 use crate::items::{
     DYE_BYTES, FIRST_VERSION, FullList, ITEM_BOUND, ITEM_LOCKED, ItemRecord, PERK_SLOTS,
-    SYNC_LOGIN, SYNC_OWNED, SYNC_REMOVED,
+    SYNC_LOGIN, SYNC_OWNED, SYNC_UNEQUIPPED,
 };
 use crate::list_delta::ReplicatedList;
 use crate::paperdoll::{
@@ -425,7 +425,7 @@ impl PlayerGear {
                 .map(|worn| match &worn.item {
                     Some(item) => record(item, SYNC_LOGIN, None),
                     None => ItemRecord {
-                        sync_reason: SYNC_REMOVED,
+                        sync_reason: SYNC_UNEQUIPPED,
                         ..ItemRecord::EMPTY_SLOT
                     },
                 })
@@ -959,7 +959,7 @@ pub(crate) mod tests {
         assert_eq!(
             full(owner.visible_items.as_ref())[4],
             ItemRecord {
-                sync_reason: SYNC_REMOVED,
+                sync_reason: SYNC_UNEQUIPPED,
                 ..ItemRecord::EMPTY_SLOT
             }
         );
