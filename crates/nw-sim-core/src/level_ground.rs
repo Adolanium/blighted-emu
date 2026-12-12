@@ -521,4 +521,75 @@ mod tests {
         let shown = LevelGround::new(&ground, Arc::new(CollisionIndex::default()));
         assert_eq!(shown.water_surface(1.0, 1.0, SEA_M), Some(LAKE_M));
     }
+
+    /// Live 2026-12-12 (sim records 21023 to 21040, client trace): strafing at a table's edge
+    /// 0.67 to 1.14 m over the feet, the client stopped at the edge and slid along it, while
+    /// ours walked on until the standing shape no longer fitted there, and the inventory screen
+    /// closed. The body now stops with the client and its standing shape fits all the way.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_strafe_at_a_table_edge_stops_with_the_client_and_keeps_the_standing_fit() {
+        use crate::character::{CapsuleShape, Intent, capsule_fits};
+        use crate::{Character, CharacterInput};
+        /// The records' frame, s.
+        const FRAME_S: f32 = 1.0 / 30.0;
+        /// The most the stop may lie off the client's place, m: the client stops 0.06 m short
+        /// of where our capsule meets the plank, a gap ours does not keep.
+        const MATCH_M: f32 = 0.1;
+        const START: Position = Position {
+            x: 9176.646,
+            y: 9407.957,
+            z: 545.354,
+        };
+        /// Each record's right key and camera yaw.
+        const RECORDS: [(i8, f32); 18] = [
+            (1, 1.941_783_5),
+            (1, 1.940_972_1),
+            (1, 1.936_08),
+            (1, 1.929_324_3),
+            (1, 1.914_269_1),
+            (1, 1.865_703_2),
+            (1, 1.821_507_1),
+            (1, 1.820_251),
+            (1, 1.820_251),
+            (0, 1.820_251_3),
+            (0, 1.820_251_3),
+            (0, 1.820_251_3),
+            (0, 1.820_251_3),
+            (0, 1.823_909_4),
+            (0, 1.827_290_7),
+            (0, 1.827_290_7),
+            (0, 1.824_384_8),
+            (0, 1.822_185_4),
+        ];
+        /// The record where the client stopped at the edge, and its place.
+        const CLIENT_STOP: (usize, [f32; 2]) = (7, [9176.456, 9408.554]);
+        let layout = nw_content::layout::repo_layout();
+        let (ground, _) = player_level_ground(&layout, nw_content::layout::OPEN_WORLD_LEVEL)
+            .expect("the open world");
+        let mut character = Character::new(START);
+        for (record, (right, yaw)) in RECORDS.into_iter().enumerate() {
+            character.step(
+                CharacterInput {
+                    intent: Intent {
+                        right,
+                        ..Intent::default()
+                    },
+                    yaw,
+                    dt_s: FRAME_S,
+                },
+                &ground,
+                0.0,
+            );
+            let at = character.position();
+            assert!(
+                capsule_fits(&ground, at, CapsuleShape::Default),
+                "record {record}: {at:?}"
+            );
+            if record == CLIENT_STOP.0 {
+                let [x, y] = CLIENT_STOP.1;
+                assert!((at.x - x).hypot(at.y - y) <= MATCH_M, "the stop: {at:?}");
+            }
+        }
+    }
 }
