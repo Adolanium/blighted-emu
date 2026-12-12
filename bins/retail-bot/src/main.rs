@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use nw_capture::{
-    CaptureError, ConnectionId, ConnectionSpan, LedgerWriter, connection_messages, connections,
+    CONNECTION_SEPARATOR, CaptureError, ConnectionId, ConnectionSpan, LedgerWriter,
+    connection_messages, connections, is_retail_capture_path,
 };
 use nw_common::time::unix_ms;
 use nw_dtls::{DtlsClientConfig, DtlsError};
@@ -29,11 +30,6 @@ use retail_bot::send::{Player, Script, ScriptError};
 use retail_bot::setup::StartReader;
 use retail_bot::window::candidates;
 
-/// Path parts of capture folders that do not hold retail bytes: the captures of other servers,
-/// and the traces of the patched client.
-const NOT_RETAIL_PARTS: [&str; 2] = ["Not Retail Captures", "client-trace"];
-/// Between the context and the number of a connection argument.
-const CONNECTION_SEPARATOR: char = ':';
 /// Between the ends of a window argument.
 const WINDOW_SEPARATOR: &str = "..";
 /// Environment variable with the bot account's password.
@@ -80,7 +76,6 @@ enum Command {
         /// The retail ledger.
         ledger: PathBuf,
         /// The retail connection, `context:number`.
-        #[arg(value_parser = parse_connection)]
         connection: ConnectionId,
         /// The window's start (Unix milliseconds).
         start_ms: u64,
@@ -92,7 +87,6 @@ enum Command {
         /// The retail ledger.
         retail_ledger: PathBuf,
         /// The retail connection, `context:number`.
-        #[arg(value_parser = parse_connection)]
         connection: ConnectionId,
         /// The retail window, `from_ms..to_ms` (Unix milliseconds, both included).
         #[arg(value_parser = parse_window)]
@@ -100,7 +94,7 @@ enum Command {
         /// The bot's ledger.
         bot_ledger: PathBuf,
         /// The bot's connection, `context:number`; needed when its ledger holds more than one.
-        #[arg(long, value_parser = parse_connection)]
+        #[arg(long)]
         bot_connection: Option<ConnectionId>,
         /// The bot's window, `from_ms..to_ms`; its whole connection when not given.
         #[arg(long, value_parser = parse_window)]
@@ -117,7 +111,6 @@ struct RunArgs {
     /// The retail ledger.
     retail_ledger: PathBuf,
     /// The retail connection, `context:number`.
-    #[arg(value_parser = parse_connection)]
     connection: ConnectionId,
     /// The retail window, `from_ms..to_ms` (Unix milliseconds, both included; see `windows`).
     #[arg(value_parser = parse_window)]
@@ -467,8 +460,7 @@ fn pick(
 
 /// The bytes of a retail ledger; a path in a folder of non-retail bytes is refused.
 fn read_retail(path: &Path) -> Result<Vec<u8>, BotError> {
-    let text = path.to_string_lossy();
-    if NOT_RETAIL_PARTS.iter().any(|part| text.contains(part)) {
+    if !is_retail_capture_path(path) {
         return Err(BotError::NotRetail(path.to_path_buf()));
     }
     read(path)
@@ -486,21 +478,6 @@ fn ledger_error(path: &Path, source: CaptureError) -> BotError {
         path: path.to_path_buf(),
         source,
     }
-}
-
-/// `context:number`.
-fn parse_connection(text: &str) -> Result<ConnectionId, String> {
-    let (context, number) = text
-        .split_once(CONNECTION_SEPARATOR)
-        .ok_or_else(|| format!("{text}: expected context{CONNECTION_SEPARATOR}number"))?;
-    Ok(ConnectionId {
-        context: context
-            .parse()
-            .map_err(|error| format!("{context}: {error}"))?,
-        number: number
-            .parse()
-            .map_err(|error| format!("{number}: {error}"))?,
-    })
 }
 
 /// `from_ms..to_ms`.
@@ -523,15 +500,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_connection_and_a_window_parse() {
-        assert_eq!(
-            parse_connection("7:1"),
-            Ok(ConnectionId {
-                context: 7,
-                number: 1
-            })
-        );
-        assert!(parse_connection("7").is_err());
+    fn a_window_parses() {
         assert_eq!(
             parse_window("10..20"),
             Ok(Window {
