@@ -302,8 +302,9 @@ impl PreparedSends {
     ///
     /// # Errors
     ///
-    /// Returns the reason when a ledger does not read, a send's message is not in it, or a
-    /// field of one is Unknown ([`fields_known`]).
+    /// Returns the reason when a ledger does not read, a send's message is not in it, a field of
+    /// one is Unknown ([`fields_known`]), or its own entity cannot be rewritten (an unknown target
+    /// form): a bot would stop at that send.
     pub fn prepare(recipes: &[Recipe], captures: &Path) -> Result<Self, String> {
         let mut by_key = HashMap::new();
         let mut ledgers: HashMap<String, Vec<u8>> = HashMap::new();
@@ -350,6 +351,19 @@ impl PreparedSends {
                 let known = fields_known(send).ok_or_else(|| {
                     format!(
                         "recipe {}: message {type_index} at record {record} has Unknown fields",
+                        recipe.name
+                    )
+                })?;
+                rewrite_own_entity(
+                    &send.payload,
+                    Identity {
+                        from: *retail_entity,
+                        to: *retail_entity,
+                    },
+                )
+                .map_err(|error| {
+                    format!(
+                        "recipe {}: message {type_index} at record {record}: {error}",
                         recipe.name
                     )
                 })?;
