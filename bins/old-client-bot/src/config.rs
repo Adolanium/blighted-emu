@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `config/client-bot.toml` with `NW_BOT_` overrides (M3 spec section 8, M4 spec
+//! `config/old-client-bot.toml` with `NW_BOT_` overrides (M3 spec section 8, M4 spec
 //! section 9, M5 spec section 11).
 
 use std::net::{IpAddr, SocketAddr};
@@ -462,7 +462,7 @@ mod tests {
     use super::*;
     use crate::walk::CHARACTER_CREATION_PARAMS;
 
-    const COMMITTED_CONFIG: &str = "../../config/client-bot.toml";
+    const COMMITTED_CONFIG: &str = "../../config/old-client-bot.toml";
     const HOLD_SECONDS: u64 = 60;
     /// M4 spec section 1.2 criterion 3.5.
     const SPEC_TOLERANCE_M: f32 = 0.1;

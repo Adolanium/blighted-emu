@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The store check of `client-bot systems --check store`: one bot reads what its account
+//! The store check of `old-client-bot systems --check store`: one bot reads what its account
 //! holds from its own entitlement state (3133), as a game client does, buys a store mount
 //! (898) and reads the state the server sends after it.
 //!

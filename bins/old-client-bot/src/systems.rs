@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `client-bot systems`: checks of the server's systems by game master bots, through the
+//! `old-client-bot systems`: checks of the server's systems by game master bots, through the
 //! client's own calls, each proved by what the server sends back.
 //!
 //! - [`SystemsCheck::SaveRecord`] gives one bot coins, items, a running quest, weapon mastery
@@ -77,7 +77,7 @@ use crate::random_queue::RANDOM_QUEUE_BOTS;
 use crate::rep::Received;
 use crate::respawn::respawn_request;
 
-/// A check of `client-bot systems`.
+/// A check of `old-client-bot systems`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum SystemsCheck {
     /// One bot gets what a save keeps and writes the record file.

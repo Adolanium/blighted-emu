@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `client-bot expedition`: the bots of game master accounts form a group and enter an
+//! `old-client-bot expedition`: the bots of game master accounts form a group and enter an
 //! expedition together, as a group of players does, then walk its start area.
 //!
 //! An expedition opens only for a group of at least its game mode's `MinGroupSize` (the world

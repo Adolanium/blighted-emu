@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The player activities of `client-bot play` besides quests: each is a script of steps, and
+//! The player activities of `old-client-bot play` besides quests: each is a script of steps, and
 //! each step sends client calls (or a game master line) and waits for the server's proof that
 //! it worked: an answer line, a server message of a type, or the answer to an interaction. The
 //! places and ids (a gather node, a crafting station, an inn, a shrine, a game mode, a town
@@ -196,7 +196,7 @@ pub enum ActivityKind {
     /// back to no owner at the end.
     InvasionSignup,
     /// A check of the server's systems (saves, economy, social, character progress) by one or
-    /// two bots at the same time: `client-bot systems` runs it ([`crate::systems`]).
+    /// two bots at the same time: `old-client-bot systems` runs it ([`crate::systems`]).
     Systems,
     /// The bot queues for the 3v3 arena alone, accepts the match the queue finds, plays it (it
     /// readies up in the pregame and between rounds and fights the players of the other team),
@@ -214,7 +214,7 @@ pub enum ActivityKind {
     /// ([`queue_leave_steps`]): no match and no instance.
     QueueLeave,
     /// A duel of two bots in the open world (the invite, its accept, the fight and the leave):
-    /// `client-bot arena --duel` runs it ([`crate::arena::duel_steps`]).
+    /// `old-client-bot arena --duel` runs it ([`crate::arena::duel_steps`]).
     Duel,
     /// Through a teleport door of the level and back: each landing must be the door rule's
     /// ([`crate::findings::Landing::Door`]).
@@ -712,7 +712,7 @@ impl Activity {
             ActivityKind::Board => board(data),
             ActivityKind::Group => Err(
                 "needs the other bots of a group in the world at the same time: \
-                 `client-bot expedition` runs them"
+                 `old-client-bot expedition` runs them"
                     .to_owned(),
             ),
             ActivityKind::Mount => mount(data),
@@ -721,14 +721,14 @@ impl Activity {
             ActivityKind::WarSignup => Ok(war_signup()),
             ActivityKind::InvasionSignup => Ok(invasion_signup()),
             ActivityKind::Systems => {
-                Err("needs its check and its bots: `client-bot systems` runs it".to_owned())
+                Err("needs its check and its bots: `old-client-bot systems` runs it".to_owned())
             }
             ActivityKind::Arena => queued_match_steps(data, InstanceKind::Arena),
             ActivityKind::OutpostRush => queued_match_steps(data, InstanceKind::OutpostRush),
             ActivityKind::CaptureTheFlag => queued_match_steps(data, InstanceKind::CaptureTheFlag),
             ActivityKind::QueueLeave => queue_leave_steps(data),
             ActivityKind::Duel => Err("needs the other bot in the world at the same time: \
-                 `client-bot arena --duel` runs it"
+                 `old-client-bot arena --duel` runs it"
                 .to_owned()),
             ActivityKind::DoorPass => door_pass(data),
             ActivityKind::Unstuck => Ok(unstuck()),

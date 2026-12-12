@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The Group Finder check of `client-bot systems --check group-finder`: two bots use the
+//! The Group Finder check of `old-client-bot systems --check group-finder`: two bots use the
 //! Group Finder end to end through the client's calls (`nw_messages::social::group_finder`).
 //!
 //! The leader makes a listing (3509, answered with 3374). The applicant lists the listings

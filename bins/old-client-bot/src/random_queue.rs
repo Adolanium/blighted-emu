@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The random expedition check of `client-bot systems --check random-queue`: five bots queue
+//! The random expedition check of `old-client-bot systems --check random-queue`: five bots queue
 //! alone for a random regular expedition as the client does (the sim's `queue` module text) and
 //! go into the expedition the world director's match gives them.
 //!

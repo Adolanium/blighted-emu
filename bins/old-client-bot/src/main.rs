@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `client-bot`: logs in over HTTPS like the game, then registers with `rep-gateway`.
+//! `old-client-bot`: logs in over HTTPS like the game, then registers with `rep-gateway`.
 //! `registration` (the default) stays connected, then checks that the same ticket is refused a
 //! second time. `pair` runs two clients in the world (M4 spec section 9). `swarm` runs many bots
 //! across a sim border (M5 spec section 11). `hunt` runs many bots that fight mobs (M6-B spec
@@ -25,33 +25,6 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 
 use clap::{Parser, Subcommand};
-use client_bot::activity::{
-    Activity, ActivityData, ActivityKind, CourseRoutes, INVASION_FIGHT_TERRITORY, mount_reward_box,
-};
-use client_bot::arena::{
-    ArenaBoard, ArenaSeat, BotRun, DUELISTS, duel_mode, duel_steps, run_markdown,
-};
-use client_bot::bot_error::BotError;
-use client_bot::chat::{ChatSettings, run_chat};
-use client_bot::config::{
-    BotConfig, PASSWORD_ENV, SECOND_PASSWORD_ENV, SWARM_PASSWORD_ENV, load_bot_config,
-};
-use client_bot::fleet::{NewClient, udp_receive_errors};
-use client_bot::gather::{GatherNode, run_gather};
-use client_bot::group::{
-    GroupBoard, GroupSeat, LEADER, expedition_steps, floor_lines, quest_group_steps,
-};
-use client_bot::hunt::run_hunt;
-use client_bot::pair::{Check, LATE_STATE_GAP, PairReport, PairSettings, RecordWalk, run_pair};
-use client_bot::play::{PlayData, PlayReport, PlaySettings, Verdict, Walking, run_play};
-use client_bot::record_walk::{LevelGrounds, WalkGround};
-use client_bot::rep::{LedgerSlot, RepClient};
-use client_bot::retail_compare::RetailCards;
-use client_bot::swarm::run_swarm;
-use client_bot::systems::{SystemsBoard, SystemsCheck, SystemsData, seat_activities};
-use client_bot::udp::{Hold, run_rep};
-use client_bot::voice::{VoiceSettings, run_voice};
-use client_bot::walk::{CHARACTER_CREATION_PARAMS, WalkSettings, login_token, walk};
 use nw_content::bundle::ContentBundle;
 use nw_content::client_build::load_client_build;
 use nw_content::gathering::{GatherRules, Gatherables};
@@ -72,6 +45,33 @@ use nw_world::collision::LevelCollision;
 use nw_world::collision_index::CollisionIndex;
 use nw_world::door_frames::DoorFrames;
 use nw_world::quick_courses::QuickCoursePaths;
+use old_client_bot::activity::{
+    Activity, ActivityData, ActivityKind, CourseRoutes, INVASION_FIGHT_TERRITORY, mount_reward_box,
+};
+use old_client_bot::arena::{
+    ArenaBoard, ArenaSeat, BotRun, DUELISTS, duel_mode, duel_steps, run_markdown,
+};
+use old_client_bot::bot_error::BotError;
+use old_client_bot::chat::{ChatSettings, run_chat};
+use old_client_bot::config::{
+    BotConfig, PASSWORD_ENV, SECOND_PASSWORD_ENV, SWARM_PASSWORD_ENV, load_bot_config,
+};
+use old_client_bot::fleet::{NewClient, udp_receive_errors};
+use old_client_bot::gather::{GatherNode, run_gather};
+use old_client_bot::group::{
+    GroupBoard, GroupSeat, LEADER, expedition_steps, floor_lines, quest_group_steps,
+};
+use old_client_bot::hunt::run_hunt;
+use old_client_bot::pair::{Check, LATE_STATE_GAP, PairReport, PairSettings, RecordWalk, run_pair};
+use old_client_bot::play::{PlayData, PlayReport, PlaySettings, Verdict, Walking, run_play};
+use old_client_bot::record_walk::{LevelGrounds, WalkGround};
+use old_client_bot::rep::{LedgerSlot, RepClient};
+use old_client_bot::retail_compare::RetailCards;
+use old_client_bot::swarm::run_swarm;
+use old_client_bot::systems::{SystemsBoard, SystemsCheck, SystemsData, seat_activities};
+use old_client_bot::udp::{Hold, run_rep};
+use old_client_bot::voice::{VoiceSettings, run_voice};
+use old_client_bot::walk::{CHARACTER_CREATION_PARAMS, WalkSettings, login_token, walk};
 
 /// The allocator of the process: it gives freed memory back to the system (a bot holds the
 /// content tables it reads at its start; 1.2 GB a bot process with the system's allocator,
@@ -80,7 +80,7 @@ use nw_world::quick_courses::QuickCoursePaths;
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// The committed example configuration.
-const DEFAULT_CONFIG: &str = "config/client-bot.toml";
+const DEFAULT_CONFIG: &str = "config/old-client-bot.toml";
 /// The line of `chat` without `--line`: the GM command list.
 const DEFAULT_CHAT_LINE: &str = "!help";
 /// The longest play without `--minutes`.
@@ -107,7 +107,7 @@ const SNMP_PATH: &str = "/proc/net/snmp";
 
 #[derive(Parser)]
 #[command(
-    name = "client-bot",
+    name = "old-client-bot",
     about = "Client bot of the Blighted New World emulator."
 )]
 struct Cli {
@@ -205,13 +205,13 @@ enum Command {
         pvp_foe: Option<String>,
         /// Play with game master help after the setup (god mode, heals, teleports, items,
         /// spawned mobs): the old mode. Without it the bots play as players after their setup
-        /// (`client_bot::gm_help`).
+        /// (`old_client_bot::gm_help`).
         #[arg(long)]
         game_master: bool,
     },
     /// Bots of game master accounts form a group of at least the game mode's `MinGroupSize`,
     /// enter its expedition from afar, walk its start area, and write where the server put each
-    /// of them against the level's floor (`client_bot::group`). The first account leads; all
+    /// of them against the level's floor (`old_client_bot::group`). The first account leads; all
     /// take the first account's password.
     Expedition {
         /// The game mode (`GameModeID`).
@@ -247,11 +247,11 @@ enum Command {
         mutation: Option<u8>,
         /// Play with game master help after the setup (god mode, heals, teleports, items,
         /// spawned mobs): the old mode. Without it the bots play as players after their setup
-        /// (`client_bot::gm_help`).
+        /// (`old_client_bot::gm_help`).
         #[arg(long)]
         game_master: bool,
     },
-    /// Bots of game master accounts play PvP through the client's calls (`client_bot::arena`):
+    /// Bots of game master accounts play PvP through the client's calls (`old_client_bot::arena`):
     /// each queues alone for the 3v3 arena, readies up, fights the other team's bots and leaves
     /// at the match's end (a match takes the world director's `[instances.arena] match_size`
     /// bots: 6 for 3v3, 2 for 1v1); with `--duel` two bots duel in the open world. A new
@@ -272,12 +272,12 @@ enum Command {
         duel: bool,
         /// Play with game master help after the setup (god mode, heals, teleports, items,
         /// spawned mobs): the old mode. Without it the bots play as players after their setup
-        /// (`client_bot::gm_help`).
+        /// (`old_client_bot::gm_help`).
         #[arg(long)]
         game_master: bool,
     },
     /// Game master bots check one of the server's systems through the client's calls
-    /// (`client_bot::systems`): saves, the economy, the trading post, social, character
+    /// (`old_client_bot::systems`): saves, the economy, the trading post, social, character
     /// progress, the Group Finder, the random expedition queue, the mobs with a stand-in
     /// behaviour tree, the free-for-all zone and the influence towers. A new account is
     /// registered; each needs the game master rank.
@@ -1153,11 +1153,11 @@ impl PlayContent {
             group,
             courses: Arc::clone(&self.courses),
             mount_reward_box: mount_reward_box(&self.tables),
-            achievements: Arc::new(client_bot::achievements::AchievementBook::from_tables(
+            achievements: Arc::new(old_client_bot::achievements::AchievementBook::from_tables(
                 &self.tables,
             )),
             arena: None,
-            attribute_plan: client_bot::play::attribute_plan(
+            attribute_plan: old_client_bot::play::attribute_plan(
                 &nw_content::character_points::CharacterPoints::of_tables(&self.tables),
             ),
             walking: Walking {
@@ -1511,7 +1511,7 @@ const fn seat_device(seat: &GroupSeat) -> InputDevice {
 /// server places against the floor of `ground`; whether its steps all passed.
 fn expedition_section(
     markdown: &mut String,
-    report: Result<PlayReport, client_bot::pair::PairError>,
+    report: Result<PlayReport, old_client_bot::pair::PairError>,
     seat: &GroupSeat,
     ground: &CollisionIndex,
     questing: bool,
@@ -1551,7 +1551,7 @@ fn expedition_section(
     let _ = writeln!(
         markdown,
         "\nFindings:\n\n{}\nGame master lines:\n\n{}",
-        client_bot::findings::findings_table(&report.findings),
+        old_client_bot::findings::findings_table(&report.findings),
         report.gm_lines.table()
     );
     passed

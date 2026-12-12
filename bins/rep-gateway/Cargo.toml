@@ -35,7 +35,7 @@ nw-login = { workspace = true, features = ["test-util"] }
 nw-messages.workspace = true
 nw-rep-client = { workspace = true, features = ["test-util"] }
 nw-sim-core = { workspace = true, features = ["test-util"] }
-client-bot.workspace = true
+old-client-bot.workspace = true
 reqwest.workspace = true
 sim = { workspace = true, features = ["test-util"] }
 world-director.workspace = true

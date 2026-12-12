@@ -587,7 +587,6 @@ dependencies = [
  "axum",
  "axum-server",
  "clap",
- "client-bot",
  "futures-util",
  "hex",
  "http-body-util",
@@ -605,6 +604,7 @@ dependencies = [
  "nw-reflect",
  "nw-sim-core",
  "nw-world",
+ "old-client-bot",
  "png",
  "rep-gateway",
  "reqwest",
@@ -903,32 +903,6 @@ name = "clap_lex"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
-
-[[package]]
-name = "client-bot"
-version = "0.1.0"
-dependencies = [
- "clap",
- "data-encoding",
- "mimalloc",
- "nw-capture",
- "nw-carrier",
- "nw-common",
- "nw-content",
- "nw-dtls",
- "nw-formats",
- "nw-messages",
- "nw-protocol",
- "nw-reflect",
- "nw-rep-client",
- "nw-sim-core",
- "nw-world",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
-]
 
 [[package]]
 name = "cmov"
@@ -3927,6 +3901,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "old-client-bot"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "data-encoding",
+ "mimalloc",
+ "nw-capture",
+ "nw-carrier",
+ "nw-common",
+ "nw-content",
+ "nw-dtls",
+ "nw-formats",
+ "nw-messages",
+ "nw-protocol",
+ "nw-reflect",
+ "nw-rep-client",
+ "nw-sim-core",
+ "nw-world",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4749,7 +4749,6 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "clap",
- "client-bot",
  "getrandom 0.3.4",
  "hex",
  "metrics",
@@ -4766,6 +4765,7 @@ dependencies = [
  "nw-reflect",
  "nw-rep-client",
  "nw-sim-core",
+ "old-client-bot",
  "reqwest",
  "serde",
  "sim",

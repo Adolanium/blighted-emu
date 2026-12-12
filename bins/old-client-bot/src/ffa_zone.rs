@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The free-for-all zone check of `client-bot systems --check ffa-zone`: two bots check the
+//! The free-for-all zone check of `old-client-bot systems --check ffa-zone`: two bots check the
 //! free-for-all PvP areas (Cutlass Keys' Cursed Mists, the territories with `IsFFA` in the
 //! territory table) as the sim's `faction` module text has them.
 //!

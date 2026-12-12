@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The stand-in tree check of `client-bot systems --check mob-trees`: one bot checks that the
+//! The stand-in tree check of `old-client-bot systems --check mob-trees`: one bot checks that the
 //! mobs whose behaviour tree neither `Server.pak` nor the client holds fight with the tree the
 //! content tool builds for them (`bins/content-tool/src/stand_in_trees.rs`).
 //!

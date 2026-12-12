@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `client-bot arena`: bots of game master accounts play PvP as players do, and the run writes
+//! `old-client-bot arena`: bots of game master accounts play PvP as players do, and the run writes
 //! what each match was: the 3v3 arena (six bots, the world director's `[instances.arena]
 //! match_size` 6), the 1v1 arena (two bots, `match_size` 2) and a duel (`--duel`, two bots).
 //!

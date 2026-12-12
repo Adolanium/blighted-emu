@@ -105,7 +105,7 @@ nw-design = { path = "crates/nw-design", version = "0.1.0" }
 nw-dtls = { path = "crates/nw-dtls", version = "0.1.0" }
 nw-formats = { path = "crates/nw-formats", version = "0.1.0" }
 nw-login = { path = "crates/nw-login", version = "0.1.0" }
-client-bot = { path = "bins/client-bot", version = "0.1.0" }
+old-client-bot = { path = "bins/old-client-bot", version = "0.1.0" }
 nw-oodle = { path = "crates/nw-oodle", version = "0.1.0" }
 nw-protocol = { path = "crates/nw-protocol", version = "0.1.0" }
 nw-messages = { path = "crates/nw-messages", version = "0.1.0" }

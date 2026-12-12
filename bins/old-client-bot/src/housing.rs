@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The housing check of `client-bot systems --check housing`: one bot buys a house, asks for
+//! The housing check of `old-client-bot systems --check housing`: one bot buys a house, asks for
 //! and pays its taxes, goes in, places a piece of furniture, takes it back, leaves and gives
 //! the house up, each by the client's own call (`PlayerHousingComponent`,
 //! [`nw_messages::TravelClientMsg`]) and proved by the server's answer.

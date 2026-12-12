@@ -1,5 +1,5 @@
 [package]
-name = "client-bot"
+name = "old-client-bot"
 version = "0.1.0"
 description = "Client bot: acts as the game client acts (keys, view and camera) on the live servers; the server moves its body."
 edition.workspace = true

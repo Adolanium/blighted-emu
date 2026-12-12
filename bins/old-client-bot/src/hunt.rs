@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `client-bot hunt` (M6-B spec section 9): many bots log in, walk to the nearest mob they
+//! `old-client-bot hunt` (M6-B spec section 9): many bots log in, walk to the nearest mob they
 //! see (or, with none in view, to the hunt start nearest where they appeared), stop in reach and
 //! attack it with rising edges of attack bit 9, looking at it. A bot that gets a 4299 waits, asks
 //! to respawn with a 1938, and lives again when the server places it at a respawn point. The

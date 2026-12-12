@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `client-bot play`: one bot of a game master account plays quests on the live servers
+//! `old-client-bot play`: one bot of a game master account plays quests on the live servers
 //! through the calls a game client sends, and reports each quest: completed, broken (the step
 //! and why), or not played (a step whose flow the bot does not play yet).
 //!
@@ -248,7 +248,7 @@ const BUSY_NODE_WAIT: Duration = Duration::from_secs(6);
 /// ([`crate::activity::arena_verdict`]).
 const ENTRANCE_BUSY: &str = "answered EntranceBusy";
 /// The activation answer of a game mode whose `MinGroupSize` the bot's group is short of: a
-/// lone bot does not play the quest, the group runs (`client-bot expedition`) do. Retail
+/// lone bot does not play the quest, the group runs (`old-client-bot expedition`) do. Retail
 /// refuses it too (the client's `eDungeonActivateResponse` `NotEnoughMembers`): runs8
 /// 2026-11-30, a lone side quest bot tried the expeditions of 11 quests three times each.
 const NOT_ENOUGH_MEMBERS: &str = "answered NotEnoughMembers";
@@ -842,7 +842,7 @@ fn any_playable(steps: &[(String, PlanStep)]) -> bool {
 fn needs_group(why: &str) -> String {
     format!(
         "{why}: the instance takes a group (its game mode's `MinGroupSize`); a lone bot does not \
-         play it, `client-bot expedition` runs groups"
+         play it, `old-client-bot expedition` runs groups"
     )
 }
 

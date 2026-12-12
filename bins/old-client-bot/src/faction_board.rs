@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The faction board check of `client-bot systems --check faction-board`: one bot of a
+//! The faction board check of `old-client-bot systems --check faction-board`: one bot of a
 //! faction opens the faction board in a settlement, reads the missions it offers from its own
 //! objective interactor state (3829), as a client's board screen does, and takes the first one
 //! (3816: its index in the list), then a PvP mission of the list (3818: the CRC-32 of its id).
 //! The server sends each taken element again, taken and no longer available
 //! (`sim::world::faction_board`, retail `Hivefactionquests` 40.974 s).
 //!
-//! The mission the bot took is named in the step's proof line; `client-bot play --quests
+//! The mission the bot took is named in the step's proof line; `old-client-bot play --quests
 //! <mission id>` plays it as a quest.
 //!
 //! **Inferred**: the board's name. A client names the faction representative NPC it used

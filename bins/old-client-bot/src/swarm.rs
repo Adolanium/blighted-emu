@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `client-bot swarm` (M5 spec section 11): many bots log in, walk from where they appear to
+//! `old-client-bot swarm` (M5 spec section 11): many bots log in, walk from where they appear to
 //! their own lane and then back and forth across the start line, which the operator puts on a
 //! `sim` border. Each bot follows the ground of the world file. The checks read what each bot saw
 //! of itself, and the handoffs, refused moves and tick times from the metrics of every sim. With

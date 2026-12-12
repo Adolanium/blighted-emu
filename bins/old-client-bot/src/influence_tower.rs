@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The influence tower check of `client-bot systems --check influence-tower`: one bot of a
+//! The influence tower check of `old-client-bot systems --check influence-tower`: one bot of a
 //! faction takes an influence tower (a faction control point) as the sim's `control_points`
 //! module text has it, and the report says what the server sent of the tower in the claims'
 //! list (3086 `replicatedFactionControlPointData`: an entry's bit 0 contested, bit 1 active,

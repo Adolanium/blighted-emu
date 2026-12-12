@@ -1,4 +1,4 @@
-# Settings of client-bot, the test client and bot tool. It logs in like the game client and
+# Settings of old-client-bot, the test client and bot tool. It logs in like the game client and
 # plays test runs: one client (the default), `pair` (two clients), `swarm` (many walking bots),
 # `hunt` (bots that fight mobs), `gather` (bots that gather) and the play bot. It is a test tool:
 # a server for players does not need it.

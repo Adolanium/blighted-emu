@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `client-bot gather`: many bots log in with an archetype pick (so they wear its starter kit
+//! `old-client-bot gather`: many bots log in with an archetype pick (so they wear its starter kit
 //! and, on a test world with the sim's `start_tools`, the T1 logging axe, sickle and pick), walk
 //! to the gather nodes of the level near where they appear, stop in reach and gather each: the
 //! gather goes in every input (bit 8, as the client sends it) until the server answers (3743)
