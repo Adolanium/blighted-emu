@@ -872,10 +872,12 @@ pub struct PlayerShopPurchase {
 pub struct PlayerConsumableCooldown {
     /// The CRC-32 of the lowercase `CooldownId`: the consumables that share it.
     pub group: u32,
-    /// The CRC-32 of the lowercase `ConsumableID` that started it.
+    /// The CRC-32 of the lowercase `ConsumableID` it holds back.
     pub consumable: u32,
     /// When it ends, microseconds since 2000-01-01.
     pub end_us: u64,
+    /// The CRC-32 of the lowercase `ConsumableID` whose use started it.
+    pub started_by: u32,
 }
 
 /// A player's faction (world migration 0025), as a join, a handoff and a save carry it: the
@@ -2023,6 +2025,7 @@ mod tests {
                 group: u32::MAX,
                 consumable: u32::MAX,
                 end_us: u64::MAX,
+                started_by: u32::MAX,
             }],
             shop_purchases: vec![PlayerShopPurchase {
                 conversion_id: "S_ChromaticSeal".to_owned(),

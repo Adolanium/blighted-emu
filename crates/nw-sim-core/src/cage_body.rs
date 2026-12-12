@@ -116,7 +116,19 @@ const LOCAL_PLAYER_TESTS: [&str; 6] = [
 /// `CancelPendingAbilityCooldownsRequested`, `EnablePlayerToPlayerCollision`); no game mode
 /// here sets one.
 const GAME_MODE_FLAG_TEST: &str = "IfGameModeFlag";
+/// `IfEncumbered`: the bag weighs more than the encumbrance limit times a scale (client text
+/// `inv_equipLoadEncumberedTooltip`: encumbered "when the inventory weight limit is exceeded").
+/// Client `FUN_142c10d90` reads the attributes `scaleMaxEncumbrance`, `immobilized` and
+/// `maxLimit`; `FUN_142c0faf0` gives `immobilized` the global setting `Encumbrance
+/// Immobilization Modifier` (`playerbaseattributes.pbadb`: 1.5) in place of the scale 1. Build
+/// 25810808 lists give `immobilized true` (35 tests, the attacks a heavier bag stops) or no
+/// attribute (2,337 tests); none gives the other two.
 const ENCUMBERED_TEST: &str = "IfEncumbered";
+const IMMOBILIZED_ATTRIBUTE: &str = "immobilized";
+/// The limit scale of a plain `IfEncumbered` (`FUN_142c0b720`: `scaleMaxEncumbrance` 1).
+const ENCUMBERED_SCALE: f64 = 1.0;
+/// The limit scale of `IfEncumbered immobilized` (`Encumbrance Immobilization Modifier`).
+const IMMOBILIZED_SCALE: f64 = 1.5;
 /// `HeightToGround ActivationHeight`: the feet are more than `ActivationHeight` metres over the
 /// floor under them. Inferred from the attribute's name and the values the lists give it (`Fall`
 /// starts past 0.60 and ends at 0.01; 2,784 tests of 0.5 keep abilities on the floor); the
@@ -361,8 +373,9 @@ pub struct BodyFacts {
     pub control: Control,
     /// It rides a mount.
     pub mounted: bool,
-    /// Its gear is past its heaviest load.
-    pub overburdened: bool,
+    /// The weight of its bag as a share of its encumbrance limit; 0 with no limit
+    /// ([`ENCUMBERED_TEST`]).
+    pub encumbrance: f64,
     /// How far its feet are over the floor under them while it is off the floor and does not
     /// swim, metres; 0 on the floor ([`HEIGHT_TO_GROUND_TEST`]).
     pub height_to_ground_m: f32,
@@ -622,7 +635,17 @@ impl BodyFacts {
             STUNNED_TEST => control.stunned,
             SILENCED_TEST => control.silenced,
             MOUNTED_TEST => self.mounted,
-            ENCUMBERED_TEST => self.overburdened,
+            ENCUMBERED_TEST => {
+                let immobilized = test
+                    .attribute(IMMOBILIZED_ATTRIBUTE)
+                    .is_some_and(|value| value.eq_ignore_ascii_case(TRUE_TEXT));
+                let scale = if immobilized {
+                    IMMOBILIZED_SCALE
+                } else {
+                    ENCUMBERED_SCALE
+                };
+                self.encumbrance > scale
+            }
             HEIGHT_TO_GROUND_TEST => test
                 .attribute(ACTIVATION_HEIGHT_ATTRIBUTE)
                 .and_then(|value| value.trim().parse::<f32>().ok())
@@ -1328,6 +1351,38 @@ mod tests {
         assert_eq!(
             no_nav.answer(&engine_test(CAN_SPRINT_TEST, &[])),
             Some(true)
+        );
+    }
+
+    /// A bag past the limit stops the run, dodge and jump (`IfEncumbered`); one past 1.5 times
+    /// the limit stops the attacks too (`IfEncumbered immobilized true`).
+    #[test]
+    fn the_encumbered_test_weighs_the_bag_against_its_scaled_limit() {
+        let plain = engine_test(ENCUMBERED_TEST, &[]);
+        let immobilized = engine_test(ENCUMBERED_TEST, &[(IMMOBILIZED_ATTRIBUTE, "true")]);
+        let carrying = |encumbrance| BodyFacts {
+            encumbrance,
+            ..BodyFacts::default()
+        };
+        for (share, past_limit, past_immobilized) in [
+            (0.0, false, false),
+            (1.0, false, false),
+            (1.2, true, false),
+            (1.5, true, false),
+            (1.6, true, true),
+        ] {
+            let body = carrying(share);
+            assert_eq!(body.answer(&plain), Some(past_limit), "{share}");
+            assert_eq!(body.answer(&immobilized), Some(past_immobilized), "{share}");
+        }
+        let overburdened_gear = BodyFacts {
+            equip_load: EquipLoad::Overburdened,
+            ..BodyFacts::default()
+        };
+        assert_eq!(
+            overburdened_gear.answer(&plain),
+            Some(false),
+            "worn weight is the equip load, not the bag"
         );
     }
 

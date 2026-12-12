@@ -12,6 +12,13 @@
 //! effect's `Ore=-0.1` makes `OreT1` (`Resource+Ore`) weigh 0.9 of its weight ("-10% weight of
 //! mined items"). Inferred: the shares of all matched classes add up (no item of build 25810808
 //! has two classes with a share of one effect), and a weight is never below 0.
+//!
+//! Worn, an item weighs its weight times one plus the `WeightMultiplier` of the `AffixStatData`
+//! rows of its perks' `Affix` (`PerkData`): `PerkID_Artifact_Set1_LightChest` (-1, "This armor is
+//! weightless"), `PerkID_Artifact_Set1_HeavyHead` (-0.06, "This helm's weight is reduced by 6%")
+//! and `PerkID_Artifact_Set1_HeavyChest` (0.1, "equip weight is increased by 10%"), the only
+//! perks of build 25810808 whose affix has one. Inferred, as in the bag: the shares add up and a
+//! weight is never below 0.
 
 use std::collections::HashMap;
 
@@ -64,6 +71,8 @@ pub struct EquipLoads {
     weights: HashMap<String, f64>,
     /// The lowercase `ItemClass` entries of each item, by its lowercase id.
     classes: HashMap<String, Vec<String>>,
+    /// The weight share of each perk whose affix has a `WeightMultiplier`, by its lowercase id.
+    perk_weights: HashMap<String, f64>,
     /// The player's limits, when the tables hold its row.
     pub limits: Option<EquipLoadRatios>,
 }
@@ -92,8 +101,23 @@ impl EquipLoads {
         Self {
             weights,
             classes: HashMap::new(),
+            perk_weights: HashMap::new(),
             limits,
         }
+    }
+
+    /// These weights with the worn weight shares `perks` (perk id, its affix's
+    /// `WeightMultiplier`).
+    #[must_use]
+    pub fn with_perk_weights<'a>(
+        mut self,
+        perks: impl IntoIterator<Item = (&'a str, f64)>,
+    ) -> Self {
+        self.perk_weights = perks
+            .into_iter()
+            .map(|(perk, share)| (perk.to_lowercase(), share))
+            .collect();
+        self
     }
 
     /// These weights with the `ItemClass` cells of `items` (item id, cell).
@@ -170,7 +194,26 @@ impl EquipLoads {
             .iter()
             .flat_map(|table| &table.rows)
             .map(|row| (row.item_id.as_str(), row.item_class.as_deref()));
-        Self::new(items, armor.chain(weapons), limits).with_classes(classes)
+        let affix_weights: HashMap<String, f64> = tables
+            .affix_stat_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .filter_map(|row| {
+                let share = row.weight_multiplier.filter(|share| *share != 0.0)?;
+                Some((row.status_id.to_lowercase(), share))
+            })
+            .collect();
+        let perk_weights = tables
+            .perk_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .filter_map(|row| {
+                let share = *affix_weights.get(&row.affix.as_deref()?.to_lowercase())?;
+                Some((row.perk_id.as_str(), share))
+            });
+        Self::new(items, armor.chain(weapons), limits)
+            .with_classes(classes)
+            .with_perk_weights(perk_weights)
     }
 
     /// The weight of item `item_id` (any case); 0 for an item the tables do not weigh.
@@ -209,9 +252,23 @@ impl EquipLoads {
         )
     }
 
-    /// The equip load of the equipped `items`: the sum of their weights.
-    pub fn load<'a>(&self, items: impl IntoIterator<Item = &'a str>) -> f64 {
-        items.into_iter().map(|item| self.weight(item)).sum()
+    /// The weight of item `item_id` (any case) worn with the perks `perks` (perk ids, any case;
+    /// see the module text).
+    pub fn worn_weight(&self, item_id: &str, perks: &[String]) -> f64 {
+        let share: f64 = perks
+            .iter()
+            .filter_map(|perk| self.perk_weights.get(&perk.to_lowercase()))
+            .sum();
+        self.weight(item_id) * (FULL_WEIGHT + share).max(0.0)
+    }
+
+    /// The equip load of the equipped `items` (item id and its perks): the sum of their worn
+    /// weights.
+    pub fn load<'a>(&self, items: impl IntoIterator<Item = (&'a str, &'a [String])>) -> f64 {
+        items
+            .into_iter()
+            .map(|(item, perks)| self.worn_weight(item, perks))
+            .sum()
     }
 }
 
@@ -255,8 +312,80 @@ mod tests {
         assert!((loads.weight("1hSwordT2_FTUE") - 36.0).abs() < CLOSE);
         assert!(loads.weight("NoWeight").abs() < CLOSE);
         assert!(loads.weight("Unknown").abs() < CLOSE);
-        let load = loads.load(["SwordsmanArchetypeChest", "1hSwordT2_FTUE"]);
+        let load = loads.load([
+            ("SwordsmanArchetypeChest", &[][..]),
+            ("1hSwordT2_FTUE", &[][..]),
+        ]);
         assert!((load - 146.555_807_775).abs() < CLOSE);
+    }
+
+    /// The set 1 artifacts' perks (`PerkData` `Affix`, `AffixStatData` `WeightMultiplier`): the
+    /// light chest weighs nothing, the heavy helm 6% less, the heavy chest 10% more; a perk
+    /// without a share changes nothing.
+    #[test]
+    fn a_worn_item_weighs_more_or_less_by_the_shares_of_its_perks() {
+        const CHEST: &str = "SwordsmanArchetypeChest";
+        const CHEST_WEIGHT: f64 = 110.555_807_775;
+        let loads = swordsman().with_perk_weights([
+            ("PerkID_Artifact_Set1_LightChest", -1.0),
+            ("PerkID_Artifact_Set1_HeavyHead", -0.06),
+            ("PerkID_Artifact_Set1_HeavyChest", 0.1),
+        ]);
+        let perks =
+            |ids: &[&str]| -> Vec<String> { ids.iter().map(|id| (*id).to_owned()).collect() };
+        let weightless = perks(&["perkid_artifact_set1_lightchest"]);
+        assert!(loads.worn_weight(CHEST, &weightless).abs() < CLOSE);
+        let lighter = perks(&["PerkID_Artifact_Set1_HeavyHead"]);
+        assert!((loads.worn_weight(CHEST, &lighter) - CHEST_WEIGHT * 0.94).abs() < CLOSE);
+        let heavier = perks(&["PerkID_Artifact_Set1_HeavyChest", "PerkID_Stamina"]);
+        assert!((loads.worn_weight(CHEST, &heavier) - CHEST_WEIGHT * 1.1).abs() < CLOSE);
+        let both = perks(&[
+            "PerkID_Artifact_Set1_LightChest",
+            "PerkID_Artifact_Set1_LightChest",
+        ]);
+        assert!(
+            loads.worn_weight(CHEST, &both).abs() < CLOSE,
+            "never below 0"
+        );
+        let load = loads.load([(CHEST, weightless.as_slice()), ("1hSwordT2_FTUE", &[][..])]);
+        assert!((load - 36.0).abs() < CLOSE);
+    }
+
+    /// The tables give each set 1 artifact's own perk (`Perk1`) its affix's `WeightMultiplier`.
+    #[test]
+    fn the_set_1_artifacts_weigh_by_their_perks_affixes() {
+        let bundle = crate::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
+        let loads = EquipLoads::from_tables(&bundle.tables);
+        for (item, perk, share) in [
+            (
+                "Artifact_Set1_HeavyChest",
+                "PerkID_Artifact_Set1_HeavyChest",
+                1.1,
+            ),
+            (
+                "Artifact_Set1_HeavyHead",
+                "PerkID_Artifact_Set1_HeavyHead",
+                0.94,
+            ),
+            (
+                "Artifact_Set1_LightChest",
+                "PerkID_Artifact_Set1_LightChest",
+                0.0,
+            ),
+        ] {
+            let weight = loads.weight(item);
+            assert!(weight > 0.0, "{item}");
+            let worn = loads.worn_weight(item, &[perk.to_owned()]);
+            assert!((worn - weight * share).abs() < CLOSE, "{item}: {worn}");
+        }
+        assert!(
+            (loads.worn_weight(
+                "Artifact_Set1_HeavyChest",
+                &["PerkID_Common_Luck".to_owned()]
+            ) - loads.weight("Artifact_Set1_HeavyChest"))
+            .abs()
+                < CLOSE
+        );
     }
 
     /// Retail `Playthrough_Part_19`: 34 then 100 `PotionHealthT5` (`Weight` 5) took the storage

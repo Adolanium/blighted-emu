@@ -150,6 +150,8 @@ const LOADING_SCREEN: bool = true;
 /// object may stand some metres from its capital's place; generous, so that only a use from far
 /// away is refused.
 const CAPITAL_USE_REACH_M: f32 = 50.0;
+/// The bag weight share of a bag exactly at the encumbrance limit.
+const FULL_ENCUMBRANCE: f64 = 1.0;
 /// The decoration result of a done change (`eHousingDecorationResult_Success`, retail 0).
 const DECORATION_SUCCESS: u8 = 0;
 /// `eHousingDecorationResult_NotOwner` (the client's enum order, Inferred from success 0).
@@ -929,11 +931,17 @@ impl SimWorld {
         }
     }
 
+    /// The weight of the bag of `entity` as a share of the player's encumbrance limit; 0
+    /// without the limit (the `IfEncumbered` test of its action lists).
+    pub(super) fn encumbrance_share(&self, entity: Entity) -> f64 {
+        self.encumbrance_limit(entity)
+            .map_or(0.0, |limit| self.bag_load(entity) / limit)
+    }
+
     /// Whether the bag of `entity` weighs more than the player's encumbrance limit
     /// (`eCanFastTravelToSettlementResults_IsEncumbered`).
     fn encumbered(&self, entity: Entity) -> bool {
-        self.encumbrance_limit(entity)
-            .is_some_and(|limit| self.bag_load(entity) > limit)
+        self.encumbrance_share(entity) > FULL_ENCUMBRANCE
     }
 
     /// Ends the channel of player `number` (`entity`), when it has one, with 3042.
@@ -4404,6 +4412,10 @@ mod tests {
         assert!((world.bag_load(entity) - full_weight).abs() < 1e-9);
         assert_eq!(world.encumbrance_limit(entity), Some(BASE_LIMIT));
         assert!(world.encumbered(entity), "20 over the base limit 15");
+        assert!(
+            (world.encumbrance_share(entity) - full_weight / BASE_LIMIT).abs() < 1e-9,
+            "the share the action lists weigh"
+        );
         let mut content = (*world.content).clone();
         content.attribute_bonuses = AttributeBonuses::build(
             [(
@@ -4425,6 +4437,10 @@ mod tests {
             "+25 encumbrance"
         );
         assert!(!world.encumbered(entity));
+        assert!(
+            (world.encumbrance_share(entity) - full_weight * 0.9 / (BASE_LIMIT + 250.0)).abs()
+                < 1e-9
+        );
     }
 
     /// Game VM 2026-11-29 (`sim-1.log`): the rock of the unstuck bug, its floor and the terrain
