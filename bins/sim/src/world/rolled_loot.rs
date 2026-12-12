@@ -43,6 +43,7 @@ impl SimWorld {
             .map(|player| content.progression.level_of(player.experience));
         let mob_level = mob.and_then(|mob| self.mobs.level(mob));
         let plain = DropGearScore::default();
+        let scales = self.combat.loot_rarity_scales;
         let dice = &mut self.dice;
         let mut below = |n: u32| dice.below(n);
         let mut entries = Vec::new();
@@ -59,9 +60,28 @@ impl SimWorld {
                     content
                         .drop_rolls
                         .gear_score(hint, row, player_level, mob_level, &mut below);
-                let rolled = content
-                    .item_rolls
-                    .roll(&item_id, wanted, &hint.perks, &mut below);
+                let rolled =
+                    content
+                        .item_rolls
+                        .roll(&item_id, wanted, &hint.perks, &scales, &mut below);
+                // One line per rolled item: what the drop rolled from (live 2026-12-12: three
+                // legendary drops whose rolls no log line told).
+                tracing::debug!(
+                    player = number,
+                    mob,
+                    item = %item_id,
+                    tier = row.tier,
+                    wanted,
+                    gear_score = rolled.gear_score,
+                    perks = rolled.perks.len(),
+                    rarity = nw_content::perks::rarity(rolled.perks.len()),
+                    player_level,
+                    mob_level,
+                    hint_range = ?hint.range,
+                    hint_bonus = hint.bonus,
+                    use_level_gs = hint.use_level,
+                    "loot item rolled"
+                );
                 entries.push((item_id.clone(), 1));
                 rolls.push(Some(rolled_values(rolled)));
             }

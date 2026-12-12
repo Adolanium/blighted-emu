@@ -1511,13 +1511,28 @@ impl SimWorld {
                     * self.combat.loot_drop_multiplier)
                     .clamp(0.0, SURE_CHANCE);
                 let rolls_table = chance >= SURE_CHANCE || chance_hit(chance, &mut below);
-                if rolls_table {
+                let roll = if rolls_table {
                     content
                         .loot
                         .roll_with_luck(&drop.table, context, bonuses.luck, &mut below)
                 } else {
                     LootRoll::default()
-                }
+                };
+                // One line per kill roll: the table, its chance, the luck and the tags it held,
+                // and what it dropped (live 2026-12-12: 3 of 3 kills of one elite dropped a
+                // tier 5 gear item, and no log line told why).
+                tracing::debug!(
+                    player = killer,
+                    mob,
+                    table = %drop.table,
+                    chance,
+                    rolled = rolls_table,
+                    luck = bonuses.luck,
+                    tags = ?bonuses.tags,
+                    items = ?roll.items,
+                    "loot table rolled"
+                );
+                roll
             }
             None => LootRoll::default(),
         };

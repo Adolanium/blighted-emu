@@ -943,10 +943,13 @@ impl SimWorld {
                     let dice = &mut self.dice;
                     let rolled = (0..craft.quantity)
                         .map(|_| {
+                            // A craft's rarity is the game data's: the loot shares are for
+                            // drops only.
                             let rolled = content.item_rolls.roll(
                                 &craft.item,
                                 roll.gear_score,
                                 &roll.forced,
+                                &nw_content::perks::RarityScales::GAME_DATA,
                                 &mut |below| dice.below(below),
                             );
                             ((craft.item.clone(), 1), Some(rolled_values(rolled)))

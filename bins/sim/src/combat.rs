@@ -177,6 +177,9 @@ pub struct CombatSettings {
     pub asset_sub_id: u32,
     /// Times a mob type's `LootDropChance` ([`crate::config::CombatConfig::loot_drop_multiplier`]).
     pub loot_drop_multiplier: f64,
+    /// The share of dropped items that keep each rarity
+    /// ([`crate::config::CombatConfig::rarity_scales`]).
+    pub loot_rarity_scales: nw_content::perks::RarityScales,
     /// The block of entity numbers of the mobs this sim makes beside its level spawns
     /// ([`crate::config::SimConfig::mob_id_block`]).
     pub mob_id_block: u16,

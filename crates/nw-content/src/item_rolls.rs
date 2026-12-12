@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 
 use crate::Tables;
-use crate::perks::{PERK_SLOTS, PerkTable, chance_hit, parts, perk_count};
+use crate::perks::{PERK_SLOTS, PerkTable, RarityScales, chance_hit, parts, perk_count};
 
 /// The lowest perk count of each `ForceRarity` (0 common to 4 legendary), from the rarity of a
 /// perk count (`ItemRarityData`): uncommon 1, rare 3, epic 4, legendary 5 (best guess: the
@@ -277,12 +277,15 @@ impl ItemRolls {
     }
 
     /// The perks of a new `item_id` at `gear_score` with the `forced` perks (perk items of a
-    /// craft), in slot order (module notes). `below(n)` is a random number below `n`.
+    /// craft), in slot order (module notes), its gear score's perk count settled by `scales`
+    /// ([`RarityScales::settle`]; a `ForceRarity` floor stays). `below(n)` is a random number
+    /// below `n`.
     pub fn roll_perks(
         &self,
         item_id: &str,
         gear_score: u32,
         forced: &[String],
+        scales: &RarityScales,
         below: &mut impl FnMut(u32) -> u32,
     ) -> Vec<String> {
         let Some(row) = self.item(item_id) else {
@@ -297,8 +300,12 @@ impl ItemRolls {
             .and_then(|rarity| PERKS_OF_FORCED_RARITY.get(usize::try_from(rarity).ok()?))
             .copied()
             .unwrap_or_default();
-        let target = usize::try_from(perk_count(row.tier, gear_score).max(forced_floor))
+        let by_gear_score = usize::try_from(perk_count(row.tier, gear_score))
             .unwrap_or(PERK_SLOTS)
+            .min(PERK_SLOTS);
+        let target = scales
+            .settle(by_gear_score, below)
+            .max(usize::try_from(forced_floor).unwrap_or(PERK_SLOTS))
             .min(PERK_SLOTS);
         for perk_id in forced {
             let perk_id = self.perks.swapped(&row.item_id, &row.classes, perk_id);
@@ -340,18 +347,20 @@ impl ItemRolls {
         PerkTable::ordered(perks)
     }
 
-    /// A new `item_id` at the gear score `wanted` (held to its range) with the `forced` perks.
+    /// A new `item_id` at the gear score `wanted` (held to its range) with the `forced` perks,
+    /// its rarity settled by `scales` ([`Self::roll_perks`]).
     pub fn roll(
         &self,
         item_id: &str,
         wanted: u32,
         forced: &[String],
+        scales: &RarityScales,
         below: &mut impl FnMut(u32) -> u32,
     ) -> RolledItem {
         let gear_score = self.clamp_gear_score(item_id, wanted);
         RolledItem {
             gear_score,
-            perks: self.roll_perks(item_id, gear_score, forced, below),
+            perks: self.roll_perks(item_id, gear_score, forced, scales, below),
         }
     }
 }
@@ -551,15 +560,45 @@ mod tests {
         let rolls = rolls(true);
         let mut zero = |_: u32| 0_u32;
         // Tier 4 at 420: 3 perks; the fixed one and two from the buckets.
-        let rolled = rolls.roll(SWORD, 420, &[], &mut zero);
+        let rolled = rolls.roll(SWORD, 420, &[], &RarityScales::GAME_DATA, &mut zero);
         assert_eq!(rolled.gear_score, 420);
         assert_eq!(rolled.perks.len(), 3);
         assert!(rolled.perks.contains(&"PerkID_Fixed".to_owned()));
         assert_eq!(rolled.perks, PerkTable::ordered(rolled.perks.clone()));
         // At 450: 4 perks, with a forced one.
-        let forced = rolls.roll(SWORD, 450, &["PerkID_Forced".to_owned()], &mut zero);
+        let forced = rolls.roll(
+            SWORD,
+            450,
+            &["PerkID_Forced".to_owned()],
+            &RarityScales::GAME_DATA,
+            &mut zero,
+        );
         assert_eq!(forced.perks.len(), 4);
         assert!(forced.perks.contains(&"PerkID_Forced".to_owned()));
+    }
+
+    /// A lower epic share rolls a tier 4 item at 450 (4 perks, epic) one rarity lower (3 perks,
+    /// rare) when its draw misses, and as the game data when it hits.
+    #[test]
+    fn a_lower_rarity_share_rolls_fewer_perks_only_when_its_draw_misses() {
+        const EPIC_PERKS: usize = 4;
+        const RARE_PERKS: usize = 3;
+        let rolls = rolls(true);
+        let fewer_epics = RarityScales {
+            epic: 0.5,
+            ..RarityScales::GAME_DATA
+        };
+        let kept = rolls.roll(SWORD, 450, &[], &fewer_epics, &mut |_: u32| 0_u32);
+        assert_eq!(kept.perks.len(), EPIC_PERKS);
+        let mut first = true;
+        let mut miss_then_zero = |below: u32| {
+            let draw = if first { below - 1 } else { 0 };
+            first = false;
+            draw
+        };
+        let lowered = rolls.roll(SWORD, 450, &[], &fewer_epics, &mut miss_then_zero);
+        assert_eq!(lowered.perks.len(), RARE_PERKS);
+        assert_eq!(lowered.gear_score, 450, "the gear score stays");
     }
 
     #[test]
@@ -584,7 +623,9 @@ mod tests {
     #[test]
     fn an_item_without_perks_keeps_its_fixed_ones() {
         let rolls = rolls(false);
-        let rolled = rolls.roll(SWORD, 450, &[], &mut |_: u32| 0_u32);
+        let rolled = rolls.roll(SWORD, 450, &[], &RarityScales::GAME_DATA, &mut |_: u32| {
+            0_u32
+        });
         assert_eq!(rolled.perks, ["PerkID_Fixed"]);
         assert_eq!(rolls.fixed_perks(SWORD), ["PerkID_Fixed"]);
     }

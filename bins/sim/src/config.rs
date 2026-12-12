@@ -14,6 +14,7 @@ use std::sync::Arc;
 use nw_content::combat::{CombatData, CombatRows};
 use nw_content::instances::{InstanceCatalog, InstanceKind, TrialGroup};
 use nw_content::leaderboards::{RotationCalendar, RotationSettings};
+use nw_content::perks::RarityScales;
 use nw_content::resets::ResetClock;
 use nw_messages::LevelSpec;
 use nw_sim_core::{CellBounds, MoveLimits, MoveLimitsError, StartBeach, TICKS_PER_SECOND};
@@ -100,6 +101,16 @@ pub struct CombatConfig {
     /// Times a mob type's `LootDropChance` (at most a sure drop): 1.0 is the game data's chance,
     /// 2.0 twice as many kills roll loot, 0.5 half as many.
     pub loot_drop_multiplier: f64,
+    /// The share of dropped uncommon items that stay uncommon
+    /// ([`nw_content::perks::RarityScales`]): 1.0 is the game data; the rest drop as common.
+    pub loot_uncommon_scale: f64,
+    /// The share of dropped rare items that stay rare; the rest drop one rarity lower.
+    pub loot_rare_scale: f64,
+    /// The share of dropped epic items that stay epic; the rest drop one rarity lower.
+    pub loot_epic_scale: f64,
+    /// The share of dropped legendary items that stay legendary; the rest drop one rarity
+    /// lower.
+    pub loot_legendary_scale: f64,
 }
 
 impl Default for CombatConfig {
@@ -120,6 +131,10 @@ impl Default for CombatConfig {
             seed: None,
             asset_sub_id: DEFAULT_ASSET_SUB_ID,
             loot_drop_multiplier: DEFAULT_LOOT_DROP_MULTIPLIER,
+            loot_uncommon_scale: RarityScales::GAME_DATA.uncommon,
+            loot_rare_scale: RarityScales::GAME_DATA.rare,
+            loot_epic_scale: RarityScales::GAME_DATA.epic,
+            loot_legendary_scale: RarityScales::GAME_DATA.legendary,
         }
     }
 }
@@ -162,7 +177,28 @@ impl CombatConfig {
         if !positive(self.wake_radius_m.unwrap_or(interest_radius_m)) {
             return invalid("combat.wake_radius_m", "must be a finite number above 0");
         }
+        let rarity_share = |value: f64| (0.0..=1.0).contains(&value);
+        for (key, value) in [
+            ("combat.loot_uncommon_scale", self.loot_uncommon_scale),
+            ("combat.loot_rare_scale", self.loot_rare_scale),
+            ("combat.loot_epic_scale", self.loot_epic_scale),
+            ("combat.loot_legendary_scale", self.loot_legendary_scale),
+        ] {
+            if !rarity_share(value) {
+                return invalid(key, "must be at least 0 and at most 1");
+            }
+        }
         Ok(())
+    }
+
+    /// The rarity shares of the loot settings ([`nw_content::perks::RarityScales`]).
+    pub const fn rarity_scales(&self) -> RarityScales {
+        RarityScales {
+            uncommon: self.loot_uncommon_scale,
+            rare: self.loot_rare_scale,
+            epic: self.loot_epic_scale,
+            legendary: self.loot_legendary_scale,
+        }
     }
 }
 
@@ -744,6 +780,7 @@ impl SimConfig {
             seed: combat.seed.unwrap_or_else(random_seed),
             asset_sub_id: combat.asset_sub_id,
             loot_drop_multiplier: combat.loot_drop_multiplier,
+            loot_rarity_scales: combat.rarity_scales(),
             mob_id_block: self.mob_id_block,
         }
     }
@@ -1228,11 +1265,15 @@ pub(crate) mod tests {
 
     #[test]
     fn bad_combat_values_are_refused() {
-        let cases: [CombatFault; 4] = [
+        let cases: [CombatFault; 6] = [
             ("combat.attack_reach_m", |c| c.attack_reach_m = 0.0),
             ("combat.times", |c| c.mob_respawn_ms = 0),
             ("combat.armor_share", |c| c.armor_share = 1.5),
             ("combat.wake_radius_m", |c| c.wake_radius_m = Some(f32::NAN)),
+            ("combat.loot_rare_scale", |c| c.loot_rare_scale = 1.5),
+            ("combat.loot_legendary_scale", |c| {
+                c.loot_legendary_scale = -0.1;
+            }),
         ];
         for (key, fault) in cases {
             let mut config = committed();
@@ -1243,6 +1284,24 @@ pub(crate) mod tests {
                 config.validate()
             );
         }
+    }
+
+    /// The committed config keeps every rarity of the game data; a changed key changes only
+    /// its rarity's share.
+    #[test]
+    fn the_committed_loot_rarities_are_the_game_data_and_each_key_sets_one() {
+        const HALF: f64 = 0.5;
+        let config = committed();
+        assert_eq!(config.combat.rarity_scales(), RarityScales::GAME_DATA);
+        let mut changed = config.combat;
+        changed.loot_legendary_scale = HALF;
+        assert_eq!(
+            changed.rarity_scales(),
+            RarityScales {
+                legendary: HALF,
+                ..RarityScales::GAME_DATA
+            }
+        );
     }
 
     #[test]
