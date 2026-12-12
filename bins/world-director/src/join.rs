@@ -707,6 +707,7 @@ fn player_progression(saved: SavedProgression, now_ns: u64) -> PlayerProgression
                 group: cooldown.group,
                 consumable: cooldown.consumable,
                 end_us: cooldown.end_us,
+                started_by: cooldown.started_by,
             })
             .collect(),
         // Not in the saved progression: the join reads them ([`player_shop_purchases`]).
@@ -1277,6 +1278,7 @@ mod tests {
                 group: 0x7a1d_2c34,
                 consumable: 0x0b6e_19f2,
                 end_us: 846_118_020_000_000,
+                started_by: 0x0b6e_19f2,
             }],
             status_effects: vec![
                 saved_food(false),
@@ -1395,6 +1397,7 @@ mod tests {
                     group: 0x7a1d_2c34,
                     consumable: 0x0b6e_19f2,
                     end_us: 846_118_020_000_000,
+                    started_by: 0x0b6e_19f2,
                 }],
                 shop_purchases: Vec::new(),
                 status_effects: vec![

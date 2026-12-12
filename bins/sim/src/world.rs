@@ -1325,6 +1325,7 @@ impl Player {
                     group: cooldown.group,
                     consumable: cooldown.consumable,
                     end_us: cooldown.end_us,
+                    started_by: cooldown.started_by,
                 })
                 .collect(),
             shop_purchases: self.shop_purchases.clone(),
@@ -6290,8 +6291,7 @@ impl SimWorld {
                             consumable: cooldown.consumable,
                             end_us: cooldown.end_us,
                             group: cooldown.group,
-                            // The saved consumable is the one that started it.
-                            started_by: cooldown.consumable,
+                            started_by: cooldown.started_by,
                         })
                         .collect(),
                     cooldowns_changed: !arrival.progression.consumable_cooldowns.is_empty(),

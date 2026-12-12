@@ -603,12 +603,21 @@ mod infra_tests {
                 changed_ns: 0x18e1_bb69_e04f_ba64,
             },
             // The retail `target-lock-test` food, 303.5 s left at the save.
-            // A potion cooldown of 20 s.
-            consumable_cooldowns: vec![crate::SavedConsumableCooldown {
-                group: 0x7a1d_2c34,
-                consumable: 0x0b6e_19f2,
-                end_us: 846_118_020_000_000,
-            }],
+            // A potion cooldown of 20 s, and the 16 s share of another potion of its group.
+            consumable_cooldowns: vec![
+                crate::SavedConsumableCooldown {
+                    group: 0x7a1d_2c34,
+                    consumable: 0x0b6e_19f2,
+                    end_us: 846_118_020_000_000,
+                    started_by: 0x0b6e_19f2,
+                },
+                crate::SavedConsumableCooldown {
+                    group: 0x7a1d_2c34,
+                    consumable: 0x5c3a_9e01,
+                    end_us: 846_118_016_000_000,
+                    started_by: 0x0b6e_19f2,
+                },
+            ],
             status_effects: vec![crate::SavedStatusEffect {
                 status_id: "FoodRecoveryT2".to_owned(),
                 consumable_id: "FoodRecoveryT2".to_owned(),

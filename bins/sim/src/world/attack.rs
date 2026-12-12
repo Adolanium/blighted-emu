@@ -2856,7 +2856,13 @@ impl SimWorld {
         };
         let now_us = server_ms.saturating_mul(US_PER_MS);
         let cooldown = Some((heal.cooldown_id.as_str(), heal.cooldown_s));
-        if !super::item_calls::start_cooldown(&mut player.cooldowns, &item, cooldown, now_us) {
+        let held = super::item_calls::held_of_cooldown(
+            &self.content.item_rules,
+            Some(&*gear),
+            &heal.cooldown_id,
+        );
+        if !super::item_calls::start_cooldown(&mut player.cooldowns, &item, cooldown, &held, now_us)
+        {
             tracing::debug!(player = number, item, "drink: the cooldown runs");
             return;
         }

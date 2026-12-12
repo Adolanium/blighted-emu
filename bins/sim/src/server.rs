@@ -2974,6 +2974,7 @@ fn saved_progression(progression: &PlayerProgression, taken_at_ms: u64) -> Saved
                 group: cooldown.group,
                 consumable: cooldown.consumable,
                 end_us: cooldown.end_us,
+                started_by: cooldown.started_by,
             })
             .collect(),
         log_out_state: nw_db::SavedLogOutState {

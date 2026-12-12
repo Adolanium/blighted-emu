@@ -17,7 +17,7 @@ use std::sync::Arc;
 use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
 use nw_bus::ItemState;
-use nw_content::item_rules::VitalsEffect;
+use nw_content::item_rules::{ItemRules, VitalsEffect};
 use nw_content::passive_abilities::Trigger;
 use nw_content::starter::{KitItem, StarterKits};
 use nw_formats::objectstream::lowercase_crc32;
@@ -33,7 +33,7 @@ use nw_world::capitals::capital_of_facet;
 use super::anti_cheat::Suspect;
 use super::attack::Vitals;
 use super::gathering::{GATHER_ACCEPTED, GATHER_BUSY};
-use super::gear::{ItemReason, ItemRefusal, MovedStack};
+use super::gear::{Gear, ItemReason, ItemRefusal, MovedStack};
 use super::loot_bag::{bag_namespace, storage_emptied, storage_member};
 use super::passives::EventCause;
 use super::stamina::Stamina;
@@ -54,6 +54,17 @@ const NO_NAME: &[u8] = &[];
 const US_PER_MS: u64 = 1_000;
 /// Milliseconds per second.
 const MS_PER_SECOND: u64 = 1_000;
+/// The percent of its own `CooldownDuration` that a use puts each other held consumable of the
+/// used one's `CooldownId` on. Client `lyshineui/tooltip/dynamictooltip_flavor.luac` shows
+/// `@ui_consumables_shared_cooldown_text` with 100 x (1 +
+/// `javelin.shared-cooldown-reduction-percent`) while `javelin.enable-shared-cooldown-reduction`
+/// is on. Observed (the 2932 `ccdmap` lists of the capture index, proof script
+/// `local-data/scratch-work/quest-recheck/groupD/ccdshare.py`): 725 entries of another
+/// consumable than the one used ran 0.8 of their own duration from the use, the used one its
+/// whole duration; `PotionHealthT5` (25 s) put `SerumRegenT5` (40 s) on 32 s.
+const SHARED_COOLDOWN_PERCENT: u64 = 80;
+/// A whole, in percent.
+const WHOLE_PERCENT: u64 = 100;
 /// The quantity of a move that takes the whole stack (retail 1838 and 2801: 0).
 const ALL_OF_THE_STACK: u32 = 0;
 
@@ -553,7 +564,16 @@ impl SimWorld {
             .cooldown
             .as_ref()
             .map(|(cooldown_id, seconds)| (cooldown_id.as_str(), *seconds));
-        if !start_cooldown(&mut player.cooldowns, &consumable.id, cooldown, now_us) {
+        let held = cooldown.map_or_else(Vec::new, |(cooldown_id, _)| {
+            held_of_cooldown(&content.item_rules, player.gear.as_ref(), cooldown_id)
+        });
+        if !start_cooldown(
+            &mut player.cooldowns,
+            &consumable.id,
+            cooldown,
+            &held,
+            now_us,
+        ) {
             tracing::debug!(player = number, item = %item_id, "use: the cooldown runs");
             return;
         }
@@ -1011,35 +1031,99 @@ impl SimWorld {
     }
 }
 
+/// The consumables of cooldown id `cooldown_id` that `gear` holds (worn or in the bag), each once,
+/// with its own `CooldownDuration` (seconds): those a use of one of them puts on a share of their
+/// cooldown ([`start_cooldown`]).
+pub(super) fn held_of_cooldown<'a>(
+    rules: &'a ItemRules,
+    gear: Option<&Gear>,
+    cooldown_id: &str,
+) -> Vec<(&'a str, u32)> {
+    let mut held: Vec<(&'a str, u32)> = Vec::new();
+    for item in gear.into_iter().flat_map(Gear::held_item_ids) {
+        let Some(consumable) = rules.consumable(item) else {
+            continue;
+        };
+        let Some((id, seconds)) = &consumable.cooldown else {
+            continue;
+        };
+        if id.eq_ignore_ascii_case(cooldown_id)
+            && !held
+                .iter()
+                .any(|(known, _)| known.eq_ignore_ascii_case(&consumable.id))
+        {
+            held.push((consumable.id.as_str(), *seconds));
+        }
+    }
+    held
+}
+
+/// `seconds` in µs.
+fn seconds_us(seconds: u32) -> u64 {
+    u64::from(seconds)
+        .saturating_mul(MS_PER_SECOND)
+        .saturating_mul(US_PER_MS)
+}
+
 /// Starts the cooldown `cooldown` (`CooldownId`, seconds) of consumable `consumable_id` in
-/// `cooldowns` at `now_us` (µs since 2000-01-01), the ended ones gone; `false`, changing
-/// nothing, while one of its cooldown id runs (xp-potion-exit note, section 2.3: the entry names
-/// the consumable, the end and the cooldown id). The entry's consumable started the cooldown. A
-/// consumable without a cooldown always starts.
+/// `cooldowns` at `now_us` (µs since 2000-01-01); `false`, changing nothing, while the
+/// consumable's own entry runs (xp-potion-exit note, section 2.3: an entry names the consumable,
+/// the end, the cooldown id and the consumable whose use started it). The used consumable gets
+/// its whole duration and each other consumable of `held` (the player's consumables of the same
+/// cooldown id, [`held_of_cooldown`]) [`SHARED_COOLDOWN_PERCENT`] of its own, all started by the
+/// used one; they replace the group's earlier entries. The entries of a group stay while one of
+/// them runs (Observed: retail lists keep ended entries beside running ones). A consumable with
+/// no entry in a group that runs (one the player did not hold at the use) waits for the group:
+/// our choice, retail Unknown. A consumable without a cooldown always starts.
 pub(super) fn start_cooldown(
     cooldowns: &mut Vec<ConsumableCooldown>,
     consumable_id: &str,
     cooldown: Option<(&str, u32)>,
+    held: &[(&str, u32)],
     now_us: u64,
 ) -> bool {
     let Some((cooldown_id, seconds)) = cooldown else {
         return true;
     };
     let group = lowercase_crc32(cooldown_id);
-    cooldowns.retain(|cooldown| cooldown.end_us > now_us);
-    if cooldowns.iter().any(|cooldown| cooldown.group == group) {
+    let consumable = lowercase_crc32(consumable_id);
+    let running: Vec<u32> = cooldowns
+        .iter()
+        .filter(|cooldown| cooldown.end_us > now_us)
+        .map(|cooldown| cooldown.group)
+        .collect();
+    cooldowns.retain(|cooldown| running.contains(&cooldown.group));
+    let waits = cooldowns
+        .iter()
+        .find(|cooldown| cooldown.group == group && cooldown.consumable == consumable)
+        .map_or(running.contains(&group), |own| own.end_us > now_us);
+    if waits {
         return false;
     }
-    let cooldown_us = u64::from(seconds)
-        .saturating_mul(MS_PER_SECOND)
-        .saturating_mul(US_PER_MS);
-    let consumable = lowercase_crc32(consumable_id);
+    cooldowns.retain(|cooldown| cooldown.group != group);
     cooldowns.push(ConsumableCooldown {
         consumable,
-        end_us: now_us.saturating_add(cooldown_us),
+        end_us: now_us.saturating_add(seconds_us(seconds)),
         group,
         started_by: consumable,
     });
+    for (other_id, other_seconds) in held {
+        let other = lowercase_crc32(other_id);
+        if cooldowns
+            .iter()
+            .any(|cooldown| cooldown.group == group && cooldown.consumable == other)
+        {
+            continue;
+        }
+        let share_us =
+            seconds_us(*other_seconds).saturating_mul(SHARED_COOLDOWN_PERCENT) / WHOLE_PERCENT;
+        cooldowns.push(ConsumableCooldown {
+            consumable: other,
+            end_us: now_us.saturating_add(share_us),
+            group,
+            started_by: consumable,
+        });
+    }
     true
 }
 
@@ -1074,7 +1158,13 @@ mod tests {
     #[test]
     fn a_cooldown_starts_once_and_ends_at_its_duration() {
         let mut cooldowns = Vec::new();
-        assert!(start_cooldown(&mut cooldowns, POTION, COOLDOWN, NOW_US));
+        assert!(start_cooldown(
+            &mut cooldowns,
+            POTION,
+            COOLDOWN,
+            &[],
+            NOW_US
+        ));
         assert_eq!(
             cooldowns,
             [ConsumableCooldown {
@@ -1085,15 +1175,105 @@ mod tests {
             }]
         );
         assert!(
-            !start_cooldown(&mut cooldowns, POTION, COOLDOWN, NOW_US + 1),
+            !start_cooldown(&mut cooldowns, POTION, COOLDOWN, &[], NOW_US + 1),
             "it runs"
         );
         let ended = NOW_US + u64::from(COOLDOWN_S) * 1_000_000 + 1;
-        assert!(start_cooldown(&mut cooldowns, POTION, COOLDOWN, ended));
+        assert!(start_cooldown(&mut cooldowns, POTION, COOLDOWN, &[], ended));
         assert_eq!(cooldowns.len(), 1, "the ended one went");
         assert!(
-            start_cooldown(&mut cooldowns, POTION, None, ended),
+            start_cooldown(&mut cooldowns, POTION, None, &[], ended),
             "no cooldown"
+        );
+    }
+
+    /// Retail (the 2932 `ccdmap` lists, `SHARED_COOLDOWN_PERCENT`): `PotionHealthT5` (25 s) put
+    /// itself on 25 s and the held `SerumRegenT5` (40 s) on 32 s, both started by the health
+    /// potion.
+    #[test]
+    fn a_use_puts_the_other_held_consumables_of_its_group_on_80_percent_of_their_own() {
+        const HEALTH: &str = "PotionHealthT5";
+        const SERUM: &str = "SerumRegenT5";
+        const NOT_HELD: &str = "PotionRegenT4";
+        const HEALTH_S: u32 = 25;
+        const SERUM_S: u32 = 40;
+        const SERUM_SHARE_S: u64 = 32;
+        const US_PER_S: u64 = 1_000_000;
+        let health = Some(("SurvivalPotion", HEALTH_S));
+        let held = [(HEALTH, HEALTH_S), (SERUM, SERUM_S)];
+        let mut cooldowns = Vec::new();
+        assert!(start_cooldown(
+            &mut cooldowns,
+            HEALTH,
+            health,
+            &held,
+            NOW_US
+        ));
+        let starter = lowercase_crc32(HEALTH);
+        let group = lowercase_crc32("SurvivalPotion");
+        assert_eq!(
+            cooldowns,
+            [
+                ConsumableCooldown {
+                    consumable: starter,
+                    end_us: NOW_US + u64::from(HEALTH_S) * US_PER_S,
+                    group,
+                    started_by: starter,
+                },
+                ConsumableCooldown {
+                    consumable: lowercase_crc32(SERUM),
+                    end_us: NOW_US + SERUM_SHARE_S * US_PER_S,
+                    group,
+                    started_by: starter,
+                },
+            ]
+        );
+        let health_free = NOW_US + u64::from(HEALTH_S) * US_PER_S;
+        assert!(
+            !start_cooldown(&mut cooldowns, HEALTH, health, &held, health_free - 1),
+            "the used one waits for its whole duration"
+        );
+        let serum = Some(("SurvivalPotion", SERUM_S));
+        let serum_free = NOW_US + SERUM_SHARE_S * US_PER_S;
+        assert!(
+            !start_cooldown(&mut cooldowns, SERUM, serum, &held, serum_free - 1),
+            "the serum waits for its share"
+        );
+        assert!(
+            !start_cooldown(&mut cooldowns, NOT_HELD, health, &held, serum_free - 1),
+            "one not held at the use waits for the group"
+        );
+        assert_eq!(
+            cooldowns.len(),
+            2,
+            "an ended entry stays beside a running one"
+        );
+        assert!(start_cooldown(
+            &mut cooldowns,
+            SERUM,
+            serum,
+            &held,
+            serum_free
+        ));
+        assert_eq!(
+            cooldowns
+                .iter()
+                .map(|cooldown| (cooldown.consumable, cooldown.end_us, cooldown.started_by))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    lowercase_crc32(SERUM),
+                    serum_free + u64::from(SERUM_S) * US_PER_S,
+                    lowercase_crc32(SERUM)
+                ),
+                (
+                    starter,
+                    serum_free
+                        + u64::from(HEALTH_S) * US_PER_S * SHARED_COOLDOWN_PERCENT / WHOLE_PERCENT,
+                    lowercase_crc32(SERUM)
+                ),
+            ],
+            "the serum's use replaces the group's entries"
         );
     }
 
@@ -1495,8 +1675,10 @@ mod tests {
             use crate::world::tests::admit_at;
 
             const POTION: &str = "PotionHealthT1";
+            const REGEN: &str = "PotionRegenT1";
             const GROUP: &str = "HealthPotion";
             const COOLDOWN_S: u32 = 20;
+            const SHARE_S: u32 = 16;
             const USED_US: u64 = 846_118_000_000_000;
             let mut before = world_with_spawns(Vec::new());
             join(&mut before, 1, 0.0);
@@ -1507,19 +1689,30 @@ mod tests {
                     &mut player.cooldowns,
                     POTION,
                     Some((GROUP, COOLDOWN_S)),
+                    &[(REGEN, COOLDOWN_S)],
                     USED_US
                 ));
                 player.progression().consumable_cooldowns
             };
             let end_us = USED_US + u64::from(COOLDOWN_S) * MS_PER_SECOND * US_PER_MS;
+            let share_end_us = USED_US + u64::from(SHARE_S) * MS_PER_SECOND * US_PER_MS;
             assert_eq!(
                 kept,
-                vec![nw_bus::PlayerConsumableCooldown {
-                    group: lowercase_crc32(GROUP),
-                    consumable: lowercase_crc32(POTION),
-                    end_us,
-                }],
-                "a save keeps it"
+                vec![
+                    nw_bus::PlayerConsumableCooldown {
+                        group: lowercase_crc32(GROUP),
+                        consumable: lowercase_crc32(POTION),
+                        end_us,
+                        started_by: lowercase_crc32(POTION),
+                    },
+                    nw_bus::PlayerConsumableCooldown {
+                        group: lowercase_crc32(GROUP),
+                        consumable: lowercase_crc32(REGEN),
+                        end_us: share_end_us,
+                        started_by: lowercase_crc32(POTION),
+                    },
+                ],
+                "a save keeps both, each with its starter"
             );
             let mut after = world_with_spawns(Vec::new());
             let mut admit = admit_at(1, 0.0, true);
@@ -1529,11 +1722,29 @@ mod tests {
             let mut player = after.world.get_mut::<Player>(entity).expect("player");
             assert!(player.cooldowns_changed, "the client gets it");
             assert!(
+                player
+                    .cooldowns
+                    .iter()
+                    .all(|cooldown| cooldown.started_by == lowercase_crc32(POTION)),
+                "the starter comes back"
+            );
+            assert!(
+                !start_cooldown(
+                    &mut player.cooldowns,
+                    REGEN,
+                    Some((GROUP, COOLDOWN_S)),
+                    &[],
+                    share_end_us - 1
+                ),
+                "no other potion while its share runs"
+            );
+            assert!(
                 !start_cooldown(
                     &mut player.cooldowns,
                     POTION,
                     Some((GROUP, COOLDOWN_S)),
-                    USED_US + 1
+                    &[],
+                    share_end_us
                 ),
                 "no second potion while it runs"
             );
@@ -1541,6 +1752,7 @@ mod tests {
                 &mut player.cooldowns,
                 POTION,
                 Some((GROUP, COOLDOWN_S)),
+                &[],
                 end_us
             ));
         }
