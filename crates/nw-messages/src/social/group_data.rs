@@ -167,8 +167,7 @@ pub struct GroupMemberBlock {
 /// `+0x10`), `WorldPos` (`+0x20`) and `Shout?` (bool at `+0x30`) in this order. Retail 2407
 /// bodies with data (Observed): `opr_match_4` 874.784 s type 6, `genesis_and_lazarus`
 /// 721.288 s type 2, `nightaven` 5705.742 s type 1, each a big-endian `f32` world position and
-/// shout 0. Every other retail 2407 is all zero (Observed in `ping-all.txt` of the catalog
-/// triage: 573 of 580).
+/// shout 0. Every other retail 2407 is all zero (Observed: 573 of 580 in the owned captures).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PingData {
     /// `PingType`.
