@@ -89,9 +89,12 @@ pub(super) const OWN_EFFECT_POTENCY: f64 = 1.0;
 const PLAIN_HEAL_SCALING: f64 = 1.0;
 /// `TargetTypes` that take enemies, and those that take friends.
 pub(super) const ENEMY_TARGETS: [&str; 2] = ["Enemy", "All"];
-pub(super) const FRIEND_TARGETS: [&str; 4] = ["Friend", SELF_TARGET, "Group", "All"];
+pub(super) const FRIEND_TARGETS: [&str; 4] = ["Friend", SELF_TARGET, GROUP_TARGET, "All"];
 /// The `TargetTypes` of a spell on its caster only.
 pub(super) const SELF_TARGET: &str = "Self";
+/// The `TargetTypes` of a spell on its caster and the caster's group (Splash of Light,
+/// `Spell_Ability_Lifestaff_SplashofLight`, the only such row).
+pub(super) const GROUP_TARGET: &str = "Group";
 
 /// The marker of a fragment entry that shows an ability's aim view ([`AbilityRun::aims`]).
 const ABILITY_AIM_MARKER: &str = "AimDownSightsAbility";

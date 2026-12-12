@@ -37,7 +37,7 @@ use nw_messages::{
 };
 use nw_sim_core::{Position, mob_hit};
 
-use super::abilities::{Caster, ENEMY_TARGETS, FRIEND_TARGETS, SELF_TARGET};
+use super::abilities::{Caster, ENEMY_TARGETS, FRIEND_TARGETS, GROUP_TARGET, SELF_TARGET};
 use super::attack::Pace;
 use super::crafting::{CARD_COMPONENT, Station, dynamic_ref, unowned};
 use super::{Body, Player, SimWorld};
@@ -865,6 +865,9 @@ impl SimWorld {
             } else {
                 let mut inside = self.players_within(area.centre, radius);
                 inside.retain(|player| !self.pvp_foes(caster, *player));
+                if targets == GROUP_TARGET {
+                    inside.retain(|player| self.group_mates(caster, *player));
+                }
                 inside
             };
             for player in &inside {
