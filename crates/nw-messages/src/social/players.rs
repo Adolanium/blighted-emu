@@ -76,7 +76,7 @@ pub const PHASE_ID_TRAILER: u8 = 0;
 /// Bytes of the 6444 crossplay permissions.
 const CROSSPLAY_LEN: usize = 10;
 /// Bytes of the 4142 streamer-mode settings.
-const STREAMER_MODE_LEN: usize = 2;
+pub const STREAMER_MODE_LEN: usize = 2;
 /// The 4142 bits, low byte first. Observed: the client's sync `FUN_143eff270` reads
 /// `Hud.LocalPlayer.Options.Social.StreamerModeServer.Main`, `.Friend`, `.Group` and `.Guild`
 /// and sets them with `FUN_143f70270` (bit 0x01), `FUN_143f70290` (0x02), `FUN_143f702b0`
@@ -89,6 +89,15 @@ pub const STREAMER_MODE_FRIEND: u16 = 0x02;
 pub const STREAMER_MODE_GROUP: u16 = 0x04;
 /// See [`STREAMER_MODE_MAIN`]: company invites are blocked.
 pub const STREAMER_MODE_GUILD: u16 = 0x08;
+/// See [`STREAMER_MODE_MAIN`]: trade invites are blocked (Observed: `FUN_143f70610` sets 0x10
+/// from `.Trade`).
+pub const STREAMER_MODE_TRADE: u16 = 0x10;
+/// See [`STREAMER_MODE_MAIN`]: duel invites are blocked (Observed: `FUN_143f70250` sets 0x20
+/// from `.Duel`).
+pub const STREAMER_MODE_DUEL: u16 = 0x20;
+/// See [`STREAMER_MODE_MAIN`]: direct messages are blocked (Observed: `FUN_143f6fcf0` sets
+/// 0x40 from `.Chat`, the option text "Block Direct Messages").
+pub const STREAMER_MODE_CHAT: u16 = 0x40;
 /// The bits the client sends.
 const STREAMER_MODE_MASK: u16 = 0x1ff;
 

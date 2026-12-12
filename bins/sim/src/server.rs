@@ -57,7 +57,7 @@ use nw_messages::EconomyCall;
 use nw_messages::TransmogClientMsg;
 use nw_messages::facet::TIME_SYNC_REQUEST_TYPE_INDEX;
 use nw_messages::guild_lookup::REQUEST_GET_GUILDS_TYPE_INDEX;
-use nw_messages::social::SocialCall;
+use nw_messages::social::{PlayerCall, SocialCall};
 use nw_messages::{
     BodyCodec, ClientFacetMsg, ClientInputMsg, ConversationClientMsg, GmClientMsg, LookupRequest,
     MetaAchievementRequest, MountClientMsg, NS_PER_MS, ObjectiveInteractorClientMsg,
@@ -1284,6 +1284,13 @@ impl Loop {
                     None if index == nw_messages::social::groups::LEAVE_GROUP_TYPE_INDEX
                         && self.world.leave_war(connection) => {}
                     None => {
+                        if let Some(Ok((
+                            _,
+                            SocialCall::Player(PlayerCall::StreamerMode { settings }),
+                        ))) = SocialCall::decode(index, &envelope.body)
+                        {
+                            self.world.note_streamer_mode(connection, settings);
+                        }
                         if let Some(character) = self.world.character_of(connection) {
                             self.pending_social.push(SocialInput::Call {
                                 character,

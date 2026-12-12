@@ -4821,6 +4821,10 @@
             {
               "check": "The convert-to-raid vote end goes out as server time since 2000, the client's TimePoint",
               "proof": "tests"
+            },
+            {
+              "check": "A streamer blocking direct messages, trades or duels gets no whisper, trade or duel invite",
+              "proof": "tests"
             }
           ]
         },
@@ -6336,6 +6340,7 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "Streamer mode blocks whispers, trades and duels",
     "Convert-to-raid vote end time in server time",
     "done",
     "done",
@@ -6677,5 +6682,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-12",
-  "lastCommit": "57df1fa9"
+  "lastCommit": "d6d717fa"
 }
