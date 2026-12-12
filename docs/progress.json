@@ -1521,6 +1521,10 @@
               "proof": "tests"
             },
             {
+              "check": "A walk at a solid that meets the player's capsule under the wall test's height (a table's or a rail's edge or a sloped plank, open under it) walks up to the solid and slides along it, and the standing shape fits all the way: before, ours walked on until the standing shape no longer fitted and the inventory screen closed at once (live 2026-12-12: the stop 0.06 m past the client's, which keeps a gap to the solid; tests, one on the real level).",
+              "proof": "tests"
+            },
+            {
               "check": "Open (live 2026-12-11): after a GM teleport into a spirit shrine the server held the body out of a small spot the client walked through. Cause Unknown: a collision difference between the client and the server.",
               "proof": "none"
             },
