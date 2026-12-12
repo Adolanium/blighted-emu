@@ -100,7 +100,7 @@ pub(super) struct Transfer {
 
 /// How long an activation waits for the director before its client gets the 6776 `Success`
 /// (Observed: retail answered a 5037 with its 6776 in 39 to 124 ms, median 46 ms, in every
-/// ledger; the move after the 946 then took up to 15.1 s with no cancel, `Tempest` 61.592 s to
+/// ledger; the move after the 946 then took up to 15.1 s with no cancel, one run 61.592 s to
 /// 76.738 s). Live 2026-12-08: our 6776 waited 5.7 s for a cold instance sim, and the client
 /// cancelled the entry before its 946.
 const DIRECTOR_ANSWER_WAIT_MS: u64 = 124;
