@@ -32,6 +32,10 @@
 //!
 //! Inferred: one choice stands per master (its live count of 1), and its mobs come back by their
 //! own spawners' times. Unknown: what ends a scene so that the master spawns another.
+//!
+//! The file also holds the spawners of the other capitals that hold their spawns back as the
+//! level loads ([`HeldSpawner`]): the level lists their mobs too, and the sims leave those spawns
+//! out ([`RandomEncounters::held_spawns`]).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -78,6 +82,28 @@ pub struct RandomEncounter {
     pub choices: Vec<EncounterChoice>,
 }
 
+/// A spawner of the level that holds its spawns back as the level loads, with the mobs it may
+/// spawn: it or an entity above it in its slice does not activate then
+/// ([`crate::level_script::ScriptEntity::inactive_at_load`]) or spawns only while a schedule is
+/// open, or it spawns a random encounter scene outside a master.
+///
+/// Observed (data, build 25810808, open world): each world boss master
+/// (`WorldBoss_SpawnGroup_<zone>_LotusScarab`, schedule `LotusScarab`) spawns its
+/// encounter slice, whose spawners place the arena's palm and plant props
+/// (`lotusscarab_terrainsnap_palma`, creature row `WB_TreeSoftwoodMedium`); the level lists
+/// those props as 6,121 vitals spawns in five squares of 73 m. Observed (retail captures, 1,221
+/// ledgers): 1,281 of them had a retail player within 40 m, and the row's cards came only in one
+/// ledger, six cards within 0.15 s.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HeldSpawner {
+    /// The world place of its capital.
+    pub capital: Position,
+    /// Its entity name.
+    pub name: String,
+    /// The mobs of every slice it may spawn, at each of its locations.
+    pub mobs: Vec<SceneMob>,
+}
+
 /// The random encounter masters of one level.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RandomEncounters {
@@ -85,6 +111,9 @@ pub struct RandomEncounters {
     pub level: String,
     /// The masters, in capital order.
     pub encounters: Vec<RandomEncounter>,
+    /// The spawners that hold their spawns back as the level loads, in capital order.
+    #[serde(default)]
+    pub held: Vec<HeldSpawner>,
 }
 
 /// Why the file cannot be read or written.
@@ -194,6 +223,21 @@ impl RandomEncounters {
             }
         }
         world.vitals.len() - added_from
+    }
+
+    /// The indexes of the vitals spawns of `vitals` (of level `level`) that stand for a mob of a
+    /// spawner that holds its spawns back as the level loads ([`Self::held`]); none for another
+    /// level.
+    pub fn held_spawns(&self, level: &str, vitals: &[VitalsSpawn]) -> HashSet<usize> {
+        if self.level != level {
+            return HashSet::new();
+        }
+        let index = SpawnIndex::of(vitals);
+        self.held
+            .iter()
+            .flat_map(|spawner| &spawner.mobs)
+            .flat_map(|mob| index.on_place(vitals, mob))
+            .collect()
     }
 }
 
@@ -378,7 +422,25 @@ mod tests {
                     },
                 ],
             }],
+            held: vec![HeldSpawner {
+                capital: SECOND,
+                name: "WorldEvent_RandomEncounter_LuckyRabbit_Spawner".to_owned(),
+                mobs: vec![mob(SHAMAN, SECOND)],
+            }],
         }
+    }
+
+    #[test]
+    fn the_spawns_of_a_held_spawner_are_the_ones_of_its_rows_on_its_mobs_places() {
+        let moved = [SECOND[0] + ROUNDING_M, SECOND[1], SECOND[2]];
+        let vitals = vec![
+            spawn(SHAMAN, FIRST),
+            spawn(SHAMAN, moved),
+            spawn(SOLDIER, SECOND),
+        ];
+
+        assert_eq!(table().held_spawns(LEVEL, &vitals), HashSet::from([1]));
+        assert!(table().held_spawns("newworld_other", &vitals).is_empty());
     }
 
     #[test]

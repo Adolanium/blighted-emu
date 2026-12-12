@@ -848,14 +848,19 @@ fn run_step(
         Step::RandomEncounters => {
             let report = build_random_encounters(&paks()?, layout)?;
             println!(
-                "{}: {} random encounters with {} choices of {} mobs, of {} capitals ({} skipped, \
-                 missing {:?})",
+                "{}: {} random encounters with {} choices of {} mobs, of {} capitals ({} skipped); \
+                 {} held spawners with {} mobs, of {} other capitals ({} \
+                 unread), missing {:?}",
                 report.path.display(),
                 report.encounters,
                 report.choices,
                 report.mobs,
                 report.capitals,
                 report.skipped,
+                report.held,
+                report.held_mobs,
+                report.scanned_capitals,
+                report.unread_capitals,
                 report.missing_slices
             );
             vec![FileRef::build(RANDOM_ENCOUNTERS)]

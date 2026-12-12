@@ -758,6 +758,8 @@ pub struct ScriptEntity {
     /// The variation table and selected variant its [`VARIATION_DATA_TYPE`] component names;
     /// `None` without one, or when it names no table or no variant.
     pub variation: Option<(String, String)>,
+    /// Its `IsRuntimeActive` is false: it does not activate as the level loads.
+    pub inactive_at_load: bool,
 }
 
 /// The hit box of a damageable structure, in its entity's frame.
@@ -1014,6 +1016,7 @@ pub struct DifficultyRewards {
 struct Names {
     id: u32,
     name: u32,
+    is_runtime_active: u32,
     components: u32,
     entities: u32,
     local_tm: u32,
@@ -1093,6 +1096,7 @@ impl Names {
         Self {
             id: lowercase_crc32("Id"),
             name: lowercase_crc32("Name"),
+            is_runtime_active: lowercase_crc32("IsRuntimeActive"),
             components: lowercase_crc32("Components"),
             entities: lowercase_crc32("Entities"),
             local_tm: lowercase_crc32("m_localTM"),
@@ -1744,6 +1748,11 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
             .map_or(Ok(""), Element::as_string)?
             .trim()
             .to_owned(),
+        inactive_at_load: element
+            .child(names.is_runtime_active)
+            .map(Element::as_bool)
+            .transpose()?
+            == Some(false),
         ..ScriptEntity::default()
     };
     let mut destroys_spawns_on_deactivate = false;
@@ -1993,6 +2002,30 @@ mod tests {
         ] {
             assert_eq!(crc, lowercase_crc32(name), "{name}");
         }
+    }
+
+    /// An entity whose `IsRuntimeActive` is 0 does not activate as the level loads; one without
+    /// the field, or with 1, does.
+    #[test]
+    fn an_entity_of_is_runtime_active_0_is_inactive_at_load() {
+        let mut off = entity(
+            1,
+            "WorldEvent_RandomEncounter_LuckyRabbit_Spawner",
+            Vec::new(),
+        );
+        off.children.push(value("IsRuntimeActive", &[0]));
+        let mut on = entity(2, "Teleporter", Vec::new());
+        on.children.push(value("IsRuntimeActive", &[1]));
+        let plain = entity(3, "Functionality", Vec::new());
+
+        let script = slice_script(&slice(vec![off, on, plain])).expect("script");
+
+        let inactive: Vec<bool> = script
+            .entities
+            .iter()
+            .map(|entity| entity.inactive_at_load)
+            .collect();
+        assert_eq!(inactive, [true, false, false]);
     }
 
     /// The Starstone `AreaMutatorStart` holds a box of `Dimensions` 3 x 20 x 20 under its

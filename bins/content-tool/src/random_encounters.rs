@@ -5,15 +5,19 @@
 //! slices) at each of its locations, and the world place and vitals row of each mob of the
 //! scene there.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use nw_content::layout::{ContentLayout, OPEN_WORLD_LEVEL, RANDOM_ENCOUNTERS};
-use nw_world::level_script::{SliceScript, Transform};
-use nw_world::random_encounters::{EncounterChoice, RandomEncounter, RandomEncounters, SceneMob};
+use nw_world::level_script::{ScriptEntity, SliceScript, Spawner, Transform, slice_script};
+use nw_world::random_encounters::{
+    EncounterChoice, HeldSpawner, RandomEncounter, RandomEncounters, SceneMob,
+};
 
 use crate::collision::PakIndex;
 use crate::dungeon_scripts::{
-    PakSlices, SliceSource, file_name, position_of, read_alias, read_script, script_placements,
+    DungeonScriptsBuildError, PakSlices, SliceSource, file_name, position_of, read_alias,
+    read_script, script_placements, slice_root,
 };
 use crate::error::ToolError;
 use crate::seasonal_spawns::area_spawner;
@@ -25,6 +29,30 @@ pub const MASTER_PREFIX: &str = "worldevent_randomencounter_spawner_master_";
 /// spawner names a scene (Observed: `randomencounter_category_16bs_sandelemental`), with one
 /// more for a scene nested once more.
 const SCENE_DEPTH: usize = 3;
+
+/// The level of the mob of a creature slice spawned with its own row: the level of its row's
+/// spawns ([`SceneMob::level`]).
+const CREATURE_ROW_LEVEL: u32 = 0;
+
+/// The most slices below a held spawner whose mobs it stands for: a world
+/// boss's master names its encounter slice, whose spawners name the arena's prop slices
+/// (Observed: `worldboss_spawngroup_master` -> `worldevent_enc_worldboss_lotusscarab` ->
+/// `lotusscarab_terrainsnap_palma`, a creature slice of row `WB_TreeSoftwoodMedium`), with one
+/// more for a slice nested once more.
+const REACH_DEPTH: usize = 3;
+
+/// The folders (lower case, with their separators) of the random encounter scenes:
+/// `slices/worldevents/<zone>/randomencounter/scenes/...`. Observed (data, build 25810808): the
+/// lucky rabbit spawner of each fast travel shrine
+/// (`WorldEvent_RandomEncounter_LuckyRabbit_Spawner`: area spawner, live count 1, respawn 3600 s)
+/// spawns a `randomencounter_luckyrabbit_<zone>_generic` scene, of row `Jackrabbit_Named_00`. Observed
+/// (retail captures, 1,221 ledgers): no card of that row at any of the 22 shrines a retail
+/// player stood within 20 m of.
+const RANDOM_ENCOUNTER_DIR: &str = "/randomencounter/scenes/";
+
+/// The capital slices read at once: their scripts stay in memory until the walk below them is
+/// done.
+const CAPITAL_SLICES_PER_READ: usize = 2_000;
 
 /// The weight of a slice a spawner names directly.
 const WHOLE_WEIGHT: u32 = 1;
@@ -44,6 +72,14 @@ pub struct RandomEncountersReport {
     pub mobs: usize,
     /// Masters left out: no area spawner, no alias or no scene with a mob.
     pub skipped: usize,
+    /// The other capitals of a slice entry, read for spawners that hold their spawns back.
+    pub scanned_capitals: usize,
+    /// Those whose slice is no level script this reader reads.
+    pub unread_capitals: usize,
+    /// The spawners written that hold their spawns back as the level loads.
+    pub held: usize,
+    /// Their mobs.
+    pub held_mobs: usize,
     /// Slice or alias paths named but not in the paks.
     pub missing_slices: Vec<String>,
 }
@@ -58,17 +94,40 @@ pub fn scene_mobs(script: &SliceScript, frame: &Transform) -> Vec<SceneMob> {
     script
         .entities
         .iter()
-        .filter(|entity| entity.spawner.is_some())
-        .filter_map(|entity| {
-            let variant = entity.variant.as_ref()?;
-            Some(SceneMob {
-                vitals_id: variant.vitals_id.clone(),
-                category_id: variant.category_id.clone(),
-                level: variant.level,
-                position: position_of(&frame.then(&script.placement_of(entity.id))),
-            })
-        })
+        .filter_map(|entity| scene_mob(script, entity, frame))
         .collect()
+}
+
+/// The mob of `entity` of `script` placed in `frame`: its vitals row at its place, when it is a
+/// spawner with one.
+fn scene_mob(script: &SliceScript, entity: &ScriptEntity, frame: &Transform) -> Option<SceneMob> {
+    entity.spawner.as_ref()?;
+    let variant = entity.variant.as_ref()?;
+    Some(SceneMob {
+        vitals_id: variant.vitals_id.clone(),
+        category_id: variant.category_id.clone(),
+        level: variant.level,
+        position: position_of(&frame.then(&script.placement_of(entity.id))),
+    })
+}
+
+/// The slices `spawner` names, with their weights: its slice (weight [`WHOLE_WEIGHT`]) or each
+/// entry of its alias (its `Percent`).
+fn named_slices(
+    slices: &mut PakSlices,
+    spawner: &Spawner,
+    missing: &mut Vec<String>,
+) -> Result<Vec<(String, u32)>, ToolError> {
+    let mut named = Vec::new();
+    if let Some(slice) = &spawner.slice {
+        named.push((slices.asset_path(slice)?, WHOLE_WEIGHT));
+    } else if let Some(alias) = &spawner.alias {
+        let alias_path = slices.asset_path(alias)?;
+        for entry in read_alias(slices, &alias_path, missing)? {
+            named.push((slices.asset_path(&entry.slice)?, entry.percent));
+        }
+    }
+    Ok(named)
 }
 
 /// A scene found under a master's spawner: its path, weight and mobs.
@@ -101,16 +160,7 @@ fn scenes_of(
             continue;
         };
         let at = frame.then(&script.placement_of(entity.id));
-        let mut named = Vec::new();
-        if let Some(slice) = &spawner.slice {
-            named.push((slices.asset_path(slice)?, WHOLE_WEIGHT));
-        } else if let Some(alias) = &spawner.alias {
-            let alias_path = slices.asset_path(alias)?;
-            for entry in read_alias(slices, &alias_path, missing)? {
-                named.push((slices.asset_path(&entry.slice)?, entry.percent));
-            }
-        }
-        for (slice, weight) in named {
+        for (slice, weight) in named_slices(slices, spawner, missing)? {
             let weight = percent.saturating_mul(weight);
             scenes.extend(scenes_of(slices, &slice, &at, weight, depth - 1, missing)?);
         }
@@ -160,6 +210,163 @@ fn master_of(
     }))
 }
 
+/// Whether `entity` of `script` or an entity above it in the slice holds its spawns back as
+/// the level loads: it does not activate then (`IsRuntimeActive` false), or it spawns only while
+/// a schedule is open (a schedule constraint that is not inverted).
+fn held_by_entity(script: &SliceScript, entity: &ScriptEntity) -> bool {
+    let mut at = Some(entity);
+    let mut steps = 0;
+    while let Some(current) = at {
+        let scheduled = current
+            .schedule
+            .as_ref()
+            .is_some_and(|schedule| !schedule.invert);
+        if current.inactive_at_load || scheduled {
+            return true;
+        }
+        steps += 1;
+        if steps > script.entities.len() {
+            return false;
+        }
+        at = current.parent.and_then(|parent| script.entity(parent));
+    }
+    false
+}
+
+/// Whether the slice at `path` is a random encounter scene ([`RANDOM_ENCOUNTER_DIR`]).
+fn is_random_encounter_scene(path: &str) -> bool {
+    path.to_lowercase().contains(RANDOM_ENCOUNTER_DIR)
+}
+
+/// The slices a walk below a spawner reads.
+trait ScriptSource {
+    /// The script of the slice at `path`; `None` for a path that is no slice.
+    fn script(&mut self, path: &str) -> Result<Option<SliceScript>, ToolError>;
+
+    /// The slices `spawner` names, with their weights ([`named_slices`]).
+    fn named(&mut self, spawner: &Spawner) -> Result<Vec<(String, u32)>, ToolError>;
+}
+
+/// The slices of the paks, with the paths named but not in them.
+struct PakScripts<'s, 'a> {
+    slices: &'s mut PakSlices<'a>,
+    missing: &'s mut Vec<String>,
+}
+
+impl ScriptSource for PakScripts<'_, '_> {
+    fn script(&mut self, path: &str) -> Result<Option<SliceScript>, ToolError> {
+        Ok(read_script(self.slices, path, self.missing)?)
+    }
+
+    fn named(&mut self, spawner: &Spawner) -> Result<Vec<(String, u32)>, ToolError> {
+        named_slices(self.slices, spawner, self.missing)
+    }
+}
+
+/// Adds to `mobs` the mobs `entity` (a spawner of `script`, placed in `frame`) may spawn: its
+/// own vitals row at its place, or else the mobs of each slice it names at its own place and at
+/// each of its locations, down `depth` more slices ([`slice_reach`]).
+///
+/// Observed (data, build 25810808): the level lists the props of a world boss master's
+/// encounter slice around the master's own place (a square of 73 m), not at its locations; it
+/// lists the lucky rabbit at its spawner's place, where its five locations stand too.
+fn spawner_reach(
+    source: &mut impl ScriptSource,
+    script: &SliceScript,
+    (entity, spawner): (&ScriptEntity, &Spawner),
+    frame: &Transform,
+    depth: usize,
+    mobs: &mut Vec<SceneMob>,
+) -> Result<(), ToolError> {
+    if let Some(own) = scene_mob(script, entity, frame) {
+        mobs.push(own);
+        return Ok(());
+    }
+    let frames: Vec<Transform> = std::iter::once(entity.id)
+        .chain(spawner.locations.iter().copied())
+        .map(|at| frame.then(&script.placement_of(at)))
+        .collect();
+    for (slice, _) in source.named(spawner)? {
+        for at in &frames {
+            slice_reach(source, &slice, at, depth, mobs)?;
+        }
+    }
+    Ok(())
+}
+
+/// Adds to `mobs` the mobs of the slice at `path` placed in `frame`: one of its own row when it
+/// is a creature slice, and the mobs of each of its spawners ([`spawner_reach`]) while `depth`
+/// is above 0.
+fn slice_reach(
+    source: &mut impl ScriptSource,
+    path: &str,
+    frame: &Transform,
+    depth: usize,
+    mobs: &mut Vec<SceneMob>,
+) -> Result<(), ToolError> {
+    let Some(script) = source.script(path)? else {
+        return Ok(());
+    };
+    if let Some(row) = script.creature_vitals() {
+        mobs.push(SceneMob {
+            vitals_id: row.to_owned(),
+            level: CREATURE_ROW_LEVEL,
+            position: position_of(frame),
+            ..SceneMob::default()
+        });
+    }
+    let Some(depth) = depth.checked_sub(1) else {
+        return Ok(());
+    };
+    for entity in &script.entities {
+        if let Some(spawner) = &entity.spawner {
+            spawner_reach(source, &script, (entity, spawner), frame, depth, mobs)?;
+        }
+    }
+    Ok(())
+}
+
+/// The spawners of `script` placed at `capital` that hold their spawns back as the level loads
+/// ([`held_by_entity`], or a spawner of a random encounter scene outside a master), each with the
+/// mobs it may spawn ([`spawner_reach`]); a spawner of no mob is left out.
+fn held_of(
+    source: &mut impl ScriptSource,
+    script: &SliceScript,
+    capital: &Transform,
+) -> Result<Vec<HeldSpawner>, ToolError> {
+    let mut held = Vec::new();
+    for entity in &script.entities {
+        let Some(spawner) = &entity.spawner else {
+            continue;
+        };
+        let held_back = held_by_entity(script, entity)
+            || source
+                .named(spawner)?
+                .iter()
+                .any(|(slice, _)| is_random_encounter_scene(slice));
+        if !held_back {
+            continue;
+        }
+        let mut mobs = Vec::new();
+        spawner_reach(
+            source,
+            script,
+            (entity, spawner),
+            capital,
+            REACH_DEPTH,
+            &mut mobs,
+        )?;
+        if !mobs.is_empty() {
+            held.push(HeldSpawner {
+                capital: position_of(capital),
+                name: entity.name.clone(),
+                mobs,
+            });
+        }
+    }
+    Ok(held)
+}
+
 /// Writes the random encounter file of `layout` from the paks of `index`.
 ///
 /// # Errors
@@ -192,9 +399,36 @@ pub fn build_random_encounters(
             _ => report.skipped += 1,
         }
     }
+    let mut placed: BTreeMap<String, Vec<Transform>> = BTreeMap::new();
+    for (path, capital) in script_placements(index, OPEN_WORLD_LEVEL, |path| !is_master(path))? {
+        placed.entry(path).or_default().push(capital);
+    }
+    let paths: Vec<String> = placed.keys().cloned().collect();
+    let mut held = Vec::new();
+    for chunk in paths.chunks(CAPITAL_SLICES_PER_READ) {
+        for (path, read) in index.read_each(chunk, |path, bytes| {
+            slice_root(path, bytes).map(|root| slice_script(&root))
+        }) {
+            let Ok(script) = read.map_err(DungeonScriptsBuildError::from)?? else {
+                report.unread_capitals += 1;
+                continue;
+            };
+            let mut source = PakScripts {
+                slices: &mut slices,
+                missing: &mut report.missing_slices,
+            };
+            for capital in placed.get(&path).into_iter().flatten() {
+                report.scanned_capitals += 1;
+                held.extend(held_of(&mut source, &script, capital)?);
+            }
+        }
+    }
+    report.held = held.len();
+    report.held_mobs = held.iter().map(|spawner| spawner.mobs.len()).sum();
     let table = RandomEncounters {
         level: OPEN_WORLD_LEVEL.to_owned(),
         encounters,
+        held,
     };
     report.encounters = table.encounters.len();
     report.path = layout.file(RANDOM_ENCOUNTERS);
@@ -205,7 +439,9 @@ pub fn build_random_encounters(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nw_world::level_script::{ScriptEntity, Spawner, VitalsVariant};
+    use std::collections::HashMap;
+
+    use nw_world::level_script::{AssetRef, ScheduleConstraint, VitalsVariant};
 
     const SOLDIER: &str = "Sand_Elemental_Soldier";
     const CATEGORY: &str = "Sand_Elemental_Soldier_16BS01";
@@ -266,6 +502,196 @@ mod tests {
                 level: LEVEL,
                 position: [109.25, 200.5, 30.0],
             }]
+        );
+    }
+
+    const RABBIT: &str = "Jackrabbit_Named_00";
+    const TREE: &str = "WB_TreeSoftwoodMedium";
+    const SCENE: &str =
+        "slices/worldevents/zone/randomencounter/scenes/randomencounter_luckyrabbit.dynamicslice";
+    const BOSS_ENCOUNTER: &str = "slices/worldboss/worldevent_enc_worldboss.dynamicslice";
+    const PROP: &str = "slices/worldboss/terrainsnap_palma.dynamicslice";
+    const ROOT_ID: u64 = 1;
+    const LOCATION_ID: u64 = 4;
+    const AMBIENT_ID: u64 = 5;
+    const LOCATION: [f64; 3] = [-2.94, 0.07, -0.29];
+    const PROP_OFFSET: [f64; 3] = [-28.5, -14.25, 4.0];
+
+    /// Slice scripts by path; a spawner names its slice by path.
+    struct Scripts(HashMap<String, SliceScript>);
+
+    impl ScriptSource for Scripts {
+        fn script(&mut self, path: &str) -> Result<Option<SliceScript>, ToolError> {
+            Ok(self.0.get(path).cloned())
+        }
+
+        fn named(&mut self, spawner: &Spawner) -> Result<Vec<(String, u32)>, ToolError> {
+            Ok(spawner
+                .slice
+                .iter()
+                .map(|slice| (slice.path.clone(), WHOLE_WEIGHT))
+                .collect())
+        }
+    }
+
+    fn spawner(id: u64, slice: &str) -> ScriptEntity {
+        ScriptEntity {
+            id,
+            parent: Some(ROOT_ID),
+            spawner: Some(Spawner {
+                slice: Some(AssetRef {
+                    path: slice.to_owned(),
+                    ..AssetRef::default()
+                }),
+                ..Spawner::default()
+            }),
+            ..ScriptEntity::default()
+        }
+    }
+
+    fn root() -> ScriptEntity {
+        ScriptEntity {
+            id: ROOT_ID,
+            ..ScriptEntity::default()
+        }
+    }
+
+    fn rabbit_scene() -> SliceScript {
+        SliceScript {
+            entities: vec![ScriptEntity {
+                id: SPAWNER_ID,
+                spawner: Some(Spawner::default()),
+                variant: Some(VitalsVariant {
+                    vitals_id: RABBIT.to_owned(),
+                    category_id: RABBIT.to_owned(),
+                    level: LEVEL,
+                }),
+                ..ScriptEntity::default()
+            }],
+        }
+    }
+
+    fn scripts() -> Scripts {
+        let prop = SliceScript {
+            entities: vec![ScriptEntity {
+                id: ROOT_ID,
+                creature_vitals: Some(TREE.to_owned()),
+                ..ScriptEntity::default()
+            }],
+        };
+        let boss_encounter = SliceScript {
+            entities: vec![root(), {
+                let mut palm = spawner(SPAWNER_ID, PROP);
+                palm.local = at(PROP_OFFSET);
+                palm
+            }],
+        };
+        Scripts(HashMap::from([
+            (SCENE.to_owned(), rabbit_scene()),
+            (BOSS_ENCOUNTER.to_owned(), boss_encounter),
+            (PROP.to_owned(), prop),
+        ]))
+    }
+
+    #[test]
+    fn a_spawner_is_held_when_it_or_an_entity_above_it_is_inactive_at_load_or_scheduled() {
+        let lone = spawner(SPAWNER_ID, PROP);
+        let mut off = root();
+        off.inactive_at_load = true;
+        let mut own = lone.clone();
+        own.inactive_at_load = true;
+        let schedule = |invert| ScheduleConstraint {
+            schedule: "LotusScarab".to_owned(),
+            invert,
+        };
+        let mut scheduled = root();
+        scheduled.schedule = Some(schedule(false));
+        let mut inverted = root();
+        inverted.schedule = Some(schedule(true));
+        let held = |owner: ScriptEntity, entity: &ScriptEntity| {
+            held_by_entity(
+                &SliceScript {
+                    entities: vec![owner, entity.clone()],
+                },
+                entity,
+            )
+        };
+
+        assert!(!held(root(), &lone));
+        assert!(held(off, &lone));
+        assert!(held(root(), &own));
+        assert!(held(scheduled, &lone));
+        assert!(
+            !held(inverted, &lone),
+            "an inverted schedule spawns while it is closed"
+        );
+    }
+
+    #[test]
+    fn a_random_encounter_scene_is_known_by_its_folder() {
+        assert!(is_random_encounter_scene(
+            "slices/worldevents/zone/randomencounter/scenes/generic/randomencounter_luckyrabbit_generic.dynamicslice"
+        ));
+        assert!(!is_random_encounter_scene(
+            "slices/worldevents/zone/randomencounter/spawngroups/worldevent_spawngroup_scorpion_nest_sm.dynamicslice"
+        ));
+    }
+
+    #[test]
+    fn a_held_spawner_stands_for_the_mobs_of_its_scene_at_its_place_and_locations_and_of_nested_props()
+     {
+        let mut lucky = spawner(SPAWNER_ID, SCENE);
+        lucky.name = "WorldEvent_RandomEncounter_LuckyRabbit_Spawner".to_owned();
+        if let Some(area) = &mut lucky.spawner {
+            area.locations = vec![LOCATION_ID];
+        }
+        let mut boss = spawner(WAYPOINT_ID, BOSS_ENCOUNTER);
+        boss.schedule = Some(ScheduleConstraint {
+            schedule: "LotusScarab".to_owned(),
+            invert: false,
+        });
+        let ambient = spawner(AMBIENT_ID, PROP);
+        let location = ScriptEntity {
+            id: LOCATION_ID,
+            parent: Some(ROOT_ID),
+            local: at(LOCATION),
+            ..ScriptEntity::default()
+        };
+        let capital_script = SliceScript {
+            entities: vec![root(), lucky, boss, ambient, location],
+        };
+
+        let held = held_of(&mut scripts(), &capital_script, &at(CAPITAL)).expect("walk");
+
+        let rows: Vec<(&str, &str, [f32; 3])> = held
+            .iter()
+            .flat_map(|spawner| {
+                spawner
+                    .mobs
+                    .iter()
+                    .map(|mob| (spawner.name.as_str(), mob.vitals_id.as_str(), mob.position))
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "WorldEvent_RandomEncounter_LuckyRabbit_Spawner",
+                    RABBIT,
+                    [100.0, 200.0, 30.0]
+                ),
+                (
+                    "WorldEvent_RandomEncounter_LuckyRabbit_Spawner",
+                    RABBIT,
+                    [97.06, 200.07, 29.71]
+                ),
+                ("", TREE, [71.5, 185.75, 34.0]),
+            ]
+        );
+        assert_eq!(held[1].mobs[0].level, CREATURE_ROW_LEVEL);
+        assert!(
+            held.iter()
+                .all(|spawner| spawner.capital == [100.0, 200.0, 30.0])
         );
     }
 }
