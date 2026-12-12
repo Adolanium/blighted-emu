@@ -30,7 +30,7 @@ use std::time::Duration;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::game_mode::character_text;
 use nw_messages::generic_invite::{
-    GENERIC_INVITE_COMPONENT, INVITE_FAILED_TYPE_INDEX, InviteCall, InviteFailedMsg,
+    INVITE_FAILED_TYPE_INDEX, InviteCall, InviteFailedMsg, invite_header,
 };
 use nw_messages::{DeathRecapForAllMsg, FacetHeader, MessageError};
 
@@ -337,7 +337,7 @@ fn invite_call(
     own: u64,
     make: impl FnOnce(FacetHeader) -> InviteCall,
 ) -> Result<Vec<(u64, Vec<u8>)>, MessageError> {
-    let call = make(FacetHeader::of(GENERIC_INVITE_COMPONENT, own));
+    let call = make(invite_header(own));
     Ok(vec![(call.type_index(), call.encode()?)])
 }
 

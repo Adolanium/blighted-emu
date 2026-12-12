@@ -18,6 +18,7 @@ use crate::combat::{read_string, write_string};
 use crate::facet::FacetHeader;
 use crate::p2p_trade::PLAYER_REF_KIND;
 use crate::slots::{read_children, read_slot_byte, write_children, write_known_children};
+use crate::social::SOCIAL_CHILD;
 use crate::wire::{MessageError, RAW_ID_LEN, Reader, Writer};
 
 /// `PlayerGenericInviteComponentServerFacet_RequestSendNewInvite`.
@@ -38,9 +39,15 @@ pub const MAX_SYNCED_OPTIONS: u64 = 8;
 pub const INVITE_FAILED_TYPE_INDEX: u64 = 2454;
 /// `Javelin::PlayerGenericInviteReplicatedState`.
 pub const GENERIC_INVITE_STATE_TYPE_INDEX: u64 = 3408;
-/// The player's `PlayerGenericInviteComponent` (Observed: header target minus entity of every
-/// retail 3404, 3406 and 2454).
-pub const GENERIC_INVITE_COMPONENT: u64 = 0xe205_60b9_53cf_8a8c;
+/// The target-id constant of the player's `PlayerGenericInviteComponent` on the social child
+/// ([`SOCIAL_CHILD`]): target = (entity ^ child) + constant (Observed: every retail 3404 and 3406
+/// of 4 characters, and the retail 2454).
+pub const GENERIC_INVITE_COMPONENT: u64 = 0xefcb_7cf5_46b2_7eb6;
+
+/// The header of a generic invite call or push of the player of entity number `entity_number`.
+pub fn invite_header(entity_number: u64) -> FacetHeader {
+    FacetHeader::of_child(GENERIC_INVITE_COMPONENT, SOCIAL_CHILD, entity_number)
+}
 /// The own player component of the invite state (Observed: member key 58).
 pub const GENERIC_INVITE_STATE_KEY: u64 = 58;
 /// The platform `u32` of a participant without platform data (as `PlayerDataView`).
@@ -497,8 +504,34 @@ mod tests {
         assert_eq!(failed.reason, end::INSUFFICIENT_PARTICIPANTS);
         assert_eq!(failed.encode(), hex_bytes(FAILED));
         assert_eq!(
-            failed.header.target.wrapping_sub(failed.header.entity),
+            failed
+                .header
+                .target
+                .wrapping_sub(failed.header.entity ^ SOCIAL_CHILD),
             GENERIC_INVITE_COMPONENT
+        );
+    }
+
+    #[test]
+    fn every_retail_invite_target_is_on_the_social_child() {
+        // (entity, target) of the 3404 and 3406 headers of 4 retail characters.
+        const RETAIL: [(u64, u64); 4] = [
+            (0x2896_c8c1_4210_296e, 0x0a9c_297a_95df_b3fa),
+            (0xe34e_14f3_44a9_74cc, 0xc0d3_edac_9046_e79c),
+            (0x5ad5_e1c8_869e_39e2, 0x585f_0281_d255_a47e),
+            (0x219a_51bc_68d6_5b64, 0x03a7_b2ed_ac9d_c604),
+        ];
+        for (entity, target) in RETAIL {
+            assert_eq!(
+                (entity ^ SOCIAL_CHILD).wrapping_add(GENERIC_INVITE_COMPONENT),
+                target,
+                "{entity:#x}"
+            );
+        }
+        let header = invite_header(1);
+        assert_eq!(
+            header.target,
+            (header.entity ^ SOCIAL_CHILD).wrapping_add(GENERIC_INVITE_COMPONENT)
         );
     }
 

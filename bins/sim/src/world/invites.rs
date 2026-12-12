@@ -44,14 +44,14 @@ use std::collections::{HashMap, HashSet};
 use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
 use nw_messages::generic_invite::{
-    GENERIC_INVITE_COMPONENT, GENERIC_INVITE_STATE_KEY, GenericInviteState, InviteCall,
-    InviteDetails, InviteExpiry, InviteFailedMsg, InviteParticipant, NO_PLATFORM, end,
+    GENERIC_INVITE_STATE_KEY, GenericInviteState, InviteCall, InviteDetails, InviteExpiry,
+    InviteFailedMsg, InviteParticipant, NO_PLATFORM, end, invite_header,
 };
 use nw_messages::social::players::{
     STREAMER_MODE_DUEL, STREAMER_MODE_LEN, STREAMER_MODE_TRADE, streamer_mode_blocks,
 };
 use nw_messages::wire::RAW_ID_LEN;
-use nw_messages::{BundleMember, EconomyMessage, FacetHeader, MemberState, ServerMessage};
+use nw_messages::{BundleMember, EconomyMessage, MemberState, ServerMessage};
 use nw_sim_core::WaterDepth;
 use uuid::Uuid;
 
@@ -477,7 +477,7 @@ impl SimWorld {
             return;
         };
         let failed = ServerMessage::Economy(EconomyMessage::InviteFailed(InviteFailedMsg {
-            header: FacetHeader::of(GENERIC_INVITE_COMPONENT, number),
+            header: invite_header(number),
             activity,
             reason,
         }));
@@ -602,7 +602,7 @@ mod tests {
             .to_string()
             .into_bytes();
         let call = InviteCall::Send {
-            header: FacetHeader::of(GENERIC_INVITE_COMPONENT, INVITER),
+            header: invite_header(INVITER),
             activity,
             forward,
             target,
@@ -612,7 +612,7 @@ mod tests {
 
     fn reply(world: &mut SimWorld, from: Entity, accept: bool) {
         let call = InviteCall::Reply {
-            header: FacetHeader::of(GENERIC_INVITE_COMPONENT, INVITEE),
+            header: invite_header(INVITEE),
             accept,
         };
         world.invite_call(from, &call);
@@ -712,7 +712,7 @@ mod tests {
     #[test]
     fn a_player_that_turned_off_an_activity_gets_no_invite_of_it() {
         let (mut world, inviter, invitee) = two_players(NEAR_X);
-        let header = FacetHeader::of(GENERIC_INVITE_COMPONENT, INVITEE);
+        let header = invite_header(INVITEE);
         let sync = InviteCall::SyncDisabledOptions {
             header,
             activities: vec![DUEL, TRADE],
