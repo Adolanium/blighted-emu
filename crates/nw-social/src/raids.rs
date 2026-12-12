@@ -90,7 +90,7 @@
 use nw_bus::{BusId, RaidInviteAnswer, RaidSpec};
 use nw_messages::social::group_data::{GroupDataState, GroupMemberView};
 use nw_messages::social::groups::{
-    INVITE_ENDED_ANSWERED, REMOVED_KICKED, REMOVED_LEFT, REPLY_ACCEPT,
+    INVITE_ENDED_ACCEPTED, REMOVED_KICKED, REMOVED_LEFT, REPLY_ACCEPT,
 };
 use nw_messages::social::raid_data::{RAID_TYPE_GAME_MODE, RAID_TYPE_PLAYER};
 use nw_messages::social::raid_data::{RaidDataState, groups_of};
@@ -500,7 +500,7 @@ impl SocialWorld {
         let push = GroupPush::InviteRemoved {
             invite: id,
             other: CharacterRef(None),
-            kind: INVITE_ENDED_ANSWERED,
+            kind: INVITE_ENDED_ACCEPTED,
             second: CharacterRef(None),
             outbound: false,
             flag: INVITE_REMOVED_FLAG,

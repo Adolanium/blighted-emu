@@ -31,7 +31,8 @@ use nw_bus::GroupAnswer;
 use nw_db::SocialGroup;
 use nw_messages::social::group_data::{CHOOSABLE_ROLES, PingData};
 use nw_messages::social::groups::{
-    ERROR_INVITEE_OFFLINE, INVITE_ENDED_ANSWERED, REMOVED_LEFT, REPLY_ACCEPT,
+    ERROR_INVITEE_OFFLINE, INVITE_ENDED_ACCEPTED, INVITE_ENDED_REJECTED, INVITE_ENDED_WITHDRAWN,
+    REMOVED_LEFT, REPLY_ACCEPT,
 };
 use nw_messages::social::{CharacterRef, GroupCall, GroupPush, SocialPush};
 use uuid::Uuid;
@@ -125,7 +126,9 @@ impl SocialWorld {
             } => self.set_raid_permission(character, &member, permission),
             GroupCall::InitiateConvertToRaid => self.initiate_convert_to_raid(character, now_ms),
             GroupCall::WithdrawInvites => {
-                self.end_group_invites(|invite| invite.inviter == character);
+                self.end_group_invites(INVITE_ENDED_WITHDRAWN, |invite| {
+                    invite.inviter == character
+                });
             }
             GroupCall::ConvertToRaidVote { accept } => {
                 self.vote_convert_to_raid(character, accept, now_ms);
@@ -235,7 +238,12 @@ impl SocialWorld {
             metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
             return;
         };
-        self.end_group_invite(invite, open);
+        let kind = if answer == REPLY_ACCEPT {
+            INVITE_ENDED_ACCEPTED
+        } else {
+            INVITE_ENDED_REJECTED
+        };
+        self.end_group_invite(invite, open, kind);
         if answer == REPLY_ACCEPT {
             match open.raid_group {
                 Some(group) => self.join_player_raid(open.inviter, invitee, group),
@@ -244,8 +252,8 @@ impl SocialWorld {
         }
     }
 
-    /// Ends invite `id`: both sides get the retail 1677.
-    fn end_group_invite(&mut self, id: [u8; 16], invite: GroupInvite) {
+    /// Ends invite `id` for reason `kind`: both sides get the retail 1677.
+    fn end_group_invite(&mut self, id: [u8; 16], invite: GroupInvite, kind: u32) {
         self.group_invites.remove(&id);
         self.touch(invite.inviter);
         self.touch(invite.invitee);
@@ -256,7 +264,7 @@ impl SocialWorld {
             let push = GroupPush::InviteRemoved {
                 invite: id,
                 other: reference(other),
-                kind: INVITE_ENDED_ANSWERED,
+                kind,
                 second: CharacterRef(None),
                 outbound,
                 flag: INVITE_REMOVED_FLAG,
@@ -265,13 +273,15 @@ impl SocialWorld {
         }
     }
 
-    /// Ends the open invites of `character` (it went offline).
-    pub(crate) fn drop_group_invites_of(&mut self, character: Uuid) {
-        self.end_group_invites(|invite| invite.inviter == character || invite.invitee == character);
+    /// Ends the open invites of `character` for reason `kind`.
+    pub(crate) fn drop_group_invites_of(&mut self, character: Uuid, kind: u32) {
+        self.end_group_invites(kind, |invite| {
+            invite.inviter == character || invite.invitee == character
+        });
     }
 
-    /// Ends every open invite that `ends` picks.
-    fn end_group_invites(&mut self, ends: impl Fn(&GroupInvite) -> bool) {
+    /// Ends every open invite that `ends` picks, for reason `kind`.
+    fn end_group_invites(&mut self, kind: u32, ends: impl Fn(&GroupInvite) -> bool) {
         let ended: Vec<([u8; 16], GroupInvite)> = self
             .group_invites
             .iter()
@@ -279,7 +289,7 @@ impl SocialWorld {
             .map(|(id, invite)| (*id, *invite))
             .collect();
         for (id, invite) in ended {
-            self.end_group_invite(id, invite);
+            self.end_group_invite(id, invite, kind);
         }
     }
 
@@ -870,6 +880,7 @@ pub(crate) mod tests {
             [character(1), character(2)],
             "both sides of its invite"
         );
+        assert_eq!(removed_kinds(&effects), [INVITE_ENDED_WITHDRAWN; 2]);
         let left: Vec<(Uuid, Uuid)> = world
             .group_invites
             .values()
@@ -879,6 +890,59 @@ pub(crate) mod tests {
             left,
             [(character(3), character(1))],
             "the invite it got stays"
+        );
+    }
+
+    /// The `kind` of every 1677 in `effects`.
+    fn removed_kinds(effects: &[Effect]) -> Vec<u32> {
+        pushes(effects, INVITE_REMOVED_TYPE_INDEX)
+            .into_iter()
+            .filter_map(|(_, push)| match push {
+                SocialPush::Group(GroupPush::InviteRemoved { kind, .. }) => Some(kind),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_declined_invite_ends_as_rejected_and_an_offline_one_as_disconnected() {
+        use nw_messages::social::groups::{INVITE_ENDED_DISCONNECTED, INVITE_ENDED_REJECTED};
+        /// The retail 3495 answer of a decline (`MSQ22-lv67`).
+        const REPLY_DECLINE: u32 = 1;
+
+        let mut world = world();
+        join(&mut world, 1, "Ann", "sim-a");
+        join(&mut world, 2, "Bob", "sim-a");
+        let invite = |world: &mut SocialWorld| {
+            call(
+                world,
+                1,
+                "sim-a",
+                GROUP_INVITE_TYPE_INDEX,
+                &invite_args(2),
+                NOW_MS,
+            );
+            *world.group_invites.keys().next().expect("an open invite")
+        };
+        let open = invite(&mut world);
+        let mut reply = open.to_vec();
+        reply.extend(REPLY_DECLINE.to_be_bytes());
+        let effects = call(
+            &mut world,
+            2,
+            "sim-a",
+            REPLY_TO_INVITE_TYPE_INDEX,
+            &reply,
+            NOW_MS,
+        );
+        assert_eq!(removed_kinds(&effects), [INVITE_ENDED_REJECTED; 2]);
+        assert!(world.people[&character(1)].group.is_none(), "no group");
+        invite(&mut world);
+        let effects = world.sim_lost(&crate::world::tests::sim("sim-a"), NOW_MS);
+        assert!(
+            removed_kinds(&effects)
+                .iter()
+                .all(|kind| *kind == INVITE_ENDED_DISCONNECTED)
         );
     }
 

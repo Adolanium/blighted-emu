@@ -573,7 +573,10 @@ impl SocialWorld {
         self.sent.remove(&character);
         self.touch(character);
         self.tell_watchers(character, ONLINE_STATE_OFFLINE);
-        self.drop_group_invites_of(character);
+        self.drop_group_invites_of(
+            character,
+            nw_messages::social::groups::INVITE_ENDED_DISCONNECTED,
+        );
         self.drop_raid_invites(character, None);
         self.group_finder_went_offline(character);
         // A players' raid keeps an offline member, as a group does ([`crate::player_raids`]).

@@ -4797,6 +4797,10 @@
             {
               "check": "A player can turn on its PvP flag while it has group invites out (tests only, 2026-12-12): the client's withdraw call ends every group invite the player sent, and the client waits for that before the flag change.",
               "proof": "tests"
+            },
+            {
+              "check": "Group invites end with the client's reason: a decline 1, a withdraw 9, a disconnect 6",
+              "proof": "tests"
             }
           ]
         },
@@ -6312,6 +6316,7 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "done",
     "**PvP flag with open group invites (2026-12-12):** the server now ends a player's sent group invites when the client asks before a PvP flag change, so the flag can change. Tests.",
     "**Friend invite rejection notice (2026-12-12):** the player who sent a friend invite now gets the game's notice when the other player rejects it. Tests.",
     "**Group map pings (2026-12-12):** a ping now shows on the map of the other group and raid group members, in the group state as retail sends it. Tests.",
@@ -6647,5 +6652,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-12",
-  "lastCommit": "4f552e0b"
+  "lastCommit": "b822b0c0"
 }

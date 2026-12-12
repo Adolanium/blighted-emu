@@ -69,8 +69,8 @@ use nw_messages::as_dynamic_raw_id;
 use nw_messages::social::groups::{
     CONVERT_TO_RAID_ALREADY_VOTED, CONVERT_TO_RAID_CONVERTED, CONVERT_TO_RAID_NOT_CONVERTED,
     CONVERT_TO_RAID_TOO_FREQUENT, CONVERT_TO_RAID_VOTE_IN_PROGRESS,
-    CONVERT_TO_RAID_VOTE_NOT_IN_PROGRESS, RAID_PERMISSION_ASSISTANT, RAID_PERMISSION_LEADER,
-    RAID_PERMISSION_NORMAL, REMOVED_KICKED,
+    CONVERT_TO_RAID_VOTE_NOT_IN_PROGRESS, INVITE_ENDED_ACCEPTED, RAID_PERMISSION_ASSISTANT,
+    RAID_PERMISSION_LEADER, RAID_PERMISSION_NORMAL, REMOVED_KICKED,
 };
 use nw_messages::social::raid_data::{PLAYER_RAID_GROUPS, RAID_TYPE_PLAYER};
 use nw_messages::social::{CharacterRef, GroupPush, SocialPush};
@@ -332,7 +332,8 @@ impl SocialWorld {
             known.leader
         };
         for member in &known.members {
-            self.drop_group_invites_of(*member);
+            // The group became a raid; no reason fits, and accepted shows no text.
+            self.drop_group_invites_of(*member, INVITE_ENDED_ACCEPTED);
             if let Some(person) = self.people.get_mut(member) {
                 person.group = None;
             }

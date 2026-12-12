@@ -142,8 +142,26 @@ pub const LEAVE_VALUE: u32 = 0;
 pub const REMOVED_LEFT: u32 = 0;
 /// See [`REMOVED_LEFT`]: the member was removed by the raid's leader or an assistant (3500).
 pub const REMOVED_KICKED: u32 = 1;
-/// The 1677 `kind` of an invite that ended by an answer (46 of 47 retail).
-pub const INVITE_ENDED_ANSWERED: u32 = 0;
+/// The client's `eGroupsInviteRemovedReason` values: the `kind` of 1677. Observed: the client
+/// registers `Accepted`, `Rejected`, `RejectedStreamerModeBlock`, `InvalidFaction`,
+/// `JoinedOtherGroup`, `TimedOut`, `PlayerDisconnected` first, in this order (`FUN_144f418b0`
+/// from 0x144f4c34f), with the value helpers `FUN_14321a200`, `FUN_143219e40` ... `FUN_14321a020`,
+/// whose value functions return 0 to 6; every retail 1677 after an accepting 3495
+/// carries 0, and the one after a 3495 of answer 1 (`MSQ22-lv67` 1789828398.271 s) carries 1.
+/// `socialscreen.luac` shows the inviter `@ui_grouptoplayerisinstreamermodeerrormessage` for
+/// `RejectedStreamerModeBlock` and nothing to the invitee.
+pub const INVITE_ENDED_ACCEPTED: u32 = 0;
+/// See [`INVITE_ENDED_ACCEPTED`]: the invitee declined.
+pub const INVITE_ENDED_REJECTED: u32 = 1;
+/// See [`INVITE_ENDED_ACCEPTED`]: the invitee blocks group invites (streamer mode).
+pub const INVITE_ENDED_STREAMER_BLOCK: u32 = 2;
+/// See [`INVITE_ENDED_ACCEPTED`]: a side went offline (also in a retail 1677 that followed no
+/// call of the player).
+pub const INVITE_ENDED_DISCONNECTED: u32 = 6;
+/// See [`INVITE_ENDED_ACCEPTED`]: the inviter withdrew the invite (3471). Observed: the client
+/// registers `Withdrawn` eighth with the value helper `FUN_14321a140`, whose value function
+/// returns 9.
+pub const INVITE_ENDED_WITHDRAWN: u32 = 9;
 /// The 3453 error of an invite of an offline player (`3v3_arena_group`: the invitee's online
 /// notice came 18 s after the error, and the next invite went through).
 pub const ERROR_INVITEE_OFFLINE: u32 = 6;
@@ -405,7 +423,7 @@ pub enum GroupPush {
         /// The other side: the invitee for the inviter, the inviter for the invitee (none for a
         /// system invite).
         other: CharacterRef,
-        /// How it ended ([`INVITE_ENDED_ANSWERED`]; 16 in the one other retail body).
+        /// How it ended ([`INVITE_ENDED_ACCEPTED`] and the others; also 4 and 16 in retail bodies).
         kind: u32,
         /// A second character (the invitee in the one retail body of kind 16; else none).
         second: CharacterRef,
@@ -879,7 +897,7 @@ mod tests {
                 GroupPush::InviteRemoved {
                     invite: hex(INVITE).try_into().expect("16 bytes"),
                     other: CharacterRef(Some(id)),
-                    kind: INVITE_ENDED_ANSWERED,
+                    kind: INVITE_ENDED_ACCEPTED,
                     second: CharacterRef(None),
                     outbound: true,
                     flag: 0,
@@ -890,7 +908,7 @@ mod tests {
                 GroupPush::InviteRemoved {
                     invite: hex(INVITE).try_into().expect("16 bytes"),
                     other: CharacterRef(None),
-                    kind: INVITE_ENDED_ANSWERED,
+                    kind: INVITE_ENDED_ACCEPTED,
                     second: CharacterRef(None),
                     outbound: false,
                     flag: 0,
