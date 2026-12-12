@@ -1762,16 +1762,32 @@ const FIT_STEP_M: f32 = nw_sim_core::walk_map::RING_STEP_M;
 const FIT_TURNS_DEG: [f64; 8] = [0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0];
 
 /// `at`, or when only the walk map closes it for a mob, the nearest place within
-/// [`GOAL_REACH_M`] where a mob may stand: a spawn or a waypoint beside a wall is a place the
-/// retail mesh did not hold either (3,622 of the 115,965 open world spawns and 1,380 of the
-/// 50,921 patrol points are off the map, findings `2026-11-24-walk-map-phase0.md`, section 8),
-/// and the trees' arrival checks need a place the mob can stand on.
+/// [`GOAL_REACH_M`] where a mob may stand ([`stand_near`]): a spawn or a waypoint beside a wall
+/// is a place the retail mesh did not hold either (3,622 of the 115,965 open world spawns and
+/// 1,380 of the 50,921 patrol points are off the map, findings `2026-11-24-walk-map-phase0.md`,
+/// section 8), and the trees' arrival checks need a place the mob can stand on.
 pub(crate) fn on_map_near(ground: &dyn Ground, at: Position) -> Position {
+    stand_near(ground, at, |place| ground.closed_by_walk_map(place))
+}
+
+/// A level spawn place or route point `at` on the floor under it ([`on_floor`]), or when a mob
+/// may not stand there ([`Ground::no_stand`]: in a rock, on a navigation mark, in deep water, or
+/// off the walk map), the nearest place within [`GOAL_REACH_M`] where it may ([`stand_near`]).
+/// A spawn whose floor is the terrain inside a rock put the mob's body in the rock, where it
+/// stayed until it walked; the walk map's own closed places were the only ones moved.
+pub(crate) fn placed(ground: &dyn Ground, at: Position) -> Position {
+    stand_near(ground, on_floor(ground, at), |place| ground.no_stand(place))
+}
+
+/// `at`, or when `closed` closes it as a body there stands ([`height_after_move`]), the nearest
+/// place within [`GOAL_REACH_M`] where a mob may stand, searched in rings of the walk map's
+/// cell; `at` when none is near.
+fn stand_near(ground: &dyn Ground, at: Position, closed: impl Fn(Position) -> bool) -> Position {
     let stand = |place: Position| Position {
         z: height_after_move(ground, place),
         ..place
     };
-    if !ground.closed_by_walk_map(stand(at)) {
+    if !closed(stand(at)) {
         return at;
     }
     // A handful of search steps.
@@ -1796,7 +1812,7 @@ pub(crate) fn on_map_near(ground: &dyn Ground, at: Position) -> Position {
 
 /// `at` on the floor of `ground` under it, or at its own height where the level has no floor
 /// there. A level spawn and the route points of its spawner keep the spawner's height, and the
-/// mob's body stands on the floor under it ([`crate::mobs`]' `Mob::land`).
+/// mob's body stands on the floor under it ([`placed`]).
 pub(crate) fn on_floor(ground: &dyn Ground, at: Position) -> Position {
     Position {
         z: ground.floor_at(at.x, at.y, at.z).unwrap_or(at.z),
@@ -1805,8 +1821,8 @@ pub(crate) fn on_floor(ground: &dyn Ground, at: Position) -> Position {
 }
 
 impl MindState {
-    /// Puts its home and the points of its route on the floor ([`on_floor`]) and fits them to
-    /// the walk map ([`on_map_near`]), once. The trees' distance checks count the height of a
+    /// Puts its home and the points of its route on the floor where a mob may stand
+    /// ([`placed`]), once. The trees' distance checks count the height of a
     /// point more than their `VerticalThreshold` over the mob: a point at its spawner's height
     /// far over the floor is never reached. Observed (live 2026-12-10, sim-3): a timber wolf of
     /// a three point spawner stood 0.39 m from its route point and 3.55 m under it, and its
@@ -1817,13 +1833,13 @@ impl MindState {
             return;
         }
         self.fitted = true;
-        self.spawn = on_map_near(ground, on_floor(ground, self.spawn));
+        self.spawn = placed(ground, self.spawn);
         if let Some(walk) = &mut self.route {
             let fitted: Vec<Position> = walk
                 .route
                 .points
                 .iter()
-                .map(|point| on_map_near(ground, on_floor(ground, *point)))
+                .map(|point| placed(ground, *point))
                 .collect();
             if fitted != walk.route.points {
                 walk.route = Arc::new(Route {
@@ -6337,6 +6353,37 @@ mod tests {
             mapped.x - START.x <= CLOSED_FROM_M,
             "on the map: {mapped:?}"
         );
+    }
+
+    #[test]
+    fn a_spawn_inside_a_rock_moves_to_the_nearest_place_out_of_it_and_a_free_one_stays() {
+        /// Flat ground with a boulder of [`BOULDER_RADIUS_M`] round [`START`], in which a mob's
+        /// knee is inside a solid; the walk map closes nothing.
+        struct Boulder;
+        const BOULDER_RADIUS_M: f32 = 1.0;
+        impl Ground for Boulder {
+            fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+                Some(GROUND_Z)
+            }
+
+            fn no_stand(&self, feet: Position) -> bool {
+                feet.horizontal_distance(START) < BOULDER_RADIUS_M
+            }
+        }
+        let inside = Position {
+            z: GROUND_Z + 0.5,
+            ..START
+        };
+        let out = placed(&Boulder, inside);
+        assert!(!Boulder.no_stand(out), "out of the rock: {out:?}");
+        assert!(
+            out.horizontal_distance(START) <= BOULDER_RADIUS_M + FIT_STEP_M,
+            "the nearest place: {out:?}"
+        );
+        assert!((out.z - GROUND_Z).abs() < 1e-3, "on the floor: {out:?}");
+        assert_eq!(on_map_near(&Boulder, inside), inside, "the map closes nothing");
+        let free = east(5.0);
+        assert_eq!(placed(&Boulder, free), free, "a free spawn stays");
     }
 
     /// Flat ground with a rock from 2 m to 3 m east of [`START`], [`ROCK_HALF_WIDTH_M`] to each
