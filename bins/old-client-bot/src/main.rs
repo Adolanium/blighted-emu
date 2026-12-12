@@ -51,7 +51,6 @@ use old_client_bot::activity::{
 use old_client_bot::arena::{
     ArenaBoard, ArenaSeat, BotRun, DUELISTS, duel_mode, duel_steps, run_markdown,
 };
-use old_client_bot::bot_error::BotError;
 use old_client_bot::chat::{ChatSettings, run_chat};
 use old_client_bot::config::{
     BotConfig, PASSWORD_ENV, SECOND_PASSWORD_ENV, SWARM_PASSWORD_ENV, load_bot_config,
@@ -749,9 +748,7 @@ fn fleet_parts(
     let mtu = config.mtu;
     let trusted = Arc::new(trusted);
     let new_client: NewClient = Arc::new(move |token| {
-        RepClient::new(&trusted, mtu, token, 0)
-            .map(|client| ledger.give(client))
-            .map_err(BotError::from)
+        RepClient::new(&trusted, mtu, token, 0).map(|client| ledger.give(client))
     });
     Ok((world, (ground, sea_level_m), new_client))
 }

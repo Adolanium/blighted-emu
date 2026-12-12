@@ -1,0 +1,36 @@
+[package]
+name = "client-bot"
+version = "0.1.0"
+description = "The light client bot: many bots in one process, each sends the retail client's message streams (recipes from retail captures) and reads its state from the server's answers. No server code and no game rules of the server."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+nw-capture.workspace = true
+nw-carrier.workspace = true
+nw-common.workspace = true
+nw-dtls.workspace = true
+nw-reflect.workspace = true
+nw-messages.workspace = true
+nw-rep-client.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+toml.workspace = true
+
+[dev-dependencies]
+nw-rep-client = { workspace = true, features = ["test-util"] }
+
+[features]
+# The fleet settings of tests (`fleet::test_support`).
+test-util = []
+# Tests on the retail capture ledgers of local-data/captures (NW_CAPTURES_DIR).
+local-data = ["nw-rep-client/local-data"]
+
+[lints]
+workspace = true

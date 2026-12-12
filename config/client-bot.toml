@@ -1,0 +1,58 @@
+# Settings of client-bot, the light client bot. Each bot logs in like the game client, then
+# plays action recipes: the retail client's own message streams, read from retail captures
+# (bins/client-bot/recipes). The bot uses no server code. It is a test tool: a server for
+# players does not need it.
+#
+# This file holds no secret. The bot password comes from the environment variable
+# NW_SECRET_BOT_SWARM_PASSWORD. config/servers.env.example lists every variable the servers and
+# tools read.
+#
+# Any key here can also be set with an environment variable: NW_BOT_ and the key in capitals.
+# Join the keys of a section with "__", for example NW_BOT_FLEET__BOTS=100.
+
+# The login and game addresses of edge-http: https://login.<domain> and https://game.<domain>.
+login_url = "https://login.example.org"
+game_url = "https://game.example.org"
+# The IP address to send both hosts above to, in place of their DNS address. Left out, the bot
+# uses the DNS address.
+# connect_address = "127.0.0.1"
+# The gateway's certificate, the file that `rep-gateway generate-certificate` wrote. The bot
+# trusts only this certificate.
+certificate_file = "local-data/rep-gateway/cert.pem"
+# The largest encrypted packet, in bytes. Use the mtu of config/rep-gateway.toml.
+mtu = 1200
+# The longest wait, in seconds, for the gateway to answer the login.
+registration_timeout_seconds = 30
+# The action recipes.
+recipes_dir = "bins/client-bot/recipes"
+# The retail captures the recipes' proofs name. The bot sends their messages as recorded, so it
+# reads them here at start. NW_BOT_CAPTURES_DIR overrides it.
+captures_dir = "local-data/captures"
+
+# The bots of one process.
+[fleet]
+# How many bots run, at most 17576.
+bots = 10
+# The bot names: accounts light00000, light00001, ... and characters Lightaaa, Lightaab, ...
+# Character names may hold letters only. The bots make their accounts on the first run, one
+# login each, so raise login_fail_limit of config/edge.toml for that run.
+account_prefix = "light"
+character_prefix = "Light"
+# How many new bots start each second.
+bots_per_second = 10
+# The archetype that each new bot character picks. It gives the starter kit.
+backstory = "Archetype_Soldier"
+# How many seconds each bot stays in the world. 0: until the standard input closes (the admin
+# panel's stop).
+duration_seconds = 120
+# The receive and send buffer of each bot socket, in bytes. Linux caps it at net.core.rmem_max
+# and net.core.wmem_max.
+udp_buffer_bytes = 4194304
+# The metrics page of every sim, read before and after the run.
+metrics_urls = ["http://127.0.0.1:9102/metrics"]
+# The recipes each bot plays in order once in the game (`client-bot recipes check` lists them).
+course = ["stand", "walk_forward", "stand"]
+# Where each bot walks after its course, metres east and north. Left out, the bot stands.
+# walk_to = [east, north]
+# How near the place of walk_to counts as there, in metres.
+arrive_m = 2.0

@@ -874,7 +874,7 @@ mod tests {
     }
 
     fn good_report() -> SwarmReport {
-        SwarmReport {
+        FleetRun(client_bot::fleet::FleetRun {
             bots: vec![good_bot(), good_bot()],
             sims: SimTotals {
                 moved: 8.0,
@@ -888,7 +888,7 @@ mod tests {
                 mob_deaths: 0.0,
             },
             unread_metrics: 0,
-        }
+        })
     }
 
     #[test]

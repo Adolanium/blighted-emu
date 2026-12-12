@@ -1,0 +1,454 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! `client-bot`: the light client bot.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use clap::{Parser, Subcommand};
+use client_bot::bot::{BotReport, Kit};
+use client_bot::brain::{ACTIVITIES, Target};
+use client_bot::config::{BotConfig, DEFAULT_CONFIG, PASSWORD_ENV, load_bot_config};
+use client_bot::fleet::{
+    FleetRun, FleetSettings, MAX_BOTS, NewClient, ProcessUse, error_kinds, run_fleet,
+};
+use client_bot::recipe::{
+    RECIPES_DIR, Recipe, RecipeStatus, check_against_capture, draft, read_recipes, retail_stretch,
+};
+use nw_capture::{ConnectionId, connections, is_retail_capture_path};
+use nw_dtls::DtlsClientConfig;
+use nw_rep_client::creation::bot_creation_params;
+use nw_rep_client::login::host_overrides;
+use nw_rep_client::rep::RepClient;
+
+/// The captures folder when `NW_CAPTURES_DIR` is not set.
+const DEFAULT_CAPTURES_DIR: &str = "local-data/captures";
+/// The environment variable of the captures folder.
+const CAPTURES_DIR_ENV: &str = "NW_CAPTURES_DIR";
+
+#[derive(Parser)]
+#[command(name = "client-bot", about = "The light client bot.")]
+struct Cli {
+    /// Configuration file. The bot password comes from `NW_SECRET_BOT_SWARM_PASSWORD`.
+    #[arg(long, default_value = DEFAULT_CONFIG)]
+    config: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Prints the client frames of a retail connection: the keys of each frame by the client's
+    /// key sets, the inputs those keys do not explain, and the other client messages.
+    Scan {
+        /// The retail ledger.
+        ledger: PathBuf,
+        /// The connection, `context:number`; every connection when not given.
+        connection: Option<ConnectionId>,
+        /// The first Unix ms to print.
+        #[arg(long, default_value_t = 0)]
+        from_ms: u64,
+        /// The last Unix ms to print.
+        #[arg(long, default_value_t = u64::MAX)]
+        to_ms: u64,
+    },
+    /// The action recipes.
+    #[command(subcommand)]
+    Recipes(RecipesCommand),
+    /// Runs `[fleet]`: many bots in this process, each plays the course and then walks to
+    /// `walk_to`. With `duration_seconds = 0` it runs until the standard input closes.
+    Fleet {
+        /// Bots to run in place of `[fleet] bots`.
+        #[arg(long)]
+        bots: Option<usize>,
+    },
+    /// Prints each activity of plan step 5 with what it still lacks.
+    Activities {
+        /// The recipes folder.
+        #[arg(long, default_value = RECIPES_DIR)]
+        dir: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum RecipesCommand {
+    /// Prints the draft recipe of a retail stretch (TOML), to be checked and saved by hand.
+    Draft {
+        /// The recipe's name.
+        name: String,
+        /// The player action.
+        action: String,
+        /// The retail ledger, a path under the captures folder.
+        ledger: String,
+        /// The connection, `context:number`.
+        connection: ConnectionId,
+        /// The first Unix ms of the stretch.
+        from_ms: u64,
+        /// The last Unix ms of the stretch.
+        to_ms: u64,
+        /// The client's input list (`{"inputs": [name, ...]}`, the input names by number), to
+        /// name the recorded inputs in the proof's note.
+        #[arg(long)]
+        inputs: Option<PathBuf>,
+    },
+    /// The gate of every recipe: each built recipe against its retail stretch.
+    Check {
+        /// The recipes folder.
+        #[arg(long, default_value = RECIPES_DIR)]
+        dir: PathBuf,
+    },
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("client-bot: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<(), String> {
+    match cli.command {
+        Command::Scan {
+            ledger,
+            connection,
+            from_ms,
+            to_ms,
+        } => scan(&ledger, connection, from_ms, to_ms),
+        Command::Recipes(RecipesCommand::Draft {
+            name,
+            action,
+            ledger,
+            connection,
+            from_ms,
+            to_ms,
+            inputs,
+        }) => {
+            let bytes = read_retail(&captures_dir().join(&ledger))?;
+            let (reads, sends) = retail_stretch(&bytes, connection, from_ms, to_ms)?;
+            let names = inputs.as_deref().map(read_input_names).transpose()?;
+            let not_given: Vec<String> = reads
+                .iter()
+                .enumerate()
+                .filter(|(_, read)| !read.missing.is_empty())
+                .map(|(index, read)| format!("frame {index} {:?}", read.missing))
+                .collect();
+            let recorded: BTreeSet<u32> = reads
+                .iter()
+                .flat_map(|read| read.extra.iter().copied())
+                .collect();
+            let note = recorded
+                .iter()
+                .map(|&input| {
+                    let name = names
+                        .as_ref()
+                        .and_then(|names| names.get(input as usize))
+                        .map_or("unnamed", String::as_str);
+                    format!("{input} {name}")
+                })
+                .collect::<Vec<_>>();
+            let (status, unknown) = if not_given.is_empty() {
+                (RecipeStatus::Built, None)
+            } else {
+                (
+                    RecipeStatus::Unknown,
+                    Some(format!(
+                        "the key sets give inputs that retail did not write: {}",
+                        not_given.join("; ")
+                    )),
+                )
+            };
+            let recipe = Recipe {
+                name,
+                action,
+                status,
+                unknown,
+                pad: reads
+                    .first()
+                    .is_some_and(|read| read.controls.device == nw_messages::InputDevice::Pad),
+                proof: client_bot::recipe::Proof {
+                    ledger,
+                    connection: format!("{}:{}", connection.context, connection.number),
+                    from_ms,
+                    to_ms,
+                    functions: Vec::new(),
+                    note: if note.is_empty() {
+                        String::new()
+                    } else {
+                        format!("recorded inputs: {}", note.join(", "))
+                    },
+                },
+                steps: draft(&reads, &sends),
+            };
+            print!("{}", recipe.to_toml().map_err(|error| error.to_string())?);
+            Ok(())
+        }
+        Command::Recipes(RecipesCommand::Check { dir }) => check(&dir),
+        Command::Fleet { bots } => fleet(&cli.config, bots),
+        Command::Activities { dir } => {
+            let recipes = read_recipes(&dir).map_err(|error| error.to_string())?;
+            for activity in ACTIVITIES {
+                println!("{}", activity.readiness(&recipes).line());
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Runs the fleet of the configuration `config_path`.
+fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
+    let config = load_bot_config(config_path).map_err(|error| error.to_string())?;
+    let password = std::env::var(PASSWORD_ENV).map_err(|_| format!("{PASSWORD_ENV} is not set"))?;
+    let settings = Arc::new(fleet_settings(&config, bots, password)?);
+    let walk_to = config.fleet.walk_to.map(|place| Target {
+        place,
+        arrive_m: config.fleet.arrive_m,
+    });
+    let kit = Arc::new(Kit::load(
+        &config.recipes_dir,
+        &config.captures_dir,
+        config.fleet.course.clone(),
+        walk_to,
+    )?);
+    nw_common::tls::install_crypto_provider();
+    let http = config
+        .connect_address
+        .map_or_else(
+            || Ok(Vec::new()),
+            |address| host_overrides(&[&config.login_url, &config.game_url], address),
+        )?
+        .into_iter()
+        .fold(reqwest::Client::builder(), |builder, (host, address)| {
+            builder.resolve(&host, address)
+        })
+        .build()
+        .map_err(|error| error.to_string())?;
+    let certificate = std::fs::read(&config.certificate_file)
+        .map_err(|error| format!("{}: {error}", config.certificate_file.display()))?;
+    let trusted = Arc::new(DtlsClientConfig::new(&certificate).map_err(|error| error.to_string())?);
+    let mtu = config.mtu;
+    let new_client: NewClient = Arc::new(move |token| RepClient::new(&trusted, mtu, token, 0));
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    let run = runtime.block_on(async {
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        if settings.duration.is_none() {
+            tokio::spawn(stop_when_stdin_closes(stop));
+        }
+        let before = ProcessUse::now();
+        let started = Instant::now();
+        let run = run_fleet(
+            &http,
+            Arc::clone(&settings),
+            new_client,
+            Arc::new(move |_| kit.bot()),
+            stopped,
+            |line| println!("{line}"),
+        )
+        .await;
+        (run, before, ProcessUse::now(), started.elapsed())
+    });
+    print_run(&run.0, &settings.metrics_urls, run.1, run.2, run.3)
+}
+
+/// The fleet settings of `config`, with `bots` in place of its count when given.
+fn fleet_settings(
+    config: &BotConfig,
+    bots: Option<usize>,
+    password: String,
+) -> Result<FleetSettings, String> {
+    let bots = bots.unwrap_or(config.fleet.bots);
+    if bots > MAX_BOTS {
+        return Err(format!("at most {MAX_BOTS} bots"));
+    }
+    Ok(FleetSettings {
+        bots,
+        account_prefix: config.fleet.account_prefix.clone(),
+        character_prefix: config.fleet.character_prefix.clone(),
+        creation_params: bot_creation_params(&config.fleet.backstory)
+            .ok_or("the creation settings of the backstory do not write")?,
+        password,
+        login_url: config.login_url.clone(),
+        game_url: config.game_url.clone(),
+        bots_per_second: config.fleet.bots_per_second,
+        duration: config.fleet.duration(),
+        registration_timeout: Duration::from_secs(config.registration_timeout_seconds),
+        metrics_urls: config.fleet.metrics_urls.clone(),
+        udp_buffer_bytes: config.fleet.udp_buffer_bytes,
+    })
+}
+
+/// Sets `stop` once the standard input closes (the admin panel's stop).
+async fn stop_when_stdin_closes(stop: tokio::sync::watch::Sender<bool>) {
+    let mut sink = tokio::io::sink();
+    // The copy ends at the end of the input, or at its first error: both mean stop.
+    let _ = tokio::io::copy(&mut tokio::io::stdin(), &mut sink).await;
+    let _ = stop.send(true);
+}
+
+/// Prints each bot's errors, the sim checks and the process use; fails when a bot did not
+/// finish or a check failed.
+fn print_run(
+    run: &FleetRun<BotReport>,
+    metrics_urls: &[String],
+    before: Option<ProcessUse>,
+    after: Option<ProcessUse>,
+    took: Duration,
+) -> Result<(), String> {
+    let errors = error_kinds(run.bots.iter().filter_map(|bot| bot.error.as_deref()));
+    for (error, count) in &errors {
+        println!("{count} bots stopped: {error}");
+    }
+    let count = |test: fn(&BotReport) -> bool| run.bots.iter().filter(|bot| test(bot)).count();
+    println!(
+        "bots {} registered {} in game {} done {} closed by the server {} dead {}",
+        run.bots.len(),
+        count(|bot| bot.registered),
+        count(|bot| bot.in_game),
+        count(|bot| bot.done),
+        count(|bot| bot.closed_by_server),
+        count(|bot| bot.dead),
+    );
+    if let (Some(before), Some(after)) = (before, after) {
+        println!(
+            "process: {:.1} MiB resident, {:.1} s CPU in {:.1} s",
+            after.resident_bytes as f64 / f64::from(1 << 20),
+            after.cpu_seconds - before.cpu_seconds,
+            took.as_secs_f64()
+        );
+    }
+    let mut failed = errors.values().sum::<usize>() + run.bots.len() - count(|bot| bot.done);
+    for check in run.sims.checks(run.unread_metrics, metrics_urls) {
+        println!(
+            "{}: {}",
+            check.name,
+            if check.passed { "passed" } else { "FAILED" }
+        );
+        failed += usize::from(!check.passed);
+    }
+    if failed > 0 {
+        return Err(format!("{failed} bots or checks failed"));
+    }
+    Ok(())
+}
+
+/// The client's input list: `{"inputs": [name, ...]}`.
+#[derive(serde::Deserialize)]
+struct InputList {
+    inputs: Vec<String>,
+}
+
+/// The input names of the client's input list at `path`, by number.
+fn read_input_names(path: &Path) -> Result<Vec<String>, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    serde_json::from_str::<InputList>(&text)
+        .map(|list| list.inputs)
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// The captures folder: `NW_CAPTURES_DIR`, else [`DEFAULT_CAPTURES_DIR`].
+fn captures_dir() -> PathBuf {
+    std::env::var_os(CAPTURES_DIR_ENV)
+        .map_or_else(|| PathBuf::from(DEFAULT_CAPTURES_DIR), PathBuf::from)
+}
+
+fn read_retail(path: &Path) -> Result<Vec<u8>, String> {
+    if !is_retail_capture_path(path) {
+        return Err(format!("{}: not a retail capture", path.display()));
+    }
+    std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+fn check(dir: &Path) -> Result<(), String> {
+    let recipes = read_recipes(dir).map_err(|error| error.to_string())?;
+    let mut failed = 0_usize;
+    for recipe in &recipes {
+        if recipe.status == RecipeStatus::Unknown {
+            println!(
+                "{}\tunknown\t{}",
+                recipe.name,
+                recipe.unknown.as_deref().unwrap_or_default()
+            );
+            continue;
+        }
+        let mismatches = check_against_capture(recipe, &captures_dir())?;
+        if mismatches.is_empty() {
+            println!("{}\tpassed", recipe.name);
+        } else {
+            failed += 1;
+            println!("{}\tFAILED\t{} differences", recipe.name, mismatches.len());
+            for mismatch in &mismatches {
+                println!("\t{:?}\t{}", mismatch.frame, mismatch.what);
+            }
+        }
+    }
+    if failed > 0 {
+        return Err(format!("{failed} recipes failed their gate"));
+    }
+    Ok(())
+}
+
+/// The channel and the reliable flag of the first input of connection `id`.
+fn input_channel(bytes: &[u8], id: ConnectionId) -> Result<Option<(u8, bool)>, String> {
+    let messages = nw_capture::connection_messages(bytes, id).map_err(|error| error.to_string())?;
+    Ok(client_bot::scan::client_sends(&messages.messages)
+        .into_iter()
+        .find(|send| send.type_index == nw_messages::RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX)
+        .map(|send| (send.channel, send.reliable)))
+}
+
+fn scan(
+    ledger: &Path,
+    connection: Option<ConnectionId>,
+    from_ms: u64,
+    to_ms: u64,
+) -> Result<(), String> {
+    let bytes = read_retail(ledger)?;
+    let ids: Vec<ConnectionId> = match connection {
+        Some(id) => vec![id],
+        None => connections(&bytes)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|span| span.id)
+            .collect(),
+    };
+    for id in ids {
+        let (reads, sends) = retail_stretch(&bytes, id, from_ms, to_ms)?;
+        println!(
+            "# connection {}:{} frames {}",
+            id.context,
+            id.number,
+            reads.len()
+        );
+        if let Some(input) = input_channel(&bytes, id)? {
+            println!("# input channel {} reliable {}", input.0, input.1);
+        }
+        for read in &reads {
+            println!(
+                "{}\t{}\t{}\t{:?}\t{:?}\t{:?}\t{}\textra {:?}\tmissing {:?}\tview {:?}",
+                read.frame.time_ms,
+                read.frame.record,
+                read.frame.counter,
+                read.controls.keys,
+                read.controls.activity,
+                read.frame.stick,
+                u8::from(read.frame.interaction),
+                read.extra,
+                read.missing,
+                read.frame.view
+            );
+        }
+        for send in &sends {
+            println!(
+                "{}\t{}\tsend {} channel {} reliable {}",
+                send.time_ms, send.record, send.type_index, send.channel, send.reliable
+            );
+        }
+    }
+    Ok(())
+}

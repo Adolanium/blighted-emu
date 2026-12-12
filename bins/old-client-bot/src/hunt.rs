@@ -1013,7 +1013,7 @@ mod tests {
     }
 
     fn good_report() -> HuntReport {
-        HuntReport {
+        FleetRun(client_bot::fleet::FleetRun {
             bots: vec![good_bot(), good_bot()],
             sims: SimTotals {
                 ticks_within_tick: 999.0,
@@ -1022,7 +1022,7 @@ mod tests {
                 ..SimTotals::default()
             },
             unread_metrics: 0,
-        }
+        })
     }
 
     #[test]

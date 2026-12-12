@@ -127,14 +127,7 @@ pub struct PairReport {
     pub walked: Vec<WorldPosition>,
 }
 
-/// One named check and its result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Check {
-    /// What it checks.
-    pub name: &'static str,
-    /// Whether it passed.
-    pub passed: bool,
-}
+pub use client_bot::fleet::Check;
 
 /// A failed pair run.
 #[derive(Debug, Error)]

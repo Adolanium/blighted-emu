@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 clap.workspace = true
+client-bot.workspace = true
 data-encoding.workspace = true
 mimalloc.workspace = true
 nw-capture.workspace = true
@@ -30,6 +31,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
 [dev-dependencies]
+client-bot = { workspace = true, features = ["test-util"] }
 nw-messages = { workspace = true, features = ["test-util"] }
 nw-sim-core = { workspace = true, features = ["test-util"] }
 nw-content = { workspace = true, features = ["test-util"] }
