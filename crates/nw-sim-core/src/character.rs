@@ -129,33 +129,44 @@ pub const GRAVITY_MPS2: f32 = 15.24;
 /// retail drop into the tutorial sea after the server put the player 7.6 m above it, newchar
 /// records 3073 to 3108, 36 places, root mean square 0.007 m; the jump's pull is stronger).
 pub const FALL_GRAVITY_MPS2: f32 = 9.76;
-/// The jump state's scales of the jump's motion for each `JumpModType`, along the ground plane
-/// and up (Observed: `FUN_1418cb800` builds the client's jump table, keyed by the CRC-32 of the
-/// lowercase type name; its second vector, which the jump state `FUN_1423fa630` reads through
-/// `FUN_1421502f0` each update, is `High` (0.75, 0.75, 9, 0.75) at `0x148081770`, `Long` (2.5,
-/// 2.5, 2, 2.5) at `0x148081b80` and `Super` (4, 4, 5, 4) at `0x148081c30`, x and y along the
-/// ground plane, z up). The jump state multiplies the vector by the effect's `JumpModScalar`
-/// (`FUN_1448a71c0` stores both when the effect is gained) and hands it to the scale of its
-/// animation's root motion (interface slot `0xa20`, `FUN_14488c290`, stores it where
-/// `FUN_14483ed60` multiplies each axis of the sampled root motion).
+/// The scales of a pad jump's motion for each `JumpModType`, along the ground plane and up, in
+/// the jump state and then in the fall state (Observed: `FUN_1418cb800` builds the client's jump
+/// table, keyed by the CRC-32 of the lowercase type name. The jump state `FUN_1423fa630` reads
+/// the second vector through `FUN_1421502f0` each update: `High` (0.75, 0.75, 9, 0.75) at
+/// `0x148081770`, `Long` (2.5, 2.5, 2, 2.5) at `0x148081b80`, `Super` (4, 4, 5, 4) at
+/// `0x148081c30`. The fall state `FUN_1423f5430` reads the first vector through `FUN_142150ae0`:
+/// `High` (2, 2, 15, 2) at `0x148081b00`, `Long` (7.5, 7.5, 3, 7.5) at `0x148081d00`, `Super`
+/// (15, 15, 7.5, 15) at `0x148081d80`. x and y are along the ground plane, z is up). Each state
+/// multiplies its vector by the effect's `JumpModScalar` (`FUN_1448a71c0` stores both when the
+/// effect is gained) and hands it to the scale of its animation's root motion (interface slot
+/// `0xa20`, `FUN_14488c290`, stores it where `FUN_14483ed60` multiplies each axis of the
+/// sampled root motion).
 const HIGH_JUMP_SCALE: JumpScale = JumpScale {
     along: 0.75,
     up: 9.0,
+    fall_along: 2.0,
+    fall_up: 15.0,
 };
 /// See [`HIGH_JUMP_SCALE`].
 const LONG_JUMP_SCALE: JumpScale = JumpScale {
     along: 2.5,
     up: 2.0,
+    fall_along: 7.5,
+    fall_up: 3.0,
 };
 /// See [`HIGH_JUMP_SCALE`].
 const SUPER_JUMP_SCALE: JumpScale = JumpScale {
     along: 4.0,
     up: 5.0,
+    fall_along: 15.0,
+    fall_up: 7.5,
 };
 /// The scale of a jump with no jump pad effect.
 const PLAIN_JUMP: JumpScale = JumpScale {
     along: 1.0,
     up: 1.0,
+    fall_along: 1.0,
+    fall_up: 1.0,
 };
 /// Input records between a standing jump's key and the lift (Observed: 3 in 7 of the newchar
 /// standing jumps).
@@ -1294,15 +1305,23 @@ struct Dodge {
 
 /// How a held jump pad effect scales the body's next jump (its kind's scale, such as
 /// [`HIGH_JUMP_SCALE`], times the effect's `JumpModScalar`): its motion along the ground plane
-/// and its rise. The jump's motion is its animation's root motion, which [`JUMP_SPEED_MPS`] and [`GRAVITY_MPS2`] fit: the rise
-/// scale multiplies both, so the jump's height at each moment is the scale times the plain
-/// jump's (Inferred from the per-axis scale of the root motion, `FUN_14483ed60`).
+/// and its rise, in the jump and in the fall after it. The jump's motion is its animation's root
+/// motion, which [`JUMP_SPEED_MPS`] and [`GRAVITY_MPS2`] fit: the rise scale multiplies both, so
+/// the jump's height at each moment is the scale times the plain jump's, and the jump lasts as
+/// long as a plain one (Inferred from the per-axis scale of the root motion, `FUN_14483ed60`).
+/// A pad jump still in the air when that time is up is in the fall state: its fall goes at the
+/// fall scales of the plain fall ([`FALL_GRAVITY_MPS2`] and the speed along the ground plane).
+/// Inferred: the client's jump state ends with its clip, a plain jump's flight.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct JumpScale {
     /// The share of the jump's speed along the ground plane.
     pub along: f32,
     /// The share of the jump's rise.
     pub up: f32,
+    /// The share of the plain speed along the ground plane in the fall after the jump.
+    pub fall_along: f32,
+    /// The share of the plain fall's motion down in the fall after the jump.
+    pub fall_up: f32,
 }
 
 impl JumpScale {
@@ -1321,6 +1340,8 @@ impl JumpScale {
         Self {
             along: kind.along * scalar,
             up: kind.up * scalar,
+            fall_along: kind.fall_along * scalar,
+            fall_up: kind.fall_up * scalar,
         }
     }
 }
@@ -1399,6 +1420,9 @@ pub struct Character {
     /// the fall state ends, `FUN_1423f5430`).
     #[serde(default)]
     launch: Option<JumpScale>,
+    /// The body is in the fall state of a pad jump: [`Self::launch`]'s fall scales move it.
+    #[serde(default)]
+    pad_fall: bool,
     /// A fragment's `ForceWalk` marker holds the body at `Stand_Walk` / `Crouch_Walk` speed
     /// ([`Character::set_force_walk`]).
     force_walk: bool,
@@ -2343,6 +2367,7 @@ impl Character {
             no_sprint: false,
             jump_pad: None,
             launch: None,
+            pad_fall: false,
             force_walk: false,
             road_haste_s: 0.0,
             road_boost_on: false,
@@ -2994,15 +3019,32 @@ impl Character {
             }
             Vertical::Jumping(rise) => {
                 next = stop_at_side_in_air(ground, start, next, self.capsule_shape());
-                let up = self.launch.unwrap_or(PLAIN_JUMP).up;
-                self.vertical = self
-                    .fly(&mut next, rise, GRAVITY_MPS2 * up, dt_s, ground)
-                    .map_or(Vertical::Grounded, Vertical::Jumping);
+                let scale = self.launch.unwrap_or(PLAIN_JUMP);
+                self.vertical =
+                    match self.fly(&mut next, rise, GRAVITY_MPS2 * scale.up, dt_s, ground) {
+                        None => Vertical::Grounded,
+                        // A pad jump's clip ends where a plain jump would land: the fall state
+                        // takes it on at the fall scales.
+                        Some(rise)
+                            if self.launch.is_some() && rise <= -JUMP_SPEED_MPS * scale.up =>
+                        {
+                            self.pad_fall = true;
+                            self.speed_mps *= scale.fall_along / scale.along;
+                            self.jump_speed_mps = self.speed_mps;
+                            Vertical::Falling(rise / scale.up * scale.fall_up)
+                        }
+                        Some(rise) => Vertical::Jumping(rise),
+                    };
             }
             Vertical::Falling(rise) => {
                 next = stop_at_side_in_air(ground, start, next, self.capsule_shape());
+                let down = if self.pad_fall {
+                    self.launch.unwrap_or(PLAIN_JUMP).fall_up
+                } else {
+                    1.0
+                };
                 self.vertical = self
-                    .fly(&mut next, rise, FALL_GRAVITY_MPS2, dt_s, ground)
+                    .fly(&mut next, rise, FALL_GRAVITY_MPS2 * down, dt_s, ground)
                     .map_or(Vertical::Grounded, Vertical::Falling);
             }
         }
@@ -3014,8 +3056,11 @@ impl Character {
         if !self.swimming {
             self.dash_s = 0.0;
         }
-        if jumping && self.is_grounded() {
+        if self.is_grounded() {
             self.launch = None;
+            self.pad_fall = false;
+        }
+        if jumping && self.is_grounded() {
             self.jump_delay_s = JUMP_DELAY_S;
             if self.lands_into_sprint(intent, yaw) {
                 self.landing = Some(Landing {
@@ -3986,13 +4031,14 @@ impl Character {
     /// to 0.475 (`content-tool` `own_replay`, at most 0.47).
     fn holds_jump_speed(&self) -> bool {
         self.moving_jump
-            && matches!(
-                self.vertical,
-                Vertical::WindUp {
-                    standing: false,
-                    ..
-                } | Vertical::Jumping(_)
-            )
+            && (self.pad_fall
+                || matches!(
+                    self.vertical,
+                    Vertical::WindUp {
+                        standing: false,
+                        ..
+                    } | Vertical::Jumping(_)
+                ))
     }
 
     /// Starts the climb of the traversal action `traversal` its runner started (with the vault
@@ -5766,6 +5812,94 @@ mod tests {
         }
         let long = scale(JumpKind::Long);
         assert!(near(long.along, 2.125) && near(long.up, 1.7), "{long:?}");
+    }
+
+    /// Ground at 0 m up to `edge_m` from the origin, far lower past it.
+    struct Ledge {
+        edge_m: f32,
+    }
+
+    /// The floor past a [`Ledge`]'s edge, m.
+    const LEDGE_FOOT_M: f32 = -50.0;
+
+    impl Ground for Ledge {
+        fn height_at(&self, x: f32, y: f32) -> Option<f32> {
+            Some(if x.hypot(y) < self.edge_m {
+                0.0
+            } else {
+                LEDGE_FOOT_M
+            })
+        }
+    }
+
+    /// A pad jump off a ledge (retail `GM_JumpPad_Long`, `JumpModScalar` 0.85) is in the fall
+    /// state once a plain jump would have landed: from then on the fall scales move it, its
+    /// speed along the ground plane the fall share of the plain one and its fall the fall share
+    /// of the plain fall's pull. A plain jump off the same ledge stays in its jump to the floor.
+    #[test]
+    fn a_pad_jump_off_a_ledge_falls_at_the_fall_scale_with_keyboard_and_controller() {
+        const PAD_SCALAR: f64 = 0.85;
+        const RUN_RECORDS: usize = 30;
+        /// How far past the body's place at the press the ledge ends, m.
+        const EDGE_AHEAD_M: f32 = 2.0;
+        /// The share a speed or a pull may be off its scale.
+        const SCALE_TOLERANCE: f32 = 0.02;
+        let pad = JumpScale::of(JumpModifier {
+            kind: JumpKind::Long,
+            scalar: PAD_SCALAR,
+        });
+        let near = |got: f32, want: f32| (got / want - 1.0).abs() < SCALE_TOLERANCE;
+        for (run, jump) in devices(1, 0, |_| ())
+            .into_iter()
+            .zip(devices(1, 0, |keys| keys.jump = true))
+        {
+            // The heights of the fall records and the speed along the ground plane in the jump
+            // and in the fall.
+            let off_ledge = |launch: Option<JumpScale>| {
+                let mut character = Character::new(origin());
+                for _ in 0..RUN_RECORDS {
+                    character.step(run, &Flat, SEA);
+                }
+                let at = character.position();
+                let ledge = Ledge {
+                    edge_m: at.x.hypot(at.y) + EDGE_AHEAD_M,
+                };
+                character.set_jump_pad(launch);
+                character.step(jump, &ledge, SEA);
+                character.set_jump_pad(None);
+                let (mut jump_mps, mut fall_mps) = (0.0, 0.0);
+                let mut fall = Vec::new();
+                for _ in 0..SETTLE {
+                    character.step(jump, &ledge, SEA);
+                    if character.is_grounded() {
+                        return (fall, jump_mps, fall_mps);
+                    }
+                    if character.is_jumping() {
+                        jump_mps = speed(&character);
+                    } else if character.is_lifted() {
+                        fall_mps = speed(&character);
+                        fall.push(character.position().z);
+                    }
+                }
+                panic!("the fall lands");
+            };
+            let (plain_fall, _, _) = off_ledge(None);
+            assert!(plain_fall.is_empty(), "a plain jump stays in its jump");
+            let (fall, jump_mps, fall_mps) = off_ledge(Some(pad));
+            assert!(
+                near(fall_mps, jump_mps / pad.along * pad.fall_along),
+                "{fall_mps} m/s in the fall against {jump_mps} in the jump"
+            );
+            let [first, second, third, ..] = fall[..] else {
+                panic!("three fall records: {fall:?}");
+            };
+            let pull = -(third - 2.0 * second + first) / (DT * DT);
+            assert!(
+                near(pull, FALL_GRAVITY_MPS2 * pad.fall_up),
+                "pull {pull} against {}",
+                FALL_GRAVITY_MPS2 * pad.fall_up
+            );
+        }
     }
 
     #[test]
