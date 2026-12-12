@@ -13641,6 +13641,42 @@ mod tests {
         );
     }
 
+    /// God mode stops the damage to its player only: the player's key swing still lands on the
+    /// mob, and the mob's hit on the player does nothing (live test, 2026-11-18: with god
+    /// mode on the player could not attack until a relog).
+    #[test]
+    fn a_player_in_god_mode_attacks_and_takes_no_hit() {
+        use crate::world::admin::GodMode;
+        let mut world = close_fight();
+        let entity = world.player_by_number(1).expect("player");
+        world.world.entity_mut(entity).insert(GodMode);
+        let tap = message(1, &[Key::Press, Key::Release]);
+        assert!(key_input(&mut world, &connection(1), &tap, NOW).is_empty());
+        let due = world
+            .player_swings
+            .first()
+            .expect("the light swing")
+            .due_ms();
+        let landed = world.player_swings_due(due);
+        assert!(
+            matches!(landed.as_slice(), [Ok(AttackOutcome::Hit { target, .. })] if *target == mob()),
+            "{landed:?}"
+        );
+        assert_eq!(
+            world.apply_hit(1, mob(), LETHAL, 0, due),
+            None,
+            "no hit on it"
+        );
+        assert!(
+            !world
+                .world
+                .get::<Vitals>(entity)
+                .expect("vitals")
+                .health
+                .is_dead()
+        );
+    }
+
     #[test]
     fn an_unknown_target_is_refused() {
         let mut world = fight();
