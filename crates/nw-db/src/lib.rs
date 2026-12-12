@@ -57,6 +57,7 @@ mod travel;
 mod wars;
 mod world_audit;
 mod world_clock;
+mod world_map;
 
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_db;
@@ -211,6 +212,7 @@ pub use wars::{
 };
 pub use world_audit::{WorldAuditEntry, WorldAuditKind, insert_world_audit};
 pub use world_clock::{set_world_clock, world_clock_start};
+pub use world_map::{WorldMapPoint, store_world_map_points, world_map_points};
 
 /// What Discord says about a user at one login.
 #[derive(Debug, Clone, PartialEq, Eq)]

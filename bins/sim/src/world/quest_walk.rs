@@ -2289,14 +2289,6 @@ impl SimWorld {
         }
     }
 
-    /// The gatherable of the start object of slice `slice` that stands at `place`: the one its
-    /// slice is named after (`io_worldevent_09a_s17_protectranger` is `09A_S17_ProtectRanger`;
-    /// Inferred from the names, as the slice's gatherable controller is not in the content),
-    /// else a quest gatherable whose point is there, not a tradeskill node at the same place
-    /// (`1434_0103`: `Wolf_Elemental_Wood` stands at the pyre and asks a rank). Live 2026-11-22
-    /// 21:31:38: the first quest gatherable at the wagon was `09A_S17_WagonSupplies`, a later
-    /// step's object, and the sim refused that gather (`NotOnQuest`); A's run had named
-    /// `09A_S17_ProtectRanger` (the order of a hash table).
     /// The gatherable of a breach's core or fissure object of slice `slice`: the row its slice
     /// names, as the retail client gathers it (`darkness_core_major_portal_dt1` is
     /// `DarknessMajorPortalDT1`, Observed in `Corrupted-Breaches-Portal-Big-lvl25` 170.1 s;
@@ -2307,18 +2299,36 @@ impl SimWorld {
         self.content.gatherables.get(lowercase_crc32(&id))
     }
 
+    /// The gatherable of the start object of slice `slice` that stands at `place`: the one its
+    /// slice names in the dungeon scripts (`DungeonScripts::slice_gatherable`:
+    /// `io_worldevent_syndicate01_wolflure` is `98_Syndicate_01_WolfLure`, the retail client's
+    /// gather in `factionintro_syndicate_01` at 101.407 s); in a table from
+    /// before that field, the one its slice is named after (`io_worldevent_09a_s17_protectranger`
+    /// is `09A_S17_ProtectRanger`; Inferred from the names); else a quest gatherable whose point
+    /// is there, not a tradeskill node at the same place
+    /// (`1434_0103`: `Wolf_Elemental_Wood` stands at the pyre and asks a rank). Live 2026-11-22
+    /// 21:31:38: the first quest gatherable at the wagon was `09A_S17_WagonSupplies`, a later
+    /// step's object, and the sim refused that gather (`NotOnQuest`); A's run had named
+    /// `09A_S17_ProtectRanger` (the order of a hash table).
     pub(super) fn start_object_gatherable(
         &self,
         slice: &str,
         place: Position,
     ) -> Option<&nw_content::gathering::Gatherable> {
-        let named = slice
-            .rsplit('/')
-            .next()
-            .and_then(|file| file.strip_suffix(SLICE_SUFFIX))
-            .and_then(|stem| stem.strip_prefix(START_OBJECT_PREFIX))
+        let own = self
+            .content
+            .dungeon_scripts
+            .slice_gatherable(slice)
             .and_then(|id| self.content.gatherables.get(lowercase_crc32(id)));
-        named.or_else(|| {
+        let named = || {
+            slice
+                .rsplit('/')
+                .next()
+                .and_then(|file| file.strip_suffix(SLICE_SUFFIX))
+                .and_then(|stem| stem.strip_prefix(START_OBJECT_PREFIX))
+                .and_then(|id| self.content.gatherables.get(lowercase_crc32(id)))
+        };
+        own.or_else(named).or_else(|| {
             self.content
                 .gatherables
                 .iter()
@@ -6671,6 +6681,71 @@ mod tests {
                 .map(|gatherable| gatherable.id.as_str()),
             Some(WAGON),
             "a slice of no gatherable's name: the quest gatherable at its place"
+        );
+    }
+
+    /// The gatherable a start object's slice names in the dungeon scripts comes before the name
+    /// rule and the points: the wolf lure's slice names `98_Syndicate_01_WolfLure`, which no
+    /// name rule finds (the retail client gathered it, `factionintro_syndicate_01` 101.407 s).
+    #[test]
+    fn a_start_object_s_gatherable_is_the_one_its_slice_names() {
+        use nw_world::dungeon_scripts::{
+            DungeonScripts, Encounter, LevelScript, Target, TargetSlice,
+        };
+        const LURE: &str = "98_Syndicate_01_WolfLure";
+        const NEAR: &str = "98_Syndicate_01_Other";
+        const SLICE: &str =
+            "slices/worldevents/everfall/io_worldevent_syndicate01_wolflure.dynamicslice";
+        let place = Position {
+            x: 9291.0,
+            y: 4505.0,
+            z: 141.2,
+        };
+        let (mut world, _) = walk_world();
+        let mut content = (*world.content).clone();
+        let quest_object = |id: &str| nw_content::gathering::Gatherable {
+            id: id.to_owned(),
+            gather_ms: 0,
+            respawn_ms: (0, 0),
+            loot_table: None,
+            loot_container: true,
+            tradeskill: None,
+            tool_required: false,
+            by_hand: true,
+            game_event: Some(format!("{id}_Interact")),
+            action: None,
+            fragment: None,
+        };
+        content.gatherables =
+            nw_content::gathering::Gatherables::build([quest_object(NEAR), quest_object(LURE)]);
+        content.gather_points = PlacedPoints::of([(lowercase_crc32(NEAR), place)]);
+        content.dungeon_scripts = DungeonScripts {
+            game_modes: [(
+                OPEN_WORLD_LEVEL.to_owned(),
+                LevelScript {
+                    encounters: vec![Encounter {
+                        targets: vec![Target {
+                            slices: vec![TargetSlice {
+                                path: SLICE.to_owned(),
+                                gatherable: Some(LURE.to_owned()),
+                                ..TargetSlice::default()
+                            }],
+                            ..Target::default()
+                        }],
+                        ..Encounter::default()
+                    }],
+                    ..LevelScript::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+        };
+        world.content = Arc::new(content);
+        assert_eq!(
+            world
+                .start_object_gatherable(SLICE, place)
+                .map(|gatherable| gatherable.id.as_str()),
+            Some(LURE)
         );
     }
 

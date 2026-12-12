@@ -3683,6 +3683,22 @@
               "proof": "tests"
             },
             {
+              "check": "A deposit into storage fills the stored stack of its item that is not full first, the rest as a new stack (2026-12-12, tests), as retail did; gear never stacks. Before, each deposit opened a new slot.",
+              "proof": "tests"
+            },
+            {
+              "check": "Corrupted breaches show on the world map (2026-12-12, tests): each sim stores the map points of the encounters it runs in the world database (world migration 0055) and reads every sim's every 5 s, so all clients get one list, as retail sends one list for the whole server. A breach shows from its group's pick to its end, flagged while players fight it; the list goes whole again at each change. Needs the dungeon scripts file built again (map types).",
+              "proof": "tests"
+            },
+            {
+              "check": "A quest's start object takes the gatherable its slice names in the dungeon scripts before the slice-name rule and the points near it (2026-12-12, tests): the wolf lure of the Syndicate join quest is 98_Syndicate_01_WolfLure, as the retail client gathered it.",
+              "proof": "tests"
+            },
+            {
+              "check": "The content tool reads each start object's own gatherable (its selected variant's row, else its gatherable controller) and each encounter's world map type into the dungeon scripts (2026-12-12, tests). Before, a start object's gatherable came only from its slice name, so 22 of 34 world event start objects had none. The dungeon scripts file must be built again to carry them.",
+              "proof": "tests"
+            },
+            {
               "check": "Two side quest steps have no source on this server: no object fires the encounter success event of `04A_Side02_02`, and nothing gives `04aSide04_06_Flowers` (`04A_Side04_06`): not done.",
               "proof": "none"
             },
