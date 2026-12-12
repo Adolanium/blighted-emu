@@ -137,6 +137,7 @@ Players use the launcher (see "Login server and launcher" and [docs/launcher.md]
 | `just live <sims>` | Starts a local test world and the live panel (see "Live panel") |
 | `just capture-check` | Decodes every capture ledger under `local-data/captures/` and prints counts |
 | `just map-tiles` | Writes the open world map tiles into `local-data/content/map/` from your install |
+| `just item-icons` | Writes the item icons of the admin gear page into `local-data/content/item-icons/` from your install |
 
 ## Content data
 
@@ -536,6 +537,15 @@ Checks:
 ```bash
 export NW_GAME_DIR="/path/to/steamapps/common/New World"
 just map-tiles
+```
+
+### Item icons
+
+`content-tool item-icons` reads the content bundle and lists every item a game master can give (the items of the sim's item index: the `MasterItemDefinitions` rows that are not housing rows, then the housing items). It finds the icon of each item in your install by the file name of its `IconPath` (`lyshineui/images/icons/**/<icon>.dds`: the folder of the item type first, then the other item folders, then the other icon folders; never `items_hires`). It writes each one as `local-data/content/item-icons/<icon>.png` and prints the icon names it cannot find. The icons are game data. They stay in the git-ignored `local-data/`.
+
+```bash
+export NW_GAME_DIR="/path/to/steamapps/common/New World"
+just item-icons
 ```
 
 ### blighted-admin

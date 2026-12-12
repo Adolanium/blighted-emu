@@ -654,6 +654,10 @@
             {
               "check": "The play log (2026-12-11): each sim also writes what players do (logins and leaves, quest steps, interactions, attacks and abilities, deaths, refused moves and each player's place at every save) to one small file a day, kept 30 days, so that faults of players who sent no report can be found. Tests only until the game VM writes it.",
               "proof": "tests"
+            },
+            {
+              "check": "The admin Gear page (2026-12-11, tests): every item the game servers can give (the sim's item index: weapons, armour, jewellery, tools, potions and food, recipes, resources, ammunition, dyes, quest and event items, housing items) with its English name, trading group, tier, gear score, rarity, stack size and icon; search by name or id, filters by category, family, tier, rarity and gear score, 60 to a page; pick a player in the game, a quantity, and Give through the GM give route (game master rank, audited). `just item-icons` writes the icons from the install. Not yet tried on the PC stack.",
+              "proof": "tests"
             }
           ]
         },
@@ -6903,7 +6907,8 @@
     "Slayer engine gap closure and live-replay metrics (2026-12-06, tests and offline live replay): add body distance and per-weapon REPL take-over rate sections to sim live-replay and log weapon_item, weapon_drawn and tags on runner layers; step cage_runner before TrackedBody to eliminate one-record lag; implement 14 missing EngineTests (ActionConditionEquipLoadCategory, IfCanBreakReaction, CameraCharacterAngle, IfAmmoLoaded, IfManaValue, IfDamaged, IfDamagedByPowerLevel, IfIsLoadoutOpen, IfVelocity, IfOnRoad, IfMusicalPerformanceState, IfFishingIsInState, IfForcingMountWalk, ifInput); wire ability tags and applies_on_enter status effects (Sprint_Delay_Timer, etc.) into the runner; track all three main-hand weapon slots and SetActiveWeapon in CageRunner; enforce cross-scope grid rules and pass>0 activation rechecks in resolve_pass; filter fragmentless upper layers in cage_due (cutting play-20261205g own states from 51,110 to 233); add HipAim priority in PlayerSlayer::rank, CageRunner::start_server_action for server-started reactions, and runner-fed card_movement for remote viewers (play-20261204 runner misses 1,100 to 684; 522 nw-content + 272 nw-sim-core + 2,127 sim tests with runner on + 3 walk_map tests, clippy -D warnings).",
     "Mob recheck (2026-12-11, tests): one hit per swing per DamageKey per target; Flee config pick (MotionKind::Flight) for 58 of 59 fleeing archetypes; mob body from config 0 or own capsule, x CharacterScale, offset by facing (creature table collider_offset_mm); mob stop = radius x scale + player radius from the body middle (2,076 sim tests in both walk map modes, clippy -D warnings).",
     "Mob steps stop at the players' bodies (2026-12-12, tests): MindState::clear_of folds the target's and every near player's body (heights must meet, CharacterBody::spans) over each move, strafe and root motion step (2,084 sim tests in both walk map modes, clippy -D warnings).",
-    "Lying creature bodies (2026-12-12, tests): the creature table gives each lying capsule half its middle line (collider_line_mm); Mobs::capsule turns it by the mob's facing; AmongCharacters, MindState::clear_of and short_of_target, the lunge, homing, swept and wedge hit tests meet the whole line; earth wolf head on 1.97 m, side on its radius, keys and pad, both walk map modes."
+    "Lying creature bodies (2026-12-12, tests): the creature table gives each lying capsule half its middle line (collider_line_mm); Mobs::capsule turns it by the mob's facing; AmongCharacters, MindState::clear_of and short_of_target, the lunge, homing, swept and wedge hit tests meet the whole line; earth wolf head on 1.97 m, side on its radius, keys and pad, both walk map modes.",
+    "Admin Gear page (2026-12-11, tests): every item a game master can give, found by name, id and the game's trading groups, with icons, given to a player in the game through the GM give route."
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-12",

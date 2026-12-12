@@ -139,7 +139,8 @@ pub fn serve(config_path: &Path) -> Result<(), RunError> {
             let live = config.live.as_ref().map(|live| live::start(live, closing));
             let live_state = live.as_ref().map(|live| live.state().clone());
             let state = AppState::new(world, map, origin, captures, live)
-                .with_shapes(LevelShapes::new(layout.clone(), config.level.clone()));
+                .with_shapes(LevelShapes::new(layout.clone(), config.level.clone()))
+                .with_item_icons(layout.item_icons_dir());
             let reload_config = Arc::new(config.clone());
             let load_world: LoadWorld = Arc::new(move || {
                 WorldLayer::load(&reload_config).map_err(|error| error.to_string())

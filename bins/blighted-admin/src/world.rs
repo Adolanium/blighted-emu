@@ -10,6 +10,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use nw_common::config::ConfigError;
 use nw_content::client_build::load_client_build;
 use nw_content::ids::{gatherable_ids, vitals_ids};
+use nw_content::item_catalog::ItemCatalog;
 use nw_content::layout::{ContentLayout, LayoutError, content_dir};
 use nw_content::progression::Progression;
 use nw_content::{ContainerError, ContentBundle, Tables};
@@ -235,6 +236,8 @@ pub struct WorldLayer {
     progression: Progression,
     /// The places a game master sends players to, for the GM page.
     places: Vec<Place>,
+    /// Every item a game master can give, for the gear page.
+    items: ItemCatalog,
 }
 
 impl WorldLayer {
@@ -285,6 +288,7 @@ impl WorldLayer {
             design_data: None,
             progression: Progression::default(),
             places: Vec::new(),
+            items: ItemCatalog::default(),
         }
     }
 
@@ -298,12 +302,13 @@ impl WorldLayer {
             load_client_build(&config.client_build_config).map_err(WorldLayerError::ClientBuild)?;
         let layout = ContentLayout::open(content_dir(), &build)?;
         let world = WorldFile::load(&layout, &config.level)?;
-        let (names, progression, places) = {
+        let (names, progression, places, items) = {
             let bundle = ContentBundle::load(&layout)?;
             (
                 SpawnNames::from_tables(&bundle.tables),
                 Progression::of_tables(&bundle.tables),
                 places_of_bundle(&world, &bundle),
+                ItemCatalog::from_tables(&bundle.tables, &bundle.text),
             )
         };
         let path = map_dir(&layout, &config.level).join(TILES_FILE);
@@ -327,6 +332,7 @@ impl WorldLayer {
             design_data: Some(layout),
             progression,
             places,
+            items,
             ..Self::new(world, names, tiles, config.max_spawns_per_request)
         })
     }
@@ -357,6 +363,16 @@ impl WorldLayer {
         tokio::task::spawn_blocking(move || level_event_ids(&layout, &level))
             .await
             .unwrap_or_default()
+    }
+
+    /// Every item a game master can give.
+    pub fn items(&self) -> &ItemCatalog {
+        &self.items
+    }
+
+    /// The same layer with the items `items`.
+    pub fn with_items(self, items: ItemCatalog) -> Self {
+        Self { items, ..self }
     }
 
     /// The level table and the weapon masteries.

@@ -32,7 +32,7 @@ use nw_capture::CaptureError;
 /// Any error of a `content-tool` command.
 #[derive(Debug, thiserror::Error)]
 pub enum ToolError {
-    /// A map tile cannot be decoded or written.
+    /// A map tile or an item icon cannot be decoded or written.
     #[error(transparent)]
     MapTiles(#[from] MapTilesError),
     /// The catacomb check cannot run.

@@ -117,6 +117,11 @@ check-design:
 map-tiles:
     cargo run --release -p content-tool -- map-tiles
 
+# Write the item icons of the admin gear page into `local-data/content/item-icons/` from your
+# install (NW_GAME_DIR). Run it after `just content`.
+item-icons:
+    cargo run --release -p content-tool -- item-icons
+
 # Install the realm data pack zip (the capture-made tables) into the content folder
 # (NW_CONTENT_DIR) and build the tables made from it: `just realm-data <zip>`. `--rebuild` builds
 # the derived tables again, `--replace` replaces differing tables. Build the install tables first

@@ -3,6 +3,7 @@
 //! whole world (the maintenance) to the director, answered by it, and written to the audit log.
 
 pub mod api;
+pub mod gear;
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -16,10 +16,11 @@ the login (Discord when `[access.discord]` is set), and `[access.relay]` serves 
 relay on another machine.
 
 The pages read the files that `just content` (or `just bundle`, `just world`, `just design` and
-`just collision`) writes into the build folder `<content folder>/<build>/`, and the map tiles
-that `just map-tiles` writes into `<content folder>/map/`. The content folder is
+`just collision`) writes into the build folder `<content folder>/<build>/`, the map tiles
+that `just map-tiles` writes into `<content folder>/map/`, and the item icons that
+`just item-icons` writes into `<content folder>/item-icons/`. The content folder is
 `NW_CONTENT_DIR`, default `local-data/content` (README, "Where the content folder lives"). Live,
-Live 3D and GM need the game servers running (`[live]` in the configuration).
+Live 3D, GM and the gives of Gear need the game servers running (`[live]` in the configuration).
 
 ## The pages
 
@@ -107,6 +108,23 @@ bushes, the sea, and the players and mobs near the camera.
   on the Staff page see the reports, warn and mute. A game master may do every other GM command,
   bans and jails. A head admin (the admin role) may also set ranks and roll back coins and items.
 - Audit log: every GM command, every staff action and every admin login.
+
+### Gear
+
+Every item of the game, given to a player in the game. It needs the game master rank.
+
+- The list holds every item the game servers can give: weapons, armour, jewellery, tools,
+  potions and food, recipes and schematics, resources and ingredients, ammunition, dyes, quest
+  and event items, and the housing items (furniture). Each shows its English name, its id, its
+  group, tier, gear score, rarity and stack size, and its icon when `just item-icons` wrote it.
+- Find items: type a part of a name or an id, or pick a category and a family (the trading
+  groups of the game data; an item with none is in the group of its item type), a tier, a
+  rarity, or a gear score range. 60 items show on a page (Previous and Next).
+- Player: pick a player in the game. Only players in the game can get items (the server puts
+  them in the bag). Show bots adds the bots.
+- Click an item, type the quantity and press Give. The line under the form shows the answer of
+  the server (for example a full bag). The give is a GM command and writes an audit row. The
+  item gets its gear score and perks from the game data.
 
 ### Staff
 
