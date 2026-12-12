@@ -1,4 +1,77 @@
 name = "group_invite_and_accept"
 action = "group_invite_and_accept"
-status = "unknown"
-unknown = "retail holds the invite (3492) with the invitee's character id as UUID text, and the accept (3495) with the invite id from the invitee's own groups state; a recipe sends recorded bodies only, and the light bot reads no groups state (Unknown: the partner id hand-over and a groups state reader in the light bot)"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/3v3_arena_group-a6f9c879dbe91dc8/3v3_arena_group/dtls/ledger.bin"
+connection = "2109200627872:0"
+from_ms = 1781892850797
+to_ms = 1781892851196
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "action slots: the key sets of nw-messages client_keys, each checked frame by frame against this stretch by the recipe gate (Observed)",
+    "messages: nw-messages reads each body and writes the same bytes back, or the rewrite sends the type as recorded (checked by the gate)",
+    "the other player: the bot puts its partner's character id or its own invite in the field that names one (client-bot sends Need)",
+]
+note = "the first bot of a pair: the group invite (3492); the invitee field takes the partner's character id; recorded inputs: 59 ui_click, 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3492
+record = 24775
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [59, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false
