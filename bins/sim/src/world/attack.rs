@@ -1366,7 +1366,7 @@ pub(super) struct MobHitStyle {
     damage_scale: f64,
     /// The stamina a block takes.
     block_stamina: f32,
-    /// Its row, for the status effects it puts on the player ([`SimWorld::mob_hit_effects`]).
+    /// Its row, for the status effects it puts on the player ([`SimWorld::player_hit_effects_taken`]).
     row: Option<RowKey>,
     /// A projectile's hit ([`SimWorld::defend`]).
     ranged: bool,
@@ -2073,6 +2073,7 @@ impl SimWorld {
         let outcome = self
             .apply_hit_with(target, number, hit.amount, 0, now_ms, Some(&style))
             .ok_or(AttackRefusal::TargetDead)?;
+        self.player_hit_effects_taken(target_entity, number, Some(row_key), hit.amount);
         self.shake(
             target_entity,
             number,

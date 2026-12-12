@@ -1410,12 +1410,12 @@ impl SimWorld {
         }
     }
 
-    /// Mob `mob` hit player `entity` for `amount` with the attack row `row`: the player took a
-    /// hit, and holds the effects the row puts on its target.
-    pub(super) fn mob_hit_effects(
+    /// `attacker` (a mob or a PvP foe) hit player `entity` for `amount` with the attack row
+    /// `row`: the player holds the effects and the affliction the row puts on its target.
+    pub(super) fn player_hit_effects_taken(
         &mut self,
         entity: Entity,
-        mob: u64,
+        attacker: u64,
         row: Option<RowKey>,
         amount: u32,
     ) {
@@ -1426,7 +1426,7 @@ impl SimWorld {
         };
         let application = Application {
             hit_amount: f64::from(amount),
-            ..Application::plain(mob)
+            ..Application::plain(attacker)
         };
         for crc in row.map_or(&[][..], |row| rules.on_hit(row)) {
             player.status_effects.add(rules, *crc, application, now_ms);
