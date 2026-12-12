@@ -11,7 +11,7 @@
 
 use nw_content::combat::CombatData;
 use nw_formats::mannequin::{
-    CageWorld, CooldownTest, EngineTest, ManaCompare, StatusTest, ValueCompare,
+    CageWorld, CooldownTest, EmoteRequest, EngineTest, ManaCompare, StatusTest, ValueCompare,
 };
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::client_input::PLAY_INTERACTION_ANIMATION_KIND;
@@ -81,6 +81,8 @@ pub(super) struct CageEngine<'a> {
     /// ([`nw_content::player_cage::GATHERABLE_SOURCE`],
     /// [`nw_content::player_cage::STATION_SOURCE`]).
     interacting: Interacting<'a>,
+    /// The emote the input record asks for ([`emote_request`]).
+    emote: Option<EmoteRequest>,
 }
 
 impl CageWorld for CageEngine<'_> {
@@ -152,6 +154,10 @@ impl CageWorld for CageEngine<'_> {
         self.interacting.fragment_of(source).map(str::to_owned)
     }
 
+    fn emote(&self) -> Option<EmoteRequest> {
+        self.emote.clone()
+    }
+
     fn other(&self, test: &EngineTest) -> bool {
         self.body.answer(test).unwrap_or_default()
     }
@@ -172,6 +178,27 @@ fn animation_fragment<'c>(content: &'c PlayerContent, record: &InputRecord) -> O
                 .fragment_of(request.target_entity)
         })
         .flatten()
+}
+
+/// The emote `record` asks for ([`InputRecord::emote_id`]), with its fragment when the emote is
+/// enabled and is free or the account of `player` holds an entitlement for it
+/// ([`nw_content::emotes::EmoteTable`]); `None` for a record that asks for none.
+fn emote_request(
+    content: &PlayerContent,
+    player: &Player,
+    record: &InputRecord,
+) -> Option<EmoteRequest> {
+    let id = record.emote_id()?;
+    let fragment = content
+        .emotes
+        .fragment_for(id, |needed| {
+            player
+                .entitlements
+                .iter()
+                .any(|held| held.eq_ignore_ascii_case(needed))
+        })
+        .map(str::to_owned);
+    Some(EmoteRequest { id, fragment })
 }
 
 /// How far the feet of `player` are over the floor of `ground` under them while it is off the
@@ -347,6 +374,7 @@ pub(super) fn step(
             body,
             now_ms,
             interacting,
+            emote: emote_request(content, player, record),
         };
         let frame = CageFrame {
             frame_us: frame_us(frame_s),

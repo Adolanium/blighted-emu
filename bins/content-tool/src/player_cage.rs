@@ -17,6 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use nw_content::emotes::EmoteTable;
 use nw_content::generated::Tables;
 use nw_content::player_attacks::stance_tags;
 use nw_content::player_cage::{
@@ -169,6 +170,14 @@ fn has_case(activity: &StateActivity, wanted: impl Fn(&StateCase) -> bool) -> bo
         .any(wanted)
 }
 
+/// Whether an action of the state activities `activities` plays the record's emote
+/// (`PlayerEmoteController`).
+fn plays_emote(activities: &[StateActivity]) -> bool {
+    activities
+        .iter()
+        .any(|activity| has_case(activity, |case| *case == StateCase::EmoteController))
+}
+
 /// The fragments the actions of `list` play in place of their own, with the action (the runner
 /// plays them for the action: `nw_sim_core::cage_runner`):
 /// - as they take the tags of a gatherable (`SetMannequinTagFromSource` [`GATHERABLE_SOURCE`]),
@@ -182,12 +191,17 @@ fn has_case(activity: &StateActivity, wanted: impl Fn(&StateCase) -> bool) -> bo
 /// - as they play a reaction (`SetReactionFragment`), every fragment of the reaction table
 ///   `reactions` (`play_reaction`). Without its row the runner knows no length for the fragment,
 ///   so `IfFragmentDone` never holds and an action that ends only on it never ends (live
-///   2026-12-07: the blocked hit's `r_B0` held the upper-body reaction for 9 minutes).
+///   2026-12-07: the blocked hit's `r_B0` held the upper-body reaction for 9 minutes);
+/// - as they play the record's emote (`PlayerEmoteController`, [`StateCase::EmoteController`]),
+///   the fragment of every enabled emote of `tables` ([`EmoteTable`]; `start_fragment`). Without
+///   its row the runner knows no length, loop or marker of the emote.
 fn in_place_fragments(
     list: &ActionList,
     tables: &Tables,
     reactions: &[ReactionRow],
 ) -> Vec<(String, String)> {
+    let emote_table = EmoteTable::from_tables(tables);
+    let emoted: BTreeSet<&str> = emote_table.fragments().collect();
     let gathered: BTreeSet<&str> = tables
         .gatherable_data
         .iter()
@@ -225,11 +239,13 @@ fn in_place_fragments(
             let interacts = activities
                 .iter()
                 .any(|activity| has_case(activity, takes_interaction));
+            let emotes = plays_emote(activities);
             gathered
                 .iter()
                 .filter(move |_| gathers)
                 .chain(reacted.iter().filter(move |_| reacts))
                 .chain(animated.iter().filter(move |_| interacts))
+                .chain(emoted.iter().filter(move |_| emotes))
                 .map(|fragment| (action.name.clone(), (*fragment).to_owned()))
         })
         .collect()
@@ -351,7 +367,12 @@ pub fn build_cage(
             "no player settings: every IfPlayerSetting is false".to_owned(),
         ));
     }
-    let fragment_roots = driven_roots(sources, &lists, &mut report.skipped);
+    let fragment_roots = driven_roots(
+        sources,
+        &lists,
+        &EmoteTable::from_tables(tables),
+        &mut report.skipped,
+    );
     report.skipped.sort();
     report.skipped.dedup();
     (
@@ -373,12 +394,15 @@ pub fn build_cage(
 }
 
 /// The root motion of each fragment row of `lists` that an action with an
-/// `AnimationDrivenMotion` activity plays (its own fragment or a fragment case's) and that
-/// strikes no hit, once for each fragment name and tags ([`PlayerCage::fragment_roots`]); a root
-/// that cannot be built goes to `skipped`.
+/// `AnimationDrivenMotion` activity plays (its own fragment, a fragment case's, or the fragment
+/// of an emote of `emotes` for an action that plays the record's emote) and that strikes no hit,
+/// once for each fragment name and tags ([`PlayerCage::fragment_roots`]); a root that cannot be
+/// built goes to `skipped`. The emote action's `UseTranslation` motion moves the body along the
+/// emote's root (`playeractions_social.actionlist`, action `Emote`).
 fn driven_roots(
     sources: &AnimationSources,
     lists: &[CageList],
+    emotes: &EmoteTable,
     skipped: &mut Vec<(String, String)>,
 ) -> Vec<FragmentRoot> {
     let mut roots: Vec<FragmentRoot> = Vec::new();
@@ -398,9 +422,18 @@ fn driven_roots(
                 })
             })
             .flat_map(|action| {
-                std::iter::once(&action.fragment)
-                    .chain(action.fragment_cases.iter().map(|case| &case.fragment))
-                    .map(|fragment| fragment.to_ascii_lowercase())
+                let emoted = emotes
+                    .fragments()
+                    .filter(|_| plays_emote(&action.state_activities));
+                std::iter::once(action.fragment.as_str())
+                    .chain(
+                        action
+                            .fragment_cases
+                            .iter()
+                            .map(|case| case.fragment.as_str()),
+                    )
+                    .chain(emoted)
+                    .map(str::to_ascii_lowercase)
             })
             .collect();
         for row in &list.fragments {
@@ -681,6 +714,63 @@ mod tests {
         assert_eq!(
             in_place_fragments(&list, &tables, &[]),
             [played("Interact_Bed_Mirror"), played("Interact_Chair")]
+        );
+        assert!(in_place_fragments(&list, &Tables::default(), &[]).is_empty());
+    }
+
+    /// An action that plays the record's emote (`playeractions_social`: `Emote`, its own
+    /// fragment `Emote_Wave`) takes the fragment of each enabled emote of
+    /// `javelindata_emotedefinitions` once, so the list mines their rows (length, loop, markers):
+    /// `Emote_DanceSwing1` plays `Emote_SwingDance_1`; the disabled `Emote_Flex1` plays nothing.
+    #[test]
+    fn an_action_that_plays_the_emote_takes_every_enabled_emote_fragment() {
+        use nw_content::generated::EmoteData;
+        use nw_content::table::Table;
+        const LIST: &str = r#"<ActionList><Actions>
+            <Action Name="Emote" FragmentName="Emote_Wave"><Activities>
+              <PlayerEmoteController/>
+            </Activities></Action>
+            <Action Name="Idle" FragmentName="Idle"><Activities/></Action>
+        </Actions></ActionList>"#;
+        let list = ActionList::parse(LIST).expect("list");
+        let emote = |unique: &str, fragment: &str, enabled: i64| EmoteData {
+            attribution_id: None,
+            chat_box_text: String::new(),
+            display_description: String::new(),
+            display_group: String::new(),
+            display_name: String::new(),
+            display_priority: 0,
+            emote_duration: None,
+            emote_store_camera_override: None,
+            fragment_name: fragment.to_owned(),
+            gatherable_tags: None,
+            has_cooldown: 0,
+            is_enabled: enabled,
+            is_entitlement: 0,
+            is_premium_emote: 0,
+            secondary_slash_command: None,
+            slash_command: None,
+            status_effect_timer: None,
+            ui_image: None,
+            ui_image_hi_res: None,
+            unique_tag_id: unique.to_owned(),
+        };
+        let tables = Tables {
+            emote_data: vec![Table {
+                source_path: String::new(),
+                unique_id: String::new(),
+                rows: vec![
+                    emote("Emote_DanceSwing1", "Emote_SwingDance_1", 1),
+                    emote("Emote_Wave", "Emote_Wave", 1),
+                    emote("Emote_Flex1", "Emote_Flex1", 0),
+                ],
+            }],
+            ..Tables::default()
+        };
+        let played = |fragment: &str| ("Emote".to_owned(), fragment.to_owned());
+        assert_eq!(
+            in_place_fragments(&list, &tables, &[]),
+            [played("Emote_SwingDance_1"), played("Emote_Wave")]
         );
         assert!(in_place_fragments(&list, &Tables::default(), &[]).is_empty());
     }

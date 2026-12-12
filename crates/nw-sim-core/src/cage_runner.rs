@@ -398,6 +398,18 @@ pub const fn record_target_lock(record_flags: u64) -> bool {
 /// `DisableInteractions` activities call that method ([`StateCase::Interactor`]); the flag is set
 /// until an activity's `Disable`.
 const CAN_INTERACT_TEST: &str = "CanInteract";
+/// `IsEmoteEnabled` (`FUN_142c5c4e0`, Observed): false with no input record; else true when the
+/// character's emote controller answers the record's emote id (`+0x474`) and its block flag
+/// (`+0xde`, set by `BlockEmotes`) is off. The runner answers it from the record's request
+/// ([`CageWorld::emote`]: an emote the player may play), with no `BlockEmotes` on and not for a
+/// request whose emote already ended. Inferred: the client's controller drops its emote as the
+/// emote ends (exit `FUN_142b491c0` calls `FUN_143042040`, which sets the current emote at
+/// `+0xd8` to 0) and the record builder reads the id from it, so the client's next record names
+/// no emote; the client's records reach the server later, so without that guard the runner would
+/// start the ended emote again from the records still in flight. Observed (retail capture
+/// `Emotes`): the first record after a one-shot's end carried no emote id (`Emote_Wings` from
+/// record 42125; the own layer went to `Idle` 16 ms before record 42267, which had none).
+const EMOTE_ENABLED_TEST: &str = "IsEmoteEnabled";
 /// The item tests of a slot, and the attribute that names the slot: `IfHasWeaponPrerequisites
 /// WeaponSlot` (`FUN_142c1e080`: a byte of the item in the slot) and `IfItemInSlotEquippable
 /// SlotToCheckAlias` (`FUN_142c35dd0`: the item in the slot and `FUN_145c68500`); both false
@@ -1041,6 +1053,11 @@ pub struct RunnerState {
     /// An activity's `Disable` cleared the interactor's can-interact flag and no `Enable` set it
     /// again since ([`CAN_INTERACT_TEST`]).
     interactor_disabled: bool,
+    /// A `BlockEmotes` activity is on ([`StateCase::BlockEmotes`], [`EMOTE_ENABLED_TEST`]).
+    emotes_blocked: bool,
+    /// The emote id of the request whose emote ended (its `PlayerEmoteController` went off, or a
+    /// `BlockEmotes` came on) while the records still carry it ([`EMOTE_ENABLED_TEST`]).
+    emote_ended: Option<u32>,
     /// The records read.
     records: u64,
     /// The active ability move.
@@ -2365,6 +2382,14 @@ impl CageRunner {
     /// Observed (`combat/fragment-states.json`, the retail starts of each fragment by state):
     /// `Emote_Pondering` in the gather's state 8 in 31 of 31 starts, `Interact_BlacksmithLoop`
     /// in 32 of 32, `Emote_Wings` in 95 of 103 (the rest in the emote state 28).
+    ///
+    /// An action with a `PlayerEmoteController` plays the fragment of the record's emote
+    /// ([`StateCase::EmoteController`]) when its list has a row of it, as the client's controller
+    /// gives the action the emote's fragment only when the action's fragment table holds it
+    /// (`FUN_142b495f0`). Observed (retail capture `Emotes`): each of 145 emote starts put the
+    /// own layer in the emote state 28 (the state of the action's own `Emote_Wave`) with an
+    /// `Emote_` sequence; in each of the 127 starts with input records it was the sequence of the
+    /// fragment of the record's emote (`Emote_SwingDance_1` for `Emote_DanceSwing1`).
     fn start_fragment(&self, entry: usize, world: &RunnerWorld<'_>) -> StartFragment {
         let action = self.action(entry);
         let own = action.fragment.clone();
@@ -2379,6 +2404,12 @@ impl CageRunner {
                     on_enter: TagChange::Set,
                     ..
                 } => world.frame.engine.source_fragment(source),
+                StateCase::EmoteController => world
+                    .frame
+                    .engine
+                    .emote()
+                    .and_then(|emote| emote.fragment)
+                    .filter(|fragment| self.row(entry, fragment, &[], None).is_some()),
                 _ => None,
             });
         StartFragment {
@@ -2717,6 +2748,10 @@ impl CageRunner {
     pub fn step(&self, state: &mut RunnerState, frame: &CageFrame<'_>) -> Vec<LayerPlay> {
         state.record_start_us = state.clock_us;
         state.clock_us = state.clock_us.saturating_add(frame.frame_us);
+        // An ended request holds only while the records name it ([`EMOTE_ENABLED_TEST`]).
+        if state.emote_ended != frame.engine.emote().map(|emote| emote.id) {
+            state.emote_ended = None;
+        }
         let (inputs, held_virtual) = list_inputs(&frame.inputs);
         let pressed = !held_virtual
             && inputs
@@ -4169,6 +4204,20 @@ impl CageRunner {
                     state.interactor_disabled = !can_interact;
                 }
             }
+            // The fragment is the action's from its start ([`CageRunner::start_fragment`]); its
+            // end ends the record's request.
+            StateCase::EmoteController => {
+                if !enter {
+                    state.emote_ended = frame.engine.emote().map(|emote| emote.id);
+                }
+            }
+            // Its enter ends the playing emote too (`FUN_14304e590` with 1).
+            StateCase::BlockEmotes => {
+                state.emotes_blocked = enter;
+                if enter {
+                    state.emote_ended = frame.engine.emote().map(|emote| emote.id);
+                }
+            }
         }
     }
 
@@ -4912,6 +4961,12 @@ impl CageWorld for RunnerWorld<'_> {
         }
         if test.name == CAN_INTERACT_TEST {
             return !self.state.interactor_disabled;
+        }
+        if test.name == EMOTE_ENABLED_TEST {
+            return !self.state.emotes_blocked
+                && self.frame.engine.emote().is_some_and(|emote| {
+                    emote.fragment.is_some() && self.state.emote_ended != Some(emote.id)
+                });
         }
         if let Some((_, key)) = SLOT_ITEM_TESTS.iter().find(|(name, _)| test.name == *name) {
             return test
@@ -10019,5 +10074,516 @@ mod tests {
             all(side_way(true, TURNED_CLOCKWISE_DEG), PLAIN_WAY),
             "pad, body turned 1 degree clockwise: the plain case"
         );
+    }
+
+    /// The emote tests: the `Emote` action of `playeractions_social.actionlist` (build
+    /// 25810808, its own fragment `Emote_Wave`), cut to the parts these tests read, with a stand,
+    /// a move, a fall and a barrier, and the grid rules of the emote (`player.grid`: `Emote` to
+    /// anything `Always`, `Emote` to `Emote` and `Idle` `Never`, `Fall` to `Emote` `Never`). No
+    /// action starts itself again, and the stand starts only from no action or another stand.
+    mod emotes {
+        use nw_content::player_abilities::FragmentMarker;
+        use nw_content::player_attacks::AttackMotion;
+        use nw_content::player_cage::FragmentRoot;
+        use nw_formats::mannequin::{AnalogSource, EmoteRequest, MotionActivity, StateActivity};
+
+        use super::*;
+
+        const EMOTE: &str = "Emote";
+        const OWN_FRAGMENT: &str = "Emote_Wave";
+        const ONE_SHOT: &str = "Emote_Sit";
+        const LOOPING: &str = "Emote_Disco";
+        const MOVING: &str = "Emote_Walk_Crab";
+        const NAV: &str = "Nav";
+        const FALL: &str = "Fall";
+        const BARRIER: &str = "AzothStaff_Barrier";
+        const BARRIER_KEY: &str = "barrier";
+        const MOVE_KEY: &str = "moveforward";
+        /// Retail states of the body layer (`combat/fragment-states.json`): the emote fragments
+        /// play in 28, `Fall` in 11.
+        const EMOTE_STATE: u8 = 28;
+        const FALL_STATE: u8 = 11;
+        /// Made-up lengths.
+        const OWN_MS: u64 = 3967;
+        const ONE_SHOT_MS: u64 = 1000;
+        const LOOP_MS: u64 = 500;
+        const MOVING_MS: u64 = 2000;
+        /// The emote's `IfFragmentDone` (no `ExitOffsetSeconds`).
+        const EXIT_OFFSET_MS: u32 = 200;
+        /// The marker of the emote clips that move the body by their root.
+        const USE_TRANSLATION: &str = "UseTranslation";
+        /// The moving emote's root speed, m/s (made up).
+        const ROOT_MPS: f32 = 1.5;
+        /// The emote's `AnimationDrivenMotion` multipliers: `EmoteForceWalkSpeed` (encumbered or
+        /// cannot run) and `EmoteForceRunSpeed` (cannot sprint).
+        const WALK_SPEED_MULTIPLIER: f32 = 0.3;
+        const RUN_SPEED_MULTIPLIER: f32 = 0.72;
+        const ENCUMBERED_TEST: &str = "IfEncumbered";
+        const CAN_RUN_TEST: &str = "IfCanRun";
+        const RESIZE_TEST: &str = "IfCanResizeCharacterController";
+        const HEIGHT_TEST: &str = "HeightToGround";
+        const HEIGHT_ATTRIBUTE: &str = "ActivationHeight";
+        /// `Fall` starts 0.6 m over the floor and ends 0.01 m over it
+        /// (`playeractions_fall.actionlist`).
+        const FALL_START: &str = "0.60";
+        const FALL_END: &str = "0.01";
+        /// A ledge's drop under the body, m (made up).
+        const LEDGE_DROP_M: f32 = 2.0;
+        const STICK_MIN_HUNDREDTHS: u32 = 20;
+        const FULL_STICK_HUNDREDTHS: u32 = 100;
+        const FULL_STICK_FORWARD: [f32; 2] = [0.0, 1.0];
+        const FLOAT_TOLERANCE: f32 = 1e-4;
+        const MS_PER_SECOND: f32 = 1000.0;
+
+        /// The character's facts these tests read.
+        #[derive(Default)]
+        struct EmoteEngine {
+            emote: Option<EmoteRequest>,
+            encumbered: bool,
+            cannot_sprint: bool,
+            height_m: f32,
+        }
+
+        impl CageWorld for EmoteEngine {
+            fn tag(&self, _tag: &str) -> bool {
+                false
+            }
+            fn marker(&self, _marker: &str) -> bool {
+                false
+            }
+            fn input(&self, _input: &str) -> bool {
+                false
+            }
+            fn emote(&self) -> Option<EmoteRequest> {
+                self.emote.clone()
+            }
+            fn other(&self, test: &EngineTest) -> bool {
+                match test.name.as_str() {
+                    ENCUMBERED_TEST => self.encumbered,
+                    CAN_RUN_TEST => !self.encumbered,
+                    CAN_SPRINT_TEST => !self.cannot_sprint,
+                    RESIZE_TEST => true,
+                    HEIGHT_TEST => test
+                        .attribute(HEIGHT_ATTRIBUTE)
+                        .and_then(|height| height.parse::<f32>().ok())
+                        .is_some_and(|height| self.height_m >= height),
+                    _ => false,
+                }
+            }
+        }
+
+        /// A record's request for the emote whose fragment is `fragment`, which the player may
+        /// play.
+        fn asks(fragment: &str) -> EmoteEngine {
+            EmoteEngine {
+                emote: Some(EmoteRequest {
+                    id: lowercase_crc32(fragment),
+                    fragment: Some(fragment.to_owned()),
+                }),
+                ..EmoteEngine::default()
+            }
+        }
+
+        fn driven(multiplier: f32) -> BodyMotion {
+            BodyMotion::Driven(AnimationMotion {
+                motion_multiplier: multiplier,
+                rotation_multiplier: 0.0,
+                disable_gravity: false,
+                clear_motion_on_exit: false,
+                inherit_velocity: false,
+                inherit_xy_only: false,
+                inherit_output_velocity: false,
+                inherit_max_mps: -1.0,
+                reduce_initial_inherited_xy_mps: 0.0,
+                layer: 0,
+                decel_mps2: [0.0; 3],
+            })
+        }
+
+        fn state_activity(case: StateCase) -> StateActivity {
+            StateActivity {
+                condition: Condition::True,
+                resets: false,
+                cases: Vec::new(),
+                default: Some(case),
+            }
+        }
+
+        fn not(condition: Condition) -> Condition {
+            Condition::Not(Box::new(condition))
+        }
+
+        fn emote_action() -> ListAction {
+            let enabled = || engine_test(EMOTE_ENABLED_TEST, &[]);
+            ListAction {
+                deactivation: Some(Condition::Any(vec![
+                    Condition::FragmentDone {
+                        fragment: None,
+                        exit_offset_ms: EXIT_OFFSET_MS,
+                    },
+                    not(enabled()),
+                ])),
+                state_activities: vec![state_activity(StateCase::EmoteController)],
+                motion_activities: vec![MotionActivity {
+                    condition: Condition::Marker(USE_TRANSLATION.to_owned()),
+                    resets: false,
+                    cases: vec![
+                        (
+                            Condition::Any(vec![
+                                engine_test(ENCUMBERED_TEST, &[]),
+                                not(engine_test(CAN_RUN_TEST, &[])),
+                            ]),
+                            driven(WALK_SPEED_MULTIPLIER),
+                        ),
+                        (
+                            not(engine_test(CAN_SPRINT_TEST, &[])),
+                            driven(RUN_SPEED_MULTIPLIER),
+                        ),
+                    ],
+                    default: Some(driven(1.0)),
+                }],
+                ..action(
+                    EMOTE,
+                    OWN_FRAGMENT,
+                    Condition::All(vec![enabled(), engine_test(RESIZE_TEST, &[])]),
+                )
+            }
+        }
+
+        fn height(value: &str) -> Condition {
+            engine_test(HEIGHT_TEST, &[(HEIGHT_ATTRIBUTE, value)])
+        }
+
+        fn emote_runner() -> CageRunner {
+            let moving = || {
+                Condition::Any(vec![
+                    Condition::Input(InputTest::named(MOVE_KEY)),
+                    Condition::AnalogInput(AnalogTest {
+                        source: AnalogSource::LeftStick,
+                        min_hundredths: STICK_MIN_HUNDREDTHS,
+                        max_hundredths: FULL_STICK_HUNDREDTHS,
+                        angle: None,
+                        character_relative: false,
+                    }),
+                ])
+            };
+            let nav = ListAction {
+                deactivation: Some(not(moving())),
+                ..action(NAV, STRAFE, moving())
+            };
+            let fall = ListAction {
+                deactivation: Some(not(height(FALL_END))),
+                ..action(FALL, FALL, height(FALL_START))
+            };
+            let barrier = ListAction {
+                deactivation: Some(not(Condition::Input(InputTest::named(BARRIER_KEY)))),
+                state_activities: vec![state_activity(StateCase::BlockEmotes)],
+                ..action(
+                    BARRIER,
+                    BARRIER,
+                    Condition::Input(InputTest::named(BARRIER_KEY)),
+                )
+            };
+            let rows = vec![
+                row(IDLE, 0, true),
+                row(STRAFE, 0, true),
+                row(FALL, 0, true),
+                row(BARRIER, 0, true),
+                row(OWN_FRAGMENT, OWN_MS, false),
+                row(ONE_SHOT, ONE_SHOT_MS, false),
+                row(LOOPING, LOOP_MS, true),
+                FragmentRow {
+                    markers: vec![FragmentMarker {
+                        name: USE_TRANSLATION.to_owned(),
+                        start_ms: 0,
+                        end_ms: None,
+                    }],
+                    ..row(MOVING, MOVING_MS, true)
+                },
+            ];
+            let names = |list: &[&str]| list.iter().map(|name| (*name).to_owned()).collect();
+            let rules = vec![
+                rule(ANY_ALIAS, ANY_ALIAS, RuleTransition::Never),
+                rule(IDLE, ANY_ALIAS, RuleTransition::Always),
+                rule(IDLE, IDLE, RuleTransition::Never),
+                GridRule {
+                    from: names(&[NAV]),
+                    to: names(&[FALL, BARRIER, EMOTE]),
+                    transition: RuleTransition::Always,
+                    ..GridRule::default()
+                },
+                rule(BARRIER, EMOTE, RuleTransition::Always),
+                rule(EMOTE, ANY_ALIAS, RuleTransition::Always),
+                GridRule {
+                    from: names(&[EMOTE]),
+                    to: names(&[EMOTE, IDLE]),
+                    transition: RuleTransition::Never,
+                    ..GridRule::default()
+                },
+                GridRule {
+                    from: names(&[FALL]),
+                    to: names(&[IDLE, NAV, FALL, EMOTE]),
+                    transition: RuleTransition::Never,
+                    ..GridRule::default()
+                },
+            ];
+            let step_ms = u16::try_from(FRAME_MS).expect("a frame");
+            let root = AttackMotion {
+                step_ms: f32::from(step_ms),
+                offsets: (0..=MOVING_MS / FRAME_MS)
+                    .map(|step| {
+                        let step = u16::try_from(step).expect("a step");
+                        [
+                            0.0,
+                            ROOT_MPS * f32::from(step) * f32::from(step_ms) / MS_PER_SECOND,
+                        ]
+                    })
+                    .collect(),
+                inherit_velocity: false,
+                inherit_max_mps: None,
+                decel_mps2: [0.0; 2],
+            };
+            let cage = PlayerCage {
+                fragment_roots: vec![FragmentRoot {
+                    fragment: MOVING.to_owned(),
+                    tags: Vec::new(),
+                    motion: root,
+                }],
+                ..one_list(
+                    vec![
+                        action(IDLE, IDLE, Condition::True),
+                        nav,
+                        fall,
+                        barrier,
+                        emote_action(),
+                    ],
+                    &[IDLE, NAV, FALL, BARRIER, EMOTE],
+                    rows,
+                    rules,
+                )
+            };
+            let sequences = [
+                IDLE,
+                STRAFE,
+                FALL,
+                BARRIER,
+                OWN_FRAGMENT,
+                ONE_SHOT,
+                LOOPING,
+                MOVING,
+            ];
+            let states = FragmentStates {
+                fragments: vec![
+                    body_state(IDLE, IDLE_STATE),
+                    body_state(STRAFE, MOVE_STATE),
+                    body_state(FALL, FALL_STATE),
+                    body_state(BARRIER, ATTACK_STATE),
+                    body_state(OWN_FRAGMENT, EMOTE_STATE),
+                ],
+            };
+            CageRunner::new(
+                Arc::new(cage),
+                Arc::new(slayer_of(&sequences)),
+                Arc::new(states),
+            )
+        }
+
+        /// Reads one record of `engine` with the inputs `inputs` and the left stick `stick`; the
+        /// body layer after it.
+        fn step(
+            runner: &CageRunner,
+            state: &mut RunnerState,
+            engine: &EmoteEngine,
+            (inputs, stick): (&[&str], Option<[f32; 2]>),
+        ) -> LayerPlay {
+            let record = CageFrame {
+                stick,
+                engine,
+                ..frame(inputs, &[], &NoEngine)
+            };
+            runner
+                .step(state, &record)
+                .into_iter()
+                .find(|play| play.layer == 0)
+                .expect("a body layer")
+        }
+
+        const NO_INPUT: (&[&str], Option<[f32; 2]>) = (&[], None);
+
+        /// The record's emote plays its own fragment in the state of the action's own fragment
+        /// (retail capture `Emotes`: 127 of 127 starts with records); an emote the player may not
+        /// play and a record with no emote play none.
+        #[test]
+        fn the_record_emote_plays_its_fragment_in_the_emote_state() {
+            let runner = emote_runner();
+            let mut state = RunnerState::default();
+            let idle = step(&runner, &mut state, &EmoteEngine::default(), NO_INPUT);
+            assert_eq!(idle.fragment, IDLE);
+            let not_held = EmoteEngine {
+                emote: Some(EmoteRequest {
+                    id: lowercase_crc32(LOOPING),
+                    fragment: None,
+                }),
+                ..EmoteEngine::default()
+            };
+            assert_eq!(
+                step(&runner, &mut state, &not_held, NO_INPUT).fragment,
+                IDLE
+            );
+            let play = step(&runner, &mut state, &asks(LOOPING), NO_INPUT);
+            assert_eq!(play.fragment, LOOPING);
+            assert_eq!(play.state, EMOTE_STATE);
+            let looping_sequence = 6;
+            assert_eq!(play.sequence, Some(looping_sequence));
+        }
+
+        /// A one-shot emote ends at its fragment's end (less the exit offset) and does not start
+        /// again from the records that still name it; a new request plays it again.
+        #[test]
+        fn a_one_shot_emote_ends_at_its_end_and_plays_again_only_on_a_new_request() {
+            let runner = emote_runner();
+            let mut state = RunnerState::default();
+            let engine = asks(ONE_SHOT);
+            let playing_records = (ONE_SHOT_MS - u64::from(EXIT_OFFSET_MS)) / FRAME_MS;
+            for record in 0..playing_records {
+                let play = step(&runner, &mut state, &engine, NO_INPUT);
+                assert_eq!(play.fragment, ONE_SHOT, "record {record}");
+            }
+            let mut ended = false;
+            for _ in 0..ONE_SHOT_MS / FRAME_MS {
+                let play = step(&runner, &mut state, &engine, NO_INPUT);
+                ended |= play.fragment == IDLE;
+                if ended {
+                    assert_eq!(play.fragment, IDLE, "the ended emote does not start again");
+                }
+            }
+            assert!(ended, "the one-shot ended");
+            let idle = step(&runner, &mut state, &EmoteEngine::default(), NO_INPUT);
+            assert_eq!(idle.fragment, IDLE);
+            assert_eq!(
+                step(&runner, &mut state, &engine, NO_INPUT).fragment,
+                ONE_SHOT,
+                "a new request"
+            );
+        }
+
+        /// A looping emote loops while the records name it, and ends on a move with keys or a
+        /// pad, or as the request ends (retail capture `Emotes`: `Emote_Disco` looped until a
+        /// move key).
+        #[test]
+        fn a_looping_emote_loops_until_a_move_or_the_end_of_the_request() {
+            let runner = emote_runner();
+            let looping = asks(LOOPING);
+            let looped = |state: &mut RunnerState| {
+                for record in 0..LOOP_MS * 4 / FRAME_MS {
+                    let play = step(&runner, state, &looping, NO_INPUT);
+                    assert_eq!(play.fragment, LOOPING, "record {record}");
+                }
+            };
+            let keys = (&[MOVE_KEY][..], None);
+            let pad = (&[][..], Some(FULL_STICK_FORWARD));
+            for (device, input) in [("keys", keys), ("pad", pad)] {
+                let mut state = RunnerState::default();
+                looped(&mut state);
+                let moved = step(&runner, &mut state, &looping, input);
+                assert_eq!(moved.fragment, STRAFE, "{device}");
+                assert_eq!(moved.state, MOVE_STATE, "{device}");
+            }
+            let mut state = RunnerState::default();
+            looped(&mut state);
+            let ended = step(&runner, &mut state, &EmoteEngine::default(), NO_INPUT);
+            assert_eq!(ended.fragment, IDLE);
+        }
+
+        /// A moving emote moves the body by its clip's root alone, slowed by the emote's load
+        /// cases: 0.3 encumbered, 0.72 when the player cannot sprint.
+        #[test]
+        fn a_moving_emote_moves_the_body_by_its_root_with_the_load_cases() {
+            let runner = emote_runner();
+            let frame_s = f32::from(u16::try_from(FRAME_MS).expect("a frame")) / MS_PER_SECOND;
+            for (engine, multiplier) in [
+                (asks(MOVING), 1.0),
+                (
+                    EmoteEngine {
+                        encumbered: true,
+                        ..asks(MOVING)
+                    },
+                    WALK_SPEED_MULTIPLIER,
+                ),
+                (
+                    EmoteEngine {
+                        cannot_sprint: true,
+                        ..asks(MOVING)
+                    },
+                    RUN_SPEED_MULTIPLIER,
+                ),
+            ] {
+                let mut state = RunnerState::default();
+                step(&runner, &mut state, &engine, NO_INPUT);
+                let play = step(&runner, &mut state, &engine, NO_INPUT);
+                assert_eq!(play.fragment, MOVING);
+                let record = CageFrame {
+                    engine: &engine,
+                    ..frame(&[], &[], &NoEngine)
+                };
+                let driven = runner
+                    .body_motion(&state, &record)
+                    .driven
+                    .expect("a root step");
+                assert!(driven.root_only, "no key moves the body");
+                assert!(
+                    (driven.local_m[1] - ROOT_MPS * frame_s * multiplier).abs() < FLOAT_TOLERANCE,
+                    "{multiplier}: {driven:?}"
+                );
+            }
+        }
+
+        /// A moving emote off a ledge ends in a fall, and the fall plays no emote (retail
+        /// capture `Emotes`: `Emote_Walk_NinjaRun` went to the fall state).
+        #[test]
+        fn a_moving_emote_off_a_ledge_falls() {
+            let runner = emote_runner();
+            let mut state = RunnerState::default();
+            let walking = asks(MOVING);
+            assert_eq!(
+                step(&runner, &mut state, &walking, NO_INPUT).fragment,
+                MOVING
+            );
+            let over_ledge = EmoteEngine {
+                height_m: LEDGE_DROP_M,
+                ..asks(MOVING)
+            };
+            let falling = step(&runner, &mut state, &over_ledge, NO_INPUT);
+            assert_eq!(falling.fragment, FALL);
+            assert_eq!(falling.state, FALL_STATE);
+            assert_eq!(
+                step(&runner, &mut state, &over_ledge, NO_INPUT).fragment,
+                FALL
+            );
+        }
+
+        /// No emote starts while a `BlockEmotes` activity is on (`AzothStaff_Barrier`); it
+        /// starts after the block ends.
+        #[test]
+        fn no_emote_plays_while_an_action_blocks_emotes() {
+            let runner = emote_runner();
+            let mut state = RunnerState::default();
+            let barrier = (&[BARRIER_KEY][..], None);
+            assert_eq!(
+                step(&runner, &mut state, &EmoteEngine::default(), barrier).fragment,
+                BARRIER
+            );
+            let looping = asks(LOOPING);
+            for _ in 0..LOOP_MS / FRAME_MS {
+                assert_eq!(
+                    step(&runner, &mut state, &looping, barrier).fragment,
+                    BARRIER
+                );
+            }
+            let after = (0..2)
+                .map(|_| step(&runner, &mut state, &looping, NO_INPUT).fragment)
+                .last();
+            assert_eq!(after.as_deref(), Some(LOOPING));
+        }
     }
 }

@@ -69,6 +69,8 @@ const SLOT_BYTES: usize = 4;
 pub const ELEMENT_LENS: [usize; 3] = [104, 192, 96];
 /// Binary16 values of row 11.
 const ROW_11_VALUES: usize = 3;
+/// The emote id of row 15 that names no emote (a full record carries it).
+const NO_EMOTE: u32 = 0;
 /// The cursor of the rows after bit 8.
 const FIRST_CURSOR: u32 = 9;
 /// The cursor after row 2.
@@ -690,7 +692,7 @@ pub struct InputRecord {
     pub row_13: Option<u8>,
     /// Row 14: a `u8` (cursor bit + 1).
     pub row_14: Option<u8>,
-    /// Row 15: a `u32` (cursor bit + 2).
+    /// Row 15: a `u32` (cursor bit + 2): the emote id ([`InputRecord::emote_id`]).
     pub row_15: Option<u32>,
     /// Row 16: a binary16 (prefix bit 0, cursor bit + 3).
     pub row_16: Option<u16>,
@@ -1001,6 +1003,21 @@ impl InputRecord {
         QUICK_SLOT_KEYS
             .iter()
             .position(|number| self.input_on(*number))
+    }
+
+    /// The emote the player plays or asks for in this record: the CRC-32 of the emote's
+    /// lowercase `UniqueTagID` (`javelindata_emotedefinitions`), from the chat command or the
+    /// emote wheel, with keys or a pad; `None` (or 0) while it plays none. Observed (retail
+    /// capture `Emotes`, 2026-10-30): in each of the 127 emote starts with input records (125
+    /// emotes), row 15 held the id of the emote whose fragment played, from the record before
+    /// the own layer went to the emote state, until the emote ended (a one-shot at its end, a
+    /// loop at a move key); it held no other value.
+    /// Observed (`NewWorld.exe` build 25810808): the record builder `FUN_142a24660` fills the
+    /// emote id at `+0x474` of the record (context method 0x738), which `IsEmoteEnabled`
+    /// (`FUN_142c5c4e0`) and the `PlayerEmoteController` activity (`FUN_142b495f0`) read.
+    /// Inferred: row 15 carries that field (the values match the emote ids).
+    pub fn emote_id(&self) -> Option<u32> {
+        self.row_15.filter(|id| *id != NO_EMOTE)
     }
 
     /// Whether this record holds input number `number` (the place of its action name in the
@@ -2100,6 +2117,42 @@ mod tests {
         assert!(swap.weapon_swap_pressed());
         assert_eq!(swap.weapon_key_pressed(), None);
         assert!(!record(first).weapon_swap_pressed());
+    }
+
+    /// Row 15 is the emote id; the 0 of a full record names no emote.
+    #[test]
+    fn row_15_is_the_emote_the_record_asks_for() {
+        // Retail `Emotes` capture, record 40565: row 15 is the CRC-32 of `emote_danceswing1`
+        // (`Emote_DanceSwing1`, whose fragment `Emote_SwingDance_1` played next).
+        const RETAIL_EMOTE_ID: u32 = 2_999_674_720;
+        let emote = InputRecord {
+            row_15: Some(RETAIL_EMOTE_ID),
+            ..InputRecord::default()
+        };
+        assert_eq!(emote.emote_id(), Some(RETAIL_EMOTE_ID));
+        let full = InputRecord {
+            row_15: Some(NO_EMOTE),
+            ..InputRecord::default()
+        };
+        assert_eq!(full.emote_id(), None);
+        assert_eq!(InputRecord::default().emote_id(), None);
+        let camera = InputPosition::from_metres(100.0, 200.0, 50.0).expect("camera");
+        let standing = ClientControls::default();
+        let mut record = InputRecord {
+            row_15: Some(RETAIL_EMOTE_ID),
+            ..InputRecord::frame(7, 0.033, [0.5, 0.1], camera, &standing, &standing)
+        };
+        record.mask = record.mask_of_fields(Carried::default());
+        let back = ClientInputMsg::decode(
+            &ClientInputMsg {
+                records: vec![record],
+                ..ClientInputMsg::default()
+            }
+            .encode()
+            .expect("encode"),
+        )
+        .expect("decode");
+        assert_eq!(back.records[0].emote_id(), Some(RETAIL_EMOTE_ID));
     }
 
     #[test]

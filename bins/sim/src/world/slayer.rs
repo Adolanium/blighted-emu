@@ -1329,4 +1329,73 @@ mod tests {
         assert_eq!(state.state, Some(PULLED_STATE));
         assert_eq!(state.started, Some(FIRST + 2));
     }
+
+    /// The free emote `Emote_Wave`, its body fitting.
+    const WAVE: &str = "Emote_Wave";
+
+    /// A standing player whose record asks for [`WAVE`].
+    struct WavingEngine;
+
+    impl CageWorld for WavingEngine {
+        fn tag(&self, _tag: &str) -> bool {
+            false
+        }
+        fn marker(&self, _marker: &str) -> bool {
+            false
+        }
+        fn input(&self, _input: &str) -> bool {
+            false
+        }
+        fn emote(&self) -> Option<nw_formats::mannequin::EmoteRequest> {
+            Some(nw_formats::mannequin::EmoteRequest {
+                id: nw_formats::objectstream::lowercase_crc32(WAVE),
+                fragment: Some(WAVE.to_owned()),
+            })
+        }
+        fn other(&self, test: &nw_formats::mannequin::EngineTest) -> bool {
+            use nw_sim_core::cage_body::{BodyFacts, ControllerFits};
+            BodyFacts {
+                controller_fits: ControllerFits {
+                    default: true,
+                    crouch: true,
+                    prone: true,
+                    mount: true,
+                },
+                ..BodyFacts::default()
+            }
+            .answer(test)
+            .unwrap_or_default()
+        }
+    }
+
+    /// The record's emote plays through the game's `Emote` action, and its state goes out to
+    /// the player and to the players near it as retail's: state `29` (the runner's 28) with the
+    /// wave's sequence `1720` (retail capture `Emotes`, own layer 0 at 1793357541235 ms).
+    #[test]
+    fn the_record_emote_goes_out_as_the_retail_emote_state() {
+        const EMOTE_WIRE_STATE: u64 = 29;
+        const WAVE_WIRE_SEQUENCE: u64 = 1720;
+        let world = runner_world();
+        let runner = &world.cage_runner;
+        let standing = NoEngine;
+        let waving = WavingEngine;
+        let mut track = spawned();
+        for counter in FIRST..FIRST + 2 {
+            let _ = track.cage_step(runner, &standing_frame(&standing), None, (counter, FRAME_S));
+            track.advance(counter, NOW_MS);
+            let _ = track.take_due();
+        }
+        let frame = CageFrame {
+            engine: &waving,
+            ..standing_frame(&standing)
+        };
+        let plays = track.cage_step(runner, &frame, None, (FIRST + 2, FRAME_S));
+        let body = layer_play(&plays, BODY_LAYER).expect("the body layer");
+        assert_eq!(body.fragment, WAVE, "{plays:?}");
+        track.advance(FIRST + 2, NOW_MS);
+        let state = track.take_due().state.expect("the emote");
+        assert_eq!(state.state, Some(EMOTE_WIRE_STATE));
+        assert_eq!(state.sequence, WAVE_WIRE_SEQUENCE);
+        assert_eq!(track.remote_action(), Some(state));
+    }
 }

@@ -27,6 +27,7 @@ pub mod deaths_door;
 pub mod drop_rolls;
 pub mod dungeon_entrances;
 pub mod dungeon_gates;
+pub mod emotes;
 pub mod equip_load;
 pub mod factions;
 pub mod fill;
