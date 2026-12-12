@@ -2947,7 +2947,7 @@ mod tests {
         true
     }
 
-    pub(super) fn tick(mobs: &mut Mobs, players: &[Seen], now: u64) -> Vec<MobAttackIntent> {
+    fn tick(mobs: &mut Mobs, players: &[Seen], now: u64) -> Vec<MobAttackIntent> {
         mobs.tick(players, now, &Flat, 1)
     }
 
@@ -4850,9 +4850,7 @@ mod retail_tests {
     use nw_content::combat::{CombatRows, MobType};
     use nw_formats::objectstream::lowercase_crc32;
 
-    use super::tests::{
-        Flat, HEIGHT, PLAYER, SPAWN_X, TICK_MS, at, every, player_at, spawn_at, tick,
-    };
+    use super::tests::{Flat, HEIGHT, PLAYER, SPAWN_X, TICK_MS, at, every, player_at, spawn_at};
     use super::*;
     use crate::combat::test_support::{TEST_LEVEL, test_source};
     use crate::combat::tests::test_combat;
