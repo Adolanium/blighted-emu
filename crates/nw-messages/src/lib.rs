@@ -125,7 +125,7 @@ pub use alc::{
     STAMINA_SEGMENT_POINTS, ScopeEntry, SecondSlayerState, SequenceClock, SequenceTime,
     SlayerState, Slot0Fields, SlotChange, StepPlace, StepScope, TeleportStep, UPPER_SLOTS,
     UpperSequenceTimes, UpperSlots, offset_from, offset_metres, stamina_segments,
-    teleport_and_migration_id,
+    teleport_and_migration_id, with_floor_bit,
 };
 pub use appearance::{
     LOOK_CHOICES, PLAYER_APPEARANCE_TYPE_INDEX, PlayerAppearanceState, PlayerIconData, PlayerLook,

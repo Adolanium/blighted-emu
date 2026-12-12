@@ -999,7 +999,8 @@ pub(super) struct OwnTick {
     /// player's moves: that place is behind the client).
     pub(super) with_position: bool,
     /// The movement flags to send (`dataBits`): the input throttle bit when it changes or goes
-    /// again ([`super::input_throttle::OwnThrottle`]).
+    /// again ([`super::input_throttle::OwnThrottle`]), and the floor bit when it changes and in
+    /// its echoes ([`super::own_floor::OwnFloorBit`]).
     pub(super) data_bits: Option<u8>,
     /// The slayer state and sequence time that go with this state ([`super::slayer`]).
     pub(super) slayer: SlayerDue,
