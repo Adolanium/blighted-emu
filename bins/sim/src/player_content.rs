@@ -10,7 +10,7 @@ use nw_content::carry_bonus::CarryBonuses;
 use nw_content::charms::ItemNames;
 use nw_content::chest_lockouts::EliteChests;
 use nw_content::crafting::{Recipes, StructureCosts};
-use nw_content::creature_animations::CreatureAnimations;
+use nw_content::creature_animations::{CreatureAnimations, HitVolume};
 use nw_content::deaths_door::DeathsDoorRules;
 use nw_content::drop_rolls::DropRolls;
 use nw_content::dungeon_entrances::{EntranceDoor, entrance_rest};
@@ -852,12 +852,24 @@ impl MobLooks {
             .map(|(vitals_id, _)| *vitals_id)
             .chain(self.spawned.keys().copied())
             .collect();
+        let volumes: HashMap<[u8; ASSET_ID_LEN], std::sync::Arc<[HitVolume]>> = creatures
+            .iter()
+            .filter(|(_, creature)| !creature.hit_volumes().is_empty())
+            .map(|(asset, creature)| (*asset, creature.hit_volumes().into()))
+            .collect();
+        let look_asset = |vitals_id: u32| Some(self.look(vitals_id, None)?.asset.id);
         crate::mobs::MobBodies::new(
             creatures
                 .iter()
                 .filter_map(|(asset, _)| Some((*asset, radius(asset)?))),
-            vitals_ids.into_iter().filter_map(|vitals_id| {
-                Some((vitals_id, radius(&self.look(vitals_id, None)?.asset.id)?))
+            vitals_ids
+                .iter()
+                .filter_map(|vitals_id| Some((*vitals_id, radius(&look_asset(*vitals_id)?)?))),
+        )
+        .with_hit_volumes(
+            volumes.iter().map(|(asset, own)| (*asset, own.clone())),
+            vitals_ids.iter().filter_map(|vitals_id| {
+                Some((*vitals_id, volumes.get(&look_asset(*vitals_id)?)?.clone()))
             }),
         )
     }

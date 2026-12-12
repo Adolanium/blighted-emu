@@ -34,6 +34,7 @@ use nw_ai::data::SliceTriggerRef;
 use nw_ai::value::NameId;
 use nw_bus::{MOB_ENTITY_BASE, MOB_STATES, MobGhost, SnapMob};
 use nw_content::combat::{CombatData, MobGuard, PLAIN_SCALE};
+use nw_content::creature_animations::HitVolume;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_sim_core::{
     BrainAction, CharacterBody, ChaseBrain, ChaseSettings, Dice, Gait, Ground, Health, MobAttack,
@@ -424,6 +425,8 @@ pub fn body_centre(place: Position, yaw: f32, offset_m: [f32; 2]) -> Position {
 pub struct MobBodies {
     by_asset: FxHashMap<[u8; ASSET_ID_LEN], MobBody>,
     by_vitals: FxHashMap<u32, MobBody>,
+    volumes_by_asset: FxHashMap<[u8; ASSET_ID_LEN], Arc<[HitVolume]>>,
+    volumes_by_vitals: FxHashMap<u32, Arc<[HitVolume]>>,
 }
 
 impl MobBodies {
@@ -435,7 +438,36 @@ impl MobBodies {
         Self {
             by_asset: by_asset.into_iter().collect(),
             by_vitals: by_vitals.into_iter().collect(),
+            ..Self::default()
         }
+    }
+
+    /// These bodies with the hit volumes of the creatures `by_asset` and of the vitals ids
+    /// `by_vitals` ([`nw_content::creature_animations::CreatureRow::hit_volumes`]).
+    #[must_use]
+    pub fn with_hit_volumes(
+        self,
+        by_asset: impl IntoIterator<Item = ([u8; ASSET_ID_LEN], Arc<[HitVolume]>)>,
+        by_vitals: impl IntoIterator<Item = (u32, Arc<[HitVolume]>)>,
+    ) -> Self {
+        Self {
+            volumes_by_asset: by_asset.into_iter().collect(),
+            volumes_by_vitals: by_vitals.into_iter().collect(),
+            ..self
+        }
+    }
+
+    /// The hit volumes of a mob of vitals id `vitals_id` that shows slice asset `asset`, in the
+    /// creature's root space: the creature's, else none.
+    fn hit_volumes(
+        &self,
+        vitals_id: Option<u32>,
+        asset: Option<[u8; ASSET_ID_LEN]>,
+    ) -> &[HitVolume] {
+        asset
+            .and_then(|asset| self.volumes_by_asset.get(&asset))
+            .or_else(|| self.volumes_by_vitals.get(&vitals_id?))
+            .map_or(&[], |volumes| volumes)
     }
 
     /// The body of a mob of vitals id `vitals_id` that shows slice asset `asset`: the
@@ -1764,6 +1796,19 @@ impl Mobs {
     /// mob without a tree.
     fn model_scale(&self, entity: u64) -> f32 {
         self.tree(entity).map_or(PLAIN_SCALE, TreeMind::scale)
+    }
+
+    /// The hit volumes of mob `entity` in its creature's root space ([`MobBodies`]), with its
+    /// facing and its model's scale; `None` without volumes or without a facing (a mob without a
+    /// tree, a ghost of another sim).
+    pub fn hit_volumes(&self, entity: u64) -> Option<(&[HitVolume], f32, f32)> {
+        let volumes = self
+            .bodies
+            .hit_volumes(self.vitals_of(entity), self.asset(entity));
+        if volumes.is_empty() {
+            return None;
+        }
+        Some((volumes, self.facing(entity)?, self.model_scale(entity)))
     }
 
     /// The middle of the body of mob `entity` at `place` on the ground plane: its creature's

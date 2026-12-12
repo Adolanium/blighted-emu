@@ -63,8 +63,8 @@ use super::encounter_roots::EncounterObjects;
 use super::gear::{Gear, ItemReason, unix_ns};
 use super::hit_reaction::{Grit, PlayerReaction, ReactionCount};
 use super::hit_shape::{
-    MOB_SWING_HALF_ARC_RAD, PLAYER_CAPSULE, SweptShape, Wedge, bodies_overlap, body_frame,
-    homing_score, turn,
+    MOB_SWING_HALF_ARC_RAD, MetVolume, PLAYER_CAPSULE, PlacedVolume, SweptShape, Wedge,
+    bodies_overlap, body_frame, homing_score, nearest_volume, placed_volumes, turn,
 };
 use super::members::own_state_lead;
 use super::mob_timeline::{HitSide, limiter_chain_count, yaw_toward};
@@ -1709,6 +1709,8 @@ struct Strike<'a> {
     row: &'a AttackRow,
     /// It is a ranged shot that met the target's head.
     headshot: bool,
+    /// The hit volume it met ([`Pace::volume`]).
+    volume: Option<MetVolume>,
     /// It counts in the damage rate check ([`Pace::input`]).
     rated: bool,
 }
@@ -1726,6 +1728,12 @@ pub(super) struct Pace {
     /// area hit the same mob in the same millisecond, and the rate check took the two for one
     /// attack's rate (VM 2026-12-10 12:45:54.770, `above_rate` at the Slam).
     pub(super) input: bool,
+    /// The hit volume of the target its shape or line met ([`SimWorld::met_volume`]); `None`
+    /// for a target without volumes and for an area hit, which names the torso. Observed: the
+    /// retail hits on the damned name the lowercase CRC-32 of the volume names of their slice
+    /// (`Torso` 1,935 hits, `Head` 910, `Leg_L_Thigh` 476, `Leg_L_Shin` 347, ... in the 2071
+    /// ledgers), and a melee hit names `Head` without the head shot flag.
+    pub(super) volume: Option<MetVolume>,
 }
 
 impl Pace {
@@ -1735,7 +1743,13 @@ impl Pace {
             paced,
             headshot: false,
             input: true,
+            volume: None,
         }
+    }
+
+    /// The same hit on the hit volume `volume`.
+    pub(super) const fn on(self, volume: Option<MetVolume>) -> Self {
+        Self { volume, ..self }
     }
 
     /// A hit of the server's own area (an ability's spell area, a placed trap): no attack
@@ -1745,6 +1759,7 @@ impl Pace {
             paced: false,
             headshot: false,
             input: false,
+            volume: None,
         }
     }
 }
@@ -2253,6 +2268,7 @@ impl SimWorld {
                 held,
                 row: &row,
                 headshot: pace.headshot,
+                volume: pace.volume,
                 rated: pace.input,
             },
             now_ms,
@@ -2326,6 +2342,7 @@ impl SimWorld {
             held,
             row,
             headshot,
+            volume,
             rated,
         } = strike;
         let weapon = held.map_or_else(|| self.bare_hands(entity), |(weapon, _)| weapon);
@@ -2546,6 +2563,11 @@ impl SimWorld {
             message.headshot()
         } else {
             message
+        };
+        // A head shot names the volume it met only when that volume is a head shot one.
+        let message = match volume {
+            Some(volume) if !aim.headshot || volume.headshot => message.on_volume(volume.name_crc),
+            _ => message,
         };
         self.send_reliable(attacker.clone(), &ServerMessage::DamageDealt(message));
         Ok(outcome)
@@ -2781,6 +2803,7 @@ impl SimWorld {
                         held: Some(held),
                         row,
                         headshot: false,
+                        volume: None,
                         rated: true,
                     },
                     now_ms,
@@ -4337,7 +4360,7 @@ impl SimWorld {
         let bodies: Vec<Position> = std::iter::once(position).chain(lunged).collect();
         // Each mob touched, with the damage key and the row of the first shape of that key that
         // touched it: a clip's own row, else the attack's.
-        let mut touched: Vec<(u64, &str, &str)> = Vec::new();
+        let mut touched: Vec<(u64, &str, &str, Option<MetVolume>)> = Vec::new();
         for shape in shapes {
             let [open_ms, close_ms] = shape.window_ms;
             if to_ms < open_ms || from_ms > close_ms {
@@ -4367,14 +4390,15 @@ impl SimWorld {
                         .any(|(key, hit)| hit == mob && shape.same_hit(key))
                         && !touched
                             .iter()
-                            .any(|(hit, key, _)| hit == mob && shape.same_hit(key))
+                            .any(|(hit, key, _, _)| hit == mob && shape.same_hit(key))
                         && (bodies_overlap(*own, PLAYER_CAPSULE, *at, *body)
                             || self.mobs.hit_box(*mob).map_or_else(
                                 || swept.touches(*at, *body),
                                 |hit_box| swept.touches_box(&hit_box),
                             ))
                     {
-                        touched.push((*mob, &shape.damage_key, row));
+                        let volume = self.met_volume(*mob, *at, |volume| swept.gap_to(volume));
+                        touched.push((*mob, &shape.damage_key, row, volume));
                     }
                 }
             }
@@ -4392,13 +4416,13 @@ impl SimWorld {
             targets = places.len(),
             "player swing"
         );
-        let touched: Vec<(u64, String, String)> = touched
+        let touched: Vec<(u64, String, String, Option<MetVolume>)> = touched
             .into_iter()
-            .map(|(mob, key, row)| (mob, key.to_owned(), row.to_owned()))
+            .map(|(mob, key, row, volume)| (mob, key.to_owned(), row.to_owned(), volume))
             .collect();
         touched
             .into_iter()
-            .map(|(target, key, damage_id)| {
+            .map(|(target, key, damage_id, volume)| {
                 // A swing keeps no attack interval: the script runner started its attack at
                 // the time the lists allow, and an ability's action passed the ability engine's
                 // tests. The sword's light combo hits 367 ms apart (C1 hits at 333 ms, links to
@@ -4409,11 +4433,23 @@ impl SimWorld {
                     target,
                     &damage_id,
                     None,
-                    Pace::of(false),
+                    Pace::of(false).on(volume),
                     now_ms,
                 )
             })
             .collect()
+    }
+
+    /// The hit volume of mob `mob` standing at `at` that `gap` finds nearest
+    /// ([`nearest_volume`]); `None` for a mob without hit volumes.
+    pub(super) fn met_volume(
+        &self,
+        mob: u64,
+        at: Position,
+        gap: impl Fn(&PlacedVolume) -> f32,
+    ) -> Option<MetVolume> {
+        let (volumes, facing, scale) = self.mobs.hit_volumes(mob)?;
+        nearest_volume(&placed_volumes(volumes, at, facing, scale), gap)
     }
 
     /// Fires `shot` of `swing` from `position` along its aim ([`SimWorld::shot_aim`]) at
@@ -8172,6 +8208,51 @@ mod tests {
             swing(&mut far, 1, facing(FACING_WEST), AttackKind::Light, NOW),
             vec![Ok(AttackOutcome::Missed)],
             "the homing turns, the client moves the body: the shape does not reach"
+        );
+    }
+
+    /// A swing names the hit volume of the mob that it meets (retail: the 2071 hits on the damned
+    /// name their slice's volumes); a mob without volumes keeps the torso.
+    #[test]
+    fn a_swing_names_the_hit_volume_of_the_mob_it_meets() {
+        let dealt = |world: &mut SimWorld| {
+            world.take_messages();
+            assert!(matches!(
+                swing(world, 1, facing(FACING_WEST), AttackKind::Light, NOW).as_slice(),
+                [Ok(AttackOutcome::Hit { .. })]
+            ));
+            messages_to(&world.take_messages(), 1)
+                .into_iter()
+                .find_map(|message| match message {
+                    ServerMessage::DamageDealt(dealt) => Some(dealt),
+                    _ => None,
+                })
+                .expect("a 2071")
+        };
+        let mut plain = close_fight();
+        assert_eq!(dealt(&mut plain), light_hit_dealt(&plain), "the torso");
+        let shin = nw_content::creature_animations::HitVolume {
+            name: "Leg_L_Shin".to_owned(),
+            from_mm: [0, 0, 0],
+            to_mm: [0, 0, 2_000],
+            radius_mm: 1_000,
+            headshot: false,
+        };
+        let mut world = close_fight();
+        world.mobs.set_bodies(Arc::new(
+            crate::mobs::MobBodies::default().with_hit_volumes(
+                [],
+                [(
+                    nw_formats::objectstream::lowercase_crc32(
+                        crate::combat::test_support::TEST_MOB,
+                    ),
+                    Arc::from([shin]),
+                )],
+            ),
+        ));
+        assert_eq!(
+            dealt(&mut world).u32_d,
+            nw_formats::objectstream::lowercase_crc32("leg_l_shin")
         );
     }
 

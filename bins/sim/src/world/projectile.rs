@@ -43,7 +43,7 @@ use nw_sim_core::{Ground, Position};
 
 use super::SimWorld;
 use super::attack::{Aim, Pace};
-use super::hit_shape::PLAYER_CAPSULE;
+use super::hit_shape::{MetVolume, PLAYER_CAPSULE};
 use super::mob_timeline::yaw_toward;
 use super::turrets::{GROUND_STEP_M, body_on_line, ground_along_path, point_on};
 use crate::combat::{AttackOutcome, AttackRefusal};
@@ -127,6 +127,8 @@ pub(super) struct ShotHit<'a> {
     pub(super) effects: Option<(&'a [String], u64)>,
     /// It meets the head of the mob it flies to ([`meets_head`]).
     pub(super) headshot: bool,
+    /// The hit volume of the mob it flies to that its line meets ([`SimWorld::line_volume`]).
+    pub(super) volume: Option<MetVolume>,
 }
 
 impl<'a> ShotHit<'a> {
@@ -136,6 +138,7 @@ impl<'a> ShotHit<'a> {
             damage_id: Some(damage_id),
             effects: None,
             headshot: false,
+            volume: None,
         }
     }
 }
@@ -187,6 +190,8 @@ pub(super) struct ProjectileFlight {
     effects: Option<(Vec<String>, u64)>,
     /// [`ShotHit::headshot`].
     headshot: bool,
+    /// [`ShotHit::volume`].
+    volume: Option<MetVolume>,
     /// The slot key of its projectile entity ([`super::shot_entity`]), when it has one.
     entity: Option<u64>,
 }
@@ -409,6 +414,30 @@ pub(super) fn meets_head(
 }
 
 impl SimWorld {
+    /// The hit volume of mob `target` of `bodies` that the line of `shot` from `from` along
+    /// `aim` meets ([`SimWorld::met_volume`]): the volume nearest the part of the line across
+    /// the mob's body, which leaves the middle of the shooter's body as [`meets_head`]'s does;
+    /// `None` for a mob without hit volumes or off the line.
+    pub(super) fn line_volume(
+        &self,
+        shot: &Shot,
+        (from, aim): (Position, AimLine),
+        target: u64,
+        bodies: &[(u64, Position, Capsule)],
+    ) -> Option<MetVolume> {
+        let (_, at, body) = bodies.iter().find(|(mob, _, _)| *mob == target)?;
+        let (along, _, _, _) = line_at(shot, from, aim, *at)?;
+        let muzzle = Position {
+            z: from.z + PLAYER_CAPSULE.height_m * HALF,
+            ..from
+        };
+        let ends = [along - body.radius_m, along + body.radius_m].map(|along_m| {
+            let point = point_along(shot, muzzle, aim, along_m.max(0.0));
+            [point.x, point.y, point.z]
+        });
+        self.met_volume(target, *at, |volume| volume.gap_to_segment(ends))
+    }
+
     /// The player of `attacker` at `position` fires `shot` of the attack whose hit is `hit` at
     /// `now_ms`, along `aim`. The mob it meets of `places` is hit when the shot gets there
     /// ([`SimWorld::projectile_flights_due`]).
@@ -429,9 +458,17 @@ impl SimWorld {
         match end {
             ShotEnd::Body { target, flight_s } => {
                 let headshot = meets_head(&shot, (position, aim), target, places);
+                let volume = self.line_volume(&shot, (position, aim), target, places);
                 self.launch(
                     attacker,
-                    (shot, ShotHit { headshot, ..hit }),
+                    (
+                        shot,
+                        ShotHit {
+                            headshot,
+                            volume,
+                            ..hit
+                        },
+                    ),
                     (target, entity),
                     flight_s,
                     now_ms,
@@ -617,6 +654,7 @@ impl SimWorld {
                 .effects
                 .map(|(effects, source)| (effects.to_vec(), source)),
             headshot: hit.headshot,
+            volume: hit.volume,
         });
     }
 
@@ -745,6 +783,7 @@ impl SimWorld {
                     paced,
                     headshot: paced && flight.headshot,
                     input: true,
+                    volume: flight.volume.filter(|_| paced),
                 };
                 let result =
                     self.hit_paced(&flight.attacker, target, damage_id, None, pace, now_ms);

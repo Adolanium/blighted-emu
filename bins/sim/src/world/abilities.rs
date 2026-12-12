@@ -1454,6 +1454,7 @@ impl SimWorld {
                     damage_id: enemy_row,
                     effects,
                     headshot: meets_head(&shot, (caster.from, aim), mob, &places),
+                    volume: self.line_volume(&shot, (caster.from, aim), mob, &places),
                 };
                 self.launch(
                     &caster.connection,
@@ -1468,6 +1469,7 @@ impl SimWorld {
                     damage_id: enemy_row,
                     effects,
                     headshot: false,
+                    volume: None,
                 };
                 self.launch_to_level(
                     &caster.connection,

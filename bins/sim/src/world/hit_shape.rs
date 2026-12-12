@@ -19,7 +19,9 @@
 
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
+use nw_content::creature_animations::HitVolume;
 use nw_content::player_attacks::{Homing, ShapeKind};
+use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::rigid::{
     Rigid, Vec3, ZERO, add, cross, dot, quat_about_z, quat_conjugate, rotate, scale, sub,
 };
@@ -91,6 +93,80 @@ pub(super) fn body_frame(at: Position, facing: f32) -> Rigid {
         rotation: quat_about_z(facing),
         translation: [at.x, at.y, at.z],
     }
+}
+
+/// The hit volume a hit met: the lowercase CRC-32 of its name, which the hit names, and its head
+/// shot flag ([`HitVolume::headshot`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct MetVolume {
+    pub(super) name_crc: u32,
+    pub(super) headshot: bool,
+}
+
+/// One hit volume of a body in world space: a capsule, a sphere when its ends are one point.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct PlacedVolume {
+    met: MetVolume,
+    ends: [Vec3; 2],
+    radius_m: f32,
+}
+
+/// The hit volumes `volumes` (root space) of a body at `at` facing `facing` at model scale
+/// `scale`, in world space.
+pub(super) fn placed_volumes(
+    volumes: &[HitVolume],
+    at: Position,
+    facing: f32,
+    scale: f32,
+) -> Vec<PlacedVolume> {
+    let frame = body_frame(at, facing);
+    volumes
+        .iter()
+        .map(|volume| PlacedVolume {
+            met: MetVolume {
+                name_crc: lowercase_crc32(&volume.name),
+                headshot: volume.headshot,
+            },
+            ends: volume.segment_m(scale).map(|end| frame.apply(end)),
+            radius_m: volume.radius_m(scale),
+        })
+        .collect()
+}
+
+/// The end of segment `ends` farthest along `direction`.
+fn segment_support(ends: [Vec3; 2], direction: Vec3) -> Vec3 {
+    let [a, b] = ends;
+    if dot(a, direction) >= dot(b, direction) {
+        a
+    } else {
+        b
+    }
+}
+
+impl PlacedVolume {
+    /// How far its surface is from the segment `ends`; below 0 when they meet, by its radius.
+    pub(super) fn gap_to_segment(&self, ends: [Vec3; 2]) -> f32 {
+        gjk_distance(|direction| {
+            sub(
+                segment_support(ends, direction),
+                segment_support(self.ends, scale(direction, -1.0)),
+            )
+        }) - self.radius_m
+    }
+}
+
+/// The hit volume of `volumes` nearest by `gap` (the first of equals); `None` without volumes.
+/// **Inferred**: the hit names the volume its shape or line meets; volumes it meets alike go by
+/// the larger radius.
+pub(super) fn nearest_volume(
+    volumes: &[PlacedVolume],
+    gap: impl Fn(&PlacedVolume) -> f32,
+) -> Option<MetVolume> {
+    volumes
+        .iter()
+        .map(|volume| (volume.met, gap(volume)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(met, _)| met)
 }
 
 /// A melee shape at two poses (world space) and the space between them.
@@ -166,6 +242,18 @@ impl SweptShape {
         let distance =
             gjk_distance(|direction| sub(self.support(direction), segment(scale(direction, -1.0))));
         distance <= round_radius(self.shape) + body.radius_m
+    }
+
+    /// How far the hit volume `volume` is from the shape anywhere between its two poses; below
+    /// 0 when they meet, by the volume's radius.
+    pub(super) fn gap_to(&self, volume: &PlacedVolume) -> f32 {
+        gjk_distance(|direction| {
+            sub(
+                self.support(direction),
+                segment_support(volume.ends, scale(direction, -1.0)),
+            )
+        }) - round_radius(self.shape)
+            - volume.radius_m
     }
 
     /// Whether the hit box `hit` touches the shape anywhere between its two poses.
@@ -465,6 +553,72 @@ mod tests {
     const BLADE: ShapeKind = ShapeKind::Box {
         half_extents_m: [0.6, 0.25, 1.0],
     };
+
+    #[test]
+    fn a_shape_or_a_line_meets_the_nearest_hit_volume() {
+        let ball = |name: &str, place_mm: [i32; 3], radius_mm: u32, headshot: bool| HitVolume {
+            name: name.to_owned(),
+            from_mm: place_mm,
+            to_mm: place_mm,
+            radius_mm,
+            headshot,
+        };
+        let volumes = [
+            ball("Torso", [0, 0, 1_000], 300, false),
+            ball("Head", [0, 0, 1_800], 200, true),
+            ball("Snout", [0, 500, 1_800], 100, false),
+        ];
+        let met = |name: &str, headshot| {
+            Some(MetVolume {
+                name_crc: lowercase_crc32(name),
+                headshot,
+            })
+        };
+        let body = at(0.0, 2.0);
+        let placed = placed_volumes(&volumes, body, 0.0, 1.0);
+        let across = |dy: f32, z: f32| {
+            [
+                [body.x - 1.0, body.y + dy, body.z + z],
+                [body.x + 1.0, body.y + dy, body.z + z],
+            ]
+        };
+        let line = |placed: &[PlacedVolume], dy, z| {
+            nearest_volume(placed, |volume| volume.gap_to_segment(across(dy, z)))
+        };
+        assert_eq!(line(&placed, 0.0, 1.8), met("head", true));
+        assert_eq!(line(&placed, 0.0, 1.0), met("torso", false));
+        assert_eq!(
+            line(&placed, 0.5, 1.8),
+            met("snout", false),
+            "ahead of the head"
+        );
+        let tall = placed_volumes(&volumes, body, 0.0, 2.0);
+        assert_eq!(
+            line(&tall, 0.0, 3.6),
+            met("head", true),
+            "at twice the scale"
+        );
+        let west = placed_volumes(&volumes, body, FRAC_PI_2, 1.0);
+        assert_eq!(
+            nearest_volume(&west, |volume| {
+                volume.gap_to_segment([
+                    [body.x - 0.5, body.y - 1.0, body.z + 1.8],
+                    [body.x - 0.5, body.y + 1.0, body.z + 1.8],
+                ])
+            }),
+            met("snout", false),
+            "the facing turns the volumes"
+        );
+        let swing = still(
+            ShapeKind::Sphere { radius_m: 0.2 },
+            Rigid::translation([body.x, body.y - 0.6, body.z + 1.0]),
+        );
+        assert_eq!(
+            nearest_volume(&placed, |volume| swing.gap_to(volume)),
+            met("torso", false)
+        );
+        assert_eq!(nearest_volume(&[], |volume| swing.gap_to(volume)), None);
+    }
 
     fn still(shape: ShapeKind, pose: Rigid) -> SweptShape {
         SweptShape {

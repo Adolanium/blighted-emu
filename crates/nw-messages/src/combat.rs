@@ -246,6 +246,13 @@ impl DamageDealtMsg {
         self
     }
 
+    /// The same hit on the hit volume of lowercase name CRC-32 `volume_crc`.
+    #[must_use]
+    pub fn on_volume(mut self, volume_crc: u32) -> Self {
+        self.u32_d = volume_crc;
+        self
+    }
+
     /// Whether the hit is marked `Crit`.
     pub fn is_crit(&self) -> bool {
         u16::from_le_bytes(self.raw_2) & HIT_FLAG_CRIT != 0
