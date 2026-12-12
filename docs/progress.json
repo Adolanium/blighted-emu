@@ -1555,6 +1555,14 @@
             {
               "check": "The body crouches and goes prone only when the game's own crouch and prone actions allow it (2026-12-12, tests with keyboard and controller). Before, a crouch key pressed with the inventory open crouched only the server's body, and the player ran at the crouch speed, 2.5 m/s, for minutes (live 2026-12-12).",
               "proof": "tests"
+            },
+            {
+              "check": "A run off a ledge no longer plays the land sound in each record of the fall: the server's own states now clear the floor bit while the body is in the air and set it again at the landing, as retail does (live 2026-12-12: the client took the server's fall over in each record and started a landing each time).",
+              "proof": "tests"
+            },
+            {
+              "check": "A short run let go in its sprint start now stops with the stop clip, and the body slides on in it as the client's does; before, the server went to the idle at once and held the body still (live 2026-12-11: about 0.3 m of slide per stop).",
+              "proof": "tests"
             }
           ]
         },
@@ -6512,6 +6520,7 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "**Fall land sound and short-run stop (2026-12-12):** a run off a ledge no longer plays a landing sound in each record of the fall, and a short run let go stops with its stop clip and slides on as the client does. Tests.",
     "**Sheathe, inventory stance and crouch (2026-12-12):** a sword and shield sheathe now shows on screen, blocks after the inventory keep the shield animation, and a crouch key held back by the game no longer slows the run. Tests.",
     "**Auto traversal option (2026-12-12):** the server now follows the client's auto vault and step-up option. Tests.",
     "**Weapon option on a quick relog (2026-12-12):** a log in within a minute keeps the weapon option of the log out, sheathed, as retail. Tests.",
@@ -6860,5 +6869,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-12",
-  "lastCommit": "49f41b53"
+  "lastCommit": "51edc17d"
 }

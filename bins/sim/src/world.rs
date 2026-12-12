@@ -154,6 +154,7 @@ mod outpost_rush_doors;
 mod outpost_rush_events;
 mod outpost_rush_structures;
 mod outpost_rush_summons;
+mod own_floor;
 mod passives;
 mod points;
 mod progression;
@@ -898,6 +899,13 @@ impl Player {
         }
     }
 
+    /// Whether its body stands on a floor for the floor bit of its states, its own and the
+    /// others' (`dataBits` bit 4): not off the floor past a jump's first part
+    /// ([`slayer::SlayerTrack::jump_holds_floor`]) or in a fall, and not swimming.
+    fn stands_on_floor(&self) -> bool {
+        self.slayer.jump_holds_floor() || (!self.tracked.is_lifted() && !self.tracked.is_swimming())
+    }
+
     /// Snapshots the live ALC fields at `place` for the current `state_number`.
     fn snapshot_state(&self, place: Position) -> StateSnapshot {
         StateSnapshot {
@@ -911,8 +919,7 @@ impl Player {
             upper: self.slayer.remote_upper(),
             posture: self.slayer.remote_posture(),
             flags: RemoteMoveFlags {
-                grounded: self.slayer.jump_holds_floor()
-                    || (!self.tracked.is_lifted() && !self.tracked.is_swimming()),
+                grounded: self.stands_on_floor(),
                 dodging: self.slayer.dodge_clears_flag(),
             },
             stamina_segments: self.stamina.segments(),
@@ -1011,6 +1018,8 @@ struct Player {
     /// Its input throttle bit: what its own states sent and its client reported
     /// ([`input_throttle`]).
     throttle: input_throttle::OwnThrottle,
+    /// The floor bit its own states sent ([`own_floor`]).
+    own_floor: own_floor::OwnFloorBit,
     /// The client still auto-pins a new quest (2709). A mask of all zeros turns it off.
     auto_pin: bool,
     /// The chat mute and the jail that staff put on its account ([`staff`]).
@@ -6178,6 +6187,7 @@ impl SimWorld {
                     slayer: slayer::SlayerTrack::default(),
                     remote_plan: replica::RemotePlan::default(),
                     throttle: input_throttle::OwnThrottle::default(),
+                    own_floor: own_floor::OwnFloorBit::default(),
                     auto_pin: arrival.auto_pin,
                     holds: arrival.holds,
                     pvp_flagged: arrival.pvp_flagged,
@@ -7323,14 +7333,17 @@ impl Neighbourhood<'_> {
                         "own slayer state"
                     );
                 }
+                let throttle_bits =
+                    player
+                        .throttle
+                        .data_bits(plain_tick, self.input_throttled, self.now_ms);
+                let on_floor = player.stands_on_floor();
                 let tick = OwnTick {
                     clock,
                     with_position: player.refused_since_ms.is_none() || player.push.is_some(),
-                    data_bits: player.throttle.data_bits(
-                        plain_tick,
-                        self.input_throttled,
-                        self.now_ms,
-                    ),
+                    data_bits: player
+                        .own_floor
+                        .data_bits(plain_tick, throttle_bits, on_floor),
                     slayer,
                     // Retail sent `rotation` and `lookDir` in most own states; the lock holds
                     // only while the client has a current look (lock-on note, section 15.2).
@@ -12606,6 +12619,112 @@ mod tests {
         }
     }
 
+    /// Live 2026-12-12 (a cliff run-off, records 27778 to 27828): every own state said "on a
+    /// floor" through the fall. The client took the server's `Fall` over in each record, its
+    /// replay read the copied floor bit (`HeightToGround`, `FUN_142be5b80`) and started a landing
+    /// in each record again: a land sound per record. Retail own states clear the bit in a fall
+    /// (on in 2.2 % of them) and set it at the landing. A running jump's fall, with the keys
+    /// and with a pad: its own states clear the floor bit in the fall and set it at the landing,
+    /// each change in its state and [`own_floor::OWN_FLOOR_ECHO_STATES`] more.
+    #[test]
+    fn own_states_clear_the_floor_bit_in_a_fall_and_set_it_at_the_landing() {
+        use nw_sim_core::{CharacterInput, Intent};
+        const DATA_BITS: usize = 41;
+        const ACTIVE_OFF_FLOOR: u8 = 0xc3;
+        const JUMP_RECORD: u16 = 4;
+        const LAST_RECORD: u16 = 60;
+        /// The floor of the test world, at the test players' height.
+        const GROUND_M: f32 = 50.0;
+        const VIEW: LookDir = LookDir {
+            yaw: 0.0,
+            pitch: 0.3,
+        };
+        let keys_run = Intent::of_keys(true, false, false, false);
+        let pad_run = Intent::default().with_stick(Some(STICK_FORWARD));
+        for (device, moving, intent) in [
+            ("keys", running(), keys_run),
+            ("pad", pad_running(), pad_run),
+        ] {
+            let ground = Arc::new(FlatGround(GROUND_M));
+            let mut world = SimWorld::new(
+                settings(MANY, MAX_PLAYERS),
+                WorldIds::random(0).expect("ids"),
+                ground.clone(),
+                slot("sim-a"),
+                test_combat(),
+                Arc::default(),
+            );
+            join(&mut world, 1, 0.0);
+            let a = connection(1);
+            let card_ms = NOW + OWN_CARD_DELAY_MS;
+            tick(&mut world, card_ms);
+            tick(&mut world, card_ms + u64::from(attack::INPUT_RECORD_MS));
+            let reported_off = ClientFacetMsg::SetInputsThrottled {
+                header: nw_messages::FacetHeader::of(nw_messages::facet::component::PLAYER, 1),
+                throttled: false,
+            };
+            world
+                .facet_message(&a, reported_off, card_ms)
+                .expect("998 00");
+            let entity = world.by_connection[&a];
+            let start = world
+                .world
+                .get::<Body>(entity)
+                .expect("body")
+                .motion
+                .position();
+            let mut client = nw_sim_core::Character::new(start);
+            let mut shown = Vec::new();
+            let mut before = ClientControls::new(moving.device);
+            for counter in 1..=LAST_RECORD {
+                let input_at =
+                    card_ms + u64::from(counter + 1) * u64::from(attack::INPUT_RECORD_MS);
+                let jumps = counter == JUMP_RECORD;
+                client.step(
+                    CharacterInput {
+                        intent: Intent {
+                            jump: jumps,
+                            ..intent
+                        },
+                        yaw: VIEW.yaw,
+                        dt_s: f32::from(attack::INPUT_RECORD_MS) / 1_000.0,
+                    },
+                    &*ground,
+                    OCEAN_LEVEL_M,
+                );
+                let mut controls = moving.clone();
+                if jumps {
+                    controls.keys.push(ClientKey::Jump);
+                }
+                let record = camera_record(
+                    counter,
+                    client.position(),
+                    VIEW,
+                    client.velocity(),
+                    &controls,
+                    &before,
+                );
+                before = controls;
+                let _ = world.move_from_input(&a, &[record], input_at);
+                let outgoing = tick(&mut world, input_at);
+                let alc = alc_children(&states_of(&world, &outgoing.messages, &a, 1));
+                if let Some((_, bits)) = alc.iter().find(|(child, _)| *child == DATA_BITS) {
+                    shown.push(bits[0]);
+                }
+            }
+            let states = usize::from(own_floor::OWN_FLOOR_ECHO_STATES) + 1;
+            assert_eq!(
+                shown,
+                [
+                    vec![ACTIVE_OFF_FLOOR; states],
+                    vec![nw_messages::DATA_BITS_ACTIVE; states]
+                ]
+                .concat(),
+                "{device}: off the floor in the fall, on it at the landing"
+            );
+        }
+    }
+
     /// Player 1 of `world` sends input record `counter` at `input_at`, between two ticks.
     fn input_between_ticks(world: &mut SimWorld, counter: u16, input_at: u64) {
         const VIEW: LookDir = LookDir {
@@ -13437,6 +13556,89 @@ mod tests {
             assert!(
                 (done_ms - FRAME_MS..done_ms + FRAME_MS).contains(&played_ms),
                 "{device}: the idle 0.2 s before the end of the stop: {played_ms} ms {sent:?}"
+            );
+        }
+    }
+
+    /// A short run let go in its `Sprint_Start` stops with `Nav_Stop`, and the body slides on
+    /// in it, as the client's own does: the stop's `Keys` motion brakes the body (12 m/s² with
+    /// the weapon away is the `1H`/`2H` row; 40 m/s² by default). Observed (patched client trace
+    /// and sim log 2026-12-11, records 15520, 352 and 32 of two plays): the client played
+    /// `Nav_Stop` (`2767`) at the key release and went on 0.26 to 0.39 m; ours went from
+    /// `Sprint_Start` to `Idle` and held the body still. With the keyboard and with the pad.
+    #[test]
+    fn a_short_run_let_go_in_its_sprint_start_stops_with_the_stop_and_slides() {
+        use nw_content::fragment_states::FragmentStates;
+        /// The slayer state child (slayer note).
+        const STATE: usize = 13;
+        const FIRST: u16 = 40;
+        const STAND_RECORDS: u16 = 5;
+        /// Within the sprint start (the live releases came 6 to 8 records into it).
+        const RUN_RECORDS: u16 = 7;
+        const STOP_RECORDS: u16 = 20;
+        const FRAME_MS: u64 = 33;
+        /// The least slide after the release: the client's own went on 0.26 m and more.
+        const LEAST_SLIDE_M: f32 = 0.1;
+        let layout = nw_content::layout::repo_layout();
+        let states = FragmentStates::load(&layout).expect("fragment states");
+        let wire_state = |fragment: &str| {
+            let (_, state) = states.of(fragment).expect("state");
+            vec![state + 1]
+        };
+        let (start, stop) = (wire_state("Sprint_Start"), wire_state("Nav_Stop"));
+        for (device, moving) in [("keyboard", running()), ("pad", pad_running())] {
+            let mut world = runner_world();
+            join(&mut world, 1, 0.0);
+            let a = connection(1);
+            let entity = world.by_connection[&a];
+            let position = |world: &SimWorld| {
+                world
+                    .world
+                    .get::<Body>(entity)
+                    .expect("body")
+                    .motion
+                    .position()
+            };
+            let at = position(&world);
+            let view = LookDir {
+                yaw: 0.0,
+                pitch: 0.3,
+            };
+            let mut now = NOW;
+            let mut sent: Vec<Vec<u8>> = Vec::new();
+            let mut before = standing();
+            let release = FIRST + STAND_RECORDS + RUN_RECORDS;
+            let mut released_at = at;
+            for counter in FIRST..release + STOP_RECORDS {
+                let run = (FIRST + STAND_RECORDS..release).contains(&counter);
+                let controls = if run { moving.clone() } else { standing() };
+                let record = camera_record(counter, at, view, [0.0; 2], &controls, &before);
+                before = controls;
+                if counter == release {
+                    released_at = position(&world);
+                }
+                let _ = world.move_from_input(&a, &[record], now);
+                now += FRAME_MS;
+                let out = tick(&mut world, now);
+                sent.extend(
+                    alc_children(&states_of(&world, &out.messages, &a, 1))
+                        .into_iter()
+                        .filter(|(child, _)| *child == STATE)
+                        .map(|(_, value)| value),
+                );
+            }
+            let started = sent.iter().position(|state| *state == start);
+            let after_start = started
+                .and_then(|from| sent[from..].iter().find(|state| **state != start).cloned());
+            assert_eq!(
+                after_start.as_ref(),
+                Some(&stop),
+                "{device}: the sprint start, then the stop: {sent:?}"
+            );
+            let slide_m = position(&world).horizontal_distance(released_at);
+            assert!(
+                slide_m >= LEAST_SLIDE_M,
+                "{device}: the body slides on in the stop: {slide_m} m"
             );
         }
     }

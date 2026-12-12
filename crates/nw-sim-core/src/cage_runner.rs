@@ -41,6 +41,7 @@
 //! 5. The layers: each running action's fragment plays in its layer and state
 //!    ([`FragmentStates`]); its sequence is the fragment's for the tag state
 //!    ([`PlayerSlayer::sequence_for`]).
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
@@ -1099,6 +1100,49 @@ pub struct RunnerState {
     /// each with the action reinstalled: they are part of its exits when an install stops it
     /// in the record ([`CageRunner::reset_activities`]).
     reset_exits: Vec<InterruptedExit>,
+    /// The tag changes of the exits of the actions whose deactivation finished them in this
+    /// record: the record's first walk reads the tags without them ([`CageRunner::go_on`]).
+    end_exits: Option<EndExits>,
+}
+
+/// The tag changes that the exits of the actions whose deactivation finished them made in a
+/// record ([`RunnerState::end_exits`]).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct EndExits {
+    /// The tags the exits took out.
+    removed: Vec<String>,
+    /// The tags the exits put in.
+    added: Vec<String>,
+}
+
+impl EndExits {
+    /// The changes from the tag state `before` to `after`; `None` when there are none.
+    fn of(before: &[String], after: &[String]) -> Option<Self> {
+        InterruptedExit::of(0, before, after).map(|exit| Self {
+            removed: exit.removed,
+            added: exit.added,
+        })
+    }
+
+    /// The tag state `tags` without these changes.
+    fn undone(&self, tags: &[String]) -> Vec<String> {
+        let mut own: Vec<String> = tags
+            .iter()
+            .filter(|tag| {
+                !self
+                    .added
+                    .iter()
+                    .any(|added| added.eq_ignore_ascii_case(tag))
+            })
+            .cloned()
+            .collect();
+        for tag in &self.removed {
+            if !own.iter().any(|held| held.eq_ignore_ascii_case(tag)) {
+                own.push(tag.clone());
+            }
+        }
+        own
+    }
 }
 
 /// The tag changes that the exits of the actions an install stopped made: the installing
@@ -2788,6 +2832,7 @@ impl CageRunner {
         for _ in 0..RECORD_WALKS {
             let queue = self.queue(state, frame, &asked, &finished);
             let started = self.start(state, frame, &queue, &asked);
+            state.end_exits = None;
             let tags_before = state.tags.clone();
             // A walk that started an action already ran the activities after its pass
             // ([`CageRunner::start`]); the next walk's queue reads their tags before they run
@@ -3191,6 +3236,16 @@ impl CageRunner {
     /// `Attack_Start_Charge`, 0.667 s, goes on to `Attack_Heavy_Charged` at 0.667 s, and its
     /// action stops on `IfFragmentDone` or `block`: a full charge swings by itself).
     ///
+    /// The record's first queue walk reads the tags before the exits of the actions whose
+    /// deactivation finished them ([`RunnerState::end_exits`]). Observed (sweep C text):
+    /// `FUN_140c99650` only sets status 4 on the action and its children, and the queue
+    /// `FUN_14484c2d0` then only takes the action off its installed list before its walk tests
+    /// the activations (`FUN_142a67df0`); no exit activity runs between. Observed (patched
+    /// client trace and sim logs 2026-12-11, records 15520 and 352 of two plays): at a key
+    /// release in `Sprint_Start`, whose deactivation holds with no move key, the client played
+    /// `Nav_Stop` (`2767`, which needs `Walk`, `Run` or `Sprint`) and slid on 0.26 to 0.39 m;
+    /// ours ran `Sprint_Start`'s exit first (`Sprint` off), started `Idle` and held the body.
+    ///
     /// A transition to a fragment on none of the action's scopes ends the action, and its
     /// activation may start it again in the record. Observed: retail raises the block again
     /// from the record of the press in 41 own presses 1 to 20 records into
@@ -3416,9 +3471,29 @@ impl CageRunner {
         }
         finished.sort_unstable();
         finished.dedup();
-        for index in finished.into_iter().rev() {
+        // The actions whose deactivation finished them stop last: the record's first queue
+        // walk reads the tags without their exits ([`RunnerState::end_exits`]).
+        let (ends, others): (Vec<usize>, Vec<usize>) = finished
+            .into_iter()
+            .partition(|index| ended.contains(&state.running[*index].entry));
+        for index in others.into_iter().rev() {
             self.stop(state, frame, index);
         }
+        let tags_before_ends = state.tags.clone();
+        let ends: Vec<usize> = ends
+            .into_iter()
+            .map(|index| state.running[index].entry)
+            .collect();
+        for entry in ends {
+            if let Some(index) = state
+                .running
+                .iter()
+                .position(|running| running.entry == entry)
+            {
+                self.stop(state, frame, index);
+            }
+        }
+        state.end_exits = EndExits::of(&tags_before_ends, &state.tags);
         (asked, ended)
     }
 
@@ -3510,7 +3585,7 @@ impl CageRunner {
         if self.ignored_by_grid(entry) {
             return true;
         }
-        let world = RunnerWorld::of(self, state, frame);
+        let world = RunnerWorld::of_queue(self, state, frame);
         // The installed actions are those of the controller's scopes (findings 6.2 step 1): an
         // action on no scope does not take part.
         state
@@ -3551,7 +3626,7 @@ impl CageRunner {
             }
             // The actions the queue took before this one wait already
             // (`IfActionStatus Pending`).
-            let world = RunnerWorld::of(self, state, frame);
+            let world = RunnerWorld::of_queue(self, state, frame);
             let activates = state.kept.contains(&entry)
                 || self
                     .action(entry)
@@ -3642,7 +3717,7 @@ impl CageRunner {
                 && !asked.contains(&entry)
                 && !state.kept.contains(&entry)
                 && !action.activation.as_ref().is_some_and(|condition| {
-                    condition.holds_in(&RunnerWorld::of(self, state, frame))
+                    condition.holds_in(&RunnerWorld::of_queue(self, state, frame))
                 })
             {
                 continue;
@@ -4641,6 +4716,9 @@ struct RunnerWorld<'r> {
     /// The main-hand option in use that the slot aliases name: the state's, or the one an
     /// earlier activity of the pass put in use ([`CageRunner::activities_of`]).
     hand: ActiveHand,
+    /// The actions' tags the tag tests read: the state's, or those of the first queue walk
+    /// ([`RunnerState::end_exits`]).
+    tags: Cow<'r, [String]>,
 }
 
 impl<'r> RunnerWorld<'r> {
@@ -4658,6 +4736,21 @@ impl<'r> RunnerWorld<'r> {
             clips_us: state.record_start_us,
             sheathing: &[],
             hand: ActiveHand::of(state),
+            tags: Cow::Borrowed(&state.tags),
+        }
+    }
+
+    /// The world of the record's first queue walk: its tag tests read the tags before the
+    /// exits of the actions whose deactivation finished them ([`RunnerState::end_exits`]).
+    fn of_queue(runner: &'r CageRunner, state: &'r RunnerState, frame: &'r CageFrame<'r>) -> Self {
+        Self {
+            tags: state
+                .end_exits
+                .as_ref()
+                .map_or(Cow::Borrowed(&state.tags[..]), |exits| {
+                    Cow::Owned(exits.undone(&state.tags))
+                }),
+            ..Self::of(runner, state, frame)
         }
     }
 
@@ -4810,7 +4903,7 @@ impl<'r> RunnerWorld<'r> {
 impl CageWorld for RunnerWorld<'_> {
     fn tag(&self, tag: &str) -> bool {
         self.runner
-            .tag_state(&self.state.tags, &self.state.frame_tags_out, self.frame)
+            .tag_state(&self.tags, &self.state.frame_tags_out, self.frame)
             .iter()
             .any(|own| own.eq_ignore_ascii_case(tag))
             || self.frame.engine.tag(tag)

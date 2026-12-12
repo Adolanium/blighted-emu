@@ -674,8 +674,24 @@ impl AlcPosture {
 /// the jump (`13=0e`, 13,586 of 19,012 clears 167 to 333 ms after the jump started) and at the
 /// fall (`13=0d`, 884 of 996 in the fall's first state), and on at the landing (`13=0c`, 9,299
 /// of 14,991 sets in the landing's first state); it is on in 99.8 % of the states that stand
-/// still (`13=1f`), 4 % of the falls and 9 % of the swims (`13=06`).
+/// still (`13=1f`), 4 % of the falls and 9 % of the swims (`13=06`). Retail own states (1,193
+/// streams, `remote-flags-2026-11-19/anaO.txt`): 121,520 clears and 122,055 sets; on in 2.2 % of
+/// the own states in a fall (wire state 13), 27.7 % in a jump, 99.8 % standing still. The client
+/// builds the server's own state record with this byte (`FUN_142a2bc70`: `+0x450` from children
+/// 41 and 42) and a take-over copies it into its own record (`FUN_142a25ba0`); its
+/// `HeightToGround` test (`FUN_142be5b80`) holds only while the record's slot `0xe0`
+/// (`0x142a28ae0`, this bit) is clear.
 const DATA_BITS_GROUNDED: u8 = 0x10;
+
+/// `bits` with the floor bit ([`DATA_BITS_GROUNDED`]) set for a body on a floor, clear for one
+/// off it.
+pub const fn with_floor_bit(bits: u8, on_floor: bool) -> u8 {
+    if on_floor {
+        bits | DATA_BITS_GROUNDED
+    } else {
+        bits & !DATA_BITS_GROUNDED
+    }
+}
 /// The `dataBits` bit that another player's dodge clears (Observed,
 /// `retail-2026-11-19-towns-duels`: 292 of the 300 clears of another player's bit `0x02` came in
 /// a dodge's start state, `d3` to `d1`, and 251 set it again in the same dodge 384/400/415 ms
@@ -718,10 +734,7 @@ impl Default for RemoteMoveFlags {
 impl RemoteMoveFlags {
     /// The `dataBits` byte of these flags.
     pub const fn data_bits(self) -> u8 {
-        let mut bits = REMOTE_DATA_BITS;
-        if !self.grounded {
-            bits &= !DATA_BITS_GROUNDED;
-        }
+        let mut bits = with_floor_bit(REMOTE_DATA_BITS, self.grounded);
         if self.dodging {
             bits &= !DATA_BITS_DODGE;
         }
