@@ -533,13 +533,18 @@ mod tests {
         use crate::{Character, CharacterInput};
         /// The records' frame, s.
         const FRAME_S: f32 = 1.0 / 30.0;
-        /// The most the stop may lie off the client's place, m: the client stops 0.06 m short
-        /// of where our capsule meets the plank, a gap ours does not keep.
-        const MATCH_M: f32 = 0.1;
+        /// The most the stop may lie off the client's place, m. The face is 71° steep and the
+        /// client's round bottom meets it under the plain step; ours now stops 0.015 m past the
+        /// client's (0.06 m with the upright lines only). Our feet stand 0.011 m over the
+        /// client's there, and the client's bottom middle stays 0.417 m off the face where ours
+        /// reaches the radius: that last 0.007 m is open.
+        const MATCH_M: f32 = 0.02;
+        /// The client's place at the first record of the strafe (the server's stood 0.025 m
+        /// lower).
         const START: Position = Position {
-            x: 9176.646,
-            y: 9407.957,
-            z: 545.354,
+            x: 9176.636,
+            y: 9407.96,
+            z: 545.379,
         };
         /// Each record's right key and camera yaw.
         const RECORDS: [(i8, f32); 18] = [

@@ -1533,8 +1533,12 @@
               "proof": "tests"
             },
             {
-              "check": "A walk at a solid that meets the player's capsule under the wall test's height (a table's or a rail's edge or a sloped plank, open under it) walks up to the solid and slides along it, and the standing shape fits all the way: before, ours walked on until the standing shape no longer fitted and the inventory screen closed at once (live 2026-12-12: the stop 0.06 m past the client's, which keeps a gap to the solid; tests, one on the real level).",
+              "check": "A walk at a solid that meets the player's capsule under the wall test's height (a table's or a rail's edge or a sloped plank, open under it) walks up to the solid and slides along it, and the standing shape fits all the way: before, ours walked on until the standing shape no longer fitted and the inventory screen closed at once (live 2026-12-12; tests, one on the real level). A face too steep to stand on also may not cross the capsule's round bottom under the plain step, unless it is a step's face: at a 71° face the stop came 0.06 m past the client's and is now 0.015 m past it (tests, one on the real level).",
               "proof": "tests"
+            },
+            {
+              "check": "Open (live 2026-12-12): at a face 71° steep the client's round bottom middle stays 0.417 m off the face where ours reaches the radius 0.41 m, while retail bodies stand 0.409 m from upright walls; with our feet 0.011 m over the client's there, the stop is 0.015 m past the client's.",
+              "proof": "none"
             },
             {
               "check": "Open (live 2026-12-11): after a GM teleport into a spirit shrine the server held the body out of a small spot the client walked through. Cause Unknown: a collision difference between the client and the server.",
