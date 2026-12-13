@@ -1565,6 +1565,10 @@
               "proof": "tests"
             },
             {
+              "check": "A sheathe moves the weapon model out of the hand on the player's own screen (2026-12-12, tests). The client moves the model at its own sheathe point; the server's put-away now reaches it two input records later, inside retail's 18 to 68 ms. Before, a server on the same PC could tell it first, and the weapon stayed in the hand. Live check open.",
+              "proof": "tests"
+            },
+            {
               "check": "The auto traversal option (2026-12-12, tests with keyboard and controller): with the option on, a walk into a fence or a step vaults or steps up with no jump key, as the retail client does. Before, the server ignored the option and each auto vault pulled the player back.",
               "proof": "tests"
             },
@@ -7055,5 +7059,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-12",
-  "lastCommit": "9be52ad3"
+  "lastCommit": "49746b46"
 }
