@@ -2153,7 +2153,17 @@ impl Mobs {
                 continue;
             };
             let live = self.live.contains_key(&index);
+            let [x, y, _] = spawn.position;
             if live && !holds(spawn, true) {
+                // live 2026-12-13: a night haven boss left at dawn with no line
+                tracing::info!(
+                    mob = mob_entity(index),
+                    vitals = spawn.vitals_id,
+                    level = spawn.level,
+                    x,
+                    y,
+                    "time of day spawn left"
+                );
                 self.live.remove(&index);
                 self.awake.remove(&index);
                 self.left.push(mob_entity(index));
@@ -2168,6 +2178,14 @@ impl Mobs {
                 {
                     grid.insert(index, at);
                 }
+                tracing::info!(
+                    mob = mob_entity(index),
+                    vitals = spawn.vitals_id,
+                    level = spawn.level,
+                    x,
+                    y,
+                    "time of day spawn came"
+                );
                 self.live.insert(index, mob);
                 self.respawned.push(mob_entity(index));
             }

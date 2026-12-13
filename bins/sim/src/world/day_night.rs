@@ -214,6 +214,7 @@ impl SimWorld {
             return;
         }
         self.world_clock.spawns_held = Some(phase);
+        tracing::debug!(phase, server_ms, "timed spawns held");
         let content = Arc::clone(&self.content);
         self.mobs
             .hold_time_of_day(|spawn, live| content.time_of_day.spawn_holds(spawn, phase, live));
