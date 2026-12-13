@@ -331,13 +331,13 @@ fn print_run(
     {
         println!("bot {seat} build: {build}");
     }
-    for (seat, refused) in run
-        .bots
-        .iter()
-        .enumerate()
-        .filter_map(|(seat, bot)| Some((seat, bot.setup_refused.as_deref()?)))
-    {
-        println!("bot {seat} setup refused: {refused}");
+    for (seat, bot) in run.bots.iter().enumerate() {
+        if let Some(refused) = &bot.setup_refused {
+            println!("bot {seat} setup refused: {refused}");
+        }
+        if let Some(refused) = &bot.dress_refused {
+            println!("bot {seat} build step refused: {refused}");
+        }
     }
     let count = |test: fn(&BotReport) -> bool| run.bots.iter().filter(|bot| test(bot)).count();
     println!(

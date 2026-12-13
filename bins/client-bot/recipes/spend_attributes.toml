@@ -1,0 +1,49 @@
+name = "spend_attributes"
+action = "spend_attributes"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/20261005-172122-036-250187a43c9fdb1b/20261005-172122-036/dtls/ledger.bin"
+connection = "2673429330976:0"
+from_ms = 1791213768900
+to_ms = 1791213769100
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads each body and writes the same bytes back, or the rewrite sends the type as recorded (checked by the gate)",
+    "the bot's own choice: the attributes (CharacterAttributeType, FUN_142797540) and their points go in the fields (client-bot sends Need::Own)",
+]
+note = "one attribute spend (1502): constitution 3 and dexterity 6; recorded inputs: 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 1502
+record = 7280
+after_frame = 1
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false

@@ -17,17 +17,25 @@
 //! - Each node costs one point; a weapon has its pool's `PointCap` at its top rank.
 //! - A weapon has three ability slots (`nw_messages::abilities`: at most three mapped slots).
 //!
-//! The order of the nodes is the order a player at a lower rank buys them in: the paths to three
-//! abilities first, then the other nodes the rules allow. A bot buys as many as the server says
-//! its weapon has points for.
+//! A bot picks three abilities and the paths to them first, then other nodes that are no ability,
+//! so that it owns exactly its three abilities. It sends them as the retail client sends an
+//! accepted tree (Observed: two accepts of a retail capture, 2026-09-27, musket table, 18 and 19
+//! nodes): one 1112 a node, the rows from the top, an apply (2857) after each row's nodes, and
+//! after the 1112 of each ability a 2701 that maps it into the next free slot. The nodes of a row
+//! go in the order they were picked; the order of the two trees in one accept is Unknown (the
+//! captures accept one tree at a time), and a bot sends the first tree first.
 //!
 //! Before its measured part a bot gets the level, the weapon ranks and the items of its build
 //! from game master lines ([`Build::setup_lines`], plan hard rule 5): what a player would have
-//! from playing. Wearing them and spending the points is the bot's own client work.
+//! from playing. Wearing them and spending the points is the bot's own client work
+//! ([`crate::dress`]).
+
+use std::collections::BTreeMap;
 
 use nw_formats::player_builds::{
     ArmorSlot, ArmorWeight, Attribute, PlayerBuilds, TreeNode, WeaponMastery,
 };
+use nw_messages::paperdoll::slot;
 
 /// The owned nodes the last row of a tree needs above it (`masterynode.luac`).
 pub const FINAL_ROW_NODES: usize = 10;
@@ -42,6 +50,10 @@ const SECOND_WEAPON_WEIGHT: u64 = 2;
 const CONSTITUTION_WEIGHT: u64 = 1;
 /// The attribute shares are counted over this many points.
 pub const ATTRIBUTE_SHARE_POINTS: u32 = 100;
+
+/// The paperdoll slots of the armor, head to feet: the order of [`ArmorSlot::ALL`] and of
+/// [`Build::armor`].
+const ARMOR_SLOTS: [u32; 5] = [slot::HEAD, slot::CHEST, slot::HANDS, slot::LEGS, slot::FEET];
 
 /// The game master lines of the setup (the sim's chat commands `!level <level>`,
 /// `!mastery <mastery id> <rank>` and `!give <item id> <quantity>`).
@@ -90,9 +102,10 @@ pub struct WeaponBuild {
     pub rank: u16,
     /// The weapon item.
     pub item: String,
-    /// The tree nodes in the order the weapon's points buy them.
-    pub nodes: Vec<String>,
-    /// The abilities of the slots, in slot order; fewer than three when the points own fewer.
+    /// The tree nodes in the order the client sends them: by tree, then by row from the top.
+    pub nodes: Vec<TreeNode>,
+    /// The abilities of the slots, in slot order (the order of [`Self::nodes`]); fewer than
+    /// three when the points own fewer.
     pub slots: Vec<String>,
 }
 
@@ -112,6 +125,8 @@ pub struct Build {
     /// How the attribute points are shared: each attribute's points of
     /// [`ATTRIBUTE_SHARE_POINTS`].
     pub attributes: Vec<(Attribute, u32)>,
+    /// The client item index of each item of the build that the table indexes.
+    pub item_indexes: BTreeMap<String, u32>,
 }
 
 impl Build {
@@ -161,14 +176,21 @@ impl Build {
         };
         let weapons = [weapon(first, &mut rng), weapon(second, &mut rng)];
         let attributes = attributes(first.attribute, second.attribute, &mut rng);
-        Ok(Self {
+        let mut build = Self {
             level: table.max_level,
             weapons,
             weight,
             armor,
             shield,
             attributes,
-        })
+            item_indexes: BTreeMap::new(),
+        };
+        build.item_indexes = build
+            .equips()
+            .into_iter()
+            .filter_map(|(item, _)| Some((item.to_owned(), *table.item_indexes.get(item)?)))
+            .collect();
+        Ok(build)
     }
 
     /// The game master lines that give the bot its level, its weapon ranks and its items: the
@@ -181,13 +203,30 @@ impl Build {
             .iter()
             .map(|weapon| format!("{MASTERY_COMMAND} {} {}", weapon.pool, weapon.rank));
         let items = self
-            .weapons
-            .iter()
-            .map(|weapon| &weapon.item)
-            .chain(&self.shield)
-            .chain(&self.armor)
-            .map(|item| format!("{GIVE_COMMAND} {item} {GIVEN_QUANTITY}"));
+            .equips()
+            .into_iter()
+            .map(|(item, _)| format!("{GIVE_COMMAND} {item} {GIVEN_QUANTITY}"));
         std::iter::once(level).chain(ranks).chain(items).collect()
+    }
+
+    /// Each item of the build with the paperdoll slot it is worn in: the main weapon in the first
+    /// main-hand option, the second weapon in the second, the shield in the off hand, then the
+    /// armor head to feet.
+    #[must_use]
+    pub fn equips(&self) -> Vec<(&str, u32)> {
+        let [first, second] = &self.weapons;
+        [
+            (first.item.as_str(), slot::MAIN_HAND_OPTION_1),
+            (second.item.as_str(), slot::MAIN_HAND_OPTION_2),
+        ]
+        .into_iter()
+        .chain(
+            self.shield
+                .as_deref()
+                .map(|shield| (shield, slot::OFF_HAND_OPTION_1)),
+        )
+        .chain(self.armor.iter().map(String::as_str).zip(ARMOR_SLOTS))
+        .collect()
     }
 
     /// One line for a report: each weapon with its abilities, then the armor weight.
@@ -214,34 +253,41 @@ fn weapon(mastery: &WeaponMastery, rng: &mut Rng) -> WeaponBuild {
     let mut owned: Vec<&TreeNode> = Vec::new();
     let mut wanted: Vec<&TreeNode> = mastery.nodes.iter().filter(|node| node.active).collect();
     rng.shuffle(&mut wanted);
-    let mut slots = Vec::new();
+    let mut abilities = 0;
     for ability in wanted {
-        if slots.len() == ABILITY_SLOTS {
+        if abilities == ABILITY_SLOTS {
             break;
         }
         if let Some(path) = tree.path_to(ability, &owned, rng)
             && owned.len() + path.len() <= budget
         {
             owned.extend(path);
-            slots.push(ability.id.clone());
+            abilities += 1;
         }
     }
     while owned.len() < budget {
         let open: Vec<&TreeNode> = mastery
             .nodes
             .iter()
-            .filter(|node| tree.can_buy(node, &owned))
+            .filter(|node| !node.active && tree.can_buy(node, &owned))
             .collect();
         let Some(node) = rng.pick(&open) else {
             break;
         };
         owned.push(node);
     }
+    // A stable sort: the nodes of a row keep their picked order.
+    owned.sort_by_key(|node| (node.tree, node.row));
+    let slots = owned
+        .iter()
+        .filter(|node| node.active)
+        .map(|node| node.id.clone())
+        .collect();
     WeaponBuild {
         pool: mastery.pool.clone(),
         rank: mastery.max_rank,
         item: rng.pick(&mastery.items).cloned().unwrap_or_default(),
-        nodes: owned.iter().map(|node| node.id.clone()).collect(),
+        nodes: owned.into_iter().cloned().collect(),
         slots,
     }
 }
@@ -322,8 +368,8 @@ impl<'a> Tree<'a> {
     }
 
     /// The nodes to buy, in order, so that `target` is owned after `owned`: for each row above
-    /// it with no owned node, a node of that row at random, then its required nodes, then
-    /// itself. `None` when no such order exists.
+    /// it with no owned node, a node of that row that is no ability, at random, then its required
+    /// nodes, then itself. `None` when no such order exists.
     fn path_to(
         &self,
         target: &'a TreeNode,
@@ -348,7 +394,7 @@ impl<'a> Tree<'a> {
                 let open: Vec<&'a TreeNode> = self
                     .nodes
                     .iter()
-                    .filter(|node| node.tree == step.tree && node.row == row)
+                    .filter(|node| node.tree == step.tree && node.row == row && !node.active)
                     .filter(|node| self.can_buy(node, &bought))
                     .collect();
                 let node = *rng.pick(&open)?;
@@ -486,6 +532,7 @@ mod tests {
             })
             .collect();
         PlayerBuilds {
+            item_indexes: BTreeMap::new(),
             max_level: MAX_LEVEL,
             weapons: vec![
                 mastery(GREAT_SWORD, false, Attribute::Strength),
@@ -507,28 +554,35 @@ mod tests {
     fn rules_hold(mastery: &WeaponMastery, weapon: &WeaponBuild) {
         let tree = Tree::of(&mastery.nodes);
         let mut owned: Vec<&TreeNode> = Vec::new();
-        for id in &weapon.nodes {
+        for bought in &weapon.nodes {
             let node = mastery
                 .nodes
                 .iter()
-                .find(|node| &node.id == id)
+                .find(|node| node.id == bought.id)
                 .expect("node");
-            assert!(tree.can_buy(node, &owned), "{id} bought against the rules");
+            assert_eq!(node, bought);
+            assert!(
+                tree.can_buy(node, &owned),
+                "{} bought against the rules",
+                node.id
+            );
             owned.push(node);
         }
         assert!(weapon.nodes.len() <= mastery.point_cap as usize);
-        for ability in &weapon.slots {
-            assert!(
-                weapon.nodes.contains(ability),
-                "{ability} slotted, not owned"
-            );
-            let node = mastery
+        assert!(
+            weapon
                 .nodes
-                .iter()
-                .find(|node| &node.id == ability)
-                .expect("node");
-            assert!(node.active, "{ability} slotted, not an ability");
-        }
+                .windows(2)
+                .all(|pair| (pair[0].tree, pair[0].row) <= (pair[1].tree, pair[1].row)),
+            "the nodes go by tree, then row"
+        );
+        let abilities: Vec<&String> = weapon
+            .nodes
+            .iter()
+            .filter(|node| node.active)
+            .map(|node| &node.id)
+            .collect();
+        assert_eq!(abilities, weapon.slots.iter().collect::<Vec<_>>());
     }
 
     #[test]

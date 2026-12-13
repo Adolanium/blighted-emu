@@ -3,8 +3,9 @@
 //! 3): its own entity (`ClientAddEntryMsg`), its own states (place, state number, throttle flag:
 //! `nw_rep_client::own_state`), its own life (its vitals), the level and phasing messages it
 //! answers, the entities in view with their last place, the answers to its interactions, the
-//! invites to it (its own groups and generic invite states), and the system chat lines it gets
-//! (the answers to its game master lines).
+//! invites to it (its own groups and generic invite states), the system chat lines it gets
+//! (the answers to its game master lines), and what its build step reads: its bag, the unspent
+//! and spent points of its weapon pools, its ability tables and its unspent attribute points.
 //! Everything is read with `nw-messages`; nothing is computed by a server rule.
 
 use std::collections::BTreeMap;
@@ -18,6 +19,10 @@ use nw_messages::social::chat::{
     RECEIVE_CHAT_MESSAGE_TYPE_INDEX,
 };
 use nw_messages::social::states::GroupsState;
+use nw_messages::{
+    AbilityState, AttributeState, BAG_COMPONENT, ItemRecord, MappedTable, PointEntry,
+    ProgressionPointState,
+};
 use nw_messages::{
     EntitySlots, HEALTHY_GATHERABLE, InputPosition, LOCAL_PLAYER_INTEREST, MemberState,
     MessageError, PLAYER_VITALS_ID, RAW_ID_LEN, ServerMessage, SlotRead, SlotUpdate, VitalsData,
@@ -158,6 +163,17 @@ pub struct World {
     own_team: Option<u8>,
     /// The bodies of the system chat lines (lines with no sender) not taken yet.
     system_lines: Vec<String>,
+    /// The own bag, by bag slot.
+    bag: Vec<ItemRecord>,
+    /// The own point pools and their unspent points (parallel lists).
+    pool_ids: Vec<u32>,
+    pool_counts: Vec<u16>,
+    /// The own spent points.
+    points: Vec<PointEntry>,
+    /// The own ability tables with their mapped slots, in the order of the own ability state.
+    ability_tables: Vec<MappedTable>,
+    /// The own unspent attribute points.
+    unspent_attributes: Option<u32>,
     received: u64,
 }
 
@@ -258,6 +274,7 @@ impl World {
                 }
                 self.read_own_invites(update);
                 self.read_own_goals(update);
+                self.read_own_build(update);
                 self.own_states
                     .add_members(0, self.received, &update.members)
                     .map_err(WorldError::OwnState)?;
@@ -299,6 +316,88 @@ impl World {
                 _ => {}
             }
         }
+    }
+
+    /// Keeps what the build step reads of `update`: the bag, the point pools and spent points,
+    /// the ability tables and the unspent attribute points.
+    fn read_own_build(&mut self, update: &SlotUpdate) {
+        for member in &update.members {
+            match &member.state {
+                MemberState::Container(container) if member.component == BAG_COMPONENT => {
+                    if let Some(items) = &container.items {
+                        items.apply_to(&mut self.bag);
+                    }
+                }
+                MemberState::ProgressionPoints(ProgressionPointState {
+                    pool_ids,
+                    pool_counts,
+                    point_entries,
+                    ..
+                }) => {
+                    if let Some(ids) = pool_ids {
+                        ids.apply_to(&mut self.pool_ids);
+                    }
+                    if let Some(counts) = pool_counts {
+                        counts.apply_to(&mut self.pool_counts);
+                    }
+                    if let Some(points) = point_entries {
+                        points.apply_to(&mut self.points);
+                    }
+                }
+                MemberState::Abilities(AbilityState {
+                    persistent: Some(abilities),
+                }) => {
+                    self.ability_tables.clone_from(&abilities.tables);
+                }
+                MemberState::Attributes(AttributeState {
+                    persistent: Some(points),
+                    ..
+                }) => self.unspent_attributes = Some(points.unspent),
+                _ => {}
+            }
+        }
+    }
+
+    /// The own bag, by bag slot (an empty slot has quantity 0).
+    pub fn bag(&self) -> &[ItemRecord] {
+        &self.bag
+    }
+
+    /// The unspent points of the own pool `pool`, once its pool came.
+    pub fn pool_points(&self, pool: u32) -> Option<u16> {
+        let index = self.pool_ids.iter().position(|id| *id == pool)?;
+        self.pool_counts.get(index).copied()
+    }
+
+    /// How many points of the own pool `pool` hold a point.
+    pub fn spent_points(&self, pool: u32) -> usize {
+        self.points
+            .iter()
+            .filter(|entry| entry.pool == pool && entry.level > 0)
+            .count()
+    }
+
+    /// The place of the ability table `table` in the own ability state: the table of a 2701.
+    pub fn ability_table(&self, table: u32) -> Option<u16> {
+        let index = self
+            .ability_tables
+            .iter()
+            .position(|known| known.table == table)?;
+        u16::try_from(index).ok()
+    }
+
+    /// The abilities mapped in the slots of the own ability table `table` (0: an empty slot).
+    pub fn mapped(&self, table: u32) -> Vec<u32> {
+        self.ability_tables
+            .iter()
+            .find(|known| known.table == table)
+            .map(|known| known.slots.iter().map(|slot| slot.ability).collect())
+            .unwrap_or_default()
+    }
+
+    /// The own unspent attribute points, once the attribute state came.
+    pub const fn unspent_attributes(&self) -> Option<u32> {
+        self.unspent_attributes
     }
 
     /// The living players in view, with a place, of another team of the own game mode than

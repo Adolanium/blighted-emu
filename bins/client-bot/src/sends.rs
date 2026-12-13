@@ -12,23 +12,34 @@
 //! group accept (3495) names the invite id of the own groups state, and a duel answer (3406)
 //! follows an invite in the own generic invite state. The field takes the bot's value; every
 //! other field stays the retail one.
+//!
+//! A message that carries the bot's own choice ([`Need::Own`]: an equip (3895), a weapon point
+//! (1112), a mapped ability (2701), an attribute spend (1502)) goes out only with the value the
+//! bot set ([`Prepared::with_fill`]); a course never plays it.
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use nw_capture::{ConnectionId, connection_messages};
+use nw_messages::facet::EQUIP_ITEM_TYPE_INDEX;
 use nw_messages::game_mode::GameModeClientMsg;
 use nw_messages::generic_invite::{
     InviteCall, REPLY_TO_INVITE_TYPE_INDEX as DUEL_REPLY_TYPE_INDEX, SEND_NEW_INVITE_TYPE_INDEX,
 };
 use nw_messages::mount::MountClientMsg;
+use nw_messages::points_client::{
+    ASSIGN_POOL_POINTS_TYPE_INDEX, CHANGE_MAPPED_ABILITY_TYPE_INDEX,
+    SPEND_ATTRIBUTE_POINTS_TYPE_INDEX,
+};
 use nw_messages::social::SocialCall;
 use nw_messages::social::groups::{
     GROUP_INVITE_TYPE_INDEX, GroupCall, REPLY_TO_INVITE_TYPE_INDEX as GROUP_REPLY_TYPE_INDEX,
 };
 use nw_messages::travel::TravelClientMsg;
 use nw_messages::war_signup::WarSignupClientMsg;
-use nw_messages::{BodyCodec, ClientFacetMsg, ClientOptionMsg, RAW_ID_LEN, RequestRespawnMsg};
+use nw_messages::{
+    BodyCodec, ClientFacetMsg, ClientOptionMsg, PointsClientMsg, RAW_ID_LEN, RequestRespawnMsg,
+};
 use nw_rep_client::rep::{RepClient, RepError};
 use nw_rep_client::rewrite::{
     Identity, MessageClass, class_of, client_message, own_entity, rewrite_own_entity,
@@ -77,6 +88,8 @@ pub enum Need {
     GroupInvite,
     /// A duel answer (3406): an invite in the own generic invite state (no field names it).
     GenericInvite,
+    /// An equip, a weapon point, a mapped ability or an attribute spend: the bot's own choice.
+    Own,
 }
 
 impl Need {
@@ -87,6 +100,10 @@ impl Need {
             SEND_NEW_INVITE_TYPE_INDEX | GROUP_INVITE_TYPE_INDEX => Some(Self::PartnerCharacter),
             GROUP_REPLY_TYPE_INDEX => Some(Self::GroupInvite),
             DUEL_REPLY_TYPE_INDEX => Some(Self::GenericInvite),
+            EQUIP_ITEM_TYPE_INDEX
+            | ASSIGN_POOL_POINTS_TYPE_INDEX
+            | CHANGE_MAPPED_ABILITY_TYPE_INDEX
+            | SPEND_ATTRIBUTE_POINTS_TYPE_INDEX => Some(Self::Own),
             _ => None,
         }
     }
@@ -103,6 +120,16 @@ pub struct Known {
     pub generic_invite: bool,
 }
 
+/// One message of the bot's own choice ([`crate::body::Body::play_own`]): its type and, for a
+/// [`Need::Own`] type, the bot's value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnSend {
+    /// The message type.
+    pub type_index: u64,
+    /// The bot's value; `None` for a type with no field to fill (an apply, 2857).
+    pub fill: Option<Fill>,
+}
+
 /// The bot's value of a field that names the other player.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fill {
@@ -110,6 +137,39 @@ pub enum Fill {
     Character(String),
     /// The invite the accept answers.
     GroupInvite([u8; RAW_ID_LEN]),
+    /// An equip (3895): the item's bag slot and instance and the paperdoll slot.
+    Equip {
+        /// The bag slot.
+        bag_slot: u32,
+        /// The paperdoll slot.
+        equip_slot: u32,
+        /// The item instance id.
+        instance: [u8; RAW_ID_LEN],
+    },
+    /// A weapon point (1112): the pool and the progression point (CRC-32 of each lowercase id).
+    Point {
+        /// The pool.
+        pool: u32,
+        /// The progression point.
+        point: u32,
+    },
+    /// A mapped ability (2701): the table's place in the own ability state, the slot and the
+    /// ability (CRC-32 of its lowercase id).
+    Mapped {
+        /// The table.
+        table: u16,
+        /// The slot.
+        slot: u32,
+        /// The ability.
+        ability: u32,
+    },
+    /// An attribute spend (1502): each attribute (`CharacterAttributeType`) and its points.
+    Attributes {
+        /// The attributes.
+        attributes: Vec<u32>,
+        /// The points of each.
+        points: Vec<u32>,
+    },
 }
 
 impl Fill {
@@ -117,6 +177,71 @@ impl Fill {
     fn apply(&self, type_index: u64, body: &[u8]) -> Result<Vec<u8>, SendError> {
         let refused = || SendError::Fill { type_index };
         let failed = |error: nw_messages::MessageError| SendError::Rewrite(error.to_string());
+        if let Some(call) = PointsClientMsg::decode(type_index, body) {
+            let filled = match (self, call.map_err(failed)?) {
+                (
+                    Self::Point { pool, point },
+                    PointsClientMsg::AssignPoolPoints { header, points, .. },
+                ) => PointsClientMsg::AssignPoolPoints {
+                    header,
+                    pool: *pool,
+                    point: *point,
+                    points,
+                },
+                (
+                    Self::Mapped {
+                        table,
+                        slot,
+                        ability,
+                    },
+                    PointsClientMsg::ChangeMappedAbility { header, .. },
+                ) => PointsClientMsg::ChangeMappedAbility {
+                    header,
+                    table: *table,
+                    slot: *slot,
+                    ability: *ability,
+                },
+                (
+                    Self::Attributes { attributes, points },
+                    PointsClientMsg::SpendAttributePoints { header, .. },
+                ) => PointsClientMsg::SpendAttributePoints {
+                    header,
+                    attributes: attributes.clone(),
+                    points: points.clone(),
+                },
+                _ => return Err(refused()),
+            };
+            return Ok(filled.encode());
+        }
+        if type_index == EQUIP_ITEM_TYPE_INDEX
+            && let Some(call) = ClientFacetMsg::decode(type_index, body)
+        {
+            let (
+                Self::Equip {
+                    bag_slot,
+                    equip_slot,
+                    instance,
+                },
+                ClientFacetMsg::EquipItem {
+                    header,
+                    quantity,
+                    flag,
+                    ..
+                },
+            ) = (self, call.map_err(failed)?)
+            else {
+                return Err(refused());
+            };
+            let filled = ClientFacetMsg::EquipItem {
+                header,
+                bag_slot: *bag_slot,
+                equip_slot: *equip_slot,
+                quantity,
+                instance: *instance,
+                flag,
+            };
+            return filled.encode().map_err(failed);
+        }
         if let Some(call) = InviteCall::decode(type_index, body) {
             let (
                 Self::Character(character),
@@ -171,11 +296,21 @@ impl Prepared {
             Some(Need::PartnerCharacter) => Some(Fill::Character(known.partner_character.clone()?)),
             Some(Need::GroupInvite) => Some(Fill::GroupInvite(known.group_invite?)),
             Some(Need::GenericInvite) => known.generic_invite.then_some(None)?,
+            Some(Need::Own) => return None,
         };
         Some(Self {
             fill,
             ..self.clone()
         })
+    }
+
+    /// This message with the bot's own value `fill` in its field ([`Need::Own`]).
+    #[must_use]
+    pub fn with_fill(&self, fill: Fill) -> Self {
+        Self {
+            fill: Some(fill),
+            ..self.clone()
+        }
     }
 
     /// Sends the message as `own_entity` on `client`.
@@ -233,7 +368,8 @@ pub fn fields_known(send: &ClientSend) -> Option<FieldsKnown> {
         return Some(FieldsKnown::Recorded);
     }
     let (type_index, body) = (send.type_index, send.body.as_slice());
-    let readers: [&dyn Fn() -> Option<Vec<u8>>; 9] = [
+    let readers: [&dyn Fn() -> Option<Vec<u8>>; 10] = [
+        &|| Some(PointsClientMsg::decode(type_index, body)?.ok()?.encode()),
         &|| InviteCall::decode(type_index, body)?.ok()?.encode().ok(),
         &|| {
             let (header, call) = SocialCall::decode(type_index, body)?.ok()?;
@@ -474,6 +610,93 @@ mod tests {
         assert_eq!(Need::of(RequestRespawnMsg::TYPE_INDEX), None);
         let respawn = prepared_of(RequestRespawnMsg::TYPE_INDEX);
         assert_eq!(respawn.filled(&Known::default()), Some(respawn));
+    }
+
+    #[test]
+    fn an_own_choice_goes_out_only_with_the_bot_value_and_keeps_the_retail_header() {
+        const RETAIL_HEADER: FacetHeader = FacetHeader {
+            target: 12_344_522_775_171_595_500,
+            entity: 16_379_051_929_854_637_260,
+        };
+        const POOL: u32 = 477_741_255;
+        const POINT: u32 = 504_452_061;
+        for type_index in [
+            EQUIP_ITEM_TYPE_INDEX,
+            ASSIGN_POOL_POINTS_TYPE_INDEX,
+            CHANGE_MAPPED_ABILITY_TYPE_INDEX,
+            SPEND_ATTRIBUTE_POINTS_TYPE_INDEX,
+        ] {
+            assert_eq!(Need::of(type_index), Some(Need::Own));
+            assert_eq!(prepared_of(type_index).filled(&Known::default()), None);
+        }
+        let retail_point = PointsClientMsg::AssignPoolPoints {
+            header: RETAIL_HEADER,
+            pool: 1,
+            point: 2,
+            points: 1,
+        };
+        let filled = Fill::Point {
+            pool: POOL,
+            point: POINT,
+        }
+        .apply(ASSIGN_POOL_POINTS_TYPE_INDEX, &retail_point.encode())
+        .expect("fills");
+        let expected = PointsClientMsg::AssignPoolPoints {
+            header: RETAIL_HEADER,
+            pool: POOL,
+            point: POINT,
+            points: 1,
+        };
+        assert_eq!(filled, expected.encode());
+        let retail_spend = PointsClientMsg::SpendAttributePoints {
+            header: RETAIL_HEADER,
+            attributes: vec![0, 3],
+            points: vec![3, 6],
+        };
+        let filled = Fill::Attributes {
+            attributes: vec![2],
+            points: vec![9],
+        }
+        .apply(SPEND_ATTRIBUTE_POINTS_TYPE_INDEX, &retail_spend.encode())
+        .expect("fills");
+        let expected = PointsClientMsg::SpendAttributePoints {
+            header: RETAIL_HEADER,
+            attributes: vec![2],
+            points: vec![9],
+        };
+        assert_eq!(filled, expected.encode());
+        let retail_equip = ClientFacetMsg::EquipItem {
+            header: RETAIL_HEADER,
+            bag_slot: 169,
+            equip_slot: 25,
+            quantity: 1,
+            instance: [1; RAW_ID_LEN],
+            flag: 0,
+        };
+        let filled = Fill::Equip {
+            bag_slot: 3,
+            equip_slot: 0,
+            instance: INVITE,
+        }
+        .apply(
+            EQUIP_ITEM_TYPE_INDEX,
+            &retail_equip.encode().expect("encodes"),
+        )
+        .expect("fills");
+        let expected = ClientFacetMsg::EquipItem {
+            header: RETAIL_HEADER,
+            bag_slot: 3,
+            equip_slot: 0,
+            quantity: 1,
+            instance: INVITE,
+            flag: 0,
+        };
+        assert_eq!(filled, expected.encode().expect("encodes"));
+        assert!(matches!(
+            Fill::Point { pool: 1, point: 2 }
+                .apply(SPEND_ATTRIBUTE_POINTS_TYPE_INDEX, &retail_spend.encode()),
+            Err(SendError::Fill { .. })
+        ));
     }
 
     #[test]

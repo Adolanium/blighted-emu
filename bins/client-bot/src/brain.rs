@@ -24,7 +24,7 @@ use crate::sends::{Known, PreparedSends};
 use crate::world::World;
 
 /// The player actions of plan step 3, in plan order: the `action` of each recipe.
-pub const ACTIONS: [&str; 30] = [
+pub const ACTIONS: [&str; 33] = [
     STAND,
     "walk_forward",
     "walk_forward_left",
@@ -55,10 +55,19 @@ pub const ACTIONS: [&str; 30] = [
     WAR_JOIN,
     RESPAWN,
     DUEL,
+    EQUIP_ITEM,
+    SPEND_WEAPON_POINTS,
+    SPEND_ATTRIBUTES,
 ];
 
 /// Stand still.
 pub const STAND: &str = "stand";
+/// Wear an item of the bag (the build step, [`crate::dress`]).
+pub const EQUIP_ITEM: &str = "equip_item";
+/// Buy the nodes of a weapon tree and map its abilities (the build step).
+pub const SPEND_WEAPON_POINTS: &str = "spend_weapon_points";
+/// Spend the attribute points (the build step).
+pub const SPEND_ATTRIBUTES: &str = "spend_attributes";
 /// Run forward (the walk the brain steers with).
 pub const WALK_FORWARD: &str = "walk_forward";
 /// Sprint.

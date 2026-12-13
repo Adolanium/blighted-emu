@@ -1,0 +1,164 @@
+name = "spend_weapon_points"
+action = "spend_weapon_points"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/20260927-223955-324-59219bef27b21c82/20260927-223955-324/dtls/ledger.bin"
+connection = "2642837609872:0"
+from_ms = 1790541713300
+to_ms = 1790541713500
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads each body and writes the same bytes back, or the rewrite sends the type as recorded (checked by the gate)",
+    "the bot's own choice: the pool and point of each node and the table, slot and ability of each mapped ability go in the fields (client-bot sends Need::Own)",
+    "the burst order: one 1112 a node, a 2701 right after an ability's 1112 into the next free slot, a 2857 after each row (Observed in two accepts of this capture; the 2857 per row is Inferred)",
+]
+note = "one accepted weapon tree (musket, table 18) in one frame: 1112 per node, 2701 per ability, 2857 per row; recorded inputs: 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = true
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 1112
+record = 8567
+after_frame = 1
+
+[[steps]]
+kind = "send"
+type_index = 1112
+record = 8567
+after_frame = 1
+
+[[steps]]
+kind = "send"
+type_index = 2701
+record = 8567
+after_frame = 1
+
+[[steps]]
+kind = "send"
+type_index = 2857
+record = 8567
+after_frame = 1
+
+[[steps]]
+kind = "send"
+type_index = 1112
+record = 8567
+after_frame = 1
+
+[[steps]]
+kind = "send"
+type_index = 2701
+record = 8567
+after_frame = 1
+
+[[steps]]
+kind = "send"
+type_index = 1112
+record = 8567
+after_frame = 1
+
+[[steps]]
+kind = "send"
+type_index = 1112
+record = 8567
+after_frame = 1
+
+[[steps]]
+kind = "send"
+type_index = 2857
+record = 8567
+after_frame = 1
+
+[[steps]]
+kind = "send"
+type_index = 1112
+record = 8567
+after_frame = 1
+
+[[steps]]
+kind = "send"
+type_index = 1112
+record = 8567
+after_frame = 1
+
+[[steps]]
+kind = "send"
+type_index = 1112
+record = 8567
+after_frame = 1
+
+[[steps]]
+kind = "send"
+type_index = 2857
+record = 8567
+after_frame = 1
+
+[[steps]]
+kind = "send"
+type_index = 1112
+record = 8567
+after_frame = 1
+
+[[steps]]
+kind = "send"
+type_index = 1112
+record = 8567
+after_frame = 1
+
+[[steps]]
+kind = "send"
+type_index = 2857
+record = 8568
+after_frame = 1
+
+[[steps]]
+kind = "send"
+type_index = 1112
+record = 8568
+after_frame = 1
+
+[[steps]]
+kind = "send"
+type_index = 2857
+record = 8568
+after_frame = 1
+
+[[steps]]
+kind = "send"
+type_index = 1112
+record = 8568
+after_frame = 1
+
+[[steps]]
+kind = "send"
+type_index = 2857
+record = 8568
+after_frame = 1
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = true
+recorded = [171, 344]
+stretch = false

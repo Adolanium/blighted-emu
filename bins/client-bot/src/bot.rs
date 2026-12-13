@@ -13,8 +13,11 @@ use nw_rep_client::rep::RepClient;
 use nw_rep_client::udp::RepOutcome;
 
 use crate::body::{Body, BodyError};
-use crate::brain::{Brain, RESPAWN, Then, built_recipe};
+use crate::brain::{
+    Brain, EQUIP_ITEM, RESPAWN, SPEND_ATTRIBUTES, SPEND_WEAPON_POINTS, Then, built_recipe,
+};
 use crate::build::Build;
+use crate::dress::Dress;
 use crate::fleet::FleetBot;
 use crate::pairs::Pairs;
 use crate::recipe::{Recipe, RecipeStatus, read_recipes, retail_head};
@@ -122,6 +125,11 @@ impl Kit {
     /// Returns the reason when the file does not read as a build table or a seat's build cannot
     /// be picked from it.
     pub fn with_builds(mut self, path: &Path, seed: u64, bots: usize) -> Result<Self, String> {
+        for action in [EQUIP_ITEM, SPEND_WEAPON_POINTS, SPEND_ATTRIBUTES] {
+            if built_recipe(&self.recipes, action, self.device).is_none() {
+                return Err(format!("a bot with a build needs a built {action} recipe"));
+            }
+        }
         let text = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
         let table: PlayerBuilds = serde_json::from_slice(&text)
             .map_err(|error| format!("{}: {error}", path.display()))?;
@@ -151,6 +159,7 @@ impl Kit {
         LightBot {
             kit: Arc::clone(self),
             setup: build.as_ref().map(|build| Setup::new(build.setup_lines())),
+            dress: build.as_ref().map(Dress::new),
             build,
             seat,
             body: Body::new(self.device, self.head.clone()),
@@ -165,6 +174,7 @@ pub struct LightBot {
     kit: Arc<Kit>,
     build: Option<Build>,
     setup: Option<Setup>,
+    dress: Option<Dress>,
     seat: usize,
     body: Body,
     brain: Brain,
@@ -195,6 +205,8 @@ pub struct BotReport {
     pub build: Option<String>,
     /// The setup line the sim did not carry out, with its answer.
     pub setup_refused: Option<String>,
+    /// The build step task the bot could not carry out, and why.
+    pub dress_refused: Option<String>,
 }
 
 impl FleetBot for LightBot {
@@ -220,6 +232,11 @@ impl FleetBot for LightBot {
         // The course starts once the setup is done: no game master line in a measured part.
         if let Some(setup) = self.setup.as_mut().filter(|setup| !setup.done()) {
             setup.step(&mut self.body, client, now_ms)?;
+            return self.body.tick(client, now_ms);
+        }
+        // Then the bot wears its gear and spends its points, as a player does on its screens.
+        if let Some(dress) = self.dress.as_mut().filter(|dress| !dress.done()) {
+            dress.step(&mut self.body, &self.kit.recipes, &self.kit.sends, now_ms)?;
             return self.body.tick(client, now_ms);
         }
         self.brain.think(
@@ -248,6 +265,11 @@ impl FleetBot for LightBot {
                 .setup
                 .as_ref()
                 .and_then(Setup::refusal)
+                .map(|refusal| format!("{}: {}", refusal.line, refusal.answer)),
+            dress_refused: self
+                .dress
+                .as_ref()
+                .and_then(Dress::refusal)
                 .map(|refusal| format!("{}: {}", refusal.line, refusal.answer)),
         }
     }

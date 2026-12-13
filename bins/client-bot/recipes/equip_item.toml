@@ -1,0 +1,76 @@
+name = "equip_item"
+action = "equip_item"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/20260927-223955-324-59219bef27b21c82/20260927-223955-324/dtls/ledger.bin"
+connection = "2642837609872:0"
+from_ms = 1790541803600
+to_ms = 1790541803900
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads each body and writes the same bytes back, or the rewrite sends the type as recorded (checked by the gate)",
+    "the bot's own choice: the bag slot, the paperdoll slot and the instance of the item it wears go in the equip's fields (client-bot sends Need::Own)",
+]
+note = "one equip (3895) from the loadout screen: the bag slot 169 into the second main-hand slot (25); recorded inputs: 7 rotateyaw, 14 ForwardNav, 43 move_forward, 59 ui_click, 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 215 debug_moveleft, 248 move_left, 288 moveleft, 344 PlayerActionMapDisabled, 416 moveforward, 542 debug_moveforward, 578 Player_LoadoutOpen, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [43, 171, 248, 344, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 43, 107, 171, 248, 344, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [43, 171, 248, 344, 578, 585]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3895
+record = 16422
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [14, 43, 215, 248, 288, 344, 416, 542, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [14, 43, 59, 215, 248, 288, 344, 416, 542, 578]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [14, 43, 215, 248, 288, 344, 416, 542, 578]
+stretch = false

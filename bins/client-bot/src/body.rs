@@ -37,7 +37,7 @@ use thiserror::Error;
 
 use crate::camera::camera_of;
 use crate::recipe::{Recipe, RecipeError, RecipeStatus, Step};
-use crate::sends::{Known, Prepared, PreparedSends, SendError};
+use crate::sends::{Known, OwnSend, Prepared, PreparedSends, SendError};
 use crate::world::{Answer, World, WorldError};
 
 /// The input rate while the server throttles the input, records a second (Observed: the input
@@ -95,6 +95,33 @@ pub enum BodyError {
         /// Why.
         reason: String,
     },
+}
+
+/// A recipe that cannot be played, and why.
+fn refused(recipe: &Recipe, reason: &str) -> BodyError {
+    BodyError::Play {
+        recipe: recipe.name.clone(),
+        reason: reason.to_owned(),
+    }
+}
+
+/// The played frame that the messages after retail frame `after_frame` of `recipe` follow.
+fn place_after(
+    recipe: &Recipe,
+    queued: &[QueuedFrame],
+    retail_to_queued: &[usize],
+    after_frame: u32,
+) -> Result<usize, BodyError> {
+    let index = usize::try_from(after_frame).unwrap_or(usize::MAX);
+    let place = retail_to_queued
+        .get(index)
+        .copied()
+        .ok_or_else(|| refused(recipe, "a message follows no frame"))?;
+    let last = queued
+        .len()
+        .checked_sub(1)
+        .ok_or_else(|| refused(recipe, "the recipe plays no frame"))?;
+    Ok(place.min(last))
 }
 
 /// One frame of a recipe waiting to go out, with the messages that follow it.
@@ -215,15 +242,69 @@ impl Body {
         known: &Known,
         stretch_frames: Option<u32>,
     ) -> Result<(), BodyError> {
-        let refuse = |reason: &str| BodyError::Play {
-            recipe: recipe.name.clone(),
-            reason: reason.to_owned(),
-        };
+        let (mut queued, retail_to_queued) = self.frames_of(recipe, stretch_frames)?;
+        for (type_index, record, after_frame) in recipe.sends() {
+            let prepared = sends
+                .get(recipe, record, type_index)
+                .ok_or_else(|| refused(recipe, "a message of the recipe was not prepared"))?
+                .filled(known)
+                .ok_or_else(|| refused(recipe, "a message names a player the bot does not know"))?;
+            let place = place_after(recipe, &queued, &retail_to_queued, after_frame)?;
+            queued[place].sends.push(prepared);
+        }
+        self.queue.extend(queued);
+        Ok(())
+    }
+
+    /// Plays the frames of `recipe` with the bot's own messages `own` in place of the recipe's
+    /// messages: all of them, in order, after the frame of the recipe's first message. Each is
+    /// the recipe's first retail message of its type, with the bot's value in its field.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BodyError::Play`] for an unknown recipe, one played on another device, one with
+    /// no message, or a message type the recipe does not send, and [`BodyError::Recipe`] for a
+    /// name that does not read.
+    pub fn play_own(
+        &mut self,
+        recipe: &Recipe,
+        sends: &PreparedSends,
+        own: &[OwnSend],
+    ) -> Result<(), BodyError> {
+        let (mut queued, retail_to_queued) = self.frames_of(recipe, None)?;
+        let recipe_sends = recipe.sends();
+        let (_, _, after_frame) = *recipe_sends
+            .first()
+            .ok_or_else(|| refused(recipe, "the recipe sends no message"))?;
+        let place = place_after(recipe, &queued, &retail_to_queued, after_frame)?;
+        for send in own {
+            let template = recipe_sends
+                .iter()
+                .find(|(type_index, _, _)| *type_index == send.type_index)
+                .and_then(|(type_index, record, _)| sends.get(recipe, *record, *type_index))
+                .ok_or_else(|| refused(recipe, "the recipe sends no message of this type"))?;
+            let prepared = match &send.fill {
+                Some(fill) => template.with_fill(fill.clone()),
+                None => template.clone(),
+            };
+            queued[place].sends.push(prepared);
+        }
+        self.queue.extend(queued);
+        Ok(())
+    }
+
+    /// The frames of `recipe` (its stretched runs `stretch_frames` long, when given) and, for
+    /// each retail frame, the index of its played frame.
+    fn frames_of(
+        &self,
+        recipe: &Recipe,
+        stretch_frames: Option<u32>,
+    ) -> Result<(Vec<QueuedFrame>, Vec<usize>), BodyError> {
         if recipe.status != RecipeStatus::Built {
-            return Err(refuse("the recipe is not built"));
+            return Err(refused(recipe, "the recipe is not built"));
         }
         if recipe.device() != self.device {
-            return Err(refuse("the recipe is of another device"));
+            return Err(refused(recipe, "the recipe is of another device"));
         }
         let frames = recipe.frames()?;
         let mut queued: Vec<QueuedFrame> = Vec::with_capacity(frames.len());
@@ -257,25 +338,7 @@ impl Body {
             }
             at += count;
         }
-        for (type_index, record, after_frame) in recipe.sends() {
-            let prepared = sends
-                .get(recipe, record, type_index)
-                .ok_or_else(|| refuse("a message of the recipe was not prepared"))?
-                .filled(known)
-                .ok_or_else(|| refuse("a message names a player the bot does not know"))?;
-            let index = usize::try_from(after_frame).unwrap_or(usize::MAX);
-            let place = retail_to_queued
-                .get(index)
-                .copied()
-                .ok_or_else(|| refuse("a message follows no frame"))?;
-            let last = queued
-                .len()
-                .checked_sub(1)
-                .ok_or_else(|| refuse("the recipe plays no frame"))?;
-            queued[place.min(last)].sends.push(prepared);
-        }
-        self.queue.extend(queued);
-        Ok(())
+        Ok((queued, retail_to_queued))
     }
 
     /// Says `line` in area chat, as the client's chat box sends it (1291): a game master line

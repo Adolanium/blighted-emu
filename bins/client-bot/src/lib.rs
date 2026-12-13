@@ -17,6 +17,7 @@ pub mod brain;
 pub mod build;
 pub mod camera;
 pub mod config;
+pub mod dress;
 pub mod fleet;
 pub mod pairs;
 pub mod recipe;
