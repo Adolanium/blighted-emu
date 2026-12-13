@@ -89,7 +89,8 @@ const MAX_DEPTH: u8 = 8;
 /// Most table rolls and bucket picks of one roll: a design table that rolls itself with a large
 /// quantity would otherwise run for ever (quantity to the power of [`MAX_DEPTH`]).
 pub const MAX_ROLL_STEPS: u32 = 10_000;
-/// The `RowPlaceholders` value of the bucket sheet row that names each column's bucket.
+/// The `RowPlaceholders` value of the bucket sheet row that names each column's bucket (and holds
+/// its first item).
 const BUCKET_NAMES_ROW: &str = "FIRSTROW";
 
 /// The loot value of a shown level (a mob's `Level`, 1 and up): the data compares levels from 0
@@ -364,7 +365,9 @@ impl LootSource {
                 use_level_gs: counts_visits(row.use_level_gs.as_deref()),
             })
             .collect();
-        // Each bucket sheet names its columns' buckets in its own first row.
+        // Each bucket sheet names its columns' buckets in its own first row, which also holds
+        // each bucket's first item (retail `javelindata_lootbuckets`: 501 of its 524 buckets have
+        // an item in that row; `NonFishCommon` has only that one).
         let mut bucket_items = Vec::new();
         for table in &tables.loot_bucket_data {
             let names: BTreeMap<u32, &str> = table
@@ -374,11 +377,7 @@ impl LootSource {
                 .flat_map(|row| &row.loot_bucket)
                 .map(|(column, name)| (*column, name.as_str()))
                 .collect();
-            for row in table
-                .rows
-                .iter()
-                .filter(|row| row.row_placeholders != BUCKET_NAMES_ROW)
-            {
+            for row in &table.rows {
                 for (column, item) in &row.item {
                     if let Some(bucket) = names.get(column) {
                         bucket_items.push(BucketItem {
@@ -1574,6 +1573,60 @@ mod tests {
         assert_eq!(roll("ByContent", &mut first), [("Low".to_owned(), 1)]);
         assert_eq!(roll("ByPlayer", &mut first), [("High".to_owned(), 1)]);
         assert_eq!(roll("ByPoi", &mut first), [("Low".to_owned(), 1)]);
+    }
+
+    /// Retail `javelindata_lootbuckets_fishing` (build 25810808): the row that names the
+    /// buckets holds their first items too; `NonFishCommon` has only that one.
+    #[test]
+    fn the_bucket_names_row_holds_the_first_items() {
+        use crate::generated::LootBucketData;
+        let row = |placeholder: &str, item: &str, quantity: &str| -> LootBucketData {
+            let named = placeholder == BUCKET_NAMES_ROW;
+            serde_json::from_value(serde_json::json!({
+                "row_placeholders": placeholder,
+                "loot_bucket": if named {
+                    serde_json::json!({"1": "NonFishCommon", "2": "FishCommonSmallFresh"})
+                } else {
+                    serde_json::json!({})
+                },
+                "item": {"2": item},
+                "quantity": {"2": quantity},
+                "match_one": {"2": true},
+                "tags": {},
+                "filter_looted_items": {},
+            }))
+            .map(|mut row: LootBucketData| {
+                if named {
+                    row.item.insert(1, "FishingSeaweedT1".to_owned());
+                }
+                row
+            })
+            .expect("bucket row")
+        };
+        let source = LootSource::from_tables(&Tables {
+            loot_bucket_data: vec![crate::table::Table {
+                source_path: String::new(),
+                unique_id: String::new(),
+                rows: vec![
+                    row(BUCKET_NAMES_ROW, "FishingSalmonSmallT1", "1"),
+                    row("DATA1", "FishingPikeSmallT1", "1"),
+                ],
+            }],
+            ..Tables::default()
+        });
+        let items: Vec<(&str, &str)> = source
+            .bucket_items
+            .iter()
+            .map(|item| (item.bucket.as_str(), item.item.as_str()))
+            .collect();
+        assert_eq!(
+            items,
+            [
+                ("NonFishCommon", "FishingSeaweedT1"),
+                ("FishCommonSmallFresh", "FishingSalmonSmallT1"),
+                ("FishCommonSmallFresh", "FishingPikeSmallT1"),
+            ]
+        );
     }
 
     #[test]
