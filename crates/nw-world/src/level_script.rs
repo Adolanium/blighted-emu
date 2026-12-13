@@ -1867,18 +1867,19 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
             BOX_SHAPE_TYPE | SPHERE_SHAPE_TYPE | CYLINDER_SHAPE_TYPE | CAPSULE_SHAPE_TYPE => {
                 read.shape = engine_shape(component)?;
             }
-            DAMAGE_VOLUME_TYPE => {
-                if text(component, DAMAGE_CAST_TYPE_NAME, DAMAGE_VOLUME_DEPTH)? == EXPLOSION_CAST {
-                    let radius_m = find(component, names.shape, DAMAGE_VOLUME_DEPTH)
-                        .and_then(|shape| find(shape, names.radius, FIELD_DEPTH))
-                        .map(Element::as_f32)
-                        .transpose()?;
-                    read.explosions.push(Explosion {
-                        radius_m,
-                        table: text(component, DAMAGE_TABLE_NAME, DAMAGE_VOLUME_DEPTH)?,
-                        row: text(component, DAMAGE_ROW_NAME, DAMAGE_VOLUME_DEPTH)?,
-                    });
-                }
+            DAMAGE_VOLUME_TYPE
+                if text(component, DAMAGE_CAST_TYPE_NAME, DAMAGE_VOLUME_DEPTH)?
+                    == EXPLOSION_CAST =>
+            {
+                let radius_m = find(component, names.shape, DAMAGE_VOLUME_DEPTH)
+                    .and_then(|shape| find(shape, names.radius, FIELD_DEPTH))
+                    .map(Element::as_f32)
+                    .transpose()?;
+                read.explosions.push(Explosion {
+                    radius_m,
+                    table: text(component, DAMAGE_TABLE_NAME, DAMAGE_VOLUME_DEPTH)?,
+                    row: text(component, DAMAGE_ROW_NAME, DAMAGE_VOLUME_DEPTH)?,
+                });
             }
             DETECTION_VOLUME_TYPE => {
                 read.detection_radius_m = component
