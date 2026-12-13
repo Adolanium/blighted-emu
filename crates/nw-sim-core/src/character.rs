@@ -119,7 +119,7 @@ const CAPSULE_FACE_INSIDE_M: f32 = 0.01;
 /// stopped at the radius fits. From the retail places on structures: the nearest stood 0.408 m
 /// from a solid, 0.002 m inside the radius.
 const CAPSULE_BOTTOM_SKIN_M: f32 = 0.002;
-/// How far out from the capsule's middle [`slide_off_capsule_hit`] looks for the face of the
+/// How far out from the capsule's middle [`slide_off_solid`] looks for the face of the
 /// solid an edge line met, m: the capsule's width. Inferred: a line that ends just at the radius
 /// misses a sloped face whose lowest point on the edge line is the line's end (live 2026-12-12:
 /// a face sloped 71°, met at 0.6 m over the feet).
@@ -2259,7 +2259,7 @@ pub fn stop_at_walls(ground: &(impl Ground + ?Sized), from: Position, to: Positi
 /// line (a crate the body stands against: the floor search stops a walk into it short of its
 /// face) is not tested there.
 pub fn capsule_fits(ground: &(impl Ground + ?Sized), feet: Position, shape: CapsuleShape) -> bool {
-    capsule_hit(ground, feet, shape).is_none()
+    capsule_hits(ground, feet, shape).next().is_none()
 }
 
 /// How far from an asked place [`landing_place`] looks for a free floor, m.
@@ -2329,14 +2329,41 @@ fn capsule_hit(
     feet: Position,
     shape: CapsuleShape,
 ) -> Option<(f32, Option<[f32; 2]>)> {
+    capsule_hits(ground, feet, shape).min_by(|a, b| a.0.total_cmp(&b.0))
+}
+
+/// The way out of the solids of `ground` that the capsule of `shape` with its feet at `feet`
+/// meets: the unit direction in the ground plane against the sum of the edge lines that meet
+/// one ([`capsule_hits`]), the side of the capsule they touch; `None` where no edge line meets
+/// one or they meet them all round.
+fn capsule_way_out(
+    ground: &(impl Ground + ?Sized),
+    feet: Position,
+    shape: CapsuleShape,
+) -> Option<[f32; 2]> {
+    let [x, y] = capsule_hits(ground, feet, shape)
+        .filter_map(|(_, edge)| edge)
+        .fold([0.0, 0.0], |sum, [cos, sin]| [sum[0] - cos, sum[1] - sin]);
+    let length = x.hypot(y);
+    (length > f32::EPSILON).then(|| [x / length, y / length])
+}
+
+/// Every solid of `ground` in the capsule of `shape` with its feet at `feet`, on the lines of
+/// [`capsule_fits`]: the height where a line meets it, and the unit direction in the ground plane
+/// of that edge line (`None` for the middle line).
+fn capsule_hits(
+    ground: &(impl Ground + ?Sized),
+    feet: Position,
+    shape: CapsuleShape,
+) -> impl Iterator<Item = (f32, Option<[f32; 2]>)> {
     let line_top = feet.z + PLAYER_RADIUS_M + 2.0 * shape.half_line_m();
-    let hit = |x: f32, y: f32, from: f32, to: f32| {
+    let hit = move |x: f32, y: f32, from: f32, to: f32| {
         (from < to)
             .then(|| ground.first_solid(Position { x, y, z: from }, Position { x, y, z: to }))
             .flatten()
             .map(|(at, _)| at.z)
     };
-    let ring = (0..CAPSULE_RING_LINES).flat_map(|line| {
+    let ring = (0..CAPSULE_RING_LINES).flat_map(move |line| {
         let turn = f32::from(line) * std::f32::consts::TAU / f32::from(CAPSULE_RING_LINES);
         let (sin, cos) = turn.sin_cos();
         let (x, y) = (
@@ -2365,7 +2392,6 @@ fn capsule_hit(
     .map(|z| (z, None))
     .into_iter()
     .chain(ring)
-    .min_by(|a, b| a.0.total_cmp(&b.0))
 }
 
 /// Where a face of `ground` too steep to stand on crosses the round bottom of the capsule with
@@ -2404,31 +2430,75 @@ fn steep_face_in_round_bottom(
     })
 }
 
-/// Where a body at `from`, whose capsule fits there, stops on its step to `to` on the ground
-/// when its capsule does not fit at `to` ([`capsule_fits`]): it walks the part of the step on
-/// which the capsule still fits, up to the solid ([`capsule_contact`]), then slides the rest of
-/// the step along the face of the solid, found on the way from the capsule's middle out along
-/// the edge line that meets it, at the height where it meets it ([`Ground::wall`]), onto a floor
-/// within the plain step [`STEP_UP_M`] of its feet, where the capsule fits; else it stays at the
-/// solid. The wall test looks [`WALL_HEIGHT_M`] over the feet, above a table's or a rail's top,
-/// and the floor search sees no rise under a top with open space under it. Live 2026-12-12 (sim
-/// records 21024 to 21035): strafing toward a sloped plank 0.6 to 1.14 m over the feet, the
-/// client walked up to it and slid along it, while ours walked on until 3 of its 8 edge lines
-/// were in the plank, where the standing shape no longer fits and the inventory screen closed.
-fn slide_off_capsule_hit(
+/// Where a body at `from` stops on its step to `to` on the ground, before any slide: at `to`
+/// when it has head room there ([`keep_head_room`]) and its capsule fits there or did not fit at
+/// `from` ([`capsule_fits`]); at the solid its capsule meets on the way when it fitted at `from`
+/// ([`capsule_contact`]); else at `from`. Live 2026-12-12 (sim records 21024 to 21035):
+/// strafing toward a sloped plank 0.6 to 1.14 m over the feet, ours walked on until 3 of its 8
+/// edge lines were in the plank, where the standing shape no longer fits and the inventory
+/// screen closed.
+fn step_end(
     ground: &(impl Ground + ?Sized),
     from: Position,
     to: Position,
     shape: CapsuleShape,
 ) -> Position {
-    let Some((hit_z, edge)) = capsule_hit(ground, to, shape) else {
-        return to;
-    };
-    if capsule_hit(ground, from, shape).is_some() {
-        return to;
+    if keep_head_room(ground, from, to, shape) != to {
+        return from;
     }
-    let contact = capsule_contact(ground, from, to, shape);
-    let normal = edge.and_then(|[cos, sin]| {
+    if capsule_fits(ground, to, shape) || !capsule_fits(ground, from, shape) {
+        to
+    } else {
+        capsule_contact(ground, from, to, shape)
+    }
+}
+
+/// How many turns of [`SLIDE_TURN_DEG`] each way [`slide_off_solid`] tries for the rest of a
+/// step after its two face slides: up to 75°.
+const SLIDE_TURNS: u8 = 5;
+/// The turn between the tries of [`slide_off_solid`], degrees. Inferred: an own choice.
+const SLIDE_TURN_DEG: f32 = 15.0;
+
+/// Where a body at `from` stops on its step to `to` on the ground ([`step_end`]), and the rest
+/// of a step that a solid stops slid along the solid, as the client's character controller
+/// slides its capsule along what it meets: from where it stops, the rest less its part into
+/// the face, the face first as the ray from the capsule's middle along the edge line that meets
+/// the solid finds it ([`Ground::wall`], at the height where the line meets it, out to
+/// [`CAPSULE_FACE_REACH_M`]), then as the side of the capsule its edge lines touch
+/// ([`capsule_way_out`]); then the rest turned [`SLIDE_TURN_DEG`] at a time, each way, at the
+/// share of its length that goes along the turn but no longer than the slide along the touched
+/// side, and not into it (a step straight into a face slides no way), when the body stood at
+/// the solid when the step began. The first slide that ends on a floor within
+/// the plain step [`STEP_UP_M`] of the feet, past no wall ([`wall_between`]) and where the step
+/// to it is free, is the body's; with none, the body stays where the solid stopped it.
+///
+/// The face a ray finds is the triangle it enters, which on a rock or a ridge can face another
+/// way than the side the capsule touches. Observed (Amrine, `nw_dungeon_windsward_00`, offline
+/// on the level's collision, 2026-12-13): a body walking 20° into a 1.2 m stone ridge at
+/// 671.5 693.0 met the triangle faced away from its step and stood there for good; at a door
+/// frame post at 885.3 601.2 and in rubble at 755.2 693.9 the head room ahead failed and the
+/// body stood. All three lie on or beside the walk of a retail player through the expedition in
+/// a capture. Live 2026-12-12 (sim records 21024 to 21035): a strafe into a 71° plank stopped
+/// the client at the plank in the record that reached it; a turn in that record took ours
+/// 0.016 m past it. The turns are Inferred: the client controller's sweep is Unknown.
+fn slide_off_solid(
+    ground: &(impl Ground + ?Sized),
+    from: Position,
+    to: Position,
+    shape: CapsuleShape,
+) -> Position {
+    let stop = step_end(ground, from, to, shape);
+    let rest = [to.x - stop.x, to.y - stop.y];
+    let rest_m = rest[0].hypot(rest[1]);
+    if stop == to || rest_m <= f32::EPSILON {
+        return stop;
+    }
+    let along_face = |normal: [f32; 2]| {
+        let into = (rest[0] * normal[0] + rest[1] * normal[1]).min(0.0);
+        [rest[0] - into * normal[0], rest[1] - into * normal[1]]
+    };
+    let ray_face = capsule_hit(ground, to, shape).and_then(|(hit_z, edge)| {
+        let [cos, sin] = edge?;
         ground.wall(
             Position { z: hit_z, ..to },
             Position {
@@ -2438,21 +2508,43 @@ fn slide_off_capsule_hit(
             },
         )
     });
-    let Some(normal) = normal else {
-        return contact;
-    };
-    let rest = [to.x - contact.x, to.y - contact.y];
-    let into = (rest[0] * normal[0] + rest[1] * normal[1]).min(0.0);
-    let (x, y) = (
-        contact.x + rest[0] - into * normal[0],
-        contact.y + rest[1] - into * normal[1],
-    );
-    ground
-        .floor_at(x, y, contact.z)
-        .filter(|floor| (floor - contact.z).abs() <= STEP_UP_M)
-        .map(|z| Position { x, y, z })
-        .filter(|slid| capsule_fits(ground, *slid, shape))
-        .unwrap_or(contact)
+    let touched_face = capsule_way_out(ground, to, shape);
+    let at_solid = from.horizontal_distance(stop) <= f32::EPSILON;
+    let turned = touched_face
+        .filter(|_| at_solid)
+        .into_iter()
+        .flat_map(|normal| {
+            let [x, y] = along_face(normal);
+            let reach_m = x.hypot(y);
+            (1..=SLIDE_TURNS)
+                .flat_map(move |turn| {
+                    let (sin, cos) = (f32::from(turn) * SLIDE_TURN_DEG).to_radians().sin_cos();
+                    let share = (cos * rest_m).min(reach_m) / rest_m;
+                    [sin, -sin].map(|sin| {
+                        [
+                            (rest[0] * cos - rest[1] * sin) * share,
+                            (rest[0] * sin + rest[1] * cos) * share,
+                        ]
+                    })
+                })
+                .filter(move |way| way[0] * normal[0] + way[1] * normal[1] >= 0.0)
+        });
+    let slides = [ray_face, touched_face]
+        .into_iter()
+        .flatten()
+        .map(along_face)
+        .chain(turned);
+    slides
+        .filter_map(|[x, y]| {
+            let (x, y) = (stop.x + x, stop.y + y);
+            let floor = ground.floor_at(x, y, stop.z)?;
+            ((floor - stop.z).abs() <= STEP_UP_M).then_some(Position { x, y, z: floor })
+        })
+        .find(|slid| {
+            wall_between(ground, stop, *slid).is_none()
+                && step_end(ground, stop, *slid, shape) == *slid
+        })
+        .unwrap_or(stop)
 }
 
 /// The farthest place on the step from `from`, where the capsule of `shape` fits, to `to`,
@@ -4455,9 +4547,8 @@ impl Character {
     /// 2026-12-01: the climb across the capsule 0.226 m from retail's own place in the
     /// tutorial, a climb or descent 0.026 m worse; level-collision note 2026-09-20.)
     /// One record on the ground ([`Self::walk_floor`]); a step that ends under a solid lower
-    /// than the body is not taken: the body stays at its place and on its footing
-    /// ([`keep_head_room`]); one that ends where its capsule meets a solid slides along it
-    /// ([`slide_off_capsule_hit`]).
+    /// than the body ([`keep_head_room`]) or where its capsule meets a solid stops short of it
+    /// and slides along it ([`slide_off_solid`]).
     fn walk(
         &mut self,
         next: &mut Position,
@@ -4467,13 +4558,7 @@ impl Character {
     ) {
         let (start, vertical) = (self.position, self.vertical);
         self.walk_floor(next, distance, ground, swim_climbs);
-        let shape = self.capsule_shape();
-        let kept = keep_head_room(ground, start, *next, shape);
-        let kept = if kept == *next {
-            slide_off_capsule_hit(ground, start, kept, shape)
-        } else {
-            start
-        };
+        let kept = slide_off_solid(ground, start, *next, self.capsule_shape());
         if kept != *next {
             *next = kept;
             self.vertical = vertical;
@@ -9529,5 +9614,79 @@ mod tests {
             dx > 0.30 && dx < 0.50,
             "perpendicular resume from Nav_Stop must travel ~0.39 m in 6 ticks, got {dx:.3} m"
         );
+    }
+
+    /// The ground of the Amrine expedition, `nw_dungeon_windsward_00`, as its players walk it.
+    #[cfg(feature = "local-data")]
+    fn amrine() -> (crate::LevelGround<std::sync::Arc<nw_world::WorldFile>>, f32) {
+        crate::player_level_ground(
+            &nw_content::layout::repo_layout(),
+            "nw_dungeon_windsward_00",
+        )
+        .expect("the Amrine level")
+    }
+
+    /// How far a body set down on the floor of `ground` at `x` `y` (searched from `z`) walks in
+    /// 1.5 s on the forward key with camera yaw `yaw`, m.
+    #[cfg(feature = "local-data")]
+    fn forward_walk_m((ground, sea): &(impl Ground, f32), [x, y, z]: [f32; 3], yaw: f32) -> f32 {
+        const RECORDS: u32 = 45;
+        let start = Position {
+            x,
+            y,
+            z: ground.floor_at(x, y, z).expect("a floor"),
+        };
+        let mut character = Character::new(start);
+        for _ in 0..RECORDS {
+            character.step(CharacterInput { yaw, ..input(1, 0) }, ground, *sea);
+        }
+        start.horizontal_distance(character.position)
+    }
+
+    /// The camera yaw whose forward key walks from `from` toward `to`.
+    #[cfg(feature = "local-data")]
+    fn yaw_toward(from: [f32; 2], to: [f32; 2]) -> f32 {
+        (from[0] - to[0]).atan2(to[1] - from[1])
+    }
+
+    /// The least a body walks in [`forward_walk_m`]'s 1.5 s along a solid it slides on, m: a
+    /// third of a run's 8.25 m.
+    #[cfg(feature = "local-data")]
+    const SLIDE_WALK_M: f32 = 2.75;
+
+    /// Amrine, offline on the level (2026-12-13): walking 20° into the 1.2 m stone ridge at
+    /// 671.5 693.0, the body stood dead after 12 records and never moved again.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_body_walking_into_the_amrine_ridge_slides_along_it() {
+        const START: [f32; 3] = [671.0, 693.2, 151.0];
+        const YAW: f32 = -1.9276;
+        let walked = forward_walk_m(&amrine(), START, YAW);
+        assert!(walked >= SLIDE_WALK_M, "walked {walked} m");
+    }
+
+    /// Amrine, offline on the level (2026-12-13): walking south past the door frame post of
+    /// `dungeon_door_ancient_a` at 887.9 604.3, the body stood at the post at 885.3 601.2.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_body_walking_into_an_amrine_door_post_slides_round_it() {
+        const START: [f32; 3] = [885.2, 601.7, 142.0];
+        const YAW: f32 = 3.403;
+        let walked = forward_walk_m(&amrine(), START, YAW);
+        assert!(walked >= SLIDE_WALK_M, "walked {walked} m");
+    }
+
+    /// Amrine, live and offline (2026-12-13): three bots stood for minutes in a nook of the
+    /// rubble at 755.5 694.0, and a walk from there back toward 740.0 690.0 stood within 40
+    /// records. (The nook's other sides are closed: a wall over the step-up's highest detection
+    /// height to the south-west, where a retail player's walk in a capture passes 5 m off, and
+    /// stones 0.46 to 1.1 m over the feet to the east.)
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_body_in_the_amrine_rubble_walks_back_out_of_it() {
+        const START: [f32; 3] = [755.51, 693.96, 142.0];
+        const BACK: [f32; 2] = [740.0, 690.0];
+        let walked = forward_walk_m(&amrine(), START, yaw_toward([START[0], START[1]], BACK));
+        assert!(walked >= SLIDE_WALK_M, "walked {walked} m");
     }
 }
