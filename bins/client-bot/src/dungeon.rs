@@ -79,6 +79,26 @@ pub const PATH_HEIGHT_M: f32 = 2.5;
 pub const PACK_LEAD_POINTS: usize = 6;
 /// The longest wait for a member that stays behind (a member that fell or is lost), ms.
 pub const PACK_WAIT_MS: u64 = 30_000;
+/// An encounter of the level script: its encounter manager's place (east, north and height, m)
+/// and the radius of its detection sphere, m. A group stays in that sphere until the encounter
+/// is won (Amrine's entrance encounter opens its exit door only then; the retail group stood
+/// there until its second wave was dead).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Encounter {
+    /// The place, m.
+    pub place: [f32; 3],
+    /// The detection radius, m.
+    pub radius_m: f32,
+}
+
+impl Encounter {
+    /// Whether `point` (east, north and height, m) is in the detection sphere.
+    fn holds(&self, point: [f32; 3]) -> bool {
+        let [east, north, height] = std::array::from_fn(|axis| point[axis] - self.place[axis]);
+        east.hypot(north).hypot(height) <= self.radius_m
+    }
+}
+
 /// The way a run walks while no enemy is in view: the walk of a retail player through the same
 /// dungeon (its own places in a retail capture, [`WALK_STEP_M`] apart), in order, as a player
 /// who knows the way. The encounters of the game mode's level script (the dungeon script file
@@ -89,13 +109,13 @@ pub const PACK_WAIT_MS: u64 = 30_000;
 pub struct Route {
     walk: Vec<[f32; 3]>,
     next_point: usize,
-    encounters: Vec<[f32; 2]>,
+    encounters: Vec<Encounter>,
     reached: Vec<bool>,
 }
 
 impl Route {
-    /// A route along `walk` (east, north and height) past `encounters` (east and north), m.
-    pub fn new(walk: Vec<[f32; 3]>, encounters: Vec<[f32; 2]>) -> Self {
+    /// A route along `walk` (east, north and height, m) past `encounters`.
+    pub fn new(walk: Vec<[f32; 3]>, encounters: Vec<Encounter>) -> Self {
         let reached = vec![false; encounters.len()];
         Self {
             walk,
@@ -105,8 +125,8 @@ impl Route {
         }
     }
 
-    /// The route of the game mode `game_mode_id`: its encounter places in the dungeon script
-    /// file `scripts` (`game_modes.<id>.encounters[].position`), and the leg of the retail
+    /// The route of the game mode `game_mode_id`: its encounters in the dungeon script file
+    /// `scripts` (`game_modes.<id>.encounters[]`: `position`, `detection_radius_m`), and the leg of the retail
     /// walk of the capture ledger `walk_ledger` that comes to the most of them.
     ///
     /// # Errors
@@ -114,7 +134,7 @@ impl Route {
     /// Returns the reason when a file does not read, the ledger is no retail capture, the game
     /// mode has no encounter place, or no leg of the walk comes to one.
     pub fn read(scripts: &Path, game_mode_id: &str, walk_ledger: &Path) -> Result<Self, String> {
-        let encounters = encounter_places(scripts, game_mode_id)?;
+        let encounters = encounters_of(scripts, game_mode_id)?;
         if !is_retail_capture_path(walk_ledger) {
             return Err(format!("{}: not a retail capture", walk_ledger.display()));
         }
@@ -123,9 +143,10 @@ impl Route {
         let comes_to = |leg: &[[f32; 3]]| {
             encounters
                 .iter()
-                .filter(|place| {
-                    leg.iter()
-                        .any(|point| distance(flat(*point), **place) <= ROUTE_REACHED_M)
+                .filter(|encounter| {
+                    leg.iter().any(|point| {
+                        distance(flat(*point), flat(encounter.place)) <= ROUTE_REACHED_M
+                    })
                 })
                 .count()
         };
@@ -149,8 +170,8 @@ impl Route {
     /// `None` at the walk's end. The encounters within [`ROUTE_REACHED_M`] of `here` count as
     /// reached.
     pub fn next(&mut self, here: [f32; 2]) -> Option<[f32; 2]> {
-        for (place, reached) in self.encounters.iter().zip(self.reached.iter_mut()) {
-            *reached |= distance(here, *place) <= ROUTE_REACHED_M;
+        for (encounter, reached) in self.encounters.iter().zip(self.reached.iter_mut()) {
+            *reached |= distance(here, flat(encounter.place)) <= ROUTE_REACHED_M;
         }
         let away = |point: usize| distance(here, flat(self.walk[point]));
         let nearest_of =
@@ -171,18 +192,24 @@ impl Route {
     }
 
     /// The walk point to fight an enemy at `enemy` from, for a bot with its feet at `feet`
-    /// (east, north and height, m): of the points within [`DUNGEON_ENGAGE_M`] of the feet and
-    /// within [`PATH_WIDTH_M`] of the enemy, both within [`PATH_HEIGHT_M`] of the point's
-    /// height, the nearest to the enemy; `None` when the enemy is off the path or far.
+    /// (east, north and height, m): of the points within [`PATH_WIDTH_M`] of the enemy and
+    /// within [`DUNGEON_ENGAGE_M`] of the feet (each within [`PATH_HEIGHT_M`] of the point's
+    /// height), the nearest to the enemy; in the sphere of an encounter that holds both the
+    /// enemy and the feet, the feet may be farther: the group stays until the encounter is won.
+    /// `None` when the enemy is off the path or far.
     pub fn stand_for(&self, enemy: [f32; 3], feet: [f32; 3]) -> Option<[f32; 2]> {
         let near = |point: [f32; 3], place: [f32; 3], within_m: f32| {
             distance(flat(point), flat(place)) <= within_m
                 && (point[2] - place[2]).abs() <= PATH_HEIGHT_M
         };
+        let in_encounter = self
+            .encounters
+            .iter()
+            .any(|encounter| encounter.holds(enemy) && encounter.holds(feet));
         self.walk
             .iter()
-            .filter(|point| near(**point, feet, DUNGEON_ENGAGE_M))
             .filter(|point| near(**point, enemy, PATH_WIDTH_M))
+            .filter(|point| in_encounter || near(**point, feet, DUNGEON_ENGAGE_M))
             .map(|point| flat(*point))
             .min_by(|a, b| distance(*a, flat(enemy)).total_cmp(&distance(*b, flat(enemy))))
     }
@@ -224,34 +251,41 @@ impl Route {
     }
 }
 
-/// The encounter places of the game mode `game_mode_id` in the dungeon script file `path`.
-fn encounter_places(path: &Path, game_mode_id: &str) -> Result<Vec<[f32; 2]>, String> {
+/// The encounters of the game mode `game_mode_id` in the dungeon script file `path`: each one
+/// with a place and a detection radius.
+fn encounters_of(path: &Path, game_mode_id: &str) -> Result<Vec<Encounter>, String> {
     let text = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let file: serde_json::Value =
         serde_json::from_slice(&text).map_err(|error| format!("{}: {error}", path.display()))?;
     let encounters = file["game_modes"][game_mode_id]["encounters"]
         .as_array()
         .ok_or_else(|| format!("{}: no encounters of {game_mode_id}", path.display()))?;
-    let places: Vec<[f32; 2]> = encounters
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "level places and radii are f32 in the game"
+    )]
+    let read = |value: &serde_json::Value| value.as_f64().map(|value| value as f32);
+    let found: Vec<Encounter> = encounters
         .iter()
         .filter_map(|encounter| {
             let position = encounter["position"].as_array()?;
-            let east = position.first()?.as_f64()?;
-            let north = position.get(1)?.as_f64()?;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "level places are f32 in the game"
-            )]
-            Some([east as f32, north as f32])
+            Some(Encounter {
+                place: [
+                    read(position.first()?)?,
+                    read(position.get(1)?)?,
+                    read(position.get(2)?)?,
+                ],
+                radius_m: read(&encounter["detection_radius_m"])?,
+            })
         })
         .collect();
-    if places.is_empty() {
+    if found.is_empty() {
         return Err(format!(
-            "{}: no encounter place of {game_mode_id}",
+            "{}: no encounter of {game_mode_id} with a place and a radius",
             path.display()
         ));
     }
-    Ok(places)
+    Ok(found)
 }
 
 /// The legs of the retail player's walk in the capture ledger `bytes`: its own places as the
@@ -689,11 +723,39 @@ mod tests {
             None,
             "on the path but far ahead"
         );
+        let area = Encounter {
+            place: [0.0, FAR_N / 2.0, FLOOR_Z],
+            radius_m: FAR_N,
+        };
+        let held = Run::new(
+            GAME_MODE,
+            false,
+            Route::new(run.route.walk.clone(), vec![area]),
+        );
+        assert_eq!(
+            held.stand_for([0.0, FAR_N, FLOOR_Z], FEET),
+            Some([0.0, FAR_N]),
+            "an enemy far ahead in the same encounter: the group fights it"
+        );
+        assert_eq!(
+            held.stand_for([0.0, FAR_N, HALL_UNDER_Z], FEET),
+            None,
+            "in the encounter, but on a floor under the path"
+        );
+        let outside_area = [0.0, 0.0, FLOOR_Z - FAR_N * 2.0];
+        assert_eq!(
+            held.stand_for([0.0, FAR_N, FLOOR_Z], outside_area),
+            None,
+            "feet outside the encounter: the near rule only"
+        );
     }
 
     #[test]
     fn a_route_walks_the_retail_points_in_order_and_counts_the_encounters() {
-        const ENCOUNTER: [f32; 2] = [0.0, 20.0];
+        const ENCOUNTER: Encounter = Encounter {
+            place: [0.0, 20.0, 0.0],
+            radius_m: ROUTE_REACHED_M,
+        };
         let walk = vec![
             [0.0, 0.0, 0.0],
             [0.0, 10.0, 0.0],
