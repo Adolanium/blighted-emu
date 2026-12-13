@@ -1619,6 +1619,10 @@
             {
               "check": "An upper body action that ends at its exit marker (the inventory close) leaves no tail on the server, and an attack keeps its own motion fragment in a root-only action (2026-12-13, tests only). Live check of the rollbacks: not done.",
               "proof": "tests"
+            },
+            {
+              "check": "A step that meets a rock, a ridge or a post slides along it: the body stops at the solid, then slides along the side its capsule touches, also where the face a ray finds turns another way, and a stop for head room slides too (2026-12-13, tests only). Before, a body walking 20° into a stone ridge in the Amrine expedition, into a door post or out of a rubble nook stood for good. A step straight into a face does not slide, as the client did at a table edge.",
+              "proof": "tests"
             }
           ]
         },
@@ -7095,5 +7099,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-13",
-  "lastCommit": "4c246048"
+  "lastCommit": "4f6b87c4"
 }
