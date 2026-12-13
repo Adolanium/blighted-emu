@@ -739,7 +739,20 @@ impl Brain {
                     });
                 let Some((entity, goal, (stand, stand_arrive_m))) = nearest else {
                     // No enemy in view: a run walks its route, else the bot stands.
-                    let route = self.run.as_mut().and_then(|run| run.route_goal(here));
+                    // A run walks with its group: it waits for a member behind on the path.
+                    let members: Vec<[f32; 3]> = body
+                        .world()
+                        .fellow_players()
+                        .filter_map(|(_, seen)| seen.place)
+                        .map(|place| [place.x, place.y, place.z()])
+                        .collect();
+                    let route = self.run.as_mut().and_then(|run| {
+                        if run.waits_for_group(&members, now_ms) {
+                            None
+                        } else {
+                            run.route_goal(here)
+                        }
+                    });
                     let walks = route.is_some_and(|place| {
                         walk(
                             &mut self.sidestep,

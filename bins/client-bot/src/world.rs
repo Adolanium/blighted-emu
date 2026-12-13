@@ -10,7 +10,7 @@
 //! of a run (a game mode state in view sets `endTimeSeconds`).
 //! Everything is read with `nw-messages`; nothing is computed by a server rule.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::arena::{
@@ -436,6 +436,23 @@ impl World {
                     .zip(own_team)
                     .is_some_and(|(team, own)| team != NO_TEAM && team != own);
                 other_team && !seen.dead && seen.place.is_some()
+            })
+            .map(|(entity, seen)| (*entity, seen))
+    }
+
+    /// The other living players in view, with a place, that are no opponents
+    /// ([`World::opponents`]): in an expedition, the own group.
+    pub fn fellow_players(&self) -> impl Iterator<Item = (u64, &Seen)> {
+        let own_entity = self.own_entity;
+        let opponents: BTreeSet<u64> = self.opponents().map(|(entity, _)| entity).collect();
+        self.entities
+            .iter()
+            .filter(move |(entity, seen)| {
+                seen.team.is_some()
+                    && !seen.dead
+                    && seen.place.is_some()
+                    && Some(**entity) != own_entity
+                    && !opponents.contains(entity)
             })
             .map(|(entity, seen)| (*entity, seen))
     }
@@ -923,6 +940,8 @@ mod tests {
         )]));
         let opponents: Vec<u64> = world.opponents().map(|(entity, _)| entity).collect();
         assert_eq!(opponents, vec![1]);
+        let fellows: Vec<u64> = world.fellow_players().map(|(entity, _)| entity).collect();
+        assert_eq!(fellows, vec![2, 3], "the players of no other team, no mob");
         let enemies: Vec<u64> = world.enemies().map(|(entity, _)| entity).collect();
         assert_eq!(enemies, vec![4, 1]);
     }

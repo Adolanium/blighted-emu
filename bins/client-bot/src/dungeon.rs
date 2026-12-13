@@ -74,6 +74,11 @@ pub const PATH_WIDTH_M: f32 = 4.0;
 /// An enemy within this height of that walk point stands on the path, not on a floor over or
 /// under it, m.
 pub const PATH_HEIGHT_M: f32 = 2.5;
+/// A bot this many walk points ([`WALK_STEP_M`] apart: 12 m) ahead of a member of its group
+/// waits for it: a group walks a dungeon together, and a mob pack meets the whole group.
+pub const PACK_LEAD_POINTS: usize = 6;
+/// The longest wait for a member that stays behind (a member that fell or is lost), ms.
+pub const PACK_WAIT_MS: u64 = 30_000;
 /// The way a run walks while no enemy is in view: the walk of a retail player through the same
 /// dungeon (its own places in a retail capture, [`WALK_STEP_M`] apart), in order, as a player
 /// who knows the way. The encounters of the game mode's level script (the dungeon script file
@@ -180,6 +185,27 @@ impl Route {
             .filter(|point| near(**point, enemy, PATH_WIDTH_M))
             .map(|point| flat(*point))
             .min_by(|a, b| distance(*a, flat(enemy)).total_cmp(&distance(*b, flat(enemy))))
+    }
+
+    /// The walk point nearest `place` (east, north and height, m) within [`PATH_WIDTH_M`] and
+    /// [`PATH_HEIGHT_M`]; `None` off the path.
+    fn walk_index(&self, place: [f32; 3]) -> Option<usize> {
+        let away = |index: usize| distance(flat(self.walk[index]), flat(place));
+        (0..self.walk.len())
+            .filter(|index| {
+                away(*index) <= PATH_WIDTH_M
+                    && (self.walk[*index][2] - place[2]).abs() <= PATH_HEIGHT_M
+            })
+            .min_by(|a, b| away(*a).total_cmp(&away(*b)))
+    }
+
+    /// Whether a member at one of `members` (east, north and height, m) on the path is more
+    /// than [`PACK_LEAD_POINTS`] behind the bot's next point.
+    fn leaves_behind(&self, members: &[[f32; 3]]) -> bool {
+        members
+            .iter()
+            .filter_map(|member| self.walk_index(*member))
+            .any(|index| index + PACK_LEAD_POINTS < self.next_point)
     }
 
     /// How many encounters were reached.
@@ -329,6 +355,8 @@ pub struct Run {
     refusal: Option<String>,
     entered: bool,
     route: Route,
+    /// Since when the bot waits for its group, ms.
+    pack_wait_since: Option<u64>,
 }
 
 impl Run {
@@ -344,12 +372,25 @@ impl Run {
             refusal: None,
             entered: false,
             route,
+            pack_wait_since: None,
         }
     }
 
     /// The place on the route's path to fight an enemy at `enemy` from ([`Route::stand_for`]).
     pub fn stand_for(&self, enemy: [f32; 3], feet: [f32; 3]) -> Option<[f32; 2]> {
         self.route.stand_for(enemy, feet)
+    }
+
+    /// Whether the bot waits at `now_ms` for the members of its group at `members` (east,
+    /// north and height, m): one stays behind on the path ([`Route::leaves_behind`]), for at
+    /// most [`PACK_WAIT_MS`].
+    pub fn waits_for_group(&mut self, members: &[[f32; 3]], now_ms: u64) -> bool {
+        if !self.route.leaves_behind(members) {
+            self.pack_wait_since = None;
+            return false;
+        }
+        let since_ms = *self.pack_wait_since.get_or_insert(now_ms);
+        now_ms.saturating_sub(since_ms) < PACK_WAIT_MS
     }
 
     /// The route place to walk to from `here` while the bot plays the run inside.
@@ -586,6 +627,34 @@ mod tests {
             )
             .expect_err("no ask recipe");
         assert!(error.to_string().contains(DUNGEON_ASK), "{error}");
+    }
+
+    #[test]
+    fn a_bot_waits_for_a_member_behind_on_the_path_but_not_for_ever() {
+        const FLOOR_Z: f32 = 150.0;
+        let points = u16::try_from(PACK_LEAD_POINTS * 2).expect("small");
+        let walk: Vec<[f32; 3]> = (0..points)
+            .map(|point| [0.0, f32::from(point) * WALK_STEP_M, FLOOR_Z])
+            .collect();
+        let ahead = walk[walk.len() - 2];
+        let mut run = Run::new(GAME_MODE, false, Route::new(walk, Vec::new()));
+        run.route.next([ahead[0], ahead[1]]);
+        let start = [0.0, 0.0, FLOOR_Z];
+        let near = [ahead[0], ahead[1] - WALK_STEP_M, FLOOR_Z];
+        assert!(!run.waits_for_group(&[near], 0), "the group is together");
+        assert!(
+            run.waits_for_group(&[near, start], 0),
+            "a member at the start"
+        );
+        assert!(run.waits_for_group(&[start], PACK_WAIT_MS - 1));
+        assert!(
+            !run.waits_for_group(&[start], PACK_WAIT_MS),
+            "a member that stays behind is left"
+        );
+        assert!(
+            !run.waits_for_group(&[[0.0, 0.0, FLOOR_Z - PATH_HEIGHT_M * 4.0]], 0),
+            "a member under the path is lost"
+        );
     }
 
     #[test]
