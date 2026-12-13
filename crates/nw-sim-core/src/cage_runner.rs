@@ -68,7 +68,8 @@ use crate::cage_sources::{
     ACTIVE_MAIN_HAND, MAIN_HAND_OPTIONS, OFF_HAND, PAPERDOLL_SOURCE, slot_key,
 };
 use crate::character::{
-    AbilityKeys, ActionMotion, BodyFacing, DrivenStep, FacingAim, KeptVelocity, MountFacing,
+    AbilityKeys, ActionMotion, BodyFacing, ClipTurn, DrivenStep, FacingAim, KeptVelocity,
+    MountFacing,
 };
 
 /// The canonical paperdoll slot key for sheathe/active-weapon tracking: resolves
@@ -492,6 +493,14 @@ const MOUNT_TURN_RATE_REVERSIBLE: i32 = 2;
 const BACK_NAV_TAG: &str = "BackNav";
 /// The fragment of a side sprint's turn the other way (`playeractions_sprint.actionlist`).
 const SPRINT_180_TURN_FRAGMENT: &str = "Sprint_LeftToRight_180";
+/// The fragments whose clip root turns the body on foot ([`ClipTurn`]): the sprint's turn the
+/// other way from the stick or the keys (`Sprint_180_Turn`, `RotationMultiplier` 1, no facing
+/// entry, `InheritVelocity` up to 6 m/s). Observed (VM 2026-12-13, a pad player's records 2447
+/// to 2484): ours steered that turn by the stick, and the client was pulled back through it.
+/// The other entries with a `RotationMultiplier` (the side sprint 180s, which
+/// [`crate::character::Sprint180Root`] slides, the inventory's and a social action's) do not
+/// turn the body until each one is checked.
+pub const TURNING_CLIP_FRAGMENTS: [&str; 1] = ["Sprint_180_Turn"];
 /// Milliseconds in one second.
 const MS_PER_S: f64 = 1_000.0;
 /// The most passes of the queue resolve in one record (Observed: the controller update's loop
@@ -2095,17 +2104,33 @@ impl CageRunner {
                 root_only,
                 fragment_start_us: running.fragment_us,
                 kept: None,
+                turn: None,
             });
         };
-        let motion = &self.cage.fragment_roots[*root].motion;
+        let root = &self.cage.fragment_roots[*root];
+        let motion = &root.motion;
         let since_ms = |clock_us: u64| {
             // A fragment's time is a few seconds.
             #[allow(clippy::cast_precision_loss)]
             let elapsed_us = clock_us.saturating_sub(running.fragment_us) as f32;
             elapsed_us / US_PER_MS_F32
         };
-        let from = motion.offset_at(since_ms(state.record_start_us));
-        let to = motion.offset_at(since_ms(state.clock_us));
+        let (from_ms, to_ms) = (since_ms(state.record_start_us), since_ms(state.clock_us));
+        let from = motion.offset_at(from_ms);
+        let to = motion.offset_at(to_ms);
+        // Inferred: the root's yaw turns the body times the entry's `RotationMultiplier`, as its
+        // place moves it times its `MotionMultiplier`.
+        let turn = (TURNING_CLIP_FRAGMENTS
+            .iter()
+            .any(|name| fragment.name.eq_ignore_ascii_case(name))
+            && !root.yaws_rad.is_empty())
+        .then(|| {
+            let from_rad = root.yaw_at(from_ms) * row.rotation_multiplier;
+            ClipTurn {
+                from_rad,
+                by_rad: root.yaw_at(to_ms) * row.rotation_multiplier - from_rad,
+            }
+        });
         Some(DrivenStep {
             local_m: [
                 (to[0] - from[0]) * row.motion_multiplier,
@@ -2117,6 +2142,7 @@ impl CageRunner {
             root_only,
             fragment_start_us: running.fragment_us,
             kept,
+            turn,
         })
     }
 

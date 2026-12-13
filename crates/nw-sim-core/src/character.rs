@@ -1784,6 +1784,23 @@ pub struct DrivenStep {
     /// The velocity the entry keeps when no key motion activity of the action holds
     /// (`InheritVelocity` or `InheritXyVelocityOnly` on): the body moves by the root plus it.
     pub kept: Option<KeptVelocity>,
+    /// How the clip turns the body in this record; `None` where the server does not turn the
+    /// body by the clip (every action but the runner's turning clips,
+    /// [`crate::cage_runner::TURNING_CLIP_FRAGMENTS`]).
+    pub turn: Option<ClipTurn>,
+}
+
+/// How a clip turns the body in one record ([`DrivenStep::turn`]), rad, counter-clockwise seen
+/// from above: its root's yaw from the fragment's start at the record's start, and the yaw it
+/// turns in the record (the content table's root yaws, [`nw_content::player_cage::FragmentRoot`]).
+/// Inferred: the client turns the body by the root's yaw times the entry's `RotationMultiplier`
+/// (1 in `Sprint_180_Turn`), as it moves it by the root's place times its `MotionMultiplier`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipTurn {
+    /// The root's yaw from the fragment's start at the record's start.
+    pub from_rad: f32,
+    /// The yaw the root turns in the record.
+    pub by_rad: f32,
 }
 
 /// The velocity an `AnimationDrivenMotion` entry keeps from the body's motion at its start
@@ -3189,18 +3206,29 @@ impl Character {
             .action_motion
             .and_then(|motion| motion.key_hold_brake_mps2)
             .filter(|_| intent.moves() && self.vertical == Vertical::Grounded && !self.swimming);
-        // A mount action that keeps velocity moves a mounted body by its clip root plus the
-        // velocity it kept: on a mount no attack, dodge or landing holds the body. Live
-        // 2026-12-11 (client trace `ownaction-body-20261211a`, 12:35:37.5 local): the client's
-        // horse went 2.3 m forward through a jump from rest, by `MountJump`'s root.
-        let mount_step = dodge_step
-            .filter(|step| step.kept.is_some() && self.mount.is_some() && driven.is_none());
+        // A clip-driven step that is not root-only moves the body by its clip
+        // ([`Character::kept_way`]): on a mount an action that keeps velocity, where no attack,
+        // dodge or landing holds the body (live 2026-12-11, client trace
+        // `ownaction-body-20261211a`, 12:35:37.5 local: the client's horse went 2.3 m forward
+        // through a jump from rest, by `MountJump`'s root), and on foot a clip that turns the
+        // body ([`DrivenStep::turn`]: `Sprint_180_Turn`). Observed (VM 2026-12-13, a pad player's
+        // records 2447 to 2484): ours steered that turn by the stick and turned the velocity 223
+        // degrees in one record at 3.6 m/s. The other on-foot actions that keep velocity stay
+        // with the keys until each one is checked against its own guards. On foot a dodge or a
+        // sprint landing holds the body first, as it does for a root-only action.
+        let clip_step = dodge_step.filter(|step| {
+            let holds = match self.mount {
+                Some(_) => step.kept.is_some(),
+                None => step.turn.is_some() && self.dodge.is_none() && self.landing.is_none(),
+            };
+            holds && driven.is_none()
+        });
         let by_keys = matches!(
             (
                 driven,
                 self.dodge,
                 root_step,
-                mount_step,
+                clip_step,
                 self.landing,
                 key_hold
             ),
@@ -3209,7 +3237,7 @@ impl Character {
         let distance = match (
             driven,
             self.dodge.zip(dodge_step),
-            root_step.or(mount_step),
+            root_step.or(clip_step),
             self.landing,
         ) {
             (Some(motion), _, _, _) => self.driven_step(motion, dt_s),
@@ -3235,7 +3263,7 @@ impl Character {
             self.was_accelerating = false;
             if driven.is_some()
                 || root_step.is_some()
-                || mount_step.is_some()
+                || clip_step.is_some()
                 || self.landing.is_some()
             {
                 self.just_dodged = false;
@@ -3452,11 +3480,16 @@ impl Character {
     }
 
     /// The clip motion `step`, given in the body's frame, on the ground plane: along the body's
-    /// facing, which the action's facing entries turn. The table keeps no yaw of the clip's
-    /// root: the `RotationMultiplier` turn (1 in six player list entries: the sprint 180s, the
-    /// inventory's and a social action's) is not made.
+    /// facing, which the action's facing entries turn. The table keeps the yaw of the clip's
+    /// root (`RotationMultiplier` 1 in six player list entries: the sprint 180s, the inventory's
+    /// and a social action's), and the body turns by it only in the turning clips
+    /// ([`DrivenStep::turn`]).
     fn body_way(&self, step: DrivenStep) -> [f32; 2] {
-        let (forward, right) = yaw_axes(self.body_yaw.unwrap_or_default());
+        // A turning clip's root place is in the body's frame at the fragment's start: the body
+        // has turned by the root's yaw since then ([`ClipTurn::from_rad`]).
+        let frame_yaw =
+            self.body_yaw.unwrap_or_default() - step.turn.map_or(0.0, |turn| turn.from_rad);
+        let (forward, right) = yaw_axes(frame_yaw);
         let [side, ahead] = step.local_m;
         [
             right[0] * side + forward[0] * ahead,
@@ -3466,11 +3499,19 @@ impl Character {
 
     /// The record's move of the clip-driven step `step` on the ground plane: its root along the
     /// body's facing ([`Self::body_way`]), plus, on a mount, the velocity its entry keeps
-    /// ([`KeptVelocity`]). The kept velocity is taken from the body's motion as the step's
-    /// fragment starts, less its start reduction and up to its most speed, and falls by its
-    /// brake along the body's right and forward.
+    /// ([`KeptVelocity`]); a turning clip turns the body by its root's yaw in the record
+    /// ([`ClipTurn`]). The kept velocity is taken from the body's motion as the step's fragment
+    /// starts, less its start reduction and up to its most speed, and falls by its brake along
+    /// the body's right and forward. On foot the root alone moves the body: Observed (live
+    /// 2026-12-11 sim-3 with the client trace) the side sprint 180s, whose root is the same
+    /// clip's, slid 7.16 m/s in their first record, the root's speed with no kept sprint
+    /// speed on top. Inferred: `Sprint_180_Turn` adds none either; with its kept 5.5 m/s on top
+    /// ours went 12.7 m/s and refused its own move as too fast.
     fn kept_way(&mut self, step: DrivenStep, dt_s: f32) -> [f32; 2] {
         let root = self.body_way(step);
+        if let Some(turn) = step.turn {
+            self.body_yaw = Some(self.body_yaw.unwrap_or_default() + turn.by_rad);
+        }
         let Some(kept) = step.kept else {
             return root;
         };
@@ -5589,6 +5630,7 @@ mod tests {
                 root_only: false,
                 fragment_start_us: 0,
                 kept: None,
+                turn: None,
             }),
         }
     }
@@ -5677,6 +5719,7 @@ mod tests {
                 root_only: true,
                 fragment_start_us: 0,
                 kept: None,
+                turn: None,
             }),
         };
         let back_key = input(-1, 0);
@@ -5715,6 +5758,96 @@ mod tests {
         }
     }
 
+    /// `Sprint_180_Turn` from a pad's sprint ([`DrivenStep::turn`]): the clip turns the body
+    /// round, and its root slides the body on along its old way at the root's speed, with no
+    /// kept sprint speed on top; the stick pulled back does not steer it. Observed (VM
+    /// 2026-12-13, a pad player's records 2447 to 2484): ours steered that turn by the stick and
+    /// turned the velocity 223 degrees in one record. An on-foot step that keeps velocity with
+    /// no clip turn stays with the stick.
+    #[test]
+    fn a_pad_sprint_turn_turns_the_body_by_its_clip_and_slides_on_its_old_way() {
+        /// A second of sprint north first.
+        const SPRINT_RECORDS: usize = 30;
+        /// When the turn's fragment started, runner clock µs.
+        const TURN_START_US: u64 = 1_000_000;
+        /// The yaw of `Sprint_180_Turn`'s root per step, degrees (the content table's untagged
+        /// `fragment_roots` row, 1/30 s apart); its root forward is
+        /// [`TURN_CLIP_ROOT_X_M`] turned round (the same clip's).
+        const TURN_CLIP_YAW_DEG: [f32; 12] = [
+            0.0, 0.0, 0.0, 0.0, 0.0, -45.0, -90.0, -135.0, -180.0, -180.0, -180.0, -180.0,
+        ];
+        /// `Sprint_180_Turn`'s kept velocity (`player-cage.json`, default case): up to 6 m/s,
+        /// braked at 10 m/s² right and forward; on foot it adds nothing.
+        const KEPT: KeptVelocity = KeptVelocity {
+            max_mps: 6.0,
+            reduce_initial_mps: 0.0,
+            decel_mps2: [10.0, 10.0],
+        };
+        /// The root's fastest step in one record, m/s (0.239 m in 1/30 s).
+        const ROOT_TOP_MPS: f32 = 7.2;
+        let turning = |ahead_m: f32, turn: Option<ClipTurn>| ActionMotion {
+            facing: None,
+            key_hold_brake_mps2: None,
+            ability_keys: None,
+            driven: Some(DrivenStep {
+                local_m: [0.0, ahead_m],
+                back: false,
+                root_only: false,
+                fragment_start_us: TURN_START_US,
+                kept: Some(KEPT),
+                turn,
+            }),
+        };
+        let (back, stick_yaw) = Intent::default()
+            .with_stick(Some([0.0, -1.0]))
+            .toward_stick(0.0);
+        let back = CharacterInput {
+            intent: back,
+            yaw: stick_yaw,
+            dt_s: DT,
+        };
+        let sprinted = || {
+            let mut character = Character::new(origin());
+            character.set_action_motion(ActionMotion::default());
+            run(&mut character, SPRINT_RECORDS, 1, 0);
+            character
+        };
+        let mut character = sprinted();
+        for (roots, yaws) in TURN_CLIP_ROOT_X_M.windows(2).zip(TURN_CLIP_YAW_DEG.windows(2)) {
+            let before = character.position();
+            character.set_action_motion(turning(
+                roots[0] - roots[1],
+                Some(ClipTurn {
+                    from_rad: yaws[0].to_radians(),
+                    by_rad: (yaws[1] - yaws[0]).to_radians(),
+                }),
+            ));
+            character.step(back, &Flat, SEA);
+            let step_m = character.position().y - before.y;
+            assert!(
+                (step_m - (roots[0] - roots[1])).abs() < CLOSE
+                    && (character.position().x - before.x).abs() < CLOSE,
+                "the root alone moves it along its old way: {step_m} m"
+            );
+            assert!(speed(&character) <= ROOT_TOP_MPS, "{}", speed(&character));
+        }
+        let body_yaw = character.body_yaw.expect("a body yaw");
+        assert!(
+            (body_yaw + std::f32::consts::PI).abs() < CLOSE,
+            "the clip turned the body round: {body_yaw}"
+        );
+        let mut steered = sprinted();
+        for roots in TURN_CLIP_ROOT_X_M.windows(2) {
+            steered.set_action_motion(turning(roots[0] - roots[1], None));
+            steered.step(back, &Flat, SEA);
+        }
+        assert!(
+            steered.velocity()[1] < 0.0,
+            "no clip turn: the stick runs it south: {:?}",
+            steered.velocity()
+        );
+    }
+
     /// A root-only action leaves a motion with its own rule to that rule. Sim test
     /// `the_attack_key_s_swing_moves_the_body_by_its_root_motion`: the sword's `Attack_Primary`
     /// entry is root-only, and its clip's root (2.13 m) moved the body again after the attack's
@@ -5743,6 +5876,7 @@ mod tests {
                 root_only: true,
                 fragment_start_us,
                 kept: None,
+                turn: None,
             }),
         };
         for (forward, jump) in devices(1, 0, |_| ())
@@ -5816,6 +5950,7 @@ mod tests {
                 root_only: true,
                 fragment_start_us,
                 kept: None,
+                turn: None,
             }),
         };
         let forward = input(1, 0);

@@ -5568,6 +5568,16 @@ mod tests {
                     self.stick = Some(stick);
                 }
 
+                /// Where the player's body is.
+                fn place(&self) -> Position {
+                    self.world
+                        .world
+                        .get::<Body>(self.entity)
+                        .expect("body")
+                        .motion
+                        .position()
+                }
+
                 /// Sends one live record of `frame_ms` that holds the inputs `inputs` and no
                 /// other.
                 fn raw_step(&mut self, inputs: &[u32], frame_ms: u64) -> Read {
@@ -7131,6 +7141,65 @@ mod tests {
                         );
                     }
                 }
+            }
+
+            /// A sheathed pad's sprint with the stick pulled all the way back plays
+            /// `Sprint_180_Turn`, whose clip turns the body round
+            /// ([`nw_sim_core::cage_runner::TURNING_CLIP_FRAGMENTS`]) while the velocity it kept
+            /// carries the body on along its old way, braking. Observed (VM 2026-12-13, build
+            /// a2fc103f, a pad player's records 2447 to 2484): the client played
+            /// `Sprint_180_Turn`; ours steered the body by the stick, turned its velocity 223
+            /// degrees in one record and pulled the client back.
+            #[test]
+            fn a_pad_sprint_pulled_back_turns_by_the_clip_and_slides_on_its_old_way() {
+                const SPRINT_RECORDS: usize = 30;
+                /// The most records from the pull to the turn's start.
+                const START_RECORDS: usize = 3;
+                /// The first records of the turn, in which the kept velocity still carries the
+                /// body on along its old way (5.5 m/s braked at 10 m/s²: 0.27 s, half of it).
+                const SLIDE_RECORDS: usize = 8;
+                const TURN: &str = "Sprint_180_Turn";
+                const FORWARD_STICK: [f32; 2] = [0.0, 1.0];
+                const BACK_STICK: [f32; 2] = [0.0, -1.0];
+                let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
+                driven.put_away();
+                driven.tilt(FORWARD_STICK);
+                let mut before = driven.place();
+                for _ in 0..SPRINT_RECORDS {
+                    before = driven.place();
+                    driven.read(&[]);
+                }
+                let sprinted = driven.place();
+                let old_way = [sprinted.x - before.x, sprinted.y - before.y];
+                driven.tilt(BACK_STICK);
+                let mut plays = Vec::new();
+                let mut steps = Vec::new();
+                for _ in 0..START_RECORDS {
+                    let from = driven.place();
+                    driven.read(&[]);
+                    plays.push(driven.running());
+                    let now = driven.place();
+                    steps.push([now.x - from.x, now.y - from.y]);
+                    if driven.runs(TURN) {
+                        break;
+                    }
+                }
+                assert!(driven.runs(TURN), "{plays:?}");
+                for _ in 0..SLIDE_RECORDS {
+                    let from = driven.place();
+                    driven.read(&[]);
+                    plays.push(driven.running());
+                    let now = driven.place();
+                    steps.push([now.x - from.x, now.y - from.y]);
+                }
+                let along_old_way: Vec<f32> = steps
+                    .iter()
+                    .map(|step| step[0] * old_way[0] + step[1] * old_way[1])
+                    .collect();
+                assert!(
+                    along_old_way.iter().all(|along| *along > 0.0),
+                    "the body slides on along its old way: {along_old_way:?}, {plays:?}"
+                );
             }
 
             /// The record of the click after an aimed ability's key or the start of an aim: about
