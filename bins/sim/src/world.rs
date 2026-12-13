@@ -1073,6 +1073,9 @@ struct Player {
     /// The change of [`Player::looking_through_loadout`] is not sent yet
     /// ([`put_looking_through_loadout`]).
     loadout_change_due: bool,
+    /// Its team in its game mode, the `lastTeamIndex` of its last game mode participant state
+    /// ([`game_mode_entity`]): other players see it too.
+    last_team: Option<u8>,
     /// Server time of the first own state, the start of the own clock.
     own_spawned_ms: Option<u64>,
     /// Moves of the player by the server so far.
@@ -5810,6 +5813,7 @@ impl SimWorld {
             in_combat: player.combat.in_combat(),
             target: vitals.lock_target(),
             looking_through_loadout: player.looking_through_loadout,
+            team: player.last_team,
             mount: player.mount.remote(),
             name_tag: player.name_tag(),
             social: player.shown_social(),
@@ -6341,6 +6345,7 @@ impl SimWorld {
                     camera_held_until_ms: None,
                     looking_through_loadout: false,
                     loadout_change_due: false,
+                    last_team: None,
                     own_spawned_ms: None,
                     teleports: 0,
                     migrations: 0,

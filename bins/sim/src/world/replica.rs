@@ -28,6 +28,9 @@ use nw_messages::appearance::{
     LOOK_UNCHANGED, PLAYER_APPEARANCE_COMPONENT, PlayerAppearanceState, next_change_flag,
 };
 use nw_messages::faction_state::{FactionStateChange, PublicFaction};
+use nw_messages::game_mode_participant::{
+    GAME_MODE_PARTICIPANT_COMPONENT, GameModeParticipantState,
+};
 use nw_messages::mount::riding_active_map;
 use nw_messages::player_components::name_tag_member;
 use nw_messages::wire::RAW_ID_LEN;
@@ -128,6 +131,10 @@ pub(super) struct ReplicaSource {
     /// It has its inventory open (`lookingThroughLoadout`; retail sent others the change too,
     /// newchar 2026-09-18 at 1792696377099).
     pub(super) looking_through_loadout: bool,
+    /// Its team in its game mode ([`super::Player::last_team`]): the viewers tell friend from
+    /// foe by it (Observed: retail sent another player's game mode participant state with its
+    /// `lastTeamIndex` in a duel; the light bot's duel test reads it).
+    pub(super) team: Option<u8>,
     /// The mount it rides as others see it (mount state slots 2 and 3; Observed: other players'
     /// cards carried the ridden mount, or 0 and the flags 0x04 for a player on foot).
     pub(super) mount: GhostMount,
@@ -182,6 +189,7 @@ impl ReplicaSource {
             attached: self.hands.attached,
             off_hand: self.hands.off_hand,
             looking_through_loadout: self.looking_through_loadout,
+            team: self.team,
             name_tag: self.name_tag,
             title: self.social.title,
             pronoun: self.social.pronoun,
@@ -294,6 +302,7 @@ impl ReplicaSource {
             in_combat: false,
             target: ghost.target,
             looking_through_loadout: ghost.looking_through_loadout,
+            team: ghost.team,
             mount: ghost.mount,
             name_tag: ghost.name_tag,
             social: ShownSocial {
@@ -381,6 +390,7 @@ pub(super) struct ReplicaMemory {
     gear_version: u64,
     hands: Hands,
     looking_through_loadout: bool,
+    team: Option<u8>,
     mount: GhostMount,
     name_tag: Option<u32>,
     social: ShownSocial,
@@ -435,6 +445,8 @@ pub(super) struct Replica {
     paperdoll_change: Option<PaperdollPublic>,
     /// The change of its `lookingThroughLoadout`.
     loadout_change: Option<bool>,
+    /// The change of its game mode team.
+    team_change: Option<u8>,
     /// The change of its mount state as others see it.
     mount_change: Option<BundleMember>,
     /// The change of its name tag ([`name_tag_member`]).
@@ -594,6 +606,9 @@ impl Replica {
         let loadout_change = seen
             .filter(|seen| seen.looking_through_loadout != source.looking_through_loadout)
             .map(|_| source.looking_through_loadout);
+        let team_change = seen
+            .filter(|seen| seen.team != source.team)
+            .and(source.team);
         let mount_change = seen.and_then(|seen| remote_member(Some(seen.mount), source.mount));
         let name_tag_change = seen
             .filter(|seen| seen.name_tag != source.name_tag)
@@ -639,6 +654,7 @@ impl Replica {
             gear_version: source.gear_version,
             hands: source.hands,
             looking_through_loadout: source.looking_through_loadout,
+            team: source.team,
             mount: source.mount,
             name_tag: source.name_tag,
             social: source.social,
@@ -676,6 +692,7 @@ impl Replica {
             health_change,
             paperdoll_change,
             loadout_change,
+            team_change,
             mount_change,
             name_tag_change,
             social_change,
@@ -708,6 +725,7 @@ impl Replica {
         self.health_change.is_some()
             || self.paperdoll_change.is_some()
             || self.loadout_change.is_some()
+            || self.team_change.is_some()
             || self.mount_change.is_some()
             || self.name_tag_change.is_some()
             || self.social_change.is_some()
@@ -806,6 +824,9 @@ impl Replica {
             // too (general-other-01: slot 2 child 4 `00`).
             put_looking_through_loadout(&mut group.members, source.looking_through_loadout);
             put_member(&mut group.members, source.faction.card().member()?);
+            if let Some(team) = source.team {
+                put_member(&mut group.members, team_member(team));
+            }
             if !source.remote_effects.is_empty() {
                 put_member(
                     &mut group.members,
@@ -888,6 +909,7 @@ impl Replica {
         if let Some(looking) = self.loadout_change {
             put_looking_through_loadout(&mut members, looking);
         }
+        members.extend(self.team_change.map(team_member));
         members.extend(self.mount_change.clone());
         members.extend(self.name_tag_change.clone());
         if let Some(social) = self.social_change.clone() {
@@ -1127,6 +1149,17 @@ impl RemotePlan {
     }
 }
 
+/// The game mode participant state that tells the viewers a player's team.
+fn team_member(team: u8) -> BundleMember {
+    BundleMember {
+        component: GAME_MODE_PARTICIPANT_COMPONENT,
+        state: MemberState::GameModeParticipant(GameModeParticipantState {
+            last_team: Some(team),
+            ..GameModeParticipantState::default()
+        }),
+    }
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use nw_messages::player_components::{NAME_TAG_COMPONENT, NAME_TAG_GATHERING, NAME_TAG_IDLE};
@@ -1194,6 +1227,7 @@ pub(super) mod tests {
             in_combat: false,
             target: None,
             looking_through_loadout: false,
+            team: None,
             mount: GhostMount::default(),
             name_tag: None,
             social: ShownSocial::default(),
@@ -1728,10 +1762,23 @@ pub(super) mod tests {
         // The inventory open goes to the viewers as `lookingThroughLoadout`.
         let looking = ReplicaSource {
             looking_through_loadout: true,
-            ..drawn
+            ..drawn.clone()
         };
         let (open, _) = Replica::new(looking, AT, Some(&seen), SPAWNED_MS + 99);
         assert_eq!(open.loadout_change, Some(true));
+        // A duel team goes to the viewers as the game mode participant state.
+        let dueling = ReplicaSource {
+            team: Some(1),
+            ..drawn.clone()
+        };
+        let (joined, _) = Replica::new(dueling, AT, Some(&seen), SPAWNED_MS + 99);
+        assert_eq!(joined.team_change, Some(1));
+        assert!(joined.changed());
+        let team_group = joined
+            .group(9, 1, AT, false, HOME_WORLD, &mut ViewerSight::default())
+            .expect("group")
+            .expect("state");
+        assert!(team_group.members.contains(&team_member(1)));
         let group = open
             .group(9, 1, AT, false, HOME_WORLD, &mut ViewerSight::default())
             .expect("group")

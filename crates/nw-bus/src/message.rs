@@ -1445,8 +1445,8 @@ pub const MOB_ENTITY_BASE: u64 = 1 << 34;
 /// player's ([`PlayerGhost`]: about 169 bytes with its view, target, action and mount, and per
 /// visible item 7 bytes for its slot and index ([`GHOST_ITEM_BYTES`]) and 13 for its look: a
 /// 5-byte skin and two 4-byte dyes), its upper slayer slots ([`GHOST_UPPER_SLOTS_BYTES`]) and their sequence times
-/// (an optional float each), its public profile ([`GHOST_PROFILE_BYTES`]) and its name tag (an
-/// optional `u32`).
+/// (an optional float each), its public profile ([`GHOST_PROFILE_BYTES`]), its name tag (an
+/// optional `u32`) and its game mode team (an optional `u8`).
 pub const MAX_GHOST_BYTES: usize = 211
     + GHOST_VISIBLE_ITEMS * (GHOST_ITEM_BYTES + GHOST_ITEM_LOOK_BYTES)
     + GHOST_UPPER_SLOTS_BYTES
@@ -1456,7 +1456,8 @@ pub const MAX_GHOST_BYTES: usize = 211
     + OPTION_F32_BYTES
     + OPTION_U64_PAIR_BYTES
     + GHOST_PROFILE_BYTES
-    + OPTION_U32_BYTES;
+    + OPTION_U32_BYTES
+    + OPTION_U8_BYTES;
 /// Most `postcard` bytes of a player ghost's public profile: the title and the chatting state (a
 /// `u32` each), the pronoun and the faction (a `u8` each, one byte) and the three
 /// [`GhostPvpFlags`] (one byte each).
@@ -1474,6 +1475,8 @@ const OPTION_U64_PAIR_BYTES: usize = 21;
 const OPTION_TAG_BYTES: usize = 1;
 /// Most `postcard` bytes of an optional `u32`: the option tag and a 5-byte varint.
 const OPTION_U32_BYTES: usize = OPTION_TAG_BYTES + U32_BYTES;
+/// `postcard` bytes of an optional `u8`: the option tag and the byte.
+const OPTION_U8_BYTES: usize = OPTION_TAG_BYTES + U8_BYTES;
 /// Most `postcard` bytes of an optional `f32`: the option tag and 4 bytes.
 const OPTION_F32_BYTES: usize = 5;
 /// Most bytes of a character name (the character name rule: 3 to 16 letters).
@@ -1610,6 +1613,10 @@ pub struct PlayerGhost {
     pub off_hand: Option<u32>,
     /// It has its inventory open (`lookingThroughLoadout`).
     pub looking_through_loadout: bool,
+    /// Its team in its game mode (`lastTeamIndex` of its game mode participant state), once it
+    /// joined one.
+    #[serde(default)]
+    pub team: Option<u8>,
     /// Its name tag's `replicatedHideLevel` (`nw_messages::player_components::name_tag_member`),
     /// which its card shows and its changes send; `None` before its name tag was first set since
     /// its login (its card then holds no name tag).
@@ -2760,6 +2767,7 @@ mod tests {
                 attached: true,
                 off_hand: Some(u32::MAX),
                 looking_through_loadout: true,
+                team: Some(u8::MAX),
                 name_tag: Some(u32::MAX),
                 title: u32::MAX,
                 pronoun: 2,
