@@ -11084,6 +11084,7 @@ mod tests {
                     fragment: MOVING.to_owned(),
                     tags: Vec::new(),
                     motion: root,
+                    yaws_rad: Vec::new(),
                 }],
                 ..one_list(
                     vec![

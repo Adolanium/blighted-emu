@@ -28,7 +28,7 @@ use nw_formats::mannequin::{
     shared_condition,
 };
 
-use crate::melee_shapes::{WeaponBody, ends_in_loop, ms};
+use crate::melee_shapes::{WeaponBody, ends_in_loop, ms, root_yaws};
 use crate::player_attacks::{
     AnimationSources, BundleRows, CAST_CLIP, ClipPlay, NAMED_CLIP, NAMED_CLIP_NAME, SPELL_NAME,
     WeaponStance, fragment_attack, fragment_root, weapon_body,
@@ -36,6 +36,8 @@ use crate::player_attacks::{
 
 /// Milliseconds per second.
 const MS_PER_S: u64 = 1_000;
+/// A root that turns less than this, rad, does not turn the body ([`row_root`]).
+const STILL_ROOT_YAW_RAD: f32 = 0.001;
 /// The client's input profile: the actions of every input number.
 const INPUT_PROFILE: &str = "libs/config/defaultprofile.xml";
 /// The clip that moves a running action on to another, and its parameters.
@@ -649,8 +651,10 @@ fn root_scope_entry<'a>(
 }
 
 /// The root motion of fragment row `row` over its whole fragment: the main clip of its player
-/// database entry on its root scope ([`root_scope_entry`], [`fragment_root`]); `None` for a row
-/// with no such entry, no main clip or a root that does not move.
+/// database entry on its root scope ([`root_scope_entry`], [`fragment_root`]), with the yaw its
+/// root turns per offset ([`root_yaws`]; empty for a root that does not turn
+/// [`STILL_ROOT_YAW_RAD`]); `None` for a row with no such entry, no main clip or a root that does
+/// not move.
 ///
 /// # Errors
 ///
@@ -658,7 +662,7 @@ fn root_scope_entry<'a>(
 pub(crate) fn row_root(
     sources: &AnimationSources,
     row: &FragmentRow,
-) -> Result<Option<AttackMotion>, String> {
+) -> Result<Option<(AttackMotion, Vec<f32>)>, String> {
     let entry: Vec<&str> = row.tags.iter().map(String::as_str).collect();
     let scopes = sources.controller.scopes_of(&row.name, &entry);
     let Some(fragment) = root_scope_entry(sources, &row.name, &entry, scopes) else {
@@ -667,7 +671,16 @@ pub(crate) fn row_root(
     let Some(length_s) = sources.bodies.fragment_length_s(fragment) else {
         return Err("an animation clip file is missing".to_owned());
     };
-    fragment_root(sources, fragment, length_s)
+    let Some(motion) = fragment_root(sources, fragment, length_s)? else {
+        return Ok(None);
+    };
+    let yaws_rad = fragment
+        .main_animation()
+        .map(|clip| root_yaws(&sources.bodies, clip, length_s))
+        .transpose()?
+        .filter(|yaws| yaws.iter().any(|yaw| yaw.abs() >= STILL_ROOT_YAW_RAD))
+        .unwrap_or_default();
+    Ok(Some((motion, yaws_rad)))
 }
 
 /// The row of the entry of fragment `fragment_name` for the tag state `entry` (the entry's own

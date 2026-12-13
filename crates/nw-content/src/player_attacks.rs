@@ -334,30 +334,40 @@ pub struct AttackMotion {
     pub decel_mps2: [f32; 2],
 }
 
+/// The value of `values` (one per step of `step_ms`) `since_start_ms` after their start: `blend`
+/// of the two values around it, the last after them (and for a step of no time), `None` without
+/// values.
+pub fn sampled_at<T: Copy>(
+    values: &[T],
+    step_ms: f32,
+    since_start_ms: f32,
+    blend: impl Fn(T, T, f32) -> T,
+) -> Option<T> {
+    let last = *values.last()?;
+    if step_ms <= 0.0 {
+        return Some(last);
+    }
+    let steps = (since_start_ms / step_ms).max(0.0);
+    // `steps` is at least 0 and a value count is small.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let index = steps.floor() as usize;
+    Some(match (values.get(index), values.get(index + 1)) {
+        (Some(from), Some(to)) => blend(*from, *to, steps - steps.floor()),
+        _ => last,
+    })
+}
+
 impl AttackMotion {
     /// The offset `since_start_ms` after the attack starts, between the two offsets around it;
     /// the last after them, none without them.
     pub fn offset_at(&self, since_start_ms: f32) -> [f32; 2] {
-        let Some(last) = self.offsets.last() else {
-            return [0.0; 2];
-        };
-        if self.step_ms <= 0.0 {
-            return *last;
-        }
-        let steps = (since_start_ms / self.step_ms).max(0.0);
-        // `steps` is at least 0 and an offset count is small.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let index = steps.floor() as usize;
-        match (self.offsets.get(index), self.offsets.get(index + 1)) {
-            (Some(from), Some(to)) => {
-                let share = steps - steps.floor();
-                [
-                    from[0] + (to[0] - from[0]) * share,
-                    from[1] + (to[1] - from[1]) * share,
-                ]
-            }
-            _ => *last,
-        }
+        sampled_at(&self.offsets, self.step_ms, since_start_ms, |from, to, share| {
+            [
+                from[0] + (to[0] - from[0]) * share,
+                from[1] + (to[1] - from[1]) * share,
+            ]
+        })
+        .unwrap_or([0.0; 2])
     }
 
     /// How long its offsets run, ms.

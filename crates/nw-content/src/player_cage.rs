@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::layout::{ContentLayout, PLAYER_CAGE, write_atomic};
 use crate::player_abilities::AbilityList;
-use crate::player_attacks::AttackMotion;
+use crate::player_attacks::{AttackMotion, sampled_at};
 
 /// The tag sources of the gatherable and of the crafting station the player uses
 /// (`SetMannequinTagFromSource TagSource`, `TagSourceOptions`, `FUN_142b91030`): the tag of the
@@ -144,6 +144,22 @@ pub struct FragmentRoot {
     pub tags: Vec<String>,
     /// The root motion of the entry's main clip over the whole fragment.
     pub motion: AttackMotion,
+    /// The yaw the root turns from the fragment's start, rad, counter-clockwise seen from above
+    /// (the body's yaw convention), one per offset of [`Self::motion`]; empty for a root that
+    /// does not turn (and in a table built before 2026-12-13).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub yaws_rad: Vec<f32>,
+}
+
+impl FragmentRoot {
+    /// The yaw the root turned `since_start_ms` after the fragment starts, rad: between the two
+    /// steps around it, the last after them, 0 without yaws ([`AttackMotion::offset_at`]).
+    pub fn yaw_at(&self, since_start_ms: f32) -> f32 {
+        sampled_at(&self.yaws_rad, self.motion.step_ms, since_start_ms, |from, to, share| {
+            from + (to - from) * share
+        })
+        .unwrap_or_default()
+    }
 }
 
 impl PlayerCage {
@@ -266,12 +282,28 @@ mod tests {
                     inherit_max_mps: None,
                     decel_mps2: [0.0; 2],
                 },
+                yaws_rad: vec![0.0, 0.1],
             }],
         };
         let text = serde_json::to_string(&table).expect("json");
         assert_eq!(
             serde_json::from_str::<PlayerCage>(&text).expect("back"),
             table
+        );
+        let root = &table.fragment_roots[0];
+        assert!(
+            (root.yaw_at(1000.0 / 60.0) - 0.05).abs() < 1e-6,
+            "half a step: half the turn"
+        );
+        assert!((root.yaw_at(1000.0) - 0.1).abs() < 1e-6, "the last after");
+        let still = FragmentRoot {
+            yaws_rad: Vec::new(),
+            ..root.clone()
+        };
+        assert!(still.yaw_at(10.0).abs() < f32::EPSILON, "no yaws: no turn");
+        assert!(
+            !serde_json::to_string(&still).expect("json").contains("yaws_rad"),
+            "a root that does not turn writes no yaws"
         );
         assert_eq!(table.alias_of(0, "nav_start"), Some("Nav"));
         assert_eq!(table.alias_of(0, "Nav"), None, "an action, not an alias");

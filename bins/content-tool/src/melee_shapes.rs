@@ -30,6 +30,7 @@
 //! - Samples: one pose per frame of the clip at its speed, from the window's start to its end.
 
 use std::collections::{BTreeSet, HashMap};
+use std::f32::consts::{PI, TAU};
 
 use nw_content::player_attacks::{MeleeShape, ShapeKind};
 use nw_formats::blend_space::BlendSpace;
@@ -37,7 +38,7 @@ use nw_formats::caf::Caf;
 use nw_formats::character::CharacterDefinition;
 use nw_formats::mannequin::{AnimClip, AnimationList, AnimationSource, Fragment, ProcClip};
 use nw_formats::objectstream::{Element, lowercase_crc32};
-use nw_formats::rigid::{Rigid, quat_from_euler_deg};
+use nw_formats::rigid::{Quat, Rigid, quat_from_euler_deg, rotate};
 use nw_formats::skeleton::Skeleton;
 /// Seconds as whole milliseconds: the runner's one rule for the times of the lists.
 pub use nw_sim_core::cage_runner::list_ms as ms;
@@ -96,6 +97,8 @@ const DAMAGE_KEY: &str = "DamageKey";
 const TRUE_TEXT: &str = "true";
 /// Half, for half extents and half lengths.
 const HALF: f32 = 0.5;
+/// The character's forward in its own space (x right, y forward, z up).
+const FORWARD: [f32; 3] = [0.0, 1.0, 0.0];
 /// Milliseconds per second.
 pub const MS_PER_SECOND: f64 = 1_000.0;
 
@@ -466,53 +469,130 @@ pub fn root_path_on(
     body_clip: &AnimClip,
     length_s: f64,
 ) -> Result<(f64, RootPath), String> {
+    let (step_s, steps) = root_steps_on(skeleton, body, body_clip, length_s)?;
+    Ok((
+        step_s,
+        steps
+            .into_iter()
+            .map(|step| (step.time_s, step.offset))
+            .collect(),
+    ))
+}
+
+/// The yaw of the root of `body_clip` per step of its root path ([`root_path`]), rad from where
+/// it faced at the fragment's start, counter-clockwise seen from above (the body's yaw
+/// convention): how the clip turns the body. A looping clip goes on from where each turn of it
+/// ended, as its path does.
+///
+/// # Errors
+///
+/// Returns why when the clip file is missing or has no frame time.
+pub fn root_yaws(bodies: &Bodies, body_clip: &AnimClip, length_s: f64) -> Result<Vec<f32>, String> {
+    let (_, steps) = root_steps_on(
+        &bodies.player,
+        bodies.root_clip(&body_clip.name)?,
+        body_clip,
+        length_s,
+    )?;
+    Ok(steps.into_iter().map(|step| step.yaw_rad).collect())
+}
+
+/// One step of a clip's root ([`root_steps_on`]).
+struct RootStep {
+    /// The fragment time, s.
+    time_s: f64,
+    /// The ground-plane offset from the root's place at the fragment's start, m (x right, y
+    /// forward).
+    offset: [f32; 2],
+    /// The yaw turned from the root's facing at the fragment's start, rad, counter-clockwise
+    /// seen from above; steps go on without a jump at a half turn.
+    yaw_rad: f32,
+}
+
+/// The steps of the root of `body_clip`, whose clip file is `body`, on `skeleton`, over a
+/// fragment of `length_s`: the seconds between two steps (one frame of the clip at its speed)
+/// and each step from the fragment's start to its end ([`RootStep`]). A looping clip goes on from
+/// where each turn of it ended: each finished turn adds the root's move and yaw over the whole
+/// clip.
+///
+/// # Errors
+///
+/// Returns why when the clip has no frame time.
+fn root_steps_on(
+    skeleton: &Skeleton,
+    body: &Caf,
+    body_clip: &AnimClip,
+    length_s: f64,
+) -> Result<(f64, Vec<RootStep>), String> {
     let step_s = f64::from(body.frame_seconds()) / body_clip.speed;
     if step_s <= 0.0 {
         return Err(format!("animation {}: no frame time", body_clip.name));
     }
     let root_of_frame = |frame: f32| {
-        skeleton
+        let root = skeleton
             .pose(body, frame)
             .first()
             .copied()
-            .unwrap_or_default()
-            .translation
+            .unwrap_or_default();
+        ([root.translation[0], root.translation[1]], yaw_of(root.rotation))
     };
     let duration_s = f64::from(body.duration_s());
-    // The root's move over one whole turn of a looping clip.
-    let turn = (body_clip.looped && duration_s > 0.0).then(|| {
+    // The root's move and yaw over one whole turn of a looping clip.
+    let lap = (body_clip.looped && duration_s > 0.0).then(|| {
         let (first, last) = (
             root_of_frame(body.frame_at(0.0)),
             root_of_frame(body.frame_at(body.duration_s())),
         );
-        [last[0] - first[0], last[1] - first[1]]
+        (
+            [last.0[0] - first.0[0], last.0[1] - first.0[1]],
+            half_turn_wrapped(last.1 - first.1),
+        )
     });
     let root_at = |time_s: f64| {
-        let at = root_of_frame(frame_of(body_clip, body, time_s));
-        turn.map_or(at, |turn| {
+        let (at, yaw) = root_of_frame(frame_of(body_clip, body, time_s));
+        lap.map_or((at, yaw), |(moved, turned)| {
             let clip_s =
                 body_clip.anim_start_s + (time_s - body_clip.start_s).max(0.0) * body_clip.speed;
             // A few turns of a clip of a second or two.
             #[allow(clippy::cast_possible_truncation)]
-            let turns = (clip_s / duration_s).floor() as f32;
-            let mut at = at;
-            at[0] += turn[0] * turns;
-            at[1] += turn[1] * turns;
-            at
+            let laps = (clip_s / duration_s).floor() as f32;
+            (
+                [at[0] + moved[0] * laps, at[1] + moved[1] * laps],
+                yaw + turned * laps,
+            )
         })
     };
-    let start = root_at(0.0);
-    let mut path = Vec::new();
+    let (start, start_yaw) = root_at(0.0);
+    let mut steps: Vec<RootStep> = Vec::new();
     let mut time_s = 0.0;
     loop {
-        let at = root_at(time_s);
-        path.push((time_s, [at[0] - start[0], at[1] - start[1]]));
+        let (at, yaw) = root_at(time_s);
+        let yaw_rad = steps.last().map_or(0.0, |before| {
+            before.yaw_rad + half_turn_wrapped(yaw - start_yaw - before.yaw_rad)
+        });
+        steps.push(RootStep {
+            time_s,
+            offset: [at[0] - start[0], at[1] - start[1]],
+            yaw_rad,
+        });
         if time_s >= length_s {
             break;
         }
         time_s += step_s;
     }
-    Ok((step_s, path))
+    Ok((step_s, steps))
+}
+
+/// The yaw of `rotation`: the angle its character's forward (+y) turns to, rad, counter-clockwise
+/// seen from above.
+fn yaw_of(rotation: Quat) -> f32 {
+    let forward = rotate(rotation, FORWARD);
+    (-forward[0]).atan2(forward[1])
+}
+
+/// `angle_rad` brought into a half turn either way, rad.
+fn half_turn_wrapped(angle_rad: f32) -> f32 {
+    (angle_rad + PI).rem_euclid(TAU) - PI
 }
 
 /// The shape path of damage clip `clip` playing in `context` of an attack whose body plays
@@ -744,6 +824,8 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use std::f32::consts::FRAC_PI_2;
+
     use super::test_support::{SWORD_SKELETON, bodies};
     use super::*;
     use nw_formats::objectstream::write_object_stream;
@@ -926,6 +1008,35 @@ mod tests {
         assert!(
             (once.last().expect("steps").1[1] - 1.0).abs() < CLOSE,
             "a clip that does not loop stops at its end"
+        );
+    }
+
+    /// A clip whose root turns turns the body (`Sprint_180_Turn`, `AnimationDrivenMotion` with
+    /// `RotationMultiplier` 1): the root's yaw follows the turn step by step, and a looping clip
+    /// adds its turn each lap, with no jump where a lap starts again.
+    #[test]
+    fn a_clip_s_root_yaw_follows_its_turn_and_each_lap() {
+        const CLOSE: f32 = 0.01;
+        /// Two and a half laps of the one-second clip.
+        const LENGTH_S: f64 = 2.5;
+        /// The most yaw one step of the 30-steps-a-second clip turns, rad.
+        const STEP_YAW_MAX: f32 = 0.1;
+        let bodies = bodies();
+        let once = root_yaws(&bodies, &swing(), 1.0).expect("yaws");
+        assert!(once.first().is_some_and(|yaw| yaw.abs() < CLOSE), "{once:?}");
+        let end = *once.last().expect("steps");
+        assert!((end - FRAC_PI_2).abs() < CLOSE, "a quarter turn: {end}");
+        let looped = AnimClip {
+            looped: true,
+            ..swing()
+        };
+        let laps = root_yaws(&bodies, &looped, LENGTH_S).expect("yaws");
+        let end = *laps.last().expect("steps");
+        assert!((end - 2.5 * FRAC_PI_2).abs() < CLOSE, "2.5 laps: {end}");
+        assert!(
+            laps.windows(2)
+                .all(|pair| (pair[1] - pair[0]).abs() < STEP_YAW_MAX),
+            "no jump: {laps:?}"
         );
     }
 

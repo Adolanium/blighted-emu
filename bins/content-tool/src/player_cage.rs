@@ -444,10 +444,11 @@ fn driven_roots(
                 continue;
             }
             match row_root(sources, row) {
-                Ok(Some(motion)) => roots.push(FragmentRoot {
+                Ok(Some((motion, yaws_rad))) => roots.push(FragmentRoot {
                     fragment: row.name.clone(),
                     tags: row.tags.clone(),
                     motion,
+                    yaws_rad,
                 }),
                 Ok(None) => {}
                 Err(why) => skipped.push((format!("{} root", row.name), why)),
