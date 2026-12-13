@@ -545,11 +545,18 @@ mod tests {
     /// press record (2026-06-13 20:12:17.510 local [2026-06-14 00:12:17.510 UTC], record 2756),
     /// and from `26/2035` to `26/3050` with state 44 in the press record (2026-07-08
     /// 13:22:47.530 local [17:22:47.530 UTC], record 954); with the dodge held too, 87 of 89
-    /// presses with the weapon drawn changed the first slot in the press record.
+    /// presses with the weapon drawn changed the first slot in the press record. The second slot
+    /// rests in the record the sheathe's `IfFragmentDone` ends it, as retail's put-aways
+    /// (`CageRunner::puts_a_main_hand_away`): live 2026-12-13, ours rested 6 records later and
+    /// the client took over its sheathe in each of them.
     #[test]
     fn the_sheathe_key_plays_the_idle_with_the_weapon_away_in_its_own_record() {
         /// The wire state of `Sheathe_UpperBody` (fragment state 43).
         const SHEATHE_STATE: u64 = 44;
+        /// The wire state of the upper rest (fragment state 44).
+        const UPPER_REST_STATE: u64 = 45;
+        /// The records of the sword's sheathe: its row of 600 ms, done 0.2 s before its end.
+        const SHEATHE_RECORDS: u16 = 12;
         /// The retail sequence of `Idle` with the weapon away (record 2756 above).
         const AWAY_IDLE_SEQUENCE: u64 = 1081;
         /// The record of the key press.
@@ -578,6 +585,7 @@ mod tests {
         let up = ClientControls::new(InputDevice::Keys);
         let mut before = up.clone();
         let mut first_slot = Vec::new();
+        let mut second_slot = Vec::new();
         for counter in 1..=RECORDS {
             let controls = if counter == PRESS {
                 up.clone().with_keys(&[ClientKey::Sheathe])
@@ -601,7 +609,21 @@ mod tests {
                 );
             }
             first_slot.push((counter, due.state.map(|state| state.sequence)));
+            if let Some(slots) = due.slots {
+                second_slot.push((slots.second.state, slots.second.started));
+            }
         }
+        let rest = second_slot
+            .iter()
+            .find(|(state, _)| *state == Some(UPPER_REST_STATE));
+        assert_eq!(
+            rest,
+            Some(&(
+                Some(UPPER_REST_STATE),
+                Some(own_state_counter(PRESS + SHEATHE_RECORDS))
+            )),
+            "the second slot rests as the sheathe ends: {second_slot:?}"
+        );
         let player = world.world.get::<Player>(entity).expect("player");
         assert_eq!(
             player.gear.as_ref().and_then(Gear::drawn),

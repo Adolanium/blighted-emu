@@ -3010,8 +3010,12 @@ impl CageRunner {
     }
 
     /// The tail ([`LayerTail`]) of `running`, an action of an upper layer that its deactivation
-    /// ends before its fragment played out; `None` on the body and aim layers.
+    /// ends before its fragment played out; `None` on the body and aim layers, and for a
+    /// put-away ([`Self::puts_a_main_hand_away`]).
     fn tail_of(&self, running: &Running) -> Option<LayerTail> {
+        if self.puts_a_main_hand_away(running.entry) {
+            return None;
+        }
         let (layer, slayer_state) = self.slayer_state(running)?;
         (layer != BODY_LAYER && layer != AIM_LAYER).then(|| LayerTail {
             play: LayerPlay {
@@ -3023,6 +3027,37 @@ impl CageRunner {
             },
             running: running.clone(),
             played_out: false,
+        })
+    }
+
+    /// The action of `entry` puts a main-hand option away as it enters a branch (the
+    /// `Sheathe_MainHand_*_UB` actions at their `sheathe_weapon` marker): its layer rests in the
+    /// record its deactivation ends it, with no tail. Observed (retail own ledgers, 127 presses
+    /// of the sheathe key with the great sword, sequence 2011, row of 1,000 ms): the second slot
+    /// went to the rest (0x2d) 24 records after its start, at its `IfFragmentDone` 0.2 s before
+    /// the end; two put-aways of the sword and shield (sequence 3299, row of 600 ms) went to it
+    /// 12 records after the start. Observed (patched client trace and live log 2026-12-13
+    /// 01:30:13 UTC, sword and shield): ours kept the sheathe 6 records longer as a tail, and the
+    /// client took over its own state in each of those records, replayed the sheathe from frame
+    /// 12 and never moved the sword to the back.
+    fn puts_a_main_hand_away(&self, entry: usize) -> bool {
+        self.action(entry).state_activities.iter().any(|activity| {
+            activity
+                .cases
+                .iter()
+                .map(|(_, case)| case)
+                .chain(&activity.default)
+                .any(|case| {
+                    matches!(
+                        case,
+                        StateCase::Sheathe {
+                            slot,
+                            sheathe: true,
+                            on_enter: TagChange::Set,
+                            ..
+                        } if MAIN_HAND_SLOTS.iter().any(|main| main.eq_ignore_ascii_case(slot))
+                    )
+                })
         })
     }
 
