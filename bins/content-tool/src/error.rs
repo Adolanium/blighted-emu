@@ -214,6 +214,14 @@ pub enum ToolError {
         /// Why.
         source: std::io::Error,
     },
+    /// The gameplay remote config of `player-builds` does not read.
+    #[error("{path}: {reason}")]
+    RemoteGameplay {
+        /// The file.
+        path: std::path::PathBuf,
+        /// Why.
+        reason: String,
+    },
     /// `content migrate` would move a file onto one that exists.
     #[error("content migrate: {path} exists already; nothing was moved")]
     MigrateTargetExists {

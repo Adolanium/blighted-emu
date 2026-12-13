@@ -8,7 +8,10 @@
 //! A weapon item that is no shield trains the mastery that its `ItemStatsRef` weapon row names
 //! (`WeaponMasteryCategoryId`; the ids match in any case, as the client's lowercase lookups do:
 //! the war hammer items name `2HHammerT5`, the row is `2HhammerT5`); an armor item has its slot
-//! and weight in its `ItemClass`.
+//! and weight in its `ItemClass`. An item of a class the gameplay config disables
+//! (`javelin.disabled-item-classes`, the remote config every client gets; the client checks it in
+//! `FUN_14443ea80`) is left out: a player cannot wear it. Each item gets its client item index
+//! ([`crate::starter::StarterKits`]); an item with none is left out.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -18,8 +21,10 @@ use nw_formats::player_builds::{
 };
 
 use crate::Tables;
+use crate::gameplay_config::GameplayConfig;
 use crate::progression::Progression;
 use crate::service_table::{self, ServiceTableError};
+use crate::starter::StarterKits;
 
 /// The rank table of the weapon masteries (`CategoricalProgressionData.RankTableId`).
 const WEAPON_MASTERY_RANK_TABLE: &str = "WeaponMastery";
@@ -54,9 +59,9 @@ pub type WeaponRow<'a> = (&'a str, &'a str, bool, [f64; 4]);
 /// A crafted item row: its id, its item classes, its weapon row and its tier.
 pub type ItemRow<'a> = (&'a str, &'a str, Option<&'a str>, i64);
 
-/// The build table of `tables`.
+/// The build table of `tables`, with no item of a class `gameplay` disables.
 #[must_use]
-pub fn from_tables(tables: &Tables) -> PlayerBuilds {
+pub fn from_tables(tables: &Tables, gameplay: &GameplayConfig) -> PlayerBuilds {
     let progression = Progression::of_tables(tables);
     let shown = |zero_based: u32| zero_based.saturating_add(SHOWN_OFFSET);
     let caps: HashMap<&str, i64> = tables
@@ -130,6 +135,11 @@ pub fn from_tables(tables: &Tables) -> PlayerBuilds {
         .iter()
         .filter(|table| table.source_path.ends_with(CRAFTED_ITEMS_FILE))
         .flat_map(|table| &table.rows)
+        .filter(|row| {
+            row.item_class
+                .as_deref()
+                .is_none_or(|class| !gameplay.is_class_disabled(class))
+        })
         .filter_map(|row| {
             Some((
                 row.item_id.as_str(),
@@ -138,14 +148,42 @@ pub fn from_tables(tables: &Tables) -> PlayerBuilds {
                 row.tier?,
             ))
         });
-    build(
-        shown(progression.max_level()),
-        masteries,
-        points,
-        &places,
-        weapons,
-        items,
+    let kits = StarterKits::from_tables(tables);
+    with_item_indexes(
+        build(
+            shown(progression.max_level()),
+            masteries,
+            points,
+            &places,
+            weapons,
+            items,
+        ),
+        |item| kits.item(item).map(|kit| kit.item_index),
     )
+}
+
+/// `builds` with the client item index `index_of` gives each item; an item with none is left
+/// out (the client could not name it), and so is a mastery left with no item.
+pub fn with_item_indexes(
+    mut builds: PlayerBuilds,
+    index_of: impl Fn(&str) -> Option<u32>,
+) -> PlayerBuilds {
+    let mut indexes = BTreeMap::new();
+    let mut indexed = |item: &String| match index_of(item) {
+        Some(index) => {
+            indexes.insert(item.clone(), index);
+            true
+        }
+        None => false,
+    };
+    for mastery in &mut builds.weapons {
+        mastery.items.retain(&mut indexed);
+    }
+    builds.weapons.retain(|mastery| !mastery.items.is_empty());
+    builds.shields.retain(&mut indexed);
+    builds.armor.retain(|armor| indexed(&armor.item));
+    builds.item_indexes = indexes;
+    builds
 }
 
 /// The build table of the top character level `max_level`, the weapon masteries `masteries`,
@@ -227,6 +265,7 @@ pub fn build<'a>(
         weapons,
         shields,
         armor,
+        item_indexes: BTreeMap::new(),
     }
 }
 
@@ -417,10 +456,31 @@ mod tests {
     }
 
     #[test]
+    fn each_item_gets_its_client_index_and_an_item_with_none_is_left_out() {
+        const FIRST_INDEX: u32 = 11;
+        let indexed = with_item_indexes(builds(), |item| {
+            (item != "1hSword_A" && item != "LightFeet_A")
+                .then(|| FIRST_INDEX + u32::try_from(item.len()).expect("a short id"))
+        });
+        let pools: Vec<&str> = indexed
+            .weapons
+            .iter()
+            .map(|weapon| weapon.pool.as_str())
+            .collect();
+        assert_eq!(pools, [GREAT_SWORD], "the sword has no indexed item");
+        assert_eq!(indexed.armor.len(), 1);
+        assert_eq!(
+            indexed.item_indexes.keys().collect::<Vec<_>>(),
+            ["1hShield_A", "2hGreatSword_A", "HeavyHead_A"]
+        );
+        assert_eq!(indexed.item_indexes["HeavyHead_A"], FIRST_INDEX + 11);
+    }
+
+    #[test]
     fn the_table_reads_back_what_was_written() {
         let dir = tempfile::tempdir().expect("dir");
         let layout = ContentLayout::new(dir.path(), "25810808");
-        let builds = builds();
+        let builds = with_item_indexes(builds(), |item| u32::try_from(item.len()).ok());
         write(&builds, &layout.file(PLAYER_BUILDS)).expect("write");
         let read: PlayerBuilds = service_table::load(&layout, PLAYER_BUILDS).expect("load");
         assert_eq!(read, builds);

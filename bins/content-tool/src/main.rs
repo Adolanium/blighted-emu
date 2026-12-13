@@ -52,7 +52,7 @@ use content_tool::mob_prefabs::{
 use content_tool::music_charts::build_music_charts;
 use content_tool::player_abilities::{PlayerAbilitiesReport, build_abilities};
 use content_tool::player_attacks::{BundleRows, PlayerAttacksReport, build_stances, read_sources};
-use content_tool::player_builds::write_player_builds;
+use content_tool::player_builds::{DEFAULT_REMOTE_GAMEPLAY, write_player_builds};
 use content_tool::player_cage::{PlayerCageReport, build_cage, read_source_tags};
 use content_tool::player_slayer::{PlayerSlayerReport, build_slayer};
 use content_tool::quest_volumes::{QuestVolumesReport, build_quest_volumes};
@@ -149,6 +149,10 @@ struct Cli {
     /// The Server.pak file the AI data is made from (`ai-data`, `content build`).
     #[arg(long, env = SERVER_PAK_ENV, default_value = DEFAULT_SERVER_PAK)]
     server_pak: PathBuf,
+    /// The gameplay remote config the server sends every client: its disabled item classes
+    /// leave items out of the player build table (`player-builds`, `content build`).
+    #[arg(long, default_value = DEFAULT_REMOTE_GAMEPLAY)]
+    remote_gameplay: PathBuf,
     #[command(subcommand)]
     command: Command,
 }
@@ -592,6 +596,8 @@ struct StepContext<'a> {
     design_dir: &'a Path,
     /// The Server.pak file.
     server_pak: &'a Path,
+    /// The gameplay remote config.
+    remote_gameplay: &'a Path,
 }
 
 /// The registry entry of `step`.
@@ -935,7 +941,7 @@ fn run_step(
             vec![FileRef::build(TERRITORY_NAMES)]
         }
         Step::PlayerBuilds => {
-            let report = write_player_builds(layout)?;
+            let report = write_player_builds(layout, context.remote_gameplay)?;
             println!(
                 "{}: {} weapon masteries, {} tree nodes, {} shields, {} armor items",
                 report.path.display(),
@@ -1047,6 +1053,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         game_dir: cli.game_dir.as_deref(),
         design_dir: &cli.design_dir,
         server_pak: &cli.server_pak,
+        remote_gameplay: &cli.remote_gameplay,
     };
     let at_levels = |step: Step, levels: &[String]| run_recorded(&context, step, levels);
     let with_build_levels = |step: Step| at_levels(step, &build_levels(spec_of(step)));

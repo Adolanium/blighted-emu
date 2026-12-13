@@ -9,6 +9,9 @@
 //!   their `AbilityData` row), the attribute its weapons scale with most, whether its weapons take
 //!   a shield, and the crafted items of the highest tier that train it.
 //! - The crafted shields and the crafted armor of the highest tier, by slot and weight.
+//! - The client item index of each of those items: the bag and the paperdoll name an item by it.
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +26,8 @@ pub struct PlayerBuilds {
     pub shields: Vec<String>,
     /// The armor items.
     pub armor: Vec<ArmorItem>,
+    /// The client item index of each item of the table, by item id.
+    pub item_indexes: BTreeMap<String, u32>,
 }
 
 /// One weapon mastery.
