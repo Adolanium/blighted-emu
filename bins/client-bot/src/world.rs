@@ -176,6 +176,10 @@ pub struct World {
     system_lines: Vec<String>,
     /// The own bag, by bag slot.
     bag: Vec<ItemRecord>,
+    /// The own worn items: the visible items and the items of the other paperdoll slots (the
+    /// paperdoll's owner children 1 and 2).
+    worn_visible: Vec<ItemRecord>,
+    worn_hidden: Vec<ItemRecord>,
     /// The own point pools and their unspent points (parallel lists).
     pool_ids: Vec<u32>,
     pool_counts: Vec<u16>,
@@ -376,6 +380,16 @@ impl World {
                     persistent: Some(points),
                     ..
                 }) => self.unspent_attributes = Some(points.unspent),
+                MemberState::Paperdoll(paperdoll) => {
+                    if let Some(owner) = &paperdoll.owner {
+                        if let Some(items) = &owner.visible_items {
+                            items.apply_to(&mut self.worn_visible);
+                        }
+                        if let Some(items) = &owner.hidden_items {
+                            items.apply_to(&mut self.worn_hidden);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -384,6 +398,23 @@ impl World {
     /// The own bag, by bag slot (an empty slot has quantity 0).
     pub fn bag(&self) -> &[ItemRecord] {
         &self.bag
+    }
+
+    /// Whether the bot wears an item of client item index `index`.
+    pub fn wears(&self, index: u32) -> bool {
+        self.worn_visible
+            .iter()
+            .chain(&self.worn_hidden)
+            .any(|record| record.quantity > 0 && record.item_index == index)
+    }
+
+    /// Whether the bot owns an item of client item index `index`: in its bag or worn.
+    pub fn owns(&self, index: u32) -> bool {
+        self.wears(index)
+            || self
+                .bag
+                .iter()
+                .any(|record| record.quantity > 0 && record.item_index == index)
     }
 
     /// The unspent points of the own pool `pool`, once its pool came.
@@ -910,6 +941,38 @@ mod tests {
             );
         }
         assert_eq!(world.quest_places(), vec![(1, place(3.0))]);
+    }
+
+    #[test]
+    fn the_bot_owns_what_it_wears_and_what_its_bag_holds() {
+        use nw_messages::{PaperdollOwner, PaperdollState, ReplicatedList};
+
+        const WORN: u32 = 11;
+        const HIDDEN: u32 = 12;
+        const BAGGED: u32 = 13;
+        let record = |item_index| ItemRecord {
+            item_index,
+            quantity: 1,
+            ..ItemRecord::default()
+        };
+        let mut world = World {
+            bag: vec![record(BAGGED)],
+            ..World::default()
+        };
+        world.read_own_build(&own_update(vec![MemberState::Paperdoll(Box::new(
+            PaperdollState {
+                owner: Some(PaperdollOwner {
+                    visible_items: Some(ReplicatedList::Full(FullList::first(vec![record(WORN)]))),
+                    hidden_items: Some(ReplicatedList::Full(FullList::first(vec![record(HIDDEN)]))),
+                    ..PaperdollOwner::default()
+                }),
+                public: None,
+            },
+        ))]));
+        assert!(world.wears(WORN) && world.wears(HIDDEN));
+        assert!(!world.wears(BAGGED), "a bag item is not worn");
+        assert!(world.owns(WORN) && world.owns(BAGGED));
+        assert!(!world.owns(BAGGED + 1));
     }
 
     #[test]

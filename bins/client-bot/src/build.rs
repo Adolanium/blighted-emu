@@ -38,6 +38,7 @@ use nw_formats::player_builds::{
 use nw_messages::paperdoll::slot;
 
 use crate::rng::Rng;
+use crate::setup::SetupLine;
 
 /// The owned nodes the last row of a tree needs above it (`masterynode.luac`).
 pub const FINAL_ROW_NODES: usize = 10;
@@ -190,16 +191,17 @@ impl Build {
     /// The game master lines that give the bot its level, its weapon ranks and its items: the
     /// weapons, the shield and the armor, in that order.
     #[must_use]
-    pub fn setup_lines(&self) -> Vec<String> {
-        let level = format!("{LEVEL_COMMAND} {}", self.level);
+    pub fn setup_lines(&self) -> Vec<SetupLine> {
+        let no_item = |text| SetupLine { text, item: None };
+        let level = no_item(format!("{LEVEL_COMMAND} {}", self.level));
         let ranks = self
             .weapons
             .iter()
-            .map(|weapon| format!("{MASTERY_COMMAND} {} {}", weapon.pool, weapon.rank));
-        let items = self
-            .equips()
-            .into_iter()
-            .map(|(item, _)| format!("{GIVE_COMMAND} {item} {GIVEN_QUANTITY}"));
+            .map(|weapon| no_item(format!("{MASTERY_COMMAND} {} {}", weapon.pool, weapon.rank)));
+        let items = self.equips().into_iter().map(|(item, _)| SetupLine {
+            text: format!("{GIVE_COMMAND} {item} {GIVEN_QUANTITY}"),
+            item: self.item_indexes.get(item).copied(),
+        });
         std::iter::once(level).chain(ranks).chain(items).collect()
     }
 
@@ -672,7 +674,17 @@ mod tests {
             format!("!give {} 1", build.shield.as_deref().expect("shield")),
         ];
         expected.extend(build.armor.iter().map(|item| format!("!give {item} 1")));
-        assert_eq!(build.setup_lines(), expected);
+        let lines = build.setup_lines();
+        let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(texts, expected);
+        let give_items: Vec<Option<u32>> = build
+            .equips()
+            .into_iter()
+            .map(|(item, _)| build.item_indexes.get(item).copied())
+            .collect();
+        let line_items: Vec<Option<u32>> = lines.iter().map(|line| line.item).collect();
+        assert_eq!(line_items[..3], [None; 3], "level and ranks give no item");
+        assert_eq!(line_items[3..], give_items, "each give names its item");
     }
 
     #[test]

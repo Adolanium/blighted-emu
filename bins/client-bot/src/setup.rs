@@ -3,7 +3,10 @@
 //! game master lines of its build ([`crate::build::Build::setup_lines`]) in area chat, one at a
 //! time, each after the sim answered the one before with [`DONE`]. The course starts once every
 //! line is done. A line that gets no [`DONE`] in [`ANSWER_TIMEOUT_MS`] is refused, with the last
-//! other system line the bot got as its answer, and the bot plays no course. The bot's account
+//! other system line the bot got as its answer, and the bot plays no course. A line that gives
+//! an item the character already owns (in its bag or worn) is left out: a character that plays
+//! again keeps its items, and a copy for each run fills its bag past the weight that roots it
+//! (`IfEncumbered immobilized`: no attack starts). The bot's account
 //! needs the game master rank (`blighted-admin grant-rank <account> game_master`).
 
 use std::collections::VecDeque;
@@ -20,6 +23,16 @@ pub const FIRST_LINE_DELAY_MS: u64 = 2_000;
 pub const ANSWER_TIMEOUT_MS: u64 = 10_000;
 /// The answer of a refused line that got no other system line.
 pub const NO_ANSWER: &str = "no answer";
+
+/// A game master line of a setup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupLine {
+    /// The line.
+    pub text: String,
+    /// The client item index of the item the line gives; `None` for a line that gives none
+    /// (or an item with no index), which always goes out.
+    pub item: Option<u32>,
+}
 
 /// A setup line the sim did not carry out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +54,7 @@ struct Waiting {
 /// One bot's setup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Setup {
-    lines: VecDeque<String>,
+    lines: VecDeque<SetupLine>,
     in_game_ms: Option<u64>,
     waiting: Option<Waiting>,
     refusal: Option<Refusal>,
@@ -50,7 +63,7 @@ pub struct Setup {
 impl Setup {
     /// A setup that says `lines` in order.
     #[must_use]
-    pub fn new(lines: Vec<String>) -> Self {
+    pub fn new(lines: Vec<SetupLine>) -> Self {
         Self {
             lines: lines.into(),
             in_game_ms: None,
@@ -83,8 +96,9 @@ impl Setup {
         now_ms: u64,
     ) -> Result<(), BodyError> {
         let answers = body.world_mut().take_system_lines();
-        let in_game = body.world().in_game();
-        if let Some(line) = self.due(answers, in_game, now_ms)
+        let world = body.world();
+        let in_game = world.in_game();
+        if let Some(line) = self.due(answers, in_game, now_ms, |item| world.owns(item))
             && body.say(client, &line)?
         {
             self.said(line, now_ms);
@@ -93,8 +107,15 @@ impl Setup {
     }
 
     /// Takes the system lines `answers` that came; returns the next line to say when one is due
-    /// at `now_ms`, with the client `in_game` or not.
-    fn due(&mut self, answers: Vec<String>, in_game: bool, now_ms: u64) -> Option<String> {
+    /// at `now_ms`, with the client `in_game` or not; a line that gives an item the character
+    /// `owns` is left out.
+    fn due(
+        &mut self,
+        answers: Vec<String>,
+        in_game: bool,
+        now_ms: u64,
+        owns: impl Fn(u32) -> bool,
+    ) -> Option<String> {
         if self.refusal.is_some() {
             return None;
         }
@@ -122,7 +143,14 @@ impl Setup {
         if now_ms < in_game_ms.saturating_add(FIRST_LINE_DELAY_MS) {
             return None;
         }
-        self.lines.front().cloned()
+        while self
+            .lines
+            .front()
+            .is_some_and(|line| line.item.is_some_and(&owns))
+        {
+            self.lines.pop_front();
+        }
+        self.lines.front().map(|line| line.text.clone())
     }
 
     /// The line `line` went out at `now_ms`.
@@ -144,27 +172,58 @@ mod tests {
     const GIVE: &str = "!give Shield_A 1";
     const REFUSED: &str = "No item has this id.";
 
+    const SHIELD: u32 = 77;
+
     fn setup() -> Setup {
-        Setup::new(vec![LEVEL.to_owned(), GIVE.to_owned()])
+        Setup::new(vec![
+            SetupLine {
+                text: LEVEL.to_owned(),
+                item: None,
+            },
+            SetupLine {
+                text: GIVE.to_owned(),
+                item: Some(SHIELD),
+            },
+        ])
+    }
+
+    const fn owns_nothing(_: u32) -> bool {
+        false
     }
 
     #[test]
     fn each_line_waits_for_the_game_then_for_the_answer_of_the_one_before() {
         let mut setup = setup();
-        assert_eq!(setup.due(Vec::new(), false, 0), None);
-        assert_eq!(setup.due(Vec::new(), true, 100), None, "the first delay");
+        assert_eq!(setup.due(Vec::new(), false, 0, owns_nothing), None);
+        assert_eq!(
+            setup.due(Vec::new(), true, 100, owns_nothing),
+            None,
+            "the first delay"
+        );
         let at = 100 + FIRST_LINE_DELAY_MS;
-        let line = setup.due(Vec::new(), true, at).expect("due");
+        let line = setup.due(Vec::new(), true, at, owns_nothing).expect("due");
         assert_eq!(line, LEVEL);
         setup.said(line, at);
-        assert_eq!(setup.due(Vec::new(), true, at + 1), None, "waits");
+        assert_eq!(
+            setup.due(Vec::new(), true, at + 1, owns_nothing),
+            None,
+            "waits"
+        );
         let line = setup
-            .due(vec!["a notice".to_owned(), DONE.to_owned()], true, at + 2)
+            .due(
+                vec!["a notice".to_owned(), DONE.to_owned()],
+                true,
+                at + 2,
+                owns_nothing,
+            )
             .expect("the next line");
         assert_eq!(line, GIVE);
         setup.said(line, at + 2);
         assert!(!setup.done());
-        assert_eq!(setup.due(vec![DONE.to_owned()], true, at + 3), None);
+        assert_eq!(
+            setup.due(vec![DONE.to_owned()], true, at + 3, owns_nothing),
+            None
+        );
         assert!(setup.done());
     }
 
@@ -172,12 +231,18 @@ mod tests {
     fn a_line_with_no_done_in_time_is_refused_with_the_last_answer() {
         let mut setup = setup();
         let at = FIRST_LINE_DELAY_MS;
-        assert_eq!(setup.due(Vec::new(), true, 0), None);
-        let line = setup.due(Vec::new(), true, at).expect("due");
+        assert_eq!(setup.due(Vec::new(), true, 0, owns_nothing), None);
+        let line = setup.due(Vec::new(), true, at, owns_nothing).expect("due");
         setup.said(line, at);
-        assert_eq!(setup.due(vec![REFUSED.to_owned()], true, at + 1), None);
+        assert_eq!(
+            setup.due(vec![REFUSED.to_owned()], true, at + 1, owns_nothing),
+            None
+        );
         assert_eq!(setup.refusal(), None);
-        assert_eq!(setup.due(Vec::new(), true, at + ANSWER_TIMEOUT_MS), None);
+        assert_eq!(
+            setup.due(Vec::new(), true, at + ANSWER_TIMEOUT_MS, owns_nothing),
+            None
+        );
         assert_eq!(
             setup.refusal(),
             Some(&Refusal {
@@ -187,7 +252,12 @@ mod tests {
         );
         assert!(!setup.done());
         assert_eq!(
-            setup.due(vec![DONE.to_owned()], true, at + ANSWER_TIMEOUT_MS + 1),
+            setup.due(
+                vec![DONE.to_owned()],
+                true,
+                at + ANSWER_TIMEOUT_MS + 1,
+                owns_nothing
+            ),
             None
         );
     }
@@ -196,10 +266,29 @@ mod tests {
     fn a_line_with_no_answer_at_all_says_so() {
         let mut setup = setup();
         setup.said(LEVEL.to_owned(), 0);
-        assert_eq!(setup.due(Vec::new(), true, ANSWER_TIMEOUT_MS), None);
+        assert_eq!(
+            setup.due(Vec::new(), true, ANSWER_TIMEOUT_MS, owns_nothing),
+            None
+        );
         assert_eq!(
             setup.refusal().map(|refusal| refusal.answer.as_str()),
             Some(NO_ANSWER)
         );
+    }
+
+    #[test]
+    fn a_line_that_gives_an_owned_item_is_left_out() {
+        let mut setup = setup();
+        let at = FIRST_LINE_DELAY_MS;
+        assert_eq!(setup.due(Vec::new(), true, 0, owns_nothing), None);
+        let line = setup.due(Vec::new(), true, at, owns_nothing).expect("due");
+        assert_eq!(line, LEVEL, "a line with no item always goes out");
+        setup.said(line, at);
+        let owns_the_shield = |item| item == SHIELD;
+        assert_eq!(
+            setup.due(vec![DONE.to_owned()], true, at + 1, owns_the_shield),
+            None
+        );
+        assert!(setup.done(), "no second shield");
     }
 }

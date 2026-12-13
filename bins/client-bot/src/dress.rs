@@ -240,6 +240,9 @@ fn next(task: &Task, world: &World) -> Next {
             let Some(index) = index else {
                 return Next::Wait("the build table has no client item index");
             };
+            if world.wears(*index) {
+                return Next::Done;
+            }
             match bag_place(world.bag(), *index) {
                 Some((bag_slot, instance)) => Next::Send {
                     action: EQUIP_ITEM,
