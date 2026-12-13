@@ -604,7 +604,7 @@ mod tests {
         }
         let player = world.world.get::<Player>(entity).expect("player");
         assert_eq!(
-            player.gear.as_ref().and_then(Gear::drawn),
+            player.gear.as_ref().and_then(Gear::held),
             None,
             "the weapon left the hand at its marker"
         );
