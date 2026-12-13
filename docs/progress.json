@@ -2902,6 +2902,10 @@
               "proof": "tests"
             },
             {
+              "check": "Free-for-all cursed chests stand at their 35 spawn group places (Cursed Stash and Cursed Hoard): the groups are read, but the encounter objects table has no retail object card of `master_lootcontainer_pvp` or `master_lootcontainer_pvp_large`, so the sim spawns none and logs a warning for each group (PC stack, 2026-12-12).",
+              "proof": "none"
+            },
+            {
               "check": "Free-for-all zone anti-grouping curse (the curse flag, its stacks and its status effect): the rule is not known (searched 2026-12-12): the effect row `FFA_PvP_Curse` gives the stack's strength (stack max 10, damage taken from players +10%, damage dealt to players -6%, removed at death), the client names a detection volume of the faction component (`m_ffaAntiGroupingDetectionVolume`, reflected by `FUN_1430be810`) but no radius, and no data row, client config or decompiled function gives the pace of the stacks. Of 13 retail free-for-all ledgers only `FFA_KillPlayerAndLoot` sets `ffaAntiGroupingIsCursing` (1 at the flag, never 0 again), and none sets a stack.",
               "proof": "none"
             },
@@ -6555,6 +6559,7 @@
     }
   ],
   "nextSteps": [
+    "**Free-for-all cursed chests: the object card.** The sim reads the 35 cursed chest groups but spawns no chest: the encounter objects table (`open-world/encounter-objects.json`) has no retail object card of `master_lootcontainer_pvp` or `master_lootcontainer_pvp_large`. A shared retail capture of a cursed chest gather exists; add the chest's object card from it to the table, then check live that the chests stand and that a gather needs the free-for-all flag.",
     "**Light bot duel: a pair that may duel.** The duel invite of a `client-bot` pair now reaches the server, but the server refused all 5 with reason 1 (not eligible): the new bots stood in the tutorial at level 1, and one of the game's duel rules (level, place, distance) refused it; which one was not checked. Run the pairs course with two bots that meet the duel rules, then check the duel starts and the partner's accept and group invite play.",
     "**Live test of the 2026-12-11 recheck (test branch):** attack starts from the action lists, the border take, mob bodies, floors and quest event items, with client trace v10 for the sprint U-turn and the sheathe.",
     "**Live check of the 2026-12-11 border crossing state (tests only):** cross a sim border on foot, sprinting and mounted with the dash, with keyboard and controller: no turn, no pull back, the mount idle or run goes on. Then two clients in one group: look at the map near (under 100 m) and far, on one sim and on two sims.",
@@ -6687,7 +6692,7 @@
   "done": [
     "**Generic invite target (2026-12-12):** the player's generic invite part (duel and trade invites, 3404, 3406 and the server's 2454) sits on the social child entity, not on the main entity: target = (entity XOR social child) + constant, Observed in every retail 3404 and 3406 of 4 characters. The old constant fit one character only, so a `client-bot` duel stopped the bot with a rewrite error, and the server's invite failure message (2454) had a wrong target for every other character. The bot now also checks at load that it can rewrite every recorded message of its recipes. Tests; bots: the duel invites of 5 bot pairs reach the server and read.",
     "**Light bot respawn (2026-12-12):** a dead `client-bot` bot now plays its respawn recipe 3 s after its death, and again every 3 s while it stays dead (the server refuses a request in the first 2 s). The bot's message rewrite now knows the target of the player's objectives part (the same in 4 retail characters), so the recorded 2617 and 2709 messages go out. Before, a bot that played the respawn, interact, fast travel, arena queue or expedition queue recipe stopped with a rewrite error. Bots: 10 bots from the admin site on the PC stack, 3 died and all 3 respawned, none refused, none closed by the server. The fleet summary line counts respawns.",
-    "**Live test fixes (2026-12-12):** an open screen keeps the run going, refused falls keep falling, admin teleports land on dry free ground, loot rarity scales by config, salvage reads the item's own rarity, a new company gets the default crest, encounter mobs stay at their master, the blunderbuss hand follows the client's keys, mob hits name their hit volume, and free-for-all cursed chests spawn. Tests.",
+    "**Live test fixes (2026-12-12):** an open screen keeps the run going, refused falls keep falling, admin teleports land on dry free ground, loot rarity scales by config, salvage reads the item's own rarity, a new company gets the default crest, encounter mobs stay at their master, the blunderbuss hand follows the client's keys, mob hits name their hit volume, and the free-for-all cursed chest groups are read (their chests do not stand yet: see the next steps). Tests.",
     "**Jump pads (2026-12-12):** the content tool keeps the open world jump pad areas in the effect areas file, and a jump on a pad (open world or capture the flag) now launches the body by the pad's jump scale, then its fall scale. Tests.",
     "**Fall land sound and short-run stop (2026-12-12):** a run off a ledge no longer plays a landing sound in each record of the fall, and a short run let go stops with its stop clip and slides on as the client does. Tests.",
     "**Weapon option swap ammo (2026-12-12):** a swap of the two weapon options in the inventory now clears the ammo of both options, as retail does. Tests.",
@@ -7050,5 +7055,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-12",
-  "lastCommit": "6d0224dc"
+  "lastCommit": "9be52ad3"
 }
