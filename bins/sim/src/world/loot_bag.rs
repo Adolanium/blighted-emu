@@ -1443,7 +1443,9 @@ impl SimWorld {
     }
 
     /// The loot tags of the territories player `number` is in (their `LootTags`; an area the
-    /// client named counts as its territory), which a kill's loot roll holds. Observed: Valoth's
+    /// client named counts as its territory, and so does the zone it named last: live
+    /// 2026-12-13, a player fished after leaving every named area, and its catch rolls held no
+    /// territory tag), which a kill's and a catch's loot roll hold. Observed: Valoth's
     /// boots (`CRX_MB_Boots_TempestPriest`) are a bucket item of tags `FTUE_TempestPriest` and
     /// `Monarchs` (or `Windsward`), all of which a roll must hold; the retail kill dropped them
     /// (`own/Valoth Retail Fight`, video 82 s), so its roll held one of those two; only the
@@ -1460,6 +1462,7 @@ impl SimWorld {
         ids.extend(
             super::player_territories(&self.content, &player.territories)
                 .into_iter()
+                .chain(player.last_zone)
                 .filter_map(|territory| u16::try_from(territory).ok()),
         );
         ids.sort_unstable();
@@ -1801,7 +1804,8 @@ mod tests {
     }
 
     /// A kill's roll holds the loot tags of the killer's territories: in Monarch's Bluffs
-    /// (territory 12), `Monarchs`, which Valoth's boots need; outside every territory, none.
+    /// (territory 12), `Monarchs`, which Valoth's boots need, also after the client named only
+    /// exits of its areas; outside every territory, none.
     #[test]
     fn a_kill_roll_holds_the_killer_s_territory_tags() {
         use crate::world::tests::{
@@ -1824,6 +1828,17 @@ mod tests {
         let entity = world.player_by_number(PLAYER).expect("player");
         world.territory_changed(entity, MONARCHS_BLUFFS, true);
         assert_eq!(world.territory_loot_tags(PLAYER), ["Monarchs"]);
+        // Live 2026-12-13: the client named only exits of areas of its zone.
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.territories.clear();
+            player.last_zone = Some(u32::from(MONARCHS_BLUFFS));
+        }
+        assert_eq!(
+            world.territory_loot_tags(PLAYER),
+            ["Monarchs"],
+            "the zone named last"
+        );
     }
 
     fn encoded(group: BundleGroup) -> Vec<u8> {

@@ -1389,7 +1389,7 @@ impl SimWorld {
             .and_then(|bait| bait.loot_table.clone())
             .or_else(|| hotspot.map(|hotspot| hotspot.loot_table.clone()))
             .unwrap_or_else(|| FISHING_LOOT_TABLE.to_owned());
-        let mut tags = rules.territory_tags(&territories);
+        let mut tags = self.territory_loot_tags(number);
         tags.push(water.tag().to_owned());
         tags.extend(hotspot.map(|hotspot| hotspot.loot_tag.clone()));
         let luck = self

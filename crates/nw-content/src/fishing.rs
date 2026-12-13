@@ -1388,4 +1388,86 @@ mod tests {
         assert_eq!(DayPhase::of(2), Some(DayPhase::Day));
         assert_eq!(DayPhase::of(4), None);
     }
+
+    /// Live 2026-12-13: a player set the hook in a bite twice and the fish got away both times
+    /// (`nothing on the hook`): the catch roll gave no catchable item. In each fishing territory
+    /// (its `LootTags`), in fresh and salt water, at the rarity bonus of a T1, a T3 and a T5 pole,
+    /// every catch roll of the retail tables (build 25810808) lands on a catchable (but salt
+    /// water in two inland territories, where the data names none): the bucket
+    /// sheets' first row holds items too (`NonFishCommon` has only `FishingSeaweedT1` there).
+    #[test]
+    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
+    fn every_catch_roll_of_the_retail_tables_in_a_territory_lands_on_a_catchable() {
+        use crate::loot::{LootContext, LootTables, RollBonus};
+        /// The roll's draws: each a share of the range, in this many steps.
+        const STEPS: u64 = 100;
+        /// `FishRarityRollModifier` 0, 0.75 and 1.25 on the roll scale.
+        const POLE_RARITIES: [u32; 3] = [0, 7_500, 12_500];
+        /// The fishing territories: `TerritoryDefinitions` 2 (`Brightwood`) to 16 (`Brimstone`),
+        /// the territories whose `LootTags` the fish buckets name.
+        const FISHING_TERRITORIES: std::ops::RangeInclusive<u32> = 2..=16;
+        /// The territories whose salt rolls the retail buckets leave empty in some bands.
+        const SALT_GAPS: [&str; 2] = ["Brightwood", "Edengrove"];
+        let bundle = crate::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
+        let rules = FishingRules::from_tables(&bundle.tables);
+        let loot = LootTables::from_tables(&bundle.tables);
+        let mut misses = Vec::new();
+        for territory in FISHING_TERRITORIES {
+            let territory_tags = rules
+                .territory_tags
+                .get(&territory)
+                .unwrap_or_else(|| panic!("territory {territory} has loot tags"));
+            for water in [WaterType::FreshDeep, WaterType::SaltDeep] {
+                let mut tags = territory_tags.clone();
+                tags.push(water.tag().to_owned());
+                for rarity in POLE_RARITIES {
+                    let bonuses = [
+                        RollBonus {
+                            name: "FishSize",
+                            value: 0,
+                        },
+                        RollBonus {
+                            name: "FishRarity",
+                            value: rarity,
+                        },
+                        RollBonus {
+                            name: "SummerFishRarity",
+                            value: 0,
+                        },
+                        RollBonus {
+                            name: "LootTableDiverted",
+                            value: 0,
+                        },
+                    ];
+                    for step in 0..STEPS {
+                        let context = LootContext {
+                            enemy: None,
+                            content: None,
+                            player: Some(0),
+                            poi: None,
+                            tags: &tags,
+                            reached_limits: &[],
+                        };
+                        let mut below = |n: u32| (u64::from(n) * step / STEPS) as u32;
+                        let rolled =
+                            loot.roll_with_bonuses("FishingLoot", context, &bonuses, &mut below);
+                        if !rolled
+                            .items
+                            .iter()
+                            .any(|(item, _)| rules.catchable(item).is_some())
+                        {
+                            misses.push((tags.clone(), rarity, step, rolled.items));
+                        }
+                    }
+                }
+            }
+        }
+        // The retail salt buckets name no fish of some bands for two inland territories: their
+        // rolls in salt water stay empty in the data itself.
+        misses.retain(|(tags, ..)| {
+            !(tags.iter().any(|tag| tag == WaterType::SaltDeep.tag())
+                && tags.iter().any(|tag| SALT_GAPS.contains(&tag.as_str())))
+        });
+        assert!(misses.is_empty(), "rolls without a catch: {misses:?}");
+    }
 }
