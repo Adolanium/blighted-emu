@@ -178,6 +178,7 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `levels/ftue_v2/entities.json` | pack | The realm data pack (`just realm-data`), or: `content-tool ftue-entities <ledger.bin>` (a capture of a new character's tutorial) | The tutorial's level entities are not sent |
 | `combat/player-attacks.json` | install | `content-tool player-attacks` | Players cannot attack |
 | `combat/player-abilities.json` | install | `content-tool player-abilities` | The sim does not start: the player script runner reads its input names |
+| `combat/player-builds.json` | derived | `content-tool player-builds` (reads the merged bundle; needs no install). Read by the light client bot, not by the sim | The bots have no build (`builds_file` of `config/client-bot.toml`) |
 | `combat/player-sequences.json` | pack | The realm data pack (`just realm-data`), or: No tool. It was mined from capture ledgers. A copy of the table of the pinned build is `bins/sim/src/world/testdata/player-sequences-25810808.json` | The server starts no attack, block, aim, dodge or jump |
 | `combat/ability-instances.json` | install | `content-tool ability-instances` | No placed ability is tracked |
 | `combat/spell-slices.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`cardsurvey` and `spellslices.py` of the capture tools) | A cast spell shows nothing |

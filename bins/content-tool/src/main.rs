@@ -52,6 +52,7 @@ use content_tool::mob_prefabs::{
 use content_tool::music_charts::build_music_charts;
 use content_tool::player_abilities::{PlayerAbilitiesReport, build_abilities};
 use content_tool::player_attacks::{BundleRows, PlayerAttacksReport, build_stances, read_sources};
+use content_tool::player_builds::write_player_builds;
 use content_tool::player_cage::{PlayerCageReport, build_cage, read_source_tags};
 use content_tool::player_slayer::{PlayerSlayerReport, build_slayer};
 use content_tool::quest_volumes::{QuestVolumesReport, build_quest_volumes};
@@ -82,7 +83,7 @@ use nw_content::layout::{
     ContentLayout, DEFAULT_CONTENT_DIR, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS,
     FTUE_ENTITIES, FileRef, INTERACTION_ANIMATIONS, LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS,
     LevelFile, MOB_PREFABS, MUSIC_CHARTS, OPEN_WORLD_LEVEL, PLAYER_ABILITIES, PLAYER_ATTACKS,
-    PLAYER_CAGE, PLAYER_SLAYER, QUEST_VOLUMES, QUEST_VOLUMES_LEVELS, QUICK_COURSES,
+    PLAYER_BUILDS, PLAYER_CAGE, PLAYER_SLAYER, QUEST_VOLUMES, QUEST_VOLUMES_LEVELS, QUICK_COURSES,
     RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS, ROADS_LEVELS, SEASONAL_SPAWNS,
     SLAYER_RECIPES, STEPS, STORE, STRUCTURE_BOXES, Step, StepLevels, StepSpec, TERRITORY_NAMES,
     WATER, WATER_LEVELS, write_atomic,
@@ -385,6 +386,10 @@ enum Command {
     /// Writes the territory names (`services/territory-names.json`): the name key of every
     /// territory, from the merged content bundle, for the social service. Needs no game install.
     TerritoryNames,
+    /// Writes the player build table (`combat/player-builds.json`): each weapon mastery's tree
+    /// nodes and crafted weapons, the crafted shields and armor, from the merged content bundle,
+    /// for the light client bot. Needs no game install.
+    PlayerBuilds,
     /// Checks every JSON table of the content folder: JSON, loaders, unique ids, links,
     /// positions, manifest sizes and, with --pack, the pack rows. Prints a report and fails when
     /// it found an error. Writes nothing.
@@ -929,6 +934,18 @@ fn run_step(
             );
             vec![FileRef::build(TERRITORY_NAMES)]
         }
+        Step::PlayerBuilds => {
+            let report = write_player_builds(layout)?;
+            println!(
+                "{}: {} weapon masteries, {} tree nodes, {} shields, {} armor items",
+                report.path.display(),
+                report.weapons,
+                report.nodes,
+                report.shields,
+                report.armor
+            );
+            vec![FileRef::build(PLAYER_BUILDS)]
+        }
         Step::CreatureAnimations => {
             let out = layout.file(CREATURE_ANIMATIONS);
             let tables = ContentBundle::load(layout)?.tables;
@@ -1085,6 +1102,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::Store => with_build_levels(Step::Store)?,
         Command::Leaderboards => with_build_levels(Step::Leaderboards)?,
         Command::TerritoryNames => with_build_levels(Step::TerritoryNames)?,
+        Command::PlayerBuilds => with_build_levels(Step::PlayerBuilds)?,
         Command::CaptureCheck { ledgers, names } => {
             let names = match names {
                 Some(names) => TypeNames::load(

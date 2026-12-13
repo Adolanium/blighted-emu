@@ -71,6 +71,7 @@ pub mod perk_effects;
 pub mod perks;
 pub mod player_abilities;
 pub mod player_attacks;
+pub mod player_builds;
 pub mod player_cage;
 pub mod player_sequences;
 pub mod player_slayer;

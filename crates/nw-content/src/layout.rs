@@ -340,6 +340,8 @@ content_files! {
     PLAYER_ATTACKS: BuildFile = "player-attacks", Combat, "player-attacks.json", Scope::Build, Install;
     /// The weapon abilities.
     PLAYER_ABILITIES: BuildFile = "player-abilities", Combat, "player-abilities.json", Scope::Build, Install;
+    /// What a character can wear and spend its weapon points on (the light client bot).
+    PLAYER_BUILDS: BuildFile = "player-builds", Combat, "player-builds.json", Scope::Build, Derived;
     /// The attack, block, aim, dodge and jump sequences.
     PLAYER_SEQUENCES: BuildFile = "player-sequences", Combat, "player-sequences.json", Scope::Build, Pack;
     /// The recipes of the client's player Slayer sequences, read out of the game program.
@@ -469,6 +471,8 @@ pub enum Step {
     PlayerAttacks,
     /// `player-abilities`.
     PlayerAbilities,
+    /// `player-builds`.
+    PlayerBuilds,
     /// `slayer-recipes`.
     SlayerRecipes,
     /// `player-slayer`.
@@ -601,7 +605,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 32] = [
+pub const STEPS: [StepSpec; 33] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -807,6 +811,15 @@ pub const STEPS: [StepSpec; 32] = [
         command: "territory-names",
         levels: StepLevels::None,
         outputs: &[StepFile::Build(TERRITORY_NAMES)],
+        inputs: &[StepFile::Build(BUNDLE)],
+        needs_game_dir: false,
+        needs_server_pak: false,
+    },
+    StepSpec {
+        step: Step::PlayerBuilds,
+        command: "player-builds",
+        levels: StepLevels::None,
+        outputs: &[StepFile::Build(PLAYER_BUILDS)],
         inputs: &[StepFile::Build(BUNDLE)],
         needs_game_dir: false,
         needs_server_pak: false,

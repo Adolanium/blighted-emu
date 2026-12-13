@@ -1,0 +1,398 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The player build table ([`nw_formats::player_builds`]) from the content bundle's client
+//! tables, for the light client bot, which loads no bundle. `content-tool player-builds` writes
+//! it.
+//!
+//! The items are those of the crafted item table (`javelindata_itemdefinitions_master_crafting`:
+//! every weapon kind and every armor weight and slot at each tier), at the highest tier it has.
+//! A weapon item that is no shield trains the mastery that its `ItemStatsRef` weapon row names
+//! (`WeaponMasteryCategoryId`; the ids match in any case, as the client's lowercase lookups do:
+//! the war hammer items name `2HHammerT5`, the row is `2HhammerT5`); an armor item has its slot
+//! and weight in its `ItemClass`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+
+use nw_formats::player_builds::{
+    ArmorItem, ArmorSlot, ArmorWeight, Attribute, PlayerBuilds, TreeNode, WeaponMastery,
+};
+
+use crate::Tables;
+use crate::service_table::{self, ServiceTableError};
+
+/// The rank table of the weapon masteries (`CategoricalProgressionData.RankTableId`).
+const WEAPON_MASTERY_RANK_TABLE: &str = "WeaponMastery";
+/// The file of the crafted item table.
+const CRAFTED_ITEMS_FILE: &str = "javelindata_itemdefinitions_master_crafting.datasheet";
+/// The separator of an `ItemClass` list.
+const CLASS_SEPARATOR: char = '+';
+/// The item classes of a weapon, an armor piece and a shield.
+const WEAPON_CLASS: &str = "Weapon";
+const ARMOR_CLASS: &str = "Armor";
+const SHIELD_CLASS: &str = "Shield";
+/// The attributes of the `ScalingStrength`, `ScalingDexterity`, `ScalingIntelligence` and
+/// `ScalingFocus` columns, in that order.
+const SCALED_ATTRIBUTES: [Attribute; 4] = [
+    Attribute::Strength,
+    Attribute::Dexterity,
+    Attribute::Intelligence,
+    Attribute::Focus,
+];
+
+/// A progression point row: its id, its pool and the point it requires.
+pub type PointRow<'a> = (&'a str, &'a str, Option<&'a str>);
+/// Where an `AbilityData` row sits: its tree, its row and whether a slot can hold it.
+pub type NodePlace = (u8, u8, bool);
+/// A weapon row: its id, its mastery, whether it takes a shield and its four scalings.
+pub type WeaponRow<'a> = (&'a str, &'a str, bool, [f64; 4]);
+/// A crafted item row: its id, its item classes, its weapon row and its tier.
+pub type ItemRow<'a> = (&'a str, &'a str, Option<&'a str>, i64);
+
+/// The build table of `tables`.
+#[must_use]
+pub fn from_tables(tables: &Tables) -> PlayerBuilds {
+    let caps: HashMap<&str, i64> = tables
+        .progression_pool_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .map(|row| (row.progression_pool_id.as_str(), row.point_cap))
+        .collect();
+    let masteries = tables
+        .categorical_progression_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter(|row| row.rank_table_id.as_deref() == Some(WEAPON_MASTERY_RANK_TABLE))
+        .filter_map(|row| {
+            let pool = row.progression_point_pool.as_deref()?;
+            Some((pool, u32::try_from(*caps.get(pool)?).ok()?))
+        });
+    let points = tables
+        .progression_point_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            Some((
+                row.progression_point_id.as_str(),
+                row.point_pool_id.as_deref()?,
+                row.required_progression_point_id.as_deref(),
+            ))
+        });
+    let places: HashMap<&str, NodePlace> = tables
+        .ability_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter(|row| row.unlock_default != Some(true))
+        .filter_map(|row| {
+            Some((
+                row.ability_id.as_str(),
+                (
+                    u8::try_from(row.tree_id?).ok()?,
+                    u8::try_from(row.tree_row_position?).ok()?,
+                    row.is_active_ability == Some(true),
+                ),
+            ))
+        })
+        .collect();
+    let weapons = tables
+        .weapon_item_definitions
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            Some((
+                row.weapon_id.as_str(),
+                row.weapon_mastery_category_id.as_deref()?,
+                row.is_shield_compatible == Some(true),
+                [
+                    row.scaling_strength.unwrap_or_default(),
+                    row.scaling_dexterity.unwrap_or_default(),
+                    row.scaling_intelligence.unwrap_or_default(),
+                    row.scaling_focus.unwrap_or_default(),
+                ],
+            ))
+        });
+    let items = tables
+        .master_item_definitions
+        .iter()
+        .filter(|table| table.source_path.ends_with(CRAFTED_ITEMS_FILE))
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            Some((
+                row.item_id.as_str(),
+                row.item_class.as_deref()?,
+                row.item_stats_ref.as_deref(),
+                row.tier?,
+            ))
+        });
+    build(masteries, points, &places, weapons, items)
+}
+
+/// The build table of the weapon mastery pools `masteries` (with their point caps), the
+/// progression points `points`,
+/// the tree places `places` (by ability id), the weapon rows `weapons` and the crafted items
+/// `items`. A mastery with no weapon item or no tree node is left out.
+pub fn build<'a>(
+    masteries: impl IntoIterator<Item = (&'a str, u32)>,
+    points: impl IntoIterator<Item = PointRow<'a>>,
+    places: &HashMap<&str, NodePlace>,
+    weapons: impl IntoIterator<Item = WeaponRow<'a>>,
+    items: impl IntoIterator<Item = ItemRow<'a>>,
+) -> PlayerBuilds {
+    let items: Vec<ItemRow<'a>> = items.into_iter().collect();
+    let at_top = |class: &'static str| top_tier_items(&items, class);
+    let weapons: HashMap<String, WeaponRow<'a>> = weapons
+        .into_iter()
+        .map(|weapon| (weapon.0.to_ascii_lowercase(), weapon))
+        .collect();
+    let mut nodes: BTreeMap<&str, Vec<TreeNode>> = BTreeMap::new();
+    for (id, pool, requires) in points {
+        if let Some(&(tree, row, active)) = places.get(id) {
+            nodes.entry(pool).or_default().push(TreeNode {
+                id: id.to_owned(),
+                tree,
+                row,
+                active,
+                requires: requires.filter(|text| !text.is_empty()).map(str::to_owned),
+            });
+        }
+    }
+    let mut trained: BTreeMap<&str, Vec<(&str, &WeaponRow<'a>)>> = BTreeMap::new();
+    for (item, classes, stats, _) in at_top(WEAPON_CLASS) {
+        if has_class(classes, SHIELD_CLASS) {
+            continue;
+        }
+        if let Some(weapon) = stats.and_then(|stats| weapons.get(&stats.to_ascii_lowercase())) {
+            trained.entry(weapon.1).or_default().push((item, weapon));
+        }
+    }
+    let mut masteries: Vec<(&str, u32)> = masteries.into_iter().collect();
+    masteries.sort_unstable();
+    masteries.dedup_by_key(|(pool, _)| *pool);
+    let weapons = masteries
+        .into_iter()
+        .filter_map(|(pool, point_cap)| {
+            let trained = trained.get(pool)?;
+            let nodes = nodes.remove(pool)?;
+            let (_, first) = trained.first()?;
+            Some(WeaponMastery {
+                pool: pool.to_owned(),
+                point_cap,
+                items: sorted(trained.iter().map(|(item, _)| *item)),
+                takes_shield: first.2,
+                attribute: scaled_attribute(first.3),
+                nodes,
+            })
+        })
+        .collect();
+    let shields = sorted(at_top(SHIELD_CLASS).into_iter().map(|(item, _, _, _)| item));
+    let mut armor: Vec<ArmorItem> = at_top(ARMOR_CLASS)
+        .into_iter()
+        .filter_map(|(item, classes, _, _)| {
+            let mut parts = classes.split(CLASS_SEPARATOR);
+            let slot = parts.clone().find_map(ArmorSlot::of_class)?;
+            let weight = parts.find_map(ArmorWeight::of_class)?;
+            Some(ArmorItem {
+                item: item.to_owned(),
+                slot,
+                weight,
+            })
+        })
+        .collect();
+    armor.sort_by(|left, right| left.item.cmp(&right.item));
+    PlayerBuilds {
+        weapons,
+        shields,
+        armor,
+    }
+}
+
+/// The rows of `items` of the item class `class` at the highest tier that class has.
+fn top_tier_items<'a>(items: &[ItemRow<'a>], class: &str) -> Vec<ItemRow<'a>> {
+    let of_class = || {
+        items
+            .iter()
+            .filter(|(_, classes, _, _)| has_class(classes, class))
+    };
+    let tier = of_class().map(|(_, _, _, tier)| *tier).max();
+    of_class()
+        .filter(|(_, _, _, item_tier)| Some(*item_tier) == tier)
+        .copied()
+        .collect()
+}
+
+/// Whether the `ItemClass` list `classes` names `class`.
+fn has_class(classes: &str, class: &str) -> bool {
+    classes.split(CLASS_SEPARATOR).any(|part| part == class)
+}
+
+/// The attribute of the highest of `scalings` (strength, dexterity, intelligence, focus); the
+/// first on a tie.
+fn scaled_attribute(scalings: [f64; 4]) -> Attribute {
+    SCALED_ATTRIBUTES
+        .into_iter()
+        .zip(scalings)
+        .reduce(|best, next| if next.1 > best.1 { next } else { best })
+        .map_or(Attribute::Strength, |(attribute, _)| attribute)
+}
+
+/// `ids` as owned strings, sorted.
+fn sorted<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut ids: Vec<String> = ids.map(str::to_owned).collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Writes `builds` to `path`, creating parent folders.
+///
+/// # Errors
+///
+/// Returns [`ServiceTableError`] when the file cannot be written.
+pub fn write(builds: &PlayerBuilds, path: &Path) -> Result<(), ServiceTableError> {
+    service_table::write(builds, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::{ContentLayout, PLAYER_BUILDS};
+
+    const GREAT_SWORD: &str = "GreatSwordAbilityTable";
+    const SWORD: &str = "SwordAbilityTable";
+    const NO_ITEMS: &str = "MusketAbilityTable";
+    const POINT_CAP: u32 = 20;
+
+    fn places() -> HashMap<&'static str, NodePlace> {
+        HashMap::from([
+            ("Ability_Greatsword_Combo", (0, 0, true)),
+            ("Upgrade_Greatsword_Combo_1", (0, 1, false)),
+            ("Ability_Sword_Leap", (1, 2, true)),
+        ])
+    }
+
+    fn builds() -> PlayerBuilds {
+        build(
+            [
+                (GREAT_SWORD, POINT_CAP),
+                (SWORD, POINT_CAP),
+                (NO_ITEMS, POINT_CAP),
+                (GREAT_SWORD, POINT_CAP),
+            ],
+            [
+                ("Ability_Greatsword_Combo", GREAT_SWORD, None),
+                (
+                    "Upgrade_Greatsword_Combo_1",
+                    GREAT_SWORD,
+                    Some("Ability_Greatsword_Combo"),
+                ),
+                ("Ability_Sword_Leap", SWORD, Some("")),
+                ("Ability_Musket_Shot", NO_ITEMS, None),
+                ("Info_Greatsword_Stance", GREAT_SWORD, None),
+            ],
+            &places(),
+            [
+                ("2hGreatSwordT5", GREAT_SWORD, false, [1.0, 0.0, 0.0, 0.0]),
+                ("SwordT5", SWORD, true, [0.65, 0.65, 0.0, 0.0]),
+                ("SwordT4", SWORD, true, [0.65, 0.65, 0.0, 0.0]),
+                ("ShieldT5", SWORD, true, [0.0, 0.0, 0.0, 0.0]),
+            ],
+            [
+                (
+                    "2hGreatSword_A",
+                    "Weapon+EquippableTwoHand+GreatSword",
+                    Some("2hGreatSwordT5"),
+                    5,
+                ),
+                (
+                    "1hSword_A",
+                    "Weapon+EquippableMainHand+Sword",
+                    Some("swordt5"),
+                    5,
+                ),
+                (
+                    "1hSword_Old",
+                    "Weapon+EquippableMainHand+Sword",
+                    Some("SwordT4"),
+                    4,
+                ),
+                (
+                    "1hShield_A",
+                    "Weapon+EquippableOffHand+Shield",
+                    Some("ShieldT5"),
+                    5,
+                ),
+                ("HeavyHead_A", "EquippableHead+Armor+Heavy", None, 5),
+                ("LightFeet_A", "EquippableFeet+Armor+Light", None, 5),
+                ("LightFeet_Old", "EquippableFeet+Armor+Light", None, 4),
+            ],
+        )
+    }
+
+    #[test]
+    fn each_mastery_has_its_top_tier_items_and_its_placed_nodes() {
+        let builds = builds();
+        let pools: Vec<&str> = builds
+            .weapons
+            .iter()
+            .map(|weapon| weapon.pool.as_str())
+            .collect();
+        assert_eq!(pools, [GREAT_SWORD, SWORD]);
+        let great_sword = &builds.weapons[0];
+        assert_eq!(great_sword.point_cap, POINT_CAP);
+        assert_eq!(great_sword.items, ["2hGreatSword_A"]);
+        assert!(!great_sword.takes_shield);
+        assert_eq!(great_sword.attribute, Attribute::Strength);
+        assert_eq!(
+            great_sword.nodes,
+            [
+                TreeNode {
+                    id: "Ability_Greatsword_Combo".to_owned(),
+                    tree: 0,
+                    row: 0,
+                    active: true,
+                    requires: None,
+                },
+                TreeNode {
+                    id: "Upgrade_Greatsword_Combo_1".to_owned(),
+                    tree: 0,
+                    row: 1,
+                    active: false,
+                    requires: Some("Ability_Greatsword_Combo".to_owned()),
+                },
+            ]
+        );
+        let sword = &builds.weapons[1];
+        assert_eq!(sword.items, ["1hSword_A"]);
+        assert!(sword.takes_shield);
+        assert_eq!(sword.nodes[0].requires, None);
+    }
+
+    #[test]
+    fn the_shields_and_armor_are_of_the_top_tier() {
+        let builds = builds();
+        assert_eq!(builds.shields, ["1hShield_A"]);
+        assert_eq!(
+            builds.armor,
+            [
+                ArmorItem {
+                    item: "HeavyHead_A".to_owned(),
+                    slot: ArmorSlot::Head,
+                    weight: ArmorWeight::Heavy,
+                },
+                ArmorItem {
+                    item: "LightFeet_A".to_owned(),
+                    slot: ArmorSlot::Feet,
+                    weight: ArmorWeight::Light,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn the_table_reads_back_what_was_written() {
+        let dir = tempfile::tempdir().expect("dir");
+        let layout = ContentLayout::new(dir.path(), "25810808");
+        let builds = builds();
+        write(&builds, &layout.file(PLAYER_BUILDS)).expect("write");
+        let read: PlayerBuilds = service_table::load(&layout, PLAYER_BUILDS).expect("load");
+        assert_eq!(read, builds);
+    }
+}

@@ -2,7 +2,7 @@
 //! Readers for New World client file formats: pak archives, the asset catalog, datasheets,
 //! localization files, AZCS wrappers, binary ObjectStreams, Mannequin and CAGE files, region
 //! heightmaps, the animation chunk files (clips, skeletons, character definitions) and the physics
-//! assets (`.rnr`).
+//! assets (`.rnr`), and the player build table that the light client bot reads.
 
 pub mod asset_catalog;
 pub mod azcs;
@@ -22,6 +22,7 @@ pub mod mannequin;
 pub mod mannequin_motion;
 pub mod objectstream;
 pub mod pak;
+pub mod player_builds;
 pub mod png_image;
 pub mod rigid;
 pub mod rnr;
