@@ -279,6 +279,13 @@ const COOLDOWN_TEST_ELEMENT: &str = "IfCooldownTimer";
 const ABILITY_ID_ATTRIBUTE: &str = "AbilityID";
 const PERFORM_ABILITY_ELEMENT: &str = "PerformActiveAbility";
 const SET_COOLDOWN_ELEMENT: &str = "SetCooldownTimer";
+/// `SetCooldownTimer IndefiniteCooldown`: the cooldown it sets has no end.
+const INDEFINITE_COOLDOWN_ATTRIBUTE: &str = "IndefiniteCooldown";
+/// The `SetCooldownTimerOptions` name that sets no cooldown (`FUN_1400f6550`: `Enable` 0,
+/// `NoEffect` 2).
+const NO_EFFECT_VALUE: &str = "NoEffect";
+/// Milliseconds in a second: a `SetCooldownTimer` time is in seconds.
+const MS_PER_S: f32 = 1_000.0;
 const MODIFY_STATUS_EFFECTS_ELEMENT: &str = "ModifyStatusEffects";
 const APPLY_ON_ENTER_ELEMENT: &str = "EffectsToApplyOnEnter";
 const REMOVE_ON_ENTER_ELEMENT: &str = "EffectsToRemoveOnEnter";
@@ -3482,9 +3489,11 @@ pub struct AbilityUse {
     pub needs_ready: Vec<String>,
     /// `PerformActiveAbility AbilityName` activities, in file order, once each.
     pub performs: Vec<String>,
-    /// `SetCooldownTimer AbilityID` activities, in file order, once each, but the
-    /// [`AbilityUse::fragment_cooldowns`]: the cooldowns the action starts as it starts.
-    pub starts_cooldowns: Vec<String>,
+    /// `SetCooldownTimer` activities, in file order, but the
+    /// [`AbilityUse::fragment_cooldowns`]: each starts its cooldown as its branches come to hold
+    /// or stop holding.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cooldowns: Vec<CooldownActivity>,
     /// `SetCooldownTimer AbilityID` activities under a branch whose only test is that a named
     /// fragment plays (`IfFragmentPlaying FragmentName`, no `FragmentTime`), in file order, once
     /// each: the cooldown starts as that fragment starts to play, not as the action starts.
@@ -3494,6 +3503,105 @@ pub struct AbilityUse {
     /// Stopping Power's key plays; the aim's own shot is the musket's aimed shot.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fragment_cooldowns: Vec<FragmentCooldown>,
+}
+
+/// One `SetCooldownTimer` activity ([`AbilityUse::cooldowns`]). The client reads `OnEnter` and
+/// `OnExit` each as a time first, else as a `SetCooldownTimerOptions` name (Observed:
+/// `FUN_142b7e820` parses the float, and the name only while the float keeps its unset `-1.0`;
+/// with a time the option is `Enable`). Inferred from the player lists (build 25810808): with no
+/// `OnEnter` the cooldown starts as the activity comes on (the 86 ability actions that set their
+/// cooldown under `Not Ability_Startup` give no `OnEnter`), and with no `OnExit` it does nothing
+/// as it goes off (`Hatchet_Berserk_Cooldown` sets the endless cooldown with no `OnExit` and the
+/// real one in a second activity with `OnEnter="NoEffect" OnExit="Enable"`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CooldownActivity {
+    /// The conditions of the branches it is in; `True` for none.
+    pub condition: Condition,
+    /// A reinstall of its action ends it and starts it again (`ResetWhenReinstalled="true"` on
+    /// it or on a branch it is in).
+    #[serde(default)]
+    pub resets: bool,
+    /// `AbilityID`.
+    pub ability: String,
+    /// `IndefiniteCooldown="true"`: the cooldown has no end until a later activity sets it.
+    #[serde(default)]
+    pub indefinite: bool,
+    /// What it does as it comes on.
+    pub on_enter: CooldownStart,
+    /// What it does as it goes off.
+    pub on_exit: CooldownStart,
+}
+
+impl CooldownActivity {
+    /// The length of the cooldown that `start` (its [`Self::on_enter`] or [`Self::on_exit`])
+    /// starts; `None` when it starts none. An endless one stays endless with a time (no list
+    /// gives both).
+    pub const fn length(&self, start: CooldownStart) -> Option<CooldownLength> {
+        match start {
+            CooldownStart::NoEffect => None,
+            _ if self.indefinite => Some(CooldownLength::Endless),
+            CooldownStart::Enable => Some(CooldownLength::Table),
+            CooldownStart::Time { ms } => Some(CooldownLength::Fixed { ms }),
+        }
+    }
+}
+
+/// What a `SetCooldownTimer` activity does as it comes on or goes off
+/// ([`CooldownActivity::on_enter`], [`CooldownActivity::on_exit`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CooldownStart {
+    /// `Enable`: it starts the ability's cooldown of the `Cooldowns_Player` table.
+    Enable,
+    /// `NoEffect`: nothing.
+    NoEffect,
+    /// A time (`OnEnter="1.0"`, seconds): it starts a cooldown of that length. Observed in the
+    /// lists: `PowerLoadResets` sets 0.1 on a teleport, `Musket_PowerShot_Upperbody` 1.0 on a
+    /// loaded Powder Burn, `FireStaff_FlameThrower_Stagger_CD` 2.5, the spear's artifact
+    /// javelin 20.
+    Time {
+        /// The time, ms.
+        ms: u32,
+    },
+}
+
+impl CooldownStart {
+    /// The value `value` of an `OnEnter` or `OnExit` attribute; `default` without one.
+    fn of(value: Option<&str>, default: Self) -> Self {
+        let Some(value) = value.map(str::trim) else {
+            return default;
+        };
+        if let Ok(seconds) = value.parse::<f32>() {
+            // A time of some seconds.
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a time of a few seconds"
+            )]
+            return Self::Time {
+                ms: (seconds * MS_PER_S).round().max(0.0) as u32,
+            };
+        }
+        if value.eq_ignore_ascii_case(NO_EFFECT_VALUE) {
+            Self::NoEffect
+        } else {
+            Self::Enable
+        }
+    }
+}
+
+/// How long a cooldown that a `SetCooldownTimer` activity starts runs
+/// ([`CooldownActivity::length`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CooldownLength {
+    /// The ability's time in the `Cooldowns_Player` table.
+    Table,
+    /// The activity's own time, ms.
+    Fixed {
+        /// The time, ms.
+        ms: u32,
+    },
+    /// No end (`IndefiniteCooldown`): only the `IsInfinite` cooldown test sees it as endless.
+    Endless,
 }
 
 /// A cooldown that a fragment of an action starts as it starts to play
@@ -3520,7 +3628,7 @@ impl AbilityUse {
         self.move_name.is_some()
             || self.mana_cost.is_some()
             || !self.needs_ready.is_empty()
-            || !self.starts_cooldowns.is_empty()
+            || !self.cooldowns.is_empty()
             || self
                 .performs
                 .iter()
@@ -3597,7 +3705,7 @@ fn ability_use(action: &Node) -> Option<AbilityUse> {
             .find(|(_, negated)| !negated)
             .and_then(|(test, _)| test.attribute(key).map(str::to_owned))
     };
-    let (fragment_cooldowns, starts_cooldowns) = cooldowns(action);
+    let (fragment_cooldowns, cooldowns) = cooldowns(action);
     let ability = AbilityUse {
         move_name: first_positive(ABILITY_MOVE_TEST_ELEMENT, ABILITY_NAME_ATTRIBUTE),
         mana_cost: first_positive(MANA_COST_TEST_ELEMENT, COST_ID_ATTRIBUTE),
@@ -3607,30 +3715,30 @@ fn ability_use(action: &Node) -> Option<AbilityUse> {
             .filter_map(|(test, _)| test.attribute(ABILITY_ID_ATTRIBUTE).map(str::to_owned))
             .collect(),
         performs: attribute_values(action, PERFORM_ABILITY_ELEMENT, ABILITY_NAME_ATTRIBUTE),
-        starts_cooldowns,
+        cooldowns,
         fragment_cooldowns,
     };
     (ability.move_name.is_some()
         || !ability.performs.is_empty()
-        || !ability.starts_cooldowns.is_empty()
+        || !ability.cooldowns.is_empty()
         || !ability.fragment_cooldowns.is_empty())
     .then_some(ability)
 }
 
-/// The `SetCooldownTimer AbilityID` activities of `action`, in file order, once each: those of a
-/// branch whose only test is that a named fragment plays ([`AbilityUse::fragment_cooldowns`]),
-/// and the others ([`AbilityUse::starts_cooldowns`]).
-fn cooldowns(action: &Node) -> (Vec<FragmentCooldown>, Vec<String>) {
+/// The `SetCooldownTimer` activities of `action`, in file order: those of a branch whose only
+/// test is that a named fragment plays, once each ([`AbilityUse::fragment_cooldowns`]), and the
+/// others with their branches ([`AbilityUse::cooldowns`]).
+fn cooldowns(action: &Node) -> (Vec<FragmentCooldown>, Vec<CooldownActivity>) {
     let mut of_fragments: Vec<FragmentCooldown> = Vec::new();
-    let mut with_action: Vec<String> = Vec::new();
-    walk_activities(action, &mut |node, condition, _| {
+    let mut with_branches: Vec<CooldownActivity> = Vec::new();
+    walk_activities(action, &mut |node, condition, resets| {
         if node.name != SET_COOLDOWN_ELEMENT {
             return false;
         }
         let fragment = lone_fragment_test(&condition);
-        for ability in std::iter::once(node)
+        for (entry, ability) in std::iter::once(node)
             .chain(&node.children)
-            .filter_map(|own| own.attribute(ABILITY_ID_ATTRIBUTE))
+            .filter_map(|own| Some((own, own.attribute(ABILITY_ID_ATTRIBUTE)?)))
         {
             match fragment {
                 Some(fragment) => {
@@ -3642,16 +3750,27 @@ fn cooldowns(action: &Node) -> (Vec<FragmentCooldown>, Vec<String>) {
                         of_fragments.push(cooldown);
                     }
                 }
-                None => {
-                    if !with_action.iter().any(|own| own == ability) {
-                        with_action.push(ability.to_owned());
-                    }
-                }
+                None => with_branches.push(CooldownActivity {
+                    condition: condition.clone(),
+                    resets,
+                    ability: ability.to_owned(),
+                    indefinite: entry
+                        .attribute(INDEFINITE_COOLDOWN_ATTRIBUTE)
+                        .is_some_and(|value| value.eq_ignore_ascii_case(TRUE_VALUE)),
+                    on_enter: CooldownStart::of(
+                        entry.attribute(ON_ENTER_ATTRIBUTE),
+                        CooldownStart::Enable,
+                    ),
+                    on_exit: CooldownStart::of(
+                        entry.attribute(ON_EXIT_ATTRIBUTE),
+                        CooldownStart::NoEffect,
+                    ),
+                }),
             }
         }
         true
     });
-    (of_fragments, with_action)
+    (of_fragments, with_branches)
 }
 
 /// The fragment that branch condition `condition` ([`walk_activities`]) only tests the play of:
@@ -4437,7 +4556,17 @@ impl ActionList {
                             .map(|condition| condition.resolved(&conditions, 0)),
                         deactivation: condition_of(action, DEACTIVATION_CONDITION_ELEMENT)
                             .map(|condition| condition.resolved(&conditions, 0)),
-                        ability: ability_use(action),
+                        ability: ability_use(action).map(|ability| AbilityUse {
+                            cooldowns: ability
+                                .cooldowns
+                                .into_iter()
+                                .map(|cooldown| CooldownActivity {
+                                    condition: cooldown.condition.resolved(&conditions, 0),
+                                    ..cooldown
+                                })
+                                .collect(),
+                            ..ability
+                        }),
                         block_activities: block_activities(action)
                             .into_iter()
                             .map(|activity| BlockActivity {
@@ -5959,8 +6088,8 @@ mod tests {
 
     /// A cooldown whose branch only tests that a named fragment plays is that fragment's
     /// (`playeractions_firearms.actionlist`, `Firearm_AimShoot_SubState`, build 25810808); a
-    /// cooldown under another test starts with the action (`PowerShotActive`'s, under a marker
-    /// test, here in the same action).
+    /// cooldown under another test keeps its branch (`PowerShotActive`'s, under a marker test,
+    /// here in the same action): it starts as the marker comes, not as the action starts.
     #[test]
     fn a_cooldown_under_a_lone_fragment_test_is_that_fragment_s() {
         let text = r#"<ActionList><Actions>
@@ -5983,7 +6112,17 @@ mod tests {
             .action("Firearm_AimShoot_SubState")
             .and_then(|action| action.ability.as_ref())
             .expect("an ability action");
-        assert_eq!(ability.starts_cooldowns, ["Ability_Musket_PowerShot"]);
+        let [marked] = ability.cooldowns.as_slice() else {
+            panic!("one cooldown with its branch: {:?}", ability.cooldowns);
+        };
+        assert_eq!(marked.ability, "Ability_Musket_PowerShot");
+        assert_eq!(marked.condition.markers(), ["DisableChargedShot"]);
+        assert_eq!(
+            marked.length(marked.on_enter),
+            Some(CooldownLength::Table),
+            "the table's cooldown as the marker comes"
+        );
+        assert_eq!(marked.length(marked.on_exit), None, "none as it goes");
         assert_eq!(
             ability.fragment_cooldowns,
             [FragmentCooldown {
@@ -6001,6 +6140,102 @@ mod tests {
             ["Ability_Musket_StoppingPower"]
         );
         assert!(of("Firearm_Aim_UpperBody").is_empty());
+    }
+
+    /// A player whose Powder Burn cooldown runs to `end_ms` (`u64::MAX`: no end), at time 0.
+    struct BurnCooling {
+        end_ms: u64,
+    }
+
+    impl CageWorld for BurnCooling {
+        fn tag(&self, _: &str) -> bool {
+            false
+        }
+
+        fn marker(&self, _: &str) -> bool {
+            false
+        }
+
+        fn input(&self, _: &str) -> bool {
+            false
+        }
+
+        fn cooldown(&self, test: &CooldownTest) -> bool {
+            let burn = crate::objectstream::lowercase_crc32("Ability_Musket_PowderBurn");
+            test.holds(0, [(burn, self.end_ms)])
+        }
+    }
+
+    /// A cooldown activity reads its `OnEnter` and `OnExit` as a time first, else as a name, and
+    /// keeps `IndefiniteCooldown` (`playeractions_ability_musket.actionlist`,
+    /// `Musket_PowerShot_Upperbody`, and `playeractions_ability_hatchet.actionlist`,
+    /// `Hatchet_Berserk_Cooldown`, build 25810808, trimmed).
+    #[test]
+    fn a_cooldown_activity_keeps_its_times_and_an_endless_cooldown() {
+        const LOAD: &str = "Musket_PowerShot_Upperbody";
+        const BERSERK: &str = "Hatchet_Berserk_Cooldown";
+        let text = r#"<ActionList><Actions>
+ <Action Name="Musket_PowerShot_Upperbody" FragmentName="Ability_Musket_LoadChargeShot_UB">
+  <ActivationCondition><IfActiveAbilityMoveName AbilityName="Ability_Musket_PowerShot"/></ActivationCondition>
+  <Activities>
+   <SetCooldownTimer><Default AbilityID="Ability_Musket_PowerShot" SlotToCheckAlias="ACTIVE_MAIN_HAND_WEAPON" IndefiniteCooldown="true"/></SetCooldownTimer>
+   <IfThenElse ResetWhenReinstalled="false" Comment="Activate CoolDown after startup">
+    <IfCondition><And><IfCooldownTimer AbilityID="Ability_Musket_PowderBurn" SlotToCheckAlias="ACTIVE_MAIN_HAND_WEAPON" IsInfinite="true"/></And></IfCondition>
+    <ThenActivity><Group><SetCooldownTimer><Default AbilityID="Ability_Musket_PowderBurn" SlotToCHeckAlias="ACTIVE_MAIN_HAND_WEAPON" OnEnter="1.0" OnExit="1.0"/></SetCooldownTimer></Group></ThenActivity>
+   </IfThenElse>
+  </Activities>
+ </Action>
+ <Action Name="Hatchet_Berserk_Cooldown">
+  <ActivationCondition><IfHasStatusEffect StatusEffect="Hatchet_Berserk"/></ActivationCondition>
+  <Activities>
+   <SetCooldownTimer><Default AbilityID="Ability_Hatchet_Berserk" SlotToCheckAlias="ACTIVE_MAIN_HAND_WEAPON" IndefiniteCooldown="true"/></SetCooldownTimer>
+   <SetCooldownTimer><Default AbilityID="Ability_Hatchet_Berserk" SlotToCheckAlias="ACTIVE_MAIN_HAND_WEAPON" CheckAllSlots="true" OnEnter="NoEffect" OnExit="Enable"/></SetCooldownTimer>
+  </Activities>
+ </Action>
+</Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let cooldowns = |name: &str| {
+            list.action(name)
+                .and_then(|action| action.ability.as_ref())
+                .map(|ability| ability.cooldowns.clone())
+                .expect("an ability action")
+        };
+        let lengths = |cooldown: &CooldownActivity| {
+            (
+                cooldown.length(cooldown.on_enter),
+                cooldown.length(cooldown.on_exit),
+            )
+        };
+        let [load, loaded_burn] = cooldowns(LOAD).try_into().expect("two cooldowns");
+        assert_eq!(
+            lengths(&load),
+            (Some(CooldownLength::Endless), None),
+            "the load's cooldown has no end"
+        );
+        assert_eq!(load.condition, Condition::True);
+        assert_eq!(
+            lengths(&loaded_burn),
+            (
+                Some(CooldownLength::Fixed { ms: 1_000 }),
+                Some(CooldownLength::Fixed { ms: 1_000 })
+            ),
+            "a time in place of the table's"
+        );
+        assert!(
+            loaded_burn
+                .condition
+                .holds_in(&BurnCooling { end_ms: u64::MAX }),
+            "only on a loaded Powder Burn"
+        );
+        assert!(
+            !loaded_burn.condition.holds_in(&BurnCooling {
+                end_ms: u64::from(u32::MAX)
+            }),
+            "not on its plain cooldown"
+        );
+        let [endless, on_exit] = cooldowns(BERSERK).try_into().expect("two cooldowns");
+        assert_eq!(lengths(&endless), (Some(CooldownLength::Endless), None));
+        assert_eq!(lengths(&on_exit), (None, Some(CooldownLength::Table)));
     }
 
     #[test]
@@ -6038,7 +6273,14 @@ mod tests {
         assert_eq!(ability.mana_cost.as_deref(), Some("LifeStaff_Smite"));
         assert_eq!(ability.needs_ready, ["Ability_Life_Staff_Smite"]);
         assert_eq!(ability.performs, ["Ability_Life_Staff_Smite"]);
-        assert_eq!(ability.starts_cooldowns, ["Ability_Life_Staff_Smite"]);
+        assert_eq!(
+            ability
+                .cooldowns
+                .iter()
+                .map(|cooldown| cooldown.ability.as_str())
+                .collect::<Vec<&str>>(),
+            ["Ability_Life_Staff_Smite"]
+        );
         let effects: Vec<&StatusEffectChange> = action
             .state_activities
             .iter()

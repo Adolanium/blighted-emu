@@ -54,9 +54,10 @@ use nw_content::player_attacks::{AttackHit, BasicAttack};
 use nw_content::player_cage::PlayerCage;
 use nw_content::player_slayer::PlayerSlayer;
 use nw_formats::mannequin::{
-    ActionPhase, AmmoLoad, AnalogTest, CageWorld, CastKind, Condition, CooldownTest, EngineTest,
-    GridRule, InputTest, ManaCompare, MoveClear, ReactionRow, RuleTransition, ScopeBehavior,
-    SlotTest, StateCase, StatusTest, TagCase, TagChange, TagGroup, TimeTest, ValueCompare,
+    ActionPhase, AmmoLoad, AnalogTest, CageWorld, CastKind, Condition, CooldownActivity,
+    CooldownLength, CooldownStart, CooldownTest, EngineTest, GridRule, InputTest, ManaCompare,
+    MoveClear, ReactionRow, RuleTransition, ScopeBehavior, SlotTest, StateCase, StatusTest,
+    TagCase, TagChange, TagGroup, TimeTest, ValueCompare,
 };
 use nw_formats::mannequin_motion::{AnalogStick, AnimationMotion, BodyMotion, KeyMotion};
 use nw_formats::objectstream::lowercase_crc32;
@@ -595,13 +596,16 @@ pub enum AbilityEffect {
         /// The points (0 to 100).
         amount: u32,
     },
-    /// A fragment of the action started to play that starts the cooldown of `ability` as it
-    /// starts ([`AbilityUse::fragment_cooldowns`]).
+    /// The action starts the cooldown of `ability` (`SetCooldownTimer`): a cooldown activity
+    /// came on or went off ([`AbilityUse::cooldowns`]), or a fragment started to play that
+    /// starts it as it starts ([`AbilityUse::fragment_cooldowns`]).
     Cooldown {
         /// The action.
         action: ActionRef,
         /// The ability whose cooldown starts.
         ability: String,
+        /// How long it runs.
+        length: CooldownLength,
     },
     /// A fragment with a hit started to play in an ability step ([`Running::is_step`]).
     Strike {
@@ -833,6 +837,9 @@ struct Running {
     /// Each of its casts: its condition held in the activities before (a cast fires as its
     /// condition comes to hold).
     casts_on: Vec<bool>,
+    /// Each of its cooldown activities ([`AbilityUse::cooldowns`]): on.
+    #[serde(default)]
+    cooldowns_on: Vec<bool>,
     /// How far into its fragment its clips ran, ms; `None` before the first activities of the
     /// fragment.
     clips_ms: Option<u64>,
@@ -1022,8 +1029,9 @@ pub struct RunnerState {
     /// engine takes them after the record, and the record's later walks read them as running
     /// (`IfCooldownTimer`), as the client's own timer runs from the activity on
     /// (`ApplyCooldownIfExitShootersStance` waits for `Musket_ShootersStance_Shoot`, which starts
-    /// the cooldown, and for no running cooldown: it does not start it a second time).
-    cooldowns_started: Vec<String>,
+    /// the cooldown, and for no running cooldown: it does not start it a second time); each with
+    /// its length.
+    cooldowns_started: Vec<(String, CooldownLength)>,
     /// An action with an ability move (`IfActiveAbilityMoveName`) started in this record: a new
     /// use of the ability, whose spell no raycast placed yet. The engine takes it after the
     /// record (the spawn state goes back to `RaycastNone`); the record's later walks read it so
@@ -1603,25 +1611,6 @@ pub struct CageRunner {
 }
 
 impl CageRunner {
-    /// The ids of the abilities whose cooldowns the ability effect `effect` starts
-    /// (`SetCooldownTimer`): those of an action that starts ([`AbilityUse::starts_cooldowns`])
-    /// and the one of a fragment that starts to play ([`AbilityEffect::Cooldown`]). The server
-    /// and a client's check start the same cooldowns.
-    #[must_use]
-    pub fn started_cooldowns<'a>(&'a self, effect: &'a AbilityEffect) -> Vec<&'a str> {
-        match effect {
-            AbilityEffect::Started { action, .. } => self
-                .list_action(*action)
-                .1
-                .ability
-                .iter()
-                .flat_map(|ability| ability.starts_cooldowns.iter().map(String::as_str))
-                .collect(),
-            AbilityEffect::Cooldown { ability, .. } => vec![ability.as_str()],
-            _ => Vec::new(),
-        }
-    }
-
     /// The runner of `cage`, numbering sequences with `slayer` and placing fragments
     /// with `states`.
     #[must_use]
@@ -2536,9 +2525,6 @@ impl CageRunner {
             .map(|(_, from)| self.order[*from]);
         Self::clear_move(state, action, |clear| clear.on_enter);
         if let Some(ability) = &action.ability {
-            state
-                .cooldowns_started
-                .extend(ability.starts_cooldowns.iter().cloned());
             state.new_use |= ability.move_name.is_some();
         }
         let fragment_step = Self::fragment_cooldowns(action, &fragment.played)
@@ -2581,17 +2567,107 @@ impl CageRunner {
             ability_step: uses_ability || from.is_some(),
             fragment_step,
             casts_on: vec![false; action.casts.len()],
+            cooldowns_on: vec![
+                false;
+                action
+                    .ability
+                    .as_ref()
+                    .map_or(0, |ability| ability.cooldowns.len())
+            ],
             clips_ms: None,
             charge_taken: false,
             buffered: Vec::new(),
             buffered_exit: None,
         });
-        self.change_to_fragment_case(state, frame, state.running.len() - 1);
+        let index = state.running.len() - 1;
+        self.change_to_fragment_case(state, frame, index);
         self.keep_handed_layer_start(state, clip_us);
         state.ability_effects.push(AbilityEffect::Started {
             action: self.order[entry],
             from,
         });
+        self.cooldown_activities(state, frame, index);
+    }
+
+    /// The cooldown activities of the running action at `index` ([`AbilityUse::cooldowns`])
+    /// that come on or go off as their branches come to hold or stop holding start their
+    /// cooldowns ([`AbilityEffect::Cooldown`]); the record's later walks read them
+    /// ([`RunnerState::cooldowns_started`]). An action's first ones come on as it installs, so
+    /// the walks after its start in the record read them, as they read its start. Before, every
+    /// cooldown of an action started as it started whatever its branch: a Power Shot load
+    /// (`Musket_PowerShot_Upperbody`) started the table's Power Shot and Powder Burn cooldowns
+    /// and `PowerShotActive` the Power Shot one again in the same record (live 2026-12-13, 04:40:08
+    /// UTC, four loads), where the load's own is endless until the shot's marker
+    /// (`DisableChargedShot`) starts the table's, and Powder Burn's starts only on a loaded Powder
+    /// Burn.
+    fn cooldown_activities(&self, state: &mut RunnerState, frame: &CageFrame<'_>, index: usize) {
+        let action = self.action(state.running[index].entry);
+        let Some(ability) = &action.ability else {
+            return;
+        };
+        let cooldowns_now: Vec<bool> = {
+            let world = RunnerWorld::of(self, state, frame).of_running(index);
+            ability
+                .cooldowns
+                .iter()
+                .map(|cooldown| cooldown.condition.holds_in(&world))
+                .collect()
+        };
+        let before = std::mem::replace(
+            &mut state.running[index].cooldowns_on,
+            cooldowns_now.clone(),
+        );
+        let at = self.order[state.running[index].entry];
+        for ((cooldown, was), now) in ability.cooldowns.iter().zip(&before).zip(&cooldowns_now) {
+            let start = match (was, now) {
+                (false, true) => cooldown.on_enter,
+                (true, false) => cooldown.on_exit,
+                _ => continue,
+            };
+            Self::start_cooldown(state, at, cooldown, start);
+        }
+    }
+
+    /// Cooldown activity `cooldown` of action `at` starts its cooldown as `start` says.
+    fn start_cooldown(
+        state: &mut RunnerState,
+        at: ActionRef,
+        cooldown: &CooldownActivity,
+        start: CooldownStart,
+    ) {
+        let Some(length) = cooldown.length(start) else {
+            return;
+        };
+        state
+            .cooldowns_started
+            .push((cooldown.ability.clone(), length));
+        state.ability_effects.push(AbilityEffect::Cooldown {
+            action: at,
+            ability: cooldown.ability.clone(),
+            length,
+        });
+    }
+
+    /// The cooldown activities of the running action of entry `entry`, which ends or
+    /// reinstalls in place, that are on (`cooldowns_on`) go off (their `OnExit`); with
+    /// `only_resets`, only those that a reinstall ends.
+    fn cooldowns_off(
+        &self,
+        state: &mut RunnerState,
+        entry: usize,
+        cooldowns_on: &mut [bool],
+        only_resets: bool,
+    ) {
+        let Some(ability) = &self.action(entry).ability else {
+            return;
+        };
+        let at = self.order[entry];
+        for (cooldown, on) in ability.cooldowns.iter().zip(cooldowns_on) {
+            if *on && (cooldown.resets || !only_resets) {
+                *on = false;
+                Self::start_cooldown(state, at, cooldown, cooldown.on_exit);
+            }
+        }
     }
 
     /// The first fragment case (`ChangeActionFragment`) of the running action at `index` that
@@ -3694,6 +3770,9 @@ impl CageRunner {
                 self.clear_group(state, &clear.group);
             }
         }
+        let mut cooldowns_on = std::mem::take(&mut state.running[index].cooldowns_on);
+        self.cooldowns_off(state, entry, &mut cooldowns_on, true);
+        state.running[index].cooldowns_on = cooldowns_on;
         if let Some(exit) = InterruptedExit::of(entry, &tags_before, &state.tags) {
             state.reset_exits.push(exit);
         }
@@ -4077,12 +4156,18 @@ impl CageRunner {
         running.charge_taken = clips.charge_taken;
         running.tags_on = tags_now;
         running.states_on = states_now;
-        state.cooldowns_started.extend(clips.cooldowns);
+        state.cooldowns_started.extend(
+            clips
+                .cooldowns
+                .into_iter()
+                .map(|ability| (ability, CooldownLength::Table)),
+        );
         state.ability_effects.extend(clips.effects);
         state.tags = tags_after;
         for (case, enter) in state_changes {
             self.change_state(state, frame, (&case, Some(index)), enter);
         }
+        self.cooldown_activities(state, frame, index);
     }
 
     /// The first state activity of a running action that comes on in this pass and puts another
@@ -4154,6 +4239,7 @@ impl CageRunner {
             .map(|ability| AbilityEffect::Cooldown {
                 action: at,
                 ability: ability.clone(),
+                length: CooldownLength::Table,
             })
             .collect();
         if running.clips_ms.is_none()
@@ -4336,6 +4422,12 @@ impl CageRunner {
 
     /// The activities of `running`, which ends, that are on go off.
     fn end_activities(&self, state: &mut RunnerState, frame: &CageFrame<'_>, running: &Running) {
+        self.cooldowns_off(
+            state,
+            running.entry,
+            &mut running.cooldowns_on.clone(),
+            false,
+        );
         for case in running
             .tags_on
             .iter()
@@ -5179,16 +5271,21 @@ impl CageWorld for RunnerWorld<'_> {
         })
     }
 
-    /// The engine's cooldowns, and (when the test takes any cooldown, not only an endless one)
-    /// those the actions started in this record ([`RunnerState::cooldowns_started`]).
+    /// The engine's cooldowns, and those the actions started in this record
+    /// ([`RunnerState::cooldowns_started`], the newest of the ability): any of them, or with
+    /// `IsInfinite` only an endless one.
     fn cooldown(&self, test: &CooldownTest) -> bool {
-        self.frame.engine.cooldown(test)
-            || (!test.infinite
-                && self
-                    .state
-                    .cooldowns_started
-                    .iter()
-                    .any(|ability| ability.eq_ignore_ascii_case(&test.ability)))
+        let started = self
+            .state
+            .cooldowns_started
+            .iter()
+            .rev()
+            .find(|(ability, _)| ability.eq_ignore_ascii_case(&test.ability))
+            .map(|&(_, length)| length);
+        match started {
+            Some(length) => !test.infinite || length == CooldownLength::Endless,
+            None => self.frame.engine.cooldown(test),
+        }
     }
 
     fn mana_cost(&self, cost: &str, compare: ManaCompare) -> bool {
@@ -5335,6 +5432,24 @@ mod tests {
         AbilityUse, ActionList, AnalogSource, FragmentCase, FragmentCooldown, GridAction,
         GroupClear, StateActivity, StatusEffectChange, TagActivity, TagCase, TagGroup,
     };
+
+    /// A cooldown activity of `ability` under `condition` that starts `on_enter` as it comes on
+    /// and nothing as it goes off; `indefinite`: with no end.
+    fn cooldown_activity(
+        ability: &str,
+        condition: Condition,
+        on_enter: CooldownStart,
+        indefinite: bool,
+    ) -> CooldownActivity {
+        CooldownActivity {
+            condition,
+            resets: false,
+            ability: ability.to_owned(),
+            indefinite,
+            on_enter,
+            on_exit: CooldownStart::NoEffect,
+        }
+    }
 
     use super::*;
 
@@ -6390,7 +6505,12 @@ mod tests {
         const STANCE: &str = "Ability_Musket_ShootersStance";
         let shoot = ListAction {
             ability: Some(AbilityUse {
-                starts_cooldowns: vec![STANCE.to_owned()],
+                cooldowns: vec![cooldown_activity(
+                    STANCE,
+                    Condition::True,
+                    CooldownStart::Enable,
+                    false,
+                )],
                 ..AbilityUse::default()
             }),
             ..action(SHOOT, SHOOT, Condition::Input(InputTest::named(ATTACK_KEY)))
@@ -6420,6 +6540,88 @@ mod tests {
         let engine = NoEngine;
         runner.step(&mut state, &frame(&[ATTACK_KEY], &[], &engine));
         assert_eq!(running_names(&runner, &state), [SHOOT]);
+    }
+
+    /// A cooldown activity starts its cooldown as its branch comes to hold, not as its action
+    /// starts: a Power Shot load (`Musket_PowerShot_Upperbody`) starts the endless cooldown at
+    /// once, and the shot's branch (`PowerShotActive`, `IfMannequinMarker DisableChargedShot`;
+    /// here a second key) starts the table's only as it comes; an endless cooldown counts for
+    /// `IsInfinite` in the record's later walks. Live 2026-12-13 04:40:08 UTC: each load started
+    /// the table's Power Shot cooldown twice at once.
+    #[test]
+    fn a_cooldown_activity_starts_as_its_branch_comes_to_hold() {
+        const LOAD: &str = "Musket_PowerShot_Upperbody";
+        const LOADED: &str = "PowerLoaded";
+        const POWER_SHOT: &str = "Ability_Musket_PowerShot";
+        const SHOT_KEY: &str = "attack_secondary";
+        const UPPER_BODY: &str = "UpperBody";
+        let load = ListAction {
+            ability: Some(AbilityUse {
+                cooldowns: vec![
+                    cooldown_activity(POWER_SHOT, Condition::True, CooldownStart::Enable, true),
+                    cooldown_activity(
+                        POWER_SHOT,
+                        Condition::Input(InputTest::named(SHOT_KEY)),
+                        CooldownStart::Enable,
+                        false,
+                    ),
+                ],
+                ..AbilityUse::default()
+            }),
+            ..action(LOAD, LOAD, Condition::Input(InputTest::named(ATTACK_KEY)))
+        };
+        let loaded = action(
+            LOADED,
+            LOADED,
+            Condition::Cooldown(CooldownTest {
+                ability: POWER_SHOT.to_owned(),
+                infinite: true,
+            }),
+        );
+        let runner = runner_of(one_list(
+            vec![load, loaded],
+            &[LOAD, LOADED],
+            vec![
+                row(LOAD, ATTACK_MS, false),
+                FragmentRow {
+                    scopes: vec![UPPER_BODY.to_owned()],
+                    ..row(LOADED, ATTACK_MS, false)
+                },
+            ],
+            Vec::new(),
+        ));
+        let lengths = |state: &mut RunnerState| -> Vec<(String, CooldownLength)> {
+            state
+                .take_ability_effects()
+                .into_iter()
+                .filter_map(|effect| match effect {
+                    AbilityEffect::Cooldown {
+                        ability, length, ..
+                    } => Some((ability, length)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut state = RunnerState::default();
+        let engine = NoEngine;
+        runner.step(&mut state, &frame(&[ATTACK_KEY], &[], &engine));
+        assert_eq!(
+            lengths(&mut state),
+            [(POWER_SHOT.to_owned(), CooldownLength::Endless)],
+            "the load starts the endless cooldown alone"
+        );
+        assert!(
+            running_names(&runner, &state)
+                .iter()
+                .any(|name| name == LOADED),
+            "the record's later walk reads it endless"
+        );
+        runner.step(&mut state, &frame(&[ATTACK_KEY, SHOT_KEY], &[], &engine));
+        assert_eq!(
+            lengths(&mut state),
+            [(POWER_SHOT.to_owned(), CooldownLength::Table)],
+            "the shot's branch starts the table's"
+        );
     }
 
     /// An engine that holds the passive abilities `held`.
@@ -6504,7 +6706,12 @@ mod tests {
         let plays_step = |fragment: &str| {
             let cooldown = ListAction {
                 ability: Some(AbilityUse {
-                    starts_cooldowns: vec![BERSERK.to_owned()],
+                    cooldowns: vec![cooldown_activity(
+                        BERSERK,
+                        Condition::True,
+                        CooldownStart::Enable,
+                        true,
+                    )],
                     ..AbilityUse::default()
                 }),
                 ..action(

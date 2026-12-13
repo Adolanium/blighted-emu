@@ -24,7 +24,9 @@ use nw_content::passive_abilities::Trigger;
 use nw_content::player_abilities::{SpellProjectile, SpellRow};
 use nw_content::player_attacks::BasicAttack;
 use nw_content::status_effects::StatusEffectRules;
-use nw_formats::mannequin::{CageWorld, CastKind, CooldownTest, ManaCompare, SlotTest, StatusTest};
+use nw_formats::mannequin::{
+    CageWorld, CastKind, CooldownLength, CooldownTest, ManaCompare, SlotTest, StatusTest,
+};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::paperdoll::slot;
 use nw_messages::player_components::{CHARGE_COMPONENT, CHARGE_TYPE_INDEX};
@@ -103,6 +105,10 @@ const FORCE_STRAFE_MARKER: &str = "ForceStrafeNav";
 /// The fragment marker that slows the body to `Stand_Walk` and cancels sprint
 /// ([`AbilityRun::force_walks`]).
 const FORCE_WALK_MARKER: &str = "ForceWalk";
+
+/// The end of an endless cooldown (`SetCooldownTimer IndefiniteCooldown`) on either clock: the
+/// end the client's `IsInfinite` test asks for ([`CooldownTest::holds`]).
+const ENDLESS_END: u64 = u64::MAX;
 
 /// A running cooldown.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -523,9 +529,6 @@ impl AbilityRun {
         self.newest_record = Some((record.counter, record.now_ms));
         let mut stopped: Vec<ActionRef> = Vec::new();
         for effect in effects {
-            for id in runner.started_cooldowns(&effect) {
-                self.start_cooldown(runner, id, record);
-            }
             match effect {
                 AbilityEffect::Started { action, from } => {
                     self.started(runner, (action, from), &mut stopped);
@@ -543,7 +546,9 @@ impl AbilityRun {
                     kind,
                     from_clip,
                 } => self.cast(runner, action, spell, (kind, from_clip)),
-                AbilityEffect::Cooldown { .. } => {}
+                AbilityEffect::Cooldown {
+                    ability, length, ..
+                } => self.start_cooldown(runner, (&ability, length), record),
                 AbilityEffect::ManaPay { cost, .. } => self.mana.add(-cost),
                 AbilityEffect::ChargeTake { amount, .. } => self.charge.take(amount),
                 AbilityEffect::Strike {
@@ -727,10 +732,17 @@ impl AbilityRun {
         self.markers.aiming
     }
 
-    /// Starts the cooldown of ability `id` (its `Cooldowns_Player` time in the runner's tables
-    /// times 1 plus the `CooldownTimer` share of the record's stats) for the record's press key,
-    /// at the record's times.
-    fn start_cooldown(&mut self, runner: &CageRunner, id: &str, record: &AbilityRecord) {
+    /// Starts the cooldown of ability `id` of length `length` (its `Cooldowns_Player` time in
+    /// the runner's tables or the activity's own time, times 1 plus the `CooldownTimer` share of
+    /// the record's stats; or no end) for the record's press key, at the record's times. An
+    /// endless cooldown ends at [`ENDLESS_END`]. Unknown: whether retail takes the share
+    /// of an activity's own time; ours takes it as it takes the table's.
+    fn start_cooldown(
+        &mut self,
+        runner: &CageRunner,
+        (id, length): (&str, CooldownLength),
+        record: &AbilityRecord,
+    ) {
         let AbilityRecord {
             player,
             stats,
@@ -739,8 +751,10 @@ impl AbilityRun {
             server_ms,
             ..
         } = *record;
-        let Some(table_ms) = runner.cooldown_ms(id) else {
-            return;
+        let base_ms = match length {
+            CooldownLength::Table => runner.cooldown_ms(id),
+            CooldownLength::Fixed { ms } => Some(u64::from(ms)),
+            CooldownLength::Endless => None,
         };
         // A cooldown of some seconds; a share of a few tenths.
         #[allow(
@@ -748,7 +762,13 @@ impl AbilityRun {
             clippy::cast_sign_loss,
             clippy::cast_precision_loss
         )]
-        let time_ms = (table_ms as f64 * (1.0 + stats.cooldown).max(0.0)).round() as u64;
+        let time_ms = match (length, base_ms) {
+            (CooldownLength::Endless, _) => None,
+            (_, Some(base_ms)) => {
+                Some((base_ms as f64 * (1.0 + stats.cooldown).max(0.0)).round() as u64)
+            }
+            (_, None) => return,
+        };
         let ability = lowercase_crc32(id);
         // An ability's cooldown starts with its use: the play log's line of the use.
         tracing::info!(
@@ -756,7 +776,8 @@ impl AbilityRun {
             player,
             ability = id,
             key,
-            table_ms,
+            ?length,
+            base_ms,
             share = stats.cooldown,
             time_ms,
             "ability used"
@@ -764,10 +785,12 @@ impl AbilityRun {
         self.cooldowns
             .retain(|cooldown| cooldown.ability != ability && cooldown.end_ms > now_ms);
         let start_us = server_ms.saturating_mul(US_PER_MS);
-        let end_us = start_us + time_ms * US_PER_MS;
+        let (end_ms, end_us) = time_ms.map_or((ENDLESS_END, ENDLESS_END), |time_ms| {
+            (now_ms + time_ms, start_us + time_ms * US_PER_MS)
+        });
         self.cooldowns.push(Cooldown {
             ability,
-            end_ms: now_ms + time_ms,
+            end_ms,
             key,
             start_us,
             end_us,
@@ -793,7 +816,9 @@ impl AbilityRun {
         (now_ms, server_ms): (u64, u64),
     ) {
         for cooldown in &mut self.cooldowns {
-            if !cut(cooldown.ability) || cooldown.end_ms <= now_ms {
+            // An endless cooldown has no time left to cut.
+            if !cut(cooldown.ability) || cooldown.end_ms <= now_ms || cooldown.end_ms == ENDLESS_END
+            {
                 continue;
             }
             // Some seconds left; a share of a few tenths.
@@ -846,7 +871,11 @@ impl AbilityRun {
             let key = usize::from(cooldown.key);
             self.cooldowns.push(Cooldown {
                 ability: cooldown.ability,
-                end_ms: now_ms + (cooldown.end_us - server_us) / US_PER_MS,
+                end_ms: if cooldown.end_us == ENDLESS_END {
+                    ENDLESS_END
+                } else {
+                    now_ms + (cooldown.end_us - server_us) / US_PER_MS
+                },
                 key,
                 start_us: cooldown.start_us,
                 end_us: cooldown.end_us,
@@ -1931,7 +1960,7 @@ mod tests {
     use nw_content::player_attacks::Flight;
     use nw_content::player_cage::{CageList, PlayerCage};
     use nw_content::status_effects::{EffectSourceRow, StatusEffectSource};
-    use nw_formats::mannequin::AbilityUse;
+    use nw_formats::mannequin::{AbilityUse, Condition, CooldownActivity, CooldownStart};
 
     use super::*;
     use crate::combat::test_support::TEST_SWORD_DAMAGE;
@@ -2040,6 +2069,19 @@ mod tests {
     const REGEN_PROBE_MS: u64 = 1_000;
 
     /// An action of the ledger test list named `name` with the ability parts `ability`.
+    /// The cooldown activity of `ability` that starts the table's cooldown as its action
+    /// starts.
+    fn cooldown_on_start(ability: &str) -> Vec<CooldownActivity> {
+        vec![CooldownActivity {
+            condition: Condition::True,
+            resets: false,
+            ability: ability.to_owned(),
+            indefinite: false,
+            on_enter: CooldownStart::Enable,
+            on_exit: CooldownStart::NoEffect,
+        }]
+    }
+
     fn action(name: &str, ability: AbilityUse) -> ListAction {
         ListAction {
             name: name.to_owned(),
@@ -2067,7 +2109,7 @@ mod tests {
                     AbilityUse {
                         move_name: Some(SMITE.to_owned()),
                         performs: vec![SMITE.to_owned()],
-                        starts_cooldowns: vec![SMITE.to_owned()],
+                        cooldowns: cooldown_on_start(SMITE),
                         ..AbilityUse::default()
                     },
                 ),
@@ -2142,16 +2184,28 @@ mod tests {
             .count()
     }
 
+    /// [`USE`] starts, and its cooldown activity starts Smite's cooldown of length `length`.
+    fn use_with_cooldown(length: CooldownLength) -> Vec<AbilityEffect> {
+        vec![
+            AbilityEffect::Started {
+                action: USE,
+                from: None,
+            },
+            AbilityEffect::Cooldown {
+                action: USE,
+                ability: SMITE.to_owned(),
+                length,
+            },
+        ]
+    }
+
     #[test]
     fn a_started_use_starts_its_cooldown_for_the_press_key_and_performs_its_ability() {
         let runner = ledger_runner();
         let mut run = AbilityRun::default();
         let smite = lowercase_crc32(SMITE);
         run.apply(
-            vec![AbilityEffect::Started {
-                action: USE,
-                from: None,
-            }],
+            use_with_cooldown(CooldownLength::Table),
             &runner,
             &first_record(),
         );
@@ -2403,6 +2457,66 @@ mod tests {
         assert!(run.aims() && run.force_walks());
     }
 
+    /// An endless cooldown (a Power Shot load) ends at [`ENDLESS_END`] on both clocks, only the
+    /// `IsInfinite` test and the plain one see it, a cut leaves it endless, and the next start
+    /// of the ability (the shot's table cooldown, or an activity's own time) takes its place.
+    #[test]
+    fn an_endless_cooldown_runs_until_a_later_start_takes_its_place() {
+        /// A time of an activity's own (`OnEnter="1.0"`).
+        const OWN_MS: u32 = 1_000;
+        /// A cut of half the time left.
+        const HALF_CUT: f64 = -0.5;
+        let runner = ledger_runner();
+        let mut run = AbilityRun::default();
+        let smite = lowercase_crc32(SMITE);
+        let endless = CooldownTest {
+            ability: SMITE.to_owned(),
+            infinite: true,
+        };
+        let plain = CooldownTest {
+            infinite: false,
+            ..endless.clone()
+        };
+        run.apply(
+            use_with_cooldown(CooldownLength::Endless),
+            &runner,
+            &first_record(),
+        );
+        let start_us = SERVER_MS * US_PER_MS;
+        assert_eq!(
+            run.take_cooldown_changes(),
+            [(
+                KEY,
+                AbilityCooldown {
+                    ability: smite,
+                    end_us: ENDLESS_END,
+                    start_us,
+                },
+            )],
+            "the client gets the end of no end"
+        );
+        let far_ms = u64::from(u32::MAX);
+        assert!(run.cooldown_test(&endless, far_ms) && run.cooldown_test(&plain, far_ms));
+        run.cut_cooldowns(|ability| ability == smite, HALF_CUT, (0, SERVER_MS));
+        assert!(run.take_cooldown_changes().is_empty(), "no time to cut");
+        assert!(run.cooldown_test(&endless, far_ms));
+        run.apply(
+            vec![AbilityEffect::Cooldown {
+                action: USE,
+                ability: SMITE.to_owned(),
+                length: CooldownLength::Fixed { ms: OWN_MS },
+            }],
+            &runner,
+            &first_record(),
+        );
+        assert!(
+            !run.cooldown_test(&endless, 0),
+            "the own time takes its place"
+        );
+        assert!(run.cooldown_test(&plain, u64::from(OWN_MS) - 1));
+        assert!(!run.cooldown_test(&plain, u64::from(OWN_MS)));
+    }
+
     #[test]
     fn focus_shares_raise_the_mana_max_and_regen_and_shorten_the_cooldown() {
         let runner = ledger_runner();
@@ -2415,10 +2529,7 @@ mod tests {
         run.mana.set_stats(stats);
         assert!((run.mana.max - FOCUS_MANA_MAX).abs() < 1e-3);
         run.apply(
-            vec![AbilityEffect::Started {
-                action: USE,
-                from: None,
-            }],
+            use_with_cooldown(CooldownLength::Table),
             &runner,
             &record(stats, 0),
         );
@@ -4571,7 +4682,7 @@ mod tests {
                         mana_cost: Some(SMITE_COST_ROW.to_owned()),
                         needs_ready: vec![SMITE.to_owned()],
                         performs: vec![SMITE.to_owned()],
-                        starts_cooldowns: vec![SMITE.to_owned()],
+                        cooldowns: cooldown_on_start(SMITE),
                         fragment_cooldowns: Vec::new(),
                     },
                 )
@@ -5157,7 +5268,7 @@ mod tests {
                     ..action(
                         LOOP,
                         AbilityUse {
-                            starts_cooldowns: vec![LOOP.to_owned()],
+                            cooldowns: cooldown_on_start(LOOP),
                             ..AbilityUse::default()
                         },
                     )
@@ -5209,7 +5320,7 @@ mod tests {
                     CHAINED,
                     AbilityUse {
                         move_name: Some(CHAINED.to_owned()),
-                        starts_cooldowns: vec![CHAINED.to_owned()],
+                        cooldowns: cooldown_on_start(CHAINED),
                         ..AbilityUse::default()
                     },
                 )

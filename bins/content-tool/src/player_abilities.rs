@@ -548,12 +548,24 @@ fn table_ids(actions: &[ListAction], fragments: &[FragmentRow]) -> (Vec<String>,
             .chain(state_branches)
             .chain(action.group_clears.iter().map(|clear| &clear.condition))
             .chain(action.fragment_cases.iter().map(|case| &case.condition))
-            .chain(action.charge_take.iter().map(|take| &take.condition));
+            .chain(action.charge_take.iter().map(|take| &take.condition))
+            .chain(
+                action
+                    .ability
+                    .iter()
+                    .flat_map(|ability| &ability.cooldowns)
+                    .map(|cooldown| &cooldown.condition),
+            );
         for condition in conditions {
             tested_ids(condition, &mut cooldowns, &mut costs);
         }
         if let Some(ability) = &action.ability {
-            cooldowns.extend(ability.starts_cooldowns.iter().cloned());
+            cooldowns.extend(
+                ability
+                    .cooldowns
+                    .iter()
+                    .map(|cooldown| cooldown.ability.clone()),
+            );
             cooldowns.extend(
                 ability
                     .fragment_cooldowns
