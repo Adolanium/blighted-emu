@@ -666,6 +666,10 @@
             {
               "check": "An admin teleport lands the body on the nearest dry floor with room for it (no water over the floor, not inside a solid), out to 40 m; settlements and outposts in the place list stand at their retail town point. Every open world place of the installed content has such a landing (local-data test).",
               "proof": "tests"
+            },
+            {
+              "check": "A game master can send a player out of an instance from the admin site, through the sim's own instance exit (2026-12-13, tests only).",
+              "proof": "tests"
             }
           ]
         },
@@ -1610,6 +1614,10 @@
             },
             {
               "check": "A move the server refuses while the body is in the air keeps the fall going from the kept place at its speed, with keyboard and controller (before, the body stood and the client took the fall and the landing over in each record).",
+              "proof": "tests"
+            },
+            {
+              "check": "An upper body action that ends at its exit marker (the inventory close) leaves no tail on the server, and an attack keeps its own motion fragment in a root-only action (2026-12-13, tests only). Live check of the rollbacks: not done.",
               "proof": "tests"
             }
           ]
@@ -2666,6 +2674,14 @@
             {
               "check": "Blunderbuss: the server's hand follows only the client's own weapon keys; a late shot request no longer makes the server take the back-bar weapon (live 2026-12-12).",
               "proof": "tests"
+            },
+            {
+              "check": "Great axe Gravity Well: the vortex pulls mobs within 4 m to its centre when it opens, roots the mobs within 0.5 m for its first second and bursts at 3 s, from the damage volumes of the client's spell slice (2026-12-13, tests only). Before, the area ended after 1 s and hurt and pulled nothing.",
+              "proof": "tests"
+            },
+            {
+              "check": "Musket and blunderbuss: each cooldown of an action list starts with its own branch and at its own enter or exit time, and an endless cooldown runs until a later start takes its place (2026-12-13, tests only). Before, one Power Shot load started three cooldowns at once, Powder Burn among them. The Mortar Shot now loads and spends its shots.",
+              "proof": "tests"
             }
           ]
         },
@@ -3086,6 +3102,10 @@
             },
             {
               "check": "Random encounters: the mobs the level lists at a master's own place stand there whatever scene is picked (needs `content-tool random-encounters`).",
+              "proof": "tests"
+            },
+            {
+              "check": "The sim writes a log line when a timed spawn leaves or comes back, with the mob, its health, level and place (2026-12-13, tests only).",
               "proof": "tests"
             }
           ]
@@ -4308,6 +4328,10 @@
             {
               "check": "Four config keys (`loot_uncommon_scale`, `loot_rare_scale`, `loot_epic_scale`, `loot_legendary_scale`, 1.0 = game data, 0 to 1, env override) scale the perk rarity chances of rolled loot; debug lines name each table and item roll.",
               "proof": "tests"
+            },
+            {
+              "check": "A drop's gear score stops at the gear score ceiling of the mob that dropped it, also when that is above the item's own maximum (2026-12-13, tests only). Before, every drop of a mob at level 60 or higher came out at the item maximum, 600, and a tier 5 item at 600 has five perks, so it was legendary. Retail loot bags (861 items) have 195 drops above the item maximum, and their tier 5 gear scores are the mob ceilings. A level 50 mob now drops at 540 (epic). Live check of the drop share: not done.",
+              "proof": "tests"
             }
           ]
         },
@@ -5499,6 +5523,10 @@
             {
               "check": "Each expedition rank change sends a newer rank list, so the client keeps it (2026-12-11, tests).",
               "proof": "tests"
+            },
+            {
+              "check": "A match waits while its instance sim starts and is cancelled only when that wait ends, so the queue no longer makes a new match each second (2026-12-13, tests only). Catacomb mob waypoints stay offsets from their spawn place, turned with the tile: before, they stood 590 to 1000 m away and the mobs reset their leash.",
+              "proof": "tests"
             }
           ]
         },
@@ -6567,6 +6595,7 @@
     }
   ],
   "nextSteps": [
+    "**Live test of the overnight batch (2026-12-13):** check the legendary share of drops, Gravity Well on a mob, the musket R and F abilities, the Mortar Shot, the inventory close, an expedition queue and the admin exit from an instance. Open from the same list (no fix yet, each with its missing fact): the take-over after a move to another sim, ability root motion, mount gait, passives, the Sticky Bomb blast, the bow, the elite glyph chest model and the client crash in the credential refresh.",
     "**Free-for-all cursed chests: the object card.** The sim reads the 35 cursed chest groups but spawns no chest: the encounter objects table (`open-world/encounter-objects.json`) has no retail object card of `master_lootcontainer_pvp` or `master_lootcontainer_pvp_large`. A shared retail capture of a cursed chest gather exists; add the chest's object card from it to the table, then check live that the chests stand and that a gather needs the free-for-all flag.",
     "**Light bot builds: wear, spend and fight.** Each `client-bot` bot picks its own build from the player build table (`content-tool player-builds`) and, before its course, gets the top level, its two weapon ranks and its build's items from game master lines in chat; the bot accounts need the game master rank. Next: have each bot wear its gear, spend its weapon and attribute points and slot its abilities with the client's own calls (1112, 2857, 1502, 2701 and the equip calls); then a fight brain that aims and uses light, heavy, block, dodge, its abilities and the weapon swap. Proof: five duel pairs with mixed builds fight until one wins. Admin site batches get no game master rank yet: their accounts are made at the first login. The last row's node count of a tree is the client screen's default of 10; the program's own value is **Unknown**.",
     "**Live test of the 2026-12-11 recheck (test branch):** attack starts from the action lists, the border take, mob bodies, floors and quest event items, with client trace v10 for the sprint U-turn and the sheathe.",
@@ -6698,6 +6727,7 @@
     "**Live test fixes 2026-12-12, content and live check:** run `content-tool random-encounters`, `creature-animations`, `seasonal-spawns` and `effect-areas`; then check an open inventory while running, an admin teleport to a shore town, a blunderbuss tap with a sword on the back bar, salvage of a rolled drop, and a new company crest."
   ],
   "done": [
+    "**Overnight fix batch (2026-12-13):** loot drops stop at the mob's gear score ceiling (before, most drops at high level were legendary), the Gravity Well vortex pulls and bursts, musket cooldowns follow their own branch, the Mortar Shot loads its shots, the inventory close leaves no tail, the expedition queue waits for its instance sim, catacomb waypoints stand at their spawns, and the admin site can send a player out of an instance. Tests only: the full workspace run passed. Live checks are open.",
     "**Light bot setup (2026-12-13):** a `client-bot` bot with a build now says the game master lines of its build before its course (`!level`, `!mastery`, `!give`), one at a time, each after the sim answered the one before. A live run of ten bots: 100 lines, each answered as done, ten bots done and none closed by the server.",
     "**Light bot builds and duel pairs (2026-12-13):** Ten bots ran as five duel pairs: after game master setup to level 10, all five invites went through and all five duels started and ended (a draw: the bots did not attack). Each bot now picks its own build from a new player build table of the client's data (16 weapons, their trees, crafted weapons, shields and armor); a live run of ten bots showed ten different builds and no bot closed by the server.",
     "**Generic invite target (2026-12-12):** the player's generic invite part (duel and trade invites, 3404, 3406 and the server's 2454) sits on the social child entity, not on the main entity: target = (entity XOR social child) + constant, Observed in every retail 3404 and 3406 of 4 characters. The old constant fit one character only, so a `client-bot` duel stopped the bot with a rewrite error, and the server's invite failure message (2454) had a wrong target for every other character. The bot now also checks at load that it can rewrite every recorded message of its recipes. Tests; bots: the duel invites of 5 bot pairs reach the server and read.",
@@ -7065,5 +7095,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-13",
-  "lastCommit": "d1fa8078"
+  "lastCommit": "4c246048"
 }
