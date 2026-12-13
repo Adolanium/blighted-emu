@@ -155,9 +155,12 @@ impl FragmentRoot {
     /// The yaw the root turned `since_start_ms` after the fragment starts, rad: between the two
     /// steps around it, the last after them, 0 without yaws ([`AttackMotion::offset_at`]).
     pub fn yaw_at(&self, since_start_ms: f32) -> f32 {
-        sampled_at(&self.yaws_rad, self.motion.step_ms, since_start_ms, |from, to, share| {
-            from + (to - from) * share
-        })
+        sampled_at(
+            &self.yaws_rad,
+            self.motion.step_ms,
+            since_start_ms,
+            |from, to, share| from + (to - from) * share,
+        )
         .unwrap_or_default()
     }
 }
@@ -302,7 +305,9 @@ mod tests {
         };
         assert!(still.yaw_at(10.0).abs() < f32::EPSILON, "no yaws: no turn");
         assert!(
-            !serde_json::to_string(&still).expect("json").contains("yaws_rad"),
+            !serde_json::to_string(&still)
+                .expect("json")
+                .contains("yaws_rad"),
             "a root that does not turn writes no yaws"
         );
         assert_eq!(table.alias_of(0, "nav_start"), Some("Nav"));

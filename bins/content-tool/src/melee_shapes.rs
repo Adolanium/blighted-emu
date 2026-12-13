@@ -534,7 +534,10 @@ fn root_steps_on(
             .first()
             .copied()
             .unwrap_or_default();
-        ([root.translation[0], root.translation[1]], yaw_of(root.rotation))
+        (
+            [root.translation[0], root.translation[1]],
+            yaw_of(root.rotation),
+        )
     };
     let duration_s = f64::from(body.duration_s());
     // The root's move and yaw over one whole turn of a looping clip.
@@ -1023,7 +1026,10 @@ mod tests {
         const STEP_YAW_MAX: f32 = 0.1;
         let bodies = bodies();
         let once = root_yaws(&bodies, &swing(), 1.0).expect("yaws");
-        assert!(once.first().is_some_and(|yaw| yaw.abs() < CLOSE), "{once:?}");
+        assert!(
+            once.first().is_some_and(|yaw| yaw.abs() < CLOSE),
+            "{once:?}"
+        );
         let end = *once.last().expect("steps");
         assert!((end - FRAC_PI_2).abs() < CLOSE, "a quarter turn: {end}");
         let looped = AnimClip {

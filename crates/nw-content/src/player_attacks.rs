@@ -361,12 +361,17 @@ impl AttackMotion {
     /// The offset `since_start_ms` after the attack starts, between the two offsets around it;
     /// the last after them, none without them.
     pub fn offset_at(&self, since_start_ms: f32) -> [f32; 2] {
-        sampled_at(&self.offsets, self.step_ms, since_start_ms, |from, to, share| {
-            [
-                from[0] + (to[0] - from[0]) * share,
-                from[1] + (to[1] - from[1]) * share,
-            ]
-        })
+        sampled_at(
+            &self.offsets,
+            self.step_ms,
+            since_start_ms,
+            |from, to, share| {
+                [
+                    from[0] + (to[0] - from[0]) * share,
+                    from[1] + (to[1] - from[1]) * share,
+                ]
+            },
+        )
         .unwrap_or([0.0; 2])
     }
 

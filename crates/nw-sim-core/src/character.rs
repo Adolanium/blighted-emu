@@ -5813,7 +5813,10 @@ mod tests {
             character
         };
         let mut character = sprinted();
-        for (roots, yaws) in TURN_CLIP_ROOT_X_M.windows(2).zip(TURN_CLIP_YAW_DEG.windows(2)) {
+        for (roots, yaws) in TURN_CLIP_ROOT_X_M
+            .windows(2)
+            .zip(TURN_CLIP_YAW_DEG.windows(2))
+        {
             let before = character.position();
             character.set_action_motion(turning(
                 roots[0] - roots[1],
