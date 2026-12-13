@@ -4634,6 +4634,14 @@
             {
               "check": "With the pole out the attack key casts and reels with no weapon swing: the server's action runner starts the fishing action (it now knows the worn pole and reads the real fishing state), and that action keeps the attack actions off (a tester's report of 2026-12-11; tests).",
               "proof": "tests"
+            },
+            {
+              "check": "A hook in a bite catches a fish (a tester's report of 2026-12-13: the cast worked, but each hook said the fish swam away). Two faults: the loot data loader lost the first item of each loot bucket (501 of 524 retail buckets, so some catch rolls landed on an empty bucket), and the catch roll did not hold the territory's loot tags after the player left the named areas. Tests: in each fishing territory every catch roll of the retail tables gives a fish (salt water in two inland territories excepted: the data names none there). Not seen live.",
+              "proof": "tests"
+            },
+            {
+              "check": "The reel, the line tension, the catch, its loot and the fishing quest steps after a hook: not seen live yet.",
+              "proof": "none"
             }
           ]
         },
