@@ -28,6 +28,11 @@ const TELEPORT_FLOOR_ABOVE_M: f32 = 1.0;
 /// above the 1 m high quest volume `TriggerVol_16_SearchVault`, and the step never ended.
 const TELEPORT_FLOOR_BELOW_M: f32 = 2.0;
 
+/// The answer for an instance exit of a player on an open world sim.
+pub const NOT_IN_INSTANCE: &str = "the player is not in an instance";
+/// The answer for an instance exit of a player whose way back is unknown (no stay record).
+pub const NO_WAY_BACK: &str = "the player has no place to go back to";
+
 /// The answer for a player whose character has no bag (no starter kit row for it).
 pub const NO_BAG: &str = "the player has no bag (its character has no starter kit)";
 
@@ -51,6 +56,7 @@ impl SimWorld {
             }
             AdminAction::Heal { entity } => self.admin_heal(*entity),
             AdminAction::Kill { entity } => self.kill_player(*entity, now_ms),
+            AdminAction::ExitInstance { entity } => self.admin_exit_instance(*entity),
             AdminAction::GodMode { entity, on } => self.god_mode(*entity, *on),
             AdminAction::GiveItem {
                 entity,
@@ -275,6 +281,31 @@ impl SimWorld {
             self.mobs.forget(entity);
         }
         reply
+    }
+
+    /// Sends the player back from this instance sim to where it entered from
+    /// ([`SimWorld::exit_instance`]); done also when its way out has already started.
+    fn admin_exit_instance(&mut self, entity: u64) -> AdminReply {
+        let Some(target) = self.player_by_number(entity) else {
+            return AdminReply::NotMine;
+        };
+        if !self.instance_sim {
+            return AdminReply::Failed {
+                reason: NOT_IN_INSTANCE.to_owned(),
+            };
+        }
+        self.exit_instance(target);
+        if self
+            .world
+            .get::<Player>(target)
+            .is_some_and(|player| player.arena.moving_on())
+        {
+            AdminReply::Done
+        } else {
+            AdminReply::Failed {
+                reason: NO_WAY_BACK.to_owned(),
+            }
+        }
     }
 
     /// Takes all of the player's health as a hit of itself, so its client sees the death. A kill
@@ -638,6 +669,20 @@ mod tests {
             .expect("vitals")
             .health
             .current()
+    }
+
+    /// An instance exit is refused on an open world sim and for a player not here.
+    #[test]
+    fn an_instance_exit_on_the_open_world_is_refused() {
+        let mut world = admitted();
+        let exit = |entity| command(AdminAction::ExitInstance { entity });
+        assert_eq!(
+            world.admin(&exit(PLAYER), NOW),
+            AdminReply::Failed {
+                reason: NOT_IN_INSTANCE.to_owned()
+            }
+        );
+        assert_eq!(world.admin(&exit(PLAYER + 1), NOW), AdminReply::NotMine);
     }
 
     #[test]

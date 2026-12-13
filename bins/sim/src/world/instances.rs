@@ -197,6 +197,11 @@ impl ArenaPlayer {
         self.record.clone()
     }
 
+    /// Its way to another sim has started (an instance's entry or exit, [`Transfer`]).
+    pub(super) const fn moving_on(&self) -> bool {
+        self.transfer.is_some()
+    }
+
     /// Its `isInArena` state: from the 946 on, cleared at the 926 before the level change
     /// ([`Self::state`]).
     pub(super) const fn in_arena(&self) -> bool {
@@ -1870,6 +1875,20 @@ pub(super) mod tests {
                     first: [1; nw_messages::RAW_ID_LEN],
                     second: [2; nw_messages::RAW_ID_LEN],
                 },
+            );
+        });
+    }
+
+    /// A game master's instance exit (the admin page) takes the player out as its own exit does.
+    #[test]
+    fn an_admin_exit_takes_the_player_out_of_its_instance() {
+        trial_round_trip(|inside, _, _| {
+            assert_eq!(
+                inside.admin_action(
+                    &nw_bus::AdminAction::ExitInstance { entity: PLAYER },
+                    crate::world::tests::NOW,
+                ),
+                nw_bus::AdminReply::Done
             );
         });
     }

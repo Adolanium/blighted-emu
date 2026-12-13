@@ -79,7 +79,8 @@ bushes, the sea, and the players and mobs near the camera.
 ### GM
 
 - Players online: everyone in the game now, on every sim. Pick one to get their controls:
-  teleport, heal, god mode, kill, kick, give or take items, start a quest, set the level, give
+  teleport, heal, god mode, send out of instance (back to where the player entered an expedition
+  or other instance from), kill, kick, give or take items, start a quest, set the level, give
   experience, set weapon mastery, set coins.
 - Teleport (also in GM tools on the Live page), for the picked player:
   - Type x, y and z and press Move.

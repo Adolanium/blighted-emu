@@ -53,6 +53,11 @@ pub enum AdminAction {
         /// The player.
         entity: u64,
     },
+    /// Sends the player in an instance back to where it entered from, as its own exit does.
+    ExitInstance {
+        /// The player.
+        entity: u64,
+    },
     /// Turns damage to the player off or on.
     GodMode {
         /// The player.

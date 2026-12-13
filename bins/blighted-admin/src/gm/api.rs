@@ -34,6 +34,8 @@ pub const KICK_ROUTE: &str = "/api/gm/kick";
 pub const HEAL_ROUTE: &str = "/api/gm/heal";
 /// `POST`: takes a player's health.
 pub const KILL_ROUTE: &str = "/api/gm/kill";
+/// `POST`: sends a player in an instance back to where it entered from.
+pub const EXIT_INSTANCE_ROUTE: &str = "/api/gm/exit-instance";
 /// `POST`: turns a player's damage off or on.
 pub const GOD_ROUTE: &str = "/api/gm/god";
 /// `POST`: puts items into a player's bag.
@@ -96,6 +98,7 @@ pub fn gm_routes() -> Router<AppState> {
         .route(KICK_ROUTE, post(kick))
         .route(HEAL_ROUTE, post(heal))
         .route(KILL_ROUTE, post(kill))
+        .route(EXIT_INSTANCE_ROUTE, post(exit_instance))
         .route(GOD_ROUTE, post(god))
         .route(GIVE_ITEM_ROUTE, post(give_item))
         .route(START_QUEST_ROUTE, post(start_quest))
@@ -558,6 +561,17 @@ async fn kill(
         entity: request.entity,
     };
     on_player(&state, &actor, "kill", GM_RANK, request, action).await
+}
+
+async fn exit_instance(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Json(request): Json<PlayerRequest>,
+) -> Response {
+    let action = AdminAction::ExitInstance {
+        entity: request.entity,
+    };
+    on_player(&state, &actor, "exit_instance", GM_RANK, request, action).await
 }
 
 async fn god(

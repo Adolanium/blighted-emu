@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The GM controls of one online player, shared by the live page and the GM page: teleport (to a
-// point, to a place, to another player, or another player to it), heal, god mode, kill, kick,
-// items, quests, level, weapon mastery and coins.
+// point, to a place, to another player, or another player to it), heal, god mode, instance exit,
+// kill, kick, items, quests, level, weapon mastery and coins.
 
 import {
   PLACE_KINDS, bringAllRequests, coinsRequest, experienceRequest, itemRequest, levelRequest, mapDistance, masteryName,
@@ -18,6 +18,7 @@ const KIND_WORDS = new Map(PLACE_KINDS);
 const PLAYER_COMMANDS = Object.freeze({
   heal: (entity) => ['heal', { entity }],
   kill: (entity) => ['kill', { entity }],
+  'exit-instance': (entity) => ['exit-instance', { entity }],
   kick: (entity) => ['kick', { entity }],
   'god-on': (entity) => ['god', { entity, on: true }],
   'god-off': (entity) => ['god', { entity, on: false }],
@@ -55,6 +56,7 @@ const MARKUP = `
     <button type="button" data-command="heal">Heal</button>
     <button type="button" data-command="god-on">God on</button>
     <button type="button" data-command="god-off">God off</button>
+    <button type="button" data-command="exit-instance">Send out of instance</button>
     <button type="button" class="danger" data-command="kill">Kill</button>
     <button type="button" class="danger" data-command="kick">Kick</button>
   </div>
