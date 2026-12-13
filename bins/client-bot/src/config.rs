@@ -81,6 +81,14 @@ pub struct FleetConfig {
     pub goals: Option<GoalSource>,
     /// How near the place of `walk_to` or a goal counts as there, m.
     pub arrive_m: f32,
+    /// The player build table (`combat/player-builds.json` of the content folder, written by
+    /// `content-tool player-builds`); each bot picks its build from it. Left out: no builds.
+    #[serde(default)]
+    pub builds_file: Option<PathBuf>,
+    /// The seed of the builds: bot `n` picks with this seed plus `n`, so a run with the same
+    /// seed gives each seat the same build.
+    #[serde(default)]
+    pub build_seed: u64,
 }
 
 impl FleetConfig {

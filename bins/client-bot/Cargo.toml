@@ -13,6 +13,7 @@ nw-capture.workspace = true
 nw-carrier.workspace = true
 nw-common.workspace = true
 nw-dtls.workspace = true
+nw-formats.workspace = true
 nw-reflect.workspace = true
 nw-messages.workspace = true
 nw-rep-client.workspace = true

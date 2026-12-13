@@ -65,3 +65,9 @@ course = ["stand", "walk_forward", "stand"]
 # goals = "enemies"
 # How near the place of walk_to or a goal counts as there, in metres.
 arrive_m = 2.0
+# The player build table of the content folder (`content-tool player-builds` writes it). Each
+# bot picks its two weapons, armor weight, tree nodes and three abilities per weapon from it by
+# the client's own tree rules. Left out, the bots have no build.
+# builds_file = "local-data/content/25810808/combat/player-builds.json"
+# The seed of the builds: bot n picks with this seed plus n. Another seed gives other builds.
+# build_seed = 0

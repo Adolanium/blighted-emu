@@ -224,13 +224,17 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
     let password = std::env::var(PASSWORD_ENV).map_err(|_| format!("{PASSWORD_ENV} is not set"))?;
     let settings = Arc::new(fleet_settings(&config, bots, password)?);
     let then = config.fleet.then()?;
-    let kit = Arc::new(Kit::load(
+    let kit = Kit::load(
         &config.recipes_dir,
         &config.captures_dir,
         config.fleet.course.clone(),
         config.fleet.partner_course.clone(),
         then,
-    )?);
+    )?;
+    let kit = Arc::new(match &config.fleet.builds_file {
+        Some(path) => kit.with_builds(path, config.fleet.build_seed, settings.bots)?,
+        None => kit,
+    });
     nw_common::tls::install_crypto_provider();
     let http = config
         .connect_address
@@ -318,6 +322,14 @@ fn print_run(
     let errors = error_kinds(run.bots.iter().filter_map(|bot| bot.error.as_deref()));
     for (error, count) in &errors {
         println!("{count} bots stopped: {error}");
+    }
+    for (seat, build) in run
+        .bots
+        .iter()
+        .enumerate()
+        .filter_map(|(seat, bot)| Some((seat, bot.build.as_deref()?)))
+    {
+        println!("bot {seat} build: {build}");
     }
     let count = |test: fn(&BotReport) -> bool| run.bots.iter().filter(|bot| test(bot)).count();
     println!(

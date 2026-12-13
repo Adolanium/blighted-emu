@@ -913,6 +913,7 @@ dependencies = [
  "nw-carrier",
  "nw-common",
  "nw-dtls",
+ "nw-formats",
  "nw-messages",
  "nw-reflect",
  "nw-rep-client",

@@ -7,12 +7,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use nw_formats::player_builds::PlayerBuilds;
 use nw_messages::{InputDevice, InputHead};
 use nw_rep_client::rep::RepClient;
 use nw_rep_client::udp::RepOutcome;
 
 use crate::body::{Body, BodyError};
 use crate::brain::{Brain, RESPAWN, Then, built_recipe};
+use crate::build::Build;
 use crate::fleet::FleetBot;
 use crate::pairs::Pairs;
 use crate::recipe::{Recipe, RecipeStatus, read_recipes, retail_head};
@@ -41,6 +43,8 @@ pub struct Kit {
     pub head: InputHead,
     /// What each bot does after its course.
     pub then: Option<Then>,
+    /// Each seat's build, when the fleet has a build table.
+    pub builds: Vec<Build>,
 }
 
 impl Kit {
@@ -105,7 +109,29 @@ impl Kit {
             device,
             head,
             then,
+            builds: Vec::new(),
         })
+    }
+
+    /// This kit with a build for each of `bots` seats, picked from the player build table of
+    /// the file `path`; seat `n` picks with the seed `seed + n`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason when the file does not read as a build table or a seat's build cannot
+    /// be picked from it.
+    pub fn with_builds(mut self, path: &Path, seed: u64, bots: usize) -> Result<Self, String> {
+        let text = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let table: PlayerBuilds = serde_json::from_slice(&text)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        self.builds = (0..bots)
+            .map(|seat| {
+                let seat = u64::try_from(seat).unwrap_or(u64::MAX);
+                Build::pick(&table, seed.wrapping_add(seat))
+                    .map_err(|error| format!("{}: {error}", path.display()))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(self)
     }
 
     /// Bot `seat` of this kit: the second bot of a pair plays the partner course, when one is
@@ -122,6 +148,7 @@ impl Kit {
         }
         LightBot {
             kit: Arc::clone(self),
+            build: self.builds.get(seat).cloned(),
             seat,
             body: Body::new(self.device, self.head.clone()),
             brain,
@@ -133,6 +160,7 @@ impl Kit {
 #[derive(Debug)]
 pub struct LightBot {
     kit: Arc<Kit>,
+    build: Option<Build>,
     seat: usize,
     body: Body,
     brain: Brain,
@@ -159,6 +187,8 @@ pub struct BotReport {
     pub dead: bool,
     /// How many times the bot asked to respawn and lived again.
     pub respawns: u32,
+    /// The bot's build, as one line ([`Build::summary`]).
+    pub build: Option<String>,
 }
 
 impl FleetBot for LightBot {
@@ -202,6 +232,7 @@ impl FleetBot for LightBot {
             done: self.brain.done(),
             dead: self.body.world().own_dead() == Some(true),
             respawns: self.brain.respawns(),
+            build: self.build.as_ref().map(Build::summary),
         }
     }
 

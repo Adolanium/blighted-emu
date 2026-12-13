@@ -6,12 +6,14 @@
 //! answers (step 4); [`brain`] picks the next recipe or target (step 5); [`fleet`] runs many
 //! bots in one process and reports their memory and CPU (step 6); [`pairs`] gives each bot its
 //! partner for a duel or a group invite; [`answers`] holds the server's answers to a recipe
-//! against retail's, in kind.
+//! against retail's, in kind; [`build`] picks each bot's weapons, armor, tree nodes and abilities
+//! by the client's own rules.
 
 pub mod answers;
 pub mod body;
 pub mod bot;
 pub mod brain;
+pub mod build;
 pub mod camera;
 pub mod config;
 pub mod fleet;
