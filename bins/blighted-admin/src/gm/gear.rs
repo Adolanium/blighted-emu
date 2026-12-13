@@ -7,6 +7,7 @@
 //! audited).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
@@ -74,7 +75,7 @@ pub struct ItemQuery {
 
 /// One page of the items that match a query.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ItemPage<'a> {
+pub struct ItemPage {
     /// Items that match, on every page.
     pub total: usize,
     /// This page, from 0.
@@ -84,7 +85,35 @@ pub struct ItemPage<'a> {
     /// Pages in all (at least 1).
     pub pages: usize,
     /// The items of this page, in the sim's index order.
-    pub items: Vec<&'a CatalogItem>,
+    pub items: Vec<CatalogItem>,
+}
+
+impl ItemPage {
+    /// The same page, where an item whose icon file is not in `icons` (or with no icon folder)
+    /// names no icon, so the page asks for no icon this host lacks. Each failed icon fetch is a
+    /// `404`, and a page of them looks like a scan: on 2026-12-13 the outside firewall banned a
+    /// game master for 24 hours (game connection too) after 13 icon `404`s in 16 s, on a host
+    /// with no icon folder.
+    pub async fn with_icons_on_disk(mut self, icons: Option<&Path>) -> Self {
+        for item in &mut self.items {
+            let on_disk = match (item.icon.as_deref(), icons) {
+                (Some(icon), Some(dir)) => tokio::fs::try_exists(icon_file(dir, icon))
+                    .await
+                    .unwrap_or_default(),
+                _ => false,
+            };
+            if !on_disk {
+                item.icon = None;
+            }
+        }
+        self
+    }
+}
+
+/// The file of icon `icon` in icon folder `dir`.
+fn icon_file(dir: &Path, icon: &str) -> PathBuf {
+    dir.join(icon.to_ascii_lowercase())
+        .with_extension(PNG_EXTENSION)
 }
 
 fn is_set(value: Option<&String>) -> Option<&str> {
@@ -117,7 +146,7 @@ impl ItemQuery {
     }
 
     /// The page of `catalog` the query asks for; a page past the last gives the last one.
-    pub fn page<'a>(&self, catalog: &'a ItemCatalog) -> ItemPage<'a> {
+    pub fn page(&self, catalog: &ItemCatalog) -> ItemPage {
         let per_page = self
             .per_page
             .unwrap_or(DEFAULT_PER_PAGE)
@@ -134,6 +163,7 @@ impl ItemQuery {
             .into_iter()
             .skip(page * per_page)
             .take(per_page)
+            .cloned()
             .collect();
         ItemPage {
             total,
@@ -229,8 +259,12 @@ async fn items(
     if let Some(refused) = refused(&actor) {
         return refused;
     }
-    let world = state.world.get();
-    Json(query.page(world.items())).into_response()
+    let page = query.page(state.world.get().items());
+    Json(
+        page.with_icons_on_disk(state.item_icons.as_deref().map(PathBuf::as_path))
+            .await,
+    )
+    .into_response()
 }
 
 async fn item_groups(
@@ -257,12 +291,7 @@ async fn item_icon(
     if !is_icon_stem(&icon) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    match tokio::fs::read(
-        dir.join(icon.to_ascii_lowercase())
-            .with_extension(PNG_EXTENSION),
-    )
-    .await
-    {
+    match tokio::fs::read(icon_file(dir, &icon)).await {
         Ok(bytes) => png_response(bytes),
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
@@ -327,7 +356,7 @@ mod tests {
         ])
     }
 
-    fn ids(page: &ItemPage<'_>) -> Vec<String> {
+    fn ids(page: &ItemPage) -> Vec<String> {
         page.items.iter().map(|item| item.id.clone()).collect()
     }
 
@@ -439,6 +468,33 @@ mod tests {
         assert_eq!(page["total"], 1);
         assert_eq!(page["items"][0]["id"], CHAIR);
         assert_eq!(page["items"][0]["housing"], true);
+    }
+
+    /// The items route names an icon only when its file is in the icon folder.
+    #[tokio::test]
+    async fn the_items_route_names_only_the_icons_on_disk() {
+        let sword_icon = |state| async move {
+            let (status, body) = send(state, &format!("{ITEMS_ROUTE}?text=sword")).await;
+            assert_eq!(status, StatusCode::OK);
+            let page: serde_json::Value = serde_json::from_slice(&body).expect("json");
+            page["items"][0]["icon"].clone()
+        };
+        let dir = tempfile::tempdir().expect("dir");
+        assert_eq!(
+            sword_icon(state_with_items(Some(dir.path()))).await,
+            serde_json::Value::Null,
+            "the file is missing"
+        );
+        assert_eq!(
+            sword_icon(state_with_items(None)).await,
+            serde_json::Value::Null,
+            "no icon folder"
+        );
+        std::fs::write(dir.path().join(format!("{SWORD_ICON}.png")), PNG_BYTES).expect("icon");
+        assert_eq!(
+            sword_icon(state_with_items(Some(dir.path()))).await,
+            SWORD_ICON
+        );
     }
 
     #[tokio::test]
