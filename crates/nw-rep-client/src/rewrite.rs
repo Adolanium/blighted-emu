@@ -111,7 +111,7 @@ pub fn class_of(type_index: u64) -> Option<MessageClass> {
 
 /// The target constants of components on the player's main entity: target = entity +
 /// constant. Each is Observed in retail headers (see its doc in `nw-messages`).
-const MAIN_COMPONENTS: [u64; 26] = [
+const MAIN_COMPONENTS: [u64; 27] = [
     component::TIME,
     component::PLAYER,
     component::PLAYER_CUTSCENE,
@@ -138,11 +138,12 @@ const MAIN_COMPONENTS: [u64; 26] = [
     nw_messages::TERRITORY_INTERACTOR_COMPONENT,
     nw_messages::INVENTORIES,
     nw_messages::objectives::OBJECTIVES_TARGET,
+    nw_messages::ATTRIBUTE_TARGET,
 ];
 
 /// The child entities (the XOR of their `Id` with the main entity's) and the target constants
 /// of the components on them: target = (entity ^ child) + constant.
-const CHILD_COMPONENTS: [(u64, u64); 16] = [
+const CHILD_COMPONENTS: [(u64, u64); 18] = [
     (component::STATS_CHILD, component::STATUS_EFFECTS),
     (component::STATS_CHILD, component::VITALS),
     (component::WHISPER_CHILD, component::WHISPER_PLAYER),
@@ -189,6 +190,14 @@ const CHILD_COMPONENTS: [(u64, u64); 16] = [
         nw_messages::item_calls::CONTAINER,
     ),
     (nw_messages::TRANSMOG_CHILD, nw_messages::TRANSMOG),
+    (
+        nw_messages::GAME_EVENTS_CHILD,
+        nw_messages::points_client::PROGRESSION_POINT_TARGET,
+    ),
+    (
+        component::STATS_CHILD,
+        nw_messages::points_client::ABILITY_TARGET,
+    ),
 ];
 
 /// The two entities of R1: the recorded one and the one it becomes.
@@ -653,6 +662,31 @@ mod tests {
             target_form(ENTITY.wrapping_add(objectives), ENTITY),
             Ok(TargetForm::Main {
                 component: objectives
+            })
+        );
+        // The retail attribute spend (1502) of a 2026-10-05 capture.
+        const SPEND_ENTITY: u64 = 15_578_133_909_806_167_780;
+        const SPEND_TARGET: u64 = 2_787_954_804_137_453_025;
+        assert_eq!(
+            target_form(SPEND_TARGET, SPEND_ENTITY),
+            Ok(TargetForm::Main {
+                component: nw_messages::ATTRIBUTE_TARGET
+            })
+        );
+        // The retail weapon point (1112) and ability map (2701) of a 2026-09-27 capture.
+        const TREE_ENTITY: u64 = 16_379_051_929_854_637_260;
+        assert_eq!(
+            target_form(12_344_522_775_171_595_500, TREE_ENTITY),
+            Ok(TargetForm::Child {
+                child: nw_messages::GAME_EVENTS_CHILD,
+                component: nw_messages::points_client::PROGRESSION_POINT_TARGET,
+            })
+        );
+        assert_eq!(
+            target_form(11_669_514_214_410_304_528, TREE_ENTITY),
+            Ok(TargetForm::Child {
+                child: component::STATS_CHILD,
+                component: nw_messages::points_client::ABILITY_TARGET,
             })
         );
         let child = TargetForm::Child {

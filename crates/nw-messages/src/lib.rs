@@ -136,7 +136,8 @@ pub use arena::{
     PLAYER_ARENA_FACET, PLAYER_ARENA_TYPE_INDEX, PlayerArenaState,
 };
 pub use attributes::{
-    ATTRIBUTE_COMPONENT, ATTRIBUTE_TYPE_INDEX, AttributeState, AttributeValue, PersistentAttributes,
+    ATTRIBUTE_COMPONENT, ATTRIBUTE_TARGET, ATTRIBUTE_TYPE_INDEX, AttributeState, AttributeValue,
+    PersistentAttributes,
 };
 pub use buildables::{
     BUILDABLE_CONTROLLER_TYPE_INDEX, BUILDABLE_GRID_TYPE_INDEX, BuildableControllerState,

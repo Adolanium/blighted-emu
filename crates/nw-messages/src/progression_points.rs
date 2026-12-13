@@ -59,7 +59,7 @@ pub struct PointPool {
 }
 
 /// One spent point.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PointEntry {
     /// The pool id.
     pub pool: u32,

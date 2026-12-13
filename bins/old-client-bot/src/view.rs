@@ -433,7 +433,7 @@ impl CombatView {
                             (member.component, &member.state)
                             && let Some(items) = &container.items
                         {
-                            apply_bag(&mut self.bag, items);
+                            items.apply_to(&mut self.bag);
                         }
                         if let MemberState::Achievement(state) = &member.state {
                             self.achievements.apply(state);
@@ -446,7 +446,7 @@ impl CombatView {
                         if let MemberState::ObjectiveInteractor(state) = &member.state
                             && let Some(missions) = &state.missions
                         {
-                            apply_list(&mut self.board, missions);
+                            missions.apply_to(&mut self.board);
                         }
                         if let MemberState::Attributes(AttributeState {
                             persistent: Some(points),
@@ -772,31 +772,6 @@ fn is_mob_card(update: &SlotUpdate) -> bool {
     creature_vitals || self_named
 }
 
-/// Takes the bag list `items` into `bag`: a full list is the whole bag, a change sets one slot
-/// (a slot past the end appends, with empty slots before it).
-fn apply_bag(bag: &mut Vec<ItemRecord>, items: &ReplicatedList<ItemRecord>) {
-    apply_list(bag, items);
-}
-
-/// Takes the replicated list `changes` into `list`: a full list is the whole list, a change
-/// sets one element (an index past the end appends, with default elements before it).
-fn apply_list<T: Clone + Default>(list: &mut Vec<T>, changes: &ReplicatedList<T>) {
-    match changes {
-        ReplicatedList::Full(full) => list.clone_from(&full.elements),
-        ReplicatedList::Changes(changes) => {
-            for change in changes {
-                let Ok(index) = usize::try_from(change.index) else {
-                    continue;
-                };
-                if index >= list.len() {
-                    list.resize(index + 1, T::default());
-                }
-                list[index] = change.value.clone();
-            }
-        }
-    }
-}
-
 /// Whether the vitals of `update` say its entity died: no health left, or the dead block.
 fn died(update: &SlotUpdate) -> bool {
     vitals_dead(update) == Some(true)
@@ -906,16 +881,16 @@ impl GameModeView {
             self.mode = Some(mode);
         }
         if let Some(participants) = &state.participants {
-            apply_list(&mut self.participants, participants);
+            participants.apply_to(&mut self.participants);
         }
         if let Some(statuses) = &state.statuses {
-            apply_list(&mut self.statuses, statuses);
+            statuses.apply_to(&mut self.statuses);
         }
         if let Some(teams) = &state.teams {
-            apply_list(&mut self.teams, teams);
+            teams.apply_to(&mut self.teams);
         }
         if let Some(characters) = &state.characters {
-            apply_list(&mut self.characters, characters);
+            characters.apply_to(&mut self.characters);
         }
         if let Some(values) = state.values {
             self.values.clone_from(&values.elements);

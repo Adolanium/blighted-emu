@@ -20,6 +20,10 @@ use crate::wire::{MessageError, Reader, Writer};
 pub const ATTRIBUTE_TYPE_INDEX: u64 = 129;
 /// The player component of the attributes.
 pub const ATTRIBUTE_COMPONENT: u64 = 27;
+/// The target constant of the attribute component on the player's main entity: an attribute
+/// spend (1502) goes to `entity + ATTRIBUTE_TARGET` (Observed: the 1502 sends of the 57 retail
+/// ledgers that hold one, 13 players).
+pub const ATTRIBUTE_TARGET: u64 = 0x4e80_27de_60fe_2efd;
 
 /// Children of slot 0.
 const CHILDREN: u8 = 4;

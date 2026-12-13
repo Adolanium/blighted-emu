@@ -23,6 +23,15 @@ pub const CHANGE_MAPPED_ABILITY_TYPE_INDEX: u64 = 2701;
 pub const MASTERY_TREE_RESPEC_TYPE_INDEX: u64 = 186;
 /// `ProgressionPointComponentServerFacet_RequestSpendTerritoryStandingPoint`.
 pub const SPEND_TERRITORY_STANDING_POINT_TYPE_INDEX: u64 = 4040;
+/// The target constant of the progression point component on the player's game events child: a
+/// weapon or territory point (1112, 4040) goes to `(entity ^ GAME_EVENTS_CHILD) +
+/// PROGRESSION_POINT_TARGET` (Observed: the 1112 sends of the retail ledgers that hold one, 8
+/// players; one 4040 has the same target).
+pub const PROGRESSION_POINT_TARGET: u64 = 0xd46e_8834_11b3_22ea;
+/// The target constant of the ability component on the player's stats child: 2857, 2701 and
+/// 186 go to `(entity ^ STATS_CHILD) + ABILITY_TARGET` (Observed: the 2857 and 2701 sends of
+/// the retail ledgers that hold one, 8 and 5 players; one 186 has the same target).
+pub const ABILITY_TARGET: u64 = 0xc20d_99be_6902_e291;
 /// The most entries of a 1502 list: one per attribute (client enum `CharacterAttributeType`).
 const MAX_ATTRIBUTES: u64 = 5;
 
