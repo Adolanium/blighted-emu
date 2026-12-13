@@ -6735,6 +6735,7 @@
     "**Live test fixes 2026-12-12, content and live check:** run `content-tool random-encounters`, `creature-animations`, `seasonal-spawns` and `effect-areas`; then check an open inventory while running, an admin teleport to a shore town, a blunderbuss tap with a sword on the back bar, salvage of a rolled drop, and a new company crest."
   ],
   "done": [
+    "**Fishing hook (2026-12-13):** a hook in a bite now catches a fish. The loot loader keeps the first item of each loot bucket (before, 501 of 524 retail buckets lost one item, in all loot, not only fishing), and the catch roll holds the loot tags of the player's territory. Tests only; a live catch is open.",
     "**Overnight fix batch (2026-12-13):** loot drops stop at the mob's gear score ceiling (before, most drops at high level were legendary), the Gravity Well vortex pulls and bursts, musket cooldowns follow their own branch, the Mortar Shot loads its shots, the inventory close leaves no tail, the expedition queue waits for its instance sim, catacomb waypoints stand at their spawns, and the admin site can send a player out of an instance. Tests only: the full workspace run passed. Live checks are open.",
     "**Light bot setup (2026-12-13):** a `client-bot` bot with a build now says the game master lines of its build before its course (`!level`, `!mastery`, `!give`), one at a time, each after the sim answered the one before. A live run of ten bots: 100 lines, each answered as done, ten bots done and none closed by the server.",
     "**Light bot builds and duel pairs (2026-12-13):** Ten bots ran as five duel pairs: after game master setup to level 10, all five invites went through and all five duels started and ended (a draw: the bots did not attack). Each bot now picks its own build from a new player build table of the client's data (16 weapons, their trees, crafted weapons, shields and armor); a live run of ten bots showed ten different builds and no bot closed by the server.",
@@ -7103,5 +7104,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-13",
-  "lastCommit": "83731da4"
+  "lastCommit": "3b9053c2"
 }
