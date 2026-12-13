@@ -145,11 +145,16 @@ impl<'a> AbilityRows<'a> {
             inner("secondary", row.secondary_spell_id.as_deref()),
             inner("tertiary", row.tertiary_spell_id.as_deref()),
         ];
-        let slice_lasting_ms = row
-            .spell_prefab_path
-            .as_deref()
-            .and_then(|prefab| sources.slice_lastings.get(&prefab.to_lowercase()))
+        let prefab = row.spell_prefab_path.as_deref().map(str::to_lowercase);
+        let slice_lasting_ms = prefab
+            .as_ref()
+            .and_then(|prefab| sources.slice_lastings.get(prefab))
             .copied();
+        let blasts = prefab
+            .as_ref()
+            .and_then(|prefab| sources.slice_blasts.get(prefab))
+            .cloned()
+            .unwrap_or_default();
         let projectile = match (&row.ranged_attack_profile, &row.ranged_attack_name) {
             (Some(profile), Some(name)) => {
                 let projectile = spell_projectile(sources, profile, name, row);
@@ -168,7 +173,7 @@ impl<'a> AbilityRows<'a> {
             row.mana_cost.as_deref().and_then(|cost| self.mana_of(cost)),
             projectile,
             inner_spells,
-            slice_lasting_ms,
+            (slice_lasting_ms, blasts),
         ))
     }
 }
@@ -1025,6 +1030,7 @@ mod tests {
             ]),
             flights: HashMap::from([(PREFAB.to_lowercase(), FLIGHT)]),
             slice_lastings: HashMap::new(),
+            slice_blasts: HashMap::new(),
             input_files: HashMap::new(),
             bodies: crate::melee_shapes::test_support::bodies(),
             player_settings: Vec::new(),

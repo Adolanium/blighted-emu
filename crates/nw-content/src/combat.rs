@@ -40,7 +40,8 @@ fn spells_by_id(tables: &Tables) -> Vec<MobSpell> {
         .flat_map(|table| &table.rows)
         .map(|row| (row.spell_id.to_lowercase(), row))
         .collect();
-    let plain = |row: &SpellData| SpellRow::of_data(row, None, None, [None, None], None);
+    let plain =
+        |row: &SpellData| SpellRow::of_data(row, None, None, [None, None], (None, Vec::new()));
     let inner = |id: Option<&str>| rows.get(&id?.trim().to_lowercase()).map(|row| plain(row));
     tables
         .spell_data
@@ -55,7 +56,7 @@ fn spells_by_id(tables: &Tables) -> Vec<MobSpell> {
                     inner(row.secondary_spell_id.as_deref()),
                     inner(row.tertiary_spell_id.as_deref()),
                 ],
-                None,
+                (None, Vec::new()),
             ),
             flies: row.ranged_attack_profile.is_some(),
             table: row.damage_table.clone(),
@@ -2421,7 +2422,7 @@ mod tests {
         }))
         .expect("row");
         MobSpell {
-            row: SpellRow::of_data(&row, None, None, [None, None], None),
+            row: SpellRow::of_data(&row, None, None, [None, None], (None, Vec::new())),
             flies: row.ranged_attack_profile.is_some(),
             table: row.damage_table.clone(),
         }

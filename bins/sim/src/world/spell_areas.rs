@@ -25,7 +25,7 @@
 use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
 use nw_content::combat::MobSpell;
-use nw_content::player_abilities::SpellRow;
+use nw_content::player_abilities::{SpellBlast, SpellRow};
 use nw_content::town_props::ASSET_ID_LEN;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::buildables::{NO_OWNER_KIND, OwnerIdentification};
@@ -173,6 +173,10 @@ pub(super) struct SpellArea {
     shown: bool,
     /// The slot key of its spell entity, once spawned.
     entity: Option<u64>,
+    /// The damage volumes ([`SpellBlast`], by index in its spell's) and the targets each took.
+    blast_hits: Vec<(usize, u64)>,
+    /// Its last pass ran: only its damage volumes still hit.
+    ended: bool,
 }
 
 impl SpellArea {
@@ -263,7 +267,27 @@ impl SpellArea {
             yaw,
             shown: false,
             entity: None,
+            blast_hits: Vec::new(),
+            ended: false,
         }
+    }
+
+    /// When damage volume `blast` of its spell stops: its own end, else the area's.
+    fn blast_until_ms(&self, blast: &SpellBlast) -> u64 {
+        blast.until_ms.map_or(self.ends_ms, |until_ms| {
+            self.starts_ms.saturating_add(until_ms)
+        })
+    }
+
+    /// When the last of its damage volumes stops; its end when it has none. Observed in the
+    /// client data: Gravity Well's `Burst` hits from 3.0 s, at the end of the vortex's area, to
+    /// the slice's removal at 3.5 s.
+    fn blasts_end_ms(&self) -> u64 {
+        self.spell
+            .blasts
+            .iter()
+            .map(|blast| self.blast_until_ms(blast))
+            .fold(self.ends_ms, u64::max)
     }
 }
 
@@ -445,12 +469,19 @@ impl SimWorld {
             {
                 area.centre = at;
             }
-            results.extend(self.area_pass(&mut area, now_ms));
-            if now_ms < area.ends_ms {
+            if !area.ended {
+                results.extend(self.area_pass(&mut area, now_ms));
+            }
+            results.extend(self.blast_pass(&mut area, now_ms));
+            if !area.ended && now_ms >= area.ends_ms {
+                area.ended = true;
+                if area.spell.lasting_ms().is_some() && area.spell.clear_on_end {
+                    self.clear_area(&area, &area.mobs_in, &area.players_in);
+                    self.clear_area(&area, &[], &area.foes_in);
+                }
+            }
+            if !area.ended || now_ms < area.blasts_end_ms() {
                 open.push(area);
-            } else if area.spell.lasting_ms().is_some() && area.spell.clear_on_end {
-                self.clear_area(&area, &area.mobs_in, &area.players_in);
-                self.clear_area(&area, &[], &area.foes_in);
             }
         }
         self.spell_areas = open;
@@ -812,6 +843,54 @@ impl SimWorld {
         }
     }
 
+    /// A pass of the damage volumes of the area of a player ([`SpellBlast`]): each volume active
+    /// at `now_ms` hits each of the player's enemies inside it (the mobs, its PvP foes and the
+    /// start objects that take the players' hits) once, and its pull takes a mob toward the
+    /// area's centre. A mob's or the game mode's area has none.
+    fn blast_pass(
+        &mut self,
+        area: &mut SpellArea,
+        now_ms: u64,
+    ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
+        let AreaCaster::Player { connection, entity } = area.caster.clone() else {
+            return Vec::new();
+        };
+        let mut results = Vec::new();
+        for (index, blast) in area.spell.blasts.clone().iter().enumerate() {
+            let from_ms = area.starts_ms.saturating_add(blast.after_ms);
+            if now_ms < from_ms || now_ms >= area.blast_until_ms(blast) {
+                continue;
+            }
+            let foes: Vec<u64> = self
+                .foe_places(entity)
+                .into_iter()
+                .filter(|(_, at, _)| at.horizontal_distance(area.centre) <= blast.radius_m)
+                .map(|(number, _, _)| number)
+                .collect();
+            let targets: Vec<u64> = self
+                .living_mobs_within(area.centre, blast.radius_m)
+                .into_iter()
+                .chain(foes)
+                .chain(self.objects_within(area.centre, blast.radius_m))
+                .collect();
+            for target in targets {
+                if area.blast_hits.contains(&(index, target)) {
+                    continue;
+                }
+                area.blast_hits.push((index, target));
+                results.push(self.hit_paced(
+                    &connection,
+                    target,
+                    &blast.damage_row,
+                    None,
+                    Pace::area().toward(area.centre),
+                    now_ms,
+                ));
+            }
+        }
+        results
+    }
+
     /// A pass of the area of the player `caster` (its connection and entity): the mobs and its
     /// PvP foes ([`SimWorld::pvp_foes`]) are its enemies, the other players its friends.
     fn player_area_pass(
@@ -1124,6 +1203,7 @@ mod tests {
             tertiary: None,
             slice_lasting_ms: None,
             attach_to_owner: false,
+            blasts: Vec::new(),
         }
     }
 
@@ -1177,6 +1257,99 @@ mod tests {
             .map(|area| (area.spell.attach_to_owner, area.centre.x))
             .collect();
         assert_eq!(xs, [(false, 0.0), (true, MOVED_X)], "{xs:?}");
+    }
+
+    /// Client data (`greataxe_gravitywell_vortex`): Gravity Well's vortex pulls each mob in its
+    /// 4 m to its centre as it opens (`GreatAxe_GravityWell_Vortex`, a pull of 7 m) and bursts
+    /// at 3.0 s; the area stays past its own end (3.1 s) to the slice's removal (3.5 s), and
+    /// each volume takes a mob once. Before, live 2026-12-13: the vortex pulled and hurt
+    /// nothing.
+    #[test]
+    fn a_vortex_pulls_its_mobs_to_its_centre_and_bursts_once() {
+        use std::sync::Arc;
+
+        use nw_formats::mannequin::CastKind;
+
+        use crate::combat::test_support::{test_data_of, test_source};
+        use crate::mobs::mob_entity;
+        use crate::world::tests::{join, replace_combat, table, test_spawn, world_with_spawns};
+        const PLAYER: u64 = 1;
+        const PULL_ROW: &str = "Test_Vortex";
+        const BURST_ROW: &str = "Test_Burst";
+        const PULL_M: f64 = 7.0;
+        const VORTEX_RADIUS_M: f32 = 4.0;
+        const PLAYER_GAP_M: f32 = 3.0;
+        const AREA_MS: u64 = 3_100;
+        const BURST_MS: u64 = 3_000;
+        const REMOVED_MS: u64 = 3_500;
+        const ROOT_OFF_MS: u64 = 1_000;
+        let mut source = test_source();
+        let plain = source.attacks[0].clone();
+        source.attacks.push(nw_content::combat::AttackRow {
+            damage_id: PULL_ROW.to_owned(),
+            can_crit: false,
+            pull: nw_content::combat::PullRow {
+                hit_m: PULL_M,
+                blocked_m: PULL_M,
+                crit_m: PULL_M,
+            },
+            ..plain.clone()
+        });
+        source.attacks.push(nw_content::combat::AttackRow {
+            damage_id: BURST_ROW.to_owned(),
+            can_crit: false,
+            ..plain
+        });
+        let mut world = world_with_spawns(vec![test_spawn(MOB_AT.x)]);
+        replace_combat(
+            &mut world,
+            crate::config::tests::committed().combat_settings(
+                Arc::new(test_data_of(source)),
+                Arc::from([]),
+                crate::combat::tests::test_mob_ai(),
+            ),
+        );
+        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        join(&mut world, PLAYER, MOB_AT.x + PLAYER_GAP_M);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        world.mobs.wake(mob_entity(0));
+        let blast = |after_ms: u64, damage_row: &str| SpellBlast {
+            after_ms,
+            until_ms: Some(REMOVED_MS),
+            radius_m: VORTEX_RADIUS_M,
+            damage_row: damage_row.to_owned(),
+        };
+        let vortex = SpellRow {
+            radius_m: Some(VORTEX_RADIUS_M),
+            cast_distance_m: Some(0.0),
+            duration_ms: Some(-1),
+            slice_lasting_ms: Some(AREA_MS),
+            blasts: vec![blast(BURST_MS, BURST_ROW), blast(0, PULL_ROW)],
+            ..bomb("Enemy")
+        };
+        world.cast_ability_spell(entity, "Test", &vortex, CastKind::Plain, NOW);
+        let hits = |results: &[Result<AttackOutcome, AttackRefusal>]| {
+            results
+                .iter()
+                .filter(|result| matches!(result, Ok(AttackOutcome::Hit { .. })))
+                .count()
+        };
+        let opened = world.tick_spell_areas(NOW);
+        assert_eq!(hits(&opened), 1, "the pull hits as it opens: {opened:?}");
+        let centre = world.spell_areas[0].centre;
+        let at = world.mobs.get(mob_entity(0)).expect("mob").position;
+        assert!(
+            at.horizontal_distance(centre) < 1e-3,
+            "pulled to the centre, not to the player's body: {at:?} {centre:?}"
+        );
+        let later = world.tick_spell_areas(NOW + ROOT_OFF_MS);
+        assert_eq!(hits(&later), 0, "each volume takes a mob once: {later:?}");
+        let burst = world.tick_spell_areas(NOW + BURST_MS);
+        assert_eq!(hits(&burst), 1, "the burst at 3.0 s: {burst:?}");
+        let _ = world.tick_spell_areas(NOW + AREA_MS);
+        assert_eq!(world.spell_areas.len(), 1, "it stays for its volumes");
+        let _ = world.tick_spell_areas(NOW + REMOVED_MS);
+        assert!(world.spell_areas.is_empty(), "gone with its slice");
     }
 
     /// A game mode's area of a one-pass spell (`Duration` -1, `UseStatusEffectDuration`) lasts

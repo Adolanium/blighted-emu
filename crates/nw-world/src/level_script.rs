@@ -105,6 +105,28 @@ pub const VARIANT_PROVIDER_TYPE: [u8; UUID_SIZE] = [
 pub const DETECTION_VOLUME_TYPE: [u8; UUID_SIZE] = [
     0x41, 0xbc, 0x3b, 0xb3, 0xef, 0x30, 0x41, 0xe4, 0xb7, 0x51, 0x12, 0xc4, 0xea, 0xb9, 0x7c, 0x0e,
 ];
+/// `{7C7256B3-CAD2-4782-A5FD-7EDFE8D9E311}`: a damage volume of a spell slice (class name
+/// Unknown): a query shape (`m_shape`), a cast type ([`DAMAGE_CAST_TYPE_NAME`]) and a damage
+/// row ([`DAMAGE_TABLE_NAME`], [`DAMAGE_ROW_NAME`]). Observed: the great axe's
+/// `greataxe_gravitywell_vortex` holds three, `VortexPull` (radius 4,
+/// `GreatAxe_GravityWell_Vortex`), `VortexRoot` (no shape of its own, beside a detection
+/// capsule of radius 0.5; `GreatAxe_GravityWell_Vortex_Root`) and `Burst` (4,
+/// `GreatAxe_GravityWell_Burst`), all of cast type [`EXPLOSION_CAST`].
+pub const DAMAGE_VOLUME_TYPE: [u8; UUID_SIZE] = [
+    0x7c, 0x72, 0x56, 0xb3, 0xca, 0xd2, 0x47, 0x82, 0xa5, 0xfd, 0x7e, 0xdf, 0xe8, 0xd9, 0xe3, 0x11,
+];
+/// The cast type field of [`DAMAGE_VOLUME_TYPE`] (name Unknown, CRC `ec1de8d0`).
+pub const DAMAGE_CAST_TYPE_NAME: u32 = 0xec1d_e8d0;
+/// The damage table field of [`DAMAGE_VOLUME_TYPE`] (name Unknown, CRC `75d412f9`).
+pub const DAMAGE_TABLE_NAME: u32 = 0x75d4_12f9;
+/// The damage row field of [`DAMAGE_VOLUME_TYPE`] (name Unknown, CRC `a8dc00cf`).
+pub const DAMAGE_ROW_NAME: u32 = 0xa8dc_00cf;
+/// The cast type of the damage volumes of the spell slices (`ExplosionCast`): a volume that
+/// takes each target inside it once while its entity is active (Inferred from the Gravity Well
+/// slice: `VortexRoot` hits in a detection capsule that the slice turns off at 1.0 s).
+pub const EXPLOSION_CAST: &str = "ExplosionCast";
+/// How deep the fields of a [`DAMAGE_VOLUME_TYPE`] component lie under it.
+const DAMAGE_VOLUME_DEPTH: usize = 4;
 /// `{E3DF5790-F0AD-43AE-9FB2-0A37F873DECB}` `TriggerAreaComponent` (the client's type id
 /// function `FUN_140d65c30`, called by the component's allocator `FUN_140964980`).
 pub const TRIGGER_AREA_TYPE: [u8; UUID_SIZE] = [
@@ -760,6 +782,20 @@ pub struct ScriptEntity {
     pub variation: Option<(String, String)>,
     /// Its `IsRuntimeActive` is false: it does not activate as the level loads.
     pub inactive_at_load: bool,
+    /// Its [`DAMAGE_VOLUME_TYPE`] components of cast type [`EXPLOSION_CAST`], in stream order.
+    pub explosions: Vec<Explosion>,
+}
+
+/// A damage volume of cast type [`EXPLOSION_CAST`] ([`DAMAGE_VOLUME_TYPE`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Explosion {
+    /// The radius of its own query shape (`m_shape` `m_radius`), metres; `None`: it hits in its
+    /// entity's detection volume (Gravity Well's `VortexRoot`, a capsule of radius 0.5).
+    pub radius_m: Option<f32>,
+    /// Its damage table ([`DAMAGE_TABLE_NAME`]).
+    pub table: String,
+    /// Its damage row ([`DAMAGE_ROW_NAME`]).
+    pub row: String,
 }
 
 /// The hit box of a damageable structure, in its entity's frame.
@@ -1831,6 +1867,19 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
             BOX_SHAPE_TYPE | SPHERE_SHAPE_TYPE | CYLINDER_SHAPE_TYPE | CAPSULE_SHAPE_TYPE => {
                 read.shape = engine_shape(component)?;
             }
+            DAMAGE_VOLUME_TYPE => {
+                if text(component, DAMAGE_CAST_TYPE_NAME, DAMAGE_VOLUME_DEPTH)? == EXPLOSION_CAST {
+                    let radius_m = find(component, names.shape, DAMAGE_VOLUME_DEPTH)
+                        .and_then(|shape| find(shape, names.radius, FIELD_DEPTH))
+                        .map(Element::as_f32)
+                        .transpose()?;
+                    read.explosions.push(Explosion {
+                        radius_m,
+                        table: text(component, DAMAGE_TABLE_NAME, DAMAGE_VOLUME_DEPTH)?,
+                        row: text(component, DAMAGE_ROW_NAME, DAMAGE_VOLUME_DEPTH)?,
+                    });
+                }
+            }
             DETECTION_VOLUME_TYPE => {
                 read.detection_radius_m = component
                     .child(names.shape)
@@ -2150,6 +2199,63 @@ mod tests {
                 slice_script(&slice(vec![entity(1, "Collision", vec![other])])).expect("script");
             assert_eq!(script.entities[0].damage_box, None);
         }
+    }
+
+    /// The layout of the gravity well vortex's `VortexPull` damage volume (client data,
+    /// `greataxe_gravitywell_vortex.dynamicslice`): its shape and cast type one level down, its
+    /// damage row in a struct beside them.
+    fn damage_volume(cast: &str, radius_m: f32, row: &str) -> Element {
+        typed(
+            named(
+                "element",
+                vec![
+                    named(
+                        "volume",
+                        vec![
+                            named(
+                                "m_shape",
+                                vec![named(
+                                    "element",
+                                    vec![value("m_radius", &radius_m.to_be_bytes())],
+                                )],
+                            ),
+                            Element::with_value(DAMAGE_CAST_TYPE_NAME, cast.as_bytes().to_vec()),
+                        ],
+                    ),
+                    named(
+                        "damage",
+                        vec![
+                            Element::with_value(DAMAGE_TABLE_NAME, b"DamageTable".to_vec()),
+                            Element::with_value(DAMAGE_ROW_NAME, row.as_bytes().to_vec()),
+                        ],
+                    ),
+                ],
+            ),
+            DAMAGE_VOLUME_TYPE,
+        )
+    }
+
+    #[test]
+    fn an_explosion_cast_damage_volume_reads_its_radius_and_row() {
+        const PULL_RADIUS_M: f32 = 4.0;
+        let script = slice_script(&slice(vec![entity(
+            1,
+            "VortexPull",
+            vec![
+                damage_volume(EXPLOSION_CAST, PULL_RADIUS_M, "GreatAxe_GravityWell_Vortex"),
+                damage_volume("OtherCast", PULL_RADIUS_M, "Other"),
+            ],
+        )]))
+        .expect("script");
+        assert_eq!(
+            script.entities[0].explosions,
+            vec![Explosion {
+                radius_m: Some(PULL_RADIUS_M),
+                table: "DamageTable".to_owned(),
+                row: "GreatAxe_GravityWell_Vortex".to_owned(),
+            }],
+            "only the explosion cast"
+        );
     }
 
     fn named(name: &str, children: Vec<Element>) -> Element {

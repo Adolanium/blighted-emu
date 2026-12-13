@@ -280,8 +280,13 @@ pub mod test_support {
     /// stances ([`test_player_attacks`]); its players run through the installed script runner
     /// tables, as in the sim ([`with_runner_tables`]).
     pub fn test_data() -> CombatData {
+        test_data_of(test_source())
+    }
+
+    /// [`test_data`] of the rows of `source` ([`test_source`] with rows added).
+    pub fn test_data_of(source: CombatSource) -> CombatData {
         with_runner_tables(
-            CombatData::build(test_source(), &CombatRows::default())
+            CombatData::build(source, &CombatRows::default())
                 .expect("test combat data")
                 .with_player_attacks(test_player_attacks()),
         )

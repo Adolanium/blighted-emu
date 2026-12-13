@@ -32,6 +32,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use nw_content::Tables;
+use nw_content::player_abilities::SpellBlast;
 use nw_content::player_attacks::{
     AttackHit, AttackMotion, BasicAttack, ChargeStep, ComboLink, Flight, GritWindow, HitCase,
     HitReaction, Homing, ItemUse, MeleeShape, ReactionEntry, Stance, StanceVariant, stance_tags,
@@ -48,7 +49,7 @@ use nw_formats::mannequin::{
 };
 use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 use nw_formats::skeleton::Skeleton;
-use nw_world::level_script::slice_script;
+use nw_world::level_script::{SliceScript, slice_script};
 use nw_world::slice_triggers::TriggerEvent;
 
 use crate::error::ToolError;
@@ -274,6 +275,8 @@ pub struct AnimationSources {
     /// How long the area spell slices keep their areas, ms, by lowercase prefab path
     /// ([`slice_lasting_ms`]).
     pub slice_lastings: HashMap<String, u64>,
+    /// The damage volumes of the spell slices, by lowercase prefab path ([`slice_blasts`]).
+    pub slice_blasts: HashMap<String, Vec<SpellBlast>>,
     /// The client's input profile files (`libs/config/*.xml` and its includes), by pak path.
     pub input_files: HashMap<String, String>,
     /// The skeletons, attachments and clips of the hit shapes.
@@ -449,34 +452,103 @@ pub(crate) fn find_field(element: &Element, crc: u32) -> Option<&Element> {
         .find_map(|child| find_field(child, crc))
 }
 
-/// How long the spell slice `root` keeps its area, ms: the first of its timed events that turns
-/// off an entity with a detection volume (`Deactivate`) or triggers an entity that removes the
-/// slice; `None` when it has neither. Observed in the client data:
-/// `voidgauntlet_spell_aoe_nullchamber` (Oblivion) turns off its `DetectionVolume` at 6.0 s and
-/// its `AreaTrigger` at 6.1 s, and triggers its `Destroy` at 7.0 s.
+/// How long the spell slice `root` keeps its area, ms ([`area_lasting_ms`]).
 pub fn slice_lasting_ms(root: &Element) -> Option<u64> {
-    let script = slice_script(root).ok()?;
+    area_lasting_ms(&slice_script(root).ok()?)
+}
+
+/// How long the spell slice `script` keeps its area, ms: the first of its timed events that
+/// turns off an entity with a detection volume and no damage volume (`Deactivate`) or triggers
+/// an entity that removes the slice; `None` when it has neither. A damage volume's detection
+/// volume is that volume's hit shape, not the area. Observed in the client data:
+/// `voidgauntlet_spell_aoe_nullchamber` (Oblivion) turns off its `DetectionVolume` at 6.0 s and
+/// its `AreaTrigger` at 6.1 s, and triggers its `Destroy` at 7.0 s;
+/// `greataxe_gravitywell_vortex` (Gravity Well) turns off the root capsule of its `VortexRoot`
+/// damage volume at 1.0 s and its `DetectionVolume` at 3.1 s, as its vortex effect
+/// (`GreatAxe_Vortex`, `BaseDuration` 3) lasts.
+fn area_lasting_ms(script: &SliceScript) -> Option<u64> {
     let ends_area = |id: u64, event: TriggerEvent| {
         script.entity(id).is_some_and(|entity| match event {
             TriggerEvent::Deactivate => {
-                entity.detection_radius_m.is_some() || entity.detection_shape.is_some()
+                (entity.detection_radius_m.is_some() || entity.detection_shape.is_some())
+                    && entity.explosions.is_empty()
             }
             TriggerEvent::Trigger => entity.destroys_slice,
             _ => false,
         })
     };
-    let delay_s = script
+    script
         .timed_events()
         .filter(|(_, id, event)| ends_area(*id, *event))
         .map(|(delay_s, _, _)| delay_s)
-        .min_by(f32::total_cmp)?;
+        .min_by(f32::total_cmp)
+        .map(delay_ms)
+}
+
+/// The damage volumes of the spell slice `root` ([`slice_script_blasts`]).
+pub fn slice_blasts(root: &Element) -> Vec<SpellBlast> {
+    slice_script(root)
+        .map(|script| slice_script_blasts(&script))
+        .unwrap_or_default()
+}
+
+/// The damage volumes of the spell slice `script`, in stream order: each explosion cast of an
+/// entity, from the slice's start (an entity active at load) or the first timed event that
+/// activates it, until the first that turns it off, else until the slice's removal; it hits in
+/// its own shape, else in its entity's detection volume. An entity that never activates, or a
+/// volume with no shape, hits nothing. Observed in the client data
+/// (`greataxe_gravitywell_vortex`): `VortexPull` 0 to 3.5 s in 4 m, `VortexRoot` 0 to 1.0 s in
+/// 0.5 m, `Burst` (inactive at load) 3.0 to 3.5 s in 4 m.
+fn slice_script_blasts(script: &SliceScript) -> Vec<SpellBlast> {
+    let first_event = |id: u64, wanted: TriggerEvent| {
+        script
+            .timed_events()
+            .filter(|(_, entity, event)| *entity == id && *event == wanted)
+            .map(|(delay_s, _, _)| delay_s)
+            .min_by(f32::total_cmp)
+    };
+    let removed_s = script
+        .timed_events()
+        .filter(|(_, id, event)| {
+            *event == TriggerEvent::Trigger
+                && script
+                    .entity(*id)
+                    .is_some_and(|entity| entity.destroys_slice)
+        })
+        .map(|(delay_s, _, _)| delay_s)
+        .min_by(f32::total_cmp);
+    script
+        .entities
+        .iter()
+        .flat_map(|entity| {
+            let from_s = if entity.inactive_at_load {
+                first_event(entity.id, TriggerEvent::Activate)
+            } else {
+                Some(0.0)
+            };
+            let until_s = first_event(entity.id, TriggerEvent::Deactivate).or(removed_s);
+            entity.explosions.iter().filter_map(move |explosion| {
+                Some(SpellBlast {
+                    after_ms: delay_ms(from_s?),
+                    until_ms: until_s.map(delay_ms),
+                    radius_m: explosion.radius_m.or(entity.detection_radius_m)?,
+                    damage_row: explosion.row.clone(),
+                })
+            })
+        })
+        .collect()
+}
+
+/// A slice delay of `delay_s` seconds in whole ms.
+fn delay_ms(delay_s: f32) -> u64 {
     // A delay of seconds.
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "a slice's delay is a few seconds"
     )]
-    Some((f64::from(delay_s) * MS_PER_SECOND).round() as u64)
+    let ms = (f64::from(delay_s) * MS_PER_SECOND).round() as u64;
+    ms
 }
 
 /// How the projectile of the slice `root` flies; `None` when it has no projectile component.
@@ -1803,6 +1875,7 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
         ranged: HashMap::new(),
         flights: HashMap::new(),
         slice_lastings: HashMap::new(),
+        slice_blasts: HashMap::new(),
         input_files: HashMap::new(),
         bodies: Bodies::default(),
         player_settings: Vec::new(),
@@ -1851,6 +1924,10 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
                     }
                     if let Some(lasting_ms) = slice_lasting_ms(&root) {
                         sources.slice_lastings.insert(prefab.clone(), lasting_ms);
+                    }
+                    let blasts = slice_blasts(&root);
+                    if !blasts.is_empty() {
+                        sources.slice_blasts.insert(prefab.clone(), blasts);
                     }
                 }
             } else if path == PLAYER_DEFINITION || definitions.contains(path) {
@@ -2144,6 +2221,7 @@ mod tests {
             ranged: HashMap::new(),
             flights: HashMap::new(),
             slice_lastings: HashMap::new(),
+            slice_blasts: HashMap::new(),
             input_files: HashMap::new(),
             bodies: crate::melee_shapes::test_support::bodies(),
             player_settings: Vec::new(),
@@ -2567,6 +2645,7 @@ mod tests {
             ]),
             flights: HashMap::new(),
             slice_lastings: HashMap::new(),
+            slice_blasts: HashMap::new(),
             input_files: HashMap::new(),
             bodies: crate::melee_shapes::test_support::bodies(),
             player_settings: Vec::new(),
@@ -2884,6 +2963,114 @@ mod tests {
             light_2.force_walk_ms,
             vec![[0, light_2.length_ms]],
             "open ForceWalk window runs to the fragment end"
+        );
+    }
+
+    /// The Gravity Well vortex slice as the reader keeps it (client data,
+    /// `greataxe_gravitywell_vortex.dynamicslice`): the area's detection volume (4 m, off at
+    /// 3.1 s), the pull (4 m, own shape), the root (in its entity's 0.5 m capsule, off at
+    /// 1.0 s), the burst (inactive at load, on at 3.0 s) and the removal at 3.5 s.
+    fn vortex_script() -> SliceScript {
+        use nw_world::level_script::{
+            Explosion, ReplicatedComponent, ReplicatedKind, ScriptEntity,
+        };
+        const AREA: u64 = 1;
+        const PULL: u64 = 2;
+        const ROOT: u64 = 3;
+        const BURST: u64 = 4;
+        const DESTROY: u64 = 5;
+        const TIMER: u64 = 6;
+        const VORTEX_RADIUS_M: f32 = 4.0;
+        const ROOT_RADIUS_M: f32 = 0.5;
+        let explosion = |radius_m: Option<f32>, row: &str| Explosion {
+            radius_m,
+            table: "DamageTable".to_owned(),
+            row: row.to_owned(),
+        };
+        let delayed = |delay_s: f32, entity: u64, event: TriggerEvent| ReplicatedComponent {
+            kind: ReplicatedKind::DelayedEvent {
+                delay_s,
+                event: Some((entity, event)),
+                starts_on_init: true,
+            },
+            index: 1,
+        };
+        SliceScript {
+            entities: vec![
+                ScriptEntity {
+                    id: AREA,
+                    detection_radius_m: Some(VORTEX_RADIUS_M),
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: PULL,
+                    explosions: vec![explosion(
+                        Some(VORTEX_RADIUS_M),
+                        "GreatAxe_GravityWell_Vortex",
+                    )],
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: ROOT,
+                    detection_radius_m: Some(ROOT_RADIUS_M),
+                    explosions: vec![explosion(None, "GreatAxe_GravityWell_Vortex_Root")],
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: BURST,
+                    inactive_at_load: true,
+                    explosions: vec![explosion(
+                        Some(VORTEX_RADIUS_M),
+                        "GreatAxe_GravityWell_Burst",
+                    )],
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: DESTROY,
+                    destroys_slice: true,
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: TIMER,
+                    replicated: vec![
+                        delayed(3.1, AREA, TriggerEvent::Deactivate),
+                        delayed(3.0, BURST, TriggerEvent::Activate),
+                        delayed(1.0, ROOT, TriggerEvent::Deactivate),
+                        delayed(3.5, DESTROY, TriggerEvent::Trigger),
+                    ],
+                    ..ScriptEntity::default()
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn a_damage_volume_capsule_does_not_end_the_area() {
+        const AREA_LASTING_MS: u64 = 3_100;
+        assert_eq!(area_lasting_ms(&vortex_script()), Some(AREA_LASTING_MS));
+    }
+
+    #[test]
+    fn slice_damage_volumes_hit_from_their_activation_to_their_end() {
+        let blasts = slice_script_blasts(&vortex_script());
+        let windows: Vec<(&str, u64, Option<u64>, f32)> = blasts
+            .iter()
+            .map(|blast| {
+                (
+                    blast.damage_row.as_str(),
+                    blast.after_ms,
+                    blast.until_ms,
+                    blast.radius_m,
+                )
+            })
+            .collect();
+        assert_eq!(
+            windows,
+            vec![
+                ("GreatAxe_GravityWell_Vortex", 0, Some(3_500), 4.0),
+                ("GreatAxe_GravityWell_Vortex_Root", 0, Some(1_000), 0.5),
+                ("GreatAxe_GravityWell_Burst", 3_000, Some(3_500), 4.0),
+            ]
         );
     }
 }

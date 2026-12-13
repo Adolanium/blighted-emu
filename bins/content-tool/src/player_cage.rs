@@ -488,6 +488,7 @@ mod tests {
             ranged: HashMap::new(),
             flights: HashMap::new(),
             slice_lastings: HashMap::new(),
+            slice_blasts: HashMap::new(),
             input_files: HashMap::new(),
             bodies: crate::melee_shapes::test_support::bodies(),
             player_settings: Vec::new(),

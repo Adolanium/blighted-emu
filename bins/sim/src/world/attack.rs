@@ -1699,10 +1699,12 @@ struct Strike<'a> {
     volume: Option<MetVolume>,
     /// It counts in the damage rate check ([`Pace::input`]).
     rated: bool,
+    /// Where its pull takes a mob ([`Pace::pull_to`]).
+    pull_to: Option<Position>,
 }
 
 /// How [`SimWorld::hit_paced`] counts a hit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Pace {
     /// The attack interval applies (a second target of one swing is not a second attack).
     pub(super) paced: bool,
@@ -1720,6 +1722,9 @@ pub(super) struct Pace {
     /// (`Torso` 1,935 hits, `Head` 910, `Leg_L_Thigh` 476, `Leg_L_Shin` 347, ... in the 2071
     /// ledgers), and a melee hit names `Head` without the head shot flag.
     pub(super) volume: Option<MetVolume>,
+    /// Where a pull of the hit's row takes a mob: the centre of the spell area that hit it
+    /// ([`nw_content::player_abilities::SpellBlast`]); `None`: toward the attacker.
+    pub(super) pull_to: Option<Position>,
 }
 
 impl Pace {
@@ -1730,6 +1735,7 @@ impl Pace {
             headshot: false,
             input: true,
             volume: None,
+            pull_to: None,
         }
     }
 
@@ -1746,6 +1752,15 @@ impl Pace {
             headshot: false,
             input: false,
             volume: None,
+            pull_to: None,
+        }
+    }
+
+    /// The same hit, with its pull toward `centre`.
+    pub(super) const fn toward(self, centre: Position) -> Self {
+        Self {
+            pull_to: Some(centre),
+            ..self
         }
     }
 }
@@ -2256,6 +2271,7 @@ impl SimWorld {
                 headshot: pace.headshot,
                 volume: pace.volume,
                 rated: pace.input,
+                pull_to: pace.pull_to,
             },
             now_ms,
             |amount, crit, killed, scale| {
@@ -2330,6 +2346,7 @@ impl SimWorld {
             headshot,
             volume,
             rated,
+            pull_to,
         } = strike;
         let weapon = held.map_or_else(|| self.bare_hands(entity), |(weapon, _)| weapon);
         let plain_share = held
@@ -2510,7 +2527,7 @@ impl SimWorld {
             }
             if view.owner.is_none() {
                 let pull_m = row.pull.of_hit(block.is_some(), hit.crit);
-                self.pull_mob(entity, target, pull_m);
+                self.pull_mob(entity, target, pull_m, pull_to);
             }
         }
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
@@ -2559,30 +2576,39 @@ impl SimWorld {
         Ok(outcome)
     }
 
-    /// Mob `mob` of this sim goes up to `metres` toward player `entity` that pulled it
-    /// ([`nw_content::combat::PullRow`]), over the floor, and stops where its body meets the
-    /// player's (Inferred: a pull does not carry a mob through its puller; Reap's pulls end a
-    /// metre or less in front of the player from the far end of its pull capsule).
-    fn pull_mob(&mut self, entity: Entity, mob: u64, metres: f64) {
+    /// Mob `mob` of this sim goes up to `metres` over the floor toward `centre`, the centre of
+    /// the spell area that pulled it, and stops there; with no `centre`, toward player `entity`
+    /// that pulled it, and stops where its body meets the player's
+    /// ([`nw_content::combat::PullRow`]). Inferred: a pull does not carry a mob through its
+    /// puller (Reap's pulls end a metre or less in front of the player from the far end of its
+    /// pull capsule), and an area's pull gathers its mobs at its centre (the Gravity Well
+    /// vortex's `GreatAxe_GravityWell_Vortex`, 7 m in a 4 m area).
+    fn pull_mob(&mut self, entity: Entity, mob: u64, metres: f64, centre: Option<Position>) {
         if metres <= 0.0 {
             return;
         }
-        let Some(to) = self
-            .world
-            .get::<Body>(entity)
-            .map(|body| body.motion.position())
-        else {
-            return;
-        };
         let Some(at) = self.mobs.get(mob).map(|state| state.position) else {
             return;
         };
-        let capsule = self.mobs.capsule(mob);
-        let touch_m = PLAYER_CAPSULE.radius_m + capsule.radius_m;
-        let near = capsule.nearest(self.mobs.body_centre(mob, at), to);
+        let (to, room_m) = match centre {
+            Some(centre) => (centre, at.horizontal_distance(centre)),
+            None => {
+                let Some(to) = self
+                    .world
+                    .get::<Body>(entity)
+                    .map(|body| body.motion.position())
+                else {
+                    return;
+                };
+                let capsule = self.mobs.capsule(mob);
+                let touch_m = PLAYER_CAPSULE.radius_m + capsule.radius_m;
+                let near = capsule.nearest(self.mobs.body_centre(mob, at), to);
+                (to, near.horizontal_distance(to) - touch_m)
+            }
+        };
         // A pull of a few metres.
         #[allow(clippy::cast_possible_truncation, reason = "a pull of a few metres")]
-        let pull_m = (metres as f32).min(near.horizontal_distance(to) - touch_m);
+        let pull_m = (metres as f32).min(room_m);
         if pull_m <= 0.0 {
             return;
         }
@@ -2785,6 +2811,7 @@ impl SimWorld {
                         headshot: false,
                         volume: None,
                         rated: true,
+                        pull_to: None,
                     },
                     now_ms,
                     |amount, crit, killed, scale| {
@@ -5600,7 +5627,7 @@ mod tests {
 
     use super::*;
     use crate::combat::RespawnRefusal;
-    use crate::combat::test_support::TEST_PLAYER_HEALTH;
+    use crate::combat::test_support::{TEST_PLAYER_HEALTH, test_data_of};
     use crate::combat::tests::test_combat;
     use crate::config::tests::committed;
     use crate::mobs::{VitalsSpawn, mob_entity};
@@ -8983,15 +9010,6 @@ mod tests {
     /// The blunderbuss's `MannequinTag`.
     const BLUNDERBUSS_STANCE: &str = "2H_Ranged,Blunderbuss";
 
-    /// The combat data of `source` with the retail stances.
-    fn test_data_of(source: nw_content::combat::CombatSource) -> CombatData {
-        crate::combat::test_support::with_runner_tables(
-            CombatData::build(source, &CombatRows::default())
-                .expect("data")
-                .with_player_attacks(crate::combat::test_support::test_player_attacks()),
-        )
-    }
-
     /// [`fight_at`] `x` with player 1 wearing the kit sword, whose stats are a spread-shot weapon,
     /// and a row of the Azoth Shrapnel Blast's damage ([`SHRAPNEL_DAMAGE_ROW`]).
     fn shooter_at(x: f32) -> SimWorld {
@@ -10476,6 +10494,7 @@ mod tests {
                 tertiary: None,
                 slice_lasting_ms: None,
                 attach_to_owner: true,
+                blasts: Vec::new(),
             },
             flies: false,
             table: None,

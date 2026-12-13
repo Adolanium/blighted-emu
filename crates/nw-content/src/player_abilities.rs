@@ -334,6 +334,30 @@ pub struct SpellRow {
     /// `AttachToOwner`: its area moves with its caster.
     #[serde(default)]
     pub attach_to_owner: bool,
+    /// The one-shot damage volumes of the slice of its `SpellPrefabPath`
+    /// ([`SpellBlast`]), in slice order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blasts: Vec<SpellBlast>,
+}
+
+/// A damage volume of a spell's slice: from `after_ms` after its area opens until `until_ms`, it
+/// hits each target inside its radius once with its damage row, and a pull of that row goes
+/// toward the area's centre. Observed in the client data (`greataxe_gravitywell_vortex`):
+/// Gravity Well's vortex pulls with `GreatAxe_GravityWell_Vortex` in 4 m from 0 to 3.5 s, roots
+/// with `GreatAxe_GravityWell_Vortex_Root` in 0.5 m from 0 to 1.0 s, and bursts with
+/// `GreatAxe_GravityWell_Burst` in 4 m from 3.0 s; the spell row names none of these rows.
+/// Inferred: a target is taken once while the volume is active (the root's volume is a
+/// detection capsule that the slice turns off at 1.0 s).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpellBlast {
+    /// When it starts to hit, ms after its area opens.
+    pub after_ms: u64,
+    /// When it stops, ms after its area opens; `None`: when its area ends.
+    pub until_ms: Option<u64>,
+    /// Its radius, m.
+    pub radius_m: f32,
+    /// Its damage row.
+    pub damage_row: String,
 }
 
 /// The separator of a spell row's status effects (`A,B`).
@@ -344,13 +368,13 @@ const CELL_TRUE: &str = "1";
 impl SpellRow {
     /// The spell of the `SpellData` row `row`: its `ManaCost` id costs `mana_cost`, it flies as
     /// `projectile`, it casts `secondary` and `tertiary` (`inner`) where it ends, and its slice
-    /// keeps its area `slice_lasting_ms`.
+    /// keeps its area `slice_lasting_ms` and holds the damage volumes `blasts`.
     pub fn of_data(
         row: &SpellData,
         mana_cost: Option<f32>,
         projectile: Option<SpellProjectile>,
         [secondary, tertiary]: [Option<SpellRow>; 2],
-        slice_lasting_ms: Option<u64>,
+        (slice_lasting_ms, blasts): (Option<u64>, Vec<SpellBlast>),
     ) -> Self {
         Self {
             id: row.spell_id.clone(),
@@ -378,6 +402,7 @@ impl SpellRow {
             tertiary: tertiary.map(Box::new),
             slice_lasting_ms,
             attach_to_owner: row.attach_to_owner == Some(true),
+            blasts,
         }
     }
 
@@ -689,6 +714,7 @@ mod tests {
                         tertiary: None,
                         slice_lasting_ms: None,
                         attach_to_owner: false,
+                        blasts: Vec::new(),
                     },
                 }],
             }],
@@ -717,7 +743,7 @@ mod tests {
     /// A `SpellData` row of `fields`.
     fn spell_row(fields: serde_json::Value) -> SpellRow {
         let row: SpellData = serde_json::from_value(fields).expect("row");
-        SpellRow::of_data(&row, None, None, [None, None], None)
+        SpellRow::of_data(&row, None, None, [None, None], (None, Vec::new()))
     }
 
     #[test]
