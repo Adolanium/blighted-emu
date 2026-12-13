@@ -16,6 +16,7 @@ nw-dtls.workspace = true
 nw-formats.workspace = true
 nw-reflect.workspace = true
 nw-messages.workspace = true
+nw-protocol.workspace = true
 nw-rep-client.workspace = true
 reqwest.workspace = true
 serde.workspace = true

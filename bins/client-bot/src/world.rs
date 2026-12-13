@@ -2,8 +2,9 @@
 //! What one light bot reads from the server's messages, as the client reads them (plan hard rule
 //! 3): its own entity (`ClientAddEntryMsg`), its own states (place, state number, throttle flag:
 //! `nw_rep_client::own_state`), its own life (its vitals), the level and phasing messages it
-//! answers, the entities in view with their last place, the answers to its interactions, and
-//! the invites to it (its own groups and generic invite states).
+//! answers, the entities in view with their last place, the answers to its interactions, the
+//! invites to it (its own groups and generic invite states), and the system chat lines it gets
+//! (the answers to its game master lines).
 //! Everything is read with `nw-messages`; nothing is computed by a server rule.
 
 use std::collections::BTreeMap;
@@ -11,6 +12,11 @@ use std::collections::BTreeMap;
 use nw_messages::entity_ids::IdHolder;
 use nw_messages::game_mode_participant::NO_TEAM;
 use nw_messages::keyed_list::IndexedList;
+use nw_messages::social::SocialPush;
+use nw_messages::social::chat::{
+    ChatMessage, ChatPush, RECEIVE_BATCHED_CHAT_MESSAGES_TYPE_INDEX,
+    RECEIVE_CHAT_MESSAGE_TYPE_INDEX,
+};
 use nw_messages::social::states::GroupsState;
 use nw_messages::{
     EntitySlots, HEALTHY_GATHERABLE, InputPosition, LOCAL_PLAYER_INTEREST, MemberState,
@@ -150,6 +156,8 @@ pub struct World {
     quest_pois: BTreeMap<u64, u64>,
     /// The own `lastTeamIndex`.
     own_team: Option<u8>,
+    /// The bodies of the system chat lines (lines with no sender) not taken yet.
+    system_lines: Vec<String>,
     received: u64,
 }
 
@@ -162,10 +170,27 @@ impl World {
     pub fn read(&mut self, received: &Received) -> Result<Vec<Answer>, WorldError> {
         self.received += 1;
         let envelope = &received.envelope;
+        let type_index = envelope.type_index().unwrap_or_default();
+        if let RECEIVE_CHAT_MESSAGE_TYPE_INDEX | RECEIVE_BATCHED_CHAT_MESSAGES_TYPE_INDEX =
+            type_index
+            && let Some(push) = SocialPush::decode(type_index, &envelope.body)
+        {
+            let lines = match push.map_err(|source| WorldError::Message { type_index, source })? {
+                (_, SocialPush::Chat(ChatPush::Batch(lines))) => lines,
+                (_, SocialPush::Chat(ChatPush::Message(line))) => vec![line],
+                _ => Vec::new(),
+            };
+            self.system_lines.extend(
+                lines
+                    .into_iter()
+                    .filter(|line| line.sender_id.is_empty())
+                    .map(|line: ChatMessage| line.body),
+            );
+            return Ok(Vec::new());
+        }
         let Some(decoded) = ServerMessage::from_envelope(envelope) else {
             return Ok(Vec::new());
         };
-        let type_index = envelope.type_index().unwrap_or_default();
         let failed = |source| WorldError::Message { type_index, source };
         let mut answers = Vec::new();
         match decoded.map_err(failed)? {
@@ -363,7 +388,12 @@ impl World {
         self.own_entity
     }
 
-    /// Whether the client is in the game: its own spawn card came after the last entry.
+    /// The system chat lines that came since the last take, oldest first.
+    pub fn take_system_lines(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.system_lines)
+    }
+
+    /// Whether the own spawn card came since the last entry: the client is in the game.
     pub const fn in_game(&self) -> bool {
         self.own_card_seen
     }
@@ -485,6 +515,37 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn only_the_system_chat_lines_are_kept_and_each_is_taken_once() {
+        use nw_messages::social::{SocialFacet, chat::ChatChannel, push_envelope};
+        use nw_reflect::Envelope;
+
+        const OWN: u64 = 3;
+        let system = ChatMessage::system(ChatChannel::Area, "Done.".to_owned());
+        let said = ChatMessage {
+            sender_id: "a player".to_owned(),
+            body: "hello".to_owned(),
+            ..system.clone()
+        };
+        let push = SocialPush::Chat(ChatPush::Batch(vec![said, system]));
+        let bytes = push_envelope(
+            push.type_index(),
+            SocialFacet::Chat.header(OWN),
+            &push.encode_args().expect("the push encodes"),
+        )
+        .expect("the envelope encodes");
+        let mut world = World::default();
+        let answers = world
+            .read(&Received {
+                channel: 0,
+                envelope: Envelope::decode(&bytes).expect("the envelope reads"),
+            })
+            .expect("the push reads");
+        assert!(answers.is_empty());
+        assert_eq!(world.take_system_lines(), ["Done."]);
+        assert!(world.take_system_lines().is_empty());
     }
 
     #[test]

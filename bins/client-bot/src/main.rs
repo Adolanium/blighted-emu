@@ -331,6 +331,14 @@ fn print_run(
     {
         println!("bot {seat} build: {build}");
     }
+    for (seat, refused) in run
+        .bots
+        .iter()
+        .enumerate()
+        .filter_map(|(seat, bot)| Some((seat, bot.setup_refused.as_deref()?)))
+    {
+        println!("bot {seat} setup refused: {refused}");
+    }
     let count = |test: fn(&BotReport) -> bool| run.bots.iter().filter(|bot| test(bot)).count();
     println!(
         "bots {} registered {} in game {} done {} closed by the server {} dead {} respawns {}",

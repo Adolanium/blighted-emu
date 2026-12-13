@@ -7,7 +7,8 @@
 //! bots in one process and reports their memory and CPU (step 6); [`pairs`] gives each bot its
 //! partner for a duel or a group invite; [`answers`] holds the server's answers to a recipe
 //! against retail's, in kind; [`build`] picks each bot's weapons, armor, tree nodes and abilities
-//! by the client's own rules.
+//! by the client's own rules; [`setup`] gives a bot with a build its level, weapon ranks and
+//! items with game master lines before its course.
 
 pub mod answers;
 pub mod body;
@@ -21,4 +22,5 @@ pub mod pairs;
 pub mod recipe;
 pub mod scan;
 pub mod sends;
+pub mod setup;
 pub mod world;

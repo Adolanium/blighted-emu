@@ -15,7 +15,8 @@
 //!   [`MAX_HISTORY_RECORDS`] (`nw_messages::client_input` module text: the newest record's
 //!   counter less the newest own state number the client had received was the record count
 //!   less 1);
-//! - the frames and the other messages of the recipes it plays ([`Body::play`]).
+//! - the frames and the other messages of the recipes it plays ([`Body::play`]);
+//! - the game master lines of its setup, in area chat ([`Body::say`]).
 //!
 //! Between recipes each frame holds the steady controls the brain sets ([`Body::steer`]). The
 //! body never computes its own place: it reads it from the server ([`World::own_place`]).
@@ -25,6 +26,8 @@ use std::collections::VecDeque;
 use nw_carrier::MESSAGE_CHANNEL;
 use nw_messages::client_input::{INPUT_FRAME_S, INPUT_RATE_HZ, MAX_HISTORY_RECORDS};
 use nw_messages::facet::component;
+use nw_messages::social::SocialFacet;
+use nw_messages::social::chat::{ChatCall, ChatChannel};
 use nw_messages::{
     Bit8, BodyCodec, ClientControls, ClientFacetMsg, ClientInputMsg, ClientOptionMsg, FacetHeader,
     InputDevice, InputHead, InputRecord, MessageError, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
@@ -273,6 +276,28 @@ impl Body {
         }
         self.queue.extend(queued);
         Ok(())
+    }
+
+    /// Says `line` in area chat, as the client's chat box sends it (1291): a game master line
+    /// (`!level`) is one. Returns whether it went out: nothing goes out before the own entity is
+    /// known.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BodyError`] when the call does not encode or go out.
+    pub fn say(&mut self, client: &mut RepClient, line: &str) -> Result<bool, BodyError> {
+        let Some(entity) = self.world.own_entity() else {
+            return Ok(false);
+        };
+        let call = ChatCall::Send {
+            channel: ChatChannel::Area.wire(),
+            body: line.to_owned(),
+            recipient_name: String::new(),
+            links: Vec::new(),
+        };
+        let body = call.encode(SocialFacet::Chat.header(entity))?;
+        client.send_message(MESSAGE_CHANNEL, true, call.type_index(), body)?;
+        Ok(true)
     }
 
     /// Reads one server message and sends the answers the client owes for it.

@@ -20,6 +20,10 @@
 //! The order of the nodes is the order a player at a lower rank buys them in: the paths to three
 //! abilities first, then the other nodes the rules allow. A bot buys as many as the server says
 //! its weapon has points for.
+//!
+//! Before its measured part a bot gets the level, the weapon ranks and the items of its build
+//! from game master lines ([`Build::setup_lines`], plan hard rule 5): what a player would have
+//! from playing. Wearing them and spending the points is the bot's own client work.
 
 use nw_formats::player_builds::{
     ArmorSlot, ArmorWeight, Attribute, PlayerBuilds, TreeNode, WeaponMastery,
@@ -38,6 +42,14 @@ const SECOND_WEAPON_WEIGHT: u64 = 2;
 const CONSTITUTION_WEIGHT: u64 = 1;
 /// The attribute shares are counted over this many points.
 pub const ATTRIBUTE_SHARE_POINTS: u32 = 100;
+
+/// The game master lines of the setup (the sim's chat commands `!level <level>`,
+/// `!mastery <mastery id> <rank>` and `!give <item id> <quantity>`).
+const LEVEL_COMMAND: &str = "!level";
+const MASTERY_COMMAND: &str = "!mastery";
+const GIVE_COMMAND: &str = "!give";
+/// How many of each item the setup gives.
+const GIVEN_QUANTITY: u32 = 1;
 
 /// SplitMix64 constants.
 const GOLDEN_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -74,6 +86,8 @@ pub enum BuildError {
 pub struct WeaponBuild {
     /// The weapon mastery (its point pool).
     pub pool: String,
+    /// The weapon's rank, as the client shows it: the mastery's top rank.
+    pub rank: u16,
     /// The weapon item.
     pub item: String,
     /// The tree nodes in the order the weapon's points buy them.
@@ -85,6 +99,8 @@ pub struct WeaponBuild {
 /// A bot's build.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Build {
+    /// The character level, as the client shows it: the top level.
+    pub level: u32,
     /// The main weapon and the second weapon.
     pub weapons: [WeaponBuild; WEAPONS],
     /// The armor weight class.
@@ -146,12 +162,32 @@ impl Build {
         let weapons = [weapon(first, &mut rng), weapon(second, &mut rng)];
         let attributes = attributes(first.attribute, second.attribute, &mut rng);
         Ok(Self {
+            level: table.max_level,
             weapons,
             weight,
             armor,
             shield,
             attributes,
         })
+    }
+
+    /// The game master lines that give the bot its level, its weapon ranks and its items: the
+    /// weapons, the shield and the armor, in that order.
+    #[must_use]
+    pub fn setup_lines(&self) -> Vec<String> {
+        let level = format!("{LEVEL_COMMAND} {}", self.level);
+        let ranks = self
+            .weapons
+            .iter()
+            .map(|weapon| format!("{MASTERY_COMMAND} {} {}", weapon.pool, weapon.rank));
+        let items = self
+            .weapons
+            .iter()
+            .map(|weapon| &weapon.item)
+            .chain(&self.shield)
+            .chain(&self.armor)
+            .map(|item| format!("{GIVE_COMMAND} {item} {GIVEN_QUANTITY}"));
+        std::iter::once(level).chain(ranks).chain(items).collect()
     }
 
     /// One line for a report: each weapon with its abilities, then the armor weight.
@@ -203,6 +239,7 @@ fn weapon(mastery: &WeaponMastery, rng: &mut Rng) -> WeaponBuild {
     }
     WeaponBuild {
         pool: mastery.pool.clone(),
+        rank: mastery.max_rank,
         item: rng.pick(&mastery.items).cloned().unwrap_or_default(),
         nodes: owned.iter().map(|node| node.id.clone()).collect(),
         slots,
@@ -379,6 +416,8 @@ mod tests {
     use nw_formats::player_builds::ArmorItem;
 
     const POINT_CAP: u32 = 20;
+    const MAX_RANK: u16 = 20;
+    const MAX_LEVEL: u32 = 65;
     const SEEDS: u64 = 64;
     const GREAT_SWORD: &str = "GreatSwordAbilityTable";
     const SWORD: &str = "SwordAbilityTable";
@@ -426,6 +465,7 @@ mod tests {
     fn mastery(pool: &str, takes_shield: bool, attribute: Attribute) -> WeaponMastery {
         WeaponMastery {
             pool: pool.to_owned(),
+            max_rank: MAX_RANK,
             point_cap: POINT_CAP,
             items: vec![format!("{pool}_A"), format!("{pool}_B")],
             takes_shield,
@@ -446,6 +486,7 @@ mod tests {
             })
             .collect();
         PlayerBuilds {
+            max_level: MAX_LEVEL,
             weapons: vec![
                 mastery(GREAT_SWORD, false, Attribute::Strength),
                 mastery(SWORD, true, Attribute::Dexterity),
@@ -616,6 +657,26 @@ mod tests {
             }
         }
         assert!(pools.len() > table.weapons.len() / 2);
+    }
+
+    #[test]
+    fn the_setup_gives_the_top_level_both_weapon_ranks_and_every_item_of_the_build() {
+        let table = table();
+        let build = (0..SEEDS)
+            .map(|seed| Build::pick(&table, seed).expect("build"))
+            .find(|build| build.shield.is_some())
+            .expect("a build with a shield");
+        let [first, second] = &build.weapons;
+        let mut expected = vec![
+            format!("!level {MAX_LEVEL}"),
+            format!("!mastery {} {MAX_RANK}", first.pool),
+            format!("!mastery {} {MAX_RANK}", second.pool),
+            format!("!give {} 1", first.item),
+            format!("!give {} 1", second.item),
+            format!("!give {} 1", build.shield.as_deref().expect("shield")),
+        ];
+        expected.extend(build.armor.iter().map(|item| format!("!give {item} 1")));
+        assert_eq!(build.setup_lines(), expected);
     }
 
     #[test]

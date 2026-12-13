@@ -915,6 +915,7 @@ dependencies = [
  "nw-dtls",
  "nw-formats",
  "nw-messages",
+ "nw-protocol",
  "nw-reflect",
  "nw-rep-client",
  "reqwest",

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! One light bot of a fleet: its [`Body`] reads the server and sends the client's messages, its
 //! [`Brain`] picks the next recipe or the keys toward a place, and its partner's character id
-//! comes from the fleet's [`Pairs`].
+//! comes from the fleet's [`Pairs`]. A bot with a build plays its [`Setup`] first.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -19,6 +19,7 @@ use crate::fleet::FleetBot;
 use crate::pairs::Pairs;
 use crate::recipe::{Recipe, RecipeStatus, read_recipes, retail_head};
 use crate::sends::PreparedSends;
+use crate::setup::Setup;
 
 /// Registration status of an accepted client.
 const REGISTERED: u32 = 0;
@@ -146,9 +147,11 @@ impl Kit {
         if let Some(then) = self.then {
             brain.then(then);
         }
+        let build = self.builds.get(seat).cloned();
         LightBot {
             kit: Arc::clone(self),
-            build: self.builds.get(seat).cloned(),
+            setup: build.as_ref().map(|build| Setup::new(build.setup_lines())),
+            build,
             seat,
             body: Body::new(self.device, self.head.clone()),
             brain,
@@ -161,6 +164,7 @@ impl Kit {
 pub struct LightBot {
     kit: Arc<Kit>,
     build: Option<Build>,
+    setup: Option<Setup>,
     seat: usize,
     body: Body,
     brain: Brain,
@@ -189,6 +193,8 @@ pub struct BotReport {
     pub respawns: u32,
     /// The bot's build, as one line ([`Build::summary`]).
     pub build: Option<String>,
+    /// The setup line the sim did not carry out, with its answer.
+    pub setup_refused: Option<String>,
 }
 
 impl FleetBot for LightBot {
@@ -211,6 +217,11 @@ impl FleetBot for LightBot {
             self.body.receive(client, &received)?;
         }
         let now_ms = u64::try_from(since.as_millis()).unwrap_or(u64::MAX);
+        // The course starts once the setup is done: no game master line in a measured part.
+        if let Some(setup) = self.setup.as_mut().filter(|setup| !setup.done()) {
+            setup.step(&mut self.body, client, now_ms)?;
+            return self.body.tick(client, now_ms);
+        }
         self.brain.think(
             &mut self.body,
             &self.kit.recipes,
@@ -233,6 +244,11 @@ impl FleetBot for LightBot {
             dead: self.body.world().own_dead() == Some(true),
             respawns: self.brain.respawns(),
             build: self.build.as_ref().map(Build::summary),
+            setup_refused: self
+                .setup
+                .as_ref()
+                .and_then(Setup::refusal)
+                .map(|refusal| format!("{}: {}", refusal.line, refusal.answer)),
         }
     }
 

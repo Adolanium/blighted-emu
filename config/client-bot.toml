@@ -67,7 +67,10 @@ course = ["stand", "walk_forward", "stand"]
 arrive_m = 2.0
 # The player build table of the content folder (`content-tool player-builds` writes it). Each
 # bot picks its two weapons, armor weight, tree nodes and three abilities per weapon from it by
-# the client's own tree rules. Left out, the bots have no build.
+# the client's own tree rules. Before its course each bot then gets the top level, its two weapon
+# ranks and its items with game master lines in chat (!level, !mastery, !give), so every bot
+# account needs the game master rank: blighted-admin grant-rank <account> game_master (the
+# global database of [access]). Left out, the bots have no build and say no game master line.
 # builds_file = "local-data/content/25810808/combat/player-builds.json"
 # The seed of the builds: bot n picks with this seed plus n. Another seed gives other builds.
 # build_seed = 0
