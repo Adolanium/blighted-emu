@@ -1565,7 +1565,7 @@
               "proof": "tests"
             },
             {
-              "check": "A sheathe moves the weapon model out of the hand on the player's own screen (2026-12-12, tests). The client moves the model at its own sheathe point; the server's put-away now reaches it two input records later, inside retail's 18 to 68 ms. Before, a server on the same PC could tell it first, and the weapon stayed in the hand. Live check open.",
+              "check": "A sheathe moves the weapon model out of the hand on the player's own screen (2026-12-13, tests). The sheathe's upper-body state now ends in the record the sheathe action ends, as in retail's put-aways (12 records for the sword, 24 for the great sword). Before, the server kept it 6 records longer, the client took its own state back in each of those records and replayed the sheathe past the point where the weapon moves, so the weapon stayed in the hand. Live check open.",
               "proof": "tests"
             },
             {
@@ -1602,6 +1602,10 @@
             },
             {
               "check": "An open inventory (or another screen that plays an upper-body clip) keeps a running body at its pace, on foot and mounted, with keyboard and controller: an action list entry that reads another layer's clip gives the body no step (live 2026-12-12: the body stood and the client was pulled back after the close).",
+              "proof": "tests"
+            },
+            {
+              "check": "Closing the inventory while running does not stop the run (2026-12-13, tests). The client sends the close again for about 1.8 s; each repeat held the camera again, so the server read a wrong body turn and stopped the run for about 8 records at a time. Now only the first close starts the 700 ms camera hold. Live check open.",
               "proof": "tests"
             },
             {
@@ -7058,6 +7062,6 @@
     "Admin Gear page (2026-12-11, tests): every item a game master can give, found by name, id and the game's trading groups, with icons, given to a player in the game through the GM give route."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-12-12",
-  "lastCommit": "49746b46"
+  "updated": "2026-12-13",
+  "lastCommit": "954d89a4"
 }
