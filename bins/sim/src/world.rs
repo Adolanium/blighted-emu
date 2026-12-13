@@ -5375,11 +5375,6 @@ impl SimWorld {
                     self.mount_inventory_opened(entity, now_ms);
                 }
                 if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-                    player.camera_held_until_ms = Some(if *looking {
-                        u64::MAX
-                    } else {
-                        now_ms.saturating_add(LOADOUT_CAMERA_SETTLE_MS)
-                    });
                     // The server answers the open and the close with the new
                     // `lookingThroughLoadout`; a repeated close changes nothing (retail newchar
                     // 2026-09-18: one 3935 per change, none for the closes that follow). The
@@ -5389,6 +5384,16 @@ impl SimWorld {
                         != *looking;
                     if changed {
                         player.loadout_change_due = true;
+                    }
+                    // The camera glides back once, from the close: the client repeats the close
+                    // for 1.8 s, and a glide started again at each repeat held the view of the
+                    // open for 2.5 s (live 2026-12-13 01:01:12 UTC: the lists read a 205 degree
+                    // turn from the old facing and stopped the run with the keys held).
+                    if *looking {
+                        player.camera_held_until_ms = Some(u64::MAX);
+                    } else if changed {
+                        player.camera_held_until_ms =
+                            Some(now_ms.saturating_add(LOADOUT_CAMERA_SETTLE_MS));
                     }
                 }
                 return Ok(());
@@ -18285,6 +18290,112 @@ mod tests {
             assert!(
                 client.position().x > start.x,
                 "{device}: the client ran east"
+            );
+        }
+    }
+
+    /// Live 2026-12-13 01:01:04 and 01:01:12 UTC (sim-3, records 26939 to 27268): after each
+    /// inventory close the client sent the close again every 30 to 90 ms for 1.8 s. Each one
+    /// started the camera's glide again, so ours kept the view of the open for 2.5 s, not 700 ms
+    /// ([`LOADOUT_CAMERA_SETTLE_MS`]). The player turned 100 to 205 degrees in that time: the
+    /// lists read the turn from the old facing, and with the forward key held ours went from
+    /// `Sprint_Start` to `Nav_Stop` and stood for 8 records, again and again, until the hold
+    /// ended. A repeated close does not start the glide again: the view is the player's look
+    /// again 700 ms after the close, and the body runs on, with keyboard and controller.
+    #[test]
+    fn a_repeated_inventory_close_does_not_hold_the_view_longer() {
+        /// The client's repeats of the close (live: 30 to 90 ms apart for 1.8 s).
+        const REPEAT_EVERY_MS: u64 = 60;
+        const REPEAT_FOR_MS: u64 = 1_800;
+        /// The records of the run before the open, of the open screen (live: 21) and after
+        /// the close (2.5 s).
+        const RUN_RECORDS: u16 = 60;
+        const OPEN_RECORDS: u16 = 21;
+        const CLOSED_RECORDS: u16 = 75;
+        /// The records the sprint takes to start again after the glide.
+        const START_RECORDS: u64 = 10;
+        /// The player's look before the open, and after the turn that follows the close.
+        const OPEN_VIEW: LookDir = LookDir {
+            yaw: 0.0,
+            pitch: 0.2,
+        };
+        /// The turn of the live player at 01:01:14.08 UTC: 196 degrees from the open's view.
+        const TURNED_VIEW: LookDir = LookDir {
+            yaw: 3.42,
+            pitch: 0.2,
+        };
+        let frame_ms = u64::from(attack::INPUT_RECORD_MS);
+        let loadout = |looking| ClientFacetMsg::LookingThroughLoadout {
+            header: nw_messages::FacetHeader::of(nw_messages::facet::component::PLAYER, 1),
+            looking,
+        };
+        for (device, moving) in [("keyboard", running()), ("pad", pad_running())] {
+            let mut world = runner_world();
+            join(&mut world, 1, CELL_M / 2.0);
+            let a = connection(1);
+            let entity = world.by_connection[&a];
+            let mut body = world
+                .world
+                .get::<Body>(entity)
+                .expect("body")
+                .motion
+                .position();
+            let mut now = NOW;
+            tick(&mut world, now);
+            let mut counter = 0;
+            let mut before = standing();
+            for record in 0..RUN_RECORDS + OPEN_RECORDS {
+                if record == RUN_RECORDS {
+                    world.facet_message(&a, loadout(true), now).expect("opened");
+                }
+                now += frame_ms;
+                counter += 1;
+                let record = camera_record(counter, body, OPEN_VIEW, [0.0; 2], &moving, &before);
+                before = moving.clone();
+                if let Some((_, moved)) = world.move_from_input(&a, &[record], now) {
+                    body = moved;
+                }
+                tick(&mut world, now);
+            }
+            let closed = now;
+            world
+                .facet_message(&a, loadout(false), closed)
+                .expect("closed");
+            let mut next_repeat = closed + REPEAT_EVERY_MS;
+            let mut late_steps = Vec::new();
+            for _ in 0..CLOSED_RECORDS {
+                now += frame_ms;
+                while next_repeat <= now && next_repeat <= closed + REPEAT_FOR_MS {
+                    world
+                        .facet_message(&a, loadout(false), next_repeat)
+                        .expect("closed again");
+                    next_repeat += REPEAT_EVERY_MS;
+                }
+                counter += 1;
+                let record = camera_record(counter, body, TURNED_VIEW, [0.0; 2], &moving, &before);
+                before = moving.clone();
+                let (result, moved) = world
+                    .move_from_input(&a, &[record], now)
+                    .expect("a new record");
+                assert!(result.is_ok(), "{device} record {counter}: {result:?}");
+                tick(&mut world, now);
+                let settled = now >= closed + LOADOUT_CAMERA_SETTLE_MS;
+                if settled {
+                    let view = world.world.get::<Player>(entity).expect("player").view;
+                    assert_eq!(
+                        view.map(|view| view.yaw),
+                        Some(TURNED_VIEW.yaw),
+                        "{device} record {counter}: the look 700 ms after the close"
+                    );
+                }
+                if now >= closed + LOADOUT_CAMERA_SETTLE_MS + START_RECORDS * frame_ms {
+                    late_steps.push(moved.horizontal_distance(body));
+                }
+                body = moved;
+            }
+            assert!(
+                late_steps.iter().all(|step| *step > 0.0),
+                "{device}: the body runs on with the key held: {late_steps:?}"
             );
         }
     }
