@@ -14,10 +14,12 @@ use nw_rep_client::udp::RepOutcome;
 
 use crate::body::{Body, BodyError};
 use crate::brain::{
-    Brain, EQUIP_ITEM, RESPAWN, SPEND_ATTRIBUTES, SPEND_WEAPON_POINTS, Then, built_recipe,
+    BLOCK, Brain, DODGE, EQUIP_ITEM, HEAVY_ATTACK, LIGHT_ATTACK, RESPAWN, SPEND_ATTRIBUTES,
+    SPEND_WEAPON_POINTS, Then, WEAPON_SWAP, built_recipe,
 };
 use crate::build::Build;
 use crate::dress::Dress;
+use crate::fight::ABILITY_RECIPES;
 use crate::fleet::FleetBot;
 use crate::pairs::Pairs;
 use crate::recipe::{Recipe, RecipeStatus, read_recipes, retail_head};
@@ -49,6 +51,8 @@ pub struct Kit {
     pub then: Option<Then>,
     /// Each seat's build, when the fleet has a build table.
     pub builds: Vec<Build>,
+    /// The seed of the bots' builds and fights: seat `n` uses `seed + n`.
+    pub seed: u64,
 }
 
 impl Kit {
@@ -97,6 +101,29 @@ impl Kit {
                 hunt.goals.action()
             ));
         }
+        if let Some(Then::Hunt(hunt)) = then
+            && hunt.goals.action() == LIGHT_ATTACK
+        {
+            for name in ABILITY_RECIPES {
+                let built = recipes.iter().any(|recipe| {
+                    recipe.name == name
+                        && recipe.status == RecipeStatus::Built
+                        && recipe.device() == device
+                });
+                if !built {
+                    return Err(format!(
+                        "fight: no built recipe {name} for the course's device"
+                    ));
+                }
+            }
+            for action in [HEAVY_ATTACK, BLOCK, DODGE, WEAPON_SWAP] {
+                if built_recipe(&recipes, action, device).is_none() {
+                    return Err(format!(
+                        "fight: no built recipe of action {action} for the course's device"
+                    ));
+                }
+            }
+        }
         if built_recipe(&recipes, RESPAWN, device).is_none() {
             return Err(format!(
                 "no built recipe of action {RESPAWN} for the course's device"
@@ -114,6 +141,7 @@ impl Kit {
             head,
             then,
             builds: Vec::new(),
+            seed: 0,
         })
     }
 
@@ -133,6 +161,7 @@ impl Kit {
         let text = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
         let table: PlayerBuilds = serde_json::from_slice(&text)
             .map_err(|error| format!("{}: {error}", path.display()))?;
+        self.seed = seed;
         self.builds = (0..bots)
             .map(|seat| {
                 let seat = u64::try_from(seat).unwrap_or(u64::MAX);
@@ -155,6 +184,10 @@ impl Kit {
         if let Some(then) = self.then {
             brain.then(then);
         }
+        let seat_seed = self
+            .seed
+            .wrapping_add(u64::try_from(seat).unwrap_or(u64::MAX));
+        brain.fight_with(seat_seed);
         let build = self.builds.get(seat).cloned();
         LightBot {
             kit: Arc::clone(self),

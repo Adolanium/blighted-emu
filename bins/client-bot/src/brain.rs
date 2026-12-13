@@ -11,6 +11,7 @@
 //!   reports the others as not done with what is missing.
 //! - [`Brain`]: one bot's course (recipes in order, the step 4 gate) and its walk to a place.
 //!   A dead bot plays the respawn recipe first ([`Revival`]); the course waits until it lives.
+//!   At an enemy the bot faces it and fights with its [`Fight`] brain.
 
 use std::collections::{BTreeSet, VecDeque};
 
@@ -19,6 +20,7 @@ use serde::Deserialize;
 
 use crate::body::{Body, BodyError, LOOK_AHEAD_PITCH, Steady};
 use crate::camera::yaw_toward;
+use crate::fight::{Fight, Press};
 use crate::recipe::{Recipe, RecipeStatus};
 use crate::sends::{Known, PreparedSends};
 use crate::world::World;
@@ -43,7 +45,7 @@ pub const ACTIONS: [&str; 33] = [
     HEAVY_ATTACK,
     BLOCK,
     ABILITIES,
-    "weapon_swap",
+    WEAPON_SWAP,
     "sheathe_and_draw",
     INTERACT,
     "use_consumable",
@@ -84,6 +86,8 @@ pub const HEAVY_ATTACK: &str = "heavy_attack";
 pub const BLOCK: &str = "block";
 /// The weapon abilities.
 pub const ABILITIES: &str = "abilities";
+/// Swap to the other weapon.
+pub const WEAPON_SWAP: &str = "weapon_swap";
 /// Interact: door, NPC, loot, gather.
 pub const INTERACT: &str = "interact";
 /// Mount and dismount.
@@ -109,7 +113,15 @@ pub const DUEL: &str = "duel";
 pub const RESPAWN_PAUSE_MS: u64 = 3_000;
 
 /// The fight actions every fighting activity needs.
-const FIGHT: [&str; 6] = [LIGHT_ATTACK, HEAVY_ATTACK, BLOCK, DODGE, ABILITIES, RESPAWN];
+const FIGHT: [&str; 7] = [
+    LIGHT_ATTACK,
+    HEAVY_ATTACK,
+    BLOCK,
+    DODGE,
+    ABILITIES,
+    WEAPON_SWAP,
+    RESPAWN,
+];
 /// The move actions every activity needs.
 const MOVE: [&str; 3] = [WALK_FORWARD, SPRINT, JUMP];
 
@@ -329,6 +341,7 @@ pub struct Brain {
     then: Option<Then>,
     arrived: bool,
     revival: Revival,
+    fight: Fight,
 }
 
 /// A place to walk to.
@@ -406,6 +419,11 @@ impl Brain {
             course: course.into_iter().collect(),
             ..Self::default()
         }
+    }
+
+    /// Fights with the seed `seed` ([`Fight`]).
+    pub fn fight_with(&mut self, seed: u64) {
+        self.fight = Fight::new(seed);
     }
 
     /// Does `then` once the course is played.
@@ -514,10 +532,18 @@ impl Brain {
                 match steer(here, goal, hunt.arrive_m, body) {
                     Some(steady) => body.steer(steady),
                     None => {
-                        stop(body);
-                        let action = hunt.goals.action();
-                        let recipe = built_recipe(recipes, action, body.device())
-                            .ok_or_else(|| no_recipe_for_device(action))?;
+                        face(here, goal, body);
+                        let recipe = match hunt.goals.action() {
+                            LIGHT_ATTACK => match self.fight.next(now_ms) {
+                                Press::Named(name) => find(recipes, name)?,
+                                Press::Action(action) => {
+                                    built_recipe(recipes, action, body.device())
+                                        .ok_or_else(|| no_recipe_for_device(action))?
+                                }
+                            },
+                            action => built_recipe(recipes, action, body.device())
+                                .ok_or_else(|| no_recipe_for_device(action))?,
+                        };
                         body.play(recipe, sends, &known, None)?;
                         self.played.push(recipe.name.clone());
                     }
@@ -545,6 +571,15 @@ fn no_recipe_for_device(action: &str) -> BodyError {
         recipe: action.to_owned(),
         reason: "no built recipe of this action for the device".to_owned(),
     }
+}
+
+/// Lets every key go and turns the view from `place` toward `target`: the body stands and faces
+/// it, as a player aims before a press.
+fn face(place: [f32; 2], target: [f32; 2], body: &mut Body) {
+    body.steer(Steady {
+        controls: ClientControls::new(body.device()),
+        view: [yaw_toward(place, target), LOOK_AHEAD_PITCH],
+    });
 }
 
 /// Lets every key go and keeps the view: the body stands.

@@ -37,6 +37,8 @@ use nw_formats::player_builds::{
 };
 use nw_messages::paperdoll::slot;
 
+use crate::rng::Rng;
+
 /// The owned nodes the last row of a tree needs above it (`masterynode.luac`).
 pub const FINAL_ROW_NODES: usize = 10;
 /// The ability slots of a weapon.
@@ -62,14 +64,6 @@ const MASTERY_COMMAND: &str = "!mastery";
 const GIVE_COMMAND: &str = "!give";
 /// How many of each item the setup gives.
 const GIVEN_QUANTITY: u32 = 1;
-
-/// SplitMix64 constants.
-const GOLDEN_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
-const MIX_1: u64 = 0xbf58_476d_1ce4_e5b9;
-const MIX_2: u64 = 0x94d0_49bb_1331_11eb;
-const SHIFT_1: u32 = 30;
-const SHIFT_2: u32 = 27;
-const SHIFT_3: u32 = 31;
 
 /// Why no build can be picked.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -301,18 +295,9 @@ fn attributes(first: Attribute, second: Attribute, rng: &mut Rng) -> Vec<(Attrib
         (second, SECOND_WEAPON_WEIGHT),
         (Attribute::Constitution, CONSTITUTION_WEIGHT),
     ];
-    let total: u64 = weighted.iter().map(|(_, weight)| weight).sum();
     let mut shares: Vec<(Attribute, u32)> = Vec::new();
     for _ in 0..ATTRIBUTE_SHARE_POINTS {
-        let mut roll = rng.next() % total;
-        let attribute = weighted
-            .iter()
-            .find(|(_, weight)| {
-                let hit = roll < *weight;
-                roll = roll.saturating_sub(*weight);
-                hit
-            })
-            .map_or(Attribute::Constitution, |(attribute, _)| *attribute);
+        let attribute = rng.weighted(&weighted).unwrap_or(Attribute::Constitution);
         match shares.iter_mut().find(|(known, _)| *known == attribute) {
             Some((_, points)) => *points += 1,
             None => shares.push((attribute, 1)),
@@ -408,49 +393,6 @@ impl<'a> Tree<'a> {
             path.push(step);
         }
         Some(path)
-    }
-}
-
-/// A small seeded random source (SplitMix64): the same seed gives the same build.
-struct Rng {
-    state: u64,
-}
-
-impl Rng {
-    const fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    const fn next(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(GOLDEN_GAMMA);
-        let mut value = self.state;
-        value = (value ^ (value >> SHIFT_1)).wrapping_mul(MIX_1);
-        value = (value ^ (value >> SHIFT_2)).wrapping_mul(MIX_2);
-        value ^ (value >> SHIFT_3)
-    }
-
-    /// A number below `bound` (0 when `bound` is 0).
-    fn below(&mut self, bound: usize) -> usize {
-        let bound = u64::try_from(bound).unwrap_or(u64::MAX);
-        if bound == 0 {
-            return 0;
-        }
-        usize::try_from(self.next() % bound).unwrap_or_default()
-    }
-
-    fn pick<'a, T>(&mut self, items: &'a [T]) -> Option<&'a T> {
-        if items.is_empty() {
-            None
-        } else {
-            items.get(self.below(items.len()))
-        }
-    }
-
-    /// Fisher-Yates.
-    fn shuffle<T>(&mut self, items: &mut [T]) {
-        for last in (1..items.len()).rev() {
-            items.swap(last, self.below(last + 1));
-        }
     }
 }
 
