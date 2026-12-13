@@ -123,11 +123,17 @@ pub const DUNGEON_TELEPORT: &str = "dungeon_teleport";
 /// Leave the instance (926).
 pub const DUNGEON_LEAVE: &str = "dungeon_leave";
 
-/// A bot that walks at a goal for this long and comes no nearer than [`CHASE_PROGRESS_M`] gives
-/// up on it, as a player gives up on a goal behind a wall or in a cage, ms.
+/// A bot that walks at goals for this long and comes no farther than [`CHASE_PROGRESS_M`] gives
+/// up on the goal it walks at, as a player gives up on a goal behind a wall or a ledge, ms.
 pub const CHASE_GIVE_UP_MS: u64 = 10_000;
-/// How much nearer a goal must come to count as progress, m.
+/// How far a bot that walks at goals must come to count as progress, m.
 pub const CHASE_PROGRESS_M: f32 = 1.0;
+/// A goal the bot gave up on is a goal again within this distance, m: a mob that comes round the
+/// wall to the bot gets fought.
+pub const CHASE_AGAIN_M: f32 = 6.0;
+/// A bot fights only the enemies within this height of its feet, m: a player fights what stands
+/// on its own floor, not a mob on the floor of a hall far under a ledge.
+pub const FIGHT_HEIGHT_M: f32 = 5.0;
 
 /// Time from the death a bot sees, and from each respawn request, to its next request, ms. The
 /// server refuses a request in its first `min_respawn_ms` (2 s) after the death.
@@ -166,20 +172,28 @@ pub enum GoalSource {
 }
 
 impl GoalSource {
-    /// The goals in `world`: each one's entity and place, east and north, m.
-    pub fn goals(self, world: &World) -> Vec<(u64, [f32; 2])> {
-        let seen_places =
-            |(entity, seen): (u64, &Seen)| seen.place.map(|place| (entity, [place.x, place.y]));
+    /// The goals in `world`: each one's entity and place, east, north and height, m.
+    pub fn goals(self, world: &World) -> Vec<(u64, [f32; 3])> {
+        let seen_places = |(entity, seen): (u64, &Seen)| {
+            seen.place
+                .map(|place| (entity, [place.x, place.y, place.z()]))
+        };
         match self {
             Self::QuestPlaces => world
                 .quest_places()
                 .into_iter()
-                .map(|(entity, place)| (entity, [place.x, place.y]))
+                .map(|(entity, place)| (entity, [place.x, place.y, place.z()]))
                 .collect(),
             Self::Gatherables => world.gatherables().filter_map(seen_places).collect(),
             Self::Opponent => world.opponents().filter_map(seen_places).collect(),
             Self::Enemies | Self::Dungeon => world.enemies().filter_map(seen_places).collect(),
         }
+    }
+
+    /// Whether the bot with its feet at height `feet_z` goes after a goal at height `goal_z`:
+    /// an enemy only within [`FIGHT_HEIGHT_M`]; any other goal at any height.
+    pub fn goes_after_at(self, goal_z: f32, feet_z: f32) -> bool {
+        self.action() != LIGHT_ATTACK || (goal_z - feet_z).abs() <= FIGHT_HEIGHT_M
     }
 
     /// The action the bot plays at a goal.
@@ -337,6 +351,27 @@ impl Activity {
     }
 }
 
+/// Steers `body` from `here` toward `target` with forward held, and a side key while
+/// `sidestep` steps round an obstacle; `false` once `here` is within `arrive_m`.
+fn walk(
+    sidestep: &mut Sidestep,
+    here: [f32; 2],
+    target: [f32; 2],
+    arrive_m: f32,
+    now_ms: u64,
+    body: &mut Body,
+) -> bool {
+    let Some(steady) = steer(here, target, arrive_m, body) else {
+        return false;
+    };
+    let controls = match sidestep.key(here, now_ms) {
+        Some(side) => steady.controls.with_keys(&[ClientKey::Forward, side]),
+        None => steady.controls,
+    };
+    body.steer(Steady { controls, ..steady });
+    true
+}
+
 /// The steady controls that walk from `place` toward `target` (east and north, m), or `None`
 /// once the place is within `arrive_m`: the view turns toward the target and the forward key is
 /// held.
@@ -362,41 +397,108 @@ pub struct Brain {
     run: Option<Run>,
     partner_calls: usize,
     chase: Chase,
+    sidestep: Sidestep,
 }
 
-/// The goal the bot walks at, and the goals it gave up on.
+/// A bot that walks and came no farther than this in [`STUCK_AFTER_MS`] stands at an
+/// obstacle, m.
+pub const STUCK_MOVE_M: f32 = 0.2;
+/// How long a walking bot may come no farther than [`STUCK_MOVE_M`] before it steps aside,
+/// ms.
+pub const STUCK_AFTER_MS: u64 = 1_000;
+/// How long a bot holds its side key to step round an obstacle, ms.
+pub const SIDESTEP_MS: u64 = 500;
+/// A walk with no step for longer than this had a break (a fight, a recipe): the watch for an
+/// obstacle starts again, ms.
+pub const WALK_BREAK_MS: u64 = 250;
+
+/// A player's way round a door post, a rock or a ledge on its way: with forward held, it holds a side
+/// key for a moment when it stops coming on, the other side each time.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Sidestep {
+    /// Where the bot stood when it last came on, and when, ms.
+    anchor: Option<([f32; 2], u64)>,
+    /// The side key held, and until when, ms.
+    side: Option<(ClientKey, u64)>,
+    /// Whether the next step goes right.
+    right_next: bool,
+    /// When the walk last took a step, ms.
+    stepped_ms: Option<u64>,
+}
+
+impl Sidestep {
+    /// The side key to hold with forward at `here` at `now_ms`, if any.
+    pub fn key(&mut self, here: [f32; 2], now_ms: u64) -> Option<ClientKey> {
+        if self
+            .stepped_ms
+            .is_some_and(|stepped_ms| now_ms.saturating_sub(stepped_ms) > WALK_BREAK_MS)
+        {
+            self.anchor = None;
+            self.side = None;
+        }
+        self.stepped_ms = Some(now_ms);
+        if let Some((key, until_ms)) = self.side {
+            if now_ms < until_ms {
+                return Some(key);
+            }
+            self.side = None;
+            self.anchor = Some((here, now_ms));
+        }
+        match self.anchor {
+            Some((from, since_ms)) if distance(from, here) < STUCK_MOVE_M => {
+                if now_ms.saturating_sub(since_ms) < STUCK_AFTER_MS {
+                    return None;
+                }
+                let key = if self.right_next {
+                    ClientKey::Right
+                } else {
+                    ClientKey::Left
+                };
+                self.right_next = !self.right_next;
+                self.side = Some((key, now_ms + SIDESTEP_MS));
+                Some(key)
+            }
+            _ => {
+                self.anchor = Some((here, now_ms));
+                None
+            }
+        }
+    }
+}
+
+/// Where the bot last came on while it walked at goals, and the goals it gave up on.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Chase {
-    /// The goal's entity, its nearest distance so far (m) and when it came that near (ms).
-    current: Option<(u64, f32, u64)>,
+    /// Where the bot stood when it last came on, and when, ms.
+    anchor: Option<([f32; 2], u64)>,
     given_up: BTreeSet<u64>,
 }
 
 impl Chase {
-    /// Whether the bot gave up on `entity`.
-    fn skips(&self, entity: u64) -> bool {
-        self.given_up.contains(&entity)
+    /// Whether the bot passes over `entity`, `distance_m` away: it gave up on it and it is
+    /// farther than [`CHASE_AGAIN_M`].
+    fn skips(&self, entity: u64, distance_m: f32) -> bool {
+        distance_m > CHASE_AGAIN_M && self.given_up.contains(&entity)
     }
 
-    /// The bot walks at `entity`, `distance_m` away, at `now_ms`; it gives up on it after
-    /// [`CHASE_GIVE_UP_MS`] with no [`CHASE_PROGRESS_M`] of progress.
-    fn walk_at(&mut self, entity: u64, distance_m: f32, now_ms: u64) {
-        match self.current {
-            Some((goal, nearest_m, since_ms)) if goal == entity => {
-                if distance_m < nearest_m - CHASE_PROGRESS_M {
-                    self.current = Some((entity, distance_m, now_ms));
-                } else if now_ms.saturating_sub(since_ms) >= CHASE_GIVE_UP_MS {
+    /// The bot walks at `entity` from `here` at `now_ms`; it gives up on it once it came no
+    /// farther than [`CHASE_PROGRESS_M`] in [`CHASE_GIVE_UP_MS`], whichever goals it walked at
+    /// in that time.
+    fn walk_at(&mut self, entity: u64, here: [f32; 2], now_ms: u64) {
+        match self.anchor {
+            Some((from, since_ms)) if distance(from, here) < CHASE_PROGRESS_M => {
+                if now_ms.saturating_sub(since_ms) >= CHASE_GIVE_UP_MS {
                     self.given_up.insert(entity);
-                    self.current = None;
+                    self.anchor = Some((here, now_ms));
                 }
             }
-            _ => self.current = Some((entity, distance_m, now_ms)),
+            _ => self.anchor = Some((here, now_ms)),
         }
     }
 
     /// The bot stands at its goal.
     const fn arrived(&mut self) {
-        self.current = None;
+        self.anchor = None;
     }
 }
 
@@ -596,54 +698,91 @@ impl Brain {
             return Ok(());
         };
         let here = [place.x, place.y];
+        let feet = [place.x, place.y, place.z()];
         match self.then {
             None => {}
-            Some(Then::WalkTo(target)) => match steer(here, target.place, target.arrive_m, body) {
-                Some(steady) => body.steer(steady),
-                None => {
+            Some(Then::WalkTo(target)) => {
+                let walks = walk(
+                    &mut self.sidestep,
+                    here,
+                    target.place,
+                    target.arrive_m,
+                    now_ms,
+                    body,
+                );
+                if !walks {
                     stop(body);
                     self.arrived = true;
                 }
-            },
+            }
             Some(Then::Hunt(hunt)) => {
                 let chase = &self.chase;
+                let run = self.run.as_ref();
                 let nearest = hunt
                     .goals
                     .goals(body.world())
                     .into_iter()
-                    .filter(|(entity, _)| !chase.skips(*entity))
-                    .min_by(|(_, a), (_, b)| distance(here, *a).total_cmp(&distance(here, *b)));
-                let Some((entity, goal)) = nearest else {
+                    .filter(|(_, goal)| hunt.goals.goes_after_at(goal[2], feet[2]))
+                    .filter_map(|(entity, goal)| {
+                        // A run fights from its path; any other hunt walks up to the goal.
+                        let flat_goal = [goal[0], goal[1]];
+                        let stand = if hunt.goals == GoalSource::Dungeon {
+                            (run?.stand_for(goal, feet)?, ROUTE_ARRIVE_M)
+                        } else {
+                            (flat_goal, hunt.arrive_m)
+                        };
+                        Some((entity, flat_goal, stand))
+                    })
+                    .filter(|(entity, goal, _)| !chase.skips(*entity, distance(here, *goal)))
+                    .min_by(|(_, a, _), (_, b, _)| {
+                        distance(here, *a).total_cmp(&distance(here, *b))
+                    });
+                let Some((entity, goal, (stand, stand_arrive_m))) = nearest else {
                     // No enemy in view: a run walks its route, else the bot stands.
                     let route = self.run.as_mut().and_then(|run| run.route_goal(here));
-                    match route.and_then(|place| steer(here, place, ROUTE_ARRIVE_M, body)) {
-                        Some(steady) => body.steer(steady),
-                        None => stop(body),
+                    let walks = route.is_some_and(|place| {
+                        walk(
+                            &mut self.sidestep,
+                            here,
+                            place,
+                            ROUTE_ARRIVE_M,
+                            now_ms,
+                            body,
+                        )
+                    });
+                    if !walks {
+                        stop(body);
                     }
                     return Ok(());
                 };
-                match steer(here, goal, hunt.arrive_m, body) {
-                    Some(steady) => {
-                        self.chase.walk_at(entity, distance(here, goal), now_ms);
-                        body.steer(steady);
-                    }
-                    None => {
-                        self.chase.arrived();
+                if distance(here, goal) > hunt.arrive_m {
+                    // Out of reach: walk to the place to fight from, or wait there for the
+                    // goal to come; no progress gives up on it.
+                    if !walk(
+                        &mut self.sidestep,
+                        here,
+                        stand,
+                        stand_arrive_m,
+                        now_ms,
+                        body,
+                    ) {
                         face(here, goal, body);
-                        let recipe = match hunt.goals.action() {
-                            LIGHT_ATTACK => match self.fight.next(now_ms) {
-                                Press::Named(name) => find(recipes, name)?,
-                                Press::Action(action) => {
-                                    built_recipe(recipes, action, body.device())
-                                        .ok_or_else(|| no_recipe_for_device(action))?
-                                }
-                            },
-                            action => built_recipe(recipes, action, body.device())
-                                .ok_or_else(|| no_recipe_for_device(action))?,
-                        };
-                        body.play(recipe, sends, &known, None)?;
-                        self.played.push(recipe.name.clone());
                     }
+                    self.chase.walk_at(entity, here, now_ms);
+                } else {
+                    self.chase.arrived();
+                    face(here, goal, body);
+                    let recipe = match hunt.goals.action() {
+                        LIGHT_ATTACK => match self.fight.next(now_ms) {
+                            Press::Named(name) => find(recipes, name)?,
+                            Press::Action(action) => built_recipe(recipes, action, body.device())
+                                .ok_or_else(|| no_recipe_for_device(action))?,
+                        },
+                        action => built_recipe(recipes, action, body.device())
+                            .ok_or_else(|| no_recipe_for_device(action))?,
+                    };
+                    body.play(recipe, sends, &known, None)?;
+                    self.played.push(recipe.name.clone());
                 }
             }
         }
@@ -700,16 +839,72 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_bot_gives_up_on_a_goal_it_comes_no_nearer_to() {
+    fn a_bot_fights_only_the_enemies_on_its_own_floor() {
+        const FEET_Z: f32 = 150.0;
+        const HALL_UNDER_Z: f32 = 80.0;
+        assert!(GoalSource::Dungeon.goes_after_at(FEET_Z + FIGHT_HEIGHT_M, FEET_Z));
+        assert!(!GoalSource::Dungeon.goes_after_at(HALL_UNDER_Z, FEET_Z));
+        assert!(GoalSource::QuestPlaces.goes_after_at(HALL_UNDER_Z, FEET_Z));
+    }
+
+    #[test]
+    fn a_bot_gives_up_on_a_goal_when_it_comes_no_farther() {
         const MOB: u64 = 7;
+        const OTHER: u64 = 8;
         const FAR_M: f32 = 30.0;
+        const HERE: [f32; 2] = [0.0, 0.0];
+        const ON: [f32; 2] = [0.0, CHASE_PROGRESS_M * 2.0];
         let mut chase = Chase::default();
-        chase.walk_at(MOB, FAR_M, 0);
-        chase.walk_at(MOB, FAR_M - CHASE_PROGRESS_M * 2.0, CHASE_GIVE_UP_MS - 1);
-        chase.walk_at(MOB, FAR_M, CHASE_GIVE_UP_MS * 2 - 2);
-        assert!(!chase.skips(MOB), "progress starts the wait again");
-        chase.walk_at(MOB, FAR_M, CHASE_GIVE_UP_MS * 2);
-        assert!(chase.skips(MOB), "no progress for the whole wait");
+        chase.walk_at(MOB, HERE, 0);
+        chase.walk_at(MOB, ON, CHASE_GIVE_UP_MS - 1);
+        chase.walk_at(OTHER, ON, CHASE_GIVE_UP_MS * 2 - 2);
+        assert!(!chase.skips(MOB, FAR_M), "coming on starts the wait again");
+        chase.walk_at(MOB, ON, CHASE_GIVE_UP_MS * 2);
+        assert!(
+            chase.skips(MOB, FAR_M) && !chase.skips(OTHER, FAR_M),
+            "no way on for the whole wait, though the goal changed"
+        );
+        assert!(
+            !chase.skips(MOB, CHASE_AGAIN_M),
+            "a mob that comes near is fought"
+        );
+    }
+
+    #[test]
+    fn a_bot_that_stops_coming_on_steps_aside_one_side_then_the_other() {
+        const FRAME_MS: u64 = 33;
+        const ON: [f32; 2] = [5.0, 6.0];
+        let mut sidestep = Sidestep::default();
+        // The keys of a walk that stands at `ON` every frame from `from_ms` to `to_ms`.
+        let mut stand = |from_ms: u64, to_ms: u64| {
+            (from_ms..=to_ms)
+                .step_by(usize::try_from(FRAME_MS).expect("small"))
+                .map(|now_ms| sidestep.key(ON, now_ms))
+                .collect::<Vec<_>>()
+        };
+        let first_watch = stand(0, STUCK_AFTER_MS - FRAME_MS);
+        assert!(
+            first_watch.iter().all(Option::is_none),
+            "it may still come on"
+        );
+        let step = stand(STUCK_AFTER_MS, STUCK_AFTER_MS + SIDESTEP_MS - FRAME_MS);
+        assert!(
+            step.iter().all(|key| *key == Some(ClientKey::Left)),
+            "held for the step: {step:?}"
+        );
+        let after_ms = STUCK_AFTER_MS + SIDESTEP_MS + FRAME_MS;
+        let second_watch = stand(after_ms, after_ms + STUCK_AFTER_MS + FRAME_MS);
+        assert_eq!(
+            second_watch.last(),
+            Some(&Some(ClientKey::Right)),
+            "still stuck: the other side"
+        );
+        let after_fight_ms = after_ms + STUCK_AFTER_MS * 10;
+        assert_eq!(
+            stand(after_fight_ms, after_fight_ms).first(),
+            Some(&None),
+            "a break in the walk starts the watch again"
+        );
     }
 
     #[test]

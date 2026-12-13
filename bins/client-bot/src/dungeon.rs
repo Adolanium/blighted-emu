@@ -49,19 +49,31 @@ pub const LEAVE_AFTER_END_MS: u64 = 30_000;
 /// How near an encounter place counts as reached, m: the place is the encounter manager's, and
 /// its fight stands around it.
 pub const ROUTE_REACHED_M: f32 = 8.0;
-/// The distance between two points of a retail walk, m.
-pub const WALK_STEP_M: f32 = 10.0;
+/// The distance between two points of a retail walk, m: near enough that the walk keeps the
+/// retail player's line through a doorway (Amrine's vestibule door leaves 0.1 m round a body).
+pub const WALK_STEP_M: f32 = 2.0;
 /// A jump between two own places longer than this is a teleport: it starts a new leg, m.
 pub const TELEPORT_JUMP_M: f32 = 200.0;
 /// How near a walk point counts as passed, m.
-pub const WALK_POINT_PASSED_M: f32 = 4.0;
+pub const WALK_POINT_PASSED_M: f32 = 0.6;
 /// How near the bot steers to a walk point, m: nearer than [`WALK_POINT_PASSED_M`], so the walk
 /// goes on before the bot stops.
-pub const ROUTE_ARRIVE_M: f32 = 1.0;
+pub const ROUTE_ARRIVE_M: f32 = 0.3;
 /// How many walk points the bot looks at for the nearest one, from the next one on: a fight
 /// pulls the bot off the walk.
 pub const WALK_LOOKAHEAD: usize = 5;
-
+/// A bot farther than this from every point of its window lost its place on the walk (a
+/// respawn, a fall, a long fight) and takes up the walk again at its nearest point, m.
+pub const ROUTE_LOST_M: f32 = 10.0;
+/// A bot on a run fights from the walk points within this distance, m: a player keeps to the
+/// path and fights what comes at it; a straight walk at a mob leaves the path for rubble and
+/// ledges.
+pub const DUNGEON_ENGAGE_M: f32 = 10.0;
+/// An enemy within this distance of a walk point stands on the path, m.
+pub const PATH_WIDTH_M: f32 = 4.0;
+/// An enemy within this height of that walk point stands on the path, not on a floor over or
+/// under it, m.
+pub const PATH_HEIGHT_M: f32 = 2.5;
 /// The way a run walks while no enemy is in view: the walk of a retail player through the same
 /// dungeon (its own places in a retail capture, [`WALK_STEP_M`] apart), in order, as a player
 /// who knows the way. The encounters of the game mode's level script (the dungeon script file
@@ -70,15 +82,15 @@ pub const WALK_LOOKAHEAD: usize = 5;
 /// the server.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Route {
-    walk: Vec<[f32; 2]>,
+    walk: Vec<[f32; 3]>,
     next_point: usize,
     encounters: Vec<[f32; 2]>,
     reached: Vec<bool>,
 }
 
 impl Route {
-    /// A route along `walk` past `encounters`, east and north, m.
-    pub fn new(walk: Vec<[f32; 2]>, encounters: Vec<[f32; 2]>) -> Self {
+    /// A route along `walk` (east, north and height) past `encounters` (east and north), m.
+    pub fn new(walk: Vec<[f32; 3]>, encounters: Vec<[f32; 2]>) -> Self {
         let reached = vec![false; encounters.len()];
         Self {
             walk,
@@ -103,12 +115,12 @@ impl Route {
         }
         let bytes = std::fs::read(walk_ledger)
             .map_err(|error| format!("{}: {error}", walk_ledger.display()))?;
-        let comes_to = |leg: &[[f32; 2]]| {
+        let comes_to = |leg: &[[f32; 3]]| {
             encounters
                 .iter()
                 .filter(|place| {
                     leg.iter()
-                        .any(|point| distance(*point, **place) <= ROUTE_REACHED_M)
+                        .any(|point| distance(flat(*point), **place) <= ROUTE_REACHED_M)
                 })
                 .count()
         };
@@ -127,27 +139,47 @@ impl Route {
         Ok(Self::new(walk, encounters))
     }
 
-    /// The walk point to go to from `here`: the nearest of the next [`WALK_LOOKAHEAD`] points,
-    /// or the one after it when `here` passed it; `None` at the walk's end. The encounters
-    /// within [`ROUTE_REACHED_M`] of `here` count as reached.
+    /// The walk point to go to from `here`: the nearest of the next [`WALK_LOOKAHEAD`] points
+    /// (of the whole walk past [`ROUTE_LOST_M`]), or the one after it when `here` passed it;
+    /// `None` at the walk's end. The encounters within [`ROUTE_REACHED_M`] of `here` count as
+    /// reached.
     pub fn next(&mut self, here: [f32; 2]) -> Option<[f32; 2]> {
         for (place, reached) in self.encounters.iter().zip(self.reached.iter_mut()) {
             *reached |= distance(here, *place) <= ROUTE_REACHED_M;
         }
+        let away = |point: usize| distance(here, flat(self.walk[point]));
+        let nearest_of =
+            |points: std::ops::Range<usize>| points.min_by(|a, b| away(*a).total_cmp(&away(*b)));
         let window = self.next_point..(self.next_point + WALK_LOOKAHEAD).min(self.walk.len());
-        if let Some(nearest) = window
-            .min_by(|a, b| distance(here, self.walk[*a]).total_cmp(&distance(here, self.walk[*b])))
-        {
+        let in_window = nearest_of(window).filter(|point| away(*point) <= ROUTE_LOST_M);
+        if let Some(nearest) = in_window.or_else(|| nearest_of(0..self.walk.len())) {
             self.next_point = nearest;
         }
         if self
             .walk
             .get(self.next_point)
-            .is_some_and(|point| distance(here, *point) <= WALK_POINT_PASSED_M)
+            .is_some_and(|point| distance(here, flat(*point)) <= WALK_POINT_PASSED_M)
         {
             self.next_point += 1;
         }
-        self.walk.get(self.next_point).copied()
+        self.walk.get(self.next_point).copied().map(flat)
+    }
+
+    /// The walk point to fight an enemy at `enemy` from, for a bot with its feet at `feet`
+    /// (east, north and height, m): of the points within [`DUNGEON_ENGAGE_M`] of the feet and
+    /// within [`PATH_WIDTH_M`] of the enemy, both within [`PATH_HEIGHT_M`] of the point's
+    /// height, the nearest to the enemy; `None` when the enemy is off the path or far.
+    pub fn stand_for(&self, enemy: [f32; 3], feet: [f32; 3]) -> Option<[f32; 2]> {
+        let near = |point: [f32; 3], place: [f32; 3], within_m: f32| {
+            distance(flat(point), flat(place)) <= within_m
+                && (point[2] - place[2]).abs() <= PATH_HEIGHT_M
+        };
+        self.walk
+            .iter()
+            .filter(|point| near(**point, feet, DUNGEON_ENGAGE_M))
+            .filter(|point| near(**point, enemy, PATH_WIDTH_M))
+            .map(|point| flat(*point))
+            .min_by(|a, b| distance(*a, flat(enemy)).total_cmp(&distance(*b, flat(enemy))))
     }
 
     /// How many encounters were reached.
@@ -200,9 +232,9 @@ fn encounter_places(path: &Path, game_mode_id: &str) -> Result<Vec<[f32; 2]>, St
 /// bot's world reads them, connection after connection, [`WALK_STEP_M`] apart; a jump longer
 /// than [`TELEPORT_JUMP_M`] starts a new leg. A message the world cannot read is left out, as
 /// the bot leaves it.
-fn retail_walk_legs(bytes: &[u8]) -> Result<Vec<Vec<[f32; 2]>>, String> {
+fn retail_walk_legs(bytes: &[u8]) -> Result<Vec<Vec<[f32; 3]>>, String> {
     let mut world = World::default();
-    let mut legs: Vec<Vec<[f32; 2]>> = Vec::new();
+    let mut legs: Vec<Vec<[f32; 3]>> = Vec::new();
     for span in connections(bytes).map_err(|error| error.to_string())? {
         let messages = connection_messages(bytes, span.id)
             .map_err(|error| error.to_string())?
@@ -220,11 +252,11 @@ fn retail_walk_legs(bytes: &[u8]) -> Result<Vec<Vec<[f32; 2]>>, String> {
             let Some(place) = world.own_place() else {
                 continue;
             };
-            let here = [place.x, place.y];
-            let last = legs.last().and_then(|leg| leg.last()).copied();
+            let here = [place.x, place.y, place.z()];
+            let last = legs.last().and_then(|leg| leg.last()).copied().map(flat);
             match (last, legs.last_mut()) {
-                (Some(last), Some(leg)) if distance(last, here) <= TELEPORT_JUMP_M => {
-                    if distance(last, here) >= WALK_STEP_M {
+                (Some(last), Some(leg)) if distance(last, flat(here)) <= TELEPORT_JUMP_M => {
+                    if distance(last, flat(here)) >= WALK_STEP_M {
                         leg.push(here);
                     }
                 }
@@ -233,6 +265,11 @@ fn retail_walk_legs(bytes: &[u8]) -> Result<Vec<Vec<[f32; 2]>>, String> {
         }
     }
     Ok(legs)
+}
+
+/// The east and north of `point` (east, north and height), m.
+const fn flat(point: [f32; 3]) -> [f32; 2] {
+    [point[0], point[1]]
 }
 
 /// Where a run stands.
@@ -308,6 +345,11 @@ impl Run {
             entered: false,
             route,
         }
+    }
+
+    /// The place on the route's path to fight an enemy at `enemy` from ([`Route::stand_for`]).
+    pub fn stand_for(&self, enemy: [f32; 3], feet: [f32; 3]) -> Option<[f32; 2]> {
+        self.route.stand_for(enemy, feet)
     }
 
     /// The route place to walk to from `here` while the bot plays the run inside.
@@ -547,9 +589,48 @@ mod tests {
     }
 
     #[test]
+    fn a_run_fights_from_the_path_point_nearest_the_enemy() {
+        const FLOOR_Z: f32 = 150.0;
+        const HALL_UNDER_Z: f32 = 140.0;
+        const FEET: [f32; 3] = [0.0, 0.0, FLOOR_Z];
+        const FAR_N: f32 = DUNGEON_ENGAGE_M * 3.0;
+        let walk = vec![
+            [0.0, 0.0, FLOOR_Z],
+            [0.0, 2.0, FLOOR_Z],
+            [0.0, FAR_N, FLOOR_Z],
+        ];
+        let run = Run::new(GAME_MODE, false, Route::new(walk, Vec::new()));
+        assert_eq!(
+            run.stand_for([PATH_WIDTH_M, 2.0, FLOOR_Z + PATH_HEIGHT_M], FEET),
+            Some([0.0, 2.0]),
+            "the bot waits on the path beside the enemy"
+        );
+        assert_eq!(
+            run.stand_for([PATH_WIDTH_M * 2.0, 0.0, FLOOR_Z], FEET),
+            None,
+            "off the path"
+        );
+        assert_eq!(
+            run.stand_for([0.0, 0.0, HALL_UNDER_Z], FEET),
+            None,
+            "on a floor under the path"
+        );
+        assert_eq!(
+            run.stand_for([0.0, FAR_N, FLOOR_Z], FEET),
+            None,
+            "on the path but far ahead"
+        );
+    }
+
+    #[test]
     fn a_route_walks_the_retail_points_in_order_and_counts_the_encounters() {
         const ENCOUNTER: [f32; 2] = [0.0, 20.0];
-        let walk = vec![[0.0, 0.0], [0.0, 10.0], [0.0, 20.0], [10.0, 20.0]];
+        let walk = vec![
+            [0.0, 0.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [0.0, 20.0, 0.0],
+            [10.0, 20.0, 0.0],
+        ];
         let mut route = Route::new(walk, vec![ENCOUNTER]);
         assert_eq!(
             route.next([0.0, 0.0]),
@@ -564,8 +645,18 @@ mod tests {
             "pulled off the walk, the bot goes to the nearest point ahead"
         );
         assert_eq!(route.reached(), 1, "the encounter is near");
+        assert_eq!(
+            route.next([0.0, 0.0]),
+            Some([0.0, 10.0]),
+            "a respawned bot takes up the walk at the spawn"
+        );
+        assert_eq!(route.next([0.0, 20.0]), Some([10.0, 20.0]));
         assert_eq!(route.next([10.0, 20.0]), None, "the walk's end");
-        let mut outside = Run::new(GAME_MODE, false, Route::new(vec![[1.0, 1.0]], Vec::new()));
+        let mut outside = Run::new(
+            GAME_MODE,
+            false,
+            Route::new(vec![[1.0, 1.0, 0.0]], Vec::new()),
+        );
         assert_eq!(
             outside.route_goal([0.0, 0.0]),
             None,
