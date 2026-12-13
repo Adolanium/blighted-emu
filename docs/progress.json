@@ -2686,6 +2686,10 @@
             {
               "check": "Musket and blunderbuss: each cooldown of an action list starts with its own branch and at its own enter or exit time, and an endless cooldown runs until a later start takes its place (2026-12-13, tests only). Before, one Power Shot load started three cooldowns at once, Powder Burn among them. The Mortar Shot now loads and spends its shots.",
               "proof": "tests"
+            },
+            {
+              "check": "A cooldown entry with a `Conditional` case runs only while its named condition holds, and the `Default` beside it only while none holds (2026-12-13, tests only): the Mortar Shot starts its cooldown as its mode ends only after a fired mortar, as the action list says. A cooldown that waits for a clip marker starts in the record that reaches the marker, with the cast under the same branch: Rain of Arrows starts its cooldown with its rain cast, not at the start of the shot.",
+              "proof": "tests"
             }
           ]
         },
@@ -7099,5 +7103,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-13",
-  "lastCommit": "4f6b87c4"
+  "lastCommit": "83731da4"
 }
