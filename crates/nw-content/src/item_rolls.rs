@@ -265,6 +265,16 @@ impl ItemRolls {
         }
     }
 
+    /// The gear score of a drop of `item_id` that rolled `wanted`: its override when it has
+    /// one, else `wanted`, above the item's maximum too (Observed: 195 of 861 retail loot bag
+    /// items lie above their item's `MaxGearScore`, `2hSpear_Slots3_DropT5` of maximum 600 at
+    /// 700 and 737; the ceiling of a drop is the mob's, [`crate::drop_rolls`]).
+    pub fn drop_gear_score(&self, item_id: &str, wanted: u32) -> u32 {
+        self.item(item_id)
+            .and_then(|row| row.gear_score_override)
+            .unwrap_or(wanted)
+    }
+
     /// The fixed perks of `item_id`, swapped and in slot order.
     pub fn fixed_perks(&self, item_id: &str) -> Vec<String> {
         self.item(item_id).map_or_else(Vec::new, |row| {
@@ -357,7 +367,43 @@ impl ItemRolls {
         scales: &RarityScales,
         below: &mut impl FnMut(u32) -> u32,
     ) -> RolledItem {
-        let gear_score = self.clamp_gear_score(item_id, wanted);
+        self.roll_at(
+            item_id,
+            self.clamp_gear_score(item_id, wanted),
+            forced,
+            scales,
+            below,
+        )
+    }
+
+    /// A dropped `item_id` that rolled the gear score `wanted` ([`Self::drop_gear_score`]),
+    /// its perks as [`Self::roll`] gives them.
+    pub fn roll_drop(
+        &self,
+        item_id: &str,
+        wanted: u32,
+        forced: &[String],
+        scales: &RarityScales,
+        below: &mut impl FnMut(u32) -> u32,
+    ) -> RolledItem {
+        self.roll_at(
+            item_id,
+            self.drop_gear_score(item_id, wanted),
+            forced,
+            scales,
+            below,
+        )
+    }
+
+    /// A new `item_id` at `gear_score` with its perks ([`Self::roll_perks`]).
+    fn roll_at(
+        &self,
+        item_id: &str,
+        gear_score: u32,
+        forced: &[String],
+        scales: &RarityScales,
+        below: &mut impl FnMut(u32) -> u32,
+    ) -> RolledItem {
         RolledItem {
             gear_score,
             perks: self.roll_perks(item_id, gear_score, forced, scales, below),
@@ -553,6 +599,23 @@ mod tests {
         assert_eq!(rolls.clamp_gear_score(SWORD, 450), 450);
         assert_eq!(rolls.clamp_gear_score(SWORD, 900), 500);
         assert_eq!(rolls.clamp_gear_score("Unknown", 900), 900);
+    }
+
+    /// Retail drops pass the item's maximum (`2hSpear_Slots3_DropT5`, maximum 600, at 700):
+    /// a drop keeps its roll, and its perk count follows that gear score.
+    #[test]
+    fn a_drop_keeps_a_gear_score_above_the_item_maximum() {
+        let rolls = rolls(true);
+        assert_eq!(rolls.drop_gear_score(SWORD, 650), 650);
+        assert_eq!(rolls.drop_gear_score("Unknown", 650), 650);
+        let dropped = rolls.roll_drop(SWORD, 650, &[], &RarityScales::GAME_DATA, &mut |_| 0);
+        assert_eq!(dropped.gear_score, 650);
+        assert_eq!(
+            dropped.perks.len(),
+            usize::try_from(perk_count(4, 650)).unwrap()
+        );
+        let crafted = rolls.roll(SWORD, 650, &[], &RarityScales::GAME_DATA, &mut |_| 0);
+        assert_eq!(crafted.gear_score, 500, "a craft stays under the maximum");
     }
 
     #[test]

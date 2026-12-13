@@ -5,11 +5,19 @@
 //!
 //! - the range is the dropping entry's `GearScoreRange{n}`; else, for a table with
 //!   `UseLevelGS`, the player level's `GSLimitT{tier}` (`ExperienceData`, `XPLevels`); else the
-//!   item's `MinGearScore..MaxGearScore`, the top held to the killed mob level's
-//!   `AILootGSCeiling` (`VitalsLevelData`);
+//!   item's `MinGearScore..MaxGearScore`; both of the last two are held under the killed mob
+//!   level's `AILootGSCeiling` (`VitalsLevelData`);
 //! - the gear score is drawn evenly in the range, then the table's `GSBonus` is added, and for
 //!   a mob drop its level's `LootGSBonus` at `LootGSBonusChance`;
-//! - the item roll ([`crate::item_rolls::ItemRolls::roll`]) holds it to the item's range.
+//! - the item roll ([`crate::item_rolls::ItemRolls::roll_drop`]) keeps it above the item's
+//!   `MaxGearScore`.
+//!
+//! **Mob ceiling (Observed, 861 loot bag items of 1,221 retail ledgers, 2026-12-13).** The
+//! commonest gear scores of the 261 tier 5 drops are the ceilings of mob levels 75 (730, 20
+//! items), 65 (700, 15), 61 (610, 14), 70 (715, 8), 62 (620, 5), 59 and 57 (590, 580): a
+//! `UseLevelGS` draw stops at the killed mob's ceiling. 195 items lie above their item's
+//! `MaxGearScore` (`2hSpear_Slots3_DropT5`, maximum 600, at 700 and 737), so the item's
+//! maximum is no ceiling of a drop. Entry ranges pass the ceilings (`ION` run: 750 to 780).
 
 use crate::Tables;
 use crate::item_rolls::ItemRollRow;
@@ -129,16 +137,18 @@ impl DropRolls {
                 let tier = usize::try_from(item.tier).ok()?.checked_sub(1)?;
                 *limits.get(tier)?
             });
-        if let Some(range) = level_limit {
-            return range;
-        }
-        let top = item.max_gear_score.max(item.min_gear_score);
         let ceiling = mob_level
             .and_then(|level| self.mob(level))
-            .map_or(top, |mob| mob.ceiling);
+            .map(|mob| mob.ceiling);
+        if let Some((low, high)) = level_limit {
+            return ceiling.map_or((low, high), |ceiling| (low.min(ceiling), high.min(ceiling)));
+        }
+        let top = item.max_gear_score.max(item.min_gear_score);
         (
             item.min_gear_score,
-            top.min(ceiling).max(item.min_gear_score),
+            ceiling
+                .map_or(top, |ceiling| top.min(ceiling))
+                .max(item.min_gear_score),
         )
     }
 
@@ -215,12 +225,43 @@ mod tests {
         // Level number 1 sorts first: zero-based level 0.
         assert_eq!(rolls.range(&level, &sword(), Some(0), None), (626, 695));
         assert_eq!(
+            rolls.range(&level, &sword(), Some(0), Some(80)),
+            (626, 695),
+            "a ceiling above the level's range keeps it"
+        );
+        assert_eq!(
             rolls.range(&level, &sword(), Some(1), Some(3)),
             (500, 500),
             "no limit at that level: the item's range under the mob's ceiling"
         );
         let plain = DropGearScore::default();
         assert_eq!(rolls.range(&plain, &sword(), None, Some(80)), (500, 625));
+    }
+
+    /// Retail: a level 65 player's tier 5 drops of a mob of level 61 come at 610, the mob's
+    /// `AILootGSCeiling`, 14 times in the retail loot bags; the player level's range is
+    /// 626 to 700.
+    #[test]
+    fn a_level_range_stops_at_the_mob_ceiling() {
+        let mut limits = [None; LIMIT_TIERS];
+        limits[4] = limit("626-700");
+        let rolls = DropRolls::build(
+            [(0, limits)],
+            [MobLootGearScore {
+                level: 61,
+                ceiling: 610,
+                ..MobLootGearScore::default()
+            }],
+        );
+        let level = DropGearScore {
+            use_level: true,
+            ..DropGearScore::default()
+        };
+        assert_eq!(rolls.range(&level, &sword(), Some(0), Some(61)), (610, 610));
+        assert_eq!(
+            rolls.gear_score(&level, &sword(), Some(0), Some(61), &mut |n: u32| n - 1),
+            610
+        );
     }
 
     #[test]

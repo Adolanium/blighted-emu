@@ -60,10 +60,13 @@ impl SimWorld {
                     content
                         .drop_rolls
                         .gear_score(hint, row, player_level, mob_level, &mut below);
-                let rolled =
-                    content
-                        .item_rolls
-                        .roll(&item_id, wanted, &hint.perks, &scales, &mut below);
+                let rolled = content.item_rolls.roll_drop(
+                    &item_id,
+                    wanted,
+                    &hint.perks,
+                    &scales,
+                    &mut below,
+                );
                 // One line per rolled item: what the drop rolled from (live 2026-12-12: three
                 // legendary drops whose rolls no log line told).
                 tracing::debug!(
