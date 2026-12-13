@@ -2606,7 +2606,9 @@ impl CageRunner {
             return;
         };
         let cooldowns_now: Vec<bool> = {
-            let world = RunnerWorld::of(self, state, frame).of_running(index);
+            let world = RunnerWorld::of(self, state, frame)
+                .of_running(index)
+                .with_clips_now();
             ability
                 .cooldowns
                 .iter()

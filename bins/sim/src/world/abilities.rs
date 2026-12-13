@@ -5666,6 +5666,26 @@ mod tests {
             /// abilities) about 1.2 s after the first.
             const STEPS: [(u64, ClientKey); 4] = [(0, Q), (15, CLICK), (24, CLICK), (36, Q)];
 
+            /// Mortar Shot, whose cooldown starts as its mode ends after a fired mortar
+            /// (`Ability_Blunderbuss_MortarShot_Active`: `SetCooldownTimer` case
+            /// `MortarChargeHasBeenFired`, `OnExit="Enable"`;
+            /// `playeractions_ability_blunderbuss.actionlist`, build 25810808).
+            const MORTAR_SHOT: &str = "Ability_Blunderbuss_MortarShot";
+
+            /// [`MORTAR_SHOT`]'s steps: Q, a click that fires a mortar after its mode came on
+            /// (1.6 s after Q, as the start's fragment ends), and Q again, which ends the mode.
+            const MORTAR_STEPS: [(u64, ClientKey); 3] = [(0, Q), (60, CLICK), (75, Q)];
+
+            /// The steps that use ability `ability`: the [`MORTAR_STEPS`] for [`MORTAR_SHOT`],
+            /// else the [`STEPS`].
+            fn steps_of(ability: &str) -> &'static [(u64, ClientKey)] {
+                if ability == MORTAR_SHOT {
+                    &MORTAR_STEPS
+                } else {
+                    &STEPS
+                }
+            }
+
             /// What some steps of one ability did.
             #[derive(Default)]
             struct Stepped {
@@ -5749,8 +5769,8 @@ mod tests {
 
             /// Every active ability of every weapon (an ability with a `Cooldowns_Player` row
             /// that a key action of the weapon's lists moves) but the [`HELD_AIM_OR_PLACED`]
-            /// ones starts its cooldown from the [`STEPS`] of a player with full mana and no
-            /// cooldown running ([`armed_with_ability`]).
+            /// ones starts its cooldown from its steps ([`steps_of`]) of a player with full mana
+            /// and no cooldown running ([`armed_with_ability`]).
             #[test]
             fn every_weapon_ability_starts_from_its_key() {
                 let runner = retail_runner();
@@ -5773,7 +5793,7 @@ mod tests {
                         .collect();
                     assert!(!abilities.is_empty(), "{} has abilities", weapon.tree());
                     for ability in abilities {
-                        let done = stepped(armed_with_ability(weapon, ability), &STEPS);
+                        let done = stepped(armed_with_ability(weapon, ability), steps_of(ability));
                         if done.cooldown(ability) {
                             started += 1;
                         } else if !HELD_AIM_OR_PLACED.contains(&ability.as_str()) {
@@ -5788,6 +5808,24 @@ mod tests {
                 assert!(
                     refused.is_empty(),
                     "{started} started; refused: {refused:#?}"
+                );
+            }
+
+            /// Mortar Shot starts its cooldown as its mode ends only after a fired mortar: Q
+            /// again with no shot ends the mode and starts none, a click in the mode and Q again
+            /// start it ([`MORTAR_SHOT`]).
+            #[test]
+            fn a_mortar_shot_starts_its_cooldown_only_after_a_fired_mortar() {
+                /// Q, and Q again after the mode came on, with no click.
+                const NO_SHOT: [(u64, ClientKey); 2] = [(0, Q), (75, Q)];
+                let armed = || Armed::of(BLUNDERBUSS, &[MORTAR_SHOT]);
+                assert!(
+                    !stepped(armed(), &NO_SHOT).cooldown(MORTAR_SHOT),
+                    "no mortar fired, no cooldown"
+                );
+                assert!(
+                    stepped(armed(), &MORTAR_STEPS).cooldown(MORTAR_SHOT),
+                    "a fired mortar starts it"
                 );
             }
 
@@ -7290,6 +7328,10 @@ mod tests {
             const RAIN_OF_ARROWS: &str = "Ability_Bow_RainofArrows";
             const RAIN_SPELL: &str = "Spell_Bow_Spell_RainOfArrows";
             const RAIN_SHOT_FRAGMENT: &str = "Bow_Shoot_RainOfArrows";
+            /// The rain's shot action: its cast and its cooldown share one branch, the
+            /// [`RAIN_CAST_MARKER`] with `HeavyAim` (`playeractions_ability_bow.actionlist`, build
+            /// 25810808).
+            const RAIN_SHOT_ACTION: &str = "Bow_RainOfArrows_Shoot";
             /// The marker of the rain's shot fragment in which `Bow_RainOfArrows_Shoot` casts the
             /// rain (its `CastSpell` tests the marker and `HeavyAim`;
             /// `playeractions_ability_bow.actionlist`, build 25810808).
@@ -7426,17 +7468,42 @@ mod tests {
                         .and_then(|record| self.times.get(record + 1).copied())
                 }
 
-                /// The casts of the rain that the shots make: for each start of the rain's
-                /// cooldown (its shot starts it), one plain cast in the record that reaches the
+                /// The times the rain's shot action ([`RAIN_SHOT_ACTION`]) started to play.
+                fn rain_shots(&self) -> Vec<u64> {
+                    self.plays
+                        .iter()
+                        .filter(|(_, plays)| plays.iter().any(|(own, _)| own == RAIN_SHOT_ACTION))
+                        .map(|(at, _)| *at)
+                        .collect()
+                }
+
+                /// The casts of the rain that the shots make: for each start of the rain's shot
+                /// ([`LiveRun::rain_shots`]), one plain cast in the record that reaches the
                 /// shot's [`RAIN_CAST_MARKER`]. The cast is an activity of the action, and the
                 /// activities read the clips of their own record (`CageRunner::activities_of`).
                 fn rain_casts_of_the_shots(&self) -> Vec<(u64, CastKind)> {
-                    self.cooldowns_of(RAIN_OF_ARROWS)
+                    self.rain_shots()
                         .into_iter()
                         .filter_map(|shot| self.record_reaching(shot, self.rain_cast_ms))
                         .filter_map(|record| self.times.get(record).copied())
                         .map(|at| (at, CastKind::Plain))
                         .collect()
+                }
+
+                /// The rain's casts and its cooldowns: both start in the record of each shot's
+                /// [`RAIN_CAST_MARKER`] ([`RAIN_SHOT_ACTION`]).
+                fn assert_rain_casts_and_cooldowns_at_the_marker(&self) {
+                    let casts = self.rain_casts_of_the_shots();
+                    assert_eq!(
+                        self.casts_of(RAIN_SPELL),
+                        casts,
+                        "each shot casts its rain at its marker"
+                    );
+                    assert_eq!(
+                        self.cooldowns_of(RAIN_OF_ARROWS),
+                        casts.iter().map(|(at, _)| *at).collect::<Vec<_>>(),
+                        "each shot starts the cooldown with its cast"
+                    );
                 }
             }
 
@@ -7574,9 +7641,9 @@ mod tests {
             /// Live 2026-12-01 16:55:36 (VM, every input bit of the records, ms after
             /// 16:55:36.022): F at 2,469 readies Rain of Arrows, its aim plays when the ready
             /// fragment's own time reaches its transition, the click at 3,540 places the rain's
-            /// spawn point by the aim's raycast, the shot plays in the next record with the
-            /// cooldown and casts the rain at its [`RAIN_CAST_MARKER`], and the ability ends with
-            /// the shot's fragment.
+            /// spawn point by the aim's raycast, the shot plays in the next record and casts the
+            /// rain at its [`RAIN_CAST_MARKER`] with the cooldown (the list starts both on that
+            /// marker), and the ability ends with the shot's fragment.
             #[test]
             fn the_live_rain_of_arrows_of_december_plays_ready_aim_shot_and_end() {
                 const PRESS_MS: u64 = 2_469;
@@ -7594,7 +7661,7 @@ mod tests {
                 let live = live_run(LIVE_BOW_KEYS_DEC_01, Names::Every, "f-dec01");
                 let ready = live.started("Bow_RainOfArrows_Ready");
                 let aim = live.started("Bow_RainOfArrows_AimSubState");
-                let shot = live.started("Bow_RainOfArrows_Shoot");
+                let shot = live.started(RAIN_SHOT_ACTION);
                 assert!(
                     (PRESS_MS..PRESS_MS + RECORDS_MS).contains(&ready),
                     "{ready}"
@@ -7616,12 +7683,8 @@ mod tests {
                     live.times[placed + 1],
                     "the shot in the record after the place"
                 );
-                assert_eq!(live.cooldowns_of(RAIN_OF_ARROWS), [shot]);
-                assert_eq!(
-                    live.casts_of(RAIN_SPELL),
-                    live.rain_casts_of_the_shots(),
-                    "the shot casts the rain at its marker"
-                );
+                assert_eq!(live.rain_shots(), [shot]);
+                live.assert_rain_casts_and_cooldowns_at_the_marker();
                 let shot_end = live.fragment_done_at(shot, live.rain_shot_ms);
                 assert_eq!(
                     live.performs_of(RAIN_OF_ARROWS, false),
@@ -7668,21 +7731,14 @@ mod tests {
                     (F_CLICK_MS..=F_CLICK_MS + CLICK_RECORDS_MS).contains(&placed_ms),
                     "placed at the click: {placed_ms}"
                 );
-                let rain_cooldowns = live.cooldowns_of(RAIN_OF_ARROWS);
-                assert_eq!(rain_cooldowns.len(), 1);
-                assert!(
-                    rain_cooldowns[0] > placed_ms,
-                    "the shot starts after the place"
-                );
-                assert_eq!(
-                    live.casts_of(RAIN_SPELL),
-                    live.rain_casts_of_the_shots(),
-                    "the shot casts the rain at its marker"
-                );
+                let rain_shots = live.rain_shots();
+                assert_eq!(rain_shots.len(), 1);
+                assert!(rain_shots[0] > placed_ms, "the shot starts after the place");
+                live.assert_rain_casts_and_cooldowns_at_the_marker();
                 let ends = live.performs_of(RAIN_OF_ARROWS, false);
                 assert_eq!(ends.len(), 1, "{ends:?}");
                 let shot_end = live
-                    .fragment_done_at(rain_cooldowns[0], live.rain_shot_ms)
+                    .fragment_done_at(rain_shots[0], live.rain_shot_ms)
                     .expect("the shot's end");
                 assert!(
                     ends[0] >= shot_end,
@@ -7717,15 +7773,8 @@ mod tests {
                         "placed at {placed_ms}, the press at {press_ms}"
                     );
                 }
-                assert_eq!(
-                    live.cooldowns_of(RAIN_OF_ARROWS).len(),
-                    SECOND_PRESSES_MS.len()
-                );
-                assert_eq!(
-                    live.casts_of(RAIN_SPELL),
-                    live.rain_casts_of_the_shots(),
-                    "each shot casts its rain at its marker"
-                );
+                assert_eq!(live.rain_shots().len(), SECOND_PRESSES_MS.len());
+                live.assert_rain_casts_and_cooldowns_at_the_marker();
             }
 
             /// Live 2026-11-21 03:13:00.900 to 03:13:12 (ms after 03:13:00.900): F at 361 aimed
@@ -7746,12 +7795,8 @@ mod tests {
                     (FIRST_CLICK_MS..=FIRST_CLICK_MS + TICK_MS).contains(&placed_ms),
                     "placed at the first click's record: {placed_ms}"
                 );
-                assert_eq!(live.cooldowns_of(RAIN_OF_ARROWS).len(), 1, "one shot");
-                assert_eq!(
-                    live.casts_of(RAIN_SPELL),
-                    live.rain_casts_of_the_shots(),
-                    "the shot casts the rain at its marker"
-                );
+                assert_eq!(live.rain_shots().len(), 1, "one shot");
+                live.assert_rain_casts_and_cooldowns_at_the_marker();
             }
 
             /// The live Penetrating Shot of 2026-11-19 (section `q-r-q-f`: Q at 1,100 and 6,660,

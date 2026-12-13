@@ -3735,12 +3735,19 @@ fn cooldowns(action: &Node) -> (Vec<FragmentCooldown>, Vec<CooldownActivity>) {
         if node.name != SET_COOLDOWN_ELEMENT {
             return false;
         }
-        let fragment = lone_fragment_test(&condition);
+        let cases: Vec<Condition> = node
+            .children
+            .iter()
+            .filter(|entry| entry.name == CONDITIONAL_ELEMENT)
+            .filter_map(|entry| entry.attribute(CASE_NAME_ATTRIBUTE))
+            .map(|name| Condition::External(name.to_owned()))
+            .collect();
         for (entry, ability) in std::iter::once(node)
             .chain(&node.children)
             .filter_map(|own| Some((own, own.attribute(ABILITY_ID_ATTRIBUTE)?)))
         {
-            match fragment {
+            let condition = cooldown_entry_condition(entry, &condition, &cases);
+            match lone_fragment_test(&condition) {
                 Some(fragment) => {
                     let cooldown = FragmentCooldown {
                         fragment: fragment.to_owned(),
@@ -3771,6 +3778,29 @@ fn cooldowns(action: &Node) -> (Vec<FragmentCooldown>, Vec<CooldownActivity>) {
         true
     });
     (of_fragments, with_branches)
+}
+
+/// The condition under which entry `entry` of a `SetCooldownTimer` activity in branches
+/// `branch` is on: a `<Conditional Name>` entry only while its named condition holds too, and a
+/// `<Default>` beside the named `cases` only while none of them holds. Inferred from the one
+/// player `Conditional` cooldown entry (build 25810808, `Ability_Blunderbuss_MortarShot_Active`):
+/// its `Default` does nothing and its `MortarChargeHasBeenFired` case starts Mortar Shot's
+/// cooldown as the action ends, so the cooldown starts after a fired mortar only; when the
+/// client picks the case is Unknown.
+fn cooldown_entry_condition(entry: &Node, branch: &Condition, cases: &[Condition]) -> Condition {
+    let own = match entry.name.as_str() {
+        CONDITIONAL_ELEMENT => entry
+            .attribute(CASE_NAME_ATTRIBUTE)
+            .map(|name| Condition::External(name.to_owned())),
+        DEFAULT_ELEMENT if !cases.is_empty() => {
+            Some(Condition::Not(Box::new(Condition::Any(cases.to_vec()))))
+        }
+        _ => None,
+    };
+    own.map_or_else(
+        || branch.clone(),
+        |own| Condition::All(vec![branch.clone(), own]),
+    )
 }
 
 /// The fragment that branch condition `condition` ([`walk_activities`]) only tests the play of:
@@ -6236,6 +6266,74 @@ mod tests {
         let [endless, on_exit] = cooldowns(BERSERK).try_into().expect("two cooldowns");
         assert_eq!(lengths(&endless), (Some(CooldownLength::Endless), None));
         assert_eq!(lengths(&on_exit), (None, Some(CooldownLength::Table)));
+    }
+
+    /// A `<Conditional Name>` cooldown entry is on only while its named condition holds, and the
+    /// `<Default>` beside it only while that condition does not
+    /// (`playeractions_ability_blunderbuss.actionlist`, `Ability_Blunderbuss_MortarShot_Active`
+    /// and its `MortarChargeHasBeenFired`, build 25810808, trimmed): Mortar Shot's cooldown
+    /// starts as the action ends only after a fired mortar.
+    #[test]
+    fn a_conditional_cooldown_entry_is_on_only_while_its_named_condition_holds() {
+        const ACTIVE: &str = "Ability_Blunderbuss_MortarShot_Active";
+        const FIRED_MARKER: &str = "MortarChargeFired";
+        let text = r#"<ActionList><Actions>
+ <Action Name="Ability_Blunderbuss_MortarShot_Active">
+  <ActivationCondition><IfMannequinTag TagName="Blunderbuss"/></ActivationCondition>
+  <Activities>
+   <SetCooldownTimer>
+    <Default AbilityID="Ability_Blunderbuss_MortarShot" CheckAllSlots="true" OnEnter="NoEffect" OnExit="NoEffect"/>
+    <Conditional Name="MortarChargeHasBeenFired" AbilityID="Ability_Blunderbuss_MortarShot" CheckAllSlots="true" OnEnter="NoEffect" OnExit="Enable"/>
+   </SetCooldownTimer>
+  </Activities>
+ </Action>
+</Actions>
+<Conditions>
+ <Or Name="MortarChargeHasBeenFired">
+  <And><IfMannequinTag TagName="Blunderbuss"/><IfMannequinMarker MarkerName="MortarChargeFired"/></And>
+ </Or>
+</Conditions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let [default, fired] = list
+            .action(ACTIVE)
+            .and_then(|action| action.ability.as_ref())
+            .map(|ability| ability.cooldowns.clone())
+            .expect("an ability action")
+            .try_into()
+            .expect("two cooldown entries");
+        let world = |markers| CageState {
+            tags: &["Blunderbuss"],
+            markers,
+            inputs: &[],
+        };
+        let not_fired = world(&[]);
+        let after_a_shot = world(&[FIRED_MARKER]);
+        assert!(
+            default.condition.holds_in(&not_fired),
+            "the default before a shot"
+        );
+        assert!(
+            !default.condition.holds_in(&after_a_shot),
+            "not after a shot"
+        );
+        assert!(
+            !fired.condition.holds_in(&not_fired),
+            "the case waits for a shot"
+        );
+        assert!(
+            fired.condition.holds_in(&after_a_shot),
+            "the case after a shot"
+        );
+        assert_eq!(
+            fired.length(fired.on_exit),
+            Some(CooldownLength::Table),
+            "its exit starts the table's cooldown"
+        );
+        assert_eq!(
+            default.length(default.on_exit),
+            None,
+            "the default starts none"
+        );
     }
 
     #[test]
