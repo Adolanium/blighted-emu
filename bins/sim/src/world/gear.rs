@@ -39,11 +39,6 @@ pub(super) use rolls::BagEntry;
 const FIRST_GEAR_VERSION: u64 = 3;
 /// How long a drawn weapon takes to reach the hand (retail 331 to 418 ms after the key).
 const ATTACH_MS: u64 = 331;
-/// How long after the actions' put-away the client is told: two input records. The client's own
-/// sheathe moves the weapon model at its marker; a put-away that comes first leaves the model in
-/// the hand (live 2026-12-13, a local server: told 36 ms after the record). Retail tells it 18
-/// to 68 ms (medians) after the client's call ([`Gear::put_away`]).
-const ACTION_PUT_AWAY_TELL_MS: u64 = 66;
 /// The main-hand options whose ammo the paperdoll carries (owner children 8 and 9).
 const AMMO_OPTIONS: usize = 2;
 /// The largest stack quantity: the world database stores it as an `INTEGER`.
@@ -754,12 +749,6 @@ impl Gear {
         self.sheathe_at_ms.is_some()
     }
 
-    /// The main-hand option slot the player holds out: the drawn one while no put-away is
-    /// coming ([`Gear::sheathes`]).
-    pub(super) fn held(&self) -> Option<u32> {
-        self.drawn.filter(|_| !self.sheathes())
-    }
-
     /// The main-hand option slot selected, kept while every weapon is sheathed.
     pub(super) const fn active(&self) -> u32 {
         self.active
@@ -793,9 +782,8 @@ impl Gear {
     /// `time_ns`): main-hand option `option` (0 for the first) selected, and drawn or not
     /// (`nw_sim_core::cage_runner::RunnerState::take_hand_change`). A draw is as by its weapon
     /// key ([`Gear::draw`]), a sheathe puts the drawn weapon away until the player draws again
-    /// ([`Gear::put_away`]), [`ACTION_PUT_AWAY_TELL_MS`] later ([`Gear::sheathe`]); a draw of
-    /// the same option before then keeps it. An empty option draws nothing (Inferred: the weapon
-    /// keys drew nothing from one before the actions led the hand).
+    /// ([`Gear::put_away`]). An empty option draws nothing (Inferred: the weapon keys drew
+    /// nothing from one before the actions led the hand).
     pub(super) fn take_hands(
         &mut self,
         (option, drawn): (u32, bool),
@@ -807,9 +795,6 @@ impl Gear {
             return HandMove::Kept;
         }
         if drawn {
-            if self.drawn == Some(picked) && self.sheathe_at_ms.take().is_some() {
-                return HandMove::Drawn;
-            }
             let before = self.drawn;
             if self.worn_item(picked).is_none() || !self.draw(option, now_ms, time_ns) {
                 return HandMove::Kept;
@@ -818,13 +803,6 @@ impl Gear {
                 HandMove::Swapped
             } else {
                 HandMove::Drawn
-            };
-        }
-        if self.drawn == Some(picked) {
-            return if self.sheathe(now_ms, ACTION_PUT_AWAY_TELL_MS) {
-                HandMove::Sheathed
-            } else {
-                HandMove::Kept
             };
         }
         let put_away = self.put_away(time_ns);
@@ -2994,7 +2972,6 @@ pub(crate) mod tests {
         assert_eq!(take(0, true), HandMove::Kept, "drawn already");
         assert_eq!(take(1, true), HandMove::Swapped);
         assert_eq!(take(1, false), HandMove::Sheathed);
-        assert_eq!(take(1, false), HandMove::Kept, "a put-away already coming");
         assert_eq!(take(0, false), HandMove::Sheathed, "the first selected");
         assert_eq!(take(2, true), HandMove::Kept, "the third option is empty");
         assert_eq!(gear.drawn(), None);
@@ -3005,42 +2982,6 @@ pub(crate) mod tests {
             "from all sheathed: a draw, no swap"
         );
         assert_eq!(gear.main_weapon().map(|(item, _)| item), Some(STAFF));
-    }
-
-    /// The actions' put-away reaches the client two records after the marker: the client's own
-    /// sheathe moves the model first. A draw of the same option before then keeps it drawn.
-    #[test]
-    fn the_actions_put_away_is_told_after_the_client_moved_the_model() {
-        const NOW: u64 = 10;
-        const AWAY_NS: u64 = 5;
-        let mut gear = starter_gear().expect("gear");
-        assert!(gear.draw_to_attack(1));
-        assert!(gear.take_change().is_some());
-        assert_eq!(
-            gear.take_hands((0, false), NOW, AWAY_NS),
-            HandMove::Sheathed
-        );
-        assert!(gear.sheathes(), "the runner reads it sheathed");
-        assert!(gear.take_change().is_none(), "not told yet");
-        gear.tick_hands(NOW + ACTION_PUT_AWAY_TELL_MS - 1, AWAY_NS);
-        assert!(gear.take_change().is_none(), "not told yet");
-        gear.tick_hands(NOW + ACTION_PUT_AWAY_TELL_MS, AWAY_NS);
-        assert_eq!(gear.drawn(), None);
-        assert!(gear.take_change().is_some(), "told");
-        assert!(gear.draw_to_attack(1));
-        assert!(gear.take_change().is_some());
-        assert_eq!(
-            gear.take_hands((0, false), NOW, AWAY_NS),
-            HandMove::Sheathed
-        );
-        assert_eq!(
-            gear.take_hands((0, true), NOW + 1, AWAY_NS),
-            HandMove::Drawn
-        );
-        gear.tick_hands(NOW + ACTION_PUT_AWAY_TELL_MS, AWAY_NS);
-        assert_eq!(gear.drawn(), Some(slot::MAIN_HAND_OPTION_1), "kept drawn");
-        assert!(!gear.sheathes());
-        assert!(gear.take_change().is_none(), "nothing to tell");
     }
 
     #[test]

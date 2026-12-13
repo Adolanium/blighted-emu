@@ -405,13 +405,14 @@ struct HandWeapon {
 }
 
 impl HandWeapon {
-    /// The weapon in the hand of `gear` ([`Gear::main_weapon`]): out while the player holds an
-    /// option out ([`Gear::held`]); `None` with no weapon or no row of it in `combat`.
+    /// The weapon in the hand of `gear` ([`Gear::main_weapon`]): out while an option is drawn
+    /// and no sheathe of deep water plays ([`Gear::sheathes`]); `None` with no weapon or no row
+    /// of it in `combat`.
     fn of(combat: &nw_content::combat::CombatData, gear: &Gear) -> Option<Self> {
         let (item, _) = gear.main_weapon()?;
         combat.weapon_of_item(item)?;
         Some(Self {
-            drawn: gear.held().is_some(),
+            drawn: gear.drawn().is_some() && !gear.sheathes(),
         })
     }
 }

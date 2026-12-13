@@ -9092,7 +9092,7 @@ mod tests {
 
     fn drawn(world: &SimWorld) -> Option<u32> {
         let entity = world.by_connection[&connection(1)];
-        world.world.get::<Player>(entity)?.gear.as_ref()?.held()
+        world.world.get::<Player>(entity)?.gear.as_ref()?.drawn()
     }
 
     #[test]
