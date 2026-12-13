@@ -1548,6 +1548,11 @@ pub struct Character {
     /// The start ([`DrivenStep::fragment_start_us`]) of the root-only fragment during which an
     /// attack's motion moved the body: the attack took that clip's root.
     attack_fragment_us: Option<u64>,
+    /// An attack's motion started ([`Character::start_attack_motion`]) and has not yet moved the
+    /// body: its first driven record takes the fragment it plays in as
+    /// [`Character::attack_fragment_us`].
+    #[serde(default)]
+    attack_fragment_open: bool,
     /// What the `OnEnter` of the facing activity that turns the body saved.
     facing_enter: Option<FacingEnter>,
     /// The slide of the player's `Sprint_*_180` turn clip ([`Self::set_sprint_180_root`]); none:
@@ -2562,6 +2567,7 @@ impl Character {
             body_yaw: None,
             action_motion: None,
             attack_fragment_us: None,
+            attack_fragment_open: false,
             facing_enter: None,
             sprint_180_root: None,
             sprint_180_step: None,
@@ -2926,6 +2932,20 @@ impl Character {
         self.advance(input, None, ground, sea_level_m)
     }
 
+    /// An attack's, ability's or hit reaction's motion starts: the fragment the body plays in
+    /// at its first driven record is the one whose clip root the motion takes
+    /// ([`Self::attack_fragment_us`]). A fragment that starts later, while the motion still
+    /// runs, is another action's: its clip root moves the body once the motion is over.
+    /// Observed (live 2026-12-13 04:18:19.54 to 04:18:20.82 UTC, records 64286 to 64324): the
+    /// great sword's `Burst` (root-only entry, its clip has no root) started while the heavy
+    /// charged swing's motion ran; the client stood through it with the forward key held, and
+    /// ours, which took `Burst` as the swing's fragment, walked the body 3.06 m on the keys
+    /// once the swing's motion was over.
+    pub fn start_attack_motion(&mut self) {
+        self.attack_fragment_us = None;
+        self.attack_fragment_open = true;
+    }
+
     /// Moves it by one input record whose motion an action's animation drives (an attack's root
     /// motion: `AnimationDrivenMotion`), `driven` m on the ground plane, over the walls and floors
     /// of `ground` as a key step goes; the keys start no dodge and no jump. Gives its motion.
@@ -3042,8 +3062,9 @@ impl Character {
         // holders already move the body by the same clip root (the attack's and the landing's
         // tables), or retail shows no root there: VM 2026-12-10, records 5827 to 5841, the client
         // jumped from a sprint at 0.035 to 0.09 m a record, where the `Jump` root is 0.18 m.
-        if driven.is_some() {
+        if driven.is_some() && self.attack_fragment_open {
             self.attack_fragment_us = dodge_step.map(|step| step.fragment_start_us);
+            self.attack_fragment_open = false;
         }
         let blocked_jump = self.swimming || wading || self.dodge.is_some();
         let root_step = dodge_step.filter(|step| {
@@ -5647,6 +5668,7 @@ mod tests {
             character.set_action_motion(ActionMotion::default());
             character.step(input(0, 0), &Flat, SEA);
             character.set_action_motion(root_only(ATTACK_FRAGMENT_US));
+            character.start_attack_motion();
             for _ in 0..RECORDS {
                 character.step_driven(forward, [0.0, ATTACK_STEP_M], &Flat, SEA);
             }
@@ -5685,6 +5707,51 @@ mod tests {
                 "{forward:?}: a fragment no attack moved in moves the body by its root: {moved}"
             );
         }
+    }
+
+    /// A root-only fragment that starts while an attack's motion runs is another action's
+    /// ([`Character::start_attack_motion`]): once the attack's motion is over its root, not the
+    /// held forward key, moves the body. Live 2026-12-13 04:18:19.54 UTC: the great sword's
+    /// `Burst` (no clip root) started in the heavy charged swing's motion, and the client stood
+    /// with the forward key held.
+    #[test]
+    fn a_root_only_fragment_that_starts_in_an_attack_motion_holds_the_body_after_it() {
+        /// The start of the swing's fragment, and of the ability's that cut in, runner µs.
+        const SWING_FRAGMENT_US: u64 = 1_000;
+        const ABILITY_FRAGMENT_US: u64 = 2_000;
+        /// Records of the swing's motion before and after the ability's fragment starts.
+        const RECORDS: usize = 5;
+        let standing = |fragment_start_us| ActionMotion {
+            facing: None,
+            key_hold_brake_mps2: None,
+            ability_keys: None,
+            driven: Some(DrivenStep {
+                local_m: [0.0; 2],
+                back: false,
+                root_only: true,
+                fragment_start_us,
+                kept: None,
+            }),
+        };
+        let forward = input(1, 0);
+        let mut character = Character::new(origin());
+        character.set_action_motion(standing(SWING_FRAGMENT_US));
+        character.start_attack_motion();
+        for _ in 0..RECORDS {
+            character.step_driven(forward, [0.0; 2], &Flat, SEA);
+        }
+        character.set_action_motion(standing(ABILITY_FRAGMENT_US));
+        for _ in 0..RECORDS {
+            character.step_driven(forward, [0.0; 2], &Flat, SEA);
+        }
+        for _ in 0..RECORDS {
+            character.step(forward, &Flat, SEA);
+        }
+        let moved = origin().horizontal_distance(character.position());
+        assert!(
+            moved < CLOSE,
+            "the ability's root holds the body, not the forward key: {moved}"
+        );
     }
 
     /// Armor weight does not change the body's speed: the `EquipLoadMoveSpeedMult` of the

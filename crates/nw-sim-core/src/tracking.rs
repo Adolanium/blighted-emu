@@ -374,6 +374,7 @@ impl TrackedBody {
         }
         let again: Vec<TakenRecord> = self.taken.drain(self.taken.len() - rewind..).collect();
         self.attack = Some(play(since_ms - rewound_ms));
+        self.character.start_attack_motion();
         self.dodge_wait_ms = None;
         let Some(first) = again.first() else {
             return self.character.position();
@@ -404,6 +405,7 @@ impl TrackedBody {
     /// no more until `keys_from_ms` after the start, when a movement key ends it.
     pub fn start_reaction(&mut self, motion: Arc<AttackMotion>, keys_from_ms: f32) {
         self.attack = Some(AttackPlay::new(motion, keys_from_ms, 0.0, true));
+        self.character.start_attack_motion();
     }
 
     /// An ability's fragment of motion `motion` started `since_ms` ago (below 0: it starts that
