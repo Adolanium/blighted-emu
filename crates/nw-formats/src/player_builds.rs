@@ -3,8 +3,9 @@
 //! the client's own data tables, for the light client bot (which reads no server crate).
 //! `content-tool player-builds` writes it from the content bundle (`nw_content::player_builds`).
 //!
+//! - The top character level.
 //! - Each weapon mastery (a `CategoricalProgressionData` row on the `WeaponMastery` rank table):
-//!   its point pool and the pool's `PointCap`, the nodes of its two trees (the pool's `ProgressionPointData` rows, placed by
+//!   its point pool, its top rank and the pool's `PointCap`, the nodes of its two trees (the pool's `ProgressionPointData` rows, placed by
 //!   their `AbilityData` row), the attribute its weapons scale with most, whether its weapons take
 //!   a shield, and the crafted items of the highest tier that train it.
 //! - The crafted shields and the crafted armor of the highest tier, by slot and weight.
@@ -14,6 +15,8 @@ use serde::{Deserialize, Serialize};
 /// Everything a bot picks its build from.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlayerBuilds {
+    /// The top character level, as the client shows it (1 is the first).
+    pub max_level: u32,
     /// The weapon masteries, by pool id.
     pub weapons: Vec<WeaponMastery>,
     /// The shield item ids.
@@ -27,6 +30,9 @@ pub struct PlayerBuilds {
 pub struct WeaponMastery {
     /// `ProgressionPointPool`, also the mastery's id (`GreatSwordAbilityTable`).
     pub pool: String,
+    /// The top rank, as the client shows it (1 is the first): `MaxLevel` of the mastery's
+    /// `CategoricalProgressionData` row, plus one.
+    pub max_rank: u16,
     /// `PointCap` of the pool (`ProgressionPoolData`): the points of a weapon at its top rank.
     pub point_cap: u32,
     /// The item ids of its weapons.

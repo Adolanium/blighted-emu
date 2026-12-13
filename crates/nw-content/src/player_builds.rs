@@ -18,6 +18,7 @@ use nw_formats::player_builds::{
 };
 
 use crate::Tables;
+use crate::progression::Progression;
 use crate::service_table::{self, ServiceTableError};
 
 /// The rank table of the weapon masteries (`CategoricalProgressionData.RankTableId`).
@@ -39,6 +40,11 @@ const SCALED_ATTRIBUTES: [Attribute; 4] = [
     Attribute::Focus,
 ];
 
+/// The offset of a level or rank as the client shows it from its zero-based value.
+const SHOWN_OFFSET: u32 = 1;
+
+/// A weapon mastery: its pool, the pool's point cap and its top rank as the client shows it.
+pub type MasteryRow<'a> = (&'a str, u32, u16);
 /// A progression point row: its id, its pool and the point it requires.
 pub type PointRow<'a> = (&'a str, &'a str, Option<&'a str>);
 /// Where an `AbilityData` row sits: its tree, its row and whether a slot can hold it.
@@ -51,6 +57,8 @@ pub type ItemRow<'a> = (&'a str, &'a str, Option<&'a str>, i64);
 /// The build table of `tables`.
 #[must_use]
 pub fn from_tables(tables: &Tables) -> PlayerBuilds {
+    let progression = Progression::of_tables(tables);
+    let shown = |zero_based: u32| zero_based.saturating_add(SHOWN_OFFSET);
     let caps: HashMap<&str, i64> = tables
         .progression_pool_data
         .iter()
@@ -64,7 +72,14 @@ pub fn from_tables(tables: &Tables) -> PlayerBuilds {
         .filter(|row| row.rank_table_id.as_deref() == Some(WEAPON_MASTERY_RANK_TABLE))
         .filter_map(|row| {
             let pool = row.progression_point_pool.as_deref()?;
-            Some((pool, u32::try_from(*caps.get(pool)?).ok()?))
+            let max_rank = progression
+                .mastery(&row.categorical_progression_id)?
+                .max_rank;
+            Some((
+                pool,
+                u32::try_from(*caps.get(pool)?).ok()?,
+                u16::try_from(shown(u32::from(max_rank))).ok()?,
+            ))
         });
     let points = tables
         .progression_point_data
@@ -123,15 +138,23 @@ pub fn from_tables(tables: &Tables) -> PlayerBuilds {
                 row.tier?,
             ))
         });
-    build(masteries, points, &places, weapons, items)
+    build(
+        shown(progression.max_level()),
+        masteries,
+        points,
+        &places,
+        weapons,
+        items,
+    )
 }
 
-/// The build table of the weapon mastery pools `masteries` (with their point caps), the
-/// progression points `points`,
-/// the tree places `places` (by ability id), the weapon rows `weapons` and the crafted items
-/// `items`. A mastery with no weapon item or no tree node is left out.
+/// The build table of the top character level `max_level`, the weapon masteries `masteries`,
+/// the progression points `points`, the tree places `places` (by ability id), the weapon rows
+/// `weapons` and the crafted items `items`. A mastery with no weapon item or no tree node is
+/// left out.
 pub fn build<'a>(
-    masteries: impl IntoIterator<Item = (&'a str, u32)>,
+    max_level: u32,
+    masteries: impl IntoIterator<Item = MasteryRow<'a>>,
     points: impl IntoIterator<Item = PointRow<'a>>,
     places: &HashMap<&str, NodePlace>,
     weapons: impl IntoIterator<Item = WeaponRow<'a>>,
@@ -164,17 +187,18 @@ pub fn build<'a>(
             trained.entry(weapon.1).or_default().push((item, weapon));
         }
     }
-    let mut masteries: Vec<(&str, u32)> = masteries.into_iter().collect();
+    let mut masteries: Vec<MasteryRow<'a>> = masteries.into_iter().collect();
     masteries.sort_unstable();
-    masteries.dedup_by_key(|(pool, _)| *pool);
+    masteries.dedup_by_key(|(pool, _, _)| *pool);
     let weapons = masteries
         .into_iter()
-        .filter_map(|(pool, point_cap)| {
+        .filter_map(|(pool, point_cap, max_rank)| {
             let trained = trained.get(pool)?;
             let nodes = nodes.remove(pool)?;
             let (_, first) = trained.first()?;
             Some(WeaponMastery {
                 pool: pool.to_owned(),
+                max_rank,
                 point_cap,
                 items: sorted(trained.iter().map(|(item, _)| *item)),
                 takes_shield: first.2,
@@ -199,6 +223,7 @@ pub fn build<'a>(
         .collect();
     armor.sort_by(|left, right| left.item.cmp(&right.item));
     PlayerBuilds {
+        max_level,
         weapons,
         shields,
         armor,
@@ -259,6 +284,8 @@ mod tests {
     const SWORD: &str = "SwordAbilityTable";
     const NO_ITEMS: &str = "MusketAbilityTable";
     const POINT_CAP: u32 = 20;
+    const MAX_RANK: u16 = 20;
+    const MAX_LEVEL: u32 = 65;
 
     fn places() -> HashMap<&'static str, NodePlace> {
         HashMap::from([
@@ -270,11 +297,12 @@ mod tests {
 
     fn builds() -> PlayerBuilds {
         build(
+            MAX_LEVEL,
             [
-                (GREAT_SWORD, POINT_CAP),
-                (SWORD, POINT_CAP),
-                (NO_ITEMS, POINT_CAP),
-                (GREAT_SWORD, POINT_CAP),
+                (GREAT_SWORD, POINT_CAP, MAX_RANK),
+                (SWORD, POINT_CAP, MAX_RANK),
+                (NO_ITEMS, POINT_CAP, MAX_RANK),
+                (GREAT_SWORD, POINT_CAP, MAX_RANK),
             ],
             [
                 ("Ability_Greatsword_Combo", GREAT_SWORD, None),
@@ -335,8 +363,10 @@ mod tests {
             .map(|weapon| weapon.pool.as_str())
             .collect();
         assert_eq!(pools, [GREAT_SWORD, SWORD]);
+        assert_eq!(builds.max_level, MAX_LEVEL);
         let great_sword = &builds.weapons[0];
         assert_eq!(great_sword.point_cap, POINT_CAP);
+        assert_eq!(great_sword.max_rank, MAX_RANK);
         assert_eq!(great_sword.items, ["2hGreatSword_A"]);
         assert!(!great_sword.takes_shield);
         assert_eq!(great_sword.attribute, Attribute::Strength);
