@@ -948,7 +948,8 @@ enum Reinstall {
 }
 
 /// The fragment of an upper layer that plays on after its action's deactivation ended the
-/// action before the fragment played out (`IfFragmentDone` with an exit offset): the layer shows
+/// action before the fragment played out by its `IfFragmentDone` with an exit offset, not by
+/// another test ([`CageRunner::ends_by_fragment_done`]): the layer shows
 /// it until it plays out or another action takes the layer, and while it plays, an attack key
 /// held from a press before the action's install gives no `attack_primary_virtual`
 /// ([`RunnerWorld::presses_only`]); a key held from a press after it does.
@@ -3019,6 +3020,28 @@ impl CageRunner {
         }
     }
 
+    /// Whether the deactivation of the running action at `index` holds only by its
+    /// `IfFragmentDone` tests: it does not hold when no fragment is done. Only such an end leaves
+    /// a tail ([`LayerTail`]). Observed (patched client trace and live log 2026-12-13 04:20:34.018
+    /// and 04:24:58.087 UTC): `Inventory_UpperBody` ended at its `Inventory_Exit_Done` marker
+    /// (0 ms in the moving `Inventory_UpperBody_Exit` entry of 1,800 ms), the client's upper layer
+    /// rested in that record, and ours showed the exit as a tail for 1.3 and 1.8 s more: 201
+    /// take-overs in one run.
+    fn ends_by_fragment_done(
+        &self,
+        state: &RunnerState,
+        frame: &CageFrame<'_>,
+        index: usize,
+    ) -> bool {
+        let world = RunnerWorld::of(self, state, frame)
+            .of_running(index)
+            .with_fragments_undone();
+        self.action(state.running[index].entry)
+            .deactivation
+            .as_ref()
+            .is_some_and(|condition| !condition.holds_in(&world))
+    }
+
     /// The tail ([`LayerTail`]) of `running`, an action of an upper layer that its deactivation
     /// ends before its fragment played out; `None` on the body and aim layers, and for a
     /// put-away ([`Self::puts_a_main_hand_away`]).
@@ -3553,7 +3576,12 @@ impl CageRunner {
                 if played_out && layer.is_some_and(|layer| layer != BODY_LAYER) {
                     state.played_out.push(running.entry);
                 } else {
-                    if deactivated && !played_out && row.length_ms > 0 && !row.loops {
+                    if deactivated
+                        && !played_out
+                        && row.length_ms > 0
+                        && !row.loops
+                        && self.ends_by_fragment_done(state, frame, index)
+                    {
                         state.tails.extend(self.tail_of(&running));
                     }
                     finished.push(index);
@@ -4830,6 +4858,9 @@ struct RunnerWorld<'r> {
     /// The actions' tags the tag tests read: the state's, or those of the first queue walk
     /// ([`RunnerState::end_exits`]).
     tags: Cow<'r, [String]>,
+    /// Every `IfFragmentDone` reads not done: whether a deactivation holds by its other tests
+    /// ([`CageRunner::ends_by_fragment_done`]).
+    fragments_undone: bool,
 }
 
 impl<'r> RunnerWorld<'r> {
@@ -4848,6 +4879,15 @@ impl<'r> RunnerWorld<'r> {
             sheathing: &[],
             hand: ActiveHand::of(state),
             tags: Cow::Borrowed(&state.tags),
+            fragments_undone: false,
+        }
+    }
+
+    /// The same world, where no fragment is done ([`RunnerWorld::fragments_undone`]).
+    fn with_fragments_undone(self) -> Self {
+        Self {
+            fragments_undone: true,
+            ..self
         }
     }
 
@@ -5098,6 +5138,9 @@ impl CageWorld for RunnerWorld<'_> {
     }
 
     fn fragment_done(&self, fragment: Option<&str>, exit_offset_ms: u32) -> bool {
+        if self.fragments_undone {
+            return false;
+        }
         let own = self.own.and_then(|index| self.state.running.get(index));
         let fragment = fragment.or(own.map(|running| running.fragment.as_str()));
         self.rows().any(|(running, row)| {
@@ -6734,6 +6777,84 @@ mod tests {
             state.running[0].fragment_us, started,
             "the fragment plays on"
         );
+    }
+
+    /// An upper-layer action that its exit marker ends leaves its layer at rest at once; one
+    /// that its `IfFragmentDone` ends before the fragment played out leaves a tail
+    /// ([`CageRunner::ends_by_fragment_done`]): `Inventory_UpperBody`, whose deactivation is
+    /// `IfFragmentDone` (host fragment) or the `Inventory_Exit_Done` marker
+    /// (`playeractions_inventory`, build 25810808).
+    #[test]
+    fn an_upper_action_ended_by_its_exit_marker_leaves_no_tail() {
+        const INVENTORY: &str = "Inventory_UpperBody";
+        const INVENTORY_EXIT: &str = "Inventory_UpperBody_Exit";
+        const INVENTORY_KEY: &str = "inventory";
+        const EXIT_DONE: &str = "Inventory_Exit_Done";
+        const INVENTORY_STATE: u8 = 34;
+        /// The moving `Inventory_UpperBody_Exit` entry: 1,800 ms, its marker at 0 ms.
+        const EXIT_LENGTH_MS: u64 = 1_800;
+        const EXIT_DONE_MS: u64 = 0;
+        /// An `IfFragmentDone` offset that ends the action well before the fragment's end.
+        const EXIT_OFFSET_MS: u32 = 1_500;
+        let runner = |with_marker: bool| {
+            let inventory = ListAction {
+                deactivation: Some(Condition::Any(vec![
+                    Condition::FragmentDone {
+                        fragment: None,
+                        exit_offset_ms: EXIT_OFFSET_MS,
+                    },
+                    Condition::Marker(EXIT_DONE.to_owned()),
+                ])),
+                ..action(
+                    INVENTORY,
+                    INVENTORY_EXIT,
+                    Condition::Input(InputTest::named(INVENTORY_KEY)),
+                )
+            };
+            let markers = with_marker
+                .then(|| FragmentMarker {
+                    name: EXIT_DONE.to_owned(),
+                    start_ms: EXIT_DONE_MS,
+                    end_ms: None,
+                })
+                .into_iter()
+                .collect();
+            let exit = FragmentRow {
+                scopes: vec![UPPER_BODY_SCOPE.to_owned()],
+                markers,
+                ..row(INVENTORY_EXIT, EXIT_LENGTH_MS, false)
+            };
+            let states = FragmentStates {
+                fragments: vec![FragmentState {
+                    layer: UPPER_LAYER,
+                    ..body_state(INVENTORY_EXIT, INVENTORY_STATE)
+                }],
+            };
+            let cage = one_list(vec![inventory], &[INVENTORY], vec![exit], Vec::new());
+            CageRunner::new(Arc::new(cage), Arc::new(slayer()), Arc::new(states))
+        };
+        let engine = NoEngine;
+        for (case, with_marker, tail) in
+            [("exit marker", true, false), ("fragment done", false, true)]
+        {
+            let runner = runner(with_marker);
+            let mut state = RunnerState::default();
+            runner.step(&mut state, &frame(&[INVENTORY_KEY], &[], &engine));
+            let mut records: u64 = 0;
+            while !state.running.is_empty() {
+                assert!(
+                    state.tails.is_empty(),
+                    "{case}: no tail while the action runs"
+                );
+                runner.step(&mut state, &frame(&[], &[], &engine));
+                records += 1;
+                assert!(
+                    records * FRAME_MS < EXIT_LENGTH_MS,
+                    "{case}: the action ends before its fragment plays out"
+                );
+            }
+            assert_eq!(!state.tails.is_empty(), tail, "{case}: the tail");
+        }
     }
 
     #[test]
