@@ -1,0 +1,57 @@
+name = "dungeon_ask"
+action = "dungeon_ask"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/motherwell-soultrial-fcbfce7d89d4c67f/motherwell-soultrial/dtls/ledger.bin"
+connection = "1760716608608:0"
+from_ms = 1781357086259
+to_ms = 1781357086470
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages arena reads each body and writes the same bytes back (checked by the gate); the header names the own PlayerArenaComponent (PLAYER_ARENA_FACET, Observed on 3 characters)",
+]
+note = "the remote ask of a soul trial (5039) from the expedition screen; the game mode field takes the bot's own game mode (CRC-32 of its lowercase id); the answer is 5038; recorded inputs: 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5039
+record = 1607
+after_frame = 6

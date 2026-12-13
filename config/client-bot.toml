@@ -56,11 +56,27 @@ course = ["stand", "walk_forward", "stand"]
 # invite; left out, every bot plays `course`. A duel pair: course = ["stand", "duel"] and
 # partner_course = ["stand", "duel_accept"].
 # partner_course = ["stand", "duel_accept"]
+# Bots in each group. The first bot of a group leads it and plays `course`; the others play
+# `partner_course`. The leader's first group invite names its first member, its second invite
+# the second member, and so on. A group of five: group_size = 5, course = ["stand",
+# "group_invite_and_accept", "group_invite_and_accept", "group_invite_and_accept",
+# "group_invite_and_accept"] and partner_course = ["stand", "group_accept"]. Left out: 2.
+# group_size = 2
+# A dungeon run: the game mode id of the client's game modes. After its course each bot waits
+# for its group, asks for the game mode from the expedition screen, enters, hunts the run's goals
+# and leaves after the run's end. It needs goals = "dungeon". Left out: no run.
+# dungeon = "DungeonShatteredObelisk"
+# The dungeon script file of the content folder (`content-tool dungeon-scripts` writes it from
+# the game paks): the encounter places of the run's level. Needed with dungeon.
+# dungeon_file = "local-data/content/25810808/instances/dungeon-scripts.json"
+# A retail capture ledger of a run through the same dungeon, in the captures folder. With no
+# enemy in view, a bot walks the retail player's way, past the encounters. Needed with dungeon.
+# dungeon_walk = "ow captures extracted/<run>/ledger.bin"
 # Where each bot walks after its course, metres east and north. Left out, the bot stands.
 # walk_to = [east, north]
 # Or the goals each bot goes after once its course is played, again and again: quest_places,
-# gatherables (spawned gather nodes), opponent (the players of another team) or enemies (mobs
-# and those players).
+# gatherables (spawned gather nodes), opponent (the players of another team), enemies (mobs
+# and those players) or dungeon (the enemies, and with none the run's next objective place).
 # At each goal it plays a built recipe of the goal's action (interact or light_attack).
 # goals = "enemies"
 # How near the place of walk_to or a goal counts as there, in metres.

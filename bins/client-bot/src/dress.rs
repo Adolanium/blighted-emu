@@ -262,11 +262,15 @@ fn next(task: &Task, world: &World) -> Next {
             else {
                 return Next::Wait("the weapon has no points or no ability table");
             };
-            // A bot of an earlier run with the same build owns its tree already.
+            // A bot of an earlier run with the same build owns its tree already: its abilities
+            // are mapped and it spent every node its points buy (a player spends the points it
+            // has, which can be fewer than the build's nodes).
             let (_, all_mapped) = tree_burst(pool, table, nodes);
             let owned = Proof::Spent {
                 pool,
-                spent: nodes.len(),
+                spent: nodes
+                    .len()
+                    .min(world.spent_points(pool) + usize::from(points)),
                 mapped: all_mapped,
             };
             if owned.holds(world) {

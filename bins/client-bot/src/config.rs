@@ -67,16 +67,34 @@ pub struct FleetConfig {
     pub metrics_urls: Vec<String>,
     /// The recipes each bot plays in order once in the game (recipe names).
     pub course: Vec<String>,
-    /// The recipes the second bot of each pair (bots 1, 3, 5, ...) plays in place of `course`:
-    /// the answer to its partner's duel challenge or group invite. Left out: every bot plays
-    /// `course`.
+    /// The recipes the members of each group (with groups of two: bots 1, 3, 5, ...) play in
+    /// place of `course`: the answer to their leader's duel challenge or group invite. Left out:
+    /// every bot plays `course`.
     #[serde(default)]
     pub partner_course: Vec<String>,
+    /// Bots in each group: the first one leads and plays `course`, its `n`th group invite names
+    /// its `n`th member. A duel pair is a group of two.
+    #[serde(default = "pair_size")]
+    pub group_size: usize,
+    /// The game mode id (`GameModeId` of the client's game modes) of a dungeon run: after its
+    /// course each bot waits for its group, asks for the game mode, enters, hunts the `dungeon`
+    /// goals and leaves after the run's end. Left out: no run.
+    #[serde(default)]
+    pub dungeon: Option<String>,
+    /// The dungeon script file of the content folder (`instances/dungeon-scripts.json`,
+    /// written by `content-tool dungeon-scripts` from the game paks): the encounter places of
+    /// the run's level. Needed with `dungeon`.
+    #[serde(default)]
+    pub dungeon_file: Option<PathBuf>,
+    /// A retail capture ledger of a run through the same dungeon, in the captures folder: the
+    /// route walks the retail player's way. Needed with `dungeon`.
+    #[serde(default)]
+    pub dungeon_walk: Option<PathBuf>,
     /// Where each bot walks after its course, east and north, m; left out: it stands.
     #[serde(default)]
     pub walk_to: Option<[f32; 2]>,
     /// The goals each bot goes after once its course is played, again and again, in place of
-    /// `walk_to`: `quest_places`, `gatherables`, `opponent` or `enemies`.
+    /// `walk_to`: `quest_places`, `gatherables`, `opponent`, `enemies` or `dungeon`.
     #[serde(default)]
     pub goals: Option<GoalSource>,
     /// How near the place of `walk_to` or a goal counts as there, m.
@@ -89,6 +107,11 @@ pub struct FleetConfig {
     /// seed gives each seat the same build.
     #[serde(default)]
     pub build_seed: u64,
+}
+
+/// The default group: a duel pair.
+const fn pair_size() -> usize {
+    crate::pairs::PAIR_SIZE
 }
 
 impl FleetConfig {
@@ -109,6 +132,23 @@ impl FleetConfig {
                 arrive_m: self.arrive_m,
             }))),
             (None, None) => Ok(None),
+        }
+    }
+
+    /// The game mode id, the dungeon script file and the walk ledger of the dungeon run, when
+    /// there is one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason when only some of `dungeon`, `dungeon_file` and `dungeon_walk` are
+    /// given.
+    pub fn dungeon_run(&self) -> Result<Option<(&str, &Path, &Path)>, String> {
+        match (&self.dungeon, &self.dungeon_file, &self.dungeon_walk) {
+            (Some(game_mode), Some(file), Some(walk)) => Ok(Some((game_mode, file, walk))),
+            (None, None, None) => Ok(None),
+            _ => Err(
+                "[fleet] needs all of dungeon, dungeon_file and dungeon_walk, or none".to_owned(),
+            ),
         }
     }
 

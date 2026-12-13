@@ -1,0 +1,53 @@
+name = "dungeon_teleport"
+action = "dungeon_teleport"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/motherwell-soultrial-fcbfce7d89d4c67f/motherwell-soultrial/dtls/ledger.bin"
+connection = "1760716608608:0"
+from_ms = 1781357089250
+to_ms = 1781357089420
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages arena reads each body and writes the same bytes back (checked by the gate); the header names the own PlayerArenaComponent (PLAYER_ARENA_FACET, Observed on 3 characters)",
+]
+note = "the press on the enter notification: a second 5037 and the teleport (946) in the same millisecond, sent once the own arena state queued the instance; recorded inputs: 171 rotate_pitch_mouse, 585 rotatepitch, 594 notificationAccept"
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [594]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5037
+record = 1888
+after_frame = 4
+
+[[steps]]
+kind = "send"
+type_index = 946
+record = 1888
+after_frame = 4

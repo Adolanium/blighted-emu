@@ -14,13 +14,15 @@
 //! other field stays the retail one.
 //!
 //! A message that carries the bot's own choice ([`Need::Own`]: an equip (3895), a weapon point
-//! (1112), a mapped ability (2701), an attribute spend (1502)) goes out only with the value the
-//! bot set ([`Prepared::with_fill`]); a course never plays it.
+//! (1112), a mapped ability (2701), an attribute spend (1502), the game mode of a remote dungeon
+//! ask (5039)) goes out only with the value the bot set ([`Prepared::with_fill`]); a course never
+//! plays it.
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use nw_capture::{ConnectionId, connection_messages};
+use nw_messages::arena::{ArenaClientMsg, REQUEST_REMOTE_INTERACT_TYPE_INDEX};
 use nw_messages::facet::EQUIP_ITEM_TYPE_INDEX;
 use nw_messages::game_mode::GameModeClientMsg;
 use nw_messages::generic_invite::{
@@ -88,7 +90,8 @@ pub enum Need {
     GroupInvite,
     /// A duel answer (3406): an invite in the own generic invite state (no field names it).
     GenericInvite,
-    /// An equip, a weapon point, a mapped ability or an attribute spend: the bot's own choice.
+    /// An equip, a weapon point, a mapped ability, an attribute spend or a dungeon ask: the
+    /// bot's own choice.
     Own,
 }
 
@@ -103,7 +106,8 @@ impl Need {
             EQUIP_ITEM_TYPE_INDEX
             | ASSIGN_POOL_POINTS_TYPE_INDEX
             | CHANGE_MAPPED_ABILITY_TYPE_INDEX
-            | SPEND_ATTRIBUTE_POINTS_TYPE_INDEX => Some(Self::Own),
+            | SPEND_ATTRIBUTE_POINTS_TYPE_INDEX
+            | REQUEST_REMOTE_INTERACT_TYPE_INDEX => Some(Self::Own),
             _ => None,
         }
     }
@@ -170,6 +174,8 @@ pub enum Fill {
         /// The points of each.
         points: Vec<u32>,
     },
+    /// A remote dungeon ask (5039): the game mode (CRC-32 of its lowercase id).
+    GameMode(u32),
 }
 
 impl Fill {
@@ -210,6 +216,18 @@ impl Fill {
                     points: points.clone(),
                 },
                 _ => return Err(refused()),
+            };
+            return Ok(filled.encode());
+        }
+        if let Some(call) = ArenaClientMsg::decode(type_index, body) {
+            let (Self::GameMode(game_mode), ArenaClientMsg::RequestRemoteInteract { header, .. }) =
+                (self, call.map_err(failed)?)
+            else {
+                return Err(refused());
+            };
+            let filled = ArenaClientMsg::RequestRemoteInteract {
+                header,
+                game_mode: *game_mode,
             };
             return Ok(filled.encode());
         }
@@ -368,7 +386,8 @@ pub fn fields_known(send: &ClientSend) -> Option<FieldsKnown> {
         return Some(FieldsKnown::Recorded);
     }
     let (type_index, body) = (send.type_index, send.body.as_slice());
-    let readers: [&dyn Fn() -> Option<Vec<u8>>; 10] = [
+    let readers: [&dyn Fn() -> Option<Vec<u8>>; 11] = [
+        &|| Some(ArenaClientMsg::decode(type_index, body)?.ok()?.encode()),
         &|| Some(PointsClientMsg::decode(type_index, body)?.ok()?.encode()),
         &|| InviteCall::decode(type_index, body)?.ok()?.encode().ok(),
         &|| {
@@ -430,6 +449,14 @@ impl PreparedSends {
         recipe.sends().into_iter().all(|(type_index, record, _)| {
             self.get(recipe, record, type_index)
                 .is_some_and(|prepared| prepared.filled(known).is_some())
+        })
+    }
+
+    /// Whether a message of `recipe` [`Need`]s `need`.
+    pub fn needs(&self, recipe: &Recipe, need: Need) -> bool {
+        recipe.sends().into_iter().any(|(type_index, record, _)| {
+            self.get(recipe, record, type_index)
+                .is_some_and(|prepared| prepared.need == Some(need))
         })
     }
 

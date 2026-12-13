@@ -9,9 +9,11 @@ mod common;
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use client_bot::dungeon::Route;
 use client_bot::recipe::{Proof, RECIPES_DIR, Recipe, read_recipes};
 use client_bot::world::World;
 use nw_capture::{RawMessage, SERVER_TO_CLIENT};
+use nw_messages::arena::ArenaServerMsg;
 use nw_messages::{MemberState, NO_GATHERABLE};
 use nw_rep_client::own_state::{own_members, server_envelopes};
 use nw_rep_client::rep::Received;
@@ -154,4 +156,75 @@ fn the_enemies_a_retail_player_fights_come_within_reach() {
             "{name}: the nearest enemy came {nearest} m near"
         );
     }
+}
+
+/// The answers of a retail soul trial read as the dungeon run reads them: the allowed answer to
+/// the ask, the queued instance, then the player in it, then out of it after its leave.
+#[test]
+fn a_retail_run_reads_as_the_dungeon_run_waits_for_it() {
+    let proof = proof("dungeon_ask");
+    let mut world = World::default();
+    let (mut allowed, mut queued, mut inside, mut out_again) = (false, false, false, false);
+    for message in common::proof_messages(&proof) {
+        read(&mut world, &message);
+        allowed |= world.take_arena_answers().iter().any(|answer| {
+            matches!(
+                answer,
+                ArenaServerMsg::RemoteInteractResult { allowed: true, .. }
+            )
+        });
+        queued |= allowed && world.queued();
+        inside |= queued && world.in_arena();
+        out_again |= inside && !world.in_arena();
+    }
+    assert!(allowed, "the ask was allowed");
+    assert!(queued, "the instance was queued after the answer");
+    assert!(inside, "the player stood in the instance after the queue");
+    assert!(out_again, "the player stood outside after its leave");
+}
+
+/// A retail group expedition run sets its end time in a game mode state the player sees, while
+/// the player stands in the instance. The client keeps one world through its handoffs: the
+/// connections of the ledger go through one [`World`] in order.
+#[test]
+fn a_retail_expedition_shows_its_run_end() {
+    const DEPTHS_RUN: &str = "ow captures extracted/the_depths_group_run_tank_pov-0482c75e657c3b98/the_depths_group_run_tank_pov/dtls/ledger.bin";
+    let bytes = std::fs::read(common::captures_dir().join(DEPTHS_RUN)).expect("the ledger reads");
+    let mut world = World::default();
+    let mut ended_inside = false;
+    for span in nw_capture::connections(&bytes).expect("the connections read") {
+        let messages = nw_capture::connection_messages(&bytes, span.id)
+            .expect("the connection reads")
+            .messages;
+        for message in &messages {
+            read(&mut world, message);
+            ended_inside |= world.take_run_end() && world.in_arena();
+        }
+    }
+    assert!(
+        ended_inside,
+        "the run's end came while the player was inside"
+    );
+}
+
+/// A retail run through Amrine and the dungeon script file give a route that walks the retail
+/// player's way: from the instance's start it goes north round the wall, not straight east to
+/// the first encounter.
+#[test]
+fn a_retail_walk_and_the_dungeon_script_file_give_a_run_its_route() {
+    const SCRIPTS: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../local-data/content/25810808/instances/dungeon-scripts.json"
+    );
+    const AMRINE_RUN: &str = "ow captures extracted/01-Amrine_Excavation-7f9a78dd54b66ed2/EXP-Amrine Excavation/ledger.bin";
+    const GAME_MODE: &str = "DungeonAmrine";
+    const AMRINE_ENCOUNTERS: usize = 6;
+    /// Where the instance puts a player (the own place of a live run).
+    const START: [f32; 2] = [660.3, 670.7];
+    let walk = common::captures_dir().join(AMRINE_RUN);
+    let mut route = Route::read(Path::new(SCRIPTS), GAME_MODE, &walk).expect("the route reads");
+    assert_eq!(route.len(), AMRINE_ENCOUNTERS);
+    let first = route.next(START).expect("the walk has a point");
+    assert!(first[1] > START[1], "the walk goes north first: {first:?}");
+    assert!(Route::read(Path::new(SCRIPTS), "NoSuchGameMode", &walk).is_err());
 }

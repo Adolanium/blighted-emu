@@ -1,0 +1,582 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The dungeon run of a bot (plan step 5, expeditions): the client's own way in and out, as a
+//! player uses the expedition screen, each step from a built recipe of a retail run:
+//!
+//! 1. In a group run the bot waits until its own groups state names a group (its course invited
+//!    the group or accepted the invite).
+//! 2. [`DUNGEON_ASK`]: the remote ask (5039) with the bot's game mode (CRC-32 of its lowercase
+//!    id); the answer 5038 says whether the player may use it.
+//! 3. [`DUNGEON_ACTIVATE`]: the activation (5037); the answer 6776 and the own arena state
+//!    (`isQueuedForDungeon`) say the instance waits.
+//! 4. [`DUNGEON_TELEPORT`]: the retail 5037 and 946; the own arena state says `isInArena` once
+//!    the bot stands in the instance.
+//! 5. Inside, the brain hunts the enemies in view ([`crate::brain::GoalSource::Dungeon`]) and
+//!    with none walks the run's [`Route`] (a retail player's walk), until a game mode state in view sets the run's end
+//!    time; after [`LEAVE_AFTER_END_MS`] (the end
+//!    chest and the last loot) the bot leaves with [`DUNGEON_LEAVE`] (926).
+//!
+//! Every wait reads only what the server sent; the bot keeps no rule of the server's.
+
+use std::path::Path;
+
+use nw_capture::{SERVER_TO_CLIENT, connection_messages, connections, is_retail_capture_path};
+use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::arena::{ActivateResponse, ArenaServerMsg};
+use nw_rep_client::own_state::server_envelopes;
+use nw_rep_client::rep::Received;
+
+use crate::body::{Body, BodyError};
+use crate::brain::{
+    DUNGEON_ACTIVATE, DUNGEON_ASK, DUNGEON_LEAVE, DUNGEON_TELEPORT, built_recipe, distance,
+    no_recipe_for_device,
+};
+use crate::recipe::Recipe;
+use crate::sends::{Fill, Known, OwnSend, PreparedSends};
+use crate::world::World;
+
+/// The longest wait for an arena answer, ms: the server asks its group service before it
+/// answers an activation.
+pub const ANSWER_TIMEOUT_MS: u64 = 30_000;
+/// The longest wait for the bot to stand in the instance after its teleport, ms: the loading
+/// screen and the handoff to the instance's sim.
+pub const ENTRY_TIMEOUT_MS: u64 = 90_000;
+/// The longest wait for a group, ms.
+pub const GROUP_TIMEOUT_MS: u64 = 120_000;
+/// Time from the run's end to the leave, ms: the bot opens no menu, it lets the end chest and
+/// the last loot come as a player does before it leaves.
+pub const LEAVE_AFTER_END_MS: u64 = 30_000;
+
+/// How near an encounter place counts as reached, m: the place is the encounter manager's, and
+/// its fight stands around it.
+pub const ROUTE_REACHED_M: f32 = 8.0;
+/// The distance between two points of a retail walk, m.
+pub const WALK_STEP_M: f32 = 10.0;
+/// A jump between two own places longer than this is a teleport: it starts a new leg, m.
+pub const TELEPORT_JUMP_M: f32 = 200.0;
+/// How near a walk point counts as passed, m.
+pub const WALK_POINT_PASSED_M: f32 = 4.0;
+/// How near the bot steers to a walk point, m: nearer than [`WALK_POINT_PASSED_M`], so the walk
+/// goes on before the bot stops.
+pub const ROUTE_ARRIVE_M: f32 = 1.0;
+/// How many walk points the bot looks at for the nearest one, from the next one on: a fight
+/// pulls the bot off the walk.
+pub const WALK_LOOKAHEAD: usize = 5;
+
+/// The way a run walks while no enemy is in view: the walk of a retail player through the same
+/// dungeon (its own places in a retail capture, [`WALK_STEP_M`] apart), in order, as a player
+/// who knows the way. The encounters of the game mode's level script (the dungeon script file
+/// that `content-tool dungeon-scripts` writes from the game paks) pick the leg of the capture
+/// that is in this dungeon and count how far the bot came. The bot reads only places: no rule of
+/// the server.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Route {
+    walk: Vec<[f32; 2]>,
+    next_point: usize,
+    encounters: Vec<[f32; 2]>,
+    reached: Vec<bool>,
+}
+
+impl Route {
+    /// A route along `walk` past `encounters`, east and north, m.
+    pub fn new(walk: Vec<[f32; 2]>, encounters: Vec<[f32; 2]>) -> Self {
+        let reached = vec![false; encounters.len()];
+        Self {
+            walk,
+            next_point: 0,
+            encounters,
+            reached,
+        }
+    }
+
+    /// The route of the game mode `game_mode_id`: its encounter places in the dungeon script
+    /// file `scripts` (`game_modes.<id>.encounters[].position`), and the leg of the retail
+    /// walk of the capture ledger `walk_ledger` that comes to the most of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason when a file does not read, the ledger is no retail capture, the game
+    /// mode has no encounter place, or no leg of the walk comes to one.
+    pub fn read(scripts: &Path, game_mode_id: &str, walk_ledger: &Path) -> Result<Self, String> {
+        let encounters = encounter_places(scripts, game_mode_id)?;
+        if !is_retail_capture_path(walk_ledger) {
+            return Err(format!("{}: not a retail capture", walk_ledger.display()));
+        }
+        let bytes = std::fs::read(walk_ledger)
+            .map_err(|error| format!("{}: {error}", walk_ledger.display()))?;
+        let comes_to = |leg: &[[f32; 2]]| {
+            encounters
+                .iter()
+                .filter(|place| {
+                    leg.iter()
+                        .any(|point| distance(*point, **place) <= ROUTE_REACHED_M)
+                })
+                .count()
+        };
+        let walk = retail_walk_legs(&bytes)?
+            .into_iter()
+            .map(|leg| (comes_to(&leg), leg))
+            .filter(|(count, _)| *count > 0)
+            .max_by_key(|(count, _)| *count)
+            .map(|(_, leg)| leg)
+            .ok_or_else(|| {
+                format!(
+                    "{}: no leg of the walk comes to an encounter of {game_mode_id}",
+                    walk_ledger.display()
+                )
+            })?;
+        Ok(Self::new(walk, encounters))
+    }
+
+    /// The walk point to go to from `here`: the nearest of the next [`WALK_LOOKAHEAD`] points,
+    /// or the one after it when `here` passed it; `None` at the walk's end. The encounters
+    /// within [`ROUTE_REACHED_M`] of `here` count as reached.
+    pub fn next(&mut self, here: [f32; 2]) -> Option<[f32; 2]> {
+        for (place, reached) in self.encounters.iter().zip(self.reached.iter_mut()) {
+            *reached |= distance(here, *place) <= ROUTE_REACHED_M;
+        }
+        let window = self.next_point..(self.next_point + WALK_LOOKAHEAD).min(self.walk.len());
+        if let Some(nearest) = window
+            .min_by(|a, b| distance(here, self.walk[*a]).total_cmp(&distance(here, self.walk[*b])))
+        {
+            self.next_point = nearest;
+        }
+        if self
+            .walk
+            .get(self.next_point)
+            .is_some_and(|point| distance(here, *point) <= WALK_POINT_PASSED_M)
+        {
+            self.next_point += 1;
+        }
+        self.walk.get(self.next_point).copied()
+    }
+
+    /// How many encounters were reached.
+    pub fn reached(&self) -> usize {
+        self.reached.iter().filter(|reached| **reached).count()
+    }
+
+    /// How many encounters the route has.
+    pub const fn len(&self) -> usize {
+        self.encounters.len()
+    }
+
+    /// Whether the route has no encounter.
+    pub const fn is_empty(&self) -> bool {
+        self.encounters.is_empty()
+    }
+}
+
+/// The encounter places of the game mode `game_mode_id` in the dungeon script file `path`.
+fn encounter_places(path: &Path, game_mode_id: &str) -> Result<Vec<[f32; 2]>, String> {
+    let text = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let file: serde_json::Value =
+        serde_json::from_slice(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+    let encounters = file["game_modes"][game_mode_id]["encounters"]
+        .as_array()
+        .ok_or_else(|| format!("{}: no encounters of {game_mode_id}", path.display()))?;
+    let places: Vec<[f32; 2]> = encounters
+        .iter()
+        .filter_map(|encounter| {
+            let position = encounter["position"].as_array()?;
+            let east = position.first()?.as_f64()?;
+            let north = position.get(1)?.as_f64()?;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "level places are f32 in the game"
+            )]
+            Some([east as f32, north as f32])
+        })
+        .collect();
+    if places.is_empty() {
+        return Err(format!(
+            "{}: no encounter place of {game_mode_id}",
+            path.display()
+        ));
+    }
+    Ok(places)
+}
+
+/// The legs of the retail player's walk in the capture ledger `bytes`: its own places as the
+/// bot's world reads them, connection after connection, [`WALK_STEP_M`] apart; a jump longer
+/// than [`TELEPORT_JUMP_M`] starts a new leg. A message the world cannot read is left out, as
+/// the bot leaves it.
+fn retail_walk_legs(bytes: &[u8]) -> Result<Vec<Vec<[f32; 2]>>, String> {
+    let mut world = World::default();
+    let mut legs: Vec<Vec<[f32; 2]>> = Vec::new();
+    for span in connections(bytes).map_err(|error| error.to_string())? {
+        let messages = connection_messages(bytes, span.id)
+            .map_err(|error| error.to_string())?
+            .messages;
+        for message in messages
+            .iter()
+            .filter(|message| message.direction == SERVER_TO_CLIENT)
+        {
+            for envelope in server_envelopes(&message.payload)? {
+                let _ = world.read(&Received {
+                    channel: message.channel,
+                    envelope,
+                });
+            }
+            let Some(place) = world.own_place() else {
+                continue;
+            };
+            let here = [place.x, place.y];
+            let last = legs.last().and_then(|leg| leg.last()).copied();
+            match (last, legs.last_mut()) {
+                (Some(last), Some(leg)) if distance(last, here) <= TELEPORT_JUMP_M => {
+                    if distance(last, here) >= WALK_STEP_M {
+                        leg.push(here);
+                    }
+                }
+                _ => legs.push(vec![here]),
+            }
+        }
+    }
+    Ok(legs)
+}
+
+/// Where a run stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// It waits for its group.
+    Grouping,
+    /// The ask went out; it waits for the answer.
+    Asking,
+    /// The activation went out; it waits for the instance.
+    Activating,
+    /// The teleport went out; it waits to stand in the instance.
+    Teleporting,
+    /// It stands in the instance and plays the run.
+    Inside,
+    /// The run ended; it leaves at its time.
+    Ended,
+    /// The leave went out; it waits to stand outside.
+    Leaving,
+    /// It left the instance after the run.
+    Over,
+}
+
+impl Stage {
+    /// The stage's name.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Grouping => "grouping",
+            Self::Asking => "asking",
+            Self::Activating => "activating",
+            Self::Teleporting => "teleporting",
+            Self::Inside => "inside",
+            Self::Ended => "ended",
+            Self::Leaving => "leaving",
+            Self::Over => "over",
+        }
+    }
+}
+
+/// What the brain does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunNext {
+    /// The run waits: the bot stands.
+    Wait,
+    /// The bot plays the run: it hunts its goals.
+    Hunt,
+}
+
+/// One bot's dungeon run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Run {
+    game_mode_id: String,
+    game_mode: u32,
+    grouped: bool,
+    stage: Stage,
+    since_ms: Option<u64>,
+    refusal: Option<String>,
+    entered: bool,
+    route: Route,
+}
+
+impl Run {
+    /// The run of the game mode `game_mode_id` along `route`; `grouped`: the bot waits for its
+    /// group first.
+    pub fn new(game_mode_id: &str, grouped: bool, route: Route) -> Self {
+        Self {
+            game_mode_id: game_mode_id.to_owned(),
+            game_mode: lowercase_crc32(game_mode_id),
+            grouped,
+            stage: Stage::Grouping,
+            since_ms: None,
+            refusal: None,
+            entered: false,
+            route,
+        }
+    }
+
+    /// The route place to walk to from `here` while the bot plays the run inside.
+    pub fn route_goal(&mut self, here: [f32; 2]) -> Option<[f32; 2]> {
+        matches!(self.stage, Stage::Inside | Stage::Ended)
+            .then(|| self.route.next(here))
+            .flatten()
+    }
+
+    /// Where the run stands.
+    pub const fn stage(&self) -> Stage {
+        self.stage
+    }
+
+    /// Whether the run stopped: it left the instance after the run, or a step was refused.
+    pub const fn over(&self) -> bool {
+        matches!(self.stage, Stage::Over) || self.refusal.is_some()
+    }
+
+    /// Why the run stopped early.
+    pub fn refusal(&self) -> Option<&str> {
+        self.refusal.as_deref()
+    }
+
+    /// One report line: the game mode, the stage, whether the bot stood in the instance, the
+    /// route places it reached, and the refusal.
+    pub fn line(&self) -> String {
+        let entered = if self.entered {
+            "entered"
+        } else {
+            "never entered"
+        };
+        let line = format!(
+            "{} {}: {entered}; route {} of {}",
+            self.game_mode_id,
+            self.stage.name(),
+            self.route.reached(),
+            self.route.len()
+        );
+        match &self.refusal {
+            Some(refusal) => format!("{line}; refused: {refusal}"),
+            None => line,
+        }
+    }
+
+    /// One step at `now_ms` (time since the bot started) while the bot is idle and alive: reads
+    /// the server's answers and plays the next recipe of the way in or out.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BodyError`] when a recipe is missing or cannot be played.
+    pub fn step(
+        &mut self,
+        body: &mut Body,
+        recipes: &[Recipe],
+        sends: &PreparedSends,
+        known: &Known,
+        now_ms: u64,
+    ) -> Result<RunNext, BodyError> {
+        let answers = body.world_mut().take_arena_answers();
+        let ended = body.world_mut().take_run_end();
+        if self.over() {
+            return Ok(RunNext::Wait);
+        }
+        let since = *self.since_ms.get_or_insert(now_ms);
+        let waited = now_ms.saturating_sub(since);
+        let world = body.world();
+        match self.stage {
+            Stage::Grouping => {
+                if self.grouped && world.own_group().is_none() {
+                    if waited >= GROUP_TIMEOUT_MS {
+                        self.refuse("the own groups state names no group");
+                    }
+                    return Ok(RunNext::Wait);
+                }
+                let recipe = recipe_of(recipes, DUNGEON_ASK, body)?;
+                let ask = OwnSend {
+                    type_index: nw_messages::arena::REQUEST_REMOTE_INTERACT_TYPE_INDEX,
+                    fill: Some(Fill::GameMode(self.game_mode)),
+                };
+                body.play_own(recipe, sends, &[ask])?;
+                self.next(Stage::Asking, now_ms);
+            }
+            Stage::Asking => {
+                let answer = answers.iter().find_map(|answer| match answer {
+                    ArenaServerMsg::RemoteInteractResult {
+                        game_mode, allowed, ..
+                    } if *game_mode == self.game_mode => Some(*allowed),
+                    _ => None,
+                });
+                match answer {
+                    Some(true) => {
+                        let recipe = recipe_of(recipes, DUNGEON_ACTIVATE, body)?;
+                        body.play(recipe, sends, known, None)?;
+                        self.next(Stage::Activating, now_ms);
+                    }
+                    Some(false) => self.refuse("the server does not allow the game mode"),
+                    None if waited >= ANSWER_TIMEOUT_MS => self.refuse("no answer to the ask"),
+                    None => {}
+                }
+            }
+            Stage::Activating => {
+                let refused = answers.iter().find_map(|answer| match answer {
+                    ArenaServerMsg::ActivateResult { response, .. }
+                        if *response != ActivateResponse::Success =>
+                    {
+                        Some(*response)
+                    }
+                    _ => None,
+                });
+                if let Some(response) = refused {
+                    self.refuse(&format!("activation answer {response:?}"));
+                } else if world.in_arena() {
+                    self.enter(now_ms);
+                } else if world.queued() {
+                    let recipe = recipe_of(recipes, DUNGEON_TELEPORT, body)?;
+                    body.play(recipe, sends, known, None)?;
+                    self.next(Stage::Teleporting, now_ms);
+                } else if waited >= ANSWER_TIMEOUT_MS {
+                    self.refuse("the own arena state never queued the instance");
+                }
+            }
+            Stage::Teleporting => {
+                if world.in_arena() {
+                    self.enter(now_ms);
+                } else if waited >= ENTRY_TIMEOUT_MS {
+                    self.refuse("the own arena state never said in the instance");
+                }
+            }
+            Stage::Inside => {
+                if ended {
+                    self.next(Stage::Ended, now_ms);
+                    return Ok(RunNext::Hunt);
+                }
+                if !world.in_arena() {
+                    self.refuse("put out of the instance before the run's end");
+                    return Ok(RunNext::Wait);
+                }
+                return Ok(RunNext::Hunt);
+            }
+            Stage::Ended => {
+                if !world.in_arena() {
+                    self.next(Stage::Over, now_ms);
+                } else if waited >= LEAVE_AFTER_END_MS {
+                    let recipe = recipe_of(recipes, DUNGEON_LEAVE, body)?;
+                    body.play(recipe, sends, known, None)?;
+                    self.next(Stage::Leaving, now_ms);
+                } else {
+                    return Ok(RunNext::Hunt);
+                }
+            }
+            Stage::Leaving => {
+                if !world.in_arena() {
+                    self.next(Stage::Over, now_ms);
+                } else if waited >= ENTRY_TIMEOUT_MS {
+                    self.refuse("the own arena state still says in the instance");
+                }
+            }
+            Stage::Over => {}
+        }
+        Ok(RunNext::Wait)
+    }
+
+    fn enter(&mut self, now_ms: u64) {
+        self.entered = true;
+        self.next(Stage::Inside, now_ms);
+    }
+
+    fn next(&mut self, stage: Stage, now_ms: u64) {
+        self.stage = stage;
+        self.since_ms = Some(now_ms);
+    }
+
+    fn refuse(&mut self, reason: &str) {
+        self.refusal = Some(reason.to_owned());
+    }
+}
+
+/// The built recipe of `action` for the body's device.
+fn recipe_of<'a>(
+    recipes: &'a [Recipe],
+    action: &str,
+    body: &Body,
+) -> Result<&'a Recipe, BodyError> {
+    built_recipe(recipes, action, body.device()).ok_or_else(|| no_recipe_for_device(action))
+}
+
+#[cfg(test)]
+mod tests {
+    use nw_messages::{InputDevice, InputHead};
+
+    use super::*;
+
+    const GAME_MODE: &str = "DungeonShatteredObelisk";
+
+    fn body() -> Body {
+        Body::new(InputDevice::Keys, InputHead::default())
+    }
+
+    #[test]
+    fn a_group_run_waits_for_the_group_and_stops_after_its_timeout() {
+        let mut run = Run::new(GAME_MODE, true, Route::default());
+        let mut body = body();
+        let known = Known::default();
+        let sends = PreparedSends::default();
+        let next = run
+            .step(&mut body, &[], &sends, &known, 0)
+            .expect("no recipe is looked up before the group");
+        assert_eq!(next, RunNext::Wait);
+        assert_eq!(run.stage(), Stage::Grouping);
+        assert!(!run.over());
+        run.step(&mut body, &[], &sends, &known, GROUP_TIMEOUT_MS)
+            .expect("the wait ends");
+        assert!(run.over());
+        assert_eq!(
+            run.line(),
+            format!(
+                "{GAME_MODE} grouping: never entered; route 0 of 0; refused: the own groups \
+                 state names no group"
+            )
+        );
+    }
+
+    #[test]
+    fn a_solo_run_asks_at_once_and_needs_its_recipe() {
+        let mut run = Run::new(GAME_MODE, false, Route::default());
+        let error = run
+            .step(
+                &mut body(),
+                &[],
+                &PreparedSends::default(),
+                &Known::default(),
+                0,
+            )
+            .expect_err("no ask recipe");
+        assert!(error.to_string().contains(DUNGEON_ASK), "{error}");
+    }
+
+    #[test]
+    fn a_route_walks_the_retail_points_in_order_and_counts_the_encounters() {
+        const ENCOUNTER: [f32; 2] = [0.0, 20.0];
+        let walk = vec![[0.0, 0.0], [0.0, 10.0], [0.0, 20.0], [10.0, 20.0]];
+        let mut route = Route::new(walk, vec![ENCOUNTER]);
+        assert_eq!(
+            route.next([0.0, 0.0]),
+            Some([0.0, 10.0]),
+            "the first point passed"
+        );
+        assert_eq!(route.next([0.0, 5.0]), Some([0.0, 10.0]));
+        assert_eq!(route.reached(), 0);
+        assert_eq!(
+            route.next([3.0, 16.0]),
+            Some([0.0, 20.0]),
+            "pulled off the walk, the bot goes to the nearest point ahead"
+        );
+        assert_eq!(route.reached(), 1, "the encounter is near");
+        assert_eq!(route.next([10.0, 20.0]), None, "the walk's end");
+        let mut outside = Run::new(GAME_MODE, false, Route::new(vec![[1.0, 1.0]], Vec::new()));
+        assert_eq!(
+            outside.route_goal([0.0, 0.0]),
+            None,
+            "no route before the instance"
+        );
+    }
+
+    #[test]
+    fn the_game_mode_goes_out_as_the_crc_of_its_lowercase_id() {
+        let run = Run::new(GAME_MODE, false, Route::default());
+        assert_eq!(run.game_mode, lowercase_crc32(&GAME_MODE.to_lowercase()));
+        assert_eq!(Stage::Over.name(), "over");
+    }
+}

@@ -18,6 +18,7 @@ pub mod build;
 pub mod camera;
 pub mod config;
 pub mod dress;
+pub mod dungeon;
 pub mod fight;
 pub mod fleet;
 pub mod pairs;

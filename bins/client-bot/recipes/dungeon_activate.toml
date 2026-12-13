@@ -1,0 +1,57 @@
+name = "dungeon_activate"
+action = "dungeon_activate"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/motherwell-soultrial-fcbfce7d89d4c67f/motherwell-soultrial/dtls/ledger.bin"
+connection = "1760716608608:0"
+from_ms = 1781357087380
+to_ms = 1781357087560
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages arena reads each body and writes the same bytes back (checked by the gate); the header names the own PlayerArenaComponent (PLAYER_ARENA_FACET, Observed on 3 characters)",
+]
+note = "the activation (5037) one second after the allowed 5038; the answer is 6776 and the own arena state isQueuedForDungeon; recorded inputs: 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 344 PlayerActionMapDisabled, 439 rotate_character"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [107, 171, 344, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [171, 344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5037
+record = 1709
+after_frame = 4
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false

@@ -231,6 +231,13 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
         config.fleet.partner_course.clone(),
         then,
     )?;
+    let kit = kit.with_group_size(config.fleet.group_size);
+    let kit = match config.fleet.dungeon_run()? {
+        Some((game_mode, scripts, walk)) => {
+            kit.with_dungeon(game_mode, scripts, &config.captures_dir.join(walk))?
+        }
+        None => kit,
+    };
     let kit = Arc::new(match &config.fleet.builds_file {
         Some(path) => kit.with_builds(path, config.fleet.build_seed, settings.bots)?,
         None => kit,
@@ -337,6 +344,9 @@ fn print_run(
         }
         if let Some(refused) = &bot.dress_refused {
             println!("bot {seat} build step refused: {refused}");
+        }
+        if let Some(dungeon) = &bot.dungeon {
+            println!("bot {seat} dungeon: {dungeon}");
         }
     }
     let count = |test: fn(&BotReport) -> bool| run.bots.iter().filter(|bot| test(bot)).count();

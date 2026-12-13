@@ -4,14 +4,21 @@
 //! `nw_rep_client::own_state`), its own life (its vitals), the level and phasing messages it
 //! answers, the entities in view with their last place, the answers to its interactions, the
 //! invites to it (its own groups and generic invite states), the system chat lines it gets
-//! (the answers to its game master lines), and what its build step reads: its bag, the unspent
-//! and spent points of its weapon pools, its ability tables and its unspent attribute points.
+//! (the answers to its game master lines), what its build step reads: its bag, the unspent
+//! and spent points of its weapon pools, its ability tables and its unspent attribute points,
+//! and what its dungeon run reads: its group, its arena state, the arena answers and the end
+//! of a run (a game mode state in view sets `endTimeSeconds`).
 //! Everything is read with `nw-messages`; nothing is computed by a server rule.
 
 use std::collections::BTreeMap;
 
+use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::arena::{
+    ArenaServerMsg, PLAYER_ARENA_COMPONENT, PLAYER_ARENA_TYPE_INDEX, PlayerArenaState,
+};
 use nw_messages::entity_ids::IdHolder;
 use nw_messages::game_mode_participant::NO_TEAM;
+use nw_messages::game_mode_state::{GAME_MODE_TYPE_INDEX, GameModeState};
 use nw_messages::keyed_list::IndexedList;
 use nw_messages::social::SocialPush;
 use nw_messages::social::chat::{
@@ -25,12 +32,16 @@ use nw_messages::{
 };
 use nw_messages::{
     EntitySlots, HEALTHY_GATHERABLE, InputPosition, LOCAL_PLAYER_INTEREST, MemberState,
-    MessageError, PLAYER_VITALS_ID, RAW_ID_LEN, ServerMessage, SlotRead, SlotUpdate, VitalsData,
-    WorldPosition, facet_of_raw_id, number_of_seen_raw_id, release_raw_id,
+    MessageError, PLAYER_VITALS_ID, RAW_ID_LEN, Reader, ServerMessage, SlotRead, SlotUpdate,
+    VitalsData, WorldPosition, facet_of_raw_id, number_of_seen_raw_id, release_raw_id,
 };
 use nw_rep_client::own_state::{KeptState, OwnStateReader};
 use nw_rep_client::rep::Received;
 use thiserror::Error;
+
+/// The game mode value the client's progress screen reads as the run's end time
+/// (`endTimeSeconds`, `mprogress.luac`): set once the run ended.
+const END_TIME_VALUE: &str = "endTimeSeconds";
 
 /// A server message that does not read.
 #[derive(Debug, Error)]
@@ -174,6 +185,15 @@ pub struct World {
     ability_tables: Vec<MappedTable>,
     /// The own unspent attribute points.
     unspent_attributes: Option<u32>,
+    /// The own group (`groupId` of the own groups state), while the bot is in one.
+    own_group: Option<[u8; RAW_ID_LEN]>,
+    /// The own arena state: in an instance, and its instance waits for the teleport.
+    in_arena: bool,
+    queued: bool,
+    /// The arena answers (5038, 6776) not taken yet.
+    arena_answers: Vec<ArenaServerMsg>,
+    /// A game mode state in view set its run's end time since the last take.
+    run_ended: bool,
     received: u64,
 }
 
@@ -251,6 +271,7 @@ impl World {
                 });
             }
             ServerMessage::InteractionEnded(_) => self.interactions.push(InteractionAnswer::Ended),
+            ServerMessage::Arena(answer) => self.arena_answers.push(answer),
             _ => {}
         }
         Ok(answers)
@@ -267,6 +288,7 @@ impl World {
             release_raw_id(self.holder, gone);
         }
         for update in &read.updates {
+            self.run_ended |= sets_end_time(update);
             if update.interest == LOCAL_PLAYER_INTEREST {
                 self.own_card_seen |= update.card.is_some();
                 if let Some(dead) = vitals_dead(update) {
@@ -275,6 +297,7 @@ impl World {
                 self.read_own_invites(update);
                 self.read_own_goals(update);
                 self.read_own_build(update);
+                self.read_own_arena(update)?;
                 self.own_states
                     .add_members(0, self.received, &update.members)
                     .map_err(WorldError::OwnState)?;
@@ -417,15 +440,15 @@ impl World {
             .map(|(entity, seen)| (*entity, seen))
     }
 
-    /// The places of the own objectives' POIs that are in view.
-    pub fn quest_places(&self) -> Vec<WorldPosition> {
+    /// The entities and places of the own objectives' POIs that are in view.
+    pub fn quest_places(&self) -> Vec<(u64, WorldPosition)> {
         self.quest_pois
             .values()
             .filter_map(|poi| {
                 self.entities
-                    .values()
-                    .find(|seen| seen.facet == Some(*poi))
-                    .and_then(|seen| seen.place)
+                    .iter()
+                    .find(|(_, seen)| seen.facet == Some(*poi))
+                    .and_then(|(entity, seen)| seen.place.map(|place| (*entity, place)))
             })
             .collect()
     }
@@ -457,10 +480,17 @@ impl World {
         for member in &update.members {
             match &member.state {
                 MemberState::Groups(GroupsState {
-                    inbound_invites: Some(invites),
+                    group_id,
+                    inbound_invites,
                     ..
                 }) => {
-                    self.group_invites = invites.elements.iter().map(|data| data.invite).collect();
+                    if let Some(invites) = inbound_invites {
+                        self.group_invites =
+                            invites.elements.iter().map(|data| data.invite).collect();
+                    }
+                    if let Some(group) = group_id {
+                        self.own_group = (*group != [0; RAW_ID_LEN]).then_some(*group);
+                    }
                 }
                 MemberState::GenericInvite(state) => {
                     if let Some(id) = state.invite_id {
@@ -470,6 +500,54 @@ impl World {
                 _ => {}
             }
         }
+    }
+
+    /// Keeps the flags of the own arena state of `update`.
+    fn read_own_arena(&mut self, update: &SlotUpdate) -> Result<(), WorldError> {
+        for member in &update.members {
+            let MemberState::Recorded {
+                class: PLAYER_ARENA_TYPE_INDEX,
+                body,
+            } = &member.state
+            else {
+                continue;
+            };
+            if member.component != PLAYER_ARENA_COMPONENT {
+                continue;
+            }
+            let state = PlayerArenaState::decode(body).map_err(|source| WorldError::Message {
+                type_index: PLAYER_ARENA_TYPE_INDEX,
+                source,
+            })?;
+            self.in_arena = state.in_arena.unwrap_or(self.in_arena);
+            self.queued = state.queued.unwrap_or(self.queued);
+        }
+        Ok(())
+    }
+
+    /// The own group, while the bot is in one.
+    pub const fn own_group(&self) -> Option<[u8; RAW_ID_LEN]> {
+        self.own_group
+    }
+
+    /// Whether the own arena state says the bot is in an instance.
+    pub const fn in_arena(&self) -> bool {
+        self.in_arena
+    }
+
+    /// Whether the own arena state says the bot's instance waits for its teleport.
+    pub const fn queued(&self) -> bool {
+        self.queued
+    }
+
+    /// The arena answers since the last take.
+    pub fn take_arena_answers(&mut self) -> Vec<ArenaServerMsg> {
+        std::mem::take(&mut self.arena_answers)
+    }
+
+    /// Whether a game mode state in view set its run's end time since the last take.
+    pub fn take_run_end(&mut self) -> bool {
+        std::mem::take(&mut self.run_ended)
     }
 
     /// The first invite to the own player's group, from the own groups state.
@@ -536,6 +614,39 @@ impl World {
     pub fn take_interactions(&mut self) -> Vec<InteractionAnswer> {
         std::mem::take(&mut self.interactions)
     }
+}
+
+/// Whether `update` holds a game mode state whose values set the run's end time
+/// ([`END_TIME_VALUE`]). The bundle reader keeps a game mode state as its bytes (it has no
+/// reader of the class); a body the game mode reader does not read whole (a change of its
+/// replicated lists) names no end time.
+fn sets_end_time(update: &SlotUpdate) -> bool {
+    let end_time = lowercase_crc32(END_TIME_VALUE);
+    update.members.iter().any(|member| {
+        let MemberState::Recorded {
+            class: GAME_MODE_TYPE_INDEX,
+            body,
+        } = &member.state
+        else {
+            return false;
+        };
+        game_mode_state(body)
+            .and_then(|state| state.values)
+            .is_some_and(|values| {
+                values
+                    .elements
+                    .iter()
+                    .any(|(key, value)| *key == end_time && *value != 0)
+            })
+    })
+}
+
+/// The game mode state of the whole body `body`.
+fn game_mode_state(body: &[u8]) -> Option<GameModeState> {
+    let mut reader = Reader::new(body);
+    let state = GameModeState::read(&mut reader).ok()?;
+    reader.finish().ok()?;
+    Some(state)
 }
 
 /// The vitals id of the creature vitals of `update` (not the player's).
@@ -648,6 +759,70 @@ mod tests {
     }
 
     #[test]
+    fn the_dungeon_run_reads_the_own_group_the_arena_state_and_the_run_end() {
+        const GROUP: [u8; RAW_ID_LEN] = [7; RAW_ID_LEN];
+        const END_S: u64 = 1_790_000_000;
+        let mut world = World::default();
+        let groups = |group_id| {
+            own_update(vec![MemberState::Groups(GroupsState {
+                group_id: Some(group_id),
+                ..GroupsState::default()
+            })])
+        };
+        world.read_own_invites(&groups(GROUP));
+        assert_eq!(world.own_group(), Some(GROUP));
+        world.read_own_invites(&groups([0; RAW_ID_LEN]));
+        assert_eq!(world.own_group(), None, "an all-zero group is none");
+        let arena = |state: PlayerArenaState| SlotUpdate {
+            members: vec![state.member().expect("the state encodes")],
+            ..own_update(Vec::new())
+        };
+        world
+            .read_own_arena(&arena(PlayerArenaState {
+                queued: Some(true),
+                ..PlayerArenaState::default()
+            }))
+            .expect("the state reads");
+        assert!(world.queued() && !world.in_arena());
+        world
+            .read_own_arena(&arena(PlayerArenaState {
+                in_arena: Some(true),
+                ..PlayerArenaState::default()
+            }))
+            .expect("the state reads");
+        assert!(
+            world.queued() && world.in_arena(),
+            "a child left out keeps its value"
+        );
+        let values = |end_s| {
+            let state = GameModeState {
+                values: Some(FullList::first(vec![(
+                    lowercase_crc32(END_TIME_VALUE),
+                    end_s,
+                )])),
+                ..GameModeState::default()
+            };
+            let mut writer = nw_messages::Writer::new();
+            state.write(&mut writer).expect("the state writes");
+            SlotUpdate {
+                members: vec![BundleMember {
+                    component: 1,
+                    state: MemberState::Recorded {
+                        class: GAME_MODE_TYPE_INDEX,
+                        body: writer.finish(),
+                    },
+                }],
+                ..own_update(Vec::new())
+            }
+        };
+        assert!(
+            !sets_end_time(&values(0)),
+            "no end time while the run goes on"
+        );
+        assert!(sets_end_time(&values(END_S)));
+    }
+
+    #[test]
     fn the_own_invites_come_from_the_groups_and_generic_invite_states() {
         let mut world = World::default();
         let invite = GroupInviteData::plain(
@@ -717,7 +892,7 @@ mod tests {
                 },
             );
         }
-        assert_eq!(world.quest_places(), vec![place(3.0)]);
+        assert_eq!(world.quest_places(), vec![(1, place(3.0))]);
     }
 
     #[test]

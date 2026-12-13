@@ -1,0 +1,39 @@
+name = "dungeon_leave"
+action = "dungeon_leave"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/motherwell-soultrial-fcbfce7d89d4c67f/motherwell-soultrial/dtls/ledger.bin"
+connection = "1760716608608:0"
+from_ms = 1781357177090
+to_ms = 1781357177260
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages arena reads each body and writes the same bytes back (checked by the gate); the header names the own PlayerArenaComponent (PLAYER_ARENA_FACET, Observed on 3 characters)",
+]
+note = "the leave of the instance (926 ForfeitArena, flag 0); the server sends the loading screen and the handoff back to the open world; recorded inputs: 321 move_up"
+
+[[steps]]
+kind = "frames"
+frames = 4
+keys = []
+activity = "idle"
+interaction = false
+recorded = [321]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = true
+recorded = [321]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 926
+record = 11056
+after_frame = 4

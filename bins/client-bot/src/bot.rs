@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! One light bot of a fleet: its [`Body`] reads the server and sends the client's messages, its
 //! [`Brain`] picks the next recipe or the keys toward a place, and its partner's character id
-//! comes from the fleet's [`Pairs`]. A bot with a build plays its [`Setup`] first.
+//! comes from the fleet's [`Pairs`]. A bot with a build plays its [`Setup`] first. A bot of a
+//! dungeon fleet plays its [`Run`] after its course.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -14,11 +15,13 @@ use nw_rep_client::udp::RepOutcome;
 
 use crate::body::{Body, BodyError};
 use crate::brain::{
-    BLOCK, Brain, DODGE, EQUIP_ITEM, HEAVY_ATTACK, LIGHT_ATTACK, RESPAWN, SPEND_ATTRIBUTES,
+    BLOCK, Brain, DODGE, DUNGEON_ACTIVATE, DUNGEON_ASK, DUNGEON_LEAVE, DUNGEON_TELEPORT,
+    EQUIP_ITEM, GoalSource, HEAVY_ATTACK, LIGHT_ATTACK, RESPAWN, SPEND_ATTRIBUTES,
     SPEND_WEAPON_POINTS, Then, WEAPON_SWAP, built_recipe,
 };
 use crate::build::Build;
 use crate::dress::Dress;
+use crate::dungeon::{Route, Run};
 use crate::fight::ABILITY_RECIPES;
 use crate::fleet::FleetBot;
 use crate::pairs::Pairs;
@@ -38,11 +41,13 @@ pub struct Kit {
     pub sends: PreparedSends,
     /// The recipes each bot plays in order.
     pub course: Vec<String>,
-    /// The recipes the second bot of each pair plays in order, in place of `course`; empty:
+    /// The recipes the members of each group play in order, in place of `course`; empty:
     /// `course`.
     pub partner_course: Vec<String>,
-    /// The character ids of the fleet's bots.
+    /// The character ids of the fleet's bots and the size of its groups.
     pub pairs: Pairs,
+    /// The game mode id and the route of each bot's dungeon run, when the fleet runs one.
+    pub dungeon: Option<(String, Route)>,
     /// The device of the course's recipes.
     pub device: InputDevice,
     /// The head of the inputs: the head of the first retail input of the course's first recipe.
@@ -142,7 +147,50 @@ impl Kit {
             then,
             builds: Vec::new(),
             seed: 0,
+            dungeon: None,
         })
+    }
+
+    /// This kit with groups of `size` bots: the first bot of each group plays `course`, the
+    /// others `partner_course`.
+    #[must_use]
+    pub fn with_group_size(mut self, size: usize) -> Self {
+        self.pairs = Pairs::new(size);
+        self
+    }
+
+    /// This kit with a dungeon run of the game mode `game_mode_id` for each bot, along its
+    /// route from the dungeon script file `scripts` and the retail walk of the capture ledger
+    /// `walk_ledger` ([`Route::read`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason when the bots hunt no dungeon goals after their course, a recipe of
+    /// the way in or out is not built for the course's device, or the route does not read.
+    pub fn with_dungeon(
+        mut self,
+        game_mode_id: &str,
+        scripts: &Path,
+        walk_ledger: &Path,
+    ) -> Result<Self, String> {
+        if !matches!(self.then, Some(Then::Hunt(hunt)) if hunt.goals == GoalSource::Dungeon) {
+            return Err("a dungeon run needs goals = \"dungeon\"".to_owned());
+        }
+        for action in [
+            DUNGEON_ASK,
+            DUNGEON_ACTIVATE,
+            DUNGEON_TELEPORT,
+            DUNGEON_LEAVE,
+        ] {
+            if built_recipe(&self.recipes, action, self.device).is_none() {
+                return Err(format!(
+                    "a dungeon run needs a built {action} recipe for the course's device"
+                ));
+            }
+        }
+        let route = Route::read(scripts, game_mode_id, walk_ledger)?;
+        self.dungeon = Some((game_mode_id.to_owned(), route));
+        Ok(self)
     }
 
     /// This kit with a build for each of `bots` seats, picked from the player build table of
@@ -172,10 +220,9 @@ impl Kit {
         Ok(self)
     }
 
-    /// Bot `seat` of this kit: the second bot of a pair plays the partner course, when one is
-    /// given.
+    /// Bot `seat` of this kit: a group member plays the partner course, when one is given.
     pub fn bot(self: &Arc<Self>, seat: usize) -> LightBot {
-        let course = if Pairs::first(seat) || self.partner_course.is_empty() {
+        let course = if self.pairs.leads(seat) || self.partner_course.is_empty() {
             &self.course
         } else {
             &self.partner_course
@@ -188,6 +235,9 @@ impl Kit {
             .seed
             .wrapping_add(u64::try_from(seat).unwrap_or(u64::MAX));
         brain.fight_with(seat_seed);
+        if let Some((game_mode, route)) = &self.dungeon {
+            brain.run(Run::new(game_mode, self.pairs.size() > 1, route.clone()));
+        }
         let build = self.builds.get(seat).cloned();
         LightBot {
             kit: Arc::clone(self),
@@ -240,6 +290,8 @@ pub struct BotReport {
     pub setup_refused: Option<String>,
     /// The build step task the bot could not carry out, and why.
     pub dress_refused: Option<String>,
+    /// Where its dungeon run stands ([`Run::line`]).
+    pub dungeon: Option<String>,
 }
 
 impl FleetBot for LightBot {
@@ -276,7 +328,9 @@ impl FleetBot for LightBot {
             &mut self.body,
             &self.kit.recipes,
             &self.kit.sends,
-            self.kit.pairs.partner(self.seat),
+            self.kit
+                .pairs
+                .partner(self.seat, self.brain.partner_calls()),
             now_ms,
         )?;
         self.body.tick(client, now_ms)
@@ -304,6 +358,7 @@ impl FleetBot for LightBot {
                 .as_ref()
                 .and_then(Dress::refusal)
                 .map(|refusal| format!("{}: {}", refusal.line, refusal.answer)),
+            dungeon: self.brain.dungeon().map(Run::line),
         }
     }
 

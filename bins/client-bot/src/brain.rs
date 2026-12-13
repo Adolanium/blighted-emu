@@ -11,7 +11,8 @@
 //!   reports the others as not done with what is missing.
 //! - [`Brain`]: one bot's course (recipes in order, the step 4 gate) and its walk to a place.
 //!   A dead bot plays the respawn recipe first ([`Revival`]); the course waits until it lives.
-//!   At an enemy the bot faces it and fights with its [`Fight`] brain.
+//!   At an enemy the bot faces it and fights with its [`Fight`] brain. A bot with a dungeon
+//!   [`Run`] plays the way in after its course, hunts inside and plays the way out.
 
 use std::collections::{BTreeSet, VecDeque};
 
@@ -20,13 +21,14 @@ use serde::Deserialize;
 
 use crate::body::{Body, BodyError, LOOK_AHEAD_PITCH, Steady};
 use crate::camera::yaw_toward;
+use crate::dungeon::{ROUTE_ARRIVE_M, Run, RunNext};
 use crate::fight::{Fight, Press};
 use crate::recipe::{Recipe, RecipeStatus};
-use crate::sends::{Known, PreparedSends};
-use crate::world::World;
+use crate::sends::{Known, Need, PreparedSends};
+use crate::world::{Seen, World};
 
 /// The player actions of plan step 3, in plan order: the `action` of each recipe.
-pub const ACTIONS: [&str; 33] = [
+pub const ACTIONS: [&str; 37] = [
     STAND,
     "walk_forward",
     "walk_forward_left",
@@ -60,6 +62,10 @@ pub const ACTIONS: [&str; 33] = [
     EQUIP_ITEM,
     SPEND_WEAPON_POINTS,
     SPEND_ATTRIBUTES,
+    DUNGEON_ASK,
+    DUNGEON_ACTIVATE,
+    DUNGEON_TELEPORT,
+    DUNGEON_LEAVE,
 ];
 
 /// Stand still.
@@ -108,6 +114,21 @@ pub const RESPAWN: &str = "respawn";
 /// partner bot ([`crate::pairs`]).
 pub const DUEL: &str = "duel";
 
+/// Ask from afar whether the player may use a game mode (5039, [`crate::dungeon`]).
+pub const DUNGEON_ASK: &str = "dungeon_ask";
+/// Activate the instance of the game mode (5037).
+pub const DUNGEON_ACTIVATE: &str = "dungeon_activate";
+/// Teleport into the activated instance (5037 and 946).
+pub const DUNGEON_TELEPORT: &str = "dungeon_teleport";
+/// Leave the instance (926).
+pub const DUNGEON_LEAVE: &str = "dungeon_leave";
+
+/// A bot that walks at a goal for this long and comes no nearer than [`CHASE_PROGRESS_M`] gives
+/// up on it, as a player gives up on a goal behind a wall or in a cage, ms.
+pub const CHASE_GIVE_UP_MS: u64 = 10_000;
+/// How much nearer a goal must come to count as progress, m.
+pub const CHASE_PROGRESS_M: f32 = 1.0;
+
 /// Time from the death a bot sees, and from each respawn request, to its next request, ms. The
 /// server refuses a request in its first `min_respawn_ms` (2 s) after the death.
 pub const RESPAWN_PAUSE_MS: u64 = 3_000;
@@ -139,32 +160,25 @@ pub enum GoalSource {
     /// The living mobs and the players of another team ([`World::enemies`]): the server moves
     /// the bot into the match or the instance.
     Enemies,
+    /// A dungeon run: the enemies in view; with none the bot walks its run's route
+    /// ([`crate::dungeon::Route`]): retail sends no objective POI inside a dungeon.
+    Dungeon,
 }
 
 impl GoalSource {
-    /// The places of the goals in `world`, east and north, m.
-    pub fn places(self, world: &World) -> Vec<[f32; 2]> {
+    /// The goals in `world`: each one's entity and place, east and north, m.
+    pub fn goals(self, world: &World) -> Vec<(u64, [f32; 2])> {
+        let seen_places =
+            |(entity, seen): (u64, &Seen)| seen.place.map(|place| (entity, [place.x, place.y]));
         match self {
             Self::QuestPlaces => world
                 .quest_places()
                 .into_iter()
-                .map(|place| [place.x, place.y])
+                .map(|(entity, place)| (entity, [place.x, place.y]))
                 .collect(),
-            Self::Gatherables => world
-                .gatherables()
-                .filter_map(|(_, seen)| seen.place)
-                .map(|place| [place.x, place.y])
-                .collect(),
-            Self::Opponent => world
-                .opponents()
-                .filter_map(|(_, seen)| seen.place)
-                .map(|place| [place.x, place.y])
-                .collect(),
-            Self::Enemies => world
-                .enemies()
-                .filter_map(|(_, seen)| seen.place)
-                .map(|place| [place.x, place.y])
-                .collect(),
+            Self::Gatherables => world.gatherables().filter_map(seen_places).collect(),
+            Self::Opponent => world.opponents().filter_map(seen_places).collect(),
+            Self::Enemies | Self::Dungeon => world.enemies().filter_map(seen_places).collect(),
         }
     }
 
@@ -172,7 +186,7 @@ impl GoalSource {
     pub const fn action(self) -> &'static str {
         match self {
             Self::QuestPlaces | Self::Gatherables => INTERACT,
-            Self::Opponent | Self::Enemies => LIGHT_ATTACK,
+            Self::Opponent | Self::Enemies | Self::Dungeon => LIGHT_ATTACK,
         }
     }
 }
@@ -275,11 +289,8 @@ impl Activity {
             Self::MainStory | Self::SideQuests => GoalSource::QuestPlaces,
             Self::GatherAndCraft => GoalSource::Gatherables,
             Self::Duel => GoalSource::Opponent,
-            Self::Arena
-            | Self::OutpostRush
-            | Self::War
-            | Self::Expedition
-            | Self::DungeonBosses => GoalSource::Enemies,
+            Self::Arena | Self::OutpostRush | Self::War => GoalSource::Enemies,
+            Self::Expedition | Self::DungeonBosses => GoalSource::Dungeon,
         }
     }
 
@@ -293,7 +304,13 @@ impl Activity {
             Self::Arena => &[ARENA_QUEUE],
             Self::OutpostRush => &[ARENA_QUEUE],
             Self::War => &[WAR_JOIN],
-            Self::Expedition | Self::DungeonBosses => &[GROUP_INVITE_ACCEPT, EXPEDITION_QUEUE],
+            Self::Expedition | Self::DungeonBosses => &[
+                GROUP_INVITE_ACCEPT,
+                DUNGEON_ASK,
+                DUNGEON_ACTIVATE,
+                DUNGEON_TELEPORT,
+                DUNGEON_LEAVE,
+            ],
         };
         actions.extend_from_slice(own);
         if self != Self::GatherAndCraft {
@@ -342,6 +359,45 @@ pub struct Brain {
     arrived: bool,
     revival: Revival,
     fight: Fight,
+    run: Option<Run>,
+    partner_calls: usize,
+    chase: Chase,
+}
+
+/// The goal the bot walks at, and the goals it gave up on.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Chase {
+    /// The goal's entity, its nearest distance so far (m) and when it came that near (ms).
+    current: Option<(u64, f32, u64)>,
+    given_up: BTreeSet<u64>,
+}
+
+impl Chase {
+    /// Whether the bot gave up on `entity`.
+    fn skips(&self, entity: u64) -> bool {
+        self.given_up.contains(&entity)
+    }
+
+    /// The bot walks at `entity`, `distance_m` away, at `now_ms`; it gives up on it after
+    /// [`CHASE_GIVE_UP_MS`] with no [`CHASE_PROGRESS_M`] of progress.
+    fn walk_at(&mut self, entity: u64, distance_m: f32, now_ms: u64) {
+        match self.current {
+            Some((goal, nearest_m, since_ms)) if goal == entity => {
+                if distance_m < nearest_m - CHASE_PROGRESS_M {
+                    self.current = Some((entity, distance_m, now_ms));
+                } else if now_ms.saturating_sub(since_ms) >= CHASE_GIVE_UP_MS {
+                    self.given_up.insert(entity);
+                    self.current = None;
+                }
+            }
+            _ => self.current = Some((entity, distance_m, now_ms)),
+        }
+    }
+
+    /// The bot stands at its goal.
+    const fn arrived(&mut self) {
+        self.current = None;
+    }
 }
 
 /// A place to walk to.
@@ -426,6 +482,22 @@ impl Brain {
         self.fight = Fight::new(seed);
     }
 
+    /// Plays the dungeon run `run` after the course; its hunt is `then`'s.
+    pub fn run(&mut self, run: Run) {
+        self.run = Some(run);
+    }
+
+    /// The dungeon run, when the bot has one.
+    pub const fn dungeon(&self) -> Option<&Run> {
+        self.run.as_ref()
+    }
+
+    /// How many played recipes named the partner: the group leader's `n`th invite names its
+    /// `n`th member ([`crate::pairs::Pairs::partner`]).
+    pub const fn partner_calls(&self) -> usize {
+        self.partner_calls
+    }
+
     /// Does `then` once the course is played.
     pub fn then(&mut self, then: Then) {
         self.then = Some(then);
@@ -442,13 +514,15 @@ impl Brain {
         self.revival.respawns
     }
 
-    /// Whether the course is played and the walk (if any) arrived; a hunt never ends.
+    /// Whether the course is played and the run (if any) is over or else the walk (if any)
+    /// arrived; a hunt without a run never ends.
     pub fn done(&self) -> bool {
         self.course.is_empty()
-            && match self.then {
-                None => true,
-                Some(Then::WalkTo(_)) => self.arrived,
-                Some(Then::Hunt(_)) => false,
+            && match (&self.run, self.then) {
+                (Some(run), _) => run.over() && run.refusal().is_none(),
+                (None, None) => true,
+                (None, Some(Then::WalkTo(_))) => self.arrived,
+                (None, Some(Then::Hunt(_))) => false,
             }
     }
 
@@ -499,11 +573,23 @@ impl Brain {
         }
         if let Some(name) = self.course.front() {
             let recipe = find(recipes, name)?;
+            // A player in a group gets no invite: the accept of a bot that is in one is done.
+            if body.world().own_group().is_some() && sends.needs(recipe, Need::GroupInvite) {
+                self.course.pop_front();
+                return Ok(());
+            }
             if sends.ready(recipe, &known) {
                 body.play(recipe, sends, &known, None)?;
                 self.played.push(recipe.name.clone());
+                self.partner_calls += usize::from(sends.needs(recipe, Need::PartnerCharacter));
                 self.course.pop_front();
             }
+            return Ok(());
+        }
+        if let Some(run) = self.run.as_mut()
+            && run.step(body, recipes, sends, &known, now_ms)? == RunNext::Wait
+        {
+            stop(body);
             return Ok(());
         }
         let Some(place) = body.world().own_place() else {
@@ -520,18 +606,29 @@ impl Brain {
                 }
             },
             Some(Then::Hunt(hunt)) => {
+                let chase = &self.chase;
                 let nearest = hunt
                     .goals
-                    .places(body.world())
+                    .goals(body.world())
                     .into_iter()
-                    .min_by(|a, b| distance(here, *a).total_cmp(&distance(here, *b)));
-                let Some(goal) = nearest else {
-                    stop(body);
+                    .filter(|(entity, _)| !chase.skips(*entity))
+                    .min_by(|(_, a), (_, b)| distance(here, *a).total_cmp(&distance(here, *b)));
+                let Some((entity, goal)) = nearest else {
+                    // No enemy in view: a run walks its route, else the bot stands.
+                    let route = self.run.as_mut().and_then(|run| run.route_goal(here));
+                    match route.and_then(|place| steer(here, place, ROUTE_ARRIVE_M, body)) {
+                        Some(steady) => body.steer(steady),
+                        None => stop(body),
+                    }
                     return Ok(());
                 };
                 match steer(here, goal, hunt.arrive_m, body) {
-                    Some(steady) => body.steer(steady),
+                    Some(steady) => {
+                        self.chase.walk_at(entity, distance(here, goal), now_ms);
+                        body.steer(steady);
+                    }
                     None => {
+                        self.chase.arrived();
                         face(here, goal, body);
                         let recipe = match hunt.goals.action() {
                             LIGHT_ATTACK => match self.fight.next(now_ms) {
@@ -566,7 +663,7 @@ fn find<'a>(recipes: &'a [Recipe], name: &str) -> Result<&'a Recipe, BodyError> 
 }
 
 /// The refusal of an action with no built recipe for the body's device.
-fn no_recipe_for_device(action: &str) -> BodyError {
+pub fn no_recipe_for_device(action: &str) -> BodyError {
     BodyError::Play {
         recipe: action.to_owned(),
         reason: "no built recipe of this action for the device".to_owned(),
@@ -592,7 +689,7 @@ fn stop(body: &mut Body) {
 }
 
 /// The distance from `from` to `to`, m.
-fn distance(from: [f32; 2], to: [f32; 2]) -> f32 {
+pub fn distance(from: [f32; 2], to: [f32; 2]) -> f32 {
     (to[0] - from[0]).hypot(to[1] - from[1])
 }
 
@@ -601,6 +698,19 @@ mod tests {
     use nw_messages::{InputDevice, InputHead};
 
     use super::*;
+
+    #[test]
+    fn a_bot_gives_up_on_a_goal_it_comes_no_nearer_to() {
+        const MOB: u64 = 7;
+        const FAR_M: f32 = 30.0;
+        let mut chase = Chase::default();
+        chase.walk_at(MOB, FAR_M, 0);
+        chase.walk_at(MOB, FAR_M - CHASE_PROGRESS_M * 2.0, CHASE_GIVE_UP_MS - 1);
+        chase.walk_at(MOB, FAR_M, CHASE_GIVE_UP_MS * 2 - 2);
+        assert!(!chase.skips(MOB), "progress starts the wait again");
+        chase.walk_at(MOB, FAR_M, CHASE_GIVE_UP_MS * 2);
+        assert!(chase.skips(MOB), "no progress for the whole wait");
+    }
 
     #[test]
     fn the_actions_are_unique() {
