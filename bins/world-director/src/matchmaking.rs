@@ -715,6 +715,13 @@ impl Matchmaker {
     pub fn queued(&self) -> usize {
         self.queue.len()
     }
+
+    /// Whether match `match_id` is still one of its matches (formed, not cancelled or done).
+    pub fn holds(&self, match_id: Uuid) -> bool {
+        self.proposals
+            .iter()
+            .any(|proposal| proposal.id == match_id)
+    }
 }
 
 /// The news `kind` for every player of `proposal`.
@@ -923,7 +930,12 @@ mod tests {
         };
         queue.accept(Uuid::from_u128(1), match_id);
         queue.accept(Uuid::from_u128(2), match_id);
+        assert!(
+            queue.holds(match_id),
+            "an accepted match waits for its opening"
+        );
         let cancelled = news(&queue.opened(match_id, None));
+        assert!(!queue.holds(match_id), "a failed opening ends it");
         assert_eq!(cancelled.len(), 2);
         assert!(
             cancelled
