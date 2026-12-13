@@ -3687,6 +3687,9 @@ impl SimWorld {
         let blast = attack.action.eq_ignore_ascii_case(SHRAPNEL_BLAST_ACTION);
         // The client sends the shot of the strike as a spread shot request: its pellets hit.
         let spread_shot = blast || matches!(attack.hit, AttackHit::HitScan { .. });
+        if !spread_shot && self.spread_weapon_shot(entity, &attack) {
+            self.take_projectile_shot(entity, now_ms);
+        }
         if let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) {
             if blast
                 && let AttackHit::Projectile { range_m, .. } | AttackHit::HitScan { range_m, .. } =
@@ -3759,6 +3762,37 @@ impl SimWorld {
                     sea,
                 ))
             });
+        }
+    }
+
+    /// Whether `attack` is a shot of the stance of the spread-shot weapon in the hand of player
+    /// `entity` ([`Stance::fired_shot`]) that its client fires as a projectile, not as a spread
+    /// shot request: the Mortar Shot's aimed fire (`Firearm_Shoot_Primary_UpperBody` under
+    /// `TEMP_WeaponMaster`, row `Blunderbuss_ZeroDamage_Mortar`).
+    fn spread_weapon_shot(&self, entity: Entity, attack: &BasicAttack) -> bool {
+        self.held_weapon(entity)
+            .is_some_and(|(weapon, _)| weapon.spread_shot)
+            && self
+                .hand_stance(entity)
+                .is_some_and(|stance| stance.fired_shot(attack).is_some())
+            && matches!(attack.hit, AttackHit::Projectile { .. })
+    }
+
+    /// The projectile shot of the spread-shot weapon in the hand of player `entity` takes one of
+    /// its loaded shots at `now_ms`, as the shot of a spread shot request does
+    /// ([`SimWorld::spreadshot`]). Its key path fires nothing for such a weapon. Observed
+    /// (`playeractions_ability_blunderbuss.actionlist`, build 25810808): the Mortar Shot loads 3
+    /// shots and its mode `Ability_Blunderbuss_MortarShot_Active` ends at `IfAmmoLoaded` 0;
+    /// live 2026-12-13 04:21:03 to 04:21:17, the client left the mode after its third shot
+    /// while the server, whose mortar shots took none, kept it to its 15 s timer.
+    fn take_projectile_shot(&mut self, entity: Entity, now_ms: u64) {
+        let fired = self
+            .world
+            .get_mut::<Player>(entity)
+            .and_then(|mut player| Some(player.gear.as_mut()?.fire(now_ms)))
+            .unwrap_or(false);
+        if !fired {
+            tracing::debug!(?entity, "projectile shot of an empty weapon");
         }
     }
 
@@ -10182,6 +10216,38 @@ mod tests {
             HIP_SPREAD,
             "a cut blast fires no blast clip"
         );
+    }
+
+    /// The Mortar Shot's aimed fire, a projectile the client sends no spread shot request for,
+    /// takes a loaded shot of the blunderbuss ([`SimWorld::take_projectile_shot`]); the Claw
+    /// Shot's mortar row, an ability's own fragment, takes none.
+    #[test]
+    fn a_mortar_shot_takes_a_loaded_shot_and_an_ability_shot_none() {
+        const MORTAR_ROW: &str = "Blunderbuss_ZeroDamage_Mortar";
+        const AIMED_FIRE: &str = "Firearm_ReadyWeapon";
+        const CLAW_SHOT: &str = "Ability_Blunderbuss_ClawShot_Attack";
+        const STRIKE: u64 = 1;
+        let mut world = shooter_at(NEAR_MOB_X);
+        let entity = world.by_connection[&connection(1)];
+        let mortar_hit = |world: &SimWorld, action: &str| {
+            fragment_hits(world, action)
+                .find(|hit| hit.damage_row == MORTAR_ROW)
+                .cloned()
+                .expect("the mortar row")
+        };
+        let loaded = |world: &SimWorld| {
+            world
+                .world
+                .get::<Player>(entity)
+                .and_then(|player| player.gear.as_ref()?.held_loaded())
+        };
+        assert_eq!(loaded(&world), Some(BLUNDERBUSS_SHOTS));
+        let claw = mortar_hit(&world, CLAW_SHOT);
+        world.start_ability_strike(entity, (STRIKE, claw, 0.0), NOW, NOW);
+        assert_eq!(loaded(&world), Some(BLUNDERBUSS_SHOTS), "an ability's shot");
+        let aimed = mortar_hit(&world, AIMED_FIRE);
+        world.start_ability_strike(entity, (STRIKE, aimed, 0.0), NOW, NOW);
+        assert_eq!(loaded(&world), Some(BLUNDERBUSS_SHOTS - 1));
     }
 
     /// A Splitting Grenade takes the weapon from the primary fire, and the primary shot after it

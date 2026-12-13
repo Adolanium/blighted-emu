@@ -54,9 +54,9 @@ use nw_content::player_attacks::{AttackHit, BasicAttack};
 use nw_content::player_cage::PlayerCage;
 use nw_content::player_slayer::PlayerSlayer;
 use nw_formats::mannequin::{
-    ActionPhase, AnalogTest, CageWorld, CastKind, Condition, CooldownTest, EngineTest, GridRule,
-    InputTest, ManaCompare, MoveClear, ReactionRow, RuleTransition, ScopeBehavior, SlotTest,
-    StateCase, StatusTest, TagCase, TagChange, TagGroup, TimeTest, ValueCompare,
+    ActionPhase, AmmoLoad, AnalogTest, CageWorld, CastKind, Condition, CooldownTest, EngineTest,
+    GridRule, InputTest, ManaCompare, MoveClear, ReactionRow, RuleTransition, ScopeBehavior,
+    SlotTest, StateCase, StatusTest, TagCase, TagChange, TagGroup, TimeTest, ValueCompare,
 };
 use nw_formats::mannequin_motion::{AnalogStick, AnimationMotion, BodyMotion, KeyMotion};
 use nw_formats::objectstream::lowercase_crc32;
@@ -1053,6 +1053,10 @@ pub struct RunnerState {
     /// The status effect changes of the actions' `ModifyStatusEffects` activities since the
     /// last drain, in order: the sim's status effect store takes them after each step.
     effect_changes: Vec<EffectChange>,
+    /// The loads of the actions' `SetLoadedAmmo` activities since the last drain, in order:
+    /// the sim's gear takes them after each step ([`RunnerState::take_ammo_loads`]).
+    #[serde(default)]
+    ammo_loads: Vec<AmmoLoad>,
     /// The actions that wait to start (`IfActionStatus Pending`), each with the runner clock it
     /// began to wait at, microseconds: the wishes kept from the record before and, in this
     /// record, each action the queue took that has not started yet.
@@ -1335,6 +1339,12 @@ impl RunnerState {
     /// The status effect changes of the actions since the last drain, in order.
     pub fn take_effects(&mut self) -> Vec<EffectChange> {
         std::mem::take(&mut self.effect_changes)
+    }
+
+    /// The loads of the weapon in the hand that the actions set since the last drain, in
+    /// order ([`StateCase::LoadedAmmo`]).
+    pub fn take_ammo_loads(&mut self) -> Vec<AmmoLoad> {
+        std::mem::take(&mut self.ammo_loads)
     }
 
     /// The ability effects of the actions since the last drain, in order.
@@ -4434,6 +4444,11 @@ impl CageRunner {
                     state.interactor_disabled = !can_interact;
                 }
             }
+            StateCase::LoadedAmmo { on_enter, on_exit } => {
+                if let Some(load) = if enter { on_enter } else { on_exit } {
+                    state.ammo_loads.push(*load);
+                }
+            }
             // The fragment is the action's from its start ([`CageRunner::start_fragment`]); its
             // end ends the record's request.
             StateCase::EmoteController => {
@@ -6516,6 +6531,46 @@ mod tests {
             RunnerWorld::of(&runner, &state, &idle).other(&can_interact),
             "its end enabled it"
         );
+    }
+
+    /// A `SetLoadedAmmo` activity loads the weapon as its action starts and empties it as the
+    /// action ends, each load drained once (`Ability_Blunderbuss_MortarShot` loads 3 shots,
+    /// its mode sets 0 on exit).
+    #[test]
+    fn set_loaded_ammo_loads_on_enter_and_on_exit_once() {
+        const MORTAR_SHOTS: u8 = 3;
+        let loading = ListAction {
+            state_activities: vec![StateActivity {
+                condition: Condition::True,
+                resets: false,
+                cases: Vec::new(),
+                default: Some(StateCase::LoadedAmmo {
+                    on_enter: Some(AmmoLoad::Count(MORTAR_SHOTS)),
+                    on_exit: Some(AmmoLoad::Count(0)),
+                }),
+            }],
+            ..action(
+                ATTACK,
+                ATTACK,
+                Condition::Input(InputTest::named(ATTACK_KEY)),
+            )
+        };
+        let runner = runner_of(one_list(
+            vec![loading],
+            &[ATTACK],
+            vec![row(ATTACK, ATTACK_MS, false)],
+            Vec::new(),
+        ));
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        let idle = frame(&[], &[], &engine);
+        runner.step(&mut state, &frame(&[ATTACK_KEY], &[], &engine));
+        assert_eq!(state.take_ammo_loads(), [AmmoLoad::Count(MORTAR_SHOTS)]);
+        assert!(state.take_ammo_loads().is_empty(), "drained once");
+        while !state.running.is_empty() {
+            runner.step(&mut state, &idle);
+        }
+        assert_eq!(state.take_ammo_loads(), [AmmoLoad::Count(0)]);
     }
 
     /// An action runs from the record that starts it to the one that ends it, by its name in

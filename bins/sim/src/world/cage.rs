@@ -420,6 +420,11 @@ pub(super) fn step(
                 unix_ns(server_ms),
             )
         });
+    for load in player.slayer.take_cage_ammo_loads() {
+        if let Some(gear) = player.gear.as_mut() {
+            gear.load_held(load, now_ms);
+        }
+    }
     let effects = player.slayer.take_cage_ability_effects();
     let ability_record = AbilityRecord {
         player: player.number,

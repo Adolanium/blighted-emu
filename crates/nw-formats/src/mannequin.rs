@@ -403,6 +403,13 @@ const INTERACTOR_DISABLE_VALUE: &str = "Disable";
 /// leaves it.
 const INTERACTOR_ENABLE_VALUE: &str = "Enable";
 const UNSET_VALUE: &str = "Unset";
+/// `SetLoadedAmmo`: the shots loaded in the weapon in the hand are set
+/// ([`StateCase::LoadedAmmo`]).
+const LOADED_AMMO_ELEMENT: &str = "SetLoadedAmmo";
+/// `AmmoCount` of a `SetLoadedAmmo` case: the shots it loads.
+const AMMO_COUNT_ATTRIBUTE: &str = "AmmoCount";
+/// `FullReload="true"` of a `SetLoadedAmmo` case: it loads the weapon full.
+const FULL_RELOAD_ATTRIBUTE: &str = "FullReload";
 /// The `DelayTimer` of a tag case: seconds before its `OnEnter` change (Observed in the mob
 /// lists: `BlockBroken` unsets 8 s after its action starts, `damned_block.actionlist`).
 const DELAY_ATTRIBUTE: &str = "DelayTimer";
@@ -3314,6 +3321,18 @@ pub enum StateCase {
     /// sets the controller's block flag (`+0xde`); its exit `FUN_142a92080` clears the flag. The
     /// `IsEmoteEnabled` test (`FUN_142c5c4e0`) is false while the flag is set.
     BlockEmotes,
+    /// `SetLoadedAmmo`: the shots loaded in the weapon in the hand are set as the activity
+    /// comes on (`OnEnter="Set"`) or goes off (`OnExit="Set"`); `None` is `NoEffect`. Observed
+    /// (`playeractions_ability_blunderbuss.actionlist`, build 25810808): the Mortar Shot loads 3
+    /// shots at its `MortarChargeComplete` marker (4 under `MobileOverload`) and
+    /// `Ability_Blunderbuss_MortarShot_Active` empties the weapon as it ends; the blunderbuss's
+    /// reload loads it full at its `WeaponReloaded` marker (`playeractions_firearms`).
+    LoadedAmmo {
+        /// `OnEnter="Set"`.
+        on_enter: Option<AmmoLoad>,
+        /// `OnExit="Set"`.
+        on_exit: Option<AmmoLoad>,
+    },
     /// `DisableInteractor` or `DisableInteractions`: the character can interact (`Enable`) or
     /// cannot (`Disable`) from the change on, until another change; `None` is `NoEffect`.
     Interactor {
@@ -3322,6 +3341,32 @@ pub enum StateCase {
         /// `OnExit`.
         on_exit: Option<bool>,
     },
+}
+
+/// The shots a `SetLoadedAmmo` case loads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AmmoLoad {
+    /// `FullReload="true"`: as many as the weapon holds.
+    Full,
+    /// `AmmoCount`: that many.
+    Count(u8),
+}
+
+impl AmmoLoad {
+    /// The load of a `<Default>` or `<Conditional>` entry of a `SetLoadedAmmo`: a full reload,
+    /// else its `AmmoCount`; `None` with neither.
+    fn of(entry: &Node) -> Option<Self> {
+        if entry
+            .attribute(FULL_RELOAD_ATTRIBUTE)
+            .is_some_and(|value| value.eq_ignore_ascii_case(TRUE_VALUE))
+        {
+            return Some(Self::Full);
+        }
+        entry
+            .attribute(AMMO_COUNT_ATTRIBUTE)
+            .and_then(|count| count.trim().parse().ok())
+            .map(Self::Count)
+    }
 }
 
 /// A case of a `ModifyStatusEffects` activity: the status effects (`EffectId`s, in file order)
@@ -4035,6 +4080,14 @@ fn state_activities(action: &Node) -> Vec<StateActivity> {
             CLEAR_DAMAGED_ELEMENT => StateCase::ClearDamaged,
             EMOTE_CONTROLLER_ELEMENT => StateCase::EmoteController,
             BLOCK_EMOTES_ELEMENT => StateCase::BlockEmotes,
+            LOADED_AMMO_ELEMENT => {
+                let load = AmmoLoad::of(entry)?;
+                let set = |key| (entry.attribute(key) == Some(SET_VALUE)).then_some(load);
+                StateCase::LoadedAmmo {
+                    on_enter: set(ON_ENTER_ATTRIBUTE),
+                    on_exit: set(ON_EXIT_ATTRIBUTE),
+                }
+            }
             _ if INTERACTOR_ELEMENTS.contains(&kind) => {
                 let can_interact = |key| match entry.attribute(key) {
                     Some(INTERACTOR_DISABLE_VALUE) => Some(false),
@@ -4060,6 +4113,7 @@ fn state_activities(action: &Node) -> Vec<StateActivity> {
             ACTIVE_WEAPON_ELEMENT,
             MODIFY_STATUS_EFFECTS_ELEMENT,
             REACTION_FRAGMENT_ELEMENT,
+            LOADED_AMMO_ELEMENT,
         ]
         .contains(&kind)
             && !INTERACTOR_ELEMENTS.contains(&kind)
@@ -6864,6 +6918,73 @@ mod tests {
                 ..StatusEffectChange::default()
             }),
             "a case with no row changes nothing while it holds"
+        );
+    }
+
+    #[test]
+    fn set_loaded_ammo_loads_at_its_marker_and_empties_on_exit() {
+        // `playeractions_ability_blunderbuss.actionlist`, build 25810808: the Mortar Shot and
+        // its mode.
+        let text = r#"<ActionList><Actions>
+ <Action Name="Ability_Blunderbuss_MortarShot" FragmentName="Ability_Blunderbuss_MortarShot_Start"><Activities>
+  <IfThenElse ResetWhenReinstalled="false"><IfCondition><IfMannequinMarker MarkerName="MortarChargeComplete"/></IfCondition>
+   <ThenActivity><Group><SetLoadedAmmo>
+    <Default AmmoCount="3" OnEnter="Set" OnExit="NoEffect"/>
+    <Conditional Name="MobileOverload" AmmoCount="4" OnEnter="Set" OnExit="NoEffect"/>
+   </SetLoadedAmmo></Group></ThenActivity>
+  </IfThenElse>
+ </Activities></Action>
+ <Action Name="Ability_Blunderbuss_MortarShot_Active"><Activities>
+  <SetLoadedAmmo><Default AmmoCount="0" OnEnter="NoEffect" OnExit="Set"/></SetLoadedAmmo>
+ </Activities></Action>
+ <Action Name="Firearm_Reload_SubState" FragmentName="Firearm_Reload_Start_UpperBody"><Activities>
+  <SetLoadedAmmo><Default FullReload="true" OnEnter="Set" OnExit="NoEffect"/></SetLoadedAmmo>
+ </Activities></Action>
+</Actions>
+<Conditions><Or Name="MobileOverload"><IfMannequinTag TagName="Overload"/></Or></Conditions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let shot = list.action("Ability_Blunderbuss_MortarShot").expect("shot");
+        let [load] = shot.state_activities.as_slice() else {
+            panic!("one ammo activity: {:?}", shot.state_activities);
+        };
+        assert!(!load.condition.holds(&[], &[]), "only at its marker");
+        assert!(load.condition.holds(&[], &["MortarChargeComplete"]));
+        assert_eq!(
+            load.default,
+            Some(StateCase::LoadedAmmo {
+                on_enter: Some(AmmoLoad::Count(3)),
+                on_exit: None,
+            })
+        );
+        let [(overload, four)] = load.cases.as_slice() else {
+            panic!("one conditional case: {:?}", load.cases);
+        };
+        assert!(overload.holds(&["Overload"], &[]));
+        assert_eq!(
+            four,
+            &StateCase::LoadedAmmo {
+                on_enter: Some(AmmoLoad::Count(4)),
+                on_exit: None,
+            }
+        );
+        let mode = list
+            .action("Ability_Blunderbuss_MortarShot_Active")
+            .expect("mode");
+        assert_eq!(
+            mode.state_activities[0].default,
+            Some(StateCase::LoadedAmmo {
+                on_enter: None,
+                on_exit: Some(AmmoLoad::Count(0)),
+            }),
+            "the mode empties the weapon as it ends"
+        );
+        let reload = list.action("Firearm_Reload_SubState").expect("reload");
+        assert_eq!(
+            reload.state_activities[0].default,
+            Some(StateCase::LoadedAmmo {
+                on_enter: Some(AmmoLoad::Full),
+                on_exit: None,
+            })
         );
     }
 

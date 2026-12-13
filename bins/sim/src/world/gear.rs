@@ -10,6 +10,7 @@ use nw_bus::{CarriedItem, ItemPlace};
 use nw_content::artifacts::ArtifactKind;
 use nw_content::carry_bonus::CarryBonuses;
 use nw_content::starter::{EquipSlot, KitItem, StarterKits};
+use nw_formats::mannequin::AmmoLoad;
 
 use crate::config::StartTool;
 use nw_messages::items::{SYNC_CONVERTED, SYNC_CRAFT_USED, SYNC_MOVED, SYNC_UNEQUIPPED};
@@ -927,6 +928,27 @@ impl Gear {
         if ammo.loaded == 0 {
             ammo.reload_at_ms = Some(now_ms.saturating_add(ammo.reload_ms));
         }
+        true
+    }
+
+    /// Loads the weapon in the hand with `load` at `now_ms`, as an action's `SetLoadedAmmo`
+    /// says ([`AmmoLoad`]): a full load, or a count, which may pass what the weapon holds (the
+    /// Mortar Shot loads 3 shots into a blunderbuss of 2). A loaded weapon waits for no reload;
+    /// an emptied one is loaded again as after its last shot ([`Gear::fire`]). Whether the hand
+    /// holds a weapon with loaded shots.
+    pub(super) fn load_held(&mut self, load: AmmoLoad, now_ms: u64) -> bool {
+        let Some(index) = self.held_option().and_then(ammo_index) else {
+            return false;
+        };
+        let ammo = &mut self.ammo[index];
+        if ammo.max == 0 {
+            return false;
+        }
+        ammo.loaded = match load {
+            AmmoLoad::Full => ammo.max,
+            AmmoLoad::Count(count) => count,
+        };
+        ammo.reload_at_ms = (ammo.loaded == 0).then(|| now_ms.saturating_add(ammo.reload_ms));
         true
     }
 
@@ -2698,6 +2720,38 @@ pub(crate) mod tests {
         assert!(gear.fire(NOW + RELOAD_MS));
         gear.arm(|_| Some((SHOTS, RELOAD_MS)), TIME_NS);
         assert_eq!(gear.hands().ammo[0].map(|ammo| ammo.count), Some(SHOTS - 1));
+    }
+
+    /// An action's load passes what the weapon holds, a shot takes one of it, an emptied weapon
+    /// loads again after its reload, and a full load fills it (the Mortar Shot's 3 shots in a
+    /// blunderbuss of 2, its mode's empty weapon on exit, the reload's `WeaponReloaded`).
+    #[test]
+    fn an_action_loads_the_weapon_in_the_hand() {
+        const SHOTS: u8 = 2;
+        const MORTAR_SHOTS: u8 = 3;
+        const RELOAD_MS: u64 = 1_460;
+        const NOW: u64 = 10_000;
+        const TIME_NS: u64 = 7;
+        let mut gear = gun_kit_gear(SHOTS, RELOAD_MS, TIME_NS);
+        gear.draw(0, NOW, TIME_NS);
+        assert!(gear.load_held(AmmoLoad::Count(MORTAR_SHOTS), NOW));
+        assert_eq!(gear.held_loaded(), Some(MORTAR_SHOTS));
+        assert!(gear.fire(NOW));
+        assert_eq!(gear.held_loaded(), Some(MORTAR_SHOTS - 1));
+        assert!(gear.load_held(AmmoLoad::Count(0), NOW));
+        gear.tick_hands(NOW + RELOAD_MS - 1, 0);
+        assert_eq!(gear.held_loaded(), Some(0));
+        gear.tick_hands(NOW + RELOAD_MS, 0);
+        assert_eq!(
+            gear.held_loaded(),
+            Some(SHOTS),
+            "loaded again after its reload"
+        );
+        assert!(gear.fire(NOW + RELOAD_MS));
+        assert!(gear.fire(NOW + RELOAD_MS));
+        assert!(gear.load_held(AmmoLoad::Full, NOW + RELOAD_MS));
+        gear.tick_hands(NOW + 2 * RELOAD_MS, 0);
+        assert_eq!(gear.held_loaded(), Some(SHOTS), "full, no reload left");
     }
 
     /// The kit gear with its sword a gun of `shots` shots and a reload of `reload_ms`, armed at

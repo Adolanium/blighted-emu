@@ -25,6 +25,7 @@
 
 use nw_bus::RunnerMotion;
 use nw_content::player_sequences::CLIENT_SEQUENCE_OFFSET;
+use nw_formats::mannequin::AmmoLoad;
 use nw_messages::{
     AlcPosture, RemoteUpper, RemoteUpperClocks, SPAWN_MOVEMENT, SequenceClock, SequenceTime,
     SlayerInput, SlayerState, SlotChange, UPPER_SLOTS, UpperSequenceTimes, UpperSlots,
@@ -591,6 +592,12 @@ impl SlayerTrack {
     /// The status effect changes of the runner's actions since the last drain, in order.
     pub(super) fn take_cage_effects(&mut self) -> Vec<EffectChange> {
         self.cage.state.take_effects()
+    }
+
+    /// The weapon loads of the runner's actions since the last drain, in order
+    /// ([`RunnerState::take_ammo_loads`]).
+    pub(super) fn take_cage_ammo_loads(&mut self) -> Vec<AmmoLoad> {
+        self.cage.state.take_ammo_loads()
     }
 
     /// The ability effects of the runner's actions since the last drain, in order
