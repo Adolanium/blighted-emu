@@ -1517,6 +1517,26 @@
               "proof": "tests"
             },
             {
+              "check": "A game pad's stick pulled back at a sprint plays the 180-degree sprint turn, as the keys do (2026-12-14, tests only). The game's stick test measures the stick against the body's own way. The server measured it against the way other players see, which a pad turns to the stick at once, so in a VM test the turn never played for a pad (none of 2,415 records with a tilted stick). A pad's record now reads the server body's own way. The keys are not changed.",
+              "proof": "tests"
+            },
+            {
+              "check": "A game pad's stick turns the run at the keys' turn rates (2026-12-14, tests only). Before, a stick turn changed the server's velocity in one record (136 degrees in a VM test).",
+              "proof": "tests"
+            },
+            {
+              "check": "A sprint is stopped only when the stick drops under 0.84 and no move key is held, with keys and with a game pad (2026-12-14, tests and a replay of two retail pad runs). Before, the sprint input mode branch of the sprint-to-move rule let a stop in on most sprint records; retail never took it. Why retail does not take it is unknown.",
+              "proof": "tests"
+            },
+            {
+              "check": "The 180-degree sprint turn runs the new way once its animation has turned the body round (2026-12-14, tests). Before, the body followed the animation to its end and stood still. Open: retail gains speed about twice as fast in the turn.",
+              "proof": "tests"
+            },
+            {
+              "check": "A game pad's charged heavy attack sends retail's state and sequence (the rapier, 2026-12-14, a VM test against 10 retail keyboard heavies after a charge). Open: the server's lunge runs about one record behind retail's (about 0.3 m during the lunge), with keys and with a pad.",
+              "proof": "none"
+            },
+            {
               "check": "The player's own state goes twice each tick, as retail (49 to 60 a second in 10 retail ledgers), and the input throttle bit goes when it changes (2026-12-11, tests).",
               "proof": "tests"
             },
@@ -6643,6 +6663,7 @@
     }
   ],
   "nextSteps": [
+    "**Live test of the pad stick fixes (2026-12-14):** with a game pad, reverse, sweep and flick the stick at a sprint and hold a half tilt; with keys, run, stop and turn as usual. No snap back is expected. Open from the same work: a block held through a weapon swap (the server drops the block at the swap; a red test is ready) and the faster speed gain of retail's sprint turn.",
     "**Live test of the 2026-12-14 batch:** sheathe and unsheathe a flail with a shield (keys and pad, standing and moving), and walk and run along fences, posts, crates and stairs. A run along a railing passed live on 2026-12-14.",
     "**Territory areas (tests only):** the area table is written and the PC and the VM sims load it (1197 shapes). Next, log in inside an area and kill a quest mob there (it counts with no entry call), walk up to an undiscovered shrine (discovered at its radius, charted in its polygon) and let a bot do an area-bound kill quest.",
     "**Live test of the overnight batch (2026-12-13):** check the legendary share of drops, Gravity Well on a mob, the musket R and F abilities, the Mortar Shot, the inventory close, an expedition queue and the admin exit from an instance. Open from the same list (no fix yet, each with its missing fact): the take-over after a move to another sim, ability root motion, mount gait, passives, the Sticky Bomb blast, the bow, the elite glyph chest model and the client crash in the credential refresh.",
@@ -6777,6 +6798,7 @@
     "**Live test fixes 2026-12-12, content and live check:** run `content-tool random-encounters`, `creature-animations`, `seasonal-spawns` and `effect-areas`; then check an open inventory while running, an admin teleport to a shore town, a blunderbuss tap with a sword on the back bar, salvage of a rolled drop, and a new company crest."
   ],
   "done": [
+    "**Pad stick turns (2026-12-14):** a stick pulled back at a sprint can now play the 180-degree sprint turn, and a stick turn changes the run at the keys' turn rates, not in one record. A sprint stops only when the stick drops under 0.84 with no move key, as on retail, and the sprint turn runs the new way after its animation turned the body. The charged heavy of a pad sends retail's state and sequence. Tests and a replay of two retail pad runs; not played yet.",
     "**Player collision rebuild (2026-12-14):** the player body now slides along railings, fences, posts and crates as a capsule and keeps the speed of the keys. Before, rays stood the body still at a town railing for up to 26 records. A replay of 12 retail captures (2825 walking windows): stops retail does not have went from 4.29 % to 3.02 %, the 90th percentile gap from 1.66 m to 1.55 m. Tests and replay only; not played yet. Open: the tutorial walk replay test (90th percentile 1.03 m, limit 0.97 m, red before the change too) and the mounted replay median (0.454 m, limit 0.45 m).",
     "**Flail and shield sheathe (2026-12-14):** a flail with a shield in the off hand now sheathes in the time of the animation the client builds it on. Before, the server kept the sheathe for 18 records where the client kept it 12 to 14, so the client played the sheathe again and the weapon did not stay away. Tests only; not played yet.",
     "**Syndicate join chain (2026-12-13):** the wolf lure of the first Syndicate quest now shows as the lure (before, as a Marauders quest object no Syndicate player could use, so the alpha never came). Start object cards name the variant row of the current build. Tests only: the lure, the waves, the alpha, the azoth water, the wells, the barrels and the six chain quests. The server needs the regenerated dungeon-scripts.json.",
@@ -7149,5 +7171,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-14",
-  "lastCommit": "8186304c"
+  "lastCommit": "7de7c4a6"
 }

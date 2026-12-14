@@ -163,6 +163,17 @@ impl FragmentRoot {
         )
         .unwrap_or_default()
     }
+
+    /// When the root's yaw reaches its last value, ms from the fragment's start: the turn is
+    /// done; `None` for a root that does not turn.
+    pub fn turned_ms(&self) -> Option<f32> {
+        let last = *self.yaws_rad.last()?;
+        let first_at_last = self.yaws_rad.iter().position(|yaw| *yaw == last)?;
+        // An offset count is small.
+        #[allow(clippy::cast_precision_loss)]
+        let steps = first_at_last as f32;
+        (first_at_last > 0).then_some(steps * self.motion.step_ms)
+    }
 }
 
 impl PlayerCage {

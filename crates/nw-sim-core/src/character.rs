@@ -380,6 +380,12 @@ const LAND_SPRINT_COS_MIN: f32 = 0.866_025_4;
 /// The cosine between a record's key way and the body's heading under which the keys turn the
 /// body (the velocity steps toward the new way at a turn's rate).
 const TURN_DOT_MAX: f32 = 0.999;
+/// How fast a turn of the keys under a right angle steps the velocity toward the new way, m/s²
+/// (the live records of the turn rule in [`Character::key_step`]).
+const SPRINT_TURN_ACCEL_MPS2: f32 = 42.0;
+/// How fast a turn of the keys past a right angle steps the velocity toward the new way, m/s²
+/// (the live records of the turn rule in [`Character::key_step`]).
+const SHARP_TURN_ACCEL_MPS2: f32 = 84.0;
 /// The sprint landing's share of its clip's root motion (`Land_Sprint` `AnimationDrivenMotion`
 /// `MotionMultiplier` 0.80). Observed, move physics study 2026-11-29 (1,201 retail forward jumps
 /// of 284 ledgers, the move key held for 1 s): the 521 jumps pressed at a sprint (retail 5.43
@@ -2653,6 +2659,12 @@ impl Character {
         self.position
     }
 
+    /// The yaw its body faces (radians, the camera yaw convention), as the facing entries of the
+    /// player's script runner turned it; `None` before its first record.
+    pub const fn body_yaw(&self) -> Option<f32> {
+        self.body_yaw
+    }
+
     /// Its velocity in the ground plane, m/s.
     pub fn velocity(&self) -> [f32; 2] {
         [
@@ -3535,8 +3547,6 @@ impl Character {
         dashing: bool,
         wading: bool,
     ) -> f32 {
-        const SPRINT_TURN_ACCEL_MPS2: f32 = 42.0;
-        const SHARP_TURN_ACCEL_MPS2: f32 = 84.0;
         const BACK_TURN_ACCEL_MPS2: f32 = 25.0;
         const DODGE_REVERSE_DECEL_MPS2: f32 = 25.0;
         const FULL_STOP_DECEL_MPS2: f32 = 18.5;
@@ -3959,7 +3969,7 @@ impl Character {
             } else if standing_free
                 && (self.keys_moved || post_dodge_turn || self.post_dodge_decel)
                 && !self.wall_slid
-                && intent.stick.is_none()
+                && (intent.stick.is_none() || self.mount.is_none())
                 && self.speed_mps > 0.1
                 && dot < TURN_DOT_MAX
             {
@@ -3969,7 +3979,13 @@ impl Character {
                 // `20 m/s²` while decelerating out of a non-back dodge) instead of teleporting
                 // `self.heading` in one tick (live 2026-12-05 `live-20261205b` c=378..388,
                 // c=1082..1102; `live-20261205c` c=356..357, c=930, c=1081..1085; `live-20261205e`
-                // c=2092..2093, c=2510..2515).
+                // c=2092..2093, c=2510..2515). A pad's stick turns at the same rates. Inferred:
+                // the client moves the body by the same motion entries for the keys and the
+                // stick (the stick's move replaces the keys': `FUN_142565c50`,
+                // `AnalogInputOverride="LeftAnalog"`). Observed (VM 2026-12-14, build e6d07e79, a
+                // pad player's record 20313): with no rate the stick turned the velocity 136
+                // degrees in one record. A horse's stick keeps the horse's own pad turn rates
+                // ([`MountPace::turn_gamepad`], the mount table's).
                 self.sprint_180_exit = 0;
                 let from_post_dodge = post_dodge_turn || self.post_dodge_decel;
                 let cur = [
@@ -5746,6 +5762,46 @@ mod tests {
             "no clip turn: the stick runs it south: {:?}",
             steered.velocity()
         );
+    }
+
+    /// A pad's stick that turns the run turns the velocity at the keys' turn rates
+    /// ([`SPRINT_TURN_ACCEL_MPS2`], [`SHARP_TURN_ACCEL_MPS2`] past a right angle), not in one
+    /// record. Inferred: the client moves the body by the same motion entries for the keys and
+    /// for the stick (the stick's move replaces the keys': `FUN_142565c50`,
+    /// `AnalogInputOverride="LeftAnalog"`). Observed (VM 2026-12-14, build e6d07e79, a pad
+    /// player's record 20313): the stick turned the server's velocity 136 degrees in one record
+    /// at 3.6 to 4.3 m/s.
+    #[test]
+    fn a_pad_stick_turns_the_run_at_the_keys_turn_rates() {
+        /// A turn under a right angle and the live record's sharp turn, degrees clockwise of the
+        /// run, each with the keys' rate for it, m/s².
+        const TURNS: [(f32, f32); 2] = [
+            (60.0, SPRINT_TURN_ACCEL_MPS2),
+            (136.0, SHARP_TURN_ACCEL_MPS2),
+        ];
+        let pad = |turn_deg: f32| {
+            let turn_rad = turn_deg.to_radians();
+            let (intent, yaw) = Intent::default()
+                .with_stick(Some([turn_rad.sin(), turn_rad.cos()]))
+                .toward_stick(0.0);
+            CharacterInput {
+                intent,
+                yaw,
+                dt_s: DT,
+            }
+        };
+        for (turn_deg, rate_mps2) in TURNS {
+            let mut character = Character::new(origin());
+            settle(&mut character, pad(0.0));
+            let before = character.velocity();
+            character.step(pad(turn_deg), &Flat, SEA);
+            let after = character.velocity();
+            let change_mps = (after[0] - before[0]).hypot(after[1] - before[1]);
+            assert!(
+                change_mps <= rate_mps2 * DT + CLOSE,
+                "{turn_deg} deg: {before:?} to {after:?}"
+            );
+        }
     }
 
     /// A root-only action leaves a motion with its own rule to that rule. Sim test

@@ -250,6 +250,11 @@ impl TrackedBody {
         self.character.velocity()
     }
 
+    /// The yaw its body faces ([`Character::body_yaw`]).
+    pub const fn body_yaw(&self) -> Option<f32> {
+        self.character.body_yaw()
+    }
+
     /// The server started an attack of motion `motion` `since_ms` ago (below 0: it starts that
     /// much later), whose movement keys may end it from `keys_from_ms` after its start and a
     /// dodge in `dodge_windows_ms` (ms since its start, `CanDodgeCancel`; `None`: at any time):

@@ -2860,9 +2860,7 @@ impl SimWorld {
             }
             // The runner reads the tick's input before the body moves (eliminating the
             // one-record lag between body speed/state and ActionList transitions).
-            let body_turn_deg = player
-                .facing
-                .yaw
+            let body_turn_deg = cage::runner_facing_yaw(&player, record)
                 .zip(seen.view)
                 .map_or(0.0, |(facing, view)| {
                     (view.yaw - facing).to_degrees().rem_euclid(FULL_TURN_DEG)
@@ -19341,7 +19339,9 @@ mod tests {
     /// the dodge with no forward or back input (a back roll, `BackNav`) and the roll's last
     /// stamina, then 5 records later the right input alone. Keys: the left key, then the left and
     /// the right key, then the right key. Pad: the stick to the left, then at rest, then to the
-    /// right.
+    /// body's right: the stick's run turned the pad's body to the camera's left, and the runner
+    /// reads the stick against the body ([`cage::runner_facing_yaw`]), so the body's right is the
+    /// camera's forward.
     #[cfg(feature = "local-data")]
     fn back_roll_turns_by_a_side_input(device: nw_messages::client_keys::InputDevice) -> Vec<f32> {
         use nw_messages::alc::LookDir;
@@ -19359,7 +19359,7 @@ mod tests {
         const LAST: u16 = 16;
         const STICK_LEFT: [f32; 2] = [-1.0, 0.0];
         const STICK_AT_REST: [f32; 2] = [0.0, 0.0];
-        const STICK_RIGHT: [f32; 2] = [1.0, 0.0];
+        const STICK_BODY_RIGHT: [f32; 2] = [0.0, 1.0];
         let mut world = runner_world();
         join(&mut world, 1, JOIN_X);
         let entity = world.by_connection[&connection(1)];
@@ -19393,7 +19393,7 @@ mod tests {
                 (_, _) if counter <= LEFT_UNTIL => (&[], STICK_LEFT),
                 (_, DODGE) => (&[ClientKey::Dodge], STICK_AT_REST),
                 (_, _) if counter <= BOTH_UNTIL => (&[], STICK_AT_REST),
-                (_, _) => (&[], STICK_RIGHT),
+                (_, _) => (&[], STICK_BODY_RIGHT),
             };
             let controls = ClientControls::new(device)
                 .with_keys(keys)
@@ -19442,8 +19442,10 @@ mod tests {
     }
 
     /// The pad back roll of [`back_roll_turns_by_a_side_input`] turns to the left at the `Dodge`
-    /// facing activity's rate 0.1 (each turn 0.9 of the turn before), as the keyboard roll. No
-    /// client trace of a pad roll exists; the rate is the table's.
+    /// facing activity's rate 0.1 (each turn 0.9 of the turn before), as the keyboard roll, with
+    /// the stick to the body's right: the activity's cases read the stick against the body
+    /// (`AnalogInput` with `character_relative`, `playeractions_dodge.actionlist`). No client
+    /// trace of a pad roll exists; the rate is the table's.
     #[cfg(feature = "local-data")]
     #[test]
     fn a_pad_back_roll_turned_by_the_stick_turns_left_at_the_facing_rate() {

@@ -856,6 +856,11 @@ struct Running {
     /// plays the jump's landing sequences ([`landed_fragment`]).
     #[serde(default)]
     from_jump: bool,
+    /// The tag changes that the exits of the actions its install stopped made after its enter
+    /// ([`CageRunner::exits_after_enter`]): its row and sequence read the tag state before them
+    /// while the fragment of its install plays ([`CageRunner::row_tags`]).
+    #[serde(default)]
+    late_exit: Option<InterruptedExit>,
     /// The scopes it holds.
     scopes: Vec<String>,
     /// Each of its tag activities: off, or on.
@@ -1171,6 +1176,10 @@ pub struct RunnerState {
     /// each with the action reinstalled: they are part of its exits when an install stops it
     /// in the record ([`CageRunner::reset_activities`]).
     reset_exits: Vec<InterruptedExit>,
+    /// The tag changes of the exits of the actions an install stopped in this record, in their
+    /// order, each with the action that installed; its first activities replay them after its
+    /// own ([`CageRunner::exits_after_enter`]).
+    exit_tag_changes: Vec<(usize, Vec<(String, TagChange)>)>,
     /// The tag changes of the exits of the actions whose deactivation finished them in this
     /// record: the record's first walk reads the tags without them ([`CageRunner::go_on`]).
     end_exits: Option<EndExits>,
@@ -1227,9 +1236,11 @@ impl EndExits {
 /// `ForwardNav` row (`Fall_ForwardNav` `1674`, `Fall_2H_Melee_ForwardNav` `4587`), also with a
 /// side key held, where ours played the plain row: `Sprint`'s non-strafe `ForwardNav` activity
 /// is `on_exit Unset`. Retail own ledgers: a `Fall_*_ForwardNav` came after `Sprint` or
-/// `Strafe` 2,430 times. Unknown: the reader of the controller's list, so when the client makes
-/// those exit changes; here they are in the tag state from the install on, so the record's
-/// conditions and the later records (the landing, the sprint) read them as before. The reset
+/// `Strafe` 2,430 times. The list's reader is `FUN_146dd04a0` (from the install and from Resolve
+/// `FUN_146dcff10`): it calls each listed action's Exit after the new action's Enter
+/// ([`CageRunner::exits_after_enter`]). Here the exit changes are in the tag state from the
+/// install on, so the record's conditions and the later records (the landing, the sprint) read
+/// them as before. The reset
 /// activities of a reinstall in place earlier in the record are exits of the stopped action
 /// too: the live grid reinstalls `Sprint` in each record (`Sprint -> *` `Always`).
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1259,6 +1270,27 @@ impl InterruptedExit {
             removed,
             added,
         })
+    }
+
+    /// The changes of all `exits` together, with the action `installer`; `None` when there are
+    /// none.
+    fn joined<'e>(installer: usize, exits: impl Iterator<Item = &'e Self>) -> Option<Self> {
+        let mut joined = Self {
+            installer,
+            ..Self::default()
+        };
+        let add = |into: &mut Vec<String>, tags: &[String]| {
+            for tag in tags {
+                if !into.iter().any(|own| own.eq_ignore_ascii_case(tag)) {
+                    into.push(tag.clone());
+                }
+            }
+        };
+        for exit in exits {
+            add(&mut joined.removed, &exit.removed);
+            add(&mut joined.added, &exit.added);
+        }
+        (!joined.removed.is_empty() || !joined.added.is_empty()).then_some(joined)
     }
 }
 
@@ -1642,8 +1674,11 @@ pub struct CageRunner {
     /// The alias of each entry of `order` (its place in `cage.aliases`).
     alias_of: Vec<Option<usize>>,
     /// The rule of each alias pair (`from * aliases + to`): the last rule of the file that names
-    /// both.
+    /// both (its place in `rules`).
     cells: Vec<Option<usize>>,
+    /// The grid rules as the runner reads them: `cage.rules` without the sprint input mode
+    /// branches ([`without_sprint_input_mode`]).
+    rules: Vec<GridRule>,
     /// The place in `cage.virtual_inputs` of each virtual input, by its lowercase name.
     virtual_inputs: HashMap<String, usize>,
     /// The place in `cage.fragment_roots` of each fragment root, by its lowercase fragment
@@ -1702,6 +1737,14 @@ impl CageRunner {
                 }
             }
         }
+        let rules = cage
+            .rules
+            .iter()
+            .map(|rule| GridRule {
+                condition: rule.condition.as_ref().map(without_sprint_input_mode),
+                ..rule.clone()
+            })
+            .collect();
         let virtual_inputs = cage
             .virtual_inputs
             .iter()
@@ -1726,6 +1769,7 @@ impl CageRunner {
             order,
             alias_of,
             cells,
+            rules,
             virtual_inputs,
             fragment_roots,
         }
@@ -1748,7 +1792,7 @@ impl CageRunner {
     fn cell(&self, from: usize, to: usize) -> Option<&GridRule> {
         let count = self.cage.aliases.len();
         let (from, to) = (self.alias_of[from]?, self.alias_of[to]?);
-        self.cells[from * count + to].map(|rule| &self.cage.rules[rule])
+        self.cells[from * count + to].map(|rule| &self.rules[rule])
     }
 
     fn ignored_by_grid(&self, entry: usize) -> bool {
@@ -2185,15 +2229,26 @@ impl CageRunner {
             elapsed_us / US_PER_MS_F32
         };
         let (from_ms, to_ms) = (since_ms(state.record_start_us), since_ms(state.clock_us));
+        let turning = TURNING_CLIP_FRAGMENTS
+            .iter()
+            .any(|name| fragment.name.eq_ignore_ascii_case(name));
+        // Inferred: once a turning clip's root has turned the body round, the root no longer
+        // moves it and the stick or the keys do. Observed (retail, two traced runs of
+        // 2026-12-14, five `Sprint_180_Turn` turns): the body slid on its old way for 6 records,
+        // then ran the new way and reached its sprint speed 6 records later, while the root
+        // (done turning at 267 ms) still went the old way to 300 ms and never passed 5.6 m/s.
+        if turning
+            && root
+                .turned_ms()
+                .is_some_and(|turned_ms| from_ms >= turned_ms)
+        {
+            return None;
+        }
         let from = motion.offset_at(from_ms);
         let to = motion.offset_at(to_ms);
         // Inferred: the root's yaw turns the body times the entry's `RotationMultiplier`, as its
         // place moves it times its `MotionMultiplier`.
-        let turn = (TURNING_CLIP_FRAGMENTS
-            .iter()
-            .any(|name| fragment.name.eq_ignore_ascii_case(name))
-            && !root.yaws_rad.is_empty())
-        .then(|| {
+        let turn = (turning && !root.yaws_rad.is_empty()).then(|| {
             let from_rad = root.yaw_at(from_ms) * row.rotation_multiplier;
             ClipTurn {
                 from_rad,
@@ -2656,6 +2711,7 @@ impl CageRunner {
             row: None,
             sequence: None,
             from_jump: matches!(state.jump_hold, JumpHold::Jump(_)),
+            late_exit: None,
             scopes,
             tags_on: vec![None; action.tag_activities.len()],
             states_on: vec![None; action.state_activities.len()],
@@ -2834,16 +2890,22 @@ impl CageRunner {
 
     /// Stops the running action at `index`: it clears the active move it clears as it stops,
     /// its activities that are on go off, and it is exiting in this record
-    /// ([`AbilityEffect::Stopped`]).
-    fn stop(&self, state: &mut RunnerState, frame: &CageFrame<'_>, index: usize) {
+    /// ([`AbilityEffect::Stopped`]). Gives the tag changes of its exit, in their order.
+    fn stop(
+        &self,
+        state: &mut RunnerState,
+        frame: &CageFrame<'_>,
+        index: usize,
+    ) -> Vec<(String, TagChange)> {
         let old = state.running.remove(index);
         state.exiting.push(old.entry);
         state.ended_us.insert(old.entry, state.clock_us);
         Self::clear_move(state, self.action(old.entry), |clear| clear.on_exit);
-        self.end_activities(state, frame, &old);
+        let tag_changes = self.end_activities(state, frame, &old);
         state
             .ability_effects
             .push(AbilityEffect::Stopped(self.order[old.entry]));
+        tag_changes
     }
 
     /// The active move names its ability no more when `action` clears that ability's move at the
@@ -2986,6 +3048,7 @@ impl CageRunner {
         running.fragment_end = FragmentEnd::Passed;
         running.row = None;
         running.sequence = None;
+        running.late_exit = None;
         running.scopes = scopes;
         running.clips_ms = None;
         running.buffered.clear();
@@ -3040,6 +3103,7 @@ impl CageRunner {
         state.handed_clips_us.clear();
         state.interrupted_exits.clear();
         state.reset_exits.clear();
+        state.exit_tag_changes.clear();
         self.read_ability_keys(state, frame);
         state.kept = std::mem::take(&mut state.wishes);
         state.exiting.clear();
@@ -4092,8 +4156,12 @@ impl CageRunner {
                 stops.dedup();
             }
             let tags_before_exits = Self::tags_before_resets(state, &stops);
+            let mut exit_tag_changes = Vec::new();
             for index in stops.into_iter().rev() {
-                self.stop(state, frame, index);
+                exit_tag_changes.extend(self.stop(state, frame, index));
+            }
+            if !exit_tag_changes.is_empty() {
+                state.exit_tag_changes.push((entry, exit_tag_changes));
             }
             if let Some(exit) = InterruptedExit::of(entry, &tags_before_exits, &state.tags) {
                 state.interrupted_exits.push(exit);
@@ -4231,10 +4299,15 @@ impl CageRunner {
         }
         let tag_changes = On::changes(&state.running[index].tags_on, &mut tags_now, state.clock_us);
         let mut tags_after = state.tags.clone();
+        let mut entered_tags: Vec<String> = Vec::new();
         for (case, enter) in tag_changes {
             let change = if enter { case.on_enter } else { case.on_exit };
             self.change_tag(&mut tags_after, &case.tag, change);
+            if change != TagChange::Keep {
+                entered_tags.push(case.tag.clone());
+            }
         }
+        self.exits_after_enter(state, index, &entered_tags, &mut tags_after);
         let clips = {
             let world = RunnerWorld::of(self, state, frame)
                 .of_running(index)
@@ -4266,6 +4339,57 @@ impl CageRunner {
             self.change_state(state, frame, (&case, Some(index)), enter);
         }
         self.cooldown_activities(state, frame, index);
+    }
+
+    /// The exit tag changes of the actions that the install of the running action at `index`
+    /// stopped in this record ([`RunnerState::exit_tag_changes`]) run again on `tags` after its
+    /// own first tag changes, once: a tag that both change ends as the exits leave it, also when
+    /// the exit's change did nothing at the stop (an unset of a tag that was not on). Observed (sweep C
+    /// text): the install `FUN_146daad40` calls the new action's Enter (vtable `+0x38`, CAGE
+    /// action `FUN_142a63b90`) at its top, whose activity set enters each activity at once (the
+    /// IfThenElse `FUN_142b161d0` tests its condition and enters its branch), and only lists the
+    /// actions that lose their scopes (`FUN_146daac60`); `FUN_146dd04a0` calls their Exit later
+    /// (`FUN_146d959a0`, vtable `+0x48`, CAGE action `FUN_142a60900`). Observed (PC test
+    /// 2026-12-14 13:12:24 UTC, client trace): the client played a pad's `Sprint_180_Turn` for
+    /// 1.1 s with no `Nav`; ours let `Nav_Stop`'s enter set `Sprint` after the 180's exit unset
+    /// it, and played the 180 (which needs `Sprint`) and `Nav_Stop` in turn, record by record.
+    /// The installing action still picks its row and sequence from the tags before these exit
+    /// changes while the fragment of its install plays ([`Running::late_exit`]). Observed
+    /// (retail own ledgers, a jump out of `Sprint_Start`): the client played
+    /// `JumpV2_ForwardNav` (`1208`) for the whole jump, whose `ForwardNav` the exit of
+    /// `Sprint_Start` unsets after the jump's enter set it; of 7,225 retail jumps (1,183 key
+    /// ledgers) one changed its sequence inside the jump. A row picked after the exit played the
+    /// plain `JumpV2` (`775`), with no forward motion and no sprint landing.
+    fn exits_after_enter(
+        &self,
+        state: &mut RunnerState,
+        index: usize,
+        entered_tags: &[String],
+        tags: &mut Vec<String>,
+    ) {
+        let entry = state.running[index].entry;
+        let before = tags.clone();
+        let (own, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut state.exit_tag_changes)
+            .into_iter()
+            .partition(|(installer, _)| *installer == entry);
+        state.exit_tag_changes = kept;
+        if own.is_empty() {
+            return;
+        }
+        for (tag, change) in own.iter().flat_map(|(_, changes)| changes) {
+            if !entered_tags.iter().any(|own| own.eq_ignore_ascii_case(tag)) {
+                self.change_tag(tags, tag, *change);
+            }
+        }
+        let late = InterruptedExit::of(entry, &before, tags);
+        state.running[index].late_exit = InterruptedExit::joined(
+            entry,
+            state
+                .interrupted_exits
+                .iter()
+                .filter(|exit| exit.installer == entry)
+                .chain(&late),
+        );
     }
 
     /// The first state activity of a running action that comes on in this pass and puts another
@@ -4484,18 +4608,24 @@ impl CageRunner {
         tags
     }
 
-    /// The tags the row and sequence choice of `running` reads from the tag state `tags`: in
-    /// the record of its install, the state before the exit changes of the actions it stopped
-    /// ([`InterruptedExit`]); a tag the exits took out comes back only while no tag of its
+    /// The tags the row and sequence choice of the running action `entry` reads from the tag
+    /// state `tags`: in the record of its install, the state before the exit changes of the
+    /// actions it stopped (`exits`, [`InterruptedExit`]), and while the fragment of its install
+    /// plays, the state before the exit changes that came after its enter (`late_exit`,
+    /// [`Running::late_exit`]); a tag the exits took out comes back only while no tag of its
     /// group is in the state.
     fn row_tags<'t>(
         &self,
-        exits: &'t [InterruptedExit],
-        running: &Running,
+        (exits, late_exit): (&'t [InterruptedExit], Option<&'t InterruptedExit>),
+        entry: usize,
         tags: &[&'t str],
     ) -> Vec<&'t str> {
         let mut own = tags.to_vec();
-        for exit in exits.iter().filter(|exit| exit.installer == running.entry) {
+        for exit in exits
+            .iter()
+            .filter(|exit| exit.installer == entry)
+            .chain(late_exit)
+        {
             own.retain(|tag| {
                 !exit
                     .added
@@ -4518,14 +4648,21 @@ impl CageRunner {
         own
     }
 
-    /// The activities of `running`, which ends, that are on go off.
-    fn end_activities(&self, state: &mut RunnerState, frame: &CageFrame<'_>, running: &Running) {
+    /// The activities of `running`, which ends, that are on go off. Gives the tag changes they
+    /// made, in their order.
+    fn end_activities(
+        &self,
+        state: &mut RunnerState,
+        frame: &CageFrame<'_>,
+        running: &Running,
+    ) -> Vec<(String, TagChange)> {
         self.cooldowns_off(
             state,
             running.entry,
             &mut running.cooldowns_on.clone(),
             false,
         );
+        let mut tag_changes = Vec::new();
         for case in running
             .tags_on
             .iter()
@@ -4533,6 +4670,7 @@ impl CageRunner {
             .filter_map(|on| on.case.as_ref())
         {
             self.change_tag(&mut state.tags, &case.tag, case.on_exit);
+            tag_changes.push((case.tag.clone(), case.on_exit));
         }
         for case in running
             .states_on
@@ -4548,6 +4686,7 @@ impl CageRunner {
                 self.clear_group(state, &clear.group);
             }
         }
+        tag_changes
     }
 
     /// The change of the state case `case` of the running action at `own` (`None`: an action
@@ -4867,9 +5006,10 @@ impl CageRunner {
             let on_body = self
                 .slayer_state(running)
                 .is_some_and(|(layer, _)| layer == BODY_LAYER);
+            let late_exit = running.late_exit.clone();
             let tags = self.row_tags(
-                &state.interrupted_exits,
-                running,
+                (&state.interrupted_exits, late_exit.as_ref()),
+                running.entry,
                 if on_body { &body_tags } else { &all_tags },
             );
             let tags = tags.as_slice();
@@ -4976,6 +5116,46 @@ fn failing_parts(condition: &Condition, world: &dyn CageWorld, failing: &mut Vec
             }
         }
         other => failing.push(format!("{other:?}")),
+    }
+}
+
+/// The setting of the sprint input mode branches of the grid rules.
+const SPRINT_INPUT_MODE_SETTING: &str = "Sprint_InputMode_PressAndHold";
+
+/// `condition` without the `Any` branches that test [`SPRINT_INPUT_MODE_SETTING`]. Only rule 47
+/// (Sprint to Nav) has them: branch 8 (the setting off and `sprint_hold` on) and branch 9 (the
+/// setting on and `sprint_hold` off). Inferred: neither lets Nav in on retail. Two traced
+/// retail runs (2026-12-14, keys and a game pad, mask `0x97c9`, so the setting is on) sprinted
+/// 2,214 and more records with `sprint_hold` off and 12 with it on, and every one of the 44
+/// forced Sprint to Nav switches came on the first record with the stick below 0.84 and no
+/// move key (branch 5). Why the client does not take the two branches is Unknown.
+fn without_sprint_input_mode(condition: &Condition) -> Condition {
+    match condition {
+        Condition::All(parts) => {
+            Condition::All(parts.iter().map(without_sprint_input_mode).collect())
+        }
+        Condition::Any(parts) => Condition::Any(
+            parts
+                .iter()
+                .filter(|part| !tests_sprint_input_mode(part))
+                .map(without_sprint_input_mode)
+                .collect(),
+        ),
+        Condition::Not(part) => Condition::Not(Box::new(without_sprint_input_mode(part))),
+        other => other.clone(),
+    }
+}
+
+/// Whether `condition` tests [`SPRINT_INPUT_MODE_SETTING`] anywhere.
+fn tests_sprint_input_mode(condition: &Condition) -> bool {
+    match condition {
+        Condition::All(parts) | Condition::Any(parts) => parts.iter().any(tests_sprint_input_mode),
+        Condition::Not(part) => tests_sprint_input_mode(part),
+        Condition::Other(test) => {
+            test.name == PLAYER_SETTING_TEST
+                && test.attribute(SETTING_NAME_ATTRIBUTE) == Some(SPRINT_INPUT_MODE_SETTING)
+        }
+        _ => false,
     }
 }
 
