@@ -1642,8 +1642,11 @@ pub struct CageRunner {
     /// The alias of each entry of `order` (its place in `cage.aliases`).
     alias_of: Vec<Option<usize>>,
     /// The rule of each alias pair (`from * aliases + to`): the last rule of the file that names
-    /// both.
+    /// both (its place in `rules`).
     cells: Vec<Option<usize>>,
+    /// The grid rules as the runner reads them: `cage.rules` without the sprint input mode
+    /// branches ([`without_sprint_input_mode`]).
+    rules: Vec<GridRule>,
     /// The place in `cage.virtual_inputs` of each virtual input, by its lowercase name.
     virtual_inputs: HashMap<String, usize>,
     /// The place in `cage.fragment_roots` of each fragment root, by its lowercase fragment
@@ -1702,6 +1705,14 @@ impl CageRunner {
                 }
             }
         }
+        let rules = cage
+            .rules
+            .iter()
+            .map(|rule| GridRule {
+                condition: rule.condition.as_ref().map(without_sprint_input_mode),
+                ..rule.clone()
+            })
+            .collect();
         let virtual_inputs = cage
             .virtual_inputs
             .iter()
@@ -1726,6 +1737,7 @@ impl CageRunner {
             order,
             alias_of,
             cells,
+            rules,
             virtual_inputs,
             fragment_roots,
         }
@@ -1748,7 +1760,7 @@ impl CageRunner {
     fn cell(&self, from: usize, to: usize) -> Option<&GridRule> {
         let count = self.cage.aliases.len();
         let (from, to) = (self.alias_of[from]?, self.alias_of[to]?);
-        self.cells[from * count + to].map(|rule| &self.cage.rules[rule])
+        self.cells[from * count + to].map(|rule| &self.rules[rule])
     }
 
     fn ignored_by_grid(&self, entry: usize) -> bool {
@@ -5068,6 +5080,46 @@ fn failing_parts(condition: &Condition, world: &dyn CageWorld, failing: &mut Vec
             }
         }
         other => failing.push(format!("{other:?}")),
+    }
+}
+
+/// The setting of the sprint input mode branches of the grid rules.
+const SPRINT_INPUT_MODE_SETTING: &str = "Sprint_InputMode_PressAndHold";
+
+/// `condition` without the `Any` branches that test [`SPRINT_INPUT_MODE_SETTING`]. Only rule 47
+/// (Sprint to Nav) has them: branch 8 (the setting off and `sprint_hold` on) and branch 9 (the
+/// setting on and `sprint_hold` off). Inferred: neither lets Nav in on retail. Two traced
+/// retail runs (2026-12-14, keys and a game pad, mask `0x97c9`, so the setting is on) sprinted
+/// 2,214 and more records with `sprint_hold` off and 12 with it on, and every one of the 44
+/// forced Sprint to Nav switches came on the first record with the stick below 0.84 and no
+/// move key (branch 5). Why the client does not take the two branches is Unknown.
+fn without_sprint_input_mode(condition: &Condition) -> Condition {
+    match condition {
+        Condition::All(parts) => {
+            Condition::All(parts.iter().map(without_sprint_input_mode).collect())
+        }
+        Condition::Any(parts) => Condition::Any(
+            parts
+                .iter()
+                .filter(|part| !tests_sprint_input_mode(part))
+                .map(without_sprint_input_mode)
+                .collect(),
+        ),
+        Condition::Not(part) => Condition::Not(Box::new(without_sprint_input_mode(part))),
+        other => other.clone(),
+    }
+}
+
+/// Whether `condition` tests [`SPRINT_INPUT_MODE_SETTING`] anywhere.
+fn tests_sprint_input_mode(condition: &Condition) -> bool {
+    match condition {
+        Condition::All(parts) | Condition::Any(parts) => parts.iter().any(tests_sprint_input_mode),
+        Condition::Not(part) => tests_sprint_input_mode(part),
+        Condition::Other(test) => {
+            test.name == PLAYER_SETTING_TEST
+                && test.attribute(SETTING_NAME_ATTRIBUTE) == Some(SPRINT_INPUT_MODE_SETTING)
+        }
+        _ => false,
     }
 }
 

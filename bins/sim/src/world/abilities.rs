@@ -7255,6 +7255,61 @@ mod tests {
                 );
             }
 
+            /// A pad's sprint flicked back through the center plays retail's order: `Nav_Stop` on
+            /// the center record, then `Sprint_180_Turn` once the stick is back, and no `Nav_Stop`
+            /// while the turn runs. The client's layer-0 chooser (`FUN_141e7c1f0`) takes the first
+            /// state in script order whose condition holds and whose switch gate passes; the
+            /// sprint state (25) comes before the nav state (26), so no nav sequence starts while
+            /// a sprint action holds. Observed (retail, a capture app recording with a client
+            /// trace, 2026-12-14, records 9819 to 9840): the stick passed the center at 9819
+            /// (`move_character_end`), `Nav_Stop_Stand_Sprint` played 9819 to 9820, `Strafe` 9821,
+            /// then `Sprint_Start` and `Sprint_180_Turn` at 9822 with the stick 140 degrees behind
+            /// the body; the turn ran to 9840 (a fall ended it) and the chooser never tested the
+            /// nav state in it.
+            #[test]
+            fn a_pad_sprint_flicked_back_through_the_center_stops_then_turns() {
+                const SPRINT_RECORDS: usize = 30;
+                /// Retail: 9822 - 9819, from the center record to the turn's start.
+                const START_RECORDS: usize = 3;
+                /// Retail: 9840 - 9822 + 1, the turn's records before the fall.
+                const TURN_RECORDS: usize = 19;
+                /// The 180's `PreventNav`: 333 ms.
+                const PREVENT_NAV_RECORDS: usize = 10;
+                const TURN: &str = "Sprint_180_Turn";
+                const STOP: &str = "Nav_Stop";
+                const FORWARD_STICK: [f32; 2] = [0.0, 1.0];
+                const CENTER_STICK: [f32; 2] = [0.0, 0.0];
+                const BACK_STICK: [f32; 2] = [0.0, -1.0];
+                let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
+                driven.put_away();
+                driven.tilt(FORWARD_STICK);
+                for _ in 0..SPRINT_RECORDS {
+                    driven.read(&[]);
+                }
+                driven.tilt(CENTER_STICK);
+                driven.read(&[]);
+                let mut plays = vec![driven.running()];
+                assert!(driven.runs(STOP), "{plays:?}");
+                driven.tilt(BACK_STICK);
+                for _ in 0..START_RECORDS {
+                    driven.read(&[]);
+                    plays.push(driven.running());
+                    if driven.runs(TURN) {
+                        break;
+                    }
+                }
+                assert!(driven.runs(TURN), "{plays:?}");
+                for record in 1..TURN_RECORDS {
+                    driven.read(&[]);
+                    plays.push(driven.running());
+                    assert!(
+                        !driven.runs(STOP) && (record >= PREVENT_NAV_RECORDS || driven.runs(TURN)),
+                        "record {}: {plays:?}",
+                        plays.len()
+                    );
+                }
+            }
+
             /// A pad's stick rolled from ahead through the side to the back over two records
             /// still plays `Sprint_180_Turn`: the runner reads the stick against the server
             /// body's own facing, which turns at its facing entry's rate, not against the facing
