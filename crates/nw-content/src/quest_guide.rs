@@ -15,7 +15,8 @@
 //!   the centres of the level's quest volumes of its `TP_TargetTag` or `POITag`, a spot of each
 //!   territory of its `POITag` and of its `TerritoryID`, the place of the NPC of a talk, and the
 //!   vitals spawns of the mobs that count as the `KillEnemyType` of a kill
-//!   ([`KillTypes::spawn_counts`], the sim's rule). At most
+//!   ([`KillTypes::spawn_counts`], the sim's rule; with `EnforceLocationRequirement`, only the
+//!   spawns in the territories of its `POITag`). At most
 //!   [`MAX_TASK_PLACES`], the first ones; none where the data gives none.
 //! - Each NPC that gives, takes or talks in an objective and has a place in the level: its
 //!   `NPCData.GenericName` and the place of its first NPC record (else of a capital whose variant
@@ -88,11 +89,23 @@ pub struct LevelRecords {
     pub territory_records: Vec<(Place, Vec<u16>)>,
     /// The quest volumes: the tag and the centre.
     pub volumes: Vec<(String, Place)>,
-    /// The vitals spawns: the CRC-32s of the lowercase vitals id and spawner category, and the
-    /// place.
-    pub spawns: Vec<(u32, u32, Place)>,
+    /// The vitals spawns.
+    pub spawns: Vec<LevelSpawn>,
     /// The slices the capitals spawn: the GDE id and the place.
     pub slices: Vec<(u64, Place)>,
+}
+
+/// One vitals spawn of the level.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LevelSpawn {
+    /// The CRC-32 of the lowercase vitals id.
+    pub vitals: u32,
+    /// The CRC-32 of the lowercase spawner category.
+    pub category: u32,
+    /// The place.
+    pub place: Place,
+    /// The territories the spawn stands in.
+    pub territories: Vec<u16>,
 }
 
 /// Steps per metre of the place fields of a slice's GDE id: x and y, then z
@@ -128,8 +141,8 @@ struct LevelIndex<'a> {
     actors: HashMap<[i64; 3], Vec<u64>>,
     territory_spots: HashMap<u32, Place>,
     volumes: &'a [(String, Place)],
-    /// The places of the spawns of each vitals id and spawner category, in level order.
-    spawns: Vec<(SpawnKind, Vec<[f32; 2]>)>,
+    /// The spawns of each vitals id and spawner category, in level order.
+    spawns: Vec<(SpawnKind, Vec<&'a LevelSpawn>)>,
     kill_types: KillTypes,
 }
 
@@ -163,17 +176,15 @@ impl<'a> LevelIndex<'a> {
                     .or_insert(*place);
             }
         }
-        let mut spawns: Vec<(SpawnKind, Vec<[f32; 2]>)> = Vec::new();
+        let mut spawns: Vec<(SpawnKind, Vec<&LevelSpawn>)> = Vec::new();
         let mut spawn_of: HashMap<SpawnKind, usize> = HashMap::new();
-        for (vitals, category, place) in &level.spawns {
-            let at = *spawn_of.entry((*vitals, *category)).or_insert_with(|| {
-                spawns.push(((*vitals, *category), Vec::new()));
+        for spawn in &level.spawns {
+            let kind = (spawn.vitals, spawn.category);
+            let at = *spawn_of.entry(kind).or_insert_with(|| {
+                spawns.push((kind, Vec::new()));
                 spawns.len() - 1
             });
-            let places = &mut spawns[at].1;
-            if places.len() < MAX_TASK_PLACES {
-                places.push(flat(*place));
-            }
+            spawns[at].1.push(spawn);
         }
         let mut actors: HashMap<[i64; 3], Vec<u64>> = HashMap::new();
         for (id, place) in &level.slices {
@@ -450,10 +461,18 @@ fn guide_task(row: &ObjectiveTasks, index: &TableIndex<'_>, places: &LevelIndex<
             })
             .map(|(_, centre)| flat(*centre)),
     );
-    let territories = poi_tags
+    let tag_territories: Vec<u32> = poi_tags
         .iter()
         .flat_map(|tag| index.poi_tags.territories_with(tag))
-        .chain(territory_of(row));
+        .collect();
+    // A kill with `EnforceLocationRequirement` counts only while the player is in its `POITag`
+    // (the sim's `KillContribution` place): only the spawns in the tag's territories fit.
+    let kill_territories = row
+        .enforce_location_requirement
+        .unwrap_or_default()
+        .then_some(tag_territories.as_slice())
+        .filter(|territories| !territories.is_empty());
+    let territories = tag_territories.iter().copied().chain(territory_of(row));
     found.extend(
         territories
             .filter_map(|territory| places.territory_spots.get(&territory).copied().map(flat)),
@@ -467,7 +486,16 @@ fn guide_task(row: &ObjectiveTasks, index: &TableIndex<'_>, places: &LevelIndex<
                 .filter(|((vitals, category), _)| {
                     places.kill_types.spawn_counts(enemy, *vitals, *category)
                 })
-                .flat_map(|(_, at)| at.iter().copied()),
+                .flat_map(|(_, spawns)| spawns.iter())
+                .filter(|spawn| {
+                    kill_territories.is_none_or(|wanted| {
+                        spawn
+                            .territories
+                            .iter()
+                            .any(|territory| wanted.contains(&u32::from(*territory)))
+                    })
+                })
+                .map(|spawn| flat(spawn.place)),
         ),
         TaskKind::Go
         | TaskKind::Interact { .. }
@@ -649,6 +677,8 @@ mod tests {
     /// A mob of another vitals id, from a spawner whose category is the enemy.
     const SPAWNED: &str = "Spawned_Grunt";
     const SPAWNER_PLACE: Place = [3.0, 4.0, 0.0];
+    /// The one spawn of the enemy (by its index) in the shrine's territory.
+    const SHRINE_SPAWN: usize = 7;
 
     fn row<T: DeserializeOwned>(value: Value) -> T {
         serde_json::from_value(value).expect("a table row")
@@ -800,17 +830,31 @@ mod tests {
                 ("hall".to_owned(), VOLUME_CENTRE),
                 ("Other_Hall".to_owned(), GIVER_PLACE),
             ],
-            spawns: [(
-                lowercase_crc32(SPAWNED),
-                lowercase_crc32(ENEMY),
-                SPAWNER_PLACE,
-            )]
+            spawns: [LevelSpawn {
+                vitals: lowercase_crc32(SPAWNED),
+                category: lowercase_crc32(ENEMY),
+                place: SPAWNER_PLACE,
+                territories: Vec::new(),
+            }]
             .into_iter()
             .chain((0..spawn_count).map(|index| {
                 let east = f32::from(u16::try_from(index).expect("a few spawns"));
-                (lowercase_crc32(&ENEMY.to_uppercase()), 0, [east, east, 0.0])
+                LevelSpawn {
+                    vitals: lowercase_crc32(&ENEMY.to_uppercase()),
+                    place: [east, east, 0.0],
+                    territories: if index == SHRINE_SPAWN {
+                        vec![SHRINE_TERRITORY]
+                    } else {
+                        Vec::new()
+                    },
+                    ..LevelSpawn::default()
+                }
             }))
-            .chain([(lowercase_crc32("Other_Mob"), 0, TALKER_PLACE)])
+            .chain([LevelSpawn {
+                vitals: lowercase_crc32("Other_Mob"),
+                place: TALKER_PLACE,
+                ..LevelSpawn::default()
+            }])
             .collect(),
             slices: vec![
                 (
@@ -894,6 +938,28 @@ mod tests {
         );
         assert_eq!(tasks[0].count, 3);
         assert_eq!(tasks[6].count, DEFAULT_COUNT, "a zero quantity is none");
+    }
+
+    #[test]
+    fn a_kill_bound_to_its_place_keeps_the_spawns_in_its_territories() {
+        let mut tables = tables();
+        let kill = tables.objective_tasks[0]
+            .rows
+            .iter_mut()
+            .find(|row| row.task_id == "01_Intro_Kill")
+            .expect("the kill task");
+        kill.enforce_location_requirement = Some(true);
+        let guide = from_tables(&tables, &level());
+        let kill = &guide.objective("01_Intro").expect("the objective").tasks[0];
+        let shrine_spawn = f32::from(u16::try_from(SHRINE_SPAWN).expect("a few spawns"));
+        assert_eq!(
+            kill.places,
+            [
+                [SHRINE_SPOT[0], SHRINE_SPOT[1]],
+                [shrine_spawn, shrine_spawn]
+            ],
+            "the territory's spot, then only the spawn in the territory"
+        );
     }
 
     #[test]

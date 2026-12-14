@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use nw_content::ContentBundle;
 use nw_content::layout::{ContentLayout, OPEN_WORLD_LEVEL, QUEST_GUIDE};
-use nw_content::quest_guide::{self, LevelRecords};
+use nw_content::quest_guide::{self, LevelRecords, LevelSpawn};
 use nw_formats::quest_guide::{QuestGuide, TaskKind};
 use nw_world::WorldFile;
 use nw_world::quest_volumes::LevelQuestVolumes;
@@ -103,7 +103,12 @@ fn level_records(world: &WorldFile, volumes: &LevelQuestVolumes) -> LevelRecords
         spawns: world
             .vitals
             .iter()
-            .map(|spawn| (spawn.vitals_id, spawn.category_id, spawn.position))
+            .map(|spawn| LevelSpawn {
+                vitals: spawn.vitals_id,
+                category: spawn.category_id,
+                place: spawn.position,
+                territories: spawn.territory_ids.clone(),
+            })
             .collect(),
         slices: world
             .spawned
