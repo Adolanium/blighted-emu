@@ -382,7 +382,7 @@ async fn run_bot<B: FleetBot>(
         Hold::For(time) => Some(Instant::now() + *time),
         Hold::UntilStopped(_) => None,
     };
-    let mut first = true;
+    let mut got_in = false;
     loop {
         let this_hold = match &hold {
             Hold::UntilStopped(stop) => Hold::UntilStopped(stop.clone()),
@@ -390,13 +390,13 @@ async fn run_bot<B: FleetBot>(
                 ends.saturating_duration_since(Instant::now())
             })),
         };
-        let ran = connect_and_run(http, fleet, n, new_client, &mut bot, this_hold).await;
-        let why = match after_run(ran, fleet.reconnect, first) {
+        let ran =
+            connect_and_run(http, fleet, n, new_client, &mut bot, this_hold, &mut got_in).await;
+        let why = match after_run(ran, fleet.reconnect, !got_in) {
             AfterRun::Report(outcome) => return bot.report(&outcome),
             AfterRun::Fail(error) => return B::failed(error),
             AfterRun::Again(why) => why,
         };
-        first = false;
         let over = match &hold {
             Hold::UntilStopped(stop) => *stop.borrow(),
             Hold::For(_) => ends.is_some_and(|ends| Instant::now() + RECONNECT_PAUSE >= ends),
@@ -424,18 +424,21 @@ enum AfterRun {
 }
 
 /// What a bot does after the connection `ran`: one that the server closed, or that failed
-/// after the first one, logs in again when the fleet `reconnect`s. A first login that fails
-/// stops the bot (a fault of the run's set-up, not a server stop).
-fn after_run(ran: Result<RepOutcome, String>, reconnect: bool, first: bool) -> AfterRun {
+/// after a connection got into the game, logs in again when the fleet `reconnect`s. A failure
+/// while no connection got in yet (`never_in`) stops the bot: a fault of the run's set-up, not a
+/// server stop (live 2026-12-14: a stack stop after 10 min in the game silenced the first
+/// connection, and the bots stopped).
+fn after_run(ran: Result<RepOutcome, String>, reconnect: bool, never_in: bool) -> AfterRun {
     match ran {
         Ok(outcome) if !outcome.closed_by_server || !reconnect => AfterRun::Report(outcome),
         Ok(_) => AfterRun::Again(CLOSED_BY_SERVER.to_owned()),
-        Err(error) if !reconnect || first => AfterRun::Fail(error),
+        Err(error) if !reconnect || never_in => AfterRun::Fail(error),
         Err(error) => AfterRun::Again(error),
     }
 }
 
-/// One login and REP run of bot `n`, held for `hold`.
+/// One login and REP run of bot `n`, held for `hold`; `got_in` turns true at its first tick,
+/// after the registration.
 async fn connect_and_run<B: FleetBot>(
     http: &Client,
     fleet: &FleetSettings,
@@ -443,6 +446,7 @@ async fn connect_and_run<B: FleetBot>(
     new_client: &(dyn Fn(LoginToken) -> Result<RepClient, RepError> + Send + Sync),
     bot: &mut B,
     hold: Hold,
+    got_in: &mut bool,
 ) -> Result<RepOutcome, String> {
     let (account, character_name) = bot_names(&fleet.account_prefix, &fleet.character_prefix, n);
     let walk_settings = WalkSettings {
@@ -465,7 +469,10 @@ async fn connect_and_run<B: FleetBot>(
         client,
         hold,
         fleet.registration_timeout,
-        |client, outcome, since| bot.tick(client, outcome, since),
+        |client, outcome, since| {
+            *got_in = true;
+            bot.tick(client, outcome, since)
+        },
     )
     .await
     .map_err(|error| error.to_string())
@@ -545,34 +552,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_reconnecting_bot_logs_in_again_after_a_close_or_a_later_failure() {
+    fn a_reconnecting_bot_logs_in_again_after_a_close_or_a_failure_once_in() {
         let closed = || RepOutcome {
             closed_by_server: true,
             ..RepOutcome::default()
         };
         let failure = || Err("timed out".to_owned());
+        let never_in = true;
+        let was_in = false;
         assert!(matches!(
-            after_run(Ok(RepOutcome::default()), true, false),
+            after_run(Ok(RepOutcome::default()), true, was_in),
             AfterRun::Report(_)
         ));
         assert!(matches!(
-            after_run(Ok(closed()), false, false),
+            after_run(Ok(closed()), false, was_in),
             AfterRun::Report(_)
         ));
         assert!(matches!(
-            after_run(Ok(closed()), true, true),
+            after_run(Ok(closed()), true, never_in),
             AfterRun::Again(why) if why == CLOSED_BY_SERVER
         ));
         assert!(matches!(
-            after_run(failure(), true, true),
+            after_run(failure(), true, never_in),
             AfterRun::Fail(_)
         ));
         assert!(matches!(
-            after_run(failure(), false, false),
+            after_run(failure(), false, was_in),
             AfterRun::Fail(_)
         ));
         assert!(matches!(
-            after_run(failure(), true, false),
+            after_run(failure(), true, was_in),
             AfterRun::Again(_)
         ));
     }
