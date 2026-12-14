@@ -44,6 +44,7 @@ use nw_formats::objectstream::{Element, ObjectStreamError, UUID_SIZE, lowercase_
 use serde::{Deserialize, Serialize};
 
 use crate::collision::Geometry;
+use crate::effect_areas::{POLYGON_PRISM_TYPE, PrismOutline, prism_outline};
 use crate::slice_data::{Basis, GUID_LEN, IDENTITY, SliceDataError, transform_from_bytes};
 use crate::slice_triggers::TriggerEvent;
 
@@ -245,6 +246,23 @@ pub const PREFAB_SPAWN_RANDOMIZER_TYPE: [u8; UUID_SIZE] = [
 pub const DETECTABLE_OBJECT_TYPE: [u8; UUID_SIZE] = [
     0x1e, 0x63, 0x54, 0xa4, 0xe9, 0x70, 0x4b, 0x41, 0xb9, 0xe1, 0x1b, 0xe1, 0x5d, 0xdd, 0xc8, 0xde,
 ];
+/// `{DEE3F31F-BD45-481B-B8E4-F18F57465DA8}`: the territory component of a territory's shape
+/// entity (Observed: the `poi_<id>_<name>` entities of the open world's
+/// `slices/pois/territories/` slices and the areas and zones of `slices/pois/zones/`; its
+/// `Territory Id` is the `TerritoryID` as text, `"40102"`).
+pub const TERRITORY_TYPE: [u8; UUID_SIZE] = [
+    0xde, 0xe3, 0xf3, 0x1f, 0xbd, 0x45, 0x48, 0x1b, 0xb8, 0xe4, 0xf1, 0x8f, 0x57, 0x46, 0x5d, 0xa8,
+];
+/// The territory id field of [`TERRITORY_TYPE`] (`Territory Id`).
+const TERRITORY_ID_NAME: u32 = 0x2c5a_65b9;
+/// `{22B10178-39B6-4C12-BB37-77DB45FDD3B6}`: the engine's own `TransformComponent` (fields
+/// `Transform`, `LocalTransform` and `Parent`), not the game's transform with `m_localTM`.
+/// Observed: the territory shape entities of the open world's `slices/pois/` slices carry it.
+pub const ENGINE_TRANSFORM_TYPE: [u8; UUID_SIZE] = [
+    0x22, 0xb1, 0x01, 0x78, 0x39, 0xb6, 0x4c, 0x12, 0xbb, 0x37, 0x77, 0xdb, 0x45, 0xfd, 0xd3, 0xb6,
+];
+/// The place field of [`ENGINE_TRANSFORM_TYPE`] in its slice (`Transform`).
+const ENGINE_TRANSFORM_NAME: u32 = 0x77b2_81ad;
 /// The name CRC of a timeline component's layer bindings, `LayerEntityAssignments` (the
 /// lower-case CRC-32 of the name; Observed in `io_worldevent_1624_diskatumshield`).
 pub const LAYER_ASSIGNMENTS_NAME: u32 = 0xf5ad_439c;
@@ -723,6 +741,14 @@ pub struct ScriptEntity {
     /// The box its [`GAME_RIGID_BODY_TYPE`] of filter [`DAMAGEABLE_STRUCTURE_FILTER`] takes hits
     /// on; `None` without one.
     pub damage_box: Option<DamageBox>,
+    /// The `TerritoryID` its [`TERRITORY_TYPE`] component names; `None` without one or with a
+    /// text that is no id.
+    pub territory: Option<u16>,
+    /// The outline of its [`POLYGON_PRISM_TYPE`] component; `None` without one.
+    pub prism: Option<PrismOutline>,
+    /// The place in its slice of its [`ENGINE_TRANSFORM_TYPE`] component (`Transform`); `None`
+    /// without one. [`SliceScript::placement_of`] does not read it.
+    pub engine_place: Option<Transform>,
 }
 
 /// The hit box of a damageable structure, in its entity's frame.
@@ -1780,6 +1806,20 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
             }
             TIMELINE_TYPE => read.timeline_layers = timeline_layers(component, names)?,
             GAME_RIGID_BODY_TYPE => read.damage_box = damage_box(component, names)?,
+            TERRITORY_TYPE => {
+                read.territory = text(component, TERRITORY_ID_NAME, FIELD_DEPTH)?
+                    .trim()
+                    .parse()
+                    .ok();
+            }
+            POLYGON_PRISM_TYPE => read.prism = prism_outline(component)?,
+            ENGINE_TRANSFORM_TYPE => {
+                read.engine_place = component
+                    .child(ENGINE_TRANSFORM_NAME)
+                    .map(|place| transform_from_bytes(&place.value))
+                    .transpose()?
+                    .map(|(basis, translation)| Transform { basis, translation });
+            }
             PREFAB_SPAWN_RANDOMIZER_TYPE => {
                 read.randomizer = Some(RandomizerRules {
                     picks: [

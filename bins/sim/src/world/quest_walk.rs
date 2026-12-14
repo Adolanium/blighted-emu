@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The quest walk's character: a test player that plays one quest in a world of its own
 //! (`sim quest-walk`). It takes the quest, plays its steps and turns it in through the calls a
-//! game client makes (the talk with the NPC, the accept, the territory entries, the finished
-//! topics, the cinematics and screens, the faction pick, the turn-in). A step whose client flow
+//! game client makes (the talk with the NPC, the accept, the finished topics, the cinematics and screens, the faction pick, the turn-in). A step whose client flow
 //! it does not drive (a kill, a gather, a craft, a catch) is played as the game event the server
 //! makes of that flow, after a check that the level holds what the step needs: a mob of the
 //! type, a gatherable or another source of the item, a recipe, a place. A step it cannot check
@@ -2731,17 +2730,12 @@ impl SimWorld {
                 self.conversation_call(connection, finished, now_ms);
                 Play::Done(npc.is_none().then(|| "no NPC holds its topic".to_owned()))
             }
-            StepPlan::Go { at, territory } => {
+            StepPlan::Go { at, .. } => {
                 self.walk_go(number, at, now_ms);
-                if let Some(territory) = territory {
-                    self.walk_territory(number, connection, territory, true, now_ms);
-                }
                 Play::Done(None)
             }
             StepPlan::Leave(territories) => {
-                for territory in territories {
-                    self.walk_territory(number, connection, territory, false, now_ms);
-                }
+                self.walk_leave(number, &territories, now_ms);
                 Play::Done(None)
             }
             StepPlan::Kill {
@@ -2753,9 +2747,8 @@ impl SimWorld {
             } => {
                 let content = std::sync::Arc::clone(&self.content);
                 self.walk_go(number, position_of(spawn.position), now_ms);
-                if let Some(territory) = territory {
-                    self.walk_territory(number, connection, territory, true, now_ms);
-                    // The territory list feeds the places at the next tick.
+                if territory.is_some() {
+                    // The tick sets the body's territories, and they feed the places.
                     let _ = self.tick(now_ms, now_ms);
                 }
                 let Some((vitals_id, categories)) = content.kill_types.of(spawn.vitals_id) else {
@@ -4095,35 +4088,23 @@ impl SimWorld {
         }
     }
 
-    /// Walk character `number`'s client tells it entered (or left) territory `territory`.
-    fn walk_territory(
-        &mut self,
-        number: u64,
-        connection: &ConnectionRef,
-        territory: u16,
-        entered: bool,
-        now_ms: u64,
-    ) {
-        let area = [0; nw_messages::wire::RAW_ID_LEN];
-        let message = if entered {
-            ClientFacetMsg::TerritoryEntered {
-                header: header(number),
-                area,
-                area_entity: 0,
-                extra: 0,
-                territory,
-                unknown: 0,
-            }
-        } else {
-            ClientFacetMsg::TerritoryExited {
-                header: header(number),
-                area,
-                area_entity: 0,
-                extra: 0,
-                territory,
-            }
+    /// Walk character `number` goes out of each of the territories `territories`: east of all
+    /// their polygons ([`crate::territory_map::TerritoryMap::outside`]); the next tick sees its
+    /// body out of them.
+    fn walk_leave(&mut self, number: u64, territories: &[u16], now_ms: u64) {
+        let Some(mut at) = self
+            .player_by_number(number)
+            .and_then(|entity| self.world.get::<super::Body>(entity))
+            .map(|body| body.motion.position())
+        else {
+            return;
         };
-        let _ = self.facet_message(connection, message, now_ms);
+        for territory in territories {
+            if let Some([x, y]) = self.content.territory_map.outside(*territory, at.x, at.y) {
+                at = Position { x, y, ..at };
+            }
+        }
+        self.walk_go(number, at, now_ms);
     }
 }
 
@@ -4179,6 +4160,8 @@ mod tests {
     const NPC: &str = "Walk_Npc";
     const CAMP: &str = "walk_camp";
     const CAMP_TERRITORY: u16 = 4_242;
+    /// Half the side of the camp's square shape around its spot.
+    const CAMP_HALF_M: f32 = 10.0;
     const GOOD: &str = "walk_good";
     const NO_MOB: &str = "walk_dragon";
     const NO_NPC: &str = "walk_gone";
@@ -4445,6 +4428,17 @@ mod tests {
                     (WYRM_MOB.to_owned(), format!("{WYRM},Hostile")),
                 ]),
                 poi_tags: PoiTags::build([(u32::from(CAMP_TERRITORY), CAMP.to_owned())]),
+                territory_map: crate::territory_map::TerritoryMap::build(
+                    vec![crate::territory_map::tests::square(
+                        CAMP_TERRITORY,
+                        {
+                            let spot = level.territory_spots[&CAMP_TERRITORY];
+                            [spot.x, spot.y, spot.z]
+                        },
+                        CAMP_HALF_M,
+                    )],
+                    [],
+                ),
                 gather_points: PlacedPoints::of([
                     (lowercase_crc32(ORB_OBJECT), at(CELL_M / 2.0 + 20.0)),
                     (lowercase_crc32(RESCUE_GATHERABLE), at(CELL_M / 2.0 + 25.0)),

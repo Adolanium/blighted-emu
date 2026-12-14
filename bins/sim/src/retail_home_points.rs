@@ -11,8 +11,9 @@
 //!
 //! - A shrine or crow's nest point lies on its shrine landmark (type 27, 0.0 m in 133 of 133); the
 //!   rules find its chart achievement there ([`crate::travel_rules`]).
-//! - A town or outpost point is added once the client says it came into the town's territory
-//!   (2297): 41 of the 41 additions seen in the captures followed an entry into the territory
+//! - A town or outpost point is added once the player's body comes into the town's territory
+//!   ([`crate::territory_map`]): 41 of the 41 additions seen in the captures followed the
+//!   client's entry call (2297) into the territory
 //!   named here (the settlement row, or the outpost row with its `OutpostId`); the territory holds
 //!   the point (its landmark of type 1, 19 or 22).
 //! - Left out: one shrine point of one capture (`select_world_with_unbound_char`, at 11358.7,

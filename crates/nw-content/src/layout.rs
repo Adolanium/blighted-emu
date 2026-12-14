@@ -123,6 +123,9 @@ pub const LEVEL_DOORS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 /// The levels whose quest volume file `quest-volumes` builds: every level with a collision
 /// file from its capitals and chunks.
 pub const QUEST_VOLUMES_LEVELS: [&str; COLLISION_LEVEL_COUNT] = COLLISION_LEVELS;
+/// The level whose territory area file `territory-areas` builds: the open world, whose
+/// `slices/pois/` slices hold the territory shapes.
+const TERRITORY_AREAS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 /// The level of the collision file `catacomb-tiles` builds.
 const CATACOMB_TILES_LEVELS: [&str; 1] = [CATACOMB_LEVEL];
 /// The level whose world file names the slices of `interaction-animations`.
@@ -330,6 +333,8 @@ content_files! {
     LEVEL_DOORS: LevelFile = "level-doors", Levels, "doors.json", Scope::Level, Install;
     /// The quest trigger volumes of a level.
     QUEST_VOLUMES: LevelFile = "quest-volumes", Levels, "quest-volumes.json", Scope::Level, Install;
+    /// The territory shapes of a level.
+    TERRITORY_AREAS: LevelFile = "territory-areas", Levels, "territory-areas.json", Scope::Level, Install;
     /// The tutorial's level entities.
     FTUE_ENTITIES: BuildFile = "ftue-entities", Levels, "entities.json", Scope::FixedLevel(TUTORIAL_LEVEL), Pack;
     /// The weapon stances' basic attacks.
@@ -457,6 +462,8 @@ pub enum Step {
     LevelDoors,
     /// `quest-volumes`.
     QuestVolumes,
+    /// `territory-areas`.
+    TerritoryAreas,
     /// `player-attacks`.
     PlayerAttacks,
     /// `player-abilities`.
@@ -589,7 +596,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 30] = [
+pub const STEPS: [StepSpec; 31] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -658,6 +665,13 @@ pub const STEPS: [StepSpec; 30] = [
         "quest-volumes",
         StepLevels::Named(&QUEST_VOLUMES_LEVELS),
         &[StepFile::Level(QUEST_VOLUMES)],
+        &[],
+    ),
+    install_step(
+        Step::TerritoryAreas,
+        "territory-areas",
+        StepLevels::Named(&TERRITORY_AREAS_LEVELS),
+        &[StepFile::Level(TERRITORY_AREAS)],
         &[],
     ),
     install_step(

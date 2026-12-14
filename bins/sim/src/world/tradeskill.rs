@@ -390,7 +390,7 @@ impl SimWorld {
 
     /// The territory player `number` is in: the latest territory it entered whose id is a
     /// categorical progression (a territory's standing), or the territory of the latest area it
-    /// entered (2297 names an area, not its territory: [`crate::charting`]); `None` outside
+    /// entered (an area is not its territory: [`crate::charting`]); `None` outside
     /// every one.
     pub(super) fn current_territory(&mut self, number: u64) -> Option<String> {
         let entity = self.player_by_number(number)?;

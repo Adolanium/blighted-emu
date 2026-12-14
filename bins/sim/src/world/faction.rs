@@ -25,9 +25,9 @@
 //!
 //! The free-for-all flag ([`FfaWatch`]; Observed in `FFA_ExitFFAAndCleanse`,
 //! `FFA_KillPlayerAndLoot` and `FFA_LightningStrikeDeath`, the bodies are in
-//! [`nw_messages::faction_state`]): a player whose client says it is in a free-for-all area
-//! (`TerritoryDefinitions.IsFFA`; retail set the countdown 0.17 s after the client's 2297 of
-//! such an area) gets `ffaPendingEndTime` [`FFA_ON_DELAY_MS`] ahead; at that time its `pvpFlag`
+//! [`nw_messages::faction_state`]): a player whose body is in a free-for-all area
+//! (`TerritoryDefinitions.IsFFA`, [`crate::territory_map`]; retail set the countdown 0.17 s after
+//! the client's 2297 of such an area) gets `ffaPendingEndTime` [`FFA_ON_DELAY_MS`] ahead; at that time its `pvpFlag`
 //! and `ffaFlag` go on. A player that leaves before that time gets the end time 0. A flagged
 //! player that leaves gets the end time [`FFA_OFF_DELAY_MS`] ahead (0.1 s after its client's
 //! 6416), and at that time both flags go off. Two players with the free-for-all flag are foes

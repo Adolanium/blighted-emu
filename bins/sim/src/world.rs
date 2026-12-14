@@ -1139,11 +1139,11 @@ struct Player {
     /// (`IsRequestingInteraction`, [`cage`]). The interaction ends at the first input without
     /// one ([`SimWorld::interaction_over`]).
     interaction: Option<u8>,
-    /// The territory areas its client says it is in (2297 and 6416), for go-to and exit tasks.
+    /// The zones, areas and points of interest its body is in, the newest entry last
+    /// ([`SimWorld::tick_territories`]), for go-to and exit tasks.
     territories: Vec<u16>,
-    /// The zone (`IsTerritory`) of the newest area its client named on entering or leaving, for
-    /// a camp's place: the client names a zone only on crossing into it, and the points of
-    /// interest it passes lie in the zone it is in (Inferred).
+    /// The zone (`IsTerritory`) of the newest area it entered or left, for a camp's place: the
+    /// points of interest it passes lie in the zone it is in (Inferred).
     last_zone: Option<u32>,
     /// Its hits on the level's quest objects.
     strikes: quest_objects::Strikes,
@@ -3528,6 +3528,7 @@ impl SimWorld {
         let mut player_attacks = self.player_swings_due(now_ms);
         groups.play(PlayGroup::Swings);
         self.tick_tutorials(now_ms);
+        self.tick_territories(now_ms);
         self.tick_quests(now_ms);
         self.detect_quest_objects(now_ms);
         self.tick_events(now_ms);
@@ -5098,28 +5099,15 @@ impl SimWorld {
                 self.salvage_by_class(entity, number, *class, *rarities, now_ms);
                 return Ok(());
             }
-            // A first entry discovers a discoverable place; a later one charts it (retail: the
-            // shrines 40293, 40295 and 40183 were charted at an entry after their discovery).
-            ClientFacetMsg::TerritoryEntered { territory, .. } => {
-                self.territory_changed(entity, *territory, true);
-                self.visit_town(entity, *territory);
-                if !self.discover_territory(entity, *territory) {
-                    self.chart_area(entity, number, *territory, now_ms);
-                }
-                return Ok(());
-            }
-            ClientFacetMsg::TerritoryExited { territory, .. } => {
-                self.territory_changed(entity, *territory, false);
-                return Ok(());
-            }
-            // The fallback forms (6733, 6734) name the territory alone; retail sends
-            // no answer, and the area form's discovery does not run.
-            ClientFacetMsg::EnteredTerritoryFallback { territory, .. } => {
-                self.territory_changed(entity, *territory, true);
-                return Ok(());
-            }
-            ClientFacetMsg::ExitedTerritoryFallback { territory, .. } => {
-                self.territory_changed(entity, *territory, false);
+            // The client's area calls (2297, 6416 and the fallbacks 6733, 6734) change nothing:
+            // the server sets the player's areas from its body place and charts, discovers and
+            // visits from there ([`Self::tick_territories`]). Observed: a charted area gives no
+            // entry call at all, and retail counted area-bound kills with no entry call.
+            ClientFacetMsg::TerritoryEntered { territory, .. }
+            | ClientFacetMsg::TerritoryExited { territory, .. }
+            | ClientFacetMsg::EnteredTerritoryFallback { territory, .. }
+            | ClientFacetMsg::ExitedTerritoryFallback { territory, .. } => {
+                tracing::debug!(player = number, territory, "client area call");
                 return Ok(());
             }
             ClientFacetMsg::TogglePvpFlag { .. } => {
@@ -10770,6 +10758,8 @@ mod tests {
         use nw_world::records::GatherablePoint;
         const QUEST: &str = "12_pillageship";
         const WRECK_TERRITORY: u16 = 30_129;
+        /// Half the side of the wreck's square shape.
+        const WRECK_HALF_M: f32 = 30.0;
         const WHISPER: &str = "01_IsabellasFirstWhisper_Isabella_01";
         const NODULE: &str = "MSQ_Grace_CorruptedNodule_1";
         const NODULE_LOOT: &str = "IO_MSQ_Grace_CorruptedNodule_1";
@@ -10934,27 +10924,6 @@ mod tests {
             (tick(world, now).messages, now)
         };
         let header = FacetHeader::of(0, 1);
-        let territory = |entered| {
-            let (area, area_entity, extra, territory) = ([0; 16], 0, 0, WRECK_TERRITORY);
-            if entered {
-                ClientFacetMsg::TerritoryEntered {
-                    header,
-                    area,
-                    area_entity,
-                    extra,
-                    territory,
-                    unknown: 0,
-                }
-            } else {
-                ClientFacetMsg::TerritoryExited {
-                    header,
-                    area,
-                    area_entity,
-                    extra,
-                    territory,
-                }
-            }
-        };
         let done = |world: &SimWorld, task: &str| {
             world
                 .quests_of_player(1)
@@ -10981,13 +10950,27 @@ mod tests {
             gatherable,
         };
 
-        let (_, at) = step(&mut world, TICK_MS);
+        step(&mut world, TICK_MS);
         assert!(!done(&world, "GoToWreck"), "not at the wreck yet");
-        world
-            .facet_message(&who, territory(true), at)
-            .expect("facet");
+        // The wreck's shape comes in around the player: its body is in the wreck.
+        let wreck_centre = world
+            .world
+            .get::<Body>(entity)
+            .map(|body| body.motion.position())
+            .expect("body");
+        world.content = Arc::new(PlayerContent {
+            territory_map: crate::territory_map::TerritoryMap::build(
+                vec![crate::territory_map::tests::square(
+                    WRECK_TERRITORY,
+                    [wreck_centre.x, wreck_centre.y, wreck_centre.z],
+                    WRECK_HALF_M,
+                )],
+                [],
+            ),
+            ..(*world.content).clone()
+        });
         let (_, at) = step(&mut world, TICK_MS);
-        assert!(done(&world, "GoToWreck"), "the client says it is in");
+        assert!(done(&world, "GoToWreck"), "the body is in the wreck");
 
         // The manifest: the read is accepted with its title, and its lore fires the whisper. Its
         // lore point lies at the player.
@@ -11102,9 +11085,11 @@ mod tests {
             !world.quests_of_player(1)[0].run.finished(),
             "still at the wreck"
         );
-        world
-            .facet_message(&who, territory(false), at)
-            .expect("facet");
+        let out_of_wreck = Position {
+            x: wreck_centre.x + 2.0 * WRECK_HALF_M,
+            ..wreck_centre
+        };
+        world.place_player(entity, out_of_wreck, None, Placement::Stand, at);
         let (_, at) = step(&mut world, TICK_MS);
         assert!(world.quests_of_player(1)[0].run.finished());
 
@@ -14845,6 +14830,104 @@ mod tests {
             .find(|quest| quest.def.id == "q_after")
             .expect("the quest after");
         assert!(after.run.is_done("t_wait"), "the success event counted");
+    }
+
+    /// A made-up hollow: its territory, its POI tag and the half side of its square shape, and
+    /// the x of a login inside it.
+    const HOLLOW: u16 = 40_913;
+    const HOLLOW_POI: &str = "mossy_hollow";
+    const HOLLOW_HALF_M: f32 = 30.0;
+    const HOLLOW_X: f32 = CELL_M / 2.0;
+
+    /// A sim whose quest `q_hollow` waits for a wolf killed in the hollow, with player 1 logged
+    /// in at `login_x` and the quest started; no area call is sent.
+    fn hollow_quest_world(login_x: f32) -> SimWorld {
+        use nw_content::poi_tags::PoiTags;
+
+        use crate::objectives::{TaskBook, TaskRow};
+        use crate::player_content::{ObjectiveRow, QuestBook};
+        use crate::territory_map::TerritoryMap;
+        use crate::territory_map::tests::square;
+        const TICK_MS: u64 = 33;
+        let task = |id: &str, kind: &str, children: &[&str]| TaskRow {
+            task_id: id.to_owned(),
+            kind: kind.to_owned(),
+            sub_tasks: children.iter().map(|child| (*child).to_owned()).collect(),
+            ..TaskRow::default()
+        };
+        let quests = QuestBook::build(
+            [ObjectiveRow {
+                id: "q_hollow".to_owned(),
+                root: "t_hollow".to_owned(),
+                ..ObjectiveRow::default()
+            }],
+            TaskBook::new(vec![
+                task("t_hollow", "ConsecutiveTaskContainer", &["t_wolf"]),
+                TaskRow {
+                    kill_enemy_type: Some("Wolf".to_owned()),
+                    target_qty: Some(1),
+                    poi_tag: Some(HOLLOW_POI.to_owned()),
+                    enforce_location: true,
+                    ..task("t_wolf", "TaskKillContribution", &[])
+                },
+            ]),
+        );
+        let mut world = SimWorld::new(
+            settings(MANY, MAX_PLAYERS),
+            WorldIds::random(0).expect("ids"),
+            Arc::new(NoGround),
+            slot("sim-a"),
+            test_combat(),
+            Arc::new(PlayerContent {
+                kits: gear::tests::kits(),
+                quests,
+                poi_tags: PoiTags::build([(u32::from(HOLLOW), HOLLOW_POI.to_owned())]),
+                territory_map: TerritoryMap::build(
+                    vec![square(HOLLOW, [HOLLOW_X, 10.0, 50.0], HOLLOW_HALF_M)],
+                    [],
+                ),
+                ..PlayerContent::default()
+            }),
+        );
+        world.set_table(&table(&["sim-a"])).expect("table");
+        world
+            .admit(&admit_at(1, login_x, true), NOW, SERVER_TIME)
+            .expect("admit");
+        tick(&mut world, NOW);
+        world.start_quest(1, "q_hollow", NOW).expect("start");
+        tick(&mut world, NOW + TICK_MS);
+        let wolf = crate::objectives::Event::Killed {
+            vitals_id: "Wolf_Grey",
+            categories: &[],
+            spawn_categories: &[],
+        };
+        world.quest_event(1, wolf, NOW + 2 * TICK_MS);
+        world
+    }
+
+    /// The territories of player 1 and whether its hollow kill counted.
+    fn hollow_kill(world: &mut SimWorld) -> (Vec<u16>, bool) {
+        let territories = world
+            .player_by_number(1)
+            .and_then(|entity| world.world.get::<Player>(entity))
+            .map(|player| player.territories.clone())
+            .expect("player");
+        (
+            territories,
+            world.quests_of_player(1)[0].run.is_done("t_wolf"),
+        )
+    }
+
+    #[test]
+    fn an_area_bound_kill_counts_after_a_login_inside_the_area_with_no_entry_call() {
+        let mut world = hollow_quest_world(HOLLOW_X);
+        assert_eq!(hollow_kill(&mut world), (vec![HOLLOW], true));
+    }
+
+    #[test]
+    fn an_area_bound_kill_outside_the_polygon_does_not_count() {
+        let mut world = hollow_quest_world(HOLLOW_X + HOLLOW_HALF_M + 1.0);
+        assert_eq!(hollow_kill(&mut world), (Vec::new(), false));
     }
 
     #[test]

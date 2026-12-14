@@ -38,6 +38,7 @@ pub mod slice_data;
 pub mod spawner_slices;
 pub mod stations;
 pub mod structure_boxes;
+pub mod territory_areas;
 pub mod time_of_day;
 pub mod travel_slices;
 pub mod water;

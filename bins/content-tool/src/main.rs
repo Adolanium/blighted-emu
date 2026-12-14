@@ -63,6 +63,7 @@ use content_tool::source::GameSource;
 use content_tool::store::write_store_table;
 use content_tool::structure_boxes::build_structure_boxes;
 use content_tool::table_check::{Severity, check_tables};
+use content_tool::territory_areas::{TerritoryAreasReport, build_territory_areas};
 use content_tool::territory_names::write_territory_names;
 use content_tool::water::build_level_water;
 use content_tool::world::{LevelReport, UnmatchedIds, run_world, world_totals};
@@ -80,7 +81,7 @@ use nw_content::layout::{
     MUSIC_CHARTS, OPEN_WORLD_LEVEL, PLAYER_ABILITIES, PLAYER_ATTACKS, PLAYER_CAGE, PLAYER_SLAYER,
     QUEST_VOLUMES, QUEST_VOLUMES_LEVELS, QUICK_COURSES, RETAIL_BUNDLE, RETAIL_WORLD, ROADS,
     ROADS_LEVELS, SEASONAL_SPAWNS, SLAYER_RECIPES, STEPS, STORE, STRUCTURE_BOXES, Step, StepLevels,
-    StepSpec, TERRITORY_NAMES, WATER, WATER_LEVELS, write_atomic,
+    StepSpec, TERRITORY_AREAS, TERRITORY_NAMES, WATER, WATER_LEVELS, write_atomic,
 };
 use nw_content::manifest::{record, record_made_from};
 use nw_content::mob_prefabs::MobPrefabs;
@@ -328,6 +329,9 @@ enum Command {
         #[arg(default_values = QUEST_VOLUMES_LEVELS)]
         levels: Vec<String>,
     },
+    /// Writes the territory area file of the open world: the polygon on the ground and the
+    /// centre of every zone, area and point of interest, from the game paks.
+    TerritoryAreas,
     /// Writes the music chart file: the notes of every music sheet, from the game paks.
     MusicCharts,
     /// Writes the camp slice file: the spawn group components, asset id and respawn point of
@@ -700,6 +704,10 @@ fn run_step(
             }
             at_levels(QUEST_VOLUMES)
         }
+        Step::TerritoryAreas => {
+            print_territory_areas(&build_territory_areas(&paks()?, layout)?);
+            at_levels(TERRITORY_AREAS)
+        }
         Step::PlayerAttacks => {
             let out = layout.file(PLAYER_ATTACKS);
             let rows = BundleRows::of(&ContentBundle::load(layout)?.tables);
@@ -1004,6 +1012,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::Water { levels } => at_levels(Step::Water, &levels)?,
         Command::LevelDoors { levels } => at_levels(Step::LevelDoors, &levels)?,
         Command::QuestVolumes { levels } => at_levels(Step::QuestVolumes, &levels)?,
+        Command::TerritoryAreas => with_build_levels(Step::TerritoryAreas)?,
         Command::EffectAreas { levels } => at_levels(Step::EffectAreas, &levels)?,
         Command::Design { check } => {
             let mode = if check {
@@ -1295,6 +1304,17 @@ fn print_quest_volumes(report: &QuestVolumesReport) {
         report.tags,
         report.unread,
         report.tags_without_volume
+    );
+}
+
+fn print_territory_areas(report: &TerritoryAreasReport) {
+    println!(
+        "{}: {} slices read, {} shapes of {} territories, {} territory entities with no polygon",
+        report.path.display(),
+        report.slices,
+        report.areas,
+        report.territories,
+        report.unshaped
     );
 }
 

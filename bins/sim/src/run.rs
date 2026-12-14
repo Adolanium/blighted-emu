@@ -45,6 +45,7 @@ use nw_world::quick_courses::QuickCoursePaths;
 use nw_world::records::VitalsSpawn;
 use nw_world::roads::RoadMap;
 use nw_world::script::{DesignData, LevelDesign};
+use nw_world::territory_areas::LevelTerritoryAreas;
 use nw_world::water::WaterMap;
 
 use crate::asset_solids::{AssetSolids, SliceSolids};
@@ -768,6 +769,17 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         Err(error) => tracing::warn!(
             %error,
             "no quest volumes: each trigger area waits around its location"
+        ),
+    }
+    match LevelTerritoryAreas::load(&layout, &config.level) {
+        Ok(file) => {
+            tracing::info!(shapes = file.areas.len(), "level territory areas");
+            content.territory_map =
+                crate::territory_map::TerritoryMap::of(file.areas, &bundle.tables);
+        }
+        Err(error) => tracing::warn!(
+            %error,
+            "no territory areas: no player is in a zone, area or point of interest"
         ),
     }
     content.quest_guide = crate::quest_walk::quest_guide(&world_file, &bundle.tables, &content);
