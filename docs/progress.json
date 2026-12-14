@@ -1633,11 +1633,15 @@
               "proof": "tests"
             },
             {
-              "check": "A run into a railing no longer stalls the sim (2026-12-14, tests): each blocked move asked the level collision some 25,000 questions, so one player at a stair railing held a sim 6 s behind and the director moved the player to another sim (a disconnect). The slide tries now ask only whether a try is free: about 4,500 questions, the same moves. Not yet checked live.",
-              "proof": "tests"
+              "check": "A run into a railing no longer stalls the sim (2026-12-14, tests; live 2026-12-14): each blocked move asked the level collision some 25,000 questions, so one player at a stair railing held a sim 6 s behind and the director moved the player to another sim (a disconnect). The slide tries now ask only whether a try is free: about 4,500 questions, the same moves. Live 2026-12-14: a player ran along a railing; no sim tick ran more than 52 ms late.",
+              "proof": "live"
             },
             {
-              "check": "The body glides along railings, fences, posts and crates as the client does (2026-12-14, tests and a replay of 12 retail captures): the player capsule now slides along the faces it touches, and a slide keeps the keys' speed. Before, the rays stood the body for up to 26 records at a town railing with the keys held. In 2825 retail walking windows the stops retail does not have fell from 4.29 % to 3.02 % and the 90th percentile error from 1.66 m to 1.55 m; the share past 0.5 m stayed at 41.8 % (41.5 % before). The same replay runs 8 times faster. Not yet checked live.",
+              "check": "The body glides along railings as the client does (2026-12-14, tests and a replay of 12 retail captures; live 2026-12-14): the player capsule now slides along the faces it touches, and a slide keeps the keys' speed. Before, the rays stood the body for up to 26 records at a town railing with the keys held. In 2825 retail walking windows the stops retail does not have fell from 4.29 % to 3.02 % and the 90th percentile error from 1.66 m to 1.55 m; the share past 0.5 m stayed at 41.8 % (41.5 % before). The same replay runs 8 times faster. Live 2026-12-14: a player ran along a railing and did not stick.",
+              "proof": "live"
+            },
+            {
+              "check": "The same capsule slide along fences, posts and crates (2026-12-14, tests and the replay of 12 retail captures). Not yet checked live.",
               "proof": "tests"
             }
           ]
@@ -6631,7 +6635,7 @@
     }
   ],
   "nextSteps": [
-    "**Live test of the 2026-12-14 batch:** sheathe and unsheathe a flail with a shield (keys and pad, standing and moving), and walk and run along town railings, fences and stairs. Then a dedicated retail capture of railing walks if a railing still stops the body.",
+    "**Live test of the 2026-12-14 batch:** sheathe and unsheathe a flail with a shield (keys and pad, standing and moving), and walk and run along fences, posts, crates and stairs. A run along a railing passed live on 2026-12-14.",
     "**Live test of the overnight batch (2026-12-13):** check the legendary share of drops, Gravity Well on a mob, the musket R and F abilities, the Mortar Shot, the inventory close, an expedition queue and the admin exit from an instance. Open from the same list (no fix yet, each with its missing fact): the take-over after a move to another sim, ability root motion, mount gait, passives, the Sticky Bomb blast, the bow, the elite glyph chest model and the client crash in the credential refresh.",
     "**Free-for-all cursed chests: the object card.** The sim reads the 35 cursed chest groups but spawns no chest: the encounter objects table (`open-world/encounter-objects.json`) has no retail object card of `master_lootcontainer_pvp` or `master_lootcontainer_pvp_large`. A shared retail capture of a cursed chest gather exists; add the chest's object card from it to the table, then check live that the chests stand and that a gather needs the free-for-all flag.",
     "**Light bot builds: wear, spend and fight.** Each `client-bot` bot picks its own build from the player build table (`content-tool player-builds`) and, before its course, gets the top level, its two weapon ranks and its build's items from game master lines in chat; the bot accounts need the game master rank. Next: have each bot wear its gear, spend its weapon and attribute points and slot its abilities with the client's own calls (1112, 2857, 1502, 2701 and the equip calls); then a fight brain that aims and uses light, heavy, block, dodge, its abilities and the weapon swap. Proof: five duel pairs with mixed builds fight until one wins. Admin site batches get no game master rank yet: their accounts are made at the first login. The last row's node count of a tree is the client screen's default of 10; the program's own value is **Unknown**.",
@@ -7136,5 +7140,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-14",
-  "lastCommit": "7f40919d"
+  "lastCommit": "7aa723dc"
 }
