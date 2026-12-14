@@ -6631,6 +6631,7 @@
     }
   ],
   "nextSteps": [
+    "**Live test of the 2026-12-14 batch:** sheathe and unsheathe a flail with a shield (keys and pad, standing and moving), and walk and run along town railings, fences and stairs. Then a dedicated retail capture of railing walks if a railing still stops the body.",
     "**Live test of the overnight batch (2026-12-13):** check the legendary share of drops, Gravity Well on a mob, the musket R and F abilities, the Mortar Shot, the inventory close, an expedition queue and the admin exit from an instance. Open from the same list (no fix yet, each with its missing fact): the take-over after a move to another sim, ability root motion, mount gait, passives, the Sticky Bomb blast, the bow, the elite glyph chest model and the client crash in the credential refresh.",
     "**Free-for-all cursed chests: the object card.** The sim reads the 35 cursed chest groups but spawns no chest: the encounter objects table (`open-world/encounter-objects.json`) has no retail object card of `master_lootcontainer_pvp` or `master_lootcontainer_pvp_large`. A shared retail capture of a cursed chest gather exists; add the chest's object card from it to the table, then check live that the chests stand and that a gather needs the free-for-all flag.",
     "**Light bot builds: wear, spend and fight.** Each `client-bot` bot picks its own build from the player build table (`content-tool player-builds`) and, before its course, gets the top level, its two weapon ranks and its build's items from game master lines in chat; the bot accounts need the game master rank. Next: have each bot wear its gear, spend its weapon and attribute points and slot its abilities with the client's own calls (1112, 2857, 1502, 2701 and the equip calls); then a fight brain that aims and uses light, heavy, block, dodge, its abilities and the weapon swap. Proof: five duel pairs with mixed builds fight until one wins. Admin site batches get no game master rank yet: their accounts are made at the first login. The last row's node count of a tree is the client screen's default of 10; the program's own value is **Unknown**.",
@@ -6763,6 +6764,8 @@
     "**Live test fixes 2026-12-12, content and live check:** run `content-tool random-encounters`, `creature-animations`, `seasonal-spawns` and `effect-areas`; then check an open inventory while running, an admin teleport to a shore town, a blunderbuss tap with a sword on the back bar, salvage of a rolled drop, and a new company crest."
   ],
   "done": [
+    "**Player collision rebuild (2026-12-14):** the player body now slides along railings, fences, posts and crates as a capsule and keeps the speed of the keys. Before, rays stood the body still at a town railing for up to 26 records. A replay of 12 retail captures (2825 walking windows): stops retail does not have went from 4.29 % to 3.02 %, the 90th percentile gap from 1.66 m to 1.55 m. Tests and replay only; not played yet. Open: the tutorial walk replay test (90th percentile 1.03 m, limit 0.97 m, red before the change too) and the mounted replay median (0.454 m, limit 0.45 m).",
+    "**Flail and shield sheathe (2026-12-14):** a flail with a shield in the off hand now sheathes in the time of the animation the client builds it on. Before, the server kept the sheathe for 18 records where the client kept it 12 to 14, so the client played the sheathe again and the weapon did not stay away. Tests only; not played yet.",
     "**Syndicate join chain (2026-12-13):** the wolf lure of the first Syndicate quest now shows as the lure (before, as a Marauders quest object no Syndicate player could use, so the alpha never came). Start object cards name the variant row of the current build. Tests only: the lure, the waves, the alpha, the azoth water, the wells, the barrels and the six chain quests. The server needs the regenerated dungeon-scripts.json.",
     "**Fishing hook (2026-12-13):** a hook in a bite now catches a fish. The loot loader keeps the first item of each loot bucket (before, 501 of 524 retail buckets lost one item, in all loot, not only fishing), and the catch roll holds the loot tags of the player's territory. Tests only; a live catch is open.",
     "**Overnight fix batch (2026-12-13):** loot drops stop at the mob's gear score ceiling (before, most drops at high level were legendary), the Gravity Well vortex pulls and bursts, musket cooldowns follow their own branch, the Mortar Shot loads its shots, the inventory close leaves no tail, the expedition queue waits for its instance sim, catacomb waypoints stand at their spawns, and the admin site can send a player out of an instance. Tests only: the full workspace run passed. Live checks are open.",
@@ -7132,6 +7135,6 @@
     "Admin Gear page (2026-12-11, tests): every item a game master can give, found by name, id and the game's trading groups, with icons, given to a player in the game through the GM give route."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-12-13",
-  "lastCommit": "c8801053"
+  "updated": "2026-12-14",
+  "lastCommit": "7f40919d"
 }
