@@ -664,6 +664,10 @@
               "proof": "tests"
             },
             {
+              "check": "The admin Gear page names an item's icon only when the icon file is on that host (2026-12-13, tests): before, a host without the icon folder answered each icon with a not found, and a page of them looked like a scan to the outside firewall, which blocked a game master for a day. The deploy now copies the icon folder and the map tiles to the game VM.",
+              "proof": "tests"
+            },
+            {
               "check": "An admin teleport lands the body on the nearest dry floor with room for it (no water over the floor, not inside a solid), out to 40 m; settlements and outposts in the place list stand at their retail town point. Every open world place of the installed content has such a landing (local-data test).",
               "proof": "tests"
             },
@@ -7117,5 +7121,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-13",
-  "lastCommit": "8d997152"
+  "lastCommit": "d28c0fbc"
 }
