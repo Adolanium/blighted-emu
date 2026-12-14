@@ -1045,7 +1045,11 @@
               "proof": "tests"
             },
             {
-              "check": "Open (2026-12-08): a run-jump lands with a different landing than the client, and the client is pulled back after it. A tried fix (the fall's `Hard` tag counted from the jump's start) failed the replay check of a live client trace: it started a landing roll 2 records before the client and fixed no record of three traces. It is not in the game. Cause **Unknown**.",
+              "check": "A running jump lands with the jump's sprint landing `Land_SprintV2`, as the retail client does, with keyboard and controller (2026-12-14, tests). Bug: the server sent `Land_Sprint`, the landing of a fall, and the client was pulled back at each running jump's landing (live 2026-12-14, keys and mouse). In 1,183 retail key ledgers the sprint landing after a jump played `Land_SprintV2` 3,903 times and `Land_Sprint` never; after a fall it played `Land_Sprint` 957 times and `Land_SprintV2` never. The landing keeps the timing of `Land_Sprint`: the server holds it 4 records, as retail does in 3,737 of 4,064 landings.",
+              "proof": "tests"
+            },
+            {
+              "check": "Open: with its own row (`CanTransition` at 133 ms) the runner would hold `Land_SprintV2` 5 records, one more than retail; the runner may end a landing one record after its marker. Not proven on the live server.",
               "proof": "none"
             },
             {
@@ -7145,5 +7149,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-14",
-  "lastCommit": "9e5a3234"
+  "lastCommit": "8186304c"
 }
