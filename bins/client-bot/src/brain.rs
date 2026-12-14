@@ -423,8 +423,8 @@ pub struct Brain {
 }
 
 /// An enemy this near a bot on a quest walk is at it: the bot fights it before it walks on,
-/// m (Inferred: the crawler swipe and lunge that hit a walking bot on 2026-12-14 came from
-/// within this reach).
+/// m (Observed 2026-12-14: a crawler stood 2 to 3 m in front of a walking bot and swung, and
+/// the bot did not move on; whether its body or its hits held the bot is Unknown).
 pub const DEFEND_M: f32 = 6.0;
 /// A bot that walks and came no farther than this in [`STUCK_AFTER_MS`] stands at an
 /// obstacle, m.
