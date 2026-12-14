@@ -23,6 +23,7 @@ pub mod fight;
 pub mod fleet;
 pub mod loot;
 pub mod pairs;
+pub mod quest;
 pub mod recipe;
 pub mod rng;
 pub mod scan;

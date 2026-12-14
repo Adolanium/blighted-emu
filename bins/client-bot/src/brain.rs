@@ -24,12 +24,13 @@ use crate::camera::yaw_toward;
 use crate::dungeon::{ROUTE_ARRIVE_M, Run, RunNext};
 use crate::fight::{Fight, Press};
 use crate::loot::{self, LOOT_ASK_RECIPE, LOOT_REACH_M, LOOT_RECIPE, Looter};
+use crate::quest::{KILL_AREA_M, QuestNext, Quester};
 use crate::recipe::{Recipe, RecipeStatus};
 use crate::sends::{Choices, Known, Need, PreparedSends};
 use crate::world::{Seen, World};
 
 /// The player actions of plan step 3, in plan order: the `action` of each recipe.
-pub const ACTIONS: [&str; 38] = [
+pub const ACTIONS: [&str; 40] = [
     STAND,
     "walk_forward",
     "walk_forward_left",
@@ -68,12 +69,19 @@ pub const ACTIONS: [&str; 38] = [
     DUNGEON_TELEPORT,
     DUNGEON_LEAVE,
     LOOT,
+    TALK,
+    UNSTUCK,
 ];
 
 /// Stand still.
 pub const STAND: &str = "stand";
 /// Take the loot of the own kills ([`crate::loot`]).
 pub const LOOT: &str = "loot";
+/// Talk with an NPC: take, hand in or read a quest ([`crate::quest`]).
+pub const TALK: &str = "talk";
+/// Ask to be unstuck from the escape menu: a bot that fell off its dungeon path
+/// ([`Run::asks_unstuck`]).
+pub const UNSTUCK: &str = "unstuck";
 /// Wear an item of the bag (the build step, [`crate::dress`]).
 pub const EQUIP_ITEM: &str = "equip_item";
 /// Buy the nodes of a weapon tree and map its abilities (the build step).
@@ -404,6 +412,7 @@ pub struct Brain {
     sidestep: Sidestep,
     looter: Looter,
     reconnects: Vec<String>,
+    quester: Option<Quester>,
 }
 
 /// A bot that walks and came no farther than this in [`STUCK_AFTER_MS`] stands at an
@@ -591,6 +600,16 @@ impl Brain {
         self.looter = Looter::new(seed);
     }
 
+    /// Plays the quests of `quester` after the course; their fights are `then`'s hunt.
+    pub fn quest(&mut self, quester: Quester) {
+        self.quester = Some(quester);
+    }
+
+    /// The quests, when the bot plays some.
+    pub const fn quests(&self) -> Option<&Quester> {
+        self.quester.as_ref()
+    }
+
     /// Plays the dungeon run `run` after the course; its hunt is `then`'s.
     pub fn run(&mut self, run: Run) {
         self.run = Some(run);
@@ -638,12 +657,15 @@ impl Brain {
         self.revival.respawns
     }
 
-    /// Whether the course is played and the run (if any) is over or else the walk (if any)
-    /// arrived; a hunt without a run never ends.
+    /// Whether the course is played and the run (if any) is over, or else the quests (if any)
+    /// are played, or else the walk (if any) arrived; a hunt with neither never ends.
     pub fn done(&self) -> bool {
         self.course.is_empty()
             && match (&self.run, self.then) {
                 (Some(run), _) => run.over() && run.refusal().is_none(),
+                (None, Some(Then::Hunt(_))) if self.quester.is_some() => {
+                    self.quester.as_ref().is_some_and(Quester::done)
+                }
                 (None, None) => true,
                 (None, Some(Then::WalkTo(_))) => self.arrived,
                 (None, Some(Then::Hunt(_))) => false,
@@ -744,44 +766,29 @@ impl Brain {
                 }
             }
             Some(Then::Hunt(hunt)) => {
-                let chase = &self.chase;
-                let run = self.run.as_ref();
-                let nearest = hunt
-                    .goals
-                    .goals(body.world())
-                    .into_iter()
-                    .filter(|(_, goal)| hunt.goals.goes_after_at(goal[2], feet[2]))
-                    .filter_map(|(entity, goal)| {
-                        // A run fights from its path; any other hunt walks up to the goal.
-                        let flat_goal = [goal[0], goal[1]];
-                        let stand = if hunt.goals == GoalSource::Dungeon {
-                            (run?.stand_for(goal, feet)?, ROUTE_ARRIVE_M)
-                        } else {
-                            (flat_goal, hunt.arrive_m)
-                        };
-                        Some((entity, flat_goal, stand))
-                    })
-                    .filter(|(entity, goal, _)| !chase.skips(*entity, distance(here, *goal)))
-                    .min_by(|(_, a, _), (_, b, _)| {
-                        distance(here, *a).total_cmp(&distance(here, *b))
-                    });
-                // A bag of the own kills nearer than the next enemy is taken first.
-                if let Some(bag) = self.looter.nearest(body.world(), here)
-                    && nearest.is_none_or(|(_, goal, _)| {
-                        distance(here, loot::flat(&bag)) < distance(here, goal)
-                    })
+                if let Some(run) = self.run.as_mut()
+                    && run.asks_unstuck(feet, now_ms)
                 {
-                    let at = loot::flat(&bag);
-                    if !walk(&mut self.sidestep, here, at, LOOT_REACH_M, now_ms, body) {
-                        face(here, at, body);
-                        let choices = self.looter.take(&bag);
-                        let recipe = find(recipes, LOOT_RECIPE)?;
-                        body.play(recipe, sends, &known, None, &choices)?;
-                        self.played.push(recipe.name.clone());
-                    }
+                    stop(body);
+                    let recipe = built_recipe(recipes, UNSTUCK, body.device())
+                        .ok_or_else(|| no_recipe_for_device(UNSTUCK))?;
+                    body.play(recipe, sends, &known, None, &Choices::default())?;
+                    self.played.push(recipe.name.clone());
                     return Ok(());
                 }
-                let Some((entity, goal, (stand, stand_arrive_m))) = nearest else {
+                let moment = Moment {
+                    recipes,
+                    sends,
+                    known: &known,
+                    here,
+                    feet,
+                    now_ms,
+                };
+                if let Some(quester) = self.quester.as_mut() {
+                    let next = quester.step(body.world(), here, now_ms);
+                    return self.quest_move(next, hunt, body, &moment);
+                }
+                if !self.hunt(hunt, None, body, &moment)? {
                     // No enemy in view: a run walks its route, else the bot stands.
                     // A run walks with its group: it waits for a member behind on the path.
                     let members: Vec<[f32; 3]> = body
@@ -810,38 +817,150 @@ impl Brain {
                     if !walks {
                         stop(body);
                     }
-                    return Ok(());
-                };
-                if distance(here, goal) > hunt.arrive_m {
-                    // Out of reach: walk to the place to fight from, or wait there for the
-                    // goal to come; no progress gives up on it.
-                    if !walk(
-                        &mut self.sidestep,
-                        here,
-                        stand,
-                        stand_arrive_m,
-                        now_ms,
-                        body,
-                    ) {
-                        face(here, goal, body);
-                    }
-                    self.chase.walk_at(entity, here, now_ms);
-                } else {
-                    self.chase.arrived();
-                    face(here, goal, body);
-                    let recipe = match hunt.goals.action() {
-                        LIGHT_ATTACK => match self.fight.next(now_ms) {
-                            Press::Named(name) => find(recipes, name)?,
-                            Press::Action(action) => built_recipe(recipes, action, body.device())
-                                .ok_or_else(|| no_recipe_for_device(action))?,
-                        },
-                        action => built_recipe(recipes, action, body.device())
-                            .ok_or_else(|| no_recipe_for_device(action))?,
-                    };
-                    body.play(recipe, sends, &known, None, &Choices::default())?;
-                    self.played.push(recipe.name.clone());
                 }
             }
+        }
+        Ok(())
+    }
+}
+
+/// What one step of the brain knows: the recipes, their messages, the other player, the own
+/// place (east and north, and with its height) and the time since the bot started.
+struct Moment<'a> {
+    recipes: &'a [Recipe],
+    sends: &'a PreparedSends,
+    known: &'a Known,
+    here: [f32; 2],
+    feet: [f32; 3],
+    now_ms: u64,
+}
+
+impl Brain {
+    /// One step of `hunt`: the bot takes a bag of its own kills nearer than the next goal, walks
+    /// toward the nearest goal or plays the hunt's recipe at it. `near`: only the goals within
+    /// this distance of this place (east and north, m). Returns `false` when no goal and no bag
+    /// is there: the body is not steered.
+    fn hunt(
+        &mut self,
+        hunt: Hunt,
+        near: Option<([f32; 2], f32)>,
+        body: &mut Body,
+        moment: &Moment<'_>,
+    ) -> Result<bool, BodyError> {
+        let Moment {
+            recipes,
+            sends,
+            known,
+            here,
+            feet,
+            now_ms,
+        } = *moment;
+        let chase = &self.chase;
+        let run = self.run.as_ref();
+        let nearest = hunt
+            .goals
+            .goals(body.world())
+            .into_iter()
+            .filter(|(_, goal)| hunt.goals.goes_after_at(goal[2], feet[2]))
+            .filter(|(_, goal)| {
+                near.is_none_or(|(at, within_m)| distance(at, [goal[0], goal[1]]) <= within_m)
+            })
+            .filter_map(|(entity, goal)| {
+                // A run fights from its path; any other hunt walks up to the goal.
+                let flat_goal = [goal[0], goal[1]];
+                let stand = if hunt.goals == GoalSource::Dungeon {
+                    (run?.stand_for(goal, feet)?, ROUTE_ARRIVE_M)
+                } else {
+                    (flat_goal, hunt.arrive_m)
+                };
+                Some((entity, flat_goal, stand))
+            })
+            .filter(|(entity, goal, _)| !chase.skips(*entity, distance(here, *goal)))
+            .min_by(|(_, a, _), (_, b, _)| distance(here, *a).total_cmp(&distance(here, *b)));
+        // A bag of the own kills nearer than the next enemy is taken first.
+        if let Some(bag) = self.looter.nearest(body.world(), here)
+            && nearest
+                .is_none_or(|(_, goal, _)| distance(here, loot::flat(&bag)) < distance(here, goal))
+        {
+            let at = loot::flat(&bag);
+            if !walk(&mut self.sidestep, here, at, LOOT_REACH_M, now_ms, body) {
+                face(here, at, body);
+                let choices = self.looter.take(&bag);
+                let recipe = find(recipes, LOOT_RECIPE)?;
+                body.play(recipe, sends, known, None, &choices)?;
+                self.played.push(recipe.name.clone());
+            }
+            return Ok(true);
+        }
+        let Some((entity, goal, (stand, stand_arrive_m))) = nearest else {
+            return Ok(false);
+        };
+        if distance(here, goal) > hunt.arrive_m {
+            // Out of reach: walk to the place to fight from, or wait there for the goal to
+            // come; no progress gives up on it.
+            if !walk(
+                &mut self.sidestep,
+                here,
+                stand,
+                stand_arrive_m,
+                now_ms,
+                body,
+            ) {
+                face(here, goal, body);
+            }
+            self.chase.walk_at(entity, here, now_ms);
+        } else {
+            self.chase.arrived();
+            face(here, goal, body);
+            let recipe = match hunt.goals.action() {
+                LIGHT_ATTACK => match self.fight.next(now_ms) {
+                    Press::Named(name) => find(recipes, name)?,
+                    Press::Action(action) => built_recipe(recipes, action, body.device())
+                        .ok_or_else(|| no_recipe_for_device(action))?,
+                },
+                action => built_recipe(recipes, action, body.device())
+                    .ok_or_else(|| no_recipe_for_device(action))?,
+            };
+            body.play(recipe, sends, known, None, &Choices::default())?;
+            self.played.push(recipe.name.clone());
+        }
+        Ok(true)
+    }
+
+    /// Carries out what the quests ask (`next`); a quest's fight is a step of `hunt` near the
+    /// task's place.
+    fn quest_move(
+        &mut self,
+        next: QuestNext,
+        hunt: Hunt,
+        body: &mut Body,
+        moment: &Moment<'_>,
+    ) -> Result<(), BodyError> {
+        let (here, now_ms) = (moment.here, moment.now_ms);
+        match next {
+            QuestNext::Walk { to, arrive_m } => {
+                if !walk(&mut self.sidestep, here, to, arrive_m, now_ms, body) {
+                    stop(body);
+                }
+            }
+            QuestNext::Fight { at } => {
+                if !self.hunt(hunt, Some((at, KILL_AREA_M)), body, moment)?
+                    && !walk(&mut self.sidestep, here, at, hunt.arrive_m, now_ms, body)
+                {
+                    stop(body);
+                }
+            }
+            QuestNext::Play {
+                recipe,
+                choices,
+                face: at,
+            } => {
+                face(here, at, body);
+                let recipe = find(moment.recipes, recipe)?;
+                body.play(recipe, moment.sends, moment.known, None, &choices)?;
+                self.played.push(recipe.name.clone());
+            }
+            QuestNext::Stand | QuestNext::Done => stop(body),
         }
         Ok(())
     }

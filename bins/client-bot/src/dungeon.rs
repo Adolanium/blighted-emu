@@ -82,6 +82,15 @@ pub const PACK_WAIT_MS: u64 = 30_000;
 /// Time from the end of a run (out of the instance, or refused) to the ask of the next one,
 /// ms (Inferred: a group stands a moment outside before it goes in again).
 pub const RUN_AGAIN_PAUSE_MS: u64 = 30_000;
+/// A bot more than this under the nearest point of its walk fell off the path, m: more than a
+/// floor step ([`PATH_HEIGHT_M`]) and less than a floor over another.
+pub const FALL_DROP_M: f32 = 4.0;
+/// A bot that stays under its walk this long asks to be unstuck, as a player does from the
+/// escape menu, ms: a short drop it walks back up from first.
+pub const FALL_WAIT_MS: u64 = 15_000;
+/// The least time between two unstucks of a bot, ms (Inferred: the server's own unstuck
+/// cooldown is Unknown; a second ask before the first one moved the bot is no use).
+pub const UNSTUCK_PAUSE_MS: u64 = 120_000;
 /// A bot that runs again and again stops after this many refused runs in a row: a refusal that
 /// repeats is a fault to report, not a run to try once more.
 pub const MAX_REFUSALS_IN_ROW: usize = 3;
@@ -244,6 +253,18 @@ impl Route {
     /// How many encounters were reached.
     pub fn reached(&self) -> usize {
         self.reached.iter().filter(|reached| **reached).count()
+    }
+
+    /// Whether `feet` (east, north and height, m) stands under the walk: the walk point nearest
+    /// in east and north, within [`ROUTE_LOST_M`], is more than [`FALL_DROP_M`] higher.
+    pub fn under_walk(&self, feet: [f32; 3]) -> bool {
+        let here = [feet[0], feet[1]];
+        self.walk
+            .iter()
+            .map(|point| (point, distance(here, flat(*point))))
+            .filter(|(_, away)| *away <= ROUTE_LOST_M)
+            .min_by(|(_, a), (_, b)| a.total_cmp(b))
+            .is_some_and(|(point, _)| point[2] - feet[2] > FALL_DROP_M)
     }
 
     /// The route of a new run: from the start, no encounter reached.
@@ -411,6 +432,12 @@ pub struct Run {
     refusals_in_row: usize,
     /// When this run ended, ms.
     ended_ms: Option<u64>,
+    /// Since when the bot stands under its walk, ms.
+    under_since_ms: Option<u64>,
+    /// When the bot last asked to be unstuck, ms.
+    unstuck_ms: Option<u64>,
+    /// How many times the bot asked to be unstuck in this run.
+    unstucks: u32,
 }
 
 impl Run {
@@ -431,7 +458,32 @@ impl Run {
             past: Vec::new(),
             refusals_in_row: 0,
             ended_ms: None,
+            under_since_ms: None,
+            unstuck_ms: None,
+            unstucks: 0,
         }
+    }
+
+    /// Whether the bot, with its feet at `feet` (east, north and height, m), asks to be unstuck
+    /// at `now_ms`: it plays the run inside and stood under its walk for [`FALL_WAIT_MS`]
+    /// ([`Route::under_walk`]), and its last ask is [`UNSTUCK_PAUSE_MS`] ago. Counts one ask.
+    pub fn asks_unstuck(&mut self, feet: [f32; 3], now_ms: u64) -> bool {
+        let inside = matches!(self.stage, Stage::Inside | Stage::Ended);
+        if !inside || !self.route.under_walk(feet) {
+            self.under_since_ms = None;
+            return false;
+        }
+        let since = *self.under_since_ms.get_or_insert(now_ms);
+        let paused = self
+            .unstuck_ms
+            .is_none_or(|asked| now_ms.saturating_sub(asked) >= UNSTUCK_PAUSE_MS);
+        if now_ms.saturating_sub(since) < FALL_WAIT_MS || !paused {
+            return false;
+        }
+        self.unstuck_ms = Some(now_ms);
+        self.under_since_ms = None;
+        self.unstucks += 1;
+        true
     }
 
     /// This run, played `runs` times in all; 0: again and again while the bot runs.
@@ -463,6 +515,7 @@ impl Run {
             self.refusals_in_row = 0;
         }
         self.entered = false;
+        self.unstucks = 0;
         self.route.restart();
         self.pack_wait_since = None;
         self.ended_ms = None;
@@ -533,6 +586,11 @@ impl Run {
             self.route.reached(),
             self.route.len()
         );
+        let line = if self.unstucks > 0 {
+            format!("{line}; unstuck {} times", self.unstucks)
+        } else {
+            line
+        };
         match &self.refusal {
             Some(refusal) => format!("{line}; refused: {refusal}"),
             None => line,
@@ -748,6 +806,23 @@ mod tests {
         let lines = run.lines();
         assert_eq!(lines.len(), MAX_REFUSALS_IN_ROW);
         assert!(lines[1].starts_with("run 2 "), "{lines:?}");
+    }
+
+    #[test]
+    fn a_bot_under_its_path_asks_to_be_unstuck_after_a_wait_and_not_again_soon() {
+        const FLOOR_Z: f32 = 100.0;
+        let walk = vec![[0.0, 0.0, FLOOR_Z], [0.0, WALK_STEP_M, FLOOR_Z]];
+        let mut run = Run::new(GAME_MODE, false, Route::new(walk, Vec::new()));
+        let fallen = [0.0, 1.0, FLOOR_Z - FALL_DROP_M * 2.0];
+        assert!(!run.asks_unstuck(fallen, FALL_WAIT_MS), "not inside yet");
+        run.enter(0);
+        assert!(!run.asks_unstuck([0.0, 1.0, FLOOR_Z], 0), "on the path");
+        assert!(!run.asks_unstuck(fallen, 1));
+        assert!(run.asks_unstuck(fallen, 1 + FALL_WAIT_MS));
+        let later = 1 + FALL_WAIT_MS * 3;
+        assert!(!run.asks_unstuck(fallen, later), "the pause holds");
+        assert!(run.asks_unstuck(fallen, 1 + FALL_WAIT_MS + UNSTUCK_PAUSE_MS + FALL_WAIT_MS));
+        assert!(run.line().ends_with("unstuck 2 times"), "{}", run.line());
     }
 
     #[test]

@@ -31,7 +31,7 @@ use nw_messages::conversation_client::{
 };
 use nw_messages::facet::{
     ACCEPT_OBJECTIVE_TYPE_INDEX, CANCEL_INTERACTION_TYPE_INDEX, COMPLETE_OBJECTIVE_TYPE_INDEX,
-    EQUIP_ITEM_TYPE_INDEX, INITIATE_SALVAGE_TYPE_INDEX, SET_REPLICATE_STORAGE_TYPE_INDEX,
+    EQUIP_ITEM_TYPE_INDEX, SET_REPLICATE_STORAGE_TYPE_INDEX, UPDATE_TRACKED_OBJECTIVES_TYPE_INDEX,
 };
 use nw_messages::game_mode::GameModeClientMsg;
 use nw_messages::generic_invite::{
@@ -124,7 +124,7 @@ impl Need {
             | COMPLETE_OBJECTIVE_TYPE_INDEX
             | REQUEST_TOPIC_TYPE_INDEX
             | FINISHED_TOPICS_TYPE_INDEX
-            | INITIATE_SALVAGE_TYPE_INDEX => Some(Self::Own),
+            | UPDATE_TRACKED_OBJECTIVES_TYPE_INDEX => Some(Self::Own),
             _ => None,
         }
     }
@@ -209,15 +209,6 @@ pub enum Fill {
     /// A topic pick (3158) or the topics a talk finished (5397): the topic (CRC-32 of its
     /// lowercase `ConversationTopicID`).
     Topic(u32),
-    /// A salvage (1733): the item's bag slot and instance and how many.
-    Salvage {
-        /// The bag slot.
-        bag_slot: u32,
-        /// The item instance id.
-        instance: [u8; RAW_ID_LEN],
-        /// How many of the stack.
-        quantity: u32,
-    },
 }
 
 /// The bot's choices for one play of a recipe ([`crate::body::Body::play`]): the object its
@@ -374,26 +365,6 @@ impl Fill {
                         objective: *objective,
                     }
                 }
-                (
-                    Self::Salvage {
-                        bag_slot,
-                        instance,
-                        quantity,
-                    },
-                    ClientFacetMsg::InitiateSalvage {
-                        header,
-                        first,
-                        unknown,
-                        ..
-                    },
-                ) => ClientFacetMsg::InitiateSalvage {
-                    header,
-                    first,
-                    bag_slot: *bag_slot,
-                    instance: *instance,
-                    unknown,
-                    quantity: *quantity,
-                },
                 _ => return Err(refused()),
             };
             return filled.encode().map_err(failed);

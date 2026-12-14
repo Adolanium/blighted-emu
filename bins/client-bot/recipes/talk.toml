@@ -1,0 +1,115 @@
+name = "talk"
+action = "talk"
+status = "built"
+pad = false
+
+[proof]
+ledger = "own/newchar-retail-2026-09-18/ledger.bin"
+connection = "820811664:0"
+from_ms = 1792696170490
+to_ms = 1792696190470
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads 794, 3772, 2473 and writes the same bytes back; the bot fills the objective and the interaction (checked by the gate)",
+]
+note = "a talk with a quest giver: the interact key on the NPC (interaction kind 63, name @ and the NPC's GenericName; the brain names the NPC, mask bit 8), the read of the talk window, the hand-in (794) of the done objective, the accept (3772) of the next one, the pin (1458), then the close (2473, 6705, 2617). The brain leaves out the hand-in, the accept or the pin when the talk has none; recorded inputs: 64 ui_interact, 95 musicalactions_start_performance, 132 ui_interact_press_only, 233 crossbar_option1, 265 toggleFishingBaitWindow, 268 target_tag_need_help_pingwheel, 321 move_up, 344 unnamed, 436 ui_tooltip_scroll_down, 520 musicnote_e, 531 give_up, 538 ui_cycle_next_flyout, 565 musicalactions_end_tipping_hold"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 43577
+after_frame = 0
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 43578
+after_frame = 0
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [64, 95, 132, 233, 265, 268, 321, 436, 520, 531, 538, 565]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 340
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 794
+record = 44635
+after_frame = 341
+
+[[steps]]
+kind = "frames"
+frames = 255
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3772
+record = 45426
+after_frame = 596
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 1458
+record = 45433
+after_frame = 597
+
+[[steps]]
+kind = "send"
+type_index = 2473
+record = 45434
+after_frame = 597
+
+[[steps]]
+kind = "send"
+type_index = 6705
+record = 45434
+after_frame = 597
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 45436
+after_frame = 597
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+stretch = false

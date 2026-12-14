@@ -21,6 +21,7 @@ use nw_messages::game_mode_participant::NO_TEAM;
 use nw_messages::game_mode_state::{GAME_MODE_TYPE_INDEX, GameModeState};
 use nw_messages::keyed_list::IndexedList;
 use nw_messages::loot::{LOOT_ROLLED, LootTrackerState, TrackedLoot};
+use nw_messages::objectives::{ObjectiveRecord, TaskEntry};
 use nw_messages::social::SocialPush;
 use nw_messages::social::chat::{
     ChatMessage, ChatPush, RECEIVE_BATCHED_CHAT_MESSAGES_TYPE_INDEX,
@@ -174,6 +175,10 @@ pub struct World {
     generic_invite: bool,
     /// The facet entities of the own objectives' POIs, by list index.
     quest_pois: BTreeMap<u64, u64>,
+    /// The own active objectives.
+    own_objectives: Vec<ObjectiveRecord>,
+    /// The states of the own objectives' tasks.
+    own_tasks: Vec<TaskEntry>,
     /// The own `lastTeamIndex`.
     own_team: Option<u8>,
     /// The bodies of the system chat lines (lines with no sender) not taken yet.
@@ -324,30 +329,71 @@ impl World {
         Ok(())
     }
 
-    /// Keeps the own objectives' POIs (a full list replaces them; a change sets or removes one
-    /// index) and the own team of `update`.
+    /// Keeps the own objectives, their task states and their POIs (a full list replaces them;
+    /// a change sets or removes one index) and the own team of `update`.
     fn read_own_goals(&mut self, update: &SlotUpdate) {
         for member in &update.members {
             match &member.state {
-                MemberState::Objectives(state) => match &state.poi_entities {
-                    Some(IndexedList::Full(list)) => {
-                        self.quest_pois = (0..).zip(list.elements.iter().copied()).collect();
+                MemberState::Objectives(state) => {
+                    if let Some(active) = &state.active {
+                        self.own_objectives.clone_from(&active.elements);
                     }
-                    Some(IndexedList::Changes(changes)) => {
-                        for change in changes {
-                            match change.value {
-                                Some(poi) => self.quest_pois.insert(change.key.0, poi),
-                                None => self.quest_pois.remove(&change.key.0),
-                            };
-                        }
+                    if let Some(tasks) = &state.tasks {
+                        self.own_tasks.clone_from(&tasks.elements);
                     }
-                    None => {}
-                },
+                    self.read_quest_pois(state.poi_entities.as_ref());
+                }
                 MemberState::GameModeParticipant(state) => {
                     self.own_team = state.last_team.or(self.own_team);
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Keeps the own objectives' POIs of `pois`.
+    fn read_quest_pois(&mut self, pois: Option<&IndexedList<u64>>) {
+        match pois {
+            Some(IndexedList::Full(list)) => {
+                self.quest_pois = (0..).zip(list.elements.iter().copied()).collect();
+            }
+            Some(IndexedList::Changes(changes)) => {
+                for change in changes {
+                    match change.value {
+                        Some(poi) => self.quest_pois.insert(change.key.0, poi),
+                        None => self.quest_pois.remove(&change.key.0),
+                    };
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// The own active objectives.
+    pub fn own_objectives(&self) -> &[ObjectiveRecord] {
+        &self.own_objectives
+    }
+
+    /// The states of the own objectives' tasks.
+    pub fn own_tasks(&self) -> &[TaskEntry] {
+        &self.own_tasks
+    }
+
+    /// This world with `seen` in view as entity `entity`.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_seen(mut self, entity: u64, seen: Seen) -> Self {
+        self.entities.insert(entity, seen);
+        self
+    }
+
+    /// A world whose own objectives are `objectives`, with the task states `tasks`.
+    #[cfg(test)]
+    pub(crate) fn with_objectives(objectives: Vec<ObjectiveRecord>, tasks: Vec<TaskEntry>) -> Self {
+        Self {
+            own_objectives: objectives,
+            own_tasks: tasks,
+            ..Self::default()
         }
     }
 
@@ -404,13 +450,19 @@ impl World {
         }
     }
 
-    /// A world whose own loot tracker lists `loot`.
+    /// A world whose own loot tracker lists `loot` and whose bag holds `bag`.
     #[cfg(test)]
-    pub(crate) fn with_loot(loot: Vec<TrackedLoot>) -> Self {
+    pub(crate) fn with_loot(loot: Vec<TrackedLoot>, bag: Vec<ItemRecord>) -> Self {
         Self {
             own_loot: loot,
+            bag,
             ..Self::default()
         }
+    }
+
+    /// Whether the own bag is known and has no empty slot.
+    pub fn bag_full(&self) -> bool {
+        !self.bag.is_empty() && self.bag.iter().all(|item| item.quantity > 0)
     }
 
     /// The bags of the own loot tracker that hold loot not taken yet.
@@ -509,6 +561,24 @@ impl World {
                     && !opponents.contains(entity)
             })
             .map(|(entity, seen)| (*entity, seen))
+    }
+
+    /// The nearest object in view within `within_m` of `at` (east and north, m) that is no mob,
+    /// no player and not the bot, and that an interaction can name: its card id and its place.
+    pub fn object_near(&self, at: [f32; 2], within_m: f32) -> Option<([u8; RAW_ID_LEN], [f32; 2])> {
+        self.entities
+            .iter()
+            .filter(|(entity, seen)| {
+                !seen.mob && seen.team.is_none() && Some(**entity) != self.own_entity
+            })
+            .filter_map(|(_, seen)| {
+                let place = seen.place?;
+                let flat = [place.x, place.y];
+                Some((seen.id?, flat, (flat[0] - at[0]).hypot(flat[1] - at[1])))
+            })
+            .filter(|(_, _, away)| *away <= within_m)
+            .min_by(|a, b| a.2.total_cmp(&b.2))
+            .map(|(id, place, _)| (id, place))
     }
 
     /// The entities and places of the own objectives' POIs that are in view.
@@ -1030,5 +1100,31 @@ mod tests {
         assert_eq!(fellows, vec![2, 3], "the players of no other team, no mob");
         let enemies: Vec<u64> = world.enemies().map(|(entity, _)| entity).collect();
         assert_eq!(enemies, vec![4, 1]);
+    }
+
+    #[test]
+    fn an_object_near_a_place_is_no_mob_and_no_player() {
+        const NPC_ID: [u8; RAW_ID_LEN] = [7; RAW_ID_LEN];
+        let thing = |x, mob, team| Seen {
+            place: Some(place(x)),
+            mob,
+            team,
+            id: Some(NPC_ID),
+            ..Seen::default()
+        };
+        let world = World::default()
+            .with_seen(1, thing(0.5, true, None))
+            .with_seen(2, thing(0.6, false, Some(0)))
+            .with_seen(3, thing(2.0, false, None))
+            .with_seen(4, thing(1.0, false, None));
+        let at = [place(1.0).x, place(1.0).y];
+        assert_eq!(world.object_near(at, 0.5).map(|(_, found)| found), Some(at));
+        assert_eq!(
+            World::default()
+                .with_seen(3, thing(2.0, false, None))
+                .object_near(at, 0.5),
+            None,
+            "too far"
+        );
     }
 }

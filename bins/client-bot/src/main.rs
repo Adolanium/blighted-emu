@@ -241,6 +241,10 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
         )?,
         None => kit,
     };
+    let kit = match config.fleet.quest_pick()? {
+        Some((guide, pick)) => kit.with_quests(guide, &pick)?,
+        None => kit,
+    };
     let kit = Arc::new(match &config.fleet.builds_file {
         Some(path) => kit.with_builds(path, config.fleet.build_seed, settings.bots)?,
         None => kit,
@@ -354,6 +358,9 @@ fn print_run(
         }
         for why in &bot.reconnects {
             println!("bot {seat} logged in again after: {why}");
+        }
+        for quest in &bot.quests {
+            println!("bot {seat} quest {quest}");
         }
     }
     let count = |test: fn(&BotReport) -> bool| run.bots.iter().filter(|bot| test(bot)).count();

@@ -68,8 +68,12 @@ impl Looter {
     }
 
     /// The nearest bag within [`LOOT_SEARCH_M`] of `here` that the bot did not try
-    /// [`MAX_LOOT_TRIES`] times.
+    /// [`MAX_LOOT_TRIES`] times; none while the own bag has no empty slot (the bot leaves the
+    /// loot, as a player with a full bag does).
     pub fn nearest(&self, world: &World, here: [f32; 2]) -> Option<TrackedLoot> {
+        if world.bag_full() {
+            return None;
+        }
         world
             .loot_bags()
             .filter(|bag| self.tries.get(&bag.bag).copied().unwrap_or_default() < MAX_LOOT_TRIES)
@@ -114,6 +118,7 @@ pub const fn flat(bag: &TrackedLoot) -> [f32; 2] {
 
 #[cfg(test)]
 mod tests {
+    use nw_messages::ItemRecord;
     use nw_messages::loot::{LOOT_CREATURE, LOOT_ROLLED, LOOT_TAKEN};
 
     use super::*;
@@ -137,7 +142,7 @@ mod tests {
         let near = bag(1, 3.0, LOOT_ROLLED);
         let far = bag(2, LOOT_SEARCH_M + 1.0, LOOT_ROLLED);
         let taken = bag(3, 1.0, LOOT_TAKEN);
-        let world = World::with_loot(vec![far, near, taken]);
+        let world = World::with_loot(vec![far, near, taken], Vec::new());
         let mut looter = Looter::new(7);
         let first = looter.ask(&world).expect("a bag to ask for");
         assert_eq!(
@@ -173,6 +178,18 @@ mod tests {
             looter.nearest(&world, [0.0, 0.0]),
             None,
             "a bag tried twice is left; the far bag is out of reach"
+        );
+        let item = |quantity| ItemRecord {
+            quantity,
+            ..ItemRecord::default()
+        };
+        let with_room = World::with_loot(vec![near], vec![item(1), item(0)]);
+        assert_eq!(Looter::new(7).nearest(&with_room, [0.0, 0.0]), Some(near));
+        let full = World::with_loot(vec![near], vec![item(1), item(2)]);
+        assert_eq!(
+            Looter::new(7).nearest(&full, [0.0, 0.0]),
+            None,
+            "a full bag takes no loot"
         );
     }
 }

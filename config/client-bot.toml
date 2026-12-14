@@ -72,6 +72,16 @@ course = ["stand", "walk_forward", "stand"]
 # A retail capture ledger of a run through the same dungeon, in the captures folder. With no
 # enemy in view, a bot walks the retail player's way, past the encounters. Needed with dungeon.
 # dungeon_walk = "ow captures extracted/<run>/ledger.bin"
+# How many dungeon runs each bot plays; 0: again and again while it runs. Left out: 1.
+# dungeon_runs = 0
+# Quests: the quest guide of the content folder (`content-tool quest-guide` writes it). After
+# its course each bot plays the objectives of quests (ids, in order) or of quest_kind (a Type,
+# in the order their achievements unlock them: "Main" is the main story). It talks with the
+# givers, plays each task (kill, talk, go to a place), and hands in. It needs goals = "enemies"
+# (the fights of the kill tasks). Each objective it cannot play gets a report line with why.
+# quest_guide = "local-data/content/25810808/open-world/quest-guide.json"
+# quest_kind = "Main"
+# quests = ["<objective id>"]
 # Where each bot walks after its course, metres east and north. Left out, the bot stands.
 # walk_to = [east, north]
 # Or the goals each bot goes after once its course is played, again and again: quest_places,
@@ -81,6 +91,9 @@ course = ["stand", "walk_forward", "stand"]
 # goals = "enemies"
 # How near the place of walk_to or a goal counts as there, in metres.
 arrive_m = 2.0
+# Whether a bot that the server closed, or whose connection failed after its first login, logs
+# in again 10 s later while its time lasts (the client's own retry). Left out: false.
+# reconnect = true
 # The player build table of the content folder (`content-tool player-builds` writes it). Each
 # bot picks its two weapons, armor weight, tree nodes and three abilities per weapon from it by
 # the client's own tree rules. Before its course each bot then gets the top level, its two weapon

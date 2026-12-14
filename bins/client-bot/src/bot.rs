@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nw_formats::player_builds::PlayerBuilds;
+use nw_formats::quest_guide::QuestGuide;
 use nw_messages::{InputDevice, InputHead};
 use nw_rep_client::rep::RepClient;
 use nw_rep_client::udp::RepOutcome;
@@ -20,11 +21,13 @@ use crate::brain::{
     SPEND_WEAPON_POINTS, Then, WEAPON_SWAP, built_recipe,
 };
 use crate::build::Build;
+use crate::config::QuestPick;
 use crate::dress::Dress;
 use crate::dungeon::{Route, Run};
 use crate::fight::ABILITY_RECIPES;
 use crate::fleet::FleetBot;
 use crate::pairs::Pairs;
+use crate::quest::{Quester, TALK_RECIPE, TOPIC_RECIPE};
 use crate::recipe::{Recipe, RecipeStatus, read_recipes, retail_head};
 use crate::sends::PreparedSends;
 use crate::setup::Setup;
@@ -50,6 +53,8 @@ pub struct Kit {
     pub dungeon: Option<(String, Route)>,
     /// How many dungeon runs each bot plays; 0: again and again.
     pub dungeon_runs: u32,
+    /// The quest guide and the objective ids each bot plays, when the fleet plays quests.
+    pub quests: Option<(Arc<QuestGuide>, Vec<String>)>,
     /// The device of the course's recipes.
     pub device: InputDevice,
     /// The head of the inputs: the head of the first retail input of the course's first recipe.
@@ -151,6 +156,7 @@ impl Kit {
             seed: 0,
             dungeon: None,
             dungeon_runs: 1,
+            quests: None,
         })
     }
 
@@ -198,6 +204,47 @@ impl Kit {
         Ok(self)
     }
 
+    /// This kit with quests for each bot: those `pick` takes from the quest guide file `path`
+    /// ([`QuestGuide`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason when the bots hunt no enemies after their course (a quest's fight is
+    /// that hunt), a talk recipe is not built for the course's device, the guide does not read,
+    /// or the pick names no objective.
+    pub fn with_quests(mut self, path: &Path, pick: &QuestPick) -> Result<Self, String> {
+        if !matches!(self.then, Some(Then::Hunt(hunt)) if hunt.goals == GoalSource::Enemies) {
+            return Err("quests need goals = \"enemies\"".to_owned());
+        }
+        for name in [TALK_RECIPE, TOPIC_RECIPE] {
+            let built = self.recipes.iter().any(|recipe| {
+                recipe.name == name
+                    && recipe.status == RecipeStatus::Built
+                    && recipe.device() == self.device
+            });
+            if !built {
+                return Err(format!(
+                    "quests need the built recipe {name} for the course's device"
+                ));
+            }
+        }
+        let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let guide: QuestGuide = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let list = match pick {
+            QuestPick::List(ids) => ids.clone(),
+            QuestPick::Kind(kind) => Quester::list_of_kind(&guide, kind),
+        };
+        if list.is_empty() {
+            return Err(format!(
+                "{}: the quest pick names no objective",
+                path.display()
+            ));
+        }
+        self.quests = Some((Arc::new(guide), list));
+        Ok(self)
+    }
+
     /// This kit with a build for each of `bots` seats, picked from the player build table of
     /// the file `path`; seat `n` picks with the seed `seed + n`.
     ///
@@ -240,6 +287,9 @@ impl Kit {
             .seed
             .wrapping_add(u64::try_from(seat).unwrap_or(u64::MAX));
         brain.fight_with(seat_seed);
+        if let Some((guide, list)) = &self.quests {
+            brain.quest(Quester::new(Arc::clone(guide), list.clone(), seat_seed));
+        }
         if let Some((game_mode, route)) = &self.dungeon {
             brain.run(
                 Run::new(game_mode, self.pairs.size() > 1, route.clone()).times(self.dungeon_runs),
@@ -301,6 +351,8 @@ pub struct BotReport {
     pub dungeon: Vec<String>,
     /// Why each of its connections ended before it logged in again, in order.
     pub reconnects: Vec<String>,
+    /// How each of its quests ended ([`Quester::lines`]).
+    pub quests: Vec<String>,
 }
 
 impl FleetBot for LightBot {
@@ -374,6 +426,11 @@ impl FleetBot for LightBot {
                 .map(|refusal| format!("{}: {}", refusal.line, refusal.answer)),
             dungeon: self.brain.dungeon().map(Run::lines).unwrap_or_default(),
             reconnects: self.brain.reconnects().to_vec(),
+            quests: self
+                .brain
+                .quests()
+                .map(|quester| quester.lines().to_vec())
+                .unwrap_or_default(),
         }
     }
 

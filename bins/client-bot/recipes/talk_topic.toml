@@ -1,0 +1,100 @@
+name = "talk_topic"
+action = "talk"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/02-monarchs-bluffs-acf1c5c4f3afd689/12a_msq_06_tomiclot-Foreman-s-Fate/ledger.bin"
+connection = "831049904:0"
+from_ms = 1790518033400
+to_ms = 1790518099600
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads 3158, 5397 and 2473 and writes the same bytes back; the bot fills the topic and the interaction (checked by the gate)",
+]
+note = "a topic talk: the interact key on the NPC (interaction kind 63), the read, the topic pick (3158), the read of its lines, then the close (6705, 2473, the finished topics 5397, 2617); recorded inputs: 64 ui_interact, 95 musicalactions_start_performance, 132 ui_interact_press_only, 233 crossbar_option1, 265 toggleFishingBaitWindow, 268 target_tag_need_help_pingwheel, 321 move_up, 344 unnamed, 436 ui_tooltip_scroll_down, 520 musicnote_e, 531 give_up, 538 ui_cycle_next_flyout, 565 musicalactions_end_tipping_hold"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 10628
+after_frame = 0
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 10628
+after_frame = 0
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [64, 95, 132, 233, 265, 268, 321, 436, 520, 531, 538, 565]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 538
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 3158
+record = 12841
+after_frame = 539
+
+[[steps]]
+kind = "frames"
+frames = 783
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6705
+record = 16064
+after_frame = 1323
+
+[[steps]]
+kind = "send"
+type_index = 2473
+record = 16064
+after_frame = 1323
+
+[[steps]]
+kind = "send"
+type_index = 5397
+record = 16064
+after_frame = 1323
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 16064
+after_frame = 1323

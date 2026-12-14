@@ -97,6 +97,18 @@ pub struct FleetConfig {
     /// route walks the retail player's way. Needed with `dungeon`.
     #[serde(default)]
     pub dungeon_walk: Option<PathBuf>,
+    /// The quest guide of the content folder (`open-world/quest-guide.json`, written by
+    /// `content-tool quest-guide`): after its course each bot plays the quests of `quests`, or
+    /// those of `quest_kind`, from it, and fights with the `enemies` goals. Left out: no quests.
+    #[serde(default)]
+    pub quest_guide: Option<PathBuf>,
+    /// The objective ids each bot plays, in order (with `quest_guide`).
+    #[serde(default)]
+    pub quests: Vec<String>,
+    /// Or the `Type` of the objectives each bot plays, in the order their achievements unlock
+    /// them (`Main`: the main story; with `quest_guide`).
+    #[serde(default)]
+    pub quest_kind: Option<String>,
     /// Where each bot walks after its course, east and north, m; left out: it stands.
     #[serde(default)]
     pub walk_to: Option<[f32; 2]>,
@@ -117,6 +129,15 @@ pub struct FleetConfig {
 }
 
 /// The default group: a duel pair.
+/// What picks the quests of a bot from the quest guide.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuestPick {
+    /// These objective ids, in order.
+    List(Vec<String>),
+    /// The objectives of this `Type`, in the order their achievements unlock them.
+    Kind(String),
+}
+
 /// The default count of dungeon runs.
 const fn one_run() -> u32 {
     1
@@ -144,6 +165,29 @@ impl FleetConfig {
                 arrive_m: self.arrive_m,
             }))),
             (None, None) => Ok(None),
+        }
+    }
+
+    /// The quest guide file and what picks its quests, when the bots play quests.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason when `quests` or `quest_kind` comes without `quest_guide`, both
+    /// come, or `quest_guide` comes with neither.
+    pub fn quest_pick(&self) -> Result<Option<(&Path, QuestPick)>, String> {
+        let pick = match (self.quests.is_empty(), &self.quest_kind) {
+            (false, Some(_)) => {
+                return Err("[fleet] gives both quests and quest_kind".to_owned());
+            }
+            (false, None) => Some(QuestPick::List(self.quests.clone())),
+            (true, Some(kind)) => Some(QuestPick::Kind(kind.clone())),
+            (true, None) => None,
+        };
+        match (&self.quest_guide, pick) {
+            (Some(guide), Some(pick)) => Ok(Some((guide, pick))),
+            (None, None) => Ok(None),
+            (Some(_), None) => Err("[fleet] quest_guide needs quests or quest_kind".to_owned()),
+            (None, Some(_)) => Err("[fleet] quests and quest_kind need quest_guide".to_owned()),
         }
     }
 
@@ -224,5 +268,35 @@ mod tests {
                 arrive_m: fleet.arrive_m,
             })))
         );
+    }
+
+    #[test]
+    fn quests_come_from_a_guide_and_a_list_or_a_kind() {
+        let mut fleet = load_bot_config(Path::new(COMMITTED_CONFIG))
+            .expect("the example loads")
+            .fleet;
+        assert_eq!(fleet.quest_pick(), Ok(None), "the example plays no quests");
+        fleet.quest_kind = Some("Main".to_owned());
+        assert!(fleet.quest_pick().is_err(), "a kind needs the guide");
+        fleet.quest_guide = Some(PathBuf::from("quest-guide.json"));
+        assert_eq!(
+            fleet.quest_pick(),
+            Ok(Some((
+                Path::new("quest-guide.json"),
+                QuestPick::Kind("Main".to_owned())
+            )))
+        );
+        fleet.quests = vec!["01_Intro".to_owned()];
+        assert!(fleet.quest_pick().is_err(), "a list and a kind");
+        fleet.quest_kind = None;
+        assert_eq!(
+            fleet.quest_pick(),
+            Ok(Some((
+                Path::new("quest-guide.json"),
+                QuestPick::List(vec!["01_Intro".to_owned()])
+            )))
+        );
+        fleet.quests.clear();
+        assert!(fleet.quest_pick().is_err(), "a guide with nothing to pick");
     }
 }

@@ -1,0 +1,69 @@
+name = "unstuck"
+action = "unstuck"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/Nightbreak-Roost-8c3926e48a79e650/ledger.bin"
+connection = "930196432:0"
+from_ms = 1791307000140
+to_ms = 1791307000300
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+]
+note = "the unstuck of the escape menu: the unstuck button (388, no own value) and the screen line (2617), then the menu closes; the same flow in two retail ledgers (NH-MSQ-1 and Nightbreak-Roost); recorded inputs: 59, 159, 315, 344, 359, 536, 567, 590 (unnamed)"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 388
+record = 24223
+after_frame = 0
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 24224
+after_frame = 0
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [315, 359, 536]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [59, 159, 567, 590]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+stretch = false
