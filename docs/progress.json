@@ -3841,7 +3841,11 @@
               "proof": "tests"
             },
             {
-              "check": "Higher ranks and their rewards.",
+              "check": "The server finds the zones, areas and points of interest a player is in from its body place, with the game data's territory shapes (`content-tool territory-areas`), not from the client's area calls: an area-bound kill counts after a login inside the area, a kill outside the polygon does not, a place is discovered at its discovery radius and charted in its polygon, and a town entry adds its home point (2026-12-14, tests). Bots need no area calls now.",
+          "proof": "tests"
+        },
+        {
+          "check": "Higher ranks and their rewards.",
               "proof": "none"
             }
           ]
@@ -6105,6 +6109,7 @@
     }
   ],
   "nextSteps": [
+    "**Territory areas (tests only):** run `content-tool territory-areas` on the PC and the VM, restart the sims, then log in inside an area and kill a quest mob there (it counts with no entry call), walk up to an undiscovered shrine (discovered at its radius, charted in its polygon) and let a bot do an area-bound kill quest.",
     "**Full recheck after the 2026-12-11 PC play:** player movement and actions, mob bodies and the mob walk map, every mob, terrain height and level collision, sim border crossings (a mounted crossing turned the player round) and every quest, each against the client's own rules, the game data and the retail captures. Many pull-backs at mob bodies (the client lets the player into a mob, the server pushes out), on stairs, roofs and rocks, and at a corrupted spot.",
     "**Live check of the flail block and the horse jump (tests only):** draw a life staff, swap straight to a flail with a shield and block (the shield block, no pull-back); jump a horse from rest and while riding on level ground. Use keyboard and controller. Keep the client trace v8 on.",
     "**Open from the 2026-12-11 VM play:** the sprint U-turn played on the server and not on the client (1.4 m); a blocking pistoleer's health bar froze (not seen again on the PC). Whirlwind, the ice gauntlet heavy and the bison trample are fixed (tests).",
@@ -6556,6 +6561,6 @@
     "Slayer engine gap closure and live-replay metrics (2026-12-06, tests and offline live replay): add body distance and per-weapon REPL take-over rate sections to sim live-replay and log weapon_item, weapon_drawn and tags on runner layers; step cage_runner before TrackedBody to eliminate one-record lag; implement 14 missing EngineTests (ActionConditionEquipLoadCategory, IfCanBreakReaction, CameraCharacterAngle, IfAmmoLoaded, IfManaValue, IfDamaged, IfDamagedByPowerLevel, IfIsLoadoutOpen, IfVelocity, IfOnRoad, IfMusicalPerformanceState, IfFishingIsInState, IfForcingMountWalk, ifInput); wire ability tags and applies_on_enter status effects (Sprint_Delay_Timer, etc.) into the runner; track all three main-hand weapon slots and SetActiveWeapon in CageRunner; enforce cross-scope grid rules and pass>0 activation rechecks in resolve_pass; filter fragmentless upper layers in cage_due (cutting play-20261205g own states from 51,110 to 233); add HipAim priority in PlayerSlayer::rank, CageRunner::start_server_action for server-started reactions, and runner-fed card_movement for remote viewers (play-20261204 runner misses 1,100 to 684; 522 nw-content + 272 nw-sim-core + 2,127 sim tests with runner on + 3 walk_map tests, clippy -D warnings)."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-12-11",
+  "updated": "2026-12-14",
   "lastCommit": "6d708f07"
 }
