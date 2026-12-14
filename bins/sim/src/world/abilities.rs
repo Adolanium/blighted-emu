@@ -8432,6 +8432,77 @@ mod tests {
                 }
             }
 
+            /// Live 2026-12-14 (PC, sim-3, 02:15:15 UTC; patched client trace
+            /// `ownaction-slayer-20261213e`): the sheathe key put a drawn flail with a shield
+            /// away; the client played `3309`, built on the plain one-hand sheathe (`2698`, a row
+            /// of 600 ms), and rested its upper layer 13 to 14 records after the start; ours
+            /// timed it by the flail's own row (800 ms), kept the layer 4 records longer, and the
+            /// client replayed its sheathe in each of them. The flail and shield's sheathe plays
+            /// as many records as the sword and shield's (both built on a row of 600 ms), and
+            /// fewer than the flail's with no shield, standing or on the move, with keyboard and
+            /// controller.
+            #[test]
+            fn a_flail_with_a_shield_sheathes_in_the_time_of_the_row_it_builds_on() {
+                const SHEATHE_FRAGMENT: &str = "Sheathe_UpperBody";
+                /// Past the draw.
+                const DRAWN_MS: u64 = 2_000;
+                /// More records than the sheathe plays.
+                const RECORDS: usize = 40;
+                /// The pad's left stick straight ahead.
+                const STICK_AHEAD: [f32; 2] = [0.0, 1.0];
+                // The records a sheathe of `armed` plays on the upper layer from the key.
+                let sheathe_records = |armed: Armed, device: InputDevice, moving: bool| {
+                    let mut driven = Driven::new(RETAIL, &[armed]);
+                    driven.device = device;
+                    driven.frame_s = CLIENT_FRAME_S;
+                    driven.put_away();
+                    driven.read(&[ClientKey::Weapon1]);
+                    driven.idle_until(driven.now_ms() + DRAWN_MS);
+                    assert!(driven.drawn(), "the weapon is out");
+                    if moving {
+                        match device {
+                            InputDevice::Pad => driven.tilt(STICK_AHEAD),
+                            InputDevice::Keys => driven.hold(ClientKey::Forward),
+                        }
+                    }
+                    driven.read(&[ClientKey::Sheathe]);
+                    let mut records = 0;
+                    for _ in 0..RECORDS {
+                        if driven
+                            .player()
+                            .slayer
+                            .cage_plays()
+                            .iter()
+                            .any(|play| play.fragment == SHEATHE_FRAGMENT)
+                        {
+                            records += 1;
+                        }
+                        driven.read(&[]);
+                    }
+                    assert!(!driven.drawn(), "the weapon went away");
+                    records
+                };
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    for moving in [false, true] {
+                        let case = format!("{device:?} moving {moving}");
+                        let flail_shield = sheathe_records(
+                            Armed::of(FLAIL, &[]).with_shield(KITE_SHIELD_CLASS),
+                            device,
+                            moving,
+                        );
+                        let sword_shield = sheathe_records(
+                            Armed::of(SWORD, &[]).with_shield(KITE_SHIELD_CLASS),
+                            device,
+                            moving,
+                        );
+                        let flail = sheathe_records(Armed::of(FLAIL, &[]), device, moving);
+                        assert!(flail_shield > 0, "{case}: the sheathe plays");
+                        assert_eq!(flail_shield, sword_shield, "{case}");
+                        assert!(flail_shield < flail, "{case}: {flail_shield} {flail}");
+                    }
+                }
+            }
+
             /// Live 2026-12-11 (VM, a player with a flail and shield in the first weapon slot and
             /// a life staff in the second; client trace `ownaction-body-20261211a`, 18:26:13 UTC,
             /// record 5319): from the drawn staff the first weapon key drew the flail, and the

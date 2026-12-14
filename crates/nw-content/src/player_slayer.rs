@@ -120,6 +120,9 @@ struct Known {
     tags: Vec<String>,
     /// How many sequences deep it builds on others.
     depth: usize,
+    /// The tags of the other entry of its fragment that it builds on, as written, when its own
+    /// entry's tags do not hold them ([`PlayerSlayer::body_entry_for`]).
+    body_entry: Option<Vec<String>>,
 }
 
 /// The table with its lookups.
@@ -132,6 +135,9 @@ pub struct PlayerSlayer {
     known: Vec<Known>,
     /// Per fragment (its place in the table), its sequences in number order.
     of_fragment: Vec<Vec<u32>>,
+    /// Per fragment (its place in the table), whether one of its sequences builds on another
+    /// entry of it ([`Known::body_entry`]).
+    builds_on_entry: Vec<bool>,
 }
 
 impl PartialEq for PlayerSlayer {
@@ -169,13 +175,28 @@ impl PlayerSlayer {
             .map(|(index, fragment)| (key(&fragment.name), index))
             .collect();
         let mut entries: HashMap<String, usize> = HashMap::new();
+        let mut entry_tags: HashMap<String, &[String]> = HashMap::new();
         for (index, fragment) in table.fragments.iter().enumerate() {
             for tags in &fragment.entries {
-                entries
-                    .entry(key(&sequence_name(&fragment.name, tags)))
-                    .or_insert(index);
+                let name = key(&sequence_name(&fragment.name, tags));
+                entries.entry(name.clone()).or_insert(index);
+                entry_tags.entry(name).or_insert(tags);
             }
         }
+        // The other entry of the same fragment that a named entry's sequence builds on, when
+        // the entry's own tags do not hold its tags.
+        let body_entry = |own: &SlayerRecipe| -> Option<Vec<String>> {
+            let own_name = key(own.name.as_deref()?);
+            let base = table.sequences.get(*own.bases.first()? as usize)?;
+            let base_name = key(base.name.as_deref()?);
+            let held = entry_tags.get(&own_name)?;
+            let body = entry_tags.get(&base_name)?;
+            let same_fragment = entries.get(&own_name) == entries.get(&base_name);
+            let holds_body = body
+                .iter()
+                .all(|tag| held.iter().any(|own| own.eq_ignore_ascii_case(tag)));
+            (same_fragment && !holds_body).then(|| body.to_vec())
+        };
         let known: Vec<Known> = table
             .sequences
             .iter()
@@ -187,6 +208,7 @@ impl PlayerSlayer {
                 // `TEMP_WeaponMaster` on; with its own tag alone `4511` lost to `365`'s two.
                 let mut known = Known {
                     tags: own.tags.iter().map(|tag| key(tag)).collect(),
+                    body_entry: body_entry(own),
                     ..Known::default()
                 };
                 let mut recipe = own;
@@ -222,9 +244,11 @@ impl PlayerSlayer {
             })
             .collect();
         let mut of_fragment = vec![Vec::new(); table.fragments.len()];
+        let mut builds_on_entry = vec![false; table.fragments.len()];
         for (number, known) in (0_u32..).zip(&known) {
             if let Some(fragment) = known.fragment {
                 of_fragment[fragment].push(number);
+                builds_on_entry[fragment] |= known.body_entry.is_some();
             }
         }
         Self {
@@ -232,6 +256,7 @@ impl PlayerSlayer {
             fragments,
             known,
             of_fragment,
+            builds_on_entry,
         }
     }
 
@@ -292,6 +317,26 @@ impl PlayerSlayer {
             }
         }
         best.map(|(number, _)| number)
+    }
+
+    /// The tags, as written, of the entry that the sequence the client plays for `fragment` in
+    /// the tag state `tags` ([`PlayerSlayer::sequence_for`]) builds on, when that is another
+    /// entry of the fragment whose tags the sequence's own entry does not hold; `None`
+    /// otherwise. The client plays and times such a sequence by that entry: the flail and
+    /// shield's sheathe `3309` (`Offhand`, `From_1H_Melee_Flail`, `From_Shield_OH`) builds on
+    /// `2698` (`From_1H_Melee`, a row of 600 ms), not on the flail's own row (800 ms).
+    /// Observed (live 2026-12-14 02:15:15 UTC, patched client trace
+    /// `ownaction-slayer-20261213e`): the client's own layer 1 played `3309` and rested 13 to 14
+    /// records after its start, as `2698` does with its `IfFragmentDone` 0.2 s before the end
+    /// (retail: 18 own sheathes of `2698`, median 400 ms).
+    #[must_use]
+    pub fn body_entry_for(&self, fragment: &str, tags: &[&str]) -> Option<&[String]> {
+        let index = *self.fragments.get(&key(fragment))?;
+        if !self.builds_on_entry[index] {
+            return None;
+        }
+        let sequence = self.sequence_for(fragment, tags)?;
+        self.known[sequence as usize].body_entry.as_deref()
     }
 
     /// The rank of sequence `number` in the lowercase tag state `state`
@@ -517,6 +562,74 @@ mod tests {
             table.replayed(9, &["2H_Ranged", "Rifle"]),
             Some(9),
             "a twin that ties with the best stays itself"
+        );
+    }
+
+    /// Live 2026-12-14 (patched client trace `ownaction-slayer-20261213e`): the flail and
+    /// shield's sheathe `3309` builds on the plain one-hand sheathe `2698`, and the client timed
+    /// it by that entry; the sword and shield's `3298` builds on the sword's own `2191`, whose
+    /// tags it holds.
+    #[test]
+    fn an_off_hand_sequence_names_the_other_entry_it_builds_on() {
+        const SHEATHE: &str = "Sheathe_UpperBody";
+        const ONE_HAND: &str = "From_1H_Melee";
+        const FLAIL: &str = "From_1H_Melee_Flail";
+        const SWORD: &str = "From_1H_Melee_Sword";
+        const OFF_HAND: &str = "Offhand";
+        const SHIELD: &str = "From_Shield_OH";
+        let entry = |tags: &[&str]| tags.iter().map(|tag| (*tag).to_owned()).collect();
+        let sheathes = PlayerSlayer::new(SlayerTable {
+            fragments: vec![SlayerFragment {
+                name: SHEATHE.to_owned(),
+                entries: vec![
+                    entry(&[ONE_HAND]),
+                    entry(&[FLAIL]),
+                    entry(&[OFF_HAND, FLAIL, SHIELD]),
+                    entry(&[SWORD]),
+                    entry(&[OFF_HAND, SWORD, SHIELD]),
+                ],
+            }],
+            sequences: vec![
+                recipe(Some("Sheathe_UpperBody_From_1H_Melee"), &[], &[ONE_HAND]),
+                recipe(Some("Sheathe_UpperBody_From_1H_Melee_Flail"), &[], &[FLAIL]),
+                recipe(
+                    Some("Sheathe_UpperBody_Offhand_From_1H_Melee_Flail_From_Shield_OH"),
+                    &[0],
+                    &[OFF_HAND, FLAIL, SHIELD],
+                ),
+                recipe(Some("Sheathe_UpperBody_From_1H_Melee_Sword"), &[], &[SWORD]),
+                recipe(
+                    Some("Sheathe_UpperBody_Offhand_From_1H_Melee_Sword_From_Shield_OH"),
+                    &[3],
+                    &[OFF_HAND, SWORD, SHIELD],
+                ),
+            ],
+            ..SlayerTable::default()
+        });
+        assert_eq!(
+            sheathes.body_entry_for(SHEATHE, &[FLAIL, SHIELD, OFF_HAND]),
+            Some([ONE_HAND.to_owned()].as_slice()),
+            "the flail and shield: the plain one-hand entry"
+        );
+        assert_eq!(
+            sheathes.body_entry_for(SHEATHE, &[SWORD, SHIELD, OFF_HAND]),
+            None,
+            "the sword and shield build on the sword's own entry"
+        );
+        assert_eq!(
+            sheathes.body_entry_for(SHEATHE, &[FLAIL]),
+            None,
+            "no shield"
+        );
+        assert_eq!(
+            sheathes.body_entry_for("Idle", &[FLAIL]),
+            None,
+            "no fragment"
+        );
+        assert_eq!(
+            table().body_entry_for("Idle", &["1H_Melee", "Flail", "Offhand", "Shield_OH"]),
+            None,
+            "a fragment whose sequences build on entries they hold"
         );
     }
 

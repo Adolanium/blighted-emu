@@ -1577,6 +1577,10 @@
               "proof": "live"
             },
             {
+              "check": "A sheathe of a flail with a shield ends at the time of the animation the client builds it on (2026-12-14, tests with keyboard and controller, standing and moving). The client builds the flail and shield's sheathe on the plain one-handed sheathe (600 ms), not on the flail's own (800 ms). The server timed it by the flail's own, kept the sheathe for 18 records where the client kept it 12 to 14, and the client replayed the sheathe in each of those records, so the flail stayed in the hand (live 2026-12-14). Test: `a_flail_with_a_shield_sheathes_in_the_time_of_the_row_it_builds_on`. Not played yet.",
+              "proof": "tests"
+            },
+            {
               "check": "The auto traversal option (2026-12-12, tests with keyboard and controller): with the option on, a walk into a fence or a step vaults or steps up with no jump key, as the retail client does. Before, the server ignored the option and each auto vault pulled the player back.",
               "proof": "tests"
             },

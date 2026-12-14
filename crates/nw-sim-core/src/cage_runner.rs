@@ -1792,6 +1792,9 @@ impl CageRunner {
     /// `Nav_Stop_MagicGauntlet_Stand_Sprint_VoidGauntlet` for 39 records, where the first row of
     /// the name (`Crouch`, `Exhausted`) ends `Nav_Stop` on its `NavStop_Exit` at 333 ms.
     /// Unknown: the client code that changes the row.
+    ///
+    /// An off-hand sequence that builds on another entry of the fragment than the tag state
+    /// picks plays that entry's row ([`Self::off_hand_body`]).
     fn row_index(
         &self,
         entry: usize,
@@ -1809,13 +1812,47 @@ impl CageRunner {
             .iter()
             .enumerate()
             .filter(|(_, row)| row.name.eq_ignore_ascii_case(fragment));
-        named
-            .clone()
-            .filter(|(_, row)| held(row))
-            .max_by_key(|(_, row)| row.tags.len())
-            .map(|(at, _)| at)
+        self.off_hand_body(fragment, tags)
+            .and_then(|body| {
+                named
+                    .clone()
+                    .find(|(_, row)| {
+                        row.tags.len() == body.len()
+                            && body
+                                .iter()
+                                .all(|tag| row.tags.iter().any(|own| own.eq_ignore_ascii_case(tag)))
+                    })
+                    .map(|(at, _)| at)
+            })
+            .or_else(|| {
+                named
+                    .clone()
+                    .filter(|(_, row)| held(row))
+                    .max_by_key(|(_, row)| row.tags.len())
+                    .map(|(at, _)| at)
+            })
             .or(kept)
             .or_else(|| named.clone().next().map(|(at, _)| at))
+    }
+
+    /// The tags of the entry of `fragment` that the client plays and times its off-hand
+    /// sequence of the tag state `tags` by ([`Self::sequence_tags`]), when that sequence builds
+    /// on another entry than the tags pick ([`PlayerSlayer::body_entry_for`]); `None` with no
+    /// off-hand entry. The client's sequence of a fragment is the one of all its scopes'
+    /// entries: the body's entry, and the `Offhand` scope's own. Observed (live 2026-12-14
+    /// 02:15:15 UTC, PC, a flail and a shield; patched client trace
+    /// `ownaction-slayer-20261213e`): the sheathe key's `Sheathe_UpperBody` played `3309`, built
+    /// on the plain one-hand sheathe's 600 ms (`2698`), and the client's own layer rested 13 to
+    /// 14 records after the start; ours timed it by the flail's own row of 800 ms, kept the
+    /// layer 4 records longer, and the client took its state back and replayed the sheathe each
+    /// record, so the flail never went to the back.
+    fn off_hand_body(&self, fragment: &str, tags: &[&str]) -> Option<&[String]> {
+        let looked_up = Self::sequence_tags(tags);
+        if looked_up.len() == tags.len() {
+            return None;
+        }
+        self.slayer
+            .body_entry_for(played_fragment(fragment), &looked_up)
     }
 
     /// Whether the input requirements of `entry` held in the newest records, within their back
