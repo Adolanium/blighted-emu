@@ -772,6 +772,7 @@ mod tests {
             frame_s: None,
             view: None,
             interaction: false,
+            object: None,
             flags: Some(controls.device.record_flags()),
         }
     }

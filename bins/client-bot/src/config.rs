@@ -109,6 +109,10 @@ pub struct FleetConfig {
     /// them (`MainStoryQuest`: the main story; with `quest_guide`).
     #[serde(default)]
     pub quest_kind: Option<String>,
+    /// Where each bot is set before its course, east, north and height, m: a game master
+    /// teleport line before the measured part (the account needs the game master rank).
+    #[serde(default)]
+    pub start_at: Option<[f32; 3]>,
     /// Where each bot walks after its course, east and north, m; left out: it stands.
     #[serde(default)]
     pub walk_to: Option<[f32; 2]>,

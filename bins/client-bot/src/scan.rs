@@ -8,8 +8,8 @@
 use nw_capture::{CLIENT_TO_SERVER, RawMessage};
 use nw_messages::facet::TIME_SYNC_REQUEST_TYPE_INDEX;
 use nw_messages::{
-    BodyCodec, ClientActivity, ClientControls, ClientInputMsg, ClientKey, InputDevice, InputRecord,
-    KeySets, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
+    Bit8, BodyCodec, ClientActivity, ClientControls, ClientInputMsg, ClientKey, InputDevice,
+    InputRecord, KeySets, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
 };
 use nw_rep_client::rewrite::{MessageClass, class_of, client_message};
 
@@ -94,6 +94,9 @@ pub struct Frame {
     pub view: Option<[f32; 2]>,
     /// Whether the input names an interaction (mask bit 8).
     pub interaction: bool,
+    /// The object the interaction names: its kind, its id and facet entity in hex, and its
+    /// name (`None` without a long body).
+    pub object: Option<String>,
     /// The record flags (mask bit 0).
     pub flags: Option<u64>,
 }
@@ -111,6 +114,7 @@ impl Frame {
             frame_s: newest.bit_5,
             view: newest.bit_6,
             interaction: newest.bit_8.is_some(),
+            object: newest.bit_8.as_ref().and_then(object_of),
             flags: newest.bit_0,
         })
     }
@@ -121,6 +125,24 @@ impl Frame {
             .iter()
             .all(|input| self.inputs.binary_search(input).is_ok())
     }
+}
+
+/// The object the long interaction body `body` names, for a reader.
+fn object_of(body: &Bit8) -> Option<String> {
+    let request = body.interaction()?;
+    let name = body.interaction_name().unwrap_or_default();
+    Some(format!(
+        "kind {} target {} entity {:016x} name {}",
+        request.kind,
+        hex(&request.target),
+        request.target_entity,
+        String::from_utf8_lossy(&name)
+    ))
+}
+
+/// `bytes` as lowercase hex.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The input numbers `record` holds, in order.
@@ -320,6 +342,7 @@ mod tests {
             frame_s: None,
             view: None,
             interaction: false,
+            object: None,
             flags: Some(controls.device.record_flags()),
         }
     }

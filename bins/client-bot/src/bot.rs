@@ -30,7 +30,7 @@ use crate::pairs::Pairs;
 use crate::quest::{Quester, TALK_RECIPE, TOPIC_RECIPE};
 use crate::recipe::{Recipe, RecipeStatus, read_recipes, retail_head};
 use crate::sends::PreparedSends;
-use crate::setup::Setup;
+use crate::setup::{Setup, teleport_line};
 
 /// Registration status of an accepted client.
 const REGISTERED: u32 = 0;
@@ -61,6 +61,8 @@ pub struct Kit {
     pub head: InputHead,
     /// What each bot does after its course.
     pub then: Option<Then>,
+    /// Where each bot is set before its course ([`crate::setup::teleport_line`]).
+    pub start_at: Option<[f32; 3]>,
     /// Each seat's build, when the fleet has a build table.
     pub builds: Vec<Build>,
     /// The seed of the bots' builds and fights: seat `n` uses `seed + n`.
@@ -152,6 +154,7 @@ impl Kit {
             device,
             head,
             then,
+            start_at: None,
             builds: Vec::new(),
             seed: 0,
             dungeon: None,
@@ -245,6 +248,25 @@ impl Kit {
         Ok(self)
     }
 
+    /// This kit with each bot set at `at` before its course.
+    #[must_use]
+    pub const fn with_start(mut self, at: Option<[f32; 3]>) -> Self {
+        self.start_at = at;
+        self
+    }
+
+    /// The setup of a bot with `build`: the start teleport, then the build's lines; `None`
+    /// with neither.
+    fn setup(&self, build: Option<&Build>) -> Option<Setup> {
+        let lines: Vec<_> = self
+            .start_at
+            .map(teleport_line)
+            .into_iter()
+            .chain(build.map(Build::setup_lines).into_iter().flatten())
+            .collect();
+        (!lines.is_empty()).then(|| Setup::new(lines))
+    }
+
     /// This kit with a build for each of `bots` seats, picked from the player build table of
     /// the file `path`; seat `n` picks with the seed `seed + n`.
     ///
@@ -298,7 +320,7 @@ impl Kit {
         let build = self.builds.get(seat).cloned();
         LightBot {
             kit: Arc::clone(self),
-            setup: build.as_ref().map(|build| Setup::new(build.setup_lines())),
+            setup: self.setup(build.as_ref()),
             dress: build.as_ref().map(Dress::new),
             build,
             seat,

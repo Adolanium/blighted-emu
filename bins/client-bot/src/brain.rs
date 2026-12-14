@@ -21,6 +21,7 @@ use serde::Deserialize;
 
 use crate::body::{Body, BodyError, LOOK_AHEAD_PITCH, Steady};
 use crate::camera::yaw_toward;
+use crate::detour::Detour;
 use crate::dungeon::{ROUTE_ARRIVE_M, Run, RunNext};
 use crate::fight::{Fight, Press};
 use crate::loot::{self, LOOT_ASK_RECIPE, LOOT_REACH_M, LOOT_RECIPE, Looter};
@@ -364,18 +365,23 @@ impl Activity {
 }
 
 /// Steers `body` from `here` toward `target` with forward held, and a side key while
-/// `sidestep` steps round an obstacle; `false` once `here` is within `arrive_m`.
+/// `sidestep` steps round an obstacle; an open-world walk also turns off its goal while its
+/// `detour` goes round a wall. `false` once `here` is within `arrive_m`.
 fn walk(
     sidestep: &mut Sidestep,
+    detour: Option<&mut Detour>,
     here: [f32; 2],
     target: [f32; 2],
     arrive_m: f32,
     now_ms: u64,
     body: &mut Body,
 ) -> bool {
-    let Some(steady) = steer(here, target, arrive_m, body) else {
+    let Some(mut steady) = steer(here, target, arrive_m, body) else {
         return false;
     };
+    if let Some(detour) = detour {
+        steady.view[0] += detour.turn(here, now_ms);
+    }
     let controls = match sidestep.key(here, now_ms) {
         Some(side) => steady.controls.with_keys(&[ClientKey::Forward, side]),
         None => steady.controls,
@@ -410,11 +416,16 @@ pub struct Brain {
     partner_calls: usize,
     chase: Chase,
     sidestep: Sidestep,
+    detour: Detour,
     looter: Looter,
     reconnects: Vec<String>,
     quester: Option<Quester>,
 }
 
+/// An enemy this near a bot on a quest walk is at it: the bot fights it before it walks on,
+/// m (Inferred: the crawler swipe and lunge that hit a walking bot on 2026-12-14 came from
+/// within this reach).
+pub const DEFEND_M: f32 = 6.0;
 /// A bot that walks and came no farther than this in [`STUCK_AFTER_MS`] stands at an
 /// obstacle, m.
 pub const STUCK_MOVE_M: f32 = 0.2;
@@ -644,6 +655,7 @@ impl Brain {
         self.arrived = false;
         self.chase = Chase::default();
         self.sidestep = Sidestep::default();
+        self.detour = Detour::default();
         self.revival = Revival::default();
     }
 
@@ -749,11 +761,24 @@ impl Brain {
         };
         let here = [place.x, place.y];
         let feet = [place.x, place.y, place.z()];
+        let fell = self
+            .run
+            .as_mut()
+            .is_some_and(|run| run.asks_unstuck(feet, now_ms));
+        if fell || self.detour.asks_unstuck(now_ms) {
+            stop(body);
+            let recipe = built_recipe(recipes, UNSTUCK, body.device())
+                .ok_or_else(|| no_recipe_for_device(UNSTUCK))?;
+            body.play(recipe, sends, &known, None, &Choices::default())?;
+            self.played.push(recipe.name.clone());
+            return Ok(());
+        }
         match self.then {
             None => {}
             Some(Then::WalkTo(target)) => {
                 let walks = walk(
                     &mut self.sidestep,
+                    Some(&mut self.detour),
                     here,
                     target.place,
                     target.arrive_m,
@@ -766,16 +791,6 @@ impl Brain {
                 }
             }
             Some(Then::Hunt(hunt)) => {
-                if let Some(run) = self.run.as_mut()
-                    && run.asks_unstuck(feet, now_ms)
-                {
-                    stop(body);
-                    let recipe = built_recipe(recipes, UNSTUCK, body.device())
-                        .ok_or_else(|| no_recipe_for_device(UNSTUCK))?;
-                    body.play(recipe, sends, &known, None, &Choices::default())?;
-                    self.played.push(recipe.name.clone());
-                    return Ok(());
-                }
                 let moment = Moment {
                     recipes,
                     sends,
@@ -807,6 +822,7 @@ impl Brain {
                     let walks = route.is_some_and(|place| {
                         walk(
                             &mut self.sidestep,
+                            None,
                             here,
                             place,
                             ROUTE_ARRIVE_M,
@@ -883,7 +899,15 @@ impl Brain {
                 .is_none_or(|(_, goal, _)| distance(here, loot::flat(&bag)) < distance(here, goal))
         {
             let at = loot::flat(&bag);
-            if !walk(&mut self.sidestep, here, at, LOOT_REACH_M, now_ms, body) {
+            if !walk(
+                &mut self.sidestep,
+                None,
+                here,
+                at,
+                LOOT_REACH_M,
+                now_ms,
+                body,
+            ) {
                 face(here, at, body);
                 let choices = self.looter.take(&bag);
                 let recipe = find(recipes, LOOT_RECIPE)?;
@@ -900,6 +924,7 @@ impl Brain {
             // come; no progress gives up on it.
             if !walk(
                 &mut self.sidestep,
+                None,
                 here,
                 stand,
                 stand_arrive_m,
@@ -939,13 +964,32 @@ impl Brain {
         let (here, now_ms) = (moment.here, moment.now_ms);
         match next {
             QuestNext::Walk { to, arrive_m } => {
-                if !walk(&mut self.sidestep, here, to, arrive_m, now_ms, body) {
+                if self.hunt(hunt, Some((here, DEFEND_M)), body, moment)? {
+                    return Ok(());
+                }
+                if !walk(
+                    &mut self.sidestep,
+                    Some(&mut self.detour),
+                    here,
+                    to,
+                    arrive_m,
+                    now_ms,
+                    body,
+                ) {
                     stop(body);
                 }
             }
             QuestNext::Fight { at } => {
                 if !self.hunt(hunt, Some((at, KILL_AREA_M)), body, moment)?
-                    && !walk(&mut self.sidestep, here, at, hunt.arrive_m, now_ms, body)
+                    && !walk(
+                        &mut self.sidestep,
+                        Some(&mut self.detour),
+                        here,
+                        at,
+                        hunt.arrive_m,
+                        now_ms,
+                        body,
+                    )
                 {
                     stop(body);
                 }

@@ -379,14 +379,6 @@ impl World {
         &self.own_tasks
     }
 
-    /// This world with `seen` in view as entity `entity`.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn with_seen(mut self, entity: u64, seen: Seen) -> Self {
-        self.entities.insert(entity, seen);
-        self
-    }
-
     /// A world whose own objectives are `objectives`, with the task states `tasks`.
     #[cfg(test)]
     pub(crate) fn with_objectives(objectives: Vec<ObjectiveRecord>, tasks: Vec<TaskEntry>) -> Self {
@@ -561,24 +553,6 @@ impl World {
                     && !opponents.contains(entity)
             })
             .map(|(entity, seen)| (*entity, seen))
-    }
-
-    /// The nearest object in view within `within_m` of `at` (east and north, m) that is no mob,
-    /// no player and not the bot, and that an interaction can name: its card id and its place.
-    pub fn object_near(&self, at: [f32; 2], within_m: f32) -> Option<([u8; RAW_ID_LEN], [f32; 2])> {
-        self.entities
-            .iter()
-            .filter(|(entity, seen)| {
-                !seen.mob && seen.team.is_none() && Some(**entity) != self.own_entity
-            })
-            .filter_map(|(_, seen)| {
-                let place = seen.place?;
-                let flat = [place.x, place.y];
-                Some((seen.id?, flat, (flat[0] - at[0]).hypot(flat[1] - at[1])))
-            })
-            .filter(|(_, _, away)| *away <= within_m)
-            .min_by(|a, b| a.2.total_cmp(&b.2))
-            .map(|(id, place, _)| (id, place))
     }
 
     /// The entities and places of the own objectives' POIs that are in view.
@@ -1100,31 +1074,5 @@ mod tests {
         assert_eq!(fellows, vec![2, 3], "the players of no other team, no mob");
         let enemies: Vec<u64> = world.enemies().map(|(entity, _)| entity).collect();
         assert_eq!(enemies, vec![4, 1]);
-    }
-
-    #[test]
-    fn an_object_near_a_place_is_no_mob_and_no_player() {
-        const NPC_ID: [u8; RAW_ID_LEN] = [7; RAW_ID_LEN];
-        let thing = |x, mob, team| Seen {
-            place: Some(place(x)),
-            mob,
-            team,
-            id: Some(NPC_ID),
-            ..Seen::default()
-        };
-        let world = World::default()
-            .with_seen(1, thing(0.5, true, None))
-            .with_seen(2, thing(0.6, false, Some(0)))
-            .with_seen(3, thing(2.0, false, None))
-            .with_seen(4, thing(1.0, false, None));
-        let at = [place(1.0).x, place(1.0).y];
-        assert_eq!(world.object_near(at, 0.5).map(|(_, found)| found), Some(at));
-        assert_eq!(
-            World::default()
-                .with_seen(3, thing(2.0, false, None))
-                .object_near(at, 0.5),
-            None,
-            "too far"
-        );
     }
 }

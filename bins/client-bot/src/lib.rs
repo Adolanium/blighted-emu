@@ -17,6 +17,7 @@ pub mod brain;
 pub mod build;
 pub mod camera;
 pub mod config;
+pub mod detour;
 pub mod dress;
 pub mod dungeon;
 pub mod fight;

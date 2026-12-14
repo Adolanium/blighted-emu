@@ -24,6 +24,19 @@ pub const ANSWER_TIMEOUT_MS: u64 = 10_000;
 /// The answer of a refused line that got no other system line.
 pub const NO_ANSWER: &str = "no answer";
 
+/// The game master teleport command (`!tp <x> <y> <z>`).
+const TELEPORT_COMMAND: &str = "!tp";
+
+/// The setup line that sets the bot at `at` (east, north, height, m).
+#[must_use]
+pub fn teleport_line(at: [f32; 3]) -> SetupLine {
+    let [x, y, z] = at;
+    SetupLine {
+        text: format!("{TELEPORT_COMMAND} {x} {y} {z}"),
+        item: None,
+    }
+}
+
 /// A game master line of a setup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetupLine {
@@ -173,6 +186,17 @@ mod tests {
     const REFUSED: &str = "No item has this id.";
 
     const SHIELD: u32 = 77;
+
+    #[test]
+    fn a_start_place_is_one_teleport_line_that_gives_no_item() {
+        assert_eq!(
+            teleport_line([9914.5, 4820.25, 123.75]),
+            SetupLine {
+                text: "!tp 9914.5 4820.25 123.75".to_owned(),
+                item: None,
+            }
+        );
+    }
 
     fn setup() -> Setup {
         Setup::new(vec![

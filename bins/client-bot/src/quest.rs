@@ -38,10 +38,6 @@ pub const TOPIC_RECIPE: &str = "talk_topic";
 /// How near the bot walks to an NPC before it talks, m (Inferred: the retail newchar talk
 /// started a step from the NPC).
 pub const TALK_REACH_M: f32 = 2.5;
-/// How far from its data place an NPC in view still counts as that NPC, m.
-pub const NPC_FIND_M: f32 = 5.0;
-/// The longest wait at an NPC's place for the NPC to come into view, ms.
-pub const NPC_WAIT_MS: u64 = 15_000;
 /// The longest wait for the own objectives state to show an accept or a hand-in, from the start
 /// of the talk, ms: the retail talk recipe lasts about 20 s.
 pub const ANSWER_WAIT_MS: u64 = 60_000;
@@ -55,6 +51,8 @@ pub const TASK_STALL_MS: u64 = 600_000;
 pub const KILL_AREA_M: f32 = 40.0;
 /// The `Type` of the main story objectives.
 pub const MAIN_STORY_KIND: &str = "MainStoryQuest";
+/// The bytes of a GDE id in a talk target.
+const ACTOR_ID_LEN: usize = 8;
 /// The negation of an achievement expression (`!Archetype_Warmonger`).
 const NEGATION: char = '!';
 /// The one sign in an achievement name besides letters and digits.
@@ -128,8 +126,6 @@ pub struct Quester {
     stage: Stage,
     /// When the current stage started, ms.
     since_ms: u64,
-    /// Since when the bot stands at an NPC's place, ms.
-    at_npc_since_ms: Option<u64>,
     /// The task the bot plays, its progress, and since when that progress holds, ms.
     progress: Option<(u32, u32, u64)>,
     /// The go-to places of the current task the bot tried, and since when it stands at the
@@ -137,6 +133,8 @@ pub struct Quester {
     go: (usize, Option<u64>),
     rng: Rng,
     lines: Vec<String>,
+    /// The last step, and how many task states the bot had of the objective then.
+    last: Option<(QuestNext, usize)>,
 }
 
 impl Quester {
@@ -147,11 +145,11 @@ impl Quester {
             list: list.into(),
             stage: Stage::Start,
             since_ms: 0,
-            at_npc_since_ms: None,
             progress: None,
             go: (0, None),
             rng: Rng::new(seed),
             lines: Vec::new(),
+            last: None,
         }
     }
 
@@ -224,9 +222,15 @@ impl Quester {
 
     /// The objective in hand and its stage, while one is left.
     pub fn in_hand(&self) -> Option<String> {
-        self.list
-            .front()
-            .map(|id| format!("{id}: in hand ({:?})", self.stage))
+        self.list.front().map(|id| match &self.last {
+            Some((next, tasks)) => {
+                format!(
+                    "{id}: in hand ({:?}; {tasks} task states; last {next:?})",
+                    self.stage
+                )
+            }
+            None => format!("{id}: in hand ({:?})", self.stage),
+        })
     }
 
     /// Whether every objective of the list was played.
@@ -275,14 +279,7 @@ impl Quester {
                         self.finish(&id, "no NPC with a place offers it");
                         continue;
                     };
-                    self.talk(
-                        world,
-                        here,
-                        giver,
-                        Talk::Accept(crc),
-                        Stage::Accepting,
-                        now_ms,
-                    )
+                    self.talk(here, giver, Talk::Accept(crc), Stage::Accepting, now_ms)
                 }
                 Stage::Accepting => {
                     if active.is_some() {
@@ -308,14 +305,7 @@ impl Quester {
                         self.finish(&id, "the turn-in NPC has no place");
                         continue;
                     };
-                    self.talk(
-                        world,
-                        here,
-                        npc,
-                        Talk::HandIn(crc),
-                        Stage::HandingIn,
-                        now_ms,
-                    )
+                    self.talk(here, npc, Talk::HandIn(crc), Stage::HandingIn, now_ms)
                 }
                 Stage::HandingIn => {
                     if active.is_none() {
@@ -326,7 +316,17 @@ impl Quester {
                 }
             };
             match next {
-                Ok(next) => return next,
+                Ok(next) => {
+                    let tasks = active.map_or(0, |record| {
+                        world
+                            .own_tasks()
+                            .iter()
+                            .filter(|entry| entry.instance == record.instance)
+                            .count()
+                    });
+                    self.last = Some((next.clone(), tasks));
+                    return next;
+                }
                 Err(why) => self.finish(&id, &why),
             }
         }
@@ -341,12 +341,15 @@ impl Quester {
         record: &ObjectiveRecord,
         now_ms: u64,
     ) -> Result<QuestNext, String> {
-        let mut running: Vec<_> = world
+        let mine: Vec<_> = world
             .own_tasks()
             .iter()
-            .filter(|entry| {
-                entry.instance == record.instance && entry.state == TaskWireState::Active
-            })
+            .filter(|entry| entry.instance == record.instance)
+            .collect();
+        let mut running: Vec<_> = mine
+            .iter()
+            .copied()
+            .filter(|entry| entry.state == TaskWireState::Active)
             .collect();
         running.sort_by_key(|entry| entry.index);
         let mut known: Vec<(&GuideTask, u32)> = running
@@ -367,7 +370,9 @@ impl Quester {
         });
         let known = known.first().copied();
         let Some((task, progress)) = known else {
-            if running.is_empty() && objective.turn_in.is_some() {
+            // Its tasks came and none runs: it is done. No task yet: they come in a later
+            // state, the bot waits.
+            if !mine.is_empty() && running.is_empty() && objective.turn_in.is_some() {
                 self.enter(Stage::ToTurnIn, now_ms);
                 return Ok(QuestNext::Stand);
             }
@@ -389,7 +394,7 @@ impl Quester {
                 let talk = topic
                     .as_deref()
                     .map_or(Talk::Plain, |topic| Talk::Topic(lowercase_crc32(topic)));
-                self.talk(world, here, &npc, talk, Stage::Tasks, now_ms)
+                self.talk(here, &npc, talk, Stage::Tasks, now_ms)
             }
             TaskKind::Go => self.go(task, here, now_ms),
             // The server runs these (achievement unlocks, timers, game events): the bot waits,
@@ -450,7 +455,6 @@ impl Quester {
     /// The walk to `npc` and the talk `talk` with it; after the talk the objective is at `then`.
     fn talk(
         &mut self,
-        world: &World,
         here: [f32; 2],
         npc: &GuideNpc,
         talk: Talk,
@@ -459,30 +463,27 @@ impl Quester {
     ) -> Result<QuestNext, String> {
         let place = flat(npc.place);
         if distance(here, place) > TALK_REACH_M {
-            self.at_npc_since_ms = None;
             return Ok(QuestNext::Walk {
                 to: place,
                 arrive_m: TALK_REACH_M,
             });
         }
-        let Some((id, at)) = world.object_near(place, NPC_FIND_M) else {
-            let since = *self.at_npc_since_ms.get_or_insert(now_ms);
-            if now_ms.saturating_sub(since) >= NPC_WAIT_MS {
-                return Err(format!("the NPC {} is not in view at its place", npc.id));
-            }
-            return Ok(QuestNext::Stand);
+        let Some(actor) = npc.actor else {
+            return Err(format!(
+                "the NPC {} has no actor id in the quest guide",
+                npc.id
+            ));
         };
-        self.at_npc_since_ms = None;
         let recipe = match talk {
             Talk::Topic(_) => TOPIC_RECIPE,
             Talk::Accept(_) | Talk::HandIn(_) | Talk::Plain => TALK_RECIPE,
         };
-        let choices = self.talk_choices(id, &npc.name, talk);
+        let choices = self.talk_choices(actor_raw_id(actor), &npc.name, talk);
         self.enter(then, now_ms);
         Ok(QuestNext::Play {
             recipe,
             choices,
-            face: at,
+            face: place,
         })
     }
 
@@ -544,7 +545,6 @@ impl Quester {
     fn enter(&mut self, stage: Stage, now_ms: u64) {
         self.stage = stage;
         self.since_ms = now_ms;
-        self.at_npc_since_ms = None;
     }
 
     /// Ends objective `id` with the report line `why` and goes on to the next one.
@@ -554,7 +554,6 @@ impl Quester {
         self.stage = Stage::Start;
         self.progress = None;
         self.go = (0, None);
-        self.at_npc_since_ms = None;
     }
 }
 
@@ -571,6 +570,14 @@ fn nearest(here: [f32; 2], places: &[[f32; 2]]) -> Option<[f32; 2]> {
         .min_by(|a, b| distance(here, *a).total_cmp(&distance(here, *b)))
 }
 
+/// The id a talk request names an NPC by: the little-endian bytes of its slice's GDE id
+/// ([`GuideNpc::actor`]), then 8 zero bytes (the open-world form of a level entity's id).
+fn actor_raw_id(actor: u64) -> [u8; RAW_ID_LEN] {
+    let mut id = [0; RAW_ID_LEN];
+    id[..ACTOR_ID_LEN].copy_from_slice(&actor.to_le_bytes());
+    id
+}
+
 /// The achievements a `RequiredAchievementExpression` needs: every name in it that is not
 /// negated (`A && !B || (C)` needs `A` and `C`). An `||` asks for one of its names; the list
 /// order waits for all of them, which only moves the objective later.
@@ -584,17 +591,14 @@ fn needed_achievements(expression: &str) -> impl Iterator<Item = &str> {
 
 #[cfg(test)]
 mod tests {
-    use nw_messages::WorldPosition;
     use nw_messages::objectives::TaskEntry;
 
     use super::*;
-    use crate::world::Seen;
 
     const QUEST: &str = "01_Intro";
     const KILL: &str = "01_Intro_Kill";
     const GIVER: &str = "01_Giver";
-    const NPC_ENTITY: u64 = 9;
-    const NPC_ID: [u8; RAW_ID_LEN] = [5; RAW_ID_LEN];
+    const GIVER_ACTOR: u64 = 0xcd48_5509_1949_635f;
     const INSTANCE: u64 = 77;
     const GIVER_PLACE: [f32; 3] = [100.0, 0.0, 0.0];
     const KILL_PLACE: [f32; 2] = [0.0, 200.0];
@@ -628,23 +632,9 @@ mod tests {
                 id: GIVER.to_owned(),
                 name: "@01_Giver".to_owned(),
                 place: GIVER_PLACE,
+                actor: Some(GIVER_ACTOR),
             }],
         })
-    }
-
-    fn npc_in_view(world: World) -> World {
-        world.with_seen(
-            NPC_ENTITY,
-            Seen {
-                place: Some(WorldPosition {
-                    x: GIVER_PLACE[0],
-                    y: GIVER_PLACE[1],
-                    z_raw: 0,
-                }),
-                id: Some(NPC_ID),
-                ..Seen::default()
-            },
-        )
     }
 
     fn active(state: TaskWireState) -> World {
@@ -698,12 +688,14 @@ mod tests {
         assert_eq!(
             quester.step(&world, [0.0, 0.0], 0),
             QuestNext::Stand,
-            "the objective it has holds no open task: the bot goes to hand it in"
+            "the tasks of the objective it has did not come yet: the bot waits"
         );
         assert!(quester.lines().is_empty(), "no objective ended");
         assert_eq!(
             quester.in_hand(),
-            Some(format!("{QUEST}: in hand (ToTurnIn)"))
+            Some(format!(
+                "{QUEST}: in hand (Tasks; 0 task states; last Stand)"
+            ))
         );
     }
 
@@ -721,7 +713,7 @@ mod tests {
         );
         let QuestNext::Play {
             recipe, choices, ..
-        } = quester.step(&npc_in_view(World::default()), at_giver, 1)
+        } = quester.step(&World::default(), at_giver, 1)
         else {
             panic!("the bot talks with the giver");
         };
@@ -732,7 +724,14 @@ mod tests {
         );
         assert!(!choices.sends(COMPLETE_OBJECTIVE_TYPE_INDEX));
         assert!(!choices.sends(UPDATE_TRACKED_OBJECTIVES_TYPE_INDEX));
-        assert!(choices.interaction.is_some(), "the talk names the NPC");
+        let named = choices
+            .interaction
+            .as_ref()
+            .and_then(Bit8::interaction)
+            .expect("the talk names the NPC");
+        assert_eq!(named.target, actor_raw_id(GIVER_ACTOR));
+        assert_eq!(named.target[..ACTOR_ID_LEN], GIVER_ACTOR.to_le_bytes());
+        assert_eq!(named.kind, TALK_KIND);
         assert_eq!(
             quester.step(&World::default(), at_giver, 2),
             QuestNext::Stand
@@ -746,7 +745,7 @@ mod tests {
             QuestNext::Stand,
             "the kills counted: the bot turns to the turn-in NPC"
         );
-        let world = npc_in_view(active(TaskWireState::Complete));
+        let world = active(TaskWireState::Complete);
         let QuestNext::Play { choices, .. } = quester.step(&world, at_giver, 5) else {
             panic!("the bot hands the quest in");
         };
@@ -765,21 +764,23 @@ mod tests {
 
     #[test]
     fn an_objective_the_bot_cannot_play_says_why_and_the_next_one_starts() {
-        let mut quester = Quester::new(guide(), vec!["missing".to_owned(), QUEST.to_owned()], 3);
+        let mut no_actor = (*guide()).clone();
+        no_actor.npcs[0].actor = None;
+        let mut quester = Quester::new(
+            Arc::new(no_actor),
+            vec!["missing".to_owned(), QUEST.to_owned()],
+            3,
+        );
         let at_giver = [GIVER_PLACE[0], GIVER_PLACE[1]];
         assert_eq!(
             quester.step(&World::default(), at_giver, 0),
-            QuestNext::Stand
-        );
-        assert_eq!(
-            quester.step(&World::default(), at_giver, NPC_WAIT_MS),
             QuestNext::Done
         );
         assert_eq!(
             quester.lines(),
             [
                 "missing: not in the quest guide".to_owned(),
-                format!("{QUEST}: the NPC {GIVER} is not in view at its place"),
+                format!("{QUEST}: the NPC {GIVER} has no actor id in the quest guide"),
             ]
         );
     }

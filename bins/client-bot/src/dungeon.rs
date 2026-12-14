@@ -91,6 +91,12 @@ pub const FALL_WAIT_MS: u64 = 15_000;
 /// The least time between two unstucks of a bot, ms (Inferred: the server's own unstuck
 /// cooldown is Unknown; a second ask before the first one moved the bot is no use).
 pub const UNSTUCK_PAUSE_MS: u64 = 120_000;
+/// Whether a bot that last asked for the unstuck at `asked_ms` may ask again at `now_ms`
+/// ([`UNSTUCK_PAUSE_MS`]).
+pub fn unstuck_allowed(asked_ms: Option<u64>, now_ms: u64) -> bool {
+    asked_ms.is_none_or(|asked| now_ms.saturating_sub(asked) >= UNSTUCK_PAUSE_MS)
+}
+
 /// A bot that runs again and again stops after this many refused runs in a row: a refusal that
 /// repeats is a fault to report, not a run to try once more.
 pub const MAX_REFUSALS_IN_ROW: usize = 3;
@@ -474,9 +480,7 @@ impl Run {
             return false;
         }
         let since = *self.under_since_ms.get_or_insert(now_ms);
-        let paused = self
-            .unstuck_ms
-            .is_none_or(|asked| now_ms.saturating_sub(asked) >= UNSTUCK_PAUSE_MS);
+        let paused = unstuck_allowed(self.unstuck_ms, now_ms);
         if now_ms.saturating_sub(since) < FALL_WAIT_MS || !paused {
             return false;
         }

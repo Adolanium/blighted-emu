@@ -245,10 +245,13 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
         Some((guide, pick)) => kit.with_quests(guide, &pick)?,
         None => kit,
     };
-    let kit = Arc::new(match &config.fleet.builds_file {
-        Some(path) => kit.with_builds(path, config.fleet.build_seed, settings.bots)?,
-        None => kit,
-    });
+    let kit = Arc::new(
+        match &config.fleet.builds_file {
+            Some(path) => kit.with_builds(path, config.fleet.build_seed, settings.bots)?,
+            None => kit,
+        }
+        .with_start(config.fleet.start_at),
+    );
     nw_common::tls::install_crypto_provider();
     let http = config
         .connect_address
@@ -646,7 +649,7 @@ fn scan(
         }
         for read in &reads {
             println!(
-                "{}\t{}\t{}\t{:?}\t{:?}\t{:?}\t{}\textra {:?}\tmissing {:?}\tview {:?}",
+                "{}\t{}\t{}\t{:?}\t{:?}\t{:?}\t{}\textra {:?}\tmissing {:?}\tview {:?}{}",
                 read.frame.time_ms,
                 read.frame.record,
                 read.frame.counter,
@@ -656,7 +659,12 @@ fn scan(
                 u8::from(read.frame.interaction),
                 read.extra,
                 read.missing,
-                read.frame.view
+                read.frame.view,
+                read.frame
+                    .object
+                    .as_ref()
+                    .map(|object| format!("\tobject {object}"))
+                    .unwrap_or_default()
             );
         }
         for send in &sends {
