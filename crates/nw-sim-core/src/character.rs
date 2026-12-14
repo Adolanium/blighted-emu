@@ -2460,13 +2460,41 @@ fn step_end(
     to: Position,
     shape: CapsuleShape,
 ) -> Position {
-    if keep_head_room(ground, from, to, shape) != to {
-        return from;
+    match step_reach(ground, from, to, shape, || {
+        capsule_fits(ground, from, shape)
+    }) {
+        StepReach::Whole => to,
+        StepReach::Contact => capsule_contact(ground, from, to, shape),
+        StepReach::None => from,
     }
-    if capsule_fits(ground, to, shape) || !capsule_fits(ground, from, shape) {
-        to
+}
+
+/// How far a step of [`step_end`] goes, without the search for the contact place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepReach {
+    /// The body reaches the step's end.
+    Whole,
+    /// The capsule meets a solid on the way ([`capsule_contact`]).
+    Contact,
+    /// The head room fails: the body stays.
+    None,
+}
+
+/// How far the step of [`step_end`] from `from` to `to` goes; `fits_at_from` says whether the
+/// capsule fits at `from` and is asked only when the capsule does not fit at `to`.
+fn step_reach(
+    ground: &(impl Ground + ?Sized),
+    from: Position,
+    to: Position,
+    shape: CapsuleShape,
+    fits_at_from: impl FnOnce() -> bool,
+) -> StepReach {
+    if keep_head_room(ground, from, to, shape) != to {
+        StepReach::None
+    } else if capsule_fits(ground, to, shape) || !fits_at_from() {
+        StepReach::Whole
     } else {
-        capsule_contact(ground, from, to, shape)
+        StepReach::Contact
     }
 }
 
@@ -2551,6 +2579,7 @@ fn slide_off_solid(
         .flatten()
         .map(along_face)
         .chain(turned);
+    let fits_at_stop = std::cell::OnceCell::new();
     slides
         .filter_map(|[x, y]| {
             let (x, y) = (stop.x + x, stop.y + y);
@@ -2559,7 +2588,9 @@ fn slide_off_solid(
         })
         .find(|slid| {
             wall_between(ground, stop, *slid).is_none()
-                && step_end(ground, stop, *slid, shape) == *slid
+                && step_reach(ground, stop, *slid, shape, || {
+                    *fits_at_stop.get_or_init(|| capsule_fits(ground, stop, shape))
+                }) == StepReach::Whole
         })
         .unwrap_or(stop)
 }
@@ -9826,5 +9857,131 @@ mod tests {
         const BACK: [f32; 2] = [740.0, 690.0];
         let walked = forward_walk_m(&amrine(), START, yaw_toward([START[0], START[1]], BACK));
         assert!(walked >= SLIDE_WALK_M, "walked {walked} m");
+    }
+
+    /// A ground that counts each question asked of it and passes it on to `ground`.
+    #[cfg(feature = "local-data")]
+    struct Counted<'a, G> {
+        ground: &'a G,
+        questions: std::cell::Cell<u32>,
+    }
+
+    #[cfg(feature = "local-data")]
+    impl<G: Ground> Counted<'_, G> {
+        fn ask<R>(&self, question: impl FnOnce(&G) -> R) -> R {
+            self.questions.set(self.questions.get() + 1);
+            question(self.ground)
+        }
+    }
+
+    #[cfg(feature = "local-data")]
+    impl<G: Ground> Ground for Counted<'_, G> {
+        fn height_at(&self, x: f32, y: f32) -> Option<f32> {
+            self.ask(|g| g.height_at(x, y))
+        }
+
+        fn floor_at(&self, x: f32, y: f32, z: f32) -> Option<f32> {
+            self.ask(|g| g.floor_at(x, y, z))
+        }
+
+        fn round_floor_at(
+            &self,
+            x: f32,
+            y: f32,
+            z: f32,
+            radius_m: f32,
+            rise_m: f32,
+        ) -> Option<f32> {
+            self.ask(|g| g.round_floor_at(x, y, z, radius_m, rise_m))
+        }
+
+        fn round_height_at(&self, x: f32, y: f32, radius_m: f32) -> Option<f32> {
+            self.ask(|g| g.round_height_at(x, y, radius_m))
+        }
+
+        fn blocked(&self, from: Position, to: Position) -> bool {
+            self.ask(|g| g.blocked(from, to))
+        }
+
+        fn wall(&self, from: Position, to: Position) -> Option<[f32; 2]> {
+            self.ask(|g| g.wall(from, to))
+        }
+
+        fn first_solid(&self, from: Position, to: Position) -> Option<(Position, Option<u64>)> {
+            self.ask(|g| g.first_solid(from, to))
+        }
+
+        fn road_share(&self, x: f32, y: f32) -> f32 {
+            self.ask(|g| g.road_share(x, y))
+        }
+
+        fn water_surface(&self, x: f32, y: f32, sea_level_m: f32) -> Option<f32> {
+            self.ask(|g| g.water_surface(x, y, sea_level_m))
+        }
+
+        fn water_flags(&self, x: f32, y: f32) -> Option<u32> {
+            self.ask(|g| g.water_flags(x, y))
+        }
+
+        fn inside_solid(&self, at: Position) -> bool {
+            self.ask(|g| g.inside_solid(at))
+        }
+
+        fn no_stand(&self, feet: Position) -> bool {
+            self.ask(|g| g.no_stand(feet))
+        }
+
+        fn closed_by_walk_map(&self, feet: Position) -> bool {
+            self.ask(|g| g.closed_by_walk_map(feet))
+        }
+
+        fn no_stand_sized(&self, feet: Position, radius_m: f32) -> bool {
+            self.ask(|g| g.no_stand_sized(feet, radius_m))
+        }
+
+        fn closed_by_walk_map_sized(&self, feet: Position, radius_m: f32) -> bool {
+            self.ask(|g| g.closed_by_walk_map_sized(feet, radius_m))
+        }
+    }
+
+    /// Live 2026-12-14 01:22 UTC, Prydwen: a player who ran with the forward and left keys into
+    /// a stair railing at 7394.6 3717.0 stood there, and each move asked the level collision
+    /// some 25,000 questions (57 ms offline, a 33 ms tick), so the sim fell 6.35 s behind, the
+    /// director took it for silent and the player was moved to another sim. The slide tries ask
+    /// only whether a try is free: they search no contact place.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_run_into_the_prydwen_stair_railing_asks_the_ground_few_questions() {
+        const START: Position = Position {
+            x: 7394.6465,
+            y: 3717.0154,
+            z: 115.136_696,
+        };
+        const YAW: f32 = -2.661_79;
+        const MOVES: u32 = 30;
+        const QUESTIONS_PER_MOVE_MAX: u32 = 6_000;
+        let (level, sea) =
+            crate::player_level_ground(&nw_content::layout::repo_layout(), "newworld_vitaeeterna")
+                .expect("the open world level");
+        let ground = Counted {
+            ground: &level,
+            questions: std::cell::Cell::new(0),
+        };
+        let mut character = Character::new(START);
+        for _ in 0..MOVES {
+            character.step(
+                CharacterInput {
+                    yaw: YAW,
+                    ..input(1, -1)
+                },
+                &ground,
+                sea,
+            );
+        }
+        let per_move = ground.questions.get() / MOVES;
+        assert!(
+            per_move <= QUESTIONS_PER_MOVE_MAX,
+            "{per_move} questions a move"
+        );
     }
 }
