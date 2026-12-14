@@ -49,6 +49,9 @@ pub const GO_WAIT_MS: u64 = 10_000;
 pub const TASK_STALL_MS: u64 = 600_000;
 /// A kill task's bot fights the enemies within this distance of the task's place, m.
 pub const KILL_AREA_M: f32 = 40.0;
+/// The wait at a kill place with no kill before the bot tries the next place, ms (Inferred: a
+/// fight with one enemy ends within it; live 2026-12-14: a kill place of the guide had no enemy).
+pub const KILL_WAIT_MS: u64 = 60_000;
 /// The `Type` of the main story objectives.
 pub const MAIN_STORY_KIND: &str = "MainStoryQuest";
 /// The bytes of a GDE id in a talk target.
@@ -128,9 +131,9 @@ pub struct Quester {
     since_ms: u64,
     /// The task the bot plays, its progress, and since when that progress holds, ms.
     progress: Option<(u32, u32, u64)>,
-    /// The go-to places of the current task the bot tried, and since when it stands at the
+    /// The places of the current task the bot tried (indexes), and since when it stands at the
     /// current one, ms.
-    go: (usize, Option<u64>),
+    places: (Vec<usize>, Option<u64>),
     rng: Rng,
     lines: Vec<String>,
     /// The last step, and how many task states the bot had of the objective then.
@@ -146,7 +149,7 @@ impl Quester {
             stage: Stage::Start,
             since_ms: 0,
             progress: None,
-            go: (0, None),
+            places: (Vec::new(), None),
             rng: Rng::new(seed),
             lines: Vec::new(),
             last: None,
@@ -390,11 +393,13 @@ impl Quester {
         };
         self.stall(Some((lowercase_crc32(&task.id), progress)), now_ms)?;
         match &task.kind {
-            TaskKind::Kill { .. } => nearest(here, &task.places)
-                .map(|at| QuestNext::Fight { at })
-                .ok_or_else(|| {
-                    format!("cannot yet: kill task {} has no place in the data", task.id)
-                }),
+            TaskKind::Kill { .. } if task.places.is_empty() => Err(format!(
+                "cannot yet: kill task {} has no place in the data",
+                task.id
+            )),
+            TaskKind::Kill { .. } => self
+                .place(task, here, now_ms)
+                .map(|at| QuestNext::Fight { at }),
             TaskKind::Talk { npc, topic } => {
                 let npc = self
                     .guide
@@ -418,26 +423,55 @@ impl Quester {
 
     /// The walk of a go-to task: each of its places in turn, until the task counts.
     fn go(&mut self, task: &GuideTask, here: [f32; 2], now_ms: u64) -> Result<QuestNext, String> {
-        let (tried, arrived_ms) = &mut self.go;
-        let Some(place) = task.places.get(*tried) else {
+        let place = self.place(task, here, now_ms)?;
+        Ok(if distance(here, place) > GO_REACH_M {
+            QuestNext::Walk {
+                to: place,
+                arrive_m: GO_REACH_M,
+            }
+        } else {
+            QuestNext::Stand
+        })
+    }
+
+    /// The place of `task` the bot tries now: a go-to task's places in their order, a kill
+    /// task's nearest untried place. After a wait there with no progress (the progress resets
+    /// the wait) the bot tries the next one; a kill task starts over after its last place, as
+    /// its enemies spawn again.
+    fn place(&mut self, task: &GuideTask, here: [f32; 2], now_ms: u64) -> Result<[f32; 2], String> {
+        let kill = matches!(task.kind, TaskKind::Kill { .. });
+        let (reach_m, wait_ms) = if kill {
+            (KILL_AREA_M, KILL_WAIT_MS)
+        } else {
+            (GO_REACH_M, GO_WAIT_MS)
+        };
+        let (tried, arrived_ms) = &mut self.places;
+        if kill && tried.len() >= task.places.len() {
+            tried.clear();
+        }
+        let untried = (0..task.places.len()).filter(|index| !tried.contains(index));
+        let next = if kill {
+            untried.min_by(|a, b| {
+                distance(here, task.places[*a]).total_cmp(&distance(here, task.places[*b]))
+            })
+        } else {
+            untried.min()
+        };
+        let Some(index) = next else {
             return Err(format!(
                 "task {} did not count at any of its {} places",
                 task.id,
                 task.places.len()
             ));
         };
-        if distance(here, *place) > GO_REACH_M {
+        let place = task.places[index];
+        if distance(here, place) > reach_m {
             *arrived_ms = None;
-            return Ok(QuestNext::Walk {
-                to: *place,
-                arrive_m: GO_REACH_M,
-            });
-        }
-        if now_ms.saturating_sub(*arrived_ms.get_or_insert(now_ms)) >= GO_WAIT_MS {
-            *tried += 1;
+        } else if now_ms.saturating_sub(*arrived_ms.get_or_insert(now_ms)) >= wait_ms {
+            tried.push(index);
             *arrived_ms = None;
         }
-        Ok(QuestNext::Stand)
+        Ok(place)
     }
 
     /// Fails when the task `task` (its CRC-32 and progress; `None`: no task the guide knows)
@@ -448,8 +482,14 @@ impl Quester {
             .progress
             .is_some_and(|(held_crc, held, _)| held_crc == crc && held == progress);
         if !same {
+            let same_task = self
+                .progress
+                .is_some_and(|(held_crc, _, _)| held_crc == crc);
+            if !same_task {
+                self.places.0.clear();
+            }
+            self.places.1 = None;
             self.progress = Some((crc, progress, now_ms));
-            self.go = (0, None);
             return Ok(());
         }
         let since = self.progress.map_or(now_ms, |(_, _, since)| since);
@@ -563,21 +603,13 @@ impl Quester {
         self.list.pop_front();
         self.stage = Stage::Start;
         self.progress = None;
-        self.go = (0, None);
+        self.places = (Vec::new(), None);
     }
 }
 
 /// East and north of `place`, m.
 const fn flat(place: [f32; 3]) -> [f32; 2] {
     [place[0], place[1]]
-}
-
-/// The place of `places` nearest to `here`.
-fn nearest(here: [f32; 2], places: &[[f32; 2]]) -> Option<[f32; 2]> {
-    places
-        .iter()
-        .copied()
-        .min_by(|a, b| distance(here, *a).total_cmp(&distance(here, *b)))
 }
 
 /// The id a talk request names an NPC by: the little-endian bytes of its slice's GDE id
@@ -706,6 +738,40 @@ mod tests {
             Some(format!(
                 "{QUEST}: in hand (Tasks; 0 task states; last Fight {{ at: {KILL_PLACE:?} }})"
             ))
+        );
+    }
+
+    #[test]
+    fn a_kill_task_tries_its_next_place_when_no_enemy_dies() {
+        const EMPTY_PLACE: [f32; 2] = [0.0, 100.0];
+        let mut guide = Arc::unwrap_or_clone(guide());
+        guide.objectives[0].tasks[0].places = vec![KILL_PLACE, EMPTY_PLACE];
+        let mut quester = Quester::new(Arc::new(guide), vec![QUEST.to_owned()], 3);
+        let world = World::with_objectives(
+            vec![ObjectiveRecord::available(lowercase_crc32(QUEST), INSTANCE)],
+            Vec::new(),
+        );
+        assert_eq!(
+            quester.step(&world, EMPTY_PLACE, 0),
+            QuestNext::Fight { at: EMPTY_PLACE },
+            "the nearest place first"
+        );
+        assert_eq!(
+            quester.step(&world, EMPTY_PLACE, KILL_WAIT_MS - 1),
+            QuestNext::Fight { at: EMPTY_PLACE }
+        );
+        quester.step(&world, EMPTY_PLACE, KILL_WAIT_MS);
+        assert_eq!(
+            quester.step(&world, EMPTY_PLACE, KILL_WAIT_MS + 1),
+            QuestNext::Fight { at: KILL_PLACE },
+            "no kill there for the wait: the next place"
+        );
+        quester.step(&world, KILL_PLACE, KILL_WAIT_MS + 2);
+        quester.step(&world, KILL_PLACE, 2 * KILL_WAIT_MS + 2);
+        assert_eq!(
+            quester.step(&world, KILL_PLACE, 2 * KILL_WAIT_MS + 3),
+            QuestNext::Fight { at: KILL_PLACE },
+            "after the last place it starts over, nearest first"
         );
     }
 
