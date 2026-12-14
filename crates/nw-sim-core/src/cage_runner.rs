@@ -2153,15 +2153,26 @@ impl CageRunner {
             elapsed_us / US_PER_MS_F32
         };
         let (from_ms, to_ms) = (since_ms(state.record_start_us), since_ms(state.clock_us));
+        let turning = TURNING_CLIP_FRAGMENTS
+            .iter()
+            .any(|name| fragment.name.eq_ignore_ascii_case(name));
+        // Inferred: once a turning clip's root has turned the body round, the root no longer
+        // moves it and the stick or the keys do. Observed (retail, two traced runs of
+        // 2026-12-14, five `Sprint_180_Turn` turns): the body slid on its old way for 6 records,
+        // then ran the new way and reached its sprint speed 6 records later, while the root
+        // (done turning at 267 ms) still went the old way to 300 ms and never passed 5.6 m/s.
+        if turning
+            && root
+                .turned_ms()
+                .is_some_and(|turned_ms| from_ms >= turned_ms)
+        {
+            return None;
+        }
         let from = motion.offset_at(from_ms);
         let to = motion.offset_at(to_ms);
         // Inferred: the root's yaw turns the body times the entry's `RotationMultiplier`, as its
         // place moves it times its `MotionMultiplier`.
-        let turn = (TURNING_CLIP_FRAGMENTS
-            .iter()
-            .any(|name| fragment.name.eq_ignore_ascii_case(name))
-            && !root.yaws_rad.is_empty())
-        .then(|| {
+        let turn = (turning && !root.yaws_rad.is_empty()).then(|| {
             let from_rad = root.yaw_at(from_ms) * row.rotation_multiplier;
             ClipTurn {
                 from_rad,

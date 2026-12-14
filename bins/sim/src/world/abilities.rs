@@ -7202,6 +7202,59 @@ mod tests {
                 );
             }
 
+            /// A pad's `Sprint_180_Turn` runs the new way to its end once its clip has turned
+            /// the body round. Observed (retail, two traced pad runs of 2026-12-14, five turns):
+            /// the body slid on its old way for 6 records, ran the new way from record 7 and
+            /// held its sprint speed from record 12 to the turn's end at record 25.
+            #[test]
+            fn a_pad_sprint_turn_runs_the_new_way_after_the_clip_turned() {
+                const SPRINT_RECORDS: usize = 30;
+                /// The most records from the pull to the turn's start.
+                const START_RECORDS: usize = 3;
+                /// Retail: the record of the turn from which the body holds its speed.
+                const RUNNING_FROM: usize = 12;
+                /// Retail: the turn's records.
+                const TURN_RECORDS: usize = 25;
+                const TURN: &str = "Sprint_180_Turn";
+                const FORWARD_STICK: [f32; 2] = [0.0, 1.0];
+                const BACK_STICK: [f32; 2] = [0.0, -1.0];
+                let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
+                driven.put_away();
+                driven.tilt(FORWARD_STICK);
+                let mut before = driven.place();
+                for _ in 0..SPRINT_RECORDS {
+                    before = driven.place();
+                    driven.read(&[]);
+                }
+                let sprinted = driven.place();
+                let old_way = [sprinted.x - before.x, sprinted.y - before.y];
+                driven.tilt(BACK_STICK);
+                let mut plays = Vec::new();
+                for _ in 0..START_RECORDS {
+                    driven.read(&[]);
+                    plays.push(driven.running());
+                    if driven.runs(TURN) {
+                        break;
+                    }
+                }
+                assert!(driven.runs(TURN), "{plays:?}");
+                let mut along_old_way = Vec::new();
+                for _ in 1..TURN_RECORDS {
+                    let from = driven.place();
+                    driven.read(&[]);
+                    plays.push(driven.running());
+                    let now = driven.place();
+                    along_old_way
+                        .push((now.x - from.x) * old_way[0] + (now.y - from.y) * old_way[1]);
+                }
+                assert!(
+                    along_old_way[RUNNING_FROM - 1..]
+                        .iter()
+                        .all(|along| *along < 0.0),
+                    "the body runs the new way: {along_old_way:?}, {plays:?}"
+                );
+            }
+
             /// The record of the click after an aimed ability's key or the start of an aim: about
             /// 0.6 s later (retail `general-other-01`: Sacred Ground's key at 78.857 s, the click
             /// at 79.458 s, the spell at 79.792 s; the hatchet's aimed throw takes a click from
