@@ -24,6 +24,7 @@ pub mod objectstream;
 pub mod pak;
 pub mod player_builds;
 pub mod png_image;
+pub mod quest_guide;
 pub mod rigid;
 pub mod rnr;
 pub mod skeleton;
