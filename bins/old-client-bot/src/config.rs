@@ -406,6 +406,8 @@ impl BotConfig {
             registration_timeout: Duration::from_secs(self.registration_timeout_seconds),
             metrics_urls: fleet.metrics_urls.to_vec(),
             udp_buffer_bytes: swarm.udp_buffer_bytes,
+            // the old bot ends a run when the server closes it
+            reconnect: false,
         })
     }
 }
