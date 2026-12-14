@@ -1128,6 +1128,9 @@ pub struct PlayerContent {
     /// The level's quest trigger volumes, for `TaskTriggerArea` (their `m_targetTag` is a place
     /// the player is in while its body is inside); set with [`Self::set_quest_volumes`].
     pub quest_volumes: Vec<QuestVolume>,
+    /// The level's zone, area and point of interest shapes and discovery circles: the player is
+    /// in a territory while its body is inside one of its polygons.
+    pub territory_map: crate::territory_map::TerritoryMap,
     /// The level's zone capital plots: each one's place and raw id, the provider a mission board
     /// in its zone names.
     pub zone_plots: Vec<([f32; 3], [u8; MISSION_BOARD_ID_LEN])>,
@@ -2063,6 +2066,7 @@ impl PlayerContent {
             interaction_animations: nw_world::interaction_animations::ObjectAnimations::default(),
             instanced_gathers: level_instanced_gathers(level),
             quest_volumes: Vec::new(),
+            territory_map: crate::territory_map::TerritoryMap::default(),
             zone_plots: zone_plots(level),
             stations: level.stations.clone(),
             structure_costs: StructureCosts::from_tables(tables),

@@ -1100,7 +1100,7 @@ fn build_encounter(
         report.encounters_with_schedule += 1;
     }
     encounter.rewards = spawned_script.rewards().cloned();
-    encounter.map_type = spawned_script.map_type();
+    encounter.map_type = spawned_script.territory();
     if entity.rules.is_some() {
         report.encounters_with_spawner_rules += 1;
     }

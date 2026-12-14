@@ -44,6 +44,7 @@ use nw_formats::objectstream::{Element, ObjectStreamError, UUID_SIZE, lowercase_
 use serde::{Deserialize, Serialize};
 
 use crate::collision::Geometry;
+use crate::effect_areas::{POLYGON_PRISM_TYPE, PrismOutline, prism_outline};
 use crate::slice_data::{Basis, GUID_LEN, IDENTITY, SliceDataError, transform_from_bytes};
 use crate::slice_triggers::TriggerEvent;
 
@@ -192,16 +193,6 @@ pub const VARIATION_TABLE_NAME: u32 = 0x095a_1d04;
 /// `m_selectedVariant`: the field of a [`VARIATION_DATA_TYPE`] component that names its variant
 /// (the lower-case CRC-32 of that client string; `98_Syndicate_01_WolfLure`).
 pub const SELECTED_VARIANT_NAME: u32 = 0xcd0e_5c71;
-/// `{DEE3F31F-BD45-481B-B8E4-F18F57465DA8}`: the component of an encounter root that names the
-/// type of its world map point (Observed: on the root entity of each corrupted breach slice;
-/// its class name is Unknown).
-pub const MAP_POINT_TYPE: [u8; UUID_SIZE] = [
-    0xde, 0xe3, 0xf3, 0x1f, 0xbd, 0x45, 0x48, 0x1b, 0xb8, 0xe4, 0xf1, 0x8f, 0x57, 0x46, 0x5d, 0xa8,
-];
-/// The name CRC of a [`MAP_POINT_TYPE`] component's map type, a number as text (Observed:
-/// `8001` in `enc_darkness_minor_monolith_00`, `8006` in `enc_darkness_major_portal_00`; the
-/// field name is Unknown).
-pub const MAP_TYPE_NAME: u32 = 0x2c5a_65b9;
 /// `{6C2FC842-F451-4B45-9D7D-A6EE954DF025}`: the component whose replica is the position state
 /// (class 13) of a level object (Observed: its replica index is the position member's component
 /// in the Amrine gates; its name is Unknown).
@@ -291,6 +282,25 @@ pub const PREFAB_SPAWN_RANDOMIZER_TYPE: [u8; UUID_SIZE] = [
 pub const DETECTABLE_OBJECT_TYPE: [u8; UUID_SIZE] = [
     0x1e, 0x63, 0x54, 0xa4, 0xe9, 0x70, 0x4b, 0x41, 0xb9, 0xe1, 0x1b, 0xe1, 0x5d, 0xdd, 0xc8, 0xde,
 ];
+/// `{DEE3F31F-BD45-481B-B8E4-F18F57465DA8}`: the territory component. Its `Territory Id` is a
+/// `TerritoryID` as text. Observed on the territory shape entities (`poi_<id>_<name>` of the open
+/// world's `slices/pois/territories/` slices and the areas and zones of `slices/pois/zones/`,
+/// `"40102"`) and on the root entity of each corrupted breach slice, whose id is the kind of its
+/// world map point (`8001` in `enc_darkness_minor_monolith_00`, `8006` in
+/// `enc_darkness_major_portal_00`).
+pub const TERRITORY_TYPE: [u8; UUID_SIZE] = [
+    0xde, 0xe3, 0xf3, 0x1f, 0xbd, 0x45, 0x48, 0x1b, 0xb8, 0xe4, 0xf1, 0x8f, 0x57, 0x46, 0x5d, 0xa8,
+];
+/// The territory id field of [`TERRITORY_TYPE`] (`Territory Id`).
+pub const TERRITORY_ID_NAME: u32 = 0x2c5a_65b9;
+/// `{22B10178-39B6-4C12-BB37-77DB45FDD3B6}`: the engine's own `TransformComponent` (fields
+/// `Transform`, `LocalTransform` and `Parent`), not the game's transform with `m_localTM`.
+/// Observed: the territory shape entities of the open world's `slices/pois/` slices carry it.
+pub const ENGINE_TRANSFORM_TYPE: [u8; UUID_SIZE] = [
+    0x22, 0xb1, 0x01, 0x78, 0x39, 0xb6, 0x4c, 0x12, 0xbb, 0x37, 0x77, 0xdb, 0x45, 0xfd, 0xd3, 0xb6,
+];
+/// The place field of [`ENGINE_TRANSFORM_TYPE`] in its slice (`Transform`).
+const ENGINE_TRANSFORM_NAME: u32 = 0x77b2_81ad;
 /// The name CRC of a timeline component's layer bindings, `LayerEntityAssignments` (the
 /// lower-case CRC-32 of the name; Observed in `io_worldevent_1624_diskatumshield`).
 pub const LAYER_ASSIGNMENTS_NAME: u32 = 0xf5ad_439c;
@@ -403,9 +413,9 @@ pub enum LevelScriptError {
     /// An asset reference is shorter than its hint length says.
     #[error("level script: an asset reference of {0} bytes")]
     Asset(usize),
-    /// A map point component names a map type that is not a number.
-    #[error("level script: map type {0:?} is not a number")]
-    MapType(String),
+    /// A territory component names a territory id that is not a number.
+    #[error("level script: territory id {0:?} is not a number")]
+    TerritoryId(String),
 }
 
 /// An asset a slice names: its GUID and its pak path (lower case, `/`, `.dynamicslice` for a
@@ -775,8 +785,6 @@ pub struct ScriptEntity {
     /// The gatherable its gatherable controller names ([`GATHERABLE_ENTRY_NAME`]); `None`
     /// without one, or when it names none.
     pub gatherable: Option<String>,
-    /// The world map type its [`MAP_POINT_TYPE`] component names; `None` without one.
-    pub map_type: Option<u16>,
     /// The variation table and selected variant its [`VARIATION_DATA_TYPE`] component names;
     /// `None` without one, or when it names no table or no variant.
     pub variation: Option<(String, String)>,
@@ -784,6 +792,14 @@ pub struct ScriptEntity {
     pub inactive_at_load: bool,
     /// Its [`DAMAGE_VOLUME_TYPE`] components of cast type [`EXPLOSION_CAST`], in stream order.
     pub explosions: Vec<Explosion>,
+    /// The `TerritoryID` its [`TERRITORY_TYPE`] component names; `None` without one or with an
+    /// empty id.
+    pub territory: Option<u16>,
+    /// The outline of its [`POLYGON_PRISM_TYPE`] component; `None` without one.
+    pub prism: Option<PrismOutline>,
+    /// The place in its slice of its [`ENGINE_TRANSFORM_TYPE`] component (`Transform`); `None`
+    /// without one. [`SliceScript::placement_of`] does not read it.
+    pub engine_place: Option<Transform>,
 }
 
 /// A damage volume of cast type [`EXPLOSION_CAST`] ([`DAMAGE_VOLUME_TYPE`]).
@@ -998,9 +1014,10 @@ impl SliceScript {
         })
     }
 
-    /// The world map type of the slice's first map point component.
-    pub fn map_type(&self) -> Option<u16> {
-        self.entities.iter().find_map(|entity| entity.map_type)
+    /// The territory id of the slice's first territory component: for an encounter root, the
+    /// kind of its world map point.
+    pub fn territory(&self) -> Option<u16> {
+        self.entities.iter().find_map(|entity| entity.territory)
     }
 
     /// The loot table of the slice's loot container, when it is one.
@@ -1427,14 +1444,15 @@ fn difficulty_rewards(component: &Element) -> Result<Option<DifficultyRewards>, 
 }
 
 /// The map type of map point component `component`; `None` when it names none.
-fn map_type(component: &Element) -> Result<Option<u16>, LevelScriptError> {
-    let Some(value) = component.child(MAP_TYPE_NAME) else {
+fn territory_id(component: &Element) -> Result<Option<u16>, LevelScriptError> {
+    let text = text(component, TERRITORY_ID_NAME, FIELD_DEPTH)?;
+    let id = text.trim();
+    if id.is_empty() {
         return Ok(None);
-    };
-    let text = value.as_string()?;
-    text.parse()
+    }
+    id.parse()
         .map(Some)
-        .map_err(|_| LevelScriptError::MapType(text.to_owned()))
+        .map_err(|_| LevelScriptError::TerritoryId(text.clone()))
 }
 
 /// The id an entity reference holds: `EntityId` → `Id`, or the `Id` right in it.
@@ -1908,7 +1926,6 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
                 let gatherable = text(component, GATHERABLE_ENTRY_NAME, FIELD_DEPTH)?;
                 read.gatherable = (!gatherable.is_empty()).then_some(gatherable);
             }
-            MAP_POINT_TYPE => read.map_type = map_type(component)?,
             VARIATION_DATA_TYPE => {
                 let table = text(component, VARIATION_TABLE_NAME, FIELD_DEPTH)?;
                 let variant = text(component, SELECTED_VARIANT_NAME, FIELD_DEPTH)?;
@@ -1917,6 +1934,15 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
             }
             TIMELINE_TYPE => read.timeline_layers = timeline_layers(component, names)?,
             GAME_RIGID_BODY_TYPE => read.damage_box = damage_box(component, names)?,
+            TERRITORY_TYPE => read.territory = territory_id(component)?,
+            POLYGON_PRISM_TYPE => read.prism = prism_outline(component)?,
+            ENGINE_TRANSFORM_TYPE => {
+                read.engine_place = component
+                    .child(ENGINE_TRANSFORM_NAME)
+                    .map(|place| transform_from_bytes(&place.value))
+                    .transpose()?
+                    .map(|(basis, translation)| Transform { basis, translation });
+            }
             PREFAB_SPAWN_RANDOMIZER_TYPE => {
                 read.randomizer = Some(RandomizerRules {
                     picks: [
@@ -3162,7 +3188,7 @@ mod tests {
     /// (`factionintro_syndicate_01` 101.407 s, kind 14 of CRC 1577925192); the breach root
     /// `enc_darkness_minor_monolith_00` names its map type `8001`.
     #[test]
-    fn a_slice_names_its_gatherable_and_its_map_type() {
+    fn a_slice_names_its_gatherable_and_its_territory() {
         const LURE: &str = "98_Syndicate_01_WolfLure";
         const MINOR_MONOLITH_MAP_TYPE: u16 = 8001;
         let controller = typed(
@@ -3189,24 +3215,27 @@ mod tests {
             .expect("script");
         assert_eq!(lure.gatherable(), Some(LURE));
         assert_eq!(lure.selected_variant(), Some(("Gatherable_Quest", LURE)));
-        assert_eq!(lure.map_type(), None);
+        assert_eq!(lure.territory(), None);
         let map_point = |text: &str| {
             typed(
                 named(
                     "element",
-                    vec![Element::with_value(MAP_TYPE_NAME, text.as_bytes().to_vec())],
+                    vec![Element::with_value(
+                        TERRITORY_ID_NAME,
+                        text.as_bytes().to_vec(),
+                    )],
                 ),
-                MAP_POINT_TYPE,
+                TERRITORY_TYPE,
             )
         };
         let breach = slice_script(&slice(vec![entity(1, "Breach", vec![map_point("8001")])]))
             .expect("script");
-        assert_eq!(breach.map_type(), Some(MINOR_MONOLITH_MAP_TYPE));
+        assert_eq!(breach.territory(), Some(MINOR_MONOLITH_MAP_TYPE));
         assert_eq!(breach.gatherable(), None);
         assert_eq!(breach.selected_variant(), None);
         assert_eq!(
             slice_script(&slice(vec![entity(1, "Bad", vec![map_point("north")])])),
-            Err(LevelScriptError::MapType("north".to_owned()))
+            Err(LevelScriptError::TerritoryId("north".to_owned()))
         );
     }
 

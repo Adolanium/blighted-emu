@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The start beach's quest steps besides talks, kills and crafts (retail 2026-09-18, quests 4 to 7
-//! of a new character): the points of interest the client says the player enters and leaves
-//! (2297, 6416), the game events a task fires (a whisper, 5070), the lore notes the player reads
+//! of a new character): the points of interest the player's body enters and leaves
+//! ([`crate::territory_map`]), the game events a task fires (a whisper, 5070), the lore notes the player reads
 //! (interaction kind 47), and the level's quest objects that the player breaks with its weapons
 //! (Grace's corruption nodules). The quest objects the player gathers (a treasure, a flag) go
 //! through [`super::gathering`].
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_content::character_points::{
@@ -182,9 +183,60 @@ pub(super) fn gain_experience(player: &mut Player, points: u32, xp: &XpMultiplie
 }
 
 impl SimWorld {
-    /// The client of player `entity` says it came into territory `territory` (2297), or left it
-    /// (6416); the quests' go-to and exit tasks read it at the next tick, and the zone it lies in
-    /// is the player's last known zone.
+    /// Sets the territories of every player that is not frozen from its body place
+    /// ([`crate::territory_map`]). Each discovery circle that holds the body discovers its place
+    /// ([`Self::discover_territory`]). The player leaves each territory with a shape whose
+    /// polygons no longer hold it, and enters each one whose polygon holds it now: an entry
+    /// visits a town ([`Self::visit_town`]) and charts the area ([`Self::chart_area`]), except an
+    /// entry in the tick that discovered the place. Observed: retail charted a discoverable place
+    /// at an entry after its discovery (the shrines 40293, 40295 and 40183). Inferred: the same
+    /// holds for a body that comes into the circle and the polygon at once, as at a login.
+    pub(super) fn tick_territories(&mut self, now_ms: u64) {
+        let content = Arc::clone(&self.content);
+        let map = &content.territory_map;
+        if map.is_empty() {
+            return;
+        }
+        let mut query = self.world.query::<(Entity, &Player, &Body)>();
+        let players: Vec<(Entity, u64, Position, Vec<u16>)> = query
+            .iter(&self.world)
+            .filter(|(_, player, _)| !player.frozen)
+            .map(|(entity, player, body)| {
+                (
+                    entity,
+                    player.number,
+                    body.motion.position(),
+                    player.territories.clone(),
+                )
+            })
+            .collect();
+        for (entity, number, at, known) in players {
+            let discovered: Vec<u16> = map
+                .discoveries_at(at.x, at.y)
+                .into_iter()
+                .filter(|territory| self.discover_territory(entity, *territory))
+                .collect();
+            let inside = map.territories_at(at.x, at.y);
+            for territory in &known {
+                if map.has_shape(*territory) && !inside.contains(territory) {
+                    self.territory_changed(entity, *territory, false);
+                }
+            }
+            for territory in inside {
+                if known.contains(&territory) {
+                    continue;
+                }
+                self.territory_changed(entity, territory, true);
+                self.visit_town(entity, territory);
+                if !discovered.contains(&territory) {
+                    self.chart_area(entity, number, territory, now_ms);
+                }
+            }
+        }
+    }
+
+    /// Player `entity` came into territory `territory`, or left it; the quests' go-to and exit
+    /// tasks read it at the next tick, and the zone it lies in is the player's last known zone.
     pub(super) fn territory_changed(&mut self, entity: Entity, territory: u16, inside: bool) {
         let zone = self.content.charting.territory_of(u32::from(territory));
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {

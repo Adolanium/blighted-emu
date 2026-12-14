@@ -25,6 +25,7 @@ use crate::mob_prefabs::MobPrefabsError;
 use crate::quest_volumes::QuestVolumesBuildError;
 use crate::roads::RoadsError;
 use crate::source::SourceError;
+use crate::territory_areas::TerritoryAreasBuildError;
 use crate::water::WaterError;
 use crate::world::WorldBuildError;
 use nw_capture::CaptureError;
@@ -92,6 +93,9 @@ pub enum ToolError {
     /// The quest volume file cannot be built.
     #[error(transparent)]
     QuestVolumes(#[from] QuestVolumesBuildError),
+    /// The territory area file cannot be built.
+    #[error(transparent)]
+    TerritoryAreas(#[from] TerritoryAreasBuildError),
     /// The breach tiers file cannot be made.
     #[error(transparent)]
     BreachTiers(#[from] BreachTiersError),

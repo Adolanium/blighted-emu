@@ -31,6 +31,7 @@ use nw_content::level_doors::LevelDoors;
 use nw_content::manifest::FileStamp;
 use nw_content::player_attacks::PlayerAttacks;
 use nw_world::quest_volumes::LevelQuestVolumes;
+use nw_world::territory_areas::LevelTerritoryAreas;
 use serde_json::Value;
 
 use crate::realm_pack::make::parse_pack_table;
@@ -315,6 +316,7 @@ fn typed_load(name: &str, text: &str) -> Option<Result<(), String>> {
         "dungeon-gates" => done(DungeonGates::parse(text)),
         "level-doors" => done(LevelDoors::parse(text)),
         "quest-volumes" => done(LevelQuestVolumes::parse(text)),
+        "territory-areas" => done(LevelTerritoryAreas::parse(text)),
         _ if pack_files().any(|file| file.name == name) => done(parse_pack_table(name, text)),
         _ => return None,
     })

@@ -76,13 +76,15 @@ pub const POLYGON_PRISM_TYPE: [u8; UUID_SIZE] = [
     0xad, 0x88, 0x26, 0x74, 0x1d, 0x5d, 0x4e, 0x40, 0xb0, 0x79, 0x44, 0x9b, 0x47, 0xd2, 0x49, 0x2c,
 ];
 /// `{3D80F623-C85C-4741-90D0-E4E66164E6BF}` `AZ::Vector2`: one corner of a polygon prism.
-const VECTOR2_TYPE: [u8; UUID_SIZE] = [
+pub const VECTOR2_TYPE: [u8; UUID_SIZE] = [
     0x3d, 0x80, 0xf6, 0x23, 0xc8, 0x5c, 0x47, 0x41, 0x90, 0xd0, 0xe4, 0xe6, 0x61, 0x64, 0xe6, 0xbf,
 ];
 /// The bytes of one big-endian `f32`.
 const F32_LEN: usize = 4;
+/// The corner list field of a polygon prism.
+const VERTICES_NAME: &str = "Vertices";
 /// The fewest corners of a polygon.
-const MIN_CORNERS: usize = 3;
+pub const MIN_CORNERS: usize = 3;
 /// How deep a polygon prism component keeps its fields (Observed in
 /// `enc_darkness_major_portal_sm_01`: `Configuration`, `PolygonPrism`, its base, then `Height`
 /// and `VertexContainer`'s `Vertices`, 4 and 5 levels down).
@@ -324,7 +326,6 @@ struct Names {
     initial_delay: u32,
     reapply_delay: u32,
     runtime_active: u32,
-    vertices: u32,
 }
 
 impl Names {
@@ -342,7 +343,6 @@ impl Names {
             initial_delay: lowercase_crc32("m_initialDelaySeconds"),
             reapply_delay: lowercase_crc32("m_reapplicationDelaySeconds"),
             runtime_active: lowercase_crc32("IsRuntimeActive"),
-            vertices: lowercase_crc32("Vertices"),
         }
     }
 }
@@ -434,19 +434,29 @@ pub fn mesh_contains(points: &[Vec3], triangles: &[[u16; 3]], local: Vec3) -> bo
     crossings % 2 == 1
 }
 
-/// The corners and the height of `component`, a [`POLYGON_PRISM_TYPE`] component, as its closed
-/// mesh; `None` when it has fewer than three corners or no height.
-fn component_prism(
-    component: &Element,
-    names: &Names,
-) -> Result<Option<Geometry>, EffectAreasError> {
+/// The outline of a polygon prism: its corners in its entity's plane and its height up from it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrismOutline {
+    /// The corners (`Vertices`), x and y in the entity's plane, in order.
+    pub corners: Vec<[f32; 2]>,
+    /// `Height`, metres up from the plane.
+    pub height: f32,
+}
+
+/// The outline of `component`, a [`POLYGON_PRISM_TYPE`] component; `None` when it has no
+/// height.
+///
+/// # Errors
+///
+/// Returns [`ObjectStreamError`] when its height is not a float.
+pub fn prism_outline(component: &Element) -> Result<Option<PrismOutline>, ObjectStreamError> {
     let Some(height) = find(component, SHAPE_HEIGHT_NAME, PRISM_DEPTH)
         .map(Element::as_f32)
         .transpose()?
     else {
         return Ok(None);
     };
-    let corners = find(component, names.vertices, PRISM_DEPTH)
+    let corners = find(component, lowercase_crc32(VERTICES_NAME), PRISM_DEPTH)
         .map(|vertices| {
             vertices
                 .children
@@ -461,7 +471,13 @@ fn component_prism(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    Ok(prism_mesh(&corners, height))
+    Ok(Some(PrismOutline { corners, height }))
+}
+
+/// The corners and the height of `component`, a [`POLYGON_PRISM_TYPE`] component, as its closed
+/// mesh; `None` when it has fewer than three corners or no height.
+fn component_prism(component: &Element) -> Result<Option<Geometry>, EffectAreasError> {
+    Ok(prism_outline(component)?.and_then(|outline| prism_mesh(&outline.corners, outline.height)))
 }
 
 /// The area of `component` of entity `owner`; `None` when it neither gives nor removes an
@@ -537,7 +553,7 @@ pub fn slice_areas(root: &Element) -> Result<Vec<SliceArea>, EffectAreasError> {
             {
                 areas.push(SliceArea { active, ..area });
             } else if component.type_id == POLYGON_PRISM_TYPE
-                && let Some(prism) = component_prism(component, &names)?
+                && let Some(prism) = component_prism(component)?
             {
                 prisms.insert(owner, prism);
             }

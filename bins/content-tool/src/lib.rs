@@ -60,6 +60,7 @@ pub mod stand_in_trees;
 pub mod store;
 pub mod structure_boxes;
 pub mod table_check;
+pub mod territory_areas;
 pub mod territory_names;
 pub mod water;
 pub mod world;

@@ -30,6 +30,7 @@ pub mod server;
 pub mod social;
 pub mod stats;
 pub mod tail_trace;
+pub mod territory_map;
 pub mod tick_pool;
 pub mod trading_post;
 pub mod travel_rules;

@@ -175,6 +175,7 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `levels/<level>/roads.bin` | install | `content-tool roads [levels]` (default `newworld_vitaeeterna`) | No road sprint boost |
 | `levels/<level>/doors.json` | install | `content-tool level-doors [levels]` (default `newworld_vitaeeterna`; reads the level's world file) | No door capital of the level is shown |
 | `levels/<level>/quest-volumes.json` | install | `content-tool quest-volumes [levels]` (default: every level with a collision file) | Each quest trigger area step of the level waits 18 m around its map place, not in its volume |
+| `levels/<level>/territory-areas.json` | install | `content-tool territory-areas` (the open world) | No player is in any zone, area or point of interest: area-bound quest steps, charts, discoveries and town home points do not start |
 | `levels/ftue_v2/entities.json` | pack | The realm data pack (`just realm-data`), or: `content-tool ftue-entities <ledger.bin>` (a capture of a new character's tutorial) | The tutorial's level entities are not sent |
 | `combat/player-attacks.json` | install | `content-tool player-attacks` | Players cannot attack |
 | `combat/player-abilities.json` | install | `content-tool player-abilities` | The sim does not start: the player script runner reads its input names |

@@ -421,8 +421,8 @@ fn report(level: &str, walks: &[(String, QuestWalk)]) -> String {
     let _ = writeln!(
         text,
         "A test character took each quest, played its steps and turned it in. Talks, accepts, \
-         territory entries, topics, cinematics, screens, faction picks and turn-ins went through \
-         the client calls. Kills, gathers, crafts, catches and the like went in as the game \
+         topics, cinematics, screens, faction picks and turn-ins went through the client calls, \
+         and the server set its areas from its place. Kills, gathers, crafts, catches and the like went in as the game \
          event the server makes of them, after a check that the level has the mob, the item \
          source, the recipe or the place. The character is at the top level, and it was given \
          the achievements a quest requires.\n"

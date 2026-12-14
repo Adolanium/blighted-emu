@@ -750,7 +750,7 @@ impl SimWorld {
 
     /// The azoth of a fast travel of player `entity` to `to` in territory `territory` (the
     /// `IsTerritory` territory of the landmark): half within the territory the player stands in
-    /// (its client's last 2297 of that territory; retail survey: 111 of 111 such travels).
+    /// (the territory its body is in; retail survey: 111 of 111 such travels).
     fn fast_travel_cost(&self, entity: Entity, to: Position, territory: Option<u32>) -> u32 {
         let costs = &self.content.travel.costs;
         if costs.disabled {
@@ -2215,11 +2215,10 @@ impl SimWorld {
 
     /// Whether `player` stands where a camp may go: in no area that forbids camps (the points of
     /// interest: `CanPlaceCamp` false), and in an area or a zone that allows them, the zones of
-    /// its areas and its last known zone among them. A player whose client named no area since
-    /// it came to this sim is where its client allows the camp: the client names an area only on
-    /// crossing into it (2297; live 2026-11-15: a player who logged in inside an area sent none,
-    /// and every camp was refused), and it checks the place itself before it asks (Inferred: its
-    /// own `ui_camping_error_*` texts, such as "Cannot camp in landmarks").
+    /// its areas and its last known zone among them. A player in no area and no zone (a level
+    /// with no territory areas, [`crate::territory_map`]) is where its client allows the camp:
+    /// the client checks the place itself before it asks (Inferred: its own
+    /// `ui_camping_error_*` texts, such as "Cannot camp in landmarks").
     fn camp_allowed_where(&self, player: &Player) -> bool {
         if player.territories.is_empty() && player.last_zone.is_none() {
             return true;
@@ -3118,16 +3117,35 @@ mod tests {
     }
 
     #[test]
-    fn a_discoverable_shrine_is_discovered_at_its_first_entry_and_charted_at_a_later_one() {
+    fn a_discoverable_shrine_is_discovered_in_its_radius_and_charted_in_its_polygon() {
         use crate::charting::ChartRules;
+        use crate::territory_map::TerritoryMap;
+        use crate::territory_map::tests::square;
         /// The test level's discoverable territory as a shrine with a chart (retail 40293,
         /// 40295 and 40183 were charted at an entry after their discovery).
         const CHARTED: &str = "Charted_40406";
         const CHARTED_BIT: u32 = 4;
+        /// The shrine's square and its discovery radius, east of the player.
+        const SHRINE_HALF_M: f32 = 10.0;
+        const SHRINE_RADIUS_M: f32 = 60.0;
+        const SHRINE_EAST_M: f32 = 40.0;
         let mut world = world();
+        let start = body(&mut world);
+        let shrine = Position {
+            x: start.x + SHRINE_EAST_M,
+            ..start
+        };
         let mut content = (*world.content).clone();
         content.charting =
             ChartRules::build([(u32::from(HIDDEN_TERRITORY), CHARTED.to_owned())], [], &[]);
+        content.territory_map = TerritoryMap::build(
+            vec![square(
+                HIDDEN_TERRITORY,
+                [shrine.x, shrine.y, shrine.z],
+                SHRINE_HALF_M,
+            )],
+            [(HIDDEN_TERRITORY, SHRINE_RADIUS_M)],
+        );
         world.content = Arc::new(content);
         world.achievement_rules = AchievementRules::of(
             &AchievementIndexes::build([
@@ -3137,27 +3155,20 @@ mod tests {
             &[],
         );
         let entity = entity(&mut world);
-        let entered = nw_messages::ClientFacetMsg::TerritoryEntered {
-            header: nw_messages::FacetHeader::of(0, PLAYER),
-            area: [0; nw_messages::wire::RAW_ID_LEN],
-            area_entity: 0,
-            extra: 0,
-            territory: HIDDEN_TERRITORY,
-            unknown: 0,
-        };
         let known = |world: &SimWorld| {
             let player = world.world.get::<Player>(entity).expect("player");
             let has = |id| player.flow.has_achievement(&world.achievement_rules, id);
             (has(DISCOVERED), has(CHARTED))
         };
-        world
-            .facet_message(&connection(PLAYER), entered.clone(), NOW)
-            .expect("entered");
-        assert_eq!(known(&world), (true, false), "the first entry discovers it");
-        world
-            .facet_message(&connection(PLAYER), entered, NOW + 1)
-            .expect("entered again");
-        assert_eq!(known(&world), (true, true), "a later entry charts it");
+        world.tick_territories(NOW);
+        assert_eq!(
+            known(&world),
+            (true, false),
+            "the radius discovers it, outside its polygon"
+        );
+        world.place_player(entity, shrine, None, Placement::Stand, NOW + 1);
+        world.tick_territories(NOW + 1);
+        assert_eq!(known(&world), (true, true), "its polygon charts it");
     }
 
     #[test]
@@ -4582,18 +4593,32 @@ mod tests {
 
     #[test]
     fn coming_into_a_town_keeps_it_once_and_sends_the_home_points() {
+        use crate::territory_map::TerritoryMap;
+        use crate::territory_map::tests::square;
+        /// The town's square around the player, and the beach's square east of it.
+        const TOWN_HALF_M: f32 = 20.0;
+        const BEACH: u16 = 9_011;
+        const BEACH_EAST_M: f32 = 100.0;
         let mut world = world();
+        let town = body(&mut world);
+        let beach = Position {
+            x: town.x + BEACH_EAST_M,
+            ..town
+        };
         let mut content = (*world.content).clone();
         content.travel = town_rules();
+        content.territory_map = TerritoryMap::build(
+            vec![
+                square(MOUNTAINHOME, [town.x, town.y, town.z], TOWN_HALF_M),
+                square(BEACH, [beach.x, beach.y, beach.z], TOWN_HALF_M),
+            ],
+            [],
+        );
         world.content = Arc::new(content);
         let entity = entity(&mut world);
-        let entered = |territory| nw_messages::ClientFacetMsg::TerritoryEntered {
-            header: nw_messages::FacetHeader::of(0, PLAYER),
-            area: [0; nw_messages::wire::RAW_ID_LEN],
-            area_entity: 0,
-            extra: 0,
-            territory,
-            unknown: 0,
+        let go = |world: &mut SimWorld, to: Position, now_ms: u64| {
+            world.place_player(entity, to, None, Placement::Stand, now_ms);
+            world.tick_territories(now_ms);
         };
         let visited = |world: &SimWorld| {
             let player = world.world.get::<Player>(entity).expect("player");
@@ -4605,19 +4630,14 @@ mod tests {
         if let Some(mut player) = world.world.get_mut::<Player>(entity) {
             player.travel.due.homes = false;
         }
-        world
-            .facet_message(&connection(PLAYER), entered(MOUNTAINHOME), NOW)
-            .expect("entered");
+        world.tick_territories(NOW);
         assert_eq!(visited(&world), (vec![MOUNTAINHOME], true));
         if let Some(mut player) = world.world.get_mut::<Player>(entity) {
             player.travel.due.homes = false;
         }
-        world
-            .facet_message(&connection(PLAYER), entered(MOUNTAINHOME), NOW + 1)
-            .expect("entered again");
-        world
-            .facet_message(&connection(PLAYER), entered(9_011), NOW + 2)
-            .expect("entered the beach");
+        go(&mut world, beach, NOW + 1);
+        go(&mut world, town, NOW + 2);
+        go(&mut world, beach, NOW + 3);
         assert_eq!(
             visited(&world),
             (vec![MOUNTAINHOME], false),
