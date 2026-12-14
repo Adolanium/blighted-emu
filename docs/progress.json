@@ -1627,6 +1627,10 @@
             {
               "check": "A step that meets a rock, a ridge or a post slides along it: the body stops at the solid, then slides along the side its capsule touches, also where the face a ray finds turns another way, and a stop for head room slides too (2026-12-13, tests only). Before, a body walking 20° into a stone ridge in the Amrine expedition, into a door post or out of a rubble nook stood for good. A step straight into a face does not slide, as the client did at a table edge.",
               "proof": "tests"
+            },
+            {
+              "check": "A run into a railing no longer stalls the sim (2026-12-14, tests): each blocked move asked the level collision some 25,000 questions, so one player at a stair railing held a sim 6 s behind and the director moved the player to another sim (a disconnect). The slide tries now ask only whether a try is free: about 4,500 questions, the same moves. Not yet checked live.",
+              "proof": "tests"
             }
           ]
         },
@@ -7121,5 +7125,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-13",
-  "lastCommit": "d28c0fbc"
+  "lastCommit": "c8801053"
 }
