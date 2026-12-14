@@ -4260,10 +4260,10 @@
             },
             {
               "check": "The server finds the zones, areas and points of interest a player is in from its body place, with the game data's territory shapes (`content-tool territory-areas`), not from the client's area calls: an area-bound kill counts after a login inside the area, a kill outside the polygon does not, a place is discovered at its discovery radius and charted in its polygon, and a town entry adds its home point (2026-12-14, tests). Bots need no area calls now.",
-          "proof": "tests"
-        },
-        {
-          "check": "Higher ranks and their rewards.",
+              "proof": "tests"
+            },
+            {
+              "check": "Higher ranks and their rewards.",
               "proof": "none"
             }
           ]
@@ -6640,7 +6640,7 @@
   ],
   "nextSteps": [
     "**Live test of the 2026-12-14 batch:** sheathe and unsheathe a flail with a shield (keys and pad, standing and moving), and walk and run along fences, posts, crates and stairs. A run along a railing passed live on 2026-12-14.",
-    "**Territory areas (tests only):** run `content-tool territory-areas` on the PC and the VM, restart the sims, then log in inside an area and kill a quest mob there (it counts with no entry call), walk up to an undiscovered shrine (discovered at its radius, charted in its polygon) and let a bot do an area-bound kill quest.",
+    "**Territory areas (tests only):** the area table is written and the PC and the VM sims load it (1197 shapes). Next, log in inside an area and kill a quest mob there (it counts with no entry call), walk up to an undiscovered shrine (discovered at its radius, charted in its polygon) and let a bot do an area-bound kill quest.",
     "**Live test of the overnight batch (2026-12-13):** check the legendary share of drops, Gravity Well on a mob, the musket R and F abilities, the Mortar Shot, the inventory close, an expedition queue and the admin exit from an instance. Open from the same list (no fix yet, each with its missing fact): the take-over after a move to another sim, ability root motion, mount gait, passives, the Sticky Bomb blast, the bow, the elite glyph chest model and the client crash in the credential refresh.",
     "**Free-for-all cursed chests: the object card.** The sim reads the 35 cursed chest groups but spawns no chest: the encounter objects table (`open-world/encounter-objects.json`) has no retail object card of `master_lootcontainer_pvp` or `master_lootcontainer_pvp_large`. A shared retail capture of a cursed chest gather exists; add the chest's object card from it to the table, then check live that the chests stand and that a gather needs the free-for-all flag.",
     "**Light bot builds: wear, spend and fight.** Each `client-bot` bot picks its own build from the player build table (`content-tool player-builds`) and, before its course, gets the top level, its two weapon ranks and its build's items from game master lines in chat; the bot accounts need the game master rank. Next: have each bot wear its gear, spend its weapon and attribute points and slot its abilities with the client's own calls (1112, 2857, 1502, 2701 and the equip calls); then a fight brain that aims and uses light, heavy, block, dodge, its abilities and the weapon swap. Proof: five duel pairs with mixed builds fight until one wins. Admin site batches get no game master rank yet: their accounts are made at the first login. The last row's node count of a tree is the client screen's default of 10; the program's own value is **Unknown**.",
@@ -7145,5 +7145,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-14",
-  "lastCommit": "b1d22492"
+  "lastCommit": "9e5a3234"
 }
