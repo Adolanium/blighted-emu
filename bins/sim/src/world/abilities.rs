@@ -7004,6 +7004,77 @@ mod tests {
                 }
             }
 
+            /// A running jump lands with the jump's sprint landing, `Land_SprintV2`, for 4 records
+            /// and runs on, with keyboard and controller. Observed (retail own key ledgers, 1,183):
+            /// after `JumpV2` the sprint landing played `Land_SprintV2` in 3,903 starts and
+            /// `Land_Sprint` in none, 4 records in 3,737 of 4,064. Live 2026-12-14 (PC, keys and
+            /// mouse): ours sent `Land_Sprint` and the client was taken back at each landing.
+            #[test]
+            fn a_running_jump_lands_with_the_jump_s_sprint_landing_with_keyboard_and_controller() {
+                const RUN_RECORDS: usize = 30;
+                /// The most records the jump may take to land in the test world.
+                const AIR_RECORDS: usize = 60;
+                const LAND_RECORDS: usize = 4;
+                const LAND_STATE: u8 = 11;
+                const SPRINT_STATE: u8 = 25;
+                /// `Land_SprintV2_1H_Melee_ForwardNav` (`combat/player-slayer.json`).
+                const JUMP_LANDING: u32 = 4068;
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[]);
+                    driven.device = device;
+                    if device == InputDevice::Keys {
+                        driven.hold(ClientKey::Forward);
+                    } else {
+                        driven.stick = Some([0.0, 1.0]);
+                    }
+                    for _ in 0..RUN_RECORDS {
+                        driven.read(&[]);
+                    }
+                    driven.read(&[ClientKey::Jump]);
+                    let body = |driven: &Driven| {
+                        driven
+                            .player()
+                            .slayer
+                            .cage_plays()
+                            .iter()
+                            .find(|play| play.layer == 0)
+                            .map(|play| (play.state, play.sequence))
+                    };
+                    let mut seen = Vec::new();
+                    for _ in 0..AIR_RECORDS {
+                        seen.push(body(&driven));
+                        if seen
+                            .last()
+                            .copied()
+                            .flatten()
+                            .is_some_and(|(state, _)| state == LAND_STATE)
+                        {
+                            break;
+                        }
+                        driven.read(&[]);
+                    }
+                    for _ in 1..=LAND_RECORDS {
+                        driven.read(&[]);
+                        seen.push(body(&driven));
+                    }
+                    let landing: Vec<_> = seen
+                        .iter()
+                        .flatten()
+                        .filter(|(state, _)| *state == LAND_STATE)
+                        .collect();
+                    assert_eq!(
+                        landing,
+                        vec![&(LAND_STATE, Some(JUMP_LANDING)); LAND_RECORDS],
+                        "{device:?}: {seen:?}"
+                    );
+                    assert_eq!(
+                        seen.last().copied().flatten().map(|(state, _)| state),
+                        Some(SPRINT_STATE),
+                        "{device:?}: {seen:?}"
+                    );
+                }
+            }
+
             /// A side sprint reversed after a short stop plays the sprint 180 turn of its side.
             /// Observed (live 2026-12-08 10:41:54 UTC, strafe lock on, records 371 to 382): the
             /// right key up for four records (`Nav_Stop` from 371), the left key down at 375,

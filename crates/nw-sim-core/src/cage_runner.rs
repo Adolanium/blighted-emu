@@ -367,6 +367,34 @@ fn played_fragment(fragment: &str) -> &str {
         .find(|(own, _)| own.eq_ignore_ascii_case(fragment))
         .map_or(fragment, |(_, played)| played)
 }
+
+/// The fragments whose sequences the client plays for a landing action's fragment when the
+/// landing starts from the jump ([`JumpHold::Jump`]). Observed (retail own key ledgers,
+/// 2026-12-14, 1,183 ledgers): after `JumpV2` (state 13) the sprint landing played
+/// `Land_SprintV2` in 3,903 starts and `Land_Sprint` in none; after `Fall` (state 12) it
+/// played `Land_Sprint` in 957 starts and `Land_SprintV2` in none. The fall actions
+/// (`playeractions_fall.actionlist`) name only `Land_Sprint`. Inferred: the client's code plays
+/// `Land_SprintV2` sequences for it after the jump, as it plays `JumpV2` for `Jump`
+/// ([`PLAYED_FRAGMENTS`]). Live 2026-12-14 (PC, keys and mouse, build `9e5a3234`): each running
+/// jump on flat ground was taken back at its landing, where the server sent `Land_Sprint`.
+///
+/// The landing keeps its own fragment's row (length, markers, transitions). Observed (the same
+/// ledgers): retail held `Land_SprintV2` 4 records in 3,737 of 4,064 landings, which the
+/// `Land_Sprint` row gives the runner (its `CanTransition` at 100 ms); the `Land_SprintV2` row
+/// (`CanTransition` at 133 ms) gives 5.
+const JUMP_LANDED_FRAGMENTS: [(&str, &str); 1] = [("Land_Sprint", "Land_SprintV2")];
+
+/// The fragment whose sequences the client plays for fragment `fragment` of an action that
+/// started from the jump when `from_jump` ([`JUMP_LANDED_FRAGMENTS`]), else its
+/// [`played_fragment`].
+fn landed_fragment(fragment: &str, from_jump: bool) -> &str {
+    JUMP_LANDED_FRAGMENTS
+        .iter()
+        .filter(|_| from_jump)
+        .find(|(own, _)| own.eq_ignore_ascii_case(fragment))
+        .map_or_else(|| played_fragment(fragment), |(_, landed)| landed)
+}
+
 const GRID_ALIAS_ATTRIBUTE: &str = "GridAlias";
 const STATUS_ATTRIBUTE: &str = "Status";
 const ACTIVE_TIME_ATTRIBUTE: &str = "ActiveTime";
@@ -824,6 +852,10 @@ struct Running {
     /// The sequence it played in the record before; `None` as for [`Running::row`]
     /// ([`CageRunner::layers`]).
     sequence: Option<u32>,
+    /// It started while the full-body layer showed the jump ([`JumpHold::Jump`]): a landing
+    /// plays the jump's landing sequences ([`landed_fragment`]).
+    #[serde(default)]
+    from_jump: bool,
     /// The scopes it holds.
     scopes: Vec<String>,
     /// Each of its tag activities: off, or on.
@@ -2623,6 +2655,7 @@ impl CageRunner {
             fragment_end: FragmentEnd::Passed,
             row: None,
             sequence: None,
+            from_jump: matches!(state.jump_hold, JumpHold::Jump(_)),
             scopes,
             tags_on: vec![None; action.tag_activities.len()],
             states_on: vec![None; action.state_activities.len()],
@@ -4849,7 +4882,10 @@ impl CageRunner {
                 .map_or(&running.fragment, |ask| &ask.fragment);
             running.sequence = self
                 .slayer
-                .sequence_for(played_fragment(shown), &Self::sequence_tags(tags))
+                .sequence_for(
+                    landed_fragment(shown, running.from_jump),
+                    &Self::sequence_tags(tags),
+                )
                 .or(running.sequence);
             let Some((layer, slayer_state)) = self.slayer_state(running) else {
                 continue;
@@ -6151,6 +6187,18 @@ mod tests {
         );
         assert!(cooldowns(&effects).is_empty());
         assert!(!state.plays_ability_step());
+    }
+
+    /// A sprint landing from the jump plays the jump's landing sequences, `Land_SprintV2`; one
+    /// from a fall plays its own, and the other fragments play as before (retail own key
+    /// ledgers, 2026-12-14: 3,903 of 3,903 after `JumpV2`, 957 of 957 after `Fall`).
+    #[test]
+    fn a_sprint_landing_from_the_jump_plays_the_jump_s_landing() {
+        assert_eq!(landed_fragment("Land_Sprint", true), "Land_SprintV2");
+        assert_eq!(landed_fragment("land_sprint", true), "Land_SprintV2");
+        assert_eq!(landed_fragment("Land_Sprint", false), "Land_Sprint");
+        assert_eq!(landed_fragment("Land", true), "Land");
+        assert_eq!(landed_fragment("Jump", false), "JumpV2");
     }
 
     /// A fall right after a jump shows the jump until [`JUMP_FALL_HOLD_MS`] after the jump's
