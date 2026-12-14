@@ -50,6 +50,7 @@ pub mod item_repair;
 pub mod item_rolls;
 pub mod item_rules;
 pub mod kill_rewards;
+pub mod kill_types;
 pub mod layout;
 pub mod leaderboard_table;
 pub mod leaderboards;
