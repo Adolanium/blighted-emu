@@ -579,6 +579,28 @@ fn row_members(members: &[Vec<u8>]) -> Option<Vec<BundleMember>> {
         .ok()
 }
 
+/// The class of `MB::VariationComponentReplicatedState`: the variant row a slice shows.
+const VARIATION_CLASS: u64 = 14;
+/// The first byte of a variation state body.
+const VARIATION_HEAD: u8 = 0x01;
+/// The field mask of a variation row of one byte (`Variation Index`).
+const VARIATION_INDEX_8_BIT: u8 = 0x01;
+/// The field mask of a variation row of two bytes, big end first (`Variation Index 16 Bit`).
+const VARIATION_INDEX_16_BIT: u8 = 0x02;
+
+/// The variation state body of row `row`: one byte for a row below 256, else two. Observed:
+/// all 46 retail start object cards of a row below 256 send `01 01 row`, all 28 of a higher
+/// row `01 02 row:u16` (the open world encounter objects table).
+fn variation_body(row: u16) -> Vec<u8> {
+    match u8::try_from(row) {
+        Ok(small) => vec![VARIATION_HEAD, VARIATION_INDEX_8_BIT, small],
+        Err(_) => {
+            let [high, low] = row.to_be_bytes();
+            vec![VARIATION_HEAD, VARIATION_INDEX_16_BIT, high, low]
+        }
+    }
+}
+
 /// The encounter manager state body of `status` (`01 01 status:u32`).
 pub(super) fn manager_body(status: u32) -> Vec<u8> {
     let mut body = STATE_HEAD.to_vec();
@@ -1447,6 +1469,48 @@ impl EncounterObjects {
             kinds,
             ..Self::default()
         }
+    }
+
+    /// The objects with the variation row of each kind's slice that `row_of` gives (the row of
+    /// its selected variant in this build's table); a kind without a row keeps its recorded one.
+    /// A recorded row is of the ledger's client build: the wolf lure's card names 673, a
+    /// Marauders quest object in the 25810808 table, where the lure is 675.
+    pub(super) fn with_variation_rows(mut self, row_of: impl Fn(&str) -> Option<u16>) -> Self {
+        for (slice, kind) in &mut self.kinds {
+            let Some(row) = row_of(slice) else {
+                continue;
+            };
+            for member in &mut kind.members {
+                if let MemberState::Recorded { class, body } = &mut member.state
+                    && *class == VARIATION_CLASS
+                {
+                    *body = variation_body(row);
+                }
+            }
+        }
+        self
+    }
+
+    /// The variation row the card of slice `slice` names ([`variation_body`]); `None` for a
+    /// slice without a variation member.
+    #[cfg(test)]
+    pub(super) fn variation_row(&self, slice: &str) -> Option<u16> {
+        self.kinds
+            .get(slice)?
+            .members
+            .iter()
+            .find_map(|member| match &member.state {
+                MemberState::Recorded { class, body } if *class == VARIATION_CLASS => {
+                    match body[..] {
+                        [VARIATION_HEAD, VARIATION_INDEX_8_BIT, row] => Some(u16::from(row)),
+                        [VARIATION_HEAD, VARIATION_INDEX_16_BIT, high, low] => {
+                            Some(u16::from_be_bytes([high, low]))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
     }
 
     /// Makes slice `slice` a start object that shows as the retail object look `look` (its card,
@@ -2331,6 +2395,43 @@ pub(in crate::world) mod tests {
             members.join(",")
         ))
         .expect("table")
+    }
+
+    /// A kind's variation row is its slice's row in this build's table: the wolf lure's retail
+    /// card names 673 (`01 02 02a1`), a Marauders object in the 25810808 table, which holds the
+    /// lure at 675; a row below 256 takes one byte; a kind without a row keeps its own.
+    #[test]
+    fn a_start_object_shows_its_variant_s_row_of_this_build() {
+        const LURE: &str =
+            "slices/worldevents/everfall/io_worldevent_syndicate01_wolflure.dynamicslice";
+        const SMALL: &str = "slices/small.dynamicslice";
+        const KEPT: &str = "slices/kept.dynamicslice";
+        const LURE_ROW: u16 = 675;
+        const SMALL_ROW: u16 = 18;
+        const RETAIL_LURE_VARIATION: &str = "010e010202a1";
+        const RETAIL_KEPT_VARIATION: &str = "010e010107";
+        let table = TownProps::parse(&format!(
+            r#"{{"props": [
+            {{"asset": "11223344556677889900aabbccddeeff", "slice": "{LURE}", "members": ["{RETAIL_LURE_VARIATION}"]}},
+            {{"asset": "11223344556677889900aabbccddeeff", "slice": "{SMALL}", "members": ["{RETAIL_LURE_VARIATION}"]}},
+            {{"asset": "11223344556677889900aabbccddeeff", "slice": "{KEPT}", "members": ["{RETAIL_KEPT_VARIATION}"]}}]}}"#
+        ))
+        .expect("table");
+        let objects = EncounterObjects::build(&table).with_variation_rows(|slice| match slice {
+            LURE => Some(LURE_ROW),
+            SMALL => Some(SMALL_ROW),
+            _ => None,
+        });
+        let body = |slice: &str| match &objects.kinds[slice].members[0].state {
+            MemberState::Recorded { class, body } if *class == VARIATION_CLASS => body.clone(),
+            other => panic!("no variation member: {other:?}"),
+        };
+        assert_eq!(body(LURE), [0x01, 0x02, 0x02, 0xa3], "row 675");
+        assert_eq!(body(SMALL), [0x01, 0x01, 0x12], "row 18 in one byte");
+        assert_eq!(body(KEPT), [0x01, 0x01, 0x07], "no row: the recorded one");
+        assert_eq!(objects.variation_row(LURE), Some(LURE_ROW));
+        assert_eq!(objects.variation_row(SMALL), Some(SMALL_ROW));
+        assert_eq!(objects.variation_row("slices/other.dynamicslice"), None);
     }
 
     #[test]

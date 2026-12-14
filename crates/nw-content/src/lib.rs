@@ -107,6 +107,7 @@ pub mod town_stations;
 pub mod tradeskill_xp;
 pub mod ui_item_class;
 pub mod unique_tiers;
+pub mod variation_rows;
 pub mod war_forts;
 pub mod warboard_stats;
 

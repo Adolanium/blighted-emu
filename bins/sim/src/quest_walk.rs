@@ -590,6 +590,36 @@ pub(crate) mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// The Syndicate join chain, from the push quest at Aventus to the faction pick at Astrid,
+    /// walks to its end on the retail level, quest by quest in chain order (the tasks of
+    /// `javelindata_c98_objectivetasks`; no step is a fishing step). The wolf lure's own run
+    /// is in [`crate::world::quest_walk`]'s open world test.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_syndicate_join_chain_walks_to_its_end() {
+        const CHAIN: [&str; 6] = [
+            "Vector_Faction_PushQuest",
+            "FactionIntro_Syndicate_01",
+            "FactionIntro_Syndicate_02",
+            "FactionIntro_Syndicate_Vector",
+            "FactionIntro_Syndicate_03",
+            "FactionIntro_Syndicate_Recruitment",
+        ];
+        let (level, mut world) = retail_world("syndicate-chain");
+        let guide = level.content.quest_guide.clone();
+        let gateway = BusId::try_from(WALK_GATEWAY.to_owned()).expect("id");
+        let mut now_ms = START_MS;
+        let mut wrong = Vec::new();
+        for (number, quest) in (1..).zip(CHAIN) {
+            let walked = world.walk_quest(&guide, &gateway, number, quest, &mut now_ms);
+            println!("{walked:?}");
+            if walked.outcome != Outcome::Completed {
+                wrong.push(format!("{walked:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     #[test]
     fn a_swap_capital_of_an_npc_variant_places_that_npc() {
         const NPC: &str = "09a_Trahern_LC";

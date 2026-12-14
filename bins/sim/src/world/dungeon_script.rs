@@ -3640,7 +3640,7 @@ impl SimWorld {
             // start objects table; a catacombs run builds its own ([`super::catacombs`]), and an
             // instance sim runs no open world encounters that hold one.
             if running.is_some() && self.catacomb_run().is_none() && self.world_events.is_none() {
-                self.encounter_objects = EncounterObjects::build(&self.content.encounter_objects);
+                self.encounter_objects = self.open_world_objects();
             }
             self.dungeon_run = running.and_then(|(instance, game_mode)| {
                 // A catacombs run's script is made from its layout ([`super::catacombs`]).
@@ -3790,7 +3790,7 @@ impl SimWorld {
                 roots = self.encounter_roots.len(),
                 "open world encounter roots"
             );
-            self.encounter_objects = EncounterObjects::build(&self.content.encounter_objects);
+            self.encounter_objects = self.open_world_objects();
             let objects = &self.encounter_objects;
             let run = DungeonRun::of_open_world(script, rules, &|slice| objects.is_kind(slice));
             self.world_events = Some(run);
@@ -3833,6 +3833,17 @@ impl SimWorld {
         }
         self.show_encounters(&mut run, &owned, now_ms);
         self.world_events = Some(run);
+    }
+
+    /// The start objects of the open world's encounters table, each with the variation row of
+    /// its slice's selected variant in this build's tables
+    /// ([`EncounterObjects::with_variation_rows`]).
+    pub(super) fn open_world_objects(&self) -> EncounterObjects {
+        let content = &self.content;
+        EncounterObjects::build(&content.encounter_objects).with_variation_rows(|slice| {
+            let variant = content.dungeon_scripts.slice_variant(slice)?;
+            content.variation_rows.row(&variant.table, &variant.id)
+        })
     }
 
     /// Which open world encounters of `run` this sim runs at `unix_ms`, by index: those of its

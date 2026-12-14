@@ -125,6 +125,13 @@ pub struct TargetSlice {
     /// without one, or in an older table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gatherable: Option<String>,
+    /// The variation table and the variant its `VariationDataComponent` selects
+    /// ([`crate::level_script::SliceScript::selected_variant`]). A start object's card names its
+    /// variant by the variant's row in that table of the client build. Observed:
+    /// `io_worldevent_syndicate01_wolflure` selects `98_Syndicate_01_WolfLure` of
+    /// `Gatherable_Quest`. `None` without one, or in an older table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<SliceVariant>,
     /// The `Family` of its mob's vitals row (`VitalsBaseData`); empty when it has no mob or the
     /// row names none. An encounter keeps one family ([`Encounter`] runs in the sim).
     /// Observed: each catacomb room's mobs were of one family, though the rooms' aliases
@@ -189,6 +196,15 @@ impl TargetSlice {
             .iter()
             .chain(self.members.iter().map(|member| &member.mob))
     }
+}
+
+/// The variation table and the variant a slice selects ([`TargetSlice::variant`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SliceVariant {
+    /// The variation table's id (`Gatherable_Quest`).
+    pub table: String,
+    /// The variant's id (`98_Syndicate_01_WolfLure`).
+    pub id: String,
 }
 
 /// One point spawner of a spawner slice with mixed mobs ([`TargetSlice::members`]).
@@ -790,6 +806,18 @@ impl DungeonScripts {
             .find_map(|slice| slice.gatherable.as_deref())
     }
 
+    /// The variant that spawned slice `path` selects ([`TargetSlice::variant`]), in any game
+    /// mode's script.
+    pub fn slice_variant(&self, path: &str) -> Option<&SliceVariant> {
+        self.game_modes
+            .values()
+            .flat_map(|script| &script.encounters)
+            .flat_map(|encounter| &encounter.targets)
+            .flat_map(|target| &target.slices)
+            .filter(|slice| slice.path == path)
+            .find_map(|slice| slice.variant.as_ref())
+    }
+
     /// Whether a game mode on level `folder` has a script.
     pub fn has_level(&self, folder: &str) -> bool {
         self.game_modes
@@ -806,6 +834,7 @@ mod tests {
     const LEVEL: &str = "nw_dungeon_windsward_00";
     const MODE: &str = "DungeonAmrine";
     const BOSS_GATHERABLE: &str = "Boss_Start";
+    const BOSS_VARIATION_TABLE: &str = "Gatherable_Quest";
     const BOSS_MAP_TYPE: u16 = 8005;
 
     fn scripts() -> DungeonScripts {
@@ -856,6 +885,10 @@ mod tests {
                     alias_mobs: Vec::new(),
                     spawned_slices: vec!["slices/characters/undead_brute.dynamicslice".to_owned()],
                     gatherable: Some(BOSS_GATHERABLE.to_owned()),
+                    variant: Some(SliceVariant {
+                        table: BOSS_VARIATION_TABLE.to_owned(),
+                        id: BOSS_GATHERABLE.to_owned(),
+                    }),
                     family: "Lost".to_owned(),
                     timed_mobs: vec![TimedMob {
                         delay_s: 2.0,
@@ -980,6 +1013,14 @@ mod tests {
         assert!(read.game_mode("QuestCaerDun").is_none());
         assert!(read.has_level(LEVEL) && !read.has_level("newworld_vitaeeterna"));
         assert_eq!(read.slice_gatherable("boss"), Some(BOSS_GATHERABLE));
+        assert_eq!(
+            read.slice_variant("boss"),
+            Some(&SliceVariant {
+                table: BOSS_VARIATION_TABLE.to_owned(),
+                id: BOSS_GATHERABLE.to_owned(),
+            })
+        );
+        assert_eq!(read.slice_variant("no_such_slice"), None);
         assert_eq!(read.slice_gatherable("no_such_slice"), None);
         assert_eq!(
             read.game_mode(MODE)

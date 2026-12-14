@@ -8035,3 +8035,289 @@ mod tests {
         );
     }
 }
+
+/// The Syndicate join chain's object steps on the retail data, played as a client plays them:
+/// the gathers of the wolf lure and of the level's quest objects.
+#[cfg(all(test, feature = "local-data"))]
+mod syndicate_chain {
+    use super::*;
+
+    const QUEST: &str = "FactionIntro_Syndicate_01";
+    const KILL_THE_ALPHA: &str = "FactionIntro_Syndicate_01_KillTheAlpha";
+    const ENCOUNTER: &str = "WorldEvent_SpawnGroup_98_Syndicate_WolfWaves";
+    const LURE_SLICE: &str =
+        "slices/worldevents/everfall/io_worldevent_syndicate01_wolflure.dynamicslice";
+    const LURE_GATHERABLE: &str = "98_Syndicate_01_WolfLure";
+    /// The lure's row in `Gatherable_Quest` of 25810808 (row 673 is
+    /// `98_Marauders_03_ExplosivePlacementA`, the row of the retail ledger's older build).
+    const LURE_ROW: u16 = 675;
+    /// The lure's place (its spawn in the ledger: 9291.0, 4505.0, 141.2).
+    const LURE_AT: Position = Position {
+        x: 9291.0,
+        y: 4505.0,
+        z: 141.2,
+    };
+    /// The player's place when the quest starts, and beside the lure.
+    const START_AT: Position = Position {
+        x: 9301.6,
+        y: 4490.0,
+        z: 141.5,
+    };
+    const BESIDE_LURE: Position = Position {
+        x: 9292.0,
+        y: 4506.0,
+        z: 141.2,
+    };
+    const LURE_SEARCH_M: f32 = 5.0;
+    const PLAYER: u64 = 77;
+    const GATHERER: u64 = 78;
+    const START_MS: u64 = 1_000_000;
+    /// The cell size of the test's one-sim table, metres.
+    const CELL_M: f32 = 2048.0;
+    const TABLE_VERSION: u64 = 1;
+    /// A hit that kills any wolf of the encounter at once.
+    const KILLING_HIT: u32 = 1_000_000;
+    const HIT_THREAT: u64 = 1;
+    /// The walk rounds of the encounter (3 ticks each); retail took 47.4 s from the gather to
+    /// the alpha's death, and the test's run ends in about 200 rounds.
+    const MAX_ROUNDS: usize = 2_000;
+
+    /// How far from a gatherable's first point the test looks for more of its points, metres.
+    const POINT_SEARCH_M: f32 = 200.0;
+    /// The bytes of a test point id that hold the point's index.
+    const POINT_INDEX_LEN: usize = 8;
+    /// The walk rounds a gather may take (3 ticks each; the longest gather here is 5 s).
+    const MAX_GATHER_ROUNDS: usize = 200;
+
+    /// The table of one sim, `world`, that owns every cell of its level.
+    fn own_every_cell(world: &mut SimWorld) {
+        let bounds = world.settings.bounds;
+        let grid = super::super::CellGrid::new(bounds.max_x, bounds.max_y, CELL_M).expect("grid");
+        let table = nw_bus::CellTable {
+            version: TABLE_VERSION,
+            cell_size_m: CELL_M,
+            columns: grid.columns(),
+            rows: grid.rows(),
+            sims: vec![world.me.clone()],
+            owners: super::super::CellOwners::columns(grid, &[0])
+                .cells()
+                .to_vec(),
+            maintenance_left_ms: None,
+        };
+        world.set_table(&table).expect("table");
+    }
+
+    /// The wolf lure, played as retail played it (`factionintro_syndicate_01`): the lure stands
+    /// at its POI with the card of its own variant, a player gathers it (101.4 s), three waves
+    /// of wolves come, the fifth death of the third wave brings the alpha (141.7 s), and the
+    /// alpha's death ends `KillTheAlpha` (148.9 s).
+    #[test]
+    fn the_wolf_lure_shows_its_own_row_and_its_gather_brings_the_alpha() {
+        let (_, mut world) = crate::quest_walk::tests::retail_world("syndicate-wolf-lure");
+        own_every_cell(&mut world);
+        let gateway = BusId::try_from("gw-1".to_owned()).expect("id");
+        let connection = walk_connection(&gateway, PLAYER);
+        let mut now = START_MS;
+        world
+            .walk_admit(PLAYER, &connection, START_AT, None, &mut now)
+            .expect("admit");
+        world
+            .accept_quest(PLAYER, QUEST, None, now)
+            .expect("quest taken");
+        world.walk_ticks(&mut now);
+        assert_eq!(
+            world.encounter_objects.variation_row(LURE_SLICE),
+            Some(LURE_ROW),
+            "the lure's card names its own variant's row"
+        );
+        let (index, lure_target) = {
+            let script = world
+                .world_events
+                .as_ref()
+                .expect("open world run")
+                .script();
+            let index = script
+                .encounters
+                .iter()
+                .position(|encounter| encounter.name == ENCOUNTER)
+                .expect("the wolf waves");
+            let lure_target = script.encounters[index]
+                .targets
+                .iter()
+                .position(|target| target.slices.iter().any(|slice| slice.path == LURE_SLICE))
+                .expect("the lure target");
+            (index, lure_target)
+        };
+        let (object, _) = world
+            .encounter_objects
+            .fresh_within(LURE_AT, LURE_SEARCH_M)
+            .next()
+            .expect("the lure stands");
+        world.walk_go(PLAYER, BESIDE_LURE, now);
+        world.walk_ticks(&mut now);
+        let (target, target_entity) = world.encounter_objects.card_id_of(object).expect("id");
+        world.interact(
+            &connection,
+            InteractionRequest {
+                target,
+                target_entity,
+                interaction: now,
+                kind: nw_messages::client_input::GATHER_KIND,
+                gatherable: Some(lowercase_crc32(LURE_GATHERABLE)),
+            },
+            b"",
+            now,
+        );
+        assert!(!world.open_gathers.is_empty(), "the gather is taken");
+        let done = |world: &SimWorld| {
+            world
+                .quests_of_player(PLAYER)
+                .iter()
+                .find(|quest| quest.def.id == QUEST)
+                .is_some_and(|quest| quest.run.is_done(KILL_THE_ALPHA))
+        };
+        let mut wolves_killed = 0;
+        for _ in 0..MAX_ROUNDS {
+            if done(&world) {
+                break;
+            }
+            world.walk_ticks(&mut now);
+            let wolves: Vec<u64> = world
+                .world_events
+                .as_ref()
+                .expect("run")
+                .living_mobs_of(index)
+                .into_iter()
+                .filter(|(_, target)| *target != lure_target)
+                .map(|(mob, _)| mob)
+                .collect();
+            for wolf in wolves {
+                world.apply_hit(wolf, PLAYER, KILLING_HIT, HIT_THREAT, now);
+                wolves_killed += 1;
+            }
+        }
+        assert!(
+            done(&world),
+            "KillTheAlpha ends after {wolves_killed} wolves"
+        );
+    }
+
+    /// Gathers point `nth` of gatherable `gatherable` of the level, as a client does: walks to
+    /// it and asks to gather it, then ticks until the gather ends.
+    fn gather_level_point(
+        world: &mut SimWorld,
+        connection: &ConnectionRef,
+        number: u64,
+        gatherable: &str,
+        nth: usize,
+        now: &mut u64,
+    ) {
+        let kind = lowercase_crc32(gatherable);
+        let first = world
+            .content
+            .gather_points
+            .first(kind)
+            .unwrap_or_else(|| panic!("no point of {gatherable} on the level"));
+        let points = world
+            .content
+            .gather_points
+            .within(kind, first, POINT_SEARCH_M);
+        let (point, at) = *points
+            .get(nth)
+            .unwrap_or_else(|| panic!("{} points of {gatherable}", points.len()));
+        world.walk_go(number, at, *now);
+        world.walk_ticks(now);
+        // A client names each level point by its own static id.
+        let mut target = [0; nw_messages::wire::RAW_ID_LEN];
+        target[..POINT_INDEX_LEN]
+            .copy_from_slice(&u64::try_from(point).expect("index").to_be_bytes());
+        world.interact(
+            connection,
+            InteractionRequest {
+                target,
+                target_entity: 0,
+                interaction: *now,
+                kind: nw_messages::client_input::GATHER_KIND,
+                gatherable: Some(kind),
+            },
+            b"",
+            *now,
+        );
+        assert!(
+            !world.open_gathers.is_empty(),
+            "the gather of {gatherable} is taken"
+        );
+        for _ in 0..MAX_GATHER_ROUNDS {
+            if world.open_gathers.is_empty() {
+                return;
+            }
+            world.walk_ticks(now);
+        }
+        panic!("the gather of {gatherable} does not end");
+    }
+
+    /// The level's quest objects of `FactionIntro_Syndicate_02` and `_03`: the azoth tree's water
+    /// ends `AzothWater`; the two wells end `PourDraught_A` and `_B`; three water barrels end
+    /// `BreakBarrels`. Each gather fires its `GameEventID`. The level's wells are
+    /// `98_Syndicate_03_Well_01` and `_02` (`javelindata_questgatherables`, the tasks' interact
+    /// tags), whose events are those of `Well_A` and `Well_B`; the level holds no point of
+    /// `Well_A` or `Well_B`.
+    #[test]
+    fn the_syndicate_quest_objects_end_their_steps_by_their_gathers() {
+        const SECOND: &str = "FactionIntro_Syndicate_02";
+        const THIRD: &str = "FactionIntro_Syndicate_03";
+        const BARRELS: usize = 3;
+        let steps: [(&str, &str, usize, &str); 4] = [
+            (
+                SECOND,
+                "98_Syndicate_02_AzothTreeWater",
+                1,
+                "FactionIntro_Syndicate_02_AzothWater",
+            ),
+            (
+                THIRD,
+                "98_Syndicate_03_Well_01",
+                1,
+                "FactionIntro_Syndicate_03_PourDraught_A",
+            ),
+            (
+                THIRD,
+                "98_Syndicate_03_Well_02",
+                1,
+                "FactionIntro_Syndicate_03_PourDraught_B",
+            ),
+            (
+                THIRD,
+                "98_Syndicate_03_WaterBarrel",
+                BARRELS,
+                "FactionIntro_Syndicate_03_BreakBarrels",
+            ),
+        ];
+        let (_, mut world) = crate::quest_walk::tests::retail_world("syndicate-objects");
+        let gateway = BusId::try_from("gw-1".to_owned()).expect("id");
+        let connection = walk_connection(&gateway, GATHERER);
+        let mut now = START_MS;
+        world
+            .walk_admit(GATHERER, &connection, START_AT, None, &mut now)
+            .expect("admit");
+        let mut started = Vec::new();
+        for (quest, gatherable, gathers, step) in steps {
+            if !started.contains(&quest) {
+                world
+                    .start_quest(GATHERER, quest, now)
+                    .expect("quest started");
+                started.push(quest);
+                world.walk_ticks(&mut now);
+            }
+            for nth in 0..gathers {
+                gather_level_point(&mut world, &connection, GATHERER, gatherable, nth, &mut now);
+            }
+            let done = world
+                .quests_of_player(GATHERER)
+                .iter()
+                .find(|run| run.def.id == quest)
+                .is_some_and(|run| run.run.is_done(step));
+            assert!(done, "{step} ends after {gathers} gathers of {gatherable}");
+        }
+    }
+}

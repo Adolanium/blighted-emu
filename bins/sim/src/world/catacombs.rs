@@ -1053,8 +1053,7 @@ impl SimWorld {
         // The run's start objects (its extractions' cores, its chests) are slices of the start
         // objects table; an instance sim runs no open world encounters that hold their own.
         if self.world_events.is_none() {
-            self.encounter_objects =
-                super::encounter_roots::EncounterObjects::build(&self.content.encounter_objects);
+            self.encounter_objects = self.open_world_objects();
         }
         let namespace = TILE_NAMESPACE ^ self.me.generation;
         // A cursed silver chest is a start object a player gathers ([`pool`]); the other
