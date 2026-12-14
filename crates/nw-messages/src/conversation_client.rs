@@ -14,6 +14,9 @@
 use crate::facet::FacetHeader;
 use crate::wire::{MessageError, Reader, Writer};
 
+/// The header target less the player's entity of its `ConversationComponent`: 3772, 794, 3158
+/// and 5397 go to it (Observed: retail newchar 2026-09-18 and the `12a_msq_06_tomiclot` talk).
+pub const CONVERSATION_COMPONENT: u64 = 0x1c11_6d25_9b43_203d;
 /// `ConversationComponentServerFacet_RequestConversationTopicFromClient`.
 pub const REQUEST_TOPIC_TYPE_INDEX: u64 = 3158;
 /// `ConversationComponentServerFacet_OnFinishedConversationTopicsFromClient`.

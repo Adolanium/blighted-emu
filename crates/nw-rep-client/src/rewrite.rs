@@ -111,7 +111,7 @@ pub fn class_of(type_index: u64) -> Option<MessageClass> {
 
 /// The target constants of components on the player's main entity: target = entity +
 /// constant. Each is Observed in retail headers (see its doc in `nw-messages`).
-const MAIN_COMPONENTS: [u64; 27] = [
+const MAIN_COMPONENTS: [u64; 28] = [
     component::TIME,
     component::PLAYER,
     component::PLAYER_CUTSCENE,
@@ -139,6 +139,7 @@ const MAIN_COMPONENTS: [u64; 27] = [
     nw_messages::INVENTORIES,
     nw_messages::objectives::OBJECTIVES_TARGET,
     nw_messages::ATTRIBUTE_TARGET,
+    nw_messages::conversation_client::CONVERSATION_COMPONENT,
 ];
 
 /// The child entities (the XOR of their `Id` with the main entity's) and the target constants
