@@ -131,6 +131,8 @@ const CATACOMB_TILES_LEVELS: [&str; 1] = [CATACOMB_LEVEL];
 const INTERACTION_ANIMATIONS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 /// The level whose world file names the capitals of `alias-spawners`.
 const ALIAS_SPAWNERS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
+/// The level whose world and quest volume files place the quests of `quest-guide`.
+const QUEST_GUIDE_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 
 /// The topic folder of a content file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -400,6 +402,8 @@ content_files! {
     SEASONAL_SPAWNS: BuildFile = "seasonal-spawns", OpenWorld, "seasonal-spawns.json", Scope::Build, Install;
     /// The hit boxes of the damageable structures that the open world's spawn groups spawn.
     STRUCTURE_BOXES: BuildFile = "structure-boxes", OpenWorld, "structure-boxes.json", Scope::Build, Install;
+    /// The quests of the open world with their tasks, givers and places (the light client bot).
+    QUEST_GUIDE: BuildFile = "quest-guide", OpenWorld, "quest-guide.json", Scope::Build, Derived;
     /// The war instances of every fort.
     WAR_FORTS: BuildFile = "war-forts", Wars, "war-forts.json", Scope::Build, Pack;
     /// The invasions of every fort.
@@ -473,6 +477,8 @@ pub enum Step {
     PlayerAbilities,
     /// `player-builds`.
     PlayerBuilds,
+    /// `quest-guide`.
+    QuestGuide,
     /// `slayer-recipes`.
     SlayerRecipes,
     /// `player-slayer`.
@@ -605,7 +611,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 33] = [
+pub const STEPS: [StepSpec; 34] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -821,6 +827,19 @@ pub const STEPS: [StepSpec; 33] = [
         levels: StepLevels::None,
         outputs: &[StepFile::Build(PLAYER_BUILDS)],
         inputs: &[StepFile::Build(BUNDLE)],
+        needs_game_dir: false,
+        needs_server_pak: false,
+    },
+    StepSpec {
+        step: Step::QuestGuide,
+        command: "quest-guide",
+        levels: StepLevels::Named(&QUEST_GUIDE_LEVELS),
+        outputs: &[StepFile::Build(QUEST_GUIDE)],
+        inputs: &[
+            StepFile::Build(BUNDLE),
+            StepFile::Level(WORLD),
+            StepFile::Level(QUEST_VOLUMES),
+        ],
         needs_game_dir: false,
         needs_server_pak: false,
     },

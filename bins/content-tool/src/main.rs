@@ -55,6 +55,7 @@ use content_tool::player_attacks::{BundleRows, PlayerAttacksReport, build_stance
 use content_tool::player_builds::{DEFAULT_REMOTE_GAMEPLAY, write_player_builds};
 use content_tool::player_cage::{PlayerCageReport, build_cage, read_source_tags};
 use content_tool::player_slayer::{PlayerSlayerReport, build_slayer};
+use content_tool::quest_guide::{QuestGuideReport, write_quest_guide};
 use content_tool::quest_volumes::{QuestVolumesReport, build_quest_volumes};
 use content_tool::quick_courses::build_quick_courses;
 use content_tool::random_encounters::build_random_encounters;
@@ -83,10 +84,10 @@ use nw_content::layout::{
     ContentLayout, DEFAULT_CONTENT_DIR, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS,
     FTUE_ENTITIES, FileRef, INTERACTION_ANIMATIONS, LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS,
     LevelFile, MOB_PREFABS, MUSIC_CHARTS, OPEN_WORLD_LEVEL, PLAYER_ABILITIES, PLAYER_ATTACKS,
-    PLAYER_BUILDS, PLAYER_CAGE, PLAYER_SLAYER, QUEST_VOLUMES, QUEST_VOLUMES_LEVELS, QUICK_COURSES,
-    RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS, ROADS_LEVELS, SEASONAL_SPAWNS,
-    SLAYER_RECIPES, STEPS, STORE, STRUCTURE_BOXES, Step, StepLevels, StepSpec, TERRITORY_NAMES,
-    WATER, WATER_LEVELS, write_atomic,
+    PLAYER_BUILDS, PLAYER_CAGE, PLAYER_SLAYER, QUEST_GUIDE, QUEST_VOLUMES, QUEST_VOLUMES_LEVELS,
+    QUICK_COURSES, RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS, ROADS_LEVELS,
+    SEASONAL_SPAWNS, SLAYER_RECIPES, STEPS, STORE, STRUCTURE_BOXES, Step, StepLevels, StepSpec,
+    TERRITORY_NAMES, WATER, WATER_LEVELS, write_atomic,
 };
 use nw_content::manifest::{record, record_made_from};
 use nw_content::mob_prefabs::MobPrefabs;
@@ -394,6 +395,11 @@ enum Command {
     /// nodes and crafted weapons, the crafted shields and armor, from the merged content bundle,
     /// for the light client bot. Needs no game install.
     PlayerBuilds,
+    /// Writes the quest guide (`open-world/quest-guide.json`): each objective's kind, givers,
+    /// turn-in and leaf tasks with the places the data gives them, and the NPCs they name, from
+    /// the merged content bundle and the open world's world and quest volume files, for the light
+    /// client bot. Needs no game install.
+    QuestGuide,
     /// Checks every JSON table of the content folder: JSON, loaders, unique ids, links,
     /// positions, manifest sizes and, with --pack, the pack rows. Prints a report and fails when
     /// it found an error. Writes nothing.
@@ -952,6 +958,10 @@ fn run_step(
             );
             vec![FileRef::build(PLAYER_BUILDS)]
         }
+        Step::QuestGuide => {
+            print_quest_guide(&write_quest_guide(layout)?);
+            vec![FileRef::build(QUEST_GUIDE)]
+        }
         Step::CreatureAnimations => {
             let out = layout.file(CREATURE_ANIMATIONS);
             let tables = ContentBundle::load(layout)?.tables;
@@ -1110,6 +1120,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::Leaderboards => with_build_levels(Step::Leaderboards)?,
         Command::TerritoryNames => with_build_levels(Step::TerritoryNames)?,
         Command::PlayerBuilds => with_build_levels(Step::PlayerBuilds)?,
+        Command::QuestGuide => with_build_levels(Step::QuestGuide)?,
         Command::CaptureCheck { ledgers, names } => {
             let names = match names {
                 Some(names) => TypeNames::load(
@@ -1370,6 +1381,20 @@ fn print_effect_areas(report: &EffectAreasReport) {
         report.spells,
         report.unread_volumes
     );
+}
+
+fn print_quest_guide(report: &QuestGuideReport) {
+    println!(
+        "{}: {} objectives, {} leaf tasks ({} with a place), {} NPCs",
+        report.path.display(),
+        report.objectives,
+        report.tasks,
+        report.placed_tasks,
+        report.npcs
+    );
+    for (kind, guide_kinds) in &report.kinds_by_type {
+        println!("  {kind}: {guide_kinds:?}");
+    }
 }
 
 fn print_quest_volumes(report: &QuestVolumesReport) {

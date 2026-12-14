@@ -46,6 +46,7 @@ pub mod player_attacks;
 pub mod player_builds;
 pub mod player_cage;
 pub mod player_slayer;
+pub mod quest_guide;
 pub mod quest_volumes;
 pub mod quick_courses;
 pub mod random_encounters;

@@ -208,6 +208,7 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `open-world/random-encounters.json` | install | `content-tool random-encounters` | A random encounter master stands the mobs of all its scenes at once (20 to 69 mobs where retail shows one scene), and world boss props and shrine rabbits stand at load |
 | `open-world/seasonal-spawns.json` | install | `content-tool seasonal-spawns` | No seasonal spawn group (the Winter Convergence lost presents) spawns |
 | `open-world/structure-boxes.json` | install | `content-tool structure-boxes` | A damageable structure (the Demon Storm veil) takes hits on a small body at its spawn point only, not on its own box |
+| `open-world/quest-guide.json` | derived | `content-tool quest-guide` (reads the merged bundle and the open world's world and quest volume files; needs no install). Read by the light client bot, not by the sim | The bots have no quest guide |
 | `wars/war-forts.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`warforts` of the capture tools) | No war instance runs on this sim |
 | `wars/invasion-forts.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`invasionforts` of the capture tools) | No invasion runs on this sim |
 | `wars/outpost-structures.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`oprstructures/mine.py` of the capture tools) | Outpost Rush has no structures |

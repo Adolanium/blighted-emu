@@ -77,6 +77,7 @@ pub mod player_sequences;
 pub mod player_slayer;
 pub mod poi_tags;
 pub mod progression;
+pub mod quest_guide;
 pub mod quick_courses;
 pub mod recipe_cooldowns;
 pub mod resets;

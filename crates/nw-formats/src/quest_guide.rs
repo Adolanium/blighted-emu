@@ -82,8 +82,9 @@ pub struct GuideTask {
     /// `TargetQty`; 1 when the row gives none.
     pub count: u32,
     /// The places the data gives the task, east and north, m: `OverrideLocation`, the map
-    /// marker (`MapMarkerWorldPositionX`/`Y`), the quest volumes and territories of its
-    /// `POITag`, the NPC of a talk, and the spawns of a kill's enemy.
+    /// marker (`MapMarkerWorldPositionX`/`Y`), the quest volumes of its `TP_TargetTag` and
+    /// `POITag`, the territories of its `POITag` and `TerritoryID`, the NPC of a talk, and the
+    /// spawns of a kill's enemy (at most 20).
     pub places: Vec<[f32; 2]>,
 }
 
