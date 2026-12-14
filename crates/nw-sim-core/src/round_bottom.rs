@@ -7,7 +7,7 @@
 //! the structures and mounted alike (`nw_world::collision_index::CollisionIndex::round_floor_at`
 //! holds the numbers).
 
-use crate::movement::{Ground, Position};
+use crate::movement::{CapsuleContact, Ground, Position};
 
 /// `ground` with its floors where a round bottom of radius `radius_m` rests, within `rise_m`
 /// ([`Ground::round_floor_at`]); every other answer is the ground's own.
@@ -58,6 +58,17 @@ impl<G: Ground + ?Sized> Ground for RoundBottom<'_, G> {
 
     fn first_solid(&self, from: Position, to: Position) -> Option<(Position, Option<u64>)> {
         self.ground.first_solid(from, to)
+    }
+
+    fn capsule_contacts(
+        &self,
+        line: [Position; 2],
+        radius_m: f32,
+        reach_m: f32,
+        contacts: &mut Vec<CapsuleContact>,
+    ) {
+        self.ground
+            .capsule_contacts(line, radius_m, reach_m, contacts);
     }
 
     fn road_share(&self, x: f32, y: f32) -> f32 {

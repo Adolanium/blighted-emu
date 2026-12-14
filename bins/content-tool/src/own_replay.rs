@@ -9,7 +9,7 @@
 //! add up, and nothing pulls it back), so the replay compares short windows: each starts at
 //! retail's own place and gives the error of the body's motion against retail's.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use nw_capture::{CLIENT_TO_SERVER, Decoder, ledger_records};
@@ -174,6 +174,8 @@ pub struct KeyWindow {
     pub start_ms: u64,
     /// What the client did in it.
     pub motion: Motion,
+    /// Retail's own place at its start, m.
+    pub start: Position,
     /// Retail's own place's motion in the window (end less start), m.
     pub retail: [f32; 3],
     /// The character's motion in the window, m.
@@ -676,6 +678,7 @@ pub fn key_windows(
             windows.push(KeyWindow {
                 start_ms,
                 motion,
+                start: begin,
                 retail: motion_of(begin, end),
                 body: motion_of(body_begin, body.position()),
             });
@@ -689,11 +692,6 @@ pub fn key_windows(
 /// ([`nw_sim_core::player_level_ground`]).
 pub fn level_ground(layout: &ContentLayout, level: &str) -> (LevelGround<Arc<WorldFile>>, f32) {
     nw_sim_core::player_level_ground(layout, level).expect("run `just collision` first")
-}
-
-/// The repository root.
-pub fn repo() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
 #[cfg(test)]
@@ -730,7 +728,7 @@ mod tests {
             .expect("the sword's stance");
         let creatures = CreatureAnimations::load(&layout)
             .expect("run `content-tool creature-animations` first");
-        let bytes = read_ledger(&repo().join(ledger)).expect("ledger");
+        let bytes = read_ledger(&local_data().join(ledger)).expect("ledger");
         let trace = trace_ledger(&bytes, &[]);
         let records = input_records(&bytes);
         let sequences = PlayerSequences::load(&layout).expect("the player sequence table");
@@ -776,7 +774,7 @@ mod tests {
     /// a change that passes one is a step back.
     const LEDGERS: [(&str, [MotionLimit; 4]); 2] = [
         (
-            "local-data/captures/own/newchar-retail-2026-09-18/ledger.bin",
+            "captures/own/newchar-retail-2026-09-18/ledger.bin",
             [
                 (Motion::Still, [0.02, 4.40]),
                 (Motion::Walking, [0.21, 0.97]),
@@ -785,7 +783,7 @@ mod tests {
             ],
         ),
         (
-            "local-data/captures/own/newchar-linux-2026-09-12/ledger.bin",
+            "captures/own/newchar-linux-2026-09-12/ledger.bin",
             [
                 (Motion::Still, [0.02, 0.02]),
                 (Motion::Walking, [0.29, 1.49]),
@@ -884,7 +882,7 @@ mod tests {
         use nw_content::progression::Progression;
         use nw_formats::objectstream::lowercase_crc32;
         /// Retail Hermit's Rally: the first race of the mount quest chain on Moonshadow.
-        const LEDGER: &str = "local-data/captures/ow captures extracted/01-Get_Mounts-cd14fc4d0041e80e/\
+        const LEDGER: &str = "captures/ow captures extracted/01-Get_Mounts-cd14fc4d0041e80e/\
             ef_tour_0-Hermit-s-Rally/ledger.bin";
         const OPEN_WORLD_LEVEL: &str = "newworld_vitaeeterna";
         const HORSE: &str = "Mount_Horse_1";
@@ -917,7 +915,7 @@ mod tests {
             .movement(mount_type, rank)
             .expect("the horse's movement");
         let (ground, sea) = level_ground(&layout, OPEN_WORLD_LEVEL);
-        let bytes = read_ledger(&repo().join(LEDGER)).expect("ledger");
+        let bytes = read_ledger(&local_data().join(LEDGER)).expect("ledger");
         let trace = trace_ledger(&bytes, &[]);
         let records = input_records(&bytes);
         let riding = Riding {
@@ -975,6 +973,236 @@ mod tests {
             height_median < RIDDEN_HEIGHT_MEDIAN_M,
             "ridden height median {height_median} m"
         );
+    }
+
+    /// The `local-data` folder: the parent of the content folder.
+    fn local_data() -> PathBuf {
+        repo_layout()
+            .content_dir()
+            .parent()
+            .expect("the content folder's parent")
+            .to_path_buf()
+    }
+
+    /// Retail captures in many places, each with the level whose solids its player walks along
+    /// (open world towns, story quests and the starting beach; the expeditions Amrine,
+    /// Starstone and the Depths): the hash that ends the name of its folder in
+    /// [`CAPTURE_FOLDERS`], and a part of its ledger's path that picks it among the folder's
+    /// ledgers ([`capture_ledger`]; some folder names hold character names). A capture holds
+    /// the open world too: only the windows whose places stand on the level's floor are
+    /// compared ([`stands_on_level`]).
+    const PLACES: [(&str, &str, &str); 12] = [
+        ("4a473a4bf9925753", "ledger.bin", OPEN_WORLD),
+        ("de5fd5c034a83753", "ledger.bin", OPEN_WORLD),
+        ("b923d7367c3fb8ae", "ledger.bin", OPEN_WORLD),
+        ("498a1a5e690e1920", "99a_msq_04_toadiana", OPEN_WORLD),
+        ("6b2ff3fd2daed61a", "99b_msq_02_meetgalahad", OPEN_WORLD),
+        ("18c82011100d4944", "ledger.bin", OPEN_WORLD),
+        ("8a5fc2e07b52713d", "ledger.bin", OPEN_WORLD),
+        ("0e2fecb0c9c21c33", "ledger.bin", AMRINE),
+        ("7f9a78dd54b66ed2", "EXP-Amrine-Excavation/", AMRINE),
+        (
+            "7d1c2841a84f7b6a",
+            "starstone_barrows_group_run/",
+            STARSTONE,
+        ),
+        (
+            "7d1c2841a84f7b6a",
+            "starstone_barrows_group_run_2/",
+            STARSTONE,
+        ),
+        ("0482c75e657c3b98", "ledger.bin", DEPTHS),
+    ];
+    /// The folder of the unpacked open world captures under `local-data/captures`.
+    const CAPTURE_FOLDERS: &str = "ow captures extracted";
+
+    /// The one ledger whose path holds `pick` in the capture folder of [`CAPTURE_FOLDERS`] whose
+    /// name ends with `-{hash}`.
+    fn capture_ledger(hash: &str, pick: &str) -> PathBuf {
+        let folders = local_data().join("captures").join(CAPTURE_FOLDERS);
+        let suffix = format!("-{hash}");
+        let folder = std::fs::read_dir(&folders)
+            .expect("the capture folders")
+            .map(|item| item.expect("a capture folder").path())
+            .find(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().ends_with(&suffix))
+            })
+            .expect("the capture's folder");
+        let sources = crate::mob_prefabs::find_ledger_sources(&[folder]).expect("the ledgers");
+        let mut picked = sources
+            .sources
+            .into_iter()
+            .filter(|source| source.entry.is_none())
+            .map(|source| source.path)
+            .filter(|path| path.to_string_lossy().contains(pick));
+        let ledger = picked.next().expect("a ledger");
+        assert!(picked.next().is_none(), "one ledger holds {pick}");
+        ledger
+    }
+    const OPEN_WORLD: &str = "newworld_vitaeeterna";
+    const AMRINE: &str = "nw_dungeon_windsward_00";
+    const STARSTONE: &str = "nw_dungeon_everfall_00";
+    const DEPTHS: &str = "nw_dungeon_restlessshores_01";
+    /// How far from retail's own place the level's floor may be for the place to stand on the
+    /// level, m (a place on another level has no floor there, or one far off).
+    const ON_LEVEL_M: f32 = 0.5;
+    /// A window error past this is a gap the client corrects at once: over retail's
+    /// `IdleVerticalCorrectionThreshold` and half its `ErrorDistanceForFullCorrection`
+    /// ([`nw_messages::correction::CorrectionLimits::RETAIL`]), m.
+    const FAR_M: f32 = 0.5;
+    /// A window in which retail moved at least this far is a move, m.
+    const MOVE_M: f32 = 1.0;
+    /// A move in which the body went less than this share of retail's distance is a stop that
+    /// retail does not have.
+    const STOP_SHARE: f32 = 0.5;
+
+    /// Whether `place` stands on the floor of `ground` ([`ON_LEVEL_M`]).
+    fn stands_on_level(ground: &(impl Ground + ?Sized), place: Position) -> bool {
+        ground
+            .floor_at(place.x, place.y, place.z)
+            .is_some_and(|floor| (floor - place.z).abs() <= ON_LEVEL_M)
+    }
+
+    /// The walking windows (keys only, no action, no mount, no swim) of the captures of
+    /// [`PLACES`] against retail's own place, on the level of each: per capture and in all,
+    /// the windows, the median and 90th percentile of the error, the share past [`FAR_M`], and
+    /// the stops retail does not have (a move of [`MOVE_M`] in which the body went less than
+    /// [`STOP_SHARE`] of retail's way). Each window is printed as a `window` line (capture
+    /// number, start, retail's place, retail's and the body's motion, error) for a comparison
+    /// of two builds. The limits are the result of 2026-12-14 with the capsule slide plus
+    /// 0.02 m and 0.5 %: a change past one is a step back.
+    #[test]
+    #[ignore = "needs the local captures, the build 25810808 content and the level files"]
+    fn the_own_movement_along_solids_replays_against_retail_in_many_places() {
+        let layout = repo_layout();
+        let mut levels: Vec<&str> = PLACES.iter().map(|(.., level)| *level).collect();
+        levels.sort_unstable();
+        levels.dedup();
+        let mut all: Vec<KeyWindow> = Vec::new();
+        for level in levels {
+            let (ground, sea) = level_ground(&layout, level);
+            for (number, (hash, pick, _)) in PLACES
+                .iter()
+                .enumerate()
+                .filter(|(_, (.., of))| *of == level)
+            {
+                let bytes = read_ledger(&capture_ledger(hash, pick)).expect("ledger");
+                let trace = trace_ledger(&bytes, &[]);
+                let records = input_records(&bytes);
+                let windows: Vec<KeyWindow> = key_windows(
+                    &records,
+                    &trace.player,
+                    &KeyMoves::default(),
+                    &MobBodies::default(),
+                    None,
+                    &ground,
+                    sea,
+                    WINDOW_MS,
+                )
+                .into_iter()
+                .filter(|window| window.motion == Motion::Walking)
+                .filter(|window| {
+                    let end = Position {
+                        x: window.start.x + window.retail[0],
+                        y: window.start.y + window.retail[1],
+                        z: window.start.z + window.retail[2],
+                    };
+                    stands_on_level(&ground, window.start) && stands_on_level(&ground, end)
+                })
+                .collect();
+                for window in &windows {
+                    println!(
+                        "window\t{number}\t{}\t{:.2}\t{:.2}\t{:.2}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}",
+                        window.start_ms,
+                        window.start.x,
+                        window.start.y,
+                        window.start.z,
+                        window.retail[0],
+                        window.retail[1],
+                        window.body[0],
+                        window.body[1],
+                        window.error_m()
+                    );
+                }
+                println!("{number} {level}: {}", WalkReport::of(&windows));
+                all.extend(windows);
+            }
+        }
+        let report = WalkReport::of(&all);
+        println!("all: {report}");
+        assert!(report.windows > 0, "no windows");
+        assert!(report.median_m < MANY_PLACES_MEDIAN_M, "{report}");
+        assert!(report.ninetieth_m < MANY_PLACES_NINETIETH_M, "{report}");
+        assert!(report.far_share < MANY_PLACES_FAR_SHARE, "{report}");
+        assert!(report.stop_share < MANY_PLACES_STOP_SHARE, "{report}");
+    }
+
+    /// The most error of [`the_own_movement_along_solids_replays_against_retail_in_many_places`]
+    /// in all: median and 90th percentile (m), the share of windows past [`FAR_M`], and the
+    /// share of moves that stop. 2026-12-14, 2825 windows, 2680 moves: with the ray walls
+    /// 0.353 m, 1.663 m, 41.52 % and 4.29 %; with the capsule slide 0.348 m, 1.553 m, 41.81 %
+    /// and 3.02 %. Each limit is that result plus 0.02 m or 0.5 points.
+    const MANY_PLACES_MEDIAN_M: f32 = 0.368;
+    const MANY_PLACES_NINETIETH_M: f32 = 1.573;
+    const MANY_PLACES_FAR_SHARE: f32 = 0.4231;
+    const MANY_PLACES_STOP_SHARE: f32 = 0.0352;
+
+    /// The numbers of a set of walking windows ([`the_own_movement_along_solids_replays_against_retail_in_many_places`]).
+    struct WalkReport {
+        windows: usize,
+        median_m: f32,
+        ninetieth_m: f32,
+        far_share: f32,
+        moves: usize,
+        stop_share: f32,
+    }
+
+    impl WalkReport {
+        fn of(windows: &[KeyWindow]) -> Self {
+            let mut errors: Vec<f32> = windows.iter().map(KeyWindow::error_m).collect();
+            errors.sort_by(f32::total_cmp);
+            let distance = |motion: &[f32; 3]| motion[0].hypot(motion[1]);
+            let moves: Vec<&KeyWindow> = windows
+                .iter()
+                .filter(|window| distance(&window.retail) >= MOVE_M)
+                .collect();
+            let stops = moves
+                .iter()
+                .filter(|window| distance(&window.body) < STOP_SHARE * distance(&window.retail))
+                .count();
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "shares of a few thousand windows"
+            )]
+            let share = |count: usize, of: usize| count as f32 / of.max(1) as f32;
+            Self {
+                windows: windows.len(),
+                median_m: quantile(&errors, MEDIAN),
+                ninetieth_m: quantile(&errors, NINETIETH),
+                far_share: share(
+                    errors.iter().filter(|error| **error > FAR_M).count(),
+                    errors.len(),
+                ),
+                moves: moves.len(),
+                stop_share: share(stops, moves.len()),
+            }
+        }
+    }
+
+    impl std::fmt::Display for WalkReport {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "{} windows, error median {:.3} m, 90% {:.3} m, past {FAR_M} m {:.2} %, {} moves, stops {:.2} %",
+                self.windows,
+                self.median_m,
+                self.ninetieth_m,
+                100.0 * self.far_share,
+                self.moves,
+                100.0 * self.stop_share
+            )
+        }
     }
 
     /// The line of the capture index that names the jump pad spawner of a shared retail capture
