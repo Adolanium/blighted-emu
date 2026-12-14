@@ -48,6 +48,8 @@ pub struct Kit {
     pub pairs: Pairs,
     /// The game mode id and the route of each bot's dungeon run, when the fleet runs one.
     pub dungeon: Option<(String, Route)>,
+    /// How many dungeon runs each bot plays; 0: again and again.
+    pub dungeon_runs: u32,
     /// The device of the course's recipes.
     pub device: InputDevice,
     /// The head of the inputs: the head of the first retail input of the course's first recipe.
@@ -148,6 +150,7 @@ impl Kit {
             builds: Vec::new(),
             seed: 0,
             dungeon: None,
+            dungeon_runs: 1,
         })
     }
 
@@ -159,9 +162,9 @@ impl Kit {
         self
     }
 
-    /// This kit with a dungeon run of the game mode `game_mode_id` for each bot, along its
-    /// route from the dungeon script file `scripts` and the retail walk of the capture ledger
-    /// `walk_ledger` ([`Route::read`]).
+    /// This kit with `runs` dungeon runs (0: again and again) of the game mode `game_mode_id`
+    /// for each bot, along its route from the dungeon script file `scripts` and the retail walk
+    /// of the capture ledger `walk_ledger` ([`Route::read`]).
     ///
     /// # Errors
     ///
@@ -172,6 +175,7 @@ impl Kit {
         game_mode_id: &str,
         scripts: &Path,
         walk_ledger: &Path,
+        runs: u32,
     ) -> Result<Self, String> {
         if !matches!(self.then, Some(Then::Hunt(hunt)) if hunt.goals == GoalSource::Dungeon) {
             return Err("a dungeon run needs goals = \"dungeon\"".to_owned());
@@ -190,6 +194,7 @@ impl Kit {
         }
         let route = Route::read(scripts, game_mode_id, walk_ledger)?;
         self.dungeon = Some((game_mode_id.to_owned(), route));
+        self.dungeon_runs = runs;
         Ok(self)
     }
 
@@ -236,7 +241,9 @@ impl Kit {
             .wrapping_add(u64::try_from(seat).unwrap_or(u64::MAX));
         brain.fight_with(seat_seed);
         if let Some((game_mode, route)) = &self.dungeon {
-            brain.run(Run::new(game_mode, self.pairs.size() > 1, route.clone()));
+            brain.run(
+                Run::new(game_mode, self.pairs.size() > 1, route.clone()).times(self.dungeon_runs),
+            );
         }
         let build = self.builds.get(seat).cloned();
         LightBot {
@@ -290,8 +297,10 @@ pub struct BotReport {
     pub setup_refused: Option<String>,
     /// The build step task the bot could not carry out, and why.
     pub dress_refused: Option<String>,
-    /// Where its dungeon run stands ([`Run::line`]).
-    pub dungeon: Option<String>,
+    /// Where each of its dungeon runs stands ([`Run::lines`]).
+    pub dungeon: Vec<String>,
+    /// Why each of its connections ended before it logged in again, in order.
+    pub reconnects: Vec<String>,
 }
 
 impl FleetBot for LightBot {
@@ -336,6 +345,11 @@ impl FleetBot for LightBot {
         self.body.tick(client, now_ms)
     }
 
+    fn reconnecting(&mut self, why: &str) {
+        self.body = Body::new(self.kit.device, self.kit.head.clone());
+        self.brain.reconnecting(why);
+    }
+
     fn report(self, outcome: &RepOutcome) -> BotReport {
         BotReport {
             error: None,
@@ -358,7 +372,8 @@ impl FleetBot for LightBot {
                 .as_ref()
                 .and_then(Dress::refusal)
                 .map(|refusal| format!("{}: {}", refusal.line, refusal.answer)),
-            dungeon: self.brain.dungeon().map(Run::line),
+            dungeon: self.brain.dungeon().map(Run::lines).unwrap_or_default(),
+            reconnects: self.brain.reconnects().to_vec(),
         }
     }
 

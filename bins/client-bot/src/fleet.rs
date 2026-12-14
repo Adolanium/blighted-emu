@@ -91,7 +91,15 @@ pub struct FleetSettings {
     pub metrics_urls: Vec<String>,
     /// Receive and send buffer of each bot socket, in bytes.
     pub udp_buffer_bytes: usize,
+    /// Whether a bot that the server closed, or whose run failed, logs in again while its time
+    /// in the world lasts ([`RECONNECT_PAUSE`]).
+    pub reconnect: bool,
 }
+
+/// The pause from a closed connection, or a failed login, to the next login of a bot that
+/// reconnects (Inferred: the owner saw the client come back into the game by itself after a
+/// server stop, 2026-12-11; the client's own retry pause is Unknown).
+pub const RECONNECT_PAUSE: Duration = Duration::from_secs(10);
 
 /// The logic of one bot of a run.
 pub trait FleetBot: Send + 'static {
@@ -115,6 +123,10 @@ pub trait FleetBot: Send + 'static {
         outcome: &mut RepOutcome,
         since: Duration,
     ) -> Result<(), Self::Error>;
+
+    /// The connection ended (`why`) and the bot logs in again: it starts from a new world, as
+    /// a client that came back. A bot that keeps nothing ignores it.
+    fn reconnecting(&mut self, _why: &str) {}
 
     /// The report of a run that ended.
     fn report(self, outcome: &RepOutcome) -> Self::Report;
@@ -366,6 +378,72 @@ async fn run_bot<B: FleetBot>(
     mut bot: B,
     hold: Hold,
 ) -> B::Report {
+    let ends = match &hold {
+        Hold::For(time) => Some(Instant::now() + *time),
+        Hold::UntilStopped(_) => None,
+    };
+    let mut first = true;
+    loop {
+        let this_hold = match &hold {
+            Hold::UntilStopped(stop) => Hold::UntilStopped(stop.clone()),
+            Hold::For(_) => Hold::For(ends.map_or(Duration::ZERO, |ends| {
+                ends.saturating_duration_since(Instant::now())
+            })),
+        };
+        let ran = connect_and_run(http, fleet, n, new_client, &mut bot, this_hold).await;
+        let why = match after_run(ran, fleet.reconnect, first) {
+            AfterRun::Report(outcome) => return bot.report(&outcome),
+            AfterRun::Fail(error) => return B::failed(error),
+            AfterRun::Again(why) => why,
+        };
+        first = false;
+        let over = match &hold {
+            Hold::UntilStopped(stop) => *stop.borrow(),
+            Hold::For(_) => ends.is_some_and(|ends| Instant::now() + RECONNECT_PAUSE >= ends),
+        };
+        if over {
+            return B::failed(why);
+        }
+        tokio::time::sleep(RECONNECT_PAUSE).await;
+        bot.reconnecting(&why);
+    }
+}
+
+/// The reason a bot logs in again after a connection the server closed.
+pub const CLOSED_BY_SERVER: &str = "closed by the server";
+
+/// What a bot does after one connection.
+#[derive(Debug)]
+enum AfterRun {
+    /// It reports this run: the run ended as it was held, or the bot does not reconnect.
+    Report(RepOutcome),
+    /// It stops with this error.
+    Fail(String),
+    /// It logs in again; the reason.
+    Again(String),
+}
+
+/// What a bot does after the connection `ran`: one that the server closed, or that failed
+/// after the first one, logs in again when the fleet `reconnect`s. A first login that fails
+/// stops the bot (a fault of the run's set-up, not a server stop).
+fn after_run(ran: Result<RepOutcome, String>, reconnect: bool, first: bool) -> AfterRun {
+    match ran {
+        Ok(outcome) if !outcome.closed_by_server || !reconnect => AfterRun::Report(outcome),
+        Ok(_) => AfterRun::Again(CLOSED_BY_SERVER.to_owned()),
+        Err(error) if !reconnect || first => AfterRun::Fail(error),
+        Err(error) => AfterRun::Again(error),
+    }
+}
+
+/// One login and REP run of bot `n`, held for `hold`.
+async fn connect_and_run<B: FleetBot>(
+    http: &Client,
+    fleet: &FleetSettings,
+    n: usize,
+    new_client: &(dyn Fn(LoginToken) -> Result<RepClient, RepError> + Send + Sync),
+    bot: &mut B,
+    hold: Hold,
+) -> Result<RepOutcome, String> {
     let (account, character_name) = bot_names(&fleet.account_prefix, &fleet.character_prefix, n);
     let walk_settings = WalkSettings {
         login_url: fleet.login_url.clone(),
@@ -375,20 +453,13 @@ async fn run_bot<B: FleetBot>(
         character_name,
         creation_params: fleet.creation_params.clone(),
     };
-    let admission = match walk(http, &walk_settings, |_| {}).await {
-        Ok(admission) => admission,
-        Err(error) => return B::failed(error.to_string()),
-    };
+    let admission = walk(http, &walk_settings, |_| {})
+        .await
+        .map_err(|error| error.to_string())?;
     bot.admitted(admission.token.character_id.as_deref());
-    let client = match new_client(login_token(&admission.token)) {
-        Ok(client) => client,
-        Err(error) => return B::failed(error.to_string()),
-    };
-    let socket = match socket(fleet.udp_buffer_bytes) {
-        Ok(socket) => socket,
-        Err(error) => return B::failed(error.to_string()),
-    };
-    let ran = run_rep_on(
+    let client = new_client(login_token(&admission.token)).map_err(|error| error.to_string())?;
+    let socket = socket(fleet.udp_buffer_bytes).map_err(|error| error.to_string())?;
+    run_rep_on(
         socket,
         admission.rep_address,
         client,
@@ -396,11 +467,8 @@ async fn run_bot<B: FleetBot>(
         fleet.registration_timeout,
         |client, outcome, since| bot.tick(client, outcome, since),
     )
-    .await;
-    match ran {
-        Ok(outcome) => bot.report(&outcome),
-        Err(error) => B::failed(error.to_string()),
-    }
+    .await
+    .map_err(|error| error.to_string())
 }
 
 /// A bot socket with `buffer_bytes` buffers.
@@ -463,6 +531,7 @@ pub mod test_support {
             registration_timeout: duration,
             metrics_urls: vec!["http://127.0.0.1:9102/metrics".to_owned()],
             udp_buffer_bytes: 1 << 20,
+            reconnect: false,
         }
     }
 }
@@ -474,6 +543,39 @@ mod tests {
 
     use super::test_support::test_fleet;
     use super::*;
+
+    #[test]
+    fn a_reconnecting_bot_logs_in_again_after_a_close_or_a_later_failure() {
+        let closed = || RepOutcome {
+            closed_by_server: true,
+            ..RepOutcome::default()
+        };
+        let failure = || Err("timed out".to_owned());
+        assert!(matches!(
+            after_run(Ok(RepOutcome::default()), true, false),
+            AfterRun::Report(_)
+        ));
+        assert!(matches!(
+            after_run(Ok(closed()), false, false),
+            AfterRun::Report(_)
+        ));
+        assert!(matches!(
+            after_run(Ok(closed()), true, true),
+            AfterRun::Again(why) if why == CLOSED_BY_SERVER
+        ));
+        assert!(matches!(
+            after_run(failure(), true, true),
+            AfterRun::Fail(_)
+        ));
+        assert!(matches!(
+            after_run(failure(), false, false),
+            AfterRun::Fail(_)
+        ));
+        assert!(matches!(
+            after_run(failure(), true, false),
+            AfterRun::Again(_)
+        ));
+    }
 
     struct Idle;
 

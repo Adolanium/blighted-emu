@@ -1,0 +1,48 @@
+name = "loot"
+action = "loot"
+status = "built"
+pad = false
+
+[proof]
+ledger = "own/newchar-retail-2026-09-18/ledger.bin"
+connection = "820811664:0"
+from_ms = 1792696956150
+to_ms = 1792696956300
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: nw-messages reads 2473 and writes the same bytes back; the bot fills the bag and the interaction id (checked by the gate)",
+]
+note = "the take of a loot bag: the interact key on the bag (interaction kind 28, name @ui_loot; the brain names the bag, mask bit 8), then the 2473 end of the same interaction; recorded inputs: 64 ui_interact, 95 musicalactions_start_performance, 132 ui_interact_press_only, 233 crossbar_option1, 265 toggleFishingBaitWindow, 268 target_tag_need_help_pingwheel, 321 move_up, 436 ui_tooltip_scroll_down, 520 musicnote_e, 531 give_up, 538 ui_cycle_next_flyout, 565 musicalactions_end_tipping_hold"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [64, 95, 132, 233, 265, 268, 321, 436, 520, 531, 538, 565]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [321]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 2473
+record = 114534
+after_frame = 1
+
+[[steps]]
+kind = "frames"
+frames = 3
+keys = []
+activity = "idle"
+interaction = false
+recorded = [321]
+stretch = false

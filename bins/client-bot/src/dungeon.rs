@@ -31,7 +31,7 @@ use crate::brain::{
     no_recipe_for_device,
 };
 use crate::recipe::Recipe;
-use crate::sends::{Fill, Known, OwnSend, PreparedSends};
+use crate::sends::{Choices, Fill, Known, OwnSend, PreparedSends};
 use crate::world::World;
 
 /// The longest wait for an arena answer, ms: the server asks its group service before it
@@ -79,6 +79,12 @@ pub const PATH_HEIGHT_M: f32 = 2.5;
 pub const PACK_LEAD_POINTS: usize = 6;
 /// The longest wait for a member that stays behind (a member that fell or is lost), ms.
 pub const PACK_WAIT_MS: u64 = 30_000;
+/// Time from the end of a run (out of the instance, or refused) to the ask of the next one,
+/// ms (Inferred: a group stands a moment outside before it goes in again).
+pub const RUN_AGAIN_PAUSE_MS: u64 = 30_000;
+/// A bot that runs again and again stops after this many refused runs in a row: a refusal that
+/// repeats is a fault to report, not a run to try once more.
+pub const MAX_REFUSALS_IN_ROW: usize = 3;
 /// An encounter of the level script: its encounter manager's place (east, north and height, m)
 /// and the radius of its detection sphere, m. A group stays in that sphere until the encounter
 /// is won (Amrine's entrance encounter opens its exit door only then; the retail group stood
@@ -240,6 +246,12 @@ impl Route {
         self.reached.iter().filter(|reached| **reached).count()
     }
 
+    /// The route of a new run: from the start, no encounter reached.
+    fn restart(&mut self) {
+        self.next_point = 0;
+        self.reached.iter_mut().for_each(|reached| *reached = false);
+    }
+
     /// How many encounters the route has.
     pub const fn len(&self) -> usize {
         self.encounters.len()
@@ -391,6 +403,14 @@ pub struct Run {
     route: Route,
     /// Since when the bot waits for its group, ms.
     pack_wait_since: Option<u64>,
+    /// How many runs the bot plays; 0: again and again.
+    runs_wanted: u32,
+    /// The report line of each run that ended before this one ([`Run::line`]).
+    past: Vec<String>,
+    /// Refused runs in a row, this one left out.
+    refusals_in_row: usize,
+    /// When this run ended, ms.
+    ended_ms: Option<u64>,
 }
 
 impl Run {
@@ -407,7 +427,55 @@ impl Run {
             entered: false,
             route,
             pack_wait_since: None,
+            runs_wanted: 1,
+            past: Vec::new(),
+            refusals_in_row: 0,
+            ended_ms: None,
         }
+    }
+
+    /// This run, played `runs` times in all; 0: again and again while the bot runs.
+    #[must_use]
+    pub const fn times(mut self, runs: u32) -> Self {
+        self.runs_wanted = runs;
+        self
+    }
+
+    /// Whether another run follows the one that ended: more runs are wanted and the refusals
+    /// did not repeat [`MAX_REFUSALS_IN_ROW`] times.
+    fn another_follows(&self) -> bool {
+        let refusals = self.refusals_in_row + usize::from(self.refusal.is_some());
+        let played = u32::try_from(self.past.len() + 1).unwrap_or(u32::MAX);
+        refusals < MAX_REFUSALS_IN_ROW && (self.runs_wanted == 0 || played < self.runs_wanted)
+    }
+
+    /// Whether this run ended: the bot left the instance after it, or a step was refused.
+    const fn ended(&self) -> bool {
+        matches!(self.stage, Stage::Over) || self.refusal.is_some()
+    }
+
+    /// Starts the next run at `now_ms`: this run's line is kept, the route starts over.
+    fn again(&mut self, now_ms: u64) {
+        self.past.push(self.line());
+        if self.refusal.take().is_some() {
+            self.refusals_in_row += 1;
+        } else {
+            self.refusals_in_row = 0;
+        }
+        self.entered = false;
+        self.route.restart();
+        self.pack_wait_since = None;
+        self.ended_ms = None;
+        self.next(Stage::Grouping, now_ms);
+    }
+
+    /// The report line of every run: the ones that ended before this one, then this one.
+    pub fn lines(&self) -> Vec<String> {
+        self.past
+            .iter()
+            .cloned()
+            .chain(std::iter::once(self.line()))
+            .collect()
     }
 
     /// The place on the route's path to fight an enemy at `enemy` from ([`Route::stand_for`]).
@@ -439,9 +507,9 @@ impl Run {
         self.stage
     }
 
-    /// Whether the run stopped: it left the instance after the run, or a step was refused.
-    pub const fn over(&self) -> bool {
-        matches!(self.stage, Stage::Over) || self.refusal.is_some()
+    /// Whether the runs stopped: the last one wanted ended, or the refusals repeated.
+    pub fn over(&self) -> bool {
+        self.ended() && !self.another_follows()
     }
 
     /// Why the run stopped early.
@@ -458,7 +526,8 @@ impl Run {
             "never entered"
         };
         let line = format!(
-            "{} {}: {entered}; route {} of {}",
+            "run {} {} {}: {entered}; route {} of {}",
+            self.past.len() + 1,
             self.game_mode_id,
             self.stage.name(),
             self.route.reached(),
@@ -486,7 +555,11 @@ impl Run {
     ) -> Result<RunNext, BodyError> {
         let answers = body.world_mut().take_arena_answers();
         let ended = body.world_mut().take_run_end();
-        if self.over() {
+        if self.ended() {
+            let ended_ms = *self.ended_ms.get_or_insert(now_ms);
+            if self.another_follows() && now_ms.saturating_sub(ended_ms) >= RUN_AGAIN_PAUSE_MS {
+                self.again(now_ms);
+            }
             return Ok(RunNext::Wait);
         }
         let since = *self.since_ms.get_or_insert(now_ms);
@@ -518,7 +591,7 @@ impl Run {
                 match answer {
                     Some(true) => {
                         let recipe = recipe_of(recipes, DUNGEON_ACTIVATE, body)?;
-                        body.play(recipe, sends, known, None)?;
+                        body.play(recipe, sends, known, None, &Choices::default())?;
                         self.next(Stage::Activating, now_ms);
                     }
                     Some(false) => self.refuse("the server does not allow the game mode"),
@@ -541,7 +614,7 @@ impl Run {
                     self.enter(now_ms);
                 } else if world.queued() {
                     let recipe = recipe_of(recipes, DUNGEON_TELEPORT, body)?;
-                    body.play(recipe, sends, known, None)?;
+                    body.play(recipe, sends, known, None, &Choices::default())?;
                     self.next(Stage::Teleporting, now_ms);
                 } else if waited >= ANSWER_TIMEOUT_MS {
                     self.refuse("the own arena state never queued the instance");
@@ -570,7 +643,7 @@ impl Run {
                     self.next(Stage::Over, now_ms);
                 } else if waited >= LEAVE_AFTER_END_MS {
                     let recipe = recipe_of(recipes, DUNGEON_LEAVE, body)?;
-                    body.play(recipe, sends, known, None)?;
+                    body.play(recipe, sends, known, None, &Choices::default())?;
                     self.next(Stage::Leaving, now_ms);
                 } else {
                     return Ok(RunNext::Hunt);
@@ -642,10 +715,39 @@ mod tests {
         assert_eq!(
             run.line(),
             format!(
-                "{GAME_MODE} grouping: never entered; route 0 of 0; refused: the own groups \
-                 state names no group"
+                "run 1 {GAME_MODE} grouping: never entered; route 0 of 0; refused: the own \
+                 groups state names no group"
             )
         );
+    }
+
+    #[test]
+    fn a_bot_that_runs_again_and_again_stops_after_repeated_refusals() {
+        let mut run = Run::new(GAME_MODE, true, Route::default()).times(0);
+        let mut body = body();
+        let known = Known::default();
+        let sends = PreparedSends::default();
+        let mut now_ms = 0;
+        for refused in 1..=MAX_REFUSALS_IN_ROW {
+            run.step(&mut body, &[], &sends, &known, now_ms)
+                .expect("the run waits for its group");
+            now_ms += GROUP_TIMEOUT_MS;
+            run.step(&mut body, &[], &sends, &known, now_ms)
+                .expect("the wait ends");
+            assert!(run.refusal().is_some(), "refusal {refused}");
+            now_ms += 1;
+            run.step(&mut body, &[], &sends, &known, now_ms)
+                .expect("the run ended");
+            assert_eq!(run.stage(), Stage::Grouping, "no new run before the pause");
+            assert_eq!(run.over(), refused == MAX_REFUSALS_IN_ROW);
+            now_ms += RUN_AGAIN_PAUSE_MS;
+            run.step(&mut body, &[], &sends, &known, now_ms)
+                .expect("the pause ends");
+        }
+        assert!(run.over(), "the refusals repeated");
+        let lines = run.lines();
+        assert_eq!(lines.len(), MAX_REFUSALS_IN_ROW);
+        assert!(lines[1].starts_with("run 2 "), "{lines:?}");
     }
 
     #[test]
@@ -783,6 +885,13 @@ mod tests {
         );
         assert_eq!(route.next([0.0, 20.0]), Some([10.0, 20.0]));
         assert_eq!(route.next([10.0, 20.0]), None, "the walk's end");
+        route.restart();
+        assert_eq!(route.reached(), 0, "a new run reached no encounter");
+        assert_eq!(
+            route.next([0.0, 0.0]),
+            Some([0.0, 10.0]),
+            "and walks from the start"
+        );
         let mut outside = Run::new(
             GAME_MODE,
             false,

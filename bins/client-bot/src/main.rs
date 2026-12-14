@@ -233,9 +233,12 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
     )?;
     let kit = kit.with_group_size(config.fleet.group_size);
     let kit = match config.fleet.dungeon_run()? {
-        Some((game_mode, scripts, walk)) => {
-            kit.with_dungeon(game_mode, scripts, &config.captures_dir.join(walk))?
-        }
+        Some((game_mode, scripts, walk)) => kit.with_dungeon(
+            game_mode,
+            scripts,
+            &config.captures_dir.join(walk),
+            config.fleet.dungeon_runs,
+        )?,
         None => kit,
     };
     let kit = Arc::new(match &config.fleet.builds_file {
@@ -306,6 +309,7 @@ fn fleet_settings(
         registration_timeout: Duration::from_secs(config.registration_timeout_seconds),
         metrics_urls: config.fleet.metrics_urls.clone(),
         udp_buffer_bytes: config.fleet.udp_buffer_bytes,
+        reconnect: config.fleet.reconnect,
     })
 }
 
@@ -345,13 +349,17 @@ fn print_run(
         if let Some(refused) = &bot.dress_refused {
             println!("bot {seat} build step refused: {refused}");
         }
-        if let Some(dungeon) = &bot.dungeon {
+        for dungeon in &bot.dungeon {
             println!("bot {seat} dungeon: {dungeon}");
+        }
+        for why in &bot.reconnects {
+            println!("bot {seat} logged in again after: {why}");
         }
     }
     let count = |test: fn(&BotReport) -> bool| run.bots.iter().filter(|bot| test(bot)).count();
     println!(
-        "bots {} registered {} in game {} done {} closed by the server {} dead {} respawns {}",
+        "bots {} registered {} in game {} done {} closed by the server {} dead {} respawns {} \
+         reconnects {}",
         run.bots.len(),
         count(|bot| bot.registered),
         count(|bot| bot.in_game),
@@ -359,6 +367,10 @@ fn print_run(
         count(|bot| bot.closed_by_server),
         count(|bot| bot.dead),
         run.bots.iter().map(|bot| bot.respawns).sum::<u32>(),
+        run.bots
+            .iter()
+            .map(|bot| bot.reconnects.len())
+            .sum::<usize>(),
     );
     if let (Some(before), Some(after)) = (before, after) {
         println!(

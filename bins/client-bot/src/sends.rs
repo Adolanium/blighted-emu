@@ -15,15 +15,24 @@
 //!
 //! A message that carries the bot's own choice ([`Need::Own`]: an equip (3895), a weapon point
 //! (1112), a mapped ability (2701), an attribute spend (1502), the game mode of a remote dungeon
-//! ask (5039)) goes out only with the value the bot set ([`Prepared::with_fill`]); a course never
-//! plays it.
+//! ask (5039), the bag of a storage ask (387), the object and id of an interaction end (2473),
+//! the quest of an accept (3772) or a hand-in (794), the topic of a talk (3158, 5397), the item
+//! of a salvage (1733)) goes out only with the value the bot set ([`Prepared::with_fill`],
+//! [`Choices`]); a course never plays it.
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use nw_capture::{ConnectionId, connection_messages};
 use nw_messages::arena::{ArenaClientMsg, REQUEST_REMOTE_INTERACT_TYPE_INDEX};
-use nw_messages::facet::EQUIP_ITEM_TYPE_INDEX;
+use nw_messages::client_input::Bit8;
+use nw_messages::conversation_client::{
+    ConversationClientMsg, FINISHED_TOPICS_TYPE_INDEX, REQUEST_TOPIC_TYPE_INDEX,
+};
+use nw_messages::facet::{
+    ACCEPT_OBJECTIVE_TYPE_INDEX, CANCEL_INTERACTION_TYPE_INDEX, COMPLETE_OBJECTIVE_TYPE_INDEX,
+    EQUIP_ITEM_TYPE_INDEX, INITIATE_SALVAGE_TYPE_INDEX, SET_REPLICATE_STORAGE_TYPE_INDEX,
+};
 use nw_messages::game_mode::GameModeClientMsg;
 use nw_messages::generic_invite::{
     InviteCall, REPLY_TO_INVITE_TYPE_INDEX as DUEL_REPLY_TYPE_INDEX, SEND_NEW_INVITE_TYPE_INDEX,
@@ -90,8 +99,9 @@ pub enum Need {
     GroupInvite,
     /// A duel answer (3406): an invite in the own generic invite state (no field names it).
     GenericInvite,
-    /// An equip, a weapon point, a mapped ability, an attribute spend or a dungeon ask: the
-    /// bot's own choice.
+    /// An equip, a weapon point, a mapped ability, an attribute spend, a dungeon ask, a storage
+    /// ask, an interaction end, a quest accept or hand-in, a talk topic or a salvage: the bot's
+    /// own choice.
     Own,
 }
 
@@ -107,7 +117,14 @@ impl Need {
             | ASSIGN_POOL_POINTS_TYPE_INDEX
             | CHANGE_MAPPED_ABILITY_TYPE_INDEX
             | SPEND_ATTRIBUTE_POINTS_TYPE_INDEX
-            | REQUEST_REMOTE_INTERACT_TYPE_INDEX => Some(Self::Own),
+            | REQUEST_REMOTE_INTERACT_TYPE_INDEX
+            | SET_REPLICATE_STORAGE_TYPE_INDEX
+            | CANCEL_INTERACTION_TYPE_INDEX
+            | ACCEPT_OBJECTIVE_TYPE_INDEX
+            | COMPLETE_OBJECTIVE_TYPE_INDEX
+            | REQUEST_TOPIC_TYPE_INDEX
+            | FINISHED_TOPICS_TYPE_INDEX
+            | INITIATE_SALVAGE_TYPE_INDEX => Some(Self::Own),
             _ => None,
         }
     }
@@ -176,6 +193,59 @@ pub enum Fill {
     },
     /// A remote dungeon ask (5039): the game mode (CRC-32 of its lowercase id).
     GameMode(u32),
+    /// A storage ask (387): the storage, a loot bag's id.
+    Storage([u8; RAW_ID_LEN]),
+    /// An interaction end (2473): the object, its facet entity and the interaction id.
+    InteractionEnd {
+        /// The object's entity id.
+        target: [u8; RAW_ID_LEN],
+        /// Its facet entity.
+        target_entity: u64,
+        /// The interaction id.
+        interaction: u64,
+    },
+    /// A quest accept (3772) or hand-in (794): the objective (CRC-32 of its lowercase id).
+    Objective(u32),
+    /// A topic pick (3158) or the topics a talk finished (5397): the topic (CRC-32 of its
+    /// lowercase `ConversationTopicID`).
+    Topic(u32),
+    /// A salvage (1733): the item's bag slot and instance and how many.
+    Salvage {
+        /// The bag slot.
+        bag_slot: u32,
+        /// The item instance id.
+        instance: [u8; RAW_ID_LEN],
+        /// How many of the stack.
+        quantity: u32,
+    },
+}
+
+/// The bot's choices for one play of a recipe ([`crate::body::Body::play`]): the object its
+/// interaction frames name, its value of each [`Need::Own`] message by type, and the types it
+/// leaves out (a talk that only hands in sends no accept).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Choices {
+    /// The object the interaction frames name (mask bit 8).
+    pub interaction: Option<Bit8>,
+    /// The bot's value of each message type.
+    pub fills: Vec<(u64, Fill)>,
+    /// The message types that do not go out.
+    pub left_out: Vec<u64>,
+}
+
+impl Choices {
+    /// The bot's value for a message of type `type_index`.
+    pub fn fill(&self, type_index: u64) -> Option<&Fill> {
+        self.fills
+            .iter()
+            .find(|(filled, _)| *filled == type_index)
+            .map(|(_, fill)| fill)
+    }
+
+    /// Whether a message of type `type_index` goes out.
+    pub fn sends(&self, type_index: u64) -> bool {
+        !self.left_out.contains(&type_index)
+    }
 }
 
 impl Fill {
@@ -231,32 +301,100 @@ impl Fill {
             };
             return Ok(filled.encode());
         }
-        if type_index == EQUIP_ITEM_TYPE_INDEX
+        if let Some(call) = ConversationClientMsg::decode(type_index, body) {
+            let filled = match (self, call.map_err(failed)?) {
+                (Self::Topic(topic), ConversationClientMsg::RequestTopic { header, .. }) => {
+                    ConversationClientMsg::RequestTopic {
+                        header,
+                        topic: *topic,
+                    }
+                }
+                (Self::Topic(topic), ConversationClientMsg::FinishedTopics { header, .. }) => {
+                    ConversationClientMsg::FinishedTopics {
+                        header,
+                        topics: vec![*topic],
+                    }
+                }
+                _ => return Err(refused()),
+            };
+            return Ok(filled.encode());
+        }
+        if Need::of(type_index) == Some(Need::Own)
             && let Some(call) = ClientFacetMsg::decode(type_index, body)
         {
-            let (
-                Self::Equip {
-                    bag_slot,
-                    equip_slot,
-                    instance,
-                },
-                ClientFacetMsg::EquipItem {
+            let filled = match (self, call.map_err(failed)?) {
+                (
+                    Self::Equip {
+                        bag_slot,
+                        equip_slot,
+                        instance,
+                    },
+                    ClientFacetMsg::EquipItem {
+                        header,
+                        quantity,
+                        flag,
+                        ..
+                    },
+                ) => ClientFacetMsg::EquipItem {
                     header,
+                    bag_slot: *bag_slot,
+                    equip_slot: *equip_slot,
                     quantity,
+                    instance: *instance,
                     flag,
-                    ..
                 },
-            ) = (self, call.map_err(failed)?)
-            else {
-                return Err(refused());
-            };
-            let filled = ClientFacetMsg::EquipItem {
-                header,
-                bag_slot: *bag_slot,
-                equip_slot: *equip_slot,
-                quantity,
-                instance: *instance,
-                flag,
+                (Self::Storage(storage), ClientFacetMsg::SetReplicateStorage { header, .. }) => {
+                    ClientFacetMsg::SetReplicateStorage {
+                        header,
+                        storage: *storage,
+                    }
+                }
+                (
+                    Self::InteractionEnd {
+                        target,
+                        target_entity,
+                        interaction,
+                    },
+                    ClientFacetMsg::CancelInteraction { header, .. },
+                ) => ClientFacetMsg::CancelInteraction {
+                    header,
+                    target: *target,
+                    target_entity: *target_entity,
+                    interaction: *interaction,
+                },
+                (Self::Objective(objective), ClientFacetMsg::AcceptObjective { header, .. }) => {
+                    ClientFacetMsg::AcceptObjective {
+                        header,
+                        objective: *objective,
+                    }
+                }
+                (Self::Objective(objective), ClientFacetMsg::CompleteObjective { header, .. }) => {
+                    ClientFacetMsg::CompleteObjective {
+                        header,
+                        objective: *objective,
+                    }
+                }
+                (
+                    Self::Salvage {
+                        bag_slot,
+                        instance,
+                        quantity,
+                    },
+                    ClientFacetMsg::InitiateSalvage {
+                        header,
+                        first,
+                        unknown,
+                        ..
+                    },
+                ) => ClientFacetMsg::InitiateSalvage {
+                    header,
+                    first,
+                    bag_slot: *bag_slot,
+                    instance: *instance,
+                    unknown,
+                    quantity: *quantity,
+                },
+                _ => return Err(refused()),
             };
             return filled.encode().map_err(failed);
         }
@@ -386,7 +524,14 @@ pub fn fields_known(send: &ClientSend) -> Option<FieldsKnown> {
         return Some(FieldsKnown::Recorded);
     }
     let (type_index, body) = (send.type_index, send.body.as_slice());
-    let readers: [&dyn Fn() -> Option<Vec<u8>>; 11] = [
+    let readers: [&dyn Fn() -> Option<Vec<u8>>; 12] = [
+        &|| {
+            Some(
+                ConversationClientMsg::decode(type_index, body)?
+                    .ok()?
+                    .encode(),
+            )
+        },
         &|| Some(ArenaClientMsg::decode(type_index, body)?.ok()?.encode()),
         &|| Some(PointsClientMsg::decode(type_index, body)?.ok()?.encode()),
         &|| InviteCall::decode(type_index, body)?.ok()?.encode().ok(),

@@ -23,12 +23,13 @@ use crate::body::{Body, BodyError, LOOK_AHEAD_PITCH, Steady};
 use crate::camera::yaw_toward;
 use crate::dungeon::{ROUTE_ARRIVE_M, Run, RunNext};
 use crate::fight::{Fight, Press};
+use crate::loot::{self, LOOT_ASK_RECIPE, LOOT_REACH_M, LOOT_RECIPE, Looter};
 use crate::recipe::{Recipe, RecipeStatus};
-use crate::sends::{Known, Need, PreparedSends};
+use crate::sends::{Choices, Known, Need, PreparedSends};
 use crate::world::{Seen, World};
 
 /// The player actions of plan step 3, in plan order: the `action` of each recipe.
-pub const ACTIONS: [&str; 37] = [
+pub const ACTIONS: [&str; 38] = [
     STAND,
     "walk_forward",
     "walk_forward_left",
@@ -66,10 +67,13 @@ pub const ACTIONS: [&str; 37] = [
     DUNGEON_ACTIVATE,
     DUNGEON_TELEPORT,
     DUNGEON_LEAVE,
+    LOOT,
 ];
 
 /// Stand still.
 pub const STAND: &str = "stand";
+/// Take the loot of the own kills ([`crate::loot`]).
+pub const LOOT: &str = "loot";
 /// Wear an item of the bag (the build step, [`crate::dress`]).
 pub const EQUIP_ITEM: &str = "equip_item";
 /// Buy the nodes of a weapon tree and map its abilities (the build step).
@@ -398,6 +402,8 @@ pub struct Brain {
     partner_calls: usize,
     chase: Chase,
     sidestep: Sidestep,
+    looter: Looter,
+    reconnects: Vec<String>,
 }
 
 /// A bot that walks and came no farther than this in [`STUCK_AFTER_MS`] stands at an
@@ -579,9 +585,10 @@ impl Brain {
         }
     }
 
-    /// Fights with the seed `seed` ([`Fight`]).
+    /// Fights and loots with the seed `seed` ([`Fight`], [`Looter`]).
     pub fn fight_with(&mut self, seed: u64) {
         self.fight = Fight::new(seed);
+        self.looter = Looter::new(seed);
     }
 
     /// Plays the dungeon run `run` after the course; its hunt is `then`'s.
@@ -609,6 +616,21 @@ impl Brain {
     /// The recipes played so far, in order.
     pub fn played(&self) -> &[String] {
         &self.played
+    }
+
+    /// The connection ended (`why`) and the bot logs in again: the walk and the chase start
+    /// over; the course played, the run and the loot asked for stay.
+    pub fn reconnecting(&mut self, why: &str) {
+        self.reconnects.push(why.to_owned());
+        self.arrived = false;
+        self.chase = Chase::default();
+        self.sidestep = Sidestep::default();
+        self.revival = Revival::default();
+    }
+
+    /// Why each connection ended before the bot logged in again, in order.
+    pub fn reconnects(&self) -> &[String] {
+        &self.reconnects
     }
 
     /// How many times the bot asked to respawn and lived again.
@@ -666,7 +688,7 @@ impl Brain {
                 let recipe = built_recipe(recipes, RESPAWN, body.device())
                     .ok_or_else(|| no_recipe_for_device(RESPAWN))?;
                 if sends.ready(recipe, &known) {
-                    body.play(recipe, sends, &known, None)?;
+                    body.play(recipe, sends, &known, None, &Choices::default())?;
                     self.played.push(recipe.name.clone());
                     self.revival.asked(now_ms);
                 }
@@ -681,7 +703,7 @@ impl Brain {
                 return Ok(());
             }
             if sends.ready(recipe, &known) {
-                body.play(recipe, sends, &known, None)?;
+                body.play(recipe, sends, &known, None, &Choices::default())?;
                 self.played.push(recipe.name.clone());
                 self.partner_calls += usize::from(sends.needs(recipe, Need::PartnerCharacter));
                 self.course.pop_front();
@@ -692,6 +714,12 @@ impl Brain {
             && run.step(body, recipes, sends, &known, now_ms)? == RunNext::Wait
         {
             stop(body);
+            return Ok(());
+        }
+        if let Some(choices) = self.looter.ask(body.world()) {
+            let recipe = find(recipes, LOOT_ASK_RECIPE)?;
+            body.play(recipe, sends, &known, None, &choices)?;
+            self.played.push(recipe.name.clone());
             return Ok(());
         }
         let Some(place) = body.world().own_place() else {
@@ -737,6 +765,22 @@ impl Brain {
                     .min_by(|(_, a, _), (_, b, _)| {
                         distance(here, *a).total_cmp(&distance(here, *b))
                     });
+                // A bag of the own kills nearer than the next enemy is taken first.
+                if let Some(bag) = self.looter.nearest(body.world(), here)
+                    && nearest.is_none_or(|(_, goal, _)| {
+                        distance(here, loot::flat(&bag)) < distance(here, goal)
+                    })
+                {
+                    let at = loot::flat(&bag);
+                    if !walk(&mut self.sidestep, here, at, LOOT_REACH_M, now_ms, body) {
+                        face(here, at, body);
+                        let choices = self.looter.take(&bag);
+                        let recipe = find(recipes, LOOT_RECIPE)?;
+                        body.play(recipe, sends, &known, None, &choices)?;
+                        self.played.push(recipe.name.clone());
+                    }
+                    return Ok(());
+                }
                 let Some((entity, goal, (stand, stand_arrive_m))) = nearest else {
                     // No enemy in view: a run walks its route, else the bot stands.
                     // A run walks with its group: it waits for a member behind on the path.
@@ -794,7 +838,7 @@ impl Brain {
                         action => built_recipe(recipes, action, body.device())
                             .ok_or_else(|| no_recipe_for_device(action))?,
                     };
-                    body.play(recipe, sends, &known, None)?;
+                    body.play(recipe, sends, &known, None, &Choices::default())?;
                     self.played.push(recipe.name.clone());
                 }
             }

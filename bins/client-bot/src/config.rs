@@ -61,6 +61,10 @@ pub struct FleetConfig {
     pub backstory: String,
     /// Seconds each bot stays in the world; 0: until the standard input closes.
     pub duration_seconds: u64,
+    /// Whether a bot that the server closed logs in again while its time lasts (the client's
+    /// retry loop, [`crate::fleet::RECONNECT_PAUSE`]).
+    #[serde(default)]
+    pub reconnect: bool,
     /// Receive and send buffer of each bot socket, bytes.
     pub udp_buffer_bytes: usize,
     /// The sims' metrics pages, read before and after the run (their tick times).
@@ -81,6 +85,9 @@ pub struct FleetConfig {
     /// goals and leaves after the run's end. Left out: no run.
     #[serde(default)]
     pub dungeon: Option<String>,
+    /// How many dungeon runs each bot plays; 0: again and again while it runs. Left out: one.
+    #[serde(default = "one_run")]
+    pub dungeon_runs: u32,
     /// The dungeon script file of the content folder (`instances/dungeon-scripts.json`,
     /// written by `content-tool dungeon-scripts` from the game paks): the encounter places of
     /// the run's level. Needed with `dungeon`.
@@ -110,6 +117,11 @@ pub struct FleetConfig {
 }
 
 /// The default group: a duel pair.
+/// The default count of dungeon runs.
+const fn one_run() -> u32 {
+    1
+}
+
 const fn pair_size() -> usize {
     crate::pairs::PAIR_SIZE
 }

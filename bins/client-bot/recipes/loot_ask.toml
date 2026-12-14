@@ -1,0 +1,29 @@
+name = "loot_ask"
+action = "loot"
+status = "built"
+pad = false
+
+[proof]
+ledger = "own/newchar-retail-2026-09-18/ledger.bin"
+connection = "820811664:0"
+from_ms = 1792696953150
+to_ms = 1792696953230
+functions = [
+    "messages: nw-messages reads 387 and writes the same bytes back; the bot fills the storage id (checked by the gate)",
+]
+note = "the storage ask of a loot bag: 387 names the bag of the own loot tracker, 1.3 s after the kill (loot note); the bot fills the bag; recorded inputs: 7 rotateyaw, 107 rotate_yaw_mouse, 171 rotate_pitch_mouse, 439 rotate_character, 585 rotatepitch"
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 387
+record = 114249
+after_frame = 1

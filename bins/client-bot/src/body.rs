@@ -37,7 +37,7 @@ use thiserror::Error;
 
 use crate::camera::camera_of;
 use crate::recipe::{Recipe, RecipeError, RecipeStatus, Step};
-use crate::sends::{Known, OwnSend, Prepared, PreparedSends, SendError};
+use crate::sends::{Choices, Known, OwnSend, Prepared, PreparedSends, SendError};
 use crate::world::{Answer, World, WorldError};
 
 /// The input rate while the server throttles the input, records a second (Observed: the input
@@ -220,38 +220,43 @@ impl Body {
         &self.steady
     }
 
-    /// The interaction the inputs name (mask bit 8) while a frame of an interaction goes out.
-    pub fn interact(&mut self, interaction: Option<Bit8>) {
-        self.interaction = interaction;
-    }
-
     /// Queues the frames and messages of the built recipe `recipe`: each run at its retail
     /// length, a run marked `stretch` at `stretch_frames` when given; each message after its
-    /// frame, with the bot's values of `known` in a field that names the other player. The view
-    /// stays the steady one.
+    /// frame, with the bot's values of `known` in a field that names the other player and the
+    /// bot's `choices` (its value of an own-choice message, the types it leaves out, the object
+    /// its interaction frames name). The view stays the steady one.
     ///
     /// # Errors
     ///
     /// Returns [`BodyError::Play`] for an unknown recipe, one played on another device, or one
-    /// whose message was not prepared or names a player the bot does not know, and
-    /// [`BodyError::Recipe`] for a name that does not read.
+    /// whose message was not prepared, names a player the bot does not know or needs a value
+    /// the choices do not give, and [`BodyError::Recipe`] for a name that does not read.
     pub fn play(
         &mut self,
         recipe: &Recipe,
         sends: &PreparedSends,
         known: &Known,
         stretch_frames: Option<u32>,
+        choices: &Choices,
     ) -> Result<(), BodyError> {
         let (mut queued, retail_to_queued) = self.frames_of(recipe, stretch_frames)?;
         for (type_index, record, after_frame) in recipe.sends() {
-            let prepared = sends
+            if !choices.sends(type_index) {
+                continue;
+            }
+            let template = sends
                 .get(recipe, record, type_index)
-                .ok_or_else(|| refused(recipe, "a message of the recipe was not prepared"))?
-                .filled(known)
-                .ok_or_else(|| refused(recipe, "a message names a player the bot does not know"))?;
+                .ok_or_else(|| refused(recipe, "a message of the recipe was not prepared"))?;
+            let prepared = match choices.fill(type_index) {
+                Some(fill) => template.with_fill(fill.clone()),
+                None => template.filled(known).ok_or_else(|| {
+                    refused(recipe, "a message needs a value the bot does not know")
+                })?,
+            };
             let place = place_after(recipe, &queued, &retail_to_queued, after_frame)?;
             queued[place].sends.push(prepared);
         }
+        self.interaction.clone_from(&choices.interaction);
         self.queue.extend(queued);
         Ok(())
     }
@@ -456,7 +461,7 @@ impl Body {
                     .controls
                     .clone()
                     .with_recorded(&self.turn_inputs()),
-                self.interaction.is_some(),
+                false,
                 Vec::new(),
             ),
         };
@@ -481,6 +486,10 @@ impl Body {
         input.head = self.head.clone();
         if interaction && let Some(body) = &self.interaction {
             input = input.interacting(body.clone());
+        }
+        if self.queue.is_empty() {
+            // The interaction of a recipe ends with its last frame.
+            self.interaction = None;
         }
         client.send_message(
             INPUT_CHANNEL,

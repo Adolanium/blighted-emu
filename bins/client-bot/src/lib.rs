@@ -21,6 +21,7 @@ pub mod dress;
 pub mod dungeon;
 pub mod fight;
 pub mod fleet;
+pub mod loot;
 pub mod pairs;
 pub mod recipe;
 pub mod rng;

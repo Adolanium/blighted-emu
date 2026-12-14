@@ -20,6 +20,7 @@ use nw_messages::entity_ids::IdHolder;
 use nw_messages::game_mode_participant::NO_TEAM;
 use nw_messages::game_mode_state::{GAME_MODE_TYPE_INDEX, GameModeState};
 use nw_messages::keyed_list::IndexedList;
+use nw_messages::loot::{LOOT_ROLLED, LootTrackerState, TrackedLoot};
 use nw_messages::social::SocialPush;
 use nw_messages::social::chat::{
     ChatMessage, ChatPush, RECEIVE_BATCHED_CHAT_MESSAGES_TYPE_INDEX,
@@ -107,6 +108,8 @@ pub struct Seen {
     pub mob: bool,
     /// Whether its vitals said it died.
     pub dead: bool,
+    /// The id of its card (`GdeRef`): the object an interaction names.
+    pub id: Option<[u8; RAW_ID_LEN]>,
     /// The facet entity of its card (`facet_of_raw_id` of the card's id): the id by which the
     /// own objectives name a quest POI.
     pub facet: Option<u64>,
@@ -122,6 +125,7 @@ impl Seen {
     fn read(&mut self, update: &SlotUpdate) {
         self.mob |= is_mob_card(update);
         if let Some(card) = update.card {
+            self.id = card.gde_ref.or(self.id);
             self.facet = card.gde_ref.map(|id| facet_of_raw_id(&id)).or(self.facet);
         }
         if let Some(place) = update.position {
@@ -176,6 +180,8 @@ pub struct World {
     system_lines: Vec<String>,
     /// The own bag, by bag slot.
     bag: Vec<ItemRecord>,
+    /// The bags of the own loot tracker: the loot of the own kills.
+    own_loot: Vec<TrackedLoot>,
     /// The own worn items: the visible items and the items of the other paperdoll slots (the
     /// paperdoll's owner children 1 and 2).
     worn_visible: Vec<ItemRecord>,
@@ -355,6 +361,9 @@ impl World {
                         items.apply_to(&mut self.bag);
                     }
                 }
+                MemberState::LootTracker(LootTrackerState {
+                    loot: Some(loot), ..
+                }) => self.own_loot.clone_from(&loot.elements),
                 MemberState::ProgressionPoints(ProgressionPointState {
                     pool_ids,
                     pool_counts,
@@ -393,6 +402,20 @@ impl World {
                 _ => {}
             }
         }
+    }
+
+    /// A world whose own loot tracker lists `loot`.
+    #[cfg(test)]
+    pub(crate) fn with_loot(loot: Vec<TrackedLoot>) -> Self {
+        Self {
+            own_loot: loot,
+            ..Self::default()
+        }
+    }
+
+    /// The bags of the own loot tracker that hold loot not taken yet.
+    pub fn loot_bags(&self) -> impl Iterator<Item = &TrackedLoot> {
+        self.own_loot.iter().filter(|bag| bag.state == LOOT_ROLLED)
     }
 
     /// The own bag, by bag slot (an empty slot has quantity 0).
