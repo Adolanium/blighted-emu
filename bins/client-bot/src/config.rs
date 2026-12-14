@@ -106,7 +106,7 @@ pub struct FleetConfig {
     #[serde(default)]
     pub quests: Vec<String>,
     /// Or the `Type` of the objectives each bot plays, in the order their achievements unlock
-    /// them (`Main`: the main story; with `quest_guide`).
+    /// them (`MainStoryQuest`: the main story; with `quest_guide`).
     #[serde(default)]
     pub quest_kind: Option<String>,
     /// Where each bot walks after its course, east and north, m; left out: it stands.
@@ -276,14 +276,14 @@ mod tests {
             .expect("the example loads")
             .fleet;
         assert_eq!(fleet.quest_pick(), Ok(None), "the example plays no quests");
-        fleet.quest_kind = Some("Main".to_owned());
+        fleet.quest_kind = Some("MainStoryQuest".to_owned());
         assert!(fleet.quest_pick().is_err(), "a kind needs the guide");
         fleet.quest_guide = Some(PathBuf::from("quest-guide.json"));
         assert_eq!(
             fleet.quest_pick(),
             Ok(Some((
                 Path::new("quest-guide.json"),
-                QuestPick::Kind("Main".to_owned())
+                QuestPick::Kind("MainStoryQuest".to_owned())
             )))
         );
         fleet.quests = vec!["01_Intro".to_owned()];

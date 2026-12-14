@@ -54,7 +54,7 @@ pub struct GuideNpc {
 pub struct GuideObjective {
     /// `ObjectiveID`.
     pub id: String,
-    /// `Type` (`Main`, `Side`, ...).
+    /// `Type` (`MainStoryQuest`, `Mission`, `Journey`, ...).
     pub kind: String,
     /// `RequiredLevel`.
     pub required_level: Option<u32>,
@@ -134,7 +134,7 @@ mod tests {
             level: "newworld_vitaeeterna".to_owned(),
             objectives: vec![GuideObjective {
                 id: "01_Intro".to_owned(),
-                kind: "Main".to_owned(),
+                kind: "MainStoryQuest".to_owned(),
                 required_level: Some(1),
                 required_achievement: None,
                 achievement: Some("Intro_Done".to_owned()),

@@ -76,11 +76,11 @@ course = ["stand", "walk_forward", "stand"]
 # dungeon_runs = 0
 # Quests: the quest guide of the content folder (`content-tool quest-guide` writes it). After
 # its course each bot plays the objectives of quests (ids, in order) or of quest_kind (a Type,
-# in the order their achievements unlock them: "Main" is the main story). It talks with the
+# in the order their achievements unlock them: "MainStoryQuest" is the main story). It talks with the
 # givers, plays each task (kill, talk, go to a place), and hands in. It needs goals = "enemies"
 # (the fights of the kill tasks). Each objective it cannot play gets a report line with why.
 # quest_guide = "local-data/content/25810808/open-world/quest-guide.json"
-# quest_kind = "Main"
+# quest_kind = "MainStoryQuest"
 # quests = ["<objective id>"]
 # Where each bot walks after its course, metres east and north. Left out, the bot stands.
 # walk_to = [east, north]

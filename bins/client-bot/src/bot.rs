@@ -429,7 +429,11 @@ impl FleetBot for LightBot {
             quests: self
                 .brain
                 .quests()
-                .map(|quester| quester.lines().to_vec())
+                .map(|quester| {
+                    let mut lines = quester.lines().to_vec();
+                    lines.extend(quester.in_hand());
+                    lines
+                })
                 .unwrap_or_default(),
         }
     }

@@ -362,6 +362,13 @@ fn print_run(
         for quest in &bot.quests {
             println!("bot {seat} quest {quest}");
         }
+        let played: Vec<String> = error_kinds(bot.played.iter().map(String::as_str))
+            .into_iter()
+            .map(|(recipe, count)| format!("{recipe} {count}"))
+            .collect();
+        if !played.is_empty() {
+            println!("bot {seat} played: {}", played.join(", "));
+        }
     }
     let count = |test: fn(&BotReport) -> bool| run.bots.iter().filter(|bot| test(bot)).count();
     println!(
