@@ -105,6 +105,11 @@ fn level_records(world: &WorldFile, volumes: &LevelQuestVolumes) -> LevelRecords
             .iter()
             .map(|spawn| (spawn.vitals_id, spawn.position))
             .collect(),
+        slices: world
+            .spawned
+            .iter()
+            .map(|slice| (slice.id, slice.position))
+            .collect(),
     }
 }
 

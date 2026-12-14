@@ -88,6 +88,22 @@ pub struct LevelRecords {
     pub volumes: Vec<(String, Place)>,
     /// The vitals spawns: the CRC-32 of the lowercase vitals id and the place.
     pub spawns: Vec<(u32, Place)>,
+    /// The slices the capitals spawn: the GDE id and the place.
+    pub slices: Vec<(u64, Place)>,
+}
+
+/// Steps per metre of the place fields of a slice's GDE id: x and y, then z
+/// (`nw_world::slice_data::spawned_gde_id`).
+const ACTOR_STEPS_PER_METRE: [f32; 3] = [8.0, 8.0, 4.0];
+
+/// The cell of `place` in the steps of a GDE id's place fields: an NPC record and the slice
+/// that spawns the NPC share it.
+fn actor_cell(place: Place) -> [i64; 3] {
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "world coordinates in steps"
+    )]
+    std::array::from_fn(|axis| (place[axis] * ACTOR_STEPS_PER_METRE[axis]).round() as i64)
 }
 
 /// The cell `cell` when it holds text.
@@ -103,6 +119,7 @@ fn flat(place: Place) -> [f32; 2] {
 /// The level joins the guide reads: places by NPC, territory, volume tag and enemy.
 struct LevelIndex<'a> {
     npc_places: HashMap<u32, Place>,
+    actors: HashMap<[i64; 3], Vec<u64>>,
     territory_spots: HashMap<u32, Place>,
     volumes: &'a [(String, Place)],
     spawns: HashMap<u32, Vec<[f32; 2]>>,
@@ -145,8 +162,13 @@ impl<'a> LevelIndex<'a> {
                 places.push(flat(*place));
             }
         }
+        let mut actors: HashMap<[i64; 3], Vec<u64>> = HashMap::new();
+        for (id, place) in &level.slices {
+            actors.entry(actor_cell(*place)).or_default().push(*id);
+        }
         Self {
             npc_places,
+            actors,
             territory_spots,
             volumes: &level.volumes,
             spawns,
@@ -155,6 +177,15 @@ impl<'a> LevelIndex<'a> {
 
     fn npc(&self, npc: &str) -> Option<Place> {
         self.npc_places.get(&lowercase_crc32(npc)).copied()
+    }
+
+    /// The GDE id of the one slice spawned at `place`; `None` when no slice or more than one
+    /// is (which one is the NPC is then Unknown).
+    fn actor(&self, place: Place) -> Option<u64> {
+        match self.actors.get(&actor_cell(place))?.as_slice() {
+            [only] => Some(*only),
+            _ => None,
+        }
     }
 }
 
@@ -552,10 +583,12 @@ fn named_npcs(
         .filter(|npc| seen.insert(npc.to_lowercase()))
         .filter_map(|npc| {
             let row = index.npc_rows.get(&npc.to_lowercase())?;
+            let place = places.npc(npc)?;
             Some(GuideNpc {
                 id: row.npc_id.clone(),
                 name: row.generic_name.clone(),
-                place: places.npc(npc)?,
+                place,
+                actor: places.actor(place),
             })
         })
         .collect();
@@ -592,6 +625,8 @@ mod tests {
     const MARKER_EAST: i64 = 900;
     const GIVER_PLACE: Place = [10.0, 20.0, 30.0];
     const TALKER_PLACE: Place = [40.0, 50.0, 60.0];
+    const GIVER_ACTOR: u64 = 0x2000_0000_0000_0007;
+    const TALKER_ACTOR: u64 = 0x3000_0000_0000_0007;
     const SWAP_PLACE: Place = [70.0, 80.0, 90.0];
     const SHRINE_SPOT: Place = [5.0, 6.0, 7.0];
     const VOLUME_CENTRE: Place = [11.0, 12.0, 13.0];
@@ -741,6 +776,14 @@ mod tests {
                 })
                 .chain([(lowercase_crc32("Other_Mob"), TALKER_PLACE)])
                 .collect(),
+            slices: vec![
+                (
+                    GIVER_ACTOR,
+                    [GIVER_PLACE[0] + 0.05, GIVER_PLACE[1], GIVER_PLACE[2]],
+                ),
+                (TALKER_ACTOR, TALKER_PLACE),
+                (TALKER_ACTOR + 1, TALKER_PLACE),
+            ],
         }
     }
 
@@ -856,6 +899,16 @@ mod tests {
         let giver = guide.npc(GIVER).expect("the giver");
         assert_eq!(giver.name, "@01_Giver");
         assert_eq!(giver.place, GIVER_PLACE, "the first record wins");
+        assert_eq!(
+            giver.actor,
+            Some(GIVER_ACTOR),
+            "the slice spawned in the giver's cell"
+        );
+        assert_eq!(
+            guide.npc(TALKER).expect("the talker").actor,
+            None,
+            "two slices share its cell: which one is it is Unknown"
+        );
     }
 
     #[test]

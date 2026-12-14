@@ -47,6 +47,12 @@ pub struct GuideNpc {
     pub name: String,
     /// Its place in the level, east, north and height, m.
     pub place: [f32; 3],
+    /// The GDE id of the slice that spawns it at that place, when one does. A talk request names
+    /// the NPC by it: its little-endian bytes, then 8 bytes (Observed: retail talks with
+    /// `@01_Aelstrom`, `@12_RegentJinJae`, `@12_Lochnir` and `@12_AllyaMusa` name this id; the
+    /// last 8 bytes were 0 for one and a value of Unknown source for the others).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<u64>,
 }
 
 /// One objective.
@@ -165,6 +171,7 @@ mod tests {
                 id: "01_Grace".to_owned(),
                 name: "@01_Grace".to_owned(),
                 place: [1.0, 2.0, 3.0],
+                actor: Some(0xcd48_5509_1949_635f),
             }],
         };
         let text = serde_json::to_string(&guide).expect("a guide writes");
