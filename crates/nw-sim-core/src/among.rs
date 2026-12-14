@@ -8,7 +8,7 @@
 //! goes no deeper in. A body above or under the player's capsule is not met.
 
 use crate::character::PLAYER_RADIUS_M;
-use crate::movement::{Ground, Position};
+use crate::movement::{CapsuleContact, Ground, Position};
 
 /// One character's body: its upright capsule, from its feet.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -109,7 +109,7 @@ pub struct AmongCharacters<'a, G: ?Sized> {
 impl<G: Ground + ?Sized> AmongCharacters<'_, G> {
     /// The outward unit normal at the first touch of the player's capsule with a character's
     /// capsule on the line from `from` to `to`, a wall test with the capsule's
-    /// [`PLAYER_RADIUS_M`] ahead of the step (`crate::character::wall_between`): the step itself
+    /// [`PLAYER_RADIUS_M`] ahead of the step: the step itself
     /// ends a radius short of `to`, and the capsules touch where the step's line comes within
     /// both radii of the body's centre. The first character met on the step counts. A step
     /// that starts in a body meets it only where it goes deeper in.
@@ -174,6 +174,48 @@ impl<G: Ground + ?Sized> AmongCharacters<'_, G> {
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, normal)| normal)
+    }
+}
+
+impl<G: ?Sized> AmongCharacters<'_, G> {
+    /// The characters' capsules within `reach_m` of the player's capsule of radius `radius_m`
+    /// around the upright middle line `line`, as contacts ([`CapsuleContact`]): each body
+    /// that reaches into the heights of the player's capsule ([`CharacterBody::spans`]) pushes
+    /// it straight away from the body's middle line on the ground plane, at the height of the
+    /// player's middle. The rule of [`Self::character_wall`]: a capsule meets a body at both
+    /// radii, and one that stands in a body (a negative gap) may leave it but not go deeper.
+    fn character_contacts(
+        &self,
+        [bottom, top]: [Position; 2],
+        radius_m: f32,
+        reach_m: f32,
+    ) -> impl Iterator<Item = CapsuleContact> + '_ {
+        let (low_m, high_m) = (bottom.z - radius_m, top.z + radius_m);
+        let middle_m = f32::midpoint(bottom.z, top.z);
+        self.characters
+            .iter()
+            .filter(move |body| body.spans(low_m, high_m))
+            .filter_map(move |body| {
+                let near = body.nearest_middle(bottom.x, bottom.y);
+                let apart = [bottom.x - near[0], bottom.y - near[1]];
+                let apart_m = apart[0].hypot(apart[1]);
+                let gap_m = apart_m - body.radius_m - radius_m;
+                if apart_m <= f32::EPSILON || gap_m > reach_m {
+                    return None;
+                }
+                let normal = [apart[0] / apart_m, apart[1] / apart_m, 0.0];
+                Some(CapsuleContact {
+                    point: [
+                        near[0] + normal[0] * body.radius_m,
+                        near[1] + normal[1] * body.radius_m,
+                        middle_m,
+                    ],
+                    normal,
+                    gap_m,
+                    face: normal,
+                    of_character: true,
+                })
+            })
     }
 }
 
@@ -253,6 +295,20 @@ impl<G: Ground + ?Sized> Ground for AmongCharacters<'_, G> {
         self.ground.first_solid(from, to)
     }
 
+    /// The level's faces near the capsule, and the capsules of the characters it reaches
+    /// ([`Self::character_contacts`]).
+    fn capsule_contacts(
+        &self,
+        line: [Position; 2],
+        radius_m: f32,
+        reach_m: f32,
+        contacts: &mut Vec<CapsuleContact>,
+    ) {
+        self.ground
+            .capsule_contacts(line, radius_m, reach_m, contacts);
+        contacts.extend(self.character_contacts(line, radius_m, reach_m));
+    }
+
     fn road_share(&self, x: f32, y: f32) -> f32 {
         self.ground.road_share(x, y)
     }
@@ -327,8 +383,7 @@ mod tests {
         }
     }
 
-    /// A wall test of a step from `from` to `to`, with the capsule's radius ahead of it as
-    /// `crate::character::wall_between` asks.
+    /// A wall test of a step from `from` to `to`, with the capsule's radius ahead of it.
     fn step_wall(from: Position, to: Position) -> Option<[f32; 2]> {
         let characters = [BODY];
         let ground = among_body(&characters);

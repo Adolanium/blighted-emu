@@ -17,6 +17,7 @@
 //! client sends: a client time would let a client make its own budget.
 
 use nw_world::WorldFile;
+pub use nw_world::collision_index::CapsuleContact;
 use nw_world::collision_index::MAX_WALKABLE_SLOPE_DEG;
 pub use nw_world::position::Position;
 use thiserror::Error;
@@ -82,6 +83,19 @@ pub trait Ground {
     /// knows only the terrain.
     fn first_solid(&self, _from: Position, _to: Position) -> Option<(Position, Option<u64>)> {
         None
+    }
+
+    /// The solids within `_reach_m` of the capsule of radius `_radius_m` around the middle line
+    /// `_line` (its lower and upper end), each face's nearest point to the line, added to
+    /// `_contacts` ([`nw_world::collision_index::CollisionIndex::capsule_contacts`]). None
+    /// where the implementation knows only the terrain.
+    fn capsule_contacts(
+        &self,
+        _line: [Position; 2],
+        _radius_m: f32,
+        _reach_m: f32,
+        _contacts: &mut Vec<CapsuleContact>,
+    ) {
     }
 
     /// How much of the ground at (`_x`, `_y`) is road, 0 to 1: the share of the road cells of the
@@ -167,6 +181,16 @@ impl<T: Ground + ?Sized> Ground for &T {
         (**self).first_solid(from, to)
     }
 
+    fn capsule_contacts(
+        &self,
+        line: [Position; 2],
+        radius_m: f32,
+        reach_m: f32,
+        contacts: &mut Vec<CapsuleContact>,
+    ) {
+        (**self).capsule_contacts(line, radius_m, reach_m, contacts);
+    }
+
     fn road_share(&self, x: f32, y: f32) -> f32 {
         (**self).road_share(x, y)
     }
@@ -228,6 +252,16 @@ impl<T: Ground + ?Sized> Ground for std::sync::Arc<T> {
 
     fn first_solid(&self, from: Position, to: Position) -> Option<(Position, Option<u64>)> {
         (**self).first_solid(from, to)
+    }
+
+    fn capsule_contacts(
+        &self,
+        line: [Position; 2],
+        radius_m: f32,
+        reach_m: f32,
+        contacts: &mut Vec<CapsuleContact>,
+    ) {
+        (**self).capsule_contacts(line, radius_m, reach_m, contacts);
     }
 
     fn road_share(&self, x: f32, y: f32) -> f32 {

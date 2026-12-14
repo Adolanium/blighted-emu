@@ -188,6 +188,27 @@ pub struct RayHit {
     pub entity: Option<u64>,
 }
 
+/// A solid near a capsule ([`CollisionIndex::capsule_contacts`]): the nearest point of one of
+/// its faces to the capsule's middle line.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CapsuleContact {
+    /// The point of the solid nearest the middle line, in the world.
+    pub point: Vec3,
+    /// The unit vector from that point to the nearest point of the middle line: the way the
+    /// solid pushes the capsule.
+    pub normal: Vec3,
+    /// How far the capsule's surface is from the solid, m: negative where the solid is inside
+    /// the capsule.
+    pub gap_m: f32,
+    /// The unit normal of the solid's face at the point, turned to the capsule's side (a round
+    /// shape's is [`Self::normal`]): a face that faces up at least the steepest walkable slope
+    /// is a floor, not a side.
+    pub face: Vec3,
+    /// Whether the solid is a character's body (a player's or a mob's) rather than the
+    /// level's; the level's contacts are not.
+    pub of_character: bool,
+}
+
 /// What a line meets in one shape: the parameter and the outward normal in the shape's space.
 #[derive(Debug, Clone, Copy)]
 struct LocalHit {
@@ -812,6 +833,128 @@ impl CollisionIndex {
         self.first_hit(from, to, Faces::Entering)
     }
 
+    /// Every face of the solids within `reach` of the capsule of radius `radius` around the
+    /// middle line from `from` to `to`: for each face (a mesh's or a box's triangle, a convex
+    /// solid's face, a cylinder's side as [`ROUND_SIDES`] faces) and each sphere and capsule, its
+    /// point nearest the middle line ([`CapsuleContact`]), added to `contacts`. The answer of a
+    /// character controller's shape cast: the planes a capsule slides along.
+    pub fn capsule_contacts(
+        &self,
+        [from, to]: [Vec3; 2],
+        radius: f32,
+        reach: f32,
+        contacts: &mut Vec<CapsuleContact>,
+    ) {
+        if self.grid.columns == 0 || self.grid.rows == 0 {
+            return;
+        }
+        let near = radius + reach;
+        let around = Bounds {
+            min: [0, 1, 2].map(|axis| from[axis].min(to[axis]) - near),
+            max: [0, 1, 2].map(|axis| from[axis].max(to[axis]) + near),
+        };
+        let (first_column, last_column) = self.grid.cell_range(
+            around.min[0],
+            around.max[0],
+            self.grid.origin[0],
+            self.grid.columns,
+        );
+        let (first_row, last_row) = self.grid.cell_range(
+            around.min[1],
+            around.max[1],
+            self.grid.origin[1],
+            self.grid.rows,
+        );
+        let one_cell = first_column == last_column && first_row == last_row;
+        for row in first_row..=last_row {
+            for column in first_column..=last_column {
+                for &index in self.grid.bodies_in(column, row) {
+                    let placed = &self.bodies[index as usize];
+                    if !placed.bounds.meets(&around) {
+                        continue;
+                    }
+                    if !one_cell {
+                        let (body_column, body_row) = self.grid.first_cell(&placed.bounds);
+                        if column != body_column.max(first_column) || row != body_row.max(first_row)
+                        {
+                            continue;
+                        }
+                    }
+                    self.body_contacts(placed, [from, to], radius, &around, contacts);
+                }
+            }
+        }
+        contacts.retain(|contact| contact.gap_m <= reach);
+    }
+
+    /// The contacts of [`Self::capsule_contacts`] with the solid of `placed`, whose faces are
+    /// looked for in the box `around`.
+    fn body_contacts(
+        &self,
+        placed: &PlacedBody,
+        line: [Vec3; 2],
+        radius: f32,
+        around: &Bounds,
+        contacts: &mut Vec<CapsuleContact>,
+    ) {
+        let index = placed.body.geometry as usize;
+        let place = &placed.body.place;
+        let Some(geometry) = self.shapes.geometries.get(index) else {
+            return;
+        };
+        let faces = |points: &[Vec3], triangle: [u32; 3]| {
+            let corners = triangle.map(|corner| transform_point(place, points[corner as usize]));
+            triangle_contact(corners, line, radius)
+        };
+        match geometry {
+            Geometry::Mesh { points, triangles } => {
+                let Some(Some(tree)) = self.shapes.trees.get(index) else {
+                    return;
+                };
+                let Some(inverse) = invert(place) else {
+                    return;
+                };
+                let local = around.placed(&inverse);
+                contacts.extend(
+                    tree_triangles_in(tree, &local)
+                        .into_iter()
+                        .filter_map(|triangle| triangles.get(triangle as usize))
+                        .filter(|corners| {
+                            corners
+                                .iter()
+                                .all(|&corner| usize::from(corner) < points.len())
+                        })
+                        .filter_map(|corners| faces(points, corners.map(u32::from))),
+                );
+            }
+            Geometry::Sphere { radius: own } => {
+                let centre = transform_point(place, [0.0; AXES]);
+                contacts.extend(round_contact(
+                    [centre, centre],
+                    own * place_scale(place),
+                    line,
+                    radius,
+                ));
+            }
+            Geometry::Capsule {
+                from,
+                to,
+                radius: own,
+            } => {
+                let ends = [transform_point(place, *from), transform_point(place, *to)];
+                contacts.extend(round_contact(ends, own * place_scale(place), line, radius));
+            }
+            Geometry::Box { .. } | Geometry::Cylinder { .. } | Geometry::Convex { .. } => {
+                let (points, triangles) = local_triangles(geometry);
+                contacts.extend(
+                    triangles
+                        .into_iter()
+                        .filter_map(|triangle| faces(&points, triangle)),
+                );
+            }
+        }
+    }
+
     /// The first surface of `faces` on the line from `from` to `to`.
     fn first_hit(&self, from: Vec3, to: Vec3, faces: Faces) -> Option<RayHit> {
         let direction = sub(to, from);
@@ -1185,6 +1328,174 @@ fn edge_rest(from: Vec3, to: Vec3, centre: [f32; GROUND_AXES], radius: f32) -> O
     let t = (half_b + reach.sqrt()) / level;
     let along = ground_along + t * way[UP];
     (0.0..=span_m).contains(&along).then_some(from[UP] + t)
+}
+
+/// The largest stretch of `place` along an axis: the factor of a placed sphere's or capsule's
+/// radius (a shape stretched unevenly is taken at its widest).
+fn place_scale(place: &Affine) -> f32 {
+    (0..AXES)
+        .map(|axis| {
+            let mut unit = [0.0; AXES];
+            unit[axis] = 1.0;
+            length(transform_vector(place, unit))
+        })
+        .fold(0.0, f32::max)
+}
+
+/// The contact of a round solid (the points within `own` of the segment `ends`) with the
+/// capsule of radius `radius` around `line`; `None` where the two middle lines meet.
+fn round_contact(
+    ends: [Vec3; 2],
+    own: f32,
+    line: [Vec3; 2],
+    radius: f32,
+) -> Option<CapsuleContact> {
+    let (on_line, on_solid) = segments_nearest(line, ends);
+    let apart = sub(on_line, on_solid);
+    let distance = length(apart);
+    if distance <= f32::EPSILON {
+        return None;
+    }
+    let normal = scale(apart, distance.recip());
+    Some(CapsuleContact {
+        point: add(on_solid, scale(normal, own)),
+        normal,
+        gap_m: distance - own - radius,
+        face: normal,
+        of_character: false,
+    })
+}
+
+/// The contact of the triangle `corners` (world, outward by its winding) with the capsule of
+/// radius `radius` around `line`; `None` for a triangle with no area. Where the middle line
+/// passes through the triangle, the push is the face's normal toward the side that holds more
+/// of the line.
+fn triangle_contact(corners: [Vec3; 3], line: [Vec3; 2], radius: f32) -> Option<CapsuleContact> {
+    let plane = cross(sub(corners[1], corners[0]), sub(corners[2], corners[0]));
+    let area = length(plane);
+    if area <= f32::EPSILON {
+        return None;
+    }
+    let plane = scale(plane, area.recip());
+    let (on_line, on_face) = segment_triangle_nearest(line, corners);
+    let apart = sub(on_line, on_face);
+    let distance = length(apart);
+    let normal = if distance > f32::EPSILON {
+        scale(apart, distance.recip())
+    } else {
+        let side = |point: Vec3| dot(sub(point, corners[0]), plane);
+        let (low, high) = (side(line[0]), side(line[1]));
+        let more = if high.abs() >= low.abs() { high } else { low };
+        if more >= 0.0 {
+            plane
+        } else {
+            scale(plane, -1.0)
+        }
+    };
+    let face = if dot(plane, normal) >= 0.0 {
+        plane
+    } else {
+        scale(plane, -1.0)
+    };
+    Some(CapsuleContact {
+        point: on_face,
+        normal,
+        gap_m: distance - radius,
+        face,
+        of_character: false,
+    })
+}
+
+/// The nearest points of the segment `line` and the triangle `corners`: (on the line, on the
+/// triangle). Where the line passes through the triangle, both are where it does.
+fn segment_triangle_nearest(line: [Vec3; 2], corners: [Vec3; 3]) -> (Vec3, Vec3) {
+    let direction = sub(line[1], line[0]);
+    if let Some(hit) = triangle_hit(corners, line[0], direction)
+        && (0.0..=1.0).contains(&hit.t)
+    {
+        let at = add(line[0], scale(direction, hit.t));
+        return (at, at);
+    }
+    let ends = line.map(|end| (end, triangle_nearest(corners, end)));
+    let edges =
+        [0, 1, 2].map(|edge| segments_nearest(line, [corners[edge], corners[(edge + 1) % 3]]));
+    let distance = |(a, b): &(Vec3, Vec3)| {
+        let apart = sub(*a, *b);
+        dot(apart, apart)
+    };
+    ends.into_iter()
+        .chain(edges)
+        .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+        .unwrap_or((line[0], corners[0]))
+}
+
+/// The point of the triangle `corners` nearest `point` (by the triangle's regions: a corner, an
+/// edge or the face).
+fn triangle_nearest([a, b, c]: [Vec3; 3], point: Vec3) -> Vec3 {
+    let (ab, ac, ap) = (sub(b, a), sub(c, a), sub(point, a));
+    let (d1, d2) = (dot(ab, ap), dot(ac, ap));
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = sub(point, b);
+    let (d3, d4) = (dot(ab, bp), dot(ac, bp));
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        return add(a, scale(ab, d1 / (d1 - d3)));
+    }
+    let cp = sub(point, c);
+    let (d5, d6) = (dot(ab, cp), dot(ac, cp));
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        return add(a, scale(ac, d2 / (d2 - d6)));
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        return add(b, scale(sub(c, b), (d4 - d3) / ((d4 - d3) + (d5 - d6))));
+    }
+    let total = (va + vb + vc).recip();
+    add(a, add(scale(ab, vb * total), scale(ac, vc * total)))
+}
+
+/// The nearest points of the segments `first` and `second`: (on the first, on the second).
+fn segments_nearest(first: [Vec3; 2], second: [Vec3; 2]) -> (Vec3, Vec3) {
+    let (d1, d2) = (sub(first[1], first[0]), sub(second[1], second[0]));
+    let r = sub(first[0], second[0]);
+    let (a, e, f) = (dot(d1, d1), dot(d2, d2), dot(d2, r));
+    let (s, t) = if a <= f32::EPSILON && e <= f32::EPSILON {
+        (0.0, 0.0)
+    } else if a <= f32::EPSILON {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = dot(d1, r);
+        if e <= f32::EPSILON {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b = dot(d1, d2);
+            let denominator = a * e - b * b;
+            let mut s = if denominator > f32::EPSILON {
+                ((b * f - c * e) / denominator).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut t = (b * s + f) / e;
+            if t < 0.0 {
+                t = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = ((b - c) / a).clamp(0.0, 1.0);
+            }
+            (s, t)
+        }
+    };
+    (add(first[0], scale(d1, s)), add(second[0], scale(d2, t)))
 }
 
 /// The point of the segment from `from` to `to` nearest `point`.

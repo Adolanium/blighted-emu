@@ -1635,6 +1635,10 @@
             {
               "check": "A run into a railing no longer stalls the sim (2026-12-14, tests): each blocked move asked the level collision some 25,000 questions, so one player at a stair railing held a sim 6 s behind and the director moved the player to another sim (a disconnect). The slide tries now ask only whether a try is free: about 4,500 questions, the same moves. Not yet checked live.",
               "proof": "tests"
+            },
+            {
+              "check": "The body glides along railings, fences, posts and crates as the client does (2026-12-14, tests and a replay of 12 retail captures): the player capsule now slides along the faces it touches, and a slide keeps the keys' speed. Before, the rays stood the body for up to 26 records at a town railing with the keys held. In 2825 retail walking windows the stops retail does not have fell from 4.29 % to 3.02 % and the 90th percentile error from 1.66 m to 1.55 m; the share past 0.5 m stayed at 41.8 % (41.5 % before). The same replay runs 8 times faster. Not yet checked live.",
+              "proof": "tests"
             }
           ]
         },

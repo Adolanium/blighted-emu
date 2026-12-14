@@ -196,12 +196,16 @@ Query speed (one thread, 1,000,000 random queries near bodies, phase-1 file): op
 - The player body moves by its keys, the slayer engine's root motion
   (`crates/nw-sim-core/src/cage_runner.rs`) and the level physics
   (`crates/nw-sim-core/src/tracking.rs`); the camera never places it.
-- `crates/nw-sim-core/src/character.rs`: a body walks off edges and falls on any floor. A wall
-  stops it only where a solid too steep to stand on still stands at the step-up's highest
-  detection height (1.3 m) over its feet, a capsule radius ahead, and it slides along the wall
-  (`stop_at_walls`, run-15 note 2026-09-22; a stop at the level's solids a step above the feet
-  erred by 0.73 m against 0.22 m: the client's capsule steps onto low rocks and rails, and with
-  no wall at all run 15 walked the body into the 4 m block under the beach stair landing). The speed is along the slope: on the
+- `crates/nw-sim-core/src/character.rs`: a body walks off edges and falls on any floor. The
+  player capsule (radius 0.41 m) slides along the level's solids (`slide_along_solids`,
+  2026-12-14): each 0.1 m part of a move asks for the solid faces near the capsule, turns each
+  face too steep to stand on into an upright plane, and clips the move to all planes at once.
+  A face whose solid top the body can step onto (0.376 m, or 0.65 m with the automatic
+  step-up where its standing space holds) is no plane; a face that faces down (a solid's
+  underside) takes the floor under it as that top. A character's body cuts the speed to the
+  part of the move it kept; a level solid does not. Before 2026-12-14 rays at 1.3 m over the
+  feet found the walls (`stop_at_walls`, run-15 note 2026-09-22); they missed posts and rails
+  and stood the body at railings. The speed is along the slope: on the
   terrain by the floor's rise in the record; on a structure by the rise across the player's
   capsule (`PLAYER_RADIUS_M` 0.41 ahead and behind) and only uphill (6.1).
 - The tutorial's asset entities (5.1).

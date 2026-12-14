@@ -51,8 +51,8 @@ pub use grid::SpatialGrid;
 pub use interest::{Interest, InterestChanges};
 pub use level_ground::{LevelGround, player_level_ground};
 pub use movement::{
-    CellBounds, Ground, GroundCheck, Jump, Motion, MotionState, MoveLimits, MoveLimitsError,
-    MoveRefusal, NoGround, Position,
+    CapsuleContact, CellBounds, Ground, GroundCheck, Jump, Motion, MotionState, MoveLimits,
+    MoveLimitsError, MoveRefusal, NoGround, Position,
 };
 pub use new_player::{
     StartBeach, TUTORIAL_EXIT, TUTORIAL_EXIT_RADIUS_M, TUTORIAL_FOLDER, TUTORIAL_START,

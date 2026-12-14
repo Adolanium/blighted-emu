@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::sync::RwLock;
 
-use crate::movement::{Ground, Position};
+use crate::movement::{CapsuleContact, Ground, Position};
 
 /// The distance between the points of the ground that the rule looks at around the feet (our
 /// engineering limit: half of the common body radius of 0.5 m).
@@ -362,6 +362,17 @@ impl<G: Ground> Ground for WalkMapGround<G> {
         self.ground.first_solid(from, to)
     }
 
+    fn capsule_contacts(
+        &self,
+        line: [Position; 2],
+        radius_m: f32,
+        reach_m: f32,
+        contacts: &mut Vec<CapsuleContact>,
+    ) {
+        self.ground
+            .capsule_contacts(line, radius_m, reach_m, contacts);
+    }
+
     fn road_share(&self, x: f32, y: f32) -> f32 {
         self.ground.road_share(x, y)
     }
@@ -430,6 +441,16 @@ impl Ground for OffMap<'_> {
         self.0.first_solid(from, to)
     }
 
+    fn capsule_contacts(
+        &self,
+        line: [Position; 2],
+        radius_m: f32,
+        reach_m: f32,
+        contacts: &mut Vec<CapsuleContact>,
+    ) {
+        self.0.capsule_contacts(line, radius_m, reach_m, contacts);
+    }
+
     fn road_share(&self, x: f32, y: f32) -> f32 {
         self.0.road_share(x, y)
     }
@@ -489,6 +510,17 @@ impl<G: Ground + ?Sized> Ground for SizedGround<'_, G> {
 
     fn first_solid(&self, from: Position, to: Position) -> Option<(Position, Option<u64>)> {
         self.ground.first_solid(from, to)
+    }
+
+    fn capsule_contacts(
+        &self,
+        line: [Position; 2],
+        radius_m: f32,
+        reach_m: f32,
+        contacts: &mut Vec<CapsuleContact>,
+    ) {
+        self.ground
+            .capsule_contacts(line, radius_m, reach_m, contacts);
     }
 
     fn road_share(&self, x: f32, y: f32) -> f32 {

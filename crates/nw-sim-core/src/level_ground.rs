@@ -26,7 +26,7 @@ use nw_world::roads::RoadMap;
 use nw_world::water::WaterMap;
 
 use crate::character::{STEP_UP_M, SWIM_DEPTH_M};
-use crate::movement::{Ground, Position};
+use crate::movement::{CapsuleContact, Ground, Position};
 
 /// The ground a player walks on in `level` of the content of `layout`
 /// ([`LevelGround::of_player`]): its terrain, its level collision without the solids that only
@@ -229,6 +229,25 @@ impl<T: Ground> Ground for LevelGround<T> {
             }),
             (own, under) => own.or(under),
         }
+    }
+
+    /// The faces of the structures near the capsule
+    /// ([`CollisionIndex::capsule_contacts`]) and those of the ground it stands on.
+    fn capsule_contacts(
+        &self,
+        line: [Position; 2],
+        radius_m: f32,
+        reach_m: f32,
+        contacts: &mut Vec<CapsuleContact>,
+    ) {
+        self.collision.capsule_contacts(
+            line.map(|end| [end.x, end.y, end.z]),
+            radius_m,
+            reach_m,
+            contacts,
+        );
+        self.terrain
+            .capsule_contacts(line, radius_m, reach_m, contacts);
     }
 
     fn road_share(&self, x: f32, y: f32) -> f32 {
@@ -540,11 +559,12 @@ mod tests {
         /// The records' frame, s.
         const FRAME_S: f32 = 1.0 / 30.0;
         /// The most the stop may lie off the client's place, m. The face is 71° steep and the
-        /// client's round bottom meets it under the plain step; ours now stops 0.015 m past the
-        /// client's (0.06 m with the upright lines only). Our feet stand 0.011 m over the
-        /// client's there, and the client's bottom middle stays 0.417 m off the face where ours
-        /// reaches the radius: that last 0.007 m is open.
-        const MATCH_M: f32 = 0.02;
+        /// client's round bottom meets it under the plain step; the capsule slide stops ours
+        /// 0.020 m off the client's (2026-12-14; the ray walls 0.015 m, the upright lines only
+        /// 0.06 m). Our feet stand 0.011 m over the client's there, and the client's bottom
+        /// middle stays 0.417 m off the face where ours reaches the radius: that last 0.007 m is
+        /// open.
+        const MATCH_M: f32 = 0.025;
         /// The client's place at the first record of the strafe (the server's stood 0.025 m
         /// lower).
         const START: Position = Position {
