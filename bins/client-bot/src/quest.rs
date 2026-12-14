@@ -368,11 +368,21 @@ impl Quester {
             TaskKind::Other { .. } => 1,
             TaskKind::Interact { .. } | TaskKind::Have { .. } => 2,
         });
-        let known = known.first().copied();
-        let Some((task, progress)) = known else {
-            // Its tasks came and none runs: it is done. No task yet: they come in a later
-            // state, the bot waits.
-            if !mine.is_empty() && running.is_empty() && objective.turn_in.is_some() {
+        // The server lists a task only once it has progress (`ObjectiveRun::listed`): with none
+        // running, the first task of the tree that is not listed yet is the next one, at 0.
+        let unlisted = || {
+            objective
+                .tasks
+                .iter()
+                .find(|task| {
+                    !mine
+                        .iter()
+                        .any(|entry| entry.task == lowercase_crc32(&task.id))
+                })
+                .map(|task| (task, 0))
+        };
+        let Some((task, progress)) = known.first().copied().or_else(unlisted) else {
+            if running.is_empty() && objective.turn_in.is_some() {
                 self.enter(Stage::ToTurnIn, now_ms);
                 return Ok(QuestNext::Stand);
             }
@@ -687,14 +697,14 @@ mod tests {
         );
         assert_eq!(
             quester.step(&world, [0.0, 0.0], 0),
-            QuestNext::Stand,
-            "the tasks of the objective it has did not come yet: the bot waits"
+            QuestNext::Fight { at: KILL_PLACE },
+            "no task has progress yet, so the server lists none: the bot plays the first one"
         );
         assert!(quester.lines().is_empty(), "no objective ended");
         assert_eq!(
             quester.in_hand(),
             Some(format!(
-                "{QUEST}: in hand (Tasks; 0 task states; last Stand)"
+                "{QUEST}: in hand (Tasks; 0 task states; last Fight {{ at: {KILL_PLACE:?} }})"
             ))
         );
     }
