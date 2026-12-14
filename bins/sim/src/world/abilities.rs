@@ -7255,6 +7255,42 @@ mod tests {
                 );
             }
 
+            /// A pad's stick rolled from ahead through the side to the back over two records
+            /// still plays `Sprint_180_Turn`: the runner reads the stick against the server
+            /// body's own facing, which turns at its facing entry's rate, not against the facing
+            /// other players see, which takes the stick's way at once. Observed (VM 2026-12-14,
+            /// build e6d07e79, a pad player's 2,415 records with a tilted stick): the runner's
+            /// body turn was the stick's way of the record before, so no character-relative stick
+            /// test saw the stick behind the body, and `Sprint_180_Turn` ran in no record.
+            #[test]
+            fn a_pad_sprint_stick_rolled_back_through_the_side_turns_by_the_clip() {
+                const SPRINT_RECORDS: usize = 30;
+                /// The most records from the back stick to the turn's start.
+                const START_RECORDS: usize = 3;
+                const TURN: &str = "Sprint_180_Turn";
+                const FORWARD_STICK: [f32; 2] = [0.0, 1.0];
+                const SIDE_STICK: [f32; 2] = [1.0, 0.0];
+                const BACK_STICK: [f32; 2] = [0.0, -1.0];
+                let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
+                driven.put_away();
+                driven.tilt(FORWARD_STICK);
+                for _ in 0..SPRINT_RECORDS {
+                    driven.read(&[]);
+                }
+                driven.tilt(SIDE_STICK);
+                driven.read(&[]);
+                let mut plays = vec![driven.running()];
+                driven.tilt(BACK_STICK);
+                for _ in 0..START_RECORDS {
+                    driven.read(&[]);
+                    plays.push(driven.running());
+                    if driven.runs(TURN) {
+                        break;
+                    }
+                }
+                assert!(driven.runs(TURN), "{plays:?}");
+            }
+
             /// The record of the click after an aimed ability's key or the start of an aim: about
             /// 0.6 s later (retail `general-other-01`: Sacred Ground's key at 78.857 s, the click
             /// at 79.458 s, the spell at 79.792 s; the hatchet's aimed throw takes a click from

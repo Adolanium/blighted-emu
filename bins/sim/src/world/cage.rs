@@ -14,7 +14,7 @@ use nw_formats::mannequin::{
     CageWorld, CooldownTest, EmoteRequest, EngineTest, ManaCompare, StatusTest, ValueCompare,
 };
 use nw_formats::objectstream::lowercase_crc32;
-use nw_messages::client_input::PLAY_INTERACTION_ANIMATION_KIND;
+use nw_messages::client_input::{GAMEPAD_FLAG_BIT, PLAY_INTERACTION_ANIMATION_KIND};
 use nw_messages::paperdoll::slot;
 use nw_messages::{InputRecord, MAX_MAPPED_SLOTS};
 use nw_sim_core::cage_body::{
@@ -241,6 +241,29 @@ fn weapon_classes(data: &CombatData, gear: Option<&Gear>, item: Option<&str>) ->
         .collect()
 }
 
+/// The yaw (the camera yaw convention) that the script runner of `player` reads as its body's
+/// facing in `record`: its character-relative stick and key tests and its velocity direction
+/// tests read it. A game pad's record reads the server body's own yaw
+/// ([`nw_sim_core::TrackedBody::body_yaw`]), which the facing entries turn at their rates.
+/// Observed (sweep, `FUN_142bf50e0`, the `IfAnalogInput` test): with
+/// `UseCharacterRelativeAngle` (field `+0x3d`) the client turns the stick by the record's view
+/// rotation (state `+0xd0`) and measures it against the entity's own rotation (slot `0x50`, then
+/// slot `0x28`). The facing other players see ([`super::facing::Facing`]) takes a pad stick's
+/// way at once: read by the runner, every stick lay ahead of the body. Observed (VM 2026-12-14,
+/// build e6d07e79, a pad player's records 18718 and 18719): the runner's body turn went from 173
+/// to 12 degrees in one record while the server body still ran the other way, and
+/// `Sprint_180_Turn` ran in none of 2,415 pad records with a tilted stick. A keyboard's record
+/// keeps the facing other players see (findings `2026-12-10-client-movement-combat-sweep.md`,
+/// pass 15: not changed for the keys).
+pub(super) fn runner_facing_yaw(player: &Player, record: &InputRecord) -> Option<f32> {
+    let pad = record.bit_0.unwrap_or_default() >> GAMEPAD_FLAG_BIT & 1 == 1;
+    if pad {
+        player.tracked.body_yaw().or(player.facing.yaw)
+    } else {
+        player.facing.yaw
+    }
+}
+
 /// Reads input `record` (frame time `frame_s`, counter `counter`) of `player` into its script
 /// runner `runner` at `now_ms` (`server_ms` on the server clock, which the status effect store
 /// keeps), with the body turned `body_turn_deg` clockwise of the camera, the weapon in the hand
@@ -331,7 +354,7 @@ pub(super) fn step(
         },
         velocity: [f64::from(right), f64::from(forward), 0.0],
         // Before its first input it faces yaw 0, as its body turn reads it.
-        facing_yaw: player.facing.yaw.unwrap_or_default(),
+        facing_yaw: runner_facing_yaw(player, record).unwrap_or_default(),
         mount: health.mount,
         belong: health.belong,
         trading: health.trading,

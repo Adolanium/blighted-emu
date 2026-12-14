@@ -2659,6 +2659,12 @@ impl Character {
         self.position
     }
 
+    /// The yaw its body faces (radians, the camera yaw convention), as the facing entries of the
+    /// player's script runner turned it; `None` before its first record.
+    pub const fn body_yaw(&self) -> Option<f32> {
+        self.body_yaw
+    }
+
     /// Its velocity in the ground plane, m/s.
     pub fn velocity(&self) -> [f32; 2] {
         [
