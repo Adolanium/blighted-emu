@@ -2107,24 +2107,29 @@ impl CageRunner {
                 .map(|(_, keys)| keys)
                 .filter(KeyMotion::holds)
                 .map(|keys| keys.brake_mps2()),
-            ability_keys: latest_first()
-                .filter(|index| state.running[*index].is_step())
-                .find_map(|index| {
-                    self.motion_entry(state, frame, index, |entry| match entry {
-                        BodyMotion::Keys(keys) => Some(*keys),
-                        _ => None,
-                    })
-                })
-                .and_then(|(_, keys)| {
-                    let speed = keys
-                        .speed_mps
-                        .filter(|speed| speed.iter().any(|part| *part > 0.0))?;
-                    Some(AbilityKeys {
-                        speed_mps: [speed[0], speed[1]],
-                        brake_mps2: keys.brake_mps2(),
-                    })
-                }),
+            ability_keys: self.moving_keys(state, frame, true),
+            action_keys: self.moving_keys(state, frame, false),
         }
+    }
+
+    /// The key motion of the last started running action that is an ability step (`steps`) or
+    /// is none, whose key motion entry gives the keys a speed ([`AbilityKeys::of`]).
+    fn moving_keys(
+        &self,
+        state: &RunnerState,
+        frame: &CageFrame<'_>,
+        steps: bool,
+    ) -> Option<AbilityKeys> {
+        (0..state.running.len())
+            .rev()
+            .filter(|index| state.running[*index].is_step() == steps)
+            .find_map(|index| {
+                self.motion_entry(state, frame, index, |entry| match entry {
+                    BodyMotion::Keys(keys) => Some(*keys),
+                    _ => None,
+                })
+            })
+            .and_then(|(_, keys)| AbilityKeys::of(keys))
     }
 
     /// The `AnimationDrivenMotion` entry of the running action named `action` (any case) after
