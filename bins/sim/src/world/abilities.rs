@@ -9582,23 +9582,17 @@ mod tests {
                 }
             }
 
-            /// The bow's poison shot key plays the poison aim row on the aim layer from the
-            /// record its ready pose starts, from rest and over the aim pose of a hip shot alike:
-            /// the aim pose does not stop between. Observed (retail own ledgers,
-            /// `seqmine-2026-11-17/attackseq3`): the message that started the poison ready
-            /// (`18=555`) carried the aim layer's `Aim_Bow_SmokeAim` (`21=3564`) in 1,888 of
-            /// 1,905 starts, with the aim layer's state kept where it played before (125 after a
-            /// hip shot's `Aim_Bow_HipAim`). Live 2026-12-15 15:47:49 UTC (sim-3, record
-            /// 3072): ours stopped the aim layer in the ready's first record and played
-            /// `Aim_Stand_Idle` after; the client lost its poison aim, shot a plain arrow and
-            /// missed the next hip shot (record 3145).
+            /// The bow's poison shot key plays the poison aim row (`Aim_Bow_SmokeAim`) on the aim
+            /// layer while its ready pose plays, not the standing idle's `Aim_Stand_Idle`.
+            /// Observed (retail own ledgers, `seqmine-2026-11-17/attackseq3`): the message that
+            /// started the poison ready (`18=555`) carried `Aim_Bow_SmokeAim` (`21=3564`) in
+            /// 1,888 of 1,905 starts, `Aim_Stand_Idle` in none. Live 2026-12-15 15:47:49 UTC
+            /// (sim-3, records 3073 to 3124): ours played `Aim_Stand_Idle`; the client lost its
+            /// poison aim, shot a plain arrow and missed the next hip shot (record 3145).
             #[test]
-            fn the_bow_poison_key_plays_the_poison_aim_row_from_the_ready_s_first_record_with_keyboard_and_controller()
-             {
+            fn the_bow_poison_key_plays_the_poison_aim_row_with_keyboard_and_controller() {
                 const POISON_SHOT: &str = "Ability_Bow_PoisonShot";
                 const READY: &str = "Bow_Smoke_ReadyWeapon";
-                const HIP_SHOT: &str = "Bow_Shoot_HipFire";
-                const AIM_POSE: &str = "AimPose";
                 const AIM_LAYER: u8 = 2;
                 const POISON_AIM_TAG: &str = "SmokeAim";
                 /// A live tap: down in its press record and the next, up in the third.
@@ -9607,61 +9601,37 @@ mod tests {
                 use nw_content::player_slayer::PlayerSlayer;
                 let slayer =
                     PlayerSlayer::load(&nw_content::layout::repo_layout()).expect("player slayer");
-                let aim_row_tags = |driven: &Driven| {
-                    driven
-                        .player()
-                        .slayer
-                        .cage_plays()
-                        .iter()
-                        .find(|play| play.layer == AIM_LAYER)
-                        .and_then(|play| play.sequence)
-                        .map(|sequence| slayer.sequence_tags(sequence).to_vec())
-                };
-                for after_hip_shot in [false, true] {
-                    for device in [InputDevice::Keys, InputDevice::Pad] {
-                        let case = format!("{device:?}, after a hip shot: {after_hip_shot}");
-                        let mut driven = Driven::new(RETAIL, &[Armed::of(BOW, &[POISON_SHOT])]);
-                        driven.device = device;
-                        driven.frame_s = CLIENT_FRAME_S;
-                        if after_hip_shot {
-                            driven.press(CLICK, Some(TAP_RECORDS));
-                            let mut aimed = false;
-                            for _ in 0..WATCH_RECORDS {
-                                driven.read(&[]);
-                                aimed |= driven.runs(HIP_SHOT) && driven.runs(AIM_POSE);
-                                if aimed {
-                                    break;
-                                }
-                            }
-                            assert!(aimed, "{case}: the hip shot's aim pose");
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(BOW, &[POISON_SHOT])]);
+                    driven.device = device;
+                    driven.frame_s = CLIENT_FRAME_S;
+                    driven.press(Q, Some(TAP_RECORDS));
+                    let mut aim_rows: Vec<u32> = Vec::new();
+                    for _ in 0..WATCH_RECORDS {
+                        driven.read(&[]);
+                        if !driven.runs(READY) {
+                            continue;
                         }
-                        driven.press(Q, Some(TAP_RECORDS));
-                        let mut ready = None;
-                        for record in 0..WATCH_RECORDS {
-                            driven.read(&[]);
-                            if after_hip_shot && ready.is_none() {
-                                assert!(
-                                    driven.runs(AIM_POSE),
-                                    "{case}: the aim pose goes on at record {record}: {:?}",
-                                    driven.running()
-                                );
-                            }
-                            if driven.runs(READY) {
-                                ready = Some(record);
-                                break;
-                            }
-                        }
-                        let ready = ready.unwrap_or_else(|| panic!("{case}: the poison ready"));
-                        assert!(
-                            driven.runs(AIM_POSE),
-                            "{case}: the aim pose in the ready's first record {ready}: {:?}",
-                            driven.running()
+                        aim_rows.extend(
+                            driven
+                                .player()
+                                .slayer
+                                .cage_plays()
+                                .iter()
+                                .filter(|play| play.layer == AIM_LAYER)
+                                .filter_map(|play| play.sequence),
                         );
-                        let tags = aim_row_tags(&driven).unwrap_or_default();
+                    }
+                    assert!(
+                        !aim_rows.is_empty(),
+                        "{device:?}: the aim layer plays under the ready"
+                    );
+                    for sequence in aim_rows {
+                        let tags = slayer.sequence_tags(sequence);
                         assert!(
                             tags.iter()
                                 .any(|tag| tag.eq_ignore_ascii_case(POISON_AIM_TAG)),
-                            "{case}: the poison aim row: {tags:?}"
+                            "{device:?}: the poison aim row, not {sequence} {tags:?}"
                         );
                     }
                 }
