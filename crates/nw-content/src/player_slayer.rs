@@ -22,10 +22,6 @@ use crate::layout::{ContentLayout, PLAYER_SLAYER, write_atomic};
 /// The separator of a fragment and each tag in a sequence's name (`Idle_1H_Melee_Flail`).
 const NAME_SEPARATOR: char = '_';
 
-/// The bow's weapon tag, lowercase: of two sequences of one rank, the bow's own plays
-/// ([`PlayerSlayer::sequence_for`]).
-const BOW_TAG: &str = "bow";
-
 /// How many sequences deep a sequence's entry is looked for along its first bases.
 const BASES_DEEP: usize = 4;
 
@@ -112,9 +108,8 @@ pub struct SlayerTable {
 }
 
 /// The rank of a sequence in a tag state ([`PlayerSlayer::sequence_for`]): the sum of its tag
-/// priorities, its tag count, whether it has the bow's tag, how deep it builds on others, and
-/// whether it has no name.
-type Rank = (u32, usize, bool, usize, bool);
+/// priorities, its tag count, how deep it builds on others, and whether it has no name.
+type Rank = (u32, usize, usize, bool);
 
 /// What the rule knows of one sequence.
 #[derive(Debug, Clone, Default)]
@@ -299,24 +294,13 @@ impl PlayerSlayer {
         self.table.sequences.is_empty()
     }
 
-    /// Whether the table has fragment `fragment` (any case).
-    #[must_use]
-    pub fn has_fragment(&self, fragment: &str) -> bool {
-        self.fragments.contains_key(&key(fragment))
-    }
-
     /// The number of the sequence the client plays for `fragment` with the tags `tags` (any
     /// case), counted from 0; `None` when the fragment has no sequence whose tags `tags` all
     /// hold.
     ///
     /// Of the fragment's sequences whose every tag is in `tags`: the highest sum of tag
-    /// priorities, then the most tags, then one with the bow's tag ([`BOW_TAG`]), then the one
-    /// that builds deepest on others, then one with no name, then the lowest number. Observed (retail own ledgers, seqmine
-    /// attackseq3): the bow's poison aim plays `Aim_Bow_SmokeAim` on the aim layer, not
-    /// `Aim_Stand_Idle`, though the standing idle's tags hold too (at 1,888 of 1,905 poison
-    /// ready starts, `Aim_Stand_Idle` at none); live 2026-12-15 15:47:51 UTC (sim-3), the client
-    /// lost its own poison aim under our `Aim_Stand_Idle` and missed the next hip shot. Retail proves it for the bow
-    /// only, so it holds for the bow's rows only; the client rule is Unknown. A sequence built on an entry with the same tags is
+    /// priorities, then the most tags, then the one that builds deepest on others, then one
+    /// with no name, then the lowest number. A sequence built on an entry with the same tags is
     /// that entry with the weapon in the hand (the musket's reload `887` on `4201`; the flail
     /// and shield's stand `3121`, with the weapon's own clip, beside the named `3972`).
     #[must_use]
@@ -377,9 +361,8 @@ impl PlayerSlayer {
                     })
             })
             .sum();
-        let for_bow = known.tags.iter().any(|tag| tag == BOW_TAG);
         let unnamed = self.table.sequences[number as usize].name.is_none();
-        Some((priority, known.tags.len(), for_bow, known.depth, unnamed))
+        Some((priority, known.tags.len(), known.depth, unnamed))
     }
 
     /// The tags the client's locomotion action of the fragment of sequence `sequence` (counted
@@ -690,44 +673,6 @@ mod tests {
             table.sequence_for(HEAVY, &[MASTER]),
             None,
             "the built one needs the named one's tags too"
-        );
-    }
-
-    /// Retail (seqmine attackseq3): the bow's poison aim plays `Aim_Bow_SmokeAim` on the aim
-    /// layer, not `Aim_Stand_Idle`, whose tags the standing idle holds too; with no aim tag the
-    /// standing idle's row plays.
-    #[test]
-    fn of_two_sequences_of_one_rank_the_bow_s_own_plays() {
-        const AIM: &str = "Aim";
-        const STAND_IDLE: [&str; 2] = ["Stand", "Idle"];
-        const BOW_SMOKE_AIM: [&str; 2] = ["Bow", "SmokeAim"];
-        let table = PlayerSlayer::new(SlayerTable {
-            tag_priorities: BTreeMap::new(),
-            fragments: vec![SlayerFragment {
-                name: AIM.to_owned(),
-                entries: vec![
-                    STAND_IDLE.map(str::to_owned).to_vec(),
-                    BOW_SMOKE_AIM.map(str::to_owned).to_vec(),
-                ],
-            }],
-            sequences: vec![
-                recipe(Some("Aim_Stand_Idle"), &[], &STAND_IDLE),
-                recipe(Some("Aim_Bow_SmokeAim"), &[], &BOW_SMOKE_AIM),
-            ],
-            weapon_tags: Vec::new(),
-            move_tags: BTreeMap::new(),
-        });
-        let [stand, idle] = STAND_IDLE;
-        let [bow, smoke_aim] = BOW_SMOKE_AIM;
-        assert_eq!(
-            table.sequence_for(AIM, &[stand, idle, bow, smoke_aim]),
-            Some(1),
-            "the bow's row over the shared row of the same rank"
-        );
-        assert_eq!(
-            table.sequence_for(AIM, &[stand, idle, bow]),
-            Some(0),
-            "no aim tag: the shared row"
         );
     }
 

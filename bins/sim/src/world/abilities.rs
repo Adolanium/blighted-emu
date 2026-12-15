@@ -8053,23 +8053,13 @@ mod tests {
                         .and_then(|record| self.times.get(record + 1).copied())
                 }
 
-                /// The times the rain's shot action ([`RAIN_SHOT_ACTION`]) started to play: the
-                /// changes of the plays that hold it after one that does not. Other plays change
-                /// while it plays: the aim pose ends with the shot's `AimDownSightsAbility`.
+                /// The times the rain's shot action ([`RAIN_SHOT_ACTION`]) started to play.
                 fn rain_shots(&self) -> Vec<u64> {
-                    let shoots = |plays: &[(String, String)]| {
-                        plays.iter().any(|(own, _)| own == RAIN_SHOT_ACTION)
-                    };
-                    let mut shooting = false;
-                    let mut starts = Vec::new();
-                    for (at, plays) in &self.plays {
-                        let now = shoots(plays);
-                        if now && !shooting {
-                            starts.push(*at);
-                        }
-                        shooting = now;
-                    }
-                    starts
+                    self.plays
+                        .iter()
+                        .filter(|(_, plays)| plays.iter().any(|(own, _)| own == RAIN_SHOT_ACTION))
+                        .map(|(at, _)| *at)
+                        .collect()
                 }
 
                 /// The casts of the rain that the shots make: for each start of the rain's shot
@@ -8298,12 +8288,7 @@ mod tests {
             /// tag group were not in the table), so every later Q was refused and the click shot
             /// a plain `BowAttack1`; the passive's spell counted as Rain of Arrows' placed spell,
             /// so its shot fired 400 ms after F with no click, and the shot's start ended the
-            /// ability. The click at 11,370, past the shot's `CanTransition` (567 ms), cuts the
-            /// shot with a hip shot, and the ability ends there: retail (own ledgers,
-            /// `seqmine-2026-11-17/attackseq3`) started 125 of 172 hip shots within 2 s of a
-            /// Rain of Arrows shot before its end, the first 500 ms after its start; the shot's
-            /// `HeavyAim`, which the hip shot needs off, goes off with the aim's exit
-            /// (the runner's late group clears of the bow's abilities).
+            /// ability.
             #[test]
             fn the_live_bow_keys_shoot_penetrating_shot_after_splinter_shot_and_place_the_rain() {
                 const SECOND_Q_MS: u64 = 6_660;
@@ -8340,22 +8325,9 @@ mod tests {
                 let shot_end = live
                     .fragment_done_at(rain_shots[0], live.rain_shot_ms)
                     .expect("the shot's end");
-                let cut = live
-                    .plays
-                    .iter()
-                    .find(|(at, plays)| {
-                        *at > rain_shots[0] && !plays.iter().any(|(own, _)| own == RAIN_SHOT_ACTION)
-                    })
-                    .map(|(at, _)| *at);
                 assert!(
-                    ends[0] > rain_shots[0] + live.rain_cast_ms,
-                    "the ability plays past the shot's cast: {ends:?}"
-                );
-                assert_eq!(
-                    Some(ends[0]),
-                    cut.filter(|at| *at < shot_end).or(Some(shot_end)),
-                    "the ability ends with the shot, at its end or at the action that cuts it: {:?}",
-                    live.plays
+                    ends[0] >= shot_end,
+                    "the ability plays to the shot's end at {shot_end}: {ends:?}"
                 );
             }
 
@@ -9610,61 +9582,6 @@ mod tests {
                 }
             }
 
-            /// The bow's poison shot key plays the poison aim row (`Aim_Bow_SmokeAim`) on the aim
-            /// layer while its ready pose plays, not the standing idle's `Aim_Stand_Idle`.
-            /// Observed (retail own ledgers, `seqmine-2026-11-17/attackseq3`): the message that
-            /// started the poison ready (`18=555`) carried `Aim_Bow_SmokeAim` (`21=3564`) in
-            /// 1,888 of 1,905 starts, `Aim_Stand_Idle` in none. Live 2026-12-15 15:47:49 UTC
-            /// (sim-3, records 3073 to 3124): ours played `Aim_Stand_Idle`; the client lost its
-            /// poison aim, shot a plain arrow and missed the next hip shot (record 3145).
-            #[test]
-            fn the_bow_poison_key_plays_the_poison_aim_row_with_keyboard_and_controller() {
-                const POISON_SHOT: &str = "Ability_Bow_PoisonShot";
-                const READY: &str = "Bow_Smoke_ReadyWeapon";
-                const AIM_LAYER: u8 = 2;
-                const POISON_AIM_TAG: &str = "SmokeAim";
-                /// A live tap: down in its press record and the next, up in the third.
-                const TAP_RECORDS: usize = 2;
-                const WATCH_RECORDS: usize = 20;
-                use nw_content::player_slayer::PlayerSlayer;
-                let slayer =
-                    PlayerSlayer::load(&nw_content::layout::repo_layout()).expect("player slayer");
-                for device in [InputDevice::Keys, InputDevice::Pad] {
-                    let mut driven = Driven::new(RETAIL, &[Armed::of(BOW, &[POISON_SHOT])]);
-                    driven.device = device;
-                    driven.frame_s = CLIENT_FRAME_S;
-                    driven.press(Q, Some(TAP_RECORDS));
-                    let mut aim_rows: Vec<u32> = Vec::new();
-                    for _ in 0..WATCH_RECORDS {
-                        driven.read(&[]);
-                        if !driven.runs(READY) {
-                            continue;
-                        }
-                        aim_rows.extend(
-                            driven
-                                .player()
-                                .slayer
-                                .cage_plays()
-                                .iter()
-                                .filter(|play| play.layer == AIM_LAYER)
-                                .filter_map(|play| play.sequence),
-                        );
-                    }
-                    assert!(
-                        !aim_rows.is_empty(),
-                        "{device:?}: the aim layer plays under the ready"
-                    );
-                    for sequence in aim_rows {
-                        let tags = slayer.sequence_tags(sequence);
-                        assert!(
-                            tags.iter()
-                                .any(|tag| tag.eq_ignore_ascii_case(POISON_AIM_TAG)),
-                            "{device:?}: the poison aim row, not {sequence} {tags:?}"
-                        );
-                    }
-                }
-            }
-
             /// A bow hip click in the shot's buffer window plays the shot again at its own
             /// transition clip (`Bow_Shoot_HipFire` to itself: buffered from 400 ms, at
             /// 1,000 ms), and its upper layer starts anew in that record. Observed (patched
@@ -9717,152 +9634,6 @@ mod tests {
                         starts.len(),
                         2,
                         "{device:?}: the first shot's start, then the replay's: {starts:?}"
-                    );
-                }
-            }
-
-            /// A musket hip click plays its aim pose two records after the hip shot's start
-            /// record. Observed (retail own ledgers, `seqmine-2026-11-17/attackseq3`): the aim
-            /// layer (`19=46`) started 2 records after the musket's hip shot (`18=74`) in 79 of
-            /// 79. Live 2026-12-15 12:32:09 UTC (sim-3, patched client trace): the client started
-            /// it 2 records after the shot (shot 3090, aim 3092), ours 1 (3091) in 13 of 13 hip
-            /// shots; its blend-out came one record before the client's too (3121, client 3122),
-            /// the client took the server's state at the reload's start, and then started its own
-            /// hip shot at each press in the reload (the reticle and reload circle jumped back).
-            #[test]
-            fn a_musket_hip_click_plays_its_aim_pose_two_records_after_the_shot_with_keyboard_and_controller()
-             {
-                const HIP_SHOT: &str = "Firearm_Shoot_HipFire_FullBody";
-                const AIM_POSE: &str = "AimPose";
-                /// A live click: down in its press record and the next, up in the third.
-                const CLICK_RECORDS: usize = 2;
-                const AIM_AFTER_SHOT_RECORDS: usize = 2;
-                const WATCH_RECORDS: usize = 10;
-                for device in [InputDevice::Keys, InputDevice::Pad] {
-                    let mut driven = Driven::new(RETAIL, &[Armed::of(MUSKET, &[])]);
-                    driven.device = device;
-                    driven.frame_s = CLIENT_FRAME_S;
-                    driven.press(CLICK, Some(CLICK_RECORDS));
-                    let (mut shot, mut aim) = (None, None);
-                    for record in 0..WATCH_RECORDS {
-                        driven.read(&[]);
-                        if shot.is_none() && driven.runs(HIP_SHOT) {
-                            shot = Some(record);
-                        }
-                        if aim.is_none() && driven.runs(AIM_POSE) {
-                            aim = Some(record);
-                        }
-                    }
-                    let shot = shot.expect("the click shoots at the hip");
-                    assert_eq!(
-                        aim,
-                        Some(shot + AIM_AFTER_SHOT_RECORDS),
-                        "{device:?}: the aim pose two records after the shot at record {shot}"
-                    );
-                }
-            }
-
-            /// The attack key of a live bow hip fire run, one character per input record from
-            /// the press of its first hip shot on: `P` the press record, `H` a hold record, `R`
-            /// the release record, `-` a record with no attack bit (live PC 2026-12-15 12:33:17
-            /// to 12:33:29 UTC, the sim's input records 5129 to 5492).
-            const LIVE_BOW_HIP_CLICKS: &str = concat!(
-                "PHHHR-PHHR-PHHHHRPHHHHR------PHHR--PHHR-P-HR-HHH-R----HHHR--HHR--HHR-P-HHH-H-",
-                "HHH-H-HH-H-HHHH-HH-HH-HHH-HH-HHH-H-HHH-HH-HHHHHHHHHHHHHHHHHHHHR--PHHR-PHHR-",
-                "PHHHR-PHHR-PHHHR-PHHR-PHHR-P-HR--P-HR--H-R--P-R--PH-R-PHHR--PH-R--PH-R--PH-R-",
-                "P-HR--PHR--PHHR-P-HR--PH-R-HHHR-P-HR-PH-R--HHHR-PH-R--HHHR--HHR-PH-HH-HH-R--HHR-",
-                "P-HHR-P-HR--H-HRP-HR-----------------------------------",
-            );
-
-            /// The key holds of a key pattern like [`LIVE_BOW_HIP_CLICKS`]: each one's first
-            /// record and how many records the key stays down. The key goes down at a `P`, or at
-            /// an `H` while it is up, and comes up at the next `R`.
-            fn key_holds(pattern: &str) -> Vec<(usize, usize)> {
-                const PRESS: char = 'P';
-                const HOLD: char = 'H';
-                const RELEASE: char = 'R';
-                let mut holds = Vec::new();
-                let mut down_since = None;
-                for (record, key) in pattern.chars().enumerate() {
-                    match (down_since, key) {
-                        (None, PRESS | HOLD) => down_since = Some(record),
-                        (Some(first), RELEASE) => {
-                            holds.push((first, record - first));
-                            down_since = None;
-                        }
-                        _ => {}
-                    }
-                }
-                if let Some(first) = down_since {
-                    holds.push((first, pattern.len() - first));
-                }
-                holds
-            }
-
-            /// A bow hip click run starts the aim pose once per hip shot, one record after the
-            /// shot, whatever presses come while the shot plays. Observed (retail own ledgers,
-            /// `seqmine-2026-11-17/attackseq3`, 3,143 hip shots `18=4720`): the aim layer
-            /// (`19=46`) started once in 3,087 shots, 1 record after the shot, and never again
-            /// before the next upper-layer start. Live 2026-12-15 12:33:18 UTC (sim-3, records
-            /// 5158 to 5493, patched client trace): ours stopped `AimPose` in each press record
-            /// of a hip shot played again at its own transition clip and started it anew in the
-            /// next record (5164, 5169, ...); the client's own record of that counter kept the
-            /// aim layer, took the server's state, and lost its own shot: from then on its upper
-            /// layer went to rest and its aim layer was cleared in each record, and each server
-            /// state took it over again (the rapid fire look).
-            #[test]
-            fn a_bow_hip_click_run_starts_the_aim_pose_once_per_shot_with_keyboard_and_controller()
-            {
-                const HIP_SHOT: &str = "Bow_Shoot_HipFire";
-                const UPPER_LAYER: u8 = 1;
-                const AIM_LAYER: u8 = 2;
-                const AIM_AFTER_SHOT_RECORDS: usize = 1;
-                let start_on = |driven: &Driven, layer: u8, fragment: Option<&str>| {
-                    driven
-                        .player()
-                        .slayer
-                        .cage_plays()
-                        .iter()
-                        .find(|play| {
-                            play.layer == layer && fragment.is_none_or(|name| play.fragment == name)
-                        })
-                        .map(|play| play.started_ms)
-                };
-                let holds = key_holds(LIVE_BOW_HIP_CLICKS);
-                for device in [InputDevice::Keys, InputDevice::Pad] {
-                    let mut driven = Driven::new(RETAIL, &[Armed::of(BOW, &[])]);
-                    driven.device = device;
-                    driven.frame_s = CLIENT_FRAME_S;
-                    let (mut shot, mut aim) = (None, None);
-                    let mut aim_starts: Vec<(usize, Vec<usize>)> = Vec::new();
-                    for record in 0..LIVE_BOW_HIP_CLICKS.len() {
-                        if let Some((_, records)) = holds.iter().find(|(first, _)| *first == record)
-                        {
-                            driven.press(CLICK, Some(*records));
-                        }
-                        driven.read(&[]);
-                        let shot_now = start_on(&driven, UPPER_LAYER, Some(HIP_SHOT));
-                        if shot_now.is_some() && shot_now != shot {
-                            aim_starts.push((record, Vec::new()));
-                        }
-                        let aim_now = start_on(&driven, AIM_LAYER, None);
-                        if let Some((first, starts)) = aim_starts.last_mut()
-                            && aim_now.is_some()
-                            && aim_now != aim
-                        {
-                            starts.push(record - *first);
-                        }
-                        (shot, aim) = (shot_now, aim_now);
-                    }
-                    assert!(!aim_starts.is_empty(), "{device:?}: the clicks shoot");
-                    let extra: Vec<_> = aim_starts
-                        .iter()
-                        .filter(|(_, starts)| starts.as_slice() != [AIM_AFTER_SHOT_RECORDS])
-                        .collect();
-                    assert!(
-                        extra.is_empty(),
-                        "{device:?}: one aim start per hip shot, one record after it; \
-                         (shot record, aim starts after it): {extra:?}"
                     );
                 }
             }

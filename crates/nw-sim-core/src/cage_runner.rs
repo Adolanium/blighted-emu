@@ -607,37 +607,8 @@ const RESOLVE_PASSES: usize = 5;
 /// hip shot's `EnableAiming` marker sets `HipAim`, and the aim layer that waits on it started
 /// in the marker's record: the blunderbuss marker at 0 ms gave the aim at the shot record 901
 /// of 901, the musket marker at 67 ms two records after the shot 27 of 27; ours read the tag
-/// a record later. The tags that a tag group clear of the activities took off stay on for that
-/// later walk ([`RunnerState::group_cleared`]). Observed (live 2026-12-15 15:46:35 UTC, record
-/// 856): the musket reload's `WeaponReloaded` (600 ms) cleared the group `WeaponStatus`
-/// (`ReloadRequired`), and ours started the hip shot of that record's press in the same record;
-/// the client stayed in the reload and took the shot only from our layers. Retail (own ledgers,
-/// seqmine attackseq3): of 35 first hip shots after a reload's finish, none started in the 18th
-/// record of the finish (`WeaponReloaded`'s record).
+/// a record later.
 const RECORD_WALKS: usize = 2;
-/// The action lists whose tag activities and casts see the clips installed by the record's
-/// start, as an activation does ([`RunnerWorld::of_activities`]); those of every other list see
-/// this record's clips. Observed (retail own ledgers, `seqmine-2026-11-17/attackseq3`): the
-/// musket's hip shot (sequence 74) and the bow's (4720) have the same `EnableAiming` marker
-/// (2/30 s) and the same `HipAim` tag activity, and the aim layer started 2 records after the
-/// musket's shot in 79 of 79, 1 record after the bow's in 3,116 of 3,116; it ended on the
-/// marker's end 32 records after the musket's shot (2 of 2, at 16/15 s) and 29 after the
-/// bow's (757 of 810, at 1 s). Live 2026-12-15 12:32:09 UTC (sim-3, patched client
-/// trace): ours started the musket's aim 1 record after the shot in 13 of 13 hip shots and
-/// ended it a record before the client (3121, client 3122); the client took the server's state
-/// at the reload's start, then started its own hip shot at each press in the reload. Unknown:
-/// what in the client puts the firearms a record later; this list is our design: it keeps the
-/// bow's record and gives the firearms back the record they had before activities saw this
-/// record's clips.
-const RECORD_START_ACTIVITY_LISTS: [&str; 1] = ["playeractions_firearms.actionlist"];
-
-/// The action lists (file names) whose follow-ups clear the stopped action's exit tag groups
-/// after their own enter, and whose actions read their own row's tags while their install's
-/// fragment plays ([`CageRunner::follows_up`], [`RunnerWorld::with_own_row_tags`]). Retail
-/// proves it for the bow's abilities only: the Rain of Arrows shot played the plain `Aim` row
-/// at 2,234 starts and still cast the rain. The client rule is Unknown, so every other list
-/// clears at the stop.
-const LATE_GROUP_CLEAR_LISTS: [&str; 1] = ["playeractions_ability_bow.actionlist"];
 
 /// The CAGE inputs of the ability keys' presses, by key (Observed: the client's input actions
 /// 402, 115 and 139, `player-abilities.json` `inputs`).
@@ -1266,42 +1237,13 @@ pub struct RunnerState {
     /// each with the action reinstalled: they are part of its exits when an install stops it
     /// in the record ([`CageRunner::reset_activities`]).
     reset_exits: Vec<InterruptedExit>,
-    /// The changes of the exits of the actions an install stopped in this record, in their
+    /// The tag changes of the exits of the actions an install stopped in this record, in their
     /// order, each with the action that installed; its first activities replay them after its
     /// own ([`CageRunner::exits_after_enter`]).
-    exit_changes: Vec<(usize, ExitChanges)>,
+    exit_tag_changes: Vec<(usize, Vec<(String, TagChange)>)>,
     /// The tag changes of the exits of the actions whose deactivation finished them in this
     /// record: the record's first walk reads the tags without them ([`CageRunner::go_on`]).
     end_exits: Option<EndExits>,
-    /// The tags the record's first queue walk read: the grid cells of its later walks read them
-    /// too ([`RunnerWorld::of_grid`]).
-    first_walk_tags: Option<Vec<String>>,
-    /// The tags that the tag group clears of the activities took off in this record: the
-    /// record's later walks read them still on ([`RECORD_WALKS`], [`RunnerWorld::of_queue`]).
-    group_cleared: Vec<String>,
-}
-
-/// The changes of the exits of the actions that one install stopped
-/// ([`RunnerState::exit_changes`]).
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-struct ExitChanges {
-    /// The tag changes of their tag activities, in their order.
-    tags: Vec<(String, TagChange)>,
-    /// The tag groups their exits clear (`ClearMannequinTagGroup` `OnExit`), in their order.
-    groups: Vec<String>,
-}
-
-impl ExitChanges {
-    /// These changes, then those of `later`.
-    fn extend(&mut self, later: Self) {
-        self.tags.extend(later.tags);
-        self.groups.extend(later.groups);
-    }
-
-    /// Whether the exits change nothing.
-    fn is_empty(&self) -> bool {
-        self.tags.is_empty() && self.groups.is_empty()
-    }
 }
 
 /// The tag changes that the exits of the actions whose deactivation finished them made in a
@@ -1914,19 +1856,6 @@ impl CageRunner {
         self.cells[from * count + to].map(|rule| &self.rules[rule])
     }
 
-    /// Whether the tag activities and casts of `entry` see this record's clips: its action list
-    /// is not one of [`RECORD_START_ACTIVITY_LISTS`] (by file name, any case).
-    fn activities_see_clips_now(&self, entry: usize) -> bool {
-        !self.in_lists(entry, &RECORD_START_ACTIVITY_LISTS)
-    }
-
-    /// Whether the action list of `entry` is one of `lists` (by file name, any case).
-    fn in_lists(&self, entry: usize, lists: &[&str]) -> bool {
-        let path = &self.cage.lists[self.order[entry].list].path;
-        let file = path.rsplit('/').next().unwrap_or(path);
-        lists.iter().any(|list| list.eq_ignore_ascii_case(file))
-    }
-
     fn ignored_by_grid(&self, entry: usize) -> bool {
         let ActionRef { list, action } = self.order[entry];
         let name = &self.cage.lists[list].list.actions[action].name;
@@ -2150,29 +2079,24 @@ impl CageRunner {
                 .map(|(_, keys)| keys)
                 .filter(KeyMotion::holds)
                 .map(|keys| keys.brake_mps2()),
-            ability_keys: self.moving_keys(state, frame, true),
-            action_keys: self.moving_keys(state, frame, false),
-        }
-    }
-
-    /// The key motion of the last started running action that is an ability step (`steps`) or
-    /// is none, whose key motion entry gives the keys a speed ([`AbilityKeys::of`]).
-    fn moving_keys(
-        &self,
-        state: &RunnerState,
-        frame: &CageFrame<'_>,
-        steps: bool,
-    ) -> Option<AbilityKeys> {
-        (0..state.running.len())
-            .rev()
-            .filter(|index| state.running[*index].is_step() == steps)
-            .find_map(|index| {
-                self.motion_entry(state, frame, index, |entry| match entry {
-                    BodyMotion::Keys(keys) => Some(*keys),
-                    _ => None,
+            ability_keys: latest_first()
+                .filter(|index| state.running[*index].is_step())
+                .find_map(|index| {
+                    self.motion_entry(state, frame, index, |entry| match entry {
+                        BodyMotion::Keys(keys) => Some(*keys),
+                        _ => None,
+                    })
                 })
-            })
-            .and_then(|(_, keys)| AbilityKeys::of(keys))
+                .and_then(|(_, keys)| {
+                    let speed = keys
+                        .speed_mps
+                        .filter(|speed| speed.iter().any(|part| *part > 0.0))?;
+                    Some(AbilityKeys {
+                        speed_mps: [speed[0], speed[1]],
+                        brake_mps2: keys.brake_mps2(),
+                    })
+                }),
+        }
     }
 
     /// The `AnimationDrivenMotion` entry of the running action named `action` (any case) after
@@ -2908,7 +2832,6 @@ impl CageRunner {
         let cooldowns_now: Vec<bool> = {
             let world = RunnerWorld::of(self, state, frame)
                 .of_running(index)
-                .with_own_row_tags(index)
                 .with_clips_now();
             ability
                 .cooldowns
@@ -2981,16 +2904,6 @@ impl CageRunner {
     /// `Dodge` plays `Dodge_Roll_Fast` at once, with no `Dodge_Roll` before it, and its case
     /// holds only with `ApplyAlignRotation`, a marker of `Dodge_Roll` from 0 to 67 ms; the
     /// runner that tested the cases before the install played `Dodge_Roll` for every load.
-    ///
-    /// A case whose fragment the animation database does not have leaves the own fragment
-    /// playing. Observed: `Bow_Shoot`'s case `Bow_Charge` (`aim_shoot_hold`) is in no player
-    /// animation database of build 25810808 and in no fragment of its list; retail's own
-    /// ledgers (`seqmine-2026-11-17/attackseq3`) started the upper state of the bow's shot
-    /// (wire 36) with no sequence once in 75,841 starts, and went from the bow's reload to its
-    /// shot (`Bow_Shoot_UpperBody`) 10,248 times. Live 2026-12-15 15:03:02 UTC (sim-3, record
-    /// 3114): ours played the case with no sequence, `Bow_Shoot` never reached its exit marker,
-    /// and the client took over in 1,156 own states, until the log ends. Inferred: the client's fragment
-    /// lookup gives no id for the name and the action keeps its fragment.
     fn change_to_fragment_case(
         &self,
         state: &mut RunnerState,
@@ -3004,7 +2917,6 @@ impl CageRunner {
             .iter()
             .find(|case| case.condition.holds_in(&world))
             .map(|case| case.fragment.clone())
-            .filter(|fragment| self.slayer.has_fragment(fragment))
         else {
             return;
         };
@@ -3050,17 +2962,22 @@ impl CageRunner {
 
     /// Stops the running action at `index`: it clears the active move it clears as it stops,
     /// its activities that are on go off, and it is exiting in this record
-    /// ([`AbilityEffect::Stopped`]). Gives the changes of its exit.
-    fn stop(&self, state: &mut RunnerState, frame: &CageFrame<'_>, index: usize) -> ExitChanges {
+    /// ([`AbilityEffect::Stopped`]). Gives the tag changes of its exit, in their order.
+    fn stop(
+        &self,
+        state: &mut RunnerState,
+        frame: &CageFrame<'_>,
+        index: usize,
+    ) -> Vec<(String, TagChange)> {
         let old = state.running.remove(index);
         state.exiting.push(old.entry);
         state.ended_us.insert(old.entry, state.clock_us);
         Self::clear_move(state, self.action(old.entry), |clear| clear.on_exit);
-        let exit_changes = self.end_activities(state, frame, &old);
+        let tag_changes = self.end_activities(state, frame, &old);
         state
             .ability_effects
             .push(AbilityEffect::Stopped(self.order[old.entry]));
-        exit_changes
+        tag_changes
     }
 
     /// The active move names its ability no more when `action` clears that ability's move at the
@@ -3258,7 +3175,7 @@ impl CageRunner {
         state.handed_clips_us.clear();
         state.interrupted_exits.clear();
         state.reset_exits.clear();
-        state.exit_changes.clear();
+        state.exit_tag_changes.clear();
         self.read_ability_keys(state, frame);
         state.kept = std::mem::take(&mut state.wishes);
         state.exiting.clear();
@@ -3279,14 +3196,8 @@ impl CageRunner {
         state.new_use = false;
         self.play_out_tails(state, frame);
         let (mut asked, mut finished) = self.go_on(state, frame, GoOn::Every);
-        state.first_walk_tags = None;
-        state.group_cleared.clear();
         for _ in 0..RECORD_WALKS {
             let queue = self.queue(state, frame, &asked, &finished);
-            if state.first_walk_tags.is_none() {
-                let tags = RunnerWorld::of_queue(self, state, frame).tags.into_owned();
-                state.first_walk_tags = Some(tags);
-            }
             let started = self.start(state, frame, &queue, &asked);
             state.end_exits = None;
             let tags_before = state.tags.clone();
@@ -3312,9 +3223,6 @@ impl CageRunner {
                 finished.extend(ended_now);
             }
         }
-        state.first_walk_tags = None;
-        state.group_cleared.clear();
-        self.stop_ended_aim(state, frame);
         self.stop_played_out(state, frame);
         state.damage = None;
         if !first_hand {
@@ -3396,40 +3304,6 @@ impl CageRunner {
             state.frame_active_slot = Some(frame.active_slot);
         } else if !state.hand_moved {
             Self::follow_frame_hand(state, frame);
-        }
-    }
-
-    /// The aim pose ([`AIM_LAYER`]) installed before this record stops after the record's walks
-    /// when its deactivation holds on the tags they left: the aim tags that a shot's exit, a
-    /// stopped action or an activity of the record took off end it in the record. Observed
-    /// (retail own ledgers, `seqmine-2026-11-17/attackseq3`): after a musket hip shot the aim
-    /// layer cleared in the reload's start record in 2,691 of 2,802 reloads that had it; at the
-    /// musket's aim release (`Firearm_LowerWeapon_UpperBody`, whose `CanTransition_UpperBody`
-    /// at 67 ms ends `Aim`) it cleared 2 records after the lower's start in 407 of 583, 3 in 81.
-    /// Live 2026-12-15 15:46 UTC (sim-3, records 486 and 820): ours read the deactivation only
-    /// at the next record's start and kept the aim layer a record longer, and the client cleared
-    /// it each time. Inferred: the client's aim-blend scope updates after the upper body's in the
-    /// frame; the order of its scope updates cannot be read.
-    fn stop_ended_aim(&self, state: &mut RunnerState, frame: &CageFrame<'_>) {
-        let ended: Vec<usize> = (0..state.running.len())
-            .filter(|&index| {
-                let running = &state.running[index];
-                running.installed_us <= state.record_start_us
-                    && self
-                        .slayer_state(running)
-                        .is_some_and(|(layer, _)| layer == AIM_LAYER)
-                    && self
-                        .action(running.entry)
-                        .deactivation
-                        .as_ref()
-                        .is_some_and(|condition| {
-                            condition
-                                .holds_in(&RunnerWorld::of(self, state, frame).of_running(index))
-                        })
-            })
-            .collect();
-        for index in ended.into_iter().rev() {
-            self.stop(state, frame, index);
         }
     }
 
@@ -3830,21 +3704,7 @@ impl CageRunner {
             };
             match reinstall {
                 Reinstall::Leave => {}
-                // The action update of a reinstall in place runs the action's activities at
-                // once, before the next running action's deactivation is read (Inferred:
-                // `FUN_14484d5f0` runs each installed action's deactivation and activities in
-                // turn, [`RunnerWorld::clips_us`]). Observed (retail own ledgers,
-                // `seqmine-2026-11-17/attackseq3`): the bow's hip shot started the aim layer
-                // once in 3,087 of 3,143 shots and never again before the next upper-layer
-                // start. Live 2026-12-15 12:33:18 UTC (sim-3, records 5158 to 5493): a press in
-                // a hip shot played again at its own transition clip reinstalled it in place,
-                // its reset took `HipAim` off, `AimPose`'s deactivation ended in the same pass
-                // and it started again a record later (5164, 5169, ...); the client's own
-                // record kept the aim layer, and each of those made a take-over.
-                Reinstall::InPlace => {
-                    self.reset_activities(state, frame, index);
-                    self.activities_of(state, frame, index);
-                }
+                Reinstall::InPlace => self.reset_activities(state, frame, index),
                 Reinstall::Restart => {
                     asked.push(state.running[index].entry);
                     finished.push(index);
@@ -4113,7 +3973,7 @@ impl CageRunner {
     }
 
     /// The activities marked `ResetWhenReinstalled` of the running action at `index` that are
-    /// on go off; its own activities pass starts them again at once ([`CageRunner::go_on`]).
+    /// on go off; [`CageRunner::activities`] starts them again in this record.
     fn reset_activities(&self, state: &mut RunnerState, frame: &CageFrame<'_>, index: usize) {
         let entry = state.running[index].entry;
         let tags_before = state.tags.clone();
@@ -4141,7 +4001,7 @@ impl CageRunner {
                 && std::mem::take(&mut state.running[index].clears_on[slot])
                 && clear.on_exit
             {
-                self.clear_group(&mut state.tags, &clear.group);
+                self.clear_group(state, &clear.group);
             }
         }
         let mut cooldowns_on = std::mem::take(&mut state.running[index].cooldowns_on);
@@ -4158,7 +4018,7 @@ impl CageRunner {
         if self.ignored_by_grid(entry) {
             return true;
         }
-        let world = RunnerWorld::of_grid(self, state, frame);
+        let world = RunnerWorld::of_queue(self, state, frame);
         // The installed actions are those of the controller's scopes (findings 6.2 step 1): an
         // action on no scope does not take part.
         state
@@ -4368,17 +4228,12 @@ impl CageRunner {
                 stops.dedup();
             }
             let tags_before_exits = Self::tags_before_resets(state, &stops);
-            let mut exit_changes = ExitChanges::default();
+            let mut exit_tag_changes = Vec::new();
             for index in stops.into_iter().rev() {
-                let follow_up = self.follows_up(entry, &state.running[index].fragment);
-                let mut changes = self.stop(state, frame, index);
-                if !follow_up {
-                    changes.groups.clear();
-                }
-                exit_changes.extend(changes);
+                exit_tag_changes.extend(self.stop(state, frame, index));
             }
-            if !exit_changes.is_empty() {
-                state.exit_changes.push((entry, exit_changes));
+            if !exit_tag_changes.is_empty() {
+                state.exit_tag_changes.push((entry, exit_tag_changes));
             }
             if let Some(exit) = InterruptedExit::of(entry, &tags_before_exits, &state.tags) {
                 state.interrupted_exits.push(exit);
@@ -4487,9 +4342,10 @@ impl CageRunner {
         }
         let mut tags_now = {
             let world = RunnerWorld::of(self, state, frame)
-                .of_activities(index)
+                .of_running(index)
                 .with_sheathing(&sheathing)
-                .with_hand(hand);
+                .with_hand(hand)
+                .with_clips_now();
             On::next(
                 &action.tag_activities,
                 &state.running[index].tags_on,
@@ -4507,17 +4363,10 @@ impl CageRunner {
             .zip(&clears_before)
             .zip(&clears_now)
         {
-            let clears = match (was, now) {
-                (false, true) => clear.on_enter,
-                (true, false) => clear.on_exit,
-                _ => false,
-            };
-            if clears {
-                let before = state.tags.clone();
-                self.clear_group(&mut state.tags, &clear.group);
-                state
-                    .group_cleared
-                    .extend(before.into_iter().filter(|tag| !state.tags.contains(tag)));
+            match (was, now) {
+                (false, true) if clear.on_enter => self.clear_group(state, &clear.group),
+                (true, false) if clear.on_exit => self.clear_group(state, &clear.group),
+                _ => {}
             }
         }
         let tag_changes = On::changes(&state.running[index].tags_on, &mut tags_now, state.clock_us);
@@ -4532,7 +4381,9 @@ impl CageRunner {
         }
         self.exits_after_enter(state, index, &entered_tags, &mut tags_after);
         let clips = {
-            let world = RunnerWorld::of(self, state, frame).of_activities(index);
+            let world = RunnerWorld::of(self, state, frame)
+                .of_running(index)
+                .with_clips_now();
             let running = &state.running[index];
             let row = self.row(
                 running.entry,
@@ -4562,40 +4413,10 @@ impl CageRunner {
         self.cooldown_activities(state, frame, index);
     }
 
-    /// Whether entry `installer`, of one of [`LATE_GROUP_CLEAR_LISTS`], starts only while the
-    /// fragment `playing` of an action it stops plays (its activation needs it:
-    /// [`Condition::needs_fragment_playing`]): the tag groups
-    /// that action's exit clears go off after the installer's enter
-    /// ([`CageRunner::exits_after_enter`]); those of any other stopped action go off at its stop.
-    /// Observed (retail own ledgers, seqmine attackseq3): the Rain of Arrows shot, whose
-    /// activation needs the aim sub-state's `Bow_Aim_UpperBody`, lost `HeavyAim` for the aim
-    /// layer at 2,234 shot starts (plain `Aim` row); the Rain ready pose, which a poison shot's
-    /// transition or a key starts, kept it after the poison shot (`Bow_Smoke_Shoot`, which clears
-    /// the same group `Aiming` on exit) at 68 of 68 starts. Inferred: the rule that tells the two
-    /// apart in the client; the client code is Unknown.
-    fn follows_up(&self, installer: usize, playing: &str) -> bool {
-        self.in_lists(installer, &LATE_GROUP_CLEAR_LISTS)
-            && self
-                .action(installer)
-                .activation
-                .as_ref()
-                .is_some_and(|activation| activation.needs_fragment_playing(playing))
-    }
-
-    /// The exit changes of the actions that the install of the running action at `index`
-    /// stopped in this record ([`RunnerState::exit_changes`]) run again on `tags` after its
+    /// The exit tag changes of the actions that the install of the running action at `index`
+    /// stopped in this record ([`RunnerState::exit_tag_changes`]) run again on `tags` after its
     /// own first tag changes, once: a tag that both change ends as the exits leave it, also when
-    /// the exit's change did nothing at the stop (an unset of a tag that was not on). The tag
-    /// groups that the exits of the actions it follows up clear ([`CageRunner::follows_up`]) go
-    /// off last, also the tags of a group that the new action set as it entered. Observed (live 2026-12-15 15:47 UTC, Rain of Arrows record 3048 and Poison Shot
-    /// record 3119, `playeractions_ability_bow.actionlist`): each shot's enter sets its aim tag
-    /// (`HeavyAim`, `SmokeAim`) and the aim sub-state it stops clears the group `Aiming` on exit.
-    /// The client's own aim layer held through the Rain shot only while the shot's
-    /// `AimDownSightsAbility` mark ran (it cleared the layer at 3064, 567 ms in), and two records
-    /// into the poison shot its own body played `Idle_Bow_Aim` (`4007`) and the shot's row without
-    /// `SmokeAim` (`34`); ours kept both tags to the shots' ends. Retail (own ledgers, seqmine
-    /// attackseq3): of 2,210 Rain shots that started with the aim layer on, none played a
-    /// `HeavyAim` aim sequence in their first 400 ms. Observed (sweep C
+    /// the exit's change did nothing at the stop (an unset of a tag that was not on). Observed (sweep C
     /// text): the install `FUN_146daad40` calls the new action's Enter (vtable `+0x38`, CAGE
     /// action `FUN_142a63b90`) at its top, whose activity set enters each activity at once (the
     /// IfThenElse `FUN_142b161d0` tests its condition and enters its branch), and only lists the
@@ -4620,20 +4441,17 @@ impl CageRunner {
     ) {
         let entry = state.running[index].entry;
         let before = tags.clone();
-        let (own, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut state.exit_changes)
+        let (own, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut state.exit_tag_changes)
             .into_iter()
             .partition(|(installer, _)| *installer == entry);
-        state.exit_changes = kept;
+        state.exit_tag_changes = kept;
         if own.is_empty() {
             return;
         }
-        for (tag, change) in own.iter().flat_map(|(_, changes)| &changes.tags) {
+        for (tag, change) in own.iter().flat_map(|(_, changes)| changes) {
             if !entered_tags.iter().any(|own| own.eq_ignore_ascii_case(tag)) {
                 self.change_tag(tags, tag, *change);
             }
-        }
-        for group in own.iter().flat_map(|(_, changes)| &changes.groups) {
-            self.clear_group(tags, group);
         }
         let late = InterruptedExit::of(entry, &before, tags);
         state.running[index].late_exit = InterruptedExit::joined(
@@ -4902,20 +4720,21 @@ impl CageRunner {
         own
     }
 
-    /// The activities of `running`, which ends, that are on go off. Gives the changes they made.
+    /// The activities of `running`, which ends, that are on go off. Gives the tag changes they
+    /// made, in their order.
     fn end_activities(
         &self,
         state: &mut RunnerState,
         frame: &CageFrame<'_>,
         running: &Running,
-    ) -> ExitChanges {
+    ) -> Vec<(String, TagChange)> {
         self.cooldowns_off(
             state,
             running.entry,
             &mut running.cooldowns_on.clone(),
             false,
         );
-        let mut exit_changes = ExitChanges::default();
+        let mut tag_changes = Vec::new();
         for case in running
             .tags_on
             .iter()
@@ -4923,7 +4742,7 @@ impl CageRunner {
             .filter_map(|on| on.case.as_ref())
         {
             self.change_tag(&mut state.tags, &case.tag, case.on_exit);
-            exit_changes.tags.push((case.tag.clone(), case.on_exit));
+            tag_changes.push((case.tag.clone(), case.on_exit));
         }
         for case in running
             .states_on
@@ -4936,11 +4755,10 @@ impl CageRunner {
         let action = self.action(running.entry);
         for (clear, on) in action.group_clears.iter().zip(&running.clears_on) {
             if *on && clear.on_exit {
-                self.clear_group(&mut state.tags, &clear.group);
-                exit_changes.groups.push(clear.group.clone());
+                self.clear_group(state, &clear.group);
             }
         }
-        exit_changes
+        tag_changes
     }
 
     /// The change of the state case `case` of the running action at `own` (`None`: an action
@@ -5177,15 +4995,17 @@ impl CageRunner {
         }
     }
 
-    /// Every tag of the tag group named `group` (any case) goes off `tags`.
-    fn clear_group(&self, tags: &mut Vec<String>, group: &str) {
+    /// Every tag of the tag group named `group` (any case) goes off.
+    fn clear_group(&self, state: &mut RunnerState, group: &str) {
         if let Some(group) = self
             .cage
             .tag_groups
             .iter()
             .find(|own| own.name.eq_ignore_ascii_case(group))
         {
-            tags.retain(|own| !group.tags.iter().any(|tag| tag.eq_ignore_ascii_case(own)));
+            state
+                .tags
+                .retain(|own| !group.tags.iter().any(|tag| tag.eq_ignore_ascii_case(own)));
         }
     }
 
@@ -5461,9 +5281,8 @@ struct RunnerWorld<'r> {
     /// So an activation, a deactivation or a grid rule sees the clips installed by the start of
     /// the record ([`RunnerState::record_start_us`]); a fragment that starts in the record shows
     /// its markers of 0 ms; a transition clip's condition, the activities and casts of the
-    /// running actions ([`CageRunner::activities_of`], but those of
-    /// [`RECORD_START_ACTIVITY_LISTS`]) and the readers after the record see this record's clips
-    /// ([`RunnerWorld::with_clips_now`]). Observed (retail own ledgers,
+    /// running actions ([`CageRunner::activities_of`]) and the readers after the record see this
+    /// record's clips ([`RunnerWorld::with_clips_now`]). Observed (retail own ledgers,
     /// `seqmine-2026-11-17/attackseq3`): the bow's `AimPose` started 1 record after its hip shot
     /// in 247 of 247 hip shots; it needs `HipAim`, which a tag activity of the hip shot sets on
     /// its `EnableAiming` marker at 2/30 s, so that activity saw the marker in the record that
@@ -5520,42 +5339,14 @@ impl<'r> RunnerWorld<'r> {
     /// The world of the record's first queue walk: its tag tests read the tags before the
     /// exits of the actions whose deactivation finished them ([`RunnerState::end_exits`]).
     fn of_queue(runner: &'r CageRunner, state: &'r RunnerState, frame: &'r CageFrame<'r>) -> Self {
-        let tags = state
-            .end_exits
-            .as_ref()
-            .map_or(Cow::Borrowed(&state.tags[..]), |exits| {
-                Cow::Owned(exits.undone(&state.tags))
-            });
         Self {
-            tags: if state.group_cleared.is_empty() {
-                tags
-            } else {
-                let mut tags = tags.into_owned();
-                tags.extend(state.group_cleared.iter().cloned());
-                Cow::Owned(tags)
-            },
+            tags: state
+                .end_exits
+                .as_ref()
+                .map_or(Cow::Borrowed(&state.tags[..]), |exits| {
+                    Cow::Owned(exits.undone(&state.tags))
+                }),
             ..Self::of(runner, state, frame)
-        }
-    }
-
-    /// The world of the queue's grid cells: the first walk's ([`Self::of_queue`]); in a later
-    /// walk of the record its tag tests read the tags of the first walk
-    /// ([`RunnerState::first_walk_tags`]), so the tags that the first walk's installs set open
-    /// no grid cell before the next record. Observed (retail own ledgers,
-    /// `seqmine-2026-11-17/attackseq3`): at an aim start over a sprint, layer 0 kept the sprint
-    /// in the aim's start record in 14,073 of 17,315 starts (a sprint 180 turn: 188 of 243) and
-    /// went to the aim strafe in the next. Observed (live 2026-12-15 15:01:40 UTC, sim-3,
-    /// record 655, musket): the aim set `Aim` in the first walk, the cell `Sprint` to `Nav`
-    /// (`Tag Aim`) let `Nav_Start` end the 180 turn in the second, and the client, which kept
-    /// the turn, was taken over in each record of the aim until the aim key was let go.
-    /// Inferred: the client tests its grid once per frame, before that frame's installs.
-    fn of_grid(runner: &'r CageRunner, state: &'r RunnerState, frame: &'r CageFrame<'r>) -> Self {
-        match &state.first_walk_tags {
-            Some(tags) => Self {
-                tags: Cow::Borrowed(tags),
-                ..Self::of(runner, state, frame)
-            },
-            None => Self::of_queue(runner, state, frame),
         }
     }
 
@@ -5596,56 +5387,6 @@ impl<'r> RunnerWorld<'r> {
         }
     }
 
-    /// The same world, where the tag tests of the running action at `index` read the tags its
-    /// row reads while the fragment of its install plays: the state before the exit changes
-    /// that came after its enter ([`Running::late_exit`], [`CageRunner::row_tags`]). Observed
-    /// (retail own ledgers, seqmine attackseq3): at 2,234 starts of the Rain of Arrows shot
-    /// (`Bow_Shoot_RainOfArrows`, L0 wire `5037`) the aim layer went from the `HeavyAim` aim rows
-    /// (`431`, `433`) to the plain `Aim` row (`387`), and none came back to a `HeavyAim` row in
-    /// the shot: the aim sub-state's exit clears the group `Aiming` after the shot's enter set
-    /// `HeavyAim` ([`CageRunner::exits_after_enter`]). The shot's cast and cooldown need
-    /// `HeavyAim` on its `Bow_Spell_RainOfArrows` marker (`playeractions_ability_bow.actionlist`)
-    /// and the rain was cast. Inferred: an action's own activities read its row's tags. Only
-    /// for the actions of [`LATE_GROUP_CLEAR_LISTS`].
-    fn with_own_row_tags(self, index: usize) -> Self {
-        let running = &self.state.running[index];
-        let Some(late_exit) = running
-            .late_exit
-            .as_ref()
-            .filter(|_| self.runner.in_lists(running.entry, &LATE_GROUP_CLEAR_LISTS))
-        else {
-            return self;
-        };
-        let own: Vec<String> = {
-            let tags: Vec<&str> = self.tags.iter().map(String::as_str).collect();
-            self.runner
-                .row_tags((&[], Some(late_exit)), running.entry, &tags)
-                .into_iter()
-                .map(str::to_owned)
-                .collect()
-        };
-        Self {
-            tags: Cow::Owned(own),
-            ..self
-        }
-    }
-
-    /// The world of the tag activities and casts of the running action at `index`
-    /// ([`CageRunner::activities_of`]): its marker tests see this record's clips, or for a list
-    /// of [`RECORD_START_ACTIVITY_LISTS`] the clips installed by the record's start, and its tag
-    /// tests read its row's tags ([`Self::with_own_row_tags`]).
-    fn of_activities(self, index: usize) -> Self {
-        let world = self.of_running(index).with_own_row_tags(index);
-        if world
-            .runner
-            .activities_see_clips_now(world.state.running[index].entry)
-        {
-            world.with_clips_now()
-        } else {
-            world
-        }
-    }
-
     /// Bit `bit` of the input record's flags is on.
     const fn record_flag(&self, bit: u32) -> bool {
         self.frame.record_flags >> bit & 1 == 1
@@ -5680,24 +5421,17 @@ impl<'r> RunnerWorld<'r> {
         )
     }
 
-    /// An action of the grid alias [`AIM_ALIAS`] is installed from a record before this one.
-    fn aim_installed_before_record(&self) -> bool {
-        self.state.running.iter().any(|running| {
-            running.installed_us <= self.state.record_start_us
-                && self.has_alias(running.entry, AIM_ALIAS)
-        })
-    }
-
-    /// Entry `entry` has grid alias `alias` (any case).
-    fn has_alias(&self, entry: usize, alias: &str) -> bool {
-        self.runner.alias_of[entry]
-            .is_some_and(|own| self.runner.cage.aliases[own].eq_ignore_ascii_case(alias))
-    }
-
     /// An action of grid alias `alias` is in `status`, for a time `time` passes
     /// ([`Self::status_of`]).
     fn alias_in(&self, alias: &str, status: ActionPhase, time: Option<TimeTest>) -> bool {
-        self.status_of(|entry| self.has_alias(entry, alias), status, time)
+        self.status_of(
+            |entry| {
+                self.runner.alias_of[entry]
+                    .is_some_and(|own| self.runner.cage.aliases[own].eq_ignore_ascii_case(alias))
+            },
+            status,
+            time,
+        )
     }
 
     /// An action that `matches` takes is in `status`, for a time `time` passes: since it was
@@ -6006,14 +5740,8 @@ impl CageWorld for RunnerWorld<'_> {
         // only in the aim's first record. `Sprint` lets a strafe-mode sprint start and run with
         // the forward key in the aim (`playeractions_sprint.actionlist`), so only its
         // `IfCanSprint` stops it. Inferred: the client's `IfCanSprint` (`FUN_142bfb390`, its test
-        // body not read) is false while an `Aim` action is installed from a record before.
-        // Observed (retail own ledgers, `seqmine-2026-11-17/attackseq3`): at an aim-layer start
-        // over a sprint, layer 0 kept the sprint in the aim's start record in 14,073 of 17,315
-        // starts and over a sprint 180 turn in 188 of 243, then changed in the next record.
-        // Live 2026-12-15 15:01:40 UTC (sim-3, record 655): ours ended the musket's 180 turn
-        // and played `Strafe` in the aim's start record; the client kept the turn, and each
-        // record of the aim made a take-over until the aim key was let go.
-        if test.name == CAN_SPRINT_TEST && self.aim_installed_before_record() {
+        // body not read) is false while an `Aim` action is installed.
+        if test.name == CAN_SPRINT_TEST && self.alias_in(AIM_ALIAS, ActionPhase::Installed, None) {
             return false;
         }
         if self.state.new_use
@@ -7081,83 +6809,6 @@ mod tests {
             }
         }
         panic!("the delayed tag never came on");
-    }
-
-    /// A tag that a running action's tag group clear takes off in a record starts the action
-    /// that waits on it off only in the next record ([`RunnerState::group_cleared`]): the musket
-    /// reload's `WeaponReloaded` clears `ReloadRequired` (group `WeaponStatus`), and retail
-    /// starts no first hip shot in that record (0 of 35).
-    #[test]
-    fn an_action_waiting_on_a_tag_a_group_clear_takes_off_starts_in_the_next_record() {
-        const SHOT: &str = "Hip_Shot";
-        const RELOAD_REQUIRED: &str = "ReloadRequired";
-        const RELOADED: &str = "Reloaded";
-        const WEAPON_STATUS: &str = "WeaponStatus";
-        const MOST_RECORDS: usize = 10;
-        let reload = ListAction {
-            tag_activities: vec![
-                TagActivity {
-                    condition: Condition::True,
-                    resets: false,
-                    cases: Vec::new(),
-                    default: Some(set(RELOAD_REQUIRED)),
-                },
-                TagActivity {
-                    condition: Condition::True,
-                    resets: false,
-                    cases: Vec::new(),
-                    default: Some(TagCase {
-                        delay_ms: DELAY_MS,
-                        ..set(RELOADED)
-                    }),
-                },
-            ],
-            group_clears: vec![GroupClear {
-                condition: Condition::Tag(RELOADED.to_owned()),
-                resets: false,
-                group: WEAPON_STATUS.to_owned(),
-                on_enter: true,
-                on_exit: false,
-            }],
-            ..action(HELPER, "", Condition::True)
-        };
-        let shot = action(
-            SHOT,
-            SHOT,
-            Condition::All(vec![
-                Condition::Tag(RELOADED.to_owned()),
-                Condition::Not(Box::new(Condition::Tag(RELOAD_REQUIRED.to_owned()))),
-            ]),
-        );
-        let runner = runner_of(PlayerCage {
-            tag_groups: vec![TagGroup {
-                name: WEAPON_STATUS.to_owned(),
-                tags: vec![RELOAD_REQUIRED.to_owned()],
-            }],
-            ..one_list(
-                vec![reload, shot],
-                &[HELPER, SHOT],
-                vec![row(SHOT, ATTACK_MS, false)],
-                Vec::new(),
-            )
-        });
-        let mut state = RunnerState::default();
-        let engine = NoEngine;
-        let shoots = |state: &RunnerState| {
-            running_names(&runner, state)
-                .iter()
-                .any(|name| name == SHOT)
-        };
-        for _ in 0..MOST_RECORDS {
-            runner.step(&mut state, &frame(&[], &[], &engine));
-            if state.tags().iter().all(|tag| tag != RELOAD_REQUIRED) {
-                assert!(!shoots(&state), "no start in the record of the clear");
-                runner.step(&mut state, &frame(&[], &[], &engine));
-                assert!(shoots(&state), "the start in the next record");
-                return;
-            }
-        }
-        panic!("the group clear never came on");
     }
 
     /// `MountActive` sets `OneTimeScriptDone` while `Mount` is off, and `Mount` in the same
@@ -9453,7 +9104,7 @@ mod tests {
             ],
             Vec::new(),
         );
-        let (slayer, states) = (slayer_of(&[IDLE, STRAFE, ATTACK, UPGRADE]), states());
+        let (slayer, states) = (slayer(), states());
         let runner = CageRunner::new(Arc::new(cage), Arc::new(slayer), Arc::new(states));
         let engine = NoEngine;
         let mut plain = RunnerState::default();
@@ -9465,44 +9116,6 @@ mod tests {
             &frame(&[ATTACK_KEY, UPGRADE_KEY], &[], &engine),
         );
         assert_eq!(upgraded.running[0].fragment, UPGRADE);
-    }
-
-    #[test]
-    fn a_fragment_case_the_animation_database_lacks_keeps_the_own_fragment() {
-        // `Bow_Shoot` of `playeractions_archery.actionlist`, trimmed: its case `Bow_Charge` is
-        // in no player animation database.
-        const NO_ANIMATION: &str = "Bow_Charge";
-        let shoot = ListAction {
-            fragment_cases: vec![FragmentCase {
-                condition: Condition::Input(InputTest::named(UPGRADE_KEY)),
-                fragment: NO_ANIMATION.to_owned(),
-            }],
-            ..action(
-                "Shoot",
-                ATTACK,
-                Condition::Input(InputTest::named(ATTACK_KEY)),
-            )
-        };
-        let cage = one_list(
-            vec![shoot],
-            &["Attack"],
-            vec![row(ATTACK, ATTACK_MS, false)],
-            Vec::new(),
-        );
-        let (slayer, states) = (slayer(), states());
-        let runner = CageRunner::new(Arc::new(cage), Arc::new(slayer), Arc::new(states));
-        let mut state = RunnerState::default();
-        let plays = runner.step(
-            &mut state,
-            &frame(&[ATTACK_KEY, UPGRADE_KEY], &[], &NoEngine),
-        );
-        assert_eq!(state.running[0].fragment, ATTACK);
-        assert!(
-            plays
-                .iter()
-                .any(|play| play.fragment == ATTACK && play.sequence.is_some()),
-            "the own fragment plays its sequence: {plays:?}"
-        );
     }
 
     #[test]
@@ -9538,7 +9151,7 @@ mod tests {
             vec![own, row(LIGHT_ROLL, LIGHT_ROLL_MS, false)],
             Vec::new(),
         );
-        let (slayer, states) = (slayer_of(&[IDLE, STRAFE, ATTACK, LIGHT_ROLL]), states());
+        let (slayer, states) = (slayer(), states());
         let runner = CageRunner::new(Arc::new(cage), Arc::new(slayer), Arc::new(states));
         let mut state = RunnerState::default();
         runner.step(&mut state, &frame(&[ATTACK_KEY], &[], &NoEngine));
@@ -9807,23 +9420,6 @@ mod tests {
 
     fn runner_of(cage: PlayerCage) -> CageRunner {
         CageRunner::new(Arc::new(cage), Arc::new(slayer()), Arc::new(states()))
-    }
-
-    /// The aim pose's state on the aim layer (`AimPose`, fragment `Aim`).
-    const AIM_POSE_STATE: u8 = 45;
-
-    /// The runner of `cage` ([`runner_of`]) whose fragment `fragment` plays in the aim pose's
-    /// state of the aim layer.
-    fn aim_layer_runner(cage: PlayerCage, fragment: &str) -> CageRunner {
-        let mut states = states();
-        states.fragments.push(FragmentState {
-            fragment: fragment.to_owned(),
-            layer: AIM_LAYER,
-            state: AIM_POSE_STATE,
-            starts: 1,
-            share: 1.0,
-        });
-        CageRunner::new(Arc::new(cage), Arc::new(slayer()), Arc::new(states))
     }
 
     /// Reads the record of `inputs`; whether `test` holds in it.
@@ -10474,147 +10070,6 @@ mod tests {
             [BACKWARD],
             "the clear removes the old direction, then the dodge sets its own"
         );
-    }
-
-    /// The group the aim sub-states clear on exit, its tag, and the tag the shot's own activity
-    /// sets while it reads that tag ([`stepped_to_shot_after_aim`]).
-    const AIMING: &str = "Aiming";
-    const HEAVY_AIM: &str = "HeavyAim";
-    const SHOT_CAST: &str = "Cast";
-
-    /// An aim sub-state that clears [`AIMING`] on exit, started by a key, then a shot that sets
-    /// [`HEAVY_AIM`] as it enters and [`SHOT_CAST`] while it reads [`HEAVY_AIM`], started by a key
-    /// and, when `follow_up`, only while the sub-state's fragment plays, in the action list
-    /// `list`; stepped to the shot's record. The runner and its state.
-    fn stepped_to_shot_after_aim(follow_up: bool, list: &str) -> (CageRunner, RunnerState) {
-        const AIM_SUB_STATE: &str = "Aim_SubState";
-        const AIM_KEY: &str = "aim";
-        const SHOOT: &str = "Shoot";
-        const SHOOT_KEY: &str = "shoot";
-        let upper_row = |name: &str| FragmentRow {
-            scopes: vec![UPPER_BODY_SCOPE.to_owned()],
-            ..row(name, ATTACK_MS, false)
-        };
-        let sub_state = ListAction {
-            group_clears: vec![GroupClear {
-                condition: Condition::True,
-                resets: false,
-                group: AIMING.to_owned(),
-                on_enter: false,
-                on_exit: true,
-            }],
-            ..action(
-                AIM_SUB_STATE,
-                AIM_SUB_STATE,
-                Condition::Input(InputTest::named(AIM_KEY)),
-            )
-        };
-        let key = Condition::Input(InputTest::named(SHOOT_KEY));
-        let activation = if follow_up {
-            Condition::All(vec![
-                key,
-                Condition::FragmentPlaying {
-                    fragment: Some(AIM_SUB_STATE.to_owned()),
-                    time: None,
-                },
-            ])
-        } else {
-            key
-        };
-        let shoot = ListAction {
-            tag_activities: vec![
-                TagActivity {
-                    condition: Condition::True,
-                    resets: false,
-                    cases: Vec::new(),
-                    default: Some(set(HEAVY_AIM)),
-                },
-                TagActivity {
-                    condition: Condition::Tag(HEAVY_AIM.to_owned()),
-                    resets: false,
-                    cases: Vec::new(),
-                    default: Some(set(SHOT_CAST)),
-                },
-            ],
-            ..action(SHOOT, SHOOT, activation)
-        };
-        let mut cage = PlayerCage {
-            tag_groups: vec![TagGroup {
-                name: AIMING.to_owned(),
-                tags: vec![HEAVY_AIM.to_owned()],
-            }],
-            ..one_list(
-                vec![sub_state, shoot],
-                &[AIM_SUB_STATE, SHOOT],
-                vec![upper_row(AIM_SUB_STATE), upper_row(SHOOT)],
-                Vec::new(),
-            )
-        };
-        list.clone_into(&mut cage.lists[0].path);
-        let runner = runner_of(cage);
-        let engine = NoEngine;
-        let mut state = RunnerState::default();
-        runner.step(&mut state, &frame(&[AIM_KEY], &[], &engine));
-        assert_eq!(running_names(&runner, &state), [AIM_SUB_STATE]);
-        runner.step(&mut state, &frame(&[SHOOT_KEY], &[], &engine));
-        assert_eq!(running_names(&runner, &state), [SHOOT]);
-        (runner, state)
-    }
-
-    /// Whether `state` holds the tag `tag`.
-    fn holds_tag(state: &RunnerState, tag: &str) -> bool {
-        state.tags().iter().any(|own| own == tag)
-    }
-
-    /// A tag group that a stopped action clears on its exit goes off after the enter of the
-    /// action that follows it up ([`CageRunner::follows_up`]), also the tag of the group that
-    /// this enter set ([`CageRunner::exits_after_enter`]): the Rain of Arrows shot, which needs
-    /// its aim sub-state's fragment, sets `HeavyAim` as it enters and the sub-state clears the
-    /// group `Aiming` as it exits; retail's aim layer played the shot without `HeavyAim` (2,234
-    /// shots). The shot's own activities still read `HeavyAim` while its install's fragment
-    /// plays ([`RunnerWorld::with_own_row_tags`]): its cast needs it on its marker, and retail
-    /// cast the rain.
-    #[test]
-    fn a_group_an_exit_clears_goes_off_after_the_enter_of_the_action_that_follows_it_up() {
-        let (runner, mut state) = stepped_to_shot_after_aim(true, LATE_GROUP_CLEAR_LISTS[0]);
-        assert!(
-            !holds_tag(&state, HEAVY_AIM),
-            "the exit's clear goes after the shot's set: {:?}",
-            state.tags()
-        );
-        runner.step(&mut state, &frame(&[], &[], &NoEngine));
-        assert!(
-            holds_tag(&state, SHOT_CAST),
-            "the shot's own activity reads its row's tag: {:?}",
-            state.tags()
-        );
-        assert!(
-            !holds_tag(&state, HEAVY_AIM),
-            "the tag stays off for the others: {:?}",
-            state.tags()
-        );
-    }
-
-    /// A tag group that a stopped action clears on its exit goes off at its stop when the
-    /// action that stops it does not follow it up ([`CageRunner::follows_up`]), or follows it up
-    /// in a list outside [`LATE_GROUP_CLEAR_LISTS`]: the tag the new action sets as it enters
-    /// stays on. Retail: the Rain ready pose kept `HeavyAim` after the poison shot, which clears
-    /// `Aiming` on exit, at 68 of 68 starts; the late clear is proven for the bow only.
-    #[test]
-    fn a_group_an_exit_clears_goes_off_at_the_stop_before_an_action_that_does_not_follow_it_up() {
-        const OTHER_LIST: &str = "playeractions_test.actionlist";
-        for (follow_up, list) in [
-            (false, LATE_GROUP_CLEAR_LISTS[0]),
-            (true, OTHER_LIST),
-            (false, OTHER_LIST),
-        ] {
-            let (_, state) = stepped_to_shot_after_aim(follow_up, list);
-            assert!(
-                holds_tag(&state, HEAVY_AIM),
-                "{list}, follow-up {follow_up}: the new action's set stays: {:?}",
-                state.tags()
-            );
-        }
     }
 
     /// A key clip of an upper-body action: its record shows the asked action's fragment in the
@@ -11393,149 +10848,6 @@ mod tests {
             ],
         };
         CageRunner::new(Arc::new(cage), Arc::new(slayer), Arc::new(states))
-    }
-
-    /// A grid cell reads the tags of the record's first walk in the record's later walks
-    /// ([`RunnerWorld::of_grid`]): an aim that sets `Aim` as it starts opens the cell from a
-    /// sprint to `Nav` on `Tag Aim` in the record after its start, not in its own record, as
-    /// retail kept the sprint in the aim's start record (14,073 of 17,315 aim starts over a
-    /// sprint, `seqmine-2026-11-17/attackseq3`).
-    #[test]
-    fn a_tag_an_install_sets_opens_no_grid_cell_before_the_next_record() {
-        const SPRINT: &str = "Sprint";
-        const NAV: &str = "Nav";
-        let aim_on = || Condition::Tag(AIM_TAG.to_owned());
-        let sets_aim = ListAction {
-            tag_activities: vec![TagActivity {
-                condition: Condition::True,
-                resets: false,
-                cases: Vec::new(),
-                default: Some(TagCase {
-                    tag: AIM_TAG.to_owned(),
-                    on_enter: TagChange::Set,
-                    on_exit: TagChange::Unset,
-                    delay_ms: 0,
-                }),
-            }],
-            ..action(
-                AIM_CAST,
-                AIM_CAST,
-                Condition::Input(InputTest::named(CAST_KEY)),
-            )
-        };
-        let cage = one_list(
-            vec![
-                action(SPRINT, SPRINT, Condition::Not(Box::new(aim_on()))),
-                action(NAV, STRAFE, aim_on()),
-                sets_aim,
-            ],
-            &[SPRINT, NAV, AIM_ALIAS],
-            vec![
-                row(SPRINT, 0, true),
-                row(STRAFE, 0, true),
-                FragmentRow {
-                    scopes: vec![UPPER_BODY_SCOPE.to_owned()],
-                    ..row(AIM_CAST, UPPER_MS, false)
-                },
-            ],
-            vec![GridRule {
-                from: vec![SPRINT.to_owned()],
-                to: vec![NAV.to_owned()],
-                transition: RuleTransition::OnCondition,
-                condition: Some(aim_on()),
-                ..GridRule::default()
-            }],
-        );
-        let runner = CageRunner::new(
-            Arc::new(cage),
-            Arc::new(PlayerSlayer::new(SlayerTable::default())),
-            Arc::new(FragmentStates::default()),
-        );
-        let engine = NoEngine;
-        let mut state = RunnerState::default();
-        runner.step(&mut state, &frame(&[], &[], &engine));
-        assert_eq!(running_names(&runner, &state), [SPRINT]);
-        runner.step(&mut state, &frame(&[CAST_KEY], &[], &engine));
-        assert_eq!(
-            running_names(&runner, &state),
-            [SPRINT, AIM_CAST],
-            "the aim's start record keeps the sprint"
-        );
-        runner.step(&mut state, &frame(&[CAST_KEY], &[], &engine));
-        assert_eq!(
-            running_names(&runner, &state),
-            [AIM_CAST, NAV],
-            "the record after it plays the strafe"
-        );
-    }
-
-    /// The aim pose stops in the record whose exit takes its aim tag off, after the record's
-    /// walks ([`CageRunner::stop_ended_aim`]), as retail clears the aim layer in the reload's
-    /// start record after a musket hip shot.
-    #[test]
-    fn an_aim_pose_stops_in_the_record_its_aim_tag_goes_off() {
-        const HIP_AIM: &str = "HipAim";
-        const AIM_POSE: &str = "AimPose";
-        const AIM_FRAGMENT: &str = "Aim";
-        const AIM_BLEND_SCOPE: &str = "AimBlend";
-        let hip_aim_on = || Condition::Tag(HIP_AIM.to_owned());
-        let shot = ListAction {
-            deactivation: Some(Condition::Not(Box::new(Condition::Input(
-                InputTest::named(CAST_KEY),
-            )))),
-            tag_activities: vec![TagActivity {
-                condition: Condition::True,
-                resets: false,
-                cases: Vec::new(),
-                default: Some(TagCase {
-                    tag: HIP_AIM.to_owned(),
-                    on_enter: TagChange::Set,
-                    on_exit: TagChange::Unset,
-                    delay_ms: 0,
-                }),
-            }],
-            ..action(
-                AIM_CAST,
-                AIM_CAST,
-                Condition::Input(InputTest::named(CAST_KEY)),
-            )
-        };
-        let aim_pose = ListAction {
-            deactivation: Some(Condition::Not(Box::new(hip_aim_on()))),
-            ..action(AIM_POSE, AIM_FRAGMENT, hip_aim_on())
-        };
-        let cage = one_list(
-            vec![shot, aim_pose],
-            &[AIM_ALIAS, AIM_POSE],
-            vec![
-                FragmentRow {
-                    scopes: vec![UPPER_BODY_SCOPE.to_owned()],
-                    ..row(AIM_CAST, UPPER_MS, false)
-                },
-                FragmentRow {
-                    scopes: vec![AIM_BLEND_SCOPE.to_owned()],
-                    ..row(AIM_FRAGMENT, 0, true)
-                },
-            ],
-            Vec::new(),
-        );
-        let runner = aim_layer_runner(cage, AIM_FRAGMENT);
-        let engine = NoEngine;
-        let mut state = RunnerState::default();
-        for _ in 0..HELD_RECORDS {
-            runner.step(&mut state, &frame(&[CAST_KEY], &[], &engine));
-        }
-        assert_eq!(running_names(&runner, &state), [AIM_CAST, AIM_POSE]);
-        let plays = runner.step(&mut state, &frame(&[], &[], &engine));
-        assert!(
-            running_names(&runner, &state).is_empty(),
-            "the release record ends the shot and its aim pose: {:?}",
-            running_names(&runner, &state)
-        );
-        assert!(
-            !plays.iter().any(|play| play.layer == AIM_LAYER),
-            "the release record plays no aim layer: {plays:?}"
-        );
     }
 
     /// The sequence `plays` gives layer `layer`.
