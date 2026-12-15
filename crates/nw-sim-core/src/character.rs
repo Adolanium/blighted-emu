@@ -6201,7 +6201,7 @@ mod tests {
     /// row `Land_SprintV2` sets at 433 ms; the landing hands over to `Sprint` at 133 ms. Observed
     /// (retail own key ledgers, 776 `Land_SprintV2` starts after `JumpV2` at 5.3 to 5.8 m/s): the
     /// lowest median speed of a record after the start was 4.34 m/s (8 records in), back to
-    /// 5.36 m/s from 10 records in. Live 2026-12-15 (PC, build `35cbdf32`): ours ran the old
+    /// 5.36 m/s from 10 records in. Live 2026-12-14 (PC, build `35cbdf32`): ours ran the old
     /// `Land_Sprint` clip at 0.8 for 23 records after the landing, 5.5 to 2.9 m/s in one record
     /// (6.3 to 2.9 on a road), and the client was corrected after each running jump.
     #[test]
