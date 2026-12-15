@@ -8053,13 +8053,23 @@ mod tests {
                         .and_then(|record| self.times.get(record + 1).copied())
                 }
 
-                /// The times the rain's shot action ([`RAIN_SHOT_ACTION`]) started to play.
+                /// The times the rain's shot action ([`RAIN_SHOT_ACTION`]) started to play: the
+                /// changes of the plays that hold it after one that does not. Other plays change
+                /// while it plays: the aim pose ends with the shot's `AimDownSightsAbility`.
                 fn rain_shots(&self) -> Vec<u64> {
-                    self.plays
-                        .iter()
-                        .filter(|(_, plays)| plays.iter().any(|(own, _)| own == RAIN_SHOT_ACTION))
-                        .map(|(at, _)| *at)
-                        .collect()
+                    let shoots = |plays: &[(String, String)]| {
+                        plays.iter().any(|(own, _)| own == RAIN_SHOT_ACTION)
+                    };
+                    let mut shooting = false;
+                    let mut starts = Vec::new();
+                    for (at, plays) in &self.plays {
+                        let now = shoots(plays);
+                        if now && !shooting {
+                            starts.push(*at);
+                        }
+                        shooting = now;
+                    }
+                    starts
                 }
 
                 /// The casts of the rain that the shots make: for each start of the rain's shot
@@ -8288,7 +8298,12 @@ mod tests {
             /// tag group were not in the table), so every later Q was refused and the click shot
             /// a plain `BowAttack1`; the passive's spell counted as Rain of Arrows' placed spell,
             /// so its shot fired 400 ms after F with no click, and the shot's start ended the
-            /// ability.
+            /// ability. The click at 11,370, past the shot's `CanTransition` (567 ms), cuts the
+            /// shot with a hip shot, and the ability ends there: retail (own ledgers,
+            /// `seqmine-2026-11-17/attackseq3`) started 125 of 172 hip shots within 2 s of a
+            /// Rain of Arrows shot before its end, the first 500 ms after its start; the shot's
+            /// `HeavyAim`, which the hip shot needs off, goes off with the aim's exit
+            /// (the runner's late group clears of the bow's abilities).
             #[test]
             fn the_live_bow_keys_shoot_penetrating_shot_after_splinter_shot_and_place_the_rain() {
                 const SECOND_Q_MS: u64 = 6_660;
@@ -8325,9 +8340,22 @@ mod tests {
                 let shot_end = live
                     .fragment_done_at(rain_shots[0], live.rain_shot_ms)
                     .expect("the shot's end");
+                let cut = live
+                    .plays
+                    .iter()
+                    .find(|(at, plays)| {
+                        *at > rain_shots[0] && !plays.iter().any(|(own, _)| own == RAIN_SHOT_ACTION)
+                    })
+                    .map(|(at, _)| *at);
                 assert!(
-                    ends[0] >= shot_end,
-                    "the ability plays to the shot's end at {shot_end}: {ends:?}"
+                    ends[0] > rain_shots[0] + live.rain_cast_ms,
+                    "the ability plays past the shot's cast: {ends:?}"
+                );
+                assert_eq!(
+                    Some(ends[0]),
+                    cut.filter(|at| *at < shot_end).or(Some(shot_end)),
+                    "the ability ends with the shot, at its end or at the action that cuts it: {:?}",
+                    live.plays
                 );
             }
 

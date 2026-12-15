@@ -2505,6 +2505,21 @@ impl Condition {
         Self::True
     }
 
+    /// Whether it holds only while the fragment `fragment` (any case) plays: an
+    /// `IfFragmentPlaying` of that fragment in it outside a `Not`.
+    pub fn needs_fragment_playing(&self, fragment: &str) -> bool {
+        match self {
+            Self::All(parts) | Self::Any(parts) => parts
+                .iter()
+                .any(|part| part.needs_fragment_playing(fragment)),
+            Self::FragmentPlaying {
+                fragment: Some(name),
+                ..
+            } => name.eq_ignore_ascii_case(fragment),
+            _ => false,
+        }
+    }
+
     /// Whether it reads more of the character than its tags and markers (an input, an ability,
     /// an effect, a slot, an equipment or another test): it holds or not only at run time.
     pub fn reads_state(&self) -> bool {
