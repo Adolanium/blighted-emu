@@ -3699,15 +3699,11 @@
         },
         {
           "name": "Tutorial skip and class gear",
-          "proof": "tests",
+          "proof": "live",
           "checks": [
             {
-              "check": "Skip completes Soul Survivor, gives class bag.",
-              "proof": "tests"
-            },
-            {
-              "check": "Live check.",
-              "proof": "none"
+              "check": "Skip completes Soul Survivor and gives the class bag: the owner skipped the tutorial live several times and got the class gear and the beach quest (2026-12-15: every saved character with Soul Survivor done has no tutorial sword left).",
+              "proof": "live"
             }
           ]
         }
