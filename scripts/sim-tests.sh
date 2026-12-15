@@ -14,13 +14,20 @@
 # Usage: scripts/sim-tests.sh fast|slow [filterset], for example
 #   scripts/sim-tests.sh fast 'test(/rail_jump/)'
 # A filterset narrows the group to the tests it also matches.
+# The test build runs first, under its own time limit; then the tests run under the limit of
+# their group. The owner's limits (2026-12-15): the fast group runs in at most 2 minutes, the
+# slow group in at most 15 minutes for each walk map mode.
 # Environment:
-#   SIM_TESTS_LIMIT_S  the most seconds one run may take, the build included (default 900)
+#   SIM_TESTS_BUILD_LIMIT_S  the most seconds the test build may take (default 900)
+#   SIM_TESTS_LIMIT_S        the most seconds one test run may take, the build not included
+#                            (default 120 for fast, 900 for slow)
 #   CARGO_LOW_*        the settings of cargo-low.sh; the memory cap defaults to 8G with no swap
 set -euo pipefail
 
 readonly EXIT_USAGE=2
-readonly DEFAULT_LIMIT_S=900
+readonly DEFAULT_BUILD_LIMIT_S=900
+readonly FAST_LIMIT_S=120
+readonly SLOW_LIMIT_S=900
 readonly KILL_AFTER_S=30
 readonly MEMORY_HIGH="7G"
 readonly MEMORY_MAX="8G"
@@ -42,26 +49,46 @@ usage() {
 group="$1"
 narrow="${2:-all()}"
 
-limit_s="${SIM_TESTS_LIMIT_S:-$DEFAULT_LIMIT_S}"
+build_limit_s="${SIM_TESTS_BUILD_LIMIT_S:-$DEFAULT_BUILD_LIMIT_S}"
+case "$group" in
+  fast) limit_s="${SIM_TESTS_LIMIT_S:-$FAST_LIMIT_S}" ;;
+  slow) limit_s="${SIM_TESTS_LIMIT_S:-$SLOW_LIMIT_S}" ;;
+  *) usage ;;
+esac
 export CARGO_LOW_MEMORY_HIGH="${CARGO_LOW_MEMORY_HIGH:-$MEMORY_HIGH}"
 export CARGO_LOW_MEMORY_MAX="${CARGO_LOW_MEMORY_MAX:-$MEMORY_MAX}"
 export CARGO_LOW_SWAP_MAX="${CARGO_LOW_SWAP_MAX:-$SWAP_MAX}"
 
-# Runs the tests of the filterset `filter` that `narrow` matches too, with the mobs' walk map
-# `walk_map` (on or off).
-run_tests() {
-  local filter="$1" walk_map="$2"
-  local walk_map_env=(-u "$WALK_MAP_VARIABLE")
-  [[ "$walk_map" == on ]] && walk_map_env=("$WALK_MAP_VARIABLE=1")
-  echo "sim-tests: $filter, walk map $walk_map" >&2
-  env "${walk_map_env[@]}" timeout --kill-after="$KILL_AFTER_S" "$limit_s" \
+# Runs `nextest run` on the sim tests with the extra arguments, stopped after `seconds`.
+nextest_run() {
+  local seconds="$1"
+  shift
+  timeout --kill-after="$KILL_AFTER_S" "$seconds" \
     "$SCRIPT_DIR/cargo-low.sh" nextest run \
     -p sim -p nw-sim-core --features sim/local-data --features nw-sim-core/local-data \
     --cargo-profile "$CARGO_PROFILE" --profile "$NEXTEST_PROFILE" \
-    --build-jobs "$BUILD_JOBS" -j "$TEST_THREADS" --no-fail-fast \
-    -E "($filter) & ($narrow)"
+    --build-jobs "$BUILD_JOBS" "$@"
 }
 
+# Builds the test programs, under the build limit.
+build_tests() {
+  echo "sim-tests: build" >&2
+  nextest_run "$build_limit_s" --no-run
+}
+
+# Runs the tests of the filterset `filter` that `narrow` matches too, with the mobs' walk map
+# `walk_map` (on or off), under the group's limit.
+run_tests() {
+  local filter="$1" walk_map="$2"
+  echo "sim-tests: $filter, walk map $walk_map" >&2
+  (
+    unset "$WALK_MAP_VARIABLE"
+    [[ "$walk_map" == on ]] && export "$WALK_MAP_VARIABLE=1"
+    nextest_run "$limit_s" -j "$TEST_THREADS" --no-fail-fast -E "($filter) & ($narrow)"
+  )
+}
+
+build_tests
 case "$group" in
   fast) run_tests "not $SLOW_GROUP" off ;;
   slow)
@@ -70,5 +97,4 @@ case "$group" in
     run_tests "$SLOW_GROUP" on || status=$?
     exit "$status"
     ;;
-  *) usage ;;
 esac

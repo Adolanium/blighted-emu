@@ -8,6 +8,9 @@ readonly SIM_TESTS="$SCRIPT_DIR/sim-tests.sh"
 readonly EXIT_USAGE=2
 readonly EXIT_TIMEOUT=124
 readonly SHORT_LIMIT_S=1
+readonly FAST_LIMIT_S=120
+readonly SLOW_LIMIT_S=900
+readonly BUILD_LIMIT_S=900
 readonly HANG_S=30
 readonly DEFAULT_MEMORY_MAX="8G"
 readonly DEFAULT_SWAP_MAX="0"
@@ -32,6 +35,27 @@ cat > "$hung_cargo" <<EOF
 sleep $HANG_S
 EOF
 chmod +x "$hung_cargo"
+
+# A stand-in for cargo whose build ends at once and whose test run hangs.
+hung_run_cargo="$work_dir/hung-run-cargo"
+cat > "$hung_run_cargo" <<EOF
+#!/usr/bin/env bash
+[[ " \$* " == *" --no-run "* ]] && exit 0
+sleep $HANG_S
+EOF
+chmod +x "$hung_run_cargo"
+
+# A stand-in for timeout that writes its time limit, then runs the real one.
+fake_bin="$work_dir/bin"
+mkdir -p "$fake_bin"
+real_timeout="$(command -v timeout)"
+cat > "$fake_bin/timeout" <<EOF
+#!/usr/bin/env bash
+limit="\${@: -\$((\$# - 1)):1}"
+echo "limit: \$limit"
+exec "$real_timeout" "\$@"
+EOF
+chmod +x "$fake_bin/timeout"
 
 failures=0
 
@@ -81,10 +105,29 @@ expect "slow runs the slow group" \
 expect "slow runs with the walk map off, then on" \
   "$([[ "$output" == *"walk map: off"*"walk map: 1"* ]] && echo yes)"
 
+output="$(CARGO_LOW_CARGO="$fake_cargo" run fast 2>/dev/null)"
+expect "the test build runs before the tests" \
+  "$([[ "$output" == *"nextest run"*"--no-run"*"-E (not group(sim-slow))"* ]] && echo yes)"
+
+output="$(PATH="$fake_bin:$PATH" CARGO_LOW_CARGO="$fake_cargo" run fast 2>/dev/null)"
+expect "the build and the fast run have their own limits" \
+  "$([[ "$output" == *"limit: $BUILD_LIMIT_S"*"limit: $FAST_LIMIT_S"* ]] && echo yes)"
+
+output="$(PATH="$fake_bin:$PATH" CARGO_LOW_CARGO="$fake_cargo" run slow 2>/dev/null)"
+expect "each slow run has the slow limit" \
+  "$([[ "$output" == *"limit: $BUILD_LIMIT_S"*"limit: $SLOW_LIMIT_S"*"limit: $SLOW_LIMIT_S"* ]] \
+    && echo yes)"
+
 actual=0
-SIM_TESTS_LIMIT_S="$SHORT_LIMIT_S" CARGO_LOW_CARGO="$hung_cargo" run fast >/dev/null 2>&1 \
+SIM_TESTS_LIMIT_S="$SHORT_LIMIT_S" CARGO_LOW_CARGO="$hung_run_cargo" run fast >/dev/null 2>&1 \
   || actual=$?
-expect "a run past its time limit is stopped" \
+expect "a test run past its time limit is stopped" \
+  "$([[ "$actual" -eq "$EXIT_TIMEOUT" ]] && echo yes)"
+
+actual=0
+SIM_TESTS_BUILD_LIMIT_S="$SHORT_LIMIT_S" CARGO_LOW_CARGO="$hung_cargo" run fast >/dev/null 2>&1 \
+  || actual=$?
+expect "a build past its time limit is stopped" \
   "$([[ "$actual" -eq "$EXIT_TIMEOUT" ]] && echo yes)"
 
 if [[ "$failures" -ne 0 ]]; then
