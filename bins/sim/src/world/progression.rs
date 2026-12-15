@@ -31,8 +31,6 @@ use super::{Player, SimWorld};
 const MAX_COINS: u64 = i64::MAX.unsigned_abs();
 /// The answer for a level or mastery command when the content has no level table.
 const NO_LEVELS: &str = "the content has no level table";
-/// The slot key of each mapped slot of an ability table: retail sends 402, 115 and 139 for the
-/// three slots of all 29 tables (newchar 2026-09-18 and NH-MSQ-2.1 logins; meaning Unknown).
 /// The most points of one territory standing bonus: the `PointCap` of every
 /// `TerritoryRankBonus_*` pool (`javelindata_progressionpools`, build 25810808), one point per
 /// standing rank up to rank 300. Each bonus is also held to its own `MaxLevel` (97 to 102).
