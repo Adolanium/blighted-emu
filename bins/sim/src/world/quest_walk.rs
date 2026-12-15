@@ -962,7 +962,9 @@ impl SimWorld {
             kind: TALK_KIND,
             gatherable: None,
         };
-        let name = format!("{NPC_MARK}{npc}");
+        // the client names the npc by its talk name, which its variants share
+        let talk_name = self.content.npc_talk_names.talk_name(npc).unwrap_or(npc);
+        let name = format!("{NPC_MARK}{talk_name}");
         self.interact(connection, request, name.as_bytes(), now_ms);
     }
 
