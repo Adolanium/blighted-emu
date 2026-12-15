@@ -4359,7 +4359,12 @@ impl CageRunner {
             let tags_before_exits = Self::tags_before_resets(state, &stops);
             let mut exit_changes = ExitChanges::default();
             for index in stops.into_iter().rev() {
-                exit_changes.extend(self.stop(state, frame, index));
+                let follow_up = self.follows_up(entry, &state.running[index].fragment);
+                let mut changes = self.stop(state, frame, index);
+                if !follow_up {
+                    changes.groups.clear();
+                }
+                exit_changes.extend(changes);
             }
             if !exit_changes.is_empty() {
                 state.exit_changes.push((entry, exit_changes));
@@ -4546,12 +4551,29 @@ impl CageRunner {
         self.cooldown_activities(state, frame, index);
     }
 
+    /// Whether entry `installer` starts only while the fragment `playing` of an action it stops
+    /// plays (its activation needs it: [`Condition::needs_fragment_playing`]): the tag groups
+    /// that action's exit clears go off after the installer's enter
+    /// ([`CageRunner::exits_after_enter`]); those of any other stopped action go off at its stop.
+    /// Observed (retail own ledgers, seqmine attackseq3): the Rain of Arrows shot, whose
+    /// activation needs the aim sub-state's `Bow_Aim_UpperBody`, lost `HeavyAim` for the aim
+    /// layer at 2,234 shot starts (plain `Aim` row); the Rain ready pose, which a poison shot's
+    /// transition or a key starts, kept it after the poison shot (`Bow_Smoke_Shoot`, which clears
+    /// the same group `Aiming` on exit) at 68 of 68 starts. Inferred: the rule that tells the two
+    /// apart in the client; the client code is Unknown.
+    fn follows_up(&self, installer: usize, playing: &str) -> bool {
+        self.action(installer)
+            .activation
+            .as_ref()
+            .is_some_and(|activation| activation.needs_fragment_playing(playing))
+    }
+
     /// The exit changes of the actions that the install of the running action at `index`
     /// stopped in this record ([`RunnerState::exit_changes`]) run again on `tags` after its
     /// own first tag changes, once: a tag that both change ends as the exits leave it, also when
     /// the exit's change did nothing at the stop (an unset of a tag that was not on). The tag
-    /// groups the exits clear go off last, also the tags of a group that the new action set as it
-    /// entered. Observed (live 2026-12-15 15:47 UTC, Rain of Arrows record 3048 and Poison Shot
+    /// groups that the exits of the actions it follows up clear ([`CageRunner::follows_up`]) go
+    /// off last, also the tags of a group that the new action set as it entered. Observed (live 2026-12-15 15:47 UTC, Rain of Arrows record 3048 and Poison Shot
     /// record 3119, `playeractions_ability_bow.actionlist`): each shot's enter sets its aim tag
     /// (`HeavyAim`, `SmokeAim`) and the aim sub-state it stops clears the group `Aiming` on exit.
     /// The client's own aim layer held through the Rain shot only while the shot's
@@ -10435,18 +10457,17 @@ mod tests {
         );
     }
 
-    /// A tag group that a stopped action clears on its exit goes off after the enter of the
-    /// action whose install stopped it, also the tag of the group that this enter set
-    /// ([`CageRunner::exits_after_enter`]): the Rain of Arrows shot sets `HeavyAim` as it enters
-    /// and its aim sub-state clears the group `Aiming` as it exits, and retail's aim layer played
-    /// the shot without `HeavyAim` (2,234 shots). The shot's own activities still read `HeavyAim`
-    /// while its install's fragment plays ([`RunnerWorld::with_own_row_tags`]): its cast needs
-    /// it on its marker, and retail cast the rain.
-    #[test]
-    fn a_group_an_exit_clears_goes_off_after_the_enter_of_the_installing_action() {
-        const AIMING: &str = "Aiming";
-        const CAST: &str = "Cast";
-        const HEAVY_AIM: &str = "HeavyAim";
+    /// The group the aim sub-states clear on exit, its tag, and the tag the shot's own activity
+    /// sets while it reads that tag ([`stepped_to_shot_after_aim`]).
+    const AIMING: &str = "Aiming";
+    const HEAVY_AIM: &str = "HeavyAim";
+    const SHOT_CAST: &str = "Cast";
+
+    /// An aim sub-state that clears [`AIMING`] on exit, started by a key, then a shot that sets
+    /// [`HEAVY_AIM`] as it enters and [`SHOT_CAST`] while it reads [`HEAVY_AIM`], started by a key
+    /// and, when `follow_up`, only while the sub-state's fragment plays; stepped to the shot's
+    /// record. The runner and its state.
+    fn stepped_to_shot_after_aim(follow_up: bool) -> (CageRunner, RunnerState) {
         const AIM_SUB_STATE: &str = "Aim_SubState";
         const AIM_KEY: &str = "aim";
         const SHOOT: &str = "Shoot";
@@ -10469,6 +10490,18 @@ mod tests {
                 Condition::Input(InputTest::named(AIM_KEY)),
             )
         };
+        let key = Condition::Input(InputTest::named(SHOOT_KEY));
+        let activation = if follow_up {
+            Condition::All(vec![
+                key,
+                Condition::FragmentPlaying {
+                    fragment: Some(AIM_SUB_STATE.to_owned()),
+                    time: None,
+                },
+            ])
+        } else {
+            key
+        };
         let shoot = ListAction {
             tag_activities: vec![
                 TagActivity {
@@ -10481,10 +10514,10 @@ mod tests {
                     condition: Condition::Tag(HEAVY_AIM.to_owned()),
                     resets: false,
                     cases: Vec::new(),
-                    default: Some(set(CAST)),
+                    default: Some(set(SHOT_CAST)),
                 },
             ],
-            ..action(SHOOT, SHOOT, Condition::Input(InputTest::named(SHOOT_KEY)))
+            ..action(SHOOT, SHOOT, activation)
         };
         let cage = PlayerCage {
             tag_groups: vec![TagGroup {
@@ -10505,21 +10538,53 @@ mod tests {
         assert_eq!(running_names(&runner, &state), [AIM_SUB_STATE]);
         runner.step(&mut state, &frame(&[SHOOT_KEY], &[], &engine));
         assert_eq!(running_names(&runner, &state), [SHOOT]);
+        (runner, state)
+    }
+
+    /// Whether `state` holds the tag `tag`.
+    fn holds_tag(state: &RunnerState, tag: &str) -> bool {
+        state.tags().iter().any(|own| own == tag)
+    }
+
+    /// A tag group that a stopped action clears on its exit goes off after the enter of the
+    /// action that follows it up ([`CageRunner::follows_up`]), also the tag of the group that
+    /// this enter set ([`CageRunner::exits_after_enter`]): the Rain of Arrows shot, which needs
+    /// its aim sub-state's fragment, sets `HeavyAim` as it enters and the sub-state clears the
+    /// group `Aiming` as it exits; retail's aim layer played the shot without `HeavyAim` (2,234
+    /// shots). The shot's own activities still read `HeavyAim` while its install's fragment
+    /// plays ([`RunnerWorld::with_own_row_tags`]): its cast needs it on its marker, and retail
+    /// cast the rain.
+    #[test]
+    fn a_group_an_exit_clears_goes_off_after_the_enter_of_the_action_that_follows_it_up() {
+        let (runner, mut state) = stepped_to_shot_after_aim(true);
         assert!(
-            !state.tags().iter().any(|tag| tag == HEAVY_AIM),
+            !holds_tag(&state, HEAVY_AIM),
             "the exit's clear goes after the shot's set: {:?}",
             state.tags()
         );
-        runner.step(&mut state, &frame(&[], &[], &engine));
-        assert_eq!(running_names(&runner, &state), [SHOOT]);
+        runner.step(&mut state, &frame(&[], &[], &NoEngine));
         assert!(
-            state.tags().iter().any(|tag| tag == CAST),
-            "the shot's own activity reads its row's HeavyAim: {:?}",
+            holds_tag(&state, SHOT_CAST),
+            "the shot's own activity reads its row's tag: {:?}",
             state.tags()
         );
         assert!(
-            !state.tags().iter().any(|tag| tag == HEAVY_AIM),
-            "HeavyAim stays off for the others: {:?}",
+            !holds_tag(&state, HEAVY_AIM),
+            "the tag stays off for the others: {:?}",
+            state.tags()
+        );
+    }
+
+    /// A tag group that a stopped action clears on its exit goes off at its stop when the
+    /// action that stops it does not follow it up ([`CageRunner::follows_up`]): the tag the new
+    /// action sets as it enters stays on. Retail: the Rain ready pose kept `HeavyAim` after the
+    /// poison shot, which clears `Aiming` on exit, at 68 of 68 starts.
+    #[test]
+    fn a_group_an_exit_clears_goes_off_at_the_stop_before_an_action_that_does_not_follow_it_up() {
+        let (_, state) = stepped_to_shot_after_aim(false);
+        assert!(
+            holds_tag(&state, HEAVY_AIM),
+            "the new action's set stays: {:?}",
             state.tags()
         );
     }
