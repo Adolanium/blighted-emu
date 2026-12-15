@@ -412,11 +412,13 @@ fn played_fragment(fragment: &str) -> &str {
 /// ([`PLAYED_FRAGMENTS`]). Live 2026-12-14 (PC, keys and mouse, build `9e5a3234`): each running
 /// jump on flat ground was taken back at its landing, where the server sent `Land_Sprint`.
 ///
-/// The landing keeps its own fragment's row (length, markers, transitions). Observed (the same
-/// ledgers): retail held `Land_SprintV2` 4 records in 3,737 of 4,064 landings, which the
-/// `Land_Sprint` row gives the runner (its `CanTransition` at 100 ms); the `Land_SprintV2` row
-/// (`CanTransition` at 133 ms) gives 5.
-const JUMP_LANDED_FRAGMENTS: [(&str, &str); 1] = [("Land_Sprint", "Land_SprintV2")];
+/// The landing plays on the landed fragment's row (length, markers, transitions, motion) when
+/// its list has one ([`CageRunner::start_fragment`]; the content tool's `in_place_fragments`
+/// mines it). Observed (the same ledgers): retail held `Land_SprintV2` 4 records in 3,737 of
+/// 4,064 landings. Live 2026-12-15 (PC, build `3d4c06f5`): on the `Land_Sprint` row
+/// (`CanTransition` at 100 ms) the server held it 3 records and each running jump was still
+/// taken back at its landing; the `Land_SprintV2` row has `CanTransition` at 133 ms.
+pub const JUMP_LANDED_FRAGMENTS: [(&str, &str); 1] = [("Land_Sprint", "Land_SprintV2")];
 
 /// The fragment whose sequences the client plays for fragment `fragment` of an action that
 /// started from the jump when `from_jump` ([`JUMP_LANDED_FRAGMENTS`]), else its
@@ -2679,8 +2681,15 @@ impl CageRunner {
                     .filter(|fragment| self.row(entry, fragment, &[], None).is_some()),
                 _ => None,
             });
+        let from_jump = JUMP_LANDED_FRAGMENTS
+            .iter()
+            .filter(|_| matches!(world.state.jump_hold, JumpHold::Jump(_)))
+            .find(|(landing, _)| landing.eq_ignore_ascii_case(&own))
+            .map(|(_, landed)| *landed)
+            .filter(|landed| self.row(entry, landed, &[], None).is_some())
+            .map(str::to_owned);
         StartFragment {
-            played: from_source.unwrap_or_else(|| own.clone()),
+            played: from_source.or(from_jump).unwrap_or_else(|| own.clone()),
             state: own,
         }
     }

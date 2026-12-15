@@ -7004,8 +7004,8 @@ mod tests {
                 }
             }
 
-            /// A running jump lands with the jump's sprint landing, `Land_SprintV2`, for 4 records
-            /// and runs on, with keyboard and controller. Observed (retail own key ledgers, 1,183):
+            /// A running jump lands with the jump's sprint landing, `Land_SprintV2`, on its own row
+            /// (retail's 4 records live) and runs on, with keyboard and controller. Observed (retail own key ledgers, 1,183):
             /// after `JumpV2` the sprint landing played `Land_SprintV2` in 3,903 starts and
             /// `Land_Sprint` in none, 4 records in 3,737 of 4,064. Live 2026-12-14 (PC, keys and
             /// mouse): ours sent `Land_Sprint` and the client was taken back at each landing.
@@ -7014,7 +7014,11 @@ mod tests {
                 const RUN_RECORDS: usize = 30;
                 /// The most records the jump may take to land in the test world.
                 const AIR_RECORDS: usize = 60;
-                const LAND_RECORDS: usize = 4;
+                /// The landing's records in this test world: one more than the live server, whose
+                /// body leaves the air a record later (live 2026-12-15: on the `Land_Sprint` row
+                /// this world counted 4 and the live server held 3). On the `Land_SprintV2` row:
+                /// 5 here, retail's 4 live.
+                const LAND_RECORDS: usize = 5;
                 const LAND_STATE: u8 = 11;
                 const SPRINT_STATE: u8 = 25;
                 /// `Land_SprintV2_1H_Melee_ForwardNav` (`combat/player-slayer.json`).
@@ -7053,7 +7057,7 @@ mod tests {
                         }
                         driven.read(&[]);
                     }
-                    for _ in 1..=LAND_RECORDS {
+                    for _ in 0..LAND_RECORDS {
                         driven.read(&[]);
                         seen.push(body(&driven));
                     }

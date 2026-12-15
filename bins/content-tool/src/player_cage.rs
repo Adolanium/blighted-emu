@@ -28,6 +28,7 @@ use nw_formats::mannequin::{
 };
 use nw_formats::mannequin_motion::BodyMotion;
 use nw_formats::objectstream::{Element, lowercase_crc32};
+use nw_sim_core::cage_runner::JUMP_LANDED_FRAGMENTS;
 
 use crate::error::ToolError;
 use crate::player_abilities::{AbilityRows, list_of, possible_tags, row_root, tags_set_in};
@@ -194,7 +195,10 @@ fn plays_emote(activities: &[StateActivity]) -> bool {
 ///   2026-12-07: the blocked hit's `r_B0` held the upper-body reaction for 9 minutes);
 /// - as they play the record's emote (`PlayerEmoteController`, [`StateCase::EmoteController`]),
 ///   the fragment of every enabled emote of `tables` ([`EmoteTable`]; `start_fragment`). Without
-///   its row the runner knows no length, loop or marker of the emote.
+///   its row the runner knows no length, loop or marker of the emote;
+/// - as they land from the jump, the jump's landing of their own fragment
+///   ([`JUMP_LANDED_FRAGMENTS`]: `Land_SprintV2` for `Land_Sprint`; `start_fragment`). Without
+///   its row the runner plays the landing on its own fragment's length and markers.
 fn in_place_fragments(
     list: &ActionList,
     tables: &Tables,
@@ -246,7 +250,14 @@ fn in_place_fragments(
                 .chain(reacted.iter().filter(move |_| reacts))
                 .chain(animated.iter().filter(move |_| interacts))
                 .chain(emoted.iter().filter(move |_| emotes))
-                .map(|fragment| (action.name.clone(), (*fragment).to_owned()))
+                .copied()
+                .chain(
+                    JUMP_LANDED_FRAGMENTS
+                        .iter()
+                        .filter(|(own, _)| own.eq_ignore_ascii_case(&action.fragment))
+                        .map(|(_, landed)| *landed),
+                )
+                .map(|fragment| (action.name.clone(), fragment.to_owned()))
         })
         .collect()
 }
@@ -672,6 +683,22 @@ mod tests {
             [played("r_B0"), played("r_R0_L")]
         );
         assert!(in_place_fragments(&list, &Tables::default(), &[]).is_empty());
+    }
+
+    /// The sprint landing (`playeractions_fall`: `Land_Sprint`) takes the jump's landing
+    /// `Land_SprintV2`, so the list mines its row; the other landings take none (retail
+    /// 2026-12-14: after `JumpV2` the client played `Land_SprintV2` in 3,903 sprint landings).
+    #[test]
+    fn the_sprint_landing_takes_the_jump_s_landing() {
+        const LIST: &str = r#"<ActionList><Actions>
+            <Action Name="Land_Sprint" FragmentName="Land_Sprint"><Activities/></Action>
+            <Action Name="Land_Soft" FragmentName="Land"><Activities/></Action>
+        </Actions></ActionList>"#;
+        let list = ActionList::parse(LIST).expect("list");
+        assert_eq!(
+            in_place_fragments(&list, &Tables::default(), &[]),
+            [("Land_Sprint".to_owned(), "Land_SprintV2".to_owned())]
+        );
     }
 
     /// An action that takes the interaction's tags (`playeractions_interact`:
