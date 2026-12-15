@@ -9671,18 +9671,13 @@ mod tests {
     /// The ground of the Amrine expedition, `nw_dungeon_windsward_00`, as its players walk it.
     #[cfg(feature = "local-data")]
     fn amrine() -> (crate::LevelGround<std::sync::Arc<nw_world::WorldFile>>, f32) {
-        crate::player_level_ground(
-            &nw_content::layout::repo_layout(),
-            "nw_dungeon_windsward_00",
-        )
-        .expect("the Amrine level")
+        crate::test_support::installed_player_ground("nw_dungeon_windsward_00")
     }
 
     /// The ground of the open world, `newworld_vitaeeterna`, as its players walk it.
     #[cfg(feature = "local-data")]
     fn open_world() -> (crate::LevelGround<std::sync::Arc<nw_world::WorldFile>>, f32) {
-        crate::player_level_ground(&nw_content::layout::repo_layout(), "newworld_vitaeeterna")
-            .expect("the open world level")
+        crate::test_support::installed_player_ground("newworld_vitaeeterna")
     }
 
     /// How far a body set down on the floor of `ground` at `x` `y` (searched from `z`) walks in
