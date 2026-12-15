@@ -368,30 +368,55 @@ const JUMP_V2_ALLOW_LAND_MS: u64 = 500;
 /// When the client's jump lets the body fall: its `AllowFall` marker ([`JUMP_V2_ALLOW_LAND_MS`]).
 const JUMP_V2_ALLOW_FALL_MS: u64 = 833;
 
-/// The jump's transitions that wait for the client's jump markers, by the action they start:
-/// the fall waits for `AllowFall`, the sprint landings for `AllowLand`. Live 2026-12-14 (PC,
+/// The jump's transitions that start at the client's jump markers in place of their row's
+/// start: the fall at `AllowFall`, the sprint landings at `AllowLand`. Live 2026-12-14 (PC,
 /// keys and controller, build `7edc486a`): the `Jump` row's fall at 500 ms set `Hard` 300 ms
 /// later (`Fall_From_Jump`), and each running jump on flat ground landed in `Land_Roll` 767 ms
 /// in and was taken back; retail (1,183 own key ledgers) landed `JumpV2` with `Land_SprintV2`
-/// in 3,903 starts, most 15 to 29 records in, and with `Land_Roll` in 136.
+/// in 3,903 starts, most 15 to 29 records in, and with `Land_Roll` in 136. Live 2026-12-14
+/// (PC, keys and mouse, build `6a655ca0`, record 1596): a running jump with the forward and
+/// left keys onto a rail top 1.2 m up landed in the client at 500 ms
+/// (`Land_Sprint_Diagonal_ForwardNav`), where the `Jump` row's `Land_Sprint_Diagonal` starts at
+/// 933 ms; the server held the jump to 800 ms (`Land_Normal`), its body stood still on the rail
+/// and the client was taken back into the jump 5 times. Retail (the same ledgers) landed the
+/// diagonal and the straight sprint landing alike: 116 and 1,410 `JumpV2` starts, both most
+/// often 30 records in.
 const JUMP_V2_GATES: [(&str, u64); 3] = [
     ("Fall_From_Jump", JUMP_V2_ALLOW_FALL_MS),
     ("Land_Sprint", JUMP_V2_ALLOW_LAND_MS),
     ("Land_Sprint_Diagonal", JUMP_V2_ALLOW_LAND_MS),
 ];
 
-/// Whether transition target `to` of fragment `fragment` may start `elapsed` ms into it: no
-/// gate holds it back ([`JUMP_V2_GATES`]).
-fn jump_gate_open(fragment: &str, to: &TransitionTo, elapsed: u64) -> bool {
-    let TransitionTo::Action(action) = to else {
-        return true;
+/// Whether transition `transition` of fragment `fragment` is on `elapsed` ms into it: from the
+/// client's jump marker for it when the client plays its jump ([`JUMP_V2_GATES`]), else from
+/// its own start ([`FragmentTransition::on_at`]).
+fn transition_on(fragment: &str, transition: &FragmentTransition, elapsed: u64) -> bool {
+    let TransitionTo::Action(action) = &transition.to else {
+        return transition.on_at(elapsed);
     };
-    played_fragment(fragment) != "JumpV2"
-        || JUMP_V2_GATES
-            .iter()
-            .find(|(gated, _)| gated.eq_ignore_ascii_case(action))
-            .is_none_or(|(_, from_ms)| elapsed >= *from_ms)
+    JUMP_V2_GATES
+        .iter()
+        .filter(|_| played_fragment(fragment) == "JumpV2")
+        .find(|(gated, _)| gated.eq_ignore_ascii_case(action))
+        .map_or_else(
+            || transition.on_at(elapsed),
+            |(_, from_ms)| transition.on_from(*from_ms, elapsed),
+        )
 }
+
+/// The jump's sprint landings, and the landing the runner plays in place of the straight one
+/// ([`JUMP_LANDED_FRAGMENTS`]): an entry of theirs whose clip's root does not move leaves the body
+/// to the keys, where any other root-only entry with such a clip stands it
+/// ([`CageRunner::body_motion`]). Observed (build 25810808): the clips of `Land_SprintV2`
+/// (`v2_*_jump_walk_f_to_land_walk_*`) and the one-handed `Land_Sprint` and
+/// `Land_Sprint_Diagonal` entries have no root that moves. Retail ran on through them (1,183 own
+/// key ledgers, starts from the jump at 4.5 to 7 m/s): 679 `Land_SprintV2` starts went 5.25 m/s
+/// the first 4 records, 4.26 at the slowest and 5.35 from the tenth; 48
+/// `Land_Sprint_Diagonal_ForwardNav` starts went 5.32, then 3.80 at the slowest and 5.36 from
+/// the fifth. Live 2026-12-14 (PC, keys and mouse, build `6a655ca0`, records 1593 to 1609): the
+/// body stood on a rail top it had landed on, and the client was taken back.
+const SPRINT_LANDING_FRAGMENTS: [&str; 3] =
+    ["Land_Sprint", "Land_Sprint_Diagonal", "Land_SprintV2"];
 
 /// The fragment whose sequences and slayer state the client plays for fragment `fragment`
 /// ([`PLAYED_FRAGMENTS`]): `fragment` itself for every other.
@@ -2242,12 +2267,16 @@ impl CageRunner {
         let fragment = self.row(running.entry, &running.fragment, &tags, running.row)?;
         // A fragment entry with no root in the table has a clip whose root does not move (or a
         // hit, whose attack moves the body: [`crate::tracking::TrackedBody`]): a root-only
-        // action stands the body, any other leaves it to the keys.
+        // action stands the body, any other leaves it to the keys. The jump's sprint landings
+        // leave it to the keys too ([`SPRINT_LANDING_FRAGMENTS`]).
         let Some(root) = self
             .fragment_roots
             .get(&(fragment.name.to_ascii_lowercase(), fragment.tags.clone()))
         else {
-            return root_only.then_some(DrivenStep {
+            let sprint_landing = SPRINT_LANDING_FRAGMENTS
+                .iter()
+                .any(|landing| landing.eq_ignore_ascii_case(&fragment.name));
+            return (root_only && !sprint_landing).then_some(DrivenStep {
                 local_m: [0.0; 2],
                 back: false,
                 root_only,
@@ -3759,8 +3788,7 @@ impl CageRunner {
             let waiting = running.buffered_exit;
             let candidate = row.transitions.iter().enumerate().find(|(at, transition)| {
                 waiting.is_none_or(|exit| exit.transition != *at)
-                    && transition.on_at(elapsed)
-                    && jump_gate_open(&running.fragment, &transition.to, elapsed)
+                    && transition_on(&running.fragment, transition, elapsed)
                     && (running.buffered.contains(at)
                         || newly_buffered.contains(at)
                         || holds(transition, instant_world(transition)))

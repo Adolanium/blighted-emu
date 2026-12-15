@@ -1057,6 +1057,18 @@
               "proof": "tests"
             },
             {
+              "check": "A running jump onto a higher floor (a rail top) lands with the sprint landing of its keys at the client jump's `AllowLand` (500 ms), straight and diagonal, and runs on, with keyboard and controller (2026-12-14, tests). Bug: the server's `Jump` row opens the diagonal landing only at 933 ms, so it held the jump to 800 ms, its body stood still on the rail, and the client was taken back into the jump 5 times (live 2026-12-14, keys and mouse, a jump over a stair railing). The sprint landings' clips have no root that moves, and the server stood the body in them; in 1,183 retail key ledgers the body ran on through them (679 `Land_SprintV2` starts at 5.25 m/s, slowest 4.26; 48 diagonal starts slowest 3.80).",
+              "proof": "tests"
+            },
+            {
+              "check": "Open (live 2026-12-14): falling off a rail edge, the client touches the edge and plays `Land_Soft` (it brakes), then falls again; the server never touches the edge and falls at full speed. The gap grows to 0.8 m in the air and snaps back at the landing roll (up to 1.0 m). Retail does the same touch at edges (79 of 979 `Land_Soft` starts from a fall). Why the server's body misses the edge is **Unknown** (the client's capsule and edge rule).",
+              "proof": "none"
+            },
+            {
+              "check": "Open (live 2026-12-14, fast left-right strafes): most sprint 180 turns stay within 0.2 to 0.3 m. Two did not: the server did not start a 180 turn from `Sprint_Start` (its move way was 300 degrees from facing, the turn needs 270 plus or minus 22.5; why the client started it is **Unknown**) and took the client back (1.1 m); and once the server body stopped dead in a 180 turn where the client ran on (0.7 m), with no level wall there (what stopped it is **Unknown**: other bodies are not logged).",
+              "proof": "none"
+            },
+            {
               "check": "Open (live 2026-12-14): a running jump landing still rubber bands, and the camera makes a short jerk. The jump's landing now lasts 4 records, as on retail, and the server sends no place correction at the landing. The body's old landing clip (fixed 2026-12-14, above) slowed the server body right at the landing and can be the cause; not checked live yet. Other lead: the server still runs the `Jump` row's gravity and motion in the air, where the client runs `JumpV2`'s.",
               "proof": "none"
             },
@@ -6675,7 +6687,7 @@
     }
   ],
   "nextSteps": [
-    "**Live test of the jump landing speed fix (2026-12-14):** run, jump and land on keys and on a game pad, on open ground and on a road, then run around as usual. The body should keep its sprint speed after the landing, with no rubber band and no camera jerk. It is on the PC and the VM.",
+    "**Live test of the jump landing speed fix (2026-12-14):** run, jump and land on keys and on a game pad, on open ground and on a road, then run around as usual. The body should keep its sprint speed after the landing, with no rubber band and no camera jerk. It is on the PC and the VM. Next build (not deployed yet): run up stairs and jump onto or over the railing, straight and with forward and a side key; no stop on the rail and no pull back into the jump.",
     "**Live test of the pad stick fixes (2026-12-14):** with a game pad, reverse, sweep and flick the stick at a sprint and hold a half tilt; with keys, run, stop and turn as usual. No snap back is expected. Open from the same work: a block held through a weapon swap (the server drops the block at the swap; a red test is ready) and the faster speed gain of retail's sprint turn.",
     "**Live test of the 2026-12-14 batch:** sheathe and unsheathe a flail with a shield (keys and pad, standing and moving), and walk and run along fences, posts, crates and stairs. A run along a railing passed live on 2026-12-14.",
     "**Territory areas (tests only):** the area table is written and the PC and the VM sims load it (1197 shapes). Next, log in inside an area and kill a quest mob there (it counts with no entry call), walk up to an undiscovered shrine (discovered at its radius, charted in its polygon) and let a bot do an area-bound kill quest.",
