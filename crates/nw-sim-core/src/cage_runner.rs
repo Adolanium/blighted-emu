@@ -3956,12 +3956,41 @@ impl CageRunner {
             .into_iter()
             .partition(|index| ended.contains(&state.running[*index].entry));
         // Their entries are read before the other stops move the running list's indices.
-        let ends: Vec<_> = ends
+        let mut ends: Vec<_> = ends
             .into_iter()
             .map(|index| state.running[index].entry)
             .collect();
+        let others_stopped = !others.is_empty();
         for index in others.into_iter().rev() {
             self.stop(state, frame, index);
+        }
+        // The aim pose whose aim tags those stops took off ends in this record too. Observed
+        // (retail own ledgers, `seqmine-2026-11-17/attackseq3`): after a musket hip shot the
+        // aim layer cleared in the reload's start record in 62 of 69 reloads. Live 2026-12-15
+        // (sim-3, records 1572, 1665, 1737): ours cleared it a record later, and each of those
+        // reload starts made a take-over that reset the reload.
+        if others_stopped {
+            let aim_ends: Vec<usize> = (0..state.running.len())
+                .filter(|&index| {
+                    let running = &state.running[index];
+                    !ends.contains(&running.entry)
+                        && self
+                            .slayer_state(running)
+                            .is_some_and(|(layer, _)| layer == AIM_LAYER)
+                        && self
+                            .action(running.entry)
+                            .deactivation
+                            .as_ref()
+                            .is_some_and(|condition| {
+                                condition.holds_in(
+                                    &RunnerWorld::of(self, state, frame).of_running(index),
+                                )
+                            })
+                })
+                .map(|index| state.running[index].entry)
+                .collect();
+            ended.extend(aim_ends.iter().copied());
+            ends.extend(aim_ends);
         }
         let tags_before_ends = state.tags.clone();
         for entry in ends {
