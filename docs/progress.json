@@ -1699,6 +1699,10 @@
             {
               "check": "The same capsule slide along fences, posts and crates (2026-12-14, tests and the replay of 12 retail captures). Not yet checked live.",
               "proof": "tests"
+            },
+            {
+              "check": "A turn of the move keys brings the run to the new way in 0.085 s, as on retail: the turn's rate is the velocity change it needs over that time, set when the keys change and kept to the turn's end (2026-12-15, tests). Before: 42 m/s² under a right angle and 84 past it, chosen again each record, so a sharp turn fell to the slow rate halfway. In 8,871 retail key turns of 30 to 99 degrees the new rule fits 8.7 degrees root mean square (the old one 9.9); on the test's 11 retail turns 10.3 against 16.6. Camera and stick turns keep 42 and 84 m/s².",
+              "proof": "tests"
             }
           ]
         },
