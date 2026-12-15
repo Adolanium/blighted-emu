@@ -2324,6 +2324,10 @@
             {
               "check": "a worn shield rates with the armor",
               "proof": "tests"
+            },
+            {
+              "check": "A block key bound apart from aim blocks (2026-12-15, tests only). The client sends block (`block_depressed`, input 466) and aim (`aim_draw`, input 126) as two inputs, on one key by default. The server read input 126 as the block, so a player who rebound block and not aim could not block. Now the block reads input 466, a bow's or gun's aim reads input 126, and the block or aim walk pace reads the key of the weapon in hand. No retail capture has the two keys apart (none of 16 million input records of 1,225 ledgers), so the rule rests on the client's key binds. Controller not tested.",
+              "proof": "tests"
             }
           ]
         },
@@ -6844,6 +6848,7 @@
     "**Live test fixes 2026-12-12, content and live check:** run `content-tool random-encounters`, `creature-animations`, `seasonal-spawns` and `effect-areas`; then check an open inventory while running, an admin teleport to a shore town, a blunderbuss tap with a sword on the back bar, salvage of a rolled drop, and a new company crest."
   ],
   "done": [
+    "**Block on its own key (2026-12-15):** a player who rebinds block and not aim can block again. The server read the aim input as the block. Now block and aim each read their own input. Tests only; not played live yet.",
     "**Syndicate talk with Aventus (2026-12-15):** after the alpha, a talk with Aventus at the enclave now ends the step. The client names an NPC by the name its variants share (@9807_Aventus); the step wanted the record id (9807_Aventus_01). The same gap hit 388 talk steps. Not seen live.",
     "**Sim tests fast and capped (2026-12-15):** `just test-sim-fast` runs 2753 sim tests in under a minute; `just test-sim-slow` runs the 74 tests on the real level and retail data in about 2 minutes for each walk map mode. Each run has a hard 8 GB cap with no swap and a 15-minute limit. Before, one full run took 9 to 80 minutes and one ran 5 hours and filled the swap. The flaky mount test is fixed, and a replay of the live rail jump is a test now.",
     "**Pad stick turns (2026-12-14):** a stick pulled back at a sprint can now play the 180-degree sprint turn, and a stick turn changes the run at the keys' turn rates, not in one record. A sprint stops only when the stick drops under 0.84 with no move key, as on retail, and the sprint turn runs the new way after its animation turned the body. The charged heavy of a pad sends retail's state and sequence. Tests and a replay of two retail pad runs; not played yet.",
@@ -7220,5 +7225,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-15",
-  "lastCommit": "4d3be2a4"
+  "lastCommit": "338876d4"
 }
