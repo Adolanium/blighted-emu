@@ -336,6 +336,14 @@ impl DirectorConfig {
                     );
                 }
             }
+            if instances.random_dungeon.match_size == 0
+                || instances.random_dungeon.accept_timeout_ms == 0
+            {
+                return invalid(
+                    "instances.random_dungeon",
+                    "match_size and accept_timeout_ms must be above 0",
+                );
+            }
             if instances.catacombs.accept_timeout_ms == 0 || instances.catacombs.fill_wait_ms == 0 {
                 return invalid(
                     "instances.catacombs",
@@ -499,6 +507,12 @@ mod tests {
         assert_eq!(MatchConfig::arena().match_size, 6);
         assert_eq!(MatchConfig::outpost_rush().match_size, 40);
         assert_eq!(MatchConfig::capture_the_flag().match_size, 20);
+        assert_eq!(instances.random_dungeon, MatchConfig::random_dungeon());
+        let mut no_party = config.clone();
+        if let Some(instances) = no_party.instances.as_mut() {
+            instances.random_dungeon.match_size = 0;
+        }
+        assert!(no_party.validate().is_err(), "a random expedition party");
         assert_eq!(
             CatacombsQueueConfig::default(),
             CatacombsQueueConfig {

@@ -35,14 +35,37 @@ pub enum ConfigError {
 /// Loads `T` from the TOML file `file`, then applies overrides from environment
 /// variables that start with `env_prefix`.
 pub fn load_config<T: DeserializeOwned>(file: &Path, env_prefix: &str) -> Result<T, ConfigError> {
+    load_config_apart(file, env_prefix, &[])
+}
+
+/// Loads `T` as [`load_config`] does, but leaves out the environment variables whose name starts
+/// with one of `foreign` (any case): variables of another program or tool that begin with
+/// `env_prefix` too, such as `BLIGHTED_ADMIN_RELAY_LISTEN` under `BLIGHTED_ADMIN_`. Without this,
+/// one environment file for every program stops this one with an unknown key.
+pub fn load_config_apart<T: DeserializeOwned>(
+    file: &Path,
+    env_prefix: &str,
+    foreign: &'static [&'static str],
+) -> Result<T, ConfigError> {
     // figment ignores a missing file, so check it first.
     if !file.is_file() {
         return Err(ConfigError::FileNotFound(file.to_path_buf()));
     }
+    let prefix = env_prefix.to_owned();
     Figment::new()
         // file_exact: do not search parent folders for the file.
         .merge(Toml::file_exact(file))
-        .merge(Env::prefixed(env_prefix).split(ENV_NESTING_SEPARATOR))
+        .merge(
+            Env::prefixed(env_prefix)
+                .filter(move |key| {
+                    let name = format!("{prefix}{}", key.as_str());
+                    !foreign.iter().any(|other| {
+                        name.get(..other.len())
+                            .is_some_and(|start| start.eq_ignore_ascii_case(other))
+                    })
+                })
+                .split(ENV_NESTING_SEPARATOR),
+        )
         .extract()
         .map_err(|error| ConfigError::Invalid(Box::new(error)))
 }
@@ -205,6 +228,24 @@ mod tests {
                 matches!(error, ConfigError::Invalid(_)),
                 "unexpected error: {error}"
             );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_foreign_variable_under_the_prefix_is_left_out() {
+        const FOREIGN: &[&str] = &["NW_TEST_OTHER_"];
+        Jail::expect_with(|jail| {
+            jail.create_file(CONFIG_FILE, &valid_toml())?;
+            jail.set_env("NW_TEST_OTHER_LISTEN", "127.0.0.1:1");
+            assert!(
+                load(CONFIG_FILE).is_err(),
+                "the plain loader reads it as an unknown key"
+            );
+            let config: TestConfig =
+                load_config_apart(Path::new(CONFIG_FILE), TEST_PREFIX, FOREIGN)
+                    .expect("the other program's variable is left out");
+            assert_eq!(config.database.max_connections, FILE_MAX_CONNECTIONS);
             Ok(())
         });
     }

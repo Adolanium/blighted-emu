@@ -122,6 +122,12 @@ accept_timeout_ms = 90000
 accept_timeout_ms = 90000
 fill_wait_ms = 60000
 
+# The random regular expedition queue: one party of match_size players (retail: 5, Observed).
+# A small size such as 1 or 2 lets a few test players start a run. Left out, it is 5 and 45000.
+[instances.random_dungeon]
+match_size = 5
+accept_timeout_ms = 45000
+
 # The director can start the instance sims itself, on this machine, and stop the ones it started
 # when they stay free. Leave this section out to start instance sims by hand.
 # [instances.launch]

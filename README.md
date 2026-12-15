@@ -292,7 +292,9 @@ Every server reads its file in `config/`, and `--config <file>` picks another. A
 | `old-client-bot` | `config/old-client-bot.toml` | `NW_BOT_` |
 | `blighted-admin` | `config/blighted-admin.toml` | `BLIGHTED_ADMIN_` |
 | `blighted-admin relay` | `config/blighted-admin-relay.toml` | `BLIGHTED_ADMIN_RELAY_` |
-| every server (client build) | `config/client-build.toml` | `NW_CLIENT_` |
+| every server but `rep-gateway` and `voice-server` (client build) | `config/client-build.toml` | `NW_CLIENT_` |
+
+A variable with a program's prefix that names no key of its file stops that program at its start, so a typo shows at once. Two variables are left to another program: `blighted-admin` skips the relay's `BLIGHTED_ADMIN_RELAY_` variables, and the bots skip `NW_BOT_LINK_FAULTS`. So one environment file can hold the variables of every program.
 
 A comment above each key of these files says what the key does and which values it takes. [`config/servers.env.example`](config/servers.env.example) lists every environment variable that the servers read: the secrets, the content and game folders, and the debug switches. Copy it to `local-data/m3-test.env` and set your own values. A server that you start with systemd needs the file as its `EnvironmentFile=`.
 

@@ -1,4 +1,5 @@
 # The New World client build that this server supports (Steam app 1063730). The servers read
 # the game data of this build from <content folder>/<build>/, and players need the same build.
-# Override it with the environment variable NW_CLIENT_STEAM_BUILD_ID.
+# Override it with the environment variable NW_CLIENT_STEAM_BUILD_ID. The value is text, so put
+# quotes inside it: NW_CLIENT_STEAM_BUILD_ID='"25810808"'.
 steam_build_id = "25810808"

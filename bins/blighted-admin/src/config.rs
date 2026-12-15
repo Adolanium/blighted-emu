@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use nw_common::config::{ConfigError, load_config};
+use nw_common::config::{ConfigError, load_config_apart};
 use nw_db::DatabaseConfig;
 use nw_login::config::TlsConfig;
 
@@ -14,6 +14,9 @@ use uuid::Uuid;
 
 /// Prefix of the environment overrides.
 pub const ADMIN_ENV_PREFIX: &str = "BLIGHTED_ADMIN_";
+/// The admin relay's variables, which start with [`ADMIN_ENV_PREFIX`] too: the site leaves them
+/// to the relay ([`crate::relay::config::RELAY_ENV_PREFIX`]).
+const ADMIN_FOREIGN_ENV: &[&str] = &[crate::relay::config::RELAY_ENV_PREFIX];
 /// Shortest scrape and state interval.
 pub const MIN_LIVE_INTERVAL_MS: u64 = 100;
 const INTERVAL_TOO_SHORT: &str = "is shorter than MIN_LIVE_INTERVAL_MS";
@@ -338,7 +341,7 @@ pub enum AdminConfigError {
 ///
 /// Returns [`AdminConfigError`] when the file cannot be read or a value is not allowed.
 pub fn load_admin_config(path: &Path) -> Result<AdminConfig, AdminConfigError> {
-    let config: AdminConfig = load_config(path, ADMIN_ENV_PREFIX)?;
+    let config: AdminConfig = load_config_apart(path, ADMIN_ENV_PREFIX, ADMIN_FOREIGN_ENV)?;
     config.front()?;
     if config.max_spawns_per_request == 0 {
         return Err(AdminConfigError::Invalid {

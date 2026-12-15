@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use nw_common::config::{ConfigError, load_config};
+use nw_common::config::{ConfigError, load_config_apart};
 use nw_protocol::names::CHARACTER_NAME_MAX_LEN;
 use nw_rep_client::creation::bot_creation_params;
 use serde::Deserialize;
@@ -21,6 +21,9 @@ use crate::walk::host_overrides;
 
 /// Environment prefix of overrides.
 pub const BOT_ENV_PREFIX: &str = "NW_BOT_";
+/// The bad connection switch of the link ([`nw_rep_client::udp::LINK_FAULTS_ENV`]), which starts
+/// with [`BOT_ENV_PREFIX`] too but is no config key.
+const BOT_FOREIGN_ENV: &[&str] = &[nw_rep_client::udp::LINK_FAULTS_ENV];
 /// Environment variable with the account password.
 pub const PASSWORD_ENV: &str = "NW_SECRET_BOT_PASSWORD";
 /// Environment variable with the password of the second account (`pair`).
@@ -456,7 +459,7 @@ fn valid_starts(starts: &[[f32; 2]]) -> Result<(), ScenarioConfigError> {
 ///
 /// Returns [`ConfigError`] when the file is missing or has a wrong key or type.
 pub fn load_bot_config(path: &Path) -> Result<BotConfig, ConfigError> {
-    load_config(path, BOT_ENV_PREFIX)
+    load_config_apart(path, BOT_ENV_PREFIX, BOT_FOREIGN_ENV)
 }
 
 #[cfg(test)]

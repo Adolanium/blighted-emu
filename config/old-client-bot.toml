@@ -27,7 +27,7 @@ game_url = "https://game.example.org"
 account = "testclient"
 # The character the client makes when the account has none: 3 to 16 letters.
 character_name = "Testclient"
-# The second account and its character, for `client-bot pair`.
+# The second account and its character, for `old-client-bot pair`.
 second_account = "testclient_b"
 second_character_name = "Testclientb"
 # The gateway's certificate, the file that `rep-gateway generate-certificate` wrote. The client

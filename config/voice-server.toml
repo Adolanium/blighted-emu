@@ -32,8 +32,8 @@ key_env = "NW_SECRET_VOICE_KEY"
 # The certificate and private key for the sign-in host (xmpp_host in edge-http's [voice]). When
 # xmpp_host is game.<your domain>, the edge-http certificate works. Keep the files in
 # local-data/ and never put them in git.
-certificate_pem_path = "local-data/edge-http/tls/fullchain.pem"
-private_key_pem_path = "local-data/edge-http/tls/privkey.pem"
+certificate_pem_path = "local-data/edge-http/fullchain.pem"
+private_key_pem_path = "local-data/edge-http/privkey.pem"
 
 # The audio relay. Each player in a call gets one UDP port from port_min to port_max, so the
 # range sets the most players in calls at one time. Open the whole range to the players.
