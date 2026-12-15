@@ -347,12 +347,19 @@ const AIR_CTRL_BACK_SHARE: f32 = 1.8 / SPRINT_SPEED_MPS;
 /// The cosine between a record's key way and the body's heading under which the keys turn the
 /// body (the velocity steps toward the new way at a turn's rate).
 const TURN_DOT_MAX: f32 = 0.999;
-/// How fast a turn of the keys under a right angle steps the velocity toward the new way, m/s²
-/// (the live records of the turn rule in [`Character::key_step`]).
+/// How fast a turn of the camera or the stick under a right angle steps the velocity toward the
+/// new way, m/s² (Inferred from the live records of key turns in [`Character::key_step`]).
 const SPRINT_TURN_ACCEL_MPS2: f32 = 42.0;
-/// How fast a turn of the keys past a right angle steps the velocity toward the new way, m/s²
-/// (the live records of the turn rule in [`Character::key_step`]).
+/// How fast a turn of the camera or the stick past a right angle steps the velocity toward the
+/// new way, m/s² (Inferred from the live records of key turns in [`Character::key_step`]).
 const SHARP_TURN_ACCEL_MPS2: f32 = 84.0;
+/// The time a turn of the move keys takes to bring the velocity to the new way, s: the turn's
+/// rate is the velocity change it needs over this time, set when the keys change and kept to the
+/// turn's end. Observed (retail key ledgers, 2026-12-15 scan of 1,183: 8,871 key turns of 30 to
+/// 99 degrees from a run that followed the old keys): the ways after the first and second records
+/// fit 0.085 s best (8.7 degrees root mean square; each 10-degree size alone 0.080 to 0.100 s),
+/// where the old two rates (42 m/s² under a right angle, 84 past it) gave 9.9 degrees.
+const KEY_TURN_BLEND_S: f32 = 0.085;
 /// The forward root of the step-up clip (`unarmed_stepup`, anim start 0.05 s, 0.75 s): frame and
 /// distance, m; linear between keys.
 const STEP_UP_FORWARD_ROOT: [(u8, f32); 15] = [
@@ -1445,6 +1452,12 @@ pub struct Character {
     /// The last record's motion was the keys' ([`Character::key_step`]): keys that reverse it
     /// slow it first. A dodge's, a landing's, a step-up's or an action's motion is none.
     keys_moved: bool,
+    /// The move keys (forward, right) of the last [`Character::key_step`] record.
+    #[serde(default)]
+    turn_keys: (i8, i8),
+    /// The rate of the turn of the move keys under way, m/s² ([`KEY_TURN_BLEND_S`]).
+    #[serde(default)]
+    key_turn_mps2: Option<f32>,
     /// A land dodge ended on the previous record (the next key record may brake along the dodge
     /// heading if reversing, or stop immediately at `0 m/s` if a fast roll ends with no keys).
     just_dodged: bool,
@@ -2516,6 +2529,8 @@ impl Character {
             base_idle: false,
             was_blocking: false,
             keys_moved: false,
+            turn_keys: (0, 0),
+            key_turn_mps2: None,
             just_dodged: false,
             just_dodged_back: false,
             post_dodge_decel: false,
@@ -3075,6 +3090,7 @@ impl Character {
         };
         self.keys_moved = by_keys;
         if !by_keys {
+            self.key_turn_mps2 = None;
             self.moving_back = false;
             self.sprint_180_step = None;
             self.sprint_180_braking = false;
@@ -3423,6 +3439,9 @@ impl Character {
         const REVERSE_DOT_MAX: f32 = -0.85;
 
         let before_mps = self.speed_mps;
+        let keys = (intent.forward, intent.right);
+        let keys_turned = std::mem::replace(&mut self.turn_keys, keys) != keys;
+        let key_turn_mps2 = self.key_turn_mps2.take();
         let just_dodged = std::mem::take(&mut self.just_dodged);
         let just_dodged_back = std::mem::take(&mut self.just_dodged_back);
         if self.posture_change_s > 0.0 {
@@ -3842,14 +3861,15 @@ impl Character {
                 && dot < TURN_DOT_MAX
             {
                 // Non-reversal direction turns (both sheathed and drawn, e.g. W+A -> W, W -> W+A,
-                // W -> A, D -> S+D) step the 2D velocity vector toward `way * target` at `42 m/s²`
-                // (`84 m/s²` for obtuse `> 90°` turns, `25 m/s²` when entering back-strafe, and
-                // `20 m/s²` while decelerating out of a non-back dodge) instead of teleporting
-                // `self.heading` in one tick (live 2026-12-05 `live-20261205b` c=378..388,
-                // c=1082..1102; `live-20261205c` c=356..357, c=930, c=1081..1085; `live-20261205e`
-                // c=2092..2093, c=2510..2515). A pad's stick turns at the same rates. Inferred:
-                // the client moves the body by the same motion entries for the keys and the
-                // stick (the stick's move replaces the keys': `FUN_142565c50`,
+                // W -> A, D -> S+D) step the 2D velocity vector toward `way * target`: a turn of
+                // the move keys in [`KEY_TURN_BLEND_S`], a turn of the camera or the stick at
+                // `42 m/s²` (`84 m/s²` for obtuse `> 90°` turns), `25 m/s²` when entering
+                // back-strafe, and `20 m/s²` while decelerating out of a non-back dodge, instead of
+                // teleporting `self.heading` in one tick (live 2026-12-05 `live-20261205b`
+                // c=378..388, c=1082..1102; `live-20261205c` c=356..357, c=930, c=1081..1085;
+                // `live-20261205e` c=2092..2093, c=2510..2515). A pad's stick turns at the same
+                // rates. Inferred: the client moves the body by the same motion entries for the
+                // keys and the stick (the stick's move replaces the keys': `FUN_142565c50`,
                 // `AnalogInputOverride="LeftAnalog"`). Observed (VM 2026-12-14, build e6d07e79, a
                 // pad player's record 20313): with no rate the stick turned the velocity 136
                 // degrees in one record. A horse's stick keeps the horse's own pad turn rates
@@ -3863,18 +3883,27 @@ impl Character {
                 let tgt = [way[0] * target, way[1] * target];
                 let dv = [tgt[0] - cur[0], tgt[1] - cur[1]];
                 let dvn = dv[0].hypot(dv[1]);
-                let rate = if intent.forward < 0 {
-                    BACK_TURN_ACCEL_MPS2
+                let (rate, key_turn) = if intent.forward < 0 {
+                    (BACK_TURN_ACCEL_MPS2, false)
                 } else if from_post_dodge {
-                    pace.deceleration_mps2
+                    (pace.deceleration_mps2, false)
                 } else if self.resuming_from_stop {
-                    pace.acceleration_mps2
+                    (pace.acceleration_mps2, false)
+                } else if intent.stick.is_none() && (keys_turned || key_turn_mps2.is_some()) {
+                    let rate = match key_turn_mps2 {
+                        Some(rate) if !keys_turned => rate,
+                        _ => dvn / KEY_TURN_BLEND_S,
+                    };
+                    (rate, true)
                 } else if dot < 0.0 {
-                    SHARP_TURN_ACCEL_MPS2
+                    (SHARP_TURN_ACCEL_MPS2, false)
                 } else {
-                    SPRINT_TURN_ACCEL_MPS2
+                    (SPRINT_TURN_ACCEL_MPS2, false)
                 };
                 let step = rate * dt_s;
+                if key_turn {
+                    self.key_turn_mps2 = (dvn > step).then_some(rate);
+                }
                 let next = if dvn <= step {
                     tgt
                 } else {
@@ -5668,6 +5697,67 @@ mod tests {
                 "{turn_deg} deg: {before:?} to {after:?}"
             );
         }
+    }
+
+    /// A turn of the move keys brings the run to the new way as on retail, small and past a right
+    /// angle ([`KEY_TURN_BLEND_S`]). Observed (retail key ledgers, 2026-12-15 scan of 1,183): key
+    /// turns from a run that followed the old keys for 4 records, the view within 25 degrees,
+    /// ending within 20 degrees of the new way: the medians of the 30 to 59 degree turns (498,
+    /// 8,091 and 259 turns) and the 8 turns of 92 to 99 degrees. The rates before (42 m/s² under a
+    /// right angle, 84 past it, chosen again each record) gave 16.6 degrees on these.
+    #[test]
+    fn a_key_turn_brings_the_run_to_the_new_way_as_on_retail() {
+        /// The move keys: forward and right.
+        type Keys = (i8, i8);
+        /// Retail's turns: the keys before and after, the angle from the run to the new key way,
+        /// and the body's way off the new key way after the first and the second record, degrees.
+        const RETAIL_TURNS: [(Keys, Keys, f32, [f32; 2]); 11] = [
+            ((1, 1), (1, 0), 37.0, [24.0, 11.0]),
+            ((1, -1), (1, 0), 45.0, [29.0, 13.0]),
+            ((1, 1), (1, 0), 51.0, [29.0, 11.0]),
+            ((1, -1), (1, 1), 99.0, [52.0, 6.0]),
+            ((1, 0), (0, -1), 92.0, [67.0, 26.0]),
+            ((1, 1), (1, -1), 93.0, [52.0, 7.0]),
+            ((0, 1), (1, 0), 92.0, [67.0, 31.0]),
+            ((0, 1), (1, 0), 93.0, [66.0, 31.0]),
+            ((1, 1), (1, -1), 98.0, [82.0, 33.0]),
+            ((1, -1), (1, 1), 92.0, [53.0, 12.0]),
+            ((1, 0), (0, 1), 97.0, [74.0, 34.0]),
+        ];
+        /// The most root mean square gap to retail's ways, degrees ([`KEY_TURN_BLEND_S`] 10.3).
+        const RETAIL_FIT_DEG: f32 = 12.0;
+        let way_angle = |yaw: f32, (forward, right): Keys| {
+            let (ahead, side) = yaw_axes(yaw);
+            let x = ahead[0] * f32::from(forward) + side[0] * f32::from(right);
+            let y = ahead[1] * f32::from(forward) + side[1] * f32::from(right);
+            x.atan2(y)
+        };
+        let keys = |(forward, right): Keys, yaw: f32| CharacterInput {
+            yaw,
+            ..input(forward, right)
+        };
+        let mut squares = 0.0;
+        for (old, new, turn_deg, retail_off_deg) in RETAIL_TURNS {
+            let mut character = Character::new(origin());
+            settle(&mut character, keys(old, 0.0));
+            let [x, y] = character.velocity();
+            let heading = x.atan2(y);
+            let key_turn = wrap_angle(way_angle(0.0, new) - way_angle(0.0, old));
+            let new_way = heading + key_turn.signum() * turn_deg.to_radians();
+            let yaw = way_angle(0.0, new) - new_way;
+            for retail_deg in retail_off_deg {
+                character.step(keys(new, yaw), &Flat, SEA);
+                let [x, y] = character.velocity();
+                let off_deg = wrap_angle(x.atan2(y) - new_way).abs().to_degrees();
+                squares += (off_deg - retail_deg).powi(2);
+            }
+        }
+        let samples = RETAIL_TURNS.len() * 2;
+        let fit_deg = (squares / samples as f32).sqrt();
+        assert!(
+            fit_deg <= RETAIL_FIT_DEG,
+            "root mean square gap to retail's ways {fit_deg:.1} degrees"
+        );
     }
 
     /// A root-only action leaves a motion with its own rule to that rule. Sim test
