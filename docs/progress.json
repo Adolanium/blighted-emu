@@ -6687,6 +6687,7 @@
     }
   ],
   "nextSteps": [
+    "**Live test of the bow and musket hip fire fix (2026-12-15):** with keys and mouse, then a game pad: bow hip fire with fast clicks, then held (no aim flicker, no rapid shots); musket hip fire, then a second press during the reload (the reticle and the reload circle must not jump back). It is on the PC and the VM.",
     "**Live test of the jump landing speed fix (2026-12-14):** run, jump and land on keys and on a game pad, on open ground and on a road, then run around as usual. The body should keep its sprint speed after the landing, with no rubber band and no camera jerk. It is on the PC and the VM. Since 2026-12-15 also on both: run up stairs and jump onto or over the railing, straight and with forward and a side key; no stop on the rail and no pull back into the jump.",
     "**Live test of the pad stick fixes (2026-12-14):** with a game pad, reverse, sweep and flick the stick at a sprint and hold a half tilt; with keys, run, stop and turn as usual. No snap back is expected. Open from the same work: a block held through a weapon swap (the server drops the block at the swap; a red test is ready) and the faster speed gain of retail's sprint turn.",
     "**Live test of the 2026-12-14 batch:** sheathe and unsheathe a flail with a shield (keys and pad, standing and moving), and walk and run along fences, posts, crates and stairs. A run along a railing passed live on 2026-12-14.",
@@ -7196,5 +7197,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-15",
-  "lastCommit": "8c598edc"
+  "lastCommit": "07a6e8f4"
 }
