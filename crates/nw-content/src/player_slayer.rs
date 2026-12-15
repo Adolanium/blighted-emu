@@ -294,6 +294,12 @@ impl PlayerSlayer {
         self.table.sequences.is_empty()
     }
 
+    /// Whether the table has fragment `fragment` (any case).
+    #[must_use]
+    pub fn has_fragment(&self, fragment: &str) -> bool {
+        self.fragments.contains_key(&key(fragment))
+    }
+
     /// The number of the sequence the client plays for `fragment` with the tags `tags` (any
     /// case), counted from 0; `None` when the fragment has no sequence whose tags `tags` all
     /// hold.

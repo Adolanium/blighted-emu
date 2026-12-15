@@ -2929,6 +2929,16 @@ impl CageRunner {
     /// `Dodge` plays `Dodge_Roll_Fast` at once, with no `Dodge_Roll` before it, and its case
     /// holds only with `ApplyAlignRotation`, a marker of `Dodge_Roll` from 0 to 67 ms; the
     /// runner that tested the cases before the install played `Dodge_Roll` for every load.
+    ///
+    /// A case whose fragment the animation database does not have leaves the own fragment
+    /// playing. Observed: `Bow_Shoot`'s case `Bow_Charge` (`aim_shoot_hold`) is in no player
+    /// animation database of build 25810808 and in no fragment of its list; retail's own
+    /// ledgers (`seqmine-2026-11-17/attackseq3`) started the upper state of the bow's shot
+    /// (wire 36) with no sequence once in 75,841 starts, and went from the bow's reload to its
+    /// shot (`Bow_Shoot_UpperBody`) 10,248 times. Live 2026-12-15 15:03:02 UTC (sim-3, record
+    /// 3114): ours played the case with no sequence, `Bow_Shoot` never reached its exit marker,
+    /// and the client took over in 1,156 own states, until the log ends. Inferred: the client's fragment
+    /// lookup gives no id for the name and the action keeps its fragment.
     fn change_to_fragment_case(
         &self,
         state: &mut RunnerState,
@@ -2942,6 +2952,7 @@ impl CageRunner {
             .iter()
             .find(|case| case.condition.holds_in(&world))
             .map(|case| case.fragment.clone())
+            .filter(|fragment| self.slayer.has_fragment(fragment))
         else {
             return;
         };
@@ -3945,12 +3956,41 @@ impl CageRunner {
             .into_iter()
             .partition(|index| ended.contains(&state.running[*index].entry));
         // Their entries are read before the other stops move the running list's indices.
-        let ends: Vec<_> = ends
+        let mut ends: Vec<_> = ends
             .into_iter()
             .map(|index| state.running[index].entry)
             .collect();
+        let others_stopped = !others.is_empty();
         for index in others.into_iter().rev() {
             self.stop(state, frame, index);
+        }
+        // The aim pose whose aim tags those stops took off ends in this record too. Observed
+        // (retail own ledgers, `seqmine-2026-11-17/attackseq3`): after a musket hip shot the
+        // aim layer cleared in the reload's start record in 62 of 69 reloads. Live 2026-12-15
+        // (sim-3, records 1572, 1665, 1737): ours cleared it a record later, and each of those
+        // reload starts made a take-over that reset the reload.
+        if others_stopped {
+            let aim_ends: Vec<usize> = (0..state.running.len())
+                .filter(|&index| {
+                    let running = &state.running[index];
+                    !ends.contains(&running.entry)
+                        && self
+                            .slayer_state(running)
+                            .is_some_and(|(layer, _)| layer == AIM_LAYER)
+                        && self
+                            .action(running.entry)
+                            .deactivation
+                            .as_ref()
+                            .is_some_and(|condition| {
+                                condition.holds_in(
+                                    &RunnerWorld::of(self, state, frame).of_running(index),
+                                )
+                            })
+                })
+                .map(|index| state.running[index].entry)
+                .collect();
+            ended.extend(aim_ends.iter().copied());
+            ends.extend(aim_ends);
         }
         let tags_before_ends = state.tags.clone();
         for entry in ends {
@@ -9156,7 +9196,7 @@ mod tests {
             ],
             Vec::new(),
         );
-        let (slayer, states) = (slayer(), states());
+        let (slayer, states) = (slayer_of(&[IDLE, STRAFE, ATTACK, UPGRADE]), states());
         let runner = CageRunner::new(Arc::new(cage), Arc::new(slayer), Arc::new(states));
         let engine = NoEngine;
         let mut plain = RunnerState::default();
@@ -9168,6 +9208,44 @@ mod tests {
             &frame(&[ATTACK_KEY, UPGRADE_KEY], &[], &engine),
         );
         assert_eq!(upgraded.running[0].fragment, UPGRADE);
+    }
+
+    #[test]
+    fn a_fragment_case_the_animation_database_lacks_keeps_the_own_fragment() {
+        // `Bow_Shoot` of `playeractions_archery.actionlist`, trimmed: its case `Bow_Charge` is
+        // in no player animation database.
+        const NO_ANIMATION: &str = "Bow_Charge";
+        let shoot = ListAction {
+            fragment_cases: vec![FragmentCase {
+                condition: Condition::Input(InputTest::named(UPGRADE_KEY)),
+                fragment: NO_ANIMATION.to_owned(),
+            }],
+            ..action(
+                "Shoot",
+                ATTACK,
+                Condition::Input(InputTest::named(ATTACK_KEY)),
+            )
+        };
+        let cage = one_list(
+            vec![shoot],
+            &["Attack"],
+            vec![row(ATTACK, ATTACK_MS, false)],
+            Vec::new(),
+        );
+        let (slayer, states) = (slayer(), states());
+        let runner = CageRunner::new(Arc::new(cage), Arc::new(slayer), Arc::new(states));
+        let mut state = RunnerState::default();
+        let plays = runner.step(
+            &mut state,
+            &frame(&[ATTACK_KEY, UPGRADE_KEY], &[], &NoEngine),
+        );
+        assert_eq!(state.running[0].fragment, ATTACK);
+        assert!(
+            plays
+                .iter()
+                .any(|play| play.fragment == ATTACK && play.sequence.is_some()),
+            "the own fragment plays its sequence: {plays:?}"
+        );
     }
 
     #[test]
@@ -9203,7 +9281,7 @@ mod tests {
             vec![own, row(LIGHT_ROLL, LIGHT_ROLL_MS, false)],
             Vec::new(),
         );
-        let (slayer, states) = (slayer(), states());
+        let (slayer, states) = (slayer_of(&[IDLE, STRAFE, ATTACK, LIGHT_ROLL]), states());
         let runner = CageRunner::new(Arc::new(cage), Arc::new(slayer), Arc::new(states));
         let mut state = RunnerState::default();
         runner.step(&mut state, &frame(&[ATTACK_KEY], &[], &NoEngine));
