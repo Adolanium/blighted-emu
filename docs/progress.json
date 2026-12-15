@@ -1053,7 +1053,7 @@
               "proof": "live"
             },
             {
-              "check": "Open (live 2026-12-15): a running jump landing still rolls back, and running rubber bands some. Leads: our landing lasts 3 records where retail holds `Land_SprintV2` 4; the server still runs the `Jump` row's gravity and motion, not `JumpV2`'s.",
+              "check": "Open (live 2026-12-15): a running jump landing still rubber bands, and the camera makes a short jerk. The jump's landing now lasts 4 records, as on retail, and the server sends no place correction at the landing. Lead: the server still runs the `Jump` row's gravity and motion in the air, where the client runs `JumpV2`'s.",
               "proof": "none"
             },
             {
@@ -7179,5 +7179,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-14",
-  "lastCommit": "35cbdf32"
+  "lastCommit": "ca14d8c0"
 }
