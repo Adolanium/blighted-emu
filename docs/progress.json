@@ -6707,7 +6707,7 @@
     }
   ],
   "nextSteps": [
-    "**Live test of the bow and musket fix (2026-12-15, second build):** a held bow click during a reload must not lock the bow or loop its sound; fast musket hip fire clicks must not reset the reload circle. Still open: bow hip fire spam can look like rapid fire, and the first musket aim down sight can stay in the sprint-turn animation. On the PC and the VM; also on both: talk to Aventus at the Enclave (Syndicate step), and pick each card a new territory standing level offers.",
+    "**Live test of the bow and musket fix (2026-12-15, third build):** bow: a poison shot, then fast hip fire (no rapid fire; the poison aim now plays the bow's own aim, as on retail), and Rain of Arrows from the aim (no flicker of the aim pose). Musket: a hip click as the reload ends, aim and let go, and the first aim down sight after a sprint turn. Keys: a turn from W to W+D and from W+A to D (the run turns in 0.085 s). The bow fixes hold for the bow's own actions only. On the PC and the VM.",
     "**Live test of the jump landing speed fix (2026-12-14):** run, jump and land on keys and on a game pad, on open ground and on a road, then run around as usual. The body should keep its sprint speed after the landing, with no rubber band and no camera jerk. It is on the PC and the VM. Since 2026-12-15 also on both: run up stairs and jump onto or over the railing, straight and with forward and a side key; no stop on the rail and no pull back into the jump.",
     "**Live test of the pad stick fixes (2026-12-14):** with a game pad, reverse, sweep and flick the stick at a sprint and hold a half tilt; with keys, run, stop and turn as usual. No snap back is expected. Open from the same work: a block held through a weapon swap (the server drops the block at the swap; a red test is ready) and the faster speed gain of retail's sprint turn.",
     "**Live test of the 2026-12-14 batch:** sheathe and unsheathe a flail with a shield (keys and pad, standing and moving), and walk and run along fences, posts, crates and stairs. A run along a railing passed live on 2026-12-14.",
@@ -7220,5 +7220,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-15",
-  "lastCommit": "7876b0e6"
+  "lastCommit": "8b689f9d"
 }
