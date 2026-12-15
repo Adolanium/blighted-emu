@@ -1049,11 +1049,11 @@
               "proof": "tests"
             },
             {
-              "check": "A running jump falls and lands on the client jump's own times (`JumpV2`: land from 500 ms, fall from 833 ms): the forward roll at the landing is gone (live 2026-12-15, keys and controller).",
+              "check": "A running jump falls and lands on the client jump's own times (`JumpV2`: land from 500 ms, fall from 833 ms): the forward roll at the landing is gone (live 2026-12-14, keys and controller).",
               "proof": "live"
             },
             {
-              "check": "Open (live 2026-12-15): a running jump landing still rubber bands, and the camera makes a short jerk. The jump's landing now lasts 4 records, as on retail, and the server sends no place correction at the landing. Lead: the server still runs the `Jump` row's gravity and motion in the air, where the client runs `JumpV2`'s.",
+              "check": "Open (live 2026-12-14): a running jump landing still rubber bands, and the camera makes a short jerk. The jump's landing now lasts 4 records, as on retail, and the server sends no place correction at the landing. Lead: the server still runs the `Jump` row's gravity and motion in the air, where the client runs `JumpV2`'s.",
               "proof": "none"
             },
             {
@@ -7179,5 +7179,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-14",
-  "lastCommit": "ca14d8c0"
+  "lastCommit": "8e52ad22"
 }

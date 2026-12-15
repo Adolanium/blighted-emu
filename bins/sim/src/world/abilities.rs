@@ -7015,7 +7015,7 @@ mod tests {
                 /// The most records the jump may take to land in the test world.
                 const AIR_RECORDS: usize = 60;
                 /// The landing's records in this test world: one more than the live server, whose
-                /// body leaves the air a record later (live 2026-12-15: on the `Land_Sprint` row
+                /// body leaves the air a record later (live 2026-12-14: on the `Land_Sprint` row
                 /// this world counted 4 and the live server held 3). On the `Land_SprintV2` row:
                 /// 5 here, retail's 4 live.
                 const LAND_RECORDS: usize = 5;
