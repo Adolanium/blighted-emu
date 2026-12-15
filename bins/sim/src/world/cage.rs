@@ -496,7 +496,9 @@ mod tests {
 
     use super::super::attack::INPUT_RECORD_MS;
     use super::super::members::own_state_counter;
-    use super::super::tests::{NOW, camera_record, connection, join, runner_world, tick};
+    use super::super::tests::{
+        NOW, TEST_OWN_STATE_LEAD, camera_record, connection, join, runner_world, tick,
+    };
     use super::super::{Body, gear};
     use super::*;
 
@@ -625,7 +627,7 @@ mod tests {
             let at = NOW + u64::from(counter) * u64::from(INPUT_RECORD_MS);
             let _ = world.move_from_input(&connection(1), &[record], at);
             let mut player = world.world.get_mut::<Player>(entity).expect("player");
-            let number = own_state_counter(counter);
+            let number = own_state_counter(TEST_OWN_STATE_LEAD, counter);
             player.slayer.advance(number, at);
             let due = player.slayer.take_due();
             if counter == PRESS {
@@ -648,7 +650,10 @@ mod tests {
             rest,
             Some(&(
                 Some(UPPER_REST_STATE),
-                Some(own_state_counter(PRESS + SHEATHE_RECORDS))
+                Some(own_state_counter(
+                    TEST_OWN_STATE_LEAD,
+                    PRESS + SHEATHE_RECORDS
+                ))
             )),
             "the second slot rests as the sheathe ends: {second_slot:?}"
         );
@@ -752,7 +757,7 @@ mod tests {
                     None,
                     "{device:?}: the weapon stays away"
                 );
-                let number = own_state_counter(counter);
+                let number = own_state_counter(TEST_OWN_STATE_LEAD, counter);
                 player.slayer.advance(number, at);
                 let due = player.slayer.take_due();
                 if counter >= PRESS
@@ -922,10 +927,9 @@ mod tests {
         const YAW: f32 = 3.124;
         const WALL_TOP_M: f32 = 125.8;
         const TOP_TOLERANCE_M: f32 = 0.05;
-        let layout = nw_content::layout::repo_layout();
-        let (ground, _) =
-            nw_sim_core::player_level_ground(&layout, nw_world::dungeon_scripts::OPEN_WORLD_LEVEL)
-                .expect("the open world");
+        let (ground, _) = nw_sim_core::test_support::installed_player_ground(
+            nw_world::dungeon_scripts::OPEN_WORLD_LEVEL,
+        );
         let way = [-YAW.sin(), YAW.cos()];
         let mantle = TraversalFacts::ahead(&ground, FEET, way)
             .mantle
@@ -1012,10 +1016,9 @@ mod tests {
                 None,
             ),
         ];
-        let layout = nw_content::layout::repo_layout();
-        let (ground, _) =
-            nw_sim_core::player_level_ground(&layout, nw_world::dungeon_scripts::OPEN_WORLD_LEVEL)
-                .expect("the open world");
+        let (ground, _) = nw_sim_core::test_support::installed_player_ground(
+            nw_world::dungeon_scripts::OPEN_WORLD_LEVEL,
+        );
         for (feet, yaw, slide) in LEDGES {
             let keys_way = [-yaw.sin(), yaw.cos()];
             assert!(

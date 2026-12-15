@@ -475,14 +475,17 @@ pub(crate) mod tests {
     /// the repository's content folder as a live sim loads it. `name` names the test's edge
     /// config folder.
     #[cfg(feature = "local-data")]
-    pub(crate) fn retail_world(name: &str) -> (LoadedLevel, SimWorld) {
+    pub(crate) fn retail_world(name: &str) -> (Arc<LoadedLevel>, SimWorld) {
         let (_, level, world) = retail_config_and_world(name);
         (level, world)
     }
 
-    /// [`retail_world`] with the sim config it was loaded with.
+    /// [`retail_world`] with the sim config it was loaded with. The level is read once per test
+    /// program and shared by its tests (every test loads it with the committed config): each
+    /// test read it for itself, and side by side they took all the memory of the host.
     #[cfg(feature = "local-data")]
-    fn retail_config_and_world(name: &str) -> (SimConfig, LoadedLevel, SimWorld) {
+    fn retail_config_and_world(name: &str) -> (SimConfig, Arc<LoadedLevel>, SimWorld) {
+        static LEVEL: std::sync::OnceLock<Arc<LoadedLevel>> = std::sync::OnceLock::new();
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut config = load_sim_config(&repo.join("config/sim.toml")).expect("config");
         config.client_build_config = repo.join(&config.client_build_config);
@@ -494,8 +497,12 @@ pub(crate) mod tests {
             &folder,
             &crate::gameplay::tests::AS_COMMITTED,
         );
-        let level =
-            load_level(&config, nw_content::layout::repo_layout().content_dir()).expect("level");
+        let level = Arc::clone(LEVEL.get_or_init(|| {
+            Arc::new(
+                load_level(&config, nw_content::layout::repo_layout().content_dir())
+                    .expect("level"),
+            )
+        }));
         let world = offline_world(&config, &level).expect("world");
         (config, level, world)
     }

@@ -10,6 +10,10 @@
             {
               "check": "Build, lint, tests, licence policy, Docker infrastructure.",
               "proof": "live"
+            },
+            {
+              "check": "The sim tests run in two groups, each test in its own process under a hard memory cap of 8 GB with no swap and a 15-minute limit: `just test-sim-fast` (2753 tests, 51 to 53 s with the walk map off or on, 6.0 GB at most) and `just test-sim-slow` (74 tests on the real level and the retail data, 117 and 121 s, 4.8 GB at most) (2026-12-15, measured). Before: one run of all sim tests took 518 to 4781 s, and one ran 5 h at 16 GB of memory and 25 GB of swap. Each test read the level files again (32 to 43 % of the time of the 10 slowest tests), the libraries those reads run were not optimised, and many such tests ran side by side. The tests now share one read of the level for each test program, and the tests' build optimises the libraries but not the sim crates. Three bugs put in on purpose (jump landing time, sprint speed, sprint 180 exit speed) each make the fast group fail. Open: a slower sharp key turn (84 to 70 m/s²) makes no sim test fail, in either group; no test holds that rate to live records.",
+              "proof": "tests"
             }
           ]
         },
@@ -1058,6 +1062,10 @@
             },
             {
               "check": "A running jump onto a higher floor (a rail top) lands with the sprint landing of its keys at the client jump's `AllowLand` (500 ms), straight and diagonal, and runs on, with keyboard and controller (2026-12-14, tests). Bug: the server's `Jump` row opens the diagonal landing only at 933 ms, so it held the jump to 800 ms, its body stood still on the rail, and the client was taken back into the jump 5 times (live 2026-12-14, keys and mouse, a jump over a stair railing). The sprint landings' clips have no root that moves, and the server stood the body in them; in 1,183 retail key ledgers the body ran on through them (679 `Land_SprintV2` starts at 5.25 m/s, slowest 4.26; 48 diagonal starts slowest 3.80).",
+              "proof": "tests"
+            },
+            {
+              "check": "A replay of the live rail jump (2026-12-14, a jump over a stair railing; 47 records of the client's keys, view and camera) lands with the sprint landing by the record the client landed and never goes back into the jump, with retail's correction limits (2026-12-15, tests). The test fails on the build before the fix (the body stood still on the rail in the jump and landed 9 records after the client, with no sprint landing) and passes on the fix.",
               "proof": "tests"
             },
             {
@@ -5125,6 +5133,10 @@
             {
               "check": "A mounted dash drains no stamina in the air (2026-12-12): it drains again on landing, as retail. Before, a jump or a fall during a dash drained it.",
               "proof": "tests"
+            },
+            {
+              "check": "Each sim world keeps its own lead of the own state number (retail 0, our client 128), where one value was shared by every world in the program (2026-12-15, tests). A test world that loaded a config set the lead of all others, so the mount test of a rider handed over mid ride failed in some runs by exactly 128. 50 of 50 runs of all mount tests passed, with the walk map off and on.",
+              "proof": "tests"
             }
           ]
         },
@@ -6833,6 +6845,7 @@
   ],
   "done": [
     "**Syndicate talk with Aventus (2026-12-15):** after the alpha, a talk with Aventus at the enclave now ends the step. The client names an NPC by the name its variants share (@9807_Aventus); the step wanted the record id (9807_Aventus_01). The same gap hit 388 talk steps. Not seen live.",
+    "**Sim tests fast and capped (2026-12-15):** `just test-sim-fast` runs 2753 sim tests in under a minute; `just test-sim-slow` runs the 74 tests on the real level and retail data in about 2 minutes for each walk map mode. Each run has a hard 8 GB cap with no swap and a 15-minute limit. Before, one full run took 9 to 80 minutes and one ran 5 hours and filled the swap. The flaky mount test is fixed, and a replay of the live rail jump is a test now.",
     "**Pad stick turns (2026-12-14):** a stick pulled back at a sprint can now play the 180-degree sprint turn, and a stick turn changes the run at the keys' turn rates, not in one record. A sprint stops only when the stick drops under 0.84 with no move key, as on retail, and the sprint turn runs the new way after its animation turned the body. The charged heavy of a pad sends retail's state and sequence. Tests and a replay of two retail pad runs; not played yet.",
     "**Player collision rebuild (2026-12-14):** the player body now slides along railings, fences, posts and crates as a capsule and keeps the speed of the keys. Before, rays stood the body still at a town railing for up to 26 records. A replay of 12 retail captures (2825 walking windows): stops retail does not have went from 4.29 % to 3.02 %, the 90th percentile gap from 1.66 m to 1.55 m. Tests and replay only; not played yet. Open: the tutorial walk replay test (90th percentile 1.03 m, limit 0.97 m, red before the change too) and the mounted replay median (0.454 m, limit 0.45 m).",
     "**Flail and shield sheathe (2026-12-14):** a flail with a shield in the off hand now sheathes in the time of the animation the client builds it on. Before, the server kept the sheathe for 18 records where the client kept it 12 to 14, so the client played the sheathe again and the weapon did not stay away. Tests only; not played yet.",

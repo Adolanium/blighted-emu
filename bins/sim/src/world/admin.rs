@@ -853,10 +853,9 @@ mod tests {
         };
         /// Over every floor at the landmark (the terrain there is 111.41 m).
         const HIGH_ABOVE_Z: f32 = 200.0;
-        let layout = nw_content::layout::repo_layout();
-        let (ground, _) =
-            nw_sim_core::player_level_ground(&layout, nw_world::dungeon_scripts::OPEN_WORLD_LEVEL)
-                .expect("the open world");
+        let (ground, _) = nw_sim_core::test_support::installed_player_ground(
+            nw_world::dungeon_scripts::OPEN_WORLD_LEVEL,
+        );
         let floor = ground
             .floor_at(PRYDWEN_LANDMARK.x, PRYDWEN_LANDMARK.y, HIGH_ABOVE_Z)
             .expect("a floor");

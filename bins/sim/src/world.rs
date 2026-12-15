@@ -231,7 +231,7 @@ use members::{
     StateNumber, bundles, card_of, log_mob_group, log_mob_health, log_player_card,
     log_player_state, mob_group, own_group, own_state_counter, remote_group,
 };
-pub use members::{OWN_STATE_LEAD_FREE, OWN_STATE_LEAD_RETAIL, set_own_state_lead};
+pub use members::{OWN_STATE_LEAD_FREE, OWN_STATE_LEAD_RETAIL};
 use mob_timeline::{Animations, MobPose, MobTimelines, TreeEntry, TreePose, animations_of};
 use quest_tracker::{JournalRecord, QuestTracker, instance_of};
 pub use quest_walk::QuestGuide;
@@ -658,6 +658,12 @@ pub struct WorldSettings {
     /// Tutorial sims: the beach every new character goes to (`start_beach`); `None`: a random
     /// one.
     pub start_beach: Option<StartBeach>,
+    /// How far the own state numbers of this world's players run ahead of their clients' input
+    /// counters, records (`own_state_lead`; [`OWN_STATE_LEAD_RETAIL`] or
+    /// [`OWN_STATE_LEAD_FREE`]). Each world holds its own: on 2026-12-14 one number for the
+    /// whole process let a test that built a sim world from the config renumber the players of
+    /// the other tests' worlds in the middle of their runs.
+    pub own_state_lead: u16,
 }
 
 /// Players for each thread of the bundle step: one more thread for every this many players, at
@@ -2876,7 +2882,11 @@ impl SimWorld {
                 &self.cage_runner,
                 (&combat, &self.content),
                 &mut player,
-                (record, own_state_counter(counter), input.character.dt_s),
+                (
+                    record,
+                    own_state_counter(self.settings.own_state_lead, counter),
+                    input.character.dt_s,
+                ),
                 (
                     body_turn_deg,
                     weapon.is_some_and(|weapon| weapon.drawn),
@@ -3135,7 +3145,7 @@ impl SimWorld {
             self.walked_floor.walked(at);
         }
         if let Some(to) =
-            came_to_rest.filter(|_| members::own_state_lead() != OWN_STATE_LEAD_RETAIL)
+            came_to_rest.filter(|_| self.settings.own_state_lead != OWN_STATE_LEAD_RETAIL)
         {
             self.place_player(entity, to, None, Placement::Stand, now_ms);
         }
@@ -5865,7 +5875,12 @@ impl SimWorld {
     /// Moves the player's state on to its client's newest record at `now_ms` (server time
     /// `server_time`), and its slayer state with it: one step for each own state. The body is at
     /// `place` then: every ALC field of this state number is frozen in [`Player::state_snapshot`].
-    fn step_state(player: &mut Player, place: Position, now_ms: u64, server_time: u64) {
+    fn step_state(
+        player: &mut Player,
+        place: Position,
+        (now_ms, server_time): (u64, u64),
+        lead: u16,
+    ) {
         if let Some(counter) = player.input_counter {
             // The state's time is its record's on the client's clock, as retail stamps it.
             let record_time = player.input_clock_ms.map_or(server_time, |clock| {
@@ -5873,7 +5888,7 @@ impl SimWorld {
             });
             player.state_number = Some(StateNumber::after(
                 player.state_number,
-                own_state_counter(counter),
+                own_state_counter(lead, counter),
                 record_time,
             ));
         }
@@ -5896,12 +5911,18 @@ impl SimWorld {
         let mut cards: HashMap<u64, MobCard> = HashMap::new();
         // The state numbers and the actions move on to this tick: the own state and the players
         // who see it get the same, and the half tick sends that state again ([`remote_now`]).
+        let lead = self.settings.own_state_lead;
         for (mut player, body) in self
             .world
             .query::<(&mut Player, &Body)>()
             .iter_mut(&mut self.world)
         {
-            Self::step_state(&mut player, body.motion.position(), now_ms, server_time);
+            Self::step_state(
+                &mut player,
+                body.motion.position(),
+                (now_ms, server_time),
+                lead,
+            );
         }
         // Every player as the players who see it get it this tick: ours at the place of their
         // state's number ([`Player::state_place`]), then the ghosts' at theirs.
@@ -8150,10 +8171,9 @@ mod tests {
         const SPACING_M: f32 = 3.0;
         const BOOM_M: f32 = 4.0;
         const CAMERA_UP_M: f32 = 1.8;
-        let layout = nw_content::layout::repo_layout();
-        let (ground, _) =
-            nw_sim_core::player_level_ground(&layout, nw_world::dungeon_scripts::OPEN_WORLD_LEVEL)
-                .expect("the open world");
+        let (ground, _) = nw_sim_core::test_support::installed_player_ground(
+            nw_world::dungeon_scripts::OPEN_WORLD_LEVEL,
+        );
         let ground: Arc<dyn Ground + Send + Sync> = Arc::new(ground);
         let max_players = u32::try_from(PLAYERS + 1).expect("players");
         let mut world = world_with_spawns_in(settings(MANY, max_players), Vec::new());
@@ -8351,8 +8371,12 @@ mod tests {
             max_gm_spawn: MAX_GM_SPAWN,
             closed_queues: crate::config::ClosedQueues::default(),
             start_beach: Some(StartBeach::MonarchsBluffs),
+            own_state_lead: TEST_OWN_STATE_LEAD,
         }
     }
+
+    /// The own state lead of the test worlds ([`settings`]).
+    pub(super) const TEST_OWN_STATE_LEAD: u16 = OWN_STATE_LEAD_FREE;
 
     /// The GM spawn limit of the test worlds (the committed config's).
     pub(super) const MAX_GM_SPAWN: u32 = 50;
@@ -13263,7 +13287,7 @@ mod tests {
         let first = tick(&mut world, NOW + 33);
         input_between_ticks(&mut world, COUNTER, NOW + 40);
         let half = world.states_now(NOW + 49).expect("states");
-        let [_, low] = own_state_counter(COUNTER).to_be_bytes();
+        let [_, low] = own_state_counter(TEST_OWN_STATE_LEAD, COUNTER).to_be_bytes();
         let before_input = remote_ids(&world, &half, &connection(2));
         assert_eq!(before_input.len(), 1, "the copy of the tick's state");
         assert_ne!(before_input, vec![low], "no new state at the half tick");
@@ -13611,9 +13635,9 @@ mod tests {
     fn own_states_take_the_number_of_the_newest_input_record_ahead_of_the_client() {
         // Retail newchar capture (243164 to 243197 ms): records 6497 and 6498 went together, and
         // the next own state was `0=62` (6498), skipping 6497; it repeated unchanged until the
-        // next record. Ours is that record's number [`OWN_STATE_LEAD`] ahead.
+        // next record. Ours is that record's number [`TEST_OWN_STATE_LEAD`] ahead.
         const RECORDS: [u16; 2] = [6497, 6498];
-        let own_id = own_state_counter(RECORDS[1]).to_be_bytes();
+        let own_id = own_state_counter(TEST_OWN_STATE_LEAD, RECORDS[1]).to_be_bytes();
         /// The ALC children of the number and time (sailor-movement note).
         const ID_REL: usize = 0;
         const TIME_REL: usize = 1;
@@ -13665,7 +13689,7 @@ mod tests {
         let later = tick(&mut world, NOW + 99);
         assert_eq!(
             stamp_of(&world, &later).0,
-            own_state_counter(RECORDS[1] + 1).to_be_bytes(),
+            own_state_counter(TEST_OWN_STATE_LEAD, RECORDS[1] + 1).to_be_bytes(),
             "the next record's"
         );
     }
@@ -13845,17 +13869,21 @@ mod tests {
         let spawned = NOW + OWN_CARD_DELAY_MS;
         let card = tick(&mut world, spawned);
         let first = alc_children(&states_of(&world, &card.messages, &a, 1));
-        let [_, newest] = own_state_counter(BEFORE_SPAWN[0]).to_be_bytes();
+        let [_, newest] = own_state_counter(TEST_OWN_STATE_LEAD, BEFORE_SPAWN[0]).to_be_bytes();
         assert!(first.contains(&(ID_REL, vec![newest])), "{first:?}");
-        assert!(first.contains(&(
-            STARTED_IN,
-            own_state_counter(BEFORE_SPAWN[1]).to_be_bytes().to_vec()
-        )));
+        assert!(
+            first.contains(&(
+                STARTED_IN,
+                own_state_counter(TEST_OWN_STATE_LEAD, BEFORE_SPAWN[1])
+                    .to_be_bytes()
+                    .to_vec()
+            ))
+        );
         let next = camera_record(NEXT, at, view, [0.0; 2], &standing(), &standing());
         let _ = world.move_from_input(&a, &[next], spawned + 33);
         let later = tick(&mut world, spawned + 33);
         let own = alc_children(&states_of(&world, &later.messages, &a, 1));
-        let [_, next_id] = own_state_counter(NEXT).to_be_bytes();
+        let [_, next_id] = own_state_counter(TEST_OWN_STATE_LEAD, NEXT).to_be_bytes();
         assert!(own.contains(&(ID_REL, vec![next_id])), "{own:?}");
         assert!(
             own.contains(&(SEQUENCE_TIME_REL, vec![0x83])),

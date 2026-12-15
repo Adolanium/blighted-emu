@@ -66,7 +66,6 @@ use super::hit_shape::{
     MOB_SWING_HALF_ARC_RAD, MetVolume, PLAYER_CAPSULE, PlacedVolume, SweptShape, Wedge,
     bodies_overlap, body_frame, homing_score, nearest_volume, placed_volumes, turn,
 };
-use super::members::own_state_lead;
 use super::mob_timeline::{HitSide, limiter_chain_count, yaw_toward};
 use super::passives::{EventCause, HitAim, HitMods};
 use super::projectile::{Shot, ShotHit};
@@ -960,10 +959,10 @@ struct RunnerAttack {
 impl RunnerAttack {
     /// The basic attack of `stance` whose fragment the full-body layer started in `start`;
     /// `None` for a fragment of no basic attack.
-    fn of(start: &super::slayer::BodyStart, stance: &Stance) -> Option<Self> {
+    fn of(start: &super::slayer::BodyStart, stance: &Stance, lead: u16) -> Option<Self> {
         let (step, kind) = stance.attack_of_fragment(&start.play.fragment)?;
         Some(Self {
-            record: start.counter.wrapping_sub(own_state_lead()),
+            record: start.counter.wrapping_sub(lead),
             frame_s: start.frame_s,
             step,
             kind,
@@ -3256,12 +3255,13 @@ impl SimWorld {
         let runner_starts = fire == KeyFire::Attacks && stance.is_some_and(Self::swings);
         // The basic attacks the action lists started: the records of this message ran them
         // ([`SimWorld::move_from_input`]).
+        let lead = self.settings.own_state_lead;
         let runner_attacks: Vec<RunnerAttack> = stance
             .filter(|_| runner_starts)
             .map(|stance| {
                 body_starts
                     .iter()
-                    .filter_map(|start| RunnerAttack::of(start, stance))
+                    .filter_map(|start| RunnerAttack::of(start, stance, lead))
                     .collect()
             })
             .unwrap_or_default();
@@ -3388,7 +3388,7 @@ impl SimWorld {
         let fired = if shoots_as_seen { fired } else { Vec::new() };
         for shot in &fired {
             let started_ms = hit_start_ms(
-                record_ms_of(shot.record.wrapping_sub(own_state_lead())),
+                record_ms_of(shot.record.wrapping_sub(self.settings.own_state_lead)),
                 shot.fragment_elapsed_ms,
             );
             attacks.push(KeyAttack {
@@ -6991,11 +6991,9 @@ mod tests {
             let records = held_message(device, (ClientKey::Attack, &[]), counter, &[*key]);
             let _ = world.move_from_input(&connection(1), &records, play_record_ms(counter));
             let runner = world.world.get::<Player>(entity).and_then(|player| {
-                player
-                    .slayer
-                    .body_starts()
-                    .iter()
-                    .find_map(|start| RunnerAttack::of(start, &stance))
+                player.slayer.body_starts().iter().find_map(|start| {
+                    RunnerAttack::of(start, &stance, crate::world::tests::TEST_OWN_STATE_LEAD)
+                })
             });
             let _ = world.attack_input(&connection(1), &records, play_record_ms(counter));
             let swing = world
@@ -8118,7 +8116,10 @@ mod tests {
             vec![Ok(AttackOutcome::Missed)]
         );
         let mut player = world.world.get_mut::<Player>(entity).expect("player");
-        let released_in = crate::world::members::own_state_counter(release_counter);
+        let released_in = crate::world::members::own_state_counter(
+            crate::world::tests::TEST_OWN_STATE_LEAD,
+            release_counter,
+        );
         player.slayer.advance(released_in, NOW);
         let due = player.slayer.take_due().state.expect("the action goes out");
         assert_eq!(due.sequence, LIGHT_SEQUENCE);
@@ -11740,7 +11741,12 @@ mod tests {
         // counts the shake's time by their frame times.
         let record_ms = u64::from(INPUT_RECORD_MS);
         let start = fourth_slot(&mut world, 1, NOW + record_ms);
-        let own_number = crate::world::members::own_state_counter;
+        let own_number = |counter| {
+            crate::world::members::own_state_counter(
+                crate::world::tests::TEST_OWN_STATE_LEAD,
+                counter,
+            )
+        };
         assert_eq!(
             (start.state, start.started, start.sequence),
             (Some(0x20), Some(own_number(1)), Some(SHAKE))
@@ -13551,7 +13557,8 @@ mod tests {
         );
         let at = NOW + u64::from(KEY) * u64::from(INPUT_RECORD_MS);
         let mut player = world.world.get_mut::<Player>(entity).expect("player");
-        let number = crate::world::members::own_state_counter(KEY);
+        let number =
+            crate::world::members::own_state_counter(crate::world::tests::TEST_OWN_STATE_LEAD, KEY);
         player.slayer.advance(number, at);
         let slots = player.slayer.take_due().slots.expect("the sheathe");
         assert_eq!(
@@ -13599,9 +13606,10 @@ mod tests {
         assert_eq!(posture(&world), nw_sim_core::Posture::Prone);
         assert_eq!(drawn(&world), None, "put away at the change");
         let mut player = world.world.get_mut::<Player>(entity).expect("player");
-        player
-            .slayer
-            .advance(crate::world::members::own_state_counter(1), at(1));
+        player.slayer.advance(
+            crate::world::members::own_state_counter(crate::world::tests::TEST_OWN_STATE_LEAD, 1),
+            at(1),
+        );
         let sheathe = player
             .slayer
             .take_due()
