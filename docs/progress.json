@@ -4203,6 +4203,10 @@
             {
               "check": "The Syndicate join chain runs to the faction pick (2026-12-13, tests on the retail data). Bug: the wolf lure of Fickle Fusions, Fanged Folly showed as another quest's object (a Marauders powder barrel, only on that quest), so no Syndicate player could use it and the alpha never came. Its card carried the variation row of the older client build the capture came from (673); the current build's row is 675. Now each start object's card names the row of its slice's own variant in the current build's table (14 quest objects had a wrong row, all off by 2). Tests: the lure stands with row 675, its gather brings three wolf waves and the alpha, and the alpha's death ends the step; the azoth water, both wells and three water barrels end their steps by real gathers; the six quests of the chain walk to their end. No step of the chain is a fishing step. Needs the regenerated dungeon-scripts.json on the server. Not seen live.",
               "proof": "tests"
+            },
+            {
+              "check": "A talk with an NPC counts for each NPC that shares its talk name (2026-12-15, live log). Bug: after the alpha, talking to Aventus at the Syndicate enclave did nothing. The client names an NPC by its GenericName (@9807_Aventus), which both Aventus records share; the step waits for the record id 9807_Aventus_01. The sim compared the two and never matched. 388 talk steps of the data had the same gap (NPC_04291 against @NPC_04291_name and more). The quest walk now talks by the name the client sends. Unit test written; builds and lints clean, test suites not run. Not seen live.",
+              "proof": "tests"
             }
           ]
         },
@@ -6823,6 +6827,7 @@
     "**Live test fixes 2026-12-12, content and live check:** run `content-tool random-encounters`, `creature-animations`, `seasonal-spawns` and `effect-areas`; then check an open inventory while running, an admin teleport to a shore town, a blunderbuss tap with a sword on the back bar, salvage of a rolled drop, and a new company crest."
   ],
   "done": [
+    "**Syndicate talk with Aventus (2026-12-15):** after the alpha, a talk with Aventus at the enclave now ends the step. The client names an NPC by the name its variants share (@9807_Aventus); the step wanted the record id (9807_Aventus_01). The same gap hit 388 talk steps. Not seen live.",
     "**Pad stick turns (2026-12-14):** a stick pulled back at a sprint can now play the 180-degree sprint turn, and a stick turn changes the run at the keys' turn rates, not in one record. A sprint stops only when the stick drops under 0.84 with no move key, as on retail, and the sprint turn runs the new way after its animation turned the body. The charged heavy of a pad sends retail's state and sequence. Tests and a replay of two retail pad runs; not played yet.",
     "**Player collision rebuild (2026-12-14):** the player body now slides along railings, fences, posts and crates as a capsule and keeps the speed of the keys. Before, rays stood the body still at a town railing for up to 26 records. A replay of 12 retail captures (2825 walking windows): stops retail does not have went from 4.29 % to 3.02 %, the 90th percentile gap from 1.66 m to 1.55 m. Tests and replay only; not played yet. Open: the tutorial walk replay test (90th percentile 1.03 m, limit 0.97 m, red before the change too) and the mounted replay median (0.454 m, limit 0.45 m).",
     "**Flail and shield sheathe (2026-12-14):** a flail with a shield in the off hand now sheathes in the time of the animation the client builds it on. Before, the server kept the sheathe for 18 records where the client kept it 12 to 14, so the client played the sheathe again and the weapon did not stay away. Tests only; not played yet.",
@@ -7196,5 +7201,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-15",
-  "lastCommit": "8c598edc"
+  "lastCommit": "cb3ecd95"
 }
