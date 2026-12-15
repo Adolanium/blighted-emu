@@ -37,9 +37,9 @@
 //!   ([`ActionMotion`]); an overburdened body neither dodges nor sprints.
 //! - The facing: the facing entries of the runner's running actions turn the body
 //!   ([`BodyFacing`], [`facing_step`]); out of strafe the keys move it along its facing.
-//! - The jump: a moving jump holds its speed from the press to the landing, and a jump that
-//!   lands at the sprint's full speed with a move key held plays the sprint landing
-//!   (`Land_Sprint`), whose clip moves the body at 0.8 of its root.
+//! - The jump: a moving jump holds its speed from the press to the landing; from the landing
+//!   the keys move the body (the jump's sprint landing, `Land_SprintV2`, hands over to `Sprint`
+//!   before its clip motion marker).
 //! - The traversals: a jump press steps up onto an obstacle up to 1.25 m high (`StepUp`), and a
 //!   jump press, a jump or a fall climbs one up to 3 m high (`Mantle`).
 
@@ -326,35 +326,6 @@ const POSTURE_CHANGE_S: [(Posture, Posture, f32); 5] = [
 ];
 /// Frames per second of the player clips' root motion (`Xform` bone keys at 30 fps).
 const CLIP_FPS: f32 = 30.0;
-/// The root of the sprint landing (`playeractions_fall.actionlist` `Land_Sprint` and
-/// `Land_Sprint_Diagonal`, the clips `unarmed_fall_land_to_sprint` and its `_lf` turn: the same
-/// 4.089 m in 0.767 s along the move): frame and distance, m; linear between keys.
-const LAND_SPRINT_ROOT: [(u8, f32); 24] = [
-    (0, 0.0),
-    (1, 0.121),
-    (2, 0.25),
-    (3, 0.391),
-    (4, 0.546),
-    (5, 0.72),
-    (6, 0.932),
-    (7, 1.179),
-    (8, 1.431),
-    (9, 1.657),
-    (10, 1.86),
-    (11, 2.061),
-    (12, 2.257),
-    (13, 2.447),
-    (14, 2.628),
-    (15, 2.8),
-    (16, 2.959),
-    (17, 3.175),
-    (18, 3.348),
-    (19, 3.504),
-    (20, 3.65),
-    (21, 3.793),
-    (22, 3.937),
-    (23, 4.089),
-];
 /// Minimum duration of `JumpDelayTimer` after landing from a jump (`bundle.bin` `JumpDelayTimer`:
 /// `0.17..0.20 s`; live 2026-12-05 `live-20261205e` c=1416 `+2` ticks, `live-20261205f` c=733
 /// `+3..4` ticks and c=1780 `+3` ticks: client ignored jump presses within `0.20 s` of landing
@@ -373,10 +344,6 @@ const FALL_TURN_RATE_RAD_S: f32 = 50.0 * std::f32::consts::PI / 180.0;
 const AIR_CTRL_FWD_SHARE: f32 = 3.0 / SPRINT_SPEED_MPS;
 const AIR_CTRL_SIDE_SHARE: f32 = 1.8 / SPRINT_SPEED_MPS;
 const AIR_CTRL_BACK_SHARE: f32 = 1.8 / SPRINT_SPEED_MPS;
-/// Cosine of the 30-degree `IfVelocityWithinInputAngle` window for `Land_Sprint`
-/// (`playeractions_fall.actionlist` `Land_Sprint`: `AngleTolerance="30.0"`; live 2026-12-05
-/// `live-20261205f` c=662 exited at `34°`, c=997 turned `72°` and never locked into `LAND_SPRINT_ROOT`).
-const LAND_SPRINT_COS_MIN: f32 = 0.866_025_4;
 /// The cosine between a record's key way and the body's heading under which the keys turn the
 /// body (the velocity steps toward the new way at a turn's rate).
 const TURN_DOT_MAX: f32 = 0.999;
@@ -386,14 +353,6 @@ const SPRINT_TURN_ACCEL_MPS2: f32 = 42.0;
 /// How fast a turn of the keys past a right angle steps the velocity toward the new way, m/s²
 /// (the live records of the turn rule in [`Character::key_step`]).
 const SHARP_TURN_ACCEL_MPS2: f32 = 84.0;
-/// The sprint landing's share of its clip's root motion (`Land_Sprint` `AnimationDrivenMotion`
-/// `MotionMultiplier` 0.80). Observed, move physics study 2026-11-29 (1,201 retail forward jumps
-/// of 284 ledgers, the move key held for 1 s): the 521 jumps pressed at a sprint (retail 5.43
-/// m/s, median) kept 5.1 to 5.5 m/s in the air and went 4.35 to 4.42 m/s from the landing on
-/// (700 to 1,000 ms after the press), where the clip times 0.8 gives 4.27 m/s on average. The
-/// `Land_Sprint_AnimMotion` marker gives the whole root (1.0) in a part of the clip whose times
-/// are Unknown.
-const LAND_SPRINT_MOTION_MULTIPLIER: f32 = 0.8;
 /// The forward root of the step-up clip (`unarmed_stepup`, anim start 0.05 s, 0.75 s): frame and
 /// distance, m; linear between keys.
 const STEP_UP_FORWARD_ROOT: [(u8, f32); 15] = [
@@ -1341,16 +1300,6 @@ impl TraversalClip {
     }
 }
 
-/// A sprint landing under way (`Land_Sprint`): the root of its clip moves the body along the
-/// way it landed.
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
-struct Landing {
-    /// The direction of the landing (a unit vector in the ground plane).
-    direction: [f32; 2],
-    /// Seconds since the landing.
-    at_s: f32,
-}
-
 /// A land dodge under way: the player's script runner's dodge action moves the body by its
 /// clip's root ([`DrivenStep`]) and turns it by its facing entries ([`BodyFacing`]).
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1436,8 +1385,6 @@ pub struct Character {
     jump_liftoff_vel: [f32; 2],
     /// Seconds left of `JumpDelayTimer` after landing from a jump ([`JUMP_DELAY_S`]).
     jump_delay_s: f32,
-    /// The sprint landing under way.
-    landing: Option<Landing>,
     /// The jump's step-up under way.
     step_up: Option<StepUp>,
     /// The traversal action its runner runs (`Vault`, `Mantle`, `StepUp`).
@@ -2545,7 +2492,6 @@ impl Character {
             jump_speed_mps: 0.0,
             jump_liftoff_vel: [0.0, 0.0],
             jump_delay_s: 0.0,
-            landing: None,
             step_up: None,
             traversal: None,
             traversal_start: None,
@@ -2614,7 +2560,6 @@ impl Character {
             kept: None,
         });
         self.dodge = None;
-        self.landing = None;
         self.step_up = None;
         self.posture = Posture::Stand;
         self.posture_change_s = 0.0;
@@ -2921,7 +2866,6 @@ impl Character {
         self.speed_mps = 0.0;
         self.vertical = Vertical::Grounded;
         self.dodge = None;
-        self.landing = None;
         self.step_up = None;
     }
 
@@ -2933,7 +2877,6 @@ impl Character {
         self.speed_mps = 0.0;
         self.vertical = Vertical::Falling(0.0);
         self.dodge = None;
-        self.landing = None;
         self.step_up = None;
     }
 
@@ -3075,9 +3018,8 @@ impl Character {
         // ([`DrivenStep::root_only`]) moves it, and the keys do not, only when no source that
         // already holds the body holds it. A holder keeps the body to its own end: the attack's
         // motion ([`crate::tracking::TrackedBody`]) to the end of the fragment it moved the body
-        // in, the dodge, the jump from its key to its landing, and the sprint landing. Those
-        // holders already move the body by the same clip root (the attack's and the landing's
-        // tables), or retail shows no root there: VM 2026-12-10, records 5827 to 5841, the client
+        // in, the dodge, and the jump from its key to its landing. Those holders already move
+        // the body by the same clip root (the attack's table), or retail shows no root there: VM 2026-12-10, records 5827 to 5841, the client
         // jumped from a sprint at 0.035 to 0.09 m a record, where the `Jump` root is 0.18 m.
         if driven.is_some() && self.attack_fragment_open {
             self.attack_fragment_us = dodge_step.map(|step| step.fragment_start_us);
@@ -3090,22 +3032,6 @@ impl Character {
                 && self.attack_fragment_us != Some(step.fragment_start_us)
                 && self.vertical == Vertical::Grounded
                 && !(driven.is_none() && self.jump_starts(intent.jump, blocked_jump))
-                && self.landing.is_none()
-        });
-        // The sprint landing ends where the keys stop (`Nav_Stop`: `No_Input_Detected` while
-        // `Land_Sprint` plays), when the input direction turns more than 30 degrees away from the
-        // landing heading (`IfVelocityWithinInputAngle AngleTolerance="30.0"`; live 2026-12-05
-        // `live-20261205f` c=662 exited at 34 deg, c=997 turned 72 deg), at a block, a posture
-        // change, an action's motion or a dodge.
-        self.landing = self.landing.filter(|landing| {
-            let aligned = key_direction(intent, yaw).is_some_and(|way| {
-                way[0] * landing.direction[0] + way[1] * landing.direction[1] >= LAND_SPRINT_COS_MIN
-            });
-            aligned
-                && !intent.block
-                && self.posture == posture
-                && driven.is_none()
-                && self.dodge.is_none()
         });
         // A running action whose key motion gives no speed holds a grounded body: held move keys
         // do not move it, and it brakes at that entry's rate. With no move key the body stops
@@ -3116,46 +3042,33 @@ impl Character {
             .filter(|_| intent.moves() && self.vertical == Vertical::Grounded && !self.swimming);
         // A clip-driven step that is not root-only moves the body by its clip
         // ([`Character::kept_way`]): on a mount an action that keeps velocity, where no attack,
-        // dodge or landing holds the body (live 2026-12-11, client trace
+        // dodge holds the body (live 2026-12-11, client trace
         // `ownaction-body-20261211a`, 12:35:37.5 local: the client's horse went 2.3 m forward
         // through a jump from rest, by `MountJump`'s root), and on foot a clip that turns the
         // body ([`DrivenStep::turn`]: `Sprint_180_Turn`). Observed (VM 2026-12-13, a pad player's
         // records 2447 to 2484): ours steered that turn by the stick and turned the velocity 223
         // degrees in one record at 3.6 m/s. The other on-foot actions that keep velocity stay
-        // with the keys until each one is checked against its own guards. On foot a dodge or a
-        // sprint landing holds the body first, as it does for a root-only action.
+        // with the keys until each one is checked against its own guards. On foot a dodge holds
+        // the body first, as it does for a root-only action.
         let clip_step = dodge_step.filter(|step| {
             let holds = match self.mount {
                 Some(_) => step.kept.is_some(),
-                None => step.turn.is_some() && self.dodge.is_none() && self.landing.is_none(),
+                None => step.turn.is_some() && self.dodge.is_none(),
             };
             holds && driven.is_none()
         });
         let by_keys = matches!(
-            (
-                driven,
-                self.dodge,
-                root_step,
-                clip_step,
-                self.landing,
-                key_hold
-            ),
-            (None, None, None, None, None, None)
+            (driven, self.dodge, root_step, clip_step, key_hold),
+            (None, None, None, None, None)
         );
-        let distance = match (
-            driven,
-            self.dodge.zip(dodge_step),
-            root_step.or(clip_step),
-            self.landing,
-        ) {
-            (Some(motion), _, _, _) => self.driven_step(motion, dt_s),
-            (None, Some((dodge, step)), _, _) => self.dodge_step(dodge, step, dt_s),
-            (None, None, Some(step), _) => {
+        let distance = match (driven, self.dodge.zip(dodge_step), root_step.or(clip_step)) {
+            (Some(motion), _, _) => self.driven_step(motion, dt_s),
+            (None, Some((dodge, step)), _) => self.dodge_step(dodge, step, dt_s),
+            (None, None, Some(step)) => {
                 let motion = self.kept_way(step, dt_s);
                 self.driven_step(motion, dt_s)
             }
-            (None, None, None, Some(landing)) => self.landing_step(landing, dt_s),
-            (None, None, None, None) => match key_hold {
+            (None, None, None) => match key_hold {
                 Some(brake_mps2) => self.held_step(brake_mps2, dt_s),
                 None => self.key_step(intent, yaw, dt_s, dashing, wading),
             },
@@ -3169,11 +3082,7 @@ impl Character {
             self.stop_ticks = 0;
             self.stopped_from_short = false;
             self.was_accelerating = false;
-            if driven.is_some()
-                || root_step.is_some()
-                || clip_step.is_some()
-                || self.landing.is_some()
-            {
+            if driven.is_some() || root_step.is_some() || clip_step.is_some() {
                 self.just_dodged = false;
                 self.dodge_braking = false;
             }
@@ -3301,58 +3210,17 @@ impl Character {
         }
         if jumping && self.is_grounded() {
             self.jump_delay_s = JUMP_DELAY_S;
-            if self.lands_into_sprint(intent, yaw) {
-                self.landing = Some(Landing {
-                    direction: self.heading,
-                    at_s: 0.0,
-                });
-            }
         }
         self.position = next;
         [next.x - start.x, next.y - start.y]
     }
 
-    /// Whether a jump that lands in this record with the keys of `intent` plays the sprint
-    /// landing (`Land_Sprint`: a move key held, the move within 30 degrees of the keys, a
-    /// normal landing): a moving jump that still goes at the sprint's full speed, on a floor out
-    /// of the water. Inferred: the sprint's full speed stands in for the client's `Sprint` state;
-    /// in the move physics study 2026-11-29 retail's jumps pressed at 1.1 and 4.5 m/s (489 and
-    /// 191 jumps) went on at their own speed after the landing, not at the landing's.
-    fn lands_into_sprint(&self, intent: Intent, yaw: f32) -> bool {
-        let aligned = key_direction(intent, yaw).is_some_and(|way| {
-            way[0] * self.heading[0] + way[1] * self.heading[1] >= LAND_SPRINT_COS_MIN
-        });
-        self.moving_jump
-            && aligned
-            && !self.swimming
-            && self.posture == Posture::Stand
-            && self.speed_mps >= SPRINT_SPEED_MPS * self.sprint_speed_mod() - SPEED_ROUNDING_MPS
-    }
-
-    /// One record of the sprint landing `landing`: the clip's root times its share in the
-    /// record, along the way it landed; at the clip's end the keys move the body on from its
-    /// speed (`Land_Sprint` gives `SkipSprintStartTimer`: the sprint goes on without its start).
     /// A record held by a running action's key motion ([`ActionMotion::key_hold_brake_mps2`]):
     /// the body brakes at `brake_mps2` along its heading; gives the distance it goes.
     fn held_step(&mut self, brake_mps2: f32, dt_s: f32) -> f32 {
         let start_mps = self.speed_mps;
         self.speed_mps = (start_mps - brake_mps2 * dt_s).max(0.0);
         (start_mps + self.speed_mps) / 2.0 * dt_s
-    }
-
-    fn landing_step(&mut self, landing: Landing, dt_s: f32) -> f32 {
-        let end_s = landing.at_s + dt_s;
-        let distance = (clip_root(&LAND_SPRINT_ROOT, end_s)
-            - clip_root(&LAND_SPRINT_ROOT, landing.at_s))
-            * LAND_SPRINT_MOTION_MULTIPLIER;
-        self.heading = landing.direction;
-        self.speed_mps = distance / dt_s;
-        // The next record is in the clip when its middle is.
-        self.landing = (end_s + dt_s / 2.0 < clip_length_s(&LAND_SPRINT_ROOT)).then_some(Landing {
-            at_s: end_s,
-            ..landing
-        });
-        distance
     }
 
     /// Whether it wades: on a floor out of the swim, its feet at least [`WADE_DEPTH_M`] under
@@ -4354,7 +4222,6 @@ impl Character {
             Traversal::Invalid => return,
         };
         self.jump_held = intent.jump;
-        self.landing = None;
         self.vertical = Vertical::Grounded;
         self.step_up = Some(StepUp {
             climb,
@@ -4465,7 +4332,6 @@ impl Character {
             self.moving_jump = !standing;
             self.jump_speed_mps = self.speed_mps;
             self.launch = self.jump_pad;
-            self.landing = None;
             self.vertical = Vertical::WindUp {
                 left: if standing {
                     STANDING_JUMP_WIND_UP
@@ -6329,11 +6195,19 @@ mod tests {
         }
     }
 
+    /// A sprint jump runs on at the sprint's speed from its landing: the keys move the body, no
+    /// landing clip. Observed (game data, `playeractions_fall.actionlist`): `Land_Sprint` moves
+    /// the body by its clip only on the `Land_Sprint_AnimMotion` marker, which the jump's landing
+    /// row `Land_SprintV2` sets at 433 ms; the landing hands over to `Sprint` at 133 ms. Observed
+    /// (retail own key ledgers, 776 `Land_SprintV2` starts after `JumpV2` at 5.3 to 5.8 m/s): the
+    /// lowest median speed of a record after the start was 4.34 m/s (8 records in), back to
+    /// 5.36 m/s from 10 records in. Live 2026-12-15 (PC, build `35cbdf32`): ours ran the old
+    /// `Land_Sprint` clip at 0.8 for 23 records after the landing, 5.5 to 2.9 m/s in one record
+    /// (6.3 to 2.9 on a road), and the client was corrected after each running jump.
     #[test]
-    fn a_sprint_jump_lands_into_the_sprint_landing_with_keyboard_and_controller() {
-        let landing_m =
-            LAND_SPRINT_ROOT[LAND_SPRINT_ROOT.len() - 1].1 * LAND_SPRINT_MOTION_MULTIPLIER;
-        let landing_records = usize::from(LAND_SPRINT_ROOT[LAND_SPRINT_ROOT.len() - 1].0);
+    fn a_sprint_jump_runs_on_at_the_sprint_speed_after_it_lands_with_keyboard_and_controller() {
+        /// The records after the landing that retail's median speed took to come back.
+        const AFTER_LANDING_RECORDS: usize = 25;
         for (run_keys, jump_keys) in devices(1, 0, |_| ())
             .into_iter()
             .zip(devices(1, 0, |keys| keys.jump = true))
@@ -6344,19 +6218,14 @@ mod tests {
             for in_air in jump_to_landing(&mut character, jump_keys) {
                 assert!((in_air - SPRINT_SPEED_MPS).abs() < CLOSE, "{in_air}");
             }
-            let landed = character.position();
-            for _ in 0..landing_records {
+            for record in 0..AFTER_LANDING_RECORDS {
                 character.step(run_keys, &Flat, SEA);
+                let after = speed(&character);
+                assert!(
+                    (after - SPRINT_SPEED_MPS).abs() < CLOSE,
+                    "record {record} after the landing: {after}"
+                );
             }
-            let gone = character.position().y - landed.y;
-            assert!(
-                (gone - landing_m).abs() < CLOSE,
-                "{gone} against {landing_m}"
-            );
-            assert!(
-                (settle(&mut character, run_keys) - SPRINT_SPEED_MPS).abs() < CLOSE,
-                "the sprint goes on"
-            );
         }
     }
 
@@ -6911,7 +6780,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sprint_landing_ends_when_the_keys_let_go() {
+    fn a_sprint_jump_stops_when_the_keys_let_go_after_its_landing() {
         let mut character = Character::new(origin());
         settle(&mut character, input(1, 0));
         let jump = keyed(1, 0, |keys| keys.jump = true);
@@ -9574,10 +9443,9 @@ mod tests {
     }
 
     #[test]
-    fn airborne_jump_steers_toward_camera_and_skips_sprint_landing_past_thirty_degrees() {
+    fn airborne_jump_steers_toward_camera_and_blocks_a_jump_right_after_its_landing() {
         // Live 2026-12-05 (`live-20261205f` c=988..1011): turning the camera while airborne
-        // steers horizontal velocity in the body's frame; landing > 30 deg off the jump
-        // direction skips the locked `LAND_SPRINT_ROOT` clip. This body has no runner: it faces
+        // steers horizontal velocity in the body's frame. This body has no runner: it faces
         // the camera ([`Character::turn_body`]); the former 100 deg/s air turn is gone (the
         // jump's facing entries turn a body with a runner).
         let mut character = Character::new(origin());
@@ -9607,10 +9475,6 @@ mod tests {
         assert!(
             mid_x_vel > 1.5,
             "turning camera right in mid-air must steer velocity +x, got {mid_x_vel:.2}"
-        );
-        assert!(
-            character.landing.is_none(),
-            "landing > 30 deg off jump heading must not lock into LAND_SPRINT_ROOT"
         );
         // Pressing jump 2 ticks after landing is blocked by `JumpDelayTimer` (0.20 s).
         character.step(turned, &Flat, SEA);
