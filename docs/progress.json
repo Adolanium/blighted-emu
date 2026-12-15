@@ -1049,6 +1049,10 @@
               "proof": "tests"
             },
             {
+              "check": "A running jump falls and lands on the client jump's own times (`JumpV2`: land from 500 ms, fall from 833 ms), so a short running jump no longer lands in a forward roll that the client takes back (live 2026-12-15 on every armor weight, keys and controller). Not yet proven live after the fix.",
+              "proof": "tests"
+            },
+            {
               "check": "Open: with its own row (`CanTransition` at 133 ms) the runner would hold `Land_SprintV2` 5 records, one more than retail; the runner may end a landing one record after its marker. Not proven on the live server.",
               "proof": "none"
             },
@@ -7171,5 +7175,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-14",
-  "lastCommit": "27a6c09a"
+  "lastCommit": "3d4c06f5"
 }
