@@ -47,7 +47,7 @@ use nw_world::collision_index::{FLOOR_SEARCH_ABOVE_M, MAX_WALKABLE_SLOPE_DEG};
 
 use nw_content::mounts::{MountMovement, MountSurface, SurfaceSpeeds, TurnRates};
 use nw_content::status_effects::{JumpKind, JumpModifier};
-use nw_formats::mannequin_motion::Traversal;
+use nw_formats::mannequin_motion::{KeyMotion, Traversal};
 
 use crate::equip_load::EquipLoad;
 use crate::footing::WaterDepth;
@@ -774,6 +774,15 @@ impl Pace {
     /// This pace of a move row for a stick tilted to `stick` (`None`: the keys) in `posture`:
     /// [`STICK_SLOW_TILT`] or less goes at the posture's `MinSpeed`, [`STICK_FULL_TILT`] or more
     /// at the row's speed, and between them the speed goes from one to the other.
+    /// This pace no faster than the key motion `keys` along the way `way`
+    /// ([`Character::strafe_keys`]).
+    fn capped(self, keys: Option<AbilityKeys>, way: [f32; 2]) -> Self {
+        keys.map_or(self, |keys| Self {
+            speed_mps: self.speed_mps.min(keys.speed_along(way)),
+            ..self
+        })
+    }
+
     fn tilted(self, stick: Option<[f32; 2]>, posture: Posture) -> Self {
         let Some([right, forward]) = stick else {
             return self;
@@ -1782,6 +1791,10 @@ pub struct ActionMotion {
     /// the keys a speed ([`AbilityKeys`]): the keys move the body at that speed, and the
     /// ability's fragment root does not hold it.
     pub ability_keys: Option<AbilityKeys>,
+    /// The key motion of the last started running action that is no ability step whose key
+    /// motion entry gives the keys a speed: while the body faces the camera the keys move it
+    /// no faster ([`Character::strafe_keys`]).
+    pub action_keys: Option<AbilityKeys>,
 }
 
 /// The key motion of an ability step that the keys move (`CharacterRelativeMovement` with a
@@ -1799,6 +1812,18 @@ pub struct AbilityKeys {
 }
 
 impl AbilityKeys {
+    /// The key motion of entry `keys` when it gives the keys a speed (a `Speed` part above 0).
+    #[must_use]
+    pub fn of(keys: KeyMotion) -> Option<Self> {
+        let speed = keys
+            .speed_mps
+            .filter(|speed| speed.iter().any(|part| *part > 0.0))?;
+        Some(Self {
+            speed_mps: [speed[0], speed[1]],
+            brake_mps2: keys.brake_mps2(),
+        })
+    }
+
     /// The speed of the keys along the way `(right, forward)` (any length): each part of the
     /// way at its own axis's speed. Inferred: the client scales each axis of the input by its
     /// `Speed` part.
@@ -2714,6 +2739,31 @@ impl Character {
     #[must_use]
     pub fn ability_keys(&self) -> Option<AbilityKeys> {
         self.action_motion.and_then(|motion| motion.ability_keys)
+    }
+
+    /// The key motion that caps the keys' speed ([`ActionMotion::action_keys`]) while the body
+    /// faces the camera (a `CameraRelativeFacing` entry: the strafe branches of `Nav_Start`,
+    /// `Nav` and `Sprint`, `playeractions_nav.actionlist` and `playeractions_sprint.actionlist`).
+    /// A body that faces its input runs and sprints at the speeds of [`Character::pace`].
+    /// Observed (`Nav_Start`, build 25810808): a bow strafe gives 2.25 m/s while
+    /// `Bow_Shoot_HipFire` plays and 3.25 m/s else; the musket's hip shot 1.65 m/s. Observed
+    /// (live 2026-12-15 15:02:43 UTC, sim-3, records 2558 to 2562, bow hip shots with forward
+    /// and right held): ours moved the body at the sprint's 5.5 m/s, the client was pulled
+    /// 0.5 m forward in each record, and at the key release ours read 4.51 m/s and played the
+    /// `Nav_Stop` sprint row (`1385`) where the client played the walk row (`2904`); each such
+    /// stop took the client over. Retail (own ledgers, `seqmine-2026-11-17/attackseq3`): a
+    /// bow's `Nav_Stop` after `Strafe_Bow_HipAim` played the run row 404 times, the walk row
+    /// 204 times and the sprint row never.
+    fn strafe_keys(&self) -> Option<AbilityKeys> {
+        let motion = self.action_motion?;
+        let faces_camera = matches!(
+            motion.facing,
+            Some(BodyFacing {
+                aim: FacingAim::Camera { .. },
+                ..
+            })
+        );
+        motion.action_keys.filter(|_| faces_camera)
     }
 
     /// The facing entry the script runner gave for the next record ([`ActionMotion::facing`]).
@@ -4015,10 +4065,10 @@ impl Character {
         if let Some(mounted) = &self.mount {
             return mounted.pace(intent);
         }
+        let way = intent
+            .stick
+            .unwrap_or([f32::from(intent.right), f32::from(intent.forward)]);
         if let Some(keys) = self.ability_keys() {
-            let way = intent
-                .stick
-                .unwrap_or([f32::from(intent.right), f32::from(intent.forward)]);
             return Pace {
                 speed_mps: keys.speed_along(way),
                 acceleration_mps2: ACCELERATION_MPS2,
@@ -4094,6 +4144,7 @@ impl Character {
             Posture::Prone => Pace::even(PRONE_SPEED_MPS, ACCELERATION_MPS2),
         }
         .tilted(intent.stick, self.posture)
+        .capped(self.strafe_keys(), way)
     }
 
     /// The sprint speed's factor: 1 plus the road boost's `SprintSpeedMod` while it lasts.
@@ -5432,6 +5483,7 @@ mod tests {
             facing: None,
             key_hold_brake_mps2: None,
             ability_keys: None,
+            action_keys: None,
             driven: Some(DrivenStep {
                 local_m: [local[0] * step_m, local[1] * step_m],
                 back: local[1] < 0.0,
@@ -5521,6 +5573,7 @@ mod tests {
             facing: None,
             key_hold_brake_mps2: None,
             ability_keys: None,
+            action_keys: None,
             driven: Some(DrivenStep {
                 local_m: [0.0, ROOT_STEP_M],
                 back: false,
@@ -5597,6 +5650,7 @@ mod tests {
             facing: None,
             key_hold_brake_mps2: None,
             ability_keys: None,
+            action_keys: None,
             driven: Some(DrivenStep {
                 local_m: [0.0, ahead_m],
                 back: false,
@@ -5782,6 +5836,7 @@ mod tests {
             facing: None,
             key_hold_brake_mps2: None,
             ability_keys: None,
+            action_keys: None,
             driven: Some(DrivenStep {
                 local_m: [0.0, ROOT_STEP_M],
                 back: false,
@@ -5856,6 +5911,7 @@ mod tests {
             facing: None,
             key_hold_brake_mps2: None,
             ability_keys: None,
+            action_keys: None,
             driven: Some(DrivenStep {
                 local_m: [0.0; 2],
                 back: false,
@@ -6991,6 +7047,54 @@ mod tests {
             (speed(&jumper) - SPRINT_SPEED_MPS).abs() < CLOSE,
             "no dodge"
         );
+    }
+
+    /// While the body faces the camera, the running action's key motion caps the keys' speed
+    /// ([`Character::strafe_keys`]): a bow strafe through `Bow_Shoot_HipFire` goes at 2.25 m/s
+    /// (`Nav_Start`, build 25810808). With no camera facing the same key motion leaves the
+    /// sprint of [`Character::pace`].
+    #[test]
+    fn a_camera_facing_strafe_moves_no_faster_than_its_key_motion() {
+        /// The bow strafe's `Speed` through the hip shot, m/s.
+        const HIP_SHOT_STRAFE_MPS: f32 = 2.25;
+        /// The bow strafe's `Decel`, m/s².
+        const HIP_SHOT_STRAFE_BRAKE_MPS2: f32 = 25.0;
+        let keys = AbilityKeys {
+            speed_mps: [HIP_SHOT_STRAFE_MPS; 2],
+            brake_mps2: HIP_SHOT_STRAFE_BRAKE_MPS2,
+        };
+        let camera = BodyFacing {
+            turn_rate: FULL_TURN_SHARE,
+            exponential: true,
+            aim: FacingAim::Camera {
+                face_the_camera: false,
+                on_enter: false,
+            },
+            activity: (0, 0, 0),
+        };
+        for held in [input(1, 0), input(1, 1), input(0, -1)] {
+            let mut strafing = Character::new(origin());
+            strafing.set_action_motion(ActionMotion {
+                facing: Some(camera),
+                action_keys: Some(keys),
+                ..ActionMotion::default()
+            });
+            let strafe_mps = settle(&mut strafing, held);
+            assert!(
+                (strafe_mps - HIP_SHOT_STRAFE_MPS).abs() < CLOSE,
+                "the strafe keeps to its key motion: {strafe_mps}"
+            );
+            let mut free = Character::new(origin());
+            free.set_action_motion(ActionMotion {
+                action_keys: Some(keys),
+                ..ActionMotion::default()
+            });
+            let free_mps = settle(&mut free, held);
+            assert!(
+                free_mps > HIP_SHOT_STRAFE_MPS + CLOSE,
+                "no camera facing, no cap: {free_mps}"
+            );
+        }
     }
 
     /// Records of 1/30 s to reach any speed from any other.
