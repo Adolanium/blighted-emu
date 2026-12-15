@@ -1258,10 +1258,10 @@ pub struct RunnerState {
     /// each with the action reinstalled: they are part of its exits when an install stops it
     /// in the record ([`CageRunner::reset_activities`]).
     reset_exits: Vec<InterruptedExit>,
-    /// The tag changes of the exits of the actions an install stopped in this record, in their
+    /// The changes of the exits of the actions an install stopped in this record, in their
     /// order, each with the action that installed; its first activities replay them after its
     /// own ([`CageRunner::exits_after_enter`]).
-    exit_tag_changes: Vec<(usize, Vec<(String, TagChange)>)>,
+    exit_changes: Vec<(usize, ExitChanges)>,
     /// The tag changes of the exits of the actions whose deactivation finished them in this
     /// record: the record's first walk reads the tags without them ([`CageRunner::go_on`]).
     end_exits: Option<EndExits>,
@@ -1271,6 +1271,29 @@ pub struct RunnerState {
     /// The tags that the tag group clears of the activities took off in this record: the
     /// record's later walks read them still on ([`RECORD_WALKS`], [`RunnerWorld::of_queue`]).
     group_cleared: Vec<String>,
+}
+
+/// The changes of the exits of the actions that one install stopped
+/// ([`RunnerState::exit_changes`]).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct ExitChanges {
+    /// The tag changes of their tag activities, in their order.
+    tags: Vec<(String, TagChange)>,
+    /// The tag groups their exits clear (`ClearMannequinTagGroup` `OnExit`), in their order.
+    groups: Vec<String>,
+}
+
+impl ExitChanges {
+    /// These changes, then those of `later`.
+    fn extend(&mut self, later: Self) {
+        self.tags.extend(later.tags);
+        self.groups.extend(later.groups);
+    }
+
+    /// Whether the exits change nothing.
+    fn is_empty(&self) -> bool {
+        self.tags.is_empty() && self.groups.is_empty()
+    }
 }
 
 /// The tag changes that the exits of the actions whose deactivation finished them made in a
@@ -2874,6 +2897,7 @@ impl CageRunner {
         let cooldowns_now: Vec<bool> = {
             let world = RunnerWorld::of(self, state, frame)
                 .of_running(index)
+                .with_own_row_tags(index)
                 .with_clips_now();
             ability
                 .cooldowns
@@ -3015,22 +3039,17 @@ impl CageRunner {
 
     /// Stops the running action at `index`: it clears the active move it clears as it stops,
     /// its activities that are on go off, and it is exiting in this record
-    /// ([`AbilityEffect::Stopped`]). Gives the tag changes of its exit, in their order.
-    fn stop(
-        &self,
-        state: &mut RunnerState,
-        frame: &CageFrame<'_>,
-        index: usize,
-    ) -> Vec<(String, TagChange)> {
+    /// ([`AbilityEffect::Stopped`]). Gives the changes of its exit.
+    fn stop(&self, state: &mut RunnerState, frame: &CageFrame<'_>, index: usize) -> ExitChanges {
         let old = state.running.remove(index);
         state.exiting.push(old.entry);
         state.ended_us.insert(old.entry, state.clock_us);
         Self::clear_move(state, self.action(old.entry), |clear| clear.on_exit);
-        let tag_changes = self.end_activities(state, frame, &old);
+        let exit_changes = self.end_activities(state, frame, &old);
         state
             .ability_effects
             .push(AbilityEffect::Stopped(self.order[old.entry]));
-        tag_changes
+        exit_changes
     }
 
     /// The active move names its ability no more when `action` clears that ability's move at the
@@ -3228,7 +3247,7 @@ impl CageRunner {
         state.handed_clips_us.clear();
         state.interrupted_exits.clear();
         state.reset_exits.clear();
-        state.exit_tag_changes.clear();
+        state.exit_changes.clear();
         self.read_ability_keys(state, frame);
         state.kept = std::mem::take(&mut state.wishes);
         state.exiting.clear();
@@ -4111,7 +4130,7 @@ impl CageRunner {
                 && std::mem::take(&mut state.running[index].clears_on[slot])
                 && clear.on_exit
             {
-                self.clear_group(state, &clear.group);
+                self.clear_group(&mut state.tags, &clear.group);
             }
         }
         let mut cooldowns_on = std::mem::take(&mut state.running[index].cooldowns_on);
@@ -4338,12 +4357,12 @@ impl CageRunner {
                 stops.dedup();
             }
             let tags_before_exits = Self::tags_before_resets(state, &stops);
-            let mut exit_tag_changes = Vec::new();
+            let mut exit_changes = ExitChanges::default();
             for index in stops.into_iter().rev() {
-                exit_tag_changes.extend(self.stop(state, frame, index));
+                exit_changes.extend(self.stop(state, frame, index));
             }
-            if !exit_tag_changes.is_empty() {
-                state.exit_tag_changes.push((entry, exit_tag_changes));
+            if !exit_changes.is_empty() {
+                state.exit_changes.push((entry, exit_changes));
             }
             if let Some(exit) = InterruptedExit::of(entry, &tags_before_exits, &state.tags) {
                 state.interrupted_exits.push(exit);
@@ -4479,7 +4498,7 @@ impl CageRunner {
             };
             if clears {
                 let before = state.tags.clone();
-                self.clear_group(state, &clear.group);
+                self.clear_group(&mut state.tags, &clear.group);
                 state
                     .group_cleared
                     .extend(before.into_iter().filter(|tag| !state.tags.contains(tag)));
@@ -4527,10 +4546,20 @@ impl CageRunner {
         self.cooldown_activities(state, frame, index);
     }
 
-    /// The exit tag changes of the actions that the install of the running action at `index`
-    /// stopped in this record ([`RunnerState::exit_tag_changes`]) run again on `tags` after its
+    /// The exit changes of the actions that the install of the running action at `index`
+    /// stopped in this record ([`RunnerState::exit_changes`]) run again on `tags` after its
     /// own first tag changes, once: a tag that both change ends as the exits leave it, also when
-    /// the exit's change did nothing at the stop (an unset of a tag that was not on). Observed (sweep C
+    /// the exit's change did nothing at the stop (an unset of a tag that was not on). The tag
+    /// groups the exits clear go off last, also the tags of a group that the new action set as it
+    /// entered. Observed (live 2026-12-15 15:47 UTC, Rain of Arrows record 3048 and Poison Shot
+    /// record 3119, `playeractions_ability_bow.actionlist`): each shot's enter sets its aim tag
+    /// (`HeavyAim`, `SmokeAim`) and the aim sub-state it stops clears the group `Aiming` on exit.
+    /// The client's own aim layer held through the Rain shot only while the shot's
+    /// `AimDownSightsAbility` mark ran (it cleared the layer at 3064, 567 ms in), and two records
+    /// into the poison shot its own body played `Idle_Bow_Aim` (`4007`) and the shot's row without
+    /// `SmokeAim` (`34`); ours kept both tags to the shots' ends. Retail (own ledgers, seqmine
+    /// attackseq3): of 2,210 Rain shots that started with the aim layer on, none played a
+    /// `HeavyAim` aim sequence in their first 400 ms. Observed (sweep C
     /// text): the install `FUN_146daad40` calls the new action's Enter (vtable `+0x38`, CAGE
     /// action `FUN_142a63b90`) at its top, whose activity set enters each activity at once (the
     /// IfThenElse `FUN_142b161d0` tests its condition and enters its branch), and only lists the
@@ -4555,17 +4584,20 @@ impl CageRunner {
     ) {
         let entry = state.running[index].entry;
         let before = tags.clone();
-        let (own, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut state.exit_tag_changes)
+        let (own, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut state.exit_changes)
             .into_iter()
             .partition(|(installer, _)| *installer == entry);
-        state.exit_tag_changes = kept;
+        state.exit_changes = kept;
         if own.is_empty() {
             return;
         }
-        for (tag, change) in own.iter().flat_map(|(_, changes)| changes) {
+        for (tag, change) in own.iter().flat_map(|(_, changes)| &changes.tags) {
             if !entered_tags.iter().any(|own| own.eq_ignore_ascii_case(tag)) {
                 self.change_tag(tags, tag, *change);
             }
+        }
+        for group in own.iter().flat_map(|(_, changes)| &changes.groups) {
+            self.clear_group(tags, group);
         }
         let late = InterruptedExit::of(entry, &before, tags);
         state.running[index].late_exit = InterruptedExit::joined(
@@ -4834,21 +4866,20 @@ impl CageRunner {
         own
     }
 
-    /// The activities of `running`, which ends, that are on go off. Gives the tag changes they
-    /// made, in their order.
+    /// The activities of `running`, which ends, that are on go off. Gives the changes they made.
     fn end_activities(
         &self,
         state: &mut RunnerState,
         frame: &CageFrame<'_>,
         running: &Running,
-    ) -> Vec<(String, TagChange)> {
+    ) -> ExitChanges {
         self.cooldowns_off(
             state,
             running.entry,
             &mut running.cooldowns_on.clone(),
             false,
         );
-        let mut tag_changes = Vec::new();
+        let mut exit_changes = ExitChanges::default();
         for case in running
             .tags_on
             .iter()
@@ -4856,7 +4887,7 @@ impl CageRunner {
             .filter_map(|on| on.case.as_ref())
         {
             self.change_tag(&mut state.tags, &case.tag, case.on_exit);
-            tag_changes.push((case.tag.clone(), case.on_exit));
+            exit_changes.tags.push((case.tag.clone(), case.on_exit));
         }
         for case in running
             .states_on
@@ -4869,10 +4900,11 @@ impl CageRunner {
         let action = self.action(running.entry);
         for (clear, on) in action.group_clears.iter().zip(&running.clears_on) {
             if *on && clear.on_exit {
-                self.clear_group(state, &clear.group);
+                self.clear_group(&mut state.tags, &clear.group);
+                exit_changes.groups.push(clear.group.clone());
             }
         }
-        tag_changes
+        exit_changes
     }
 
     /// The change of the state case `case` of the running action at `own` (`None`: an action
@@ -5109,17 +5141,15 @@ impl CageRunner {
         }
     }
 
-    /// Every tag of the tag group named `group` (any case) goes off.
-    fn clear_group(&self, state: &mut RunnerState, group: &str) {
+    /// Every tag of the tag group named `group` (any case) goes off `tags`.
+    fn clear_group(&self, tags: &mut Vec<String>, group: &str) {
         if let Some(group) = self
             .cage
             .tag_groups
             .iter()
             .find(|own| own.name.eq_ignore_ascii_case(group))
         {
-            state
-                .tags
-                .retain(|own| !group.tags.iter().any(|tag| tag.eq_ignore_ascii_case(own)));
+            tags.retain(|own| !group.tags.iter().any(|tag| tag.eq_ignore_ascii_case(own)));
         }
     }
 
@@ -5530,11 +5560,41 @@ impl<'r> RunnerWorld<'r> {
         }
     }
 
+    /// The same world, where the tag tests of the running action at `index` read the tags its
+    /// row reads while the fragment of its install plays: the state before the exit changes
+    /// that came after its enter ([`Running::late_exit`], [`CageRunner::row_tags`]). Observed
+    /// (retail own ledgers, seqmine attackseq3): at 2,234 starts of the Rain of Arrows shot
+    /// (`Bow_Shoot_RainOfArrows`, L0 wire `5037`) the aim layer went from the `HeavyAim` aim rows
+    /// (`431`, `433`) to the plain `Aim` row (`387`), and none came back to a `HeavyAim` row in
+    /// the shot: the aim sub-state's exit clears the group `Aiming` after the shot's enter set
+    /// `HeavyAim` ([`CageRunner::exits_after_enter`]). The shot's cast and cooldown need
+    /// `HeavyAim` on its `Bow_Spell_RainOfArrows` marker (`playeractions_ability_bow.actionlist`)
+    /// and the rain was cast. Inferred: an action's own activities read its row's tags.
+    fn with_own_row_tags(self, index: usize) -> Self {
+        let running = &self.state.running[index];
+        let Some(late_exit) = running.late_exit.as_ref() else {
+            return self;
+        };
+        let own: Vec<String> = {
+            let tags: Vec<&str> = self.tags.iter().map(String::as_str).collect();
+            self.runner
+                .row_tags((&[], Some(late_exit)), running.entry, &tags)
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        };
+        Self {
+            tags: Cow::Owned(own),
+            ..self
+        }
+    }
+
     /// The world of the tag activities and casts of the running action at `index`
     /// ([`CageRunner::activities_of`]): its marker tests see this record's clips, or for a list
-    /// of [`RECORD_START_ACTIVITY_LISTS`] the clips installed by the record's start.
+    /// of [`RECORD_START_ACTIVITY_LISTS`] the clips installed by the record's start, and its tag
+    /// tests read its row's tags ([`Self::with_own_row_tags`]).
     fn of_activities(self, index: usize) -> Self {
-        let world = self.of_running(index);
+        let world = self.of_running(index).with_own_row_tags(index);
         if world
             .runner
             .activities_see_clips_now(world.state.running[index].entry)
@@ -10372,6 +10432,95 @@ mod tests {
             state.tags(),
             [BACKWARD],
             "the clear removes the old direction, then the dodge sets its own"
+        );
+    }
+
+    /// A tag group that a stopped action clears on its exit goes off after the enter of the
+    /// action whose install stopped it, also the tag of the group that this enter set
+    /// ([`CageRunner::exits_after_enter`]): the Rain of Arrows shot sets `HeavyAim` as it enters
+    /// and its aim sub-state clears the group `Aiming` as it exits, and retail's aim layer played
+    /// the shot without `HeavyAim` (2,234 shots). The shot's own activities still read `HeavyAim`
+    /// while its install's fragment plays ([`RunnerWorld::with_own_row_tags`]): its cast needs
+    /// it on its marker, and retail cast the rain.
+    #[test]
+    fn a_group_an_exit_clears_goes_off_after_the_enter_of_the_installing_action() {
+        const AIMING: &str = "Aiming";
+        const CAST: &str = "Cast";
+        const HEAVY_AIM: &str = "HeavyAim";
+        const AIM_SUB_STATE: &str = "Aim_SubState";
+        const AIM_KEY: &str = "aim";
+        const SHOOT: &str = "Shoot";
+        const SHOOT_KEY: &str = "shoot";
+        let upper_row = |name: &str| FragmentRow {
+            scopes: vec![UPPER_BODY_SCOPE.to_owned()],
+            ..row(name, ATTACK_MS, false)
+        };
+        let sub_state = ListAction {
+            group_clears: vec![GroupClear {
+                condition: Condition::True,
+                resets: false,
+                group: AIMING.to_owned(),
+                on_enter: false,
+                on_exit: true,
+            }],
+            ..action(
+                AIM_SUB_STATE,
+                AIM_SUB_STATE,
+                Condition::Input(InputTest::named(AIM_KEY)),
+            )
+        };
+        let shoot = ListAction {
+            tag_activities: vec![
+                TagActivity {
+                    condition: Condition::True,
+                    resets: false,
+                    cases: Vec::new(),
+                    default: Some(set(HEAVY_AIM)),
+                },
+                TagActivity {
+                    condition: Condition::Tag(HEAVY_AIM.to_owned()),
+                    resets: false,
+                    cases: Vec::new(),
+                    default: Some(set(CAST)),
+                },
+            ],
+            ..action(SHOOT, SHOOT, Condition::Input(InputTest::named(SHOOT_KEY)))
+        };
+        let cage = PlayerCage {
+            tag_groups: vec![TagGroup {
+                name: AIMING.to_owned(),
+                tags: vec![HEAVY_AIM.to_owned()],
+            }],
+            ..one_list(
+                vec![sub_state, shoot],
+                &[AIM_SUB_STATE, SHOOT],
+                vec![upper_row(AIM_SUB_STATE), upper_row(SHOOT)],
+                Vec::new(),
+            )
+        };
+        let runner = runner_of(cage);
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        runner.step(&mut state, &frame(&[AIM_KEY], &[], &engine));
+        assert_eq!(running_names(&runner, &state), [AIM_SUB_STATE]);
+        runner.step(&mut state, &frame(&[SHOOT_KEY], &[], &engine));
+        assert_eq!(running_names(&runner, &state), [SHOOT]);
+        assert!(
+            !state.tags().iter().any(|tag| tag == HEAVY_AIM),
+            "the exit's clear goes after the shot's set: {:?}",
+            state.tags()
+        );
+        runner.step(&mut state, &frame(&[], &[], &engine));
+        assert_eq!(running_names(&runner, &state), [SHOOT]);
+        assert!(
+            state.tags().iter().any(|tag| tag == CAST),
+            "the shot's own activity reads its row's HeavyAim: {:?}",
+            state.tags()
+        );
+        assert!(
+            !state.tags().iter().any(|tag| tag == HEAVY_AIM),
+            "HeavyAim stays off for the others: {:?}",
+            state.tags()
         );
     }
 
