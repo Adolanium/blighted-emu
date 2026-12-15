@@ -2708,6 +2708,16 @@ impl SimWorld {
                 encumbrance,
             })
             .unwrap_or_default();
+        // The key whose input holds the block or aim pace: the aim key for a weapon that aims,
+        // else the block key ([`crate::camera::RightClick`]).
+        let right_click = if self
+            .hand_stance(entity)
+            .is_some_and(|stance| stance.aimed.is_some())
+        {
+            crate::camera::RightClick::Aims
+        } else {
+            crate::camera::RightClick::Blocks
+        };
         let mut player = self.world.get_mut::<Player>(entity)?;
         let with_solids = player
             .solids
@@ -2785,7 +2795,9 @@ impl SimWorld {
                     player.slayer.settings(),
                     nw_sim_core::cage_runner::GAMEPAD_STRAFE_SETTING,
                 );
-            let Some(mut input) = crate::camera::track_input(record, seen, stick_strafes) else {
+            let Some(mut input) =
+                crate::camera::track_input(record, seen, stick_strafes, right_click)
+            else {
                 // Test builds only: a point-only input (`ClientInputMsg::position`) puts the body
                 // at its camera point in one step (a test's handoff, border crossing or resume).
                 #[cfg(any(test, feature = "test-util"))]
