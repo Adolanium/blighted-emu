@@ -359,6 +359,40 @@ const PLAYED_FRAGMENTS: [(&str, &str); 3] = [
     ("FastTravel", "Unstuck_Teleport"),
 ];
 
+/// When the client's jump (`JumpV2`, [`PLAYED_FRAGMENTS`]) lets the body land, ms from the
+/// jump's start: its `AllowLand` marker. Observed (game paks, `JumpV2` row of
+/// `playeractions_traversal` and `playeractions_fall`, every weapon tag with `ForwardNav`): the
+/// row has no transitions and the markers `AllowLand` at 500 ms and `AllowFall` at 833 ms; the
+/// `Jump` row the server runs goes to `Fall_From_Jump` at 500 ms and to `Land_Sprint` from 400 ms.
+const JUMP_V2_ALLOW_LAND_MS: u64 = 500;
+/// When the client's jump lets the body fall: its `AllowFall` marker ([`JUMP_V2_ALLOW_LAND_MS`]).
+const JUMP_V2_ALLOW_FALL_MS: u64 = 833;
+
+/// The jump's transitions that wait for the client's jump markers, by the action they start:
+/// the fall waits for `AllowFall`, the sprint landings for `AllowLand`. Live 2026-12-15 (PC,
+/// keys and controller, build `7edc486a`): the `Jump` row's fall at 500 ms set `Hard` 300 ms
+/// later (`Fall_From_Jump`), and each running jump on flat ground landed in `Land_Roll` 767 ms
+/// in and was taken back; retail (1,183 own key ledgers) landed `JumpV2` with `Land_SprintV2`
+/// in 3,903 starts, most 15 to 29 records in, and with `Land_Roll` in 136.
+const JUMP_V2_GATES: [(&str, u64); 3] = [
+    ("Fall_From_Jump", JUMP_V2_ALLOW_FALL_MS),
+    ("Land_Sprint", JUMP_V2_ALLOW_LAND_MS),
+    ("Land_Sprint_Diagonal", JUMP_V2_ALLOW_LAND_MS),
+];
+
+/// Whether transition target `to` of fragment `fragment` may start `elapsed` ms into it: no
+/// gate holds it back ([`JUMP_V2_GATES`]).
+fn jump_gate_open(fragment: &str, to: &TransitionTo, elapsed: u64) -> bool {
+    let TransitionTo::Action(action) = to else {
+        return true;
+    };
+    played_fragment(fragment) != "JumpV2"
+        || JUMP_V2_GATES
+            .iter()
+            .find(|(gated, _)| gated.eq_ignore_ascii_case(action))
+            .is_none_or(|(_, from_ms)| elapsed >= *from_ms)
+}
+
 /// The fragment whose sequences and slayer state the client plays for fragment `fragment`
 /// ([`PLAYED_FRAGMENTS`]): `fragment` itself for every other.
 fn played_fragment(fragment: &str) -> &str {
@@ -3717,6 +3751,7 @@ impl CageRunner {
             let candidate = row.transitions.iter().enumerate().find(|(at, transition)| {
                 waiting.is_none_or(|exit| exit.transition != *at)
                     && transition.on_at(elapsed)
+                    && jump_gate_open(&running.fragment, &transition.to, elapsed)
                     && (running.buffered.contains(at)
                         || newly_buffered.contains(at)
                         || holds(transition, instant_world(transition)))
