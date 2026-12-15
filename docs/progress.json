@@ -1049,8 +1049,12 @@
               "proof": "tests"
             },
             {
-              "check": "A running jump falls and lands on the client jump's own times (`JumpV2`: land from 500 ms, fall from 833 ms), so a short running jump no longer lands in a forward roll that the client takes back (live 2026-12-15 on every armor weight, keys and controller). Not yet proven live after the fix.",
-              "proof": "tests"
+              "check": "A running jump falls and lands on the client jump's own times (`JumpV2`: land from 500 ms, fall from 833 ms): the forward roll at the landing is gone (live 2026-12-15, keys and controller).",
+              "proof": "live"
+            },
+            {
+              "check": "Open (live 2026-12-15): a running jump landing still rolls back, and running rubber bands some. Leads: our landing lasts 3 records where retail holds `Land_SprintV2` 4; the server still runs the `Jump` row's gravity and motion, not `JumpV2`'s.",
+              "proof": "none"
             },
             {
               "check": "Open: with its own row (`CanTransition` at 133 ms) the runner would hold `Land_SprintV2` 5 records, one more than retail; the runner may end a landing one record after its marker. Not proven on the live server.",
