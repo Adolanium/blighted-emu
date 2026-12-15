@@ -369,7 +369,7 @@ const JUMP_V2_ALLOW_LAND_MS: u64 = 500;
 const JUMP_V2_ALLOW_FALL_MS: u64 = 833;
 
 /// The jump's transitions that wait for the client's jump markers, by the action they start:
-/// the fall waits for `AllowFall`, the sprint landings for `AllowLand`. Live 2026-12-15 (PC,
+/// the fall waits for `AllowFall`, the sprint landings for `AllowLand`. Live 2026-12-14 (PC,
 /// keys and controller, build `7edc486a`): the `Jump` row's fall at 500 ms set `Hard` 300 ms
 /// later (`Fall_From_Jump`), and each running jump on flat ground landed in `Land_Roll` 767 ms
 /// in and was taken back; retail (1,183 own key ledgers) landed `JumpV2` with `Land_SprintV2`
@@ -415,7 +415,7 @@ fn played_fragment(fragment: &str) -> &str {
 /// The landing plays on the landed fragment's row (length, markers, transitions, motion) when
 /// its list has one ([`CageRunner::start_fragment`]; the content tool's `in_place_fragments`
 /// mines it). Observed (the same ledgers): retail held `Land_SprintV2` 4 records in 3,737 of
-/// 4,064 landings. Live 2026-12-15 (PC, build `3d4c06f5`): on the `Land_Sprint` row
+/// 4,064 landings. Live 2026-12-14 (PC, build `3d4c06f5`): on the `Land_Sprint` row
 /// (`CanTransition` at 100 ms) the server held it 3 records and each running jump was still
 /// taken back at its landing; the `Land_SprintV2` row has `CanTransition` at 133 ms.
 pub const JUMP_LANDED_FRAGMENTS: [(&str, &str); 1] = [("Land_Sprint", "Land_SprintV2")];

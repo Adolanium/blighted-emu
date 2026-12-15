@@ -1049,15 +1049,15 @@
               "proof": "tests"
             },
             {
-              "check": "A running jump falls and lands on the client jump's own times (`JumpV2`: land from 500 ms, fall from 833 ms): the forward roll at the landing is gone (live 2026-12-15, keys and controller).",
+              "check": "A running jump falls and lands on the client jump's own times (`JumpV2`: land from 500 ms, fall from 833 ms): the forward roll at the landing is gone (live 2026-12-14, keys and controller).",
               "proof": "live"
             },
             {
-              "check": "After a running jump lands, the keys move the body at the sprint's speed, with keyboard and controller (2026-12-15, tests). Bug: the server body still ran an old copy of the `Land_Sprint` clip for 23 records after each landing, so its speed fell from 5.5 to 2.9 m/s in one record (6.3 to 2.9 on a road) and swung for 0.8 s; the client was corrected after each running jump (live 2026-12-15, keys and mouse). In the game data the jump's landing hands over to `Sprint` at 133 ms, before that clip's motion starts at 433 ms. In 776 retail sprint landings after a jump the median speed never went under 4.3 m/s. Over 25 records the server's gap to retail goes from 0.67 m to 0.22 m (1.24 m to 0.25 m on a road).",
+              "check": "After a running jump lands, the keys move the body at the sprint's speed, with keyboard and controller (2026-12-14, tests). Bug: the server body still ran an old copy of the `Land_Sprint` clip for 23 records after each landing, so its speed fell from 5.5 to 2.9 m/s in one record (6.3 to 2.9 on a road) and swung for 0.8 s; the client was corrected after each running jump (live 2026-12-14, keys and mouse). In the game data the jump's landing hands over to `Sprint` at 133 ms, before that clip's motion starts at 433 ms. In 776 retail sprint landings after a jump the median speed never went under 4.3 m/s. Over 25 records the server's gap to retail goes from 0.67 m to 0.22 m (1.24 m to 0.25 m on a road).",
               "proof": "tests"
             },
             {
-              "check": "Open (live 2026-12-15): a running jump landing still rubber bands, and the camera makes a short jerk. The jump's landing now lasts 4 records, as on retail, and the server sends no place correction at the landing. The body's old landing clip (fixed 2026-12-15, above) slowed the server body right at the landing and can be the cause; not checked live yet. Other lead: the server still runs the `Jump` row's gravity and motion in the air, where the client runs `JumpV2`'s.",
+              "check": "Open (live 2026-12-14): a running jump landing still rubber bands, and the camera makes a short jerk. The jump's landing now lasts 4 records, as on retail, and the server sends no place correction at the landing. The body's old landing clip (fixed 2026-12-14, above) slowed the server body right at the landing and can be the cause; not checked live yet. Other lead: the server still runs the `Jump` row's gravity and motion in the air, where the client runs `JumpV2`'s.",
               "proof": "none"
             },
             {
@@ -7182,6 +7182,6 @@
     "Admin Gear page (2026-12-11, tests): every item a game master can give, found by name, id and the game's trading groups, with icons, given to a player in the game through the GM give route."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-12-15",
+  "updated": "2026-12-14",
   "lastCommit": "b740ba3e"
 }
