@@ -1259,6 +1259,9 @@ pub struct RunnerState {
     /// The tag changes of the exits of the actions whose deactivation finished them in this
     /// record: the record's first walk reads the tags without them ([`CageRunner::go_on`]).
     end_exits: Option<EndExits>,
+    /// The tags the record's first queue walk read: the grid cells of its later walks read them
+    /// too ([`RunnerWorld::of_grid`]).
+    first_walk_tags: Option<Vec<String>>,
 }
 
 /// The tag changes that the exits of the actions whose deactivation finished them made in a
@@ -3232,8 +3235,13 @@ impl CageRunner {
         state.new_use = false;
         self.play_out_tails(state, frame);
         let (mut asked, mut finished) = self.go_on(state, frame, GoOn::Every);
+        state.first_walk_tags = None;
         for _ in 0..RECORD_WALKS {
             let queue = self.queue(state, frame, &asked, &finished);
+            if state.first_walk_tags.is_none() {
+                let tags = RunnerWorld::of_queue(self, state, frame).tags.into_owned();
+                state.first_walk_tags = Some(tags);
+            }
             let started = self.start(state, frame, &queue, &asked);
             state.end_exits = None;
             let tags_before = state.tags.clone();
@@ -3259,6 +3267,7 @@ impl CageRunner {
                 finished.extend(ended_now);
             }
         }
+        state.first_walk_tags = None;
         self.stop_played_out(state, frame);
         state.damage = None;
         if !first_hand {
@@ -4097,7 +4106,7 @@ impl CageRunner {
         if self.ignored_by_grid(entry) {
             return true;
         }
-        let world = RunnerWorld::of_queue(self, state, frame);
+        let world = RunnerWorld::of_grid(self, state, frame);
         // The installed actions are those of the controller's scopes (findings 6.2 step 1): an
         // action on no scope does not take part.
         state
@@ -5427,6 +5436,27 @@ impl<'r> RunnerWorld<'r> {
         }
     }
 
+    /// The world of the queue's grid cells: the first walk's ([`Self::of_queue`]); in a later
+    /// walk of the record its tag tests read the tags of the first walk
+    /// ([`RunnerState::first_walk_tags`]), so the tags that the first walk's installs set open
+    /// no grid cell before the next record. Observed (retail own ledgers,
+    /// `seqmine-2026-11-17/attackseq3`): at an aim start over a sprint, layer 0 kept the sprint
+    /// in the aim's start record in 14,073 of 17,315 starts (a sprint 180 turn: 188 of 243) and
+    /// went to the aim strafe in the next. Observed (live 2026-12-15 15:01:40 UTC, sim-3,
+    /// record 655, musket): the aim set `Aim` in the first walk, the cell `Sprint` to `Nav`
+    /// (`Tag Aim`) let `Nav_Start` end the 180 turn in the second, and the client, which kept
+    /// the turn, was taken over in each record of the aim until the aim key was let go.
+    /// Inferred: the client tests its grid once per frame, before that frame's installs.
+    fn of_grid(runner: &'r CageRunner, state: &'r RunnerState, frame: &'r CageFrame<'r>) -> Self {
+        match &state.first_walk_tags {
+            Some(tags) => Self {
+                tags: Cow::Borrowed(tags),
+                ..Self::of(runner, state, frame)
+            },
+            None => Self::of_queue(runner, state, frame),
+        }
+    }
+
     /// The same world, where the slot aliases name the main-hand option of `hand`
     /// ([`RunnerWorld::hand`]).
     fn with_hand(self, hand: ActiveHand) -> Self {
@@ -5513,17 +5543,24 @@ impl<'r> RunnerWorld<'r> {
         )
     }
 
+    /// An action of the grid alias [`AIM_ALIAS`] is installed from a record before this one.
+    fn aim_installed_before_record(&self) -> bool {
+        self.state.running.iter().any(|running| {
+            running.installed_us <= self.state.record_start_us
+                && self.has_alias(running.entry, AIM_ALIAS)
+        })
+    }
+
+    /// Entry `entry` has grid alias `alias` (any case).
+    fn has_alias(&self, entry: usize, alias: &str) -> bool {
+        self.runner.alias_of[entry]
+            .is_some_and(|own| self.runner.cage.aliases[own].eq_ignore_ascii_case(alias))
+    }
+
     /// An action of grid alias `alias` is in `status`, for a time `time` passes
     /// ([`Self::status_of`]).
     fn alias_in(&self, alias: &str, status: ActionPhase, time: Option<TimeTest>) -> bool {
-        self.status_of(
-            |entry| {
-                self.runner.alias_of[entry]
-                    .is_some_and(|own| self.runner.cage.aliases[own].eq_ignore_ascii_case(alias))
-            },
-            status,
-            time,
-        )
+        self.status_of(|entry| self.has_alias(entry, alias), status, time)
     }
 
     /// An action that `matches` takes is in `status`, for a time `time` passes: since it was
@@ -5832,8 +5869,14 @@ impl CageWorld for RunnerWorld<'_> {
         // only in the aim's first record. `Sprint` lets a strafe-mode sprint start and run with
         // the forward key in the aim (`playeractions_sprint.actionlist`), so only its
         // `IfCanSprint` stops it. Inferred: the client's `IfCanSprint` (`FUN_142bfb390`, its test
-        // body not read) is false while an `Aim` action is installed.
-        if test.name == CAN_SPRINT_TEST && self.alias_in(AIM_ALIAS, ActionPhase::Installed, None) {
+        // body not read) is false while an `Aim` action is installed from a record before.
+        // Observed (retail own ledgers, `seqmine-2026-11-17/attackseq3`): at an aim-layer start
+        // over a sprint, layer 0 kept the sprint in the aim's start record in 14,073 of 17,315
+        // starts and over a sprint 180 turn in 188 of 243, then changed in the next record.
+        // Live 2026-12-15 15:01:40 UTC (sim-3, record 655): ours ended the musket's 180 turn
+        // and played `Strafe` in the aim's start record; the client kept the turn, and each
+        // record of the aim made a take-over until the aim key was let go.
+        if test.name == CAN_SPRINT_TEST && self.aim_installed_before_record() {
             return false;
         }
         if self.state.new_use
@@ -10978,6 +11021,76 @@ mod tests {
             ],
         };
         CageRunner::new(Arc::new(cage), Arc::new(slayer), Arc::new(states))
+    }
+
+    /// A grid cell reads the tags of the record's first walk in the record's later walks
+    /// ([`RunnerWorld::of_grid`]): an aim that sets `Aim` as it starts opens the cell from a
+    /// sprint to `Nav` on `Tag Aim` in the record after its start, not in its own record, as
+    /// retail kept the sprint in the aim's start record (14,073 of 17,315 aim starts over a
+    /// sprint, `seqmine-2026-11-17/attackseq3`).
+    #[test]
+    fn a_tag_an_install_sets_opens_no_grid_cell_before_the_next_record() {
+        const SPRINT: &str = "Sprint";
+        const NAV: &str = "Nav";
+        let aim_on = || Condition::Tag(AIM_TAG.to_owned());
+        let sets_aim = ListAction {
+            tag_activities: vec![TagActivity {
+                condition: Condition::True,
+                resets: false,
+                cases: Vec::new(),
+                default: Some(TagCase {
+                    tag: AIM_TAG.to_owned(),
+                    on_enter: TagChange::Set,
+                    on_exit: TagChange::Unset,
+                    delay_ms: 0,
+                }),
+            }],
+            ..action(AIM_CAST, AIM_CAST, Condition::Input(InputTest::named(CAST_KEY)))
+        };
+        let cage = one_list(
+            vec![
+                action(SPRINT, SPRINT, Condition::Not(Box::new(aim_on()))),
+                action(NAV, STRAFE, aim_on()),
+                sets_aim,
+            ],
+            &[SPRINT, NAV, AIM_ALIAS],
+            vec![
+                row(SPRINT, 0, true),
+                row(STRAFE, 0, true),
+                FragmentRow {
+                    scopes: vec![UPPER_BODY_SCOPE.to_owned()],
+                    ..row(AIM_CAST, UPPER_MS, false)
+                },
+            ],
+            vec![GridRule {
+                from: vec![SPRINT.to_owned()],
+                to: vec![NAV.to_owned()],
+                transition: RuleTransition::OnCondition,
+                condition: Some(aim_on()),
+                ..GridRule::default()
+            }],
+        );
+        let runner = CageRunner::new(
+            Arc::new(cage),
+            Arc::new(PlayerSlayer::new(SlayerTable::default())),
+            Arc::new(FragmentStates::default()),
+        );
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        runner.step(&mut state, &frame(&[], &[], &engine));
+        assert_eq!(running_names(&runner, &state), [SPRINT]);
+        runner.step(&mut state, &frame(&[CAST_KEY], &[], &engine));
+        assert_eq!(
+            running_names(&runner, &state),
+            [SPRINT, AIM_CAST],
+            "the aim's start record keeps the sprint"
+        );
+        runner.step(&mut state, &frame(&[CAST_KEY], &[], &engine));
+        assert_eq!(
+            running_names(&runner, &state),
+            [AIM_CAST, NAV],
+            "the record after it plays the strafe"
+        );
     }
 
     /// The sequence `plays` gives layer `layer`.
