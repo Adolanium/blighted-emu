@@ -4317,6 +4317,10 @@
             {
               "check": "Higher ranks and their rewards.",
               "proof": "none"
+            },
+            {
+              "check": "Standing bonuses as the game data sets them (tests only, 2026-12-15): each bonus takes points up to its `MaxLevel` (97 to 102) and the pool up to 300; a save above 14 points now loads unchanged (it was cut to 14). Each point picks from the bonus row of the next unclaimed standing level (`Territory_Standing` `AvailableProgressionPoint1` to `4`), as a retail capture shows; other picks are refused.",
+              "proof": "tests"
             }
           ]
         },
@@ -7198,9 +7202,10 @@
     "Mob recheck (2026-12-11, tests): one hit per swing per DamageKey per target; Flee config pick (MotionKind::Flight) for 58 of 59 fleeing archetypes; mob body from config 0 or own capsule, x CharacterScale, offset by facing (creature table collider_offset_mm); mob stop = radius x scale + player radius from the body middle (2,076 sim tests in both walk map modes, clippy -D warnings).",
     "Mob steps stop at the players' bodies (2026-12-12, tests): MindState::clear_of folds the target's and every near player's body (heights must meet, CharacterBody::spans) over each move, strafe and root motion step (2,084 sim tests in both walk map modes, clippy -D warnings).",
     "Lying creature bodies (2026-12-12, tests): the creature table gives each lying capsule half its middle line (collider_line_mm); Mobs::capsule turns it by the mob's facing; AmongCharacters, MindState::clear_of and short_of_target, the lunge, homing, swept and wedge hit tests meet the whole line; earth wolf head on 1.97 m, side on its radius, keys and pad, both walk map modes.",
-    "Admin Gear page (2026-12-11, tests): every item a game master can give, found by name, id and the game's trading groups, with icons, given to a player in the game through the GM give route."
+    "Admin Gear page (2026-12-11, tests): every item a game master can give, found by name, id and the game's trading groups, with icons, given to a player in the game through the GM give route.",
+    "Territory standing bonus caps and offers (2026-12-15, tests): the 14-point cap per bonus is gone (each bonus takes up to its `MaxLevel`, the pool up to 300), and the server refuses a bonus that the row of the next standing level does not offer."
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-15",
-  "lastCommit": "cb3ecd95"
+  "lastCommit": "12d06ed5"
 }
