@@ -3273,6 +3273,7 @@ impl CageRunner {
             }
         }
         state.first_walk_tags = None;
+        self.stop_ended_aim(state, frame);
         self.stop_played_out(state, frame);
         state.damage = None;
         if !first_hand {
@@ -3354,6 +3355,40 @@ impl CageRunner {
             state.frame_active_slot = Some(frame.active_slot);
         } else if !state.hand_moved {
             Self::follow_frame_hand(state, frame);
+        }
+    }
+
+    /// The aim pose ([`AIM_LAYER`]) installed before this record stops after the record's walks
+    /// when its deactivation holds on the tags they left: the aim tags that a shot's exit, a
+    /// stopped action or an activity of the record took off end it in the record. Observed
+    /// (retail own ledgers, `seqmine-2026-11-17/attackseq3`): after a musket hip shot the aim
+    /// layer cleared in the reload's start record in 2,691 of 2,802 reloads that had it; at the
+    /// musket's aim release (`Firearm_LowerWeapon_UpperBody`, whose `CanTransition_UpperBody`
+    /// at 67 ms ends `Aim`) it cleared 2 records after the lower's start in 407 of 583, 3 in 81.
+    /// Live 2026-12-15 15:46 UTC (sim-3, records 486 and 820): ours read the deactivation only
+    /// at the next record's start and kept the aim layer a record longer, and the client cleared
+    /// it each time. Inferred: the client's aim-blend scope updates after the upper body's in the
+    /// frame; the order of its scope updates cannot be read.
+    fn stop_ended_aim(&self, state: &mut RunnerState, frame: &CageFrame<'_>) {
+        let ended: Vec<usize> = (0..state.running.len())
+            .filter(|&index| {
+                let running = &state.running[index];
+                running.installed_us <= state.record_start_us
+                    && self
+                        .slayer_state(running)
+                        .is_some_and(|(layer, _)| layer == AIM_LAYER)
+                    && self
+                        .action(running.entry)
+                        .deactivation
+                        .as_ref()
+                        .is_some_and(|condition| {
+                            condition
+                                .holds_in(&RunnerWorld::of(self, state, frame).of_running(index))
+                        })
+            })
+            .collect();
+        for index in ended.into_iter().rev() {
+            self.stop(state, frame, index);
         }
     }
 
@@ -3970,41 +4005,12 @@ impl CageRunner {
             .into_iter()
             .partition(|index| ended.contains(&state.running[*index].entry));
         // Their entries are read before the other stops move the running list's indices.
-        let mut ends: Vec<_> = ends
+        let ends: Vec<_> = ends
             .into_iter()
             .map(|index| state.running[index].entry)
             .collect();
-        let others_stopped = !others.is_empty();
         for index in others.into_iter().rev() {
             self.stop(state, frame, index);
-        }
-        // The aim pose whose aim tags those stops took off ends in this record too. Observed
-        // (retail own ledgers, `seqmine-2026-11-17/attackseq3`): after a musket hip shot the
-        // aim layer cleared in the reload's start record in 62 of 69 reloads. Live 2026-12-15
-        // (sim-3, records 1572, 1665, 1737): ours cleared it a record later, and each of those
-        // reload starts made a take-over that reset the reload.
-        if others_stopped {
-            let aim_ends: Vec<usize> = (0..state.running.len())
-                .filter(|&index| {
-                    let running = &state.running[index];
-                    !ends.contains(&running.entry)
-                        && self
-                            .slayer_state(running)
-                            .is_some_and(|(layer, _)| layer == AIM_LAYER)
-                        && self
-                            .action(running.entry)
-                            .deactivation
-                            .as_ref()
-                            .is_some_and(|condition| {
-                                condition.holds_in(
-                                    &RunnerWorld::of(self, state, frame).of_running(index),
-                                )
-                            })
-                })
-                .map(|index| state.running[index].entry)
-                .collect();
-            ended.extend(aim_ends.iter().copied());
-            ends.extend(aim_ends);
         }
         let tags_before_ends = state.tags.clone();
         for entry in ends {
@@ -11095,6 +11101,84 @@ mod tests {
             running_names(&runner, &state),
             [AIM_CAST, NAV],
             "the record after it plays the strafe"
+        );
+    }
+
+    /// The aim pose stops in the record whose exit takes its aim tag off, after the record's
+    /// walks ([`CageRunner::stop_ended_aim`]), as retail clears the aim layer in the reload's
+    /// start record after a musket hip shot.
+    #[test]
+    fn an_aim_pose_stops_in_the_record_its_aim_tag_goes_off() {
+        const HIP_AIM: &str = "HipAim";
+        const AIM_POSE: &str = "AimPose";
+        const AIM_FRAGMENT: &str = "Aim";
+        const AIM_BLEND_SCOPE: &str = "AimBlend";
+        const AIM_POSE_STATE: u8 = 45;
+        let hip_aim_on = || Condition::Tag(HIP_AIM.to_owned());
+        let shot = ListAction {
+            deactivation: Some(Condition::Not(Box::new(Condition::Input(InputTest::named(
+                CAST_KEY,
+            ))))),
+            tag_activities: vec![TagActivity {
+                condition: Condition::True,
+                resets: false,
+                cases: Vec::new(),
+                default: Some(TagCase {
+                    tag: HIP_AIM.to_owned(),
+                    on_enter: TagChange::Set,
+                    on_exit: TagChange::Unset,
+                    delay_ms: 0,
+                }),
+            }],
+            ..action(AIM_CAST, AIM_CAST, Condition::Input(InputTest::named(CAST_KEY)))
+        };
+        let aim_pose = ListAction {
+            deactivation: Some(Condition::Not(Box::new(hip_aim_on()))),
+            ..action(AIM_POSE, AIM_FRAGMENT, hip_aim_on())
+        };
+        let cage = one_list(
+            vec![shot, aim_pose],
+            &[AIM_ALIAS, AIM_POSE],
+            vec![
+                FragmentRow {
+                    scopes: vec![UPPER_BODY_SCOPE.to_owned()],
+                    ..row(AIM_CAST, UPPER_MS, false)
+                },
+                FragmentRow {
+                    scopes: vec![AIM_BLEND_SCOPE.to_owned()],
+                    ..row(AIM_FRAGMENT, 0, true)
+                },
+            ],
+            Vec::new(),
+        );
+        let runner = CageRunner::new(
+            Arc::new(cage),
+            Arc::new(PlayerSlayer::new(SlayerTable::default())),
+            Arc::new(FragmentStates {
+                fragments: vec![FragmentState {
+                    fragment: AIM_FRAGMENT.to_owned(),
+                    layer: AIM_LAYER,
+                    state: AIM_POSE_STATE,
+                    starts: 1,
+                    share: 1.0,
+                }],
+            }),
+        );
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        for _ in 0..HELD_RECORDS {
+            runner.step(&mut state, &frame(&[CAST_KEY], &[], &engine));
+        }
+        assert_eq!(running_names(&runner, &state), [AIM_CAST, AIM_POSE]);
+        let plays = runner.step(&mut state, &frame(&[], &[], &engine));
+        assert!(
+            running_names(&runner, &state).is_empty(),
+            "the release record ends the shot and its aim pose: {:?}",
+            running_names(&runner, &state)
+        );
+        assert!(
+            !plays.iter().any(|play| play.layer == AIM_LAYER),
+            "the release record plays no aim layer: {plays:?}"
         );
     }
 
