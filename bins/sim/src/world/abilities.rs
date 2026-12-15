@@ -7079,6 +7079,120 @@ mod tests {
                 }
             }
 
+            /// A floor `RAIL_TOP_M` over the start from `RAIL_AHEAD_M` along `way` from `from`
+            /// on: the rail top a running jump comes down on before the client's `AllowLand`.
+            struct RailAhead {
+                from: Position,
+                way: [f32; 2],
+            }
+
+            /// How high the rail top stands over the floor the jump starts from, m (live
+            /// 2026-12-14: 116.17 m over the stair's 114.97 m).
+            const RAIL_TOP_M: f32 = 1.2;
+            /// How far ahead of the jump key's place the rail top starts, m: the body comes
+            /// over it in the rise, before the client's `AllowLand`.
+            const RAIL_AHEAD_M: f32 = 1.8;
+
+            impl Ground for RailAhead {
+                fn height_at(&self, x: f32, y: f32) -> Option<f32> {
+                    let along = (x - self.from.x) * self.way[0] + (y - self.from.y) * self.way[1];
+                    Some(if along >= RAIL_AHEAD_M {
+                        self.from.z + RAIL_TOP_M
+                    } else {
+                        self.from.z
+                    })
+                }
+            }
+
+            /// A running jump onto a floor it meets before the client's `AllowLand` (500 ms)
+            /// lands there with the sprint landing of its keys by then and runs on, straight and
+            /// diagonal, with keyboard and controller. Observed, live 2026-12-14 (PC, keys and
+            /// mouse, build `6a655ca0`, records 1581 to 1614, the patched client trace): the
+            /// forward and left keys jumped onto a rail top 1.2 m up; the client landed in
+            /// `Land_Sprint_Diagonal_ForwardNav` at 500 ms (record 1596); ours held the jump to
+            /// 800 ms with the body still on the rail, then played `Land_Normal`, and took the
+            /// client back into the jump 5 times. A landing on a floor the body already stands on
+            /// runs on by the keys, as retail ran on through the sprint landings (4 to 5 m/s).
+            #[test]
+            fn a_running_jump_onto_a_higher_floor_lands_at_the_client_s_allow_land_with_keyboard_and_controller()
+             {
+                const RUN_RECORDS: usize = 30;
+                /// The records from the jump key to the client's `AllowLand`, 500 ms, and one
+                /// for the test world's frame time.
+                const LAND_BY_RECORDS: usize = 16;
+                const LAND_STATE: u8 = 11;
+                /// The records after the landing in which the body must run on.
+                const RUN_ON_RECORDS: usize = 5;
+                /// The least the body goes in them, m: a run on (5.5 m/s gives 0.9 m), not a
+                /// body that stands still.
+                const RUN_ON_MIN_M: f32 = 0.5;
+                const CLOSE_M: f32 = 0.01;
+                let ways: [(&[ClientKey], [f32; 2], &str); 2] = [
+                    (&[ClientKey::Forward], [0.0, 1.0], "Land_Sprint"),
+                    (
+                        &[ClientKey::Forward, ClientKey::Left],
+                        [-0.7, 0.7],
+                        "Land_Sprint_Diagonal",
+                    ),
+                ];
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    for (keys, stick, landing) in ways {
+                        let mut driven = Driven::new(RETAIL, &[]);
+                        driven.device = device;
+                        if device == InputDevice::Keys {
+                            for key in keys {
+                                driven.hold(*key);
+                            }
+                        } else {
+                            driven.stick = Some(stick);
+                        }
+                        for _ in 0..RUN_RECORDS {
+                            driven.read(&[]);
+                        }
+                        let from = driven.place();
+                        driven.read(&[]);
+                        let to = driven.place();
+                        let run = from.horizontal_distance(to);
+                        driven.world.ground = Arc::new(RailAhead {
+                            from: to,
+                            way: [(to.x - from.x) / run, (to.y - from.y) / run],
+                        });
+                        driven.read(&[ClientKey::Jump]);
+                        let body = |driven: &Driven| {
+                            driven
+                                .player()
+                                .slayer
+                                .cage_plays()
+                                .iter()
+                                .find(|play| play.layer == 0)
+                                .map(|play| play.state)
+                        };
+                        let mut seen = Vec::new();
+                        for _ in 0..LAND_BY_RECORDS {
+                            driven.read(&[]);
+                            seen.push((body(&driven), driven.place()));
+                            if body(&driven) == Some(LAND_STATE) {
+                                break;
+                            }
+                        }
+                        let case = format!("{device:?} {keys:?}");
+                        assert_eq!(body(&driven), Some(LAND_STATE), "{case}: {seen:?}");
+                        assert!(driven.runs(landing), "{case}: {seen:?}");
+                        let landed = driven.place();
+                        assert!(
+                            (landed.z - to.z - RAIL_TOP_M).abs() < CLOSE_M,
+                            "{case}: on the rail top: {landed:?}"
+                        );
+                        for _ in 0..RUN_ON_RECORDS {
+                            driven.read(&[]);
+                            seen.push((body(&driven), driven.place()));
+                        }
+                        let went = landed.horizontal_distance(driven.place());
+                        assert!(went > RUN_ON_MIN_M, "{case}: ran on {went} m: {seen:?}");
+                    }
+                }
+            }
+
             /// A side sprint reversed after a short stop plays the sprint 180 turn of its side.
             /// Observed (live 2026-12-08 10:41:54 UTC, strafe lock on, records 371 to 382): the
             /// right key up for four records (`Nav_Stop` from 371), the left key down at 375,
