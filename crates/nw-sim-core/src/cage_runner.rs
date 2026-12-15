@@ -609,6 +609,21 @@ const RESOLVE_PASSES: usize = 5;
 /// of 901, the musket marker at 67 ms two records after the shot 27 of 27; ours read the tag
 /// a record later.
 const RECORD_WALKS: usize = 2;
+/// The action lists whose tag activities and casts see the clips installed by the record's
+/// start, as an activation does ([`RunnerWorld::of_activities`]); those of every other list see
+/// this record's clips. Observed (retail own ledgers, `seqmine-2026-11-17/attackseq3`): the
+/// musket's hip shot (sequence 74) and the bow's (4720) have the same `EnableAiming` marker
+/// (2/30 s) and the same `HipAim` tag activity, and the aim layer started 2 records after the
+/// musket's shot in 79 of 79, 1 record after the bow's in 3,116 of 3,116; it ended on the
+/// marker's end 32 records after the musket's shot (2 of 2, at 16/15 s) and 29 after the
+/// bow's (757 of 810, at 1 s). Live 2026-12-15 12:32:09 UTC (sim-3, patched client
+/// trace): ours started the musket's aim 1 record after the shot in 13 of 13 hip shots and
+/// ended it a record before the client (3121, client 3122); the client took the server's state
+/// at the reload's start, then started its own hip shot at each press in the reload. Unknown:
+/// what in the client puts the firearms a record later; this list is our design: it keeps the
+/// bow's record and gives the firearms back the record they had before activities saw this
+/// record's clips.
+const RECORD_START_ACTIVITY_LISTS: [&str; 1] = ["playeractions_firearms.actionlist"];
 
 /// The CAGE inputs of the ability keys' presses, by key (Observed: the client's input actions
 /// 402, 115 and 139, `player-abilities.json` `inputs`).
@@ -1854,6 +1869,16 @@ impl CageRunner {
         let count = self.cage.aliases.len();
         let (from, to) = (self.alias_of[from]?, self.alias_of[to]?);
         self.cells[from * count + to].map(|rule| &self.rules[rule])
+    }
+
+    /// Whether the tag activities and casts of `entry` see this record's clips: its action list
+    /// is not one of [`RECORD_START_ACTIVITY_LISTS`] (by file name, any case).
+    fn activities_see_clips_now(&self, entry: usize) -> bool {
+        let path = &self.cage.lists[self.order[entry].list].path;
+        let file = path.rsplit('/').next().unwrap_or(path);
+        !RECORD_START_ACTIVITY_LISTS
+            .iter()
+            .any(|list| list.eq_ignore_ascii_case(file))
     }
 
     fn ignored_by_grid(&self, entry: usize) -> bool {
@@ -3704,7 +3729,21 @@ impl CageRunner {
             };
             match reinstall {
                 Reinstall::Leave => {}
-                Reinstall::InPlace => self.reset_activities(state, frame, index),
+                // The action update of a reinstall in place runs the action's activities at
+                // once, before the next running action's deactivation is read (Inferred:
+                // `FUN_14484d5f0` runs each installed action's deactivation and activities in
+                // turn, [`RunnerWorld::clips_us`]). Observed (retail own ledgers,
+                // `seqmine-2026-11-17/attackseq3`): the bow's hip shot started the aim layer
+                // once in 3,087 of 3,143 shots and never again before the next upper-layer
+                // start. Live 2026-12-15 12:33:18 UTC (sim-3, records 5158 to 5493): a press in
+                // a hip shot played again at its own transition clip reinstalled it in place,
+                // its reset took `HipAim` off, `AimPose`'s deactivation ended in the same pass
+                // and it started again a record later (5164, 5169, ...); the client's own
+                // record kept the aim layer, and each of those made a take-over.
+                Reinstall::InPlace => {
+                    self.reset_activities(state, frame, index);
+                    self.activities_of(state, frame, index);
+                }
                 Reinstall::Restart => {
                     asked.push(state.running[index].entry);
                     finished.push(index);
@@ -3973,7 +4012,7 @@ impl CageRunner {
     }
 
     /// The activities marked `ResetWhenReinstalled` of the running action at `index` that are
-    /// on go off; [`CageRunner::activities`] starts them again in this record.
+    /// on go off; its own activities pass starts them again at once ([`CageRunner::go_on`]).
     fn reset_activities(&self, state: &mut RunnerState, frame: &CageFrame<'_>, index: usize) {
         let entry = state.running[index].entry;
         let tags_before = state.tags.clone();
@@ -4342,10 +4381,9 @@ impl CageRunner {
         }
         let mut tags_now = {
             let world = RunnerWorld::of(self, state, frame)
-                .of_running(index)
+                .of_activities(index)
                 .with_sheathing(&sheathing)
-                .with_hand(hand)
-                .with_clips_now();
+                .with_hand(hand);
             On::next(
                 &action.tag_activities,
                 &state.running[index].tags_on,
@@ -4381,9 +4419,7 @@ impl CageRunner {
         }
         self.exits_after_enter(state, index, &entered_tags, &mut tags_after);
         let clips = {
-            let world = RunnerWorld::of(self, state, frame)
-                .of_running(index)
-                .with_clips_now();
+            let world = RunnerWorld::of(self, state, frame).of_activities(index);
             let running = &state.running[index];
             let row = self.row(
                 running.entry,
@@ -5281,8 +5317,9 @@ struct RunnerWorld<'r> {
     /// So an activation, a deactivation or a grid rule sees the clips installed by the start of
     /// the record ([`RunnerState::record_start_us`]); a fragment that starts in the record shows
     /// its markers of 0 ms; a transition clip's condition, the activities and casts of the
-    /// running actions ([`CageRunner::activities_of`]) and the readers after the record see this
-    /// record's clips ([`RunnerWorld::with_clips_now`]). Observed (retail own ledgers,
+    /// running actions ([`CageRunner::activities_of`], but those of
+    /// [`RECORD_START_ACTIVITY_LISTS`]) and the readers after the record see this record's clips
+    /// ([`RunnerWorld::with_clips_now`]). Observed (retail own ledgers,
     /// `seqmine-2026-11-17/attackseq3`): the bow's `AimPose` started 1 record after its hip shot
     /// in 247 of 247 hip shots; it needs `HipAim`, which a tag activity of the hip shot sets on
     /// its `EnableAiming` marker at 2/30 s, so that activity saw the marker in the record that
@@ -5384,6 +5421,21 @@ impl<'r> RunnerWorld<'r> {
         Self {
             own: Some(index),
             ..self
+        }
+    }
+
+    /// The world of the tag activities and casts of the running action at `index`
+    /// ([`CageRunner::activities_of`]): its marker tests see this record's clips, or for a list
+    /// of [`RECORD_START_ACTIVITY_LISTS`] the clips installed by the record's start.
+    fn of_activities(self, index: usize) -> Self {
+        let world = self.of_running(index);
+        if world
+            .runner
+            .activities_see_clips_now(world.state.running[index].entry)
+        {
+            world.with_clips_now()
+        } else {
+            world
         }
     }
 
