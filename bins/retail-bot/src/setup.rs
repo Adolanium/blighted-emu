@@ -451,7 +451,8 @@ impl StartReader {
 
     /// The precheck of `ours` against this side's start (design 2.4): the own state's layer
     /// states and sequences (their start times count on each side's own clock), its place, its
-    /// movement flags, and the level map.
+    /// movement flags, and the level map. A layer or a map this side's ledger never holds (a
+    /// capture that began after the server sent it) is a note: nothing is known to compare.
     pub fn precheck(&self, ours: &Self) -> Precheck {
         let mut out = Precheck::default();
         match (self.own(), ours.own()) {
@@ -463,7 +464,12 @@ impl StartReader {
             )),
         }
         let name = |map: Option<&LevelMap>| map.map(|map| map.name.clone());
-        if name(self.map()) != name(ours.map()) {
+        if self.map().is_none() && ours.map().is_some() {
+            out.notes.push(format!(
+                "level map: retail not recorded, ours {:?}",
+                name(ours.map())
+            ));
+        } else if name(self.map()) != name(ours.map()) {
             out.differs.push(format!(
                 "level map: retail {:?}, ours {:?}",
                 name(self.map()),
@@ -491,6 +497,13 @@ pub struct Precheck {
 fn own_differences(retail: &KeptState, ours: &KeptState, out: &mut Precheck) {
     for layer in 0..SLAYER_LAYERS {
         let (left, right) = (retail.layers[layer], ours.layers[layer]);
+        if !left.is_sent() && right.is_sent() {
+            out.notes.push(format!(
+                "L{layer}: retail not recorded, ours state {:?} sequence {:?}",
+                right.state, right.sequence
+            ));
+            continue;
+        }
         if left.state != right.state {
             out.differs.push(format!(
                 "L{layer} state: retail {:?}, ours {:?}",
@@ -1097,6 +1110,62 @@ mod tests {
         assert_eq!(
             retail.precheck(&StartReader::default()).differs,
             ["own state: retail has one, ours has none"]
+        );
+        let unrecorded = StartReader::default().precheck(&retail);
+        assert_eq!(
+            unrecorded.differs,
+            ["own state: retail has none, ours has one"]
+        );
+    }
+
+    /// Body states (layer 0) of the unrecorded-field test.
+    const BODY_STATE: u64 = 31;
+    const OTHER_STATE: u64 = 27;
+
+    /// A capture that began after the login holds no layer the server sent before it, and no
+    /// 1635: those are notes, and the fields retail holds still count.
+    #[test]
+    fn a_layer_or_map_retail_never_recorded_is_a_note() {
+        let start = |body_state: Option<u64>, map: bool| {
+            let mut ledger = TestLedger::default();
+            if map {
+                ledger.server(&[envelope(
+                    LEVEL_INFO_CHANGED_MSG_TYPE_INDEX,
+                    LevelInfoChangedMsg::open_world(1, 1, 0)
+                        .encode()
+                        .expect("1635"),
+                )]);
+            }
+            ledger.server(&[bundle(vec![BundleMember {
+                component: OWN_ALC_KEY,
+                state: MemberState::Alc(AlcState::at_position(place())),
+            }])]);
+            ledger.server(&[OwnAlc {
+                body_state,
+                ..OwnAlc::default()
+            }
+            .bundle_envelope()]);
+            start_of(&ledger, u64::MAX)
+        };
+        let retail = start(None, false);
+        let ours = start(Some(BODY_STATE), true);
+        let map_name = ours.map().map(|map| map.name.clone());
+        assert!(map_name.is_some());
+        let precheck = retail.precheck(&ours);
+        assert!(precheck.differs.is_empty(), "{precheck:?}");
+        assert_eq!(
+            precheck.notes,
+            [
+                format!("L0: retail not recorded, ours state Some({BODY_STATE}) sequence None"),
+                format!("level map: retail not recorded, ours {map_name:?}"),
+            ]
+        );
+        let changed = start(Some(BODY_STATE), false).precheck(&start(Some(OTHER_STATE), false));
+        assert_eq!(
+            changed.differs,
+            [format!(
+                "L0 state: retail Some({BODY_STATE}), ours Some({OTHER_STATE})"
+            )]
         );
     }
 

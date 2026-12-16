@@ -8,7 +8,9 @@
 //!    before the window (R3: our client context), our 6310 with the last recorded 6745 (R3: our
 //!    sequence), and after the first own state that follows our `ClientAddEntryMsg` the last
 //!    recorded 4248 (R1). The sim takes the player into the game on a 4248 only
-//!    (`bins/sim/src/server.rs` `says_in_game`). An answer the ledger does not hold is held.
+//!    (`bins/sim/src/server.rs` `says_in_game`). A 4248 is its header alone, so a ledger
+//!    without one (a capture that began after the login) gets ours. Any other answer the
+//!    ledger does not hold is held.
 //! 2. Setup. First a `!takeoff` and a `!take` per slot we wear that retail does not list
 //!    ([`crate::setup::StartReader::unlisted_worn_lines`]), one `!take` per bag stack
 //!    ([`crate::setup::StartReader::bag_take_lines`]),
@@ -28,8 +30,8 @@ use nw_capture::{CLIENT_TO_SERVER, RawMessage};
 use nw_carrier::MESSAGE_CHANNEL;
 use nw_messages::client_options::ACK_PHASING_TYPE_INDEX;
 use nw_messages::facet::{
-    ACK_LEVEL_INFO_TYPE_INDEX, SET_INPUTS_THROTTLED_TYPE_INDEX, TIME_SYNC_REQUEST_TYPE_INDEX,
-    UPDATE_PHASING_TYPE_INDEX,
+    ACK_LEVEL_INFO_TYPE_INDEX, ClientFacetMsg, SET_INPUTS_THROTTLED_TYPE_INDEX,
+    TIME_SYNC_REQUEST_TYPE_INDEX, UPDATE_PHASING_TYPE_INDEX, component,
 };
 use nw_messages::social::{CHAT_COMPONENT, ChatCall, ChatChannel, SOCIAL_CHILD};
 use nw_messages::{
@@ -381,9 +383,25 @@ impl Player {
                     let sent = rewrite_own_entity(&answer.payload, identity);
                     self.send_or_hold(client, &answer, TIME_SYNC_REQUEST_TYPE_INDEX, sent)?;
                 }
-                None => self.hold_missing(TIME_SYNC_REQUEST_TYPE_INDEX),
+                None => self.send_time_sync(client, identity.to)?,
             }
         }
+        Ok(())
+    }
+
+    /// Sends our 4248 for the own entity `entity`: the ledger holds none, and the call has no
+    /// field but its header.
+    fn send_time_sync(&mut self, client: &mut RepClient, entity: u64) -> Result<(), SendError> {
+        let call = ClientFacetMsg::TimeSyncRequest {
+            header: FacetHeader {
+                target: entity.wrapping_add(component::TIME),
+                entity,
+            },
+        };
+        client.send_message(MESSAGE_CHANNEL, true, call.type_index(), call.encode()?)?;
+        self.notes
+            .notes
+            .push("the ledger holds no 4248: ours was sent".to_owned());
         Ok(())
     }
 
@@ -655,7 +673,6 @@ mod tests {
     use nw_capture::{LedgerWriter, connection_messages, connections};
     use nw_common::time::unix_ms;
     use nw_dtls::DtlsClientConfig;
-    use nw_messages::facet::component;
     use nw_messages::social::chat::SEND_CHAT_MESSAGE_TYPE_INDEX;
     use nw_messages::{RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX, REPLICATED_STATE_BUNDLE_TYPE_INDEX};
     use nw_reflect::{
@@ -716,10 +733,17 @@ mod tests {
     /// A retail connection: the login, a recorded 4248, then the window: two inputs in one
     /// datagram, one more input, and a phasing ack.
     fn retail() -> (Vec<RawMessage>, Window, Vec<OwnState>) {
+        retail_with(&[time_sync_envelope(ENTITY)])
+    }
+
+    /// [`retail`] with the client messages `login` before the window.
+    fn retail_with(login: &[Vec<u8>]) -> (Vec<RawMessage>, Window, Vec<OwnState>) {
         let mut ledger = TestLedger::default();
+        ledger.server(&[add_entry_envelope(ENTITY), state().bundle_envelope()]);
+        if !login.is_empty() {
+            ledger.client(&SESSION, login);
+        }
         ledger
-            .server(&[add_entry_envelope(ENTITY), state().bundle_envelope()])
-            .client(&SESSION, &[time_sync_envelope(ENTITY)])
             .client(&SESSION, &[input_envelope(ENTITY), input_envelope(ENTITY)])
             .client(&SESSION, &[input_envelope(ENTITY)])
             .client(&SESSION, &[phasing_ack_envelope(ENTITY)]);
@@ -728,13 +752,14 @@ mod tests {
         let messages = connection_messages(&bytes, span.id)
             .expect("messages")
             .messages;
+        let first_input = usize::from(!login.is_empty());
         let clients: Vec<u64> = messages
             .iter()
             .filter(|message| message.direction == CLIENT_TO_SERVER)
             .map(|message| message.time_ms)
             .collect();
         let window = Window {
-            from_ms: clients[1],
+            from_ms: clients[first_input],
             to_ms: clients[clients.len() - 1],
         };
         let states = own_states(&messages).states;
@@ -793,12 +818,9 @@ mod tests {
     /// Design 5.4: the bot's own ledger, read again, holds the planned messages in order, with
     /// the recorded channel and reliable flag, each within one tick of its offset; the messages
     /// of one recorded datagram leave in one datagram.
-    #[test]
-    fn the_bot_sends_the_window_as_planned() {
-        let (messages, window, states) = retail();
-        let mut script = Script::of(&messages, window, &states).expect("script");
-        script.gm_lines = vec![GM_LINE.to_owned()];
-        let plan = script.plan.clone();
+    /// Plays `script` against the test server until the run ends: its notes, the message types
+    /// the server saw, and the bot's own ledger.
+    fn play(script: Script) -> (RunNotes, Vec<u64>, SharedBuffer) {
         let mut player = Player::new(script);
         let ledger = SharedBuffer::default();
         let config = DtlsClientConfig::new(&IDENTITY.certificate_pem).expect("client config");
@@ -844,7 +866,16 @@ mod tests {
                 server.receive(clock(), &datagram);
             }
         }
-        let notes = player.into_notes();
+        (player.into_notes(), seen, ledger)
+    }
+
+    #[test]
+    fn the_bot_sends_the_window_as_planned() {
+        let (messages, window, states) = retail();
+        let mut script = Script::of(&messages, window, &states).expect("script");
+        script.gm_lines = vec![GM_LINE.to_owned()];
+        let plan = script.plan.clone();
+        let (notes, seen, ledger) = play(script);
         let zero_ms = notes.zero_ms.expect("played");
         assert_eq!(notes.gm_lines, [GM_LINE]);
         assert_eq!(notes.sent, plan.sends.len());
@@ -919,6 +950,45 @@ mod tests {
         assert_eq!(
             sent[0].record, sent[1].record,
             "the two inputs of one recorded datagram leave in one datagram"
+        );
+    }
+
+    /// A capture that began after the login holds no 4248: the bot sends ours, and our server
+    /// takes the player into the game.
+    #[test]
+    fn a_ledger_without_a_time_sync_request_gets_ours() {
+        let (messages, window, states) = retail_with(&[]);
+        let script = Script::of(&messages, window, &states).expect("script");
+        assert_eq!(script.answers.time_sync, None);
+        let (notes, seen, ledger) = play(script);
+        assert!(seen.contains(&TIME_SYNC_REQUEST_TYPE_INDEX));
+        assert!(
+            notes
+                .held
+                .iter()
+                .all(|held| held.type_index != TIME_SYNC_REQUEST_TYPE_INDEX),
+            "{:?}",
+            notes.held
+        );
+        let bytes = ledger.bytes();
+        let span = connections(&bytes).expect("connections")[0];
+        let ours = connection_messages(&bytes, span.id)
+            .expect("bot ledger")
+            .messages
+            .into_iter()
+            .filter(|message| message.direction == CLIENT_TO_SERVER)
+            .find_map(|message| match client_message(&message.payload) {
+                Ok((TIME_SYNC_REQUEST_TYPE_INDEX, body)) => Some(body),
+                _ => None,
+            })
+            .expect("our 4248");
+        assert_eq!(
+            ClientFacetMsg::decode(TIME_SYNC_REQUEST_TYPE_INDEX, &ours)
+                .expect("a facet call")
+                .expect("decodes"),
+            ClientFacetMsg::TimeSyncRequest {
+                header: main_header(component::TIME, OTHER_ENTITY),
+            }
         );
     }
 }
