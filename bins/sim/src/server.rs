@@ -521,8 +521,6 @@ struct Loop {
     sims: Publisher<InputBatch>,
     /// Gateway outputs of this tick, per gateway, in order.
     pending_outputs: BTreeMap<BusId, Vec<GatewayOutput>>,
-    /// The half tick ([`TickClock::half_deadline_us`]) whose state copies went last.
-    half_tick_sent_us: Option<u64>,
     /// The wall time of the last world tick's work, us: a late tick's warn line names it.
     last_tick_us: u64,
     /// Inputs to send on, per sim, in order.
@@ -645,7 +643,6 @@ pub async fn serve(
         outputs: Publisher::start(bus.clone(), OUTPUT_QUEUE),
         sims: Publisher::start(bus.clone(), SIM_QUEUE),
         pending_outputs: BTreeMap::new(),
-        half_tick_sent_us: None,
         last_tick_us: 0,
         pending_forwards: BTreeMap::new(),
         direct: HashSet::new(),
@@ -2085,12 +2082,8 @@ impl Loop {
         if due.count == 0 {
             // Half a tick after a tick, the copies of the tick's remote states go: with the
             // ticks, a steady beat of about 16.7 ms (`world/remote_now.rs`).
-            let half = clock
-                .half_deadline_us()
-                .filter(|half| now_us >= *half && self.half_tick_sent_us != Some(*half));
-            if let Some(half) = half {
+            if clock.half_due(now_us) {
                 times.time(LoopPart::Half, || {
-                    self.half_tick_sent_us = Some(half);
                     let states = self.world.states_now(now_ms);
                     self.send_between_ticks(states);
                 });
