@@ -10,6 +10,7 @@
 //! newest record of every retail input after the spawn carries all three (41,669 records of the
 //! newchar capture; the 828 without were sent before the spawn).
 
+use nw_content::player_attacks::Stance;
 use nw_messages::client_input::INPUT_FRAME_S;
 use nw_messages::{InputRecord, LookDir};
 use nw_sim_core::{CharacterInput, Intent, Position, TrackInput};
@@ -72,6 +73,16 @@ pub enum RightClick {
 }
 
 impl RightClick {
+    /// The right-click of `stance`, the stance of the weapon in hand: the aim key for a stance
+    /// that aims ([`Stance::aimed`]), else the block key.
+    pub fn of(stance: Option<&Stance>) -> Self {
+        if stance.is_some_and(|stance| stance.aimed.is_some()) {
+            Self::Aims
+        } else {
+            Self::Blocks
+        }
+    }
+
     /// Whether `record` holds this right-click's key.
     pub fn held(self, record: &InputRecord) -> bool {
         match self {
@@ -264,6 +275,22 @@ mod tests {
         assert!(!block_pace(&aim_key, RightClick::Blocks));
         assert!(block_pace(&aim_key, RightClick::Aims));
         assert!(!block_pace(&block_key, RightClick::Aims));
+    }
+
+    #[test]
+    fn a_stance_that_aims_right_clicks_with_the_aim_key() {
+        let mut stance = crate::combat::test_support::test_player_attacks()
+            .stance(nw_content::player_attacks::stance_key(
+                crate::combat::test_support::TEST_SWORD_STANCE,
+            ))
+            .cloned()
+            .expect("sword stance");
+        assert_eq!(RightClick::of(None), RightClick::Blocks, "bare hands");
+        assert_eq!(RightClick::of(Some(&stance)), RightClick::Blocks, "a sword");
+        stance.aimed = stance
+            .attack(nw_content::player_attacks::AttackKind::Light)
+            .cloned();
+        assert_eq!(RightClick::of(Some(&stance)), RightClick::Aims, "a bow");
     }
 
     #[test]

@@ -1003,12 +1003,6 @@ impl InputRecord {
         self.input_on(crate::client_keys::AIM_HELD_INPUT)
     }
 
-    /// Whether the player holds the block key or the aim key in this record
-    /// ([`Self::block_held`], [`Self::aim_held`]): one key with the default binds.
-    pub fn block_or_aim_held(&self) -> bool {
-        self.block_held() || self.aim_held()
-    }
-
     /// Whether the player holds the dodge key in this record.
     pub fn dodging(&self) -> bool {
         self.slot_bit(DODGE_SLOT_VALUE, DODGE_SLOT_BIT)
@@ -2616,8 +2610,6 @@ mod tests {
             .slots
             .clear_input(crate::client_keys::BLOCK_HELD_INPUT);
         assert!(aim_key.aim_held() && !aim_key.block_held());
-        assert!(block_key.block_or_aim_held() && aim_key.block_or_aim_held());
-        assert!(!open.block_or_aim_held());
         // Retail dodge press (slot value 1 bit 3) and the key 3 press of the retail potion (bit
         // 23, `dialogueOption3`, set with `Use_Quickslot_1`), which is no quick slot key.
         let press = |value: u64| InputRecord {

@@ -56,6 +56,8 @@ use nw_sim_core::{
     weapon_damage_scale,
 };
 
+use crate::camera::RightClick;
+
 use super::abilities::fresh_aim;
 use super::anti_cheat::Suspect;
 use super::encounter::Tutorial;
@@ -315,7 +317,8 @@ impl Vitals {
     pub(super) const fn drop_attack_keys(&mut self) {
         self.keys = AttackKeys {
             down: self.keys.down,
-            right_click: self.keys.right_click,
+            block_down: self.keys.block_down,
+            aim_down: self.keys.aim_down,
             ..AttackKeys::NONE
         };
         self.dodge_waiting = None;
@@ -455,8 +458,10 @@ pub struct AttackKeys {
     queued: Option<QueuedStep>,
     /// The attack key is down: pressed or held since its last release.
     down: bool,
-    /// The last record held the block key or the aim key: either draws a sheathed weapon.
-    right_click: bool,
+    /// The last record held the block key ([`InputRecord::block_held`]).
+    block_down: bool,
+    /// The last record held the aim key ([`InputRecord::aim_held`]).
+    aim_down: bool,
     /// The key went down while the last attack played, before that attack's combo links, and is
     /// still down: it presses again when the link's instant clip comes ([`AttackKeys::record`]).
     early: bool,
@@ -472,7 +477,8 @@ impl AttackKeys {
         combo: None,
         queued: None,
         down: false,
-        right_click: false,
+        block_down: false,
+        aim_down: false,
         early: false,
         named_charge: false,
     };
@@ -542,8 +548,19 @@ impl AttackKeys {
     /// Notes the key's state after `record` ([`nw_messages::AttackKeyBits::down_after`]).
     fn note_down(&mut self, record: &InputRecord) {
         self.down = record.attack_key().down_after(self.down);
-        self.right_click = record.block_or_aim_held();
+        self.block_down = record.block_held();
+        self.aim_down = record.aim_held();
         self.early &= self.down;
+    }
+
+    /// Whether `record` presses the key of `right_click`: it holds the key, and the record before
+    /// it did not.
+    fn right_click_pressed_in(&self, record: &InputRecord, right_click: RightClick) -> bool {
+        let was_down = match right_click {
+            RightClick::Blocks => self.block_down,
+            RightClick::Aims => self.aim_down,
+        };
+        right_click.held(record) && !was_down
     }
 
     /// The buffered step that starts in `record` at `record_ms`: at its start when the key is
@@ -3242,6 +3259,7 @@ impl SimWorld {
         let held = self.held_weapon(entity).map(|(weapon, _)| weapon);
         let spread = fire == KeyFire::SpreadShot;
         let shoots_as_seen = fire == KeyFire::SeenShots;
+        let right_click = RightClick::of(self.hand_stance(entity));
         let ability_owns_attack = self
             .world
             .get::<Player>(entity)
@@ -3273,11 +3291,15 @@ impl SimWorld {
         let mut attacks: Vec<KeyAttack> = Vec::new();
         // A new press of the attack key, which draws a sheathed weapon (`Gear::draw_to_attack`).
         let mut attack_pressed = false;
-        // A new press of the block key (the right-click: a block or an aim), which draws a
-        // sheathed weapon as the attack key does. Observed in 400 retail ledgers: of 1,052 block
-        // presses with every main-hand option sheathed, 487 started the weapon's block or aim
-        // within 0.8 s (median 36 ms), and the aims drew the weapon (median 34 ms). Ours started
-        // nothing, and the other players saw no block (live 2026-11-18).
+        // A new press of the right-click of the weapon to draw (the block key, or the aim key of
+        // a weapon that aims: [`RightClick::of`]), which draws a sheathed weapon as the attack key
+        // does. Observed in 400 retail ledgers: of 1,052 block presses with every main-hand
+        // option sheathed, 487 started the weapon's block or aim within 0.8 s (median 36 ms), and
+        // the aims drew the weapon (median 34 ms). Ours started nothing, and the other players
+        // saw no block (live 2026-11-18). The other key draws nothing: live 2026-12-16, with
+        // block bound apart from aim, the aim key drew a sheathed sword and shield with no
+        // block action, so the hand held no weapon stance and the next block played the wrong
+        // animation.
         let mut right_click_pressed = false;
         let newest_counter = records.first().map(|record| record.u16_after_mask);
         let record_ms_of = |counter: u16| record_ms(now_ms, newest_counter, counter);
@@ -3294,7 +3316,7 @@ impl SimWorld {
             vitals.input_counter = Some(counter);
             let pressed = vitals.keys.pressed_in(record);
             attack_pressed |= pressed;
-            right_click_pressed |= record.block_or_aim_held() && !vitals.keys.right_click;
+            right_click_pressed |= vitals.keys.right_click_pressed_in(record, right_click);
             let record_ms = record_ms_of(counter);
             let share = record_share(view.frame_s());
             if ability_owns_attack {
@@ -13516,6 +13538,35 @@ mod tests {
             NOW,
         );
         assert_eq!(drawn(&world), None, "the block was held: no new press");
+    }
+
+    /// Live 2026-12-16: with block bound apart from aim, the aim key drew a sheathed sword and
+    /// shield with no block action, and the next block played the wrong animation. A sword draws
+    /// by the block key alone; the aim key alone draws nothing.
+    #[test]
+    fn a_sword_draws_by_the_block_key_and_not_by_the_aim_key() {
+        use nw_messages::client_keys::{AIM_HELD_INPUT, BLOCK_HELD_INPUT};
+        let drawn_by = |let_go: u32, device: InputDevice| {
+            let mut world = caster_at(
+                MOB_X + SWORD_REACH_M,
+                crate::combat::test_support::TEST_SWORD_STANCE,
+            );
+            let key = without_input(block_key(1, device, Key::Press), let_go);
+            world.attack_input(&connection(1), &[key], NOW);
+            drawn(&world)
+        };
+        for device in [InputDevice::Keys, InputDevice::Pad] {
+            assert_eq!(
+                drawn_by(AIM_HELD_INPUT, device),
+                Some(slot::MAIN_HAND_OPTION_1),
+                "{device:?}: the block key drew"
+            );
+            assert_eq!(
+                drawn_by(BLOCK_HELD_INPUT, device),
+                None,
+                "{device:?}: the aim key alone drew"
+            );
+        }
     }
 
     #[test]

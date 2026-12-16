@@ -2708,16 +2708,8 @@ impl SimWorld {
                 encumbrance,
             })
             .unwrap_or_default();
-        // The key whose input holds the block or aim pace: the aim key for a weapon that aims,
-        // else the block key ([`crate::camera::RightClick`]).
-        let right_click = if self
-            .hand_stance(entity)
-            .is_some_and(|stance| stance.aimed.is_some())
-        {
-            crate::camera::RightClick::Aims
-        } else {
-            crate::camera::RightClick::Blocks
-        };
+        // The key whose input holds the block or aim pace ([`crate::camera::RightClick::of`]).
+        let right_click = crate::camera::RightClick::of(self.hand_stance(entity));
         let mut player = self.world.get_mut::<Player>(entity)?;
         let with_solids = player
             .solids
