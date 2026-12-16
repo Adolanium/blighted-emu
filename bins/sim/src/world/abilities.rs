@@ -7436,8 +7436,10 @@ mod tests {
             };
             /// The records of the first live record's keys and view the body runs on flat ground
             /// before it goes on at [`RAIL_JUMP_START`] with its speed: live, it ran on the
-            /// stair top in a sprint.
-            const RAIL_JUMP_WARM_UP_RECORDS: usize = 30;
+            /// stair top in `Sprint` (Observed, client trace: its sprint state from record 1259
+            /// on, its body's yaw the camera's in records 1576 to 1580), so the warm-up runs past
+            /// `Sprint_Start` (41 records here) into `Sprint`.
+            const RAIL_JUMP_WARM_UP_RECORDS: usize = 60;
 
             impl Driven {
                 /// Sends the live record `live`, with the camera point `camera`.

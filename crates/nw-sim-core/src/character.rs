@@ -348,11 +348,49 @@ const AIR_CTRL_BACK_SHARE: f32 = 1.8 / SPRINT_SPEED_MPS;
 /// body (the velocity steps toward the new way at a turn's rate).
 const TURN_DOT_MAX: f32 = 0.999;
 /// How fast a turn of the camera or the stick under a right angle steps the velocity toward the
-/// new way, m/s² (Inferred from the live records of key turns in [`Character::key_step`]).
+/// new way, m/s² (Inferred from the live records of key turns in [`Character::key_step`]). A
+/// camera turn with the forward key alone takes no rate ([`camera_turn_follows`]).
 const SPRINT_TURN_ACCEL_MPS2: f32 = 42.0;
 /// How fast a turn of the camera or the stick past a right angle steps the velocity toward the
 /// new way, m/s² (Inferred from the live records of key turns in [`Character::key_step`]).
 const SHARP_TURN_ACCEL_MPS2: f32 = 84.0;
+
+/// Whether a record's turn moves the body along its facing at once, at the speed it had: the
+/// keyboard's forward key alone, held as in the record before with no key turn under way, the
+/// body standing on foot, moved by the keys and not dashing. The facing turns by the running
+/// action's facing entry ([`Character::turn_body`]); the move follows it with no rate. Observed
+/// (retail runs `rapid-movement-and-weapons` and `rapid-movement-and-weapons-02`, 2026-12-16,
+/// both client traces, records of a 20-degree or larger camera turn with the forward key alone
+/// held for 3 records): in `Sprint` (128 sheathed, 66 drawn) the body's yaw and its velocity's
+/// way were the camera's in the record of the turn (median 0.0 and 0.2 degrees, the speed kept),
+/// up to 120 degrees in one record; in `Sprint_Start` (35) both lagged the camera by a median 42
+/// degrees, together. The player's settings had `LockedStrafeMovement` on (bits `0x97c9` in
+/// every own recording), so `Sprint` faced by its `CameraRelativeFacing` entry (`TurnRate` 1)
+/// and `Sprint_Start` by its own (`TurnRate` 0.33). Ours stepped the velocity at
+/// [`SPRINT_TURN_ACCEL_MPS2`] or [`SHARP_TURN_ACCEL_MPS2`] (a rate from live records of our own
+/// server, so no proof), and a 180-degree flick braked the body to rest and started it again.
+/// The diagonals, the side keys, the back key and the stick keep their rates: retail's records
+/// of them are too few. A horse keeps its own turn rates ([`MountPace`]): the records were on
+/// foot.
+const fn camera_turn_follows(
+    keys: (i8, i8),
+    keys_turned: bool,
+    key_turn_under_way: bool,
+    stick: bool,
+    standing_free: bool,
+    keys_moved: bool,
+    dashing: bool,
+) -> bool {
+    const FORWARD_ALONE: (i8, i8) = (1, 0);
+    keys.0 == FORWARD_ALONE.0
+        && keys.1 == FORWARD_ALONE.1
+        && !keys_turned
+        && !key_turn_under_way
+        && !stick
+        && standing_free
+        && keys_moved
+        && !dashing
+}
 /// The time a turn of the move keys takes to bring the velocity to the new way, s: the turn's
 /// rate is the velocity change it needs over this time, set when the keys change and kept to the
 /// turn's end. Observed (retail key ledgers, 2026-12-15 scan of 1,183: 8,871 key turns of 30 to
@@ -3583,7 +3621,20 @@ impl Character {
         // The keys move the body along its facing where an `InputRelativeFacing` turns it, else
         // along their way as the camera sees it ([`Character::moves_along_body`]).
         let move_yaw = self.body_yaw.unwrap_or(yaw);
-        let way = if self.moves_along_body() {
+        let follows_camera = camera_turn_follows(
+            keys,
+            keys_turned,
+            key_turn_mps2.is_some(),
+            intent.stick.is_some(),
+            standing_free,
+            self.keys_moved,
+            dashing,
+        ) && self.mount.is_none()
+            && !just_dodged
+            && !self.dodge_braking
+            && !self.post_dodge_decel
+            && !self.resuming_from_stop;
+        let way = if self.moves_along_body() || follows_camera {
             intent.moves().then(|| yaw_axes(move_yaw).0)
         } else {
             key_direction(intent, yaw)
@@ -3714,6 +3765,7 @@ impl Character {
         }
         let reverses = heading.is_some_and(|way| {
             !dashing
+                && !follows_camera
                 && (self.keys_moved || just_dodged || self.dodge_braking || self.sprint_180_starts)
                 && self.speed_mps > 0.0
                 && way[0] * self.heading[0] + way[1] * self.heading[1] < REVERSE_DOT_MAX
@@ -3866,7 +3918,8 @@ impl Character {
                 self.sprint_180_exit -= 1;
                 self.post_dodge_decel = false;
                 moved_mps = Some(push);
-            } else if standing_free
+            } else if !follows_camera
+                && standing_free
                 && (self.keys_moved || post_dodge_turn || self.post_dodge_decel)
                 && !self.wall_slid
                 && (intent.stick.is_none() || self.mount.is_none())
@@ -6407,6 +6460,96 @@ mod tests {
                 "then it goes the new way: {old_way_m:?}"
             );
         }
+    }
+
+    /// Retail ([`camera_turn_follows`]): with the forward key alone, a 180-degree mouse flick in
+    /// one record moves a body that faces the camera (`TurnRate` 1, as `Sprint` with
+    /// `LockedStrafeMovement`) along the camera's new way in that record at its old speed. A
+    /// diagonal and the pad's stick keep their turn rates, so the same flick does not turn them
+    /// round in one record.
+    #[test]
+    fn a_forward_key_flick_turns_the_body_with_the_camera_in_one_record() {
+        /// The cosine above which two ways are the same.
+        const SAME_WAY_DOT: f32 = 0.999;
+        /// The share of the old speed the follow keeps.
+        const SPEED_KEPT: f32 = 0.99;
+        let [forward_keys, forward_pad] = devices(1, 0, |_| ());
+        let [diagonal_keys, _] = devices(1, 1, |_| ());
+        for (input, follows) in [
+            (forward_keys, true),
+            (diagonal_keys, false),
+            (forward_pad, false),
+        ] {
+            let mut character = Character::new(origin());
+            settle(&mut character, input);
+            let before = character.velocity();
+            let speed = before[0].hypot(before[1]);
+            assert!(speed > 1.0, "it runs: {speed}");
+            let flicked = CharacterInput {
+                yaw: input.yaw + std::f32::consts::PI,
+                ..input
+            };
+            character.step(flicked, &Flat, SEA);
+            let after = character.velocity();
+            let after_speed = after[0].hypot(after[1]);
+            let new_way = [-before[0] / speed, -before[1] / speed];
+            let along =
+                (after[0] * new_way[0] + after[1] * new_way[1]) / after_speed.max(f32::EPSILON);
+            if follows {
+                assert!(
+                    along > SAME_WAY_DOT,
+                    "the camera's new way: {after:?} from {before:?}"
+                );
+                assert!(
+                    after_speed >= speed * SPEED_KEPT,
+                    "the old speed: {after_speed} from {speed}"
+                );
+            } else {
+                assert!(
+                    along < SAME_WAY_DOT || after_speed < speed * SPEED_KEPT,
+                    "a turn rate: {after:?} from {before:?}"
+                );
+            }
+        }
+    }
+
+    /// Retail ([`camera_turn_follows`]): in `Sprint_Start` the body's facing turned a third of
+    /// the way to the camera each frame (`TurnRate` 0.33) and the forward key moved it along that
+    /// facing at its old speed, not along the camera's way.
+    #[test]
+    fn a_forward_key_camera_turn_moves_the_body_along_its_turning_facing() {
+        const TURN_RATE: f32 = 0.33;
+        const CAMERA_YAW: f32 = 1.0;
+        /// The cosine above which two ways are the same.
+        const SAME_WAY_DOT: f32 = 0.999;
+        const SPEED_KEPT: f32 = 0.99;
+        let mut character = Character::new(origin());
+        character.set_action_motion(facing(input_facing(TURN_RATE, KEY_FORWARD, false)));
+        settle(&mut character, input(1, 0));
+        let before = character.velocity();
+        let speed = before[0].hypot(before[1]);
+        let turned = CharacterInput {
+            yaw: CAMERA_YAW,
+            ..input(1, 0)
+        };
+        character.step(turned, &Flat, SEA);
+        let body_yaw = character.body_yaw.expect("a yaw");
+        assert!(
+            (body_yaw - CAMERA_YAW * TURN_RATE).abs() < 1e-3,
+            "a third of the way: {body_yaw}"
+        );
+        let after = character.velocity();
+        let after_speed = after[0].hypot(after[1]);
+        let facing_way = yaw_axes(body_yaw).0;
+        let along = (after[0] * facing_way[0] + after[1] * facing_way[1]) / after_speed;
+        assert!(
+            along > SAME_WAY_DOT,
+            "along the facing: {after:?}, yaw {body_yaw}"
+        );
+        assert!(
+            after_speed >= speed * SPEED_KEPT,
+            "the old speed: {after_speed} from {speed}"
+        );
     }
 
     /// Live 2026-12-03 17:33:04 UTC, a loot crate with a war hammer drawn: strafing with a side
