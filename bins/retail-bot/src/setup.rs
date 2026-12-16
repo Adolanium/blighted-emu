@@ -33,6 +33,7 @@ use nw_rep_client::own_state::{
 };
 
 use crate::judge::distance_m;
+use crate::tree::TreeState;
 use crate::window::NONE;
 
 /// The health of a character that is down.
@@ -50,8 +51,7 @@ const METRE_DIGITS: usize = 3;
 pub const CANNOT_YET: &str = "cannot yet: ";
 
 /// The setup items that no GM line matches, whatever the ledger holds (design 2.3).
-const NO_GM_COMMAND: [&str; 3] = [
-    "tree picks and pool points (3681, 185): no GM command",
+const NO_GM_COMMAND: [&str; 2] = [
     "attributes (129): no GM command",
     "stamina, mana, stance and slayer layers: no GM command; the precheck compares the layers",
 ];
@@ -114,12 +114,12 @@ impl Masteries {
 /// `rapid-movement-and-weapons`: a paperdoll change at index 7 as its first list message), so
 /// an element no message sent is not known.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Kept<T> {
-    known: BTreeMap<u32, T>,
+pub(crate) struct Kept<T> {
+    pub(crate) known: BTreeMap<u32, T>,
     /// The list length: that of the last full list, or past the highest change since.
-    len: u32,
+    pub(crate) len: u32,
     /// Every element below `len` was sent.
-    whole: bool,
+    pub(crate) whole: bool,
 }
 
 impl<T> Default for Kept<T> {
@@ -135,7 +135,7 @@ impl<T> Default for Kept<T> {
 impl<T: Copy> Kept<T> {
     /// The list after `sent`: a full list replaces it, a change sets an element or appends one
     /// at the old length; a change past the old length leaves the elements between unknown.
-    fn apply(&mut self, sent: Option<&ReplicatedList<T>>) {
+    pub(crate) fn apply(&mut self, sent: Option<&ReplicatedList<T>>) {
         match sent {
             None => {}
             Some(ReplicatedList::Full(full)) => {
@@ -159,7 +159,7 @@ impl<T: Copy> Kept<T> {
     }
 
     /// The sent elements, with their index.
-    fn sent(&self) -> impl Iterator<Item = (u32, T)> + '_ {
+    pub(crate) fn sent(&self) -> impl Iterator<Item = (u32, T)> + '_ {
         self.known.iter().map(|(index, value)| (*index, *value))
     }
 
@@ -345,6 +345,8 @@ pub struct StartReader {
     worn: Worn,
     /// The bag's slots, as the last container states of the bag left them.
     bag: Kept<ItemRecord>,
+    /// The weapon trees and ability keys.
+    tree: TreeState,
     map: Option<LevelMap>,
     unread: Vec<Unread>,
 }
@@ -355,7 +357,8 @@ impl StartReader {
     /// sends only the changed items (retail run `rapid-movement-and-weapons`: items at indexes
     /// 5 and 7, no slot id; the character's 2026-12-14 login lists slots 0, 27, 4, 3, 48, 25,
     /// 2, 24, 1). A visible item this ledger never sent is `other`'s (Inferred: the retail run
-    /// plays sword and shield moves, and only the 12-14 login names the shield).
+    /// plays sword and shield moves, and only the 12-14 login names the shield). The weapon
+    /// trees fill the same way ([`TreeState::fill_from`]).
     #[must_use]
     pub fn with_slots_of(mut self, other: Option<&Self>) -> Self {
         let Some(other) = other else {
@@ -376,6 +379,7 @@ impl StartReader {
                 worn.items_borrowed.push(index);
             }
         }
+        self.tree.fill_from(&other.tree);
         self
     }
 
@@ -425,6 +429,8 @@ impl StartReader {
                 MemberState::Vitals(vitals) => self.add_vitals(vitals),
                 MemberState::CategoricalProgression(state) => self.masteries.add(state),
                 MemberState::Paperdoll(state) => self.worn.add(state),
+                MemberState::ProgressionPoints(state) => self.tree.add_points(state),
+                MemberState::Abilities(state) => self.tree.add_abilities(state),
                 MemberState::Container(state) if member.component == BAG_COMPONENT => {
                     self.bag.apply(state.items.as_ref());
                 }
@@ -487,6 +493,11 @@ impl StartReader {
     /// What the side has after its last own state; `None` before any.
     pub fn own(&self) -> Option<&KeptState> {
         self.own.states().last().map(|state| &state.kept)
+    }
+
+    /// The weapon trees and ability keys.
+    pub const fn tree(&self) -> &TreeState {
+        &self.tree
     }
 
     /// The weapon option of the last `activeMap`, counted from 0 (the main-hand option slots,
@@ -586,6 +597,9 @@ impl StartReader {
                     ));
                 }
             }
+        }
+        if let Some(trees) = self.tree.cannot() {
+            setup.cannot(trees);
         }
         for item in NO_GM_COMMAND {
             setup.cannot(item.to_owned());

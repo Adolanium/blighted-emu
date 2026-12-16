@@ -73,6 +73,8 @@ pub struct RunNotes {
     pub gm_lines: Vec<String>,
     /// The retail records of the lead-in inputs sent after the GM lines.
     pub lead_in: Vec<u32>,
+    /// The tree calls sent after the lead-in (`crate::tree`), in order.
+    pub tree_calls: Vec<String>,
     /// The setup items no GM line matched.
     pub cannot_yet: Vec<String>,
     /// The start fields that differ (design 2.4); the run is then not judged.
@@ -129,6 +131,9 @@ fn write_run(out: &mut String, notes: &RunNotes, judged: Option<Judged<'_>>) -> 
     }
     for record in &notes.lead_in {
         writeln!(out, "lead-in sent\trecord {record}")?;
+    }
+    for call in &notes.tree_calls {
+        writeln!(out, "tree call sent\t{call}")?;
     }
     for item in &notes.cannot_yet {
         writeln!(out, "cannot yet	{item}")?;

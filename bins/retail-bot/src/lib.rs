@@ -14,4 +14,5 @@ pub mod judge;
 pub mod report;
 pub mod send;
 pub mod setup;
+pub mod tree;
 pub mod window;

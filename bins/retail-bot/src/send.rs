@@ -50,6 +50,7 @@ use thiserror::Error;
 use crate::judge::Window;
 use crate::report::{EchoValue, Held, RunNotes};
 use crate::setup::StartReader;
+use crate::tree::{TreeCall, tree_calls};
 use crate::window::{PlannedSend, Reject, SendKind, WindowPlan, lead_in, settle_inputs};
 
 /// The time after the setup before the precheck (design 2.4), in which retail's recorded
@@ -60,6 +61,15 @@ pub const SETTLE_MS: u64 = 2_000;
 pub const TRAIL_MS: u64 = SETTLE_MS;
 /// Time between two GM lines (my choice: each command's answers come before the next one).
 pub const GM_LINE_GAP_MS: u64 = 500;
+/// Time between two tree passes ([`crate::tree::tree_calls`]); my choice: twice a GM line's, so
+/// the state changes of a pass's calls come before the next pass reads them.
+pub const TREE_PASS_MS: u64 = 2 * GM_LINE_GAP_MS;
+/// The most tree passes (my choice: a reset, one pass for each row of the deepest tree, the
+/// keys); the passes stop sooner when a pass would send what the one before it sent.
+pub const MAX_TREE_PASSES: u64 = 10;
+/// The azoth a pass with a tree reset sets first: the currency's top (`Azoth_Currency` rank cap
+/// 2500, data 25810808); one reset at rank 20 costs 50 (`AzothRespecCost`).
+const RESPEC_AZOTH: u32 = 2_500;
 
 /// Why a window cannot become a script.
 #[derive(Debug, Error)]
@@ -163,6 +173,7 @@ impl Script {
     pub fn play_ms(&self) -> u64 {
         let lines = u64::try_from(self.gm_lines.len() + self.lead_in.len()).unwrap_or(u64::MAX);
         lines.saturating_mul(GM_LINE_GAP_MS)
+            + MAX_TREE_PASSES * TREE_PASS_MS
             + SETTLE_MS
             + self.plan.window.to_ms.saturating_sub(self.plan.zero_ms)
             + TRAIL_MS
@@ -201,6 +212,7 @@ pub enum SendError {
 enum Phase {
     Login,
     Setup { next: usize, due_ms: u64 },
+    Tree { pass: u64, due_ms: u64 },
     Settle { from_ms: u64, next: usize },
     Window { zero_ms: u64, next: usize },
     Trail { until_ms: u64 },
@@ -212,6 +224,7 @@ impl Phase {
         match self {
             Self::Login => "login",
             Self::Setup { .. } => "setup",
+            Self::Tree { .. } => "tree",
             Self::Settle { .. } => "settle",
             Self::Window { .. } => "window",
             Self::Trail { .. } => "trail",
@@ -221,7 +234,10 @@ impl Phase {
 
     /// Whether the window has not started: the bot answers the login only then.
     const fn before_window(self) -> bool {
-        matches!(self, Self::Login | Self::Setup { .. } | Self::Settle { .. })
+        matches!(
+            self,
+            Self::Login | Self::Setup { .. } | Self::Tree { .. } | Self::Settle { .. }
+        )
     }
 }
 
@@ -238,6 +254,8 @@ pub struct Player {
     phasing_ack_due: bool,
     phasing_sequence: Option<u8>,
     phase: Phase,
+    /// The calls of the last tree pass.
+    tree_sent: Vec<TreeCall>,
     notes: RunNotes,
 }
 
@@ -259,6 +277,7 @@ impl Player {
             phasing_ack_due: false,
             phasing_sequence: None,
             phase: Phase::Login,
+            tree_sent: Vec::new(),
             notes,
         }
     }
@@ -504,6 +523,20 @@ impl Player {
                         due_ms: now_ms + GM_LINE_GAP_MS,
                     }
                 } else {
+                    Phase::Tree {
+                        pass: 0,
+                        due_ms: now_ms + GM_LINE_GAP_MS,
+                    }
+                };
+            }
+            Phase::Tree { due_ms, .. } if now_ms < due_ms => {}
+            Phase::Tree { pass, .. } => {
+                self.phase = if self.tree_pass(client, pass)? {
+                    Phase::Tree {
+                        pass: pass + 1,
+                        due_ms: now_ms + TREE_PASS_MS,
+                    }
+                } else {
                     Phase::Settle {
                         from_ms: now_ms,
                         next: 0,
@@ -568,6 +601,51 @@ impl Player {
         })?;
         client.send_message(MESSAGE_CHANNEL, true, call.type_index(), body)?;
         Ok(())
+    }
+
+    /// Sends tree pass `pass`: the calls that bring our trees to retail's start. Returns whether
+    /// a pass after it is due; a pass that would send the calls of the one before it, or one
+    /// past [`MAX_TREE_PASSES`], ends the passes with a note of what is left.
+    fn tree_pass(&mut self, client: &mut RepClient, pass: u64) -> Result<bool, SendError> {
+        let Some(entity) = self.entity else {
+            return Ok(false);
+        };
+        let calls = match tree_calls(self.script.retail_start.tree(), self.ours.tree()) {
+            Ok(calls) => calls,
+            Err(gap) => {
+                self.notes.notes.push(format!("tree: no calls: {gap:?}"));
+                return Ok(false);
+            }
+        };
+        if calls.is_empty() {
+            return Ok(false);
+        }
+        if calls == self.tree_sent || pass >= MAX_TREE_PASSES {
+            self.notes
+                .cannot_yet
+                .push(format!("weapon trees: our server did not take {calls:?}"));
+            return Ok(false);
+        }
+        if calls
+            .iter()
+            .any(|call| matches!(call, TreeCall::Respec { .. }))
+        {
+            let line = format!("!azoth {RESPEC_AZOTH}");
+            self.say(client, &line)?;
+            self.notes.gm_lines.push(line);
+        }
+        for call in &calls {
+            let message = call.message(entity);
+            client.send_message(
+                MESSAGE_CHANNEL,
+                true,
+                message.type_index(),
+                message.encode(),
+            )?;
+            self.notes.tree_calls.push(format!("{call:?}"));
+        }
+        self.tree_sent = calls;
+        Ok(true)
     }
 
     /// Sends the planned messages that are due at `now_ms`.
