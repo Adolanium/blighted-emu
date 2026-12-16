@@ -9,7 +9,9 @@
 //!    sequence), and after the first own state that follows our `ClientAddEntryMsg` the last
 //!    recorded 4248 (R1). The sim takes the player into the game on a 4248 only
 //!    (`bins/sim/src/server.rs` `says_in_game`). An answer the ledger does not hold is held.
-//! 2. Setup. First one `!take` per bag stack ([`crate::setup::StartReader::bag_take_lines`]),
+//! 2. Setup. First a `!takeoff` and a `!take` per slot we wear that retail does not list
+//!    ([`crate::setup::StartReader::unlisted_worn_lines`]), one `!take` per bag stack
+//!    ([`crate::setup::StartReader::bag_take_lines`]),
 //!    then the GM lines ([`crate::setup`]), one each [`GM_LINE_GAP_MS`], through the chat
 //!    call of the client (`ChatCall::Send` on the area channel): the GM prefix works on any
 //!    channel. Then, [`GM_LINE_GAP_MS`] later, the recorded input of the lead-in
@@ -454,8 +456,9 @@ impl Player {
         match self.phase {
             Phase::Login => {
                 if self.entity.is_some() && !self.time_sync_due && self.ours.own_states() > 0 {
-                    let takes = self.ours.bag_take_lines();
-                    self.script.gm_lines.splice(0..0, takes);
+                    let mut clear = self.ours.unlisted_worn_lines(&self.script.retail_start);
+                    clear.extend(self.ours.bag_take_lines());
+                    self.script.gm_lines.splice(0..0, clear);
                     self.phase = Phase::Setup {
                         next: 0,
                         due_ms: now_ms,

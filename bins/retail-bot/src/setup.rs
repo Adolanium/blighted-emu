@@ -13,7 +13,8 @@
 //! The GM lines are those of the sim's chat commands (`bins/sim/src/world/gm_chat.rs`):
 //! `!level <level>` (one-based), `!wear #<item index> <slot id> <gear score>`,
 //! `!takeoff <slot id>`, `!tp <x> <y> <z>` (`f32` numbers), `!heal` (full health) and
-//! `!take #<item index>` (one bag stack of the item, never a worn one).
+//! `!take #<item index>` (one bag stack of the item, never a worn one). Before them the bot
+//! takes off what it wears in a slot the retail start does not list, and empties its bag.
 
 use std::fmt::Write as _;
 
@@ -154,6 +155,15 @@ impl Worn {
             self.active = public.active.or(self.active);
         }
         Ok(())
+    }
+
+    /// The visible slots that hold an item, with the item.
+    fn worn_items(&self) -> impl Iterator<Item = (u32, &ItemRecord)> {
+        self.visible_slots
+            .iter()
+            .copied()
+            .zip(&self.visible_items)
+            .filter(|(_, item)| item.item_index != NO_ITEM)
     }
 
     /// The first main-hand option set in the last `activeMap`, counted from 0.
@@ -297,6 +307,24 @@ impl StartReader {
             .iter()
             .filter(|item| item.item_index != NO_ITEM)
             .map(|item| format!("!take {ITEM_INDEX_PREFIX}{}", item.item_index))
+            .collect()
+    }
+
+    /// The GM lines that take off what we wear in a visible slot that `retail` does not list
+    /// (the retail setup's `!wear` and `!takeoff` lines set the listed ones): per slot a
+    /// `!takeoff`, then a `!take` of its item, which the takeoff put in the bag. An item left on
+    /// from an earlier run of another window changes the load (a shield turns the bow's
+    /// `Dodge_Roll_Fast` into `Dodge_Roll`).
+    pub fn unlisted_worn_lines(&self, retail: &StartReader) -> Vec<String> {
+        self.worn
+            .worn_items()
+            .filter(|(slot_id, _)| !retail.worn.visible_slots.contains(slot_id))
+            .flat_map(|(slot_id, item)| {
+                [
+                    format!("!takeoff {slot_id}"),
+                    format!("!take {ITEM_INDEX_PREFIX}{}", item.item_index),
+                ]
+            })
             .collect()
     }
 
@@ -970,6 +998,63 @@ mod tests {
         assert_eq!(setup.cannot_yet.len(), 2, "{setup:?}");
         assert!(setup.cannot_yet[0].contains("in slot 25"));
         assert!(setup.cannot_yet[1].contains(&format!("#{RING_INDEX} in {RING_SLOT}")));
+    }
+
+    #[test]
+    fn a_worn_slot_retail_does_not_list_is_taken_off_and_its_item_taken() {
+        use nw_messages::{PaperdollOwner, PaperdollPublic};
+
+        /// A bow and a shield, by item index, and the paperdoll component (any is read).
+        const BOW_INDEX: u32 = 39427;
+        const SHIELD_INDEX: u32 = 16048;
+        const PAPERDOLL_COMPONENT: u64 = 1;
+        let worn = |slots: Vec<u32>, items: Vec<u32>| {
+            let mut ledger = TestLedger::default();
+            ledger.server(&[bundle(vec![BundleMember {
+                component: PAPERDOLL_COMPONENT,
+                state: MemberState::Paperdoll(Box::new(PaperdollState {
+                    owner: Some(PaperdollOwner {
+                        visible_items: Some(ReplicatedList::Full(FullList {
+                            version: Some(VERSION),
+                            elements: items
+                                .into_iter()
+                                .map(|item_index| ItemRecord {
+                                    item_index,
+                                    ..ItemRecord::default()
+                                })
+                                .collect(),
+                        })),
+                        ..PaperdollOwner::default()
+                    }),
+                    public: Some(PaperdollPublic {
+                        visible_slots: Some(ReplicatedList::Full(FullList {
+                            version: Some(VERSION),
+                            elements: slots,
+                        })),
+                        ..PaperdollPublic::default()
+                    }),
+                })),
+            }])]);
+            start_of(&ledger, u64::MAX)
+        };
+        let retail = worn(vec![slot::MAIN_HAND_OPTION_2], vec![BOW_INDEX]);
+        let ours = worn(
+            vec![
+                slot::MAIN_HAND_OPTION_2,
+                slot::OFF_HAND_OPTION_1,
+                slot::CHEST,
+            ],
+            vec![BOW_INDEX, SHIELD_INDEX, NO_ITEM],
+        );
+        assert_eq!(
+            ours.unlisted_worn_lines(&retail),
+            [
+                format!("!takeoff {}", slot::OFF_HAND_OPTION_1),
+                format!("!take #{SHIELD_INDEX}")
+            ],
+            "the listed bow slot and the empty chest slot get no line"
+        );
+        assert!(retail.unlisted_worn_lines(&retail).is_empty());
     }
 
     #[test]
