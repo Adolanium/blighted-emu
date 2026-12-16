@@ -5,6 +5,7 @@
 //! process. Both read and judge here, so both judge alike.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use nw_capture::{
     CONNECTION_SEPARATOR, CaptureError, ConnectionId, ConnectionSpan, connection_messages,
@@ -16,6 +17,43 @@ use crate::judge::{Side, Window, judge, weapon_difference};
 use crate::report::{Judged, SideSource, render_run};
 use crate::send::{Player, SETTLE_MS, Script, ScriptError};
 use crate::setup::{StartReader, damage_difference, damage_taken};
+
+/// Between the ends of a window argument.
+const WINDOW_SEPARATOR: &str = "..";
+/// Time for the login after the registration (the entry, the first state), on top of the
+/// script's own time (my choice).
+pub const LOGIN_ALLOWANCE: Duration = Duration::from_secs(60);
+/// Another ledger of the same character, whose last whole slot lists and visible items stand in
+/// for the ones the retail ledger did not send ([`StartReader::with_slots_of`]).
+#[derive(clap::Args)]
+pub struct SlotsFrom {
+    /// The other ledger.
+    #[arg(long)]
+    pub slots_from: Option<PathBuf>,
+    /// Its connection, `context:number`; needed when it holds more than one.
+    #[arg(long, requires = "slots_from")]
+    pub slots_connection: Option<ConnectionId>,
+}
+
+impl SlotsFrom {
+    /// The other ledger's start at its end, when one is given.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunFileError`] when the ledger is not retail, does not read or has no such
+    /// connection.
+    pub fn read(&self) -> Result<Option<StartReader>, RunFileError> {
+        let Some(path) = &self.slots_from else {
+            return Ok(None);
+        };
+        Ok(Some(slots_of(path, self.slots_connection)?))
+    }
+}
+
+/// The bot's own ledger in a run's output directory.
+pub const BOT_LEDGER_FILE: &str = "bot-ledger.bin";
+/// The run report in a run's output directory.
+pub const REPORT_FILE: &str = "report.tsv";
 
 /// Why reading or judging a run failed.
 #[derive(Debug, thiserror::Error)]
@@ -290,9 +328,40 @@ pub fn ledger_error(path: &Path, source: CaptureError) -> RunFileError {
     }
 }
 
+/// `from_ms..to_ms`.
+///
+/// # Errors
+///
+/// Returns the reason when the text is not a window.
+pub fn parse_window(text: &str) -> Result<Window, String> {
+    let (from, to) = text
+        .split_once(WINDOW_SEPARATOR)
+        .ok_or_else(|| format!("{text}: expected from_ms{WINDOW_SEPARATOR}to_ms"))?;
+    let window = Window {
+        from_ms: from.parse().map_err(|error| format!("{from}: {error}"))?,
+        to_ms: to.parse().map_err(|error| format!("{to}: {error}"))?,
+    };
+    if window.from_ms > window.to_ms {
+        return Err(format!("{text}: the window ends before it starts"));
+    }
+    Ok(window)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_parses() {
+        assert_eq!(
+            parse_window("10..20"),
+            Ok(Window {
+                from_ms: 10,
+                to_ms: 20
+            })
+        );
+        assert!(parse_window("20..10").is_err());
+    }
 
     #[test]
     fn a_path_of_non_retail_bytes_is_refused() {

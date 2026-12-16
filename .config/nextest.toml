@@ -22,6 +22,7 @@ global-timeout = "14m"
 filter = """package(sim) & (
     test(/^mobs::retail_tests::/)
     | test(/^quest_walk::tests::/)
+    | test(/^offline::tests::/)
     | test(/^world::quest_walk::syndicate_chain::/)
     | test(/^world::(level_boards|town_stations|trade_plan|locked_doors)::retail_tests::/)
     | test(=world::dungeon_script::tests::the_real_preiddeu_farms_defence_brings_farmer_sneed_after_its_supplies_wave)

@@ -4865,6 +4865,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "retail-bot-offline"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "nw-capture",
+ "nw-carrier",
+ "nw-reflect",
+ "nw-rep-client",
+ "nw-sim-core",
+ "retail-bot",
+ "sim",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "rfd"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -24,15 +24,13 @@ use retail_bot::census::Census;
 use retail_bot::judge::{Window, judge, weapon_difference};
 use retail_bot::report::render;
 use retail_bot::run::{
-    RetailConnection, RunFileError, SideData, ledger_error, pick, read, read_retail, run_report,
-    slots_of,
+    BOT_LEDGER_FILE, LOGIN_ALLOWANCE, REPORT_FILE, RetailConnection, RunFileError, SideData,
+    SlotsFrom, ledger_error, parse_window, pick, read, read_retail, run_report,
 };
 use retail_bot::send::Player;
 use retail_bot::setup::{StartReader, damage_difference};
 use retail_bot::window::candidates;
 
-/// Between the ends of a window argument.
-const WINDOW_SEPARATOR: &str = "..";
 /// Environment variable with the bot account's password.
 const PASSWORD_ENV: &str = "NW_SECRET_RETAIL_BOT_PASSWORD";
 /// The DTLS record size: the `mtu` of `config/rep-gateway.toml`.
@@ -40,13 +38,6 @@ const DEFAULT_MTU: u32 = 1200;
 /// How long the bot waits for its registration response (the test client's
 /// `registration_timeout_seconds` in `config/client-bot.toml`).
 const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(30);
-/// Time for the login after the registration (the entry, the first state), on top of the
-/// script's own time (my choice).
-const LOGIN_ALLOWANCE: Duration = Duration::from_secs(60);
-/// The bot's own ledger in the output directory.
-const BOT_LEDGER_FILE: &str = "bot-ledger.bin";
-/// The run report in the output directory.
-const REPORT_FILE: &str = "report.tsv";
 
 #[derive(Parser)]
 #[command(
@@ -147,28 +138,6 @@ struct RunArgs {
     out: PathBuf,
     #[command(flatten)]
     slots: SlotsFrom,
-}
-
-/// Another ledger of the same character, whose last whole slot lists and visible items stand in
-/// for the ones the retail ledger did not send ([`StartReader::with_slots_of`]).
-#[derive(clap::Args)]
-struct SlotsFrom {
-    /// The other ledger.
-    #[arg(long)]
-    slots_from: Option<PathBuf>,
-    /// Its connection, `context:number`; needed when it holds more than one.
-    #[arg(long, requires = "slots_from")]
-    slots_connection: Option<ConnectionId>,
-}
-
-impl SlotsFrom {
-    /// The other ledger's start at its end, when one is given.
-    fn read(&self) -> Result<Option<StartReader>, BotError> {
-        let Some(path) = &self.slots_from else {
-            return Ok(None);
-        };
-        Ok(Some(slots_of(path, self.slots_connection)?))
-    }
 }
 
 /// Why a tool run failed.
@@ -368,36 +337,4 @@ async fn play(args: RunArgs) -> Result<(), BotError> {
     println!("report: {}", report.display());
     ran?;
     Ok(())
-}
-
-/// `from_ms..to_ms`.
-fn parse_window(text: &str) -> Result<Window, String> {
-    let (from, to) = text
-        .split_once(WINDOW_SEPARATOR)
-        .ok_or_else(|| format!("{text}: expected from_ms{WINDOW_SEPARATOR}to_ms"))?;
-    let window = Window {
-        from_ms: from.parse().map_err(|error| format!("{from}: {error}"))?,
-        to_ms: to.parse().map_err(|error| format!("{to}: {error}"))?,
-    };
-    if window.from_ms > window.to_ms {
-        return Err(format!("{text}: the window ends before it starts"));
-    }
-    Ok(window)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_window_parses() {
-        assert_eq!(
-            parse_window("10..20"),
-            Ok(Window {
-                from_ms: 10,
-                to_ms: 20
-            })
-        );
-        assert!(parse_window("20..10").is_err());
-    }
 }

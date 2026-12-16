@@ -116,6 +116,7 @@ nw-sim-core = { path = "crates/nw-sim-core", version = "0.1.0" }
 nw-social = { path = "crates/nw-social", version = "0.1.0" }
 nw-world = { path = "crates/nw-world", version = "0.1.0" }
 rep-gateway = { path = "bins/rep-gateway", version = "0.1.0" }
+retail-bot = { path = "bins/retail-bot", version = "0.1.0" }
 sim = { path = "bins/sim", version = "0.1.0" }
 world-director = { path = "bins/world-director", version = "0.1.0" }
 

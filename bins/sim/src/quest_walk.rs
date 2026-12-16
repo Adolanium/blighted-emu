@@ -29,7 +29,7 @@ const WALK_GATEWAY: &str = "quest-walk";
 /// The sim id of the walk's world.
 const WALK_SIM: &str = "quest-walk";
 /// The world time the walk starts at.
-const START_MS: u64 = 10_000;
+pub(crate) const START_MS: u64 = 10_000;
 /// The quests between two progress lines.
 const PROGRESS_EVERY: usize = 100;
 /// The log filter of the walk: the world's own lines stay quiet.
@@ -124,7 +124,7 @@ fn instance_spawns(
 
 /// A world of `level` under `config` that runs offline: a sim of its own, with no database and
 /// no bus (the quest walk's).
-fn offline_world(config: &SimConfig, level: &LoadedLevel) -> Result<SimWorld, RunError> {
+pub(crate) fn offline_world(config: &SimConfig, level: &LoadedLevel) -> Result<SimWorld, RunError> {
     let (settings, combat, spawn_ai) = world_parts(config, level)?;
     let me = SimSlot {
         id: BusId::try_from(WALK_SIM.to_owned()).map_err(RunError::WalkId)?,
@@ -484,7 +484,7 @@ pub(crate) mod tests {
     /// program and shared by its tests (every test loads it with the committed config): each
     /// test read it for itself, and side by side they took all the memory of the host.
     #[cfg(feature = "local-data")]
-    fn retail_config_and_world(name: &str) -> (SimConfig, Arc<LoadedLevel>, SimWorld) {
+    pub(crate) fn retail_config_and_world(name: &str) -> (SimConfig, Arc<LoadedLevel>, SimWorld) {
         static LEVEL: std::sync::OnceLock<Arc<LoadedLevel>> = std::sync::OnceLock::new();
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut config = load_sim_config(&repo.join("config/sim.toml")).expect("config");

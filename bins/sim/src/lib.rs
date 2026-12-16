@@ -19,6 +19,7 @@ pub mod mob_ai;
 pub mod mob_homing;
 pub mod mobs;
 pub mod objectives;
+pub mod offline;
 pub mod placed_points;
 pub mod player_content;
 pub mod quest_walk;
