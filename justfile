@@ -34,11 +34,6 @@ test-scripts:
 test-sim-fast filter="all()":
     scripts/sim-tests.sh fast '{{filter}}'
 
-# Run the retail judges (on demand: retail clips' own inputs through the sim, its own states
-# judged against retail's); red until the server matches retail.
-test-sim-judges:
-    scripts/sim-tests.sh judges
-
 # Run the sim tests of the slow group (real level and retail data), walk map off and on.
 test-sim-slow filter="all()":
     scripts/sim-tests.sh slow '{{filter}}'

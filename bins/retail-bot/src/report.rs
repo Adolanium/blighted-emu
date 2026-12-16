@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The judge's report: tab-separated lines. The first divergence comes first, then one line per
-//! matched number, then the numbers of one side alone, the states without a number, the server
+//! The judge's report: tab-separated lines. The first divergence comes first, then the counts:
+//! the layer starts retail makes and ours does not (and the other way), the start stamps of ours
+//! that break the stamp rule and the differences of each field; then one line per matched
+//! number, then the numbers of one side alone, the states without a number, the server
 //! messages and streams that did not read, and the parts the bot sends as recorded.
 //!
 //! The report of a run ([`render_run`]) starts with the START DIFFERS mark (design 2.4), the
@@ -13,7 +15,7 @@ use nw_messages::{InputPosition, LayerChange};
 use nw_rep_client::own_state::{OwnState, Unread};
 use nw_rep_client::rewrite::SENT_AS_RECORDED;
 
-use crate::judge::{Field, Judgement, LayerPart, Lone, Pair, Window};
+use crate::judge::{Field, Judgement, LayerPart, Lone, Pair, Stamp, Start, Window};
 
 /// Digits after the point of a place or a gap.
 const METRE_DIGITS: usize = 3;
@@ -208,6 +210,30 @@ fn write_report(
     )?;
     writeln!(
         out,
+        "starts missing\t{}\t{}",
+        judgement.missing_starts.len(),
+        start_list(&judgement.missing_starts)
+    )?;
+    writeln!(
+        out,
+        "starts extra\t{}\t{}",
+        judgement.extra_starts.len(),
+        start_list(&judgement.extra_starts)
+    )?;
+    writeln!(
+        out,
+        "stamps off\t{}\t{}",
+        judgement.stamps.len(),
+        stamp_list(&judgement.stamps)
+    )?;
+    let by_field: Vec<String> = judgement
+        .differences_by_field()
+        .into_iter()
+        .map(|(field, count)| format!("{} {count}", field_name(field)))
+        .collect();
+    writeln!(out, "differences by field\t{}", by_field.join(", "))?;
+    writeln!(
+        out,
         "n\tretail t+ms\tours t+ms\tsent retail/ours\tL0 retail/ours\tL1 retail/ours\t\
          L2 retail/ours\tL3 retail/ours\tpos gap m\trotation equal\tteleport retail/ours\tdiffers"
     )?;
@@ -354,6 +380,37 @@ fn place(at: InputPosition) -> String {
     )
 }
 
+/// Starts as `number:Llayer=state/sequence`.
+fn start_list(starts: &[Start]) -> String {
+    let items: Vec<String> = starts
+        .iter()
+        .map(|start| {
+            format!(
+                "{:04x}:L{}={}/{}",
+                start.number,
+                start.layer,
+                optional(start.state),
+                optional(start.sequence)
+            )
+        })
+        .collect();
+    items.join(" ")
+}
+
+/// Stamps as `number:Llayer@started`.
+fn stamp_list(stamps: &[Stamp]) -> String {
+    let items: Vec<String> = stamps
+        .iter()
+        .map(|stamp| {
+            format!(
+                "{:04x}:L{}@{:04x}",
+                stamp.number, stamp.layer, stamp.started
+            )
+        })
+        .collect();
+    items.join(" ")
+}
+
 fn lone_list(lones: &[Lone]) -> String {
     let items: Vec<String> = lones
         .iter()
@@ -413,6 +470,12 @@ mod tests {
             format!("FIRST DIVERGENCE\tn=0100\tL0 state\tretail {WALK}\tours {RUN}")
         );
         assert!(text.contains("\tL0 state\n"), "{text}");
+        assert!(text.contains("starts missing\t0\t\n"), "{text}");
+        assert!(text.contains("stamps off\t0\t\n"), "{text}");
+        assert!(
+            text.contains("differences by field\tL0 state 1\n"),
+            "{text}"
+        );
         assert!(text.contains("Unknown: sent as recorded\t"));
     }
 

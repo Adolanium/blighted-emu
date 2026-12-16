@@ -43,14 +43,9 @@ hex.workspace = true
 nw-ai = { workspace = true, features = ["test-util"] }
 nw-sim-core = { workspace = true, features = ["test-util"] }
 nw-bus = { workspace = true, features = ["test-util"] }
-nw-capture.workspace = true
 nw-carrier.workspace = true
 nw-content = { workspace = true, features = ["test-util"] }
 nw-db = { workspace = true, features = ["test-util"] }
-# The retail judge (`world::abilities` retail tests): the own-state reader, the retail ledgers
-# and the retail bot's own-state compare.
-nw-rep-client = { workspace = true, features = ["test-util", "local-data"] }
-retail-bot = { path = "../retail-bot" }
 
 [features]
 # `combat::test_support` and `mob_ai::test_support`: combat rows and a test AI for other

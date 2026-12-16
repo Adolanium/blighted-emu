@@ -67,14 +67,6 @@ impl TickClock {
         half.is_some()
     }
 
-    /// The time of the next beat: the half tick when it has not run yet, else the next tick.
-    pub fn next_beat_us(&self) -> u64 {
-        let next = self.next_deadline_us();
-        self.half_deadline_us()
-            .filter(|half| self.half_ran_us != Some(*half))
-            .map_or(next, |half| half.min(next))
-    }
-
     /// The ticks due at `now_us`; they count as run.
     pub fn due(&mut self, now_us: u64) -> DueTicks {
         let first = self.next_deadline_us();
@@ -163,11 +155,9 @@ mod tests {
         let mut clock = TickClock::new(START);
         assert!(!clock.half_due(START), "before the first tick");
         clock.due(START);
-        assert_eq!(clock.next_beat_us(), START + HALF_TICK_US);
         assert!(!clock.half_due(START + HALF_TICK_US - 1), "not yet");
         assert!(clock.half_due(START + HALF_TICK_US));
         assert!(!clock.half_due(START + HALF_TICK_US + 1), "it ran");
-        assert_eq!(clock.next_beat_us(), clock.next_deadline_us());
         clock.due(clock.next_deadline_us());
         assert!(
             clock.half_due(clock.next_deadline_us() - 1),

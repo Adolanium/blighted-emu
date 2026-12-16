@@ -7,11 +7,20 @@
 //!
 //! A number that comes twice in a side (the 16-bit number wraps) is matched in order: the
 //! first retail state of a number with the first state of ours of that number, and so on.
+//!
+//! Over the pairs the judge also finds the slayer layer starts each side makes and matches them
+//! a few numbers apart ([`Start`]), and checks that each new start stamp of ours names the
+//! state that sends it ([`Stamp`]): a start a number apart from retail's keeps a different
+//! stamp until the next start, so the field compare alone shows it in every state after it.
 
 use std::collections::{HashMap, VecDeque};
 
 use nw_messages::{InputPosition, SLAYER_LAYERS};
 use nw_rep_client::own_state::OwnState;
+
+/// How many own-state numbers a layer start of ours may come before or after retail's and still
+/// count as the same start: a server tick may land an input record apart.
+pub const START_SLACK_NUMBERS: u16 = 2;
 
 /// A time window, both ends included (Unix milliseconds).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,11 +114,44 @@ pub struct Lone {
     pub offset_ms: u64,
 }
 
+/// One layer start: a pair where a slayer layer's state, start stamp or sequence changed from
+/// the pair before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Start {
+    /// The own-state number.
+    pub number: u16,
+    /// The slayer layer.
+    pub layer: usize,
+    /// The new slayer state.
+    pub state: Option<u64>,
+    /// The new slayer sequence.
+    pub sequence: Option<u64>,
+}
+
+/// A new start stamp of ours that breaks the stamp rule: a new stamp names a state after the
+/// pair before it and not after the state that sends it. Retail keeps the rule in 1,879 of its
+/// 1,900 stamp changes in 64 retail windows with own bow or musket hip fire (2026-12-15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    /// The own-state number that sends it.
+    pub number: u16,
+    /// The slayer layer.
+    pub layer: usize,
+    /// The new start stamp.
+    pub started: u16,
+}
+
 /// What the judge found.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Judgement {
     /// The matched pairs, in retail order.
     pub pairs: Vec<Pair>,
+    /// Retail's layer starts that ours does not make within [`START_SLACK_NUMBERS`].
+    pub missing_starts: Vec<Start>,
+    /// Our layer starts that retail does not make within [`START_SLACK_NUMBERS`].
+    pub extra_starts: Vec<Start>,
+    /// Our new start stamps that break the stamp rule.
+    pub stamps: Vec<Stamp>,
     /// Retail states whose number we did not send.
     pub only_retail: Vec<Lone>,
     /// Our states whose number retail did not send.
@@ -130,6 +172,18 @@ impl Judgement {
     /// The differences over all pairs.
     pub fn difference_count(&self) -> usize {
         self.pairs.iter().map(|pair| pair.differences.len()).sum()
+    }
+
+    /// How many pairs differ in each field, in the order the fields first differ.
+    pub fn differences_by_field(&self) -> Vec<(Field, usize)> {
+        let mut counts: Vec<(Field, usize)> = Vec::new();
+        for field in self.pairs.iter().flat_map(|pair| &pair.differences) {
+            match counts.iter_mut().find(|(counted, _)| counted == field) {
+                Some((_, count)) => *count += 1,
+                None => counts.push((*field, 1)),
+            }
+        }
+        counts
     }
 }
 
@@ -177,7 +231,81 @@ pub fn judge(retail: Side<'_>, ours: Side<'_>) -> Judgement {
             offset_ms: state.time_ms.saturating_sub(ours.zero_ms),
         });
     }
+    let retail_starts = starts(&judgement.pairs, |pair| &pair.retail);
+    let our_starts = starts(&judgement.pairs, |pair| &pair.ours);
+    judgement.missing_starts = unmatched(&retail_starts, &our_starts);
+    judgement.extra_starts = unmatched(&our_starts, &retail_starts);
+    judgement.stamps = stamps(&judgement.pairs);
     judgement
+}
+
+/// The layer starts of one side (`side` picks its state of a pair), in pair order.
+fn starts(pairs: &[Pair], side: impl Fn(&Pair) -> &OwnState) -> Vec<Start> {
+    let mut out = Vec::new();
+    for window in pairs.windows(2) {
+        let (before, now) = (&side(&window[0]).kept, &side(&window[1]).kept);
+        for layer in 0..SLAYER_LAYERS {
+            let (old, new) = (before.layers[layer], now.layers[layer]);
+            if (old.state, old.started, old.sequence) != (new.state, new.started, new.sequence) {
+                out.push(Start {
+                    number: window[1].number,
+                    layer,
+                    state: new.state,
+                    sequence: new.sequence,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The starts of `starts` that `others` has no match for: the same layer, state and sequence,
+/// at most [`START_SLACK_NUMBERS`] numbers apart; each start of `others` matches once.
+fn unmatched(starts: &[Start], others: &[Start]) -> Vec<Start> {
+    let mut used = vec![false; others.len()];
+    starts
+        .iter()
+        .filter(|start| {
+            let found = others.iter().enumerate().position(|(index, other)| {
+                !used[index]
+                    && (other.layer, other.state, other.sequence)
+                        == (start.layer, start.state, start.sequence)
+                    && numbers_apart(other.number, start.number) <= START_SLACK_NUMBERS
+            });
+            found.inspect(|index| used[*index] = true).is_none()
+        })
+        .copied()
+        .collect()
+}
+
+/// How far apart two own-state numbers are, over the 16-bit wrap.
+fn numbers_apart(left: u16, right: u16) -> u16 {
+    left.wrapping_sub(right).min(right.wrapping_sub(left))
+}
+
+/// Our new start stamps in `pairs` that break the stamp rule ([`Stamp`]).
+fn stamps(pairs: &[Pair]) -> Vec<Stamp> {
+    let mut out = Vec::new();
+    for window in pairs.windows(2) {
+        let (before, now) = (&window[0], &window[1]);
+        for layer in 0..SLAYER_LAYERS {
+            let Some(started) = now.ours.kept.layers[layer].started else {
+                continue;
+            };
+            let after_before = started.wrapping_sub(before.number);
+            if before.ours.kept.layers[layer].started == Some(started)
+                || (1..=now.number.wrapping_sub(before.number)).contains(&after_before)
+            {
+                continue;
+            }
+            out.push(Stamp {
+                number: now.number,
+                layer,
+                started,
+            });
+        }
+    }
+    out
 }
 
 /// The states of `side` in its window that have a number, in order, and how many have none.
@@ -310,6 +438,82 @@ mod tests {
         assert!(judgement.only_ours.is_empty());
         let reverse = judge(side(&ours.states), side(&retail.states));
         assert_eq!(reverse.only_ours.len(), 1);
+    }
+
+    /// An upper-layer state of the start tests.
+    const UPPER: u64 = 33;
+    /// The upper layer.
+    const UPPER_LAYER: usize = 1;
+
+    /// `read`'s states with the upper layer started at the state `from` on, stamped `started`.
+    fn upper_from(read: &[OwnState], from: usize, started: u16) -> Vec<OwnState> {
+        let mut states = read.to_vec();
+        for state in &mut states[from..] {
+            state.kept.layers[UPPER_LAYER].state = Some(UPPER);
+            state.kept.layers[UPPER_LAYER].started = Some(started);
+        }
+        states
+    }
+
+    /// The number of the state at `index` of [`states`].
+    fn number_at(index: usize) -> u16 {
+        u16::from_be_bytes([HIGH, u8::try_from(index).expect("small")])
+    }
+
+    #[test]
+    fn a_start_within_the_slack_matches_and_one_past_it_is_missing_and_extra() {
+        const RETAIL_START: usize = 1;
+        let read = own_states_of(&states(None)).states;
+        let retail = upper_from(&read, RETAIL_START, number_at(RETAIL_START));
+        let near_at = RETAIL_START + usize::from(START_SLACK_NUMBERS);
+        let near = upper_from(&read, near_at, number_at(near_at));
+        let judgement = judge(side(&retail), side(&near));
+        assert!(judgement.missing_starts.is_empty(), "{judgement:?}");
+        assert!(judgement.extra_starts.is_empty(), "{judgement:?}");
+        let far_at = near_at + 1;
+        let far = upper_from(&read, far_at, number_at(far_at));
+        let judgement = judge(side(&retail), side(&far));
+        let start = |index| Start {
+            number: number_at(index),
+            layer: UPPER_LAYER,
+            state: Some(UPPER),
+            sequence: None,
+        };
+        assert_eq!(judgement.missing_starts, vec![start(RETAIL_START)]);
+        assert_eq!(judgement.extra_starts, vec![start(far_at)]);
+    }
+
+    #[test]
+    fn a_start_stamp_must_name_the_state_that_sends_it() {
+        const START: usize = 2;
+        let read = own_states_of(&states(None)).states;
+        let kept = upper_from(&read, START, number_at(START));
+        assert!(judge(side(&kept), side(&kept)).stamps.is_empty());
+        let late = upper_from(&read, START, number_at(START + 1));
+        assert_eq!(
+            judge(side(&kept), side(&late)).stamps,
+            vec![Stamp {
+                number: number_at(START),
+                layer: UPPER_LAYER,
+                started: number_at(START + 1),
+            }]
+        );
+    }
+
+    #[test]
+    fn the_differences_are_counted_by_field() {
+        const START: usize = 2;
+        let read = own_states_of(&states(None)).states;
+        let ours = upper_from(&read, START, number_at(START));
+        let judgement = judge(side(&read), side(&ours));
+        let after = usize::from(STATES) - START;
+        assert_eq!(
+            judgement.differences_by_field(),
+            vec![
+                (Field::Layer(UPPER_LAYER, LayerPart::State), after),
+                (Field::Layer(UPPER_LAYER, LayerPart::Started), after),
+            ]
+        );
     }
 
     #[test]
