@@ -1629,8 +1629,12 @@
               "proof": "none"
             },
             {
-              "check": "Open: after a sprint stop the server starts the sprint U-turn in the key's own record; retail never starts it in the stop's first 100 to 133 ms (0 of 79 retail side turns). The brake itself matches the client. The client's rule is not proven yet; a client trace is ready for the next live test.",
-              "proof": "none"
+              "check": "After a short sprint stop, a side U-turn waits for the stop: the sprint 180 starts in the record after the stop's `PreventNav` time (100 to 133 ms) has passed with a move key held, and the body slides from that record (2026-12-16, tests and the retail bot). This is our rule, measured on a retail run: it fits 100 of 101 retail side turns; the client's own code for it is Unknown. On the retail bot's movement block the missing starts fell from 42 to 45 to 37 to 38, and the extra starts from 23 to 24 to 17. Not played live yet.",
+              "proof": "tests"
+            },
+            {
+              "check": "A sprint stop with a move key held brakes at the client's ground deceleration (20 m/s²), with every weapon, as retail's stops do (18 to 20 m/s²) (2026-12-16, tests). Before, it braked at the key entry's 40 (12 for melee), so the body stopped near zero and the U-turn could not start. Not played live yet.",
+              "proof": "tests"
             },
             {
               "check": "A sheathe of a one-handed weapon with a shield plays the shield sheathe animation that the client plays (2026-12-12, tests with keyboard and controller, standing and moving). Before, the server played the plain sheathe over the client's, so the player saw no sheathe (live 2026-12-11 and 2026-12-12).",
@@ -6864,6 +6868,7 @@
     "**Live test fixes 2026-12-12, content and live check:** run `content-tool random-encounters`, `creature-animations`, `seasonal-spawns` and `effect-areas`; then check an open inventory while running, an admin teleport to a shore town, a blunderbuss tap with a sword on the back bar, salvage of a rolled drop, and a new company crest."
   ],
   "done": [
+    "**Sprint U-turn after a short stop (2026-12-16):** a fast left-right strafe with a short stop in between now waits for the stop to end before the sprint U-turn, as on retail, and the stop brakes at the client's own rate while a key is held. On the retail bot's movement block the start differences fell by about a quarter; the bow and sword windows did not get worse. Tests and the retail bot only; not played live yet.",
     "**Aim key no longer draws a sword (2026-12-16):** with block bound to its own key, right mouse (aim) still drew a sheathed sword and shield in an odd pose, and the next block then played the wrong animation. Now only the block key draws a melee weapon, and only the aim key draws a bow or gun. Tests only; not played live again yet.",
     "**Road speed after a roll (2026-12-16):** a dodge roll now starts the road sprint boost's 3 s wait again, as on retail. The body kept its sprint time across the roll and ran at road speed too early, so the client snapped it back. On the retail bot's bow window the place gap at the end fell from 1.17 m to 0.30 m. Checked with the retail bot on the local server; not played live by a player yet.",
     "**Retail judge for bow and musket (2026-12-15):** the retail bot is the one retail judge. It now also reports the layer starts each side makes, the start stamps of ours that break retail's rule, and the differences of each field. The bot now starts each window the way retail does: it draws retail's weapon with retail's own key press and plays retail's inputs of the two seconds before the window, so a sword window and two bow windows are judged. Before each window it now empties the bag, which had grown each run until the character was too heavy to move, and takes off gear that retail does not wear in that window; on a bow window the missing layer starts fell from 14 to 5, with 7 starts that ours makes and retail does not. No musket window can be played yet. Tests only; the snap-back itself is not fixed.",
@@ -7245,5 +7250,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-16",
-  "lastCommit": "e9236423"
+  "lastCommit": "d5b6fb2d"
 }
