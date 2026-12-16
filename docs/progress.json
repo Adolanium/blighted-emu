@@ -1437,6 +1437,10 @@
               "proof": "tests"
             },
             {
+              "check": "The upper-body slot's rest starts again when the body starts an attack, a dodge, an ability, an emote or a gather, and keeps its start through runs, sprints, stops and idle, as retail (2026-12-16, retail bot; a retail count of every own state, 97 to 99.9 % for each of these). Hatchet window: missing 39-42 -> 22-23; sword: 55-57 -> 31-36.",
+              "proof": "bots"
+            },
+            {
               "check": "A mantle climbs in the time of the clip that the action lists play (`Mantle_Low` or `Mantle_High`), not by the body's own height rule (2026-12-08, tests with keyboard and controller). Live 2026-12-08: the client and the action lists climbed a 2.37 m town wall with the low clip, the body in the high clip's time.",
               "proof": "tests"
             },
@@ -2798,6 +2802,10 @@
             {
               "check": "The retail bot (`bins/retail-bot`) is the one retail judge (2026-12-15, tests): it plays a retail window's own client messages to a running server and judges each own state against retail's state of the same number. It now also reports the layer starts that one side makes and the other does not (two numbers of slack), the start stamps of ours that do not name the state that sends them, and the differences of each field. A test judge inside the sim was removed. Since 2026-12-16 it also judges a recording that began after the login (it sends its own time sync request, and a layer or map the recording never holds is a note), and a long recording gives each clean part between refused messages. The bow and musket snap-back stays open.",
               "proof": "tests"
+            },
+            {
+              "check": "The retail bot replays the weapon tree picks of a recording (assign a point, apply, map an ability, reset a tree), and with no mastery state in the recording it gives every weapon the top rank so the picks have points. It also takes off every gear slot the recording never sent (2026-12-16, retail bot): the hatchet now aims and throws, and rolls fast, as retail.",
+              "proof": "bots"
             }
           ]
         },
@@ -7254,5 +7262,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-16",
-  "lastCommit": "d5b6fb2d"
+  "lastCommit": "33e28e28"
 }
