@@ -2774,6 +2774,10 @@
             {
               "check": "A cooldown entry with a `Conditional` case runs only while its named condition holds, and the `Default` beside it only while none holds (2026-12-13, tests only): the Mortar Shot starts its cooldown as its mode ends only after a fired mortar, as the action list says. A cooldown that waits for a clip marker starts in the record that reaches the marker, with the cast under the same branch: Rain of Arrows starts its cooldown with its rain cast, not at the start of the shot.",
               "proof": "tests"
+            },
+            {
+              "check": "A retail judge for bow and musket hip fire (2026-12-15, tests): a retail clip's own inputs go through the server at retail's times, on the server's own tick clock, and each own state the server sends is judged against retail's state of the same number (each layer's state and sequence, where layers start, and the start stamps). The judge is red on every build the owner tested live, and it catches five planted faults on both weapons. It is still red on dev, so it runs on demand only: `just test-sim-judges`. The bow and musket snap-back stays open.",
+              "proof": "tests"
             }
           ]
         },
@@ -6711,7 +6715,7 @@
     }
   ],
   "nextSteps": [
-    "**Bow hip fire and musket hip fire (open, 2026-12-15):** the bow can still look like rapid fire on hip shots, and the musket crosshair and reload circle twitch. The changes of 2026-12-15 were undone (4d3be2a4): they came from retail data, not from the client's own rules, and the live test still showed both faults. A next fix starts from the client's real behavior (client trace or the client's C text), and holds for that weapon's own actions only.",
+    "**Bow hip fire and musket hip fire (open, 2026-12-15):** the bow can still look like rapid fire on hip shots, and the musket crosshair and reload circle twitch. The changes of 2026-12-15 were undone (4d3be2a4): they came from retail data, not from the client's own rules, and the live test still showed both faults. A next fix starts from the client's real behavior (client trace or the client's C text), and holds for that weapon's own actions only. The retail judge (`just test-sim-judges`) shows where ours differs: on the musket our upper layer starts come about 11 records before retail's, on the bow our upper layer turns on and off where retail's does not, and our own states send no slayer marker (field 48). Each fix needs the owner's word first.",
     "**Live test of the jump landing speed fix (2026-12-14):** run, jump and land on keys and on a game pad, on open ground and on a road, then run around as usual. The body should keep its sprint speed after the landing, with no rubber band and no camera jerk. It is on the PC and the VM. Since 2026-12-15 also on both: run up stairs and jump onto or over the railing, straight and with forward and a side key; no stop on the rail and no pull back into the jump.",
     "**Live test of the pad stick fixes (2026-12-14):** with a game pad, reverse, sweep and flick the stick at a sprint and hold a half tilt; with keys, run, stop and turn as usual. No snap back is expected. Open from the same work: a block held through a weapon swap (the server drops the block at the swap; a red test is ready) and the faster speed gain of retail's sprint turn.",
     "**Live test of the 2026-12-14 batch:** sheathe and unsheathe a flail with a shield (keys and pad, standing and moving), and walk and run along fences, posts, crates and stairs. A run along a railing passed live on 2026-12-14.",
@@ -6848,6 +6852,7 @@
     "**Live test fixes 2026-12-12, content and live check:** run `content-tool random-encounters`, `creature-animations`, `seasonal-spawns` and `effect-areas`; then check an open inventory while running, an admin teleport to a shore town, a blunderbuss tap with a sword on the back bar, salvage of a rolled drop, and a new company crest."
   ],
   "done": [
+    "**Retail judge for bow and musket (2026-12-15):** a test feeds a retail clip's own inputs through the server and judges each own state against retail's. It agrees with every live test of the owner (all red) and is run on demand with `just test-sim-judges`. Tests only; the snap-back itself is not fixed.",
     "**Block on its own key (2026-12-15):** a player who rebinds block and not aim can block again. The server read the aim input as the block. Now block and aim each read their own input. Tests only; not played live yet.",
     "**Syndicate talk with Aventus (2026-12-15):** after the alpha, a talk with Aventus at the enclave now ends the step. The client names an NPC by the name its variants share (@9807_Aventus); the step wanted the record id (9807_Aventus_01). The same gap hit 388 talk steps. Not seen live.",
     "**Sim tests fast and capped (2026-12-15):** `just test-sim-fast` runs 2753 sim tests in under a minute; `just test-sim-slow` runs the 74 tests on the real level and retail data in about 2 minutes for each walk map mode. Each run has a hard 8 GB cap with no swap and a 15-minute limit. Before, one full run took 9 to 80 minutes and one ran 5 hours and filled the swap. The flaky mount test is fixed, and a replay of the live rail jump is a test now.",
@@ -7225,5 +7230,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-15",
-  "lastCommit": "338876d4"
+  "lastCommit": "fe9a0918"
 }
