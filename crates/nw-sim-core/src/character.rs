@@ -3286,6 +3286,10 @@ impl Character {
             self.heading = [way[0] / distance, way[1] / distance];
         }
         self.speed_mps = distance / dt_s;
+        // The roll ends the sprint's travel mode (`Sprint_TravelMode`), so the road boost counts
+        // its 3 s again from the sprint after it (retail bow window `Playthrough_Part_06`: a roll
+        // at d606, the sprint again at d615, the road speed 6.3 m/s from d671).
+        self.sprint_s = 0.0;
         self.dodge = Some(Dodge {
             is_back: dodge.is_back || step.back,
             moved: true,

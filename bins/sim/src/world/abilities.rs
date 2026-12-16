@@ -6587,6 +6587,103 @@ mod tests {
                 }
             }
 
+            /// The road boost's speed comes with the runner's `Traversal_Road_Sprint_Speed_Boost`,
+            /// 3 s of `Sprint_TravelMode` after the sprint that follows a roll. Live (local bot on
+            /// the retail bow window `Playthrough_Part_06`, 2026-12-16): ours ran at the road
+            /// speed (0.209 m a record) from d654, 16 records before the runner's boost held
+            /// (d670); the body counted its sprint time across the roll. Retail: 0.18 m a record
+            /// until d670, the road speed from d671. With a drawn bow and a sword, with keyboard
+            /// and controller.
+            #[test]
+            fn the_road_speed_after_a_roll_waits_for_the_runner_s_boost_with_keyboard_and_controller()
+             {
+                const ROAD_BOOST: &str = "Traversal_Road_Sprint_Speed_Boost";
+                const DODGE: &str = "Dodge";
+                const DODGE_ROLL: &str = "Dodge:Dodge_Roll_Fast[";
+                /// Records of sprint before the roll: less than the boost's 3 s.
+                const SPRINT_RECORDS: usize = 30;
+                /// Records after the roll, past the boost's 3 s of sprint after it.
+                const AFTER_ROLL_RECORDS: usize = 120;
+                /// The plain sprint speed, m/s, with room for the client frame's rounding: the
+                /// checks start once the roll's own speed has come down to it.
+                const SPRINT_MAX_MPS: f32 = nw_sim_core::character::SPRINT_SPEED_MPS + 0.05;
+                /// The road speed, m/s (`SprintSpeedMod` 0.15), with the same room.
+                const ROAD_MIN_MPS: f32 = nw_sim_core::character::SPRINT_SPEED_MPS
+                    * (1.0 + nw_sim_core::character::ROAD_SPRINT_SPEED_MOD)
+                    - 0.05;
+                /// Records the speed may take to reach the road speed once the boost runs.
+                const BOOST_RAMP_RECORDS: usize = 4;
+                const FORWARD_STICK: [f32; 2] = [0.0, 1.0];
+                for weapon in [BOW, SWORD] {
+                    for device in [InputDevice::Keys, InputDevice::Pad] {
+                        let mut driven = Driven::new(RETAIL, &[Armed::of(weapon, &[])]);
+                        driven.frame_s = CLIENT_FRAME_S;
+                        driven.device = device;
+                        let feet = driven.place();
+                        driven.world.ground = Arc::new(nw_sim_core::test_support::FlatRoad(feet.z));
+                        driven
+                            .world
+                            .world
+                            .get_mut::<Player>(driven.entity)
+                            .expect("player")
+                            .tracked
+                            .set_equip_load(nw_sim_core::equip_load::EquipLoad::Fast);
+                        match device {
+                            InputDevice::Keys => driven.hold(ClientKey::Forward),
+                            _ => driven.tilt(FORWARD_STICK),
+                        }
+                        for _ in 0..SPRINT_RECORDS {
+                            driven.read(&[]);
+                        }
+                        driven.read(&[ClientKey::Dodge]);
+                        assert!(
+                            driven
+                                .running()
+                                .iter()
+                                .any(|own| own.starts_with(DODGE_ROLL)),
+                            "{device:?}: {:?}",
+                            driven.running()
+                        );
+                        let mut last = driven.place();
+                        let mut boost_records = None;
+                        let mut settled = false;
+                        for record in 0..AFTER_ROLL_RECORDS {
+                            driven.read(&[]);
+                            let now = driven.place();
+                            let speed = (now.x - last.x).hypot(now.y - last.y) / CLIENT_FRAME_S;
+                            last = now;
+                            settled |= !driven.runs(DODGE) && speed <= SPRINT_MAX_MPS;
+                            if !settled {
+                                continue;
+                            }
+                            if driven.runs(ROAD_BOOST) {
+                                boost_records.get_or_insert(record);
+                            }
+                            match boost_records {
+                                None if speed > ROAD_MIN_MPS => panic!(
+                                    "{device:?} {}: the road speed {speed} at record {record} \
+                                     after the roll, before the runner's boost",
+                                    weapon.item_class
+                                ),
+                                Some(first) if record >= first + BOOST_RAMP_RECORDS => {
+                                    assert!(
+                                        speed > ROAD_MIN_MPS,
+                                        "{device:?} {}: {speed} at record {record}",
+                                        weapon.item_class
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                        assert!(
+                            boost_records.is_some(),
+                            "{device:?} {}: no boost",
+                            weapon.item_class
+                        );
+                    }
+                }
+            }
+
             /// The body stands while the runner plays `Idle` on its base layer, keys held or not
             /// ([`nw_sim_core::character::Character::set_base_idle`]). With no move block the
             /// runner leaves `Idle` in the record the move key first comes in, with the move
