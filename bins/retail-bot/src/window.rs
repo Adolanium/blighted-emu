@@ -44,7 +44,7 @@ pub const SETTLED_MS: u64 = 2_000;
 /// Digits after the point of a distance.
 const METRE_DIGITS: usize = 1;
 /// What a line writes for a value it does not have.
-const NONE: &str = "-";
+pub(crate) const NONE: &str = "-";
 
 /// Why one message of a window refuses it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,8 +55,6 @@ pub enum MessageReject {
     Interaction,
     /// A 1589 record with a `row_3_id`.
     RowThreeId,
-    /// A 1589 record with a non-empty element row 7, 8 or 9.
-    ElementRows,
     /// A client type outside the allow table.
     OutsideAllowTable(u64),
     /// A level load: a 1635 from the server or a 5181 from the client.
@@ -90,7 +88,6 @@ impl std::fmt::Display for Reject {
             MessageReject::Unread(why) => write!(out, "does not read: {why}"),
             MessageReject::Interaction => write!(out, "1589 interaction (Bit8 body)"),
             MessageReject::RowThreeId => write!(out, "1589 row 3 id"),
-            MessageReject::ElementRows => write!(out, "1589 element rows 7 to 9"),
             MessageReject::OutsideAllowTable(type_index) => {
                 write!(out, "client type {type_index} outside the allow table")
             }
@@ -312,17 +309,14 @@ fn input_send(
     })
 }
 
-/// Why a 1589 record refuses its window, if it does.
+/// Why a 1589 record refuses its window, if it does. Element rows 7 to 9 come with each bow,
+/// musket and blunderbuss shot (retail run `rapid-movement-and-weapons`: one record per hip
+/// shot); our server reads them and does nothing with them, so the bot sends them as recorded.
 fn record_reject(record: &InputRecord) -> Option<MessageReject> {
     if matches!(record.bit_8, Some(Bit8::Body(_))) {
         Some(MessageReject::Interaction)
     } else if record.row_3_id.is_some() {
         Some(MessageReject::RowThreeId)
-    } else if !(record.elements_104.is_empty()
-        && record.elements_192.is_empty()
-        && record.elements_96.is_empty())
-    {
-        Some(MessageReject::ElementRows)
     } else {
         None
     }
@@ -838,11 +832,17 @@ mod tests {
         assert_eq!(record_reject(&record), None, "an empty Bit8 names nothing");
         record.bit_8 = Some(Bit8::Body(vec![1]));
         assert_eq!(record_reject(&record), Some(MessageReject::Interaction));
+    }
+
+    #[test]
+    fn an_input_with_a_shot_s_element_rows_is_played() {
         let rows = InputRecord {
+            elements_104: vec![0],
+            elements_192: vec![0],
             elements_96: vec![0],
             ..InputRecord::default()
         };
-        assert_eq!(record_reject(&rows), Some(MessageReject::ElementRows));
+        assert_eq!(record_reject(&rows), None);
     }
 
     #[test]
