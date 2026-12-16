@@ -2788,7 +2788,7 @@
               "proof": "tests"
             },
             {
-              "check": "The retail bot (`bins/retail-bot`) is the one retail judge (2026-12-15, tests): it plays a retail window's own client messages to a running server and judges each own state against retail's state of the same number. It now also reports the layer starts that one side makes and the other does not (two numbers of slack), the start stamps of ours that do not name the state that sends them, and the differences of each field. A test judge inside the sim was removed. The bow and musket snap-back stays open.",
+              "check": "The retail bot (`bins/retail-bot`) is the one retail judge (2026-12-15, tests): it plays a retail window's own client messages to a running server and judges each own state against retail's state of the same number. It now also reports the layer starts that one side makes and the other does not (two numbers of slack), the start stamps of ours that do not name the state that sends them, and the differences of each field. A test judge inside the sim was removed. Since 2026-12-16 it also judges a recording that began after the login (it sends its own time sync request, and a layer or map the recording never holds is a note), and a long recording gives each clean part between refused messages. The bow and musket snap-back stays open.",
               "proof": "tests"
             }
           ]
@@ -7245,5 +7245,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-16",
-  "lastCommit": "75b84bdf"
+  "lastCommit": "e9236423"
 }
