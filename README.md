@@ -29,6 +29,10 @@ Each crate states its licence in its `Cargo.toml`. `cargo deny check` enforces t
 - Node.js (`just test-web` uses its built-in test runner; no npm packages)
 - Python 3 (`scripts/patch-client.py` and its test)
 - `cargo install --locked cargo-deny cargo-sweep just`
+- Windows builds also need: Visual Studio with the C++ workload (the MSVC toolchain) and
+  Strawberry Perl — the vendored OpenSSL build runs `perl ./Configure`, and the Perl bundled
+  with Git lacks required modules such as `ExtUtils::MakeMaker`. `nasm` is optional (it enables
+  the OpenSSL assembly routines; without it the build uses `no-asm`).
 
 ## Quick start
 
