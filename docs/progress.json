@@ -2756,6 +2756,10 @@
               "proof": "none"
             },
             {
+              "check": "A bow click inside a bow hip shot no longer starts the shot again, and the hip aim on the upper body plays on (2026-12-16, retail bot). An action tests its own animation when it asks to start again, as the client does; the bow hip shot only starts when its own animation is not playing. Retail bot on the owner's own bow hip spam: extra animation starts 135 to 19; movement, bow aim, sword and musket windows as before.",
+              "proof": "bots"
+            },
+            {
               "check": "The void gauntlet's and the ice gauntlet's basic attacks cast their own shots from the game data, a tap casts its light once and a held key casts the heavy that plays (2026-12-11, tests).",
               "proof": "tests"
             },
