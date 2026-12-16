@@ -586,6 +586,11 @@ const SPRINT_180_TURN_FRAGMENT: &str = "Sprint_LeftToRight_180";
 pub const SIDE_SPRINT_180_ACTIONS: [&str; 2] = ["Sprint_RightToLeft_180", "Sprint_LeftToRight_180"];
 /// The stop of a walk, a run or a sprint (`playeractions_nav.actionlist`).
 const NAV_STOP_FRAGMENT: &str = "Nav_Stop";
+/// The fragment a sprint stop goes on with when it gives way ([`CageRunner::note_sprint_stop`]).
+const STRAFE_FRAGMENT: &str = "Strafe";
+/// The sprint and its start (`playeractions_sprint.actionlist`): with tag `Sprint` on, they need
+/// the `Strafe` fragment playing, so a sprint stop that gives way lets them start.
+const SPRINT_ACTIONS: [&str; 2] = ["Sprint_Start", "Sprint"];
 /// How fast a `Nav_Stop` that holds the move keys brakes the body, m/s²: our rule, the client's
 /// ground deceleration (the `Deceleration` source of the move step `FUN_142a29f70`, 20 m/s²,
 /// Observed in its constants), not its key entry's `Decel` (40, and 12 with a melee weapon,
@@ -1140,10 +1145,10 @@ pub struct RunnerState {
     /// (`SetMannequinTagFromSource` [`PAPERDOLL_SOURCE`]): the weapon tags of the draws
     /// ([`CageRunner::drop_earlier_weapon_tags`]).
     hand_source_tags: Vec<String>,
-    /// The sprint stop that gave way ([`CageRunner::note_sprint_stop`]): the runner clock its
-    /// fragment started at and the start of the record it gave way in, microseconds.
+    /// The start of the record in which the sprint stop gave way
+    /// ([`CageRunner::note_sprint_stop`]), microseconds.
     #[serde(default)]
-    sprint_stop_gave_way: Option<(u64, u64)>,
+    sprint_stop_gave_way_us: Option<u64>,
     /// The inputs the lists read in the newest records ([`list_inputs`]), newest first. An input
     /// an action clears (`ClearInput`, `SetToggleInput`) reads off for the rest of the record and
     /// leaves the history; the next record reads it as it comes (Observed in the lists: the great
@@ -2101,7 +2106,8 @@ impl CageRunner {
                 })
                 .filter(|(_, keys)| KeyMotion::holds(keys))
                 .map(|(index, keys)| {
-                    if state.running[index]
+                    if self
+                        .action(state.running[index].entry)
                         .fragment
                         .eq_ignore_ascii_case(NAV_STOP_FRAGMENT)
                     {
@@ -4070,44 +4076,45 @@ impl CageRunner {
             })
     }
 
-    /// Notes the record in which the running sprint stop gives way: our rule, from retail's
-    /// timing, not from the client's code. A `Nav_Stop` on a `Sprint` row gives way in the first
-    /// record, with a move key or the stick held, whose start is at or past the end of its row's
-    /// `PreventNav` marker; no side sprint 180 ([`SIDE_SPRINT_180_ACTIONS`]) starts before the
-    /// record after it ([`Self::sprint_stop_holds`]). Measured (retail run `rapid-movement-and-weapons`,
-    /// 2026-12-16, 30 Hz records): 100 of 101 side sprint 180s started in the record after it,
-    /// at the stop's start + 4 records on the 100 ms rows (no weapon out, one-hand weapons,
-    /// gauntlets) and + 5 on the 133 ms rows (two-hand weapons, bow, guns, staffs, spear). What
-    /// holds the client's 180 off in the stop is Unknown: the 180's activation has no
-    /// `PreventNav` test, and `Nav_Stop` keeps Tag `Sprint` to its exit (client sweep note
-    /// 2026-12-10, `FUN_142b9ff30`).
+    /// Gives way the running sprint stop: our rule, from retail's timing and layers, not from
+    /// the client's code. A `Nav_Stop` on a `Sprint` row gives way in the first record, with a
+    /// move key or the stick held, whose start is at or past the end of its row's `PreventNav`
+    /// marker: it goes on with the `Strafe` fragment of its tags, so its layer keeps its start
+    /// and plays the strafe, and no side sprint 180 ([`SIDE_SPRINT_180_ACTIONS`]) starts before
+    /// the record after it ([`Self::sprint_stop_holds`]). Measured (retail run
+    /// `rapid-movement-and-weapons`, 2026-12-16, 30 Hz records): 100 of 101 side sprint 180s
+    /// started in the record after it, at the stop's start + 4 records on the 100 ms rows (no
+    /// weapon out, one-hand weapons, gauntlets) and + 5 on the 133 ms rows (two-hand weapons,
+    /// bow, guns, staffs, spear); in 92 of the 98 records before a side 180, layer 0 kept the
+    /// stop's start and played the `Strafe` sequence of the weapon, and the stop's tag `Sprint`
+    /// stays on (the 180 tests it). With tag `Sprint` on, `Sprint_Start` needs the `Strafe`
+    /// fragment playing (`playeractions_sprint.actionlist`): retail started it in the record
+    /// after the strafe record in 10 of the stops it gave way on a `Sprint` row. What switches the
+    /// client's stop to the strafe is Unknown: `Nav_Stop` has no `Strafe` fragment case, and it
+    /// keeps tag `Sprint` to its exit (client sweep note 2026-12-10, `FUN_142b9ff30`).
     fn note_sprint_stop(&self, state: &mut RunnerState, frame: &CageFrame<'_>) {
-        let Some((fragment_us, prevent_end_ms)) = self.sprint_stop(state, frame) else {
-            state.sprint_stop_gave_way = None;
+        let Some((index, fragment_us, prevent_end_ms)) = self.sprint_stop(state, frame) else {
             return;
         };
-        if state
-            .sprint_stop_gave_way
-            .is_some_and(|(stop_us, _)| stop_us == fragment_us)
-        {
-            return;
-        }
-        state.sprint_stop_gave_way = None;
         let moving = frame.stick.is_some()
             || MOVE_KEY_INPUTS
                 .iter()
                 .any(|key| state.input_in(0, key, false));
         if moving && span_ms(fragment_us, state.record_start_us) >= prevent_end_ms {
-            state.sprint_stop_gave_way = Some((fragment_us, state.record_start_us));
+            let scopes = state.running[index].scopes.clone();
+            self.switch_fragment(state, index, STRAFE_FRAGMENT.to_owned(), scopes);
+            state.sprint_stop_gave_way_us = Some(state.record_start_us);
         }
     }
 
-    /// The running `Nav_Stop` on a `Sprint` row: the runner clock its fragment started at,
-    /// microseconds, and the end of its row's `PreventNav` marker, ms.
-    fn sprint_stop(&self, state: &RunnerState, frame: &CageFrame<'_>) -> Option<(u64, u64)> {
+    /// The running `Nav_Stop` on a `Sprint` row that has not given way: its index, the runner
+    /// clock its fragment started at, microseconds, and the end of its row's `PreventNav`
+    /// marker, ms.
+    fn sprint_stop(&self, state: &RunnerState, frame: &CageFrame<'_>) -> Option<(usize, u64, u64)> {
         RunnerWorld::of(self, state, frame)
             .rows()
-            .find_map(|(running, row)| {
+            .enumerate()
+            .find_map(|(index, (running, row))| {
                 let row = row.filter(|row| {
                     running.fragment.eq_ignore_ascii_case(NAV_STOP_FRAGMENT)
                         && row
@@ -4120,26 +4127,25 @@ impl CageRunner {
                     .iter()
                     .find(|marker| marker.name.eq_ignore_ascii_case(PREVENT_NAV_MARKER))?
                     .end_ms?;
-                Some((running.fragment_us, prevent_end_ms))
+                Some((index, running.fragment_us, prevent_end_ms))
             })
     }
 
-    /// Whether `entry`, a side sprint 180, waits on the running sprint stop: it has not given way
-    /// in a record before this one ([`Self::note_sprint_stop`]).
+    /// Whether `entry` waits on the sprint stop ([`Self::note_sprint_stop`]): a side sprint 180
+    /// while the stop has not given way, and a side sprint 180, `Sprint_Start` or `Sprint` in
+    /// the record it gave way in (retail started none of them before the record after the strafe
+    /// record).
     fn sprint_stop_holds(&self, state: &RunnerState, frame: &CageFrame<'_>, entry: usize) -> bool {
         let name = &self.action(entry).name;
-        SIDE_SPRINT_180_ACTIONS
+        let side_180 = SIDE_SPRINT_180_ACTIONS
             .iter()
-            .any(|action| action.eq_ignore_ascii_case(name))
-            && self
-                .sprint_stop(state, frame)
-                .is_some_and(|(fragment_us, _)| {
-                    state
-                        .sprint_stop_gave_way
-                        .is_none_or(|(stop_us, record_us)| {
-                            stop_us != fragment_us || record_us == state.record_start_us
-                        })
-                })
+            .any(|action| action.eq_ignore_ascii_case(name));
+        let gave_way_now = state.sprint_stop_gave_way_us == Some(state.record_start_us);
+        (side_180 && (gave_way_now || self.sprint_stop(state, frame).is_some()))
+            || (gave_way_now
+                && SPRINT_ACTIONS
+                    .iter()
+                    .any(|action| action.eq_ignore_ascii_case(name)))
     }
 
     /// Step 2: the entries that ask to start, in queue order; an entry of `finished` asks no more

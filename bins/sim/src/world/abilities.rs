@@ -7556,8 +7556,8 @@ mod tests {
             /// is at or past its row's `PreventNav` end ([`CageRunner`] `note_sprint_stop`). The
             /// body brakes until then and takes the turn clip's slide in the 180's first record.
             /// Retail run `rapid-movement-and-weapons` (2026-12-16, 30 Hz records): 100 of 101
-            /// side sprint 180s started so, after one `Strafe` record; the slide speed (6.9 to
-            /// 7.4 m/s) came in the 180's first record. Live 2026-12-08 10:41:54 UTC (records 371
+            /// side sprint 180s started so, after one `Strafe` record in which the stop kept its
+            /// layer start; the slide speed (6.9 to 7.4 m/s) came in the 180's first record. Live 2026-12-08 10:41:54 UTC (records 371
             /// to 382): ours played `Nav_Stop` to 378 and `Sprint_Start` at 379, with no 180.
             #[test]
             fn a_side_sprint_reversed_after_a_short_stop_plays_the_180_turn_with_keyboard_and_controller()
@@ -7575,6 +7575,8 @@ mod tests {
                 /// out (`player-cage.json`), ms.
                 const PREVENT_NAV_MS: usize = 100;
                 const SPRINT_START: &str = "Sprint_Start";
+                /// The stop's action playing the strafe fragment ([`CageRunner::running`]).
+                const STOP_GIVEN_WAY: &str = "Nav_Stop:Strafe";
                 /// `LockedStrafeMovement_Alternate`, the strafe lock a game pad's tests read: bit
                 /// 17 of the list's settings (`player-cage.json` `player_settings`).
                 const PAD_STRAFE_LOCK_BIT: u32 = 17;
@@ -7689,6 +7691,15 @@ mod tests {
                                 driven.runs(turn),
                                 turned,
                                 "{case}: old-way steps {old_way_steps:?} of the sprint's, {plays:?}"
+                            );
+                            let gave_way = plays.len() == gives_way + 1;
+                            assert_eq!(
+                                driven
+                                    .running()
+                                    .iter()
+                                    .any(|play| play.starts_with(STOP_GIVEN_WAY)),
+                                gave_way,
+                                "{case}: {plays:?}"
                             );
                         }
                         assert!(!driven.runs(SPRINT_START), "{case}: {plays:?}");
