@@ -190,7 +190,11 @@
               "proof": "tests"
             },
             {
-              "check": "The launcher makes the patched client copy itself before each play, with no Python (tests only, 2026-12-11): it applies the same exe changes as `scripts/patch-client.py` (the certificate bypass, exit to desktop, offline Steam ticket, typed chat and the Amazon account link changes, and the AWS proxy on Windows) from the official `NewWorld.exe`. It first checks the exe's SHA-256 against build 25810808 and refuses a client of another build with a clear message. On the real client its copy is byte for byte the copy that the Python tool makes. Not yet played live from a copy that the launcher made; the Lua pop-up patch is still done by the Python tool only.",
+              "check": "The launcher makes the patched client copy itself before each play, with no Python (tests only, 2026-12-11): it applies the same exe changes as `scripts/patch-client.py` (the certificate bypass, exit to desktop, offline Steam ticket, typed chat and the Amazon account link changes, and the AWS proxy on Windows) from the official `NewWorld.exe`. It first checks the exe's SHA-256 against build 25810808 and refuses a client of another build with a clear message. On the real client its copy is byte for byte the copy that the Python tool makes. Not yet played live from a copy that the launcher made.",
+              "proof": "tests"
+            },
+            {
+              "check": "The launcher also makes the Lua pop-up patch of the client pak before each play, on Windows and on Linux, with no Python and no outside helper (tests only, 2026-12-16): it stubs the two Amazon account link functions of the landing screen script in a copy of `DataStrm-part3.pak`, reads the Oodle entry with the server's own decoder, and skips the work while both paks are unchanged. On the real client its copy is byte for byte the copy that `scripts/patch-client-lua.py` makes. Not yet played live from a copy that the launcher made; not yet run on Windows.",
               "proof": "tests"
             },
             {
@@ -7231,5 +7235,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-16",
-  "lastCommit": "c0078df5"
+  "lastCommit": "b3bcf5e2"
 }
