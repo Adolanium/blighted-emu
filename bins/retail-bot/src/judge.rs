@@ -13,7 +13,7 @@
 //! state that sends it ([`Stamp`]): a start a number apart from retail's keeps a different
 //! stamp until the next start, so the field compare alone shows it in every state after it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use nw_messages::{InputPosition, SLAYER_LAYERS};
 use nw_rep_client::own_state::OwnState;
@@ -185,6 +185,44 @@ impl Judgement {
         }
         counts
     }
+}
+
+/// The slayer layer of the arms: its sequences name the weapon (retail run
+/// `rapid-movement-and-weapons`: a bow hip shot `33/4720`, a musket hip shot `33/74`).
+const ARMS_LAYER: usize = 1;
+/// The sequence of a layer at rest.
+const REST_SEQUENCE: u64 = 0;
+
+/// The arm-layer sequences other than the rest that `side` plays in its window.
+fn arm_sequences(side: Side<'_>) -> BTreeSet<u64> {
+    side.states
+        .iter()
+        .filter(|state| side.window.holds(state.time_ms))
+        .filter_map(|state| state.kept.layers[ARMS_LAYER].sequence)
+        .filter(|&sequence| sequence != REST_SEQUENCE)
+        .collect()
+}
+
+/// The difference that stops the judge when both sides play arm actions and share none: the
+/// two characters hold different weapons (a ledger that starts after the login sends no slot
+/// list, so the bot's gear may not be retail's), not a fault of the server's actions.
+pub fn weapon_difference(retail: Side<'_>, ours: Side<'_>) -> Option<String> {
+    let (retail, ours) = (arm_sequences(retail), arm_sequences(ours));
+    let listed = |sequences: &BTreeSet<u64>| {
+        sequences
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    (!retail.is_empty() && !ours.is_empty() && retail.is_disjoint(&ours)).then(|| {
+        format!(
+            "weapon: retail's arm-layer (L1) sequences {} and ours {} share none: the two \
+             characters hold different weapons",
+            listed(&retail),
+            listed(&ours)
+        )
+    })
 }
 
 /// Judges `ours` against `retail`.
@@ -438,6 +476,28 @@ mod tests {
         assert!(judgement.only_ours.is_empty());
         let reverse = judge(side(&ours.states), side(&retail.states));
         assert_eq!(reverse.only_ours.len(), 1);
+    }
+
+    #[test]
+    fn arm_sequences_with_none_in_common_are_a_weapon_difference() {
+        const BOW_SHOT: u64 = 4720;
+        const MUSKET_SHOT: u64 = 74;
+        let read = own_states_of(&states(None)).states;
+        let arms = |sequence: u64| {
+            let mut states = read.clone();
+            states[1].kept.layers[UPPER_LAYER].sequence = Some(sequence);
+            states[2].kept.layers[UPPER_LAYER].sequence = Some(REST_SEQUENCE);
+            states
+        };
+        let (bow, musket) = (arms(BOW_SHOT), arms(MUSKET_SHOT));
+        let line = weapon_difference(side(&bow), side(&musket)).expect("different weapons");
+        assert!(line.contains("sequences 4720 and ours 74"), "{line}");
+        assert_eq!(weapon_difference(side(&bow), side(&bow)), None);
+        assert_eq!(
+            weapon_difference(side(&bow), side(&read)),
+            None,
+            "a side with no arm action names no weapon"
+        );
     }
 
     /// An upper-layer state of the start tests.

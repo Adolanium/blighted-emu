@@ -127,7 +127,8 @@ pub struct Script {
 
 impl Script {
     /// The script of `window` of one retail connection (`messages` in ledger order; `states`,
-    /// its own states).
+    /// its own states; `slots`, a start of the same character whose slot lists fill the ones the
+    /// connection did not send whole, [`StartReader::with_slots_of`]).
     ///
     /// # Errors
     ///
@@ -136,10 +137,11 @@ impl Script {
         messages: &[RawMessage],
         window: Window,
         states: &[OwnState],
+        slots: Option<&StartReader>,
     ) -> Result<Self, ScriptError> {
         let plan = WindowPlan::of(messages, window, states).map_err(ScriptError::Window)?;
         let retail_entity = own_entity(messages)?;
-        let retail_start = StartReader::read(messages, window.from_ms);
+        let retail_start = StartReader::read(messages, window.from_ms).with_slots_of(slots);
         let setup = retail_start.setup();
         let lead_in = lead_in(messages, window.from_ms, retail_start.active_weapon())
             .into_iter()
@@ -769,7 +771,7 @@ mod tests {
     #[test]
     fn the_login_answers_are_the_last_recorded_before_the_window() {
         let (messages, window, states) = retail();
-        let script = Script::of(&messages, window, &states).expect("script");
+        let script = Script::of(&messages, window, &states, None).expect("script");
         assert!(script.answers.time_sync.is_some());
         assert_eq!(script.answers.level_ack, None);
         assert_eq!(
@@ -872,7 +874,7 @@ mod tests {
     #[test]
     fn the_bot_sends_the_window_as_planned() {
         let (messages, window, states) = retail();
-        let mut script = Script::of(&messages, window, &states).expect("script");
+        let mut script = Script::of(&messages, window, &states, None).expect("script");
         script.gm_lines = vec![GM_LINE.to_owned()];
         let plan = script.plan.clone();
         let (notes, seen, ledger) = play(script);
@@ -958,7 +960,7 @@ mod tests {
     #[test]
     fn a_ledger_without_a_time_sync_request_gets_ours() {
         let (messages, window, states) = retail_with(&[]);
-        let script = Script::of(&messages, window, &states).expect("script");
+        let script = Script::of(&messages, window, &states, None).expect("script");
         assert_eq!(script.answers.time_sync, None);
         let (notes, seen, ledger) = play(script);
         assert!(seen.contains(&TIME_SYNC_REQUEST_TYPE_INDEX));

@@ -177,6 +177,8 @@ struct Worn {
     hidden_items: Kept<ItemRecord>,
     /// The last `activeMap` (public child 2).
     active: Option<SlotBits>,
+    /// The slot lists came from another ledger of the character ([`StartReader::with_slots_of`]).
+    slots_borrowed: bool,
 }
 
 impl Worn {
@@ -224,6 +226,13 @@ impl Worn {
         if !self.seen {
             setup.cannot("worn items: no paperdoll state before the start".to_owned());
             return;
+        }
+        if self.slots_borrowed {
+            setup.cannot(
+                "worn items: the slot ids come from another ledger of the character; its slot \
+                 order is taken as this one's (Inferred)"
+                    .to_owned(),
+            );
         }
         if self.visible_slots.whole
             && self.visible_items.whole
@@ -304,6 +313,28 @@ pub struct StartReader {
 }
 
 impl StartReader {
+    /// This start with the slot lists of `other`, a start of the same character that has them
+    /// whole, where this ledger did not send its own whole: a ledger that starts after the login
+    /// sends only the changed items (retail run `rapid-movement-and-weapons`: items at indexes
+    /// 5 and 7, no slot id; the character's 2026-12-14 login lists slots 0, 27, 4, 3, 48, 25,
+    /// 2, 24, 1).
+    #[must_use]
+    pub fn with_slots_of(mut self, other: Option<&Self>) -> Self {
+        let Some(other) = other else {
+            return self;
+        };
+        let worn = &mut self.worn;
+        if !worn.visible_slots.whole && other.worn.visible_slots.whole {
+            worn.visible_slots = other.worn.visible_slots.clone();
+            worn.slots_borrowed = true;
+        }
+        if !worn.hidden_slots.whole && other.worn.hidden_slots.whole {
+            worn.hidden_slots = other.worn.hidden_slots.clone();
+            worn.slots_borrowed = true;
+        }
+        self
+    }
+
     /// The retail start: the server messages of `messages` (one connection, in ledger order)
     /// before `start_ms`.
     pub fn read(messages: &[RawMessage], start_ms: u64) -> Self {
@@ -1109,6 +1140,67 @@ mod tests {
         assert_eq!(setup.cannot_yet.len(), 2, "{setup:?}");
         assert!(setup.cannot_yet[0].contains("in slot 25"));
         assert!(setup.cannot_yet[1].contains(&format!("#{RING_INDEX} in {RING_SLOT}")));
+    }
+
+    #[test]
+    fn a_late_start_takes_the_slot_ids_of_another_start_of_the_character() {
+        use nw_messages::{PaperdollOwner, PaperdollPublic};
+
+        /// The retail run's bow, sent as a change at index 7 only, and the paperdoll component.
+        const BOW_INDEX: u32 = 19933;
+        const BOW_SCORE: u32 = 600;
+        const BOW_AT: u32 = 7;
+        const PAPERDOLL_COMPONENT: u64 = 1;
+        /// The slot list of the character's own login (2026-12-14).
+        const LOGIN_SLOTS: [u32; 9] = [0, 27, 4, 3, 48, 25, 2, 24, 1];
+        let start = |state: PaperdollState| {
+            let mut ledger = TestLedger::default();
+            ledger.server(&[bundle(vec![BundleMember {
+                component: PAPERDOLL_COMPONENT,
+                state: MemberState::Paperdoll(Box::new(state)),
+            }])]);
+            start_of(&ledger, u64::MAX)
+        };
+        let late = start(PaperdollState {
+            owner: Some(PaperdollOwner {
+                visible_items: Some(ReplicatedList::Changes(vec![ListChange {
+                    index: BOW_AT,
+                    version: VERSION,
+                    value: ItemRecord {
+                        item_index: BOW_INDEX,
+                        gear_score: BOW_SCORE,
+                        ..ItemRecord::default()
+                    },
+                }])),
+                ..PaperdollOwner::default()
+            }),
+            ..PaperdollState::default()
+        });
+        let login = start(PaperdollState {
+            public: Some(PaperdollPublic {
+                visible_slots: Some(ReplicatedList::Full(FullList {
+                    version: Some(VERSION),
+                    elements: LOGIN_SLOTS.to_vec(),
+                })),
+                ..PaperdollPublic::default()
+            }),
+            ..PaperdollState::default()
+        });
+        let wear = format!(
+            "!wear #{BOW_INDEX} {} {BOW_SCORE}",
+            slot::MAIN_HAND_OPTION_1
+        );
+        let alone = late.setup();
+        assert!(!alone.gm_lines.contains(&wear), "{alone:?}");
+        let setup = late.with_slots_of(Some(&login)).setup();
+        assert!(setup.gm_lines.contains(&wear), "{setup:?}");
+        assert!(
+            setup
+                .cannot_yet
+                .iter()
+                .any(|line| line.contains("slot ids come from another ledger")),
+            "{setup:?}"
+        );
     }
 
     #[test]

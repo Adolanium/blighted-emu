@@ -24,7 +24,7 @@ use nw_rep_client::own_state::own_states;
 use nw_rep_client::rep::{OwnLedger, RepClient, RepError};
 use nw_rep_client::udp::{Hold, RunError, run_rep_with};
 use retail_bot::census::Census;
-use retail_bot::judge::{Side, Window, judge};
+use retail_bot::judge::{Side, Window, judge, weapon_difference};
 use retail_bot::report::{Judged, SideSource, render, render_run};
 use retail_bot::send::{Player, SETTLE_MS, Script, ScriptError};
 use retail_bot::setup::{StartReader, damage_difference, damage_taken};
@@ -79,6 +79,8 @@ enum Command {
         connection: ConnectionId,
         /// The window's start (Unix milliseconds).
         start_ms: u64,
+        #[command(flatten)]
+        slots: SlotsFrom,
     },
     /// Logs in to a server, plays one retail window there, and judges the server's answers.
     Run(Box<RunArgs>),
@@ -142,6 +144,34 @@ struct RunArgs {
     /// The output directory: the bot's ledger and the report.
     #[arg(long)]
     out: PathBuf,
+    #[command(flatten)]
+    slots: SlotsFrom,
+}
+
+/// Another ledger of the same character, whose last whole slot lists stand in for the ones the
+/// retail ledger did not send ([`StartReader::with_slots_of`]).
+#[derive(clap::Args)]
+struct SlotsFrom {
+    /// The other ledger.
+    #[arg(long)]
+    slots_from: Option<PathBuf>,
+    /// Its connection, `context:number`; needed when it holds more than one.
+    #[arg(long, requires = "slots_from")]
+    slots_connection: Option<ConnectionId>,
+}
+
+impl SlotsFrom {
+    /// The other ledger's start at its end, when one is given.
+    fn read(&self) -> Result<Option<StartReader>, BotError> {
+        let Some(path) = &self.slots_from else {
+            return Ok(None);
+        };
+        let ledger = read_retail(path)?;
+        let span = pick(path, &ledger, self.slots_connection)?;
+        let read =
+            connection_messages(&ledger, span.id).map_err(|source| ledger_error(path, source))?;
+        Ok(Some(StartReader::read(&read.messages, u64::MAX)))
+    }
 }
 
 /// Why a tool run failed.
@@ -241,6 +271,7 @@ fn run(cli: Cli) -> Result<(), BotError> {
             ledger: path,
             connection,
             start_ms,
+            slots,
         } => {
             let ledger = read_retail(&path)?;
             let span = pick(&path, &ledger, Some(connection))?;
@@ -248,7 +279,10 @@ fn run(cli: Cli) -> Result<(), BotError> {
                 .map_err(|source| ledger_error(&path, source))?;
             print!(
                 "{}",
-                StartReader::read(&read.messages, start_ms).setup().render()
+                StartReader::read(&read.messages, start_ms)
+                    .with_slots_of(slots.read()?.as_ref())
+                    .setup()
+                    .render()
             );
             Ok(())
         }
@@ -278,9 +312,11 @@ fn run(cli: Cli) -> Result<(), BotError> {
             let ours = SideData::read(&bot_ledger, &bot_bytes, bot_span.id, bot_window)?;
             let judgement = judge(retail.side(), ours.side());
             let differs = damage_difference(retail.damage, ours.damage)
-                .map(|line| format!("START DIFFERS\t{line}\tnot judged (design 2.4)\n"));
-            let text =
-                differs.unwrap_or_default() + &render(&retail.source, &ours.source, &judgement);
+                .into_iter()
+                .chain(weapon_difference(retail.side(), ours.side()))
+                .map(|line| format!("START DIFFERS\t{line}\tnot judged (design 2.4)\n"))
+                .collect::<String>();
+            let text = differs + &render(&retail.source, &ours.source, &judgement);
             match out {
                 Some(path) => {
                     std::fs::write(&path, text).map_err(|source| BotError::File { path, source })
@@ -305,6 +341,7 @@ async fn play(args: RunArgs) -> Result<(), BotError> {
         &retail.messages,
         args.window,
         &own_states(&retail.messages).states,
+        args.slots.read()?.as_ref(),
     )?;
     let hold = Hold::For(Duration::from_millis(script.play_ms()) + LOGIN_ALLOWANCE);
     std::fs::create_dir_all(&args.out).map_err(|source| BotError::File {
@@ -378,6 +415,9 @@ async fn play(args: RunArgs) -> Result<(), BotError> {
             notes
                 .start_differs
                 .extend(damage_difference(retail.damage, ours.damage));
+            notes
+                .start_differs
+                .extend(weapon_difference(retail.side(), ours.side()));
             let judgement = judge(retail.side(), ours.side());
             render_run(
                 &notes,
