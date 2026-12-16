@@ -2797,7 +2797,12 @@ impl Character {
     /// movement key the client's body stood in 7,491 of 7,542 records; each of the other 51 was
     /// one record's jump, a pull-in of the live server. A right-click aim cut a sprint's
     /// `Nav_Stop` to `Idle` (record 4716 of `test-20261208c`) and the client stood at once where
-    /// ours slid on 0.16 m.
+    /// ours slid on 0.16 m. The runner steps before the body in each record, so `Idle` with a
+    /// movement key held is a record in which the runner refused every move action: the bag
+    /// over its limit (`IfEncumbered` in `Nav`, `Nav_Start`, `Sprint_Start` and `Dodge` of the
+    /// retail lists, build 25810808), or a control that stops it (`IfCanNav`). Observed (local
+    /// retail-bot run 2026-12-15, a character with 100 bag items): the runner stayed in `Idle`
+    /// while ours moved the body at 5.5 m/s on the keys.
     pub const fn set_base_idle(&mut self, base_idle: bool) {
         self.base_idle = base_idle;
     }
@@ -3543,8 +3548,8 @@ impl Character {
             // c=1313..1328).
             return self.stand_still();
         }
-        // The base layer's `Idle` with no movement key stands ([`Character::set_base_idle`]).
-        if self.base_idle && !intent.moves() && !dashing && !self.swimming && self.mount.is_none() {
+        // The base layer's `Idle` stands the body, keys held or not ([`Character::set_base_idle`]).
+        if self.base_idle && !dashing && !self.swimming && self.mount.is_none() {
             return self.stand_still();
         }
         let just_blocked = intent.block && !self.was_blocking;
@@ -9317,7 +9322,7 @@ mod tests {
     }
 
     #[test]
-    fn the_base_layers_idle_stands_a_stopping_body_with_keyboard_and_controller() {
+    fn the_base_layers_idle_stands_the_body_keys_held_or_not_with_keyboard_and_controller() {
         // Live play `test-20261208c` records 4712..4716: a drawn sprint released at 4713 slid
         // in `Nav_Stop`, the aim key cut it to `Idle` at 4716 and the client stood from there.
         let moving = |pad: bool| {
@@ -9351,7 +9356,15 @@ mod tests {
                     && character.is_resting(),
                 "pad {pad}: the base layer's Idle with no key stands the body at once"
             );
-            // A movement key in a record that still plays Idle moves the body.
+            // A movement key in a record that still plays Idle (the runner refused the move)
+            // moves nothing; the runner's move action moves the body.
+            character.step(moving(pad), &Flat, SEA);
+            character.step(moving(pad), &Flat, SEA);
+            assert!(
+                idle.horizontal_distance(character.position()) < CLOSE && character.is_resting(),
+                "pad {pad}: a key held in Idle moves nothing"
+            );
+            character.set_base_idle(false);
             character.step(moving(pad), &Flat, SEA);
             character.step(moving(pad), &Flat, SEA);
             assert!(

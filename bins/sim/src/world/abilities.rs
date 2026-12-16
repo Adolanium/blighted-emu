@@ -6587,6 +6587,84 @@ mod tests {
                 }
             }
 
+            /// The body stands while the runner plays `Idle` on its base layer, keys held or not
+            /// ([`nw_sim_core::character::Character::set_base_idle`]). With no move block the
+            /// runner leaves `Idle` in the record the move key first comes in, with the move
+            /// action of the key, so that rule never stands a body for a record: walk, run (a
+            /// drawn bow sprints), the sprint start of a sheathed body and a move during a bow
+            /// draw, with keyboard and controller (the walk with the keyboard's walk key only).
+            #[test]
+            fn a_move_key_leaves_idle_in_its_first_record_with_keyboard_and_controller() {
+                const IDLE: &str = "Idle";
+                const NAV_START: &str = "Nav_Start";
+                const SPRINT_START: &str = "Sprint_Start";
+                /// Records at rest before the key: the runner settles in `Idle`.
+                const SETTLE_RECORDS: usize = 30;
+                /// Records of a held left button before the move key: the bow draws.
+                const DRAW_RECORDS: usize = 6;
+                /// Records with the move key that are checked.
+                const MOVE_RECORDS: usize = 4;
+                const FORWARD_STICK: [f32; 2] = [0.0, 1.0];
+                #[derive(Clone, Copy, Debug)]
+                enum Start {
+                    Walk,
+                    Run,
+                    Sprint,
+                    DuringDraw,
+                }
+                let cases = [
+                    (InputDevice::Keys, Start::Walk, NAV_START),
+                    (InputDevice::Keys, Start::Run, SPRINT_START),
+                    (InputDevice::Keys, Start::Sprint, SPRINT_START),
+                    (InputDevice::Keys, Start::DuringDraw, NAV_START),
+                    (InputDevice::Pad, Start::Run, SPRINT_START),
+                    (InputDevice::Pad, Start::Sprint, SPRINT_START),
+                    (InputDevice::Pad, Start::DuringDraw, NAV_START),
+                ];
+                for (device, start, action) in cases {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(BOW, &[])]);
+                    if matches!(start, Start::Sprint) {
+                        driven.put_away();
+                    }
+                    for _ in 0..SETTLE_RECORDS {
+                        driven.read(&[]);
+                    }
+                    if matches!(start, Start::DuringDraw) {
+                        driven.hold(CLICK);
+                        for _ in 0..DRAW_RECORDS {
+                            driven.read(&[]);
+                        }
+                    }
+                    assert!(
+                        driven.runs(IDLE),
+                        "{device:?} {start:?}: before the key: {:?}",
+                        driven.running()
+                    );
+                    let before = driven.place();
+                    match (device, start) {
+                        (InputDevice::Keys, Start::Walk) => {
+                            driven.hold(ClientKey::Walk);
+                            driven.hold(ClientKey::Forward);
+                        }
+                        (InputDevice::Keys, _) => driven.hold(ClientKey::Forward),
+                        _ => driven.tilt(FORWARD_STICK),
+                    }
+                    for record in 0..MOVE_RECORDS {
+                        driven.read(&[]);
+                        assert!(
+                            !driven.runs(IDLE) && driven.runs(action),
+                            "{device:?} {start:?}: record {record} with the key runs {action}, \
+                             not Idle: {:?}",
+                            driven.running()
+                        );
+                    }
+                    assert!(
+                        before.horizontal_distance(driven.place()) > 0.0,
+                        "{device:?} {start:?}: the key moves the body"
+                    );
+                }
+            }
+
             /// Live 2026-12-12 19:44:43 UTC (records 49307 to 49324): a player ran forward and
             /// opened the inventory for 0.46 s with the forward key held. Ours stood the body in
             /// each record of the open screen, for the running inventory's
