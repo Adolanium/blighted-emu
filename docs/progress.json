@@ -6860,6 +6860,7 @@
     "**Live test fixes 2026-12-12, content and live check:** run `content-tool random-encounters`, `creature-animations`, `seasonal-spawns` and `effect-areas`; then check an open inventory while running, an admin teleport to a shore town, a blunderbuss tap with a sword on the back bar, salvage of a rolled drop, and a new company crest."
   ],
   "done": [
+    "**Road speed after a roll (2026-12-16):** a dodge roll now starts the road sprint boost's 3 s wait again, as on retail. The body kept its sprint time across the roll and ran at road speed too early, so the client snapped it back. On the retail bot's bow window the place gap at the end fell from 1.17 m to 0.30 m. Checked with the retail bot on the local server; not played live by a player yet.",
     "**Retail judge for bow and musket (2026-12-15):** the retail bot is the one retail judge. It now also reports the layer starts each side makes, the start stamps of ours that break retail's rule, and the differences of each field. The bot now starts each window the way retail does: it draws retail's weapon with retail's own key press and plays retail's inputs of the two seconds before the window, so a sword window and two bow windows are judged. Before each window it now empties the bag, which had grown each run until the character was too heavy to move, and takes off gear that retail does not wear in that window; on a bow window the missing layer starts fell from 14 to 5, with 7 starts that ours makes and retail does not. No musket window can be played yet. Tests only; the snap-back itself is not fixed.",
     "**Too heavy to move (2026-12-16):** a character over the weight limit no longer slides along while its moves are blocked. The game's actions stop every move at that weight, but a held move key still moved the body. Now the body stands while no move action runs. Checked with the retail bot on the local server; not played live by a player yet.",
     "**Block on its own key (2026-12-15):** a player who rebinds block and not aim can block again. The server read the aim input as the block. Now block and aim each read their own input. Tests only; not played live yet.",
@@ -7239,5 +7240,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-16",
-  "lastCommit": "b3bcf5e2"
+  "lastCommit": "f517a6ce"
 }
