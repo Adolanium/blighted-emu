@@ -7551,16 +7551,14 @@ mod tests {
                 );
             }
 
-            /// A side sprint reversed after a short stop plays the sprint 180 turn of its side.
-            /// Observed (live 2026-12-08 10:41:54 UTC, strafe lock on, records 371 to 382): the
-            /// right key up for four records (`Nav_Stop` from 371), the left key down at 375,
-            /// the client's `Sprint_RightToLeft_180` at 376; ours played `Nav_Stop` to 378 and
-            /// `Sprint_Start` at 379 (its `IfVelocityDirection` had no answer). The body takes the
-            /// turn clip's slide from the record after the new side's key, drawn after four stop
-            /// records and sheathed (keys) after one to four (live 2026-12-11 sim-3 with the client
-            /// trace, sheathed: key and slide records 62898/62899 after one stop record,
-            /// 62993/62994 after two, 31876/31877 after three; the server slid one or two
-            /// records late, gaps up to 1.08 m).
+            /// A side sprint reversed after a short stop plays the sprint 180 turn of its side,
+            /// in the record after the first record from the new side's key whose `Nav_Stop` time
+            /// is at or past its row's `PreventNav` end ([`CageRunner`] `note_sprint_stop`). The
+            /// body brakes until then and takes the turn clip's slide in the 180's first record.
+            /// Retail run `rapid-movement-and-weapons` (2026-12-16, 30 Hz records): 100 of 101
+            /// side sprint 180s started so, after one `Strafe` record; the slide speed (6.9 to
+            /// 7.4 m/s) came in the 180's first record. Live 2026-12-08 10:41:54 UTC (records 371
+            /// to 382): ours played `Nav_Stop` to 378 and `Sprint_Start` at 379, with no 180.
             #[test]
             fn a_side_sprint_reversed_after_a_short_stop_plays_the_180_turn_with_keyboard_and_controller()
              {
@@ -7571,8 +7569,11 @@ mod tests {
                 const STOP_RECORDS: usize = 4;
                 /// The fewest records with no key before a sheathed turn (live 62897).
                 const SHEATHED_MIN_STOP_RECORDS: usize = 1;
-                /// The records from the new side's key to its turn (live 375 to 376).
-                const TURN_RECORDS: usize = 2;
+                /// The most records from the new side's key to its turn.
+                const TURN_RECORDS: usize = 6;
+                /// The `PreventNav` end of the sprint `Nav_Stop` rows of a sword and of no weapon
+                /// out (`player-cage.json`), ms.
+                const PREVENT_NAV_MS: usize = 100;
                 const SPRINT_START: &str = "Sprint_Start";
                 /// `LockedStrafeMovement_Alternate`, the strafe lock a game pad's tests read: bit
                 /// 17 of the list's settings (`player-cage.json` `player_settings`).
@@ -7664,27 +7665,41 @@ mod tests {
                             driven.read(&[]);
                         }
                         side(&mut driven, Some(to_key), to_stick);
+                        // The `Nav_Stop` time at the start of the n-th record from the key.
+                        let stop_ms = |records: usize| {
+                            (stop_records + records) * usize::try_from(TICK_MS).expect("a frame")
+                        };
+                        let gives_way = (0..TURN_RECORDS)
+                            .find(|records| stop_ms(*records) >= PREVENT_NAV_MS)
+                            .expect("the stop gives way");
+                        let case = format!("{device:?} {turn} drawn {drawn}, {stop_records} stops");
                         let mut plays = Vec::new();
-                        let mut old_way_steps_m = Vec::new();
-                        for _ in 0..TURN_RECORDS {
+                        let mut old_way_steps = Vec::new();
+                        for _ in 0..=gives_way + 1 {
                             let before = place(&driven);
                             driven.read(&[]);
                             plays.push(driven.running());
                             let now = place(&driven);
-                            old_way_steps_m.push(
+                            old_way_steps.push(
                                 ((now.x - before.x) * old_way[0] + (now.y - before.y) * old_way[1])
                                     / sprint_step_m,
                             );
+                            let turned = plays.len() > gives_way + 1;
+                            assert_eq!(
+                                driven.runs(turn),
+                                turned,
+                                "{case}: old-way steps {old_way_steps:?} of the sprint's, {plays:?}"
+                            );
                         }
-                        let case = format!("{device:?} {turn} drawn {drawn}, {stop_records} stops");
-                        assert!(driven.runs(turn), "{case}: {plays:?}");
                         assert!(!driven.runs(SPRINT_START), "{case}: {plays:?}");
-                        // The key's record brakes; the next takes the slide's first record,
-                        // faster along the old way than the sprint (7.16 against 5.5 m/s).
+                        // The records before the turn brake below the sprint; its first takes
+                        // the slide's first record, which moves the body on along the old way
+                        // more than the brake before it.
+                        let (slide, brakes) = old_way_steps.split_last().expect("records");
+                        let last_brake = brakes.last().expect("the key's record");
                         assert!(
-                            old_way_steps_m[0] < sprint_step_m
-                                && old_way_steps_m[1] > sprint_step_m,
-                            "{case}: old-way steps {old_way_steps_m:?} m, sprint {sprint_step_m} m"
+                            brakes.iter().all(|step| *step < 1.0) && slide > last_brake,
+                            "{case}: old-way steps {old_way_steps:?} of the sprint's"
                         );
                     }
                 }

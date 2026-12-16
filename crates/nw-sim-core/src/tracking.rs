@@ -704,6 +704,11 @@ impl TrackedBody {
         self.character.set_sprint_180_root(root);
     }
 
+    /// Whether the runner plays a side sprint 180 ([`Character::set_sprint_180_turns`]).
+    pub const fn set_sprint_180_turns(&mut self, turns: bool) {
+        self.character.set_sprint_180_turns(turns);
+    }
+
     /// The way the body's traversal detection looks
     /// ([`crate::traversal::TraversalFacts::ahead`], [`Character::traversal_way`]).
     pub const fn traversal_way(&self) -> [f32; 2] {

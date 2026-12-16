@@ -3005,6 +3005,12 @@ impl SimWorld {
             player
                 .tracked
                 .set_sprint_180_root(self.cage_runner.sprint_180_root());
+            // A side reversal slides by the turn clip from the record its 180 starts
+            // ([`nw_sim_core::Character::set_sprint_180_turns`]).
+            let sprint_180_turns = nw_sim_core::cage_runner::SIDE_SPRINT_180_ACTIONS
+                .iter()
+                .any(|action| self.cage_runner.runs(player.slayer.cage_state(), action));
+            player.tracked.set_sprint_180_turns(sprint_180_turns);
             // The running fragments' `ForceStrafeNav`, `ForceWalk` and ability aim view hold the
             // body in the strafe, with no sprint, as the client's own ([`abilities::AbilityRun`]).
             // An ability's aim view holds the strafe as `ForceStrafeNav` does: the game's

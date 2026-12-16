@@ -1507,9 +1507,14 @@ pub struct Character {
     /// Remaining ticks (2 -> 1 -> 0) of `Sprint_180` root-motion push-off (`3.35 -> 5.50 m/s`,
     /// live 2026-12-05 `live-20261205b` c=609..611, c=658..660, c=708..710).
     sprint_180_exit: u8,
-    /// Ticks remaining before a brief-stop side reversal enters its [`Sprint180Root`] slide: the
-    /// record after the new side's key when sheathed, `T0+5` after a drawn 1-record stop.
-    sheathed_180_wait: Option<u8>,
+    /// A side reversal after a brief stop waits for the runner's side sprint 180
+    /// ([`Self::set_sprint_180_turns`]) to enter its [`Sprint180Root`] slide.
+    stop_180_pending: bool,
+    /// The runner plays a side sprint 180 (`Sprint_RightToLeft_180`, `Sprint_LeftToRight_180`)
+    /// in this record ([`Self::set_sprint_180_turns`]).
+    sprint_180_turns: bool,
+    /// The runner started its side sprint 180 in this record.
+    sprint_180_starts: bool,
     /// Consecutive key-release stop ticks on the ground (0 while moving).
     stop_ticks: u8,
     /// Resuming movement in a new direction while still coasting from a `Nav_Stop` (`stop_ticks > 0`):
@@ -2545,7 +2550,9 @@ impl Character {
             sprint_180_step: None,
             sprint_180_braking: false,
             sprint_180_exit: 0,
-            sheathed_180_wait: None,
+            stop_180_pending: false,
+            sprint_180_turns: false,
+            sprint_180_starts: false,
             stop_ticks: 0,
             resuming_from_stop: false,
             stopped_from_short: false,
@@ -2560,6 +2567,15 @@ impl Character {
     /// turned back the other way slides by it.
     pub const fn set_sprint_180_root(&mut self, root: Option<Sprint180Root>) {
         self.sprint_180_root = root;
+    }
+
+    /// Whether the runner plays a side sprint 180 in this record: a side reversal after a brief
+    /// stop slides from the record the runner starts it in, as retail's body does (retail run
+    /// `rapid-movement-and-weapons`, 2026-12-16: the slide speed, 6.9 to 7.4 m/s, comes in the
+    /// 180's first record, after one record of `Strafe` at 2.8 to 3.2 m/s).
+    pub const fn set_sprint_180_turns(&mut self, turns: bool) {
+        self.sprint_180_starts = turns && !self.sprint_180_turns;
+        self.sprint_180_turns = turns;
     }
 
     /// It gets on a mount with `paces`.
@@ -3446,6 +3462,9 @@ impl Character {
         const SHORT_STOP_DECEL_MPS2: f32 = 25.0;
         const SHORT_STOP_S: f32 = 0.27;
         const REVERSE_DOT_MAX: f32 = -0.85;
+        /// The longest stop, in records, after which a side reversal still waits for the runner's
+        /// side sprint 180 (`live-20261206a` c=7506 and c=7553: the 180 after 4 to 6 records).
+        const BRIEF_STOP_MAX_RECORDS: u8 = 6;
 
         let before_mps = self.speed_mps;
         let keys = (intent.forward, intent.right);
@@ -3571,6 +3590,19 @@ impl Character {
         };
         let heading = way.map(|way| self.fall_steered(way, dt_s));
         let pace = self.pace(intent, dashing, wading);
+        // The brake of a stop: a drawn weapon's stop decelerates at `18.5 m/s²` for a full sprint
+        // stop and `25 m/s²` after its first record for a short one (`sprint_s < 0.27 s`); others
+        // at the pace's deceleration.
+        let drawn_stop = self.faces_camera && standing_free && intent.stick.is_none();
+        let stop_decel_mps2 = |stopped_from_short: bool, past_first_record: bool| {
+            if !drawn_stop || stopped_from_short && !past_first_record {
+                pace.deceleration_mps2
+            } else if stopped_from_short {
+                SHORT_STOP_DECEL_MPS2
+            } else {
+                FULL_STOP_DECEL_MPS2
+            }
+        };
         let target = if heading.is_some() {
             pace.speed_mps
         } else {
@@ -3597,7 +3629,7 @@ impl Character {
             self.sprint_180_step = None;
             self.sprint_180_braking = false;
             self.sprint_180_exit = 0;
-            self.sheathed_180_wait = None;
+            self.stop_180_pending = false;
             self.stop_ticks = 0;
             self.resuming_from_stop = false;
             self.was_accelerating = false;
@@ -3682,70 +3714,37 @@ impl Character {
         }
         let reverses = heading.is_some_and(|way| {
             !dashing
-                && (self.keys_moved || just_dodged || self.dodge_braking)
+                && (self.keys_moved || just_dodged || self.dodge_braking || self.sprint_180_starts)
                 && self.speed_mps > 0.0
                 && way[0] * self.heading[0] + way[1] * self.heading[1] < REVERSE_DOT_MAX
         });
         if !reverses {
-            self.sheathed_180_wait = None;
+            self.stop_180_pending = false;
         }
         if reverses {
             // A direct pure side-sprint 180° reversal plays the `Sprint_180` root-motion curve
             // ([`Sprint180Root`], sliding `0.98 m` over 9 ticks then pushing off
             // `0.07 -> 3.33 -> 5.48 m/s`; live 2026-12-05 `live-20261205d` c=754, 834, 2304).
-            // A side reversal across a brief `Nav_Stop` (`stop_ticks` in `1..=6`,
-            // `speed_mps >= 1.0`) brakes in the record of the new side's key and starts its
-            // [`Sprint180Root`] slide in the next record when sheathed, and at `T0+5` when drawn
-            // (`live-20261205j` c=6219..6224, c=1845..1850). A pad's stick to the side is the
-            // side key: its intent keeps the stick only while the stick strafes, and the runner
-            // plays the turn for it as for the keys.
+            // A side reversal across a brief `Nav_Stop` (`stop_ticks` in
+            // `1..=BRIEF_STOP_MAX_RECORDS`, `speed_mps >= 1.0`) brakes until the runner starts
+            // the side sprint 180, and slides from that record ([`Self::set_sprint_180_turns`]).
+            // A pad's stick to the side is the side key: its intent keeps the stick only while
+            // the stick strafes, and the runner plays the turn for it as for the keys.
             let pure_side = standing_free
                 && self.may_sprint()
                 && intent.forward == 0
                 && intent.right != 0
                 && !just_dodged
                 && !self.dodge_braking;
-            let brief_stop_fire = if pure_side {
-                if let Some(wait) = self.sheathed_180_wait {
-                    if wait == 0 {
-                        self.sheathed_180_wait = None;
-                        true
-                    } else {
-                        self.sheathed_180_wait = Some(wait - 1);
-                        false
-                    }
-                } else if self.faces_camera && self.stop_ticks == 1 && self.speed_mps >= 1.0 {
-                    // Drawn 1-tick brief-stop side reversal fires its slide at T0+5
-                    // (`live-20261205j` c=6219..6224, c=1845..1850).
-                    let wait = 5_u8.saturating_sub(self.stop_ticks);
-                    self.sheathed_180_wait = Some(wait - 1);
-                    false
-                } else if (if self.faces_camera {
-                    (4..=6).contains(&self.stop_ticks)
-                } else {
-                    (1..=6).contains(&self.stop_ticks)
-                }) && self.speed_mps >= 1.0
-                {
-                    // Drawn 4..6-tick stop (`Nav_Stop` past `100 ms` `CanTransition`): client plays
-                    // 1 tick of `Strafe` then enters `Sprint_*_180` (`live-20261206a` c=7506->7507
-                    // `v=1.8 -> 7.1 -> 6.5`, c=7553->7554; matches `SlayerTrack` `TURN_180_STOP_MAX_RECORDS=6`).
-                    // Sheathed, after any stop of 1..6 records: the runner starts the turn's
-                    // fragment in the record of the new side's key (the client's layer start
-                    // counter is that record), and the clip's root moves the body from the next
-                    // record (live 2026-12-11 sim-3 with the client trace: key and slide records
-                    // 59145/59146, 62851/62852, 62898/62899, 62993/62994 at 12:50-12:52 UTC and
-                    // 31854/31855, 31876/31877 at 13:11 UTC, after 5, 2, 1, 2, 1 and 3 stop
-                    // records).
-                    self.sheathed_180_wait = Some(0);
-                    false
-                } else {
-                    false
-                }
+            if pure_side {
+                self.stop_180_pending |= (1..=BRIEF_STOP_MAX_RECORDS).contains(&self.stop_ticks)
+                    && self.speed_mps >= 1.0;
             } else {
-                self.sheathed_180_wait = None;
-                false
-            };
-            let direct_180 = self.speed_mps > 4.5 && self.sprint_s >= 0.067;
+                self.stop_180_pending = false;
+            }
+            let brief_stop_fire = self.sprint_180_starts;
+            let direct_180 =
+                !self.stop_180_pending && self.speed_mps > 4.5 && self.sprint_s >= 0.067;
             if pure_side
                 && (direct_180 || brief_stop_fire)
                 && let Some(way) = heading
@@ -3760,7 +3759,7 @@ impl Character {
                 self.dodge_braking = false;
                 self.sprint_180_braking = false;
                 self.sprint_180_exit = 0;
-                self.sheathed_180_wait = None;
+                self.stop_180_pending = false;
                 self.stop_ticks = 0;
                 self.was_accelerating = false;
                 self.last_moved_mps = v0;
@@ -3781,8 +3780,13 @@ impl Character {
             {
                 self.sprint_180_braking = true;
             }
+            // A reversal that waits for the runner's 180 keeps the stop's brake, as retail's
+            // `Nav_Stop` does to its end (retail run `rapid-movement-and-weapons`, 2026-12-16:
+            // 4.86, 4.21, 3.56 m/s in the stop's records after the new side's key).
             let decel = if from_dodge {
                 DODGE_REVERSE_DECEL_MPS2
+            } else if self.stop_180_pending {
+                stop_decel_mps2(self.stopped_from_short, true)
             } else {
                 pace.deceleration_mps2
             };
@@ -3961,7 +3965,7 @@ impl Character {
             self.sprint_180_exit = 0;
             self.post_dodge_decel = false;
             self.resuming_from_stop = false;
-            if self.faces_camera && standing_free && intent.stick.is_none() {
+            if drawn_stop {
                 // Drawn-weapon stops decelerate immediately on the key-release tick (8 of 8 stops
                 // in live 2026-12-05 `live-20261205b`: c=379/396/412/425/437/1345/2231/4023), at
                 // `18.5 m/s²` for full sprint stops (`0.725 m` slide, matching retail median
@@ -3972,13 +3976,7 @@ impl Character {
                     }
                     self.stopped_from_short = self.sprint_s < SHORT_STOP_S && self.speed_mps < 4.5;
                 }
-                let decel = if self.stopped_from_short && self.stop_ticks >= 1 {
-                    SHORT_STOP_DECEL_MPS2
-                } else if self.stopped_from_short {
-                    pace.deceleration_mps2
-                } else {
-                    FULL_STOP_DECEL_MPS2
-                };
+                let decel = stop_decel_mps2(self.stopped_from_short, self.stop_ticks >= 1);
                 self.speed_mps = (self.speed_mps - decel * dt_s).max(0.0);
                 self.stop_ticks = self.stop_ticks.saturating_add(1);
                 moved_mps = Some(self.speed_mps);
@@ -9422,14 +9420,16 @@ mod tests {
     fn drawn_five_tick_stop_side_reversal_enters_sprint_180_after_one_strafe_tick() {
         // Live 2026-12-06 (`live-20261206a` c=7501..7519, c=7547..7566): drawn side strafe
         // reversed after 5..6 stop ticks (past `Nav_Stop` 100 ms `CanTransition`) plays one
-        // `Strafe` tick (`v ~ 1.8 m/s`) then enters `Sprint_*_180` (`7.10 -> 6.50 m/s`),
-        // matching `SlayerTrack`'s `TURN_180_STOP_MAX_RECORDS = 6`.
+        // `Strafe` tick (`v ~ 1.8 m/s`) then enters `Sprint_*_180` (`7.10 -> 6.50 m/s`) in the
+        // record the runner starts it ([`Character::set_sprint_180_turns`]).
+        const STRAFE_RECORDS: usize = 1;
         let mut character = side_sprinter();
         character.set_faces_camera(true);
         run(&mut character, 20, 0, -1);
         run(&mut character, 5, 0, 0);
         let mut vx = Vec::new();
-        for _ in 0..4 {
+        for record in 0..4 {
+            character.set_sprint_180_turns(record >= STRAFE_RECORDS);
             let p0 = character.position();
             character.step(input(0, 1), &Flat, SEA);
             vx.push((character.position().x - p0.x) / DT);
@@ -9600,14 +9600,15 @@ mod tests {
     }
 
     #[test]
-    fn a_sheathed_side_sprint_reversed_after_a_short_stop_slides_from_the_record_after_its_key() {
-        // Live 2026-12-11 sim-3 with the client trace (sheathed, keys): the runner starts
-        // `Sprint_*_180` in the record of the new side's key, and the client's body takes the
-        // clip's first slide record in the next one, after 1 stop record (62898/62899,
-        // 31854/31855), 2 (62851/62852, 62993/62994), 3 (31876/31877) and 5 (59145/59146). The
-        // old wait (`4 - stop records`) slid 1 or 2 records late: gaps up to 1.08 m.
+    fn a_side_sprint_reversed_after_a_short_stop_brakes_until_the_runner_plays_its_180() {
+        // A side reversal after a brief stop brakes, and takes the turn clip's first slide
+        // record in the record the runner plays the side sprint 180 in
+        // ([`Character::set_sprint_180_turns`]), sheathed and drawn. Retail run
+        // `rapid-movement-and-weapons` (2026-12-16): the slide speed comes in the 180's first
+        // record, 2 to 4 records after the new side's key.
         const SPRINT_RECORDS: usize = 20;
         const MAX_STOP_RECORDS: usize = 5;
+        const BRAKE_RECORDS: usize = 3;
         const SLIDE_TOLERANCE_MPS: f32 = 0.25;
         let first_slide_mps = -turn_clip_root()
             .speed_at(0)
@@ -9617,31 +9618,38 @@ mod tests {
             intent: Intent::default().with_stick((right != 0).then_some([f32::from(right), 0.0])),
             ..input(0, 0)
         };
-        for (device, way) in [("keys", keys as fn(i8) -> CharacterInput), ("pad", pad)] {
+        let cases = [("keys", keys as fn(i8) -> CharacterInput), ("pad", pad)]
+            .into_iter()
+            .flat_map(|device| [false, true].map(move |drawn| (device, drawn)));
+        for ((device, way), drawn) in cases {
             for stop_records in 1..=MAX_STOP_RECORDS {
                 let mut character = side_sprinter();
-                character.set_faces_camera(false);
+                character.set_faces_camera(drawn);
                 for _ in 0..SPRINT_RECORDS {
                     character.step(way(1), &Flat, SEA);
                 }
                 for _ in 0..stop_records {
                     character.step(way(0), &Flat, SEA);
                 }
-                let at_key = character.position();
+                for record in 0..BRAKE_RECORDS {
+                    let before = character.position();
+                    character.step(way(-1), &Flat, SEA);
+                    let brake_mps = (character.position().x - before.x) / DT;
+                    assert!(
+                        brake_mps < first_slide_mps - SLIDE_TOLERANCE_MPS,
+                        "{device}, drawn {drawn}, {stop_records} stop records: record {record} \
+                         with no 180 still brakes, got {brake_mps:.2} m/s"
+                    );
+                }
+                character.set_sprint_180_turns(true);
+                let before = character.position();
                 character.step(way(-1), &Flat, SEA);
-                let after_key = character.position();
-                character.step(way(-1), &Flat, SEA);
-                let key_mps = (after_key.x - at_key.x) / DT;
-                let slide_mps = (character.position().x - after_key.x) / DT;
-                assert!(
-                    key_mps < first_slide_mps - SLIDE_TOLERANCE_MPS,
-                    "{device}, {stop_records} stop records: the key's record still brakes, got \
-                     {key_mps:.2} m/s"
-                );
+                let slide_mps = (character.position().x - before.x) / DT;
                 assert!(
                     (slide_mps - first_slide_mps).abs() < SLIDE_TOLERANCE_MPS,
-                    "{device}, {stop_records} stop records: the next record takes the slide's \
-                     {first_slide_mps:.2} m/s along the old way, got {slide_mps:.2}"
+                    "{device}, drawn {drawn}, {stop_records} stop records: the 180's record \
+                     takes the slide's {first_slide_mps:.2} m/s along the old way, got \
+                     {slide_mps:.2}"
                 );
             }
         }

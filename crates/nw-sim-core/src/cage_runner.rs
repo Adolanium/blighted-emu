@@ -582,6 +582,8 @@ const MOUNT_TURN_RATE_REVERSIBLE: i32 = 2;
 const BACK_NAV_TAG: &str = "BackNav";
 /// The fragment of a side sprint's turn the other way (`playeractions_sprint.actionlist`).
 const SPRINT_180_TURN_FRAGMENT: &str = "Sprint_LeftToRight_180";
+/// The side sprint's turns the other way (`playeractions_sprint.actionlist`).
+pub const SIDE_SPRINT_180_ACTIONS: [&str; 2] = ["Sprint_RightToLeft_180", "Sprint_LeftToRight_180"];
 /// The stop of a walk, a run or a sprint (`playeractions_nav.actionlist`).
 const NAV_STOP_FRAGMENT: &str = "Nav_Stop";
 /// How fast a `Nav_Stop` that holds the move keys brakes the body, m/s²: our rule, the client's
@@ -592,6 +594,12 @@ const NAV_STOP_FRAGMENT: &str = "Nav_Stop";
 /// the ground deceleration for a key entry with no speed in the stop; the code that picks it
 /// is Unknown).
 const NAV_STOP_HOLD_BRAKE_MPS2: f32 = crate::character::DECELERATION_MPS2;
+/// The tag of the `Nav_Stop` rows that stop a sprint.
+const SPRINT_TAG: &str = "Sprint";
+/// The marker of a `Nav_Stop` row in which the move actions do not start.
+const PREVENT_NAV_MARKER: &str = "PreventNav";
+/// The move keys of the lists (the `Keys` of their `AnalogInput` tests).
+const MOVE_KEY_INPUTS: [&str; 4] = ["ForwardNav", "moveback", "moveleft", "moveright"];
 /// The fragments whose clip root turns the body on foot ([`ClipTurn`]): the sprint's turn the
 /// other way from the stick or the keys (`Sprint_180_Turn`, `RotationMultiplier` 1, no facing
 /// entry, `InheritVelocity` up to 6 m/s). Observed (VM 2026-12-13, a pad player's records 2447
@@ -1132,6 +1140,10 @@ pub struct RunnerState {
     /// (`SetMannequinTagFromSource` [`PAPERDOLL_SOURCE`]): the weapon tags of the draws
     /// ([`CageRunner::drop_earlier_weapon_tags`]).
     hand_source_tags: Vec<String>,
+    /// The sprint stop that gave way ([`CageRunner::note_sprint_stop`]): the runner clock its
+    /// fragment started at and the start of the record it gave way in, microseconds.
+    #[serde(default)]
+    sprint_stop_gave_way: Option<(u64, u64)>,
     /// The inputs the lists read in the newest records ([`list_inputs`]), newest first. An input
     /// an action clears (`ClearInput`, `SetToggleInput`) reads off for the rest of the record and
     /// leaves the history; the next record reads it as it comes (Observed in the lists: the great
@@ -3215,6 +3227,7 @@ impl CageRunner {
         state.new_use = false;
         self.play_out_tails(state, frame);
         let (mut asked, mut finished) = self.go_on(state, frame, GoOn::Every);
+        self.note_sprint_stop(state, frame);
         for _ in 0..RECORD_WALKS {
             let queue = self.queue(state, frame, &asked, &finished);
             let started = self.start(state, frame, &queue, &asked);
@@ -4034,6 +4047,9 @@ impl CageRunner {
     /// Whether `entry` may start while every running action runs ([`CageRunner`] step 2); with a
     /// condition cell, its condition or its buffer condition.
     fn grid_lets(&self, state: &RunnerState, frame: &CageFrame<'_>, entry: usize) -> bool {
+        if self.sprint_stop_holds(state, frame, entry) {
+            return false;
+        }
         if self.ignored_by_grid(entry) {
             return true;
         }
@@ -4048,6 +4064,78 @@ impl CageRunner {
                 let rule = self.cell(running.entry, entry);
                 cell_lets(rule, &world) || cell_buffers(rule, &world)
             })
+    }
+
+    /// Notes the record in which the running sprint stop gives way: our rule, from retail's
+    /// timing, not from the client's code. A `Nav_Stop` on a `Sprint` row gives way in the first
+    /// record, with a move key or the stick held, whose start is at or past the end of its row's
+    /// `PreventNav` marker; no side sprint 180 ([`SIDE_SPRINT_180_ACTIONS`]) starts before the
+    /// record after it ([`Self::sprint_stop_holds`]). Measured (retail run `rapid-movement-and-weapons`,
+    /// 2026-12-16, 30 Hz records): 100 of 101 side sprint 180s started in the record after it,
+    /// at the stop's start + 4 records on the 100 ms rows (no weapon out, one-hand weapons,
+    /// gauntlets) and + 5 on the 133 ms rows (two-hand weapons, bow, guns, staffs, spear). What
+    /// holds the client's 180 off in the stop is Unknown: the 180's activation has no
+    /// `PreventNav` test, and `Nav_Stop` keeps Tag `Sprint` to its exit (client sweep note
+    /// 2026-12-10, `FUN_142b9ff30`).
+    fn note_sprint_stop(&self, state: &mut RunnerState, frame: &CageFrame<'_>) {
+        let Some((fragment_us, prevent_end_ms)) = self.sprint_stop(state, frame) else {
+            state.sprint_stop_gave_way = None;
+            return;
+        };
+        if state
+            .sprint_stop_gave_way
+            .is_some_and(|(stop_us, _)| stop_us == fragment_us)
+        {
+            return;
+        }
+        state.sprint_stop_gave_way = None;
+        let moving = frame.stick.is_some()
+            || MOVE_KEY_INPUTS
+                .iter()
+                .any(|key| state.input_in(0, key, false));
+        if moving && span_ms(fragment_us, state.record_start_us) >= prevent_end_ms {
+            state.sprint_stop_gave_way = Some((fragment_us, state.record_start_us));
+        }
+    }
+
+    /// The running `Nav_Stop` on a `Sprint` row: the runner clock its fragment started at,
+    /// microseconds, and the end of its row's `PreventNav` marker, ms.
+    fn sprint_stop(&self, state: &RunnerState, frame: &CageFrame<'_>) -> Option<(u64, u64)> {
+        RunnerWorld::of(self, state, frame)
+            .rows()
+            .find_map(|(running, row)| {
+                let row = row.filter(|row| {
+                    running.fragment.eq_ignore_ascii_case(NAV_STOP_FRAGMENT)
+                        && row
+                            .tags
+                            .iter()
+                            .any(|tag| tag.eq_ignore_ascii_case(SPRINT_TAG))
+                })?;
+                let prevent_end_ms = row
+                    .markers
+                    .iter()
+                    .find(|marker| marker.name.eq_ignore_ascii_case(PREVENT_NAV_MARKER))?
+                    .end_ms?;
+                Some((running.fragment_us, prevent_end_ms))
+            })
+    }
+
+    /// Whether `entry`, a side sprint 180, waits on the running sprint stop: it has not given way
+    /// in a record before this one ([`Self::note_sprint_stop`]).
+    fn sprint_stop_holds(&self, state: &RunnerState, frame: &CageFrame<'_>, entry: usize) -> bool {
+        let name = &self.action(entry).name;
+        SIDE_SPRINT_180_ACTIONS
+            .iter()
+            .any(|action| action.eq_ignore_ascii_case(name))
+            && self
+                .sprint_stop(state, frame)
+                .is_some_and(|(fragment_us, _)| {
+                    state
+                        .sprint_stop_gave_way
+                        .is_none_or(|(stop_us, record_us)| {
+                            stop_us != fragment_us || record_us == state.record_start_us
+                        })
+                })
     }
 
     /// Step 2: the entries that ask to start, in queue order; an entry of `finished` asks no more
