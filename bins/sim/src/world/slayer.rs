@@ -85,7 +85,30 @@ mod body_state {
     pub(super) const JUMP: u64 = 0x0e;
     /// `Dodge_Roll`, its load kinds and `Dodge_Stunlock` (`13=07`).
     pub(super) const DODGE: u64 = 0x07;
+    /// The `Ability_*` fragments (`13=08`).
+    pub(super) const ABILITY: u64 = 0x08;
+    /// The emotes and `Gather` (`13=09`).
+    pub(super) const EMOTE: u64 = 0x09;
+    /// The `Attack_*` fragments (`13=0a`).
+    pub(super) const ATTACK: u64 = 0x0a;
 }
+
+/// The upper layer whose rest starts again with the body ([`UPPER_REST_RESTART_BODY_STATES`]):
+/// the second slot (children 16 to 18).
+const UPPER_REST_RESTART_LAYER: usize = BODY_LAYER + 1;
+/// The first-slot wire states whose start also starts the second slot's rest again (`17` takes
+/// the body's start record while `16=2d` stays). Observed (retail census of the own states, the
+/// ledgers of `seqmine-2026-11-17/attackseq3`, a body start with the second slot at rest before
+/// and after): the rest started again in 91,286 of 91,476 starts of state 7, 48,323 of 49,703 of
+/// 8, 9,513 of 9,537 of 9 and 81,687 of 81,780 of 10; the moves kept it (26: 15,652 of 196,158,
+/// 27: 7,815 of 119,259, 31: 8,621 of 64,810). The 1,380 state 8 starts that kept it share no
+/// ability and no state before them. No client function is known for it.
+const UPPER_REST_RESTART_BODY_STATES: [u64; 4] = [
+    body_state::DODGE,
+    body_state::ABILITY,
+    body_state::EMOTE,
+    body_state::ATTACK,
+];
 
 /// Seconds from a jump's start through which the players who see the player still get its floor
 /// bit (child 41 bit `0x10`) set (Observed, `retail-2026-11-19-towns-duels`: the other players'
@@ -151,6 +174,9 @@ struct CageDrive {
     /// Whether the own states cleared each layer's slot last: the client shows no upper action
     /// there, not the rest the spawn state gave it, so the rest starts again when it comes back.
     cleared: [bool; CAGE_LAYERS],
+    /// Whether each layer's rest started again with the body since the last own state
+    /// ([`UPPER_REST_RESTART_BODY_STATES`]).
+    rest_restarted: [bool; CAGE_LAYERS],
     /// Seconds into the first slot's sequence, the start record's frame included; `None` before
     /// the runner played one.
     body_s: Option<f32>,
@@ -185,6 +211,7 @@ impl Default for CageDrive {
             started: [0; CAGE_LAYERS],
             sent: Default::default(),
             cleared: [false; CAGE_LAYERS],
+            rest_restarted: [false; CAGE_LAYERS],
             body_s: None,
             body_start_s: 0.0,
             body_starts: Vec::new(),
@@ -472,6 +499,7 @@ impl SlayerTrack {
             started,
             sent: Default::default(),
             cleared: [false; CAGE_LAYERS],
+            rest_restarted: [false; CAGE_LAYERS],
             body_s: motion.body_s,
             body_start_s: motion.body_start_s,
             body_starts: Vec::new(),
@@ -542,6 +570,7 @@ impl SlayerTrack {
     fn took(&mut self, plays: &[LayerPlay], counter: u16, frame_s: f32) {
         self.newest_counter = counter;
         self.newest_frame_s = frame_s;
+        let mut body_restarts_rest = false;
         for layer in 0..CAGE_LAYERS {
             let now = layer_play(plays, layer);
             let fresh = now.is_some_and(|now| {
@@ -549,6 +578,19 @@ impl SlayerTrack {
             });
             if fresh {
                 self.cage.started[layer] = counter;
+            }
+            if layer == BODY_LAYER {
+                body_restarts_rest = fresh
+                    && now.is_some_and(|now| {
+                        UPPER_REST_RESTART_BODY_STATES.contains(&wire_state(now.state))
+                    });
+            } else if layer == UPPER_REST_RESTART_LAYER
+                && body_restarts_rest
+                && !fresh
+                && now.is_some_and(upper_at_rest)
+            {
+                self.cage.started[layer] = counter;
+                self.cage.rest_restarted[layer] = true;
             }
             if layer == BODY_LAYER {
                 self.cage.body_s = match (now, self.cage.body_s) {
@@ -687,6 +729,7 @@ impl SlayerTrack {
         for (slot, layer) in slots.iter_mut().zip(BODY_LAYER + 1..CAGE_LAYERS) {
             let sent = self.cage.sent[layer].as_ref();
             let cleared = self.cage.cleared[layer];
+            let restarted = std::mem::take(&mut self.cage.rest_restarted[layer]);
             let now = layer_play(plays, layer);
             // Nothing sent yet: the first own state shows each upper slot at rest
             // ([`upper_at_rest`]), so the rest is no change. After a cleared slot the rest starts
@@ -694,6 +737,7 @@ impl SlayerTrack {
             let change = match now {
                 Some(now)
                     if cleared
+                        || restarted
                         || sent.map_or(!upper_at_rest(now), |sent| now.starts_after(sent)) =>
                 {
                     Some(SlotChange {
@@ -1168,6 +1212,51 @@ mod tests {
                 started: Some(FIRST + 7),
                 sequence: Some(CLEARED_SLOT),
             }
+        );
+    }
+
+    /// The hatchet's light attack of the retail run (`13=0a 15=0245` on the wire, record 3852):
+    /// retail's second slot stayed at rest and took the attack's start record.
+    #[test]
+    fn an_attack_starts_the_upper_rest_again_and_a_run_does_not() {
+        /// `Attack_Heavy_Charged_1H_Melee_Axe`, in the runner's numbers.
+        const ATTACK: u8 = 9;
+        const ATTACK_SEQUENCE: u32 = 580;
+        assert_eq!(wire_state(ATTACK), body_state::ATTACK);
+        let mut track = spawned();
+        let rest_at = |ms: u64| play(1, UPPER_REST, None, ms);
+        let stand = [play(0, STAND, Some(STAND_SEQUENCE), 0), rest_at(0)];
+        let _ = tick(&mut track, &stand, FIRST);
+        let _ = tick(&mut track, &stand, FIRST + 1);
+        let attack = [
+            play(0, ATTACK, Some(ATTACK_SEQUENCE), 2 * FRAME_MS),
+            rest_at(2 * FRAME_MS),
+        ];
+        let restarted = tick(&mut track, &attack, FIRST + 2)
+            .slots
+            .expect("the rest starts again");
+        assert_eq!(
+            restarted.second,
+            SlotChange {
+                state: Some(u64::from(UPPER_REST) + CLIENT_STATE_OFFSET),
+                started: Some(FIRST + 2),
+                sequence: Some(CLEARED_SLOT),
+            }
+        );
+        let _ = tick(&mut track, &attack, FIRST + 3);
+        assert_eq!(
+            tick(&mut track, &attack, FIRST + 4).slots,
+            None,
+            "the attack that goes on starts nothing"
+        );
+        let run = [
+            play(0, RUN, Some(RUN_SEQUENCE), 5 * FRAME_MS),
+            rest_at(5 * FRAME_MS),
+        ];
+        assert_eq!(
+            tick(&mut track, &run, FIRST + 5).slots,
+            None,
+            "a run keeps the rest's start"
         );
     }
 
