@@ -10035,6 +10035,61 @@ mod tests {
                 }
             }
 
+            /// Retail musket (runs `rapid-movement-and-weapons` and
+            /// `rapid-movement-and-weapons-02`, 2026-12-16, 15 reloads): a hip click (no aim)
+            /// before the reload's end, 900 ms into its finish row, fired nothing; the first
+            /// click from then on fired the hip shot, 900 to 1,050 ms into the finish. Ours fired
+            /// a hip click 433 ms into the finish, as the finish's `WeaponReloaded` cleared
+            /// `ReloadRequired`.
+            #[test]
+            fn a_musket_hip_click_in_the_reload_waits_for_the_reload_end() {
+                /// The finish row's `ReloadFinished` marker, ms (`Firearm_Reload_Finish_UpperBody`,
+                /// tag `2H_Ranged`): the reload's end.
+                const RELOAD_END_MS: u64 = 900;
+                /// A click every 167 ms, as the retail clicks came (150 to 200 ms apart); a pad
+                /// trigger's tap and its release take 4 records.
+                const PRESS_EVERY: u64 = 5;
+                const RECORDS: u64 = 150;
+                const FINISH: &str = "Firearm_Reload_SubState:Firearm_Reload_Finish";
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(MUSKET, &[])]);
+                    driven.device = device;
+                    driven.frame_s = CLIENT_FRAME_S;
+                    let hip = shot_action(&driven, MUSKET, false);
+                    let mut swings = Vec::new();
+                    let mut finish_ms = None;
+                    for record in 0..RECORDS {
+                        if record % PRESS_EVERY == 0 {
+                            driven.press(CLICK, Some(tap_records(device)));
+                        }
+                        let record_ms = driven.now_ms();
+                        swings.extend(driven.read(&[]).swings);
+                        if finish_ms.is_none()
+                            && driven
+                                .running()
+                                .iter()
+                                .any(|running| running.starts_with(FINISH))
+                        {
+                            finish_ms = Some(record_ms);
+                        }
+                    }
+                    let starts: Vec<u64> = swings
+                        .iter()
+                        .filter(|(action, _)| *action == hip)
+                        .map(|(_, started_ms)| *started_ms)
+                        .collect();
+                    let finish_ms = finish_ms.expect("the reload's finish plays");
+                    assert!(starts.len() >= 2, "{device:?}: two hip shots: {swings:?}");
+                    let into_finish = starts[1].saturating_sub(finish_ms);
+                    assert!(
+                        (RELOAD_END_MS..RELOAD_END_MS + PRESS_EVERY * TICK_MS + TICK_MS)
+                            .contains(&into_finish),
+                        "{device:?}: the next hip shot waits for the reload's end: {into_finish} ms \
+                         into the finish"
+                    );
+                }
+            }
+
             /// Retail musket (the own rifle ledgers of the 2026-11-18 ranged study, measured
             /// 2026-12-07): a press while the aim loop plays (`Firearm_Aim_UpperBody`, the aim
             /// fully up) fired the aimed shot, 322 of 322 presses, its state 26 to 55 ms after the

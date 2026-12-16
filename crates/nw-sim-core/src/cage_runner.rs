@@ -591,6 +591,11 @@ const STRAFE_FRAGMENT: &str = "Strafe";
 /// The sprint and its start (`playeractions_sprint.actionlist`): with tag `Sprint` on, they need
 /// the `Strafe` fragment playing, so a sprint stop that gives way lets them start.
 const SPRINT_ACTIONS: [&str; 2] = ["Sprint_Start", "Sprint"];
+/// The musket's hip shot and its reload (`playeractions_firearms.actionlist`), and the musket's
+/// weapon tag ([`CageRunner::reload_holds_hip_shot`]).
+const HIP_SHOT_ACTION: &str = "Firearm_Shoot_HipFire_FullBody";
+const FIREARM_RELOAD_ACTION: &str = "Firearm_Reload_SubState";
+const RIFLE_TAG: &str = "Rifle";
 /// How fast a `Nav_Stop` that holds the move keys brakes the body, m/s²: our rule, the client's
 /// ground deceleration (the `Deceleration` source of the move step `FUN_142a29f70`, 20 m/s²,
 /// Observed in its constants), not its key entry's `Decel` (40, and 12 with a melee weapon,
@@ -4057,7 +4062,9 @@ impl CageRunner {
     /// Whether `entry` may start while every running action runs ([`CageRunner`] step 2); with a
     /// condition cell, its condition or its buffer condition.
     fn grid_lets(&self, state: &RunnerState, frame: &CageFrame<'_>, entry: usize) -> bool {
-        if self.sprint_stop_holds(state, frame, entry) {
+        if self.sprint_stop_holds(state, frame, entry)
+            || self.reload_holds_hip_shot(state, frame, entry)
+        {
             return false;
         }
         if self.ignored_by_grid(entry) {
@@ -4146,6 +4153,28 @@ impl CageRunner {
                 && SPRINT_ACTIONS
                     .iter()
                     .any(|action| action.eq_ignore_ascii_case(name)))
+    }
+
+    /// Whether `entry`, the musket's hip shot, waits on the running reload: our rule, from
+    /// retail's timing, not from the client's code. Measured (retail runs
+    /// `rapid-movement-and-weapons` and `rapid-movement-and-weapons-02`, 2026-12-16, 15 musket
+    /// reloads): every hip click (no aim) before the finish row's `ReloadFinished` (900 ms, the
+    /// reload's end) was dropped, the latest at 850 ms, and the first click from then on shot,
+    /// at 900 to 1050 ms. The reload's `WeaponReloaded` (600 ms) clears `ReloadRequired`, the
+    /// only test of the shot that a reload holds, so what holds the client's shot on to the
+    /// reload's end is Unknown; with the aim held, `Firearm_ReadyWeapon` takes over at 600 ms
+    /// in the client and in ours.
+    fn reload_holds_hip_shot(
+        &self,
+        state: &RunnerState,
+        frame: &CageFrame<'_>,
+        entry: usize,
+    ) -> bool {
+        self.action(entry)
+            .name
+            .eq_ignore_ascii_case(HIP_SHOT_ACTION)
+            && self.runs(state, FIREARM_RELOAD_ACTION)
+            && RunnerWorld::of(self, state, frame).tag(RIFLE_TAG)
     }
 
     /// Step 2: the entries that ask to start, in queue order; an entry of `finished` asks no more
