@@ -3964,7 +3964,11 @@ impl CageRunner {
     /// activation holds or its wish was kept; then the hook with the action as both sides
     /// (findings 6.4): a `Passive` cell leaves it, a condition cell whose condition fails
     /// leaves it (its buffer condition keeps the wish), `Aggressive` restarts it, else it is
-    /// reinstalled in place.
+    /// reinstalled in place. Its activation tests its own fragment, as its deactivation does:
+    /// Observed (sweep C text), `FUN_14484d5f0` tests both through the action's condition
+    /// container (`+0x170`, `FUN_142a67df0` and `FUN_142a67eb0`). Observed (retail own ledger,
+    /// bow hip shots, 2026-12-16): a tap inside `Bow_Shoot_HipFire` (`Not IfFragmentPlaying`,
+    /// host fragment) restarted nothing and `AimPose` played on.
     fn reinstall_of(
         &self,
         state: &mut RunnerState,
@@ -3981,7 +3985,7 @@ impl CageRunner {
         }) else {
             return Reinstall::Leave;
         };
-        let world = RunnerWorld::of(self, state, frame);
+        let world = RunnerWorld::of(self, state, frame).of_running(index);
         let asks = state.kept.contains(&entry)
             || self
                 .action(entry)
@@ -7456,6 +7460,52 @@ mod tests {
             state.running[0].fragment_us, started,
             "the fragment plays on"
         );
+    }
+
+    #[test]
+    fn an_action_whose_activation_needs_its_fragment_stopped_does_not_reinstall_while_it_plays() {
+        const SHOT: &str = "Bow_Shoot_HipFire";
+        const SHOOT_KEY: &str = "attack_shoot";
+        const SHOT_LENGTH_MS: u64 = 1_573;
+        let runner = |needs_stopped: bool| {
+            let press = Condition::Input(InputTest::named(SHOOT_KEY));
+            let activation = if needs_stopped {
+                Condition::All(vec![
+                    press,
+                    Condition::Not(Box::new(Condition::FragmentPlaying {
+                        fragment: None,
+                        time: None,
+                    })),
+                ])
+            } else {
+                press
+            };
+            let own_cell = GridRule {
+                scope: ScopeBehavior::Aggressive,
+                ..rule(SHOT, SHOT, RuleTransition::Always)
+            };
+            let cage = one_list(
+                vec![action(SHOT, SHOT, activation)],
+                &[SHOT],
+                vec![row(SHOT, SHOT_LENGTH_MS, false)],
+                vec![own_cell],
+            );
+            CageRunner::new(Arc::new(cage), Arc::new(slayer()), Arc::new(states()))
+        };
+        let engine = NoEngine;
+        for (needs_stopped, plays_on) in [(true, true), (false, false)] {
+            let runner = runner(needs_stopped);
+            let mut state = RunnerState::default();
+            runner.step(&mut state, &frame(&[SHOOT_KEY], &[], &engine));
+            let started = state.running[0].fragment_us;
+            runner.step(&mut state, &frame(&[], &[], &engine));
+            runner.step(&mut state, &frame(&[SHOOT_KEY], &[], &engine));
+            assert_eq!(
+                state.running[0].fragment_us == started,
+                plays_on,
+                "needs its fragment stopped: {needs_stopped}"
+            );
+        }
     }
 
     /// An upper-layer action that its exit marker ends leaves its layer at rest at once; one
