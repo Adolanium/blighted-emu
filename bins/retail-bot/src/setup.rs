@@ -21,8 +21,8 @@ use nw_messages::correction::CorrectionLimits;
 use nw_messages::{
     BodyCodec, CategoricalProgressionState, InputPosition, ItemRecord,
     LEVEL_INFO_CHANGED_MSG_TYPE_INDEX, LevelInfoChangedMsg, MasteryEntry, MemberState,
-    PaperdollState, ProgressionState, ReplicatedList, SLAYER_LAYERS, SlotBits, VitalsState,
-    paperdoll::slot,
+    ON_DAMAGE_TYPE_INDEX, PaperdollState, ProgressionState, ReplicatedList, SLAYER_LAYERS,
+    SlotBits, VitalsState, paperdoll::slot,
 };
 use nw_reflect::Envelope;
 use nw_rep_client::own_state::{
@@ -478,6 +478,34 @@ fn own_differences(retail: &KeptState, ours: &KeptState, out: &mut Precheck) {
     }
 }
 
+/// The damage messages (type 3601, damage the player takes) one side's server sent from
+/// `from_ms` up to `to_ms`. A record that does not read counts none (the own states name it).
+pub fn damage_taken(messages: &[RawMessage], from_ms: u64, to_ms: u64) -> usize {
+    messages
+        .iter()
+        .filter(|message| {
+            message.direction == SERVER_TO_CLIENT && (from_ms..to_ms).contains(&message.time_ms)
+        })
+        .filter_map(|message| server_envelopes(&message.payload).ok())
+        .flatten()
+        .filter(|envelope| envelope.type_index() == Some(ON_DAMAGE_TYPE_INDEX))
+        .count()
+}
+
+/// The difference that stops the judge when the two sides took a different number of hits in
+/// their settle and window: retail and ours each meet the creatures of their own world, so a
+/// hit that one side takes and the other does not is not a fault of the server's movement or
+/// actions (design 2.4). A window in which both took the same number stays judged (the sword
+/// control window: retail 3, ours 3).
+pub fn damage_difference(retail: usize, ours: usize) -> Option<String> {
+    (retail != ours).then(|| {
+        format!(
+            "damage taken (3601) from the settle to the window end: retail {retail}, ours \
+             {ours}: the creatures of the two worlds differ"
+        )
+    })
+}
+
 /// A place gap the retail client keeps at rest (within its idle limits, no correction:
 /// `FUN_144870090`, [`CorrectionLimits::RETAIL`]) is a note; any other place difference stops
 /// the judge.
@@ -651,6 +679,39 @@ mod tests {
             text.lines()
                 .skip(3)
                 .all(|line| line.starts_with(CANNOT_YET))
+        );
+    }
+
+    #[test]
+    fn damage_counts_the_3601s_of_the_server_in_the_span_only() {
+        /// One damage message (its body is not read).
+        fn damage() -> Vec<u8> {
+            envelope(ON_DAMAGE_TYPE_INDEX, Vec::new())
+        }
+        let mut ledger = TestLedger::default();
+        ledger
+            .server(&[damage()])
+            .server(&[OwnAlc::default().bundle_envelope()])
+            .server(&[damage(), damage()]);
+        let bytes = ledger.bytes();
+        let span = connections(&bytes).expect("connections")[0];
+        let messages = connection_messages(&bytes, span.id)
+            .expect("messages")
+            .messages;
+        let first_ms = messages[0].time_ms;
+        let last_ms = messages[messages.len() - 1].time_ms;
+        assert_eq!(damage_taken(&messages, first_ms, last_ms + 1), 3);
+        assert_eq!(damage_taken(&messages, first_ms + 1, last_ms + 1), 2);
+        assert_eq!(damage_taken(&messages, first_ms + 1, last_ms), 0);
+        assert_eq!(damage_difference(0, 0), None);
+        assert_eq!(
+            damage_difference(3, 3),
+            None,
+            "the same hits on both sides stay judged"
+        );
+        assert!(
+            damage_difference(0, 2).is_some_and(|line| line.contains("retail 0, ours 2")),
+            "a hit on ours alone stops the judge"
         );
     }
 

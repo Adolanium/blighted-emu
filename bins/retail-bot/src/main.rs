@@ -26,8 +26,8 @@ use nw_rep_client::udp::{Hold, RunError, run_rep_with};
 use retail_bot::census::Census;
 use retail_bot::judge::{Side, Window, judge};
 use retail_bot::report::{Judged, SideSource, render, render_run};
-use retail_bot::send::{Player, Script, ScriptError};
-use retail_bot::setup::StartReader;
+use retail_bot::send::{Player, SETTLE_MS, Script, ScriptError};
+use retail_bot::setup::{StartReader, damage_difference, damage_taken};
 use retail_bot::window::candidates;
 
 /// Between the ends of a window argument.
@@ -277,7 +277,10 @@ fn run(cli: Cli) -> Result<(), BotError> {
             let retail = SideData::read(&retail_ledger, &retail_bytes, retail_span.id, window)?;
             let ours = SideData::read(&bot_ledger, &bot_bytes, bot_span.id, bot_window)?;
             let judgement = judge(retail.side(), ours.side());
-            let text = render(&retail.source, &ours.source, &judgement);
+            let differs = damage_difference(retail.damage, ours.damage)
+                .map(|line| format!("START DIFFERS\t{line}\tnot judged (design 2.4)\n"));
+            let text =
+                differs.unwrap_or_default() + &render(&retail.source, &ours.source, &judgement);
             match out {
                 Some(path) => {
                     std::fs::write(&path, text).map_err(|source| BotError::File { path, source })
@@ -372,6 +375,9 @@ async fn play(args: RunArgs) -> Result<(), BotError> {
             let retail =
                 SideData::read(&args.retail_ledger, &retail_bytes, span.id, retail_window)?;
             let ours = SideData::read(&bot_path, &bot_bytes, bot_span.id, bot_window)?;
+            notes
+                .start_differs
+                .extend(damage_difference(retail.damage, ours.damage));
             let judgement = judge(retail.side(), ours.side());
             render_run(
                 &notes,
@@ -398,6 +404,8 @@ async fn play(args: RunArgs) -> Result<(), BotError> {
 struct SideData {
     states: Vec<nw_rep_client::own_state::OwnState>,
     source: SideSource,
+    /// The damage messages from the settle to the window end ([`damage_taken`]).
+    damage: usize,
 }
 
 impl SideData {
@@ -409,7 +417,13 @@ impl SideData {
     ) -> Result<Self, BotError> {
         let read = connection_messages(ledger, id).map_err(|source| ledger_error(path, source))?;
         let own = own_states(&read.messages);
+        let damage = damage_taken(
+            &read.messages,
+            window.from_ms.saturating_sub(SETTLE_MS),
+            window.to_ms,
+        );
         Ok(Self {
+            damage,
             states: own.states,
             source: SideSource {
                 ledger: path.display().to_string(),
