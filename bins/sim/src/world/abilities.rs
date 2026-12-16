@@ -7690,6 +7690,89 @@ mod tests {
                 }
             }
 
+            /// A sprint `Nav_Stop` that holds a move key pressed again brakes the body at the
+            /// ground deceleration, 20 m/s² ([`nw_sim_core::character::DECELERATION_MPS2`]), with
+            /// no weapon out, a sword (key entry `Decel` 12) and a bow (`Decel` 40). Retail run
+            /// `rapid-movement-and-weapons` (2026-12-16): the stop records after a new key braked
+            /// at 18 to 20 m/s² with every weapon; ours braked at the entry's 40 m/s².
+            #[test]
+            fn a_sprint_stop_that_holds_a_key_brakes_at_the_ground_deceleration_with_keyboard_and_controller()
+             {
+                const SPRINT_RECORDS: usize = 30;
+                const STOP_RECORDS: usize = 1;
+                /// The records with the key again, all still in the stop: no move action starts
+                /// before the stop's `PreventNav` end.
+                const HELD_RECORDS: usize = 3;
+                const BRAKE_TOLERANCE_MPS2: f32 = 2.0;
+                /// `LockedStrafeMovement_Alternate`, the strafe lock a game pad's tests read: bit
+                /// 17 of the list's settings (`player-cage.json` `player_settings`).
+                const PAD_STRAFE_LOCK_BIT: u32 = 17;
+                const RIGHT_STICK: [f32; 2] = [1.0, 0.0];
+                let frame_s = f32::from(u16::try_from(TICK_MS).expect("a frame")) / MS_PER_S;
+                let weapons = [
+                    (crate::combat::test_support::SWORD, false),
+                    (crate::combat::test_support::SWORD, true),
+                    (crate::combat::test_support::BOW, true),
+                ];
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    for (weapon, drawn) in weapons {
+                        // A sheathed pad's stick runs where it points: no side sprint.
+                        if device == InputDevice::Pad && !drawn {
+                            continue;
+                        }
+                        let case = format!("{device:?} {} drawn {drawn}", weapon.item_class);
+                        let mut driven = Driven::new(RETAIL, &[Armed::of(weapon, &[])]);
+                        if !drawn {
+                            driven.put_away();
+                        }
+                        driven
+                            .world
+                            .world
+                            .get_mut::<Player>(driven.entity)
+                            .expect("player")
+                            .slayer
+                            .set_settings(
+                                nw_sim_core::cage_runner::UNCHANGED_CLIENT_SETTINGS
+                                    | 1 << PAD_STRAFE_LOCK_BIT,
+                            );
+                        driven.device = device;
+                        match device {
+                            InputDevice::Keys => driven.hold(ClientKey::Right),
+                            _ => driven.stick = Some(RIGHT_STICK),
+                        }
+                        for _ in 0..SPRINT_RECORDS {
+                            driven.read(&[]);
+                        }
+                        match device {
+                            InputDevice::Keys => driven.let_go(ClientKey::Right),
+                            _ => driven.stick = None,
+                        }
+                        for _ in 0..STOP_RECORDS {
+                            driven.read(&[]);
+                        }
+                        match device {
+                            InputDevice::Keys => driven.hold(ClientKey::Right),
+                            _ => driven.stick = Some(RIGHT_STICK),
+                        }
+                        let mut speeds_mps = Vec::new();
+                        for _ in 0..HELD_RECORDS {
+                            let before = driven.place();
+                            driven.read(&[]);
+                            assert!(driven.runs("Nav_Stop"), "{case}: {:?}", driven.running());
+                            speeds_mps.push(before.horizontal_distance(driven.place()) / frame_s);
+                        }
+                        for pair in speeds_mps.windows(2) {
+                            let brake_mps2 = (pair[0] - pair[1]) / frame_s;
+                            assert!(
+                                (brake_mps2 - nw_sim_core::character::DECELERATION_MPS2).abs()
+                                    < BRAKE_TOLERANCE_MPS2,
+                                "{case}: speeds {speeds_mps:?} m/s brake {brake_mps2} m/s²"
+                            );
+                        }
+                    }
+                }
+            }
+
             /// A sheathed pad's sprint with the stick pulled all the way back plays
             /// `Sprint_180_Turn`, whose clip turns the body round
             /// ([`nw_sim_core::cage_runner::TURNING_CLIP_FRAGMENTS`]) while the velocity it kept

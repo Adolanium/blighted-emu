@@ -582,6 +582,16 @@ const MOUNT_TURN_RATE_REVERSIBLE: i32 = 2;
 const BACK_NAV_TAG: &str = "BackNav";
 /// The fragment of a side sprint's turn the other way (`playeractions_sprint.actionlist`).
 const SPRINT_180_TURN_FRAGMENT: &str = "Sprint_LeftToRight_180";
+/// The stop of a walk, a run or a sprint (`playeractions_nav.actionlist`).
+const NAV_STOP_FRAGMENT: &str = "Nav_Stop";
+/// How fast a `Nav_Stop` that holds the move keys brakes the body, m/s²: our rule, the client's
+/// ground deceleration (the `Deceleration` source of the move step `FUN_142a29f70`, 20 m/s²,
+/// Observed in its constants), not its key entry's `Decel` (40, and 12 with a melee weapon,
+/// staff or gauntlet). Retail run `rapid-movement-and-weapons` (2026-12-16): the stop records
+/// after a new move key braked at 18 to 20 m/s² with every weapon (Inferred: the client takes
+/// the ground deceleration for a key entry with no speed in the stop; the code that picks it
+/// is Unknown).
+const NAV_STOP_HOLD_BRAKE_MPS2: f32 = crate::character::DECELERATION_MPS2;
 /// The fragments whose clip root turns the body on foot ([`ClipTurn`]): the sprint's turn the
 /// other way from the stick or the keys (`Sprint_180_Turn`, `RotationMultiplier` 1, no facing
 /// entry, `InheritVelocity` up to 6 m/s). Observed (VM 2026-12-13, a pad player's records 2447
@@ -2075,10 +2085,19 @@ impl CageRunner {
                         BodyMotion::Keys(keys) => Some(*keys),
                         _ => None,
                     })
+                    .map(|(_, keys)| (index, keys))
                 })
-                .map(|(_, keys)| keys)
-                .filter(KeyMotion::holds)
-                .map(|keys| keys.brake_mps2()),
+                .filter(|(_, keys)| KeyMotion::holds(keys))
+                .map(|(index, keys)| {
+                    if state.running[index]
+                        .fragment
+                        .eq_ignore_ascii_case(NAV_STOP_FRAGMENT)
+                    {
+                        NAV_STOP_HOLD_BRAKE_MPS2
+                    } else {
+                        keys.brake_mps2()
+                    }
+                }),
             ability_keys: latest_first()
                 .filter(|index| state.running[*index].is_step())
                 .find_map(|index| {
