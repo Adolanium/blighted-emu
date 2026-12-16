@@ -23,7 +23,7 @@
 //!    our server steps the player on its inputs, and the window starts settled, so these are
 //!    retail's inputs at rest. Then the precheck ([`crate::setup::StartReader::precheck`]).
 //! 4. Window. Each planned message at its recorded offset after the bot's zero, on its recorded
-//!    channel with its recorded reliable flag, with `RepClient::send_raw` only.
+//!    channel with its recorded reliable flag, with [`Outbox::send_raw`] only.
 //! 5. Trail. [`TRAIL_MS`] for the server's answers, then the bot closes the connection.
 
 use nw_capture::{CLIENT_TO_SERVER, RawMessage};
@@ -207,6 +207,58 @@ pub enum SendError {
     Message(#[from] MessageError),
 }
 
+/// Where the bot's messages go: the client core's connection to a server ([`RepClient`]), or a
+/// server in the same process (an offline run).
+pub trait Outbox {
+    /// Sends one client message of `type_index` on a carrier `channel`
+    /// ([`RepClient::send_message`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepError`] when the message cannot be sent.
+    fn send_message(
+        &mut self,
+        channel: u8,
+        reliable: bool,
+        type_index: u64,
+        body: Vec<u8>,
+    ) -> Result<(), RepError>;
+
+    /// Sends `payload`, a whole framed client message, as it is ([`RepClient::send_raw`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepError`] when the message cannot be sent.
+    fn send_raw(&mut self, channel: u8, reliable: bool, payload: &[u8]) -> Result<(), RepError>;
+
+    /// Ends the connection ([`RepClient::close`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepError`] when the end cannot be sent.
+    fn close(&mut self) -> Result<(), RepError>;
+}
+
+impl Outbox for RepClient {
+    fn send_message(
+        &mut self,
+        channel: u8,
+        reliable: bool,
+        type_index: u64,
+        body: Vec<u8>,
+    ) -> Result<(), RepError> {
+        Self::send_message(self, channel, reliable, type_index, body)
+    }
+
+    fn send_raw(&mut self, channel: u8, reliable: bool, payload: &[u8]) -> Result<(), RepError> {
+        Self::send_raw(self, channel, reliable, payload)
+    }
+
+    fn close(&mut self) -> Result<(), RepError> {
+        Self::close(self)
+    }
+}
+
 /// Where a run is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -290,7 +342,7 @@ impl Player {
     /// Returns [`SendError`] when the client refuses a message or a chat call does not encode.
     pub fn tick(
         &mut self,
-        client: &mut RepClient,
+        client: &mut impl Outbox,
         received: Vec<Received>,
         now_ms: u64,
     ) -> Result<(), SendError> {
@@ -379,7 +431,7 @@ impl Player {
     }
 
     /// Sends the login answers that are due.
-    fn answer_login(&mut self, client: &mut RepClient) -> Result<(), SendError> {
+    fn answer_login(&mut self, client: &mut impl Outbox) -> Result<(), SendError> {
         let Some(identity) = self.identity() else {
             return Ok(());
         };
@@ -412,7 +464,7 @@ impl Player {
 
     /// Sends our 4248 for the own entity `entity`: the ledger holds none, and the call has no
     /// field but its header.
-    fn send_time_sync(&mut self, client: &mut RepClient, entity: u64) -> Result<(), SendError> {
+    fn send_time_sync(&mut self, client: &mut impl Outbox, entity: u64) -> Result<(), SendError> {
         let call = ClientFacetMsg::TimeSyncRequest {
             header: FacetHeader {
                 target: entity.wrapping_add(component::TIME),
@@ -430,7 +482,7 @@ impl Player {
     /// not known), or holds it.
     fn send_echo(
         &mut self,
-        client: &mut RepClient,
+        client: &mut impl Outbox,
         answer: Option<RawMessage>,
         type_index: u64,
         echo: impl FnOnce(&[u8]) -> Option<Result<Echoed, RewriteError>>,
@@ -462,7 +514,7 @@ impl Player {
     /// Sends `sent` on the channel of `recorded`, or holds it with the rewrite error.
     fn send_or_hold(
         &mut self,
-        client: &mut RepClient,
+        client: &mut impl Outbox,
         recorded: &RawMessage,
         type_index: u64,
         sent: Result<Vec<u8>, RewriteError>,
@@ -491,7 +543,7 @@ impl Player {
     }
 
     /// Moves the run on at `now_ms`.
-    fn step(&mut self, client: &mut RepClient, now_ms: u64) -> Result<(), SendError> {
+    fn step(&mut self, client: &mut impl Outbox, now_ms: u64) -> Result<(), SendError> {
         match self.phase {
             Phase::Login => {
                 if self.entity.is_some() && !self.time_sync_due && self.ours.own_states() > 0 {
@@ -581,7 +633,7 @@ impl Player {
     }
 
     /// Sends one GM line in the area chat.
-    fn say(&self, client: &mut RepClient, line: &str) -> Result<(), SendError> {
+    fn say(&self, client: &mut impl Outbox, line: &str) -> Result<(), SendError> {
         let Some(entity) = self.entity else {
             return Ok(());
         };
@@ -606,7 +658,7 @@ impl Player {
     /// Sends tree pass `pass`: the calls that bring our trees to retail's start. Returns whether
     /// a pass after it is due; a pass that would send the calls of the one before it, or one
     /// past [`MAX_TREE_PASSES`], ends the passes with a note of what is left.
-    fn tree_pass(&mut self, client: &mut RepClient, pass: u64) -> Result<bool, SendError> {
+    fn tree_pass(&mut self, client: &mut impl Outbox, pass: u64) -> Result<bool, SendError> {
         let Some(entity) = self.entity else {
             return Ok(false);
         };
@@ -649,7 +701,7 @@ impl Player {
     }
 
     /// Sends the planned messages that are due at `now_ms`.
-    fn play(&mut self, client: &mut RepClient, now_ms: u64) -> Result<(), SendError> {
+    fn play(&mut self, client: &mut impl Outbox, now_ms: u64) -> Result<(), SendError> {
         let Phase::Window { zero_ms, mut next } = self.phase else {
             return Ok(());
         };
@@ -678,7 +730,7 @@ impl Player {
     /// Sends one planned message, or holds it.
     fn send_planned(
         &mut self,
-        client: &mut RepClient,
+        client: &mut impl Outbox,
         send: &PlannedSend,
     ) -> Result<(), SendError> {
         let Some(identity) = self.identity() else {
