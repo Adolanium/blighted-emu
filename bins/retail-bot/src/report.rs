@@ -478,7 +478,10 @@ mod tests {
             lines[3],
             format!("FIRST DIVERGENCE\tn=0100\tL0 state\tretail {WALK}\tours {RUN}")
         );
-        assert!(text.contains("\tL0 state\t-/-\n"), "the row ends in both places");
+        assert!(
+            text.contains("\tL0 state\t-/-\n"),
+            "the row ends in both places"
+        );
         assert!(text.contains("starts missing\t0\t\n"), "{text}");
         assert!(text.contains("stamps off\t0\t\n"), "{text}");
         assert!(
