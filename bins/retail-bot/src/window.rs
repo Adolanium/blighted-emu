@@ -13,9 +13,11 @@
 //!
 //! [`candidates`] splits a connection's 1589 inputs into runs (a gap over [`RUN_GAP_MS`] or a
 //! level load ends a run) and checks each run as a window. A run refused at a message after its
-//! first input also gives its clean head: the run up to the last input before that message. A
-//! run that does not start settled ([`SETTLED_MS`]) also gives its settled tail: the run from
-//! its first input with a settled start.
+//! first input also gives its clean head: the run up to the last input before that message; the
+//! inputs after that message are checked again as a run of their own, so a long session gives
+//! each clean part between its refused messages. A run that does not start settled
+//! ([`SETTLED_MS`]) also gives its settled tail: the run from its first input with a settled
+//! start.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -408,19 +410,31 @@ pub fn candidates(
         settled: settled_at(&changes, window.from_ms),
     };
     let mut out = Vec::new();
-    for run in input_runs(messages) {
+    let mut runs = input_runs(messages);
+    runs.reverse();
+    while let Some(run) = runs.pop() {
         let whole = candidate(Window {
             from_ms: run[0],
             to_ms: run[run.len() - 1],
         });
-        let head_end = match &whole.check {
-            Err(Reject::Message { time_ms, .. }) => run
-                .iter()
-                .rev()
-                .find(|input_ms| *input_ms < time_ms)
-                .copied(),
+        let refused_ms = match &whole.check {
+            Err(Reject::Message { time_ms, .. }) => Some(*time_ms),
             _ => None,
         };
+        let head_end = refused_ms.and_then(|refused_ms| {
+            run.iter()
+                .rev()
+                .find(|input_ms| **input_ms < refused_ms)
+                .copied()
+        });
+        let rest: Vec<u64> = refused_ms
+            .map(|refused_ms| {
+                run.iter()
+                    .copied()
+                    .filter(|input_ms| *input_ms > refused_ms)
+                    .collect()
+            })
+            .unwrap_or_default();
         let settled_from = (!whole.settled)
             .then(|| {
                 run.iter()
@@ -440,6 +454,9 @@ pub fn candidates(
                 from_ms,
                 to_ms: run[run.len() - 1],
             }));
+        }
+        if !rest.is_empty() {
+            runs.push(rest);
         }
     }
     out
@@ -661,7 +678,7 @@ mod tests {
     }
 
     #[test]
-    fn a_window_with_a_type_outside_the_table_gives_its_clean_head() {
+    fn a_window_with_a_type_outside_the_table_gives_its_clean_head_and_the_rest() {
         let mut ledger = TestLedger::default();
         ledger
             .server(&[first_state()])
@@ -671,7 +688,11 @@ mod tests {
             .client(&SESSION, &[input_envelope(ENTITY)]);
         let (id, messages, states) = read(&ledger);
         let found = candidates(id, &messages, &states);
-        assert_eq!(found.len(), 2, "the run and its head");
+        assert_eq!(
+            found.len(),
+            3,
+            "the run, its head and the rest after the refused type"
+        );
         assert!(matches!(
             found[0].check,
             Err(Reject::Message {
@@ -682,6 +703,9 @@ mod tests {
         let head = found[1].check.as_ref().expect("a clean head");
         assert_eq!(head.inputs(), 2);
         assert!(!found[1].login_in_ledger, "no own entry in this ledger");
+        let rest = found[2].check.as_ref().expect("a clean rest");
+        assert_eq!(rest.inputs(), 1);
+        assert!(found[2].window.from_ms > found[1].window.to_ms);
     }
 
     #[test]
