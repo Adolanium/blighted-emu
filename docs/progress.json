@@ -194,8 +194,12 @@
               "proof": "tests"
             },
             {
-              "check": "The launcher also makes the Lua pop-up patch of the client pak before each play, on Windows and on Linux, with no Python and no outside helper (tests only, 2026-12-16): it stubs the two Amazon account link functions of the landing screen script in a copy of `DataStrm-part3.pak`, reads the Oodle entry with the server's own decoder, and skips the work while both paks are unchanged. On the real client its copy is byte for byte the copy that `scripts/patch-client-lua.py` makes. Not yet played live from a copy that the launcher made; not yet run on Windows.",
-              "proof": "tests"
+              "check": "The launcher also makes the Lua pop-up patch of the client pak before each play, with no Python and no outside helper (live on Linux, 2026-12-16): it stubs the two Amazon account link functions of the landing screen script in a copy of `DataStrm-part3.pak`, reads the Oodle entry with the server's own decoder, and skips the work while both paks are unchanged. On the real client its copy is byte for byte the copy that `scripts/patch-client-lua.py` makes. Live: with the old copy deleted, Play made the copy again, the game started from it and no account link pop-up opened at character select.",
+              "proof": "live"
+            },
+            {
+              "check": "The launcher's Lua pop-up patch on Windows: the same code is built for Windows, but it has not run there.",
+              "proof": "none"
             },
             {
               "check": "On Windows the launcher keeps each saved server's login token in the Windows Credential Manager, not in its settings file (code, 2026-12-11): the settings code that moves the tokens to a separate store, and the move of an older file's token, have tests on Linux; the Windows store itself has not run.",
