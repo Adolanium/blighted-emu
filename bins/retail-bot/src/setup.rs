@@ -16,6 +16,7 @@
 //! `!take #<item index>` (one bag stack of the item, never a worn one). Before them the bot
 //! takes off what it wears in a slot the retail start does not list, and empties its bag.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use nw_capture::{RawMessage, SERVER_TO_CLIENT};
@@ -32,6 +33,7 @@ use nw_rep_client::own_state::{
 };
 
 use crate::judge::distance_m;
+use crate::window::NONE;
 
 /// The health of a character that is down.
 const NO_HEALTH: f32 = 0.0;
@@ -74,59 +76,94 @@ pub struct LevelMap {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Masteries {
     seen: bool,
-    ids: Vec<u32>,
-    ranks: Vec<u16>,
-    points: Vec<u64>,
+    ids: Kept<u32>,
+    ranks: Kept<u16>,
+    points: Kept<u64>,
 }
 
 impl Masteries {
-    fn add(&mut self, state: &CategoricalProgressionState) -> Result<(), String> {
+    fn add(&mut self, state: &CategoricalProgressionState) {
         self.seen = true;
-        apply(&mut self.ids, state.progression_ids.as_ref())?;
-        apply(&mut self.ranks, state.ranks.as_ref())?;
-        apply(&mut self.points, state.points.as_ref())
+        self.ids.apply(state.progression_ids.as_ref());
+        self.ranks.apply(state.ranks.as_ref());
+        self.points.apply(state.points.as_ref());
     }
 
-    /// The entries, when the three lists have one length.
+    /// The entries, when the three lists are known whole and have one length.
     fn entries(&self) -> Option<Vec<MasteryEntry>> {
-        (self.ids.len() == self.ranks.len() && self.ids.len() == self.points.len()).then(|| {
-            self.ids
-                .iter()
-                .zip(&self.ranks)
-                .zip(&self.points)
-                .map(|((id, rank), points)| MasteryEntry {
-                    progression_id: *id,
-                    rank: *rank,
-                    points: *points,
+        let (ids, ranks, points) = (self.ids.whole()?, self.ranks.whole()?, self.points.whole()?);
+        (ids.len() == ranks.len() && ids.len() == points.len()).then(|| {
+            ids.into_iter()
+                .zip(ranks)
+                .zip(points)
+                .map(|((progression_id, rank), points)| MasteryEntry {
+                    progression_id,
+                    rank,
+                    points,
                 })
                 .collect()
         })
     }
 }
 
-/// `list` after `sent`: a full list replaces it, a change sets an element or appends one at the
-/// old length (`nw_messages::list_delta`).
-fn apply<T: Copy>(list: &mut Vec<T>, sent: Option<&ReplicatedList<T>>) -> Result<(), String> {
-    match sent {
-        None => {}
-        Some(ReplicatedList::Full(full)) => list.clone_from(&full.elements),
-        Some(ReplicatedList::Changes(changes)) => {
-            for change in changes {
-                let index = usize::try_from(change.index).unwrap_or(usize::MAX);
-                match index.cmp(&list.len()) {
-                    std::cmp::Ordering::Less => list[index] = change.value,
-                    std::cmp::Ordering::Equal => list.push(change.value),
-                    std::cmp::Ordering::Greater => {
-                        return Err(format!(
-                            "a list change at {index} after {} elements",
-                            list.len()
-                        ));
-                    }
+/// A replicated list as far as the ledger sent it (`nw_messages::list_delta`). A ledger that
+/// starts after the login gets changes of lists it never got in full (retail run
+/// `rapid-movement-and-weapons`: a paperdoll change at index 7 as its first list message), so
+/// an element no message sent is not known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Kept<T> {
+    known: BTreeMap<u32, T>,
+    /// The list length: that of the last full list, or past the highest change since.
+    len: u32,
+    /// Every element below `len` was sent.
+    whole: bool,
+}
+
+impl<T> Default for Kept<T> {
+    fn default() -> Self {
+        Self {
+            known: BTreeMap::new(),
+            len: 0,
+            whole: false,
+        }
+    }
+}
+
+impl<T: Copy> Kept<T> {
+    /// The list after `sent`: a full list replaces it, a change sets an element or appends one
+    /// at the old length; a change past the old length leaves the elements between unknown.
+    fn apply(&mut self, sent: Option<&ReplicatedList<T>>) {
+        match sent {
+            None => {}
+            Some(ReplicatedList::Full(full)) => {
+                self.known = (0..).zip(full.elements.iter().copied()).collect();
+                self.len = u32::try_from(full.elements.len()).unwrap_or(u32::MAX);
+                self.whole = true;
+            }
+            Some(ReplicatedList::Changes(changes)) => {
+                for change in changes {
+                    self.whole &= change.index <= self.len;
+                    self.len = self.len.max(change.index.saturating_add(1));
+                    self.known.insert(change.index, change.value);
                 }
             }
         }
     }
-    Ok(())
+
+    /// The element at `index`, when it was sent.
+    fn get(&self, index: u32) -> Option<T> {
+        self.known.get(&index).copied()
+    }
+
+    /// The sent elements, with their index.
+    fn sent(&self) -> impl Iterator<Item = (u32, T)> + '_ {
+        self.known.iter().map(|(index, value)| (*index, *value))
+    }
+
+    /// The list, when every element was sent.
+    fn whole(&self) -> Option<Vec<T>> {
+        self.whole.then(|| self.known.values().copied().collect())
+    }
 }
 
 /// The worn items, as the last paperdoll states left them: the visible slots (public child)
@@ -134,35 +171,38 @@ fn apply<T: Copy>(list: &mut Vec<T>, sent: Option<&ReplicatedList<T>>) -> Result
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Worn {
     seen: bool,
-    visible_slots: Vec<u32>,
-    visible_items: Vec<ItemRecord>,
-    hidden_slots: Vec<u32>,
-    hidden_items: Vec<ItemRecord>,
+    visible_slots: Kept<u32>,
+    visible_items: Kept<ItemRecord>,
+    hidden_slots: Kept<u32>,
+    hidden_items: Kept<ItemRecord>,
     /// The last `activeMap` (public child 2).
     active: Option<SlotBits>,
 }
 
 impl Worn {
-    fn add(&mut self, state: &PaperdollState) -> Result<(), String> {
+    fn add(&mut self, state: &PaperdollState) {
         self.seen = true;
         if let Some(owner) = &state.owner {
-            apply(&mut self.visible_items, owner.visible_items.as_ref())?;
-            apply(&mut self.hidden_slots, owner.hidden_slots.as_ref())?;
-            apply(&mut self.hidden_items, owner.hidden_items.as_ref())?;
+            self.visible_items.apply(owner.visible_items.as_ref());
+            self.hidden_slots.apply(owner.hidden_slots.as_ref());
+            self.hidden_items.apply(owner.hidden_items.as_ref());
         }
         if let Some(public) = &state.public {
-            apply(&mut self.visible_slots, public.visible_slots.as_ref())?;
+            self.visible_slots.apply(public.visible_slots.as_ref());
             self.active = public.active.or(self.active);
         }
-        Ok(())
+    }
+
+    /// The visible slots whose slot id and item were both sent, with the item.
+    fn visible(&self) -> impl Iterator<Item = (u32, ItemRecord)> + '_ {
+        self.visible_slots
+            .sent()
+            .filter_map(|(index, slot_id)| Some((slot_id, self.visible_items.get(index)?)))
     }
 
     /// The visible slots that hold an item, with the item.
-    fn worn_items(&self) -> impl Iterator<Item = (u32, &ItemRecord)> {
-        self.visible_slots
-            .iter()
-            .copied()
-            .zip(&self.visible_items)
+    fn worn_items(&self) -> impl Iterator<Item = (u32, ItemRecord)> + '_ {
+        self.visible()
             .filter(|(_, item)| item.item_index != NO_ITEM)
     }
 
@@ -185,15 +225,36 @@ impl Worn {
             setup.cannot("worn items: no paperdoll state before the start".to_owned());
             return;
         }
-        if self.visible_slots.len() != self.visible_items.len() {
+        if self.visible_slots.whole
+            && self.visible_items.whole
+            && self.visible_slots.len != self.visible_items.len
+        {
             setup.cannot(format!(
                 "worn items: {} visible slots for {} items",
-                self.visible_slots.len(),
-                self.visible_items.len()
+                self.visible_slots.len, self.visible_items.len
             ));
             return;
         }
-        for (slot_id, item) in self.visible_slots.iter().zip(&self.visible_items) {
+        if !(self.visible_slots.whole && self.visible_items.whole) {
+            let no_slot: Vec<String> = self
+                .visible_items
+                .sent()
+                .filter(|(index, _)| self.visible_slots.get(*index).is_none())
+                .map(|(index, item)| format!("{ITEM_INDEX_PREFIX}{} at {index}", item.item_index))
+                .collect();
+            setup.cannot(format!(
+                "worn items: the ledger sent {} of {} visible slots before the start; the others \
+                 are not set; items sent without their slot: {}",
+                self.visible().count(),
+                self.visible_slots.len.max(self.visible_items.len),
+                if no_slot.is_empty() {
+                    NONE.to_owned()
+                } else {
+                    no_slot.join(", ")
+                }
+            ));
+        }
+        for (slot_id, item) in self.visible() {
             if item.item_index == NO_ITEM {
                 setup.gm_lines.push(format!("!takeoff {slot_id}"));
                 continue;
@@ -212,8 +273,8 @@ impl Worn {
         }
         let hidden: Vec<String> = self
             .hidden_slots
-            .iter()
-            .zip(&self.hidden_items)
+            .sent()
+            .filter_map(|(index, slot_id)| Some((slot_id, self.hidden_items.get(index)?)))
             .filter(|(_, item)| item.item_index != NO_ITEM)
             .map(|(slot_id, item)| format!("{ITEM_INDEX_PREFIX}{} in {slot_id}", item.item_index))
             .collect();
@@ -237,7 +298,7 @@ pub struct StartReader {
     masteries: Masteries,
     worn: Worn,
     /// The bag's slots, as the last container states of the bag left them.
-    bag: Vec<ItemRecord>,
+    bag: Kept<ItemRecord>,
     map: Option<LevelMap>,
     unread: Vec<Unread>,
 }
@@ -287,10 +348,10 @@ impl StartReader {
             match &member.state {
                 MemberState::Progression(progression) => self.add_progression(progression),
                 MemberState::Vitals(vitals) => self.add_vitals(vitals),
-                MemberState::CategoricalProgression(state) => self.masteries.add(state)?,
-                MemberState::Paperdoll(state) => self.worn.add(state)?,
+                MemberState::CategoricalProgression(state) => self.masteries.add(state),
+                MemberState::Paperdoll(state) => self.worn.add(state),
                 MemberState::Container(state) if member.component == BAG_COMPONENT => {
-                    apply(&mut self.bag, state.items.as_ref())?;
+                    self.bag.apply(state.items.as_ref());
                 }
                 _ => {}
             }
@@ -304,7 +365,8 @@ impl StartReader {
     /// the bag weighs past the limit at which the game data stops every move (`IfEncumbered`).
     pub fn bag_take_lines(&self) -> Vec<String> {
         self.bag
-            .iter()
+            .sent()
+            .map(|(_, item)| item)
             .filter(|item| item.item_index != NO_ITEM)
             .map(|item| format!("!take {ITEM_INDEX_PREFIX}{}", item.item_index))
             .collect()
@@ -314,11 +376,18 @@ impl StartReader {
     /// (the retail setup's `!wear` and `!takeoff` lines set the listed ones): per slot a
     /// `!takeoff`, then a `!take` of its item, which the takeoff put in the bag. An item left on
     /// from an earlier run of another window changes the load (a shield turns the bow's
-    /// `Dodge_Roll_Fast` into `Dodge_Roll`).
+    /// `Dodge_Roll_Fast` into `Dodge_Roll`). A slot the retail ledger did not send counts as not
+    /// listed, so each run starts from the same gear whatever the run before left on.
     pub fn unlisted_worn_lines(&self, retail: &StartReader) -> Vec<String> {
+        let retail_slots: Vec<u32> = retail
+            .worn
+            .visible_slots
+            .sent()
+            .map(|(_, slot_id)| slot_id)
+            .collect();
         self.worn
             .worn_items()
-            .filter(|(slot_id, _)| !retail.worn.visible_slots.contains(slot_id))
+            .filter(|(slot_id, _)| !retail_slots.contains(slot_id))
             .flat_map(|(slot_id, item)| {
                 [
                     format!("!takeoff {slot_id}"),
@@ -407,14 +476,23 @@ impl StartReader {
             (Some(health), Some(max)) => setup.cannot(format!(
                 "health {health} of {max}: the retail character is down at the start"
             )),
-            _ => setup.cannot("health: no vitals before the start".to_owned()),
+            // A retail ledger that sends no vitals before the start still has a character that
+            // plays the window: `!heal` raises one that an earlier run left down.
+            _ => {
+                setup.gm_lines.push("!heal".to_owned());
+                setup.cannot(
+                    "health: no vitals before the start; `!heal` sets full health".to_owned(),
+                );
+            }
         }
         match (self.masteries.seen, self.masteries.entries()) {
             (false, _) => setup.cannot(
                 "weapon masteries: no categorical progression state before the start".to_owned(),
             ),
             (true, None) => setup.cannot(
-                "weapon masteries: the id, rank and points lists differ in length".to_owned(),
+                "weapon masteries: the id, rank and points lists differ in length or were not \
+                 sent whole"
+                    .to_owned(),
             ),
             (true, Some(entries)) => {
                 for entry in entries {
@@ -816,11 +894,15 @@ mod tests {
     }
 
     #[test]
-    fn a_start_before_any_state_matches_nothing() {
+    fn a_start_before_any_state_matches_nothing_and_heals() {
         let mut ledger = TestLedger::default();
         ledger.server(&[OwnAlc::default().bundle_envelope()]);
         let setup = start_of(&ledger, 0).setup();
-        assert!(setup.gm_lines.is_empty());
+        assert_eq!(
+            setup.gm_lines,
+            ["!heal"],
+            "a character an earlier run left down stands up"
+        );
         for item in [
             "level:",
             "worn items:",
@@ -894,60 +976,76 @@ mod tests {
             }),
             ..PaperdollState::default()
         };
-        worn.add(&active(&[slot::MAIN_HAND_OPTION_2, OFF_HAND_SLOT]))
-            .expect("paperdoll");
+        worn.add(&active(&[slot::MAIN_HAND_OPTION_2, OFF_HAND_SLOT]));
         assert_eq!(worn.active_weapon(), Some(1));
-        worn.add(&PaperdollState::default()).expect("paperdoll");
+        worn.add(&PaperdollState::default());
         assert_eq!(
             worn.active_weapon(),
             Some(1),
             "a state with no map keeps it"
         );
-        worn.add(&active(&[OFF_HAND_SLOT])).expect("paperdoll");
+        worn.add(&active(&[OFF_HAND_SLOT]));
         assert_eq!(worn.active_weapon(), None, "no main-hand option set");
     }
 
     #[test]
     fn a_mastery_change_sets_and_appends_entries() {
         let mut masteries = Masteries::default();
-        masteries
-            .add(&CategoricalProgressionState::full(VERSION, &[MASTERY]))
-            .expect("full");
+        masteries.add(&CategoricalProgressionState::full(VERSION, &[MASTERY]));
         let raised = MasteryEntry {
             rank: RAISED_RANK,
             ..MASTERY
         };
-        masteries
-            .add(&CategoricalProgressionState::changes(
-                VERSION,
-                &[
-                    MasteryChange {
-                        index: 0,
-                        entry: raised,
-                        fields: MasteryFields::RANK_AND_POINTS,
-                    },
-                    MasteryChange {
-                        index: 1,
-                        entry: MASTERY,
-                        fields: MasteryFields::ALL,
-                    },
-                ],
-            ))
-            .expect("changes");
+        masteries.add(&CategoricalProgressionState::changes(
+            VERSION,
+            &[
+                MasteryChange {
+                    index: 0,
+                    entry: raised,
+                    fields: MasteryFields::RANK_AND_POINTS,
+                },
+                MasteryChange {
+                    index: 1,
+                    entry: MASTERY,
+                    fields: MasteryFields::ALL,
+                },
+            ],
+        ));
         assert_eq!(masteries.entries(), Some(vec![raised, MASTERY]));
-        let mut list = vec![1_u32];
-        let gap = ReplicatedList::Changes(vec![ListChange {
-            index: 2,
-            version: VERSION,
-            value: 3,
-        }]);
-        assert!(apply(&mut list, Some(&gap)).is_err());
-        let full = ReplicatedList::Full(FullList {
+    }
+
+    #[test]
+    fn a_list_change_past_the_end_leaves_the_elements_between_unknown() {
+        let change = |index, value| {
+            ReplicatedList::Changes(vec![ListChange {
+                index,
+                version: VERSION,
+                value,
+            }])
+        };
+        let mut list = Kept::default();
+        list.apply(Some(&change(2, 3_u32)));
+        assert_eq!(
+            (list.get(2), list.get(0), list.whole()),
+            (Some(3), None, None)
+        );
+        list.apply(Some(&ReplicatedList::Full(FullList {
             version: Some(VERSION),
             elements: vec![7, 8],
-        });
-        apply(&mut list, Some(&full)).expect("full");
-        assert_eq!(list, [7, 8]);
+        })));
+        assert_eq!(list.whole(), Some(vec![7, 8]));
+        list.apply(Some(&change(2, 9)));
+        assert_eq!(
+            list.whole(),
+            Some(vec![7, 8, 9]),
+            "an append keeps the list whole"
+        );
+        list.apply(Some(&change(4, 1)));
+        assert_eq!(list.whole(), None, "a gap does not");
+        assert_eq!(
+            list.sent().collect::<Vec<_>>(),
+            [(0, 7), (1, 8), (2, 9), (4, 1)]
+        );
     }
 
     #[test]
@@ -997,7 +1095,7 @@ mod tests {
             }),
         };
         let mut worn = Worn::default();
-        worn.add(&state).expect("paperdoll");
+        worn.add(&state);
         let mut setup = Setup::default();
         worn.setup(&mut setup);
         assert_eq!(
@@ -1068,6 +1166,16 @@ mod tests {
             "the listed bow slot and the empty chest slot get no line"
         );
         assert!(retail.unlisted_worn_lines(&retail).is_empty());
+        assert_eq!(
+            ours.unlisted_worn_lines(&StartReader::default()),
+            [
+                format!("!takeoff {}", slot::MAIN_HAND_OPTION_2),
+                format!("!take #{BOW_INDEX}"),
+                format!("!takeoff {}", slot::OFF_HAND_OPTION_1),
+                format!("!take #{SHIELD_INDEX}")
+            ],
+            "a slot the retail ledger did not send is taken off"
+        );
     }
 
     #[test]
