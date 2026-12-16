@@ -240,7 +240,8 @@ fn write_report(
     writeln!(
         out,
         "n\tretail t+ms\tours t+ms\tsent retail/ours\tL0 retail/ours\tL1 retail/ours\t\
-         L2 retail/ours\tL3 retail/ours\tpos gap m\trotation equal\tteleport retail/ours\tdiffers"
+         L2 retail/ours\tL3 retail/ours\tpos gap m\trotation equal\tteleport retail/ours\tdiffers\t\
+         place retail/ours"
     )?;
     for pair in &judgement.pairs {
         write_pair(out, pair)?;
@@ -297,13 +298,16 @@ fn write_pair(out: &mut String, pair: &Pair) -> std::fmt::Result {
         .iter()
         .map(|field| field_name(*field))
         .collect();
+    let places = |kept: Option<InputPosition>| kept.map_or_else(|| NONE.to_owned(), place);
     writeln!(
         out,
-        "\t{gap}\t{}\t{}/{}\t{}",
+        "\t{gap}\t{}\t{}/{}\t{}\t{}/{}",
         retail.kept.rotation == ours.kept.rotation,
         optional(retail.kept.teleport),
         optional(ours.kept.teleport),
-        differs.join(",")
+        differs.join(","),
+        places(retail.kept.place),
+        places(ours.kept.place)
     )
 }
 
@@ -474,7 +478,7 @@ mod tests {
             lines[3],
             format!("FIRST DIVERGENCE\tn=0100\tL0 state\tretail {WALK}\tours {RUN}")
         );
-        assert!(text.contains("\tL0 state\n"), "{text}");
+        assert!(text.contains("\tL0 state\t-/-\n"), "the row ends in both places");
         assert!(text.contains("starts missing\t0\t\n"), "{text}");
         assert!(text.contains("stamps off\t0\t\n"), "{text}");
         assert!(
