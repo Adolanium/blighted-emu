@@ -286,7 +286,7 @@ const VERBS: [Verb; 38] = [
     },
     Verb {
         name: "take",
-        usage: "!take <item id> [player]",
+        usage: "!take <item id | #item index> [player]",
         read: |words| {
             let (words, target) = target(words, 1)?;
             Some(Command::Change {

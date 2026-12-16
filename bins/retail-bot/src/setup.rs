@@ -12,14 +12,15 @@
 //!
 //! The GM lines are those of the sim's chat commands (`bins/sim/src/world/gm_chat.rs`):
 //! `!level <level>` (one-based), `!wear #<item index> <slot id> <gear score>`,
-//! `!takeoff <slot id>`, `!tp <x> <y> <z>` (`f32` numbers) and `!heal` (full health).
+//! `!takeoff <slot id>`, `!tp <x> <y> <z>` (`f32` numbers), `!heal` (full health) and
+//! `!take #<item index>` (one bag stack of the item, never a worn one).
 
 use std::fmt::Write as _;
 
 use nw_capture::{RawMessage, SERVER_TO_CLIENT};
 use nw_messages::correction::CorrectionLimits;
 use nw_messages::{
-    BodyCodec, CategoricalProgressionState, InputPosition, ItemRecord,
+    BAG_COMPONENT, BodyCodec, CategoricalProgressionState, InputPosition, ItemRecord,
     LEVEL_INFO_CHANGED_MSG_TYPE_INDEX, LevelInfoChangedMsg, MasteryEntry, MemberState,
     ON_DAMAGE_TYPE_INDEX, PaperdollState, ProgressionState, ReplicatedList, SLAYER_LAYERS,
     SlotBits, VitalsState, paperdoll::slot,
@@ -225,6 +226,8 @@ pub struct StartReader {
     health_max: Option<f32>,
     masteries: Masteries,
     worn: Worn,
+    /// The bag's slots, as the last container states of the bag left them.
+    bag: Vec<ItemRecord>,
     map: Option<LevelMap>,
     unread: Vec<Unread>,
 }
@@ -276,10 +279,25 @@ impl StartReader {
                 MemberState::Vitals(vitals) => self.add_vitals(vitals),
                 MemberState::CategoricalProgression(state) => self.masteries.add(state)?,
                 MemberState::Paperdoll(state) => self.worn.add(state)?,
+                MemberState::Container(state) if member.component == BAG_COMPONENT => {
+                    apply(&mut self.bag, state.items.as_ref())?;
+                }
                 _ => {}
             }
         }
         self.own.add_members(record, time_ms, &members)
+    }
+
+    /// The GM lines that empty the bag: one `!take` per bag stack, in bag order (a `!take` by
+    /// item index takes one bag stack of the item, never a worn one). The bot sends them before
+    /// the setup, so the items each `!wear` puts in the bag do not pile up from run to run until
+    /// the bag weighs past the limit at which the game data stops every move (`IfEncumbered`).
+    pub fn bag_take_lines(&self) -> Vec<String> {
+        self.bag
+            .iter()
+            .filter(|item| item.item_index != NO_ITEM)
+            .map(|item| format!("!take {ITEM_INDEX_PREFIX}{}", item.item_index))
+            .collect()
     }
 
     fn add_progression(&mut self, progression: &ProgressionState) {
@@ -578,7 +596,7 @@ mod tests {
     use nw_capture::test_support::envelope;
     use nw_capture::{connection_messages, connections};
     use nw_messages::{
-        AlcState, BundleMember, FullList, ListChange, MasteryChange, MasteryFields,
+        AlcState, BundleMember, ContainerState, FullList, ListChange, MasteryChange, MasteryFields,
         REPLICATED_STATE_BUNDLE_TYPE_INDEX,
     };
 
@@ -680,6 +698,47 @@ mod tests {
                 .skip(3)
                 .all(|line| line.starts_with(CANNOT_YET))
         );
+    }
+
+    #[test]
+    fn the_bag_is_emptied_with_one_take_per_bag_stack() {
+        /// Two item indexes; 0 is an empty slot.
+        const HAMMER: u32 = 11;
+        const BOOTS: u32 = 12;
+        /// A container of another component than the bag.
+        const OTHER_CONTAINER: u64 = 76;
+        let item = |item_index| ItemRecord {
+            quantity: u32::from(item_index != NO_ITEM),
+            item_index,
+            ..ItemRecord::default()
+        };
+        let container = |component, elements| BundleMember {
+            component,
+            state: MemberState::Container(ContainerState {
+                items: Some(ReplicatedList::Full(FullList {
+                    version: Some(VERSION),
+                    elements,
+                })),
+                ..ContainerState::default()
+            }),
+        };
+        let mut ledger = TestLedger::default();
+        ledger.server(&[bundle(vec![
+            container(
+                BAG_COMPONENT,
+                vec![item(HAMMER), item(NO_ITEM), item(BOOTS), item(HAMMER)],
+            ),
+            container(OTHER_CONTAINER, vec![item(HAMMER + BOOTS)]),
+        ])]);
+        assert_eq!(
+            start_of(&ledger, u64::MAX).bag_take_lines(),
+            [
+                format!("!take #{HAMMER}"),
+                format!("!take #{BOOTS}"),
+                format!("!take #{HAMMER}")
+            ]
+        );
+        assert!(StartReader::default().bag_take_lines().is_empty());
     }
 
     #[test]

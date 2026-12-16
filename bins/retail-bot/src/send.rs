@@ -9,7 +9,8 @@
 //!    sequence), and after the first own state that follows our `ClientAddEntryMsg` the last
 //!    recorded 4248 (R1). The sim takes the player into the game on a 4248 only
 //!    (`bins/sim/src/server.rs` `says_in_game`). An answer the ledger does not hold is held.
-//! 2. Setup. The GM lines ([`crate::setup`]), one each [`GM_LINE_GAP_MS`], through the chat
+//! 2. Setup. First one `!take` per bag stack ([`crate::setup::StartReader::bag_take_lines`]),
+//!    then the GM lines ([`crate::setup`]), one each [`GM_LINE_GAP_MS`], through the chat
 //!    call of the client (`ChatCall::Send` on the area channel): the GM prefix works on any
 //!    channel. Then, [`GM_LINE_GAP_MS`] later, the recorded input of the lead-in
 //!    ([`crate::window::lead_in`]).
@@ -453,6 +454,8 @@ impl Player {
         match self.phase {
             Phase::Login => {
                 if self.entity.is_some() && !self.time_sync_due && self.ours.own_states() > 0 {
+                    let takes = self.ours.bag_take_lines();
+                    self.script.gm_lines.splice(0..0, takes);
                     self.phase = Phase::Setup {
                         next: 0,
                         due_ms: now_ms,
