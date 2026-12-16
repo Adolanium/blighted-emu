@@ -8,10 +8,12 @@
 #         runner tables and on the real level's player ground, and the live replays.
 #   slow  the slow group (test group `sim-slow`): mob AI on the real ground, quest walks and the
 #         retail data scans; once with the mobs' walk map off and once with it on.
+#   judges  the retail judges, on demand only (ignored tests): retail clips' own inputs go
+#         through the sim, and its own states are judged against retail's.
 # On 2026-12-15 one run of all sim tests took 518 to 4781 s, and one ran 5 h at 16 GB of memory
 # and 25 GB of swap: every test read the level files for itself, side by side.
 #
-# Usage: scripts/sim-tests.sh fast|slow [filterset], for example
+# Usage: scripts/sim-tests.sh fast|slow|judges [filterset], for example
 #   scripts/sim-tests.sh fast 'test(/rail_jump/)'
 # A filterset narrows the group to the tests it also matches.
 # The test build runs first, under its own time limit; then the tests run under the limit of
@@ -20,7 +22,7 @@
 # Environment:
 #   SIM_TESTS_BUILD_LIMIT_S  the most seconds the test build may take (default 900)
 #   SIM_TESTS_LIMIT_S        the most seconds one test run may take, the build not included
-#                            (default 120 for fast, 900 for slow)
+#                            (default 120 for fast and judges, 900 for slow)
 #   CARGO_LOW_*        the settings of cargo-low.sh; the memory cap defaults to 8G with no swap
 set -euo pipefail
 
@@ -37,11 +39,12 @@ readonly BUILD_JOBS=12
 readonly CARGO_PROFILE="sim-test"
 readonly NEXTEST_PROFILE="sim"
 readonly SLOW_GROUP="group(sim-slow)"
+readonly JUDGES="test(/_gets_retail_s_own_states\$/)"
 readonly WALK_MAP_VARIABLE="NW_TEST_WALK_MAP"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
-  echo "usage: scripts/sim-tests.sh fast|slow [filterset]" >&2
+  echo "usage: scripts/sim-tests.sh fast|slow|judges [filterset]" >&2
   exit "$EXIT_USAGE"
 }
 
@@ -51,7 +54,7 @@ narrow="${2:-all()}"
 
 build_limit_s="${SIM_TESTS_BUILD_LIMIT_S:-$DEFAULT_BUILD_LIMIT_S}"
 case "$group" in
-  fast) limit_s="${SIM_TESTS_LIMIT_S:-$FAST_LIMIT_S}" ;;
+  fast | judges) limit_s="${SIM_TESTS_LIMIT_S:-$FAST_LIMIT_S}" ;;
   slow) limit_s="${SIM_TESTS_LIMIT_S:-$SLOW_LIMIT_S}" ;;
   *) usage ;;
 esac
@@ -77,20 +80,22 @@ build_tests() {
 }
 
 # Runs the tests of the filterset `filter` that `narrow` matches too, with the mobs' walk map
-# `walk_map` (on or off), under the group's limit.
+# `walk_map` (on or off), under the group's limit; more arguments go to nextest.
 run_tests() {
   local filter="$1" walk_map="$2"
+  shift 2
   echo "sim-tests: $filter, walk map $walk_map" >&2
   (
     unset "$WALK_MAP_VARIABLE"
     [[ "$walk_map" == on ]] && export "$WALK_MAP_VARIABLE=1"
-    nextest_run "$limit_s" -j "$TEST_THREADS" --no-fail-fast -E "($filter) & ($narrow)"
+    nextest_run "$limit_s" -j "$TEST_THREADS" --no-fail-fast "$@" -E "($filter) & ($narrow)"
   )
 }
 
 build_tests
 case "$group" in
   fast) run_tests "not $SLOW_GROUP" off ;;
+  judges) run_tests "$JUDGES" off --run-ignored only ;;
   slow)
     status=0
     run_tests "$SLOW_GROUP" off || status=$?

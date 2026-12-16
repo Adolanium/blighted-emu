@@ -8517,8 +8517,10 @@ mod tests {
         }
     }
 
-    pub(super) fn join(world: &mut SimWorld, number: u64, x: f32) {
-        world
+    /// Admits player `number` at `x`, past its spawn protection: what the admit sent (its
+    /// card).
+    pub(super) fn join(world: &mut SimWorld, number: u64, x: f32) -> Option<Outgoing> {
+        let card = world
             .admit(&admit_at(number, x, true), NOW, SERVER_TIME)
             .expect("admit");
         // The combat tests treat a joined player as already in the world, so end its spawn
@@ -8529,6 +8531,7 @@ mod tests {
             .get_mut::<Vitals>(entity)
             .expect("vitals")
             .spawned = true;
+        card
     }
 
     #[test]

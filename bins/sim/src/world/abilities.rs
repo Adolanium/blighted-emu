@@ -3997,11 +3997,12 @@ mod tests {
 
         use super::*;
         use crate::combat::test_support::{LIFE_STAFF, Weapon};
-        use crate::world::Body;
         use crate::world::gear::{self, unix_ns};
         use crate::world::tests::{
-            MANY, MAX_PLAYERS, SERVER_TIME, camera_record, connection, settings, world_with_combat,
+            MANY, MAX_PLAYERS, SERVER_TIME, TEST_OWN_STATE_LEAD, camera_record, connection,
+            settings, world_with_combat,
         };
+        use crate::world::{Body, Outgoing, WorldSettings};
 
         /// The first ability key, Q.
         const Q: ClientKey = ClientKey::Ability1;
@@ -4130,6 +4131,13 @@ mod tests {
         struct Driven {
             world: SimWorld,
             entity: Entity,
+            /// What the world sent at the player's join: its card (the first own state, every
+            /// child), then the first tick.
+            #[cfg_attr(
+                not(feature = "local-data"),
+                expect(dead_code, reason = "only the retail judge reads the join")
+            )]
+            joined: Vec<Outgoing>,
             /// The counter of the next record.
             counter: u16,
             /// The time of the newest record, microseconds after the world's first tick: the
@@ -4183,11 +4191,29 @@ mod tests {
             /// when given, whose player wears `loadout` (its first weapon drawn in the first
             /// main-hand option, a second one in the second).
             fn new(lists: Option<Vec<AbilityList>>, loadout: &[Armed]) -> Self {
-                Self::build(lists, loadout, false)
+                Self::build(lists, loadout, false, TEST_OWN_STATE_LEAD)
             }
 
-            /// [`Driven::new`], with a test mob at [`MOB_X`] when `mob`.
-            fn build(lists: Option<Vec<AbilityList>>, loadout: &[Armed], mob: bool) -> Self {
+            /// [`Driven::new`] whose own states take the numbers of the committed config's
+            /// lead, as the live sim numbers them: the retail judge pairs our own states with
+            /// retail's by number.
+            #[cfg_attr(
+                not(feature = "local-data"),
+                expect(dead_code, reason = "only the retail judge numbers as live")
+            )]
+            fn live_numbered(lists: Option<Vec<AbilityList>>, loadout: &[Armed]) -> Self {
+                let lead = crate::config::tests::committed().own_state_lead_records();
+                Self::build(lists, loadout, false, lead)
+            }
+
+            /// [`Driven::new`], with a test mob at [`MOB_X`] when `mob`, whose own state numbers
+            /// run `own_state_lead` records ahead of the input counter.
+            fn build(
+                lists: Option<Vec<AbilityList>>,
+                loadout: &[Armed],
+                mob: bool,
+                own_state_lead: u16,
+            ) -> Self {
                 let mut source = crate::combat::test_support::test_source();
                 let base_row = source.weapons[0].1;
                 let mut wear = |item: &str, row: WeaponRow, item_class: &str| {
@@ -4249,12 +4275,16 @@ mod tests {
                     crate::combat::tests::test_mob_ai(),
                 );
                 combat.spawns = mob.then(|| test_spawn(MOB_X)).into_iter().collect();
-                let mut world = world_with_combat(settings(MANY, MAX_PLAYERS), combat);
+                let world_settings = WorldSettings {
+                    own_state_lead,
+                    ..settings(MANY, MAX_PLAYERS)
+                };
+                let mut world = world_with_combat(world_settings, combat);
                 if installed {
                     world.content = installed_content();
                 }
                 world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
-                join(&mut world, PLAYER, PLAYER_X);
+                let card = join(&mut world, PLAYER, PLAYER_X);
                 let entity = world.player_by_number(PLAYER).expect("player");
                 let masteries = masteries(&mut world, loadout);
                 let shield_rows: Vec<(&str, &str)> = shield
@@ -4280,10 +4310,14 @@ mod tests {
                     player.masteries = masteries;
                     player.gear = Some(worn);
                 }
-                tick(&mut world, NOW);
+                let joined = card
+                    .into_iter()
+                    .chain(tick(&mut world, NOW).messages)
+                    .collect();
                 Self {
                     world,
                     entity,
+                    joined,
                     counter: FIRST_COUNTER,
                     now_us: 0,
                     frame_s: frame_s_of(TICK_MS),
@@ -5533,8 +5567,74 @@ mod tests {
             use crate::world::tests::runner_world;
             use crate::world::{OWN_STATE_LEAD_RETAIL, Placement};
 
+            mod judge;
+
             /// The installed lists ([`Driven::new`]).
             const RETAIL: Option<Vec<AbilityList>> = None;
+
+            /// The starts and records a judge failure prints first, of each kind.
+            const FIRST_SHOWN: usize = 6;
+
+            /// Retail own bow hip fire: `MSQ5-lv25`, 30 s with 7 own hip shot starts
+            /// (`16=33 18=4720`), the most in any 30 s of the retail ledgers (ranged-shot
+            /// timelines of 2026-11-18).
+            const BOW_HIP_CLIP: judge::Clip = judge::Clip {
+                ledger: "ow captures extracted/MSQ5-lv25-4a473a4bf9925753/ledger.bin",
+                from_ms: 1_789_486_284_756,
+                to_ms: 1_789_486_314_756,
+            };
+
+            /// Retail own musket hip fire: a ledger of 2026-10-10, 30 s with 4 own hip shot
+            /// starts (`16=33 18=74`), the most in any 30 s of the retail ledgers (ranged-shot
+            /// timelines of 2026-11-18).
+            const MUSKET_HIP_CLIP: judge::Clip = judge::Clip {
+                ledger: "ow captures extracted/20261010-122623-479-6a31f9604d3965d6/\
+                         20261010-122623-479/dtls/ledger.bin",
+                from_ms: 1_791_628_183_779,
+                to_ms: 1_791_628_213_779,
+            };
+
+            /// The retail judge of `clip` for a player of `weapon`: the sim makes retail's
+            /// upper layer starts, and every own state it sends answers its record with retail's
+            /// upper layers.
+            fn judge_weapon(clip: judge::Clip, weapon: Weapon) {
+                let Some(verdict) =
+                    judge::judge(clip, &[Armed::of(weapon, &[])], judge::UPPER_LAYERS)
+                else {
+                    return;
+                };
+                let first = |count: usize| count.min(FIRST_SHOWN);
+                assert!(
+                    verdict.is_retail(),
+                    "JUDGE missing={} extra={} stamps={} records={}/{} unanswered={}; records by \
+                     field {:?}; first missing {:#?}; first extra {:#?}; first stamps {:#?}; first \
+                     records {:#?}",
+                    verdict.missing.len(),
+                    verdict.extra.len(),
+                    verdict.stamps.len(),
+                    verdict.gaps.len(),
+                    verdict.paired,
+                    verdict.unanswered,
+                    verdict.gaps_by_field(),
+                    &verdict.missing[..first(verdict.missing.len())],
+                    &verdict.extra[..first(verdict.extra.len())],
+                    &verdict.stamps[..first(verdict.stamps.len())],
+                    &verdict.gaps[..first(verdict.gaps.len())],
+                );
+            }
+
+            #[test]
+            #[ignore = "a retail judge, red until the server sends retail's own states; run on purpose with `just test-sim-judges`"]
+            fn the_retail_bow_hip_fire_gets_retail_s_own_states() {
+                judge_weapon(BOW_HIP_CLIP, BOW);
+            }
+
+            #[test]
+            #[ignore = "a retail judge, red until the server sends retail's own states; run on purpose with `just test-sim-judges`"]
+            fn the_retail_musket_hip_fire_gets_retail_s_own_states() {
+                judge_weapon(MUSKET_HIP_CLIP, MUSKET);
+            }
+
             /// The client's frame time, s: retail clients send 30 records a second (Observed:
             /// the retail own rifle ledgers).
             const CLIENT_FRAME_S: f32 = 1.0 / 30.0;
@@ -5551,7 +5651,7 @@ mod tests {
                 /// [`Driven::new`] with a test mob at [`MOB_X`], [`STRIKE_MOB_DISTANCE_M`] west
                 /// of the player, who faces it.
                 fn facing_mob(lists: Option<Vec<AbilityList>>, loadout: &[Armed]) -> Self {
-                    Self::build(lists, loadout, true)
+                    Self::build(lists, loadout, true, TEST_OWN_STATE_LEAD)
                 }
 
                 /// The records come from a game pad whose left stick stays at `stick`.

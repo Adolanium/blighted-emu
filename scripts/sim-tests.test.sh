@@ -105,6 +105,16 @@ expect "slow runs the slow group" \
 expect "slow runs with the walk map off, then on" \
   "$([[ "$output" == *"walk map: off"*"walk map: 1"* ]] && echo yes)"
 
+output="$(CARGO_LOW_CARGO="$fake_cargo" run judges 2>/dev/null)"
+expect "judges runs only the ignored retail judges" \
+  "$([[ "$output" == *"--run-ignored only -E (test(/_gets_retail_s_own_states\$/)) & (all())"* ]] \
+    && echo yes)"
+expect "judges runs with the walk map off" "$([[ "$output" == *"walk map: off"* ]] && echo yes)"
+
+output="$(PATH="$fake_bin:$PATH" CARGO_LOW_CARGO="$fake_cargo" run judges 2>/dev/null)"
+expect "judges has the fast limit" \
+  "$([[ "$output" == *"limit: $BUILD_LIMIT_S"*"limit: $FAST_LIMIT_S"* ]] && echo yes)"
+
 output="$(CARGO_LOW_CARGO="$fake_cargo" run fast 2>/dev/null)"
 expect "the test build runs before the tests" \
   "$([[ "$output" == *"nextest run"*"--no-run"*"-E (not group(sim-slow))"* ]] && echo yes)"
