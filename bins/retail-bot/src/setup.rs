@@ -182,6 +182,8 @@ struct Worn {
     active: Option<SlotBits>,
     /// The slot lists came from another ledger of the character ([`StartReader::with_slots_of`]).
     slots_borrowed: bool,
+    /// The visible items this ledger never sent that came from that ledger, by index.
+    items_borrowed: Vec<u32>,
 }
 
 impl Worn {
@@ -244,6 +246,26 @@ impl Worn {
                  order is taken as this one's (Inferred)"
                     .to_owned(),
             );
+        }
+        if !self.items_borrowed.is_empty() {
+            let borrowed: Vec<String> = self
+                .items_borrowed
+                .iter()
+                .filter_map(|index| {
+                    Some((
+                        self.visible_slots.get(*index)?,
+                        self.visible_items.get(*index)?,
+                    ))
+                })
+                .map(|(slot_id, item)| {
+                    format!("{ITEM_INDEX_PREFIX}{} in {slot_id}", item.item_index)
+                })
+                .collect();
+            setup.cannot(format!(
+                "worn items: {} come from another ledger of the character, which this ledger \
+                 never sent (Inferred)",
+                borrowed.join(", ")
+            ));
         }
         if self.visible_slots.whole
             && self.visible_items.whole
@@ -332,7 +354,8 @@ impl StartReader {
     /// whole, where this ledger did not send its own whole: a ledger that starts after the login
     /// sends only the changed items (retail run `rapid-movement-and-weapons`: items at indexes
     /// 5 and 7, no slot id; the character's 2026-12-14 login lists slots 0, 27, 4, 3, 48, 25,
-    /// 2, 24, 1).
+    /// 2, 24, 1). A visible item this ledger never sent is `other`'s (Inferred: the retail run
+    /// plays sword and shield moves, and only the 12-14 login names the shield).
     #[must_use]
     pub fn with_slots_of(mut self, other: Option<&Self>) -> Self {
         let Some(other) = other else {
@@ -346,6 +369,12 @@ impl StartReader {
         if !worn.hidden_slots.whole && other.worn.hidden_slots.whole {
             worn.hidden_slots = other.worn.hidden_slots.clone();
             worn.slots_borrowed = true;
+        }
+        for (index, item) in other.worn.visible_items.sent() {
+            if worn.visible_items.get(index).is_none() {
+                worn.visible_items.known.insert(index, item);
+                worn.items_borrowed.push(index);
+            }
         }
         self
     }
@@ -1184,8 +1213,11 @@ mod tests {
         const BOW_SCORE: u32 = 600;
         const BOW_AT: u32 = 7;
         const PAPERDOLL_COMPONENT: u64 = 1;
-        /// The slot list of the character's own login (2026-12-14).
+        /// The slot list of the character's own login (2026-12-14), and its shield at index 1.
         const LOGIN_SLOTS: [u32; 9] = [0, 27, 4, 3, 48, 25, 2, 24, 1];
+        const SHIELD_INDEX: u32 = 16418;
+        const SHIELD_SCORE: u32 = 572;
+        const SHIELD_AT: u32 = 1;
         let start = |state: PaperdollState| {
             let mut ledger = TestLedger::default();
             ledger.server(&[bundle(vec![BundleMember {
@@ -1217,7 +1249,26 @@ mod tests {
                 })),
                 ..PaperdollPublic::default()
             }),
-            ..PaperdollState::default()
+            owner: Some(PaperdollOwner {
+                visible_items: Some(ReplicatedList::Changes(
+                    [
+                        (SHIELD_AT, SHIELD_INDEX, SHIELD_SCORE),
+                        (BOW_AT, BOW_INDEX + 1, BOW_SCORE),
+                    ]
+                    .into_iter()
+                    .map(|(index, item_index, gear_score)| ListChange {
+                        index,
+                        version: VERSION,
+                        value: ItemRecord {
+                            item_index,
+                            gear_score,
+                            ..ItemRecord::default()
+                        },
+                    })
+                    .collect(),
+                )),
+                ..PaperdollOwner::default()
+            }),
         });
         let wear = format!(
             "!wear #{BOW_INDEX} {} {BOW_SCORE}",
@@ -1227,12 +1278,17 @@ mod tests {
         assert!(!alone.gm_lines.contains(&wear), "{alone:?}");
         let setup = late.with_slots_of(Some(&login)).setup();
         assert!(setup.gm_lines.contains(&wear), "{setup:?}");
+        let shield = format!("!wear #{SHIELD_INDEX} {} {SHIELD_SCORE}", LOGIN_SLOTS[1]);
+        assert!(
+            setup.gm_lines.contains(&shield),
+            "an item this ledger never sent is the other ledger's: {setup:?}"
+        );
         for (index, slot_id) in (0..).zip(LOGIN_SLOTS) {
             let takeoff = format!("!takeoff {slot_id}");
             assert_eq!(
                 setup.gm_lines.contains(&takeoff),
-                index != BOW_AT,
-                "a slot the ledger never sent is taken off: {setup:?}"
+                index != BOW_AT && index != SHIELD_AT,
+                "a slot neither ledger sent is taken off, this ledger's bow stays: {setup:?}"
             );
         }
         assert!(

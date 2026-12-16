@@ -148,8 +148,8 @@ struct RunArgs {
     slots: SlotsFrom,
 }
 
-/// Another ledger of the same character, whose last whole slot lists stand in for the ones the
-/// retail ledger did not send ([`StartReader::with_slots_of`]).
+/// Another ledger of the same character, whose last whole slot lists and visible items stand in
+/// for the ones the retail ledger did not send ([`StartReader::with_slots_of`]).
 #[derive(clap::Args)]
 struct SlotsFrom {
     /// The other ledger.
