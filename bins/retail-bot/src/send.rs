@@ -11,9 +11,12 @@
 //!    (`bins/sim/src/server.rs` `says_in_game`). An answer the ledger does not hold is held.
 //! 2. Setup. The GM lines ([`crate::setup`]), one each [`GM_LINE_GAP_MS`], through the chat
 //!    call of the client (`ChatCall::Send` on the area channel): the GM prefix works on any
-//!    channel.
-//! 3. Settle. [`SETTLE_MS`] with no send of ours, then the precheck
-//!    ([`crate::setup::StartReader::differences`]).
+//!    channel. Then, [`GM_LINE_GAP_MS`] later, the recorded input of the lead-in
+//!    ([`crate::window::lead_in`]).
+//! 3. Settle. [`SETTLE_MS`] in which the bot plays retail's recorded inputs of the
+//!    [`SETTLE_MS`] before the window at their recorded offsets ([`crate::window::settle_inputs`]):
+//!    our server steps the player on its inputs, and the window starts settled, so these are
+//!    retail's inputs at rest. Then the precheck ([`crate::setup::StartReader::precheck`]).
 //! 4. Window. Each planned message at its recorded offset after the bot's zero, on its recorded
 //!    channel with its recorded reliable flag, with `RepClient::send_raw` only.
 //! 5. Trail. [`TRAIL_MS`] for the server's answers, then the bot closes the connection.
@@ -42,9 +45,10 @@ use thiserror::Error;
 use crate::judge::Window;
 use crate::report::{EchoValue, Held, RunNotes};
 use crate::setup::StartReader;
-use crate::window::{PlannedSend, Reject, SendKind, WindowPlan};
+use crate::window::{PlannedSend, Reject, SendKind, WindowPlan, lead_in, settle_inputs};
 
-/// Quiet time after the last GM line before the precheck (design 2.4).
+/// The time after the setup before the precheck (design 2.4), in which retail's recorded
+/// inputs of the same time before the window play.
 pub const SETTLE_MS: u64 = 2_000;
 /// Time after the last planned send for the server's answers before the bot closes (my
 /// choice: the same as [`SETTLE_MS`]). The judged windows end this long after the last input.
@@ -110,6 +114,10 @@ pub struct Script {
     pub answers: LoginAnswers,
     /// The retail start, for the precheck.
     pub retail_start: StartReader,
+    /// The recorded input sent after the GM lines, when there is one ([`lead_in`]).
+    pub lead_in: Vec<PlannedSend>,
+    /// The recorded inputs sent in the settle ([`settle_inputs`]).
+    pub settle: Vec<PlannedSend>,
 }
 
 impl Script {
@@ -128,7 +136,12 @@ impl Script {
         let retail_entity = own_entity(messages)?;
         let retail_start = StartReader::read(messages, window.from_ms);
         let setup = retail_start.setup();
+        let lead_in = lead_in(messages, window.from_ms, retail_start.active_weapon())
+            .into_iter()
+            .collect();
         Ok(Self {
+            lead_in,
+            settle: settle_inputs(messages, window.from_ms, SETTLE_MS),
             answers: LoginAnswers::before(messages, plan.zero_ms),
             plan,
             retail_entity,
@@ -138,10 +151,10 @@ impl Script {
         })
     }
 
-    /// The time from the first GM line to the close: the GM lines, the settle, the window and
-    /// the trail.
+    /// The time from the first GM line to the close: the GM lines and the lead-in, the settle,
+    /// the window and the trail.
     pub fn play_ms(&self) -> u64 {
-        let lines = u64::try_from(self.gm_lines.len()).unwrap_or(u64::MAX);
+        let lines = u64::try_from(self.gm_lines.len() + self.lead_in.len()).unwrap_or(u64::MAX);
         lines.saturating_mul(GM_LINE_GAP_MS)
             + SETTLE_MS
             + self.plan.window.to_ms.saturating_sub(self.plan.zero_ms)
@@ -181,7 +194,7 @@ pub enum SendError {
 enum Phase {
     Login,
     Setup { next: usize, due_ms: u64 },
-    Settle { until_ms: u64 },
+    Settle { from_ms: u64, next: usize },
     Window { zero_ms: u64, next: usize },
     Trail { until_ms: u64 },
     Done,
@@ -446,31 +459,45 @@ impl Player {
                     };
                 }
             }
-            Phase::Setup { next, due_ms } => match self.script.gm_lines.get(next) {
-                Some(_) if now_ms < due_ms => {}
-                Some(line) => {
-                    let line = line.clone();
+            Phase::Setup { due_ms, .. } if now_ms < due_ms => {}
+            Phase::Setup { next, .. } => {
+                let lines = self.script.gm_lines.len();
+                let lead_in = &self.script.lead_in;
+                if let Some(line) = self.script.gm_lines.get(next).cloned() {
                     self.say(client, &line)?;
                     self.notes.gm_lines.push(line);
-                    self.phase = if next + 1 < self.script.gm_lines.len() {
-                        Phase::Setup {
-                            next: next + 1,
-                            due_ms: now_ms + GM_LINE_GAP_MS,
-                        }
-                    } else {
-                        Phase::Settle {
-                            until_ms: now_ms + SETTLE_MS,
-                        }
-                    };
+                } else if let Some(send) = next.checked_sub(lines).and_then(|at| lead_in.get(at)) {
+                    let send = send.clone();
+                    self.send_planned(client, &send)?;
+                    self.notes.lead_in.push(send.record);
                 }
-                None => {
-                    self.phase = Phase::Settle {
-                        until_ms: now_ms + SETTLE_MS,
-                    };
+                let more = next + 1 < lines + self.script.lead_in.len();
+                self.phase = if more {
+                    Phase::Setup {
+                        next: next + 1,
+                        due_ms: now_ms + GM_LINE_GAP_MS,
+                    }
+                } else {
+                    Phase::Settle {
+                        from_ms: now_ms,
+                        next: 0,
+                    }
+                };
+            }
+            Phase::Settle { from_ms, mut next } => {
+                let elapsed = now_ms.saturating_sub(from_ms);
+                while let Some(send) = self
+                    .script
+                    .settle
+                    .get(next)
+                    .filter(|send| send.offset_ms <= elapsed)
+                    .cloned()
+                {
+                    self.send_planned(client, &send)?;
+                    next += 1;
                 }
-            },
-            Phase::Settle { until_ms } => {
-                if now_ms >= until_ms {
+                self.phase = Phase::Settle { from_ms, next };
+                if elapsed >= SETTLE_MS {
                     let precheck = self.script.retail_start.precheck(&self.ours);
                     self.notes.start_differs = precheck.differs;
                     self.notes.start_notes = precheck.notes;

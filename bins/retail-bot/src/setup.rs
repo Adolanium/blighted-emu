@@ -21,7 +21,8 @@ use nw_messages::correction::CorrectionLimits;
 use nw_messages::{
     BodyCodec, CategoricalProgressionState, InputPosition, ItemRecord,
     LEVEL_INFO_CHANGED_MSG_TYPE_INDEX, LevelInfoChangedMsg, MasteryEntry, MemberState,
-    PaperdollState, ProgressionState, ReplicatedList, SLAYER_LAYERS, VitalsState,
+    PaperdollState, ProgressionState, ReplicatedList, SLAYER_LAYERS, SlotBits, VitalsState,
+    paperdoll::slot,
 };
 use nw_reflect::Envelope;
 use nw_rep_client::own_state::{
@@ -30,6 +31,8 @@ use nw_rep_client::own_state::{
 
 use crate::judge::distance_m;
 
+/// The health of a character that is down.
+const NO_HEALTH: f32 = 0.0;
 /// The one-based level of a zero-based level 0: retail sends the level only above 0
 /// (`nw_messages::progression`, `ProgressionState::login_at_level`), so a side whose server
 /// sent progression states but no level is at level 1 (Inferred).
@@ -133,6 +136,8 @@ struct Worn {
     visible_items: Vec<ItemRecord>,
     hidden_slots: Vec<u32>,
     hidden_items: Vec<ItemRecord>,
+    /// The last `activeMap` (public child 2).
+    active: Option<SlotBits>,
 }
 
 impl Worn {
@@ -145,8 +150,20 @@ impl Worn {
         }
         if let Some(public) = &state.public {
             apply(&mut self.visible_slots, public.visible_slots.as_ref())?;
+            self.active = public.active.or(self.active);
         }
         Ok(())
+    }
+
+    /// The first main-hand option set in the last `activeMap`, counted from 0.
+    fn active_weapon(&self) -> Option<u32> {
+        let active = self.active?;
+        (slot::MAIN_HAND_OPTION_1..=slot::MAIN_HAND_OPTION_3)
+            .find(|slot_id| {
+                let bit = SlotBits::of([*slot_id]);
+                bit.0.iter().zip(active.0).any(|(bit, set)| bit & set != 0)
+            })
+            .map(|slot_id| slot_id - slot::MAIN_HAND_OPTION_1)
     }
 
     /// The GM lines that dress a character as these items: per visible slot a `!wear` of its
@@ -282,6 +299,12 @@ impl StartReader {
         self.own.states().last().map(|state| &state.kept)
     }
 
+    /// The weapon option of the last `activeMap`, counted from 0 (the main-hand option slots,
+    /// in the order of the weapon keys); `None` before a paperdoll state that sends one.
+    pub fn active_weapon(&self) -> Option<u32> {
+        self.worn.active_weapon()
+    }
+
     /// The number of own states read.
     pub fn own_states(&self) -> usize {
         self.own.states().len()
@@ -310,6 +333,13 @@ impl StartReader {
             None => setup.cannot("level: no progression state before the start".to_owned()),
         }
         self.worn.setup(&mut setup);
+        match self.active_weapon() {
+            Some(option) => setup.cannot(format!(
+                "active weapon option {option}: no GM line sets it; the lead-in draws it with a \
+                 recorded press of its weapon key when the connection has one"
+            )),
+            None => setup.cannot("active weapon: no active map before the start".to_owned()),
+        }
         match self.own().and_then(|own| own.place) {
             Some(place) => {
                 setup
@@ -318,10 +348,18 @@ impl StartReader {
             }
             None => setup.cannot("place: no own place before the start".to_owned()),
         }
+        // `!heal` also raises a character that fell in an earlier run: a retail character that
+        // stands at the start gets it even with partial health.
         match (self.health, self.health_max) {
             (Some(health), Some(max)) if health == max => setup.gm_lines.push("!heal".to_owned()),
+            (Some(health), Some(max)) if health > NO_HEALTH => {
+                setup.gm_lines.push("!heal".to_owned());
+                setup.cannot(format!(
+                    "health {health} of {max}: `!heal` sets full health only"
+                ));
+            }
             (Some(health), Some(max)) => setup.cannot(format!(
-                "health {health} of {max}: `!heal` sets full health only"
+                "health {health} of {max}: the retail character is down at the start"
             )),
             _ => setup.cannot("health: no vitals before the start".to_owned()),
         }
@@ -650,13 +688,62 @@ mod tests {
             },
         ])]);
         let setup = start_of(&ledger, u64::MAX).setup();
-        assert_eq!(setup.gm_lines, [format!("!level {FIRST_LEVEL}")]);
+        assert_eq!(
+            setup.gm_lines,
+            [format!("!level {FIRST_LEVEL}"), "!heal".to_owned()],
+            "a standing character gets `!heal`, which also raises one that fell"
+        );
         assert!(
             setup
                 .cannot_yet
                 .iter()
                 .any(|line| line.starts_with("health 499 of 500"))
         );
+    }
+
+    #[test]
+    fn a_character_down_at_the_start_gets_no_heal() {
+        const DOWN: u32 = 0;
+        let mut ledger = TestLedger::default();
+        ledger.server(&[bundle(vec![BundleMember {
+            component: VITALS_KEY,
+            state: MemberState::Vitals(VitalsState::player(DOWN, HEALTH_MAX)),
+        }])]);
+        let setup = start_of(&ledger, u64::MAX).setup();
+        assert!(setup.gm_lines.is_empty(), "{setup:?}");
+        assert!(
+            setup
+                .cannot_yet
+                .iter()
+                .any(|line| line.ends_with("the retail character is down at the start"))
+        );
+    }
+
+    #[test]
+    fn the_active_weapon_is_the_first_main_hand_option_of_the_active_map() {
+        use nw_messages::PaperdollPublic;
+
+        const OFF_HAND_SLOT: u32 = 27;
+        let mut worn = Worn::default();
+        assert_eq!(worn.active_weapon(), None, "no map yet");
+        let active = |slots: &[u32]| PaperdollState {
+            public: Some(PaperdollPublic {
+                active: Some(SlotBits::of(slots.iter().copied())),
+                ..PaperdollPublic::default()
+            }),
+            ..PaperdollState::default()
+        };
+        worn.add(&active(&[slot::MAIN_HAND_OPTION_2, OFF_HAND_SLOT]))
+            .expect("paperdoll");
+        assert_eq!(worn.active_weapon(), Some(1));
+        worn.add(&PaperdollState::default()).expect("paperdoll");
+        assert_eq!(
+            worn.active_weapon(),
+            Some(1),
+            "a state with no map keeps it"
+        );
+        worn.add(&active(&[OFF_HAND_SLOT])).expect("paperdoll");
+        assert_eq!(worn.active_weapon(), None, "no main-hand option set");
     }
 
     #[test]
@@ -704,7 +791,7 @@ mod tests {
 
     #[test]
     fn worn_items_give_wear_and_take_off_lines() {
-        use nw_messages::{PaperdollOwner, PaperdollPublic, paperdoll::slot};
+        use nw_messages::{PaperdollOwner, PaperdollPublic};
 
         const SWORD_INDEX: u32 = 1207;
         const SWORD_SCORE: u32 = 125;

@@ -71,6 +71,8 @@ pub struct EchoValue {
 pub struct RunNotes {
     /// The GM lines sent before the window.
     pub gm_lines: Vec<String>,
+    /// The retail records of the lead-in inputs sent after the GM lines.
+    pub lead_in: Vec<u32>,
     /// The setup items no GM line matched.
     pub cannot_yet: Vec<String>,
     /// The start fields that differ (design 2.4); the run is then not judged.
@@ -124,6 +126,9 @@ fn write_run(out: &mut String, notes: &RunNotes, judged: Option<Judged<'_>>) -> 
     }
     for line in &notes.gm_lines {
         writeln!(out, "gm line sent	{line}")?;
+    }
+    for record in &notes.lead_in {
+        writeln!(out, "lead-in sent\trecord {record}")?;
     }
     for item in &notes.cannot_yet {
         writeln!(out, "cannot yet	{item}")?;

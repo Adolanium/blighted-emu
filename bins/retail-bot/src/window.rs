@@ -237,6 +237,79 @@ impl WindowPlan {
     }
 }
 
+/// The recorded 1589 the setup sends before a window that starts at `from_ms` (Unix ms), so
+/// that our character holds the weapon retail holds at the start: retail's weapon option
+/// `weapon` (counted from 0, the weapon keys' order) drawn by the last press of its key before
+/// the window, else by the first after it (the key picks the option whatever the time), else
+/// the last press of the sheathe key before the window (it draws the active option). The
+/// precheck shows when the start still differs.
+pub fn lead_in(messages: &[RawMessage], from_ms: u64, weapon: Option<u32>) -> Option<PlannedSend> {
+    let weapon_key =
+        |record: &InputRecord| weapon.is_some() && record.weapon_key_pressed() == weapon;
+    let before = |message: &&RawMessage| message.time_ms < from_ms;
+    let after = |message: &&RawMessage| message.time_ms >= from_ms;
+    first_input(messages.iter().rev().filter(before), weapon_key)
+        .or_else(|| first_input(messages.iter().filter(after), weapon_key))
+        .or_else(|| {
+            first_input(
+                messages.iter().rev().filter(before),
+                InputRecord::sheathe_pressed,
+            )
+        })
+}
+
+/// Retail's recorded 1589s of the `span_ms` before `from_ms` that a window could hold
+/// ([`record_reject`]), each at its offset from `from_ms - span_ms`.
+pub fn settle_inputs(messages: &[RawMessage], from_ms: u64, span_ms: u64) -> Vec<PlannedSend> {
+    let start_ms = from_ms.saturating_sub(span_ms);
+    messages
+        .iter()
+        .filter(|message| (start_ms..from_ms).contains(&message.time_ms))
+        .filter_map(|message| input_send(message, message.time_ms - start_ms, |_| true))
+        .collect()
+}
+
+/// The first 1589 of `messages` (in the order given) with a record that `presses` matches, as a
+/// send at the window's zero ([`input_send`]).
+fn first_input<'a>(
+    messages: impl Iterator<Item = &'a RawMessage>,
+    presses: impl Fn(&InputRecord) -> bool,
+) -> Option<PlannedSend> {
+    messages
+        .into_iter()
+        .find_map(|message| input_send(message, 0, &presses))
+}
+
+/// `message` as a send at `offset_ms` when it is a client 1589 that a window could hold
+/// ([`record_reject`]) with a record that `presses` matches.
+fn input_send(
+    message: &RawMessage,
+    offset_ms: u64,
+    presses: impl Fn(&InputRecord) -> bool,
+) -> Option<PlannedSend> {
+    if message.direction != CLIENT_TO_SERVER {
+        return None;
+    }
+    let (type_index, body) = client_message(&message.payload).ok()?;
+    if type_index != RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX {
+        return None;
+    }
+    let input = ClientInputMsg::decode(&body).ok()?;
+    let clean = !input
+        .records
+        .iter()
+        .any(|record| record_reject(record).is_some());
+    (clean && input.records.iter().any(presses)).then(|| PlannedSend {
+        offset_ms,
+        record: message.record,
+        type_index,
+        channel: message.channel,
+        reliable: message.reliable,
+        payload: message.payload.clone(),
+        kind: SendKind::Recorded,
+    })
+}
+
 /// Why a 1589 record refuses its window, if it does.
 fn record_reject(record: &InputRecord) -> Option<MessageReject> {
     if matches!(record.bit_8, Some(Bit8::Body(_))) {
@@ -480,6 +553,7 @@ mod tests {
     use nw_capture::{connection_messages, connections};
     use nw_messages::client_options::ACK_PHASING_TYPE_INDEX;
     use nw_messages::facet::component;
+    use nw_messages::{ClientControls, ClientKey, InputDevice};
     use nw_reflect::PING_MSG_TYPE_INDEX;
 
     use super::*;
@@ -646,6 +720,90 @@ mod tests {
         let found = candidates(id, &messages, &states);
         assert_eq!(found[0].check, Err(Reject::NoOwnStatesBefore));
         assert_eq!(found.len(), 1, "no head");
+    }
+
+    /// A 1589 envelope of [`ENTITY`] whose one record presses `keys` from rest.
+    fn pressing(keys: &[ClientKey]) -> Vec<u8> {
+        let rest = ClientControls::new(InputDevice::Keys);
+        let mut input = ClientInputMsg::decode(&input_body(ENTITY)).expect("input");
+        input.records[0].slots = rest.clone().with_keys(keys).slots_after(&rest);
+        envelope(
+            RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
+            input.encode().expect("input"),
+        )
+    }
+
+    /// A ledger of a key press each [`STEP_MS`]: rest, `Weapon2`, `Sheathe`, `Weapon1`, rest.
+    fn presses() -> (Vec<RawMessage>, Vec<u32>) {
+        let mut ledger = TestLedger::default();
+        ledger.server(&[add_entry_envelope(ENTITY), first_state()]);
+        for keys in [
+            &[][..],
+            &[ClientKey::Weapon2],
+            &[ClientKey::Sheathe],
+            &[ClientKey::Weapon1],
+            &[],
+        ] {
+            ledger.client(&SESSION, &[pressing(keys)]);
+        }
+        let (_, messages, _) = read(&ledger);
+        let records = messages
+            .iter()
+            .filter(|message| message.direction == CLIENT_TO_SERVER)
+            .map(|message| message.record)
+            .collect();
+        (messages, records)
+    }
+
+    fn client_time(messages: &[RawMessage], at: usize) -> u64 {
+        messages
+            .iter()
+            .filter(|message| message.direction == CLIENT_TO_SERVER)
+            .nth(at)
+            .expect("a client record")
+            .time_ms
+    }
+
+    #[test]
+    fn the_lead_in_presses_the_active_weapons_key_else_the_sheathe_key() {
+        let (messages, records) = presses();
+        let after_weapon2 = client_time(&messages, 2);
+        let record_of = |weapon| lead_in(&messages, after_weapon2, weapon).map(|send| send.record);
+        assert_eq!(
+            record_of(Some(1)),
+            Some(records[1]),
+            "the last press before"
+        );
+        assert_eq!(
+            record_of(Some(0)),
+            Some(records[3]),
+            "the first press after, when none is before"
+        );
+        assert_eq!(
+            record_of(Some(2)),
+            None,
+            "no press of the third key and no sheathe press before"
+        );
+        let at_end = client_time(&messages, 4);
+        assert_eq!(
+            lead_in(&messages, at_end, None).map(|send| send.record),
+            Some(records[2]),
+            "with no active weapon, the last sheathe press before"
+        );
+        let send = lead_in(&messages, at_end, Some(1)).expect("a press");
+        assert_eq!((send.offset_ms, send.kind), (0, SendKind::Recorded));
+    }
+
+    #[test]
+    fn the_settle_plays_the_inputs_before_the_window_at_their_offsets() {
+        let (messages, records) = presses();
+        let from_ms = client_time(&messages, 4);
+        let sends = settle_inputs(&messages, from_ms, 2 * STEP_MS);
+        let got: Vec<(u32, u64)> = sends
+            .iter()
+            .map(|send| (send.record, send.offset_ms))
+            .collect();
+        assert_eq!(got, [(records[2], 0), (records[3], STEP_MS)]);
     }
 
     #[test]
