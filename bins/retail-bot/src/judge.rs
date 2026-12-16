@@ -13,7 +13,7 @@
 //! state that sends it ([`Stamp`]): a start a number apart from retail's keeps a different
 //! stamp until the next start, so the field compare alone shows it in every state after it.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use nw_messages::{InputPosition, SLAYER_LAYERS};
 use nw_rep_client::own_state::OwnState;
@@ -21,6 +21,12 @@ use nw_rep_client::own_state::OwnState;
 /// How many own-state numbers a layer start of ours may come before or after retail's and still
 /// count as the same start: a server tick may land an input record apart.
 pub const START_SLACK_NUMBERS: u16 = 2;
+
+/// How long retail must play one base-layer and arm-layer sequence before the judge gives the
+/// speeds there ([`ActionSpeed`]), ms: a shorter span holds too few own states for a mean.
+pub const SPEED_MIN_SPAN_MS: u64 = 300;
+/// Milliseconds in a second.
+const MS_PER_S: f32 = 1000.0;
 
 /// A time window, both ends included (Unix milliseconds).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +147,24 @@ pub struct Stamp {
     pub started: u16,
 }
 
+/// The mean ground speed of each side over the pairs where retail plays one base-layer and one
+/// arm-layer sequence. Both sides have the same keys at the same numbers, so a gap is a speed
+/// of ours that retail does not have, and the client corrects a body that runs ahead of it or
+/// falls behind it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActionSpeed {
+    /// Retail's base-layer sequence.
+    pub base: Option<u64>,
+    /// Retail's arm-layer sequence.
+    pub arms: Option<u64>,
+    /// How long retail played them, ms.
+    pub retail_ms: u64,
+    /// Retail's mean ground speed there, m/s.
+    pub retail_mps: f32,
+    /// Ours over the same pairs, m/s.
+    pub ours_mps: f32,
+}
+
 /// What the judge found.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Judgement {
@@ -158,6 +182,9 @@ pub struct Judgement {
     pub only_ours: Vec<Lone>,
     /// States in the window without a number: retail, ours.
     pub without_number: [usize; 2],
+    /// The speeds of each retail base-layer and arm-layer sequence played at least
+    /// [`SPEED_MIN_SPAN_MS`], longest first.
+    pub speeds: Vec<ActionSpeed>,
 }
 
 impl Judgement {
@@ -187,6 +214,8 @@ impl Judgement {
     }
 }
 
+/// The slayer layer of the body's moves.
+const BASE_LAYER: usize = 0;
 /// The slayer layer of the arms: its sequences name the weapon (retail run
 /// `rapid-movement-and-weapons`: a bow hip shot `33/4720`, a musket hip shot `33/74`).
 const ARMS_LAYER: usize = 1;
@@ -274,7 +303,62 @@ pub fn judge(retail: Side<'_>, ours: Side<'_>) -> Judgement {
     judgement.missing_starts = unmatched(&retail_starts, &our_starts);
     judgement.extra_starts = unmatched(&our_starts, &retail_starts);
     judgement.stamps = stamps(&judgement.pairs);
+    judgement.speeds = action_speeds(&judgement.pairs);
     judgement
+}
+
+/// The ground each side moved, and in how long, under one pair of retail sequences.
+#[derive(Debug, Default)]
+struct Travel {
+    retail_m: f32,
+    retail_ms: u64,
+    ours_m: f32,
+    ours_ms: u64,
+}
+
+/// The speeds of `pairs` by retail's base-layer and arm-layer sequence of the later pair of
+/// each two ([`Judgement::speeds`]).
+fn action_speeds(pairs: &[Pair]) -> Vec<ActionSpeed> {
+    let mut by_sequences: BTreeMap<(Option<u64>, Option<u64>), Travel> = BTreeMap::new();
+    for window in pairs.windows(2) {
+        let (before, now) = (&window[0], &window[1]);
+        let (Some(retail_from), Some(retail_to), Some(ours_from), Some(ours_to)) = (
+            before.retail.kept.place,
+            now.retail.kept.place,
+            before.ours.kept.place,
+            now.ours.kept.place,
+        ) else {
+            continue;
+        };
+        let layers = now.retail.kept.layers;
+        let travel = by_sequences
+            .entry((layers[BASE_LAYER].sequence, layers[ARMS_LAYER].sequence))
+            .or_default();
+        travel.retail_m += ground_distance_m(retail_from, retail_to);
+        travel.retail_ms += now.retail.time_ms.saturating_sub(before.retail.time_ms);
+        travel.ours_m += ground_distance_m(ours_from, ours_to);
+        travel.ours_ms += now.ours.time_ms.saturating_sub(before.ours.time_ms);
+    }
+    let mps = |metres: f32, ms: u64| {
+        if ms == 0 {
+            0.0
+        } else {
+            metres * MS_PER_S / ms as f32
+        }
+    };
+    let mut speeds: Vec<ActionSpeed> = by_sequences
+        .into_iter()
+        .filter(|(_, travel)| travel.retail_ms >= SPEED_MIN_SPAN_MS)
+        .map(|((base, arms), travel)| ActionSpeed {
+            base,
+            arms,
+            retail_ms: travel.retail_ms,
+            retail_mps: mps(travel.retail_m, travel.retail_ms),
+            ours_mps: mps(travel.ours_m, travel.ours_ms),
+        })
+        .collect();
+    speeds.sort_by_key(|speed| std::cmp::Reverse(speed.retail_ms));
+    speeds
 }
 
 /// The layer starts of one side (`side` picks its state of a pair), in pair order.
@@ -394,6 +478,11 @@ pub fn differences(retail: &OwnState, ours: &OwnState) -> Vec<Field> {
         out.push(Field::Teleport);
     }
     out
+}
+
+/// The distance between two places over the ground (height left out), in metres.
+fn ground_distance_m(left: InputPosition, right: InputPosition) -> f32 {
+    (left.x - right.x).hypot(left.y - right.y)
 }
 
 /// The straight distance between two places, in metres.
@@ -573,6 +662,49 @@ mod tests {
                 (Field::Layer(UPPER_LAYER, LayerPart::State), after),
                 (Field::Layer(UPPER_LAYER, LayerPart::Started), after),
             ]
+        );
+    }
+
+    #[test]
+    fn the_speeds_are_given_by_retail_sequences_played_long_enough() {
+        /// Milliseconds between two states.
+        const STEP: u64 = 100;
+        const RETAIL_STEP_M: f32 = 0.3;
+        const OURS_STEP_M: f32 = 0.4;
+        const RUN_SEQUENCE: u64 = 1570;
+        const SHOT_SEQUENCE: u64 = 74;
+        const TOLERANCE_MPS: f32 = 0.01;
+        let read = own_states_of(&states(None)).states;
+        let moved = |step_m: f32| {
+            let mut states = read.clone();
+            for (index, state) in states.iter_mut().enumerate() {
+                let index = u16::try_from(index).expect("small");
+                state.time_ms = u64::from(index) * STEP;
+                state.kept.place = InputPosition::from_metres(f32::from(index) * step_m, 0.0, 0.0);
+                state.kept.layers[0].sequence = Some(RUN_SEQUENCE);
+            }
+            let last = states.len() - 1;
+            states[last].kept.layers[UPPER_LAYER].sequence = Some(SHOT_SEQUENCE);
+            states
+        };
+        let (retail, ours) = (moved(RETAIL_STEP_M), moved(OURS_STEP_M));
+        let speeds = judge(side(&retail), side(&ours)).speeds;
+        assert_eq!(
+            speeds.len(),
+            1,
+            "the shot's one step is too short: {speeds:?}"
+        );
+        let run = speeds[0];
+        assert_eq!((run.base, run.arms), (Some(RUN_SEQUENCE), None));
+        assert_eq!(run.retail_ms, (u64::from(STATES) - 2) * STEP);
+        let per_s = MS_PER_S / STEP as f32;
+        assert!(
+            (run.retail_mps - RETAIL_STEP_M * per_s).abs() < TOLERANCE_MPS,
+            "{run:?}"
+        );
+        assert!(
+            (run.ours_mps - OURS_STEP_M * per_s).abs() < TOLERANCE_MPS,
+            "{run:?}"
         );
     }
 

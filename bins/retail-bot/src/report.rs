@@ -19,6 +19,8 @@ use crate::judge::{Field, Judgement, LayerPart, Lone, Pair, Stamp, Start, Window
 
 /// Digits after the point of a place or a gap.
 const METRE_DIGITS: usize = 3;
+/// Digits after the point of a speed in m/s.
+const SPEED_DIGITS: usize = 2;
 /// What the report writes for a value a side does not have.
 const NONE: &str = "-";
 /// A shift the report shows and does not hide (movement note section 11).
@@ -242,6 +244,19 @@ fn write_report(
         .map(|(field, count)| format!("{} {count}", field_name(field)))
         .collect();
     writeln!(out, "differences by field\t{}", by_field.join(", "))?;
+    for speed in &judgement.speeds {
+        writeln!(
+            out,
+            "speed\tL0 {} L1 {}\tretail {} ms\tretail {:.SPEED_DIGITS$} m/s\t\
+             ours {:.SPEED_DIGITS$} m/s\tgap {:+.SPEED_DIGITS$} m/s",
+            optional(speed.base),
+            optional(speed.arms),
+            speed.retail_ms,
+            speed.retail_mps,
+            speed.ours_mps,
+            speed.ours_mps - speed.retail_mps
+        )?;
+    }
     writeln!(
         out,
         "n\tretail t+ms\tours t+ms\tsent retail/ours\tL0 retail/ours\tL1 retail/ours\t\
