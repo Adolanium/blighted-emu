@@ -205,6 +205,14 @@ impl Worn {
             .filter_map(|(index, slot_id)| Some((slot_id, self.visible_items.get(index)?)))
     }
 
+    /// The visible slots whose item the ledger never sent.
+    fn unsent_slots(&self) -> impl Iterator<Item = u32> + '_ {
+        self.visible_slots
+            .sent()
+            .filter(|(index, _)| self.visible_items.get(*index).is_none())
+            .map(|(_, slot_id)| slot_id)
+    }
+
     /// The visible slots that hold an item, with the item.
     fn worn_items(&self) -> impl Iterator<Item = (u32, ItemRecord)> + '_ {
         self.visible()
@@ -256,7 +264,8 @@ impl Worn {
                 .collect();
             setup.cannot(format!(
                 "worn items: the ledger sent {} of {} visible slots before the start; the others \
-                 are not set; items sent without their slot: {}",
+                 are taken off, so no gear of an earlier run stays; items sent without their \
+                 slot: {}",
                 self.visible().count(),
                 self.visible_slots.len.max(self.visible_items.len),
                 if no_slot.is_empty() {
@@ -265,6 +274,9 @@ impl Worn {
                     no_slot.join(", ")
                 }
             ));
+        }
+        for slot_id in self.unsent_slots() {
+            setup.gm_lines.push(format!("!takeoff {slot_id}"));
         }
         for (slot_id, item) in self.visible() {
             if item.item_index == NO_ITEM {
@@ -1215,6 +1227,14 @@ mod tests {
         assert!(!alone.gm_lines.contains(&wear), "{alone:?}");
         let setup = late.with_slots_of(Some(&login)).setup();
         assert!(setup.gm_lines.contains(&wear), "{setup:?}");
+        for (index, slot_id) in (0..).zip(LOGIN_SLOTS) {
+            let takeoff = format!("!takeoff {slot_id}");
+            assert_eq!(
+                setup.gm_lines.contains(&takeoff),
+                index != BOW_AT,
+                "a slot the ledger never sent is taken off: {setup:?}"
+            );
+        }
         assert!(
             setup
                 .cannot_yet
