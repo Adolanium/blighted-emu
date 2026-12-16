@@ -41,6 +41,9 @@ const NO_HEALTH: f32 = 0.0;
 /// (`nw_messages::progression`, `ProgressionState::login_at_level`), so a side whose server
 /// sent progression states but no level is at level 1 (Inferred).
 const FIRST_LEVEL: u32 = 1;
+/// The top weapon mastery rank: `max_rank` of all 15 weapons in the player builds table (data
+/// 25810808). Each rank gives one tree point, so at the top rank a recorded tree pick has points.
+const TOP_MASTERY_RANK: u16 = 20;
 /// Digits after the point of a place or a gap.
 const METRE_DIGITS: usize = 3;
 /// The start of a "cannot yet" line.
@@ -517,9 +520,15 @@ impl StartReader {
             }
         }
         match (self.masteries.seen, self.masteries.entries()) {
-            (false, _) => setup.cannot(
-                "weapon masteries: no categorical progression state before the start".to_owned(),
-            ),
+            (false, _) => {
+                setup
+                    .gm_lines
+                    .push(format!("!mastery all {TOP_MASTERY_RANK}"));
+                setup.cannot(format!(
+                    "weapon masteries: no categorical progression state before the start; every \
+                     weapon gets rank {TOP_MASTERY_RANK}, so the window's tree picks have points"
+                ));
+            }
             (true, None) => setup.cannot(
                 "weapon masteries: the id, rank and points lists differ in length or were not \
                  sent whole"
@@ -931,8 +940,12 @@ mod tests {
         let setup = start_of(&ledger, 0).setup();
         assert_eq!(
             setup.gm_lines,
-            ["!heal"],
-            "a character an earlier run left down stands up"
+            [
+                "!heal".to_owned(),
+                format!("!mastery all {TOP_MASTERY_RANK}")
+            ],
+            "a character an earlier run left down stands up; with no mastery state, every \
+             weapon gets the top rank"
         );
         for item in [
             "level:",
@@ -964,7 +977,11 @@ mod tests {
         let setup = start_of(&ledger, u64::MAX).setup();
         assert_eq!(
             setup.gm_lines,
-            [format!("!level {FIRST_LEVEL}"), "!heal".to_owned()],
+            [
+                format!("!level {FIRST_LEVEL}"),
+                "!heal".to_owned(),
+                format!("!mastery all {TOP_MASTERY_RANK}")
+            ],
             "a standing character gets `!heal`, which also raises one that fell"
         );
         assert!(
@@ -984,7 +1001,11 @@ mod tests {
             state: MemberState::Vitals(VitalsState::player(DOWN, HEALTH_MAX)),
         }])]);
         let setup = start_of(&ledger, u64::MAX).setup();
-        assert!(setup.gm_lines.is_empty(), "{setup:?}");
+        assert_eq!(
+            setup.gm_lines,
+            [format!("!mastery all {TOP_MASTERY_RANK}")],
+            "{setup:?}"
+        );
         assert!(
             setup
                 .cannot_yet
