@@ -821,6 +821,30 @@ impl FrameTagsOut {
     }
 }
 
+/// A tag case's `DelayTimer` under this counts as none ([`tag_delay_ms`]).
+const SHORT_TAG_DELAY_MS: u32 = 100;
+
+/// When a tag case's start change is due after its activity came on, ms: its `DelayTimer`, or
+/// none for a delay under [`SHORT_TAG_DELAY_MS`]. A data rule; the client's mechanism is
+/// Unknown. Observed (retail own states, `seqmine-2026-11-17/attackseq3`, 93 files):
+/// `Bow_ReadyWeapon` sets `Aim` with a 70 ms delay, yet in 16,228 of 16,228 of its starts the
+/// aim pose that starts with it plays `Aim_Bow_Aim` (13,813) or `Aim_Bow_Aim_Idle` (2,415),
+/// which need `Aim`, never the plain `Aim` sequence; the body plays `Strafe_Bow_Aim` (9,355) or
+/// `Idle_Bow_Aim` (3,800) in that record; the patched client trace of 2026-12-16 resolved the
+/// bow aim in the first record in 16 of 16. In build 25810808 that delay is the only one under
+/// the limit (test `only_the_bow_s_ready_aim_has_a_tag_delay_under_the_limit`). The
+/// limit must not touch the delays of 250 ms and more, which hold as written: the jump's fall
+/// (`Fall_From_Jump` `Hard` 0.3 s, off in the fall's first record), a ledge `Fall` (`Normal`
+/// 0.25 s, `Hard` 0.8 s), `Nav`'s `Sprint` 0.5 s and the `Variant1` delays of 0.5 s
+/// (`2026-12-08-live-trial-door-teleport-recall-voice.md`).
+const fn tag_delay_ms(delay_ms: u32) -> u64 {
+    if delay_ms < SHORT_TAG_DELAY_MS {
+        0
+    } else {
+        delay_ms as u64
+    }
+}
+
 /// An activity that is on: the case it took and when its start change is due.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct On<C> {
@@ -4542,7 +4566,7 @@ impl CageRunner {
                 state.clock_us,
                 |activity| activity.condition.holds_in(&world),
                 |activity| activity.case_in(&world).cloned(),
-                |case| u64::from(case.delay_ms),
+                |case| tag_delay_ms(case.delay_ms),
             )
         };
         let clears_before =
@@ -10165,6 +10189,36 @@ mod tests {
             block_fragment(&state).as_deref(),
             Some(RAISE),
             "the press raises the block again"
+        );
+    }
+
+    /// The tag delays of build 25810808 that [`tag_delay_ms`] counts as none: only the bow's
+    /// ready `Aim`. A new short delay fails here, to be checked against retail first.
+    #[test]
+    fn only_the_bow_s_ready_aim_has_a_tag_delay_under_the_limit() {
+        let cage = PlayerCage::load(&nw_content::layout::repo_layout()).expect("player cage");
+        let mut short: Vec<(String, String)> = cage
+            .lists
+            .iter()
+            .flat_map(|list| &list.list.actions)
+            .flat_map(|action| {
+                action.tag_activities.iter().flat_map(move |activity| {
+                    activity
+                        .cases
+                        .iter()
+                        .map(|(_, case)| case)
+                        .chain(&activity.default)
+                        .filter(|case| case.delay_ms > 0 && tag_delay_ms(case.delay_ms) == 0)
+                        .map(move |case| (action.name.clone(), case.tag.clone()))
+                })
+            })
+            .collect();
+        short.sort();
+        short.dedup();
+        assert_eq!(
+            short,
+            [("Bow_ReadyWeapon".to_owned(), "Aim".to_owned())],
+            "every tag delay the limit counts as none"
         );
     }
 
