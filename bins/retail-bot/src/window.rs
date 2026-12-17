@@ -240,9 +240,18 @@ impl WindowPlan {
 /// that our character holds the weapon retail holds at the start: retail's weapon option
 /// `weapon` (counted from 0, the weapon keys' order) drawn by the last press of its key before
 /// the window, else by the first after it (the key picks the option whatever the time), else
-/// the last press of the sheathe key before the window (it draws the active option). The
-/// precheck shows when the start still differs.
-pub fn lead_in(messages: &[RawMessage], from_ms: u64, weapon: Option<u32>) -> Option<PlannedSend> {
+/// the last press of the sheathe key before the window (it draws the active option). None when
+/// retail's weapon is `sheathed` at the start: the setup leaves ours sheathed. The precheck
+/// shows when the start still differs.
+pub fn lead_in(
+    messages: &[RawMessage],
+    from_ms: u64,
+    weapon: Option<u32>,
+    sheathed: bool,
+) -> Option<PlannedSend> {
+    if sheathed {
+        return None;
+    }
     let weapon_key =
         |record: &InputRecord| weapon.is_some() && record.weapon_key_pressed() == weapon;
     let before = |message: &&RawMessage| message.time_ms < from_ms;
@@ -786,7 +795,8 @@ mod tests {
     fn the_lead_in_presses_the_active_weapons_key_else_the_sheathe_key() {
         let (messages, records) = presses();
         let after_weapon2 = client_time(&messages, 2);
-        let record_of = |weapon| lead_in(&messages, after_weapon2, weapon).map(|send| send.record);
+        let record_of =
+            |weapon| lead_in(&messages, after_weapon2, weapon, false).map(|send| send.record);
         assert_eq!(
             record_of(Some(1)),
             Some(records[1]),
@@ -804,12 +814,17 @@ mod tests {
         );
         let at_end = client_time(&messages, 4);
         assert_eq!(
-            lead_in(&messages, at_end, None).map(|send| send.record),
+            lead_in(&messages, at_end, None, false).map(|send| send.record),
             Some(records[2]),
             "with no active weapon, the last sheathe press before"
         );
-        let send = lead_in(&messages, at_end, Some(1)).expect("a press");
+        let send = lead_in(&messages, at_end, Some(1), false).expect("a press");
         assert_eq!((send.offset_ms, send.kind), (0, SendKind::Recorded));
+        assert_eq!(
+            lead_in(&messages, at_end, Some(1), true).map(|send| send.record),
+            None,
+            "a sheathed start: no press"
+        );
     }
 
     #[test]

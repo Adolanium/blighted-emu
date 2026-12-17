@@ -153,9 +153,18 @@ impl Script {
         let retail_entity = own_entity(messages)?;
         let retail_start = StartReader::read(messages, window.from_ms).with_slots_of(slots);
         let setup = retail_start.setup();
-        let lead_in = lead_in(messages, window.from_ms, retail_start.active_weapon())
-            .into_iter()
-            .collect();
+        // The settle plays retail's inputs of the `SETTLE_MS` before the window, its weapon
+        // and sheathe presses too: the lead-in sets the weapon retail held when they start.
+        let settle_from_ms = window.from_ms.saturating_sub(SETTLE_MS);
+        let settle_start = StartReader::read(messages, settle_from_ms);
+        let lead_in = lead_in(
+            messages,
+            settle_from_ms,
+            settle_start.active_weapon(),
+            settle_start.weapon_sheathed() == Some(true),
+        )
+        .into_iter()
+        .collect();
         Ok(Self {
             lead_in,
             settle: settle_inputs(messages, window.from_ms, SETTLE_MS),

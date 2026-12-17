@@ -178,6 +178,8 @@ struct Worn {
     visible_items: Kept<ItemRecord>,
     hidden_slots: Kept<u32>,
     hidden_items: Kept<ItemRecord>,
+    /// The last `sheatheMap` (public child 0).
+    sheathed: Option<SlotBits>,
     /// The last `activeMap` (public child 2).
     active: Option<SlotBits>,
     /// The slot lists came from another ledger of the character ([`StartReader::with_slots_of`]).
@@ -196,6 +198,7 @@ impl Worn {
         }
         if let Some(public) = &state.public {
             self.visible_slots.apply(public.visible_slots.as_ref());
+            self.sheathed = public.sheathed.or(self.sheathed);
             self.active = public.active.or(self.active);
         }
     }
@@ -230,6 +233,18 @@ impl Worn {
                 bit.0.iter().zip(active.0).any(|(bit, set)| bit & set != 0)
             })
             .map(|slot_id| slot_id - slot::MAIN_HAND_OPTION_1)
+    }
+
+    /// The active weapon is in the last `sheatheMap`; `None` before both maps.
+    fn weapon_sheathed(&self) -> Option<bool> {
+        let bit = SlotBits::of([slot::MAIN_HAND_OPTION_1 + self.active_weapon()?]);
+        let sheathed = self.sheathed?;
+        Some(
+            bit.0
+                .iter()
+                .zip(sheathed.0)
+                .any(|(bit, set)| bit & set != 0),
+        )
     }
 
     /// The GM lines that dress a character as these items: per visible slot a `!wear` of its
@@ -504,6 +519,12 @@ impl StartReader {
     /// in the order of the weapon keys); `None` before a paperdoll state that sends one.
     pub fn active_weapon(&self) -> Option<u32> {
         self.worn.active_weapon()
+    }
+
+    /// Retail's active weapon is sheathed at the start ([`Self::active_weapon`] in the last
+    /// `sheatheMap`); `None` before both maps.
+    pub fn weapon_sheathed(&self) -> Option<bool> {
+        self.worn.weapon_sheathed()
     }
 
     /// The number of own states read.
@@ -1093,6 +1114,26 @@ mod tests {
         );
         worn.add(&active(&[OFF_HAND_SLOT]));
         assert_eq!(worn.active_weapon(), None, "no main-hand option set");
+    }
+
+    #[test]
+    fn the_active_weapon_is_sheathed_when_the_sheathe_map_holds_its_slot() {
+        use nw_messages::PaperdollPublic;
+
+        let maps = |sheathed: &[u32]| PaperdollState {
+            public: Some(PaperdollPublic {
+                sheathed: Some(SlotBits::of(sheathed.iter().copied())),
+                active: Some(SlotBits::of([slot::MAIN_HAND_OPTION_2])),
+                ..PaperdollPublic::default()
+            }),
+            ..PaperdollState::default()
+        };
+        let mut worn = Worn::default();
+        assert_eq!(worn.weapon_sheathed(), None, "no maps yet");
+        worn.add(&maps(&[slot::MAIN_HAND_OPTION_1, slot::MAIN_HAND_OPTION_2]));
+        assert_eq!(worn.weapon_sheathed(), Some(true));
+        worn.add(&maps(&[slot::MAIN_HAND_OPTION_1]));
+        assert_eq!(worn.weapon_sheathed(), Some(false), "option 2 drawn");
     }
 
     #[test]
