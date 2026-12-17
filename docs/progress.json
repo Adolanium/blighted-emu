@@ -1731,6 +1731,14 @@
             {
               "check": "Open: after a diagonal sprint (forward and a side key) and a stop, a press of the other side key plays the side U-turn on retail; ours plays the sprint start (retail run `rapid-movement-and-weapons`, 2026-12-16).",
               "proof": "none"
+            },
+            {
+              "check": "A walk that stops while aiming (bow, hatchet throw, musket) goes straight to the aimed stand, with no stop clip, as on retail (2026-12-16, tests and offline replay of a retail run). Retail did so in 49 of 49 such stops. The same holds for a blocking walk that stops while the block is up.",
+              "proof": "tests"
+            },
+            {
+              "check": "The bow's aim shows the bow aim pose and the bow aim walk in the first moment of the aim, as on retail (2026-12-16, tests and offline replay of a retail run). Before, the server showed a plain aim pose and walk for about 100 ms first.",
+              "proof": "tests"
             }
           ]
         },
@@ -7278,5 +7286,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-16",
-  "lastCommit": "12e4afcb"
+  "lastCommit": "a530df55"
 }
