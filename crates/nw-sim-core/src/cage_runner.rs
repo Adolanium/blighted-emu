@@ -826,12 +826,12 @@ const SHORT_TAG_DELAY_MS: u32 = 100;
 
 /// When a tag case's start change is due after its activity came on, ms: its `DelayTimer`, or
 /// none for a delay under [`SHORT_TAG_DELAY_MS`]. A data rule; the client's mechanism is
-/// Unknown. Observed (retail own states, `seqmine-2026-11-17/attackseq3`, 93 files):
-/// `Bow_ReadyWeapon` sets `Aim` with a 70 ms delay, yet in 16,228 of 16,228 of its starts the
-/// aim pose that starts with it plays `Aim_Bow_Aim` (13,813) or `Aim_Bow_Aim_Idle` (2,415),
-/// which need `Aim`, never the plain `Aim` sequence; the body plays `Strafe_Bow_Aim` (9,355) or
-/// `Idle_Bow_Aim` (3,800) in that record; the patched client trace of 2026-12-16 resolved the
-/// bow aim in the first record in 16 of 16. In build 25810808 that delay is the only one under
+/// Unknown. Observed (retail own and other players' states, `seqmine-2026-11-17/attackseq3`,
+/// pinned-build ledgers, each player apart): `Bow_ReadyWeapon` sets `Aim` with a 70 ms delay,
+/// yet in 14,360 of 14,360 of its starts the aim pose that starts with it plays `Aim_Bow_Aim`
+/// or `Aim_Bow_Aim_Idle`, which need `Aim`, never the plain `Aim` sequence (own player 3,051:
+/// 2,940 and 111); the patched client trace of 2026-12-16 resolved the bow aim in the first
+/// record in 16 of 16. In build 25810808 that delay is the only one under
 /// the limit (test `only_the_bow_s_ready_aim_has_a_tag_delay_under_the_limit`). The
 /// limit must not touch the delays of 250 ms and more, which hold as written: the jump's fall
 /// (`Fall_From_Jump` `Hard` 0.3 s, off in the fall's first record), a ledge `Fall` (`Normal`
@@ -1143,6 +1143,26 @@ struct LayerTail {
     played_out: bool,
 }
 
+/// The clip the body layer plays: the action that plays it, its state and sequence, and the
+/// runner clock its layer state started at, microseconds. Another action that starts on the
+/// body in place of it with the same state and sequence keeps that start ([`CageRunner::layers`]):
+/// the aimed walk's `Nav_Start` hands on to `Nav` 833 ms into the walk, both on fragment
+/// `Strafe`. Observed (patched client trace, retail run 2026-12-16): the body layer never
+/// restarted its clip with the same state and sequence (0 times, all weapons; 16 aimed walks
+/// over 900 ms), and the client asked for no new play at the handoff. Observed (retail own
+/// states, `seqmine-2026-11-17/attackseq3`, own player, pinned-build ledgers): 14 restarts of
+/// `Strafe_Bow_Aim` in 2,588 aimed walks of 900 ms and more, at 187 to 4,165 ms, none at a fixed
+/// handoff time. The same action starting again (a second dodge) still starts anew. The
+/// client's mechanism is Unknown (Inferred: the controller keeps a fragment that resolves to
+/// the same clip).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct BodyClip {
+    entry: usize,
+    state: u8,
+    sequence: u32,
+    start_us: u64,
+}
+
 /// What a player's runner holds from record to record.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RunnerState {
@@ -1178,6 +1198,9 @@ pub struct RunnerState {
     /// ([`CageRunner::note_sprint_stop`]), microseconds.
     #[serde(default)]
     sprint_stop_gave_way_us: Option<u64>,
+    /// The body layer's clip after the record before ([`CageRunner::layers`]).
+    #[serde(default)]
+    body_clip: Option<BodyClip>,
     /// The inputs the lists read in the newest records ([`list_inputs`]), newest first. An input
     /// an action clears (`ClearInput`, `SetToggleInput`) reads off for the rest of the record and
     /// leaves the history; the next record reads it as it comes (Observed in the lists: the great
@@ -3035,8 +3058,8 @@ impl CageRunner {
     /// 49 of 49 stops (bow 29, hatchet 12, musket 8): `Nav_Stop` ends on `Aim` while its own
     /// `PreventNav` (0 to 100 ms) is not on yet. A hip aim (no `Aim`) plays `Nav_Stop` (2 of 2).
     /// Block: a blocking walk that stops with `Blocking` still on goes straight to the blocking
-    /// `Idle` in 2,085 of 2,088 retail stops (own states, `seqmine-2026-11-17/attackseq3`); 3
-    /// tower shield stops showed a blocking `Nav_Stop` for one record.
+    /// `Idle` in 7,492 of 7,492 retail stops (`seqmine-2026-11-17/attackseq3`, pinned-build
+    /// ledgers, each player apart; own player 678); no blocking `Nav_Stop` started.
     /// An action with no fragment is left out, and that hides a second fault: the server applies
     /// the status effects of an action's enter later than the client, so
     /// `Traversal_Road_Sprint_Speed_Boost` would end at once on its own timer that is not on yet
@@ -5288,6 +5311,7 @@ impl CageRunner {
         let all_tags = self.tag_state(&state.tags, &state.frame_tags_out, frame);
         let body_tags = self.body_row_tags(&state.running, &all_tags);
         let mut plays: Vec<LayerPlay> = Vec::new();
+        let mut body_clip = None;
         for running in &mut state.running {
             let on_body = self
                 .slayer_state(running)
@@ -5316,6 +5340,23 @@ impl CageRunner {
             let Some((layer, slayer_state)) = self.slayer_state(running) else {
                 continue;
             };
+            if layer == BODY_LAYER
+                && let Some(sequence) = running.sequence
+            {
+                if let Some(before) = state.body_clip
+                    && running.installed_us == state.clock_us
+                    && before.entry != running.entry
+                    && (before.state, before.sequence) == (slayer_state, sequence)
+                {
+                    running.layer_start_us = before.start_us;
+                }
+                body_clip = Some(BodyClip {
+                    entry: running.entry,
+                    state: slayer_state,
+                    sequence,
+                    start_us: running.layer_start_us,
+                });
+            }
             let play = LayerPlay {
                 layer,
                 state: slayer_state,
@@ -5355,6 +5396,7 @@ impl CageRunner {
             });
         }
         plays.sort_by_key(|play| play.layer);
+        state.body_clip = body_clip;
         Self::hold_jump_through_fall(state, &mut plays);
         plays
     }
@@ -10219,6 +10261,53 @@ mod tests {
             short,
             [("Bow_ReadyWeapon".to_owned(), "Aim".to_owned())],
             "every tag delay the limit counts as none"
+        );
+    }
+
+    /// Another action that starts on the body in place of the one before it, with the same
+    /// state and sequence, keeps the layer's start ([`BodyClip`]).
+    #[test]
+    fn a_new_action_on_the_same_body_clip_keeps_its_start() {
+        const WALK_START: &str = "Nav_Start";
+        const WALK: &str = "Nav";
+        const START_KEY: &str = "start";
+        const WALK_KEY: &str = "walk";
+        const WALK_RECORD: u32 = 5;
+        let walk_start = ListAction {
+            deactivation: Some(Condition::Input(InputTest::named(WALK_KEY))),
+            ..action(
+                WALK_START,
+                STRAFE,
+                Condition::Input(InputTest::named(START_KEY)),
+            )
+        };
+        let walk = action(WALK, STRAFE, Condition::Input(InputTest::named(WALK_KEY)));
+        let cage = one_list(
+            vec![walk_start, walk],
+            &["Nav"],
+            vec![row(STRAFE, 1_000, true)],
+            Vec::new(),
+        );
+        let runner = CageRunner::new(Arc::new(cage), Arc::new(slayer()), Arc::new(states()));
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        let body = |plays: &[LayerPlay]| {
+            plays
+                .iter()
+                .find(|play| play.layer == BODY_LAYER)
+                .cloned()
+                .expect("a body play")
+        };
+        let first = body(&runner.step(&mut state, &frame(&[START_KEY], &[], &engine)));
+        for _ in 1..WALK_RECORD {
+            runner.step(&mut state, &frame(&[], &[], &engine));
+        }
+        let handed = body(&runner.step(&mut state, &frame(&[WALK_KEY], &[], &engine)));
+        assert_eq!(running_names(&runner, &state), [WALK]);
+        assert_eq!(
+            (handed.sequence, handed.started_ms),
+            (first.sequence, first.started_ms),
+            "the same clip plays on"
         );
     }
 
