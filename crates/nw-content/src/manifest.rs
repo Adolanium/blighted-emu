@@ -144,7 +144,9 @@ fn one_name(path: &Path, here: Option<&Path>) -> String {
     let shown = here
         .and_then(|here| plain.strip_prefix(here).ok())
         .unwrap_or(&plain);
-    shown.to_string_lossy().into_owned()
+    // A logical manifest path, so `/` on every platform: `plain` was rebuilt with the native
+    // separator (`\` on Windows), normalise it back for the stored name.
+    shown.to_string_lossy().replace('\\', "/")
 }
 
 impl Manifest {

@@ -277,11 +277,13 @@ pub struct ContentFile {
 
 impl ContentFile {
     /// The file's path in a build folder, with [`LEVEL_PLACEHOLDER`] for a level-scoped file
-    /// (`levels/<level>/world.bin`).
+    /// (`levels/<level>/world.bin`). A logical content path (a manifest key and a README entry),
+    /// so it uses `/` on every platform; [`relative_path`] builds the native `PathBuf` used for
+    /// the filesystem, and this normalises its separator back to `/`.
     pub fn pattern(&self) -> String {
         relative_path(self, Some(LEVEL_PLACEHOLDER))
             .to_string_lossy()
-            .into_owned()
+            .replace('\\', "/")
     }
 
     /// The file's extension with its dot (`.json`).
@@ -1637,6 +1639,7 @@ mod tests {
         assert!(temp_files(dir.path()).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn linking_a_file_that_is_already_the_link_leaves_no_temporary_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -1649,6 +1652,7 @@ mod tests {
         assert!(temp_files(dir.path()).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn writing_the_same_bytes_leaves_the_file_as_it_is() {
         let dir = tempfile::tempdir().unwrap();

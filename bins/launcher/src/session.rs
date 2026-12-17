@@ -28,7 +28,7 @@ use crate::mirror::{NETWORK_DIR, write_network_files};
 use crate::options::{DEFAULT_PREFIX_DIR, LaunchOptions, ProtonSwitch};
 use crate::patch_client::ensure_patched;
 use crate::server::api_base_url;
-use crate::settings::{Settings, ThemeChoice, same_server};
+use crate::settings::{Settings, ThemeChoice, TokenVault, platform_vault_boxed, same_server};
 use crate::steam::{self, Found};
 use crate::updates::GAME_RUNNING_REFUSAL;
 
@@ -423,6 +423,9 @@ pub struct View {
 pub struct Session {
     settings_path: PathBuf,
     settings: Settings,
+    /// The token vault for saved servers: the platform vault in production, an in-memory one in
+    /// tests so they never touch the real credential store.
+    vault: Option<Box<dyn TokenVault + Send>>,
     /// The address of the server in use, as typed.
     server_input: String,
     connection: Option<(LauncherApi, LauncherInfo)>,
@@ -452,6 +455,7 @@ impl Session {
         Self {
             settings_path,
             settings,
+            vault: platform_vault_boxed(),
             server_input,
             connection: None,
             status: Status::not_connected(),
@@ -489,7 +493,8 @@ impl Session {
     }
 
     fn save(&mut self) {
-        if let Err(error) = self.settings.save(&self.settings_path) {
+        let vault = self.vault.as_deref().map(|v| -> &dyn TokenVault { v });
+        if let Err(error) = self.settings.save_with(&self.settings_path, vault) {
             self.status = Status::error(error.to_string());
         }
     }
@@ -1060,15 +1065,18 @@ mod tests {
     use nw_protocol::aws_mirror::{AwsMirror, CLIENT_PING_PORT};
 
     use super::*;
+    use crate::settings::MemoryVault;
 
     fn session() -> (tempfile::TempDir, Session) {
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join("settings.json");
-        let session = Session::new(path, Settings::default(), Found::default());
+        let mut session = Session::new(path, Settings::default(), Found::default());
+        session.vault = Some(Box::new(MemoryVault::default()));
         (dir, session)
     }
 
     fn api() -> LauncherApi {
+        crate::install_crypto_provider();
         LauncherApi::new("https://login.example.org".to_owned()).expect("api")
     }
 
@@ -1145,7 +1153,11 @@ mod tests {
         assert_eq!(session.status().detail, "Connected to Test world.");
         session.apply(Event::LoggedIn("token".to_owned()));
         assert_eq!(session.status().word, "logged in");
-        let saved = Settings::load(&session.settings_path).expect("load");
+        let saved = Settings::load_with(
+            &session.settings_path,
+            session.vault.as_deref().map(|v| -> &dyn TokenVault { v }),
+        )
+        .expect("load");
         let profile = saved.selected_profile().expect("the server is saved");
         assert_eq!(
             (profile.name.as_str(), profile.server.as_str()),

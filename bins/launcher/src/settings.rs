@@ -100,6 +100,44 @@ fn platform_vault() -> Option<&'static dyn TokenVault> {
     }
 }
 
+/// The platform vault as a boxed value, for the session to hold and tests to replace. The `Send`
+/// bound keeps the session `Send`, which the launcher's shared state requires.
+pub(crate) fn platform_vault_boxed() -> Option<Box<dyn TokenVault + Send>> {
+    #[cfg(windows)]
+    {
+        Some(Box::new(crate::credential_vault::CredentialVault))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// A token vault in memory, as the Windows Credential Manager is to the launcher. The tests of
+/// the launcher and the session use it so they never touch the real credential store.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct MemoryVault(std::cell::RefCell<std::collections::HashMap<String, String>>);
+
+#[cfg(test)]
+impl TokenVault for MemoryVault {
+    fn read(&self, server: &str) -> Result<Option<String>, String> {
+        Ok(self.0.borrow().get(server).cloned())
+    }
+
+    fn write(&self, server: &str, token: &str) -> Result<(), String> {
+        self.0
+            .borrow_mut()
+            .insert(server.to_owned(), token.to_owned());
+        Ok(())
+    }
+
+    fn forget(&self, server: &str) -> Result<(), String> {
+        self.0.borrow_mut().remove(server);
+        Ok(())
+    }
+}
+
 /// Whether two typed addresses name the same server: the same launcher API base URL
 /// (`Example.org` and `example.org:443` are one server).
 pub fn same_server(one: &str, other: &str) -> bool {
@@ -290,7 +328,10 @@ impl Settings {
 
     /// Reads the settings, with the tokens from `vault` when there is one. A token still in the
     /// file (from an older launcher) is kept, and moves to the vault at the next save.
-    fn load_with(path: &Path, vault: Option<&dyn TokenVault>) -> Result<Self, SettingsError> {
+    pub(crate) fn load_with(
+        path: &Path,
+        vault: Option<&dyn TokenVault>,
+    ) -> Result<Self, SettingsError> {
         let mut settings = Self::read_file(path)?;
         if let Some(vault) = vault {
             for profile in &mut settings.profiles {
@@ -309,7 +350,11 @@ impl Settings {
 
     /// Writes the settings. With a `vault`, every saved server's token is written to it (a server
     /// with no token, or a removed one, has its token deleted) and the file holds no token.
-    fn save_with(&self, path: &Path, vault: Option<&dyn TokenVault>) -> Result<(), SettingsError> {
+    pub(crate) fn save_with(
+        &self,
+        path: &Path,
+        vault: Option<&dyn TokenVault>,
+    ) -> Result<(), SettingsError> {
         let Some(vault) = vault else {
             return self.write_file(path);
         };
@@ -563,28 +608,6 @@ mod tests {
             Settings::load(&path),
             Err(SettingsError::Parse { .. })
         ));
-    }
-
-    /// A token vault in memory, as the Windows Credential Manager is to the launcher.
-    #[derive(Default)]
-    struct MemoryVault(std::cell::RefCell<std::collections::HashMap<String, String>>);
-
-    impl TokenVault for MemoryVault {
-        fn read(&self, server: &str) -> Result<Option<String>, String> {
-            Ok(self.0.borrow().get(server).cloned())
-        }
-
-        fn write(&self, server: &str, token: &str) -> Result<(), String> {
-            self.0
-                .borrow_mut()
-                .insert(server.to_owned(), token.to_owned());
-            Ok(())
-        }
-
-        fn forget(&self, server: &str) -> Result<(), String> {
-            self.0.borrow_mut().remove(server);
-            Ok(())
-        }
     }
 
     /// A vault that refuses every call.

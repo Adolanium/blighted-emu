@@ -99,7 +99,14 @@ fn collect_paths(
                 continue;
             }
         };
-        let path = relative.join(entry.file_name());
+        // Design paths are `/`-separated (this function's doc says so); `Path::join` uses the
+        // OS separator, so normalise to keep them uniform. A no-op on Linux.
+        let path = PathBuf::from(
+            relative
+                .join(entry.file_name())
+                .to_string_lossy()
+                .replace('\\', "/"),
+        );
         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             collect_paths(dir, &path, out, errors);
         } else if path
