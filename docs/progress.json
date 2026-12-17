@@ -1739,6 +1739,10 @@
             {
               "check": "The bow's aim shows the bow aim pose and the bow aim walk in the first moment of the aim, as on retail (2026-12-16, tests and offline replay of a retail run). Before, the server showed a plain aim pose and walk for about 100 ms first.",
               "proof": "tests"
+            },
+            {
+              "check": "An aimed walk keeps its walk clip when the walk start hands on to the walk, as on retail (2026-12-16, tests and offline replay of a retail run). Before, the server started the same clip again about 0.8 s into every aimed walk.",
+              "proof": "tests"
             }
           ]
         },
@@ -7286,5 +7290,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-16",
-  "lastCommit": "a530df55"
+  "lastCommit": "84127780"
 }
