@@ -4658,6 +4658,10 @@
             {
               "check": "A spawn's next corpse can be skinned again after an earlier corpse of it was skinned, and it stays its full time (2026-12-11, tests): the skinned mark of the old corpse no longer counts.",
               "proof": "tests"
+            },
+            {
+              "check": "Not done: a tree chop starts with the crouched ground gather pose and only then turns into the chop (seen live 2026-12-16; the chop itself ends and gives wood). Retail goes straight into the chop. Inferred cause, not checked: the first step of the gather plays the plain gather before the tool's tag of the gatherable is set. Needs a retail tree chop capture to compare.",
+              "proof": "none"
             }
           ]
         },
