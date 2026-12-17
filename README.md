@@ -595,6 +595,7 @@ The live page (`/live`) shows the running servers. It has tiles for the sims, pl
    - `local-data/m3-test.env`: the `NW_SECRET_*` lines that the servers get.
    - `local-data/edge-http/edge.toml`: the edge-http config of the test world.
    - `local-data/world-director.toml`: the director config of the test world.
+4. Build the content the sims read (`just content` → `just bundle` → `just world` → `just design` → `just collision`; see "Content data"). A sim does not start without its level's bundle, world and collision files, and the script does not check for them. The open-world collision is the slow one: about 143 MB and roughly 12 minutes.
 
 Logs go to `local-data/logs/live/`. `LIVE_STACK_SNAPSHOT_MS=0 just live 8` runs it with snapshots off, to compare tick times. `LIVE_STACK_TICK_THREADS` sets the `tick_threads` of each sim (default 4; 0 is every core). The exit test is in `docs/re/2026-09-06-admin-live-panel.md`.
 
