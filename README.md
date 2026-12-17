@@ -120,7 +120,7 @@ Players use the launcher (see "Login server and launcher" and [docs/launcher.md]
 | Command | What it does |
 |---|---|
 | `just check` | Game-data guard, format, lint, test, dependency policy, script tests, web tests |
-| `just test-scripts` | Tests of the shell and Python scripts in `scripts/` |
+| `just test-scripts` | Tests of the shell and Python scripts in `scripts/` (tests needing Linux-only tools skip on other platforms) |
 | `just test-web` | Tests of the admin page code (`bins/blighted-admin/web/*.test.mjs`) |
 | `just size` | Prints the build folder size; fails above 10 GiB |
 | `just clean-old` | Deletes build files older than 7 days |
