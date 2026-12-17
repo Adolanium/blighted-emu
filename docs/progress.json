@@ -1533,11 +1533,7 @@
               "proof": "none"
             },
             {
-              "check": "After a sprint stop with a move key held, the stop plays one record of the strafe, then the side U-turn or the sprint start begins (2026-12-16, tests and the retail bot), as 563 of 564 retail side U-turns after a sprint stop do over every retail recording. On the retail bot's movement block the missing starts fell from 33 to 15 and 16, the extra starts from 18 to 14. Not played live yet.",
-              "proof": "bots"
-            },
-            {
-              "check": "Open: straight from the idle, retail plays the sprint start at once; which speed the game's `MoveSpeed` test reads there is Unknown.",
+              "check": "Open: after a sprint stop, a move key plays one record of the strafe start before the sprint start on retail (most retail stops), and straight from the idle it plays the sprint start at once. The server plays the sprint start at once in both, so the client is taken over. Which speed the game's `MoveSpeed` test reads there is Unknown.",
               "proof": "none"
             },
             {
@@ -1597,7 +1593,7 @@
               "proof": "none"
             },
             {
-              "check": "Open (live 2026-12-10): a mount-up, step-up and dodge start some records early; a fire staff speed loop stands after 500 ms where the client goes on.",
+              "check": "Open (live 2026-12-10): after a sprint stop the client strafes for a record before the sprint start where ours sprints at once; a mount-up, step-up and dodge start some records early; a fire staff speed loop stands after 500 ms where the client goes on.",
               "proof": "none"
             },
             {
@@ -1721,28 +1717,12 @@
               "proof": "tests"
             },
             {
-              "check": "A turn of the move keys brings the run to the new way in 0.085 s, as on retail: the turn's rate is the velocity change it needs over that time, set when the keys change and kept to the turn's end (2026-12-15, tests). Before: 42 m/s² under a right angle and 84 past it, chosen again each record, so a sharp turn fell to the slow rate halfway. In 8,871 retail key turns of 30 to 99 degrees the new rule fits 8.7 degrees root mean square (the old one 9.9); on the test's 11 retail turns 10.3 against 16.6. Stick turns and camera turns with a diagonal or a side key keep 42 and 84 m/s².",
+              "check": "A turn of the move keys brings the run to the new way in 0.085 s, as on retail: the turn's rate is the velocity change it needs over that time, set when the keys change and kept to the turn's end (2026-12-15, tests). Before: 42 m/s² under a right angle and 84 past it, chosen again each record, so a sharp turn fell to the slow rate halfway. In 8,871 retail key turns of 30 to 99 degrees the new rule fits 8.7 degrees root mean square (the old one 9.9); on the test's 11 retail turns 10.3 against 16.6. Camera and stick turns keep 42 and 84 m/s².",
               "proof": "tests"
-            },
-            {
-              "check": "A mouse turn with the forward key alone moves the body along its facing in the same record, at the speed it had (2026-12-16, retail bot). In `Sprint` the facing is the camera's at once (`LockedStrafeMovement` on), so a quick flick of up to 180 degrees turns the run with no brake; in `Sprint_Start` the facing, and the run with it, turns a third of the way each frame. Retail runs `rapid-movement-and-weapons` and `-02`: 696 such turns, the run's way within 0.2 degrees of the facing. Before: the run turned at 42 or 84 m/s² behind the camera, and a 180-degree flick braked the body to rest. The retail bot's flick window of run 02 now misses 1 start (6 before). Not played live yet.",
-              "proof": "bots"
             },
             {
               "check": "Open: after a diagonal sprint (forward and a side key) and a stop, a press of the other side key plays the side U-turn on retail; ours plays the sprint start (retail run `rapid-movement-and-weapons`, 2026-12-16).",
               "proof": "none"
-            },
-            {
-              "check": "A walk that stops while aiming (bow, hatchet throw, musket) goes straight to the aimed stand, with no stop clip, as on retail (2026-12-16, tests and offline replay of a retail run). Retail did so in 49 of 49 such stops. The same holds for a blocking walk that stops while the block is up.",
-              "proof": "tests"
-            },
-            {
-              "check": "The bow's aim shows the bow aim pose and the bow aim walk in the first moment of the aim, as on retail (2026-12-16, tests and offline replay of a retail run). Before, the server showed a plain aim pose and walk for about 100 ms first.",
-              "proof": "tests"
-            },
-            {
-              "check": "An aimed walk keeps its walk clip when the walk start hands on to the walk, as on retail (2026-12-16, tests and offline replay of a retail run). Before, the server started the same clip again about 0.8 s into every aimed walk.",
-              "proof": "tests"
             }
           ]
         },
@@ -2829,10 +2809,6 @@
             },
             {
               "check": "The retail bot replays the weapon tree picks of a recording (assign a point, apply, map an ability, reset a tree), and with no mastery state in the recording it gives every weapon the top rank so the picks have points. It also takes off every gear slot the recording never sent (2026-12-16, retail bot): the hatchet now aims and throws, and rolls fast, as retail.",
-              "proof": "bots"
-            },
-            {
-              "check": "A musket hip click (no aim) during the reload fires nothing until the reload ends, 900 ms into its finish, and the first click from then on fires (2026-12-16, tests and the retail bot), as in 15 retail musket reloads. Before, ours fired 433 to 667 ms into the finish. On the retail bot's musket window of the second run the missing starts fell from 18 to 1, the extra starts from 25 to 9. With the aim held, a click during the ready pose waits and fires 8 records after the ready start, on retail and on ours. Not played live yet.",
               "proof": "bots"
             }
           ]
@@ -7294,5 +7270,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-16",
-  "lastCommit": "84127780"
+  "lastCommit": "855c73cb"
 }
