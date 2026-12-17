@@ -3,6 +3,13 @@
 # Tests for cargo-low.sh.
 set -euo pipefail
 
+# cargo-low.sh wraps cargo in flock and ionice, both Linux-only. Skip where they are
+# missing so the suite passes on non-Linux dev machines; Linux CI still covers it.
+if ! command -v flock >/dev/null 2>&1 || ! command -v ionice >/dev/null 2>&1; then
+  echo "SKIP: cargo-low.sh needs flock and ionice, which are not available here"
+  exit 0
+fi
+
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly LOW_SCRIPT="$SCRIPT_DIR/cargo-low.sh"
 readonly EXIT_OK=0
