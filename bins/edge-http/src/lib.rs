@@ -3,12 +3,13 @@
 //! and serves the `nw-login` routes over HTTPS. Metrics are served on an internal address. The
 //! `[aws_mirror]` hosts get this server's own certificate.
 
+mod acme;
 mod database;
 mod layers;
 mod run;
 mod tls;
 
 pub use run::{
-    RunError, delete_account, link_discord, make_contact_key, make_mirror_certificate, migrate,
-    serve,
+    RunError, delete_account, link_discord, make_contact_key, make_dev_certificate,
+    make_mirror_certificate, migrate, serve,
 };

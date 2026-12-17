@@ -464,6 +464,7 @@ mod tests {
         let tls = TlsConfig {
             certificate_pem_path: "no-such-cert.pem".into(),
             private_key_pem_path: "no-such-key.pem".into(),
+            acme_webroot: None,
         };
         assert!(matches!(tls_config(&tls).await, Err(RunError::Tls(_))));
     }

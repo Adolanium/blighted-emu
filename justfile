@@ -29,6 +29,7 @@ test-scripts:
     scripts/launcher-release-manifest.test.sh
     scripts/realm-data.test.sh
     scripts/sim-tests.test.sh
+    scripts/issue-cert.test.sh
 
 # Run the sim tests of the fast group (cargo-nextest, capped); a filter narrows it.
 test-sim-fast filter="all()":
@@ -138,6 +139,14 @@ item-icons:
 [positional-arguments]
 realm-data *args:
     scripts/realm-data.sh "$@"
+
+# Issue the TLS certificate edge-http serves for the configured domain. With `domain = "localhost"`
+# it makes the self-signed development certificate; with a real domain it renews via certbot's
+# HTTP-01 webroot (set `[tls] acme_webroot`; edge-http must be running to serve the challenge).
+# `just cert [config]`. See README, "TLS certificate".
+[positional-arguments]
+cert config="config/edge.toml":
+    scripts/issue-cert.sh {{config}}
 
 # Decode every capture ledger under local-data/captures (unpack the capture archives there first).
 capture-check:

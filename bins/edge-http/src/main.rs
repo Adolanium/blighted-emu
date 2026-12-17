@@ -6,7 +6,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use edge_http::{
-    delete_account, link_discord, make_contact_key, make_mirror_certificate, migrate, serve,
+    delete_account, link_discord, make_contact_key, make_dev_certificate, make_mirror_certificate,
+    migrate, serve,
 };
 
 /// The committed example configuration.
@@ -33,6 +34,9 @@ enum Command {
     Migrate,
     /// Makes the self-signed certificate of the `[aws_mirror]` hosts. Never replaces a file.
     AwsMirrorCertificate,
+    /// Makes the self-signed development certificate of `[tls]` (`login.<domain>` +
+    /// `game.<domain>`) for local testing. Never replaces a file.
+    MakeDevCertificate,
     /// Makes this machine's contact key file (`[auth] contact_key_file`): random, mode 600. Never
     /// replaces a file and never prints the key.
     MakeContactKey,
@@ -62,6 +66,7 @@ fn main() -> ExitCode {
         Command::Serve => serve(&cli.config),
         Command::Migrate => migrate(&cli.config),
         Command::AwsMirrorCertificate => make_mirror_certificate(&cli.config),
+        Command::MakeDevCertificate => make_dev_certificate(&cli.config),
         Command::MakeContactKey => make_contact_key(&cli.config),
         Command::LinkDiscord {
             username,

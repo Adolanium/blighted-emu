@@ -4,7 +4,7 @@
 use nw_protocol::store_api::{StoreTable, StoreTableError};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,7 +45,10 @@ use uuid::Uuid;
 
 use crate::database::{EnsureDatabaseError, connect_all, ensure_database};
 use crate::layers::with_limits;
-use crate::tls::{TlsError, mirror_certificate_pem, server_config, write_mirror_certificate};
+use crate::tls::{
+    TlsError, mirror_certificate_pem, server_config, write_dev_certificate,
+    write_mirror_certificate,
+};
 
 /// Seconds to finish open requests after Ctrl-C.
 const SHUTDOWN_GRACE_SECONDS: u64 = 10;
@@ -342,6 +345,20 @@ pub fn make_mirror_certificate(config_path: &Path) -> Result<(), RunError> {
     Ok(())
 }
 
+/// Makes the self-signed development certificate of `[tls]` (`make-dev-certificate`): a
+/// certificate covering `login.<domain>` and `game.<domain>` for local testing, or a stand-in
+/// until an ACME tool issues the real one. Never replaces a file.
+pub fn make_dev_certificate(config_path: &Path) -> Result<(), RunError> {
+    let config = load_edge_config(config_path)?;
+    write_dev_certificate(&config)?;
+    println!(
+        "development certificate written for {} and {}",
+        config.login_host(),
+        config.game_host()
+    );
+    Ok(())
+}
+
 /// Serves HTTPS until Ctrl-C.
 pub fn serve(config_path: &Path) -> Result<(), RunError> {
     let config = load_edge_config(config_path)?;
@@ -436,6 +453,7 @@ async fn serve_async(
     spawn_region_ping(
         config.ping_listen,
         config.voice.clone(),
+        config.tls.acme_webroot.clone(),
         Duration::from_secs(config.request_timeout_seconds),
         config.max_connections,
     )
@@ -455,18 +473,24 @@ async fn serve_async(
         .map_err(RunError::Listen)
 }
 
-/// Serves the plain HTTP routes ([`plain_router`]): the client's region ping, and the voice
-/// prelogin of `voice`.
+/// Serves the plain HTTP routes ([`plain_router`]): the client's region ping, the voice prelogin
+/// of `voice`, and — when `[tls] acme_webroot` is set — the Let's Encrypt HTTP-01 challenge files
+/// served from that webroot.
 async fn spawn_region_ping(
     address: SocketAddr,
     voice: Option<VoiceConfig>,
+    acme_webroot: Option<PathBuf>,
     time_limit: Duration,
     max_in_flight: usize,
 ) -> Result<(), RunError> {
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .map_err(RunError::Listen)?;
-    let app = with_limits(plain_router(voice), time_limit, max_in_flight);
+    let mut app = plain_router(voice);
+    if let Some(webroot) = acme_webroot {
+        app = app.merge(crate::acme::challenge_router(webroot));
+    }
+    let app = with_limits(app, time_limit, max_in_flight);
     tokio::spawn(async move {
         if let Err(error) = axum::serve(listener, app).await {
             tracing::error!(%error, "region ping listener stopped");

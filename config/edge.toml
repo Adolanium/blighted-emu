@@ -53,6 +53,8 @@ log_filter = "info"
 [tls]
 certificate_pem_path = "local-data/edge-http/fullchain.pem"
 private_key_pem_path = "local-data/edge-http/privkey.pem"
+# The folder certbot serves the ACME HTTP-01 challenge files from, on the plain HTTP listener.
+acme_webroot = "local-data/acme-webroot"
 
 # How players log in.
 [auth]

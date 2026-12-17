@@ -146,6 +146,12 @@ pub struct TlsConfig {
     pub certificate_pem_path: PathBuf,
     /// Private key.
     pub private_key_pem_path: PathBuf,
+    /// Directory for the Let's Encrypt HTTP-01 challenge files. When set, edge-http serves
+    /// `/.well-known/acme-challenge/` from it on the plain HTTP listener, so `certbot
+    /// --webroot` can issue and renew the certificate with zero downtime. Leave it unset for a
+    /// self-signed certificate (`make-dev-certificate`).
+    #[serde(default)]
+    pub acme_webroot: Option<PathBuf>,
 }
 
 /// `[auth]`.
