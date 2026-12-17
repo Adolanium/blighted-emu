@@ -607,15 +607,19 @@ impl StartReader {
                  sent whole"
                     .to_owned(),
             ),
+            // The ledger names each progression by its wire id; the server takes it as `0x` and
+            // hex. The rank, then the experience inside it, as retail had them.
             (true, Some(entries)) => {
                 for entry in entries {
-                    setup.cannot(format!(
-                        "progression {:#010x} rank {} points {}: `!mastery` takes the text id, \
-                         the ledger has its CRC-32 only",
-                        entry.progression_id,
-                        u32::from(entry.rank) + 1,
-                        entry.points
-                    ));
+                    let wire_id = format!("{:#010x}", entry.progression_id);
+                    setup
+                        .gm_lines
+                        .push(format!("!mastery {wire_id} {}", u32::from(entry.rank) + 1));
+                    if entry.points > 0 {
+                        setup
+                            .gm_lines
+                            .push(format!("!masteryxp {wire_id} {}", entry.points));
+                    }
                 }
             }
         }
@@ -910,14 +914,16 @@ mod tests {
             [
                 format!("!level {}", LEVEL + 1),
                 format!("!tp {} {} {}", at.x, at.y, at.z()),
-                "!heal".to_owned()
+                "!heal".to_owned(),
+                "!mastery 0x12345678 3".to_owned(),
+                "!masteryxp 0x12345678 30".to_owned()
             ]
         );
         assert!(
-            setup
+            !setup
                 .cannot_yet
                 .iter()
-                .any(|item| item.starts_with("progression 0x12345678 rank 3 points 30")),
+                .any(|item| item.contains("0x12345678")),
             "{setup:?}"
         );
         assert!(
@@ -930,7 +936,7 @@ mod tests {
         assert!(text.starts_with("!level 5\n"));
         assert!(
             text.lines()
-                .skip(3)
+                .skip(setup.gm_lines.len())
                 .all(|line| line.starts_with(CANNOT_YET))
         );
     }

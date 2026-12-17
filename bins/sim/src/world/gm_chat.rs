@@ -160,7 +160,7 @@ const VERBS: [Verb; 38] = [
     },
     Verb {
         name: "mastery",
-        usage: "!mastery <progression id|all> <rank> [player]",
+        usage: "!mastery <progression id|0x wire id|all> <rank> [player]",
         read: |words| {
             let (words, target) = target(words, 2)?;
             let mastery =
@@ -174,7 +174,7 @@ const VERBS: [Verb; 38] = [
     },
     Verb {
         name: "masteryxp",
-        usage: "!masteryxp <mastery id> <amount> [player]",
+        usage: "!masteryxp <mastery id|0x wire id> <amount> [player]",
         read: |words| {
             let (words, target) = target(words, 2)?;
             Some(Command::Change {

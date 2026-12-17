@@ -939,14 +939,15 @@ impl SimWorld {
         })
     }
 
-    /// Adds `amount` experience to the weapon mastery `id` of the player `entity`.
+    /// Adds `amount` experience to the weapon mastery `id` (or its wire id, `0x` and hex) of the
+    /// player `entity`.
     pub(super) fn give_mastery_experience(
         &mut self,
         entity: u64,
         id: &str,
         amount: u32,
     ) -> AdminReply {
-        let Some(mastery) = self.content.progression.categorical(id).cloned() else {
+        let Some(mastery) = self.content.progression.categorical_by_word(id).cloned() else {
             return unknown_mastery(id);
         };
         self.with_player(entity, |player| {
@@ -955,7 +956,8 @@ impl SimWorld {
         })
     }
 
-    /// Sets the weapon mastery `id` of the player `entity` (every one for `None`) at the start
+    /// Sets the weapon mastery `id` (or its wire id, `0x` and hex) of the player `entity` (every
+    /// one for `None`) at the start
     /// of `rank` (zero-based), at most the top rank.
     pub(super) fn set_mastery_rank(
         &mut self,
@@ -964,7 +966,7 @@ impl SimWorld {
         rank: u16,
     ) -> AdminReply {
         let masteries: Vec<Mastery> = match id {
-            Some(id) => match self.content.progression.categorical(id) {
+            Some(id) => match self.content.progression.categorical_by_word(id) {
                 Some(mastery) => vec![mastery.clone()],
                 None => return unknown_mastery(id),
             },
@@ -1990,6 +1992,27 @@ mod tests {
         assert_eq!(progress.coins, 77);
         assert_eq!(progress.masteries, BTreeMap::from([(SWORD.to_owned(), 20)]));
         assert_eq!(saved_progress(&mut world), None, "saved once");
+        // A ledger names a mastery by its wire id only (retail-bot's start setup).
+        let sword_wire_id = format!("{:#010x}", nw_formats::objectstream::lowercase_crc32(SWORD));
+        assert_eq!(
+            run(
+                &mut world,
+                AdminAction::SetMasteryRank {
+                    entity: PLAYER,
+                    mastery: Some(sword_wire_id),
+                    rank: 1,
+                }
+            ),
+            AdminReply::Done
+        );
+        let rank_one = progression()
+            .mastery(SWORD)
+            .expect("sword")
+            .experience_for_rank(1);
+        assert_eq!(
+            saved_progress(&mut world).expect("a save").masteries,
+            BTreeMap::from([(SWORD.to_owned(), rank_one)])
+        );
         assert_eq!(
             run(
                 &mut world,
