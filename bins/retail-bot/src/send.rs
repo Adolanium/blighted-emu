@@ -56,6 +56,9 @@ use crate::window::{PlannedSend, Reject, SendKind, WindowPlan, lead_in, settle_i
 /// The time after the setup before the precheck (design 2.4), in which retail's recorded
 /// inputs of the same time before the window play.
 pub const SETTLE_MS: u64 = 2_000;
+/// The longest wait after [`SETTLE_MS`] for a server tick, on which the window starts
+/// ([`window_starts`]): three ticks at 30 Hz, more than one 34 ms offline tick.
+pub const SERVER_TICK_WAIT_MS: u64 = 100;
 /// Time after the last planned send for the server's answers before the bot closes (my
 /// choice: the same as [`SETTLE_MS`]). The judged windows end this long after the last input.
 pub const TRAIL_MS: u64 = SETTLE_MS;
@@ -184,6 +187,7 @@ impl Script {
         lines.saturating_mul(GM_LINE_GAP_MS)
             + MAX_TREE_PASSES * TREE_PASS_MS
             + SETTLE_MS
+            + SERVER_TICK_WAIT_MS
             + self.plan.window.to_ms.saturating_sub(self.plan.zero_ms)
             + TRAIL_MS
     }
@@ -302,6 +306,15 @@ impl Phase {
     }
 }
 
+/// Whether the window starts in a step `elapsed_ms` into the settle, `server_ticked` when a
+/// server message came in that step: on the first server tick after [`SETTLE_MS`], or at
+/// [`SERVER_TICK_WAIT_MS`] past it. The setup's length (its GM line count) then never moves the
+/// window's start against the server's ticks (our offline world ticks every 34 ms, a GM line
+/// takes [`GM_LINE_GAP_MS`]).
+const fn window_starts(elapsed_ms: u64, server_ticked: bool) -> bool {
+    elapsed_ms >= SETTLE_MS && (server_ticked || elapsed_ms >= SETTLE_MS + SERVER_TICK_WAIT_MS)
+}
+
 /// The bot's run of one script.
 #[derive(Debug)]
 pub struct Player {
@@ -355,13 +368,14 @@ impl Player {
         received: Vec<Received>,
         now_ms: u64,
     ) -> Result<(), SendError> {
+        let server_ticked = !received.is_empty();
         for message in received {
             self.take(&message.envelope, now_ms);
         }
         if self.phase.before_window() {
             self.answer_login(client)?;
         }
-        self.step(client, now_ms)
+        self.step(client, now_ms, server_ticked)
     }
 
     /// Whether the run closed its connection after the trail.
@@ -552,7 +566,12 @@ impl Player {
     }
 
     /// Moves the run on at `now_ms`.
-    fn step(&mut self, client: &mut impl Outbox, now_ms: u64) -> Result<(), SendError> {
+    fn step(
+        &mut self,
+        client: &mut impl Outbox,
+        now_ms: u64,
+        server_ticked: bool,
+    ) -> Result<(), SendError> {
         match self.phase {
             Phase::Login => {
                 if self.entity.is_some() && !self.time_sync_due && self.ours.own_states() > 0 {
@@ -617,7 +636,7 @@ impl Player {
                     next += 1;
                 }
                 self.phase = Phase::Settle { from_ms, next };
-                if elapsed >= SETTLE_MS {
+                if window_starts(elapsed, server_ticked) {
                     let precheck = self.script.retail_start.precheck(&self.ours);
                     self.notes.start_differs = precheck.differs;
                     self.notes.start_notes = precheck.notes;
@@ -905,6 +924,22 @@ mod tests {
         };
         let states = own_states(&messages).states;
         (messages, window, states)
+    }
+
+    #[test]
+    fn the_window_starts_on_the_first_server_tick_after_the_settle() {
+        assert!(!window_starts(SETTLE_MS - 1, true), "inside the settle");
+        assert!(!window_starts(SETTLE_MS, false), "no server tick yet");
+        assert!(window_starts(SETTLE_MS, true));
+        assert!(window_starts(SETTLE_MS + 1, true));
+        assert!(
+            !window_starts(SETTLE_MS + SERVER_TICK_WAIT_MS - 1, false),
+            "still waiting"
+        );
+        assert!(
+            window_starts(SETTLE_MS + SERVER_TICK_WAIT_MS, false),
+            "a silent server: the wait ends"
+        );
     }
 
     #[test]
