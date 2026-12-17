@@ -3002,6 +3002,47 @@ impl CageRunner {
             })
     }
 
+    /// The actions installed in this record that play a fragment stop in that record when
+    /// their deactivation holds before the record's clips install ([`RunnerWorld::new_clips_off`]).
+    /// Observed (client order, findings 6.27 of `2026-12-03-cage-engine.md`): the action
+    /// update tests the deactivations, then the controller update starts the new fragment's
+    /// clips, so its 0 ms markers count only from the next record. Observed (retail run
+    /// 2026-12-16, client trace): an aimed walk that stops goes straight to the aimed `Idle` in
+    /// 49 of 49 stops (bow 29, hatchet 12, musket 8): `Nav_Stop` ends on `Aim` while its own
+    /// `PreventNav` (0 to 100 ms) is not on yet. A hip aim (no `Aim`) plays `Nav_Stop` (2 of 2).
+    /// Block: a blocking walk that stops with `Blocking` still on goes straight to the blocking
+    /// `Idle` in 2,085 of 2,088 retail stops (own states, `seqmine-2026-11-17/attackseq3`); 3
+    /// tower shield stops showed a blocking `Nav_Stop` for one record.
+    /// An action with no fragment is left out, and that hides a second fault: the server applies
+    /// the status effects of an action's enter later than the client, so
+    /// `Traversal_Road_Sprint_Speed_Boost` would end at once on its own timer that is not on yet
+    /// (33 times in one bow window of 2026-12-16). Open.
+    fn end_new_deactivated(&self, state: &mut RunnerState, frame: &CageFrame<'_>) {
+        let ended: Vec<usize> = (0..state.running.len())
+            .filter(|&index| {
+                let running = &state.running[index];
+                running.installed_us == state.clock_us
+                    && !running.scopes.is_empty()
+                    && !Self::handed_now(state, index)
+                    && self
+                        .action(running.entry)
+                        .deactivation
+                        .as_ref()
+                        .is_some_and(|condition| {
+                            condition.holds_in(
+                                &RunnerWorld::of(self, state, frame)
+                                    .of_running(index)
+                                    .with_fragments_undone()
+                                    .with_new_clips_off(),
+                            )
+                        })
+            })
+            .collect();
+        for index in ended.into_iter().rev() {
+            self.stop(state, frame, index);
+        }
+    }
+
     /// Stops the running action at `index`: it clears the active move it clears as it stops,
     /// its activities that are on go off, and it is exiting in this record
     /// ([`AbilityEffect::Stopped`]). Gives the tag changes of its exit, in their order.
@@ -3257,6 +3298,9 @@ impl CageRunner {
             }
             if !started && state.tags == tags_before {
                 break;
+            }
+            if started {
+                self.end_new_deactivated(state, frame);
             }
             asked.clear();
             finished.clone_from(&state.exiting);
@@ -5452,6 +5496,9 @@ struct RunnerWorld<'r> {
     /// Every `IfFragmentDone` reads not done: whether a deactivation holds by its other tests
     /// ([`CageRunner::ends_by_fragment_done`]).
     fragments_undone: bool,
+    /// The marker tests see no clip of an action installed in this record: the action update
+    /// tests the deactivations before the controller update installs the record's clips.
+    new_clips_off: bool,
 }
 
 impl<'r> RunnerWorld<'r> {
@@ -5471,6 +5518,16 @@ impl<'r> RunnerWorld<'r> {
             hand: ActiveHand::of(state),
             tags: Cow::Borrowed(&state.tags),
             fragments_undone: false,
+            new_clips_off: false,
+        }
+    }
+
+    /// The same world, where the marker tests see no clip of an action installed in this
+    /// record ([`RunnerWorld::new_clips_off`]).
+    fn with_new_clips_off(self) -> Self {
+        Self {
+            new_clips_off: true,
+            ..self
         }
     }
 
@@ -5654,6 +5711,9 @@ impl CageWorld for RunnerWorld<'_> {
     /// A clip of a running fragment sets the marker by the clock [`RunnerWorld::clips_us`].
     fn marker(&self, marker: &str) -> bool {
         self.rows().any(|(running, row)| {
+            if self.new_clips_off && running.installed_us == self.state.clock_us {
+                return false;
+            }
             let elapsed = running.fragment_elapsed_ms(self.clips_us);
             row.is_some_and(|row| {
                 row.markers.iter().any(|own| {
@@ -10105,6 +10165,39 @@ mod tests {
             block_fragment(&state).as_deref(),
             Some(RAISE),
             "the press raises the block again"
+        );
+    }
+
+    /// An action that starts in a record stops in it when its deactivation holds before its
+    /// own fragment's clips are on ([`CageRunner::end_new_deactivated`]): the aimed walk's
+    /// `Nav_Stop`, whose `PreventNav` is on from 0 ms.
+    #[test]
+    fn a_new_action_ends_in_its_start_record_before_its_own_markers_are_on() {
+        const HOLD_MARKER: &str = "PreventNav";
+        const HOLD_END_MS: u64 = 100;
+        let stop = ListAction {
+            deactivation: Some(Condition::Not(Box::new(Condition::Marker(
+                HOLD_MARKER.to_owned(),
+            )))),
+            ..action(STOP, STOP, Condition::Input(InputTest::named(STOP_KEY)))
+        };
+        let fragment = FragmentRow {
+            markers: vec![FragmentMarker {
+                name: HOLD_MARKER.to_owned(),
+                start_ms: 0,
+                end_ms: Some(HOLD_END_MS),
+            }],
+            ..row(STOP, 4_000, false)
+        };
+        let cage = one_list(vec![stop], &["Nav"], vec![fragment], Vec::new());
+        let (slayer, states) = (slayer(), states());
+        let runner = CageRunner::new(Arc::new(cage), Arc::new(slayer), Arc::new(states));
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        runner.step(&mut state, &frame(&[STOP_KEY], &[], &engine));
+        assert!(
+            running_names(&runner, &state).is_empty(),
+            "its marker is not on in its start record: it ends there"
         );
     }
 
