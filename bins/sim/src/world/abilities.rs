@@ -7436,10 +7436,8 @@ mod tests {
             };
             /// The records of the first live record's keys and view the body runs on flat ground
             /// before it goes on at [`RAIL_JUMP_START`] with its speed: live, it ran on the
-            /// stair top in `Sprint` (Observed, client trace: its sprint state from record 1259
-            /// on, its body's yaw the camera's in records 1576 to 1580), so the warm-up runs past
-            /// `Sprint_Start` (41 records here) into `Sprint`.
-            const RAIL_JUMP_WARM_UP_RECORDS: usize = 60;
+            /// stair top in a sprint.
+            const RAIL_JUMP_WARM_UP_RECORDS: usize = 30;
 
             impl Driven {
                 /// Sends the live record `live`, with the camera point `camera`.
@@ -7558,8 +7556,8 @@ mod tests {
             /// is at or past its row's `PreventNav` end ([`CageRunner`] `note_sprint_stop`). The
             /// body brakes until then and takes the turn clip's slide in the 180's first record.
             /// Retail run `rapid-movement-and-weapons` (2026-12-16, 30 Hz records): 100 of 101
-            /// side sprint 180s started so, after one `Strafe` record in which the stop kept its
-            /// layer start; the slide speed (6.9 to 7.4 m/s) came in the 180's first record. Live 2026-12-08 10:41:54 UTC (records 371
+            /// side sprint 180s started so, after one `Strafe` record; the slide speed (6.9 to
+            /// 7.4 m/s) came in the 180's first record. Live 2026-12-08 10:41:54 UTC (records 371
             /// to 382): ours played `Nav_Stop` to 378 and `Sprint_Start` at 379, with no 180.
             #[test]
             fn a_side_sprint_reversed_after_a_short_stop_plays_the_180_turn_with_keyboard_and_controller()
@@ -7577,8 +7575,6 @@ mod tests {
                 /// out (`player-cage.json`), ms.
                 const PREVENT_NAV_MS: usize = 100;
                 const SPRINT_START: &str = "Sprint_Start";
-                /// The stop's action playing the strafe fragment ([`CageRunner::running`]).
-                const STOP_GIVEN_WAY: &str = "Nav_Stop:Strafe";
                 /// `LockedStrafeMovement_Alternate`, the strafe lock a game pad's tests read: bit
                 /// 17 of the list's settings (`player-cage.json` `player_settings`).
                 const PAD_STRAFE_LOCK_BIT: u32 = 17;
@@ -7693,15 +7689,6 @@ mod tests {
                                 driven.runs(turn),
                                 turned,
                                 "{case}: old-way steps {old_way_steps:?} of the sprint's, {plays:?}"
-                            );
-                            let gave_way = plays.len() == gives_way + 1;
-                            assert_eq!(
-                                driven
-                                    .running()
-                                    .iter()
-                                    .any(|play| play.starts_with(STOP_GIVEN_WAY)),
-                                gave_way,
-                                "{case}: {plays:?}"
                             );
                         }
                         assert!(!driven.runs(SPRINT_START), "{case}: {plays:?}");
@@ -10033,61 +10020,6 @@ mod tests {
                     assert!(
                         (AIMED_SHOT_GAP_MS - TICK_MS..AIMED_SHOT_GAP_MS + TICK_MS).contains(&gap),
                         "{device:?}: the waiting press shoots at the gap: {gap} ms"
-                    );
-                }
-            }
-
-            /// Retail musket (runs `rapid-movement-and-weapons` and
-            /// `rapid-movement-and-weapons-02`, 2026-12-16, 15 reloads): a hip click (no aim)
-            /// before the reload's end, 900 ms into its finish row, fired nothing; the first
-            /// click from then on fired the hip shot, 900 to 1,050 ms into the finish. Ours fired
-            /// a hip click 433 ms into the finish, as the finish's `WeaponReloaded` cleared
-            /// `ReloadRequired`.
-            #[test]
-            fn a_musket_hip_click_in_the_reload_waits_for_the_reload_end() {
-                /// The finish row's `ReloadFinished` marker, ms (`Firearm_Reload_Finish_UpperBody`,
-                /// tag `2H_Ranged`): the reload's end.
-                const RELOAD_END_MS: u64 = 900;
-                /// A click every 167 ms, as the retail clicks came (150 to 200 ms apart); a pad
-                /// trigger's tap and its release take 4 records.
-                const PRESS_EVERY: u64 = 5;
-                const RECORDS: u64 = 150;
-                const FINISH: &str = "Firearm_Reload_SubState:Firearm_Reload_Finish";
-                for device in [InputDevice::Keys, InputDevice::Pad] {
-                    let mut driven = Driven::new(RETAIL, &[Armed::of(MUSKET, &[])]);
-                    driven.device = device;
-                    driven.frame_s = CLIENT_FRAME_S;
-                    let hip = shot_action(&driven, MUSKET, false);
-                    let mut swings = Vec::new();
-                    let mut finish_ms = None;
-                    for record in 0..RECORDS {
-                        if record % PRESS_EVERY == 0 {
-                            driven.press(CLICK, Some(tap_records(device)));
-                        }
-                        let record_ms = driven.now_ms();
-                        swings.extend(driven.read(&[]).swings);
-                        if finish_ms.is_none()
-                            && driven
-                                .running()
-                                .iter()
-                                .any(|running| running.starts_with(FINISH))
-                        {
-                            finish_ms = Some(record_ms);
-                        }
-                    }
-                    let starts: Vec<u64> = swings
-                        .iter()
-                        .filter(|(action, _)| *action == hip)
-                        .map(|(_, started_ms)| *started_ms)
-                        .collect();
-                    let finish_ms = finish_ms.expect("the reload's finish plays");
-                    assert!(starts.len() >= 2, "{device:?}: two hip shots: {swings:?}");
-                    let into_finish = starts[1].saturating_sub(finish_ms);
-                    assert!(
-                        (RELOAD_END_MS..RELOAD_END_MS + PRESS_EVERY * TICK_MS + TICK_MS)
-                            .contains(&into_finish),
-                        "{device:?}: the next hip shot waits for the reload's end: {into_finish} ms \
-                         into the finish"
                     );
                 }
             }

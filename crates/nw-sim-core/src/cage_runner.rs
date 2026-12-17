@@ -586,16 +586,6 @@ const SPRINT_180_TURN_FRAGMENT: &str = "Sprint_LeftToRight_180";
 pub const SIDE_SPRINT_180_ACTIONS: [&str; 2] = ["Sprint_RightToLeft_180", "Sprint_LeftToRight_180"];
 /// The stop of a walk, a run or a sprint (`playeractions_nav.actionlist`).
 const NAV_STOP_FRAGMENT: &str = "Nav_Stop";
-/// The fragment a sprint stop goes on with when it gives way ([`CageRunner::note_sprint_stop`]).
-const STRAFE_FRAGMENT: &str = "Strafe";
-/// The sprint and its start (`playeractions_sprint.actionlist`): with tag `Sprint` on, they need
-/// the `Strafe` fragment playing, so a sprint stop that gives way lets them start.
-const SPRINT_ACTIONS: [&str; 2] = ["Sprint_Start", "Sprint"];
-/// The musket's hip shot and its reload (`playeractions_firearms.actionlist`), and the musket's
-/// weapon tag ([`CageRunner::reload_holds_hip_shot`]).
-const HIP_SHOT_ACTION: &str = "Firearm_Shoot_HipFire_FullBody";
-const FIREARM_RELOAD_ACTION: &str = "Firearm_Reload_SubState";
-const RIFLE_TAG: &str = "Rifle";
 /// How fast a `Nav_Stop` that holds the move keys brakes the body, m/s²: our rule, the client's
 /// ground deceleration (the `Deceleration` source of the move step `FUN_142a29f70`, 20 m/s²,
 /// Observed in its constants), not its key entry's `Decel` (40, and 12 with a melee weapon,
@@ -818,30 +808,6 @@ impl FrameTagsOut {
     /// The tag `tag` of the frame's tags `frame` is taken out.
     fn holds(&self, frame: &[String], tag: &str) -> bool {
         self.of == frame && self.tags.iter().any(|out| out.eq_ignore_ascii_case(tag))
-    }
-}
-
-/// A tag case's `DelayTimer` under this counts as none ([`tag_delay_ms`]).
-const SHORT_TAG_DELAY_MS: u32 = 100;
-
-/// When a tag case's start change is due after its activity came on, ms: its `DelayTimer`, or
-/// none for a delay under [`SHORT_TAG_DELAY_MS`]. A data rule; the client's mechanism is
-/// Unknown. Observed (retail own and other players' states, `seqmine-2026-11-17/attackseq3`,
-/// pinned-build ledgers, each player apart): `Bow_ReadyWeapon` sets `Aim` with a 70 ms delay,
-/// yet in 14,360 of 14,360 of its starts the aim pose that starts with it plays `Aim_Bow_Aim`
-/// or `Aim_Bow_Aim_Idle`, which need `Aim`, never the plain `Aim` sequence (own player 3,051:
-/// 2,940 and 111); the patched client trace of 2026-12-16 resolved the bow aim in the first
-/// record in 16 of 16. In build 25810808 that delay is the only one under
-/// the limit (test `only_the_bow_s_ready_aim_has_a_tag_delay_under_the_limit`). The
-/// limit must not touch the delays of 250 ms and more, which hold as written: the jump's fall
-/// (`Fall_From_Jump` `Hard` 0.3 s, off in the fall's first record), a ledge `Fall` (`Normal`
-/// 0.25 s, `Hard` 0.8 s), `Nav`'s `Sprint` 0.5 s and the `Variant1` delays of 0.5 s
-/// (`2026-12-08-live-trial-door-teleport-recall-voice.md`).
-const fn tag_delay_ms(delay_ms: u32) -> u64 {
-    if delay_ms < SHORT_TAG_DELAY_MS {
-        0
-    } else {
-        delay_ms as u64
     }
 }
 
@@ -1143,26 +1109,6 @@ struct LayerTail {
     played_out: bool,
 }
 
-/// The clip the body layer plays: the action that plays it, its state and sequence, and the
-/// runner clock its layer state started at, microseconds. Another action that starts on the
-/// body in place of it with the same state and sequence keeps that start ([`CageRunner::layers`]):
-/// the aimed walk's `Nav_Start` hands on to `Nav` 833 ms into the walk, both on fragment
-/// `Strafe`. Observed (patched client trace, retail run 2026-12-16): the body layer never
-/// restarted its clip with the same state and sequence (0 times, all weapons; 16 aimed walks
-/// over 900 ms), and the client asked for no new play at the handoff. Observed (retail own
-/// states, `seqmine-2026-11-17/attackseq3`, own player, pinned-build ledgers): 14 restarts of
-/// `Strafe_Bow_Aim` in 2,588 aimed walks of 900 ms and more, at 187 to 4,165 ms, none at a fixed
-/// handoff time. The same action starting again (a second dodge) still starts anew. The
-/// client's mechanism is Unknown (Inferred: the controller keeps a fragment that resolves to
-/// the same clip).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct BodyClip {
-    entry: usize,
-    state: u8,
-    sequence: u32,
-    start_us: u64,
-}
-
 /// What a player's runner holds from record to record.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RunnerState {
@@ -1194,13 +1140,10 @@ pub struct RunnerState {
     /// (`SetMannequinTagFromSource` [`PAPERDOLL_SOURCE`]): the weapon tags of the draws
     /// ([`CageRunner::drop_earlier_weapon_tags`]).
     hand_source_tags: Vec<String>,
-    /// The start of the record in which the sprint stop gave way
-    /// ([`CageRunner::note_sprint_stop`]), microseconds.
+    /// The sprint stop that gave way ([`CageRunner::note_sprint_stop`]): the runner clock its
+    /// fragment started at and the start of the record it gave way in, microseconds.
     #[serde(default)]
-    sprint_stop_gave_way_us: Option<u64>,
-    /// The body layer's clip after the record before ([`CageRunner::layers`]).
-    #[serde(default)]
-    body_clip: Option<BodyClip>,
+    sprint_stop_gave_way: Option<(u64, u64)>,
     /// The inputs the lists read in the newest records ([`list_inputs`]), newest first. An input
     /// an action clears (`ClearInput`, `SetToggleInput`) reads off for the rest of the record and
     /// leaves the history; the next record reads it as it comes (Observed in the lists: the great
@@ -2158,8 +2101,7 @@ impl CageRunner {
                 })
                 .filter(|(_, keys)| KeyMotion::holds(keys))
                 .map(|(index, keys)| {
-                    if self
-                        .action(state.running[index].entry)
+                    if state.running[index]
                         .fragment
                         .eq_ignore_ascii_case(NAV_STOP_FRAGMENT)
                     {
@@ -3049,47 +2991,6 @@ impl CageRunner {
             })
     }
 
-    /// The actions installed in this record that play a fragment stop in that record when
-    /// their deactivation holds before the record's clips install ([`RunnerWorld::new_clips_off`]).
-    /// Observed (client order, findings 6.27 of `2026-12-03-cage-engine.md`): the action
-    /// update tests the deactivations, then the controller update starts the new fragment's
-    /// clips, so its 0 ms markers count only from the next record. Observed (retail run
-    /// 2026-12-16, client trace): an aimed walk that stops goes straight to the aimed `Idle` in
-    /// 49 of 49 stops (bow 29, hatchet 12, musket 8): `Nav_Stop` ends on `Aim` while its own
-    /// `PreventNav` (0 to 100 ms) is not on yet. A hip aim (no `Aim`) plays `Nav_Stop` (2 of 2).
-    /// Block: a blocking walk that stops with `Blocking` still on goes straight to the blocking
-    /// `Idle` in 7,492 of 7,492 retail stops (`seqmine-2026-11-17/attackseq3`, pinned-build
-    /// ledgers, each player apart; own player 678); no blocking `Nav_Stop` started.
-    /// An action with no fragment is left out, and that hides a second fault: the server applies
-    /// the status effects of an action's enter later than the client, so
-    /// `Traversal_Road_Sprint_Speed_Boost` would end at once on its own timer that is not on yet
-    /// (33 times in one bow window of 2026-12-16). Open.
-    fn end_new_deactivated(&self, state: &mut RunnerState, frame: &CageFrame<'_>) {
-        let ended: Vec<usize> = (0..state.running.len())
-            .filter(|&index| {
-                let running = &state.running[index];
-                running.installed_us == state.clock_us
-                    && !running.scopes.is_empty()
-                    && !Self::handed_now(state, index)
-                    && self
-                        .action(running.entry)
-                        .deactivation
-                        .as_ref()
-                        .is_some_and(|condition| {
-                            condition.holds_in(
-                                &RunnerWorld::of(self, state, frame)
-                                    .of_running(index)
-                                    .with_fragments_undone()
-                                    .with_new_clips_off(),
-                            )
-                        })
-            })
-            .collect();
-        for index in ended.into_iter().rev() {
-            self.stop(state, frame, index);
-        }
-    }
-
     /// Stops the running action at `index`: it clears the active move it clears as it stops,
     /// its activities that are on go off, and it is exiting in this record
     /// ([`AbilityEffect::Stopped`]). Gives the tag changes of its exit, in their order.
@@ -3345,9 +3246,6 @@ impl CageRunner {
             }
             if !started && state.tags == tags_before {
                 break;
-            }
-            if started {
-                self.end_new_deactivated(state, frame);
             }
             asked.clear();
             finished.clone_from(&state.exiting);
@@ -4153,9 +4051,7 @@ impl CageRunner {
     /// Whether `entry` may start while every running action runs ([`CageRunner`] step 2); with a
     /// condition cell, its condition or its buffer condition.
     fn grid_lets(&self, state: &RunnerState, frame: &CageFrame<'_>, entry: usize) -> bool {
-        if self.sprint_stop_holds(state, frame, entry)
-            || self.reload_holds_hip_shot(state, frame, entry)
-        {
+        if self.sprint_stop_holds(state, frame, entry) {
             return false;
         }
         if self.ignored_by_grid(entry) {
@@ -4174,45 +4070,44 @@ impl CageRunner {
             })
     }
 
-    /// Gives way the running sprint stop: our rule, from retail's timing and layers, not from
-    /// the client's code. A `Nav_Stop` on a `Sprint` row gives way in the first record, with a
-    /// move key or the stick held, whose start is at or past the end of its row's `PreventNav`
-    /// marker: it goes on with the `Strafe` fragment of its tags, so its layer keeps its start
-    /// and plays the strafe, and no side sprint 180 ([`SIDE_SPRINT_180_ACTIONS`]) starts before
-    /// the record after it ([`Self::sprint_stop_holds`]). Measured (retail run
-    /// `rapid-movement-and-weapons`, 2026-12-16, 30 Hz records): 100 of 101 side sprint 180s
-    /// started in the record after it, at the stop's start + 4 records on the 100 ms rows (no
-    /// weapon out, one-hand weapons, gauntlets) and + 5 on the 133 ms rows (two-hand weapons,
-    /// bow, guns, staffs, spear); in 92 of the 98 records before a side 180, layer 0 kept the
-    /// stop's start and played the `Strafe` sequence of the weapon, and the stop's tag `Sprint`
-    /// stays on (the 180 tests it). With tag `Sprint` on, `Sprint_Start` needs the `Strafe`
-    /// fragment playing (`playeractions_sprint.actionlist`): retail started it in the record
-    /// after the strafe record in 10 of the stops it gave way on a `Sprint` row. What switches the
-    /// client's stop to the strafe is Unknown: `Nav_Stop` has no `Strafe` fragment case, and it
-    /// keeps tag `Sprint` to its exit (client sweep note 2026-12-10, `FUN_142b9ff30`).
+    /// Notes the record in which the running sprint stop gives way: our rule, from retail's
+    /// timing, not from the client's code. A `Nav_Stop` on a `Sprint` row gives way in the first
+    /// record, with a move key or the stick held, whose start is at or past the end of its row's
+    /// `PreventNav` marker; no side sprint 180 ([`SIDE_SPRINT_180_ACTIONS`]) starts before the
+    /// record after it ([`Self::sprint_stop_holds`]). Measured (retail run `rapid-movement-and-weapons`,
+    /// 2026-12-16, 30 Hz records): 100 of 101 side sprint 180s started in the record after it,
+    /// at the stop's start + 4 records on the 100 ms rows (no weapon out, one-hand weapons,
+    /// gauntlets) and + 5 on the 133 ms rows (two-hand weapons, bow, guns, staffs, spear). What
+    /// holds the client's 180 off in the stop is Unknown: the 180's activation has no
+    /// `PreventNav` test, and `Nav_Stop` keeps Tag `Sprint` to its exit (client sweep note
+    /// 2026-12-10, `FUN_142b9ff30`).
     fn note_sprint_stop(&self, state: &mut RunnerState, frame: &CageFrame<'_>) {
-        let Some((index, fragment_us, prevent_end_ms)) = self.sprint_stop(state, frame) else {
+        let Some((fragment_us, prevent_end_ms)) = self.sprint_stop(state, frame) else {
+            state.sprint_stop_gave_way = None;
             return;
         };
+        if state
+            .sprint_stop_gave_way
+            .is_some_and(|(stop_us, _)| stop_us == fragment_us)
+        {
+            return;
+        }
+        state.sprint_stop_gave_way = None;
         let moving = frame.stick.is_some()
             || MOVE_KEY_INPUTS
                 .iter()
                 .any(|key| state.input_in(0, key, false));
         if moving && span_ms(fragment_us, state.record_start_us) >= prevent_end_ms {
-            let scopes = state.running[index].scopes.clone();
-            self.switch_fragment(state, index, STRAFE_FRAGMENT.to_owned(), scopes);
-            state.sprint_stop_gave_way_us = Some(state.record_start_us);
+            state.sprint_stop_gave_way = Some((fragment_us, state.record_start_us));
         }
     }
 
-    /// The running `Nav_Stop` on a `Sprint` row that has not given way: its index, the runner
-    /// clock its fragment started at, microseconds, and the end of its row's `PreventNav`
-    /// marker, ms.
-    fn sprint_stop(&self, state: &RunnerState, frame: &CageFrame<'_>) -> Option<(usize, u64, u64)> {
+    /// The running `Nav_Stop` on a `Sprint` row: the runner clock its fragment started at,
+    /// microseconds, and the end of its row's `PreventNav` marker, ms.
+    fn sprint_stop(&self, state: &RunnerState, frame: &CageFrame<'_>) -> Option<(u64, u64)> {
         RunnerWorld::of(self, state, frame)
             .rows()
-            .enumerate()
-            .find_map(|(index, (running, row))| {
+            .find_map(|(running, row)| {
                 let row = row.filter(|row| {
                     running.fragment.eq_ignore_ascii_case(NAV_STOP_FRAGMENT)
                         && row
@@ -4225,47 +4120,26 @@ impl CageRunner {
                     .iter()
                     .find(|marker| marker.name.eq_ignore_ascii_case(PREVENT_NAV_MARKER))?
                     .end_ms?;
-                Some((index, running.fragment_us, prevent_end_ms))
+                Some((running.fragment_us, prevent_end_ms))
             })
     }
 
-    /// Whether `entry` waits on the sprint stop ([`Self::note_sprint_stop`]): a side sprint 180
-    /// while the stop has not given way, and a side sprint 180, `Sprint_Start` or `Sprint` in
-    /// the record it gave way in (retail started none of them before the record after the strafe
-    /// record).
+    /// Whether `entry`, a side sprint 180, waits on the running sprint stop: it has not given way
+    /// in a record before this one ([`Self::note_sprint_stop`]).
     fn sprint_stop_holds(&self, state: &RunnerState, frame: &CageFrame<'_>, entry: usize) -> bool {
         let name = &self.action(entry).name;
-        let side_180 = SIDE_SPRINT_180_ACTIONS
+        SIDE_SPRINT_180_ACTIONS
             .iter()
-            .any(|action| action.eq_ignore_ascii_case(name));
-        let gave_way_now = state.sprint_stop_gave_way_us == Some(state.record_start_us);
-        (side_180 && (gave_way_now || self.sprint_stop(state, frame).is_some()))
-            || (gave_way_now
-                && SPRINT_ACTIONS
-                    .iter()
-                    .any(|action| action.eq_ignore_ascii_case(name)))
-    }
-
-    /// Whether `entry`, the musket's hip shot, waits on the running reload: our rule, from
-    /// retail's timing, not from the client's code. Measured (retail runs
-    /// `rapid-movement-and-weapons` and `rapid-movement-and-weapons-02`, 2026-12-16, 15 musket
-    /// reloads): every hip click (no aim) before the finish row's `ReloadFinished` (900 ms, the
-    /// reload's end) was dropped, the latest at 850 ms, and the first click from then on shot,
-    /// at 900 to 1050 ms. The reload's `WeaponReloaded` (600 ms) clears `ReloadRequired`, the
-    /// only test of the shot that a reload holds, so what holds the client's shot on to the
-    /// reload's end is Unknown; with the aim held, `Firearm_ReadyWeapon` takes over at 600 ms
-    /// in the client and in ours.
-    fn reload_holds_hip_shot(
-        &self,
-        state: &RunnerState,
-        frame: &CageFrame<'_>,
-        entry: usize,
-    ) -> bool {
-        self.action(entry)
-            .name
-            .eq_ignore_ascii_case(HIP_SHOT_ACTION)
-            && self.runs(state, FIREARM_RELOAD_ACTION)
-            && RunnerWorld::of(self, state, frame).tag(RIFLE_TAG)
+            .any(|action| action.eq_ignore_ascii_case(name))
+            && self
+                .sprint_stop(state, frame)
+                .is_some_and(|(fragment_us, _)| {
+                    state
+                        .sprint_stop_gave_way
+                        .is_none_or(|(stop_us, record_us)| {
+                            stop_us != fragment_us || record_us == state.record_start_us
+                        })
+                })
     }
 
     /// Step 2: the entries that ask to start, in queue order; an entry of `finished` asks no more
@@ -4589,7 +4463,7 @@ impl CageRunner {
                 state.clock_us,
                 |activity| activity.condition.holds_in(&world),
                 |activity| activity.case_in(&world).cloned(),
-                |case| tag_delay_ms(case.delay_ms),
+                |case| u64::from(case.delay_ms),
             )
         };
         let clears_before =
@@ -5311,7 +5185,6 @@ impl CageRunner {
         let all_tags = self.tag_state(&state.tags, &state.frame_tags_out, frame);
         let body_tags = self.body_row_tags(&state.running, &all_tags);
         let mut plays: Vec<LayerPlay> = Vec::new();
-        let mut body_clip = None;
         for running in &mut state.running {
             let on_body = self
                 .slayer_state(running)
@@ -5340,23 +5213,6 @@ impl CageRunner {
             let Some((layer, slayer_state)) = self.slayer_state(running) else {
                 continue;
             };
-            if layer == BODY_LAYER
-                && let Some(sequence) = running.sequence
-            {
-                if let Some(before) = state.body_clip
-                    && running.installed_us == state.clock_us
-                    && before.entry != running.entry
-                    && (before.state, before.sequence) == (slayer_state, sequence)
-                {
-                    running.layer_start_us = before.start_us;
-                }
-                body_clip = Some(BodyClip {
-                    entry: running.entry,
-                    state: slayer_state,
-                    sequence,
-                    start_us: running.layer_start_us,
-                });
-            }
             let play = LayerPlay {
                 layer,
                 state: slayer_state,
@@ -5396,7 +5252,6 @@ impl CageRunner {
             });
         }
         plays.sort_by_key(|play| play.layer);
-        state.body_clip = body_clip;
         Self::hold_jump_through_fall(state, &mut plays);
         plays
     }
@@ -5562,9 +5417,6 @@ struct RunnerWorld<'r> {
     /// Every `IfFragmentDone` reads not done: whether a deactivation holds by its other tests
     /// ([`CageRunner::ends_by_fragment_done`]).
     fragments_undone: bool,
-    /// The marker tests see no clip of an action installed in this record: the action update
-    /// tests the deactivations before the controller update installs the record's clips.
-    new_clips_off: bool,
 }
 
 impl<'r> RunnerWorld<'r> {
@@ -5584,16 +5436,6 @@ impl<'r> RunnerWorld<'r> {
             hand: ActiveHand::of(state),
             tags: Cow::Borrowed(&state.tags),
             fragments_undone: false,
-            new_clips_off: false,
-        }
-    }
-
-    /// The same world, where the marker tests see no clip of an action installed in this
-    /// record ([`RunnerWorld::new_clips_off`]).
-    fn with_new_clips_off(self) -> Self {
-        Self {
-            new_clips_off: true,
-            ..self
         }
     }
 
@@ -5777,9 +5619,6 @@ impl CageWorld for RunnerWorld<'_> {
     /// A clip of a running fragment sets the marker by the clock [`RunnerWorld::clips_us`].
     fn marker(&self, marker: &str) -> bool {
         self.rows().any(|(running, row)| {
-            if self.new_clips_off && running.installed_us == self.state.clock_us {
-                return false;
-            }
             let elapsed = running.fragment_elapsed_ms(self.clips_us);
             row.is_some_and(|row| {
                 row.markers.iter().any(|own| {
@@ -10231,116 +10070,6 @@ mod tests {
             block_fragment(&state).as_deref(),
             Some(RAISE),
             "the press raises the block again"
-        );
-    }
-
-    /// The tag delays of build 25810808 that [`tag_delay_ms`] counts as none: only the bow's
-    /// ready `Aim`. A new short delay fails here, to be checked against retail first.
-    #[test]
-    fn only_the_bow_s_ready_aim_has_a_tag_delay_under_the_limit() {
-        let cage = PlayerCage::load(&nw_content::layout::repo_layout()).expect("player cage");
-        let mut short: Vec<(String, String)> = cage
-            .lists
-            .iter()
-            .flat_map(|list| &list.list.actions)
-            .flat_map(|action| {
-                action.tag_activities.iter().flat_map(move |activity| {
-                    activity
-                        .cases
-                        .iter()
-                        .map(|(_, case)| case)
-                        .chain(&activity.default)
-                        .filter(|case| case.delay_ms > 0 && tag_delay_ms(case.delay_ms) == 0)
-                        .map(move |case| (action.name.clone(), case.tag.clone()))
-                })
-            })
-            .collect();
-        short.sort();
-        short.dedup();
-        assert_eq!(
-            short,
-            [("Bow_ReadyWeapon".to_owned(), "Aim".to_owned())],
-            "every tag delay the limit counts as none"
-        );
-    }
-
-    /// Another action that starts on the body in place of the one before it, with the same
-    /// state and sequence, keeps the layer's start ([`BodyClip`]).
-    #[test]
-    fn a_new_action_on_the_same_body_clip_keeps_its_start() {
-        const WALK_START: &str = "Nav_Start";
-        const WALK: &str = "Nav";
-        const START_KEY: &str = "start";
-        const WALK_KEY: &str = "walk";
-        const WALK_RECORD: u32 = 5;
-        let walk_start = ListAction {
-            deactivation: Some(Condition::Input(InputTest::named(WALK_KEY))),
-            ..action(
-                WALK_START,
-                STRAFE,
-                Condition::Input(InputTest::named(START_KEY)),
-            )
-        };
-        let walk = action(WALK, STRAFE, Condition::Input(InputTest::named(WALK_KEY)));
-        let cage = one_list(
-            vec![walk_start, walk],
-            &["Nav"],
-            vec![row(STRAFE, 1_000, true)],
-            Vec::new(),
-        );
-        let runner = CageRunner::new(Arc::new(cage), Arc::new(slayer()), Arc::new(states()));
-        let engine = NoEngine;
-        let mut state = RunnerState::default();
-        let body = |plays: &[LayerPlay]| {
-            plays
-                .iter()
-                .find(|play| play.layer == BODY_LAYER)
-                .cloned()
-                .expect("a body play")
-        };
-        let first = body(&runner.step(&mut state, &frame(&[START_KEY], &[], &engine)));
-        for _ in 1..WALK_RECORD {
-            runner.step(&mut state, &frame(&[], &[], &engine));
-        }
-        let handed = body(&runner.step(&mut state, &frame(&[WALK_KEY], &[], &engine)));
-        assert_eq!(running_names(&runner, &state), [WALK]);
-        assert_eq!(
-            (handed.sequence, handed.started_ms),
-            (first.sequence, first.started_ms),
-            "the same clip plays on"
-        );
-    }
-
-    /// An action that starts in a record stops in it when its deactivation holds before its
-    /// own fragment's clips are on ([`CageRunner::end_new_deactivated`]): the aimed walk's
-    /// `Nav_Stop`, whose `PreventNav` is on from 0 ms.
-    #[test]
-    fn a_new_action_ends_in_its_start_record_before_its_own_markers_are_on() {
-        const HOLD_MARKER: &str = "PreventNav";
-        const HOLD_END_MS: u64 = 100;
-        let stop = ListAction {
-            deactivation: Some(Condition::Not(Box::new(Condition::Marker(
-                HOLD_MARKER.to_owned(),
-            )))),
-            ..action(STOP, STOP, Condition::Input(InputTest::named(STOP_KEY)))
-        };
-        let fragment = FragmentRow {
-            markers: vec![FragmentMarker {
-                name: HOLD_MARKER.to_owned(),
-                start_ms: 0,
-                end_ms: Some(HOLD_END_MS),
-            }],
-            ..row(STOP, 4_000, false)
-        };
-        let cage = one_list(vec![stop], &["Nav"], vec![fragment], Vec::new());
-        let (slayer, states) = (slayer(), states());
-        let runner = CageRunner::new(Arc::new(cage), Arc::new(slayer), Arc::new(states));
-        let engine = NoEngine;
-        let mut state = RunnerState::default();
-        runner.step(&mut state, &frame(&[STOP_KEY], &[], &engine));
-        assert!(
-            running_names(&runner, &state).is_empty(),
-            "its marker is not on in its start record: it ends there"
         );
     }
 
