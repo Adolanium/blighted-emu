@@ -814,13 +814,34 @@ impl SlayerTrack {
             slots,
             after_state: self.upper_after_state,
         });
-        let upper_times = self.own_upper.times(self.upper_seconds.seconds);
+        let upper_times = self.own_upper.times(self.own_upper_seconds());
         self.due = SlayerDue {
             state,
             time,
             slots,
             upper_times,
         };
+    }
+
+    /// Seconds into each upper slot's sequence as the own client counts them: from the record
+    /// its fragment started in, that record's frame included, as the first slot's
+    /// ([`SlayerTrack::body_seconds`]); `None` for a slot whose time ended. Observed (patched
+    /// client trace, live play 2026-12-17, 833 take-overs): the client took the sent times as its
+    /// own clip times; the first slot's time matched the records since its start in 679 of 801
+    /// take-overs, while the upper slots' times, counted from the own state that first sent the
+    /// change, came 1 record short in 803 of 1,215 and 4 records short in 94 of the aim slot's; the
+    /// late clip then ended 1 record after the server's, the next chained hip shot made a new
+    /// take-over, and each take-over played the shot and its sound again.
+    fn own_upper_seconds(&self) -> [Option<f32>; UPPER_SLOTS] {
+        std::array::from_fn(|slot| {
+            self.upper_seconds.seconds[slot].map(|_| {
+                let records = self
+                    .newest_counter
+                    .wrapping_sub(self.cage.started[slot + 1])
+                    .saturating_add(1);
+                f32::from(records) * self.newest_frame_s
+            })
+        })
     }
 
     /// The upper slot change of the next own state: `upper` when it is new, else the last once
@@ -1153,6 +1174,29 @@ mod tests {
         assert_eq!(state, Some(u64::from(RUN) + CLIENT_STATE_OFFSET));
         assert!((seconds - 3.0 * FRAME_S).abs() < f32::EPSILON, "{seconds}");
         assert_eq!(track.remote_sequence(), Some(seconds));
+    }
+
+    #[test]
+    fn the_own_upper_times_count_from_their_start_record_as_the_first_slot_s() {
+        let mut track = spawned();
+        let stand = play(0, STAND, Some(STAND_SEQUENCE), 0);
+        let draw = [stand.clone(), play(1, DRAW, Some(DRAW_SEQUENCE), 0)];
+        let aimed = [
+            stand.clone(),
+            play(1, DRAW, Some(DRAW_SEQUENCE), 0),
+            play(2, AIM, Some(AIM_SEQUENCE), FRAME_MS),
+        ];
+        let _ = tick(&mut track, &draw, FIRST);
+        assert_eq!(track.own_upper_seconds(), [Some(FRAME_S), None, None]);
+        for counter in FIRST + 1..=FIRST + 3 {
+            let _ = tick(&mut track, &aimed, counter);
+        }
+        let [draw_s, aim_s, fourth] = track.own_upper_seconds();
+        let draw_s = draw_s.expect("the draw plays");
+        let aim_s = aim_s.expect("the aim plays");
+        assert!((draw_s - 4.0 * FRAME_S).abs() < f32::EPSILON, "{draw_s}");
+        assert!((aim_s - 3.0 * FRAME_S).abs() < f32::EPSILON, "{aim_s}");
+        assert_eq!(fourth, None);
     }
 
     #[test]

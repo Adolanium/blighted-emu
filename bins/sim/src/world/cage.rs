@@ -41,6 +41,16 @@ use crate::tail_trace::{InputPart, PartClock};
 const CENTI_PER_UNIT: f32 = 100.0;
 /// The client setting that lets a weapon shoot with no ammo ([`CLIENT_SETTINGS_ON`]).
 const AMMOLESS_SETTING: &str = "javelin.enable-ammoless-weapons";
+/// The sprint delay that a reload, a shot, an attack or a landing puts on (`NoSprint`, 0.85 s).
+/// The sprint lists test it by name (`Sprint_Start`, `Sprint`: `Not StatusEffect`), so it keeps
+/// a new sprint from starting; the engine test `IfCanSprint` does not read it (its rule:
+/// `nw_sim_core::cage_runner`). Observed (retail client traces 2026-12-16 a, b and d and
+/// 2026-12-17 a): after a dodge the musket reload started again and `Sprint_Start` waited the
+/// delay's 0.85 s (2 of 2), yet 2 of 2 `Nav_Stop` starts at 4.5 m/s or more with the delay on
+/// picked the `Sprint` row (2026-12-16 d record 6784, `Nav_Stop_2H_Ranged_Stand_Sprint`); ours
+/// read `IfCanSprint` false and played the `Run` row. Whether the other `NoSprint` effects stop
+/// `IfCanSprint`: Unknown.
+const SPRINT_DELAY_EFFECT: &str = "Sprint_Delay_Timer";
 /// The facts of a player for its runner's tests that the world holds (its vitals, its mount,
 /// what it belongs to, its place), read before the player itself ([`step`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -320,7 +330,11 @@ pub(super) fn step(
     let body = BodyFacts {
         // A speed of a few metres a second.
         centi_mps: (right.hypot(forward) * CENTI_PER_UNIT).round() as i32,
-        control: player.status_effects.control(&content.status_effects),
+        control: player
+            .status_effects
+            .control_where(&content.status_effects, |rule| {
+                rule.id != SPRINT_DELAY_EFFECT
+            }),
         mounted: player.tracked.is_mounted(),
         encumbrance: health.encumbrance,
         height_to_ground_m,

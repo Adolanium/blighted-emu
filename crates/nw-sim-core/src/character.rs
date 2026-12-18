@@ -180,6 +180,14 @@ pub const BLOCK_BACK_SPEED_MPS: f32 = 1.65;
 /// median of 349 forward records of hatchet, musket and bow aims, where the forward block speed
 /// gave 2.00 m/s and pulled the client back).
 pub const AIM_SPEED_MPS: f32 = 1.65;
+/// How fast an aiming body speeds up, m/s² (`playeractions_nav.actionlist`, aim row
+/// `Aiming_Or_Shooting` `Accel` 12). Observed (retail client traces 2026-12-16 a, b and d): 58
+/// of 58 aimed walk starts rose by 0.36 to 0.42 m/s a record (0.39, 0.81, 1.20, 1.59, 1.65).
+pub const AIM_ACCELERATION_MPS2: f32 = 12.0;
+/// How fast an aiming body with a move key slows to the aim speed, m/s² (aim row `Decel` 35).
+/// Observed (retail client traces 2026-12-16 a, b and d): 7 of 7 aims from a sprint fell by
+/// 1.1 to 1.2 m/s a record (5.5, 4.35, 3.15, 1.98, 1.65).
+pub const AIM_DECELERATION_MPS2: f32 = 35.0;
 /// How fast the speed rises and falls while blocking, m/s² (`Block_Nav_Speed` `Accel` and `Decel`
 /// 25).
 pub const BLOCK_ACCELERATION_MPS2: f32 = 25.0;
@@ -952,21 +960,6 @@ impl MountPace {
 }
 
 impl MountPaces {
-    /// The fastest its rider can go: the fastest surface's run with the dash, m/s.
-    pub fn top_speed_mps(&self) -> f32 {
-        [
-            self.on_road,
-            self.off_road,
-            self.very_shallow_water,
-            self.shallow_water,
-            self.deep_water,
-        ]
-        .iter()
-        .map(|pace| pace.run_mps)
-        .fold(0.0, f32::max)
-            * self.dash_speed_scale.max(1.0)
-    }
-
     /// The speeds of `surface`.
     const fn on(&self, surface: MountSurface) -> MountPace {
         match surface {
@@ -1787,6 +1780,10 @@ pub struct ActionMotion {
     /// the keys a speed ([`AbilityKeys`]): the keys move the body at that speed, and the
     /// ability's fragment root does not hold it.
     pub ability_keys: Option<AbilityKeys>,
+    /// The key speed of the free move action's row while the bow's hip shot plays
+    /// (`Bow_Hipfire_Movespeed`: 2.25 m/s, `Accel` and `Decel` 25): the keys move the body at
+    /// that speed, rising and falling at its brake (the row's `Accel` and `Decel` are equal).
+    pub hip_fire_keys: Option<AbilityKeys>,
 }
 
 /// The key motion of an ability step that the keys move (`CharacterRelativeMovement` with a
@@ -2606,11 +2603,6 @@ impl Character {
         self.mount.is_some()
     }
 
-    /// The fastest its mount can go ([`MountPaces::top_speed_mps`]); `None` on foot.
-    pub fn mount_top_speed_mps(&self) -> Option<f32> {
-        self.mount.map(|mounted| mounted.paces.top_speed_mps())
-    }
-
     /// Its mount dashes, or stops dashing.
     pub const fn set_mount_dash(&mut self, dashing: bool) {
         if let Some(mounted) = self.mount.as_mut() {
@@ -2691,11 +2683,6 @@ impl Character {
     /// Whether it is in a land dodge.
     pub const fn is_dodging(&self) -> bool {
         self.dodge.is_some()
-    }
-
-    /// Whether it comes down in a jump: past the top of it.
-    pub fn is_past_jump_top(&self) -> bool {
-        matches!(self.vertical, Vertical::Jumping(rise) if rise < 0.0)
     }
 
     /// Whether it stands on a floor: not in a jump and not falling.
@@ -3188,28 +3175,35 @@ impl Character {
                 } else {
                     self.walk(&mut next, distance, ground, (swim, climbs));
                 }
-                // A floor that fell away under the wind-up is a fall, not the jump.
-                if !matches!(self.vertical, Vertical::Falling(_)) {
-                    self.vertical = match left.saturating_sub(1) {
-                        0 => {
-                            let scale = self.launch.unwrap_or(PLAIN_JUMP);
-                            if !standing && dt_s > 0.0 {
-                                // The jump keeps the ground plane's share of the speed it lifts
-                                // with: on a slope less than its speed along the floor; a jump
-                                // pad scales it.
-                                self.speed_mps = start.horizontal_distance(next) / dt_s
-                                    + JUMP_ROOT_SPEED_MPS * (scale.along - 1.0);
-                                self.jump_speed_mps = self.speed_mps;
-                                self.jump_liftoff_vel = [
-                                    self.heading[0] * self.speed_mps,
-                                    self.heading[1] * self.speed_mps,
-                                ];
-                            }
-                            Vertical::Jumping(JUMP_SPEED_MPS * scale.up)
-                        }
-                        left => Vertical::WindUp { left, standing },
-                    };
+                // A floor that falls away under the wind-up does not end the jump: the body
+                // holds its height and the jump lifts off at the wind-up's end. Observed (the
+                // retail client traces, own jumps): 0 of 39 jumps went from the jump (state 13)
+                // to a fall before they landed, 9 of them over drops of 1.2 to 5.4 m; live
+                // 2026-12-17 records 6361 to 6371: a jump off a porch edge, ours turned it into
+                // a fall and the client was taken over into it. How retail holds the height
+                // over the drop is Unknown.
+                if matches!(self.vertical, Vertical::Falling(_)) {
+                    next.z = start.z;
                 }
+                self.vertical = match left.saturating_sub(1) {
+                    0 => {
+                        let scale = self.launch.unwrap_or(PLAIN_JUMP);
+                        if !standing && dt_s > 0.0 {
+                            // The jump keeps the ground plane's share of the speed it lifts
+                            // with: on a slope less than its speed along the floor; a jump
+                            // pad scales it.
+                            self.speed_mps = start.horizontal_distance(next) / dt_s
+                                + JUMP_ROOT_SPEED_MPS * (scale.along - 1.0);
+                            self.jump_speed_mps = self.speed_mps;
+                            self.jump_liftoff_vel = [
+                                self.heading[0] * self.speed_mps,
+                                self.heading[1] * self.speed_mps,
+                            ];
+                        }
+                        Vertical::Jumping(JUMP_SPEED_MPS * scale.up)
+                    }
+                    left => Vertical::WindUp { left, standing },
+                };
             }
             Vertical::Jumping(rise) => {
                 next = stop_at_side_in_air(ground, start, next, self.capsule_shape());
@@ -3608,6 +3602,26 @@ impl Character {
         } else {
             0.0
         };
+        let aiming = intent.block && !self.blocks_not_aims;
+        let aims_on_foot = aiming
+            && self.posture == Posture::Stand
+            && self.is_grounded()
+            && !dashing
+            && !self.swimming
+            && !wading
+            && self.mount.is_none();
+        if just_dodged && aims_on_foot {
+            // A roll that hands over to the aim leaves the body still in the aim's first record;
+            // the aim walk speeds up from there. Observed (retail client traces 2026-12-16 b and
+            // d): 16 of 16 rolls into the aim moved 0.00 m in the first strafe record, then
+            // 0.36 to 0.47, 0.8 and 1.2 m/s, from roll speeds of 6.7 to 8.9 m/s. Live
+            // 2026-12-17 20:19:26 UTC (records 3505 to 3513): ours slid on from 7.3 m/s, the
+            // client was pulled ahead and sprinted out of its aim.
+            self.stand_still();
+            self.heading = heading.unwrap_or(self.heading);
+            self.speed_mps = (pace.acceleration_mps2 * dt_s).min(target);
+            return 0.0;
+        }
         if self.blocks_not_aims
             && just_blocked
             && self.posture == Posture::Stand
@@ -3980,6 +3994,12 @@ impl Character {
                 self.speed_mps = (self.speed_mps - decel * dt_s).max(0.0);
                 self.stop_ticks = self.stop_ticks.saturating_add(1);
                 moved_mps = Some(self.speed_mps);
+            } else if aims_on_foot {
+                // An aim walk stops at once: it moves at its speed in the release's record and
+                // not at all after it. Observed (retail client traces 2026-12-16 a, b and d): 39
+                // of 41 aimed walk stops went from 1.6 m/s to 0.00 m/s in one record.
+                self.speed_mps = 0.0;
+                self.stop_ticks = self.stop_ticks.saturating_add(1);
             } else {
                 self.speed_mps = (self.speed_mps - pace.deceleration_mps2 * dt_s).max(0.0);
                 self.stop_ticks = self.stop_ticks.saturating_add(1);
@@ -4001,7 +4021,9 @@ impl Character {
         // A blocking body that slows moves at its new speed (move physics study 2026-11-21:
         // retail moved 0.000 m, median of 447 block stops, in the record after the release; the
         // block's move rows are `Forced`, `playeractions_nav.actionlist` `Block_Nav_Speed`).
-        let blocking_slows = intent.block && self.speed_mps < before_mps;
+        // An aim keeps the lag of the keys: retail 7 of 7 aims from a sprint moved at the sprint
+        // speed in the aim's first record.
+        let blocking_slows = intent.block && self.blocks_not_aims && self.speed_mps < before_mps;
         let out_mps = if let Some(speed) = moved_mps {
             speed
         } else if blocking_slows {
@@ -4022,15 +4044,18 @@ impl Character {
         if let Some(mounted) = &self.mount {
             return mounted.pace(intent);
         }
+        let way = intent
+            .stick
+            .unwrap_or([f32::from(intent.right), f32::from(intent.forward)]);
         if let Some(keys) = self.ability_keys() {
-            let way = intent
-                .stick
-                .unwrap_or([f32::from(intent.right), f32::from(intent.forward)]);
             return Pace {
                 speed_mps: keys.speed_along(way),
                 acceleration_mps2: ACCELERATION_MPS2,
                 deceleration_mps2: keys.brake_mps2,
             };
+        }
+        if let Some(keys) = self.action_motion.and_then(|motion| motion.hip_fire_keys) {
+            return Pace::even(keys.speed_along(way), keys.brake_mps2);
         }
         let back = intent.forward < 0;
         // A body that may not sprint ([`Self::may_sprint`]) runs.
@@ -4055,10 +4080,15 @@ impl Character {
                 }
             };
         }
+        if intent.block && !self.blocks_not_aims {
+            return Pace {
+                speed_mps: AIM_SPEED_MPS,
+                acceleration_mps2: AIM_ACCELERATION_MPS2,
+                deceleration_mps2: AIM_DECELERATION_MPS2,
+            };
+        }
         if intent.block {
-            let speed = if !self.blocks_not_aims {
-                AIM_SPEED_MPS
-            } else if intent.forward > 0 {
+            let speed = if intent.forward > 0 {
                 BLOCK_SPEED_MPS
             } else {
                 BLOCK_BACK_SPEED_MPS
@@ -5439,6 +5469,7 @@ mod tests {
             facing: None,
             key_hold_brake_mps2: None,
             ability_keys: None,
+            hip_fire_keys: None,
             driven: Some(DrivenStep {
                 local_m: [local[0] * step_m, local[1] * step_m],
                 back: local[1] < 0.0,
@@ -5528,6 +5559,7 @@ mod tests {
             facing: None,
             key_hold_brake_mps2: None,
             ability_keys: None,
+            hip_fire_keys: None,
             driven: Some(DrivenStep {
                 local_m: [0.0, ROOT_STEP_M],
                 back: false,
@@ -5604,6 +5636,7 @@ mod tests {
             facing: None,
             key_hold_brake_mps2: None,
             ability_keys: None,
+            hip_fire_keys: None,
             driven: Some(DrivenStep {
                 local_m: [0.0, ahead_m],
                 back: false,
@@ -5789,6 +5822,7 @@ mod tests {
             facing: None,
             key_hold_brake_mps2: None,
             ability_keys: None,
+            hip_fire_keys: None,
             driven: Some(DrivenStep {
                 local_m: [0.0, ROOT_STEP_M],
                 back: false,
@@ -5863,6 +5897,7 @@ mod tests {
             facing: None,
             key_hold_brake_mps2: None,
             ability_keys: None,
+            hip_fire_keys: None,
             driven: Some(DrivenStep {
                 local_m: [0.0; 2],
                 back: false,
@@ -5973,6 +6008,60 @@ mod tests {
                 let speed = character.velocity()[1];
                 assert!((speed - want).abs() < CLOSE, "blocks {blocks}: {speed}");
             }
+        }
+    }
+
+    /// A ranged aim walk speeds up at its row's 12 m/s², slows from a sprint at its 35 m/s² and
+    /// stops at once, with each input device. Observed (retail client traces 2026-12-16 a, b
+    /// and d): aim walk starts 0.39, 0.81, 1.20, 1.59, 1.65 m/s (58 of 58); aims from a sprint
+    /// 5.5, 4.35, 3.15, 1.98, 1.65 m/s (7 of 7); aim walk stops from 1.65 m/s to 0.00 m/s in one
+    /// record (39 of 41).
+    #[test]
+    fn an_aim_walk_speeds_up_slows_and_stops_as_retail_with_keyboard_and_controller() {
+        const RETAIL_START_MPS: [f32; 6] = [0.0, 0.4, 0.8, 1.2, 1.6, AIM_SPEED_MPS];
+        const RETAIL_FROM_SPRINT_MPS: [f32; 5] = [SPRINT_SPEED_MPS, 4.33, 3.17, 2.0, AIM_SPEED_MPS];
+        const RETAIL_STOP_MPS: [f32; 2] = [AIM_SPEED_MPS, 0.0];
+        const CLOSE_MPS: f32 = 0.02;
+        let speeds = |character: &mut Character, keys: CharacterInput, records: usize| {
+            (0..records)
+                .map(|_| {
+                    let before = character.position();
+                    character.step(keys, &Flat, SEA);
+                    let after = character.position();
+                    (after.x - before.x).hypot(after.y - before.y) / DT
+                })
+                .collect::<Vec<f32>>()
+        };
+        let near = |got: &[f32], want: &[f32]| {
+            got.iter()
+                .zip(want)
+                .all(|(got, want)| (got - want).abs() < CLOSE_MPS)
+        };
+        let [aim_keys, aim_pad] = devices(1, 0, |intent| intent.block = true);
+        let [sprint_keys, sprint_pad] = devices(1, 0, |_| ());
+        for (aim, sprint) in [(aim_keys, sprint_keys), (aim_pad, sprint_pad)] {
+            let still_aim = CharacterInput {
+                intent: Intent {
+                    block: true,
+                    ..Intent::default()
+                },
+                ..aim
+            };
+            let mut character = Character::new(origin());
+            character.set_faces_camera(true);
+            character.step(still_aim, &Flat, SEA);
+            let start = speeds(&mut character, aim, RETAIL_START_MPS.len());
+            assert!(near(&start, &RETAIL_START_MPS), "aim start: {start:?}");
+            let stop = speeds(&mut character, still_aim, RETAIL_STOP_MPS.len());
+            assert!(near(&stop, &RETAIL_STOP_MPS), "aim stop: {stop:?}");
+            let mut character = Character::new(origin());
+            character.set_faces_camera(true);
+            settle(&mut character, sprint);
+            let slow = speeds(&mut character, aim, RETAIL_FROM_SPRINT_MPS.len());
+            assert!(
+                near(&slow, &RETAIL_FROM_SPRINT_MPS),
+                "aim from a sprint: {slow:?}"
+            );
         }
     }
 
@@ -6220,6 +6309,48 @@ mod tests {
             } else {
                 LEDGE_FOOT_M
             })
+        }
+    }
+
+    /// A moving jump whose wind-up runs over an edge stays the jump to its landing: it lifts off
+    /// at the wind-up's end from the height it started at. Observed (the retail client traces,
+    /// own jumps): 0 of 39 jumps went to a fall before they landed, 9 of them over drops of 1.2
+    /// to 5.4 m; live 2026-12-17 records 6361 to 6371: ours turned a jump off a porch edge into
+    /// a fall.
+    #[test]
+    fn a_jump_whose_wind_up_runs_over_an_edge_stays_the_jump_with_keyboard_and_controller() {
+        const RUN_RECORDS: usize = 30;
+        /// The edge is less than one wind-up record ahead of the body at the press.
+        const EDGE_AHEAD_M: f32 = 0.05;
+        for (run, jump) in devices(1, 0, |_| ())
+            .into_iter()
+            .zip(devices(1, 0, |keys| keys.jump = true))
+        {
+            let mut character = Character::new(origin());
+            for _ in 0..RUN_RECORDS {
+                character.step(run, &Flat, SEA);
+            }
+            let at = character.position();
+            let ledge = Ledge {
+                edge_m: at.x.hypot(at.y) + EDGE_AHEAD_M,
+            };
+            for record in 0..MOVING_JUMP_WIND_UP {
+                character.step(jump, &ledge, SEA);
+                assert!(character.is_jumping(), "wind-up record {record}");
+                assert!(
+                    character.position().z.abs() < CLOSE,
+                    "wind-up record {record}"
+                );
+            }
+            character.step(jump, &ledge, SEA);
+            assert!(character.position().z > 0.0, "it lifts off");
+            for _ in 0..SETTLE {
+                if character.position().z <= LEDGE_FOOT_M + CLOSE {
+                    break;
+                }
+                assert!(character.is_jumping(), "it stays the jump");
+                character.step(jump, &ledge, SEA);
+            }
         }
     }
 

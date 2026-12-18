@@ -108,7 +108,7 @@ const FORCE_WALK_MARKER: &str = "ForceWalk";
 
 /// The end of an endless cooldown (`SetCooldownTimer IndefiniteCooldown`) on either clock: the
 /// end the client's `IsInfinite` test asks for ([`CooldownTest::holds`]).
-const ENDLESS_END: u64 = u64::MAX;
+const ENDLESS_END: u64 = nw_db::ENDLESS_COOLDOWN_END_US;
 
 /// A running cooldown.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4167,6 +4167,8 @@ mod tests {
             down: Vec<(ClientKey, Option<usize>)>,
             /// The controls of the newest record.
             controls: ClientControls,
+            /// The camera's view of the records.
+            view: LookDir,
         }
 
         /// A record's frame time of `frame_ms`, seconds, as the record carries it.
@@ -4310,6 +4312,7 @@ mod tests {
                     stick: None,
                     down: Vec::new(),
                     controls: ClientControls::new(InputDevice::Keys),
+                    view: VIEW,
                 }
             }
 
@@ -4410,7 +4413,8 @@ mod tests {
             }
 
             /// The next record of `frame_s` with the action slots of `controls` after the
-            /// newest record's, and the camera of a still client at its body.
+            /// newest record's, and the camera of a still client at its body along
+            /// [`Driven::view`].
             fn frame(&self, controls: &ClientControls, frame_s: f32) -> InputRecord {
                 let body = self
                     .world
@@ -4419,8 +4423,14 @@ mod tests {
                     .expect("body")
                     .motion
                     .position();
-                let mut record =
-                    camera_record(self.counter, body, VIEW, [0.0; 2], controls, &self.controls);
+                let mut record = camera_record(
+                    self.counter,
+                    body,
+                    self.view,
+                    [0.0; 2],
+                    controls,
+                    &self.controls,
+                );
                 record.bit_5 = Some(frame_s);
                 record
             }
@@ -9931,6 +9941,1007 @@ mod tests {
                 }
             }
 
+            /// A bow hip click over a sprint keeps the sprint on the body layer in the shot's
+            /// record; the body goes to the strafe in the next record. Observed (retail client
+            /// traces 2026-12-16 b and d, records 7015 and 4420): layer 0 kept `Sprint_Bow` or
+            /// `Sprint_Start_Bow` in the shot's start record and played `Strafe_Bow_HipAim` in the
+            /// next, 2 of 2. Live 2026-12-17 12:10:28 UTC (patched client trace, record 40139):
+            /// ours played `Strafe_Bow` in the shot's record, the client took the server's state,
+            /// lost its own shot, and each record after it fought the server's shot: the hip
+            /// shot looked like rapid fire.
+            #[test]
+            fn a_bow_hip_click_over_a_sprint_keeps_the_sprint_in_its_record_with_keyboard_and_controller()
+             {
+                const HIP_SHOT: &str = "Bow_Shoot_HipFire";
+                const SPRINT_FRAGMENTS: [&str; 2] = ["Sprint", "Sprint_Start"];
+                const BODY_LAYER: u8 = 0;
+                /// A long sprint, and the live shot 7 records into the sprint start.
+                const SPRINT_RECORDS: [usize; 2] = [90, 7];
+                /// A live click: down in its press record and the next, up in the third.
+                const CLICK_RECORDS: usize = 2;
+                const WATCH_RECORDS: usize = 6;
+                /// The forward way and the live side way (the left key).
+                const WAYS: [(ClientKey, [f32; 2]); 2] = [
+                    (ClientKey::Forward, [0.0, 1.0]),
+                    (ClientKey::Left, [-1.0, 0.0]),
+                ];
+                let body = |driven: &Driven| {
+                    driven
+                        .player()
+                        .slayer
+                        .cage_plays()
+                        .iter()
+                        .find(|play| play.layer == BODY_LAYER)
+                        .map(|play| play.fragment.clone())
+                };
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    for (key, stick) in WAYS {
+                        for sprint_records in SPRINT_RECORDS {
+                            let case = format!("{device:?} {key:?} after {sprint_records} records");
+                            let mut driven = Driven::new(RETAIL, &[Armed::of(BOW, &[])]);
+                            driven.device = device;
+                            driven.frame_s = CLIENT_FRAME_S;
+                            match device {
+                                InputDevice::Keys => driven.hold(key),
+                                _ => driven.tilt(stick),
+                            }
+                            for _ in 0..sprint_records {
+                                driven.read(&[]);
+                            }
+                            assert!(
+                                body(&driven)
+                                    .is_some_and(|own| SPRINT_FRAGMENTS.contains(&own.as_str())),
+                                "{case}: it sprints: {:?}",
+                                driven.running()
+                            );
+                            driven.press(CLICK, Some(CLICK_RECORDS));
+                            let mut bodies = Vec::new();
+                            for _ in 0..WATCH_RECORDS {
+                                driven.read(&[]);
+                                bodies.push((driven.runs(HIP_SHOT), body(&driven)));
+                                if driven.runs(HIP_SHOT)
+                                    && bodies.len() > 1
+                                    && bodies[bodies.len() - 2].0
+                                {
+                                    break;
+                                }
+                            }
+                            let shot = bodies
+                                .iter()
+                                .position(|(shoots, _)| *shoots)
+                                .expect("the click shoots at the hip");
+                            assert!(
+                                bodies[shot]
+                                    .1
+                                    .as_deref()
+                                    .is_some_and(|own| SPRINT_FRAGMENTS.contains(&own)),
+                                "{case}: the sprint in the shot's record: {bodies:?}"
+                            );
+                            assert!(
+                                bodies.get(shot + 1).is_some_and(|(_, own)| own
+                                    .as_deref()
+                                    .is_some_and(|own| !SPRINT_FRAGMENTS.contains(&own))),
+                                "{case}: the strafe in the next record: {bodies:?}"
+                            );
+                        }
+                    }
+                }
+            }
+
+            /// A bow aim from a sprint plays the bow aim sequence on the aim layer from its first
+            /// record and the aim strafe on the body from the next. Observed (retail client
+            /// traces 2026-12-16 b and d): `Aim_Bow_Aim` (420) or `Aim_Bow_Aim_Idle` (421) from
+            /// the aim's install record in 17 of 17, and `Strafe_Bow_Aim` (1245) in the record
+            /// after a sprint start. Live 2026-12-17 records 3545 to 3547: ours played the plain
+            /// `Aim` (386) and `Strafe_Bow` (2746) until its late `Aim` tag, and the client took
+            /// the server's state.
+            #[test]
+            fn a_bow_aim_from_a_sprint_plays_the_bow_aim_at_once_with_keyboard_and_controller() {
+                const READY: &str = "Bow_ReadyWeapon";
+                const AIM_LAYER: u8 = 2;
+                const BODY_LAYER: u8 = 0;
+                const AIM_BOW_AIM: u32 = 420;
+                const STRAFE_BOW_AIM: u32 = 1245;
+                /// The live sprint start: the aim came 15 records in.
+                const SPRINT_RECORDS: usize = 15;
+                const WATCH_RECORDS: usize = 10;
+                let sequence = |driven: &Driven, layer: u8| {
+                    driven
+                        .player()
+                        .slayer
+                        .cage_plays()
+                        .iter()
+                        .find(|play| play.layer == layer)
+                        .and_then(|play| play.sequence)
+                };
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(BOW, &[])]);
+                    driven.device = device;
+                    driven.frame_s = CLIENT_FRAME_S;
+                    match device {
+                        InputDevice::Keys => driven.hold(ClientKey::Forward),
+                        _ => driven.tilt([0.0, 1.0]),
+                    }
+                    for _ in 0..SPRINT_RECORDS {
+                        driven.read(&[]);
+                    }
+                    driven.hold(RIGHT_BUTTON);
+                    let mut records = Vec::new();
+                    for _ in 0..WATCH_RECORDS {
+                        driven.read(&[]);
+                        records.push((
+                            driven.runs(READY),
+                            sequence(&driven, AIM_LAYER),
+                            sequence(&driven, BODY_LAYER),
+                        ));
+                    }
+                    let aim = records
+                        .iter()
+                        .position(|(ready, ..)| *ready)
+                        .unwrap_or_else(|| panic!("{device:?}: the bow aims: {records:?}"));
+                    assert_eq!(
+                        records[aim].1,
+                        Some(AIM_BOW_AIM),
+                        "{device:?}: the bow aim in the aim's record: {records:?}"
+                    );
+                    assert_eq!(
+                        records.get(aim + 1).and_then(|record| record.2),
+                        Some(STRAFE_BOW_AIM),
+                        "{device:?}: the aim strafe in the next record: {records:?}"
+                    );
+                }
+            }
+
+            /// A bow aim let go with forward held sprints again within 3 records. Observed
+            /// (retail client trace 2026-12-16 d): `Sprint_Start_Bow` 3 records after the release
+            /// in 2 of 2. Live 2026-12-17 records 3861, 3934 and 4149: ours kept `Strafe_Bow` to
+            /// the bow lower's end (11 records) and the client took the server's state.
+            #[test]
+            fn a_bow_aim_let_go_while_moving_sprints_again_soon_with_keyboard_and_controller() {
+                const BODY_LAYER: u8 = 0;
+                /// `Sprint` and `Sprint_Start`: the sprint states, counted from 0.
+                const SPRINT_STATE: u8 = 25;
+                /// Long enough for the sprint mode, then the aim.
+                const SPRINT_RECORDS: usize = 60;
+                const AIM_RECORDS: usize = 30;
+                /// Retail's sprint start, records after the release record.
+                const SPRINT_WITHIN_RECORDS: usize = 3;
+                let body_state = |driven: &Driven| {
+                    driven
+                        .player()
+                        .slayer
+                        .cage_plays()
+                        .iter()
+                        .find(|play| play.layer == BODY_LAYER)
+                        .map(|play| play.state)
+                };
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(BOW, &[])]);
+                    driven.device = device;
+                    driven.frame_s = CLIENT_FRAME_S;
+                    match device {
+                        InputDevice::Keys => driven.hold(ClientKey::Forward),
+                        _ => driven.tilt([0.0, 1.0]),
+                    }
+                    for _ in 0..SPRINT_RECORDS {
+                        driven.read(&[]);
+                    }
+                    assert_eq!(
+                        body_state(&driven),
+                        Some(SPRINT_STATE),
+                        "{device:?}: it sprints"
+                    );
+                    driven.hold(RIGHT_BUTTON);
+                    for _ in 0..AIM_RECORDS {
+                        driven.read(&[]);
+                    }
+                    assert_ne!(
+                        body_state(&driven),
+                        Some(SPRINT_STATE),
+                        "{device:?}: it aims"
+                    );
+                    driven.let_go(RIGHT_BUTTON);
+                    let mut states = Vec::new();
+                    for _ in 0..=SPRINT_WITHIN_RECORDS {
+                        driven.read(&[]);
+                        states.push(body_state(&driven));
+                    }
+                    assert!(
+                        states.contains(&Some(SPRINT_STATE)),
+                        "{device:?}: the sprint by record {SPRINT_WITHIN_RECORDS}: {states:?}"
+                    );
+                }
+            }
+
+            /// A jump while the bow or the musket aims plays the strafe jump; one with no aim the
+            /// jump. Observed (the patched client traces, the client's own jump starts): the aimed
+            /// jump played `Jump_Strafe` in 10 of 10 (`_2H_Ranged_ForwardNav` 2026,
+            /// `_Bow_ForwardNav` 754) and the other `JumpV2` in 87 of 87 (2021, 2339). Live
+            /// 2026-12-17 records 2587 and 3630: ours sent `JumpV2` at each aimed jump.
+            #[test]
+            fn an_aimed_jump_plays_the_strafe_jump_with_keyboard_and_controller() {
+                const BODY_LAYER: u8 = 0;
+                const JUMP_STATE: u8 = 13;
+                const AIM_RECORDS: usize = 20;
+                const WATCH_RECORDS: usize = 6;
+                /// The weapon, its strafe jump and its jump, forward.
+                const CASES: [(Weapon, u32, u32); 2] = [(MUSKET, 2026, 2021), (BOW, 754, 2339)];
+                let jump_sequence = |driven: &mut Driven| {
+                    driven.press(ClientKey::Jump, None);
+                    (0..WATCH_RECORDS).find_map(|_| {
+                        driven.read(&[]);
+                        driven
+                            .player()
+                            .slayer
+                            .cage_plays()
+                            .iter()
+                            .find(|play| play.layer == BODY_LAYER && play.state == JUMP_STATE)
+                            .and_then(|play| play.sequence)
+                    })
+                };
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    for (weapon, strafe_jump, jump) in CASES {
+                        for aimed in [true, false] {
+                            let mut driven = Driven::new(RETAIL, &[Armed::of(weapon, &[])]);
+                            driven.device = device;
+                            driven.frame_s = CLIENT_FRAME_S;
+                            match device {
+                                InputDevice::Keys => driven.hold(ClientKey::Forward),
+                                _ => driven.tilt([0.0, 1.0]),
+                            }
+                            for _ in 0..AIM_RECORDS {
+                                driven.read(&[]);
+                            }
+                            if aimed {
+                                driven.hold(RIGHT_BUTTON);
+                                for _ in 0..AIM_RECORDS {
+                                    driven.read(&[]);
+                                }
+                            }
+                            let played = jump_sequence(&mut driven);
+                            let expected = if aimed { strafe_jump } else { jump };
+                            assert_eq!(
+                                played,
+                                Some(expected),
+                                "{device:?} {weapon:?} aimed {aimed}: {:?}",
+                                driven.running()
+                            );
+                        }
+                    }
+                }
+            }
+
+            /// A jump in the reload after an aimed shot, with the aim still held, plays the strafe
+            /// jump: no aim action runs then, yet the reload still aims down the sights.
+            /// Observed (retail own states, 990 ledgers and own capture `Local2Retail-movement-01`):
+            /// a bow or musket jump with the upper layer in the reload (state 38) played
+            /// `Jump_Strafe` in 6 of 6. Live 2026-12-17 (records 2017 and 2074 of the capture):
+            /// ours sent `JumpV2` at two bow reload jumps and the client was taken over.
+            #[test]
+            fn a_jump_in_the_reload_of_an_aimed_shot_plays_the_strafe_jump_with_keyboard_and_controller()
+             {
+                const BODY_LAYER: u8 = 0;
+                const UPPER_LAYER: u8 = 1;
+                const JUMP_STATE: u8 = 13;
+                const RELOAD_STATE: u8 = 38;
+                const AIM_RECORDS: usize = 30;
+                const SHOT_HOLD_RECORDS: usize = 2;
+                const WATCH_RECORDS: usize = 40;
+                const JUMP_WATCH_RECORDS: usize = 4;
+                /// The weapon and its forward strafe jump.
+                const CASES: [(Weapon, u32); 2] = [(MUSKET, 2026), (BOW, 754)];
+                let layer_state = |driven: &Driven, layer: u8| {
+                    driven
+                        .player()
+                        .slayer
+                        .cage_plays()
+                        .iter()
+                        .find(|play| play.layer == layer)
+                        .map(|play| (play.state, play.sequence))
+                };
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    for (weapon, strafe_jump) in CASES {
+                        let case = format!("{device:?} {weapon:?}");
+                        let mut driven = Driven::new(RETAIL, &[Armed::of(weapon, &[])]);
+                        driven.device = device;
+                        driven.frame_s = CLIENT_FRAME_S;
+                        match device {
+                            InputDevice::Keys => driven.hold(ClientKey::Forward),
+                            _ => driven.tilt([0.0, 1.0]),
+                        }
+                        driven.hold(RIGHT_BUTTON);
+                        for _ in 0..AIM_RECORDS {
+                            driven.read(&[]);
+                        }
+                        driven.press(ClientKey::Attack, Some(SHOT_HOLD_RECORDS));
+                        let reloads = (0..WATCH_RECORDS).any(|_| {
+                            driven.read(&[]);
+                            layer_state(&driven, UPPER_LAYER)
+                                .is_some_and(|(state, _)| state == RELOAD_STATE)
+                        });
+                        assert!(
+                            reloads,
+                            "{case}: no reload after the shot: {:?}",
+                            driven.running()
+                        );
+                        driven.press(ClientKey::Jump, None);
+                        let jumped = (0..JUMP_WATCH_RECORDS).find_map(|_| {
+                            driven.read(&[]);
+                            layer_state(&driven, BODY_LAYER)
+                                .filter(|(state, _)| *state == JUMP_STATE)
+                                .and_then(|(_, sequence)| sequence)
+                        });
+                        assert_eq!(jumped, Some(strafe_jump), "{case}: {:?}", driven.running());
+                    }
+                }
+            }
+
+            /// An aim press with the musket sheathed in a sprint start draws it, and in the
+            /// record of the draw the sprint start plays its two-hand ranged clip
+            /// (`Sprint_Start_2H_Ranged`) under the gun's raise. Observed (live 2026-12-17, client
+            /// trace record 889): the client's `Sprint_Start` of record 874 went from
+            /// `Sprint_Start` (`2793`) to `Sprint_Start_2H_Ranged` (`1854`) with
+            /// `Firearm_ReadyWeapon_UpperBody` (`3543`); ours kept `2793`, the client lost its aim
+            /// in the take-over and restarted the raise in each record after it.
+            #[test]
+            fn a_sheathed_musket_aimed_in_a_sprint_start_plays_the_ranged_sprint_start_with_keyboard_and_controller()
+             {
+                const BODY_LAYER: u8 = 0;
+                const UPPER_LAYER: u8 = 1;
+                const SPRINT_START_STATE: u8 = 25;
+                const READY_STATE: u8 = 35;
+                /// `Sprint_Start_2H_Ranged`.
+                const RANGED_SPRINT_START: u32 = 1854;
+                /// Past the sheathe's end.
+                const SHEATHED_MS: u64 = 2_000;
+                const SPRINT_RECORDS: usize = 4;
+                const DRAW_WATCH_RECORDS: usize = 10;
+                let layer_state = |driven: &Driven, layer: u8| {
+                    driven
+                        .player()
+                        .slayer
+                        .cage_plays()
+                        .iter()
+                        .find(|play| play.layer == layer)
+                        .map(|play| (play.state, play.sequence))
+                };
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let case = format!("{device:?}");
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(MUSKET, &[])]);
+                    driven.device = device;
+                    driven.frame_s = CLIENT_FRAME_S;
+                    driven.read(&[ClientKey::Sheathe]);
+                    driven.idle_until(driven.now_ms() + SHEATHED_MS);
+                    match device {
+                        InputDevice::Keys => driven.hold(ClientKey::Forward),
+                        _ => driven.tilt([0.0, 1.0]),
+                    }
+                    for _ in 0..SPRINT_RECORDS {
+                        driven.read(&[]);
+                    }
+                    assert_eq!(
+                        layer_state(&driven, BODY_LAYER).map(|(state, _)| state),
+                        Some(SPRINT_START_STATE),
+                        "{case}: the sprint start: {:?}",
+                        driven.running()
+                    );
+                    driven.hold(RIGHT_BUTTON);
+                    let drawn = (0..DRAW_WATCH_RECORDS).find_map(|_| {
+                        driven.read(&[]);
+                        layer_state(&driven, UPPER_LAYER)
+                            .filter(|(state, _)| *state == READY_STATE)
+                            .map(|_| layer_state(&driven, BODY_LAYER))
+                    });
+                    assert_eq!(
+                        drawn,
+                        Some(Some((SPRINT_START_STATE, Some(RANGED_SPRINT_START)))),
+                        "{case}: {:?}",
+                        driven.running()
+                    );
+                }
+            }
+
+            /// An aimed walk of the bow or the musket stops straight into the aimed idle, with no
+            /// `Nav_Stop`. Observed (retail client traces 2026-12-16 a, b and d and 2026-12-17 a):
+            /// 44 of 44 aimed walk stops (`Strafe_Bow_Aim`, `Strafe_2H_Ranged_Aim`) went to the
+            /// aimed idle (`Idle_Bow_Aim`, `Idle_2H_Ranged_Aim`) and none played
+            /// `Nav_Stop_*_Stand_Aim_Walk`; ours played it for 3 records (live 2026-12-17, 11
+            /// take-overs).
+            #[test]
+            fn an_aimed_walk_stops_into_the_aimed_idle_with_keyboard_and_controller() {
+                const BODY_LAYER: u8 = 0;
+                const IDLE_STATE: u8 = 30;
+                const AIM_RECORDS: usize = 40;
+                const STOP_WATCH_RECORDS: usize = 3;
+                /// The weapon and its aimed idle.
+                const CASES: [(Weapon, u32); 2] = [(MUSKET, 4028), (BOW, 4007)];
+                let body = |driven: &Driven| {
+                    driven
+                        .player()
+                        .slayer
+                        .cage_plays()
+                        .iter()
+                        .find(|play| play.layer == BODY_LAYER)
+                        .map(|play| (play.state, play.sequence))
+                };
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    for (weapon, aimed_idle) in CASES {
+                        let case = format!("{device:?} {weapon:?}");
+                        let mut driven = Driven::new(RETAIL, &[Armed::of(weapon, &[])]);
+                        driven.device = device;
+                        driven.frame_s = CLIENT_FRAME_S;
+                        driven.hold(RIGHT_BUTTON);
+                        match device {
+                            InputDevice::Keys => driven.hold(ClientKey::Forward),
+                            _ => driven.tilt([0.0, 1.0]),
+                        }
+                        for _ in 0..AIM_RECORDS {
+                            driven.read(&[]);
+                        }
+                        let walk = body(&driven);
+                        match device {
+                            InputDevice::Keys => driven.let_go(ClientKey::Forward),
+                            _ => driven.tilt([0.0, 0.0]),
+                        }
+                        let bodies: Vec<_> = (0..STOP_WATCH_RECORDS)
+                            .map(|_| {
+                                driven.read(&[]);
+                                body(&driven)
+                            })
+                            .collect();
+                        let stop = bodies.iter().find(|play| **play != walk);
+                        assert_eq!(
+                            stop,
+                            Some(&Some((IDLE_STATE, Some(aimed_idle)))),
+                            "{case}: from {walk:?}: {bodies:?} {:?}",
+                            driven.running()
+                        );
+                    }
+                }
+            }
+
+            /// A bow hip shot from a sprint slows the body to the hip shot's 2.25 m/s
+            /// (`Bow_Hipfire_Movespeed`), and the stop after it is the run stop
+            /// `Nav_Stop_Bow_Stand_Run`. Observed (retail client traces 2026-12-16 d and
+            /// 2026-12-17 a): 618 records of `Strafe_Bow_HipAim` under the hip shot at 2.24 m/s
+            /// (median); the stop after a ranged strafe was the run stop in 36 of 42. Ours kept
+            /// 5.5 m/s and stopped with `Nav_Stop_Bow_Stand_Sprint` (live 2026-12-17).
+            #[test]
+            fn a_bow_hip_shot_walks_at_the_hip_shot_speed_with_keyboard_and_controller() {
+                const BODY_LAYER: u8 = 0;
+                const UPPER_LAYER: u8 = 1;
+                const SHOT_STATE: u8 = 32;
+                const STOP_STATE: u8 = 26;
+                /// `Nav_Stop_Bow_Stand_Run`.
+                const RUN_STOP: u32 = 1267;
+                /// The `Nav` row `Bow_Hipfire_Movespeed`, m/s.
+                const HIP_FIRE_SPEED_MPS: f32 = 2.25;
+                const SPEED_CLOSE_MPS: f32 = 0.05;
+                const SPRINT_RECORDS: usize = 60;
+                /// The records from 5.5 m/s to 2.25 m/s at the row's `Decel` 25, and some more.
+                const SLOW_RECORDS: usize = 8;
+                const SHOT_HOLD_RECORDS: usize = 2;
+                const SHOT_WATCH_RECORDS: usize = 20;
+                const STOP_WATCH_RECORDS: usize = 4;
+                /// The records until `Nav_Start` gives way to `Nav` (733 ms), and some more.
+                const NAV_WATCH_RECORDS: usize = 30;
+                /// The running walk after `Nav_Start` (`playeractions_nav.actionlist`).
+                const NAV_RUNNING: &str = "Nav:";
+                let layer_state = |driven: &Driven, layer: u8| {
+                    driven
+                        .player()
+                        .slayer
+                        .cage_plays()
+                        .iter()
+                        .find(|play| play.layer == layer)
+                        .map(|play| (play.state, play.sequence))
+                };
+                let speed = |driven: &Driven| {
+                    let [right, forward] = driven.player().tracked.velocity();
+                    right.hypot(forward)
+                };
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let case = format!("{device:?}");
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(BOW, &[])]);
+                    driven.device = device;
+                    driven.frame_s = CLIENT_FRAME_S;
+                    match device {
+                        InputDevice::Keys => driven.hold(ClientKey::Forward),
+                        _ => driven.tilt([0.0, 1.0]),
+                    }
+                    for _ in 0..SPRINT_RECORDS {
+                        driven.read(&[]);
+                    }
+                    driven.press(ClientKey::Attack, Some(SHOT_HOLD_RECORDS));
+                    let mut speeds = Vec::new();
+                    for _ in 0..SHOT_WATCH_RECORDS {
+                        driven.read(&[]);
+                        if layer_state(&driven, UPPER_LAYER)
+                            .is_some_and(|(state, _)| state == SHOT_STATE)
+                        {
+                            speeds.push(speed(&driven));
+                        }
+                    }
+                    assert!(
+                        speeds.len() > SLOW_RECORDS,
+                        "{case}: the hip shot plays: {speeds:?} {:?}",
+                        driven.running()
+                    );
+                    assert!(
+                        speeds[SLOW_RECORDS..]
+                            .iter()
+                            .all(|speed| (speed - HIP_FIRE_SPEED_MPS).abs() < SPEED_CLOSE_MPS),
+                        "{case}: the hip shot's speed: {speeds:?}"
+                    );
+                    driven.press(ClientKey::Attack, Some(SHOT_HOLD_RECORDS));
+                    let walks_on = (0..NAV_WATCH_RECORDS).any(|_| {
+                        driven.read(&[]);
+                        driven
+                            .running()
+                            .iter()
+                            .any(|running| running.starts_with(NAV_RUNNING))
+                            && layer_state(&driven, UPPER_LAYER)
+                                .is_some_and(|(state, _)| state == SHOT_STATE)
+                    });
+                    assert!(
+                        walks_on,
+                        "{case}: the walk under the hip shot: {:?}",
+                        driven.running()
+                    );
+                    let walk = layer_state(&driven, BODY_LAYER);
+                    match device {
+                        InputDevice::Keys => driven.let_go(ClientKey::Forward),
+                        _ => driven.tilt([0.0, 0.0]),
+                    }
+                    let stop = (0..STOP_WATCH_RECORDS).find_map(|_| {
+                        driven.read(&[]);
+                        layer_state(&driven, BODY_LAYER).filter(|play| Some(*play) != walk)
+                    });
+                    assert_eq!(
+                        stop,
+                        Some((STOP_STATE, Some(RUN_STOP))),
+                        "{case}: {:?}",
+                        driven.running()
+                    );
+                }
+            }
+
+            /// A bow hip shot in a sprint start, with forward let go 2 records later, stops with
+            /// the run stop `Nav_Stop_Bow_Stand_Run` and keeps it to the stop's end: the `Sprint`
+            /// that the walk's exit took out does not come back when the stop clears its `Run`
+            /// ([`CageRunner::step`]). Observed (retail client traces 2026-12-16 a, b and d and
+            /// 2026-12-17 a): 279 stops, no `Nav_Stop` clip changed to another inside one stop
+            /// but at a weapon swap. Live 2026-12-17 23:26:37 UTC (patched client trace, records
+            /// 4583 to 4594): ours went to `Nav_Stop_Bow_Stand_Sprint` after 8 records, and the
+            /// take-over made the client's hip shots flip with the rest in each record.
+            #[test]
+            fn a_bow_hip_shot_in_a_sprint_start_keeps_the_run_stop_with_keyboard_and_controller() {
+                const BODY_LAYER: u8 = 0;
+                const STOP_STATE: u8 = 26;
+                /// `Nav_Stop_Bow_Stand_Run`.
+                const RUN_STOP: u32 = 1267;
+                /// The live sprint start before the shot (records 4575 to 4582).
+                const SPRINT_START_RECORDS: usize = 8;
+                const SHOT_HOLD_RECORDS: usize = 2;
+                /// The live records from the shot to the forward key's release (4583 to 4585).
+                const FORWARD_AFTER_SHOT_RECORDS: usize = 2;
+                /// The stop action (`playeractions_nav.actionlist`).
+                const NAV_STOP: &str = "Nav_Stop:";
+                const STOP_START_RECORDS: usize = 4;
+                /// Past the stop's end at its `NavStop_Exit` (333 ms), and some more.
+                const STOP_END_RECORDS: usize = 40;
+                let body = |driven: &Driven| {
+                    driven
+                        .player()
+                        .slayer
+                        .cage_plays()
+                        .iter()
+                        .find(|play| play.layer == BODY_LAYER)
+                        .map(|play| (play.state, play.sequence))
+                };
+                let stopping = |driven: &Driven| {
+                    driven
+                        .running()
+                        .iter()
+                        .any(|running| running.starts_with(NAV_STOP))
+                };
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let case = format!("{device:?}");
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(BOW, &[])]);
+                    driven.device = device;
+                    driven.frame_s = CLIENT_FRAME_S;
+                    match device {
+                        InputDevice::Keys => driven.hold(ClientKey::Forward),
+                        _ => driven.tilt([0.0, 1.0]),
+                    }
+                    for _ in 0..SPRINT_START_RECORDS {
+                        driven.read(&[]);
+                    }
+                    driven.press(ClientKey::Attack, Some(SHOT_HOLD_RECORDS));
+                    for _ in 0..FORWARD_AFTER_SHOT_RECORDS {
+                        driven.read(&[]);
+                    }
+                    match device {
+                        InputDevice::Keys => driven.let_go(ClientKey::Forward),
+                        _ => driven.tilt([0.0, 0.0]),
+                    }
+                    let started = (0..STOP_START_RECORDS).any(|_| {
+                        driven.read(&[]);
+                        stopping(&driven)
+                    });
+                    assert!(started, "{case}: the stop: {:?}", driven.running());
+                    let mut stop_plays = vec![body(&driven)];
+                    while stopping(&driven) && stop_plays.len() < STOP_END_RECORDS {
+                        driven.read(&[]);
+                        stop_plays.push(body(&driven));
+                    }
+                    assert!(
+                        stop_plays.len() < STOP_END_RECORDS,
+                        "{case}: the stop ends: {stop_plays:?}"
+                    );
+                    assert!(
+                        stop_plays
+                            .iter()
+                            .filter(|play| play.is_some_and(|(state, _)| state == STOP_STATE))
+                            .all(|play| *play == Some((STOP_STATE, Some(RUN_STOP)))),
+                        "{case}: {stop_plays:?}"
+                    );
+                }
+            }
+
+            /// A musket stop right after a dodge in the reload plays the sprint stop
+            /// `Nav_Stop_2H_Ranged_Stand_Sprint` and keeps it to the stop's end: the reload that
+            /// starts again after the roll puts on `Sprint_Delay_Timer`, and that delay does not
+            /// stop `IfCanSprint` ([`super::cage`]). Observed (retail client trace 2026-12-16 d,
+            /// records 6752 to 6822): hip shot, reload, `Dodge_Roll_Fast` at 6766, the reload
+            /// again at 6780, `Strafe` at 6781, forward let go at 6784 and `Nav_Stop` on its
+            /// `Sprint` row to 6822; ours played the `Run` row, then `Idle` while the client still
+            /// stopped.
+            #[test]
+            fn a_musket_stop_after_a_dodge_in_the_reload_keeps_the_sprint_stop_with_keyboard_and_controller()
+             {
+                const BODY_LAYER: u8 = 0;
+                const UPPER_LAYER: u8 = 1;
+                const ROLL_STATE: u8 = 6;
+                const STOP_STATE: u8 = 26;
+                const RELOAD_STATE: u8 = 38;
+                /// `Nav_Stop_2H_Ranged_Stand_Sprint`.
+                const SPRINT_STOP: u32 = 1466;
+                const RUN_RECORDS: usize = 30;
+                const SHOT_HOLD_RECORDS: usize = 2;
+                const WATCH_RECORDS: usize = 40;
+                /// The retail records from the roll's end to the forward key's release (6781 to
+                /// 6784).
+                const FORWARD_AFTER_ROLL_RECORDS: usize = 3;
+                const STOP_START_RECORDS: usize = 4;
+                /// Past the stop's end, and some more.
+                const STOP_END_RECORDS: usize = 60;
+                let layer_state = |driven: &Driven, layer: u8| {
+                    driven
+                        .player()
+                        .slayer
+                        .cage_plays()
+                        .iter()
+                        .find(|play| play.layer == layer)
+                        .map(|play| (play.state, play.sequence))
+                };
+                let in_state = |driven: &Driven, layer: u8, wanted: u8| {
+                    layer_state(driven, layer).is_some_and(|(state, _)| state == wanted)
+                };
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let case = format!("{device:?}");
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(MUSKET, &[])]);
+                    driven.device = device;
+                    driven.frame_s = CLIENT_FRAME_S;
+                    driven
+                        .world
+                        .world
+                        .get_mut::<Player>(driven.entity)
+                        .expect("player")
+                        .tracked
+                        .set_equip_load(nw_sim_core::equip_load::EquipLoad::Fast);
+                    match device {
+                        InputDevice::Keys => driven.hold(ClientKey::Forward),
+                        _ => driven.tilt([0.0, 1.0]),
+                    }
+                    for _ in 0..RUN_RECORDS {
+                        driven.read(&[]);
+                    }
+                    driven.press(ClientKey::Attack, Some(SHOT_HOLD_RECORDS));
+                    let reloads = (0..WATCH_RECORDS).any(|_| {
+                        driven.read(&[]);
+                        in_state(&driven, UPPER_LAYER, RELOAD_STATE)
+                    });
+                    assert!(reloads, "{case}: the reload: {:?}", driven.running());
+                    driven.press(ClientKey::Dodge, Some(1 + tap_holds(ClientKey::Dodge)));
+                    let rolled = (0..WATCH_RECORDS).any(|_| {
+                        driven.read(&[]);
+                        in_state(&driven, BODY_LAYER, ROLL_STATE)
+                    });
+                    assert!(rolled, "{case}: the roll: {:?}", driven.running());
+                    let rolled_out = (0..WATCH_RECORDS).any(|_| {
+                        driven.read(&[]);
+                        !in_state(&driven, BODY_LAYER, ROLL_STATE)
+                    });
+                    assert!(rolled_out, "{case}: the roll's end: {:?}", driven.running());
+                    for _ in 0..FORWARD_AFTER_ROLL_RECORDS {
+                        driven.read(&[]);
+                    }
+                    assert!(
+                        in_state(&driven, UPPER_LAYER, RELOAD_STATE),
+                        "{case}: the reload after the roll: {:?}",
+                        driven.running()
+                    );
+                    match device {
+                        InputDevice::Keys => driven.let_go(ClientKey::Forward),
+                        _ => driven.tilt([0.0, 0.0]),
+                    }
+                    let started = (0..STOP_START_RECORDS).any(|_| {
+                        driven.read(&[]);
+                        in_state(&driven, BODY_LAYER, STOP_STATE)
+                    });
+                    assert!(started, "{case}: the stop: {:?}", driven.running());
+                    let mut stop_plays = vec![layer_state(&driven, BODY_LAYER)];
+                    while in_state(&driven, BODY_LAYER, STOP_STATE)
+                        && stop_plays.len() < STOP_END_RECORDS
+                    {
+                        driven.read(&[]);
+                        stop_plays.push(layer_state(&driven, BODY_LAYER));
+                    }
+                    assert!(
+                        stop_plays.len() < STOP_END_RECORDS,
+                        "{case}: the stop ends: {stop_plays:?}"
+                    );
+                    assert!(
+                        stop_plays
+                            .iter()
+                            .filter(|play| play.is_some_and(|(state, _)| state == STOP_STATE))
+                            .all(|play| *play == Some((STOP_STATE, Some(SPRINT_STOP)))),
+                        "{case}: {stop_plays:?}"
+                    );
+                }
+            }
+
+            /// A forward jump while the bow or the musket aims lands with the strafe jump's
+            /// landing, `Land_Strafe`, held 3 or 4 records, then walks aimed; the jump with no
+            /// aim lands with the sprint landing. Observed (retail own states, 36 ledgers):
+            /// after `Jump_Strafe` the landing played `Land_Strafe` in 73 starts and
+            /// `Land_SprintV2` in none, held 3 or 4 records. Observed (own captures
+            /// `Local2Retail-movement-01`, 2026-12-17): the retail server sent `Land_Strafe` after
+            /// 13 of 13 aimed jumps, ours `Land_SprintV2` after 7 of 8.
+            #[test]
+            fn an_aimed_jump_lands_with_the_strafe_landing_with_keyboard_and_controller() {
+                const BODY_LAYER: u8 = 0;
+                const LAND_STATE: u8 = 11;
+                const STRAFE_STATE: u8 = 26;
+                const AIM_RECORDS: usize = 20;
+                const WATCH_RECORDS: usize = 40;
+                /// The retail holds of `Land_Strafe`, records.
+                const LAND_RECORDS: std::ops::RangeInclusive<usize> = 3..=4;
+                /// The weapon, its `Land_Strafe_*_ForwardNav` and its `Land_SprintV2_*_ForwardNav`.
+                const CASES: [(Weapon, u32, u32); 2] = [(MUSKET, 3785, 4364), (BOW, 4278, 3614)];
+                let body = |driven: &Driven| {
+                    driven
+                        .player()
+                        .slayer
+                        .cage_plays()
+                        .iter()
+                        .find(|play| play.layer == BODY_LAYER)
+                        .map(|play| (play.state, play.sequence))
+                };
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    for (weapon, strafe_landing, sprint_landing) in CASES {
+                        for aimed in [true, false] {
+                            let case = format!("{device:?} {weapon:?} aimed {aimed}");
+                            let mut driven = Driven::new(RETAIL, &[Armed::of(weapon, &[])]);
+                            driven.device = device;
+                            driven.frame_s = CLIENT_FRAME_S;
+                            match device {
+                                InputDevice::Keys => driven.hold(ClientKey::Forward),
+                                _ => driven.tilt([0.0, 1.0]),
+                            }
+                            for _ in 0..AIM_RECORDS {
+                                driven.read(&[]);
+                            }
+                            if aimed {
+                                driven.hold(RIGHT_BUTTON);
+                                for _ in 0..AIM_RECORDS {
+                                    driven.read(&[]);
+                                }
+                            }
+                            driven.press(ClientKey::Jump, None);
+                            let mut bodies = Vec::new();
+                            for _ in 0..WATCH_RECORDS {
+                                driven.read(&[]);
+                                bodies.push(body(&driven));
+                            }
+                            let landing = bodies
+                                .iter()
+                                .position(|play| play.is_some_and(|(state, _)| state == LAND_STATE))
+                                .unwrap_or_else(|| panic!("{case}: no landing: {bodies:?}"));
+                            let expected = if aimed {
+                                strafe_landing
+                            } else {
+                                sprint_landing
+                            };
+                            assert_eq!(
+                                bodies[landing],
+                                Some((LAND_STATE, Some(expected))),
+                                "{case}: {bodies:?}"
+                            );
+                            if aimed {
+                                let held = bodies[landing..]
+                                    .iter()
+                                    .take_while(|play| play == &&bodies[landing])
+                                    .count();
+                                assert!(
+                                    LAND_RECORDS.contains(&held),
+                                    "{case}: held {held}: {bodies:?}"
+                                );
+                                assert_eq!(
+                                    bodies[landing + held].map(|(state, _)| state),
+                                    Some(STRAFE_STATE),
+                                    "{case}: the aim walk after the landing: {bodies:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            /// A slow roll with the aim held hands over to the aim walk after 7 records: the
+            /// 8th record plays the strafe, the aim's upper body and the aim layer, and the body
+            /// stands still in it and speeds up at the aim's 12 m/s² after it. Observed (retail
+            /// client traces 2026-12-16 a, b and d): a roll followed by the aim lasted 6 or 7
+            /// records in 22 of 22, and the first strafe record moved 0.00 m in 16 of 16, then
+            /// 0.4, 0.8 and 1.2 m/s. Live 2026-12-17 20:19:26 and 20:20:05 UTC (records 3505 to
+            /// 3513 and 4664 to 4672): ours rolled 9 records and slid on from 7.3 m/s; the client
+            /// was pulled ahead, sprinted out of its aim and took ours over each record.
+            #[test]
+            fn a_slow_roll_with_the_aim_held_walks_aimed_after_seven_records_with_keyboard_and_controller()
+             {
+                const BODY_LAYER: u8 = 0;
+                const UPPER_LAYER: u8 = 1;
+                const AIM_LAYER: u8 = 2;
+                const ROLL_STATE: u8 = 6;
+                const STRAFE_STATE: u8 = 26;
+                const AIM_UPPER_STATE: u8 = 35;
+                const AIM_LAYER_STATE: u8 = 45;
+                const ROLL_RECORDS: usize = 7;
+                /// Retail's speeds from the first strafe record on, m/s.
+                const RETAIL_WALK_MPS: [f32; 4] = [0.0, 0.4, 0.8, 1.2];
+                const CLOSE_MPS: f32 = 0.05;
+                /// Long enough for the run, then for the aim.
+                const RUN_RECORDS: usize = 20;
+                const AIM_RECORDS: usize = 30;
+                for weapon in [MUSKET, BOW] {
+                    for device in [InputDevice::Keys, InputDevice::Pad] {
+                        let case = format!("{device:?} {weapon:?}");
+                        let mut driven = Driven::new(RETAIL, &[Armed::of(weapon, &[])]);
+                        driven.device = device;
+                        driven.frame_s = CLIENT_FRAME_S;
+                        driven
+                            .world
+                            .world
+                            .get_mut::<Player>(driven.entity)
+                            .expect("player")
+                            .tracked
+                            .set_equip_load(nw_sim_core::equip_load::EquipLoad::Slow);
+                        match device {
+                            InputDevice::Keys => driven.hold(ClientKey::Forward),
+                            _ => driven.tilt([0.0, 1.0]),
+                        }
+                        for _ in 0..RUN_RECORDS {
+                            driven.read(&[]);
+                        }
+                        driven.hold(RIGHT_BUTTON);
+                        for _ in 0..AIM_RECORDS {
+                            driven.read(&[]);
+                        }
+                        driven.press(ClientKey::Dodge, Some(1 + tap_holds(ClientKey::Dodge)));
+                        let mut records = Vec::new();
+                        let mut last = driven.place();
+                        for _ in 0..ROLL_RECORDS + RETAIL_WALK_MPS.len() {
+                            driven.read(&[]);
+                            let now = driven.place();
+                            let state = |layer: u8| {
+                                driven
+                                    .player()
+                                    .slayer
+                                    .cage_plays()
+                                    .iter()
+                                    .find(|play| play.layer == layer)
+                                    .map(|play| play.state)
+                            };
+                            records.push((
+                                state(BODY_LAYER),
+                                state(UPPER_LAYER),
+                                state(AIM_LAYER),
+                                now.horizontal_distance(last) / CLIENT_FRAME_S,
+                            ));
+                            last = now;
+                        }
+                        assert!(
+                            records[..ROLL_RECORDS]
+                                .iter()
+                                .all(|record| record.0 == Some(ROLL_STATE)),
+                            "{case}: the roll for {ROLL_RECORDS} records: {records:?}"
+                        );
+                        let (walk, upper, aim, _) = records[ROLL_RECORDS];
+                        assert_eq!(
+                            (walk, upper, aim),
+                            (
+                                Some(STRAFE_STATE),
+                                Some(AIM_UPPER_STATE),
+                                Some(AIM_LAYER_STATE)
+                            ),
+                            "{case}: the aim walk in the record after the roll: {records:?}"
+                        );
+                        assert!(
+                            records[ROLL_RECORDS..]
+                                .iter()
+                                .zip(RETAIL_WALK_MPS)
+                                .all(|(record, want)| (record.3 - want).abs() < CLOSE_MPS),
+                            "{case}: the aim walk speeds up from still: {records:?}"
+                        );
+                    }
+                }
+            }
+
+            /// A musket hip shot, walked forward and left as live, never plays the plain `Aim`
+            /// (386) on its aim layer: the aim keeps the hip aim (`Aim_2H_Ranged_HipAim`, 415) as `HipAim` goes off. Observed
+            /// (retail client traces 2026-12-16 b and d): 386 in 0 of 5,802 aim records, and a hip
+            /// aim ended on 415 in 19 of 19. Live 2026-12-17 record 741: ours played 386 as the
+            /// shot's `HipAim` went off, and the take-over wiped the client's own reload: the
+            /// client's next click played a shot only it showed (a double shot).
+            #[test]
+            fn a_musket_hip_shot_never_plays_the_plain_aim_with_keyboard_and_controller() {
+                const AIM_LAYER: u8 = 2;
+                const PLAIN_AIM: u32 = 386;
+                const CLICK_RECORDS: usize = 2;
+                /// Past the shot (32 records) and the reload's start.
+                const WATCH_RECORDS: usize = 45;
+                /// The live walk: forward and left from 10 records into the shot.
+                const WALK_FROM_RECORD: usize = 10;
+                const FORWARD_LEFT: [f32; 2] = [-1.0, 1.0];
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(MUSKET, &[])]);
+                    driven.device = device;
+                    driven.frame_s = CLIENT_FRAME_S;
+                    driven.press(CLICK, Some(CLICK_RECORDS));
+                    let mut aims = Vec::new();
+                    for record in 0..WATCH_RECORDS {
+                        if record == WALK_FROM_RECORD {
+                            match device {
+                                InputDevice::Keys => {
+                                    driven.hold(ClientKey::Forward);
+                                    driven.hold(ClientKey::Left);
+                                }
+                                _ => driven.tilt(FORWARD_LEFT),
+                            }
+                        }
+                        driven.read(&[]);
+                        aims.push(
+                            driven
+                                .player()
+                                .slayer
+                                .cage_plays()
+                                .iter()
+                                .find(|play| play.layer == AIM_LAYER)
+                                .and_then(|play| play.sequence),
+                        );
+                    }
+                    assert!(
+                        aims.iter().any(Option::is_some),
+                        "{device:?}: the hip shot aims: {aims:?}"
+                    );
+                    assert!(
+                        !aims.contains(&Some(PLAIN_AIM)),
+                        "{device:?}: no plain aim: {aims:?}"
+                    );
+                }
+            }
+
             /// A bow hip click in the shot's buffer window plays the shot again at its own
             /// transition clip (`Bow_Shoot_HipFire` to itself: buffered from 400 ms, at
             /// 1,000 ms), and its upper layer starts anew in that record. Observed (patched
@@ -10826,6 +11837,805 @@ mod tests {
                     }
                     assert!(swung, "death {death}: {:?}", driven.running());
                     driven.keys_up();
+                }
+            }
+
+            /// The retail move guard: the clean stretches of the retail own traces, each played
+            /// into a test world record by record with the retail record's inputs and view, and
+            /// the records whose body, upper-body or aim layer differs from the retail client's
+            /// own state (state or sequence: the two the client's take-over check compares,
+            /// `FUN_1421ae2c0`), counted per stretch against the stored counts. A count that
+            /// rises fails the test: a change made a weapon or a move play less like retail.
+            mod guard {
+                use std::collections::BTreeMap;
+                use std::io::{BufRead, BufReader};
+                use std::path::{Path, PathBuf};
+
+                use flate2::read::MultiGzDecoder;
+                use nw_content::player_slayer::PlayerSlayer;
+                use nw_sim_core::equip_load::EquipLoad;
+
+                use super::*;
+                use crate::combat::test_support::{GREAT_AXE, GREAT_SWORD, RAPIER, SPEAR};
+
+                /// The retail own traces (trace script `ownaction-v13`, keyboard and mouse,
+                /// client build 25810808), from the repository folder; each one is read as it
+                /// is or compressed ([`GZIP_SUFFIX`] added), and names its stretches either way.
+                const TRACES: [&str; 4] = [
+                    "local-data/logs/client-trace/ownaction-body-20261216a.log.gz",
+                    "local-data/logs/client-trace/ownaction-body-20261216b.log.gz",
+                    "local-data/logs/client-trace/ownaction-body-20261216d.log",
+                    "local-data/captures/own/Local2Retail-movement-01/client-trace/ownaction-body-20261217a.log",
+                ];
+                /// The stored counts of differing records per stretch, from the repository
+                /// folder.
+                const STORED_COUNTS: &str = "local-data/guard/retail-move-guard.json";
+                /// The environment switch that stores this run's counts.
+                const STORE_SWITCH: &str = "NW_GUARD_STORE";
+                /// The environment switch that names a stretch whose records the test prints:
+                /// each record's input changes, the retail and server plays and body speeds, and
+                /// the server's tags and held effects.
+                const SHOW_SWITCH: &str = "NW_GUARD_SHOW";
+                /// The repository folder, from this crate's folder.
+                const REPO_FROM_CRATE: &str = "../..";
+                /// The suffix of a compressed trace.
+                const GZIP_SUFFIX: &str = ".gz";
+                /// The inputs the trace script logs by name instead of by number (the names of
+                /// `player-abilities.json` `inputs`).
+                const NAMED_INPUTS: [(&str, u32); 5] = [
+                    ("attack_primary_hold", 191),
+                    ("fishing_primary", 221),
+                    ("fishing_primary_hold", 536),
+                    ("attack_primary", 555),
+                    ("attack_primary_release", 567),
+                ];
+                /// The trace's word for a record with no input on.
+                const NO_INPUT: &str = "none";
+                /// The counters a record counter runs through before it starts again at 0.
+                const COUNTER_SPAN: u64 = 1 << u16::BITS;
+                /// A counter this far below the one before it started again at 0.
+                const COUNTER_WRAP_DROP: u64 = COUNTER_SPAN / 2;
+                /// The most records in a row the trace leaves without an own line (Observed:
+                /// at most 4 in the four traces).
+                const MOST_MISSING_OWN: u64 = 5;
+                /// The layers compared: the body, the upper body and the aim layer.
+                const COMPARED_LAYERS: usize = 3;
+                /// The upper layer's rest state.
+                const UPPER_REST_STATE: u8 = 44;
+                /// The trace's number for no state or no sequence.
+                const NONE_NUMBER: i64 = -1;
+                /// The records at rest in a row that end a stretch and start the next one.
+                const SETTLED_RECORDS: usize = 5;
+                /// The fewest records of a stretch.
+                const FEWEST_RECORDS: usize = 10;
+                /// The most a stretch climbs or drops, m: the test world is flat.
+                const MOST_RISE_M: f32 = 2.0;
+                /// The records the test world plays at rest before a stretch: the drawn
+                /// weapon's draw ends in them.
+                const SETTLE_RECORDS: usize = 60;
+                /// The differing plays each stretch's report names.
+                const REPORTED_DIFFERENCES: usize = 3;
+                /// The body fragment of a body at rest.
+                const REST_FRAGMENT: &str = "Idle";
+                /// The inputs of an open screen: the player's own actions are off.
+                const SCREEN_INPUTS: [&str; 2] = ["PlayerActionMapDisabled", "Player_LoadoutOpen"];
+                /// The starts of the ability input names: an ability needs its cooldown and its
+                /// target, which a stretch does not carry.
+                const ABILITY_INPUTS: [&str; 2] = ["ability", "attack_special"];
+                /// The starts of the fragments the flat test world cannot play as retail did:
+                /// stations, gathering, screens, ledges, weapon changes and abilities.
+                const LEFT_OUT_FRAGMENTS: [&str; 9] = [
+                    "Crafting",
+                    "Gather",
+                    "Inventory",
+                    "Use",
+                    "Vault",
+                    "Sheathe",
+                    "Unsheathe",
+                    "Ability_",
+                    "Attack_Special",
+                ];
+                /// The dodge fragment of each equip load (`ActionConditionEquipLoadCategory`): the
+                /// trace's dodges tell the retail character's load.
+                const LOAD_DODGES: [(&str, EquipLoad); 3] = [
+                    ("Dodge_Roll_Fast", EquipLoad::Fast),
+                    ("Dodge_Roll", EquipLoad::Normal),
+                    ("Dodge_Roll_Slow", EquipLoad::Slow),
+                ];
+                /// The sequence tag of a shield in the off hand: the trace does not tell the
+                /// shield's kind, which the shield actions ask for.
+                const SHIELD_TAG: &str = "shield_oh";
+                /// The sequence tag of a body out of stamina: stamina does not carry over.
+                const EXHAUSTED_TAG: &str = "exhausted";
+                /// Each test weapon with the lowercase sequence tags of its own plays.
+                const WEAPON_TAGS: [(Weapon, &[&str]); 15] = [
+                    (SWORD, &["1h_melee", "sword"]),
+                    (RAPIER, &["1h_melee", "rapier"]),
+                    (HATCHET, &["1h_melee", "axe"]),
+                    (FLAIL, &["1h_melee", "flail"]),
+                    (SPEAR, &["2h_melee", "spear"]),
+                    (GREAT_AXE, &["2h_melee", "greataxe"]),
+                    (WAR_HAMMER, &["2h_melee", "warhammer"]),
+                    (GREAT_SWORD, &["2h_melee", "greatsword"]),
+                    (BOW, &["bow"]),
+                    (MUSKET, &["2h_ranged"]),
+                    (BLUNDERBUSS, &["2h_ranged", "blunderbuss"]),
+                    (FIRE_STAFF, &["magicstaff", "fire"]),
+                    (LIFE_STAFF, &["magicstaff", "heal"]),
+                    (ICE_GAUNTLET, &["magicgauntlet", "ice"]),
+                    (VOID_GAUNTLET, &["magicgauntlet", "voidgauntlet"]),
+                ];
+
+                /// A layer's play: its state and its sequence (`None` for the upper layer at
+                /// rest); `None` for a layer that plays nothing.
+                type Play = Option<(u8, Option<u32>)>;
+
+                /// The retail client's own state after one record.
+                #[derive(Debug, Clone, Copy)]
+                struct Own {
+                    /// The body's yaw (the camera yaw convention).
+                    yaw: f32,
+                    /// The camera's yaw and pitch.
+                    view: LookDir,
+                    /// The body's place on the ground plane, m.
+                    ground: [f32; 2],
+                    /// The body's height, m.
+                    z: f32,
+                    /// The plays of the compared layers.
+                    layers: [Play; COMPARED_LAYERS],
+                }
+
+                /// One record of a retail trace.
+                #[derive(Debug, Clone)]
+                struct Step {
+                    /// The record's counter.
+                    counter: u16,
+                    /// The inputs on, in order.
+                    inputs: Vec<u32>,
+                    /// The own state after it; `None` where the trace has no own line.
+                    own: Option<Own>,
+                }
+
+                /// A clean stretch of a trace: from a body at rest to the next rest.
+                #[derive(Debug)]
+                struct Stretch {
+                    /// Its name: the trace's file name and the first record's counter.
+                    name: String,
+                    /// The weapon drawn.
+                    weapon: Weapon,
+                    /// The character's equip load.
+                    load: EquipLoad,
+                    /// The records, the first one at rest.
+                    steps: Vec<Step>,
+                }
+
+                /// The tables the guard reads: the input names and the sequences.
+                struct Tables {
+                    inputs: Vec<String>,
+                    slayer: PlayerSlayer,
+                }
+
+                impl Tables {
+                    fn load() -> Self {
+                        let layout = nw_content::layout::repo_layout();
+                        Self {
+                            inputs: PlayerAbilities::load(&layout).expect("abilities").inputs,
+                            slayer: PlayerSlayer::load(&layout).expect("slayer"),
+                        }
+                    }
+
+                    /// The number of input `name` of the trace.
+                    fn input_number(&self, name: &str) -> u32 {
+                        let named = NAMED_INPUTS.iter().find(|(own, _)| *own == name);
+                        named.map_or_else(
+                            || name.parse().unwrap_or_else(|_| panic!("input {name}")),
+                            |(_, number)| *number,
+                        )
+                    }
+
+                    fn input_name(&self, number: u32) -> &str {
+                        &self.inputs[number as usize]
+                    }
+
+                    /// The fragment of `play`, `-` for none.
+                    fn fragment(&self, play: Play) -> &str {
+                        play.and_then(|(_, sequence)| sequence)
+                            .and_then(|sequence| self.slayer.fragment_name(sequence))
+                            .unwrap_or("-")
+                    }
+
+                    /// A play as the report shows it: state, fragment, sequence and its tags.
+                    fn shown(&self, play: Play) -> String {
+                        play.map_or_else(
+                            || "none".to_owned(),
+                            |(state, sequence)| {
+                                let tags = sequence.map_or(&[][..], |sequence| {
+                                    self.slayer.sequence_tags(sequence)
+                                });
+                                format!(
+                                    "{state}:{}#{}{tags:?}",
+                                    self.fragment(play),
+                                    sequence.map_or(NONE_NUMBER, i64::from)
+                                )
+                            },
+                        )
+                    }
+
+                    /// Whether `own` is a body at rest: no body action, the upper layer at
+                    /// rest and no aim.
+                    fn at_rest(&self, own: &Own) -> bool {
+                        self.fragment(own.layers[0]) == REST_FRAGMENT
+                            && own.layers[1] == Some((UPPER_REST_STATE, None))
+                            && own.layers[2].is_none()
+                    }
+
+                    /// Why the flat test world cannot play `step` as retail did; `None` when
+                    /// it can.
+                    fn left_out(&self, step: &Step) -> Option<String> {
+                        for &input in &step.inputs {
+                            let name = self.input_name(input);
+                            if SCREEN_INPUTS.contains(&name)
+                                || ABILITY_INPUTS.iter().any(|start| name.starts_with(start))
+                            {
+                                return Some(format!("input {name}"));
+                            }
+                        }
+                        for play in step.own.iter().flat_map(|own| own.layers) {
+                            let fragment = self.fragment(play);
+                            if LEFT_OUT_FRAGMENTS
+                                .iter()
+                                .any(|start| fragment.starts_with(start))
+                            {
+                                return Some(format!("fragment {fragment}"));
+                            }
+                            let tags = play
+                                .and_then(|(_, sequence)| sequence)
+                                .map_or(&[][..], |sequence| self.slayer.sequence_tags(sequence));
+                            if tags.iter().any(|tag| tag == EXHAUSTED_TAG) {
+                                return Some(format!("exhausted {fragment}"));
+                            }
+                        }
+                        None
+                    }
+
+                    /// The weapons whose tags the plays of `own` hold, without one whose tags
+                    /// another's hold (a musket's stance tag in a blunderbuss play).
+                    fn weapons(&self, own: &Own, found: &mut Vec<Weapon>) {
+                        for sequence in own
+                            .layers
+                            .iter()
+                            .flatten()
+                            .filter_map(|(_, sequence)| *sequence)
+                        {
+                            let tags = self.slayer.sequence_tags(sequence);
+                            for (weapon, wanted) in WEAPON_TAGS {
+                                if wanted.iter().all(|tag| tags.iter().any(|own| own == tag))
+                                    && !found.contains(&weapon)
+                                {
+                                    found.push(weapon);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                /// The one weapon `found` names, after dropping each weapon whose tags another
+                /// found weapon's tags hold; `None` when none or more than one is left.
+                fn one_weapon(found: &[Weapon]) -> Option<Weapon> {
+                    let tags_of = |weapon: Weapon| {
+                        WEAPON_TAGS
+                            .iter()
+                            .find(|(own, _)| *own == weapon)
+                            .map(|(_, tags)| *tags)
+                            .expect("a weapon of the list")
+                    };
+                    let kept: Vec<Weapon> = found
+                        .iter()
+                        .copied()
+                        .filter(|weapon| {
+                            !found.iter().any(|other| {
+                                other != weapon
+                                    && tags_of(*weapon).len() < tags_of(*other).len()
+                                    && tags_of(*weapon)
+                                        .iter()
+                                        .all(|tag| tags_of(*other).contains(tag))
+                            })
+                        })
+                        .collect();
+                    match kept.as_slice() {
+                        [weapon] => Some(*weapon),
+                        _ => None,
+                    }
+                }
+
+                /// The value of field `key` of a trace line's `tokens`.
+                fn field<'a>(tokens: &[&'a str], key: &str) -> &'a str {
+                    tokens
+                        .iter()
+                        .find_map(|token| {
+                            token
+                                .strip_prefix(key)
+                                .and_then(|rest| rest.strip_prefix('='))
+                        })
+                        .unwrap_or_else(|| panic!("field {key} of {tokens:?}"))
+                }
+
+                fn number<T: std::str::FromStr>(text: &str) -> T {
+                    text.parse().unwrap_or_else(|_| panic!("a number: {text}"))
+                }
+
+                /// The plays of a trace `layers` field: `state:started:sequence` per layer.
+                fn layer_plays(text: &str) -> [Play; COMPARED_LAYERS] {
+                    let mut plays = [None; COMPARED_LAYERS];
+                    for (play, layer) in plays.iter_mut().zip(text.split(',')) {
+                        let parts: Vec<i64> = layer.split(':').map(number).collect();
+                        let [state, _, sequence] = parts[..] else {
+                            panic!("a layer: {layer}");
+                        };
+                        *play = (state != NONE_NUMBER).then(|| {
+                            (
+                                u8::try_from(state).expect("a state"),
+                                (sequence != NONE_NUMBER)
+                                    .then(|| u32::try_from(sequence).expect("a sequence")),
+                            )
+                        });
+                    }
+                    plays
+                }
+
+                /// The records of the trace at `path`, one per counter from its first input
+                /// line to its last own line, each with the inputs of the newest input line
+                /// (the trace logs the inputs only when they change).
+                fn read_trace(path: &Path, tables: &Tables) -> Vec<Step> {
+                    let file = std::fs::File::open(path)
+                        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+                    let reader: Box<dyn BufRead> = if path.to_string_lossy().ends_with(GZIP_SUFFIX)
+                    {
+                        Box::new(BufReader::new(MultiGzDecoder::new(file)))
+                    } else {
+                        Box::new(BufReader::new(file))
+                    };
+                    let mut inputs: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+                    let mut owns: BTreeMap<u64, Own> = BTreeMap::new();
+                    let (mut newest, mut wraps) = (None::<u64>, 0);
+                    for line in reader.lines() {
+                        let line = line.expect("a trace line");
+                        let tokens: Vec<&str> = line.split_whitespace().collect();
+                        let Some(kind) = tokens.get(2) else { continue };
+                        if *kind != "OWN" && *kind != "INPUT" {
+                            continue;
+                        }
+                        let raw: u64 = number(field(&tokens, "counter"));
+                        if newest.is_some_and(|newest| raw + COUNTER_WRAP_DROP < newest) {
+                            wraps += 1;
+                        }
+                        newest = Some(raw);
+                        let counter = raw + wraps * COUNTER_SPAN;
+                        if *kind == "INPUT" {
+                            let on = field(&tokens, "on");
+                            let mut numbers: Vec<u32> = if on == NO_INPUT {
+                                Vec::new()
+                            } else {
+                                on.split(',')
+                                    .map(|name| tables.input_number(name))
+                                    .collect()
+                            };
+                            numbers.sort_unstable();
+                            inputs.insert(counter, numbers);
+                        } else {
+                            let place: Vec<f32> =
+                                field(&tokens, "pos").split(',').map(number).collect();
+                            owns.insert(
+                                counter,
+                                Own {
+                                    yaw: number(field(&tokens, "yaw")),
+                                    view: LookDir {
+                                        yaw: number(field(&tokens, "cam_yaw")),
+                                        pitch: number(field(&tokens, "cam_pitch")),
+                                    },
+                                    ground: [place[0], place[1]],
+                                    z: place[2],
+                                    layers: layer_plays(field(&tokens, "layers")),
+                                },
+                            );
+                        }
+                    }
+                    let (Some(first), Some(last)) =
+                        (inputs.keys().next().copied(), owns.keys().last().copied())
+                    else {
+                        panic!("{}: no records", path.display());
+                    };
+                    let mut steps = Vec::new();
+                    let mut held: &[u32] = &[];
+                    let mut since_own = 0;
+                    for counter in first..=last {
+                        if let Some(changed) = inputs.get(&counter) {
+                            held = changed;
+                        }
+                        let own = owns.get(&counter).copied();
+                        since_own = if own.is_some() { 0 } else { since_own + 1 };
+                        assert!(
+                            since_own <= MOST_MISSING_OWN,
+                            "{}: no own line up to counter {counter}",
+                            path.display()
+                        );
+                        steps.push(Step {
+                            counter: u16::try_from(counter % COUNTER_SPAN).expect("a counter"),
+                            inputs: held.to_vec(),
+                            own,
+                        });
+                    }
+                    steps
+                }
+
+                /// The equip load of the character of trace `name` of records `steps`: the one
+                /// its dodges tell; the default load when it does not dodge.
+                fn trace_load(name: &str, steps: &[Step], tables: &Tables) -> EquipLoad {
+                    let mut loads: Vec<EquipLoad> = Vec::new();
+                    for own in steps.iter().filter_map(|step| step.own.as_ref()) {
+                        let fragment = tables.fragment(own.layers[0]);
+                        let load = LOAD_DODGES
+                            .iter()
+                            .find(|(dodge, _)| *dodge == fragment)
+                            .map(|(_, load)| *load);
+                        if let Some(load) = load.filter(|load| !loads.contains(load)) {
+                            loads.push(load);
+                        }
+                    }
+                    match loads.as_slice() {
+                        [] => EquipLoad::default(),
+                        [load] => *load,
+                        _ => panic!("{name}: the dodges tell more than one load: {loads:?}"),
+                    }
+                }
+
+                /// The clean stretches of trace `name` of records `steps`: each from a body
+                /// settled at rest, through moves and weapon actions the flat test world can
+                /// play, to the next settled rest or to the record before one it cannot play;
+                /// with the reasons other stretches were left out.
+                fn stretches(
+                    name: &str,
+                    steps: &[Step],
+                    tables: &Tables,
+                    left_out: &mut BTreeMap<String, usize>,
+                ) -> Vec<Stretch> {
+                    let load = trace_load(name, steps, tables);
+                    let mut found = Vec::new();
+                    let mut close = |part: &[Step]| {
+                        let mut weapons = Vec::new();
+                        let (mut low, mut high) = (f32::MAX, f32::MIN);
+                        let mut shield = false;
+                        for own in part.iter().filter_map(|step| step.own.as_ref()) {
+                            tables.weapons(own, &mut weapons);
+                            (low, high) = (low.min(own.z), high.max(own.z));
+                            shield |= own.layers.iter().flatten().any(|(_, sequence)| {
+                                sequence.is_some_and(|sequence| {
+                                    tables
+                                        .slayer
+                                        .sequence_tags(sequence)
+                                        .iter()
+                                        .any(|tag| tag == SHIELD_TAG)
+                                })
+                            });
+                        }
+                        let mut at_start = Vec::new();
+                        if let Some(own) = part.first().and_then(|step| step.own.as_ref()) {
+                            tables.weapons(own, &mut at_start);
+                        }
+                        let reason = match one_weapon(&weapons) {
+                            _ if part.len() < FEWEST_RECORDS => "short".to_owned(),
+                            _ if high - low > MOST_RISE_M => "climbs".to_owned(),
+                            _ if shield => "shield".to_owned(),
+                            None => format!("weapons {weapons:?}"),
+                            Some(weapon) if one_weapon(&at_start) != Some(weapon) => {
+                                "starts sheathed".to_owned()
+                            }
+                            Some(weapon) => {
+                                found.push(Stretch {
+                                    name: format!("{name}@{}", part[0].counter),
+                                    weapon,
+                                    load,
+                                    steps: part.to_vec(),
+                                });
+                                return;
+                            }
+                        };
+                        *left_out.entry(reason).or_default() += 1;
+                    };
+                    let mut start: Option<usize> = None;
+                    let (mut rested, mut moved) = (0, false);
+                    for (index, step) in steps.iter().enumerate() {
+                        if tables.left_out(step).is_some() {
+                            if let Some(first) = start.filter(|_| moved) {
+                                close(&steps[first..index]);
+                            }
+                            (start, rested, moved) = (None, 0, false);
+                            continue;
+                        }
+                        let Some(own) = &step.own else { continue };
+                        if tables.at_rest(own) {
+                            rested += 1;
+                        } else {
+                            (rested, moved) = (0, true);
+                        }
+                        match start {
+                            None if rested >= SETTLED_RECORDS => {
+                                (start, moved) = (Some(index), false);
+                            }
+                            Some(first) if moved && rested >= SETTLED_RECORDS => {
+                                close(&steps[first..=index]);
+                                (start, moved) = (Some(index), false);
+                            }
+                            _ => {}
+                        }
+                    }
+                    found
+                }
+
+                impl Driven {
+                    /// Sends one keyboard record that holds exactly the inputs `inputs` and
+                    /// looks along `view`.
+                    fn replay(&mut self, inputs: &[u32], view: LookDir, input_count: u32) {
+                        let left_out: Vec<u32> = (0..input_count)
+                            .filter(|input| inputs.binary_search(input).is_err())
+                            .collect();
+                        let controls = ClientControls::new(InputDevice::Keys)
+                            .with_recorded(inputs)
+                            .with_left_out(&left_out);
+                        self.view = view;
+                        let record = self.frame(&controls, self.frame_s);
+                        let sent: Vec<u32> = (0..input_count)
+                            .filter(|input| record.input_on(*input))
+                            .collect();
+                        assert_eq!(sent, inputs, "the record holds the retail inputs");
+                        self.controls = controls;
+                        self.send(record);
+                    }
+
+                    /// The plays of the compared layers.
+                    fn layer_plays(&self) -> [Play; COMPARED_LAYERS] {
+                        let plays = self.player().slayer.cage_plays();
+                        std::array::from_fn(|layer| {
+                            plays
+                                .iter()
+                                .find(|play| usize::from(play.layer) == layer)
+                                .map(|play| (play.state, play.sequence))
+                        })
+                    }
+
+                    /// Gives the player the equip load `load`, turns its body to `yaw` and the
+                    /// camera to `view`.
+                    fn set_up(&mut self, load: EquipLoad, yaw: f32, view: LookDir) {
+                        let mut player = self
+                            .world
+                            .world
+                            .get_mut::<Player>(self.entity)
+                            .expect("player");
+                        player.tracked.set_equip_load(load);
+                        player.facing.yaw = Some(yaw);
+                        player.view = Some(view);
+                    }
+                }
+
+                /// What one stretch gave: the records compared, the ones that differ, and
+                /// the differing plays (layer, retail, server) with their records.
+                struct Played {
+                    compared: usize,
+                    differing: usize,
+                    differences: BTreeMap<(usize, String, String), usize>,
+                }
+
+                /// Plays `stretch` into a test world; `Err` when the world does not start at
+                /// the stretch's rest.
+                fn play(stretch: &Stretch, tables: &Tables) -> Result<Played, String> {
+                    let input_count = u32::try_from(tables.inputs.len()).expect("inputs");
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(stretch.weapon, &[])]);
+                    driven.frame_s = CLIENT_FRAME_S;
+                    let (first, rest) = stretch.steps.split_first().expect("a first record");
+                    let start = first.own.expect("a stretch starts on an own line");
+                    for _ in 0..SETTLE_RECORDS {
+                        driven.set_up(stretch.load, start.yaw, start.view);
+                        driven.replay(&first.inputs, start.view, input_count);
+                    }
+                    if driven.layer_plays() != start.layers {
+                        return Err(format!(
+                            "{} {}: the world rests in {:?}, retail in {:?}",
+                            stretch.name,
+                            stretch.weapon.item_class,
+                            driven.layer_plays().map(|play| tables.shown(play)),
+                            start.layers.map(|play| tables.shown(play)),
+                        ));
+                    }
+                    let mut played = Played {
+                        compared: 0,
+                        differing: 0,
+                        differences: BTreeMap::new(),
+                    };
+                    let shown = std::env::var(SHOW_SWITCH).is_ok_and(|name| name == stretch.name);
+                    let mut view = start.view;
+                    let mut inputs_before = &first.inputs;
+                    // The newest own place and the records since it, for the retail body speed.
+                    let (mut ground_before, mut records_since) = (start.ground, 0_u16);
+                    for step in rest {
+                        if let Some(own) = step.own {
+                            view = own.view;
+                        }
+                        driven.replay(&step.inputs, view, input_count);
+                        records_since += 1;
+                        if shown {
+                            let names = |inputs: &[u32], others: &[u32]| -> Vec<&str> {
+                                inputs
+                                    .iter()
+                                    .filter(|input| !others.contains(input))
+                                    .map(|input| tables.input_name(*input))
+                                    .collect()
+                            };
+                            println!(
+                                "{} on {:?} off {:?}",
+                                step.counter,
+                                names(&step.inputs, inputs_before),
+                                names(inputs_before, &step.inputs),
+                            );
+                            let retail_speed = step.own.map(|own| {
+                                let [east, north] = own.ground;
+                                let [east_before, north_before] = ground_before;
+                                (east - east_before).hypot(north - north_before)
+                                    / (f32::from(records_since) * CLIENT_FRAME_S)
+                            });
+                            let [right, forward] = driven.player().tracked.velocity();
+                            println!(
+                                "    retail {:?} speed {retail_speed:?}\n    server {:?} speed {}\n    server tags {:?}\n    server effects {:?}",
+                                step.own
+                                    .map(|own| own.layers.map(|play| tables.shown(play))),
+                                driven.layer_plays().map(|play| tables.shown(play)),
+                                right.hypot(forward),
+                                driven.player().slayer.cage_state().tags(),
+                                driven
+                                    .player()
+                                    .status_effects
+                                    .held_view(&driven.world.content.status_effects)
+                                    .effects,
+                            );
+                        }
+                        if let Some(own) = step.own {
+                            (ground_before, records_since) = (own.ground, 0);
+                        }
+                        inputs_before = &step.inputs;
+                        let Some(own) = step.own else { continue };
+                        played.compared += 1;
+                        let server = driven.layer_plays();
+                        let mut differs = false;
+                        for (layer, (retail, server)) in own.layers.iter().zip(server).enumerate() {
+                            if *retail != server {
+                                differs = true;
+                                *played
+                                    .differences
+                                    .entry((layer, tables.shown(*retail), tables.shown(server)))
+                                    .or_default() += 1;
+                            }
+                        }
+                        played.differing += usize::from(differs);
+                    }
+                    Ok(played)
+                }
+
+                /// The file of trace `relative`: as it is, or compressed when only that is kept.
+                fn trace_file(relative: &str) -> PathBuf {
+                    let plain = repo_path(relative);
+                    if plain.exists() {
+                        return plain;
+                    }
+                    let compressed = repo_path(&format!("{relative}{GZIP_SUFFIX}"));
+                    assert!(
+                        compressed.exists(),
+                        "trace {relative}: neither it nor {} is there",
+                        compressed.display()
+                    );
+                    compressed
+                }
+
+                /// The repository path of `relative`.
+                fn repo_path(relative: &str) -> PathBuf {
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join(REPO_FROM_CRATE)
+                        .join(relative)
+                }
+
+                #[test]
+                fn the_retail_stretches_play_no_worse_than_their_stored_counts() {
+                    let tables = Tables::load();
+                    let mut left_out = BTreeMap::new();
+                    let mut all = Vec::new();
+                    for trace in TRACES {
+                        let name = Path::new(trace)
+                            .file_name()
+                            .expect("a file name")
+                            .to_string_lossy()
+                            .into_owned();
+                        let steps = read_trace(&trace_file(trace), &tables);
+                        all.extend(stretches(&name, &steps, &tables, &mut left_out));
+                    }
+                    println!("left out: {left_out:?}");
+                    let mut counts = BTreeMap::new();
+                    let mut start_faults = Vec::new();
+                    let mut per_weapon: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
+                    for stretch in &all {
+                        match play(stretch, &tables) {
+                            Err(fault) => start_faults.push(fault),
+                            Ok(played) => {
+                                let mut named: Vec<_> = played.differences.iter().collect();
+                                named.sort_by(|one, other| other.1.cmp(one.1));
+                                println!(
+                                    "{} {}: {} of {} records differ; {:?}",
+                                    stretch.name,
+                                    stretch.weapon.item_class,
+                                    played.differing,
+                                    played.compared,
+                                    &named[..named.len().min(REPORTED_DIFFERENCES)],
+                                );
+                                let total = per_weapon
+                                    .entry(stretch.weapon.item_class.to_owned())
+                                    .or_default();
+                                *total = (
+                                    total.0 + 1,
+                                    total.1 + played.compared,
+                                    total.2 + played.differing,
+                                );
+                                counts.insert(stretch.name.clone(), played.differing);
+                            }
+                        }
+                    }
+                    for (weapon, (stretches, compared, differing)) in &per_weapon {
+                        println!(
+                            "{weapon}: {stretches} stretches, {differing} of {compared} records differ"
+                        );
+                    }
+                    assert!(
+                        start_faults.is_empty(),
+                        "start faults:\n{}",
+                        start_faults.join("\n")
+                    );
+                    let stored_path = repo_path(STORED_COUNTS);
+                    if std::env::var_os(STORE_SWITCH).is_some() {
+                        std::fs::create_dir_all(stored_path.parent().expect("a folder"))
+                            .expect("the counts folder");
+                        std::fs::write(
+                            &stored_path,
+                            serde_json::to_string_pretty(&counts).expect("counts"),
+                        )
+                        .expect("the stored counts");
+                        return;
+                    }
+                    let stored: BTreeMap<String, usize> = serde_json::from_str(
+                        &std::fs::read_to_string(&stored_path).unwrap_or_else(|error| {
+                            panic!(
+                                "{}: {error}; run once with {STORE_SWITCH}=1 to store the counts",
+                                stored_path.display()
+                            )
+                        }),
+                    )
+                    .expect("the stored counts");
+                    assert_eq!(
+                        stored.keys().collect::<Vec<_>>(),
+                        counts.keys().collect::<Vec<_>>(),
+                        "the stretches changed; run with {STORE_SWITCH}=1 to store them"
+                    );
+                    let worse: Vec<String> = counts
+                        .iter()
+                        .filter(|(name, count)| **count > stored[*name])
+                        .map(|(name, count)| format!("{name}: {} -> {count}", stored[name]))
+                        .collect();
+                    let better: Vec<String> = counts
+                        .iter()
+                        .filter(|(name, count)| **count < stored[*name])
+                        .map(|(name, count)| format!("{name}: {} -> {count}", stored[name]))
+                        .collect();
+                    println!("better (store them with {STORE_SWITCH}=1): {better:?}");
+                    assert!(
+                        worse.is_empty(),
+                        "stretches that play less like retail:\n{}",
+                        worse.join("\n")
+                    );
                 }
             }
         }
