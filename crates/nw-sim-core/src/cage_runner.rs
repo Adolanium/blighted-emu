@@ -3187,13 +3187,27 @@ impl CageRunner {
     /// `IsRequestingInteraction OpenConversation`, and the client kept state 23 (its own
     /// fragment's) where `Idle` alone plays in 30; each E press of the talk was then a take-over
     /// that replayed the press. The census has `Idle` in state 23 in 1,773 starts.
+    ///
+    /// A case fragment that its list has no row of takes the slayer state only: the fragment
+    /// the action plays goes on, with its sequence, time and transitions. Observed (retail
+    /// client traces 2026-12-16 a, b, d and e): `Bow_Shoot` from the bow's reload played
+    /// `Bow_Shoot_UpperBody` (sequence 34) and took its `Bow_Charge` case (`aim_shoot_hold`) a
+    /// record later; `Bow_Charge` has no row in build 25810808. The client showed state 35 with
+    /// sequence 34 and went on to `Bow_Reload` 13 records after the shot started, as the shot's
+    /// own transition at 467 ms does, 15 times of 16 (16a records 22167 to 22180, 16d 5415 to
+    /// 5428, 16e 3377 to 3390); the aim layer played on. Ours ended `Bow_Shoot` a record after
+    /// the case with no sequence, stopped and restarted `AimPose`, and the client was taken
+    /// over each record of the aimed shot (live 2026-12-18 17:56:10 UTC, records 13977 to
+    /// 13992).
     fn apply_fragment_case(&self, state: &mut RunnerState, index: usize, fragment: String) {
-        let action = self.action(state.running[index].entry);
+        let entry = state.running[index].entry;
+        let action = self.action(entry);
+        let case_has_row = self.row(entry, &fragment, &[], None).is_some();
         let running = &mut state.running[index];
         let kept = self
             .slayer_state(running)
             .filter(|&(layer, state)| self.states.plays_in(&fragment, layer, state));
-        if running.fragment == running.state_fragment {
+        if case_has_row && running.fragment == running.state_fragment {
             running.fragment_step = Self::fragment_cooldowns(action, &fragment).next().is_some();
             running.fragment.clone_from(&fragment);
         }
@@ -4617,14 +4631,14 @@ impl CageRunner {
     }
 
     /// The layer fragment of `running` has no row for its tags and was shown for
-    /// [`ROWLESS_FRAGMENT_RECORDS`] records: the action ends, as its fragment is done.
-    /// Observed (patched client trace, live 2026-12-17 12:51:11 UTC, records 9769 to 9771):
-    /// `Bow_Shoot` from the bow's reload took its `Bow_Charge` case (`aim_shoot_hold`), which
-    /// has no standing row; the client showed state 35 with no sequence for a record and rested
-    /// in the next. Ours kept `Bow_Shoot` with no clip for 2,500 records: its `IfFragmentDone`
-    /// never held, the weapon scope stayed taken (no weapon swap), `AimPose` stayed on, and the
-    /// client was taken over 177 times a minute. Inferred: a fragment the client finds no clip
-    /// for is done at once.
+    /// [`ROWLESS_FRAGMENT_RECORDS`] records: the action ends, as its fragment is done. Observed
+    /// (live 2026-12-17, before a case with no row kept the played fragment): ours kept
+    /// `Bow_Shoot` on its rowless `Bow_Charge` with no clip for 2,500 records; its
+    /// `IfFragmentDone` never held, the weapon scope stayed taken (no weapon swap), `AimPose`
+    /// stayed on, and the client was taken over 177 times a minute. A fragment case with no
+    /// row no longer comes here ([`CageRunner::apply_fragment_case`]); an action whose own
+    /// fragment has no row does. Inferred: a fragment the client finds no clip for is done at
+    /// once; the client's own record count for it is Unknown.
     fn rowless_fragment_ended(
         &self,
         running: &Running,
@@ -8110,10 +8124,102 @@ mod tests {
         );
     }
 
+    /// A fragment case that its list has no row of takes the slayer state only
+    /// ([`CageRunner::apply_fragment_case`]): the own fragment plays on past
+    /// [`ROWLESS_FRAGMENT_RECORDS`], and its transition goes on at its time, as retail's
+    /// `Bow_Shoot` on its rowless `Bow_Charge` went on to `Bow_Reload` at the shot's 467 ms.
+    #[test]
+    fn a_fragment_case_with_no_row_keeps_the_own_fragment_and_takes_its_state() {
+        const SHOOT: &str = "Bow_Shoot";
+        const SHOOT_FRAGMENT: &str = "Bow_Shoot_UpperBody";
+        const CHARGE: &str = "Bow_Charge";
+        const RELOAD: &str = "Bow_Reload";
+        const RELOAD_FRAGMENT: &str = "Bow_Reload_UpperBody";
+        const SHOOT_KEY: &str = "attack_shoot";
+        const HOLD_KEY: &str = "aim_shoot_hold";
+        const NO_KEY: &str = "never_pressed";
+        const SHOOT_STATE: u8 = 38;
+        const CHARGE_STATE: u8 = 35;
+        const SHOOT_MS: u64 = 667;
+        const RELOAD_FROM_MS: u64 = 467;
+        const RELOAD_MS: u64 = 1_267;
+        let shoot = ListAction {
+            fragment_cases: vec![FragmentCase {
+                condition: Condition::Input(InputTest::named(HOLD_KEY)),
+                fragment: CHARGE.to_owned(),
+            }],
+            ..action(
+                SHOOT,
+                SHOOT_FRAGMENT,
+                Condition::Input(InputTest::named(SHOOT_KEY)),
+            )
+        };
+        let reload = action(
+            RELOAD,
+            RELOAD_FRAGMENT,
+            Condition::Input(InputTest::named(NO_KEY)),
+        );
+        let shot_row = FragmentRow {
+            transitions: vec![FragmentTransition {
+                to: TransitionTo::Action(RELOAD.to_owned()),
+                input: None,
+                condition: None,
+                start_ms: RELOAD_FROM_MS,
+                end_ms: None,
+                buffer_start_ms: None,
+                locked_key: None,
+            }],
+            ..row(SHOOT_FRAGMENT, SHOOT_MS, false)
+        };
+        let cage = one_list(
+            vec![shoot, reload],
+            &[SHOOT, RELOAD],
+            vec![shot_row, row(RELOAD_FRAGMENT, RELOAD_MS, false)],
+            Vec::new(),
+        );
+        let states = FragmentStates {
+            fragments: vec![
+                body_state(SHOOT_FRAGMENT, SHOOT_STATE),
+                body_state(CHARGE, CHARGE_STATE),
+                body_state(RELOAD_FRAGMENT, SHOOT_STATE),
+            ],
+        };
+        let runner = CageRunner::new(Arc::new(cage), Arc::new(slayer()), Arc::new(states));
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        let plays = runner.step(&mut state, &frame(&[SHOOT_KEY, HOLD_KEY], &[], &engine));
+        assert_eq!(
+            state.running[0].fragment, SHOOT_FRAGMENT,
+            "the shot plays on"
+        );
+        assert_eq!(state.running[0].state_fragment, CHARGE);
+        assert!(
+            plays
+                .iter()
+                .any(|play| play.state == CHARGE_STATE && play.fragment == SHOOT_FRAGMENT),
+            "the case's state with the shot's fragment: {plays:?}"
+        );
+        // The press record is record 0, and its frame counts in the fragment's time.
+        let reload_record = RELOAD_FROM_MS.div_ceil(FRAME_MS) - 1;
+        assert!(reload_record > ROWLESS_FRAGMENT_RECORDS);
+        for record in 1..=reload_record {
+            runner.step(&mut state, &frame(&[HOLD_KEY], &[], &engine));
+            let expected = if record < reload_record {
+                SHOOT
+            } else {
+                RELOAD
+            };
+            assert_eq!(
+                running_names(&runner, &state),
+                [expected],
+                "record {record}"
+            );
+        }
+    }
+
     /// A layer fragment with no row for its tags ends its action after
-    /// [`ROWLESS_FRAGMENT_RECORDS`] records ([`CageRunner::rowless_fragment_ended`]), as the
-    /// client rested from the bow's rowless `Bow_Charge` (live 2026-12-17, records 9769 to 9771);
-    /// the same action with a row plays on.
+    /// [`ROWLESS_FRAGMENT_RECORDS`] records ([`CageRunner::rowless_fragment_ended`]); the same
+    /// action with a row plays on.
     #[test]
     fn an_action_whose_fragment_has_no_row_ends_after_two_records() {
         const SHOOT_KEY: &str = "attack_shoot";
