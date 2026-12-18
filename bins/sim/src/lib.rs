@@ -12,6 +12,8 @@ pub mod gameplay;
 pub mod gateways;
 pub mod instance_link;
 pub mod invite_rules;
+#[cfg(test)]
+mod log_lines;
 pub mod login;
 pub mod loop_clock;
 pub mod maintenance;

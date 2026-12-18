@@ -5814,40 +5814,6 @@ pub(crate) mod tests {
         assert!(effects.contains(&Effect::RemoveItem("1hSwordT2_FTUE".to_owned(), 1)));
     }
 
-    /// The messages and fields of the debug lines written while a test runs.
-    #[derive(Default)]
-    struct Lines(std::sync::Mutex<Vec<String>>);
-
-    impl tracing::Subscriber for Lines {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn event(&self, event: &tracing::Event<'_>) {
-            struct Text(String);
-            impl tracing::field::Visit for Text {
-                fn record_debug(
-                    &mut self,
-                    field: &tracing::field::Field,
-                    value: &dyn std::fmt::Debug,
-                ) {
-                    self.0.push_str(&format!(" {}={value:?}", field.name()));
-                }
-            }
-            let mut text = Text(String::new());
-            event.record(&mut text);
-            if let Ok(mut lines) = self.0.lock() {
-                lines.push(text.0);
-            }
-        }
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
-    }
-
     #[test]
     fn an_owned_run_logs_each_task_change_once_and_an_uncounted_event() {
         const PLAYER: u64 = 9;
@@ -5864,7 +5830,7 @@ pub(crate) mod tests {
             },
         ];
         let tree = Arc::new(ObjectiveTree::build(&rows, "Root").expect("tree"));
-        let lines = Arc::new(Lines::default());
+        let lines = Arc::new(crate::log_lines::Lines::default());
         let kill = |vitals_id| Event::Killed {
             vitals_id,
             categories: &[],
@@ -5884,7 +5850,7 @@ pub(crate) mod tests {
             run.event(kill("Wolf"), NOW);
             assert!(run.finished());
         });
-        let lines = lines.0.lock().expect("lines").clone();
+        let lines = lines.taken();
         let of = |task: &str, change: &str| {
             lines
                 .iter()
