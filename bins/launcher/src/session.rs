@@ -29,7 +29,7 @@ use crate::options::{DEFAULT_PREFIX_DIR, LaunchOptions, ProtonSwitch};
 use crate::patch_client::ensure_patched;
 use crate::patch_lua::ensure_lua_patched;
 use crate::server::api_base_url;
-use crate::settings::{Settings, ThemeChoice, same_server};
+use crate::settings::{Settings, ThemeChoice, TokenVault, platform_vault, same_server};
 use crate::steam::{self, Found};
 use crate::updates::GAME_RUNNING_REFUSAL;
 
@@ -432,6 +432,9 @@ pub struct View {
 pub struct Session {
     settings_path: PathBuf,
     settings: Settings,
+    /// The token vault for saved servers: the platform vault in production, an in-memory one in
+    /// tests so they never touch the real credential store.
+    vault: Option<Box<dyn TokenVault>>,
     /// The address of the server in use, as typed.
     server_input: String,
     connection: Option<(LauncherApi, LauncherInfo)>,
@@ -461,6 +464,7 @@ impl Session {
         Self {
             settings_path,
             settings,
+            vault: platform_vault(),
             server_input,
             connection: None,
             status: Status::not_connected(),
@@ -498,7 +502,10 @@ impl Session {
     }
 
     fn save(&mut self) {
-        if let Err(error) = self.settings.save(&self.settings_path) {
+        if let Err(error) = self
+            .settings
+            .save_with(&self.settings_path, self.vault.as_deref())
+        {
             self.status = Status::error(error.to_string());
         }
     }
@@ -1069,15 +1076,23 @@ mod tests {
     use nw_protocol::aws_mirror::{AwsMirror, CLIENT_PING_PORT};
 
     use super::*;
+    use crate::settings::MemoryVault;
 
     fn session() -> (tempfile::TempDir, Session) {
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join("settings.json");
-        let session = Session::new(path, Settings::default(), Found::default());
+        let mut session = Session::new(path, Settings::default(), Found::default());
+        session.vault = Some(Box::new(MemoryVault::default()));
         (dir, session)
     }
 
+    /// The settings `session` saved, read through its own vault.
+    fn saved_settings(session: &Session) -> Settings {
+        Settings::load_with(&session.settings_path, session.vault.as_deref()).expect("load")
+    }
+
     fn api() -> LauncherApi {
+        crate::install_crypto_provider();
         LauncherApi::new("https://login.example.org".to_owned()).expect("api")
     }
 
@@ -1154,7 +1169,7 @@ mod tests {
         assert_eq!(session.status().detail, "Connected to Test world.");
         session.apply(Event::LoggedIn("token".to_owned()));
         assert_eq!(session.status().word, "logged in");
-        let saved = Settings::load(&session.settings_path).expect("load");
+        let saved = saved_settings(&session);
         let profile = saved.selected_profile().expect("the server is saved");
         assert_eq!(
             (profile.name.as_str(), profile.server.as_str()),
@@ -1185,7 +1200,7 @@ mod tests {
             "an empty name keeps the old one"
         );
         session.rename("Main");
-        let saved = Settings::load(&session.settings_path).expect("load");
+        let saved = saved_settings(&session);
         assert_eq!(saved.profiles[0].name, "Main");
         assert!(session.connect("example.org").is_some());
         assert_eq!(session.view().server_input, "example.org");
@@ -1194,7 +1209,7 @@ mod tests {
         assert_eq!(session.status(), &Status::not_connected());
         let view = session.view();
         assert!(view.facts.is_none() && view.server_input.is_empty());
-        let saved = Settings::load(&session.settings_path).expect("load");
+        let saved = saved_settings(&session);
         assert!(saved.profiles.is_empty() && saved.selected.is_none());
     }
 
