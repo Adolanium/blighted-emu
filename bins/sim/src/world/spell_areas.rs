@@ -145,10 +145,29 @@ enum AreaCaster {
     GameMode,
 }
 
+/// What an `AttachToOwner` area ([`SpellRow::attach_to_owner`]) moves with: the owner of its
+/// slice. Observed (retail `20261010-122623-479`, 18 Sticky Bombs, whose blast
+/// `Musket_StickyBomb_Explosion` sets `AttachToOwner`): the 9 blasts of bombs stuck to the
+/// ground (projectile flags 1) spawned 0.0 m from where the bomb stuck, the 8 of bombs stuck to
+/// a body (flags 3, with its id) 0.0 to 7.7 m away, as the body moved in the 2.9 s fuse.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum AreaHolder {
+    /// Its caster: an area cast where the caster stands.
+    Caster,
+    /// The mob or PvP foe (by number, [`SimWorld::target_at`]) that its shot stuck to.
+    Target(u64),
+    /// The friendly player (by entity bits) that its shot stuck to.
+    Friend(u64),
+    /// The level: its shot stuck to a solid or flew to its end, and it stays there.
+    Level,
+}
+
 /// A spell area of a player or a mob.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct SpellArea {
     caster: AreaCaster,
+    /// What it moves with when its spell is `AttachToOwner`.
+    holder: AreaHolder,
     /// The caster's number, the source of the effects.
     source: u64,
     spell: SpellRow,
@@ -254,6 +273,7 @@ impl SpellArea {
     ) -> Self {
         Self {
             caster,
+            holder: AreaHolder::Caster,
             source,
             spell: spell.clone(),
             centre,
@@ -270,6 +290,11 @@ impl SpellArea {
             blast_hits: Vec::new(),
             ended: false,
         }
+    }
+
+    /// The area opened by a shot that stuck to `holder`.
+    pub(super) fn held_by(self, holder: AreaHolder) -> Self {
+        Self { holder, ..self }
     }
 
     /// When damage volume `blast` of its spell stops: its own end, else the area's.
@@ -417,10 +442,24 @@ impl SimWorld {
         ));
     }
 
-    /// Where the owner of `area` stands now: its player, its mob, or the player a game mode
-    /// cast it on. An `AttachToOwner` area moves with it (`Rune_SpinningSwords_AttachedToPlayer`,
-    /// `VoidGauntlet_SiphonAura_AoE`).
+    /// Where the owner of `area` stands now: the body its shot stuck to ([`AreaHolder`]), else
+    /// its player, its mob, or the player a game mode cast it on; `None` when it stays. An
+    /// `AttachToOwner` area moves with it (`Rune_SpinningSwords_AttachedToPlayer`,
+    /// `VoidGauntlet_SiphonAura_AoE`, the Sticky Bomb's blast).
     fn area_owner_at(&mut self, area: &SpellArea) -> Option<Position> {
+        match area.holder {
+            AreaHolder::Caster => {}
+            AreaHolder::Target(target) => return self.target_at(target),
+            AreaHolder::Friend(bits) => {
+                return Some(
+                    self.world
+                        .get::<Body>(Entity::from_bits(bits))?
+                        .motion
+                        .position(),
+                );
+            }
+            AreaHolder::Level => return None,
+        }
         let entity = match &area.caster {
             AreaCaster::Player { entity, .. } => *entity,
             AreaCaster::Mob { .. } => return self.mobs.get(area.source).map(|mob| mob.position),
@@ -1260,6 +1299,43 @@ mod tests {
             .map(|area| (area.spell.attach_to_owner, area.centre.x))
             .collect();
         assert_eq!(xs, [(false, 0.0), (true, MOVED_X)], "{xs:?}");
+    }
+
+    /// Retail `20261010-122623-479`: the Sticky Bomb's blast (`AttachToOwner`) spawned where
+    /// the body the bomb stuck to had moved (0.0 to 7.7 m from the stick, 8 bombs), and on the
+    /// stick itself for a bomb stuck to the ground (9 bombs). Ours, before: it moved with the
+    /// thrower.
+    #[test]
+    fn a_shot_s_attached_area_moves_with_what_the_shot_stuck_to() {
+        use crate::mobs::mob_entity;
+        use crate::world::tests::{join, table, test_spawn, world_with_spawns};
+        const PLAYER: u64 = 1;
+        const PLAYER_X: f32 = 5.0;
+        const MOVED_X: f32 = 30.0;
+        let mut world = world_with_spawns(vec![test_spawn(MOB_AT.x)]);
+        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        join(&mut world, PLAYER, PLAYER_X);
+        let mob = mob_entity(0);
+        world.mobs.wake(mob);
+        let stick = world.mobs.get(mob).expect("mob").position;
+        let blast = SpellRow {
+            attach_to_owner: true,
+            duration_ms: Some(i64::try_from(10 * NOW).expect("ms")),
+            ..bomb("Enemy")
+        };
+        for holder in [AreaHolder::Target(mob), AreaHolder::Level] {
+            world.open_spell_area(
+                SpellArea::of(AreaCaster::GameMode, PLAYER, &blast, (stick, 0.0), NOW, 0.0)
+                    .held_by(holder),
+            );
+        }
+        world.mobs.get_mut(mob).expect("mob").position = Position {
+            x: MOVED_X,
+            ..stick
+        };
+        world.tick_spell_areas(NOW + 1);
+        let xs: Vec<f32> = world.spell_areas.iter().map(|area| area.centre.x).collect();
+        assert_eq!(xs, [MOVED_X, stick.x], "{xs:?}");
     }
 
     /// Client data (`greataxe_gravitywell_vortex`): Gravity Well's vortex pulls each mob in its

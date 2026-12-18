@@ -743,8 +743,10 @@ fn run_step(
         }
         Step::PlayerAttacks => {
             let out = layout.file(PLAYER_ATTACKS);
-            let rows = BundleRows::of(&ContentBundle::load(layout)?.tables);
-            let (stances, report) = build_stances(&read_sources(&source()?, &rows)?, &rows);
+            let tables = ContentBundle::load(layout)?.tables;
+            let rows = BundleRows::of(&tables);
+            let (stances, report) =
+                build_stances(&read_sources(&source()?, &rows)?, &rows, &tables);
             write_stances(&out, &stances)?;
             print_player_attacks(&report, &out);
             vec![FileRef::build(PLAYER_ATTACKS)]

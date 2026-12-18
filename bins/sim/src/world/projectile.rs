@@ -38,7 +38,7 @@
 //! those retail hits, the new one 2,568.
 
 use nw_bus::ConnectionRef;
-use nw_content::player_attacks::Flight;
+use nw_content::player_attacks::{Flight, ShotLaunch};
 use nw_sim_core::{Ground, Position};
 
 use super::SimWorld;
@@ -85,6 +85,11 @@ impl Shot {
             flight: Some(flight),
             splash_m: 0.0,
         }
+    }
+
+    /// Where it leaves its shooter ([`Flight::launch`]); `None`: the middle of the body.
+    fn launch(&self) -> Option<ShotLaunch> {
+        self.flight.and_then(|flight| flight.launch)
     }
 
     /// A hit scan of `range_m` ([`AttackHit::HitScan`]).
@@ -440,7 +445,7 @@ impl SimWorld {
 
     /// The player of `attacker` at `position` fires `shot` of the attack whose hit is `hit` at
     /// `now_ms`, along `aim`. The mob it meets of `places` is hit when the shot gets there
-    /// ([`SimWorld::projectile_flights_due`]).
+    /// ([`SimWorld::projectile_flights_due`]). Gives the outcomes and where the shot ends.
     pub(super) fn cast(
         &mut self,
         attacker: &ConnectionRef,
@@ -448,7 +453,7 @@ impl SimWorld {
         (position, aim): (Position, AimLine),
         places: &[(u64, Position, Capsule)],
         now_ms: u64,
-    ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
+    ) -> (Vec<Result<AttackOutcome, AttackRefusal>>, ShotEnd) {
         let shot_places = self.shot_places(places, position, aim);
         let places = shot_places.as_slice();
         let met = first_on_line(&shot, position, aim, places);
@@ -476,13 +481,13 @@ impl SimWorld {
                     flight_s,
                     now_ms,
                 );
-                Vec::new()
+                (Vec::new(), end)
             }
             ShotEnd::Level { stop, flight_s } => {
                 self.launch_to_level(attacker, (shot, hit), (stop, entity), flight_s, now_ms);
-                vec![Ok(AttackOutcome::Missed)]
+                (vec![Ok(AttackOutcome::Missed)], end)
             }
-            ShotEnd::Free => vec![Ok(AttackOutcome::Missed)],
+            ShotEnd::Free => (vec![Ok(AttackOutcome::Missed)], end),
         }
     }
 
@@ -704,6 +709,40 @@ impl SimWorld {
         AimLine::of(from, point, yaw, aim.pitch)
     }
 
+    /// The place and the line of `shot` that a player standing at `from` fires with `aim`
+    /// ([`SimWorld::shot_aim`]). A shot that leaves from the character ([`ShotLaunch`]) leaves
+    /// its offset, turned with the yaw of the aim, and climbs its pitch above the line from there
+    /// to the aim; the place is the one whose body middle ([`muzzle_of`]) is that point, so the
+    /// shot's way, its crosshair point and the shot other players see all start there.
+    pub(super) fn launch_aim(
+        &self,
+        shot: &Shot,
+        (from, aim): (Position, Aim),
+        bodies: &[(u64, Position, Capsule)],
+    ) -> Option<(Position, AimLine)> {
+        let Some(launch) = shot.launch() else {
+            return self
+                .shot_aim(shot, (from, aim), bodies)
+                .map(|line| (from, line));
+        };
+        let yaw = Self::aim_yaw(aim.lock_target, aim.facing, from, bodies)?;
+        let [right_m, ahead_m, up_m] = launch.offset_m;
+        let (sin, cos) = yaw.sin_cos();
+        let place = Position {
+            x: from.x + right_m * cos - ahead_m * sin,
+            y: from.y + right_m * sin + ahead_m * cos,
+            z: from.z + up_m - PLAYER_CAPSULE.height_m * HALF,
+        };
+        let line = self.shot_aim(shot, (place, aim), bodies)?;
+        Some((
+            place,
+            AimLine {
+                pitch: line.pitch - launch.pitch_deg.to_radians(),
+                ..line
+            },
+        ))
+    }
+
     /// The point under the crosshair of a camera at `camera` that looks along `look`, for `shot`
     /// of a shooter standing at `from`: where the look meets the first body of `bodies` (the
     /// point of the look nearest the body's middle, [`body_on_line`]) or, before it, the level
@@ -914,6 +953,7 @@ pub(super) mod tests {
             time_for_max_speed_s: 1.0,
             gravity_mps2: 0.0,
             lifetime_s: 0.5,
+            launch: None,
         },
     );
     /// The bow's hip shot (`Bow` / `Basic`: 100 m, radius 0.15; `basic_arrow`: gravity 9.8, 10 s).
@@ -926,6 +966,7 @@ pub(super) mod tests {
             time_for_max_speed_s: 1.0,
             gravity_mps2: 9.8,
             lifetime_s: 10.0,
+            launch: None,
         },
     );
 
@@ -1210,6 +1251,7 @@ pub(super) mod tests {
             time_for_max_speed_s: 0.1,
             gravity_mps2: TOSS_FALL_MPS2,
             lifetime_s: 4.0,
+            launch: None,
         },
     );
 
@@ -1413,6 +1455,56 @@ pub(super) mod tests {
         );
     }
 
+    /// A shot that leaves from the character (the musket's Sticky Bomb, `Musket/StickyBomb`:
+    /// 0.4 m right, 0.1 m ahead, 1.75 m up, 10 degrees) starts at that offset, turned with the
+    /// aim's yaw, and climbs 10 degrees above its line. Retail (18 throws): it spawned 0.40 m
+    /// right, 0.11 m ahead and 1.73 m up, 9.5 degrees above the look. A shot without a launch
+    /// keeps the shooter's place and its line.
+    #[test]
+    fn a_shot_from_the_character_leaves_its_offset_and_climbs_its_pitch() {
+        const RIGHT_M: f32 = 0.4;
+        const AHEAD_M: f32 = 0.1;
+        const UP_M: f32 = 1.75;
+        const PITCH_DEG: f32 = 10.0;
+        const FACING_WEST: f32 = std::f32::consts::FRAC_PI_2;
+        let bomb = Shot::projectile(
+            ARROW.range_m,
+            ARROW.radius_m,
+            Flight {
+                launch: Some(ShotLaunch {
+                    offset_m: [RIGHT_M, AHEAD_M, UP_M],
+                    pitch_deg: PITCH_DEG,
+                }),
+                ..ARROW.flight.expect("a flight")
+            },
+        );
+        let world = wall_world();
+        let camera = Position {
+            z: FROM.z + 1.7,
+            ..at(4.0, 0.0)
+        };
+        let west = Aim {
+            camera: None,
+            ..live_aim(FACING_WEST, 0.0, camera)
+        };
+        let (place, line) = world.launch_aim(&bomb, (FROM, west), &[]).expect("a line");
+        let muzzle = muzzle_of(place);
+        // West: ahead is -x and right is +y.
+        assert!((muzzle.x - (FROM.x - AHEAD_M)).abs() < 1e-4, "{muzzle:?}");
+        assert!((muzzle.y - (FROM.y + RIGHT_M)).abs() < 1e-4, "{muzzle:?}");
+        assert!((muzzle.z - (FROM.z + UP_M)).abs() < 1e-4, "{muzzle:?}");
+        assert!(
+            (line.pitch + PITCH_DEG.to_radians()).abs() < 1e-4,
+            "{line:?}"
+        );
+        assert_eq!(
+            world.launch_aim(&ARROW, (FROM, west), &[]),
+            world
+                .shot_aim(&ARROW, (FROM, west), &[])
+                .map(|line| (FROM, line))
+        );
+    }
+
     #[test]
     fn an_aim_without_a_camera_or_with_a_lock_keeps_its_line() {
         let world = wall_world();
@@ -1472,6 +1564,7 @@ pub(super) mod tests {
             time_for_max_speed_s: 0.0,
             gravity_mps2: 0.0,
             lifetime_s: 0.5,
+            launch: None,
         },
     );
 

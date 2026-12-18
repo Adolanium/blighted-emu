@@ -4446,7 +4446,9 @@ impl SimWorld {
     }
 
     /// Fires `shot` of `swing` from `position` along its aim ([`SimWorld::shot_aim`]) at
-    /// `now_ms`.
+    /// `now_ms`. The shot of a flying spell ([`BasicAttack::spell`]) puts the spell's status
+    /// effects on the mob it hurts and opens its secondary and tertiary spells where it ends
+    /// ([`SimWorld::open_inner_spells`]).
     fn fire(
         &mut self,
         swing: &PlayerSwing,
@@ -4455,16 +4457,32 @@ impl SimWorld {
         places: &[(u64, Position, Capsule)],
         now_ms: u64,
     ) -> Landing {
-        let Some(line) = self.shot_aim(&shot, (position, swing.aim), places) else {
+        let Some((position, line)) = self.launch_aim(&shot, (position, swing.aim), places) else {
             return Landing::Done(vec![Err(AttackRefusal::NoAim)]);
         };
-        Landing::Done(self.cast(
+        let spell = swing.attack.spell.as_deref().and_then(|spell| {
+            let shooter = self.by_connection.get(&swing.attacker).copied()?;
+            Some((spell, self.caster(shooter)?.launched_from(position)))
+        });
+        let effects = spell
+            .as_ref()
+            .filter(|(spell, _)| !spell.status_effects.is_empty())
+            .map(|(spell, caster)| (spell.status_effects.as_slice(), caster.number));
+        let hit = ShotHit {
+            effects,
+            ..ShotHit::plain(swing.attack.damage_row.as_str())
+        };
+        let (outcomes, end) = self.cast(
             &swing.attacker,
-            (shot, ShotHit::plain(swing.attack.damage_row.as_str())),
+            (shot, hit),
             (position, line),
             places,
             now_ms,
-        ))
+        );
+        if let Some((spell, caster)) = spell {
+            self.open_inner_spells(&caster, spell, (&shot, line), (end, None), now_ms);
+        }
+        Landing::Done(outcomes)
     }
 
     /// What an attack sees of the mob `target`: here, or a ghost of its owner.

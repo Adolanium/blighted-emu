@@ -12,6 +12,7 @@
 //! costs that its actions and fragment entries name ([`table_ids`]), and the `SpellData` row of
 //! each cast (abilities design note, 2026-10-31).
 
+use std::cell::RefCell;
 #[cfg(test)]
 use std::collections::BTreeSet;
 use std::collections::{BTreeMap, HashMap};
@@ -21,7 +22,7 @@ use nw_content::player_abilities::{
     AbilityCast, AbilityList, FragmentCast, FragmentMarker, FragmentRow, FragmentTransition,
     ListAction, ManaPay, PlayerAbilities, SpellProjectile, SpellRow, TransitionTo,
 };
-use nw_content::player_attacks::{AttackHit, AttackMotion, stance_tags};
+use nw_content::player_attacks::{AttackHit, AttackMotion, Flight, stance_tags};
 use nw_formats::input_profile::input_actions;
 use nw_formats::mannequin::{
     ActionList, Condition, Fragment, GridList, ProcClip, TagChange, TagDefinition, TagGroup,
@@ -124,6 +125,17 @@ impl<'a> AbilityRows<'a> {
     /// The spell row `id`, with its projectile from `sources`, its slice's lasting and its
     /// secondary and tertiary spells (when `with_inner`); a ranged spell without its ranged
     /// attack or flight, and an inner spell without a row, go into `skipped`.
+    /// [`AbilityRows::spell`] with its inner spells, for the flying spells of the cast clips
+    /// that make a fragment's hit ([`crate::player_attacks::SpellOf`]); what it leaves out goes
+    /// into `notes`.
+    pub(crate) fn spell_of<'s>(
+        &'s self,
+        sources: &'s AnimationSources,
+        notes: &'s RefCell<Vec<(String, String)>>,
+    ) -> impl Fn(&str) -> Option<SpellRow> + 's {
+        move |id| self.spell(id, sources, &mut notes.borrow_mut(), true)
+    }
+
     fn spell(
         &self,
         id: &str,
@@ -193,7 +205,10 @@ fn spell_projectile(
         None
     } else {
         let prefab = row.spell_prefab_path.as_deref()?.to_lowercase();
-        Some(*sources.flights.get(&prefab)?)
+        Some(Flight {
+            launch: shot.launch,
+            ..*sources.flights.get(&prefab)?
+        })
     };
     Some(SpellProjectile {
         range_m: shot.range_m,
@@ -704,10 +719,12 @@ fn fragment_row(
 ) -> Option<FragmentRow> {
     let scopes = sources.controller.scopes_of(fragment_name, entry);
     let player = root_scope_entry(sources, fragment_name, entry, scopes);
+    let spell_notes = RefCell::new(Vec::new());
+    let spell_of = data.spell_of(sources, &spell_notes);
     let mine = |stance: &ListStance<'_>| {
         fragment_attack(
             sources,
-            rows,
+            (rows, &spell_of),
             stance.weapon,
             stance.body.as_ref(),
             entry,
@@ -746,6 +763,7 @@ fn fragment_row(
         hit.map_err(|why| skipped.push((format!("{action_name} hit"), why)))
             .ok()
     });
+    skipped.extend(spell_notes.take());
     let length_ms = hit.as_ref().map_or_else(
         || {
             player
@@ -1017,6 +1035,7 @@ mod tests {
         time_for_max_speed_s: 0.0,
         gravity_mps2: 0.0,
         lifetime_s: 2.0,
+        launch: None,
     };
 
     fn sources() -> AnimationSources {
@@ -1041,6 +1060,7 @@ mod tests {
                         range_m: RANGE_M,
                         radius_m: RADIUS_M,
                         hit_scan: false,
+                        launch: None,
                     },
                 ),
                 (
@@ -1050,6 +1070,7 @@ mod tests {
                         range_m: RANGE_M,
                         radius_m: 0.0,
                         hit_scan: true,
+                        launch: None,
                     },
                 ),
             ]),

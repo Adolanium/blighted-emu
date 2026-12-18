@@ -44,7 +44,7 @@ use super::progression::Masteries;
 use super::projectile::{
     AimLine, Shot, ShotEnd, ShotHit, first_on_line, flight_ms, look_meets_level, meets_head,
 };
-use super::spell_areas::SpellArea;
+use super::spell_areas::{AreaHolder, SpellArea};
 use super::status_effects::StatusEffects;
 use super::{Player, SimWorld};
 use crate::combat::{AttackOutcome, AttackRefusal};
@@ -1169,6 +1169,7 @@ fn filled_slots(gear: &Gear) -> Vec<&'static str> {
     )
 }
 /// A player that casts a spell.
+#[derive(Clone)]
 pub(super) struct Caster {
     pub(super) entity: Entity,
     pub(super) connection: ConnectionRef,
@@ -1182,6 +1183,14 @@ pub(super) struct Caster {
 }
 
 impl Caster {
+    /// The caster with its shot leaving `from` ([`SimWorld::launch_aim`]).
+    pub(super) fn launched_from(&self, from: Position) -> Self {
+        Self {
+            from,
+            ..self.clone()
+        }
+    }
+
     /// The yaw of its look; north without one.
     pub(super) fn yaw(&self) -> f32 {
         self.view.map_or(0.0, |view| view.yaw)
@@ -1385,7 +1394,7 @@ impl SimWorld {
     }
 
     /// Player `entity` as the caster of a spell.
-    fn caster(&self, entity: Entity) -> Option<Caster> {
+    pub(super) fn caster(&self, entity: Entity) -> Option<Caster> {
         let player = self.world.get::<Player>(entity)?;
         let body = self.world.get::<super::Body>(entity)?;
         Some(Caster {
@@ -1451,9 +1460,10 @@ impl SimWorld {
             point: fresh_aim(caster.aim, now_ms),
             camera: caster.camera,
         };
-        let Some(aim) = self.shot_aim(&shot, (caster.from, aim), &bodies) else {
+        let Some((from, aim)) = self.launch_aim(&shot, (caster.from, aim), &bodies) else {
             return vec![Err(AttackRefusal::NoAim)];
         };
+        let caster = &caster.launched_from(from);
         let places = self.shot_places(&places, caster.from, aim);
         let met_mob = reaches_enemies
             .then(|| first_on_line(&shot, caster.from, aim, &places))
@@ -1540,16 +1550,33 @@ impl SimWorld {
                 land_ms: now_ms.saturating_add(flight_ms(flight_s)),
             });
         }
-        let inner: Vec<SpellRow> = spell.inner_spells().collect();
-        if !inner.is_empty() {
-            let (at, flight_s) = self.shot_end(caster, &shot, aim, stop, met_friend);
-            let opens_ms = now_ms.saturating_add(flight_ms(flight_s));
-            let heal_base = self.spell_heal_base(caster.entity);
-            for inner in &inner {
-                self.open_spell_area(SpellArea::new(caster, inner, at, opens_ms, heal_base));
-            }
-        }
+        self.open_inner_spells(caster, spell, (&shot, aim), (stop, met_friend), now_ms);
         results
+    }
+
+    /// Opens the secondary and tertiary spells of `spell` ([`SpellRow::inner_spells`]) where
+    /// `shot` of `caster` along `aim` ends ([`SimWorld::shot_end`]: `stop`, or the friend it met
+    /// first), when it gets there.
+    pub(super) fn open_inner_spells(
+        &mut self,
+        caster: &Caster,
+        spell: &SpellRow,
+        (shot, aim): (&Shot, AimLine),
+        (stop, met_friend): (ShotEnd, Option<(u64, f32)>),
+        now_ms: u64,
+    ) {
+        let inner: Vec<SpellRow> = spell.inner_spells().collect();
+        if inner.is_empty() {
+            return;
+        }
+        let (at, flight_s, holder) = self.shot_end(caster, shot, aim, stop, met_friend);
+        let opens_ms = now_ms.saturating_add(flight_ms(flight_s));
+        let heal_base = self.spell_heal_base(caster.entity);
+        for inner in &inner {
+            self.open_spell_area(
+                SpellArea::new(caster, inner, at, opens_ms, heal_base).held_by(holder),
+            );
+        }
     }
 
     /// The living players but `caster` and its PvP foes ([`SimWorld::pvp_foes`]), with their
@@ -1568,12 +1595,13 @@ impl SimWorld {
             .collect()
     }
 
-    /// Where `shot` of `caster` along `aim` ends, and after how long (seconds): at the friend it
-    /// meets first, else at its `stop` ([`SimWorld::shot_stop`]: the mob, or the solid or ground
-    /// in front of it), else at its end ([`Shot::end`]). Retail `general-other-01`: an Orb of
-    /// Protection cast at the caster's feet spawned its impact (80.743 s) and the caster got its
-    /// heal (80.826 s). Live 2026-12-12 03:27:55.356 (sim-4): the Orb stopped on the ground
-    /// 1.17 m away and its heal area opened at the end of its reach, 48 m away.
+    /// Where `shot` of `caster` along `aim` ends, after how long (seconds), and what it stuck
+    /// to ([`AreaHolder`]): the friend it meets first, else its `stop` ([`SimWorld::shot_stop`]:
+    /// the mob, or the solid or ground in front of it), else its end ([`Shot::end`]). Retail
+    /// `general-other-01`: an Orb of Protection cast at the caster's feet spawned its impact
+    /// (80.743 s) and the caster got its heal (80.826 s). Live 2026-12-12 03:27:55.356 (sim-4):
+    /// the Orb stopped on the ground 1.17 m away and its heal area opened at the end of its
+    /// reach, 48 m away.
     fn shot_end(
         &mut self,
         caster: &Caster,
@@ -1581,10 +1609,12 @@ impl SimWorld {
         aim: AimLine,
         stop: ShotEnd,
         met_friend: Option<(u64, f32)>,
-    ) -> (Position, f32) {
+    ) -> (Position, f32, AreaHolder) {
         let stopped = match stop {
-            ShotEnd::Body { target, flight_s } => self.target_at(target).map(|at| (at, flight_s)),
-            ShotEnd::Level { stop, flight_s } => Some((stop.at, flight_s)),
+            ShotEnd::Body { target, flight_s } => self
+                .target_at(target)
+                .map(|at| (at, flight_s, AreaHolder::Target(target))),
+            ShotEnd::Level { stop, flight_s } => Some((stop.at, flight_s, AreaHolder::Level)),
             ShotEnd::Free => None,
         };
         let friend = met_friend.and_then(|(bits, flight_s)| {
@@ -1593,7 +1623,7 @@ impl SimWorld {
                 .get::<super::Body>(Entity::from_bits(bits))?
                 .motion
                 .position();
-            Some((at, flight_s))
+            Some((at, flight_s, AreaHolder::Friend(bits)))
         });
         let first = match (stopped, friend) {
             (Some(stopped), Some(friend)) => Some(if friend.1 < stopped.1 {
@@ -1605,7 +1635,11 @@ impl SimWorld {
         };
         first.unwrap_or_else(|| {
             let (distance_m, time_s) = shot.end();
-            (ahead_of(caster.from, aim.yaw, distance_m), time_s)
+            (
+                ahead_of(caster.from, aim.yaw, distance_m),
+                time_s,
+                AreaHolder::Level,
+            )
         })
     }
 
@@ -1975,7 +2009,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use nw_content::player_abilities::{AbilityList, ListAction};
-    use nw_content::player_attacks::Flight;
+    use nw_content::player_attacks::{AttackHit, Flight};
     use nw_content::player_cage::{CageList, PlayerCage};
     use nw_content::status_effects::{EffectSourceRow, StatusEffectSource};
     use nw_formats::mannequin::{AbilityUse, Condition, CooldownActivity, CooldownStart};
@@ -2778,6 +2812,7 @@ mod tests {
                     time_for_max_speed_s: 0.0,
                     gravity_mps2: 0.0,
                     lifetime_s: BOLT_LIFETIME_S,
+                    launch: None,
                 }),
             }),
             ..spell()
@@ -2877,6 +2912,7 @@ mod tests {
                     time_for_max_speed_s: 0.0,
                     gravity_mps2: 0.0,
                     lifetime_s: ORB_LIFETIME_S,
+                    launch: None,
                 }),
             }),
             ..bolt(None)
@@ -3946,6 +3982,70 @@ mod tests {
         let landed = NOW + BOLT_TO_FAR_MS;
         world.player_swings_due(landed);
         world.tick_spell_areas(landed);
+        let held = world.mob_effects.get(&mob_entity(0)).expect("effects");
+        assert!(holds_effect(held, &world.content.status_effects, GROUND));
+    }
+
+    /// The ability hit of a fragment whose cast clip casts the flying spell `spell`
+    /// ([`BasicAttack::spell`]): its shot flies as the spell's projectile and hurts by its row.
+    fn spell_shot(spell: SpellRow) -> BasicAttack {
+        let projectile = spell.projectile.expect("a flying spell");
+        BasicAttack {
+            damage_row: DAMAGE_ROW.to_owned(),
+            hit: AttackHit::Projectile {
+                fire_ms: 0,
+                range_m: projectile.range_m,
+                radius_m: projectile.radius_m,
+                flight: projectile.flight.expect("a flight"),
+            },
+            spell: Some(Box::new(spell)),
+            ..*hit()
+        }
+    }
+
+    /// Player `caster`'s ability hit `attack` fires at [`NOW`] and lands at `landed_ms`.
+    fn strike_and_land(world: &mut SimWorld, caster: Entity, attack: BasicAttack, landed_ms: u64) {
+        world.start_ability_strike(caster, (0, attack, 0.0), NOW, NOW);
+        world.player_swings_due(NOW);
+        world.player_swings_due(landed_ms);
+        world.tick_spell_areas(landed_ms);
+    }
+
+    /// The shot of a fragment's flying spell (the musket's Sticky Bomb: `Musket_StickyBomb`
+    /// holds `Musket_Sticky_Slow`) puts the spell's status effects on the mob it hurts. Live
+    /// 2026-12-13 to 2026-12-18: the fragment's hit kept only the spell's row and shot, and no
+    /// bomb put its slow on a mob.
+    #[test]
+    fn a_fragment_shot_of_a_flying_spell_puts_its_status_effects_on_the_mob_it_hurts() {
+        let (mut world, caster) = spell_fight(&[MOB_X]);
+        with_ground_effect(&mut world);
+        let bomb = SpellRow {
+            status_effects: vec![GROUND.to_owned()],
+            ..bolt(None)
+        };
+        strike_and_land(&mut world, caster, spell_shot(bomb), NOW + BOLT_TO_FAR_MS);
+        let held = world.mob_effects.get(&mob_entity(0)).expect("effects");
+        assert!(holds_effect(held, &world.content.status_effects, GROUND));
+    }
+
+    /// The shot of a fragment's flying spell opens the spell's secondary spell where it ends
+    /// (the musket's Sticky Bomb opens `Musket_StickyBomb_Explosion`). Live 2026-12-13 to
+    /// 2026-12-18: 26 bombs hurt only by their projectile row, and none exploded.
+    #[test]
+    fn a_fragment_shot_of_a_flying_spell_opens_its_secondary_spell_where_it_ends() {
+        let (mut world, caster) = spell_fight(&[MOB_X]);
+        with_ground_effect(&mut world);
+        let explosion = SpellRow {
+            radius_m: Some(SPLASH_M),
+            damage_row: None,
+            status_effects: vec![GROUND.to_owned()],
+            ..spell()
+        };
+        let bomb = SpellRow {
+            secondary: Some(Box::new(explosion)),
+            ..bolt(None)
+        };
+        strike_and_land(&mut world, caster, spell_shot(bomb), NOW + BOLT_TO_FAR_MS);
         let held = world.mob_effects.get(&mob_entity(0)).expect("effects");
         assert!(holds_effect(held, &world.content.status_effects, GROUND));
     }

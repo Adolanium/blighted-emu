@@ -3231,6 +3231,39 @@ impl CageRunner {
             })
     }
 
+    /// Stops the aim-layer actions ([`AIM_LAYER`], `AimPose`) installed before this record whose
+    /// deactivation holds after the record's activities changed the tags: the aim pose ends in
+    /// the record its last aim tag goes off, not in the next record's first pass
+    /// ([`CageRunner::go_on`]). Observed (retail own ledgers): the musket's Sticky Bomb throw
+    /// unsets `SmokeAim` 200 ms after it comes on (`DelayTimer` 0.2), and the aim layer ended 5
+    /// records after the throw started in 22 of 22 throws (`20261010-122623-479`,
+    /// `20260927-223955-324`); the bow's hip shot unsets `HipAim` as its `EnableAiming` marker
+    /// ends, and the aim layer ended at +29, the upper body at +30 (retail 2026-12-16 b, record
+    /// 7189). Ours ended both a record later (live 2026-12-18 17:53:07, record 8490 against the
+    /// client's 8489; hip shot 10481 at +30 and +31) and took the client over.
+    fn stop_aim_poses_the_tags_end(&self, state: &mut RunnerState, frame: &CageFrame<'_>) {
+        let ends: Vec<usize> = (0..state.running.len())
+            .filter(|&index| {
+                let running = &state.running[index];
+                running.installed_us <= state.record_start_us
+                    && self
+                        .slayer_state(running)
+                        .is_some_and(|(layer, _)| layer == AIM_LAYER)
+                    && self
+                        .action(running.entry)
+                        .deactivation
+                        .as_ref()
+                        .is_some_and(|condition| {
+                            condition
+                                .holds_in(&RunnerWorld::of(self, state, frame).of_running(index))
+                        })
+            })
+            .collect();
+        for index in ends.into_iter().rev() {
+            self.stop(state, frame, index);
+        }
+    }
+
     /// Stops the running action at `index`: it clears the active move it clears as it stops,
     /// its activities that are on go off, and it is exiting in this record
     /// ([`AbilityEffect::Stopped`]). Gives the tag changes of its exit, in their order.
@@ -3484,6 +3517,9 @@ impl CageRunner {
             // The client played the mount-up (`2373`) in that record.
             if !started {
                 self.activities(state, frame);
+                if state.tags != tags_before {
+                    self.stop_aim_poses_the_tags_end(state, frame);
+                }
             }
             if !started && state.tags == tags_before {
                 break;
@@ -6805,6 +6841,7 @@ mod tests {
             grit: Vec::new(),
             hit_cases: Vec::new(),
             ranged_attack: None,
+            spell: None,
         }
     }
 
@@ -7529,6 +7566,89 @@ mod tests {
             }
         }
         panic!("the delayed tag never came on");
+    }
+
+    /// The aim pose ends in the record its last aim tag goes off
+    /// ([`CageRunner::stop_aim_poses_the_tags_end`]): the Sticky Bomb throw sets `SmokeAim` as
+    /// it comes on and unsets it 200 ms later, and `AimPose` (on `SmokeAim`, off without it)
+    /// ends 5 records after the press record, as the retail aim layer did in 22 of 22 throws.
+    #[test]
+    fn an_aim_pose_ends_in_the_record_its_last_aim_tag_goes_off() {
+        const SMOKE_AIM: &str = "SmokeAim";
+        const THROW: &str = "Musket_StickyBomb_Throw_FullBody";
+        const AIM_POSE: &str = "AimPose";
+        const AIM_FRAGMENT: &str = "Aim";
+        const AIM_SCOPE: &str = "AimBlend";
+        const AIM_STATE: u8 = 45;
+        const UNSET_DELAY_MS: u32 = 200;
+        const RECORDS_AFTER: usize = 5;
+        const LONG_MS: u64 = 3_000;
+        const CLIENT_FRAME_S: f32 = 1.0 / 30.0;
+        let engine = NoEngine;
+        let client_frame = |inputs: &[&str]| CageFrame {
+            frame_us: frame_us(CLIENT_FRAME_S),
+            ..frame(inputs, &[], &engine)
+        };
+        let smoke_aim = || Condition::Tag(SMOKE_AIM.to_owned());
+        let tag = |default: TagCase| TagActivity {
+            condition: Condition::True,
+            resets: false,
+            cases: Vec::new(),
+            default: Some(default),
+        };
+        let throw = ListAction {
+            tag_activities: vec![
+                tag(set(SMOKE_AIM)),
+                tag(TagCase {
+                    on_enter: TagChange::Unset,
+                    on_exit: TagChange::Keep,
+                    delay_ms: UNSET_DELAY_MS,
+                    ..set(SMOKE_AIM)
+                }),
+            ],
+            ..action(THROW, THROW, Condition::Input(InputTest::named(GO_KEY)))
+        };
+        let aim_pose = ListAction {
+            deactivation: Some(Condition::Not(Box::new(smoke_aim()))),
+            ..action(AIM_POSE, AIM_FRAGMENT, smoke_aim())
+        };
+        let aim_row = FragmentRow {
+            scopes: vec![AIM_SCOPE.to_owned()],
+            ..row(AIM_FRAGMENT, 0, true)
+        };
+        let states = FragmentStates {
+            fragments: vec![
+                body_state(THROW, ATTACK_STATE),
+                FragmentState {
+                    layer: AIM_LAYER,
+                    ..body_state(AIM_FRAGMENT, AIM_STATE)
+                },
+            ],
+        };
+        let runner = CageRunner::new(
+            Arc::new(one_list(
+                vec![throw, aim_pose],
+                &[THROW, AIM_POSE],
+                vec![row(THROW, LONG_MS, false), aim_row],
+                Vec::new(),
+            )),
+            Arc::new(slayer()),
+            Arc::new(states),
+        );
+        let mut state = RunnerState::default();
+        runner.step(&mut state, &client_frame(&[GO_KEY]));
+        assert_eq!(running_names(&runner, &state), [THROW, AIM_POSE]);
+        for record in 1..=RECORDS_AFTER {
+            runner.step(&mut state, &client_frame(&[GO_KEY]));
+            let tag_on = state.tags().iter().any(|tag| tag == SMOKE_AIM);
+            let names = running_names(&runner, &state);
+            assert_eq!(tag_on, record < RECORDS_AFTER, "record {record}");
+            assert_eq!(
+                names.iter().any(|name| name == AIM_POSE),
+                tag_on,
+                "record {record}: {names:?}"
+            );
+        }
     }
 
     /// A tag case's `DelayTimer` counts from the start of the record its activity came on in:
