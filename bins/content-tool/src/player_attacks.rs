@@ -601,6 +601,85 @@ fn slice_script_blasts(script: &SliceScript) -> Vec<SpellBlast> {
         .collect()
 }
 
+/// A slice that a spell slice spawns on its own: a prefab spawner that spawns on a trigger
+/// (`m_spawnOnTrigger`) and that a timed event of the slice triggers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SliceSpawn {
+    /// When it spawns, ms after the spell slice starts.
+    pub after_ms: u64,
+    /// The pak path of the spawned slice (`m_sliceAsset`).
+    pub slice: String,
+}
+
+/// Spawned slices by pak path: each one's own damage volumes and spawns.
+type SpawnedSlices = HashMap<String, (Vec<SpellBlast>, Vec<SliceSpawn>)>;
+
+/// The slices that the spell slice `root` spawns on its own ([`slice_script_spawns`]).
+pub fn slice_spawns(root: &Element) -> Vec<SliceSpawn> {
+    slice_script(root)
+        .map(|script| slice_script_spawns(&script))
+        .unwrap_or_default()
+}
+
+/// The slices that the spell slice `script` spawns on its own, in stream order: each timed
+/// `Trigger` of an entity whose prefab spawner spawns on a trigger. Observed in the client
+/// data: the musket's Sticky Bomb blast (`stickybomb_explosion`) triggers its `Delay` spawner at
+/// 2.9 s, which spawns `stickybomb_explosion2`, whose `Delay` entity holds the 3 m damage volume
+/// `Musket_StickyBomb_Explosion`. Retail (`20261010-122623-479`, 18 throws): the blast entity
+/// came 2.91 to 2.95 s after each bomb stuck.
+fn slice_script_spawns(script: &SliceScript) -> Vec<SliceSpawn> {
+    script
+        .timed_events()
+        .filter(|(_, _, event)| *event == TriggerEvent::Trigger)
+        .filter_map(|(delay_s, id, _)| {
+            let spawner = script.entity(id)?.spawner.as_ref()?;
+            let slice = spawner.slice.as_ref().filter(|_| spawner.on_trigger)?;
+            Some(SliceSpawn {
+                after_ms: delay_ms(delay_s),
+                slice: slice.path.to_lowercase(),
+            })
+        })
+        .collect()
+}
+
+/// The damage volumes of a spell slice whose own volumes are `own` and that spawns `spawns`:
+/// its own, then each spawned slice's (by `spawned`: a slice's pak path to its own volumes and
+/// spawns), later by the spawn's delay. A slice that spawns itself again inside its own chain
+/// adds nothing more.
+fn with_spawned_blasts(
+    own: Vec<SpellBlast>,
+    spawns: &[SliceSpawn],
+    spawned: &SpawnedSlices,
+) -> Vec<SpellBlast> {
+    fn add(
+        blasts: &mut Vec<SpellBlast>,
+        (spawns, delay_ms): (&[SliceSpawn], u64),
+        spawned: &SpawnedSlices,
+        chain: &mut Vec<String>,
+    ) {
+        for spawn in spawns {
+            let Some((own, inner)) = spawned.get(&spawn.slice) else {
+                continue;
+            };
+            if chain.contains(&spawn.slice) {
+                continue;
+            }
+            let after_ms = delay_ms + spawn.after_ms;
+            blasts.extend(own.iter().map(|blast| SpellBlast {
+                after_ms: blast.after_ms + after_ms,
+                until_ms: blast.until_ms.map(|until_ms| until_ms + after_ms),
+                ..blast.clone()
+            }));
+            chain.push(spawn.slice.clone());
+            add(blasts, (inner, after_ms), spawned, chain);
+            chain.pop();
+        }
+    }
+    let mut blasts = own;
+    add(&mut blasts, (spawns, 0), spawned, &mut Vec::new());
+    blasts
+}
+
 /// A slice delay of `delay_s` seconds in whole ms.
 fn delay_ms(delay_s: f32) -> u64 {
     // A delay of seconds.
@@ -663,7 +742,14 @@ pub struct BundleRows {
     /// The prefabs of the `SpellData` rows with a ranged attack (the ability spells' flights).
     ranged_spell_prefabs: BTreeSet<String>,
     /// The prefabs of the `SpellData` rows that do not fly and have no `Duration` above 0 (the
-    /// area spells whose slice keeps their area: [`slice_lasting_ms`]).
+    /// area spells whose slice keeps their area: [`slice_lasting_ms`]), and of those that do not
+    /// fly, name no damage row and are the secondary or tertiary spell of a row
+    /// (`SecondaryPrefabPath`, `TertiaryPrefabPath`): such a spell hurts only by its slice's
+    /// damage volumes ([`slice_blasts`]). Observed in the data: `Musket_StickyBomb_Explosion`
+    /// (`Duration` 5000, no damage row) is `Musket_StickyBomb`'s secondary, and its slice
+    /// spawns the volume `Musket_StickyBomb_Explosion` at 2.9 s. The secondary areas that name a
+    /// damage row (`IceMagic_Spell_Spikes_Spawn_End`, `_Reach`,
+    /// `Blunderbuss_Mortar_Charge_HeavyExplosion`) hurt by that row and are not read.
     area_spell_prefabs: BTreeSet<String>,
 }
 
@@ -739,12 +825,25 @@ impl BundleRows {
             .filter(|row| row.ranged_attack_profile.is_some() && row.ranged_attack_name.is_some())
             .filter_map(|row| row.spell_prefab_path.clone())
             .collect();
+        let inner_prefabs: BTreeSet<String> = tables
+            .spell_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .flat_map(|row| [&row.secondary_prefab_path, &row.tertiary_prefab_path])
+            .filter_map(|prefab| prefab.as_deref().map(str::to_lowercase))
+            .collect();
         let area_spell_prefabs = tables
             .spell_data
             .iter()
             .flat_map(|table| &table.rows)
+            .filter(|row| row.ranged_attack_profile.is_none())
             .filter(|row| {
-                row.ranged_attack_profile.is_none() && row.duration.is_none_or(|ms| ms <= 0)
+                let hurts_by_slice = row.damage_table_row.as_deref().is_none_or(str::is_empty)
+                    && row
+                        .spell_prefab_path
+                        .as_deref()
+                        .is_some_and(|prefab| inner_prefabs.contains(&prefab.to_lowercase()));
+                row.duration.is_none_or(|ms| ms <= 0) || hurts_by_slice
             })
             .filter_map(|row| row.spell_prefab_path.clone())
             .filter(|prefab| !prefab.trim().is_empty())
@@ -1935,10 +2034,49 @@ fn keep_clip(bodies: &mut Bodies, name: &str, bytes: &[u8]) {
         .or_insert_with(|| Caf::parse(bytes).ok());
 }
 
+/// Reads the slices that `spawns` name from `source`, then the slices those spawn, until none is
+/// new: each slice's pak path to its own damage volumes and spawns ([`slice_blasts`],
+/// [`slice_spawns`]).
+///
+/// # Errors
+///
+/// Returns [`ToolError`] when the paks cannot be read.
+fn read_spawned_slices<'a>(
+    source: &GameSource,
+    spawns: impl IntoIterator<Item = &'a SliceSpawn>,
+) -> Result<SpawnedSlices, ToolError> {
+    let mut spawned: SpawnedSlices = HashMap::new();
+    let mut wanted: BTreeSet<String> = spawns
+        .into_iter()
+        .map(|spawn| spawn.slice.clone())
+        .collect();
+    while !wanted.is_empty() {
+        source.for_each_entry(
+            |path| wanted.contains(path),
+            |path, bytes| {
+                if let Some(root) = stream_root(&bytes) {
+                    spawned.insert(path.to_owned(), (slice_blasts(&root), slice_spawns(&root)));
+                }
+                Ok::<(), ToolError>(())
+            },
+        )?;
+        let read = std::mem::take(&mut wanted);
+        wanted = spawned
+            .values()
+            .flat_map(|(_, inner)| inner)
+            .map(|spawn| spawn.slice.clone())
+            .filter(|slice| !spawned.contains_key(slice) && !read.contains(slice))
+            .collect();
+    }
+    Ok(spawned)
+}
+
 /// Reads the animation sources of `rows` from `source`: a first walk for the databases, action
 /// lists, ranged attacks, projectile slices, character definitions, equip types and the
-/// player's animation lists, a second for the skeletons and the clips and blend spaces the
-/// databases name, in the folders of the player's animation list ([`clip_folders`]), a third for
+/// player's animation lists, walks for the slices the spell slices spawn
+/// ([`read_spawned_slices`]: their damage volumes join the spawning slice's,
+/// [`with_spawned_blasts`]), one for the skeletons and the clips and blend spaces the
+/// databases name, in the folders of the player's animation list ([`clip_folders`]), and one for
 /// the clips of the blend spaces' examples; then the databases' chained clips are timed with the
 /// animation lengths ([`AnimDatabase::time_chained_clips`], [`Bodies::animation_length_s`]).
 ///
@@ -1975,6 +2113,7 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
         player_settings: Vec::new(),
     };
     let mut animation_lists: HashMap<String, AnimationList> = HashMap::new();
+    let mut prefab_spawns: HashMap<String, Vec<SliceSpawn>> = HashMap::new();
     source.for_each_entry(
         |path| {
             (path.starts_with(PLAYER_ADB_PREFIX) && path.ends_with(ADB_SUFFIX))
@@ -2022,6 +2161,10 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
                     let blasts = slice_blasts(&root);
                     if !blasts.is_empty() {
                         sources.slice_blasts.insert(prefab.clone(), blasts);
+                    }
+                    let spawns = slice_spawns(&root);
+                    if !spawns.is_empty() {
+                        prefab_spawns.insert(prefab.clone(), spawns);
                     }
                 }
             } else if path == PLAYER_DEFINITION || definitions.contains(path) {
@@ -2082,6 +2225,14 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
             Ok::<(), ToolError>(())
         },
     )?;
+    let spawned = read_spawned_slices(source, prefab_spawns.values().flatten())?;
+    for (prefab, spawns) in &prefab_spawns {
+        let own = sources.slice_blasts.remove(prefab).unwrap_or_default();
+        let blasts = with_spawned_blasts(own, spawns, &spawned);
+        if !blasts.is_empty() {
+            sources.slice_blasts.insert(prefab.clone(), blasts);
+        }
+    }
     let names = clip_names(sources.player.iter().chain(sources.attach.values()));
     let folders = clip_folders(&animation_lists, PLAYER_ANIMATION_LIST);
     let skeletons: BTreeSet<String> = std::iter::once(PLAYER_SKELETON.to_owned())
@@ -3327,6 +3478,175 @@ mod tests {
                 },
             ],
         }
+    }
+
+    /// The musket's Sticky Bomb blast slices as the reader keeps them (client data,
+    /// `stickybomb_explosion.dynamicslice` and `stickybomb_explosion2.dynamicslice`): the first
+    /// triggers its `Delay` prefab spawner at 2.9 s, which spawns the second; the second's
+    /// damage volume (3 m, `Musket_StickyBomb_Explosion`) hits from its start to its removal at
+    /// 3.0 s.
+    const BOMB_BLAST_SLICE: &str = "slices/items/weapons/stickybomb_explosion2.dynamicslice";
+    const BOMB_SPAWN_MS: u64 = 2_900;
+    const BOMB_BLAST_MS: u64 = 3_000;
+    const BOMB_RADIUS_M: f32 = 3.0;
+    const BOMB_ROW: &str = "Musket_StickyBomb_Explosion";
+
+    fn bomb_blast() -> SpellBlast {
+        SpellBlast {
+            after_ms: 0,
+            until_ms: Some(BOMB_BLAST_MS),
+            radius_m: BOMB_RADIUS_M,
+            damage_row: BOMB_ROW.to_owned(),
+        }
+    }
+
+    fn bomb_spawn(slice: &str) -> SliceSpawn {
+        SliceSpawn {
+            after_ms: BOMB_SPAWN_MS,
+            slice: slice.to_owned(),
+        }
+    }
+
+    /// The slice of an area spell is read when its `Duration` is not above 0, or when it is a
+    /// secondary spell that names no damage row (the musket's Sticky Bomb blast, `Duration`
+    /// 5000, data build 25810808). A secondary area that names a damage row (the ice gauntlet's
+    /// `IceMagic_Spell_Spikes_Spawn_End`) and an area that is no secondary are not read.
+    #[test]
+    fn an_area_spell_s_slice_is_read_without_a_duration_or_as_a_secondary_without_a_row() {
+        use nw_content::generated::SpellData;
+        use nw_content::table::Table;
+        const BOMB: &str = "Items/Weapons/StickyBomb_Projectile";
+        const BLAST: &str = "Items/Weapons/StickyBomb_Explosion";
+        const SPIKES: &str = "Items/Weapons/Ice_Spike_End";
+        const TRAP: &str = "Items/Weapons/Trap_Bear";
+        const AREA: &str = "Items/Weapons/Ice_Pylon";
+        let row =
+            |value: serde_json::Value| -> SpellData { serde_json::from_value(value).expect("row") };
+        let tables = Tables {
+            spell_data: vec![Table {
+                source_path: String::new(),
+                unique_id: String::new(),
+                rows: vec![
+                    row(serde_json::json!({
+                        "spell_id": "Musket_StickyBomb",
+                        "ranged_attack_profile": "Musket",
+                        "ranged_attack_name": "StickyBomb",
+                        "spell_prefab_path": BOMB,
+                        "secondary_prefab_path": BLAST,
+                        "tertiary_prefab_path": SPIKES,
+                    })),
+                    row(serde_json::json!({
+                        "spell_id": "Musket_StickyBomb_Explosion",
+                        "duration": 5000,
+                        "spell_prefab_path": BLAST,
+                    })),
+                    row(serde_json::json!({
+                        "spell_id": "IceMagic_Spell_Spikes_Spawn_End",
+                        "duration": 1000,
+                        "damage_table_row": "IceMagic_Spikes_End",
+                        "spell_prefab_path": SPIKES,
+                    })),
+                    row(serde_json::json!({
+                        "spell_id": "Musket_Trap_Set",
+                        "duration": 60000,
+                        "spell_prefab_path": TRAP,
+                    })),
+                    row(serde_json::json!({
+                        "spell_id": "IceMagic_Spell_Pylon",
+                        "duration": -1,
+                        "spell_prefab_path": AREA,
+                    })),
+                ],
+            }],
+            ..Tables::default()
+        };
+        assert_eq!(
+            BundleRows::of(&tables).area_spell_prefabs,
+            BTreeSet::from([AREA.to_owned(), BLAST.to_owned()])
+        );
+    }
+
+    #[test]
+    fn a_timed_trigger_of_a_spawner_spawns_its_slice() {
+        use nw_world::level_script::{
+            AssetRef, ReplicatedComponent, ReplicatedKind, ScriptEntity, Spawner,
+        };
+        const TIMERS: u64 = 1;
+        const DELAY: u64 = 2;
+        const MESH: u64 = 3;
+        const ASSET_GUID_LEN: usize = 16;
+        let delayed = |entity: u64, event: TriggerEvent| ReplicatedComponent {
+            kind: ReplicatedKind::DelayedEvent {
+                delay_s: 2.9,
+                event: Some((entity, event)),
+                starts_on_init: true,
+            },
+            index: 1,
+        };
+        let spawner = |on_trigger: bool| Spawner {
+            slice: Some(AssetRef {
+                guid: [0; ASSET_GUID_LEN],
+                path: BOMB_BLAST_SLICE.to_owned(),
+            }),
+            on_trigger,
+            ..Spawner::default()
+        };
+        let script = |on_trigger: bool| SliceScript {
+            entities: vec![
+                ScriptEntity {
+                    id: TIMERS,
+                    replicated: vec![
+                        delayed(MESH, TriggerEvent::Deactivate),
+                        delayed(DELAY, TriggerEvent::Trigger),
+                    ],
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: DELAY,
+                    spawner: Some(spawner(on_trigger)),
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: MESH,
+                    ..ScriptEntity::default()
+                },
+            ],
+        };
+        assert_eq!(
+            slice_script_spawns(&script(true)),
+            [bomb_spawn(BOMB_BLAST_SLICE)]
+        );
+        assert_eq!(
+            slice_script_spawns(&script(false)),
+            [],
+            "a spawner that waits for no trigger"
+        );
+    }
+
+    #[test]
+    fn a_spawned_slice_s_damage_volumes_come_later_by_its_spawn() {
+        let spawned = HashMap::from([(
+            BOMB_BLAST_SLICE.to_owned(),
+            (vec![bomb_blast()], vec![bomb_spawn(BOMB_BLAST_SLICE)]),
+        )]);
+        assert_eq!(
+            with_spawned_blasts(Vec::new(), &[bomb_spawn(BOMB_BLAST_SLICE)], &spawned),
+            [SpellBlast {
+                after_ms: BOMB_SPAWN_MS,
+                until_ms: Some(BOMB_SPAWN_MS + BOMB_BLAST_MS),
+                ..bomb_blast()
+            }],
+            "once: the spawned slice spawns itself again"
+        );
+        assert_eq!(
+            with_spawned_blasts(
+                vec![bomb_blast()],
+                &[bomb_spawn("slices/unread.dynamicslice")],
+                &spawned
+            ),
+            [bomb_blast()],
+            "a slice the paks do not hold adds nothing"
+        );
     }
 
     #[test]
