@@ -2416,6 +2416,11 @@ pub trait CageWorld {
     fn ability_active(&self, _ability: &str) -> bool {
         false
     }
+    /// The free cooldowns each use of the cooldown of `ability` has: the sum of the
+    /// `NumFreeCooldownsPerUse` of the held abilities that give them to it.
+    fn free_cooldowns(&self, _ability: &str) -> u32 {
+        0
+    }
     /// Slot `test.slot` holds an item and is the active weapon slot, as `test` asks.
     fn item_in_slot(&self, _test: &SlotTest) -> bool {
         false
@@ -4385,14 +4390,19 @@ fn walk_branches(
             continue;
         }
         if child.name == IF_THEN_ELSE_ELEMENT {
-            let Some(test) = child
+            // A branch with no `IfCondition` runs its `ThenActivity`. Inferred: the client C
+            // text shows only the `IfThenElse` reflection (`FUN_142b0fee0`, `FUN_142b1b3d0`), not
+            // its runtime. Observed: retail `20261010-122623-479` at 387.958 s and 415.724 s,
+            // `Musket_Pass_DodgeReloadSpamPrevention` went on and `Musket_ReloadStartComplete`
+            // came off 65 ms later, as the clear of `Musket_Dodge_Reload`'s branch with no test
+            // ("Clear ReloadRequired Tag") took `ReloadRequired` off.
+            let test = child
                 .children
                 .iter()
                 .find(|part| part.name == IF_CONDITION_ELEMENT)
-                .map(|test| Condition::All(test.children.iter().map(Condition::of).collect()))
-            else {
-                continue;
-            };
+                .map_or(Condition::True, |test| {
+                    Condition::All(test.children.iter().map(Condition::of).collect())
+                });
             for (branch, holds) in [
                 (THEN_ACTIVITY_ELEMENT, true),
                 (ELSE_ACTIVITY_ELEMENT, false),
@@ -5750,6 +5760,60 @@ mod tests {
             !clear.condition.holds(&[], &["ResumeNav"]),
             "still settling"
         );
+    }
+
+    /// `playeractions_ability_musket.actionlist`, build 25810808: `Musket_Dodge_Reload` as the
+    /// game writes it. Its `IfThenElse` has no `IfCondition`, and its `ThenActivity` clears
+    /// `WeaponStatus` (the group of `ReloadRequired`) as the action comes on.
+    #[test]
+    fn a_branch_with_no_test_runs_its_then_activity() {
+        let text = r#"<ActionList><Actions>
+		<Action Name="Musket_Dodge_Reload">
+			<ActivationCondition>
+				<And>
+					<IfAbilityActive AbilityName="Passive_Musket_Trapper_DodgeReload"/>
+					<IfMannequinTagInItemSlot TagName="Rifle" SlotToCheckAlias="ACTIVE_MAIN_HAND_WEAPON"/>
+					<IfActionStatus ActionName="Dodge" Status="Installed"/>
+					<IfMannequinTag TagName="ReloadRequired"/>
+					<Not>
+						<IfHasStatusEffect StatusEffect="Musket_Pass_DodgeReloadSpamPrevention"/>
+					</Not>
+				</And>
+			</ActivationCondition>
+			<DeactivationCondition>
+				<Not>
+					<And>
+						<IfMannequinTagInItemSlot TagName="Rifle" SlotToCheckAlias="ACTIVE_MAIN_HAND_WEAPON"/>
+						<IfActionStatus ActionName="Dodge" Status="Installed"/>
+					</And>
+				</Not>
+			</DeactivationCondition>
+			<Activities>
+				<ModifyStatusEffects>
+					<Default>
+						<EffectsToApplyOnEnter>
+							<EffectId EffectId="Musket_Pass_DodgeReloadSpamPrevention"/>
+						</EffectsToApplyOnEnter>
+					</Default>
+				</ModifyStatusEffects>
+				<IfThenElse ResetWhenReinstalled="false" Comment="Clear ReloadRequired Tag">
+					<ThenActivity>
+						<ClearMannequinTagGroup ResetWhenReinstalled="false">
+							<Default TagGroupName="WeaponStatus" OnEnter="Clear" OnExit="NoEffect"/>
+						</ClearMannequinTagGroup>
+					</ThenActivity>
+				</IfThenElse>
+			</Activities>
+		</Action>
+</Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let action = list.action("Musket_Dodge_Reload").expect("action");
+        let [clear] = action.group_clears.as_slice() else {
+            panic!("one clear: {:?}", action.group_clears);
+        };
+        assert_eq!(clear.group, "WeaponStatus");
+        assert!((clear.on_enter, clear.on_exit) == (true, false));
+        assert!(clear.condition.holds(&[], &[]), "no test: it always holds");
     }
 
     /// `DisableInteractor` and `DisableInteractions` (`playeractions_fishing.actionlist`, build

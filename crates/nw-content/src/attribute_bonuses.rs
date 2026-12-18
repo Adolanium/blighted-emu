@@ -69,6 +69,11 @@ pub struct AttributeBonuses {
     /// The `OnEquipStatusEffect` of the threshold abilities that have one, by lowercase
     /// `AbilityID`.
     equip_effects: HashMap<String, String>,
+    /// The `NumFreeCooldownsPerUse` of the abilities that have some, with the `CooldownID` they
+    /// give them to, by lowercase `AbilityID`. Build 25810808: `Ability_Musket_ShootersStance`
+    /// 2 and `Upgrade_Musket_Shooters_ShootMore` 2 (`Ability_Musket_ShootersStance`),
+    /// `Upgrade_Musket_DoubleTrap` 1 (`Ability_Musket_Traps`); no other row.
+    free_cooldowns: HashMap<String, (String, u32)>,
 }
 
 impl AttributeBonuses {
@@ -115,7 +120,48 @@ impl AttributeBonuses {
                 let effect = row.on_equip_status_effect.as_deref()?.trim();
                 (!effect.is_empty()).then(|| (row.ability_id.clone(), effect.to_owned()))
             });
-        Self::build(thresholds, stats).with_equip_effects(equip_effects)
+        let free_cooldowns = tables
+            .ability_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .filter_map(|row| {
+                let count = u32::try_from(row.num_free_cooldowns_per_use?).ok()?;
+                let cooldown = row.cooldown_id.as_deref()?.trim();
+                (count > 0 && !cooldown.is_empty())
+                    .then(|| (row.ability_id.clone(), (cooldown.to_owned(), count)))
+            });
+        Self::build(thresholds, stats)
+            .with_equip_effects(equip_effects)
+            .with_free_cooldowns(free_cooldowns)
+    }
+
+    /// These bonuses with the free cooldowns `free` (ability id, its `CooldownID` and
+    /// `NumFreeCooldownsPerUse`).
+    #[must_use]
+    pub fn with_free_cooldowns(
+        mut self,
+        free: impl IntoIterator<Item = (String, (String, u32))>,
+    ) -> Self {
+        self.free_cooldowns = free
+            .into_iter()
+            .map(|(ability, free)| (ability.to_lowercase(), free))
+            .collect();
+        self
+    }
+
+    /// The free cooldowns that `abilities` (any case) give each use of the cooldown of
+    /// `cooldown` (any case): the sum of their `NumFreeCooldownsPerUse` for it.
+    pub fn free_cooldowns<'a>(
+        &self,
+        abilities: impl IntoIterator<Item = &'a str>,
+        cooldown: &str,
+    ) -> u32 {
+        abilities
+            .into_iter()
+            .filter_map(|ability| self.free_cooldowns.get(&ability.to_lowercase()))
+            .filter(|(id, _)| id.eq_ignore_ascii_case(cooldown))
+            .map(|(_, count)| count)
+            .sum()
     }
 
     /// These bonuses with the `OnEquipStatusEffect` of their threshold abilities among
@@ -162,6 +208,7 @@ impl AttributeBonuses {
                 .map(|(id, stats)| (id.to_lowercase(), stats))
                 .collect(),
             equip_effects: HashMap::new(),
+            free_cooldowns: HashMap::new(),
         }
     }
 
@@ -227,6 +274,25 @@ mod tests {
                 ),
             ],
         )
+    }
+
+    /// Build 25810808: Shooter's Stance gives 2 free cooldowns and Shoot More 2 more; Double
+    /// Trap gives the trap's 1. An ability that is not held gives none.
+    #[test]
+    fn the_held_abilities_add_up_their_free_cooldowns_of_one_cooldown() {
+        const STANCE: &str = "Ability_Musket_ShootersStance";
+        const SHOOT_MORE: &str = "Upgrade_Musket_Shooters_ShootMore";
+        const TRAPS: &str = "Ability_Musket_Traps";
+        const DOUBLE_TRAP: &str = "Upgrade_Musket_DoubleTrap";
+        let bonuses = AttributeBonuses::default().with_free_cooldowns([
+            (STANCE.to_owned(), (STANCE.to_owned(), 2)),
+            (SHOOT_MORE.to_owned(), (STANCE.to_owned(), 2)),
+            (DOUBLE_TRAP.to_owned(), (TRAPS.to_owned(), 1)),
+        ]);
+        assert_eq!(bonuses.free_cooldowns([STANCE], STANCE), 2);
+        assert_eq!(bonuses.free_cooldowns([STANCE, SHOOT_MORE], STANCE), 4);
+        assert_eq!(bonuses.free_cooldowns([STANCE, DOUBLE_TRAP], TRAPS), 1);
+        assert_eq!(bonuses.free_cooldowns([STANCE, SHOOT_MORE], TRAPS), 0);
     }
 
     #[test]

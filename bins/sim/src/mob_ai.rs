@@ -1481,6 +1481,18 @@ pub struct HeldEffects {
     /// The sum of the `StaggerDamageReduction` of their equip abilities: the share of a hit's
     /// stagger its grit does not take ([`MobGuard::grit_loss`]).
     pub stagger_reduction: f32,
+    /// The sum of their `MoveSpeedMod`: its speeds are `1 +` this times the plain ones
+    /// ([`HeldEffects::speed_scale`]).
+    pub move_speed_mod: f32,
+}
+
+impl HeldEffects {
+    /// The multiple of a mob's move speeds: one plus the held `MoveSpeedMod`s, at least 0
+    /// (`Musket_Sticky_Slow` -0.15: "Slow reduces target's movement speed"; Inferred: the shares
+    /// of two effects add, as the `StaminaRate`s do).
+    pub fn speed_scale(held: Option<&Self>) -> f32 {
+        held.map_or(1.0, |held| (1.0 + held.move_speed_mod).max(0.0))
+    }
 }
 
 /// The other mobs a tree's remote actions reach in one step: the mob's own entity and the
@@ -4343,7 +4355,8 @@ impl TreeMind {
     /// `RunToTarget` config). With the config's 0.5 m a ghost 0.51 m from its route point
     /// reached every `ResetToHome` pick (up to 0.5 m from the point toward it) at once, never
     /// moved, and its reset started again for good (live 2026-12-10, 18 resets at one spot); the
-    /// node's 0.2 m walks it in.
+    /// node's 0.2 m walks it in. Its speeds go by the held effects' `MoveSpeedMod`s
+    /// ([`HeldEffects::speed_scale`]).
     fn steering(
         &self,
         ai: &MobAi,
@@ -4352,6 +4365,7 @@ impl TreeMind {
         view: &View<'_>,
     ) -> Steering {
         let scale = self.state.scale;
+        let speed_scale = scale * HeldEffects::speed_scale(view.held);
         let resolved = |param: &Param| {
             self.brain
                 .resolve(&ai.runtime, view, param)
@@ -4376,8 +4390,10 @@ impl TreeMind {
                     .state
                     .run_speed_mps
                     .filter(|_| run)
-                    .unwrap_or(config.max_speed * scale),
-                min_speed_mps: config.min_speed * scale,
+                    .map_or(config.max_speed * speed_scale, |run_mps| {
+                        run_mps * HeldEffects::speed_scale(view.held)
+                    }),
+                min_speed_mps: config.min_speed * speed_scale,
                 acceleration_mps2: config.linear_acceleration * scale,
                 deceleration_mps2: config.linear_deceleration * scale,
                 turn_rate_deg_s: config.turn_rate_deg,
@@ -4388,8 +4404,8 @@ impl TreeMind {
             return STANDING;
         };
         Steering {
-            max_speed_mps: number(&motion.max_speed) * scale,
-            min_speed_mps: number(&motion.min_speed) * scale,
+            max_speed_mps: number(&motion.max_speed) * speed_scale,
+            min_speed_mps: number(&motion.min_speed) * speed_scale,
             acceleration_mps2: number(&motion.linear_acceleration) * scale,
             deceleration_mps2: number(&motion.linear_deceleration) * scale,
             turn_rate_deg_s: number(turn_rate),

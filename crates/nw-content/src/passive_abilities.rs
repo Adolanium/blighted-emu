@@ -301,8 +301,11 @@ pub enum Condition {
     AttackTypes(Vec<String>),
     /// The hit's attack type is none of these (`IgnoreDisabledAttackTypes`).
     NotAttackTypes(Vec<String>),
-    /// The hit's damage row is one of these (`DamageTableRow`), by CRC-32 of the lowercase
-    /// `DamageID` ([`RowKey::row`]).
+    /// The hit's damage row is one of these (`DamageTableRow`, or `RemoteDamageTableRow` for the
+    /// row of a hit the holder's spell or trap deals), by CRC-32 of the lowercase `DamageID`
+    /// ([`RowKey::row`]). Inferred from the rows: no row fills both columns, and the remote
+    /// lists name such rows (`GlobalPerk_Ability_Musket_Traps_Bleed`: `Musket_Trap_DMG,Musket_Trap`,
+    /// the two rows of the musket's trap).
     DamageRows(Vec<u32>),
     /// The hit is melee (`DamageIsMelee`).
     Melee,
@@ -406,6 +409,14 @@ pub enum Effect {
     HeadshotShare(f64),
     /// A share added to the holder's hit from behind (`HitFromBehindDamage`).
     BehindShare(f64),
+    /// A share of the target's armor the holder's hit passes by (`ArmorPenetration`; Inferred
+    /// from `Passive_Musket_Trapper_StamDMGPenetrate`'s text: 0.1 "increases armor penetration
+    /// ... by 10%", so the hit meets 0.9 of the armor, as a rend lowers it).
+    ArmorPenetration(f64),
+    /// A share added to the stamina the holder's blocked hit takes from the guard
+    /// (`BlockDamage`; `Passive_Musket_Trapper_StamDMGPenetrate`'s text: 0.5 "increases the
+    /// stamina damage ... dealt to enemies blocking with shields by 50%").
+    BlockStamina(f64),
     /// A share of the hit's damage healed (`DmgPctToHealth`).
     LifeSteal(f64),
     /// A share of the mana max given (`Mana`; below 0 taken).
@@ -417,6 +428,17 @@ pub enum Effect {
     Knockback(f64),
     /// The spell its holder casts (`CastSpell`), a `SpellID`.
     CastSpell(String),
+    /// Seconds added to the matched timed effects the other side holds
+    /// (`TargetStatusEffectDurationMod`, the effects of `TargetStatusEffectDurationList`, else of
+    /// `TargetStatusEffectDurationCats`). Observed (retail, 7 musket ledgers): a mob's
+    /// `Musket_PowderBurn_Burn` (`BaseDuration` 7) held 11.0 to 11.4 s, as
+    /// `Upgrade_Musket_Burn_ExtendBurnOnHeadshot` adds 4 at the head shot that applied it.
+    LengthenOther {
+        /// Which effects.
+        matched: EffectMatch,
+        /// The seconds added.
+        seconds: f64,
+    },
     /// Seconds added to cooldowns (`CooldownTimer`; below 0 shorter).
     Cooldown {
         /// Which cooldowns.
@@ -437,6 +459,8 @@ impl Effect {
                 | Self::CritDamage(_)
                 | Self::HeadshotShare(_)
                 | Self::BehindShare(_)
+                | Self::ArmorPenetration(_)
+                | Self::BlockStamina(_)
         )
     }
 }
@@ -601,7 +625,8 @@ fn conditions_of(row: &AbilityData) -> Vec<Condition> {
     if !ignored.is_empty() {
         conditions.push(Condition::NotAttackTypes(ignored));
     }
-    let rows = crcs_of(row.damage_table_row.as_deref());
+    let mut rows = crcs_of(row.damage_table_row.as_deref());
+    rows.extend(crcs_of(row.remote_damage_table_row.as_deref()));
     if !rows.is_empty() {
         conditions.push(Condition::DamageRows(rows));
     }
@@ -784,6 +809,8 @@ fn effects_of(row: &AbilityData) -> Vec<Effect> {
         (row.crit_damage, Effect::CritDamage),
         (row.headshot_damage, Effect::HeadshotShare),
         (row.hit_from_behind_damage, Effect::BehindShare),
+        (row.armor_penetration, Effect::ArmorPenetration),
+        (row.block_damage, Effect::BlockStamina),
         (row.dmg_pct_to_health, Effect::LifeSteal),
         (row.mana, Effect::ManaShare),
         (row.stamina.map(|points| points as f64), Effect::Stamina),
@@ -796,6 +823,17 @@ fn effects_of(row: &AbilityData) -> Vec<Effect> {
     );
     if let Some(spell) = filled(row.cast_spell.as_deref()) {
         effects.push(Effect::CastSpell(spell.to_owned()));
+    }
+    if let Some(seconds) = row
+        .target_status_effect_duration_mod
+        .filter(|seconds| *seconds != 0)
+        && let Some(matched) = target_duration_match(row)
+    {
+        // A few seconds.
+        effects.push(Effect::LengthenOther {
+            matched,
+            seconds: seconds as f64,
+        });
     }
     if let Some(seconds) = nonzero(row.cooldown_timer) {
         let id = filled(row.cooldown_id.as_deref()).map(str::to_owned);
@@ -811,6 +849,21 @@ fn effects_of(row: &AbilityData) -> Vec<Effect> {
         }
     }
     effects
+}
+
+/// The effects whose duration `row` changes on the other side: those of
+/// `TargetStatusEffectDurationList`, else of `TargetStatusEffectDurationCats`; `None` when it
+/// names neither.
+fn target_duration_match(row: &AbilityData) -> Option<EffectMatch> {
+    let ids = list_of(row.target_status_effect_duration_list.as_deref());
+    let categories = list_of(row.target_status_effect_duration_cats.as_deref());
+    if !ids.is_empty() {
+        Some(EffectMatch::Ids(ids))
+    } else if !categories.is_empty() {
+        Some(EffectMatch::Categories(categories))
+    } else {
+        None
+    }
 }
 
 /// A column and whether a row fills it.
@@ -890,9 +943,6 @@ const UNREAD_CONDITIONS: &[Filled] = &[
 
 /// The effect columns of the combat rows that the engine does not carry out.
 const UNREAD_EFFECTS: &[Filled] = &[
-    ("RemoteDamageTableRow", |row| {
-        text(&row.remote_damage_table_row)
-    }),
     ("StatusEffectDamageTableRowOverride", |row| {
         text(&row.status_effect_damage_table_row_override)
     }),
@@ -900,11 +950,9 @@ const UNREAD_EFFECTS: &[Filled] = &[
         text(&row.damage_table_row_override)
     }),
     ("ThreatDamage", |row| number(row.threat_damage)),
-    ("ArmorPenetration", |row| number(row.armor_penetration)),
     ("CritDamageReduction", |row| {
         number(row.crit_damage_reduction)
     }),
-    ("BlockDamage", |row| number(row.block_damage)),
     ("BlockDamageReduction", |row| {
         number(row.block_damage_reduction)
     }),
@@ -921,9 +969,6 @@ const UNREAD_EFFECTS: &[Filled] = &[
     }),
     ("TargetStatusEffectDurationMult", |row| {
         number(row.target_status_effect_duration_mult)
-    }),
-    ("TargetStatusEffectDurationMod", |row| {
-        count(row.target_status_effect_duration_mod)
     }),
     ("RemoveTargetStatusEffectsList", |row| {
         text(&row.remove_target_status_effects_list)
@@ -1066,6 +1111,74 @@ mod tests {
                 "max_mana": 0.1
             }))),
             None
+        );
+    }
+
+    /// Build 25810808 `Passive_Musket_StickyStamina` (Unflinching Walk): an `OnHit` of the
+    /// sticky bomb's `RemoteDamageTableRow` alone; a hit of another row does not fire it.
+    #[test]
+    fn a_remote_damage_row_is_a_condition_on_the_hit_row() {
+        const EXPLOSION_ROW: &str = "Musket_StickyBomb_Explosion";
+        let ability = PassiveAbility::of_row(&row(serde_json::json!({
+            "ability_id": "Passive_Musket_StickyStamina",
+            "on_hit": true,
+            "weapon_tag": "Rifle",
+            "remote_damage_table_row": EXPLOSION_ROW,
+            "self_apply_status_effect": "Musket_Sticky_StaminaRegen"
+        })))
+        .expect("passive");
+        assert_eq!(
+            ability.conditions,
+            [
+                Condition::WeaponTag("Rifle".to_owned()),
+                Condition::DamageRows(vec![lowercase_crc32(EXPLOSION_ROW)]),
+            ]
+        );
+        assert!(
+            ability.unread_effects.is_empty(),
+            "{:?}",
+            ability.unread_effects
+        );
+    }
+
+    /// Build 25810808 `Upgrade_Musket_Burn_ExtendBurnOnHeadshot` (Chronic Trauma) lengthens the
+    /// burn its list names by 4 s; `Ultimate_Lifestaff_Protection` lengthens the effects of its
+    /// categories by 2 s.
+    #[test]
+    fn a_target_duration_mod_lengthens_the_listed_or_categorized_effects() {
+        let trauma = PassiveAbility::of_row(&row(serde_json::json!({
+            "ability_id": "Upgrade_Musket_Burn_ExtendBurnOnHeadshot",
+            "on_head_shot": true,
+            "damage_table_row": "Musket_Damage_PowderBurn",
+            "target_status_effect_duration_list": "Musket_PowderBurn_Burn",
+            "target_status_effect_duration_mod": 4
+        })))
+        .expect("passive");
+        assert_eq!(
+            trauma.effects,
+            [Effect::LengthenOther {
+                matched: EffectMatch::Ids(vec!["Musket_PowderBurn_Burn".to_owned()]),
+                seconds: 4.0,
+            }]
+        );
+        assert!(
+            trauma.unread_effects.is_empty(),
+            "{:?}",
+            trauma.unread_effects
+        );
+        let protection = PassiveAbility::of_row(&row(serde_json::json!({
+            "ability_id": "Ultimate_Lifestaff_Protection",
+            "on_healed": true,
+            "target_status_effect_duration_cats": "Buff",
+            "target_status_effect_duration_mod": 2
+        })))
+        .expect("passive");
+        assert_eq!(
+            protection.effects,
+            [Effect::LengthenOther {
+                matched: EffectMatch::Categories(vec!["Buff".to_owned()]),
+                seconds: 2.0,
+            }]
         );
     }
 

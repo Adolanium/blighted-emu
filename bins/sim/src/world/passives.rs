@@ -47,6 +47,7 @@ use nw_sim_core::cage_runner::CageRunner;
 
 use super::abilities::held_abilities;
 use super::attack::Vitals;
+use super::gates::seconds_ms;
 use super::gear::Gear;
 use super::status_effects::StatusEffects;
 use super::{Body, Player, SimWorld};
@@ -210,6 +211,10 @@ pub(super) struct HitMods {
     pub(super) headshot_share: f64,
     /// A share added to the holder's hit from behind.
     pub(super) behind_share: f64,
+    /// A share of the target's armor the holder's hit passes by.
+    pub(super) armor_penetration: f64,
+    /// A share added to the stamina the holder's blocked hit takes from the guard.
+    pub(super) block_stamina: f64,
 }
 
 impl HitMods {
@@ -226,11 +231,23 @@ impl HitMods {
                     Effect::CritDamage(damage) => mods.crit_damage += damage * copies,
                     Effect::HeadshotShare(share) => mods.headshot_share += share * copies,
                     Effect::BehindShare(share) => mods.behind_share += share * copies,
+                    Effect::ArmorPenetration(share) => mods.armor_penetration += share * copies,
+                    Effect::BlockStamina(share) => mods.block_stamina += share * copies,
                     _ => {}
                 }
             }
         }
         mods
+    }
+
+    /// The scale of the armor the holder's hit meets: the share its armor penetration leaves.
+    pub(super) fn armor_scale(self) -> f64 {
+        (1.0 - self.armor_penetration).max(0.0)
+    }
+
+    /// The scale of the stamina the holder's blocked hit takes from the guard.
+    pub(super) fn block_stamina_scale(self) -> f64 {
+        1.0 + self.block_stamina
     }
 
     /// The share these abilities add to the holder's hit aimed as `aim`: its head shot and
@@ -646,6 +663,21 @@ impl SimWorld {
             })
     }
 
+    /// The status effects of `other`, the other side of a passive's event: a mob of this sim, or
+    /// a player.
+    fn other_effects_mut(&mut self, other: u64) -> Option<&mut StatusEffects> {
+        if spawn_index(other).is_some() {
+            self.mobs
+                .get(other)
+                .is_some()
+                .then(|| self.mob_effects.entry(other).or_default())
+        } else {
+            self.player_entity(other)
+                .and_then(|entity| self.world.get_mut::<Player>(entity))
+                .map(|player| &mut player.into_inner().status_effects)
+        }
+    }
+
     /// Runs the passives of player `entity` that `triggers` of a landed hit between it and mob
     /// `mob` fire at `now_ms`: the hit was of damage row `row` and dealt `amount` (0: none). Their
     /// effects other than the hit's changes run, and their cooldowns start.
@@ -730,21 +762,20 @@ impl SimWorld {
                         side: Side::Other,
                         ids,
                     } => {
-                        let effects = if spawn_index(mob).is_some() {
-                            self.mobs
-                                .get(mob)
-                                .is_some()
-                                .then(|| self.mob_effects.entry(mob).or_default())
-                        } else {
-                            self.player_entity(mob)
-                                .and_then(|other| self.world.get_mut::<Player>(other))
-                                .map(|player| &mut player.into_inner().status_effects)
-                        };
-                        let Some(effects) = effects else {
-                            continue;
-                        };
-                        for id in ids {
-                            effects.add_by_id(rules, id, potency, number, server_ms);
+                        if let Some(effects) = self.other_effects_mut(mob) {
+                            for id in ids {
+                                effects.add_by_id(rules, id, potency, number, server_ms);
+                            }
+                        }
+                    }
+                    Effect::LengthenOther { matched, seconds } => {
+                        if let Some(effects) = self.other_effects_mut(mob) {
+                            effects.lengthen(
+                                rules,
+                                matched,
+                                seconds_ms((seconds * copies_f) as f32),
+                                server_ms,
+                            );
                         }
                     }
                     Effect::RemoveOwn(ids) => {
@@ -787,8 +818,9 @@ impl SimWorld {
                                 }
                                 CooldownScope::All => true,
                             };
+                            let table_ms = |ability: u32| self.cage_runner.cooldown_ms_of(ability);
                             player.abilities.cut_cooldowns(
-                                cut,
+                                (cut, table_ms),
                                 seconds * copies_f,
                                 (now_ms, server_ms),
                             );
@@ -812,7 +844,9 @@ impl SimWorld {
                     | Effect::CritChance(_)
                     | Effect::CritDamage(_)
                     | Effect::HeadshotShare(_)
-                    | Effect::BehindShare(_) => {}
+                    | Effect::BehindShare(_)
+                    | Effect::ArmorPenetration(_)
+                    | Effect::BlockStamina(_) => {}
                 }
             }
             if let Some(mut player) = self.world.get_mut::<Player>(entity) {
@@ -934,6 +968,16 @@ impl SimWorld {
                             }
                         }
                     }
+                    Effect::LengthenOther { matched, seconds } => {
+                        if let Some(mut player) = self.world.get_mut::<Player>(attacker) {
+                            player.status_effects.lengthen(
+                                rules,
+                                matched,
+                                seconds_ms(*seconds as f32),
+                                server_ms,
+                            );
+                        }
+                    }
                     Effect::RemoveOwn(ids) => {
                         if let Some(effects) = self.mob_effects.get_mut(&mob) {
                             for id in ids {
@@ -961,7 +1005,9 @@ impl SimWorld {
                     | Effect::CritChance(_)
                     | Effect::CritDamage(_)
                     | Effect::HeadshotShare(_)
-                    | Effect::BehindShare(_) => {}
+                    | Effect::BehindShare(_)
+                    | Effect::ArmorPenetration(_)
+                    | Effect::BlockStamina(_) => {}
                 }
             }
             self.mob_passives
@@ -1215,6 +1261,38 @@ mod tests {
             fired_ids(&book, &held, &ready, &event(&[Trigger::HitTaken], 0.2)).is_empty(),
             "another trigger"
         );
+    }
+
+    /// Build 25810808 `Passive_Musket_Trapper_StamDMGPenetrate` (Weakened Defense): its hit
+    /// meets 0.9 of the armor, and its blocked hit takes 1.5 times the guard's stamina.
+    #[test]
+    fn weakened_defense_passes_armor_and_takes_more_guard_stamina() {
+        let row: AbilityData = serde_json::from_value(serde_json::json!({
+            "ability_id": "Passive_Musket_Trapper_StamDMGPenetrate",
+            "on_hit": true,
+            "on_blocked_hit": true,
+            "attack_type": "Light",
+            "damage_is_ranged": true,
+            "weapon_tag": "Rifle",
+            "armor_penetration": 0.1,
+            "block_damage": 0.5
+        }))
+        .expect("row");
+        let ability = PassiveAbility::of_row(&row).expect("passive");
+        assert!(
+            ability.unread_effects.is_empty(),
+            "{:?}",
+            ability.unread_effects
+        );
+        let mods = HitMods::of(&[Fired {
+            ability: &ability,
+            copies: 1,
+        }]);
+        assert!((mods.armor_scale() - 0.9).abs() < 1e-9);
+        assert!((mods.block_stamina_scale() - 1.5).abs() < 1e-9);
+        let plain = HitMods::default();
+        assert!((plain.armor_scale() - 1.0).abs() < 1e-9);
+        assert!((plain.block_stamina_scale() - 1.0).abs() < 1e-9);
     }
 
     #[test]
