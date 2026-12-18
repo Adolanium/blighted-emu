@@ -672,6 +672,10 @@
               "proof": "tests"
             },
             {
+              "check": "The play log writes one line per interaction press (2026-12-17, tests): before, a held interaction wrote one line for every input the client sent while it was held, so the game VM's play logs filled with the same line.",
+              "proof": "tests"
+            },
+            {
               "check": "The admin Gear page (2026-12-11, tests): every item the game servers can give (the sim's item index: weapons, armour, jewellery, tools, potions and food, recipes, resources, ammunition, dyes, quest and event items, housing items) with its English name, trading group, tier, gear score, rarity, stack size and icon; search by name or id, filters by category, family, tier, rarity and gear score, 60 to a page; pick a player in the game, a quantity, and Give through the GM give route (game master rank, audited). `just item-icons` writes the icons from the install. Not yet tried on the PC stack.",
               "proof": "tests"
             },
@@ -5683,6 +5687,10 @@
             {
               "check": "A match waits while its instance sim starts and is cancelled only when that wait ends, so the queue no longer makes a new match each second (2026-12-13, tests only). Catacomb mob waypoints stay offsets from their spawn place, turned with the tile: before, they stood 590 to 1000 m away and the mobs reset their leash.",
               "proof": "tests"
+            },
+            {
+              "check": "Not done (game VM 2026-12-14 and 2026-12-15): at the solo arena door of the `QuestGawain` quest the server opened the instance, but the player never went in: the client sent no request to go into the instance after the answer. The cause is Unknown; a client trace at that door is needed.",
+              "proof": "none"
             }
           ]
         },
@@ -6888,6 +6896,7 @@
     "**Live test fixes 2026-12-12, content and live check:** run `content-tool random-encounters`, `creature-animations`, `seasonal-spawns` and `effect-areas`; then check an open inventory while running, an admin teleport to a shore town, a blunderbuss tap with a sword on the back bar, salvage of a rolled drop, and a new company crest."
   ],
   "done": [
+    "**Play log fix (2026-12-17):** a held interaction (a crafting station, a trading post) now writes one play log line per press, not one per input. Tests only.",
     "**Sprint U-turn after a short stop (2026-12-16):** a fast left-right strafe with a short stop in between now waits for the stop to end before the sprint U-turn, as on retail, and the stop brakes at the client's own rate while a key is held. On the retail bot's movement block the start differences fell by about a quarter; the bow and sword windows did not get worse. Tests and the retail bot only; not played live yet.",
     "**Aim key no longer draws a sword (2026-12-16):** with block bound to its own key, right mouse (aim) still drew a sheathed sword and shield in an odd pose, and the next block then played the wrong animation. Now only the block key draws a melee weapon, and only the aim key draws a bow or gun. Tests only; not played live again yet.",
     "**Road speed after a roll (2026-12-16):** a dodge roll now starts the road sprint boost's 3 s wait again, as on retail. The body kept its sprint time across the roll and ran at road speed too early, so the client snapped it back. On the retail bot's bow window the place gap at the end fell from 1.17 m to 0.30 m. Checked with the retail bot on the local server; not played live by a player yet.",
@@ -7269,6 +7278,6 @@
     "Territory standing bonus caps and offers (2026-12-15, tests): the 14-point cap per bonus is gone (each bonus takes up to its `MaxLevel`, the pool up to 300), and the server refuses a bonus that the row of the next standing level does not offer."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-12-16",
-  "lastCommit": "855c73cb"
+  "updated": "2026-12-17",
+  "lastCommit": "509eb97d"
 }
