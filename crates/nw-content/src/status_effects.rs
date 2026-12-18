@@ -25,6 +25,7 @@ use nw_formats::objectstream::lowercase_crc32;
 use crate::Tables;
 use crate::character_points::ATTRIBUTE_COUNT;
 use crate::generated::StatusEffectData;
+use crate::passive_abilities::Compare;
 
 /// Separates the entries of a list cell (`EffectCategories`, `AddStatusEffects`, mods).
 const LIST_SEPARATOR: char = '+';
@@ -462,6 +463,40 @@ pub struct StatusEffectRule {
     pub jump: Option<JumpModifier>,
     /// Its reward and tradeskill bonuses.
     pub rewards: RewardMods,
+    /// `MoveSpeedMod`: the share added to its holder's move speed (`Musket_Sticky_Slow` -0.15,
+    /// `Musket_Pass_HasteOnDodge` 0.07).
+    pub move_speed_mod: f64,
+    /// `AddOnStackSize`, `AddOnStackSizeComparison` and `OnStackStatusEffect`: the effects an
+    /// application adds when its stacks reach a count.
+    pub on_stack: Option<OnStack>,
+}
+
+/// The effects an effect adds when its stacks reach a count (`OnStackStatusEffect`).
+///
+/// Observed (retail `20260927-223955-324` own state version 4864, 224.541 s): Quick Load's
+/// `Musket_Pass_TwoHitStack_Trigger` (`AddOnStackSize` 2, `GreaterThanOrEqual`) changed in the
+/// same state as `Musket_ReloadStartComplete`, its `OnStackStatusEffect`, came on, after a shot
+/// that hit two targets.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnStack {
+    /// How the stacks compare to [`Self::stacks`].
+    pub compare: Compare,
+    /// `AddOnStackSize`.
+    pub stacks: u32,
+    /// `OnStackStatusEffect`, by CRC-32 of the lowercase ids.
+    pub effects: Vec<u32>,
+}
+
+impl OnStack {
+    /// Whether an application that took the stacks from `before` to `after` adds the effects:
+    /// the stacks meet the count now and did not before.
+    pub fn reached(&self, before: u32, after: u32) -> bool {
+        let meets = |stacks: u32| {
+            self.compare
+                .holds(f64::from(stacks), f64::from(self.stacks))
+        };
+        meets(after) && !meets(before)
+    }
 }
 
 /// The jump kind of a `JumpModType` cell. Observed: the client keys its jump table by the CRC-32
@@ -703,6 +738,14 @@ pub struct EffectSourceRow {
     pub jump_mod_scalar: Option<f64>,
     /// The reward and tradeskill bonus columns.
     pub rewards: RewardMods,
+    /// `MoveSpeedMod`.
+    pub move_speed_mod: Option<f64>,
+    /// `AddOnStackSize`.
+    pub add_on_stack_size: Option<i64>,
+    /// `AddOnStackSizeComparison`.
+    pub add_on_stack_comparison: Option<String>,
+    /// `OnStackStatusEffect`.
+    pub on_stack: Option<String>,
 }
 
 impl EffectSourceRow {
@@ -878,6 +921,10 @@ impl EffectSourceRow {
             jump_mod_type: row.jump_mod_type.clone(),
             jump_mod_scalar: row.jump_mod_scalar,
             rewards: RewardMods::of(row),
+            move_speed_mod: row.move_speed_mod,
+            add_on_stack_size: row.add_on_stack_size,
+            add_on_stack_comparison: row.add_on_stack_size_comparison.clone(),
+            on_stack: row.on_stack_status_effect.clone(),
         }
     }
 }
@@ -1165,7 +1212,27 @@ fn rule(
                 scalar: row.jump_mod_scalar.unwrap_or(0.0),
             }),
         rewards: row.rewards.clone(),
+        move_speed_mod: row.move_speed_mod.unwrap_or(0.0),
+        on_stack: on_stack(row),
     }
+}
+
+/// The stack count rule of `row`: `None` when it names no effect, no count or no comparison
+/// it can read (`Catacombs_PowerUp_LivingArmor_Effect` names an effect and no count).
+fn on_stack(row: &EffectSourceRow) -> Option<OnStack> {
+    let effects = ids(row.on_stack.as_deref());
+    let stacks = row
+        .add_on_stack_size
+        .and_then(|stacks| u32::try_from(stacks).ok())?;
+    let compare = row
+        .add_on_stack_comparison
+        .as_deref()
+        .and_then(Compare::of)?;
+    (!effects.is_empty()).then_some(OnStack {
+        compare,
+        stacks,
+        effects,
+    })
 }
 
 /// The lowercase names of a `+`-separated cell.
@@ -1299,6 +1366,52 @@ mod tests {
         assert_eq!(pads, ["GM_JumpPad_Long"]);
         assert_eq!(JumpKind::of(" super "), Some(JumpKind::Super));
         assert_eq!(JumpKind::of("High"), Some(JumpKind::High));
+    }
+
+    /// Retail rows of build 25810808: Deadeye's tracker adds its timer at 2 stacks; a row with
+    /// an `OnStackStatusEffect` and no count (`Catacombs_PowerUp_LivingArmor_Effect`) has none.
+    #[test]
+    fn a_row_gives_its_stack_count_rule_and_its_move_speed() {
+        const DURATION: &str = "Musket_Ultimate_HeadshotTracker_Duration";
+        let rules = StatusEffectRules::build(StatusEffectSource {
+            effects: vec![
+                EffectSourceRow {
+                    stack_max: Some(2),
+                    add_on_stack_size: Some(2),
+                    add_on_stack_comparison: Some("GreaterThanOrEqual".to_owned()),
+                    on_stack: Some(DURATION.to_owned()),
+                    ..row("Musket_Ultimate_HeadshotTracker")
+                },
+                EffectSourceRow {
+                    on_stack: Some("Catacombs_PowerUp_Killjump_Sound".to_owned()),
+                    ..row("Catacombs_PowerUp_LivingArmor_Effect")
+                },
+                EffectSourceRow {
+                    move_speed_mod: Some(0.07),
+                    ..row("Musket_Pass_HasteOnDodge")
+                },
+            ],
+            ..StatusEffectSource::default()
+        });
+        let tracker = rules
+            .by_id("Musket_Ultimate_HeadshotTracker")
+            .and_then(|rule| rule.on_stack.clone())
+            .expect("a stack rule");
+        assert_eq!(tracker.effects, [lowercase_crc32(DURATION)]);
+        assert!(tracker.reached(1, 2));
+        assert!(!tracker.reached(0, 1));
+        assert!(!tracker.reached(2, 2));
+        assert_eq!(
+            rules
+                .by_id("Catacombs_PowerUp_LivingArmor_Effect")
+                .map(|rule| rule.on_stack.clone()),
+            Some(None)
+        );
+        assert!(
+            rules
+                .by_id("Musket_Pass_HasteOnDodge")
+                .is_some_and(|rule| (rule.move_speed_mod - 0.07).abs() < f64::EPSILON)
+        );
     }
 
     #[test]

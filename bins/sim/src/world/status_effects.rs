@@ -324,7 +324,9 @@ impl StatusEffects {
     }
 
     /// Adds effect `crc` by `application` at server time `now_ms`: a new effect, or one more
-    /// stack and application of a held one. `false`, changing nothing, for an unknown effect, a
+    /// stack and application of a held one; an application whose stacks reach the effect's
+    /// `AddOnStackSize` adds its `OnStackStatusEffect`s ([`nw_content::status_effects::OnStack`]),
+    /// applied by the same source. `false`, changing nothing, for an unknown effect, a
     /// dead holder the effect does not allow, or an effect a held one blocks (its
     /// `AntirequisiteEffectCategories`: the holder's immunity). Its application ends the held
     /// effects it removes (`RemoveStatusEffects`, `RemoveStatusEffectCategories`).
@@ -364,6 +366,7 @@ impl StatusEffects {
             .or(rule.duration_ms)
             .map(|ms| self.scaled_duration(rules, rule, ms));
         let ends_ms = duration_ms.map(|ms| now_ms.saturating_add(ms));
+        let stacks_before = self.index(crc).map_or(0, |index| self.held[index].stacks);
         match self.index(crc) {
             Some(index) => {
                 let held = &mut self.held[index];
@@ -402,6 +405,19 @@ impl StatusEffects {
         }
         self.changed = true;
         self.applied.push(crc);
+        let stacks_after = self.index(crc).map_or(0, |index| self.held[index].stacks);
+        if let Some(on_stack) = &rule.on_stack
+            && on_stack.reached(u32::from(stacks_before), u32::from(stacks_after))
+        {
+            for follow in &on_stack.effects {
+                self.add(
+                    rules,
+                    *follow,
+                    Application::plain(application.source),
+                    now_ms,
+                );
+            }
+        }
         true
     }
 
@@ -928,7 +944,8 @@ impl StatusEffects {
     }
 
     /// The held effects as a mob's tree and body read them: their ids, their categories, what
-    /// they keep it from doing and the sum of their `StaminaRate` (its guard's regen).
+    /// they keep it from doing, the sum of their `StaminaRate` (its guard's regen) and of their
+    /// `MoveSpeedMod` (its speed).
     pub(super) fn held_view(&self, rules: &StatusEffectRules) -> HeldEffects {
         // A rate of a few units.
         #[allow(clippy::cast_possible_truncation, reason = "a rate of a few units")]
@@ -936,10 +953,14 @@ impl StatusEffects {
         // A share of 1 or less.
         #[allow(clippy::cast_possible_truncation, reason = "a share of 1 or less")]
         let stagger_reduction = self.sum_of(rules, |rule| rule.stagger_reduction) as f32;
+        // A share of 1 or less.
+        #[allow(clippy::cast_possible_truncation, reason = "a share of 1 or less")]
+        let move_speed_mod = self.sum_of(rules, |rule| rule.move_speed_mod) as f32;
         let mut held = HeldEffects {
             control: self.control(rules),
             stamina_rate,
             stagger_reduction,
+            move_speed_mod,
             ..HeldEffects::default()
         };
         for rule in self.rules(rules) {
@@ -2253,6 +2274,101 @@ mod tests {
         assert!(held.effects.iter().any(|id| id == DISEASE));
         assert!(held.categories.iter().any(|category| category == "disease"));
         assert!(!held.control.any());
+    }
+
+    /// Quick Load (retail rows of build 25810808): a shot that hits two targets gives
+    /// `Musket_Pass_TwoHitStack_Trigger` its second stack, which adds `Musket_ReloadStartComplete`
+    /// (`AddOnStackSize` 2, `GreaterThanOrEqual`; retail `20260927-223955-324` 224.541 s). A
+    /// third application at the most stacks adds nothing more; one stack adds nothing.
+    #[test]
+    fn a_second_stack_adds_the_on_stack_effect_once() {
+        const TRIGGER: &str = "Musket_Pass_TwoHitStack_Trigger";
+        const COOLDOWN: &str = "Musket_Pass_TwoHitStack_Trigger_Cooldown";
+        const RELOAD: &str = "Musket_ReloadStartComplete";
+        let rules = StatusEffectRules::build(StatusEffectSource {
+            effects: vec![
+                EffectSourceRow {
+                    base_duration_s: Some(0.3),
+                    duration_max_s: Some(1.0),
+                    stack_max: Some(2),
+                    add_on_stack_size: Some(2),
+                    add_on_stack_comparison: Some("GreaterThanOrEqual".to_owned()),
+                    on_stack: Some(RELOAD.to_owned()),
+                    on_end: Some(COOLDOWN.to_owned()),
+                    ..row(TRIGGER)
+                },
+                EffectSourceRow {
+                    base_duration_s: Some(4.0),
+                    ..row(COOLDOWN)
+                },
+                EffectSourceRow {
+                    base_duration_s: Some(-1.0),
+                    stack_max: Some(1),
+                    ..row(RELOAD)
+                },
+            ],
+            ..StatusEffectSource::default()
+        });
+        let (trigger, reload) = (crc(&rules, TRIGGER), crc(&rules, RELOAD));
+        let mut player = StatusEffects::default();
+        player.add(&rules, trigger, Application::plain(PLAYER), START_MS);
+        assert!(!player.holds(reload), "one target: no reload yet");
+        player.add(&rules, trigger, Application::plain(PLAYER), START_MS);
+        assert!(player.holds(reload), "the second target's stack");
+        player.remove(reload);
+        player.add(&rules, trigger, Application::plain(PLAYER), START_MS);
+        assert!(
+            !player.holds(reload),
+            "the stacks stay at 2: no new crossing"
+        );
+        player.tick(&rules, START_MS + 300, MAX_HEALTH);
+        assert!(!player.holds(trigger));
+        assert!(
+            player.holds(crc(&rules, COOLDOWN)),
+            "its end starts the cooldown"
+        );
+    }
+
+    /// `MoveSpeedMod` of the held effects (retail rows: `Musket_Sticky_Slow` -0.15,
+    /// `Musket_StoppingPower_Slow` -0.1) slows the mob that holds them.
+    #[test]
+    fn a_held_slow_scales_a_mobs_speed() {
+        const STICKY: &str = "Musket_Sticky_Slow";
+        const STOPPING: &str = "Musket_StoppingPower_Slow";
+        let rules = StatusEffectRules::build(StatusEffectSource {
+            effects: vec![
+                EffectSourceRow {
+                    base_duration_s: Some(3.0),
+                    move_speed_mod: Some(-0.15),
+                    ..row(STICKY)
+                },
+                EffectSourceRow {
+                    base_duration_s: Some(8.0),
+                    move_speed_mod: Some(-0.1),
+                    ..row(STOPPING)
+                },
+            ],
+            ..StatusEffectSource::default()
+        });
+        let mut mob = StatusEffects::default();
+        let plain = mob.held_view(&rules);
+        assert!((HeldEffects::speed_scale(Some(&plain)) - 1.0).abs() < f32::EPSILON);
+        mob.add(
+            &rules,
+            crc(&rules, STICKY),
+            Application::plain(PLAYER),
+            START_MS,
+        );
+        let slowed = mob.held_view(&rules);
+        assert!((HeldEffects::speed_scale(Some(&slowed)) - 0.85).abs() < 1e-6);
+        mob.add(
+            &rules,
+            crc(&rules, STOPPING),
+            Application::plain(PLAYER),
+            START_MS,
+        );
+        let both = mob.held_view(&rules);
+        assert!((HeldEffects::speed_scale(Some(&both)) - 0.75).abs() < 1e-6);
     }
 
     /// A mob's stagger: its tracker holds the regen (`StaminaRate` -100); taken off by the
