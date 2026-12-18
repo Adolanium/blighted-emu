@@ -8229,6 +8229,79 @@ mod tests {
         }
     }
 
+    /// A looping action whose upgrade case has no row ends on its own fragment's exits:
+    /// `Ability_Life_Staff_Speed_Loop` with its rowless `_5m_Upgrade` case plays its own
+    /// 0 ms looping row, whose transition goes on to `Ability_Life_Staff_Speed_Stop` at 200 ms,
+    /// and both end on `IfFragmentDone` (`playeractions_ability_lifemagic`, build 25810808).
+    #[test]
+    fn a_looping_action_with_a_rowless_upgrade_case_still_ends() {
+        const LOOP: &str = "Orb_Loop";
+        const UPGRADE: &str = "Orb_Loop_Upgrade";
+        const STOP: &str = "Orb_Stop";
+        const CAST_KEY: &str = "orb_cast";
+        const PERK_KEY: &str = "orb_perk";
+        const NO_KEY: &str = "never_pressed";
+        const LOOP_MS: u64 = 0;
+        const STOP_FROM_MS: u64 = 200;
+        const STOP_MS: u64 = 1_222;
+        let fragment_done = || {
+            Some(Condition::FragmentDone {
+                fragment: None,
+                exit_offset_ms: 0,
+            })
+        };
+        let looping = ListAction {
+            deactivation: fragment_done(),
+            fragment_cases: vec![FragmentCase {
+                condition: Condition::Input(InputTest::named(PERK_KEY)),
+                fragment: UPGRADE.to_owned(),
+            }],
+            ..action(LOOP, LOOP, Condition::Input(InputTest::named(CAST_KEY)))
+        };
+        let stop = ListAction {
+            deactivation: fragment_done(),
+            ..action(STOP, STOP, Condition::Input(InputTest::named(NO_KEY)))
+        };
+        let loop_row = FragmentRow {
+            transitions: vec![FragmentTransition {
+                to: TransitionTo::Action(STOP.to_owned()),
+                input: None,
+                condition: None,
+                start_ms: STOP_FROM_MS,
+                end_ms: None,
+                buffer_start_ms: None,
+                locked_key: None,
+            }],
+            ..row(LOOP, LOOP_MS, true)
+        };
+        let cage = one_list(
+            vec![looping, stop],
+            &[LOOP, STOP],
+            vec![loop_row, row(STOP, STOP_MS, false)],
+            Vec::new(),
+        );
+        let runner = CageRunner::new(Arc::new(cage), Arc::new(slayer()), Arc::new(states()));
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        runner.step(&mut state, &frame(&[CAST_KEY, PERK_KEY], &[], &engine));
+        assert_eq!(
+            state.running[0].state_fragment, UPGRADE,
+            "the upgrade case holds"
+        );
+        let loop_records = STOP_FROM_MS.div_ceil(FRAME_MS);
+        let all_records = loop_records + STOP_MS.div_ceil(FRAME_MS) + 1;
+        for record in 1..=all_records {
+            runner.step(&mut state, &frame(&[PERK_KEY], &[], &engine));
+            if record >= loop_records {
+                assert!(
+                    !running_names(&runner, &state).contains(&LOOP.to_owned()),
+                    "record {record}: the loop ended"
+                );
+            }
+        }
+        assert!(running_names(&runner, &state).is_empty(), "nothing stuck");
+    }
+
     /// A press is in a buffer window from the record that starts at or after the buffered
     /// clip's start by the exact fragment time, with client frames of 1/30 s: the bow hip
     /// shot's buffer at 400 ms takes a press 13 records in and not one 12 records in (retail
