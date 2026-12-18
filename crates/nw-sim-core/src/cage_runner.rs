@@ -6779,6 +6779,7 @@ mod tests {
             grit: Vec::new(),
             hit_cases: Vec::new(),
             ranged_attack: None,
+            spell: None,
         }
     }
 

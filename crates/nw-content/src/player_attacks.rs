@@ -33,6 +33,7 @@ use nw_formats::rigid::Rigid;
 use serde::{Deserialize, Serialize};
 
 use crate::layout::{ContentLayout, PLAYER_ATTACKS, write_atomic};
+use crate::player_abilities::SpellRow;
 
 /// The separator of a weapon row's `MannequinTag` cell (`2H_Melee,GreatSword`).
 const MANNEQUIN_TAG_SEPARATOR: char = ',';
@@ -278,6 +279,15 @@ pub struct BasicAttack {
     /// melee hit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ranged_attack: Option<u64>,
+    /// The flying spell its cast clip casts, its case's when it has cases
+    /// ([`BasicAttack::pick_case`]): the shot puts the spell's status effects on the mob it
+    /// hurts, and its secondary and tertiary spells open where it ends. `None`: a melee hit or a
+    /// ranged clip. Observed (`javelindata_spelltable_musket`, build 25810808): the Sticky Bomb's
+    /// `Musket_StickyBomb` holds `Musket_Sticky_Slow` and opens `Musket_StickyBomb_Explosion`;
+    /// with the row and the shot alone, every bomb of the live sets of 2026-12-13 to 2026-12-18
+    /// (26 throws) hurt only by its projectile row and never exploded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spell: Option<Box<SpellRow>>,
 }
 
 /// One ranged or cast clip of an attack's fragment ([`BasicAttack::hit_cases`]).
@@ -292,6 +302,9 @@ pub struct HitCase {
     /// Its shot's flat index in the ranged attack database ([`BasicAttack::ranged_attack`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ranged_attack: Option<u64>,
+    /// The flying spell of its cast clip ([`BasicAttack::spell`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spell: Option<Box<SpellRow>>,
 }
 
 /// One `ActivateGrit` clip of an attack's fragment (`OptionOnEnter` `Activate`, `OptionOnExit`
@@ -415,6 +428,7 @@ impl BasicAttack {
         self.damage_row = case.damage_row.clone();
         self.hit = case.hit.clone();
         self.ranged_attack = case.ranged_attack;
+        self.spell.clone_from(&case.spell);
         true
     }
 
@@ -1153,6 +1167,7 @@ mod tests {
             grit: Vec::new(),
             hit_cases: Vec::new(),
             ranged_attack: None,
+            spell: None,
         }
     }
 
@@ -1176,6 +1191,7 @@ mod tests {
             damage_row: row.to_owned(),
             hit: SHOT,
             ranged_attack: Some(shot),
+            spell: None,
         };
         let mut attack = melee("Bow_SpreadShot");
         assert!(attack.clone().pick_case(|_| false), "no cases: it hits");

@@ -29,10 +29,11 @@
 //! whose activation holds for the stance with that effect gives the stance a variant built with
 //! the tag, when the variant differs.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use nw_content::Tables;
-use nw_content::player_abilities::SpellBlast;
+use nw_content::player_abilities::{SpellBlast, SpellRow};
 use nw_content::player_attacks::{
     AttackHit, AttackMotion, BasicAttack, ChargeStep, ComboLink, Flight, GritWindow, HitCase,
     HitReaction, Homing, ItemUse, MeleeShape, ReactionEntry, Stance, StanceVariant, stance_tags,
@@ -59,7 +60,7 @@ use crate::melee_shapes::{
     PLAYER_DEFINITION, PLAYER_SKELETON, RootPath, WeaponBody, clip_folders, ends_in_loop,
     equip_attachments, melee_shape, ms, normalized, root_path,
 };
-use crate::player_abilities::TRANSITION_CLIP;
+use crate::player_abilities::{AbilityRows, TRANSITION_CLIP};
 use crate::source::GameSource;
 
 /// The root motion multiplier where no row of an attack's motion sets one.
@@ -807,7 +808,7 @@ pub(crate) fn weapon_body<'a>(
 /// them).
 fn attack_of(
     sources: &AnimationSources,
-    rows: &BundleRows,
+    rows: (&BundleRows, SpellOf<'_>),
     weapon: &WeaponStance,
     body: Result<&Option<WeaponBody<'_>>, &String>,
     tags: &[&str],
@@ -837,14 +838,19 @@ fn with_damage_end(clip: &ProcClip, length_s: f64) -> ProcClip {
     }
 }
 
-/// The hit of one clip of an attack's fragment: its damage row, when and how it hits and its
-/// shot ([`RangedShot::index`]), else why it has none ([`fragment_attack`]).
-type ClipHit = Result<(String, AttackHit, u64), String>;
+/// The hit of one clip of an attack's fragment: its damage row, when and how it hits, its shot
+/// ([`RangedShot::index`]) and the flying spell of a cast clip ([`BasicAttack::spell`]), else
+/// why it has none ([`fragment_attack`]).
+type ClipHit = Result<(String, AttackHit, u64, Option<Box<SpellRow>>), String>;
+
+/// The spell row of a spell id, with its status effects and inner spells
+/// ([`crate::player_abilities::AbilityRows`]); `None` when the spell table has no such row.
+pub(crate) type SpellOf<'a> = &'a dyn Fn(&str) -> Option<SpellRow>;
 
 /// The attack of fragment `fragment_name` that action `action` plays for `tags` ([`attack_of`]).
 pub(crate) fn fragment_attack(
     sources: &AnimationSources,
-    rows: &BundleRows,
+    (rows, spell_of): (&BundleRows, SpellOf<'_>),
     weapon: &WeaponStance,
     body: Result<&Option<WeaponBody<'_>>, &String>,
     tags: &[&str],
@@ -997,6 +1003,7 @@ pub(crate) fn fragment_attack(
         grit: grit.clone(),
         hit_cases: Vec::new(),
         ranged_attack,
+        spell: None,
     };
     // A damage clip whose condition reads the character's state at run time stays, with the
     // condition (Observed: `Ability_Flail_Slam`'s `Slam_Upgrade_Standard_Damage` tests
@@ -1108,12 +1115,13 @@ pub(crate) fn fragment_attack(
             .into_iter()
             .take(kept)
             .map(|(clip, condition)| {
-                let (damage_row, hit, shot) = hit_of(clip)?;
+                let (damage_row, hit, shot, spell) = hit_of(clip)?;
                 Ok(HitCase {
                     condition: condition.unwrap_or(Condition::True),
                     damage_row,
                     hit,
                     ranged_attack: Some(shot),
+                    spell,
                 })
             })
             .collect::<Result<Vec<HitCase>, String>>()?;
@@ -1121,6 +1129,7 @@ pub(crate) fn fragment_attack(
             .first()
             .ok_or_else(|| format!("{fragment_name}: no clip to hit by"))?;
         let mut clip_attack = attack(&first.damage_row, first.hit.clone(), first.ranged_attack);
+        clip_attack.spell.clone_from(&first.spell);
         if cased {
             clip_attack.hit_cases = cases;
         }
@@ -1135,7 +1144,7 @@ pub(crate) fn fragment_attack(
             .param(DAMAGE_ROW)
             .ok_or_else(|| format!("{fragment_name}: ranged clip without a row"))?;
         let hit = ranged_hit(ms(clip.start_s), ranged, weapon.ammo_prefab.as_ref())?;
-        Ok((damage_row.to_owned(), hit, ranged.index))
+        Ok((damage_row.to_owned(), hit, ranged.index, None))
     };
     let (ranged_clips, _) = clips_in(RANGED_CLIP);
     if !ranged_clips.is_empty() {
@@ -1148,7 +1157,12 @@ pub(crate) fn fragment_attack(
             .ok_or_else(|| format!("{fragment_name}: no projectile spell {spell}"))?;
         let shot = ranged_attack(profile, name)?;
         let hit = ranged_hit(ms(start_s), shot, Some(prefab))?;
-        Ok((damage_row.clone(), hit, shot.index))
+        Ok((
+            damage_row.clone(),
+            hit,
+            shot.index,
+            spell_of(spell).map(Box::new),
+        ))
     };
     // Cast clips, else a spell the action casts while a marker clip is on.
     let (cast_clips, _) = clips_in(CAST_CLIP);
@@ -1168,8 +1182,11 @@ pub(crate) fn fragment_attack(
         })
     });
     if let Some((start_s, spell)) = marker_cast {
-        let (damage_row, hit, shot) = spell_hit(start_s, spell)?;
-        return Ok(attack(&damage_row, hit, Some(shot)));
+        let (damage_row, hit, shot, spell) = spell_hit(start_s, spell)?;
+        return Ok(BasicAttack {
+            spell,
+            ..attack(&damage_row, hit, Some(shot))
+        });
     }
     if fragments.is_empty() {
         return Err(format!("{fragment_name}: no entry for the stance"));
@@ -1356,7 +1373,7 @@ fn new_fragments(fragment: &Fragment) -> impl Iterator<Item = &str> {
 /// shot. A shot fragment with a ranged or cast clip that cannot be built goes to `skipped`.
 fn aimed_of(
     sources: &AnimationSources,
-    rows: &BundleRows,
+    rows: (&BundleRows, SpellOf<'_>),
     weapon: &WeaponStance,
     body: Result<&Option<WeaponBody<'_>>, &String>,
     tags: &[&str],
@@ -1588,7 +1605,7 @@ fn links_of(
 /// as well when given; the attacks it cannot build go to `skipped`.
 fn stance_of(
     sources: &AnimationSources,
-    rows: &BundleRows,
+    rows: (&BundleRows, SpellOf<'_>),
     cell: &str,
     extra: Option<&str>,
     weapon: &WeaponStance,
@@ -1652,7 +1669,8 @@ fn stance_of(
     let uses = sources
         .fragment_of(USE_ACTION)
         .map(|fragment| {
-            rows.use_tags
+            rows.0
+                .use_tags
                 .iter()
                 .filter_map(|tag| {
                     let with_tag: Vec<&str> = tags.iter().copied().chain([tag.as_str()]).collect();
@@ -1728,7 +1746,7 @@ fn tag_setters(sources: &AnimationSources, tags: &[&str]) -> Vec<(String, String
 /// The stance of `cell` with its variants.
 fn stance_with_variants(
     sources: &AnimationSources,
-    rows: &BundleRows,
+    rows: (&BundleRows, SpellOf<'_>),
     cell: &str,
     weapon: &WeaponStance,
     skipped: &mut Vec<(String, String)>,
@@ -1757,15 +1775,26 @@ fn stance_with_variants(
 pub fn build_stances(
     sources: &AnimationSources,
     rows: &BundleRows,
+    tables: &Tables,
 ) -> (Vec<Stance>, PlayerAttacksReport) {
     let mut report = PlayerAttacksReport::default();
+    let data = AbilityRows::of(tables);
+    let spell_notes = RefCell::new(Vec::new());
+    let spell_of = data.spell_of(sources, &spell_notes);
     let no_weapon = (String::new(), WeaponStance::default());
     let stances: Vec<Stance> = std::iter::once((&no_weapon.0, &no_weapon.1))
         .chain(rows.weapons.iter().filter(|(cell, _)| !cell.is_empty()))
         .map(|(cell, weapon)| {
-            stance_with_variants(sources, rows, cell, weapon, &mut report.skipped)
+            stance_with_variants(
+                sources,
+                (rows, &spell_of),
+                cell,
+                weapon,
+                &mut report.skipped,
+            )
         })
         .collect();
+    report.skipped.extend(spell_notes.take());
     report.stances = stances.len();
     report.skipped.sort();
     report.skipped.dedup();
@@ -2296,7 +2325,7 @@ mod tests {
     #[test]
     fn an_attack_moves_by_its_root_times_the_multiplier_of_its_markers() {
         const CLOSE: f32 = 1e-4;
-        let (stances, _) = build_stances(&sources(), &rows());
+        let (stances, _) = build_stances(&sources(), &rows(), &Tables::default());
         let sword = sword(&stances);
         let motion = sword
             .light
@@ -2334,7 +2363,7 @@ mod tests {
         /// The test clip's root way forward over its 30 frames, m.
         const CLIP_WAY_M: f32 = 1.0;
         const CLIP_END_MS: f32 = 1_000.0;
-        let (stances, _) = build_stances(&sources(), &rows());
+        let (stances, _) = build_stances(&sources(), &rows(), &Tables::default());
         let sword = sword(&stances);
         assert_eq!(
             sword.charge_motion, None,
@@ -2352,7 +2381,7 @@ mod tests {
 
     #[test]
     fn a_stance_has_the_reaction_rows_with_its_entries_and_its_attacks_grit() {
-        let (stances, _) = build_stances(&sources(), &rows());
+        let (stances, _) = build_stances(&sources(), &rows(), &Tables::default());
         let sword = sword(&stances);
         let fragments: Vec<(&str, Option<u32>)> = sword
             .reactions
@@ -2403,7 +2432,7 @@ mod tests {
 
     #[test]
     fn a_stance_has_its_charge_schedule_attacks_dodge_and_uses() {
-        let (stances, report) = build_stances(&sources(), &rows());
+        let (stances, report) = build_stances(&sources(), &rows(), &Tables::default());
         assert_eq!(stances.len(), 2, "no weapon and the sword");
         let sword = sword(&stances);
         assert_eq!(
@@ -2510,7 +2539,7 @@ mod tests {
 
     #[test]
     fn a_light_attack_links_to_the_next_combo_step_and_back() {
-        let (stances, _) = build_stances(&sources(), &rows());
+        let (stances, _) = build_stances(&sources(), &rows(), &Tables::default());
         let sword = sword(&stances);
         let light = sword.light.as_ref().expect("light");
         assert_eq!(
@@ -2547,7 +2576,7 @@ mod tests {
 
     #[test]
     fn a_status_effect_that_sets_a_tag_gives_a_stance_variant() {
-        let (stances, _) = build_stances(&sources(), &rows());
+        let (stances, _) = build_stances(&sources(), &rows(), &Tables::default());
         let sword = sword(&stances);
         assert_eq!(sword.variants.len(), 1, "not the bow's stance");
         let variant = &sword.variants[0];
@@ -2661,7 +2690,7 @@ mod tests {
             area_spell_prefabs: BTreeSet::new(),
             use_tags: BTreeSet::new(),
         };
-        let (stances, _) = build_stances(&sources, &rows);
+        let (stances, _) = build_stances(&sources, &rows, &Tables::default());
         let of = |tags: &str| {
             stances
                 .iter()
@@ -2769,8 +2798,16 @@ mod tests {
             equip_types: BTreeSet::new(),
             definitions: BTreeSet::new(),
         };
-        let blast = fragment_attack(&sources, &rows(), &weapon, Ok(&None), &TAGS, BLAST, BLAST)
-            .expect("the blast");
+        let blast = fragment_attack(
+            &sources,
+            (&rows(), &|_| None),
+            &weapon,
+            Ok(&None),
+            &TAGS,
+            BLAST,
+            BLAST,
+        )
+        .expect("the blast");
         let case = |condition: &str, shot: u64, range_m: f32, fire_ms: u64| HitCase {
             condition: sources.actions[0]
                 .condition(condition)
@@ -2784,6 +2821,7 @@ mod tests {
                 flight: FLIGHT,
             },
             ranged_attack: Some(shot),
+            spell: None,
         };
         assert_eq!(
             blast.hit_cases,
@@ -2798,6 +2836,105 @@ mod tests {
             (ROW, &blast.hit_cases[0].hit, Some(PLAIN_SHOT)),
             "the first case's"
         );
+    }
+
+    /// The flying spell of a cast clip comes with the fragment's hit: the musket's Sticky Bomb
+    /// throw (`Ability_Musket_StickyBomb_Throw`, build 25810808) casts `Musket_StickyBomb`,
+    /// which holds `Musket_Sticky_Slow` and opens `Musket_StickyBomb_Explosion`. Before, the hit
+    /// kept only the spell's row and shot, and no live bomb exploded (2026-12-13 to 2026-12-18,
+    /// 26 throws).
+    #[test]
+    fn a_cast_clip_s_flying_spell_comes_with_its_hit() {
+        const THROW: &str = "Ability_Musket_StickyBomb_Throw";
+        const TAGS: [&str; 2] = ["2H_Ranged", "Rifle"];
+        const PROFILE: &str = "Musket";
+        const NAME: &str = "StickyBomb";
+        const PREFAB: &str = "Items/Weapons/StickyBomb_Projectile";
+        const BOMB: &str = "Musket_StickyBomb";
+        const ROW: &str = "Musket_StickyBomb_Projectile";
+        const SLOW: &str = "Musket_Sticky_Slow";
+        const SHOT: u64 = 301;
+        const RANGE_M: f32 = 50.0;
+        const RADIUS_M: f32 = 0.33;
+        const FLIGHT: Flight = Flight {
+            base_speed_mps: 20.0,
+            extra_speed_mps: 0.0,
+            time_for_max_speed_s: 0.0,
+            gravity_mps2: 9.8,
+            lifetime_s: 5.0,
+        };
+        const ADB: &str = r#"<AnimDB><FragmentList>
+ <Ability_Musket_StickyBomb_Throw><Fragment Tags="2H_Ranged+Rifle"><ProcLayer>
+  <Blend ExitTime="0.3"/><Procedural type="CAGE-CastSpell"><ProceduralParams><SpellName value="Musket_StickyBomb"/></ProceduralParams></Procedural>
+ </ProcLayer></Fragment></Ability_Musket_StickyBomb_Throw>
+</FragmentList></AnimDB>"#;
+        let sources = AnimationSources {
+            player: vec![AnimDatabase::parse(ADB).expect("player")],
+            ranged: HashMap::from([(
+                (PROFILE.to_owned(), NAME.to_owned()),
+                RangedShot {
+                    index: SHOT,
+                    range_m: RANGE_M,
+                    radius_m: RADIUS_M,
+                    hit_scan: false,
+                },
+            )]),
+            flights: HashMap::from([(PREFAB.to_lowercase(), FLIGHT)]),
+            ..sources()
+        };
+        let rows = BundleRows {
+            spells: HashMap::from([(
+                BOMB.to_owned(),
+                (
+                    ROW.to_owned(),
+                    PROFILE.to_owned(),
+                    NAME.to_owned(),
+                    PREFAB.to_owned(),
+                ),
+            )]),
+            ..rows()
+        };
+        let bomb = SpellRow {
+            id: BOMB.to_owned(),
+            types: None,
+            shape: None,
+            radius_m: Some(RADIUS_M),
+            cast_distance_m: None,
+            duration_ms: None,
+            damage_row: Some(ROW.to_owned()),
+            status_effects: vec![SLOW.to_owned()],
+            target_types: None,
+            mana_cost: None,
+            projectile: None,
+            clear_on_exit: false,
+            clear_on_end: false,
+            secondary: None,
+            tertiary: None,
+            slice_lasting_ms: None,
+            attach_to_owner: false,
+            blasts: Vec::new(),
+        };
+        let spell_of = |id: &str| (id == BOMB).then(|| bomb.clone());
+        let weapon = WeaponStance {
+            attach: None,
+            profile: Some(PROFILE.to_owned()),
+            ammo_prefab: None,
+            equip_types: BTreeSet::new(),
+            definitions: BTreeSet::new(),
+        };
+        let throw = fragment_attack(
+            &sources,
+            (&rows, &spell_of),
+            &weapon,
+            Ok(&None),
+            &TAGS,
+            THROW,
+            THROW,
+        )
+        .expect("the throw");
+        assert_eq!(throw.damage_row, ROW);
+        assert_eq!(throw.ranged_attack, Some(SHOT));
+        assert_eq!(throw.spell.as_deref(), Some(&bomb));
     }
 
     #[test]
@@ -2950,7 +3087,7 @@ mod tests {
             "<Blend ExitTime=\"0.1\"/><Procedural type=\"CAGE-TransitionInstant\"><ProceduralParams><Condition value=\"CanAttack_Heavy\"/><NewAction value=\"Attack_Start_Charge\"/></ProceduralParams></Procedural>\n </ProcLayer><ProcLayer>\n  <Blend ExitTime=\"0\"/><Procedural type=\"CAGE-Named\"><ProceduralParams><Name value=\"ForceWalk\"/></ProceduralParams></Procedural>",
         );
         sources.player = vec![AnimDatabase::parse(&with_force_walk).expect("player")];
-        let (stances, _) = build_stances(&sources, &rows());
+        let (stances, _) = build_stances(&sources, &rows(), &Tables::default());
         let sword = sword(&stances);
         let light = sword.light.as_ref().expect("light");
         assert_eq!(

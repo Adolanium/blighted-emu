@@ -440,7 +440,7 @@ impl SimWorld {
 
     /// The player of `attacker` at `position` fires `shot` of the attack whose hit is `hit` at
     /// `now_ms`, along `aim`. The mob it meets of `places` is hit when the shot gets there
-    /// ([`SimWorld::projectile_flights_due`]).
+    /// ([`SimWorld::projectile_flights_due`]). Gives the outcomes and where the shot ends.
     pub(super) fn cast(
         &mut self,
         attacker: &ConnectionRef,
@@ -448,7 +448,7 @@ impl SimWorld {
         (position, aim): (Position, AimLine),
         places: &[(u64, Position, Capsule)],
         now_ms: u64,
-    ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
+    ) -> (Vec<Result<AttackOutcome, AttackRefusal>>, ShotEnd) {
         let shot_places = self.shot_places(places, position, aim);
         let places = shot_places.as_slice();
         let met = first_on_line(&shot, position, aim, places);
@@ -473,13 +473,13 @@ impl SimWorld {
                     flight_s,
                     now_ms,
                 );
-                Vec::new()
+                (Vec::new(), end)
             }
             ShotEnd::Level { stop, flight_s } => {
                 self.launch_to_level(attacker, (shot, hit), (stop, entity), flight_s, now_ms);
-                vec![Ok(AttackOutcome::Missed)]
+                (vec![Ok(AttackOutcome::Missed)], end)
             }
-            ShotEnd::Free => vec![Ok(AttackOutcome::Missed)],
+            ShotEnd::Free => (vec![Ok(AttackOutcome::Missed)], end),
         }
     }
 

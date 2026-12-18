@@ -12,6 +12,7 @@
 //! costs that its actions and fragment entries name ([`table_ids`]), and the `SpellData` row of
 //! each cast (abilities design note, 2026-10-31).
 
+use std::cell::RefCell;
 #[cfg(test)]
 use std::collections::BTreeSet;
 use std::collections::{BTreeMap, HashMap};
@@ -124,6 +125,17 @@ impl<'a> AbilityRows<'a> {
     /// The spell row `id`, with its projectile from `sources`, its slice's lasting and its
     /// secondary and tertiary spells (when `with_inner`); a ranged spell without its ranged
     /// attack or flight, and an inner spell without a row, go into `skipped`.
+    /// [`AbilityRows::spell`] with its inner spells, for the flying spells of the cast clips
+    /// that make a fragment's hit ([`crate::player_attacks::SpellOf`]); what it leaves out goes
+    /// into `notes`.
+    pub(crate) fn spell_of<'s>(
+        &'s self,
+        sources: &'s AnimationSources,
+        notes: &'s RefCell<Vec<(String, String)>>,
+    ) -> impl Fn(&str) -> Option<SpellRow> + 's {
+        move |id| self.spell(id, sources, &mut notes.borrow_mut(), true)
+    }
+
     fn spell(
         &self,
         id: &str,
@@ -704,10 +716,12 @@ fn fragment_row(
 ) -> Option<FragmentRow> {
     let scopes = sources.controller.scopes_of(fragment_name, entry);
     let player = root_scope_entry(sources, fragment_name, entry, scopes);
+    let spell_notes = RefCell::new(Vec::new());
+    let spell_of = data.spell_of(sources, &spell_notes);
     let mine = |stance: &ListStance<'_>| {
         fragment_attack(
             sources,
-            rows,
+            (rows, &spell_of),
             stance.weapon,
             stance.body.as_ref(),
             entry,
@@ -746,6 +760,7 @@ fn fragment_row(
         hit.map_err(|why| skipped.push((format!("{action_name} hit"), why)))
             .ok()
     });
+    skipped.extend(spell_notes.take());
     let length_ms = hit.as_ref().map_or_else(
         || {
             player
