@@ -936,7 +936,8 @@ fn tag_delay_ms(delay_ms: u32) -> u64 {
 struct On<C> {
     /// The case it took as it came on (`None`: no case, no change).
     case: Option<C>,
-    /// The runner clock it came on at, microseconds ([`RunnerState::clock_us`]).
+    /// The start of the record it came on in, runner clock microseconds
+    /// ([`RunnerState::record_start_us`]): its delay counts from there.
     on_us: u64,
     /// How long after it came on its start change is due, ms (a tag case's `DelayTimer`).
     delay_ms: u64,
@@ -945,13 +946,20 @@ struct On<C> {
 }
 
 impl<C: Clone> On<C> {
-    /// The activities of one kind of a running action after this record, at runner clock
-    /// `clock_us`: each is on while `holds` says so, with the case `pick` gives as it comes on
-    /// and its start change due `delay_ms` of that case after.
+    /// The activities of one kind of a running action after the record that started at runner
+    /// clock `record_start_us`: each is on while `holds` says so, with the case `pick` gives as
+    /// it comes on and its start change due `delay_ms` of that case after the record's start.
+    /// The client counts a `DelayTimer` down by the frame times of the records from the one it
+    /// came on in, as it counts a fragment's time ([`span_ms`]). Observed (patched client trace,
+    /// live 2026-12-18 02:29:55 UTC, records 2414 to 2420): the musket's
+    /// `Musket_StickyBomb_Throw_FullBody` unsets `SmokeAim` 200 ms after it comes on; the client
+    /// changed it in record 2419, 5 records after the press record, where the server's delay
+    /// from the press record's end changed it in 2420, took the client over in 2419 and ended
+    /// its throw.
     fn next<A>(
         activities: &[A],
         before: &[Option<Self>],
-        clock_us: u64,
+        record_start_us: u64,
         holds: impl Fn(&A) -> bool,
         pick: impl Fn(&A) -> Option<C>,
         delay_ms: impl Fn(&C) -> u64,
@@ -964,7 +972,7 @@ impl<C: Clone> On<C> {
                 (None, true) => {
                     let case = pick(activity);
                     Some(Self {
-                        on_us: clock_us,
+                        on_us: record_start_us,
                         delay_ms: case.as_ref().map_or(0, &delay_ms),
                         case,
                         started: false,
@@ -4693,7 +4701,7 @@ impl CageRunner {
                 On::next(
                     &action.state_activities[from..],
                     &running.states_on[from..],
-                    state.clock_us,
+                    state.record_start_us,
                     |activity| activity.condition.holds_in(world),
                     |activity| activity.case_in(world).cloned(),
                     |_| 0,
@@ -4753,7 +4761,7 @@ impl CageRunner {
             On::next(
                 &action.tag_activities,
                 &state.running[index].tags_on,
-                state.clock_us,
+                state.record_start_us,
                 |activity| activity.condition.holds_in(&world),
                 |activity| activity.case_in(&world).cloned(),
                 |case| tag_delay_ms(case.delay_ms),
@@ -4819,8 +4827,11 @@ impl CageRunner {
 
     /// The exit tag changes of the actions that the install of the running action at `index`
     /// stopped in this record ([`RunnerState::exit_tag_changes`]) run again on `tags` after its
-    /// own first tag changes, once: a tag that both change ends as the exits leave it, also when
-    /// the exit's change did nothing at the stop (an unset of a tag that was not on). Observed (sweep C
+    /// own first tag changes, once, on the tags its own changes did not set or unset, also when
+    /// the exit's change did nothing at the stop (an unset of a tag that was not on). Observed
+    /// (retail move guard, 2026-12-18): with the exits also on the tags the install changed,
+    /// 19 retail stretches played less like retail (2,730 to 3,901 differing records).
+    /// Observed (sweep C
     /// text): the install `FUN_146daad40` calls the new action's Enter (vtable `+0x38`, CAGE
     /// action `FUN_142a63b90`) at its top, whose activity set enters each activity at once (the
     /// IfThenElse `FUN_142b161d0` tests its condition and enters its branch), and only lists the
@@ -7457,6 +7468,66 @@ mod tests {
         panic!("the delayed tag never came on");
     }
 
+    /// A tag case's `DelayTimer` counts from the start of the record its activity came on in:
+    /// at the client's 1/30 s records a delay of k/30 s changes its tag k - 1 records after that
+    /// record, at any phase of the clock, as a fragment's time does ([`span_ms`]). Live
+    /// 2026-12-18 02:29:55 UTC (patched client trace, records 2414 to 2420): the Sticky Bomb
+    /// throw's `SmokeAim` (200 ms) changed in the client 5 records after the press record; ours
+    /// changed it a record later and took the client over. `ReloadRequired` waits 2000 ms.
+    #[test]
+    fn a_tag_delay_counts_from_the_start_of_the_record_its_activity_came_on_in() {
+        const SMOKE_AIM: &str = "SmokeAim";
+        const THROW: &str = "Musket_StickyBomb_Throw_FullBody";
+        const CLIENT_FRAME_S: f32 = 1.0 / 30.0;
+        const LONG_MS: u64 = 3_000;
+        const CLOCK_PHASES: usize = 3;
+        /// Each delay, ms, and the records after the press record that its tag changes in.
+        const DELAYS: [(u32, usize); 2] = [(200, 5), (2_000, 59)];
+        let engine = NoEngine;
+        let client_frame = |inputs: &[&str]| CageFrame {
+            frame_us: frame_us(CLIENT_FRAME_S),
+            ..frame(inputs, &[], &engine)
+        };
+        for (delay_ms, records_after) in DELAYS {
+            let throw = ListAction {
+                tag_activities: vec![TagActivity {
+                    condition: Condition::True,
+                    resets: false,
+                    cases: Vec::new(),
+                    default: Some(TagCase {
+                        delay_ms,
+                        ..set(SMOKE_AIM)
+                    }),
+                }],
+                ..action(THROW, THROW, Condition::Input(InputTest::named(GO_KEY)))
+            };
+            let runner = runner_of(one_list(
+                vec![throw],
+                &[THROW],
+                vec![row(THROW, LONG_MS, false)],
+                Vec::new(),
+            ));
+            for phase in 0..CLOCK_PHASES {
+                let mut state = RunnerState::default();
+                for _ in 0..phase {
+                    runner.step(&mut state, &client_frame(&[]));
+                }
+                runner.step(&mut state, &client_frame(&[GO_KEY]));
+                assert_eq!(running_names(&runner, &state), [THROW]);
+                let mut records = 0;
+                while !state.tags().iter().any(|tag| tag == SMOKE_AIM) {
+                    assert!(
+                        records < records_after,
+                        "delay {delay_ms} phase {phase}: late"
+                    );
+                    runner.step(&mut state, &client_frame(&[GO_KEY]));
+                    records += 1;
+                }
+                assert_eq!(records, records_after, "delay {delay_ms} phase {phase}");
+            }
+        }
+    }
+
     /// `MountActive` sets `OneTimeScriptDone` while `Mount` is off, and `Mount` in the same
     /// pass; `MountMountUp` needs `OneTimeScriptDone` and starts in the record the rider mounts
     /// (`playeractions_mount.actionlist`, build 25810808; the client played `2373` in that
@@ -10002,7 +10073,13 @@ mod tests {
         while state.tags().is_empty() {
             runner.step(&mut state, &frame(&[], &[], &engine));
         }
-        assert!(state.now_ms() >= u64::from(DELAY_MS) + FRAME_MS);
+        // The helper came on in the first record, at clock 0: its tag comes on in the first
+        // record whose end is its delay or more after that record's start.
+        assert!(
+            (u64::from(DELAY_MS)..u64::from(DELAY_MS) + FRAME_MS).contains(&state.now_ms()),
+            "{}",
+            state.now_ms()
+        );
     }
 
     #[test]

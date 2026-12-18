@@ -105,16 +105,33 @@ const MOUNT_CAPSULE_HALF_LINE_M: f32 = 1.0;
 /// (`slices/player.dynamicslice` `m_stepUpMaxDetectionHeight` 1.3): the traversal's step-up and
 /// vault look no higher ([`crate::traversal`]).
 pub const WALL_HEIGHT_M: f32 = FLOOR_SEARCH_ABOVE_M;
-/// The upward speed of a jump, m/s, and the pull down while in the air, m/s² (Observed: a least
-/// squares fit of a retail standing jump on flat ground, newchar record 24187, 22 states, root
-/// mean square 0.03 m; two more jumps gave 5.26 and 5.49 m/s, 14.8 and 15.5 m/s²).
+/// The upward speed of a jump, m/s, and the pull down while it rises, m/s²; a standing jump keeps
+/// the pull to its landing (Observed: a least squares fit of a retail standing jump on flat
+/// ground, newchar record 24187, 22 states, root mean square 0.03 m; two more jumps gave 5.26 and
+/// 5.49 m/s, 14.8 and 15.5 m/s²). The rise of a moving jump fits it too: 185 retail moving jumps
+/// of the own ledgers (retail server places) rose 0.99 m in 0.333 s, a median 5.50 m/s and
+/// 15.1 m/s².
 pub const JUMP_SPEED_MPS: f32 = 5.48;
 /// See [`JUMP_SPEED_MPS`].
 pub const GRAVITY_MPS2: f32 = 15.24;
-/// The pull down on a body that falls without a jump, m/s² (Observed: a least squares fit of the
-/// retail drop into the tutorial sea after the server put the player 7.6 m above it, newchar
-/// records 3073 to 3108, 36 places, root mean square 0.007 m; the jump's pull is stronger).
+/// The pull down on a body that falls without a jump, and on a moving jump from its top, m/s²
+/// (Observed: a least squares fit of the retail drop into the tutorial sea after the server put
+/// the player 7.6 m above it, newchar records 3073 to 3108, 36 places, root mean square 0.007 m).
+/// A moving jump falls from its top as from an edge ([`MOVING_JUMP_PULL`]). Observed: the retail
+/// server places of 170 moving jumps of the own ledgers (`seqmine-2026-11-17`) that fell 0.8 m
+/// or more from their top fell at a median 9.71 m/s² (middle half 9.28 to 9.94); the retail
+/// client (own trace `20261217a`, record 3652) fell at 9.8 m/s² from the top of a running jump
+/// off the ledge that the live test of 2026-12-18 02:30 UTC jumped from (records 3853 and 4076),
+/// where the server kept the rise's pull, landed a record before the client and took it over
+/// into its landing roll in the air.
 pub const FALL_GRAVITY_MPS2: f32 = 9.76;
+/// The pulls of a moving jump with no jump pad: the jump's while it rises, a fall's from its top
+/// ([`FALL_GRAVITY_MPS2`]). A standing jump's clip (`Jump_Standing`) moves the body to 867 ms
+/// (`Enable_Gravity`), past its landing; a moving jump's (`Jump`) to 400 ms, near its top.
+const MOVING_JUMP_PULL: AirPull = AirPull {
+    rising_mps2: GRAVITY_MPS2,
+    falling_mps2: FALL_GRAVITY_MPS2,
+};
 /// The scales of a pad jump's rise for each `JumpModType`, along the ground plane and up
 /// (Observed: `FUN_1418cb800` builds the client's jump table, keyed by the CRC-32 of the lowercase
 /// type name; `FUN_1423f5430` reads its first vector through `FUN_142150ae0` each update, times
@@ -1360,6 +1377,23 @@ enum Vertical {
     Jumping(f32),
     /// Falling off a floor, rising at this speed (falling below 0).
     Falling(f32),
+}
+
+/// The pulls down on a body in the air, m/s²: while it rises, and from its top on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AirPull {
+    rising_mps2: f32,
+    falling_mps2: f32,
+}
+
+impl AirPull {
+    /// The same pull up and down.
+    const fn even(pull_mps2: f32) -> Self {
+        Self {
+            rising_mps2: pull_mps2,
+            falling_mps2: pull_mps2,
+        }
+    }
 }
 
 /// A player's character as the server moves it.
@@ -3208,22 +3242,32 @@ impl Character {
             Vertical::Jumping(rise) => {
                 next = stop_at_side_in_air(ground, start, next, self.capsule_shape());
                 let scale = self.launch.unwrap_or(PLAIN_JUMP);
-                self.vertical =
-                    match self.fly(&mut next, rise, GRAVITY_MPS2 * scale.up, dt_s, ground) {
-                        None => Vertical::Grounded,
-                        // A pad jump's rise ends at its top: from there it falls as from an edge,
-                        // at the plain jump's speed down.
-                        Some(rise) if self.launch.is_some() && rise <= 0.0 => {
-                            self.pad_fall = true;
-                            Vertical::Falling(rise / scale.up)
-                        }
-                        Some(rise) => Vertical::Jumping(rise),
-                    };
+                let pull = if self.moving_jump && self.launch.is_none() {
+                    MOVING_JUMP_PULL
+                } else {
+                    AirPull::even(GRAVITY_MPS2 * scale.up)
+                };
+                self.vertical = match self.fly(&mut next, rise, pull, dt_s, ground) {
+                    None => Vertical::Grounded,
+                    // A pad jump's rise ends at its top: from there it falls as from an edge,
+                    // at the plain jump's speed down.
+                    Some(rise) if self.launch.is_some() && rise <= 0.0 => {
+                        self.pad_fall = true;
+                        Vertical::Falling(rise / scale.up)
+                    }
+                    Some(rise) => Vertical::Jumping(rise),
+                };
             }
             Vertical::Falling(rise) => {
                 next = stop_at_side_in_air(ground, start, next, self.capsule_shape());
                 self.vertical = self
-                    .fly(&mut next, rise, FALL_GRAVITY_MPS2, dt_s, ground)
+                    .fly(
+                        &mut next,
+                        rise,
+                        AirPull::even(FALL_GRAVITY_MPS2),
+                        dt_s,
+                        ground,
+                    )
                     .map_or(Vertical::Grounded, Vertical::Falling);
             }
         }
@@ -4544,7 +4588,8 @@ impl Character {
         next.z = floor_at(next).unwrap_or(floor);
     }
 
-    /// One record in the air: up by `rise`, pulled down by `gravity`, and onto the floor of
+    /// One record in the air: up by `rise`, pulled down by `pull` (its rising pull to the top,
+    /// when the top comes in the record, and its falling pull after it), and onto the floor of
     /// `ground` when it reaches it. Where no floor is known at all (no height data), it stays at
     /// its height: nothing says it may fall. Gives the rise after the record, or `None` when it
     /// landed. A floor counts only up to [`STEP_UP_M`] over the feet (the higher of the feet
@@ -4558,18 +4603,27 @@ impl Character {
         &self,
         next: &mut Position,
         rise: f32,
-        gravity: f32,
+        pull: AirPull,
         dt_s: f32,
         ground: &(impl Ground + ?Sized),
     ) -> Option<f32> {
-        next.z += rise * dt_s - gravity * dt_s * dt_s / 2.0;
+        let rising_s = if rise > 0.0 {
+            (rise / pull.rising_mps2).min(dt_s)
+        } else {
+            0.0
+        };
+        let falling_s = dt_s - rising_s;
+        let rise_at_top = rise - pull.rising_mps2 * rising_s;
+        next.z += rise * rising_s - pull.rising_mps2 * rising_s * rising_s / 2.0
+            + rise_at_top * falling_s
+            - pull.falling_mps2 * falling_s * falling_s / 2.0;
         let feet_m = self.position.z.max(next.z);
         match ground.floor_at(next.x, next.y, feet_m + STEP_UP_M - FLOOR_SEARCH_ABOVE_M) {
             Some(floor) if next.z <= floor => {
                 next.z = floor;
                 None
             }
-            Some(_) => Some(rise - gravity * dt_s),
+            Some(_) => Some(rise_at_top - pull.falling_mps2 * falling_s),
             None => {
                 next.z = self.position.z;
                 None
@@ -5200,7 +5254,13 @@ mod tests {
                 z: feet_m,
                 ..origin()
             };
-            let rise = character.fly(&mut next, JUMP_SPEED_MPS, GRAVITY_MPS2, DT, &Stone);
+            let rise = character.fly(
+                &mut next,
+                JUMP_SPEED_MPS,
+                AirPull::even(GRAVITY_MPS2),
+                DT,
+                &Stone,
+            );
             (rise, next.z)
         };
         let (rise, z) = over_the_stone(0.0);
@@ -6206,6 +6266,76 @@ mod tests {
             assert!(
                 (speed(&character) - pressed_at - ACCELERATION_MPS2 * DT).abs() < CLOSE,
                 "on the floor the keys speed it up again, no sprint landing"
+            );
+        }
+    }
+
+    /// The heights of a body from its jump press `jump` to its landing, one a record.
+    fn jump_heights(character: &mut Character, jump: CharacterInput) -> Vec<f32> {
+        let mut heights = vec![character.position().z];
+        for _ in 0..SETTLE {
+            character.step(jump, &Flat, SEA);
+            heights.push(character.position().z);
+            if character.is_grounded() && heights.len() > 2 {
+                return heights;
+            }
+        }
+        panic!("the jump lands");
+    }
+
+    /// The pulls down on a body in the air from its top to the record before its landing, m/s²:
+    /// one for each three heights in a row.
+    fn pulls_after_top(heights: &[f32]) -> Vec<f32> {
+        let top = heights
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(at, _)| at)
+            .expect("heights");
+        heights[top + 1..heights.len() - 1]
+            .windows(3)
+            .map(|three| (2.0 * three[1] - three[0] - three[2]) / (DT * DT))
+            .collect()
+    }
+
+    /// A moving jump rises with the jump's pull and falls from its top as from an edge
+    /// ([`FALL_GRAVITY_MPS2`]); a standing jump keeps the jump's pull ([`GRAVITY_MPS2`]) to its
+    /// landing. Observed: the retail moving jumps of the own ledgers fell from their top at a
+    /// median 9.71 m/s²; live 2026-12-18 02:30 UTC (records 3853 and 4076), the server kept the
+    /// rise's pull, landed a record early and took the client over into its landing roll in the
+    /// air.
+    #[test]
+    fn a_moving_jump_falls_from_its_top_as_from_an_edge_with_keyboard_and_controller() {
+        const RUN_RECORDS: usize = 30;
+        /// The pull's room for the float steps of the heights, m/s².
+        const PULL_ROOM_MPS2: f32 = 0.05;
+        for (run_keys, jump_keys) in devices(1, 0, |_| ())
+            .into_iter()
+            .zip(devices(1, 0, |keys| keys.jump = true))
+        {
+            let mut character = Character::new(origin());
+            for _ in 0..RUN_RECORDS {
+                character.step(run_keys, &Flat, SEA);
+            }
+            let pulls = pulls_after_top(&jump_heights(&mut character, jump_keys));
+            assert!(!pulls.is_empty());
+            for pull in pulls {
+                assert!(
+                    (pull - FALL_GRAVITY_MPS2).abs() < PULL_ROOM_MPS2,
+                    "moving: {pull}"
+                );
+            }
+        }
+        // A game pad at rest sends no stick ([`Intent::with_stick`]): its standing jump is the
+        // keyboard's record.
+        let standing_jump = keyed(0, 0, |intent| intent.jump = true);
+        let mut character = Character::new(origin());
+        let pulls = pulls_after_top(&jump_heights(&mut character, standing_jump));
+        assert!(!pulls.is_empty());
+        for pull in pulls {
+            assert!(
+                (pull - GRAVITY_MPS2).abs() < PULL_ROOM_MPS2,
+                "standing: {pull}"
             );
         }
     }

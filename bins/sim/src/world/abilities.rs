@@ -7257,6 +7257,78 @@ mod tests {
                 }
             }
 
+            /// A jump pressed in a run lifts the body off a flat floor only when the lists start a
+            /// jump ([`crate::world::JUMP_ACTIONS`]): with stamina it rises; out of stamina the
+            /// lists start none and the body stays on its floor, with keyboard and controller. Live
+            /// 2026-12-18 02:29:19 UTC (patched client trace, records 1331 to 1358): a jump
+            /// pressed in an exhausted sprint started no `Jump` in the client or in ours, and ours
+            /// lifted the body by the key alone, up to 0.46 m over the client's place.
+            #[test]
+            fn a_jump_press_lifts_the_body_only_when_the_lists_start_a_jump_with_keyboard_and_controller()
+             {
+                const RUN_RECORDS: usize = 30;
+                /// The records after the jump key that a jump rises in.
+                const AIR_RECORDS: usize = 20;
+                /// The most dodges a full stamina bar takes to run out.
+                const MOST_DODGES: usize = 10;
+                /// The records a roll takes to end.
+                const ROLL_RECORDS: usize = 30;
+                /// A rise the jump reaches and a body on its floor does not, m.
+                const JUMP_RISE_M: f32 = 0.3;
+                const EXHAUSTED_TAG: &str = "Exhausted";
+                let exhausted = |driven: &Driven| {
+                    driven
+                        .player()
+                        .slayer
+                        .cage_tags()
+                        .iter()
+                        .any(|tag| tag.eq_ignore_ascii_case(EXHAUSTED_TAG))
+                };
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    for spent in [false, true] {
+                        let what = format!("{device:?}, out of stamina {spent}");
+                        let mut driven = Driven::new(RETAIL, &[]);
+                        driven.device = device;
+                        driven.world.ground =
+                            Arc::new(nw_sim_core::test_support::FlatGround(driven.place().z));
+                        if spent {
+                            for _ in 0..MOST_DODGES {
+                                if exhausted(&driven) {
+                                    break;
+                                }
+                                driven.read(&[ClientKey::Dodge]);
+                                for _ in 0..ROLL_RECORDS {
+                                    driven.read(&[]);
+                                }
+                            }
+                            assert!(exhausted(&driven), "{what}: the dodges spent the stamina");
+                        }
+                        if device == InputDevice::Keys {
+                            driven.hold(ClientKey::Forward);
+                        } else {
+                            driven.stick = Some([0.0, 1.0]);
+                        }
+                        for _ in 0..RUN_RECORDS {
+                            driven.read(&[]);
+                        }
+                        assert_eq!(exhausted(&driven), spent, "{what}");
+                        let floor = driven.place().z;
+                        driven.read(&[ClientKey::Jump]);
+                        let mut jumped = false;
+                        let mut rise = 0.0_f32;
+                        for _ in 0..AIR_RECORDS {
+                            jumped |= crate::world::JUMP_ACTIONS
+                                .iter()
+                                .any(|action| driven.runs(action));
+                            rise = rise.max(driven.place().z - floor);
+                            driven.read(&[]);
+                        }
+                        assert_eq!(jumped, !spent, "{what}: {:?}", driven.running());
+                        assert_eq!(rise > JUMP_RISE_M, jumped, "{what}: rose {rise} m");
+                    }
+                }
+            }
+
             /// A running jump lands with the jump's sprint landing, `Land_SprintV2`, on its own row
             /// (retail's 4 records live) and runs on, with keyboard and controller. Observed (retail own key ledgers, 1,183):
             /// after `JumpV2` the sprint landing played `Land_SprintV2` in 3,903 starts and

@@ -1807,6 +1807,22 @@
             {
               "check": "Open: in Rain of Arrows the client ends its aim pose after 16 records (where the clip's aim mark ends) and ours keeps it to the end of the shot, so the client is taken over for 26 records. What clears the heavy aim tag in the client is **Unknown**.",
               "proof": "none"
+            },
+            {
+              "check": "A jump pressed while the game's jump action does not start (out of stamina: the jump list's `IfCanDodge` holds the press) does not lift the server body, with keyboard and controller (2026-12-17, tests). Bug, live 2026-12-18 UTC: a jump pressed in an exhausted sprint up some steps did nothing on the client, but the server body jumped on the key alone, flew up to 0.46 m higher and landed two records late, and the client was pulled back at the landing.",
+              "proof": "tests"
+            },
+            {
+              "check": "A moving jump falls from its top at the pull of a fall from an edge (9.8 m/s²), not at the rise's pull, with keyboard and controller (2026-12-17, tests). Retail moving jumps fell from their top at a median 9.71 m/s² (170 jumps of the retail own ledgers). Bug, live 2026-12-18 UTC: after a running jump off a ledge the server body landed a record before the client and pulled it into the landing roll in the air.",
+              "proof": "tests"
+            },
+            {
+              "check": "A delayed tag change of an action counts its delay from the start of the record the action came on in, as the client does (2026-12-17, tests). Bug, live 2026-12-18 UTC: the musket's Sticky Bomb throw changed its aim tag a record after the client and the client was pulled out of its throw.",
+              "proof": "tests"
+            },
+            {
+              "check": "Open (live 2026-12-18 UTC): a dodge roll with no move key held. The client ends every roll at 500 ms and stands (retail and the PC agree); the server plays the full roll clip, so the client is pulled back into the roll. Why the client ends it there is not known yet.",
+              "proof": "none"
             }
           ]
         },
@@ -4369,7 +4385,6 @@
               "proof": "tests"
             },
             {
-              "check": "A quest step that hands the player a carried item (`TaskGiveAndTakeItem`) gives it at the step's start, also when its row has a chest drop chance, and takes it back when the quest ends (2026-12-17, tests). Bug (live 2026-12-16): Woes of the Wise (`FactionIntro_Syndicate_Vector`) showed no task and could not go on, because the server waited for the note to drop from a chest; one player got it only by chance from a chest the next day. The Idle Squire (`C91_FQ_03_Vector`) stalled the same way. In 21 retail captures of such steps the step was done in the same update as its start, with no chest opened. A saved quest that waits on such a step gets its item at the next login. Not seen live.",
               "check": "Brightwood's Yonas retreat encounter ends when its 10 wave mobs die and sends `99B_MSQ_05_YonasRetreat_WaveComplete` (2026-12-17, test on the real script). Open: a player stopped in `99B_MSQ_05_findingfort`; where it stops is Unknown and needs a log or the retail capture of that quest.",
               "proof": "tests"
             }
@@ -6880,6 +6895,7 @@
     }
   ],
   "nextSteps": [
+    "**Live test of the jump and throw fixes (2026-12-17, PC only):** run out of stamina in a sprint, then press jump up and down some steps while you hold forward: the body should not jump and should not snap back when you land. Run and jump off a ledge or a flight of stairs while you hold forward: no snap at the landing. With the musket, throw the Sticky Bomb: the throw should play to its end. On keys and on a game pad.",
     "**Live test of the aimed walk, aimed jump and reload jump fixes (2026-12-17, PC only):** with the bow and the musket, aim and walk for a few seconds, jump while aimed, and jump right after an aimed shot while the reload plays; on keys and on a game pad. The aimed walk should not restart (no clip or sound repeat), the landing should not snap, and the jump in the reload should not snap.",
     "**Bow hip fire and musket hip fire (open, 2026-12-15):** the bow can still look like rapid fire on hip shots, and the musket crosshair and reload circle twitch. The changes of 2026-12-15 were undone (4d3be2a4): they came from retail data, not from the client's own rules, and the live test still showed both faults. A next fix starts from the client's real behavior (client trace or the client's C text), and holds for that weapon's own actions only. The retail bot (`bins/retail-bot`) is the judge for each fix.",
     "**Live test of the jump landing speed fix (2026-12-14):** run, jump and land on keys and on a game pad, on open ground and on a road, then run around as usual. The body should keep its sprint speed after the landing, with no rubber band and no camera jerk. It is on the PC and the VM. Since 2026-12-15 also on both: run up stairs and jump onto or over the railing, straight and with forward and a side key; no stop on the rail and no pull back into the jump.",
@@ -7019,6 +7035,7 @@
     "**Fountain climb (open, 2026-12-17):** a climb onto a town water fountain looks wrong on our server. Record the same climb on retail with the capture app and a client trace, then on our server, and compare the two before any fix."
   ],
   "done": [
+    "**Jump on the key alone, fall from a jump's top, delayed tags (2026-12-17):** the server body now jumps only when the game's own jump action starts, a moving jump falls from its top as a fall from an edge does, and a delayed tag change counts from the start of its record. Tests only; not played live yet.",
     "**Play log fix (2026-12-17):** a held interaction (a crafting station, a trading post) now writes one play log line per press, not one per input. Tests only.",
     "**Faction intro notes (2026-12-17):** Woes of the Wise and The Idle Squire no longer stall with an empty task list. The note that the player carries now comes at the step's start, as on retail, and a quest saved in that state gives the note at the next login. Tests only; not played live yet.",
     "**Quick course after a fall (2026-12-17):** a rider knocked off the mount mid course keeps the course, as on retail: mount again and ride on to the finish. Only the course's time ends it, and a course starts only near its Start node. Tests only; not played live yet.",

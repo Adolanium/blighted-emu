@@ -379,6 +379,15 @@ const BLOCK_ACTIONS: [&str; 2] = ["Block_UpperBody", "Block_Continue_UpperBody"]
 /// retail capture has an unstuck cancel. The grid's `Traversal` to `Nav` rule waits for a
 /// `CanTransition` marker, which the kneel's fragment lacks.
 const KNEEL_ACTION: &str = "Unstuck_Teleport";
+/// The player actions that jump the body on the jump key (build 25810808): the plain jumps of
+/// `playeractions_traversal.actionlist` and the horse's of `playeractions_mount.actionlist`
+/// (`mount_jump`). The body jumps only while one of them runs: their gates (`IfCanNav`,
+/// `IfCanDodge`, `JumpDelayTimer`, the grid) hold the press. Live 2026-12-18 02:29:19 UTC
+/// (patched client trace, records 1331 to 1358): a jump pressed in an exhausted sprint up some
+/// steps started no `Jump` in the client or in ours, ours lifted the body by the key alone, rose
+/// up to 0.46 m over the client's place, started its fall a record early and landed two records
+/// after the client.
+const JUMP_ACTIONS: [&str; 4] = ["Jump", "Jump_Diagonal", "Standing_Jump", "MountJump"];
 /// The player action that plays `Idle` on the base layer (`playeractions_*.actionlist`). Live
 /// replay `test-20261208c`: it ran in 2,928 of the 2,929 records whose base layer played `Idle`
 /// and in none of the others.
@@ -2972,6 +2981,10 @@ impl SimWorld {
                 .character
                 .intent
                 .toward_posture(player.tracked.posture(), player.slayer.desired_posture());
+            // The body jumps when the lists' jump action runs, not on the key ([`JUMP_ACTIONS`]).
+            input.character.intent.jump &= JUMP_ACTIONS
+                .iter()
+                .any(|action| self.cage_runner.runs(player.slayer.cage_state(), action));
             // A drawn weapon faces the camera: the body strafes, and the automatic step-up
             // climbs only what it moves into facing it ([`nw_sim_core::Character::set_faces_camera`]).
             player
