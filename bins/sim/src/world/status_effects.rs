@@ -716,6 +716,35 @@ impl StatusEffects {
         self.changed |= self.held.len() != before;
     }
 
+    /// Adds `ms` to the end of each timed effect it holds that `matched` names, to at most its
+    /// `DurationMax` after `now_ms` as [`Self::add`] caps a new duration, never shorter (a passive's
+    /// [`nw_content::passive_abilities::Effect::LengthenOther`]).
+    pub(super) fn lengthen(
+        &mut self,
+        rules: &StatusEffectRules,
+        matched: &EffectMatch,
+        ms: u64,
+        now_ms: u64,
+    ) {
+        for held in &mut self.held {
+            let Some(rule) = rules.get(held.crc) else {
+                continue;
+            };
+            let Some(ends_ms) = held.ends_ms else {
+                continue;
+            };
+            if !matched.matches(rules, held.crc) {
+                continue;
+            }
+            let lengthened = ends_ms.saturating_add(ms);
+            let capped = rule
+                .duration_max_ms
+                .map_or(lengthened, |max| lengthened.min(now_ms.saturating_add(max)));
+            held.ends_ms = Some(capped.max(ends_ms));
+            self.changed = true;
+        }
+    }
+
     /// Ends the held effects of any of `categories` (lowercase: a consumable's
     /// `RemoveStatusEffectCategories`).
     pub(super) fn remove_categories(&mut self, rules: &StatusEffectRules, categories: &[String]) {
@@ -2369,6 +2398,54 @@ mod tests {
         );
         let both = mob.held_view(&rules);
         assert!((HeldEffects::speed_scale(Some(&both)) - 0.75).abs() < 1e-6);
+    }
+
+    /// Build 25810808: Chronic Trauma adds 4 s to the held `Musket_PowderBurn_Burn` (7 s,
+    /// `DurationMax` 20): it ends 11 s after it came on, as retail mobs held it. A lengthening
+    /// past `DurationMax` stops there; an effect it does not name keeps its end.
+    #[test]
+    fn a_lengthening_adds_to_the_named_effects_up_to_their_max() {
+        const BURN: &str = "Musket_PowderBurn_Burn";
+        const OTHER: &str = "Musket_Trap_Root";
+        const TRAUMA_MS: u64 = 4_000;
+        const BURN_MS: u64 = 7_000;
+        const MAX_MS: u64 = 20_000;
+        const LONG_MS: u64 = 30_000;
+        let rules = StatusEffectRules::build(StatusEffectSource {
+            effects: vec![
+                EffectSourceRow {
+                    base_duration_s: Some(7.0),
+                    duration_max_s: Some(20.0),
+                    categories: Some("Debuff+Burn+PowderBurn+Dot+Trapper".to_owned()),
+                    ..row(BURN)
+                },
+                EffectSourceRow {
+                    base_duration_s: Some(3.0),
+                    ..row(OTHER)
+                },
+            ],
+            ..StatusEffectSource::default()
+        });
+        let mut mob = StatusEffects::default();
+        for id in [BURN, OTHER] {
+            mob.add(
+                &rules,
+                crc(&rules, id),
+                Application::plain(PLAYER),
+                START_MS,
+            );
+        }
+        let other_end = mob.ends_ms(crc(&rules, OTHER));
+        let burn = EffectMatch::Ids(vec![BURN.to_owned()]);
+        mob.lengthen(&rules, &burn, TRAUMA_MS, START_MS);
+        assert_eq!(
+            mob.ends_ms(crc(&rules, BURN)),
+            Some(START_MS + BURN_MS + TRAUMA_MS)
+        );
+        assert_eq!(mob.ends_ms(crc(&rules, OTHER)), other_end);
+        let by_category = EffectMatch::Categories(vec!["Burn".to_owned()]);
+        mob.lengthen(&rules, &by_category, LONG_MS, START_MS);
+        assert_eq!(mob.ends_ms(crc(&rules, BURN)), Some(START_MS + MAX_MS));
     }
 
     /// A mob's stagger: its tracker holds the regen (`StaminaRate` -100); taken off by the

@@ -420,6 +420,17 @@ pub enum Effect {
     Knockback(f64),
     /// The spell its holder casts (`CastSpell`), a `SpellID`.
     CastSpell(String),
+    /// Seconds added to the matched timed effects the other side holds
+    /// (`TargetStatusEffectDurationMod`, the effects of `TargetStatusEffectDurationList`, else of
+    /// `TargetStatusEffectDurationCats`). Observed (retail, 7 musket ledgers): a mob's
+    /// `Musket_PowderBurn_Burn` (`BaseDuration` 7) held 11.0 to 11.4 s, as
+    /// `Upgrade_Musket_Burn_ExtendBurnOnHeadshot` adds 4 at the head shot that applied it.
+    LengthenOther {
+        /// Which effects.
+        matched: EffectMatch,
+        /// The seconds added.
+        seconds: f64,
+    },
     /// Seconds added to cooldowns (`CooldownTimer`; below 0 shorter).
     Cooldown {
         /// Which cooldowns.
@@ -801,6 +812,17 @@ fn effects_of(row: &AbilityData) -> Vec<Effect> {
     if let Some(spell) = filled(row.cast_spell.as_deref()) {
         effects.push(Effect::CastSpell(spell.to_owned()));
     }
+    if let Some(seconds) = row
+        .target_status_effect_duration_mod
+        .filter(|seconds| *seconds != 0)
+        && let Some(matched) = target_duration_match(row)
+    {
+        // A few seconds.
+        effects.push(Effect::LengthenOther {
+            matched,
+            seconds: seconds as f64,
+        });
+    }
     if let Some(seconds) = nonzero(row.cooldown_timer) {
         let id = filled(row.cooldown_id.as_deref()).map(str::to_owned);
         let scope = match (filled(row.cdr_immediately_options.as_deref()), id) {
@@ -815,6 +837,21 @@ fn effects_of(row: &AbilityData) -> Vec<Effect> {
         }
     }
     effects
+}
+
+/// The effects whose duration `row` changes on the other side: those of
+/// `TargetStatusEffectDurationList`, else of `TargetStatusEffectDurationCats`; `None` when it
+/// names neither.
+fn target_duration_match(row: &AbilityData) -> Option<EffectMatch> {
+    let ids = list_of(row.target_status_effect_duration_list.as_deref());
+    let categories = list_of(row.target_status_effect_duration_cats.as_deref());
+    if !ids.is_empty() {
+        Some(EffectMatch::Ids(ids))
+    } else if !categories.is_empty() {
+        Some(EffectMatch::Categories(categories))
+    } else {
+        None
+    }
 }
 
 /// A column and whether a row fills it.
@@ -922,9 +959,6 @@ const UNREAD_EFFECTS: &[Filled] = &[
     }),
     ("TargetStatusEffectDurationMult", |row| {
         number(row.target_status_effect_duration_mult)
-    }),
-    ("TargetStatusEffectDurationMod", |row| {
-        count(row.target_status_effect_duration_mod)
     }),
     ("RemoveTargetStatusEffectsList", |row| {
         text(&row.remove_target_status_effects_list)
@@ -1094,6 +1128,47 @@ mod tests {
             ability.unread_effects.is_empty(),
             "{:?}",
             ability.unread_effects
+        );
+    }
+
+    /// Build 25810808 `Upgrade_Musket_Burn_ExtendBurnOnHeadshot` (Chronic Trauma) lengthens the
+    /// burn its list names by 4 s; `Ultimate_Lifestaff_Protection` lengthens the effects of its
+    /// categories by 2 s.
+    #[test]
+    fn a_target_duration_mod_lengthens_the_listed_or_categorized_effects() {
+        let trauma = PassiveAbility::of_row(&row(serde_json::json!({
+            "ability_id": "Upgrade_Musket_Burn_ExtendBurnOnHeadshot",
+            "on_head_shot": true,
+            "damage_table_row": "Musket_Damage_PowderBurn",
+            "target_status_effect_duration_list": "Musket_PowderBurn_Burn",
+            "target_status_effect_duration_mod": 4
+        })))
+        .expect("passive");
+        assert_eq!(
+            trauma.effects,
+            [Effect::LengthenOther {
+                matched: EffectMatch::Ids(vec!["Musket_PowderBurn_Burn".to_owned()]),
+                seconds: 4.0,
+            }]
+        );
+        assert!(
+            trauma.unread_effects.is_empty(),
+            "{:?}",
+            trauma.unread_effects
+        );
+        let protection = PassiveAbility::of_row(&row(serde_json::json!({
+            "ability_id": "Ultimate_Lifestaff_Protection",
+            "on_healed": true,
+            "target_status_effect_duration_cats": "Buff",
+            "target_status_effect_duration_mod": 2
+        })))
+        .expect("passive");
+        assert_eq!(
+            protection.effects,
+            [Effect::LengthenOther {
+                matched: EffectMatch::Categories(vec!["Buff".to_owned()]),
+                seconds: 2.0,
+            }]
         );
     }
 
