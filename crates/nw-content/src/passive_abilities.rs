@@ -301,8 +301,11 @@ pub enum Condition {
     AttackTypes(Vec<String>),
     /// The hit's attack type is none of these (`IgnoreDisabledAttackTypes`).
     NotAttackTypes(Vec<String>),
-    /// The hit's damage row is one of these (`DamageTableRow`), by CRC-32 of the lowercase
-    /// `DamageID` ([`RowKey::row`]).
+    /// The hit's damage row is one of these (`DamageTableRow`, or `RemoteDamageTableRow` for the
+    /// row of a hit the holder's spell or trap deals), by CRC-32 of the lowercase `DamageID`
+    /// ([`RowKey::row`]). Inferred from the rows: no row fills both columns, and the remote
+    /// lists name such rows (`GlobalPerk_Ability_Musket_Traps_Bleed`: `Musket_Trap_DMG,Musket_Trap`,
+    /// the two rows of the musket's trap).
     DamageRows(Vec<u32>),
     /// The hit is melee (`DamageIsMelee`).
     Melee,
@@ -601,7 +604,8 @@ fn conditions_of(row: &AbilityData) -> Vec<Condition> {
     if !ignored.is_empty() {
         conditions.push(Condition::NotAttackTypes(ignored));
     }
-    let rows = crcs_of(row.damage_table_row.as_deref());
+    let mut rows = crcs_of(row.damage_table_row.as_deref());
+    rows.extend(crcs_of(row.remote_damage_table_row.as_deref()));
     if !rows.is_empty() {
         conditions.push(Condition::DamageRows(rows));
     }
@@ -890,9 +894,6 @@ const UNREAD_CONDITIONS: &[Filled] = &[
 
 /// The effect columns of the combat rows that the engine does not carry out.
 const UNREAD_EFFECTS: &[Filled] = &[
-    ("RemoteDamageTableRow", |row| {
-        text(&row.remote_damage_table_row)
-    }),
     ("StatusEffectDamageTableRowOverride", |row| {
         text(&row.status_effect_damage_table_row_override)
     }),
@@ -1066,6 +1067,33 @@ mod tests {
                 "max_mana": 0.1
             }))),
             None
+        );
+    }
+
+    /// Build 25810808 `Passive_Musket_StickyStamina` (Unflinching Walk): an `OnHit` of the
+    /// sticky bomb's `RemoteDamageTableRow` alone; a hit of another row does not fire it.
+    #[test]
+    fn a_remote_damage_row_is_a_condition_on_the_hit_row() {
+        const EXPLOSION_ROW: &str = "Musket_StickyBomb_Explosion";
+        let ability = PassiveAbility::of_row(&row(serde_json::json!({
+            "ability_id": "Passive_Musket_StickyStamina",
+            "on_hit": true,
+            "weapon_tag": "Rifle",
+            "remote_damage_table_row": EXPLOSION_ROW,
+            "self_apply_status_effect": "Musket_Sticky_StaminaRegen"
+        })))
+        .expect("passive");
+        assert_eq!(
+            ability.conditions,
+            [
+                Condition::WeaponTag("Rifle".to_owned()),
+                Condition::DamageRows(vec![lowercase_crc32(EXPLOSION_ROW)]),
+            ]
+        );
+        assert!(
+            ability.unread_effects.is_empty(),
+            "{:?}",
+            ability.unread_effects
         );
     }
 
