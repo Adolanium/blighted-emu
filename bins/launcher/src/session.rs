@@ -27,6 +27,7 @@ use crate::game::{checked_windows_launch, start_game_windows};
 use crate::mirror::{NETWORK_DIR, write_network_files};
 use crate::options::{DEFAULT_PREFIX_DIR, LaunchOptions, ProtonSwitch};
 use crate::patch_client::ensure_patched;
+use crate::patch_lua::ensure_lua_patched;
 use crate::server::api_base_url;
 use crate::settings::{Settings, ThemeChoice, TokenVault, platform_vault_boxed, same_server};
 use crate::steam::{self, Found};
@@ -178,6 +179,14 @@ fn failure(error: &ApiError) -> Event {
     }
 }
 
+/// Make the patched client copy and the Lua-patched pak copy current for the game of
+/// `patched_exe` (each is skipped while its files are unchanged).
+fn patch_client_files(patched_exe: &Path) -> Result<(), String> {
+    ensure_patched(patched_exe).map_err(|error| error.to_string())?;
+    ensure_lua_patched(patched_exe).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 /// The job that gets a game session key and starts the patched game directly on Windows (the
 /// loopback proxy is started first, by [`Session::play`]). Compiled on Linux too, so tests
 /// type-check it, but used only on Windows.
@@ -193,8 +202,8 @@ fn windows_play_job(
             Ok(launch) => launch,
             Err(error) => return Event::Failed(error.to_string()),
         };
-        if let Err(error) = ensure_patched(&launch.exe) {
-            return Event::Failed(error.to_string());
+        if let Err(error) = patch_client_files(&launch.exe) {
+            return Event::Failed(error);
         }
         let environment = match options.environment(false) {
             Ok(environment) => environment,
@@ -234,8 +243,8 @@ fn linux_play_job(
             Ok(launch) => launch,
             Err(error) => return Event::Failed(error.to_string()),
         };
-        if let Err(error) = ensure_patched(&launch.exe) {
-            return Event::Failed(error.to_string());
+        if let Err(error) = patch_client_files(&launch.exe) {
+            return Event::Failed(error);
         }
         let environment = match options.environment(true) {
             Ok(environment) => environment,
