@@ -8,10 +8,14 @@
 //! **Observed** (retail `ef_tour_0-Hermit-s-Rally`): the course became active 0.9 s after the
 //! mount summon completed, with the course's quest task running; each hit came when the input
 //! position was 8.5 to 9.3 m (on the ground plane) from the node, whose `DetectionRadius` is 5
-//! ([`HIT_MARGIN_M`]). **Inferred**: a running course task and a mount start the course; a
+//! ([`HIT_MARGIN_M`]). In 72 retail course starts (38 capture ledgers) the course went active at
+//! most 171 m and 44 s before the rider hit its Start node ([`START_REACH_M`]).
+//! **Inferred**: a running course task and a mount near the Start node start the course; a
 //! timed course whose time runs out ends without the 6065 (no retail fail was captured, so its
 //! result value is Unknown) and starts again only after the rider got off. **Unknown**: what a
-//! dismount does to a running course (here it ends it as a timeout does).
+//! dismount does to a running course (here it ends it as a timeout does, and the rider starts
+//! again at the Start node; live 2026-12-17, a course started again 1,180 m past its Start
+//! could not finish).
 
 use bevy_ecs::entity::Entity;
 use nw_formats::objectstream::lowercase_crc32;
@@ -27,6 +31,10 @@ use crate::objectives::Event;
 /// How much farther than its `DetectionRadius` a node counts as hit (Observed: retail's hits
 /// came 8.5 to 9.3 m from nodes of radius 5).
 pub(super) const HIT_MARGIN_M: f32 = 4.5;
+/// How far (on the ground plane) from its Start node a rider starts a course: retail's courses
+/// went active at most 170.7 m before the Start hit, which counts within the node's radius 5 plus
+/// [`HIT_MARGIN_M`].
+const START_REACH_M: f32 = 180.0;
 /// The `OnQuickCourseEnded` result of a finished course (all 42 retail calls).
 const FINISHED: u8 = 6;
 /// Milliseconds per second.
@@ -105,7 +113,14 @@ impl SimWorld {
                 quests
                     .iter()
                     .flat_map(|quest| quest.run.courses())
-                    .find(|course| path_of(content, course).is_some())
+                    .find(|course| {
+                        path_of(content, course)
+                            .and_then(|path| path.nodes.first())
+                            .is_some_and(|start| {
+                                let [x, y, _] = start.position;
+                                (at.x - x).hypot(at.y - y) <= START_REACH_M
+                            })
+                    })
                     .map(str::to_owned)
             });
             return wanted.map_or(Step::Idle, Step::Start);
@@ -533,6 +548,47 @@ mod tests {
         assert!(
             active(&world, entity).is_some(),
             "a new ride starts it again"
+        );
+    }
+
+    /// Live 2026-12-17 (`EF_Tour_2`): a mob knocked the rider off mid course, and the course
+    /// started again at the rider's next mount 1,180 m past its Start, so its finish did nothing.
+    #[test]
+    fn a_rider_far_from_the_start_starts_no_course_until_back_at_the_start() {
+        /// A place on the way, 515 m past the Start.
+        const ON_THE_WAY: [f32; 3] = [9200.0, 4700.0, 130.0];
+        let (mut world, entity) = world();
+        world.accept_quest(PLAYER, QUEST, None, NOW).expect("quest");
+        mount(&mut world, entity);
+        ride_to(&mut world, entity, FINISH, NOW);
+        assert!(active(&world, entity).is_none(), "at the finish: no course");
+        ride_to(
+            &mut world,
+            entity,
+            [START[0] + 60.0, START[1], START[2]],
+            NOW + 1,
+        );
+        assert_eq!(states(&mut world, entity), [Some(0)], "near the start");
+        ride_to(&mut world, entity, START, NOW + 2);
+        ride_to(&mut world, entity, ON_THE_WAY, NOW + 3);
+        world.world.get_mut::<Player>(entity).expect("player").mount =
+            PlayerMount::of(&PlayerMounts::default(), 0, 0);
+        ride_to(&mut world, entity, ON_THE_WAY, NOW + 4);
+        assert!(active(&world, entity).is_none(), "the dismount ends it");
+        ride_to(&mut world, entity, ON_THE_WAY, NOW + 5);
+        states(&mut world, entity);
+        mount(&mut world, entity);
+        ride_to(&mut world, entity, ON_THE_WAY, NOW + 6);
+        assert!(
+            active(&world, entity).is_none(),
+            "no course away from the start"
+        );
+        assert!(states(&mut world, entity).is_empty(), "no course sent");
+        ride_to(&mut world, entity, START, NOW + 7);
+        assert_eq!(
+            states(&mut world, entity),
+            [Some(0)],
+            "back at the start it starts again"
         );
     }
 }

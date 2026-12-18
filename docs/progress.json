@@ -4259,6 +4259,10 @@
             {
               "check": "A talk with an NPC counts for each NPC that shares its talk name (2026-12-15, live log). Bug: after the alpha, talking to Aventus at the Syndicate enclave did nothing. The client names an NPC by its GenericName (@9807_Aventus), which both Aventus records share; the step waits for the record id 9807_Aventus_01. The sim compared the two and never matched. 388 talk steps of the data had the same gap (NPC_04291 against @NPC_04291_name and more). The quest walk now talks by the name the client sends. Unit test written; builds and lints clean, test suites not run. Not seen live.",
               "proof": "tests"
+            },
+            {
+              "check": "A quest step that hands the player a carried item (`TaskGiveAndTakeItem`) gives it at the step's start, also when its row has a chest drop chance, and takes it back when the quest ends (2026-12-17, tests). Bug (live 2026-12-16): Woes of the Wise (`FactionIntro_Syndicate_Vector`) showed no task and could not go on, because the server waited for the note to drop from a chest; one player got it only by chance from a chest the next day. The Idle Squire (`C91_FQ_03_Vector`) stalled the same way. In 21 retail captures of such steps the step was done in the same update as its start, with no chest opened. A saved quest that waits on such a step gets its item at the next login. Not seen live.",
+              "proof": "tests"
             }
           ]
         },
@@ -5184,6 +5188,10 @@
             },
             {
               "check": "Each sim world keeps its own lead of the own state number (retail 0, our client 128), where one value was shared by every world in the program (2026-12-15, tests). A test world that loaded a config set the lead of all others, so the mount test of a rider handed over mid ride failed in some runs by exactly 128. 50 of 50 runs of all mount tests passed, with the walk map off and on.",
+              "proof": "tests"
+            },
+            {
+              "check": "A quick course starts only when the rider is within 180 m of its Start node (2026-12-17, tests). Bug (live 2026-12-17, Dogma Tour): a mob knocked the rider off the mount mid course; at the next mount, 1,180 m past the Start, the server started the course again at its Start node, so the finish did nothing. In 72 retail course starts the course went active at most 171 m and 44 s before the rider passed the Start node. A rider who falls off now rides back to the Start to try again. What retail does on a dismount during a course is still Unknown. Not seen live.",
               "proof": "tests"
             }
           ]
@@ -6897,6 +6905,8 @@
   ],
   "done": [
     "**Play log fix (2026-12-17):** a held interaction (a crafting station, a trading post) now writes one play log line per press, not one per input. Tests only.",
+    "**Faction intro notes (2026-12-17):** Woes of the Wise and The Idle Squire no longer stall with an empty task list. The note that the player carries now comes at the step's start, as on retail, and a quest saved in that state gives the note at the next login. Tests only; not played live yet.",
+    "**Quick course after a fall (2026-12-17):** a rider knocked off the mount mid course no longer gets a course that can not finish. A course now starts only near its Start node, as on retail; after a fall the rider rides back to the Start. Tests only; not played live yet.",
     "**Sprint U-turn after a short stop (2026-12-16):** a fast left-right strafe with a short stop in between now waits for the stop to end before the sprint U-turn, as on retail, and the stop brakes at the client's own rate while a key is held. On the retail bot's movement block the start differences fell by about a quarter; the bow and sword windows did not get worse. Tests and the retail bot only; not played live yet.",
     "**Aim key no longer draws a sword (2026-12-16):** with block bound to its own key, right mouse (aim) still drew a sheathed sword and shield in an odd pose, and the next block then played the wrong animation. Now only the block key draws a melee weapon, and only the aim key draws a bow or gun. Tests only; not played live again yet.",
     "**Road speed after a roll (2026-12-16):** a dodge roll now starts the road sprint boost's 3 s wait again, as on retail. The body kept its sprint time across the roll and ran at road speed too early, so the client snapped it back. On the retail bot's bow window the place gap at the end fell from 1.17 m to 0.30 m. Checked with the retail bot on the local server; not played live by a player yet.",
@@ -7279,5 +7289,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-17",
-  "lastCommit": "509eb97d"
+  "lastCommit": "fb61ad24"
 }
