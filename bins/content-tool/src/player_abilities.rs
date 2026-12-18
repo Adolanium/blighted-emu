@@ -22,7 +22,7 @@ use nw_content::player_abilities::{
     AbilityCast, AbilityList, FragmentCast, FragmentMarker, FragmentRow, FragmentTransition,
     ListAction, ManaPay, PlayerAbilities, SpellProjectile, SpellRow, TransitionTo,
 };
-use nw_content::player_attacks::{AttackHit, AttackMotion, stance_tags};
+use nw_content::player_attacks::{AttackHit, AttackMotion, Flight, stance_tags};
 use nw_formats::input_profile::input_actions;
 use nw_formats::mannequin::{
     ActionList, Condition, Fragment, GridList, ProcClip, TagChange, TagDefinition, TagGroup,
@@ -205,7 +205,10 @@ fn spell_projectile(
         None
     } else {
         let prefab = row.spell_prefab_path.as_deref()?.to_lowercase();
-        Some(*sources.flights.get(&prefab)?)
+        Some(Flight {
+            launch: shot.launch,
+            ..*sources.flights.get(&prefab)?
+        })
     };
     Some(SpellProjectile {
         range_m: shot.range_m,
@@ -1032,6 +1035,7 @@ mod tests {
         time_for_max_speed_s: 0.0,
         gravity_mps2: 0.0,
         lifetime_s: 2.0,
+        launch: None,
     };
 
     fn sources() -> AnimationSources {
@@ -1056,6 +1060,7 @@ mod tests {
                         range_m: RANGE_M,
                         radius_m: RADIUS_M,
                         hit_scan: false,
+                        launch: None,
                     },
                 ),
                 (
@@ -1065,6 +1070,7 @@ mod tests {
                         range_m: RANGE_M,
                         radius_m: 0.0,
                         hit_scan: true,
+                        launch: None,
                     },
                 ),
             ]),

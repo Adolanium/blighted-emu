@@ -36,7 +36,8 @@ use nw_content::Tables;
 use nw_content::player_abilities::{SpellBlast, SpellRow};
 use nw_content::player_attacks::{
     AttackHit, AttackMotion, BasicAttack, ChargeStep, ComboLink, Flight, GritWindow, HitCase,
-    HitReaction, Homing, ItemUse, MeleeShape, ReactionEntry, Stance, StanceVariant, stance_tags,
+    HitReaction, Homing, ItemUse, MeleeShape, ReactionEntry, ShotLaunch, Stance, StanceVariant,
+    stance_tags,
 };
 use nw_content::sheathe::SheatheAction;
 use nw_formats::azcs::{decode_azcs, is_azcs};
@@ -211,6 +212,44 @@ const VALUE_FIELD: &str = "value2";
 const MAX_RANGE_FIELD: &str = "m_maxrange";
 const RADIUS_FIELD: &str = "m_projectileradius";
 const HIT_SCAN_FIELD: &str = "m_ishitscan";
+const FIRE_FROM_CHARACTER_FIELD: &str = "m_firefromcharacteroffset";
+const CHARACTER_OFFSET_FIELD: &str = "m_characteroffset";
+const FIRE_PITCH_FIELD: &str = "m_projectilefireangleoffsetpitchdeg";
+/// The player ranged attacks (profile, attack) that fire from the character
+/// (`m_fireFromCharacterOffset`) and whose retail spawns stand at their `m_characterOffset` and
+/// leave at their `m_projectileFireAngleOffsetPitchDeg` ([`ShotLaunch`]). Observed (the own
+/// player's projectiles of 1252 retail ledgers, 2026-12-18): the median spawn of each stands
+/// within 0.2 m of its offset on every axis and its median line within 3.5 degrees of its pitch
+/// (the rest of the gap: the line from the offset to the crosshair). The other attacks that set
+/// the flag keep the shot at the middle of the body: `Blunderbuss/SplittingGrenade_Mini` (423
+/// spawns 1.5 m behind and 0.15 m beside), and those no retail ledger shows (`Crossbow`,
+/// `Dagger`, `HealBall`, `Rune_BileBomb`, `Rune_FireStorm`, `Rune_CannonBlast/Greater`,
+/// `FireBall/Charged_Range`, `Charged_Speed`, `FireGrenade` and `Slow`, `Hatchet/Basic` and
+/// `Infected_Throw_AOE`, `LifeStaff/Siphon` and `Siphon_Upgrade`, `Spear/BonusDMGOverDistance`).
+const RETAIL_LAUNCHES: [(&str, &str); 22] = [
+    ("Blunderbuss", "ASB_Bomb"),
+    ("Bow", "ExplosionShot"),
+    ("FireBall", "Basic"),
+    ("FireBall", "Charged"),
+    ("FireBall", "Siege"),
+    ("GreatAxe", "GravityWell"),
+    ("Hatchet", "Aimed_Throw"),
+    ("Hatchet", "Infected_Throw"),
+    ("Hatchet", "QuickThrow"),
+    ("IceMagic", "Heavy"),
+    ("IceMagic", "Primary"),
+    ("LifeStaff", "Heavy"),
+    ("LifeStaff", "Primary"),
+    ("Musket", "StickyBomb"),
+    ("Rune_CannonBlast", "Basic"),
+    ("Spear", "Basic"),
+    ("Throwable", "Base"),
+    ("VoidGauntlet", "DecayingOrb"),
+    ("VoidGauntlet", "DrainingTether"),
+    ("VoidGauntlet", "EssenceRupture"),
+    ("VoidGauntlet", "Heavy"),
+    ("VoidGauntlet", "Primary"),
+];
 /// The projectile slice fields.
 const BASE_SPEED_FIELD: &str = "m_basespeed";
 const EXTRA_SPEED_FIELD: &str = "m_extraspeed";
@@ -376,6 +415,9 @@ pub struct RangedShot {
     pub radius_m: f32,
     /// It is a hit scan (`m_isHitScan`).
     pub hit_scan: bool,
+    /// Where it leaves the shooter, for an attack of [`RETAIL_LAUNCHES`] that fires from the
+    /// character.
+    pub launch: Option<ShotLaunch>,
 }
 
 /// The attacks of the ranged attack database in `root`, in stream order. The index counts every
@@ -429,6 +471,24 @@ pub fn ranged_attacks(root: &Element) -> HashMap<(String, String), RangedShot> {
             else {
                 return None;
             };
+            let from_character = entry
+                .data
+                .child(crc(FIRE_FROM_CHARACTER_FIELD))
+                .and_then(|value| value.as_bool().ok())
+                == Some(true);
+            let proven = RETAIL_LAUNCHES.contains(&(entry.profile.as_str(), entry.attack.as_str()));
+            let launch = (from_character && proven)
+                .then(|| {
+                    Some(ShotLaunch {
+                        offset_m: entry
+                            .data
+                            .child(crc(CHARACTER_OFFSET_FIELD))?
+                            .as_vec3()
+                            .ok()?,
+                        pitch_deg: float(FIRE_PITCH_FIELD)?,
+                    })
+                })
+                .flatten();
             Some((
                 (entry.profile, entry.attack),
                 RangedShot {
@@ -436,6 +496,7 @@ pub fn ranged_attacks(root: &Element) -> HashMap<(String, String), RangedShot> {
                     range_m: range,
                     radius_m: radius,
                     hit_scan,
+                    launch,
                 },
             ))
         })
@@ -564,6 +625,7 @@ pub fn slice_flight(root: &Element) -> Option<Flight> {
         time_for_max_speed_s: float(TIME_FOR_MAX_SPEED_FIELD)?,
         gravity_mps2: 0.0 - accel[UP_AXIS],
         lifetime_s: float(LIFETIME_FIELD)?,
+        launch: None,
     })
 }
 
@@ -1090,7 +1152,10 @@ pub(crate) fn fragment_attack(
             fire_ms,
             range_m: shot.range_m,
             radius_m: shot.radius_m,
-            flight,
+            flight: Flight {
+                launch: shot.launch,
+                ..flight
+            },
         })
     };
     let ranged_attack = |profile: &String, name: &str| {
@@ -2644,6 +2709,7 @@ mod tests {
             range_m: RANGE_M,
             radius_m: 0.0,
             hit_scan: true,
+            launch: None,
         };
         let weapon = |profile: &str| WeaponStance {
             attach: None,
@@ -2756,6 +2822,7 @@ mod tests {
             time_for_max_speed_s: 0.33,
             gravity_mps2: 12.0,
             lifetime_s: 1.0,
+            launch: None,
         };
         const ADB: &str = r#"<AnimDB><FragmentList>
  <Ability_Blunderbuss_AzothShrapnelBlast><Fragment Tags="2H_Ranged+Blunderbuss"><ProcLayer>
@@ -2777,6 +2844,7 @@ mod tests {
                 range_m,
                 radius_m: 0.0,
                 hit_scan: false,
+                launch: None,
             };
             ((PROFILE.to_owned(), name.to_owned()), shot)
         };
@@ -2862,6 +2930,7 @@ mod tests {
             time_for_max_speed_s: 0.0,
             gravity_mps2: 9.8,
             lifetime_s: 5.0,
+            launch: None,
         };
         const ADB: &str = r#"<AnimDB><FragmentList>
  <Ability_Musket_StickyBomb_Throw><Fragment Tags="2H_Ranged+Rifle"><ProcLayer>
@@ -2877,6 +2946,7 @@ mod tests {
                     range_m: RANGE_M,
                     radius_m: RADIUS_M,
                     hit_scan: false,
+                    launch: None,
                 },
             )]),
             flights: HashMap::from([(PREFAB.to_lowercase(), FLIGHT)]),
@@ -2935,6 +3005,82 @@ mod tests {
         assert_eq!(throw.damage_row, ROW);
         assert_eq!(throw.ranged_attack, Some(SHOT));
         assert_eq!(throw.spell.as_deref(), Some(&bomb));
+    }
+
+    /// A ranged attack that fires from the character (`m_fireFromCharacterOffset`) leaves its
+    /// `m_characterOffset` at its `m_projectileFireAngleOffsetPitchDeg` only when the retail
+    /// spawns showed it ([`RETAIL_LAUNCHES`]): `Musket/StickyBomb` does; the blunderbuss's
+    /// `SplittingGrenade_Mini` (423 retail spawns 1.5 m behind) and `Spear/Basic` without the
+    /// flag do not.
+    #[test]
+    fn a_shot_leaves_its_character_offset_only_with_the_flag_and_a_retail_match() {
+        const OFFSET_M: [f32; 3] = [0.4, 0.1, 1.75];
+        const PITCH_DEG: f32 = 10.0;
+        const RANGE_M: f32 = 50.0;
+        const RADIUS_M: f32 = 0.33;
+        let crc = lowercase_crc32;
+        let float =
+            |field: &str, value: f32| Element::with_value(crc(field), value.to_be_bytes().to_vec());
+        let attack = |name: &str, from_character: bool| {
+            Element::with_children(
+                0,
+                vec![
+                    Element::with_value(crc(KEY_FIELD), name.as_bytes().to_vec()),
+                    Element::with_children(
+                        crc(VALUE_FIELD),
+                        vec![
+                            float(MAX_RANGE_FIELD, RANGE_M),
+                            float(RADIUS_FIELD, RADIUS_M),
+                            Element::with_value(crc(HIT_SCAN_FIELD), vec![0]),
+                            Element::with_value(
+                                crc(FIRE_FROM_CHARACTER_FIELD),
+                                vec![u8::from(from_character)],
+                            ),
+                            Element::with_value(
+                                crc(CHARACTER_OFFSET_FIELD),
+                                OFFSET_M.iter().flat_map(|v| v.to_be_bytes()).collect(),
+                            ),
+                            float(FIRE_PITCH_FIELD, PITCH_DEG),
+                        ],
+                    ),
+                ],
+            )
+        };
+        let profile = |name: &str, attacks: Vec<Element>| {
+            Element::with_children(
+                0,
+                vec![
+                    Element::with_value(crc(KEY_FIELD), name.as_bytes().to_vec()),
+                    Element::with_children(
+                        crc(VALUE_FIELD),
+                        vec![Element::with_children(crc(ATTACKS_FIELD), attacks)],
+                    ),
+                ],
+            )
+        };
+        let root = Element::with_children(
+            0,
+            vec![Element::with_children(
+                crc(PROFILES_FIELD),
+                vec![
+                    profile("Blunderbuss", vec![attack("SplittingGrenade_Mini", true)]),
+                    profile("Musket", vec![attack("StickyBomb", true)]),
+                    profile("Spear", vec![attack("Basic", false)]),
+                ],
+            )],
+        );
+        let shots = ranged_attacks(&root);
+        let launch =
+            |profile: &str, name: &str| shots[&(profile.to_owned(), name.to_owned())].launch;
+        assert_eq!(
+            launch("Musket", "StickyBomb"),
+            Some(ShotLaunch {
+                offset_m: OFFSET_M,
+                pitch_deg: PITCH_DEG,
+            })
+        );
+        assert_eq!(launch("Blunderbuss", "SplittingGrenade_Mini"), None);
+        assert_eq!(launch("Spear", "Basic"), None);
     }
 
     #[test]
@@ -3035,6 +3181,7 @@ mod tests {
                 range_m: 100.0,
                 radius_m: 0.15,
                 hit_scan: false,
+                launch: None,
             })
         );
         // `basic_arrow.dynamicslice`: 100 m/s, 25 more over 1 s, `m_accel` (0, 0, -9.8), 10 s.
@@ -3064,6 +3211,7 @@ mod tests {
                 time_for_max_speed_s: 1.0,
                 gravity_mps2: 9.8,
                 lifetime_s: 10.0,
+                launch: None,
             }
         );
         assert_eq!(

@@ -4443,12 +4443,12 @@ impl SimWorld {
         places: &[(u64, Position, Capsule)],
         now_ms: u64,
     ) -> Landing {
-        let Some(line) = self.shot_aim(&shot, (position, swing.aim), places) else {
+        let Some((position, line)) = self.launch_aim(&shot, (position, swing.aim), places) else {
             return Landing::Done(vec![Err(AttackRefusal::NoAim)]);
         };
         let spell = swing.attack.spell.as_deref().and_then(|spell| {
             let shooter = self.by_connection.get(&swing.attacker).copied()?;
-            Some((spell, self.caster(shooter)?))
+            Some((spell, self.caster(shooter)?.launched_from(position)))
         });
         let effects = spell
             .as_ref()

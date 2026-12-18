@@ -1169,6 +1169,7 @@ fn filled_slots(gear: &Gear) -> Vec<&'static str> {
     )
 }
 /// A player that casts a spell.
+#[derive(Clone)]
 pub(super) struct Caster {
     pub(super) entity: Entity,
     pub(super) connection: ConnectionRef,
@@ -1182,6 +1183,14 @@ pub(super) struct Caster {
 }
 
 impl Caster {
+    /// The caster with its shot leaving `from` ([`SimWorld::launch_aim`]).
+    pub(super) fn launched_from(&self, from: Position) -> Self {
+        Self {
+            from,
+            ..self.clone()
+        }
+    }
+
     /// The yaw of its look; north without one.
     pub(super) fn yaw(&self) -> f32 {
         self.view.map_or(0.0, |view| view.yaw)
@@ -1451,9 +1460,10 @@ impl SimWorld {
             point: fresh_aim(caster.aim, now_ms),
             camera: caster.camera,
         };
-        let Some(aim) = self.shot_aim(&shot, (caster.from, aim), &bodies) else {
+        let Some((from, aim)) = self.launch_aim(&shot, (caster.from, aim), &bodies) else {
             return vec![Err(AttackRefusal::NoAim)];
         };
+        let caster = &caster.launched_from(from);
         let places = self.shot_places(&places, caster.from, aim);
         let met_mob = reaches_enemies
             .then(|| first_on_line(&shot, caster.from, aim, &places))
@@ -2793,6 +2803,7 @@ mod tests {
                     time_for_max_speed_s: 0.0,
                     gravity_mps2: 0.0,
                     lifetime_s: BOLT_LIFETIME_S,
+                    launch: None,
                 }),
             }),
             ..spell()
@@ -2892,6 +2903,7 @@ mod tests {
                     time_for_max_speed_s: 0.0,
                     gravity_mps2: 0.0,
                     lifetime_s: ORB_LIFETIME_S,
+                    launch: None,
                 }),
             }),
             ..bolt(None)

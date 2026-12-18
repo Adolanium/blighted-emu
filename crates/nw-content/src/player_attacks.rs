@@ -130,6 +130,25 @@ pub struct Flight {
     pub gravity_mps2: f32,
     /// `m_flyingLifetime`: how long it flies before it is gone.
     pub lifetime_s: f32,
+    /// Where it leaves the shooter, when its ranged attack fires from the character
+    /// ([`ShotLaunch`]); `None`: from the middle of the shooter's body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<ShotLaunch>,
+}
+
+/// Where a projectile leaves its shooter when its ranged attack sets
+/// `m_fireFromCharacterOffset`: the attack's `m_characterOffset` from the shooter's place, turned
+/// with its look, and its line raised by `m_projectileFireAngleOffsetPitchDeg`. Observed (the
+/// projectiles of the own player in 1252 retail ledgers): the spawns of 22 such player attacks
+/// stand at their offset (median within 0.02 m up and to the side), the Sticky Bomb's
+/// (`Musket/StickyBomb`, 18 throws) at 0.40 m right, 0.11 m ahead and 1.73 m up, its velocity
+/// 9.5 degrees above the look for a 10 degree offset.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ShotLaunch {
+    /// `m_characterOffset`: right, ahead and up of the shooter's place along its look, m.
+    pub offset_m: [f32; 3],
+    /// `m_projectileFireAngleOffsetPitchDeg`: how far its line climbs above the aim, degrees.
+    pub pitch_deg: f32,
 }
 
 impl Flight {
@@ -1144,6 +1163,7 @@ mod tests {
         time_for_max_speed_s: 1.0,
         gravity_mps2: 9.8,
         lifetime_s: 10.0,
+        launch: None,
     };
     const CLOSE: f32 = 0.01;
 

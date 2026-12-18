@@ -147,6 +147,7 @@ fn straight_flight(speed_mps: f32, range_m: f32) -> Flight {
         time_for_max_speed_s: 0.0,
         gravity_mps2: 0.0,
         lifetime_s: range_m / speed_mps,
+        launch: None,
     }
 }
 
