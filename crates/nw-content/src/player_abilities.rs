@@ -539,20 +539,6 @@ pub struct AbilityList {
 }
 
 impl AbilityList {
-    /// The tag group (any case) named `name`.
-    pub fn tag_group(&self, name: &str) -> Option<&TagGroup> {
-        self.tag_groups
-            .iter()
-            .find(|group| group.name.eq_ignore_ascii_case(name))
-    }
-
-    /// The tag group that holds tag `tag` (any case).
-    pub fn group_of_tag(&self, tag: &str) -> Option<&TagGroup> {
-        self.tag_groups
-            .iter()
-            .find(|group| group.tags.iter().any(|own| own.eq_ignore_ascii_case(tag)))
-    }
-
     /// An entry of the fragment `name` (any case): the first the table holds. Its name, scopes
     /// and presence are those of every entry; [`AbilityList::fragment_for`] gives the entry that
     /// plays.

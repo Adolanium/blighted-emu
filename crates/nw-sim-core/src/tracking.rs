@@ -803,13 +803,6 @@ impl TrackedBody {
         self.character.capsule_shape()
     }
 
-    /// Whether it falls and is not in a jump or a swim.
-    pub const fn is_falling(&self) -> bool {
-        !self.character.is_grounded()
-            && !self.character.is_jumping()
-            && !self.character.is_swimming()
-    }
-
     /// The server puts it at `at` (a spawn, a teleport, a push): it stands there.
     pub fn stand_at(&mut self, at: Position) {
         self.character.stand_at(at);
