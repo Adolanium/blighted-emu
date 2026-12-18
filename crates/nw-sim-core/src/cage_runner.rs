@@ -4027,6 +4027,17 @@ impl CageRunner {
             // A transition clip acts in the controller update that installs it, after the
             // action update: its condition sees the clips of this record
             // ([`RunnerWorld::clips_us`]).
+            // A press is in the buffer window from the record that starts at or after the
+            // buffered clip's start, by the exact fragment time, not rounded to the ms. Observed
+            // (retail ledgers of the capture index, 535 bow hip shots; table
+            // `scratch-work/pad-takeovers/hip-window.tsv`): `Bow_Shoot_HipFire` goes on to its
+            // own fragment from a buffer at 400 ms; with the last press 10 to 12 records in
+            // (366.7 to 433.3 ms at the record's end) none of 10 shots did, with it 13 in one
+            // of 4 did, and 14 in or later they did. The press 12 records in starts at
+            // 399.996 ms, which the ms rounding made 400 (live 2026-12-18 17:56:17 UTC, record
+            // 14149: ours fired a second hip shot the client never played).
+            let fragment_us_at_record_start =
+                state.record_start_us.saturating_sub(running.fragment_us);
             let clip_world = RunnerWorld::of(self, state, frame)
                 .of_running(index)
                 .with_clips_now();
@@ -4034,18 +4045,19 @@ impl CageRunner {
                 .of_running(index)
                 .with_clips_now()
                 .of_presses();
-            let newly_buffered: Vec<usize> =
-                row.transitions
-                    .iter()
-                    .enumerate()
-                    .filter(|(at, transition)| {
-                        transition.buffer_start_ms.is_some_and(|start_ms| {
-                            (start_ms..transition.start_ms).contains(&elapsed)
-                        }) && !running.buffered.contains(at)
-                            && holds(transition, &press_world)
-                    })
-                    .map(|(at, _)| at)
-                    .collect();
+            let newly_buffered: Vec<usize> = row
+                .transitions
+                .iter()
+                .enumerate()
+                .filter(|(at, transition)| {
+                    transition.buffer_start_ms.is_some_and(|start_ms| {
+                        fragment_us_at_record_start >= start_ms * US_PER_MS
+                            && elapsed < transition.start_ms
+                    }) && !running.buffered.contains(at)
+                        && holds(transition, &press_world)
+                })
+                .map(|(at, _)| at)
+                .collect();
             // A transition clip with a key lockout ([`FragmentTransition::locked_key`]) takes only
             // a press of the attack key, also once its instant clip plays. Observed (patched
             // client traces 2026-12-07 and 2026-12-08, the key held): the client took no locked
@@ -8214,6 +8226,74 @@ mod tests {
                 [expected],
                 "record {record}"
             );
+        }
+    }
+
+    /// A press is in a buffer window from the record that starts at or after the buffered
+    /// clip's start by the exact fragment time, with client frames of 1/30 s: the bow hip
+    /// shot's buffer at 400 ms takes a press 13 records in and not one 12 records in (retail
+    /// ledgers, `hip-window.tsv`), with a keyboard and with a pad.
+    #[test]
+    fn a_hip_shot_press_buffers_from_the_record_that_starts_past_the_buffer_start() {
+        const HIP: &str = "Bow_Shoot_HipFire";
+        const SHOOT_KEY: &str = "attack_shoot";
+        const HIP_MS: u64 = 1_573;
+        const BUFFER_MS: u64 = 400;
+        const AGAIN_MS: u64 = 1_000;
+        const CLIENT_FRAME_S: f32 = 1.0 / 30.0;
+        const AGAIN_RECORD: u64 = 29;
+        const PAD_STICK: [f32; 2] = [0.0, 1.0];
+        let shot = action(
+            HIP,
+            HIP,
+            Condition::All(vec![
+                Condition::Input(InputTest::named(SHOOT_KEY)),
+                Condition::Not(Box::new(Condition::FragmentPlaying {
+                    fragment: None,
+                    time: None,
+                })),
+            ]),
+        );
+        let hip_row = FragmentRow {
+            transitions: vec![FragmentTransition {
+                to: TransitionTo::Fragment(HIP.to_owned()),
+                input: None,
+                condition: Some(Condition::Input(InputTest::named(SHOOT_KEY))),
+                start_ms: AGAIN_MS,
+                end_ms: None,
+                buffer_start_ms: Some(BUFFER_MS),
+                locked_key: None,
+            }],
+            ..row(HIP, HIP_MS, false)
+        };
+        let cage = one_list(vec![shot], &[HIP], vec![hip_row], Vec::new());
+        let runner = CageRunner::new(Arc::new(cage), Arc::new(slayer()), Arc::new(states()));
+        let engine = NoEngine;
+        let record = |inputs: &[&str], stick: Option<[f32; 2]>| CageFrame {
+            frame_us: frame_us(CLIENT_FRAME_S),
+            stick,
+            ..frame(inputs, &[], &engine)
+        };
+        for stick in [None, Some(PAD_STICK)] {
+            for (press_record, again) in [(12, false), (13, true)] {
+                let mut state = RunnerState::default();
+                runner.step(&mut state, &record(&[SHOOT_KEY], stick));
+                let started = state.running[0].fragment_us;
+                for at in 1..=AGAIN_RECORD {
+                    let inputs: &[&str] = if at == press_record {
+                        &[SHOOT_KEY]
+                    } else {
+                        &[]
+                    };
+                    runner.step(&mut state, &record(inputs, stick));
+                }
+                assert_eq!(
+                    state.running[0].fragment_us != started,
+                    again,
+                    "press {press_record} records in, pad {}",
+                    stick.is_some()
+                );
+            }
         }
     }
 
