@@ -94,6 +94,14 @@ const TRAP_ARM_MS: u64 = 300;
 const TRAP_SNAP_DESPAWN_MS: u64 = 600;
 /// Horizontal trigger radius of a landed Musket bear trap, metres.
 const TRAP_TRIGGER_RADIUS_M: f32 = 1.2;
+/// The upgrade whose trap also rends (`playeractions_ability_musket`: `Musket_Spell_Trap` casts
+/// `Musket_Trap_Toss_DMG` with `IfAbilityActive Upgrade_Musket_TrapRend`, else
+/// `Musket_Trap_Toss`).
+const TRAP_REND_UPGRADE: &str = "Upgrade_Musket_TrapRend";
+/// The row of a trap that roots (`StatusEffect` `Musket_Trap_Root`).
+const TRAP_ROW: &str = "Musket_Trap";
+/// The row of a trap that roots and rends (`Musket_Trap_Root,Musket_Trap_Rend`).
+const TRAP_REND_ROW: &str = "Musket_Trap_DMG";
 
 /// A landed Musket bear trap armed on the ground ([`SimWorld::place_musket_trap`]).
 #[derive(Debug, Clone)]
@@ -104,8 +112,6 @@ pub(super) struct PlacedTrap {
     attacker: ConnectionRef,
     /// ECS entity of the caster.
     caster: Entity,
-    /// Player number of the caster.
-    caster_number: u64,
     /// World position where the trap landed.
     at: Position,
     /// Earliest tick at which an enemy can trigger it.
@@ -114,10 +120,8 @@ pub(super) struct PlacedTrap {
     ends_ms: u64,
     /// Already triggered by an enemy.
     triggered: bool,
-    /// Damage row dealt on trigger.
-    damage_row: String,
-    /// Status effects applied on trigger (`Musket_Trap_Root`, `Musket_Trap_Rend`).
-    effects: Vec<String>,
+    /// Damage row dealt on trigger; its `StatusEffect`s go on the one it hits.
+    pub(super) damage_row: &'static str,
 }
 
 /// A spawned spell entity.
@@ -606,22 +610,21 @@ impl SimWorld {
         {
             self.end_evicted_instances(&[evicted], now_ms);
         }
-        let damage_row = if self.combat.data.attack("Musket_Trap_DMG").is_some() {
-            "Musket_Trap_DMG".to_owned()
-        } else {
-            "Musket_Trap_Toss".to_owned()
-        };
+        let rends = self
+            .with_holder_world(entity, |world| {
+                world.holder().ability_active(TRAP_REND_UPGRADE)
+            })
+            .unwrap_or_default();
+        let damage_row = if rends { TRAP_REND_ROW } else { TRAP_ROW };
         self.placed_traps.push(PlacedTrap {
             number,
             attacker: attacker.clone(),
             caster: entity,
-            caster_number,
             at,
             armed_ms: now_ms.saturating_add(TRAP_ARM_MS),
             ends_ms,
             triggered: false,
             damage_row,
-            effects: vec!["Musket_Trap_Root".to_owned(), "Musket_Trap_Rend".to_owned()],
         });
         tracing::debug!(
             player = caster_number,
@@ -632,7 +635,8 @@ impl SimWorld {
     }
 
     /// Ticks armed Musket bear traps: when a living mob or PvP foe steps within
-    /// [`TRAP_TRIGGER_RADIUS_M`], deals trap damage, applies Root/Rend, and schedules despawn.
+    /// [`TRAP_TRIGGER_RADIUS_M`], deals the trap's row (the hit puts its `StatusEffect`s on), and
+    /// schedules despawn.
     fn tick_placed_traps(&mut self, now_ms: u64) -> Vec<Result<AttackOutcome, AttackRefusal>> {
         let mut results = Vec::new();
         let mut kept = Vec::with_capacity(self.placed_traps.len());
@@ -647,18 +651,15 @@ impl SimWorld {
                     .living_mobs_within(trap.at, TRAP_TRIGGER_RADIUS_M)
                     .into_iter()
                     .next()
-                    .map(|mob| (mob, None))
                     .or_else(|| {
                         self.foe_places(trap.caster)
                             .into_iter()
                             .find(|(_, at, _)| {
                                 at.horizontal_distance(trap.at) <= TRAP_TRIGGER_RADIUS_M
                             })
-                            .and_then(|(number, _, _)| {
-                                Some((number, Some(self.player_by_number(number)?)))
-                            })
+                            .map(|(number, _, _)| number)
                     });
-                if let Some((number, foe)) = target {
+                if let Some(number) = target {
                     trap.triggered = true;
                     let despawn_ms = now_ms.saturating_add(TRAP_SNAP_DESPAWN_MS);
                     trap.ends_ms = trap.ends_ms.min(despawn_ms);
@@ -667,25 +668,14 @@ impl SimWorld {
                             *until_ms = (*until_ms).min(despawn_ms);
                         }
                     }
-                    let damage_base = self.spell_damage_base(trap.caster);
-                    let result = self.hit_paced(
+                    results.push(self.hit_paced(
                         &trap.attacker,
                         number,
-                        &trap.damage_row,
+                        trap.damage_row,
                         None,
                         Pace::area(),
                         now_ms,
-                    );
-                    if matches!(result, Ok(AttackOutcome::Hit { .. })) {
-                        let source = (trap.caster_number, damage_base);
-                        match foe {
-                            Some(foe) => {
-                                self.spell_effects_on_player(foe, &trap.effects, source, false);
-                            }
-                            None => self.spell_effects_on_mob(number, &trap.effects, source, false),
-                        }
-                    }
-                    results.push(result);
+                    ));
                 }
             }
             kept.push(trap);
@@ -1415,7 +1405,7 @@ mod tests {
             .motion
             .position();
         world.place_musket_trap(&connection(TRAPPER), at, NOW);
-        world.placed_traps[0].damage_row = SWORD_ROW.to_owned();
+        world.placed_traps[0].damage_row = SWORD_ROW;
         assert!(world.tick_placed_traps(NOW).is_empty(), "not armed yet");
         let results = world.tick_placed_traps(NOW + TRAP_ARM_MS);
         assert!(

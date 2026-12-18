@@ -6284,6 +6284,34 @@ mod tests {
                 );
             }
 
+            /// `playeractions_ability_musket.actionlist`: `Musket_Spell_Trap` throws
+            /// `Musket_Trap_Toss_DMG` with `Upgrade_Musket_TrapRend` on, else `Musket_Trap_Toss`.
+            /// The trap of the first deals `Musket_Trap_DMG` (root and rend), the other
+            /// `Musket_Trap` (root alone); retail mobs held both, as its players had the upgrade.
+            #[test]
+            fn a_musket_trap_rends_only_with_its_upgrade() {
+                const TRAPS: &str = "Ability_Musket_Traps";
+                const REND_UPGRADE: &str = "Upgrade_Musket_TrapRend";
+                let trap_row = |armed: Armed| {
+                    let mut driven = Driven::new(RETAIL, &[armed]);
+                    driven.world.place_musket_trap(
+                        &connection(PLAYER),
+                        Position {
+                            x: PLAYER_X,
+                            y: 0.0,
+                            z: 0.0,
+                        },
+                        NOW,
+                    );
+                    driven.world.placed_traps[0].damage_row
+                };
+                assert_eq!(trap_row(Armed::of(MUSKET, &[TRAPS])), "Musket_Trap");
+                assert_eq!(
+                    trap_row(Armed::of(MUSKET, &[TRAPS]).holding(&[REND_UPGRADE])),
+                    "Musket_Trap_DMG"
+                );
+            }
+
             /// `live-20261205g` `c=1910..1911`: Musket Powder Burn plays
             /// `Ability_Musket_LoadChargeShot_UB`, 167 ms long (`OffhandTransition` scope; the
             /// table mined its length as 0 before 2026-12-06): it does not end in the record after
