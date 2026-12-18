@@ -17,7 +17,7 @@ use std::sync::Arc;
 use bevy_ecs::entity::Entity;
 use nw_bus::{ConnectionRef, PlayerAbilityCooldown};
 use nw_common::logging::PLAY_TARGET;
-use nw_content::attribute_bonuses::AbilityStats;
+use nw_content::attribute_bonuses::{AbilityStats, AttributeBonuses};
 use nw_content::character_points::FOCUS;
 use nw_content::combat::CombatData;
 use nw_content::passive_abilities::Trigger;
@@ -975,6 +975,8 @@ pub(super) struct PlayerHolder<'a> {
     /// The item classes of the weapon in the hand and of the off-hand item.
     hand_classes: Vec<&'a str>,
     stats: AbilityStats,
+    /// The ability rows' bonuses, for the free cooldowns of its abilities.
+    bonuses: &'a AttributeBonuses,
 }
 
 impl<'a> PlayerHolder<'a> {
@@ -1026,6 +1028,7 @@ impl<'a> PlayerHolder<'a> {
             abilities_on,
             hand_classes,
             stats,
+            bonuses: &content.attribute_bonuses,
         }
     }
 
@@ -1054,6 +1057,13 @@ impl<'a> PlayerHolder<'a> {
     /// The Mannequin tags of the item in slot `slot`: those of its weapon stance.
     pub(super) fn tags_in_slot(&self, slot: &str) -> Vec<&str> {
         self.slots.in_slot(slot)
+    }
+
+    /// The free cooldowns its abilities give each use of the cooldown of `ability`
+    /// ([`AttributeBonuses::free_cooldowns`]).
+    pub(super) fn free_cooldowns(&self, ability: &str) -> u32 {
+        self.bonuses
+            .free_cooldowns(self.abilities_on.iter().copied(), ability)
     }
 
     /// Its passive ability or upgrade `ability` is on.
@@ -1134,6 +1144,10 @@ impl CageWorld for HolderWorld<'_> {
 
     fn ability_active(&self, ability: &str) -> bool {
         self.holder.ability_active(ability)
+    }
+
+    fn free_cooldowns(&self, ability: &str) -> u32 {
+        self.holder.free_cooldowns(ability)
     }
 
     fn item_in_slot(&self, test: &SlotTest) -> bool {
@@ -4192,6 +4206,7 @@ mod tests {
                     .expect("the content bundle");
                 Arc::new(PlayerContent {
                     status_effects: StatusEffectRules::from_tables(&bundle.tables),
+                    attribute_bonuses: AttributeBonuses::from_tables(&bundle.tables),
                     ..PlayerContent::default()
                 })
             }))
@@ -4199,7 +4214,7 @@ mod tests {
 
         impl Driven {
             /// A test world of the retail attack and sequence tables, of the installed runner
-            /// tables and status effect rules ([`installed_content`]), or of the hand-made `lists`
+            /// tables, status effect rules and ability row bonuses ([`installed_content`]), or of the hand-made `lists`
             /// when given, whose player wears `loadout` (its first weapon drawn in the first
             /// main-hand option, a second one in the second).
             fn new(lists: Option<Vec<AbilityList>>, loadout: &[Armed]) -> Self {
@@ -6231,7 +6246,12 @@ mod tests {
 
             /// A loaded musket player with `ability` on Q.
             fn musket(ability: &str) -> Driven {
-                Driven::new(RETAIL, &[Armed::of(MUSKET, &[ability])])
+                musket_with(Armed::of(MUSKET, &[ability]))
+            }
+
+            /// A loaded musket player armed as `armed`.
+            fn musket_with(armed: Armed) -> Driven {
+                Driven::new(RETAIL, &[armed])
             }
 
             /// Shooter's Stance's tap of Q, then a click 0.7 s later, in its aim (which starts
@@ -6240,12 +6260,11 @@ mod tests {
             const STANCE_STEPS: [(u64, ClientKey); 2] = [(0, Q), (21, CLICK)];
 
             /// `playeractions_ability_musket.actionlist`: Shooter's Stance readies, aims, and a
-            /// click in the aim shoots and starts its cooldown; then the musket reloads, and the
-            /// reload's end takes off `ReloadRequired`.
+            /// click in the aim shoots; the stance reloads in its own reload, whose end takes off
+            /// `ReloadRequired`. The shot uses one of the stance's free cooldowns, so its cooldown
+            /// does not start.
             #[test]
-            fn shooters_stance_aims_and_a_click_shoots_and_starts_its_cooldown() {
-                /// `Cooldowns_Player` `Ability_Musket_ShootersStance`: 18 s.
-                const STANCE_COOLDOWN_MS: u64 = 18_000;
+            fn shooters_stance_aims_and_a_click_shoots_and_reloads_in_the_stance() {
                 const RELOAD_TAG: &str = "ReloadRequired";
                 let mut driven = musket(STANCE);
                 let mut actions: Vec<String> = Vec::new();
@@ -6262,25 +6281,97 @@ mod tests {
                     "Musket_ShootersStance_Ready",
                     "Musket_ShootersStance_Aim_SubState",
                     "Musket_ShootersStance_Shoot",
-                    "Firearm_Reload_SubState",
+                    "Musket_ShootersStance_Reload_SubState",
                 ] {
                     assert!(
                         actions.iter().any(|own| own == action),
                         "{action} in {actions:?}"
                     );
                 }
-                let [(key, cooldown)] = cooldowns[..] else {
-                    panic!("one cooldown: {cooldowns:?}");
-                };
-                assert_eq!((key, cooldown.ability), (0, lowercase_crc32(STANCE)));
-                assert_eq!(
-                    cooldown.end_us - cooldown.start_us,
-                    STANCE_COOLDOWN_MS * US_PER_MS
-                );
+                assert!(cooldowns.is_empty(), "a free cooldown: {cooldowns:?}");
                 assert!(
                     !driven.tag_on(RELOAD_TAG),
                     "the reload's end takes off {RELOAD_TAG}: {:?}",
                     driven.tags()
+                );
+            }
+
+            /// Shooter's Stance shoots once and once more for each free cooldown its held
+            /// abilities give (`NumFreeCooldownsPerUse`: the stance 2, Shoot More 2); the shot after
+            /// them starts its cooldown. Retail `20261010-122623-479` (Shoot More held): the
+            /// cooldown started at the 5th shot of a stance (147.785 s, 195.000 s).
+            #[test]
+            fn shooters_stance_starts_its_cooldown_at_the_shot_after_its_free_cooldowns() {
+                const SHOOT: &str = "Musket_ShootersStance_Shoot";
+                const SHOOT_MORE: &str = "Upgrade_Musket_Shooters_ShootMore";
+                /// The first click, as in [`STANCE_STEPS`], then one each 1.5 s (retail shots of a
+                /// stance came 0.9 to 1.4 s apart).
+                const FIRST_CLICK: u64 = 21;
+                const CLICK_GAP: u64 = 45;
+                const CLICKS: u64 = 7;
+                /// `Cooldowns_Player` `Ability_Musket_ShootersStance`: 18 s.
+                const STANCE_COOLDOWN_MS: u64 = 18_000;
+                let shots_to_cooldown = |armed: Armed| {
+                    let mut driven = musket_with(armed);
+                    driven.hold(RIGHT_BUTTON);
+                    let steps: Vec<(u64, ClientKey)> = std::iter::once((0, Q))
+                        .chain((0..CLICKS).map(|click| (FIRST_CLICK + click * CLICK_GAP, CLICK)))
+                        .collect();
+                    let (mut shots, mut shooting) = (0, false);
+                    for record in 0..FIRST_CLICK + (CLICKS + 1) * CLICK_GAP {
+                        let read = driven.read(&step_keys(&steps, record));
+                        let now = driven.playing().iter().any(|(action, _)| action == SHOOT);
+                        shots += usize::from(now && !shooting);
+                        shooting = now;
+                        if let [(key, cooldown)] = read.cooldowns[..] {
+                            assert_eq!((key, cooldown.ability), (0, lowercase_crc32(STANCE)));
+                            assert_eq!(
+                                cooldown.end_us - cooldown.start_us,
+                                STANCE_COOLDOWN_MS * US_PER_MS
+                            );
+                            return shots;
+                        }
+                    }
+                    panic!("no cooldown after {shots} shots");
+                };
+                assert_eq!(shots_to_cooldown(Armed::of(MUSKET, &[STANCE])), 3);
+                assert_eq!(
+                    shots_to_cooldown(Armed::of(MUSKET, &[STANCE]).holding(&[SHOOT_MORE])),
+                    5
+                );
+            }
+
+            /// Double Trap gives the trap 1 free cooldown (`NumFreeCooldownsPerUse`): the first
+            /// toss uses it and the second starts the cooldown; with no upgrade the first toss
+            /// starts it.
+            #[test]
+            fn double_trap_throws_a_second_trap_before_the_cooldown() {
+                const TRAPS: &str = "Ability_Musket_Traps";
+                const TOSS: &str = "Musket_Traps_Toss";
+                const DOUBLE_TRAP: &str = "Upgrade_Musket_DoubleTrap";
+                /// A press each 2 s, past the toss's length.
+                const PRESS_GAP: u64 = 60;
+                const PRESSES: u64 = 3;
+                let tosses_to_cooldown = |armed: Armed| {
+                    let mut driven = musket_with(armed);
+                    let steps: Vec<(u64, ClientKey)> =
+                        (0..PRESSES).map(|press| (press * PRESS_GAP, Q)).collect();
+                    let (mut tosses, mut tossing) = (0, false);
+                    for record in 0..PRESSES * PRESS_GAP {
+                        let read = driven.read(&step_keys(&steps, record));
+                        let now = driven.playing().iter().any(|(action, _)| action == TOSS);
+                        tosses += usize::from(now && !tossing);
+                        tossing = now;
+                        if !read.cooldowns.is_empty() {
+                            return tosses;
+                        }
+                    }
+                    panic!("no cooldown after {tosses} tosses");
+                };
+                assert_eq!(tosses_to_cooldown(Armed::of(MUSKET, &[TRAPS])), 1);
+                assert_eq!(
+                    tosses_to_cooldown(Armed::of(MUSKET, &[TRAPS]).holding(&[DOUBLE_TRAP])),
+                    2
                 );
             }
 
@@ -9983,43 +10074,6 @@ mod tests {
                 assert!(
                     ended.is_some_and(|ms| cancel.is_some_and(|cancel| ms > cancel)),
                     "Flame Thrower ends after its outro: outro {cancel:?}, end {ended:?}"
-                );
-            }
-
-            /// Live 2026-12-04 (`live-20261204f` 19:36:08 to 19:36:11 UTC): Shooter's Stance's
-            /// click in the aim plays `Musket_ShootersStance_Shoot`, and the stance ends some
-            /// 433 ms after it, as the musket moves on to its basic reload
-            /// (`Firearm_Reload_SubState`), while the right button stays held. No action performs
-            /// the ability here: the list's only `PerformActiveAbility` of it is in
-            /// `ApplyCooldownIfExitShootersStance`, under `IfNumUsedFreeCooldowns` above 0
-            /// (`playeractions_ability_musket.actionlist`, build 25810808).
-            #[test]
-            fn shooters_stance_shoots_at_the_click_and_ends_as_the_reload_starts() {
-                const STANCE_RECORDS: u64 = 100;
-                /// The reload starts this soon after the shot.
-                const RELOAD_AFTER_SHOT_MS: u64 = 600;
-                const SHOOT: &str = "Musket_ShootersStance_Shoot";
-                const RELOAD: &str = "Firearm_Reload_SubState";
-                let mut driven = musket(STANCE);
-                driven.hold(RIGHT_BUTTON);
-                let (mut shot, mut reload) = (None, None);
-                for record in 0..STANCE_RECORDS {
-                    driven.read(&step_keys(&STANCE_STEPS, record));
-                    let at = driven.now_ms();
-                    let plays = driven.playing();
-                    let plays_action = |name: &str| plays.iter().any(|(action, _)| action == name);
-                    if shot.is_none() && plays_action(SHOOT) {
-                        shot = Some(at);
-                    }
-                    if shot.is_some() && reload.is_none() && plays_action(RELOAD) {
-                        reload = Some(at);
-                    }
-                }
-                let shot = shot.expect("the click shoots");
-                assert!(
-                    reload
-                        .is_some_and(|start| start > shot && start <= shot + RELOAD_AFTER_SHOT_MS),
-                    "the reload follows the shot with the aim held: shot {shot}, reload {reload:?}"
                 );
             }
 

@@ -2416,6 +2416,11 @@ pub trait CageWorld {
     fn ability_active(&self, _ability: &str) -> bool {
         false
     }
+    /// The free cooldowns each use of the cooldown of `ability` has: the sum of the
+    /// `NumFreeCooldownsPerUse` of the held abilities that give them to it.
+    fn free_cooldowns(&self, _ability: &str) -> u32 {
+        0
+    }
     /// Slot `test.slot` holds an item and is the active weapon slot, as `test` asks.
     fn item_in_slot(&self, _test: &SlotTest) -> bool {
         false

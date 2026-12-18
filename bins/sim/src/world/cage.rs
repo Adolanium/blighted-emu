@@ -138,6 +138,10 @@ impl CageWorld for CageEngine<'_> {
         self.world.ability_active(ability)
     }
 
+    fn free_cooldowns(&self, ability: &str) -> u32 {
+        self.world.free_cooldowns(ability)
+    }
+
     fn slot_holds_item(&self, slot: &str) -> bool {
         self.world.slot_holds_item(slot)
     }

@@ -637,6 +637,12 @@ const SLOT_ITEM_TESTS: [(&str, &str); 2] = [
 ];
 /// `IfItemSheathed SlotToCheckAlias`: the item in the slot is sheathed.
 const SHEATHED_TEST: &str = "IfItemSheathed";
+/// The engine test of the free cooldowns an ability's use used (`ActionConditionIfNumUsedFreeCooldowns`:
+/// `ComparisonType`, `Value`, `AbilityName`).
+const FREE_COOLDOWNS_USED_TEST: &str = "IfNumUsedFreeCooldowns";
+const COMPARISON_TYPE_ATTRIBUTE: &str = "ComparisonType";
+const VALUE_ATTRIBUTE: &str = "Value";
+const ABILITY_NAME_ATTRIBUTE: &str = "AbilityName";
 const SLOT_ALIAS_ATTRIBUTE: &str = "SlotToCheckAlias";
 /// The main hand options after and before the active one ([`resolve_slot`]).
 const NEXT_MAIN_HAND_SLOT: &str = "NEXT_MAIN_HAND_WEAPON";
@@ -1359,6 +1365,10 @@ pub struct RunnerState {
     /// the cooldown, and for no running cooldown: it does not start it a second time); each with
     /// its length.
     cooldowns_started: Vec<(String, CooldownLength)>,
+    /// The free cooldowns used of each ability's use since its cooldown last started
+    /// ([`CageWorld::free_cooldowns`], [`CageRunner::start_cooldown`]; `IfNumUsedFreeCooldowns`).
+    #[serde(default)]
+    free_cooldowns_used: Vec<(String, u32)>,
     /// An action with an ability move (`IfActiveAbilityMoveName`) started in this record: a new
     /// use of the ability, whose spell no raycast placed yet. The engine takes it after the
     /// record (the spawn state goes back to `RaycastNone`); the record's later walks read it so
@@ -1693,6 +1703,23 @@ impl MainHand {
 }
 
 impl RunnerState {
+    /// The free cooldowns the use of `ability` (any case) used ([`Self::free_cooldowns_used`]).
+    fn free_cooldowns_used(&self, ability: &str) -> u32 {
+        self.free_cooldowns_used
+            .iter()
+            .find(|(own, _)| own.eq_ignore_ascii_case(ability))
+            .map_or(0, |&(_, used)| used)
+    }
+
+    /// Sets the free cooldowns the use of `ability` used to `used`.
+    fn set_free_cooldowns_used(&mut self, ability: &str, used: u32) {
+        self.free_cooldowns_used
+            .retain(|(own, _)| !own.eq_ignore_ascii_case(ability));
+        if used > 0 {
+            self.free_cooldowns_used.push((ability.to_owned(), used));
+        }
+    }
+
     /// The state of a player who stands: the tag state holds `Stand`, the posture group's tag
     /// that the posture actions set and keep (Inferred: a character comes into the world
     /// standing; the nav actions test `Stand` for a standing move).
@@ -3102,25 +3129,50 @@ impl CageRunner {
         );
         let at = self.order[state.running[index].entry];
         for ((cooldown, was), now) in ability.cooldowns.iter().zip(&before).zip(&cooldowns_now) {
-            let start = match (was, now) {
-                (false, true) => cooldown.on_enter,
-                (true, false) => cooldown.on_exit,
+            let (start, entering) = match (was, now) {
+                (false, true) => (cooldown.on_enter, true),
+                (true, false) => (cooldown.on_exit, false),
                 _ => continue,
             };
-            Self::start_cooldown(state, at, cooldown, start);
+            self.start_cooldown(state, frame, (at, cooldown), (start, entering));
         }
     }
 
-    /// Cooldown activity `cooldown` of action `at` starts its cooldown as `start` says.
+    /// Cooldown activity `cooldown` of action `at` starts its cooldown as `start` says, as it
+    /// comes on (`entering`) or goes off. An ability with free cooldowns
+    /// ([`CageWorld::free_cooldowns`]) starts its table cooldown only when it does not run, and
+    /// as an activity comes on only when its use used them all; else it uses one. Its count
+    /// goes back to 0 as its cooldown starts. Observed (retail `20261010-122623-479`, Shooter's
+    /// Stance with Shoot More, 4 free): the cooldown started at the 5th shot of a stance
+    /// (147.785 s, 195.000 s), and the stance's exit after it did not start it again; retail
+    /// `Aggro-Test` (7): a stance left after 0 and 1 hits started it at its exit
+    /// (`ApplyCooldownIfExitShootersStance`, 600.399 s and 686.448 s).
     fn start_cooldown(
+        &self,
         state: &mut RunnerState,
-        at: ActionRef,
-        cooldown: &CooldownActivity,
-        start: CooldownStart,
+        frame: &CageFrame<'_>,
+        (at, cooldown): (ActionRef, &CooldownActivity),
+        (start, entering): (CooldownStart, bool),
     ) {
         let Some(length) = cooldown.length(start) else {
             return;
         };
+        let free = frame.engine.free_cooldowns(&cooldown.ability);
+        if free > 0 && length == CooldownLength::Table {
+            let test = CooldownTest {
+                ability: cooldown.ability.clone(),
+                infinite: false,
+            };
+            if RunnerWorld::of(self, state, frame).cooldown(&test) {
+                return;
+            }
+            let used = state.free_cooldowns_used(&cooldown.ability);
+            if entering && used < free {
+                state.set_free_cooldowns_used(&cooldown.ability, used + 1);
+                return;
+            }
+            state.set_free_cooldowns_used(&cooldown.ability, 0);
+        }
         state
             .cooldowns_started
             .push((cooldown.ability.clone(), length));
@@ -3137,6 +3189,7 @@ impl CageRunner {
     fn cooldowns_off(
         &self,
         state: &mut RunnerState,
+        frame: &CageFrame<'_>,
         entry: usize,
         cooldowns_on: &mut [bool],
         only_resets: bool,
@@ -3148,7 +3201,7 @@ impl CageRunner {
         for (cooldown, on) in ability.cooldowns.iter().zip(cooldowns_on) {
             if *on && (cooldown.resets || !only_resets) {
                 *on = false;
-                Self::start_cooldown(state, at, cooldown, cooldown.on_exit);
+                self.start_cooldown(state, frame, (at, cooldown), (cooldown.on_exit, false));
             }
         }
     }
@@ -4273,7 +4326,7 @@ impl CageRunner {
             }
         }
         let mut cooldowns_on = std::mem::take(&mut state.running[index].cooldowns_on);
-        self.cooldowns_off(state, entry, &mut cooldowns_on, true);
+        self.cooldowns_off(state, frame, entry, &mut cooldowns_on, true);
         state.running[index].cooldowns_on = cooldowns_on;
         if let Some(exit) = InterruptedExit::of(entry, &tags_before, &state.tags) {
             state.reset_exits.push(exit);
@@ -5202,6 +5255,7 @@ impl CageRunner {
     ) -> Vec<(String, TagChange)> {
         self.cooldowns_off(
             state,
+            frame,
             running.entry,
             &mut running.cooldowns_on.clone(),
             false,
@@ -5951,6 +6005,23 @@ impl<'r> RunnerWorld<'r> {
         self.runner.setting_on(self.frame.settings, name)
     }
 
+    /// `IfNumUsedFreeCooldowns`: the free cooldowns the use of `AbilityName` used
+    /// ([`RunnerState::free_cooldowns_used`]) compare with `Value` as `ComparisonType` says; a
+    /// test with no ability or value holds for none.
+    fn free_cooldowns_used(&self, test: &EngineTest) -> bool {
+        let Some(ability) = test.attribute(ABILITY_NAME_ATTRIBUTE) else {
+            return false;
+        };
+        let Some(value) = test
+            .attribute(VALUE_ATTRIBUTE)
+            .and_then(|value| value.trim().parse::<i32>().ok())
+        else {
+            return false;
+        };
+        let used = i32::try_from(self.state.free_cooldowns_used(ability)).unwrap_or(i32::MAX);
+        ValueCompare::of(test.attribute(COMPARISON_TYPE_ATTRIBUTE)).holds(used, value)
+    }
+
     /// `IfAliasStatus`: an action of that grid alias is in the status, for the time
     /// ([`Self::status_of`]).
     fn alias_status(&self, test: &EngineTest) -> bool {
@@ -6260,6 +6331,9 @@ impl CageWorld for RunnerWorld<'_> {
             .find(|(name, _)| test.name == *name)
         {
             return self.record_flag(*bit);
+        }
+        if test.name == FREE_COOLDOWNS_USED_TEST {
+            return self.free_cooldowns_used(test);
         }
         if test.name == SHEATHED_TEST {
             let slot = self
