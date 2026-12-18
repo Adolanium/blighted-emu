@@ -818,8 +818,9 @@ impl SimWorld {
                                 }
                                 CooldownScope::All => true,
                             };
+                            let table_ms = |ability: u32| self.cage_runner.cooldown_ms_of(ability);
                             player.abilities.cut_cooldowns(
-                                cut,
+                                (cut, table_ms),
                                 seconds * copies_f,
                                 (now_ms, server_ms),
                             );

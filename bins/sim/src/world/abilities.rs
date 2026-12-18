@@ -822,30 +822,33 @@ impl AbilityRun {
         ));
     }
 
-    /// Changes the time left of each running cooldown whose ability `cut` names by `share` of it
-    /// (below 0: shorter; a passive's `CooldownTimer`, Inferred: a share of the time left, as the
-    /// descriptions say "reduces its cooldown by 80%"), at `now_ms` and `server_ms`; the client
-    /// gets each changed one with the key of its press.
+    /// Changes the end of each running cooldown whose ability `cut` names by `share` of its
+    /// table time (`table_ms`, `Cooldowns_Player`; below 0: sooner, never before `now_ms`; a
+    /// passive's `CooldownTimer`), at `now_ms` and `server_ms`; the client gets each changed one
+    /// with the key of its press. Observed (retail `20260927-223955-324`, 661.697 s): a cut of
+    /// 0.25 took 4.50 s off Shooter's Stance (18 s) 0.07 s after it started, and ended Powder
+    /// Burn (15 s) that had 3.3 s left; `20261010-122623-479` (160.518 s): a cut of 0.1 took
+    /// 1.80 s and 1.50 s off them. A cooldown whose ability has no table time (an activity's own
+    /// time) is not cut: Unknown how retail cuts it.
     pub(super) fn cut_cooldowns(
         &mut self,
-        cut: impl Fn(u32) -> bool,
+        (cut, table_ms): (impl Fn(u32) -> bool, impl Fn(u32) -> Option<u64>),
         share: f64,
         (now_ms, server_ms): (u64, u64),
     ) {
         for cooldown in &mut self.cooldowns {
-            // An endless cooldown has no time left to cut.
+            // An endless cooldown has no end to move.
             if !cut(cooldown.ability) || cooldown.end_ms <= now_ms || cooldown.end_ms == ENDLESS_END
             {
                 continue;
             }
-            // Some seconds left; a share of a few tenths.
-            #[allow(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                clippy::cast_precision_loss
-            )]
-            let left_ms =
-                ((cooldown.end_ms - now_ms) as f64 * (1.0 + share).max(0.0)).round() as u64;
+            let Some(table_ms) = table_ms(cooldown.ability) else {
+                continue;
+            };
+            // A table time of some seconds; a share of a few tenths.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+            let change_ms = (table_ms as f64 * share).round() as i64;
+            let left_ms = (cooldown.end_ms - now_ms).saturating_add_signed(change_ms);
             cooldown.end_ms = now_ms + left_ms;
             let end_us = server_ms.saturating_add(left_ms).saturating_mul(US_PER_MS);
             cooldown.end_us = end_us;
@@ -2496,7 +2499,7 @@ mod tests {
     fn an_endless_cooldown_runs_until_a_later_start_takes_its_place() {
         /// A time of an activity's own (`OnEnter="1.0"`).
         const OWN_MS: u32 = 1_000;
-        /// A cut of half the time left.
+        /// A cut of half the table time.
         const HALF_CUT: f64 = -0.5;
         let runner = ledger_runner();
         let mut run = AbilityRun::default();
@@ -2529,7 +2532,14 @@ mod tests {
         );
         let far_ms = u64::from(u32::MAX);
         assert!(run.cooldown_test(&endless, far_ms) && run.cooldown_test(&plain, far_ms));
-        run.cut_cooldowns(|ability| ability == smite, HALF_CUT, (0, SERVER_MS));
+        run.cut_cooldowns(
+            (
+                |ability| ability == smite,
+                |ability| runner.cooldown_ms_of(ability),
+            ),
+            HALF_CUT,
+            (0, SERVER_MS),
+        );
         assert!(run.take_cooldown_changes().is_empty(), "no time to cut");
         assert!(run.cooldown_test(&endless, far_ms));
         run.apply(
@@ -2547,6 +2557,54 @@ mod tests {
         );
         assert!(run.cooldown_test(&plain, u64::from(OWN_MS) - 1));
         assert!(!run.cooldown_test(&plain, u64::from(OWN_MS)));
+    }
+
+    /// A cut of a quarter takes a quarter of the table time off the end, as retail
+    /// `20260927-223955-324` took 4.50 s off Shooter's Stance (18 s); a cut past the end ends
+    /// the cooldown at once, as its Powder Burn with 3.3 s left ended at a 3.75 s cut.
+    #[test]
+    fn a_cooldown_cut_takes_a_share_of_the_table_time() {
+        /// Marksman's `CooldownTimer`.
+        const QUARTER_CUT: f64 = -0.25;
+        const QUARTER_MS: u64 = COOLDOWN_MS / 4;
+        let runner = ledger_runner();
+        let smite = lowercase_crc32(SMITE);
+        let mut run = AbilityRun::default();
+        run.apply(
+            use_with_cooldown(CooldownLength::Table),
+            &runner,
+            &first_record(),
+        );
+        run.take_cooldown_changes();
+        let table_ms = |ability: u32| runner.cooldown_ms_of(ability);
+        let running = CooldownTest {
+            ability: SMITE.to_owned(),
+            infinite: false,
+        };
+        let at_ms = COOLDOWN_MS / 2;
+        run.cut_cooldowns(
+            (|ability| ability == smite, table_ms),
+            QUARTER_CUT,
+            (at_ms, SERVER_MS + at_ms),
+        );
+        let end_ms = COOLDOWN_MS - QUARTER_MS;
+        let [(key, cooldown)] = run.take_cooldown_changes()[..] else {
+            panic!("one changed cooldown");
+        };
+        assert_eq!(key, KEY);
+        assert_eq!(cooldown.end_us, (SERVER_MS + end_ms) * US_PER_MS);
+        assert!(run.cooldown_test(&running, end_ms - 1));
+        assert!(!run.cooldown_test(&running, end_ms));
+        let late_ms = end_ms - QUARTER_MS / 2;
+        run.cut_cooldowns(
+            (|ability| ability == smite, table_ms),
+            QUARTER_CUT,
+            (late_ms, SERVER_MS + late_ms),
+        );
+        assert!(
+            !run.cooldown_test(&running, late_ms),
+            "a cut past the end ends it"
+        );
     }
 
     #[test]

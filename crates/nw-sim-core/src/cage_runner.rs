@@ -3358,6 +3358,19 @@ impl CageRunner {
             .find_map(|cage| cage.list.cooldown_ms(id))
     }
 
+    /// The cooldown time of the ability whose lowercase id has CRC-32 `ability`
+    /// (`Cooldowns_Player`), ms ([`Self::cooldown_ms`]).
+    #[must_use]
+    pub fn cooldown_ms_of(&self, ability: u32) -> Option<u64> {
+        self.cage.lists.iter().find_map(|cage| {
+            cage.list
+                .cooldowns_ms
+                .iter()
+                .find(|(id, _)| lowercase_crc32(id) == ability)
+                .map(|(_, time)| *time)
+        })
+    }
+
     /// The ability keys of the record `frame`: the press of a key that starts an ability
     /// ([`Self::key_ability`]) makes that ability the active move from this record on; while the
     /// active move's key stays down its hold counts one record more, and a record without it
