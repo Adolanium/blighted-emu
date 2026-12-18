@@ -444,6 +444,26 @@ const SPRINT_LANDING_FRAGMENTS: [&str; 4] = [
     "Land_Strafe",
 ];
 
+/// The roll actions of `playeractions_dodge.actionlist` (build 25810808), whose own
+/// `IfFragmentDone` reads done from their start while no move key or stick is held
+/// ([`holds_a_move`]): such a roll ends at its `CanTransition` mark (`IfFragmentDone` and
+/// `CanTransition`). With a move held, the grid's `Dodge` rule hands the roll to `Nav` or
+/// `Sprint` at the same mark. Observed (retail client trace 2026-12-16 a, record 12193): a fast
+/// roll with the forward key held went straight to `Sprint`; a roll that ended by itself there
+/// went to `Sprint_Start` (the guard's stretch at 11852 got 14 records worse).
+///
+/// Observed (1,252 retail ledgers, own layer 0 from the roll state 7 to the next state): 16,655
+/// of 21,552 rolls ended at 15 records, the 500 ms mark of the standing `Dodge_Roll`,
+/// `Dodge_Roll_Fast` and `Dodge_Roll_Slow` rows (967 to 1,467 ms long); the standing
+/// `Dodge_Stunlock` rows (mark at 667 ms) ended at 20 records; 7 rolls ran 43 records, the length
+/// of a `Dodge_Roll`. With no move key held at the end, 606 of 1,107 ended at 15 records and the
+/// most went on to `Idle` (519). Observed (patched client trace, live 2026-12-18 02:35:48 UTC,
+/// records 12964 to 12999): the client ended a heavy back roll with no key at 500 ms; ours played
+/// the clip on until a key press and the client was taken over. Why the client reads the roll's
+/// fragment as done is **Unknown** (its `IfFragmentDone` test `FUN_142a63d40` ran 3 times in a
+/// whole traced session).
+const ROLL_ACTIONS: [&str; 2] = ["Dodge", "Dodge_Stunlock"];
+
 /// The fragment whose sequences and slayer state the client plays for fragment `fragment`
 /// ([`PLAYED_FRAGMENTS`]): `fragment` itself for every other.
 fn played_fragment(fragment: &str) -> &str {
@@ -682,6 +702,14 @@ const BOW_HIP_FIRE_FRAGMENT: &str = "Bow_Shoot_HipFire";
 const PREVENT_NAV_MARKER: &str = "PreventNav";
 /// The move keys of the lists (the `Keys` of their `AnalogInput` tests).
 const MOVE_KEY_INPUTS: [&str; 4] = ["ForwardNav", "moveback", "moveleft", "moveright"];
+
+/// A move key ([`MOVE_KEY_INPUTS`]) or the stick is held in this record.
+fn holds_a_move(state: &RunnerState, frame: &CageFrame<'_>) -> bool {
+    frame.stick.is_some()
+        || MOVE_KEY_INPUTS
+            .iter()
+            .any(|key| state.input_in(0, key, false))
+}
 /// The fragments whose clip root turns the body on foot ([`ClipTurn`]): the sprint's turn the
 /// other way from the stick or the keys (`Sprint_180_Turn`, `RotationMultiplier` 1, no facing
 /// entry, `InheritVelocity` up to 6 m/s). Observed (VM 2026-12-13, a pad player's records 2447
@@ -4297,11 +4325,9 @@ impl CageRunner {
             return;
         }
         state.sprint_stop_gave_way = None;
-        let moving = frame.stick.is_some()
-            || MOVE_KEY_INPUTS
-                .iter()
-                .any(|key| state.input_in(0, key, false));
-        if moving && span_ms(fragment_us, state.record_start_us) >= prevent_end_ms {
+        if holds_a_move(state, frame)
+            && span_ms(fragment_us, state.record_start_us) >= prevent_end_ms
+        {
             state.sprint_stop_gave_way = Some((fragment_us, state.record_start_us));
         }
     }
@@ -6107,6 +6133,17 @@ impl CageWorld for RunnerWorld<'_> {
             return false;
         }
         let own = self.own.and_then(|index| self.state.running.get(index));
+        if fragment.is_none()
+            && !holds_a_move(self.state, self.frame)
+            && own.is_some_and(|running| {
+                let name = &self.runner.action(running.entry).name;
+                ROLL_ACTIONS
+                    .iter()
+                    .any(|roll| name.eq_ignore_ascii_case(roll))
+            })
+        {
+            return true;
+        }
         let fragment = fragment.or(own.map(|running| running.fragment.as_str()));
         self.rows().any(|(running, row)| {
             fragment.is_some_and(|fragment| running.fragment.eq_ignore_ascii_case(fragment))

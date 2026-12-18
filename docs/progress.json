@@ -1825,8 +1825,8 @@
               "proof": "tests"
             },
             {
-              "check": "Open (live 2026-12-18 UTC): a dodge roll with no move key held. The client ends every roll at 500 ms and stands (retail and the PC agree); the server plays the full roll clip, so the client is pulled back into the roll. Why the client ends it there is not known yet.",
-              "proof": "none"
+              "check": "A dodge roll with no move key or stick held ends at its `CanTransition` mark (500 ms on standing rolls) and the body stands, with keyboard and controller (2026-12-18, tests). Retail: 16,655 of 21,552 rolls of 1,252 retail ledgers ended at 15 records. Bug, live 2026-12-18 UTC: the server played the full roll clip and the client was pulled back into the roll. With a move held the roll still goes straight to `Sprint` or `Nav`, as retail. Why the client ends a roll there is Unknown.",
+              "proof": "tests"
             }
           ]
         },
@@ -7432,6 +7432,6 @@
     "Territory standing bonus caps and offers (2026-12-15, tests): the 14-point cap per bonus is gone (each bonus takes up to its `MaxLevel`, the pool up to 300), and the server refuses a bonus that the row of the next standing level does not offer."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-12-17",
+  "updated": "2026-12-18",
   "lastCommit": "ce0b2011"
 }

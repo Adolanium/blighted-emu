@@ -7056,6 +7056,37 @@ mod tests {
                 }
             }
 
+            /// A dodge with no move key held ends at the roll's `CanTransition` mark (500 ms, 15
+            /// client frames) and the body stands in `Idle`, with keyboard and controller
+            /// ([`nw_sim_core::cage_runner`] roll actions). Observed (1,252 retail ledgers):
+            /// 16,655 of 21,552 rolls ended at 15 records. Live 2026-12-18 02:35:48 UTC: ours
+            /// played the back roll on until a key press and the client was taken over.
+            #[test]
+            fn a_dodge_with_no_key_ends_at_its_transition_mark_with_keyboard_and_controller() {
+                const STAND_RECORDS: usize = 30;
+                /// The records from the dodge's to the first with no roll (500 ms of frames).
+                const DODGE_RECORDS: usize = 15;
+                const DODGE: &str = "Dodge";
+                const IDLE: &str = "Idle";
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
+                    driven.device = device;
+                    driven.frame_s = CLIENT_FRAME_S;
+                    for _ in 0..STAND_RECORDS {
+                        driven.read(&[]);
+                    }
+                    driven.read(&[ClientKey::Dodge]);
+                    assert!(driven.runs(DODGE), "{device:?}: {:?}", driven.running());
+                    let mut records = 0;
+                    while driven.runs(DODGE) && records <= DODGE_RECORDS {
+                        driven.read(&[]);
+                        records += 1;
+                    }
+                    assert_eq!(records, DODGE_RECORDS, "{device:?}: {:?}", driven.running());
+                    assert!(driven.runs(IDLE), "{device:?}: {:?}", driven.running());
+                }
+            }
+
             /// A forward dodge roll at a mob stops at its capsule, as the client's
             /// (`AICharacterCollider_*` filters block the player's), and does not go past it.
             #[test]
