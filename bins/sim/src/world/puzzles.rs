@@ -183,7 +183,7 @@ impl SimWorld {
 
     /// The objects of the strike puzzles that player `number`'s quests wait on and that the
     /// player has not struck yet: the quest objects its weapon hits strike
-    /// ([`SimWorld::strike_quest_objects`]).
+    /// ([`SimWorld::quest_object_hit`]).
     pub(super) fn open_strike_objects(&self, number: u64) -> Vec<&'static str> {
         self.running_puzzles(number)
             .into_iter()
