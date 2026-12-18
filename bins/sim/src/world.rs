@@ -4160,7 +4160,7 @@ impl SimWorld {
             player: number,
             quest: def.id.clone(),
         };
-        let Some(quest) = ObjectiveRun::resume(Arc::clone(&def.tree), run, now_ms)
+        let Some(mut quest) = ObjectiveRun::resume(Arc::clone(&def.tree), run, now_ms)
             .map(|quest| quest.owned_by(owner))
         else {
             tracing::warn!(
@@ -4173,6 +4173,7 @@ impl SimWorld {
         let Some(entity) = self.player_by_number(number) else {
             return;
         };
+        let effects = quest.start_waiting_starts(now_ms);
         let tasks = quest.progress();
         // A finished quest's end states went out from the other sim; it does not join the
         // journal. One that waits for its turn-in goes on waiting.
@@ -4184,6 +4185,7 @@ impl SimWorld {
             run: quest,
             take: run.mission,
         });
+        self.quest_effects(number, effects, now_ms);
         if finished {
             self.complete_quest(number, &id);
             return;
