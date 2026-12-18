@@ -14,7 +14,8 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::layout::{
-    ContentLayout, FILES, FileRef, LEVEL_PLACEHOLDER, LayoutError, Source, Topic, write_atomic,
+    ContentLayout, FILES, FileRef, LEVEL_PLACEHOLDER, LayoutError, Source, Topic, slash_path,
+    write_atomic,
 };
 
 /// The manifest's file name in a build folder.
