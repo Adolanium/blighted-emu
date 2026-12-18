@@ -3410,8 +3410,11 @@ impl SimWorld {
         // that fragment's own hit ([`super::abilities::FiredShot::attack`]). A magic weapon's
         // stance has no melee row, so the melee swings its runner plays land here too (a Discord
         // report: only the void blade's first light attack hit). A bow's or a gun's melee swing
-        // (`Bow_Gunbutt`, `Firearm_Gunbutt`) is left out: our choice, as whether retail lands
-        // those through the runner is Unknown.
+        // (`Bow_Gunbutt`, `Firearm_Gunbutt`) is left out: retail plays neither. The bow's action
+        // never activates (`Not True`), the gun's only with no ammo while weapons need ammo
+        // (`javelin.enable-ammoless-weapons` is on, [`super::abilities::CLIENT_SETTINGS_ON`]),
+        // and no player of 1,252 retail ledgers started either sequence (2502, 3522, 4984) in
+        // any slayer slot (sweep 2026-12-17).
         let fired = match fire {
             KeyFire::SeenShots if stance.is_some_and(KeyFire::casts_only) => {
                 fired.into_iter().chain(swung).collect()

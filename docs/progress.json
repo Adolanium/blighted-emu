@@ -1701,6 +1701,10 @@
               "proof": "tests"
             },
             {
+              "check": "The sim's debug log names each change of the capsule sizes that fit where a player stands, with its place (2026-12-17, test). The inventory and storage (`Inventory_UI`, `ResizeType` `Default`) and a gather (`Gather`, `Crouch`) start only where their capsule fits. A Discord report (16 Dec, a self-hosted server on d762cdde): the inventory and storage closed at once and no gather started, on flat ground too, while moving worked; the same build works on the PC. The cause on that server needs its debug log.",
+              "proof": "tests"
+            },
+            {
               "check": "A move the server refuses while the body is in the air keeps the fall going from the kept place at its speed, with keyboard and controller (before, the body stood and the client took the fall and the landing over in each record).",
               "proof": "tests"
             },
@@ -2912,7 +2916,7 @@
               "proof": "bots"
             },
             {
-              "check": "Each light attack of the void blade hits the mob in front, on keys and on a game pad (2026-12-17, tests). The heavy takes the same path; no test drives it. Before, only the first light attack hit: the server dropped the melee hits of action-list fragments that are not ability steps, and the void gauntlet has no melee row. A bow's or a gun's butt swing still does not land through this path (whether retail lands it so is Unknown). Not played live yet.",
+              "check": "Each light attack of the void blade hits the mob in front, on keys and on a game pad (2026-12-17, tests). The heavy attack hits the mob too, on keys and on a game pad (2026-12-17, test). Before, only the first light attack hit: the server dropped the melee hits of action-list fragments that are not ability steps, and the void gauntlet has no melee row. Retail never swings a bow's or a gun's butt: `Bow_Gunbutt` needs `Not True`, `Firearm_Gunbutt` only plays with no ammo while `javelin.enable-ammoless-weapons` is on, and 0 of 1,252 retail ledgers started its sequences (2502, 3522, 4984). Not played live yet.",
               "proof": "tests"
             },
             {
@@ -4385,7 +4389,7 @@
               "proof": "tests"
             },
             {
-              "check": "Brightwood's Yonas retreat encounter ends when its 10 wave mobs die and sends `99B_MSQ_05_YonasRetreat_WaveComplete` (2026-12-17, test on the real script). Open: a player stopped in `99B_MSQ_05_findingfort`; where it stops is Unknown and needs a log or the retail capture of that quest.",
+              "check": "Brightwood's Yonas retreat encounter ends when its 10 wave mobs die and sends `99B_MSQ_05_YonasRetreat_WaveComplete` (2026-12-17, test on the real script). A player who comes into a running encounter's volume now gets its participant tracker's added event (`99B_MSQ_05_YonasRetreatProx_Added`) once (2026-12-17, tests). Bug (Discord): `99B_MSQ_05_findingfort` stayed at its step after the waves, because its step before the success event waits for that added event and the server never sent it. Retail (`99b_msq_05_findingfort` 127.894 s): the step ended as the player came 29.9 m from the root; the detection sphere is 30 m. Needs a `dungeon-scripts` content rebuild. Not played live yet.",
               "proof": "tests"
             }
           ]
@@ -4676,7 +4680,7 @@
               "proof": "tests"
             },
             {
-              "check": "Single swing gathers (tests only, 2026-11-12): Strength 300 (\"25% chance to mine an ore with a single swing\") and Constitution 300 (the same for trees) end a tool gather at the next gather step. Inferred: the client times the swing (every mining and logging node has `WaitForImpact`).",
+              "check": "Single swing gathers (tests only, 2026-11-12): Strength 300 (\"25% chance to mine an ore with a single swing\") and Constitution 300 (the same for trees) end a tool gather at the next gather step. A tool gather whose gatherable waits for its impact (`WaitForImpact`) now ends at the first `GatherMomentOfImpact` of the swing at or after its work time, as retail (2026-12-17, tests on the real mining runner: impacts about 1,749 ms apart). Bug (Discord): an iron pickaxe swing stuttered, its animation and sound cut short, because the server ended the gather at its work time in the middle of a swing.",
               "proof": "tests"
             },
             {
@@ -5096,7 +5100,7 @@
               "proof": "bots"
             },
             {
-              "check": "Every retail trading post stands 3 to 86 m from its settlement's capital, inside the 100 m reach, so its orders name that settlement (2026-12-17, test on the real level). Open: a player's server answered orders at two trading posts with `InvalidOutpost`; the cause there is Unknown and needs that server's log.",
+              "check": "Every retail trading post stands 3 to 86 m from its settlement's capital, inside the 100 m reach, so its orders name that settlement (2026-12-17, test on the real level). Retail players opened the Windsward trading post 21 to 32 m from its capital, and the Brightwood one 28.9 m from it. A player's server answered orders with `InvalidOutpost` (Discord): the open is refused when the server's body is more than 100 m from every capital. The refusal now logs the body's place and the closest settlement (2026-12-17); the cause on that server needs that log.",
               "proof": "tests"
             }
           ]
@@ -5801,7 +5805,11 @@
               "proof": "none"
             },
             {
-              "check": "A trial or expedition entry answers its client within 124 ms (2026-12-12, tests): when the director has not granted the instance by then (a cold instance sim), the client gets the activation `Success` and the queued state at once, its 946 waits, and the grant takes the player in; a later refusal reaches the client. Retail answered every 5037 in 39 to 124 ms and then took up to 15.1 s to move the player after the 946 with no cancel. Before, ours waited 5.7 s for a free instance sim (2026-12-08) and the client cancelled its entry. Open: the client's own time limit for the answer is Unknown, and a live try is open.",
+              "check": "A trial or expedition entry answers its client within 124 ms (2026-12-12, tests): when the director has not granted the instance by then (a cold instance sim), the client gets the activation `Success` at once, its 946 waits, and the grant takes the player in; a later refusal reaches the client. Retail answered every 5037 in 39 to 124 ms and then took up to 15.1 s to move the player after the 946 with no cancel. Before, ours waited 5.7 s for a free instance sim (2026-12-08) and the client cancelled its entry. Open: the client's own time limit for the answer is Unknown, and a live try is open.",
+              "proof": "tests"
+            },
+            {
+              "check": "An early activation `Success` goes with the queued state of its trial (state 3, the activation time and the game mode), and the grant keeps that time (2026-12-17, tests). Bug (Discord, Lost Legacy): the client got the early `Success` with no queued state, cancelled, and sent no 946. Retail sent the queued state 7 to 61 ms after each of 84 `Success` answers in 78 ledgers, and the 946 came 0.89 to 6.65 s after the `Success`. Not played live yet.",
               "proof": "tests"
             },
             {
@@ -7421,5 +7429,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-17",
-  "lastCommit": "3c0c899c"
+  "lastCommit": "ce0b2011"
 }

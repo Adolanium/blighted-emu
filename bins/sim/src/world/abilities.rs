@@ -6507,6 +6507,56 @@ mod tests {
                 }
             }
 
+            /// With the void blade out, a held attack key swings the blade's heavy attack at the
+            /// mob in front (`VoidGauntlet_Blade_Attack_Heavy`), on keys and on a game pad.
+            #[test]
+            fn a_void_blade_heavy_attack_swings_at_the_mob() {
+                const BLADE: &str = "Ability_VoidGauntlet_VoidBlade";
+                const BLADE_ACTIVE: &str = "VoidGauntlet_Blade_Active";
+                const BLADE_HEAVY: &str = "VoidGauntlet_Blade_Attack_Heavy";
+                /// A second after the press: the blade is out.
+                const OUT_MS: u64 = 1_000;
+                /// The records the attack key stays down, and the records after its release.
+                const HEAVY_HOLD_RECORDS: usize = 30;
+                const AFTER_RECORDS: usize = 30;
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven =
+                        Driven::facing_mob(RETAIL, &[Armed::of(VOID_GAUNTLET, &[BLADE])]);
+                    driven.device = device;
+                    let mob = mob_entity(0);
+                    driven.read(&[Q]);
+                    driven.idle_until(OUT_MS);
+                    assert!(
+                        driven.runs(BLADE_ACTIVE),
+                        "{device:?} out: {:?}",
+                        driven.running()
+                    );
+                    driven.keys_up();
+                    driven.hold(CLICK);
+                    let (mut swings, mut touches, mut heavy) = (Vec::new(), 0, false);
+                    for record in 0..HEAVY_HOLD_RECORDS + AFTER_RECORDS {
+                        if record == HEAVY_HOLD_RECORDS {
+                            driven.let_go(CLICK);
+                        }
+                        let at = driven.now_ms() + TICK_MS;
+                        for result in driven.world.player_swings_due(NOW + at) {
+                            // The test rows hold no blade damage row: a landed hit is refused as
+                            // no weapon's after it touched the mob, the only target.
+                            if matches!(result, Ok(AttackOutcome::Hit { target, .. }) if target == mob)
+                                || matches!(result, Err(AttackRefusal::NotWeaponAttack))
+                            {
+                                touches += 1;
+                            }
+                        }
+                        swings.extend(driven.read(&[]).swings);
+                        heavy |= driven.runs(BLADE_HEAVY);
+                    }
+                    assert!(heavy, "{device:?}: the heavy plays");
+                    assert!(!swings.is_empty(), "{device:?}: the heavy swings");
+                    assert_eq!(touches, swings.len(), "{device:?}: {swings:?}");
+                }
+            }
+
             /// Flame Thrower's loop sets `ForceStrafeNav` from its start
             /// (`playeractions_ability_firemagic` `Ability_Fire_Staff_FlameThrower`): while it
             /// runs, its player moves in the strafe.
