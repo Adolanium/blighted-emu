@@ -180,8 +180,9 @@ pub(super) enum AbilityEvent {
 }
 
 /// A basic shot that the player's actions fired (a bow's or a gun's shot fragment started:
-/// [`AbilityEffect::Shot`]): the server fires the same shot, so its projectile and its damage
-/// come with the shot the client and the others play. Live 2026-11-20: the server read a bow's
+/// [`AbilityEffect::Shot`]), or a basic swing that they played ([`AbilityEffect::Swing`]): the
+/// server fires the same shot, so its projectile and its damage come with the shot the client
+/// and the others play. Live 2026-11-20: the server read a bow's
 /// and a gun's attack key as a melee weapon's; it fired a gun's aimed shot every 530 ms while the
 /// client and the others played one shot and its 1.7 s reload, and it fired no arrow for a bow's
 /// hip shots.
@@ -448,6 +449,9 @@ pub(super) struct AbilityRun {
     newest_record: Option<(u16, u64)>,
     /// The basic shots fired, until the attack input takes them ([`AbilityRun::take_shots`]).
     shots: Vec<FiredShot>,
+    /// The basic swings played, until the attack input takes them
+    /// ([`AbilityRun::take_swings`]).
+    swings: Vec<FiredShot>,
     /// The mana.
     pub mana: Mana,
     /// The heart rune charge.
@@ -504,8 +508,8 @@ impl AbilityRun {
 
     /// Takes in the ability effects `effects` of the runner `runner`'s actions for one input
     /// record `record`, in their order: cooldowns, mana and charge change here, what the world
-    /// must do waits for the next tick ([`AbilityRun::take_events`]) and the basic shots for the
-    /// attack input ([`AbilityRun::take_shots`]).
+    /// must do waits for the next tick ([`AbilityRun::take_events`]) and the basic shots and
+    /// swings for the attack input ([`AbilityRun::take_shots`], [`AbilityRun::take_swings`]).
     ///
     /// An action that starts starts its ability's cooldowns (`SetCooldownTimer`) and performs
     /// its abilities (`PerformActiveAbility`); an action with a mapped ability's move
@@ -572,6 +576,15 @@ impl AbilityRun {
                     fragment_elapsed_ms,
                     ..
                 } => self.shots.push(FiredShot {
+                    record: record.counter,
+                    attack: hit,
+                    fragment_elapsed_ms,
+                }),
+                AbilityEffect::Swing {
+                    hit,
+                    fragment_elapsed_ms,
+                    ..
+                } => self.swings.push(FiredShot {
                     record: record.counter,
                     attack: hit,
                     fragment_elapsed_ms,
@@ -691,6 +704,11 @@ impl AbilityRun {
     /// The basic shots fired since the last call, oldest first.
     pub(super) fn take_shots(&mut self) -> Vec<FiredShot> {
         std::mem::take(&mut self.shots)
+    }
+
+    /// The basic swings played since the last call, oldest first.
+    pub(super) fn take_swings(&mut self) -> Vec<FiredShot> {
+        std::mem::take(&mut self.swings)
     }
 
     /// Takes the move markers of the running fragments after a record ([`MoveMarkers`]).
@@ -6419,6 +6437,64 @@ mod tests {
                 }
                 assert!(stopped, "second press: {:?}", driven.running());
                 assert!(!driven.runs(BLADE_ACTIVE), "{:?}", driven.running());
+            }
+
+            /// With the void blade out, each light attack swings the blade at the mob in front:
+            /// the action lists play `VoidGauntlet_Blade_Attack_Light_C1` to `_C3` in place of
+            /// the gauntlet's bolt (a Discord report: only the blade's first hit did damage).
+            #[test]
+            fn each_void_blade_light_attack_swings_at_the_mob() {
+                const BLADE: &str = "Ability_VoidGauntlet_VoidBlade";
+                const BLADE_ACTIVE: &str = "VoidGauntlet_Blade_Active";
+                /// A second after the press: the blade is out.
+                const OUT_MS: u64 = 1_000;
+                /// A tap and the records until the next one.
+                const TAP_RECORDS: usize = 20;
+                const TAPS: usize = 3;
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven =
+                        Driven::facing_mob(RETAIL, &[Armed::of(VOID_GAUNTLET, &[BLADE])]);
+                    driven.device = device;
+                    let mob = mob_entity(0);
+                    driven.read(&[Q]);
+                    driven.idle_until(OUT_MS);
+                    assert!(
+                        driven.runs(BLADE_ACTIVE),
+                        "{device:?} out: {:?}",
+                        driven.running()
+                    );
+                    let (mut swings, mut touches, mut played) = (Vec::new(), 0, Vec::new());
+                    for _ in 0..TAPS {
+                        for record in 0..TAP_RECORDS {
+                            let at = driven.now_ms() + TICK_MS;
+                            for result in driven.world.player_swings_due(NOW + at) {
+                                // The test rows hold no blade damage row: a landed hit is
+                                // refused as no weapon's after it touched the mob, the only
+                                // target.
+                                if matches!(result, Ok(AttackOutcome::Hit { target, .. }) if target == mob)
+                                    || matches!(result, Err(AttackRefusal::NotWeaponAttack))
+                                {
+                                    touches += 1;
+                                }
+                            }
+                            let keys: &[ClientKey] = if record == 0 { &[CLICK] } else { &[] };
+                            swings.extend(driven.read(keys).swings);
+                            played.extend(
+                                driven
+                                    .running()
+                                    .into_iter()
+                                    .filter(|action| action.contains("Blade_Attack")),
+                            );
+                        }
+                    }
+                    played.dedup();
+                    assert_eq!(
+                        swings.len(),
+                        TAPS,
+                        "{device:?}: {swings:?}, played {played:?}"
+                    );
+                    assert_eq!(touches, TAPS, "{device:?}: {swings:?}, played {played:?}");
+                }
             }
 
             /// Flame Thrower's loop sets `ForceStrafeNav` from its start
