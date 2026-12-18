@@ -5187,8 +5187,8 @@
               "proof": "tests"
             },
             {
-              "check": "Open (live 2026-12-17): after a mob knocks the rider off the mount during a quick course, the course ends; when the rider mounts again away from the start, the server starts the course again at its Start node, and the finish then does nothing (Dogma Tour). In 72 retail course starts the course went active at most 171 m and 44 s before the rider passed the Start node; what retail does on a dismount during a course is Unknown.",
-              "proof": "none"
+              "check": "A quick course starts only when the rider is within 180 m of its Start node (2026-12-17, tests). Bug (live 2026-12-17, Dogma Tour): a mob knocked the rider off the mount mid course; at the next mount, 1,180 m past the Start, the server started the course again at its Start node, so the finish did nothing. In 72 retail course starts the course went active at most 171 m and 44 s before the rider passed the Start node. A rider who falls off now rides back to the Start to try again. What retail does on a dismount during a course is still Unknown. Not seen live.",
+              "proof": "tests"
             }
           ]
         },
@@ -6759,7 +6759,6 @@
     }
   ],
   "nextSteps": [
-    "**Quick course after a dismount (open, 2026-12-17):** a rider knocked off the mount mid course must not get a course that can not finish. Retail's rule for a dismount during a course is Unknown; the choice is between a course that starts only near its Start node and one that keeps its progress through the dismount.",
     "**Bow hip fire and musket hip fire (open, 2026-12-15):** the bow can still look like rapid fire on hip shots, and the musket crosshair and reload circle twitch. The changes of 2026-12-15 were undone (4d3be2a4): they came from retail data, not from the client's own rules, and the live test still showed both faults. A next fix starts from the client's real behavior (client trace or the client's C text), and holds for that weapon's own actions only. The retail bot (`bins/retail-bot`) is the judge for each fix.",
     "**Live test of the jump landing speed fix (2026-12-14):** run, jump and land on keys and on a game pad, on open ground and on a road, then run around as usual. The body should keep its sprint speed after the landing, with no rubber band and no camera jerk. It is on the PC and the VM. Since 2026-12-15 also on both: run up stairs and jump onto or over the railing, straight and with forward and a side key; no stop on the rail and no pull back into the jump.",
     "**Live test of the pad stick fixes (2026-12-14):** with a game pad, reverse, sweep and flick the stick at a sprint and hold a half tilt; with keys, run, stop and turn as usual. No snap back is expected. Open from the same work: a block held through a weapon swap (the server drops the block at the swap; a red test is ready) and the faster speed gain of retail's sprint turn.",
@@ -6898,6 +6897,7 @@
   ],
   "done": [
     "**Faction intro notes (2026-12-17):** Woes of the Wise and The Idle Squire no longer stall with an empty task list. The note that the player carries now comes at the step's start, as on retail, and a quest saved in that state gives the note at the next login. Tests only; not played live yet.",
+    "**Quick course after a fall (2026-12-17):** a rider knocked off the mount mid course no longer gets a course that can not finish. A course now starts only near its Start node, as on retail; after a fall the rider rides back to the Start. Tests only; not played live yet.",
     "**Sprint U-turn after a short stop (2026-12-16):** a fast left-right strafe with a short stop in between now waits for the stop to end before the sprint U-turn, as on retail, and the stop brakes at the client's own rate while a key is held. On the retail bot's movement block the start differences fell by about a quarter; the bow and sword windows did not get worse. Tests and the retail bot only; not played live yet.",
     "**Aim key no longer draws a sword (2026-12-16):** with block bound to its own key, right mouse (aim) still drew a sheathed sword and shield in an odd pose, and the next block then played the wrong animation. Now only the block key draws a melee weapon, and only the aim key draws a bow or gun. Tests only; not played live again yet.",
     "**Road speed after a roll (2026-12-16):** a dodge roll now starts the road sprint boost's 3 s wait again, as on retail. The body kept its sprint time across the roll and ran at road speed too early, so the client snapped it back. On the retail bot's bow window the place gap at the end fell from 1.17 m to 0.30 m. Checked with the retail bot on the local server; not played live by a player yet.",
@@ -7280,5 +7280,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-17",
-  "lastCommit": "54d7fddd"
+  "lastCommit": "fb61ad24"
 }
