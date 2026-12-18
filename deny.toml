@@ -55,6 +55,7 @@ exceptions = [
     { crate = "old-client-bot", allow = ["AGPL-3.0-or-later"] },
     { crate = "client-bot", allow = ["AGPL-3.0-or-later"] },
     { crate = "retail-bot", allow = ["AGPL-3.0-or-later"] },
+    { crate = "retail-bot-offline", allow = ["AGPL-3.0-or-later"] },
     { crate = "social", allow = ["AGPL-3.0-or-later"] },
     { crate = "status-reporter", allow = ["AGPL-3.0-or-later"] },
     { crate = "voice-server", allow = ["AGPL-3.0-or-later"] },
