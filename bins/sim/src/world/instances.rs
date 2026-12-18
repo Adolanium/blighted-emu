@@ -70,6 +70,14 @@ const NS_PER_MS: u64 = 1_000_000;
 const NS_PER_SECOND: u64 = 1_000_000_000;
 /// `m_singlePlayerInstanceState` after a trial ended (retail: 0 in the state after every exit).
 const SINGLE_PLAYER_ENDED: u8 = 0;
+/// Seconds from a trial's activation to the `m_singlePlayerDungeonTime` its client gets: the
+/// time is the end of the wait for the 946, not the activation. Observed: 59.90 to 59.98 s after
+/// the 6776 `Success` in each of the 76 retail trial entries of 85 `Success` answers in 78
+/// ledgers (sweep 2026-12-18; each ledger's clock set by the server's `enterSoloTrialCooldownTime`
+/// at its 946), and the same time in the state inside the trial. Live 2026-12-18
+/// (`QuestGawain`, on the build with the queued early `Success`): our time was the activation
+/// itself, and the client sent no 946 (Inferred: it saw the wait as over).
+const SOLO_TRIAL_ENTRY_WAIT_SECONDS: u64 = 60;
 
 /// An instance the director gave the player: it enters it at its 946.
 #[derive(Debug, Clone, PartialEq)]
@@ -78,7 +86,8 @@ pub(super) struct Reservation {
     sim: SimSlot,
     phase: u64,
     crc: u32,
-    /// Unix nanoseconds of the activation (`m_singlePlayerDungeonTime`).
+    /// Unix nanoseconds of the activation (`m_singlePlayerDungeonTime` less
+    /// [`SOLO_TRIAL_ENTRY_WAIT_SECONDS`]).
     activated_ns: u64,
     /// The mutation difficulty asked for; `None` for a normal run.
     mutation_difficulty: Option<u8>,
@@ -112,7 +121,7 @@ struct DirectorWait {
     /// When it went to the director (sim ms).
     since_ms: u64,
     /// The Unix ns at which its client got the 6776 `Success` before the director answered
-    /// (the activation's `m_singlePlayerDungeonTime`); `None` before.
+    /// (the activation's time); `None` before.
     answered_ns: Option<u64>,
     /// Its 946 came before the director answered: the player goes in at the grant.
     enter: bool,
@@ -258,7 +267,8 @@ impl ArenaPlayer {
             mutation_award: record.mutation_award.then_some(true),
             single_player_state,
             single_player_time_ns: single_player_state
-                .and(trial_time.or(record.stay.as_ref().map(|stay| stay.activated_ns))),
+                .and(trial_time.or(record.stay.as_ref().map(|stay| stay.activated_ns)))
+                .map(entry_deadline_ns),
             game_mode_index: single_player_state.and(mode.map(|mode| mode.game_mode_index)),
         }
     }
@@ -277,6 +287,11 @@ impl ArenaPlayer {
         self.shown = Some(now);
         (first || !change.is_empty()).then_some(change)
     }
+}
+
+/// The `m_singlePlayerDungeonTime` of a trial activated at Unix ns `activated_ns`.
+const fn entry_deadline_ns(activated_ns: u64) -> u64 {
+    activated_ns.saturating_add(SOLO_TRIAL_ENTRY_WAIT_SECONDS * NS_PER_SECOND)
 }
 
 /// The version of the rank list `ranks`. The client keeps the list it has for a list of the same
@@ -1758,7 +1773,10 @@ pub(super) mod tests {
             Some(nw_messages::arena::SINGLE_PLAYER_ACTIVATED)
         );
         assert_eq!(queued.game_mode_index, Some(48));
-        assert_eq!(queued.single_player_time_ns, Some(NOW_NS));
+        assert_eq!(
+            queued.single_player_time_ns,
+            Some(NOW_NS + SOLO_TRIAL_ENTRY_WAIT_SECONDS * NS_PER_SECOND)
+        );
         // Inside: in arena, not queued, state 4.
         arena.record.stay = Some(InstanceStay {
             instance: Uuid::from_u128(7),
@@ -2177,6 +2195,87 @@ pub(super) mod tests {
         assert_eq!(stay.instance, DOOR_INSTANCE);
     }
 
+    /// Retail order at the door (all 76 retail trial entries): interaction 72, the 6776
+    /// `Success`, the queued state with state 3, the game mode and a time 60 s after the
+    /// activation, then the 946; the state inside keeps that time. Live 2026-12-18
+    /// (`QuestGawain`): the time was the activation itself, and no 946 came.
+    #[test]
+    fn the_queued_trial_time_ends_the_wait_for_the_946_a_minute_after_the_activation() {
+        use crate::world::tests::NOW;
+        let mut open = world_with_door();
+        crate::world::tests::tick(&mut open, NOW);
+        press_enter(&mut open);
+        assert_eq!(open.take_instance_requests().len(), 1);
+        let activation_ns = unix_ns(open.server_ms);
+        grant(&mut open);
+        assert!(activated(&arena_messages(&mut open, NOW + 1)));
+        let deadline_ns = activation_ns + SOLO_TRIAL_ENTRY_WAIT_SECONDS * NS_PER_SECOND;
+        let queued = shown_arena(&mut open);
+        assert_eq!(queued.queued, Some(true));
+        assert_eq!(
+            queued.single_player_state,
+            Some(nw_messages::arena::SINGLE_PLAYER_ACTIVATED)
+        );
+        assert_eq!(queued.game_mode_index, Some(TRIAL_INDEX));
+        assert_eq!(queued.single_player_time_ns, Some(deadline_ns));
+        let header = SimWorld::arena_header(PLAYER);
+        let who = crate::world::tests::connection(PLAYER);
+        open.arena_call(
+            &who,
+            ArenaClientMsg::TeleportIntoDungeon { header },
+            NOW + 1,
+        );
+        crate::world::tests::tick(&mut open, NOW + 2);
+        let inside = shown_arena(&mut open);
+        assert_eq!(
+            inside.single_player_state,
+            Some(nw_messages::arena::SINGLE_PLAYER_ENTERED)
+        );
+        assert_eq!(inside.single_player_time_ns, Some(deadline_ns));
+        let entered = crate::world::tests::tick(&mut open, NOW + 2 + PHASING_BEFORE_HANDOFF_MS);
+        assert_eq!(entered.handoffs.len(), 1);
+    }
+
+    /// Live 2026-12-18 (`QuestGawain`): a player who logged out and back in at the door asks
+    /// again for the trial it is already a member of. The director gives back the open instance
+    /// (`opened` false); the queued state waits 60 s from this activation, and the 946 enters.
+    #[test]
+    fn after_a_relog_the_open_trial_queues_again_with_the_full_wait_and_the_946_enters() {
+        use crate::world::tests::NOW;
+        let mut open = world_with_door();
+        crate::world::tests::tick(&mut open, NOW);
+        press_enter(&mut open);
+        assert_eq!(open.take_instance_requests().len(), 1);
+        let activation_ns = unix_ns(open.server_ms);
+        let entity = open.player_by_number(PLAYER).expect("player");
+        let character = open.world.get::<Player>(entity).expect("player").character;
+        open.instance_reply(
+            &crate::world::tests::connection(PLAYER),
+            Ok(InstanceReply::Granted {
+                instance: DOOR_INSTANCE,
+                sim: crate::world::tests::slot("inst-1"),
+                phase: PHASE,
+                members: vec![character],
+                opened: false,
+            }),
+        );
+        assert!(activated(&arena_messages(&mut open, NOW + 1)));
+        assert_eq!(
+            shown_arena(&mut open).single_player_time_ns,
+            Some(activation_ns + SOLO_TRIAL_ENTRY_WAIT_SECONDS * NS_PER_SECOND)
+        );
+        let header = SimWorld::arena_header(PLAYER);
+        let who = crate::world::tests::connection(PLAYER);
+        open.arena_call(
+            &who,
+            ArenaClientMsg::TeleportIntoDungeon { header },
+            NOW + 1,
+        );
+        crate::world::tests::tick(&mut open, NOW + 2);
+        let entered = crate::world::tests::tick(&mut open, NOW + 2 + PHASING_BEFORE_HANDOFF_MS);
+        assert_eq!(entered.handoffs.len(), 1);
+    }
+
     /// The arena state the client of `PLAYER` has.
     fn shown_arena(open: &mut SimWorld) -> PlayerArenaState {
         let entity = open.player_by_number(PLAYER).expect("player");
@@ -2233,7 +2332,7 @@ pub(super) mod tests {
             .reservation
             .clone();
         assert_eq!(
-            reserved.map(|reservation| reservation.activated_ns),
+            reserved.map(|reservation| entry_deadline_ns(reservation.activated_ns)),
             trial_time,
             "the grant keeps the trial time"
         );
