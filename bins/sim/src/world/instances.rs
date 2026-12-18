@@ -2236,6 +2236,46 @@ pub(super) mod tests {
         assert_eq!(entered.handoffs.len(), 1);
     }
 
+    /// Live 2026-12-18 (`QuestGawain`): a player who logged out and back in at the door asks
+    /// again for the trial it is already a member of. The director gives back the open instance
+    /// (`opened` false); the queued state waits 60 s from this activation, and the 946 enters.
+    #[test]
+    fn after_a_relog_the_open_trial_queues_again_with_the_full_wait_and_the_946_enters() {
+        use crate::world::tests::NOW;
+        let mut open = world_with_door();
+        crate::world::tests::tick(&mut open, NOW);
+        press_enter(&mut open);
+        assert_eq!(open.take_instance_requests().len(), 1);
+        let activation_ns = unix_ns(open.server_ms);
+        let entity = open.player_by_number(PLAYER).expect("player");
+        let character = open.world.get::<Player>(entity).expect("player").character;
+        open.instance_reply(
+            &crate::world::tests::connection(PLAYER),
+            Ok(InstanceReply::Granted {
+                instance: DOOR_INSTANCE,
+                sim: crate::world::tests::slot("inst-1"),
+                phase: PHASE,
+                members: vec![character],
+                opened: false,
+            }),
+        );
+        assert!(activated(&arena_messages(&mut open, NOW + 1)));
+        assert_eq!(
+            shown_arena(&mut open).single_player_time_ns,
+            Some(activation_ns + SOLO_TRIAL_ENTRY_WAIT_SECONDS * NS_PER_SECOND)
+        );
+        let header = SimWorld::arena_header(PLAYER);
+        let who = crate::world::tests::connection(PLAYER);
+        open.arena_call(
+            &who,
+            ArenaClientMsg::TeleportIntoDungeon { header },
+            NOW + 1,
+        );
+        crate::world::tests::tick(&mut open, NOW + 2);
+        let entered = crate::world::tests::tick(&mut open, NOW + 2 + PHASING_BEFORE_HANDOFF_MS);
+        assert_eq!(entered.handoffs.len(), 1);
+    }
+
     /// The arena state the client of `PLAYER` has.
     fn shown_arena(open: &mut SimWorld) -> PlayerArenaState {
         let entity = open.player_by_number(PLAYER).expect("player");
