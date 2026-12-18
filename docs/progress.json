@@ -560,6 +560,10 @@
             {
               "check": "A full save over a log out and over a stack restart (2026-11-23, bots): level, experience, coins, faction, inn, the running quest step, attributes, weapon points, masteries, standing, worn gear, storage and the bag come back the same.",
               "proof": "bots"
+            },
+            {
+              "check": "A save while an ability cooldown with no end runs (a Power Shot load) stores it and loads it back with no end (2026-12-17, tests). Bug (live 2026-12-17): its end did not fit the database column, so the whole progression save failed while the load ran.",
+              "proof": "tests"
             }
           ]
         },
@@ -1727,6 +1731,82 @@
             {
               "check": "Open: after a diagonal sprint (forward and a side key) and a stop, a press of the other side key plays the side U-turn on retail; ours plays the sprint start (retail run `rapid-movement-and-weapons`, 2026-12-16).",
               "proof": "none"
+            },
+            {
+              "check": "A moving jump whose wind-up runs over an edge (a porch, a step) stays the jump to its landing, as on retail (0 of 39 retail jumps turned into a fall).",
+              "proof": "tests"
+            },
+            {
+              "check": "A jump up onto a porch: the server flies on where the client's body stops at the porch side, and the client snaps back at the landing; the side test in the air is not fixed yet.",
+              "proof": "none"
+            },
+            {
+              "check": "Open (live 2026-12-17, the owner's report): a climb onto a town water fountain looks wrong on our server: the climb animation and the way the body goes up do not match retail. The cause (level collision, ground heights or the climb rule) is **Unknown**. A retail capture of the same climb with a client trace is to come; no fix is made before it.",
+              "proof": "none"
+            },
+            {
+              "check": "A roll with the aim held (bow, musket) hands over to the aim walk when the roll's attack-cancel mark is reached, as on retail (2026-12-17, tests): retail rolled 6 or 7 records (22 of 22), the body stood still in the first aim record and then sped up (16 of 16). Bug: ours rolled 9 records and slid on from 7 m/s, so the client was pulled ahead, sprinted out of its aim and was taken over each record.",
+              "proof": "tests"
+            },
+            {
+              "check": "The aim walk of a ranged weapon speeds up at 12 m/s², slows from a sprint at 35 m/s² and stops at once, as on retail (2026-12-17, tests; retail traces: 58 of 58 starts, 7 of 7 aims from a sprint, 39 of 41 stops). Bug: ours sped up and slowed at 25 m/s² and took two records to stop.",
+              "proof": "tests"
+            },
+            {
+              "check": "The aimed walk keeps its clip when its start hands over to the walk on (bow, musket), as on retail (2026-12-17, tests): in a capture of the same moves on both servers, the retail server sent no new start of the aimed walk clip; ours sent one about every 0.7 s (14 in 110 s), and each one restarted the client's clip and its sound.",
+              "proof": "tests"
+            },
+            {
+              "check": "A forward jump while the bow or the musket aims lands with the strafe landing (`Land_Strafe`), held 3 or 4 records, then walks aimed, as on retail (2026-12-17, tests): retail played it after 73 of 73 such jumps and the sprint landing after none; ours sent the sprint landing and the client was taken over at each aimed landing.",
+              "proof": "tests"
+            },
+            {
+              "check": "A jump in the reload after an aimed shot (bow, musket), with the aim still held, plays the strafe jump, as on retail (2026-12-17, tests; retail 6 of 6). A hip aim jump stays the plain jump (retail 2 of 2).",
+              "proof": "tests"
+            },
+            {
+              "check": "Open: after an aimed landing, retail starts the aim walk from a stand (0 m/s, then it speeds up); ours walks on at the aim speed. The gap is small (under 0.3 m in the measured landings) and is not fixed yet.",
+              "proof": "none"
+            },
+            {
+              "check": "A bow hip shot while moving walks at the hip shot speed of the game data (2.25 m/s), as on retail (2026-12-17, tests; retail median 2.24 m/s in 618 records). Bug: ours ran on at 5.5 m/s, so the client was pulled back after each hip shot and the shot looked doubled.",
+              "proof": "tests"
+            },
+            {
+              "check": "An aimed walk of the bow or the musket stops straight into the aimed idle, as on retail (2026-12-17, tests; retail 44 of 44 stops, no stop clip). Bug: ours played the aimed stop clip for some records, and the client was taken over at each aimed stop.",
+              "proof": "tests"
+            },
+            {
+              "check": "An aim press with the musket put away in a sprint start draws it and plays the two-hand ranged sprint start under the gun's raise, as the client does (live trace 2026-12-17, tests). Bug: ours kept the plain sprint start, and the client lost its aim and raised the gun again in each record.",
+              "proof": "tests"
+            },
+            {
+              "check": "Open: the musket hip aim pose starts 2 records after the hip shot on retail (15 of 15) and 1 record after it on ours; the bow is 1 record on both. The cause is **Unknown**; no fix is made without proof.",
+              "proof": "none"
+            },
+            {
+              "check": "Open: in a live test (2026-12-17) the client ended its own musket Sticky Bomb throw after 6 records; retail throws last 29 to 40 records and ours plays the full throw. The cause is **Unknown**.",
+              "proof": "none"
+            },
+            {
+              "check": "A bow hip shot in the first records of a sprint start keeps the run stop clip when the move key is let go, as on retail (2026-12-17, tests with keyboard and controller; retail 279 stops, no stop changed its clip). Bug: the sprint tag that the sprint start had cleared came back when the run tag cleared, the stop changed to the sprint stop clip, and the client was taken over in each record of the hip shot (the spam fire look).",
+              "proof": "tests"
+            },
+            {
+              "check": "A musket stop right after a dodge in the reload plays the sprint stop clip to its end, as on retail (2026-12-17, tests with keyboard and controller; retail guard: the musket window went from 76 to 38 records unlike retail). Bug: the server read the reload's short sprint delay as a ban on the sprint, so the stop played the run clip and then stood still while the client still stopped. The sprint is now banned only while the aim pose plays or while an attack, shot or cast is before its free mark (retail: 12,434 sprint records, none beside these but their first record).",
+              "proof": "tests"
+            },
+            {
+              "check": "Open: a bow hip shot given way to a sprint with the forward key held ends 1 record later than on retail (retail trace 2026-12-16 d, record 2841). The cause is **Unknown**.",
+              "proof": "none"
+            },
+            {
+              "check": "Open: a jump pressed early in an aimed bow shot. The client jumped 5 records after the press, after the shot's no-jump mark ended; ours drops the press and starts no jump. How the client keeps the press is **Unknown**; no fix is made without proof.",
+              "proof": "none"
+            },
+            {
+              "check": "Open: in Rain of Arrows the client ends its aim pose after 16 records (where the clip's aim mark ends) and ours keeps it to the end of the shot, so the client is taken over for 26 records. What clears the heavy aim tag in the client is **Unknown**.",
+              "proof": "none"
             }
           ]
         },
@@ -2818,6 +2898,30 @@
             {
               "check": "Each light attack of the void blade hits the mob in front, on keys and on a game pad (2026-12-17, tests). The heavy takes the same path; no test drives it. Before, only the first light attack hit: the server dropped the melee hits of action-list fragments that are not ability steps, and the void gauntlet has no melee row. A bow's or a gun's butt swing still does not land through this path (whether retail lands it so is Unknown). Not played live yet.",
               "proof": "tests"
+            },
+            {
+              "check": "Bow hip shots: the server times the upper and aim layers from their own start record, as the client does, so a take-over in a shot no longer makes the next shot replay its sound and clip (the hip spam, live 2026-12-17).",
+              "proof": "tests"
+            },
+            {
+              "check": "Bow aim from a run or a sprint plays the bow aim and the aimed strafe at once: an `Aim` tag case with a delay under 100 ms goes on in its record (`Bow_ReadyWeapon`, 70 ms).",
+              "proof": "tests"
+            },
+            {
+              "check": "Musket and bow aim layer: a running aim keeps its tagged sequence and never falls back to the plain `Aim` (the musket hip shot's second shot look, live 2026-12-17).",
+              "proof": "tests"
+            },
+            {
+              "check": "Bow aim let go with forward held: the sprint starts again within 3 records, as on retail (the sprint waits only while the aim still aims down the sights).",
+              "proof": "tests"
+            },
+            {
+              "check": "A jump while the bow or the musket aims plays the strafe jump (`Jump_Strafe`), as the client does; a jump with no aim plays `JumpV2`.",
+              "proof": "tests"
+            },
+            {
+              "check": "Bow Rain of Arrows (R) and Poison Shot (F): the ability's aim tag holds to the fragment end on ours and ends near 533 to 567 ms on the client and retail, and the rain shot starts 1 record after the click on ours and about 4 to 5 records on retail; the client rule is not known yet.",
+              "proof": "none"
             }
           ]
         },
@@ -6776,6 +6880,7 @@
     }
   ],
   "nextSteps": [
+    "**Live test of the aimed walk, aimed jump and reload jump fixes (2026-12-17, PC only):** with the bow and the musket, aim and walk for a few seconds, jump while aimed, and jump right after an aimed shot while the reload plays; on keys and on a game pad. The aimed walk should not restart (no clip or sound repeat), the landing should not snap, and the jump in the reload should not snap.",
     "**Bow hip fire and musket hip fire (open, 2026-12-15):** the bow can still look like rapid fire on hip shots, and the musket crosshair and reload circle twitch. The changes of 2026-12-15 were undone (4d3be2a4): they came from retail data, not from the client's own rules, and the live test still showed both faults. A next fix starts from the client's real behavior (client trace or the client's C text), and holds for that weapon's own actions only. The retail bot (`bins/retail-bot`) is the judge for each fix.",
     "**Live test of the jump landing speed fix (2026-12-14):** run, jump and land on keys and on a game pad, on open ground and on a road, then run around as usual. The body should keep its sprint speed after the landing, with no rubber band and no camera jerk. It is on the PC and the VM. Since 2026-12-15 also on both: run up stairs and jump onto or over the railing, straight and with forward and a side key; no stop on the rail and no pull back into the jump.",
     "**Live test of the pad stick fixes (2026-12-14):** with a game pad, reverse, sweep and flick the stick at a sprint and hold a half tilt; with keys, run, stop and turn as usual. No snap back is expected. Open from the same work: a block held through a weapon swap (the server drops the block at the swap; a red test is ready) and the faster speed gain of retail's sprint turn.",
@@ -6910,7 +7015,8 @@
     "**Anti-cheat, next steps.**\n\n- Deploy order: global migration 0011 and world migrations 0050 to 0052, then the sims, director and social service, then the admin site, then its `[staff]` config section.\n- Live check: use a teleporter, check in at an inn, open town storage and move items, respawn at a shrine, and fight as normal; each must still work.\n- Send a player report from the game client and look at it on the admin site staff page.\n- Test the flag score with bots on a bad connection.",
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees.",
     "**Jump pad content and live check:** run `content-tool effect-areas` to add the pad areas to the content, then jump on a high and a long pad with keyboard and controller and compare the flight with the client.",
-    "**Live test fixes 2026-12-12, content and live check:** run `content-tool random-encounters`, `creature-animations`, `seasonal-spawns` and `effect-areas`; then check an open inventory while running, an admin teleport to a shore town, a blunderbuss tap with a sword on the back bar, salvage of a rolled drop, and a new company crest."
+    "**Live test fixes 2026-12-12, content and live check:** run `content-tool random-encounters`, `creature-animations`, `seasonal-spawns` and `effect-areas`; then check an open inventory while running, an admin teleport to a shore town, a blunderbuss tap with a sword on the back bar, salvage of a rolled drop, and a new company crest.",
+    "**Fountain climb (open, 2026-12-17):** a climb onto a town water fountain looks wrong on our server. Record the same climb on retail with the capture app and a client trace, then on our server, and compare the two before any fix."
   ],
   "done": [
     "**Play log fix (2026-12-17):** a held interaction (a crafting station, a trading post) now writes one play log line per press, not one per input. Tests only.",
