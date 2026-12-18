@@ -496,6 +496,9 @@ struct EncounterRun {
     engaged: bool,
     /// The players who were in its volume while it ran ([`DungeonRun::note_event_players`]).
     took_part: std::collections::BTreeSet<u64>,
+    /// Its participants ([`DungeonRun::note_event_players`]): each player with when it was last
+    /// in its volume.
+    participants: std::collections::BTreeMap<u64, u64>,
     /// Since when every player is dead.
     wiped_since_ms: Option<u64>,
     /// Its end went out as an outcome.
@@ -1159,18 +1162,48 @@ impl DungeonRun {
     }
 
     /// The players `near` finds (a place and a radius in metres give their numbers) in the
-    /// volume of each encounter that runs and has a success event take part in it, until its
-    /// reset.
-    pub(super) fn note_event_players(&mut self, mut near: impl FnMut([f32; 3], f32) -> Vec<u64>) {
+    /// volume of each encounter that runs at `now_ms`: they take part in one with a success
+    /// event until its reset, and they become participants of one whose participant tracker
+    /// names an added event until they stay out of its volume past the tracker's grace period.
+    /// Each new participant, with that added event.
+    ///
+    /// Observed (`99b_msq_05_findingfort`, 127.894 s): the step that waits for the yonas
+    /// retreat's added event (`99B_MSQ_05_YonasRetreatProx_Added`) went complete as the player
+    /// came 29.9 m from the root in the ground plane (30.5 m in 3D) and the client sent no
+    /// interaction; the root's detection sphere is 30 m.
+    pub(super) fn note_event_players(
+        &mut self,
+        mut near: impl FnMut([f32; 3], f32) -> Vec<u64>,
+        now_ms: u64,
+    ) -> Vec<(u64, String)> {
+        let mut added = Vec::new();
         for index in 0..self.encounters.len() {
             if self.encounters[index].status != EncounterStatus::Running {
                 continue;
             }
-            let Some((at, radius_m, _)) = self.success_event_of(index) else {
+            if let Some((at, radius_m, _)) = self.success_event_of(index) {
+                self.encounters[index].took_part.extend(near(at, radius_m));
+            }
+            let encounter = &self.script.encounters[index];
+            let Some(tracker) = encounter
+                .participant_tracker
+                .as_ref()
+                .filter(|tracker| !tracker.added_event.is_empty())
+            else {
                 continue;
             };
-            self.encounters[index].took_part.extend(near(at, radius_m));
+            let middle = volume_middle(encounter);
+            let inside = near([middle.x, middle.y, middle.z], volume_radius_m(encounter));
+            let grace_ms = u64::from(tracker.grace_period_s) * MS_PER_S;
+            let participants = &mut self.encounters[index].participants;
+            participants.retain(|_, seen_ms| now_ms.saturating_sub(*seen_ms) <= grace_ms);
+            for player in inside {
+                if participants.insert(player, now_ms).is_none() {
+                    added.push((player, tracker.added_event.clone()));
+                }
+            }
         }
+        added
     }
 
     /// The players who were in the volume of encounter `index` while it ran
@@ -3675,6 +3708,7 @@ impl SimWorld {
             ..ScriptView::default()
         };
         self.see_players(&mut view);
+        self.note_event_players(&mut run, now_ms);
         // A catacombs run holds its extractions until they open ([`super::catacombs`]).
         let owned = self
             .catacomb_run()
@@ -3735,6 +3769,20 @@ impl SimWorld {
         self.complete_expedition_run(now_ms);
         self.game_mode_completed(now_ms);
         self.soul_trial_ended(now_ms);
+    }
+
+    /// The players in the volumes of `run`'s encounters at `now_ms`
+    /// ([`DungeonRun::note_event_players`]): each new participant counts its encounter's added
+    /// event for its quests (`TaskGameEvent`), as the success event does
+    /// ([`Self::encounter_succeeded`]).
+    fn note_event_players(&mut self, run: &mut DungeonRun, now_ms: u64) {
+        let added = run.note_event_players(
+            |at, radius_m| self.player_numbers_within(position(at), radius_m),
+            now_ms,
+        );
+        for (number, event) in added {
+            self.quest_event(number, Event::GameEvent(&event), now_ms);
+        }
     }
 
     /// The places of the players, for a script's view.
@@ -3804,7 +3852,7 @@ impl SimWorld {
         };
         self.see_players(&mut view);
         let owned = self.runs_here(&run, self.unix_now_ms());
-        run.note_event_players(|at, radius_m| self.player_numbers_within(position(at), radius_m));
+        self.note_event_players(&mut run, now_ms);
         let host = &mut SimHost {
             world: self,
             mutated: false,
@@ -4606,7 +4654,7 @@ mod tests {
             ..boss_encounter()
         };
         let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter]));
-        run.note_event_players(|_, _| vec![PLAYER]);
+        run.note_event_players(|_, _| vec![PLAYER], T0);
         assert!(
             run.took_part(0).is_empty(),
             "an idle encounter has no players"
@@ -4614,17 +4662,94 @@ mod tests {
         let mut host = Host::default();
         run.tick(&mut host, &view(&[PLACE]), &[], T0);
         run.tick(&mut host, &view(&[PLACE]), &[], T0 + 1);
-        run.note_event_players(|at, _| {
-            if at == PLACE {
-                vec![PLAYER]
-            } else {
-                Vec::new()
-            }
-        });
-        run.note_event_players(|_, _| Vec::new());
+        run.note_event_players(
+            |at, _| {
+                if at == PLACE {
+                    vec![PLAYER]
+                } else {
+                    Vec::new()
+                }
+            },
+            T0 + 1,
+        );
+        run.note_event_players(|_, _| Vec::new(), T0 + 1);
         assert_eq!(run.took_part(0), [PLAYER], "it stays after the player left");
         reset(&mut run.encounters[0], &mut host, T0 + 2);
         assert!(run.took_part(0).is_empty());
+    }
+
+    /// The yonas retreat's participant tracker (`m_gracePeriodSec` 10,
+    /// `99B_MSQ_05_YonasRetreatProx_Added`): a player in the running encounter's volume becomes
+    /// a participant once and gets the added event then; one out of the volume for the grace
+    /// period stops being one, and gets the event again when it comes back; none comes while
+    /// the encounter is idle.
+    #[test]
+    fn a_player_in_a_running_encounter_s_volume_gets_its_participant_added_event_once() {
+        const PLAYER: u64 = 7;
+        const OTHER: u64 = 8;
+        const GRACE_S: u32 = 10;
+        const ADDED: &str = "99B_MSQ_05_YonasRetreatProx_Added";
+        let encounter = Encounter {
+            participant_tracker: Some(nw_world::level_script::ParticipantTracker {
+                grace_period_s: GRACE_S,
+                added_event: ADDED.to_owned(),
+            }),
+            ..boss_encounter()
+        };
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter]));
+        assert!(
+            run.note_event_players(|_, _| vec![PLAYER], T0).is_empty(),
+            "an idle encounter has no participants"
+        );
+        let mut host = Host::default();
+        run.tick(&mut host, &view(&[PLACE]), &[], T0);
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 1);
+        let inside = |players: Vec<u64>| {
+            move |at: [f32; 3], radius_m: f32| {
+                assert_eq!((at, radius_m), (PLACE, RADIUS_M), "the encounter's volume");
+                players.clone()
+            }
+        };
+        let grace_ms = u64::from(GRACE_S) * MS_PER_S;
+        let start = T0 + 1;
+        assert_eq!(
+            run.note_event_players(inside(vec![PLAYER]), start),
+            [(PLAYER, ADDED.to_owned())]
+        );
+        assert!(
+            run.note_event_players(inside(vec![PLAYER]), start + 1)
+                .is_empty(),
+            "a participant gets it once"
+        );
+        assert_eq!(
+            run.note_event_players(inside(vec![PLAYER, OTHER]), start + 2),
+            [(OTHER, ADDED.to_owned())]
+        );
+        // The player leaves; the other stays.
+        let left = start + 2;
+        assert!(
+            run.note_event_players(inside(vec![OTHER]), left + grace_ms)
+                .is_empty(),
+            "a player out of the volume stays a participant for the grace period"
+        );
+        assert!(
+            run.note_event_players(inside(vec![PLAYER, OTHER]), left + grace_ms)
+                .is_empty()
+        );
+        let left = left + grace_ms;
+        assert!(
+            run.note_event_players(inside(vec![OTHER]), left + 1)
+                .is_empty()
+        );
+        assert!(
+            run.note_event_players(inside(vec![OTHER]), left + 1 + grace_ms)
+                .is_empty()
+        );
+        assert_eq!(
+            run.note_event_players(inside(vec![PLAYER, OTHER]), left + 1 + grace_ms),
+            [(PLAYER, ADDED.to_owned())],
+            "past the grace period it is a new participant"
+        );
     }
 
     /// The stronghold siren's `Wave_02 - Objective: Stop Cannons` (`Playthrough_Part_18`
@@ -7710,10 +7835,12 @@ mod tests {
         assert!(carts.len() >= 2, "the event comes back after its end");
     }
 
-    /// `99B_MSQ_05_findingfort` (`The Gates of Great Cleave`) waits for the success event of
-    /// `WorldEvent_Enc_99B_MSQ_YonasRetreat`. A player uses its start object, then kills every
-    /// mob its waves spawn: the encounter ends, so its success event goes out (a Discord report:
-    /// the quest stayed at that step after the waves were cleared).
+    /// `99B_MSQ_05_findingfort` (`The Gates of Great Cleave`) waits for the added event of
+    /// `WorldEvent_Enc_99B_MSQ_YonasRetreat`'s participant tracker, then for its success event.
+    /// A player who comes into its volume gets the added event; the player uses its start
+    /// object, then kills every mob its waves spawn: the encounter ends, so its success event
+    /// goes out. A Discord report: the quest stayed at that step after the waves were cleared
+    /// (the added event never went out, so the step before the success event never ended).
     #[cfg(feature = "local-data")]
     #[test]
     fn the_real_yonas_retreat_ends_when_its_waves_are_killed() {
@@ -7721,6 +7848,8 @@ mod tests {
         use nw_world::dungeon_scripts::DungeonScripts;
         const YONAS_RETREAT: &str = "WorldEvent_Enc_99B_MSQ_YonasRetreat";
         const SUCCESS: &str = "99B_MSQ_05_YonasRetreat_WaveComplete";
+        const ADDED: &str = "99B_MSQ_05_YonasRetreatProx_Added";
+        const PLAYER: u64 = 7;
         /// The waves' spawns: six swarmers, two hounds, a cultist and a swordsman.
         const WAVE_MOBS: usize = 10;
         const STEP_MS: u64 = 500;
@@ -7743,6 +7872,7 @@ mod tests {
         );
         let mut host = Host::default();
         let mut done_ms = None;
+        let mut added = Vec::new();
         let mut now = T0;
         while now < T0 + RUN_MS && done_ms.is_none() {
             now += STEP_MS;
@@ -7750,6 +7880,7 @@ mod tests {
             if outcomes.contains(&ScriptOutcome::EncounterDone(0)) {
                 done_ms = Some(now);
             }
+            added.extend(run.note_event_players(|_, _| vec![PLAYER], now));
             // The player uses the start object and kills each mob as it comes.
             for entity in 1..=host.next {
                 host.health.entry(entity).and_modify(|health| *health = 0);
@@ -7762,6 +7893,11 @@ mod tests {
             .count();
         assert_eq!(mobs, WAVE_MOBS, "{:?}", host.spawned);
         assert!(done_ms.is_some(), "the encounter ended: {:?}", host.spawned);
+        assert_eq!(
+            added,
+            [(PLAYER, ADDED.to_owned())],
+            "the player became a participant once"
+        );
     }
 
     /// The open world script file keeps the spawn counts and comebacks the retail ledgers show:
