@@ -1078,7 +1078,7 @@ mod tests {
     }
 
     /// The settings `session` saved, read through its own vault.
-    fn saved(session: &Session) -> Settings {
+    fn saved_settings(session: &Session) -> Settings {
         Settings::load_with(&session.settings_path, session.vault.as_deref()).expect("load")
     }
 
@@ -1160,7 +1160,7 @@ mod tests {
         assert_eq!(session.status().detail, "Connected to Test world.");
         session.apply(Event::LoggedIn("token".to_owned()));
         assert_eq!(session.status().word, "logged in");
-        let saved = saved(&session);
+        let saved = saved_settings(&session);
         let profile = saved.selected_profile().expect("the server is saved");
         assert_eq!(
             (profile.name.as_str(), profile.server.as_str()),
@@ -1191,7 +1191,7 @@ mod tests {
             "an empty name keeps the old one"
         );
         session.rename("Main");
-        let saved = saved(&session);
+        let saved = saved_settings(&session);
         assert_eq!(saved.profiles[0].name, "Main");
         assert!(session.connect("example.org").is_some());
         assert_eq!(session.view().server_input, "example.org");
@@ -1200,7 +1200,7 @@ mod tests {
         assert_eq!(session.status(), &Status::not_connected());
         let view = session.view();
         assert!(view.facts.is_none() && view.server_input.is_empty());
-        let saved = saved(&session);
+        let saved = saved_settings(&session);
         assert!(saved.profiles.is_empty() && saved.selected.is_none());
     }
 
