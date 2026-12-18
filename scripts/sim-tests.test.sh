@@ -3,6 +3,14 @@
 # Tests for sim-tests.sh.
 set -euo pipefail
 
+# sim-tests.sh runs cargo through cargo-low.sh, which wraps it in flock and ionice (both
+# Linux-only), under timeout. Skip where any is missing so the suite passes on non-Linux dev
+# machines; Linux CI still covers it.
+if ! command -v flock >/dev/null 2>&1 || ! command -v ionice >/dev/null 2>&1 || ! command -v timeout >/dev/null 2>&1; then
+  echo "SKIP: sim-tests.sh needs flock, ionice and timeout, which are not available here"
+  exit 0
+fi
+
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SIM_TESTS="$SCRIPT_DIR/sim-tests.sh"
 readonly EXIT_USAGE=2
