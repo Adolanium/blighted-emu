@@ -747,6 +747,20 @@ pub enum AbilityEffect {
         /// The fragment's own time in the record it started, ms ([`AbilityEffect::Strike`]).
         fragment_elapsed_ms: u64,
     },
+    /// A fragment with a melee hit started to play in an action that is no ability step: a basic
+    /// attack's swing, one per fragment start. A melee stance's attack keys swing by the
+    /// stance's own attack table; a magic weapon has no melee row there, and its swings are
+    /// these: the void gauntlet's blade plays `VoidGauntlet_Blade_Attack_Light_C1` to `_C3` and
+    /// `VoidGauntlet_Blade_Attack_Heavy` (`playeractions_ability_voidgauntlet.actionlist`, build
+    /// 25810808: plain actions of no ability, hits `VoidGauntlet_Blade_Light` and `_Heavy`).
+    Swing {
+        /// The action.
+        action: ActionRef,
+        /// The swing, its held parts kept and its case picked in the record it started.
+        hit: Box<BasicAttack>,
+        /// The fragment's own time in the record it started, ms ([`AbilityEffect::Strike`]).
+        fragment_elapsed_ms: u64,
+    },
 }
 
 /// The time a hit of a fragment counts its windows from: the time of the record its fragment
@@ -952,8 +966,8 @@ struct Running {
     /// move, a mana cost, a cooldown, or a perform of an ability the character holds), or a
     /// transition clip of an ability step in its own list asked for it. Only a step's fragments
     /// strike their hits ([`AbilityEffect::Strike`]); the other hits are the basic attacks':
-    /// their shots go out as [`AbilityEffect::Shot`], their melee hits stay with the attack
-    /// schedule.
+    /// their shots go out as [`AbilityEffect::Shot`], their melee hits as
+    /// [`AbilityEffect::Swing`].
     ability_step: bool,
     /// Its fragment starts a cooldown as it starts to play
     /// ([`AbilityUse::cooldowns_of_fragment`]): while it plays it is a step of that ability, as
@@ -4618,7 +4632,8 @@ impl CageRunner {
     /// `[Bow, PenetratingAim]` entry of its `Bow_Shoot_UpperBody` hits `Bow_Penetrating_Attack`
     /// where the `[Bow]` entry hits `BowAttack1`). They are the cooldowns of a fragment that
     /// started since the pass before ([`AbilityEffect::Cooldown`]), its strike
-    /// ([`AbilityEffect::Strike`]; in no ability step only a shot, [`AbilityEffect::Shot`]),
+    /// ([`AbilityEffect::Strike`]; in no ability step a shot, [`AbilityEffect::Shot`], or a
+    /// swing, [`AbilityEffect::Swing`]),
     /// the action casts
     /// whose condition came to hold (a targeting cast is the client's aim view and casts nothing:
     /// Observed in the table, every targeting cast's spell has another cast in its list), the cast
@@ -4660,6 +4675,12 @@ impl CageRunner {
                 });
             } else if is_shot(&hit) {
                 effects.push(AbilityEffect::Shot {
+                    action: at,
+                    hit: Box::new(hit),
+                    fragment_elapsed_ms: elapsed,
+                });
+            } else {
+                effects.push(AbilityEffect::Swing {
                     action: at,
                     hit: Box::new(hit),
                     fragment_elapsed_ms: elapsed,
@@ -7413,7 +7434,7 @@ mod tests {
     }
 
     #[test]
-    fn a_basic_melee_attack_sends_no_shot() {
+    fn a_basic_melee_attack_sends_a_swing_and_no_shot() {
         const WINDOW_MS: [u64; 2] = [100, 200];
         let (_, mut state) = attack_started(AttackHit::Melee {
             window_ms: WINDOW_MS,
@@ -7422,6 +7443,11 @@ mod tests {
         });
         let effects = state.take_ability_effects();
         assert_eq!((shots(&effects), strikes(&effects)), (0, 0));
+        let swings = effects
+            .iter()
+            .filter(|effect| matches!(effect, AbilityEffect::Swing { .. }))
+            .count();
+        assert_eq!(swings, 1, "one swing at the fragment's start");
     }
 
     fn running_names(runner: &CageRunner, state: &RunnerState) -> Vec<String> {

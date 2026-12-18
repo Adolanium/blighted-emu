@@ -906,6 +906,8 @@ pub enum KeyFire {
     /// A bow or a gun ([`StanceSequences::shoots`]), or a magic weapon ([`KeyFire::casts_only`]),
     /// fires the shots its script runner fires ([`super::abilities::AbilityRun::take_shots`]):
     /// the key starts no attack of its own. A staff's cast is its spell's, which the runner casts.
+    /// A magic weapon also lands the melee swings its runner plays
+    /// ([`super::abilities::AbilityRun::take_swings`]): the void blade's light and heavy attacks.
     SeenShots,
 }
 
@@ -3213,16 +3215,17 @@ impl SimWorld {
         let Some(number) = self.world.get::<Player>(entity).map(|player| player.number) else {
             return Vec::new();
         };
-        // The shots the runner fired since the last message ([`super::abilities::FiredShot`])
-        // and the fragments its full-body layer started ([`RunnerAttack`]), taken every message:
-        // a start whose record this message does not read (an attack key held by the fishing
-        // pole or a song) makes no attack later.
-        let (fired, body_starts) = self
+        // The shots and swings the runner fired since the last message
+        // ([`super::abilities::FiredShot`]) and the fragments its full-body layer started
+        // ([`RunnerAttack`]), taken every message: a start whose record this message does not
+        // read (an attack key held by the fishing pole or a song) makes no attack later.
+        let (fired, swung, body_starts) = self
             .world
             .get_mut::<Player>(entity)
             .map(|mut player| {
                 (
                     player.abilities.take_shots(),
+                    player.abilities.take_swings(),
                     player.slayer.take_body_starts(),
                 )
             })
@@ -3404,8 +3407,18 @@ impl SimWorld {
         // The shots the runner fired start at their fragment's start: the time of the record
         // whose fragment fired them less the fragment's own time then ([`hit_start_ms`]). Each
         // plays the stance's shot of the fragment that fired it ([`Stance::fired_shot`]), else
-        // that fragment's own hit ([`super::abilities::FiredShot::attack`]).
-        let fired = if shoots_as_seen { fired } else { Vec::new() };
+        // that fragment's own hit ([`super::abilities::FiredShot::attack`]). A magic weapon's
+        // stance has no melee row, so the melee swings its runner plays land here too (a Discord
+        // report: only the void blade's first light attack hit). A bow's or a gun's melee swing
+        // (`Bow_Gunbutt`, `Firearm_Gunbutt`) is left out: our choice, as whether retail lands
+        // those through the runner is Unknown.
+        let fired = match fire {
+            KeyFire::SeenShots if stance.is_some_and(KeyFire::casts_only) => {
+                fired.into_iter().chain(swung).collect()
+            }
+            KeyFire::SeenShots => fired,
+            KeyFire::Attacks | KeyFire::SpreadShot => Vec::new(),
+        };
         for shot in &fired {
             let started_ms = hit_start_ms(
                 record_ms_of(shot.record.wrapping_sub(self.settings.own_state_lead)),
