@@ -1907,20 +1907,16 @@ impl QuestObjects {
             .collect()
     }
 
-    /// The nearest object within `reach_m` of `at` that `wanted` takes, with its index.
-    pub fn nearest(
+    /// The objects within `radius_m` of `at` on the ground plane, with their indexes.
+    pub fn within(
         &self,
         at: Position,
-        reach_m: f32,
-        wanted: impl Fn(usize, &QuestObject) -> bool,
-    ) -> Option<(usize, &QuestObject)> {
+        radius_m: f32,
+    ) -> impl Iterator<Item = (usize, &QuestObject)> + '_ {
         self.objects
             .iter()
             .enumerate()
-            .map(|(index, object)| (index, object, object.position.horizontal_distance(at)))
-            .filter(|(index, object, distance)| *distance <= reach_m && wanted(*index, object))
-            .min_by(|(_, _, a), (_, _, b)| a.total_cmp(b))
-            .map(|(index, object, _)| (index, object))
+            .filter(move |(_, object)| object.position.horizontal_distance(at) <= radius_m)
     }
 
     /// The object of index `index`.
@@ -1930,12 +1926,8 @@ impl QuestObjects {
 
     /// The indexes of the objects with a GDE id within `radius_m` of `at`.
     pub fn known_near(&self, at: Position, radius_m: f32) -> impl Iterator<Item = usize> + '_ {
-        self.objects
-            .iter()
-            .enumerate()
-            .filter(move |(_, object)| {
-                object.id.is_some() && object.position.horizontal_distance(at) <= radius_m
-            })
+        self.within(at, radius_m)
+            .filter(|(_, object)| object.id.is_some())
             .map(|(index, _)| index)
     }
 
@@ -2521,7 +2513,7 @@ mod tests {
             y: GONG_AT[1],
             z: GONG_AT[2],
         };
-        let (_, gong) = objects.nearest(at, 1.0, |_, _| true).expect("the gong");
+        let (_, gong) = objects.within(at, 1.0).next().expect("the gong");
         assert_eq!(gong.id, Some(GONG_ID));
     }
 

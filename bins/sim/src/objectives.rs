@@ -5992,9 +5992,8 @@ pub(crate) mod tests {
             &world.capitals,
         );
         let (_, tablet) = objects
-            .nearest(TABLET_AT, TABLET_REACH_M, |_, object| {
-                object.gatherable == TABLET
-            })
+            .within(TABLET_AT, TABLET_REACH_M)
+            .find(|(_, object)| object.gatherable == TABLET)
             .expect("the tablet is a quest object");
         assert!(tablet.drops, "a weapon hit breaks it for its drops");
         assert_eq!(tablet.id, Some(TABLET_ID));

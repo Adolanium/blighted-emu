@@ -452,7 +452,10 @@ impl SimWorld {
         let shot_places = self.shot_places(places, position, aim);
         let places = shot_places.as_slice();
         let met = first_on_line(&shot, position, aim, places);
-        let end = self.shot_stop(&shot, (position, aim), met, places);
+        let end = self.on_quest_object(
+            attacker,
+            self.shot_stop(&shot, (position, aim), met, places),
+        );
         tracing::debug!(attacker = ?attacker, damage_id = ?hit.damage_id, ?aim, end = ?end, "player cast");
         let entity = self.shot_entity_of(attacker, &shot, &hit, (position, aim), now_ms);
         match end {
@@ -481,6 +484,25 @@ impl SimWorld {
             }
             ShotEnd::Free => vec![Ok(AttackOutcome::Missed)],
         }
+    }
+
+    /// `end` of a shot of the player of `attacker`, with a stop on a solid of a quest object
+    /// that the player can hit as a hit on that object ([`SimWorld::quest_object_of_solid`]).
+    fn on_quest_object(&self, attacker: &ConnectionRef, end: ShotEnd) -> ShotEnd {
+        let ShotEnd::Level {
+            stop: LevelStop {
+                entity: Some(solid),
+                ..
+            },
+            flight_s,
+        } = end
+        else {
+            return end;
+        };
+        self.by_connection
+            .get(attacker)
+            .and_then(|shooter| self.quest_object_of_solid(*shooter, solid))
+            .map_or(end, |target| ShotEnd::Body { target, flight_s })
     }
 
     /// `places` as a shot from a shooter at `from` along `aim` meets them: a mob with a hit box

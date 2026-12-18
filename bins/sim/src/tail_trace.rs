@@ -203,8 +203,6 @@ pub enum InputPart {
     /// The hand, ability and status effect changes of the action step (a part of
     /// [`Self::MoveActions`]).
     ActionEffects,
-    /// Swings at quest objects.
-    QuestSwings,
     /// Fishing and music keys.
     Fishing,
     /// Attacks and their results.
@@ -217,7 +215,7 @@ pub enum InputPart {
 
 impl InputPart {
     /// Every part, in [`Self::index`] order.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 18] = [
         Self::Interaction,
         Self::Travel,
         Self::Mount,
@@ -232,7 +230,6 @@ impl InputPart {
         Self::ActionRunner,
         Self::ActionMarkers,
         Self::ActionEffects,
-        Self::QuestSwings,
         Self::Fishing,
         Self::Attack,
         Self::Other,
@@ -263,7 +260,6 @@ impl InputPart {
             Self::ActionRunner => "act_runner",
             Self::ActionMarkers => "act_markers",
             Self::ActionEffects => "act_effects",
-            Self::QuestSwings => "quest_swings",
             Self::Fishing => "fishing",
             Self::Attack => "attack",
             Self::Other => "other",

@@ -171,11 +171,29 @@ pub fn facet_of_raw_id(id: &[u8; RAW_ID_LEN]) -> u64 {
     u64::from_le_bytes(first)
 }
 
-/// The `GdeRef` of a level entity with GDE id `id`: the id's little-endian bytes, then the
-/// open world's zero phase.
+/// The phase of a level entity outside every phasing entry: the zero second half of its
+/// `GdeRef` (level doors note: the Dunwood gates of Nighthaven, in no phased sector).
+const UNPHASED: u64 = 0;
+
+/// The `GdeRef` of a level entity with GDE id `id` in no phased sector: [`phased_gde_ref`] with
+/// the zero phase.
 pub fn gde_ref_of(id: u64) -> [u8; RAW_ID_LEN] {
+    phased_gde_ref(id, UNPHASED)
+}
+
+/// The `GdeRef` of a level entity with GDE id `id` in a sector of phase `phase_id`: the id's
+/// little-endian bytes, then the phase's. Observed (own retail capture 2026-09-18): the
+/// phasing update 6310 at 448.373 s gave the start beach area 9011 phase `c5af94666ad27005`,
+/// and the card of each corruption growth there (990.962 s, `03a797e418179389` and three
+/// more) and its loot tracker entry carried `0570d26a6694afc5`, the same phase low byte first;
+/// shared retail capture `12-5_survivors`: area 9009 phase `a5b5ccc46aa972a7` (6310 at
+/// 124.637 s), growth cards with `a772a96ac4ccb5a5`. The client builds the ids of its own level
+/// entities in the same form: on our server it named its areas with the tail
+/// `0100000000000000`, our open-world phase (territory area note, live 2026-12-14).
+pub fn phased_gde_ref(id: u64, phase_id: u64) -> [u8; RAW_ID_LEN] {
     let mut gde_ref = [0; RAW_ID_LEN];
-    gde_ref[..size_of::<u64>()].copy_from_slice(&id.to_le_bytes());
+    gde_ref[..HALF_LEN].copy_from_slice(&id.to_le_bytes());
+    gde_ref[HALF_LEN..].copy_from_slice(&phase_id.to_le_bytes());
     gde_ref
 }
 
@@ -546,5 +564,26 @@ mod tests {
         assert!(holds_raw_id(other, number));
         release_raw_id(other, number);
         assert!(!holds_raw_id(other, number), "the entry went");
+    }
+
+    /// Own retail capture 2026-09-18: the growth `IO_Custom_MSQ_CorruptedNodule_C` of GDE id
+    /// `03a797e418179389` (low byte first) in area 9011 of phase `c5af94666ad27005` (6310 at
+    /// 448.373 s) came in a card whose `GdeRef` was `03a797e4181793890570d26a6694afc5`
+    /// (990.962 s).
+    #[test]
+    fn a_level_entity_s_gde_ref_carries_its_sector_s_phase() {
+        const GROWTH_ID: u64 = 0x8993_1718_e497_a703;
+        const AREA_PHASE: u64 = 0xc5af_9466_6ad2_7005;
+        const RETAIL_CARD: [u8; RAW_ID_LEN] = [
+            0x03, 0xa7, 0x97, 0xe4, 0x18, 0x17, 0x93, 0x89, 0x05, 0x70, 0xd2, 0x6a, 0x66, 0x94,
+            0xaf, 0xc5,
+        ];
+        assert_eq!(phased_gde_ref(GROWTH_ID, AREA_PHASE), RETAIL_CARD);
+        assert_eq!(facet_of_raw_id(&RETAIL_CARD), GROWTH_ID);
+        assert_eq!(
+            gde_ref_of(GROWTH_ID)[HALF_LEN..],
+            [0; HALF_LEN],
+            "no phased sector"
+        );
     }
 }

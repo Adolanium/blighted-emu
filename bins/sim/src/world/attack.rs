@@ -1927,6 +1927,7 @@ impl SimWorld {
         places.extend(self.foe_places(entity));
         places.extend(self.structure_places(entity));
         places.extend(self.object_places());
+        places.extend(self.quest_object_places(entity));
         places.extend(self.camp_places(entity));
         places
     }
@@ -2217,6 +2218,9 @@ impl SimWorld {
             return outcome;
         }
         if let Some(outcome) = self.object_hit(attacker, number, target, damage_id, now_ms) {
+            return outcome;
+        }
+        if let Some(outcome) = self.quest_object_hit(entity, number, target, now_ms) {
             return outcome;
         }
         if let Some(outcome) = self.camp_hit((entity, number, attacker), target, damage_id, now_ms)
@@ -2796,6 +2800,16 @@ impl SimWorld {
         }
         let mut results =
             self.pellets_on_objects(shooter, request, (&row.damage_id, range_m), now_ms);
+        for object in self.quest_objects_of_pellets(entity, request, range_m) {
+            results.push(self.hit_paced(
+                shooter,
+                object,
+                &row.damage_id,
+                None,
+                Pace::of(false),
+                now_ms,
+            ));
+        }
         let on_mobs: Vec<Result<AttackOutcome, AttackRefusal>> = request
             .pellet_targets()
             .into_iter()
