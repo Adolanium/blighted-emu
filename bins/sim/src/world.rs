@@ -519,7 +519,7 @@ const OWN_CARD_RESEND_MS: u64 = 350;
 /// repeat every 30 to 40 ms; the value between them is Inferred).
 const INTERACTION_REPEAT_GAP_MS: u64 = 250;
 
-/// The last open-world interaction request of a player: the client repeats it in each input until
+/// The last interaction request of a player: the client repeats it in each input until
 /// it ends the interaction, and retail answers each one once (retail 2026-09-18: one 3743 for a
 /// talk the client held 20 s; ours answered all 667 inputs). One interaction id can carry two
 /// kinds: an inn's open (70) and its check in (18) (retail `12a_msq_02_inntutorial`, 110.8 s and
@@ -5060,7 +5060,9 @@ impl SimWorld {
     /// The client of `connection` starts interaction `request` with the object it names `name`
     /// at `now_ms` (the use of a static entity, from its input): its tutorial answers a use of
     /// the chest; in the open world it is a talk to an NPC, the use of a crafting station, the
-    /// read of a lore note or a gather, by its kind, answered once per interaction.
+    /// read of a lore note or a gather, by its kind, answered once per interaction. The play log
+    /// gets one line per press, not one per input that repeats it (game VM 2026-12-13 to
+    /// 2026-12-17: 7,189 lines, one per input while a player held an interaction).
     pub fn interact(
         &mut self,
         connection: &ConnectionRef,
@@ -5068,108 +5070,105 @@ impl SimWorld {
         name: &[u8],
         now_ms: u64,
     ) {
-        let Some(number) = self
-            .by_connection
-            .get(connection)
-            .and_then(|entity| self.world.get::<Player>(*entity))
-            .map(|player| player.number)
-        else {
+        let Some(&entity) = self.by_connection.get(connection) else {
             return;
         };
-        tracing::info!(
-            target: PLAY_TARGET,
-            player = number,
-            kind = request.kind,
-            interaction = request.interaction,
-            name = %String::from_utf8_lossy(name),
-            object = ?request.target,
-            "interaction request"
-        );
-        self.stow_for_interaction(connection, &request);
-        let Some(tutorial) = self.tutorials.get_mut(&number) else {
-            let Some(&entity) = self.by_connection.get(connection) else {
-                return;
-            };
-            let Some(mut player) = self.world.get_mut::<Player>(entity) else {
-                return;
-            };
-            let asked = (request.kind, request.interaction);
-            let repeat = player
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+            return;
+        };
+        let number = player.number;
+        let asked = (request.kind, request.interaction);
+        let repeat = player
+            .last_interaction
+            .as_ref()
+            .is_some_and(|last| last.repeats(asked, now_ms));
+        let cancelled = repeat
+            && player
                 .last_interaction
                 .as_ref()
-                .is_some_and(|last| last.repeats(asked, now_ms));
-            let cancelled = repeat
-                && player
-                    .last_interaction
-                    .as_ref()
-                    .is_some_and(|last| last.cancelled);
-            player.last_interaction = Some(LastInteraction {
-                asked,
-                at_ms: now_ms,
-                cancelled,
-            });
-            if repeat {
-                return;
-            }
-            let tags = self
-                .content
-                .interact_tags
-                .of_interaction(request.target_entity, request.gatherable);
-            player.open_interaction =
-                (!tags.is_empty()).then(|| (request.interaction, tags.to_vec()));
-            self.mount_interaction(entity, now_ms);
-            match request.kind {
-                TALK_KIND => self.talk(entity, number, request, name, now_ms),
-                TOWN_BOARD_KIND => self.open_board(entity, number, request, name, now_ms),
-                WAR_BOARD_KIND => self.open_war_board(entity, number, request, name),
-                governance::GOVERNOR_DESK_KIND | town_projects::PLANNING_BOARD_KIND => {
-                    self.open_governor_desk(entity, number, request, name);
-                }
-                CRAFTING_STATION_KIND => self.open_station(entity, number, request),
-                LORE_KIND | ADD_TO_JOURNAL_KIND => {
-                    self.read_lore(entity, number, request, name, now_ms);
-                }
-                GATHER_KIND => {
-                    if !self.outpost_rush_portal_gather(entity, number, request, now_ms) {
-                        self.gather_open_world(entity, number, request, name, now_ms);
-                    }
-                }
-                WATER_GATHER_KIND => self.gather_water(number, request, now_ms),
-                LOOT_KIND => self.take_loot_bag(entity, number, request, now_ms),
-                REVIVE_PLAYER_KIND => self.revive_player(entity, number, request, name),
-                item_calls::OPEN_STORAGE_KIND => {
-                    if !self.open_outpost_rush_shed(entity, number, request, name) {
-                        self.open_storage(entity, number, request, name);
-                    }
-                }
-                economy::TRADING_POST_KIND => {
-                    self.open_trading_post(entity, number, request, name);
-                }
-                // Retail `99B_MSQ_02_meetgalahad`: the journal's video interaction is taken at
-                // once (3743 status 1); its interact tags count at the client's end after the
-                // video ([`Self::interaction_ended`]). Retail `sitting_and_lying_down`: a chair's
-                // interaction animation is taken with the same 3743 status 1 (kind 64).
-                PLAY_CINEMATIC_VIDEO_KIND | PLAY_INTERACTION_ANIMATION_KIND => {
-                    let accepted = gather_answer(number, request, INTERACTION_ACCEPTED, name);
-                    self.send_to(entity, &[accepted]);
-                }
-                kind => {
-                    if !self.outpost_rush_interaction(entity, number, request, name)
-                        && !self.outpost_rush_summoning(entity, number, request, name)
-                        && !self.travel_interaction(entity, number, request, name, now_ms)
-                        && !self.turret_interaction(entity, number, request, name, now_ms)
-                        && !self.instance_interaction(entity, number, request, name)
-                        && !self.capture_the_flag_interaction(entity, number, request, name)
-                        && !self.open_mount_screen(entity, number, request, name)
-                    {
-                        tracing::debug!(player = number, kind, "interaction of an unknown kind");
-                    }
-                }
-            }
+                .is_some_and(|last| last.cancelled);
+        player.last_interaction = Some(LastInteraction {
+            asked,
+            at_ms: now_ms,
+            cancelled,
+        });
+        if !repeat {
+            tracing::info!(
+                target: PLAY_TARGET,
+                player = number,
+                kind = request.kind,
+                interaction = request.interaction,
+                name = %String::from_utf8_lossy(name),
+                object = ?request.target,
+                "interaction request"
+            );
+        }
+        self.stow_for_interaction(connection, &request);
+        if let Some(tutorial) = self.tutorials.get_mut(&number) {
+            let orders = tutorial.interact(request, now_ms);
+            self.carry_out(number, orders, now_ms);
+            return;
+        }
+        if repeat {
+            return;
+        }
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
-        let orders = tutorial.interact(request, now_ms);
-        self.carry_out(number, orders, now_ms);
+        let tags = self
+            .content
+            .interact_tags
+            .of_interaction(request.target_entity, request.gatherable);
+        player.open_interaction = (!tags.is_empty()).then(|| (request.interaction, tags.to_vec()));
+        self.mount_interaction(entity, now_ms);
+        match request.kind {
+            TALK_KIND => self.talk(entity, number, request, name, now_ms),
+            TOWN_BOARD_KIND => self.open_board(entity, number, request, name, now_ms),
+            WAR_BOARD_KIND => self.open_war_board(entity, number, request, name),
+            governance::GOVERNOR_DESK_KIND | town_projects::PLANNING_BOARD_KIND => {
+                self.open_governor_desk(entity, number, request, name);
+            }
+            CRAFTING_STATION_KIND => self.open_station(entity, number, request),
+            LORE_KIND | ADD_TO_JOURNAL_KIND => {
+                self.read_lore(entity, number, request, name, now_ms);
+            }
+            GATHER_KIND => {
+                if !self.outpost_rush_portal_gather(entity, number, request, now_ms) {
+                    self.gather_open_world(entity, number, request, name, now_ms);
+                }
+            }
+            WATER_GATHER_KIND => self.gather_water(number, request, now_ms),
+            LOOT_KIND => self.take_loot_bag(entity, number, request, now_ms),
+            REVIVE_PLAYER_KIND => self.revive_player(entity, number, request, name),
+            item_calls::OPEN_STORAGE_KIND => {
+                if !self.open_outpost_rush_shed(entity, number, request, name) {
+                    self.open_storage(entity, number, request, name);
+                }
+            }
+            economy::TRADING_POST_KIND => {
+                self.open_trading_post(entity, number, request, name);
+            }
+            // Retail `99B_MSQ_02_meetgalahad`: the journal's video interaction is taken at
+            // once (3743 status 1); its interact tags count at the client's end after the
+            // video ([`Self::interaction_ended`]). Retail `sitting_and_lying_down`: a chair's
+            // interaction animation is taken with the same 3743 status 1 (kind 64).
+            PLAY_CINEMATIC_VIDEO_KIND | PLAY_INTERACTION_ANIMATION_KIND => {
+                let accepted = gather_answer(number, request, INTERACTION_ACCEPTED, name);
+                self.send_to(entity, &[accepted]);
+            }
+            kind => {
+                if !self.outpost_rush_interaction(entity, number, request, name)
+                    && !self.outpost_rush_summoning(entity, number, request, name)
+                    && !self.travel_interaction(entity, number, request, name, now_ms)
+                    && !self.turret_interaction(entity, number, request, name, now_ms)
+                    && !self.instance_interaction(entity, number, request, name)
+                    && !self.capture_the_flag_interaction(entity, number, request, name)
+                    && !self.open_mount_screen(entity, number, request, name)
+                {
+                    tracing::debug!(player = number, kind, "interaction of an unknown kind");
+                }
+            }
+        }
     }
 
     /// Answers a lookup call of `connection`'s player (streamer groups, waiting meta achievement
@@ -10434,6 +10433,114 @@ mod tests {
                 .expect("loadout");
             assert_eq!(drawn(&world), Some(MAIN_HAND_OPTION_1), "looking {looking}");
         }
+    }
+
+    /// Inputs that repeat one held interaction request (game VM 2026-12-13: a crafting station
+    /// held for about 2 s).
+    const HELD_INPUTS: u64 = 60;
+    /// The message of the play log line of an interaction press.
+    const INTERACTION_PLAY_LINE: &str = "message=interaction request";
+
+    /// The play log lines of the interaction presses of `who`: `request` held for
+    /// [`HELD_INPUTS`] inputs from `pressed_at`, then, after the client stopped asking and a
+    /// pause past [`INTERACTION_REPEAT_GAP_MS`], pressed again. Returns the lines after the held
+    /// press and after the second press, and every line written.
+    fn interaction_play_lines(
+        world: &mut SimWorld,
+        who: &ConnectionRef,
+        request: InteractionRequest,
+        pressed_at: u64,
+    ) -> (usize, usize, Vec<String>) {
+        let lines = Arc::new(crate::log_lines::Lines::default());
+        let count = |lines: &crate::log_lines::Lines| {
+            lines
+                .taken()
+                .iter()
+                .filter(|line| line.contains(INTERACTION_PLAY_LINE))
+                .count()
+        };
+        let (held, again) = tracing::subscriber::with_default(Arc::clone(&lines), || {
+            let mut now = pressed_at;
+            for _ in 0..HELD_INPUTS {
+                world.interact(who, request, &[], now);
+                now += crate::config::TICK_MS;
+            }
+            let held = count(&lines);
+            world.interaction_over(who, now);
+            now += INTERACTION_REPEAT_GAP_MS + crate::config::TICK_MS;
+            world.interact(who, request, &[], now);
+            (held, count(&lines))
+        });
+        (held, again, lines.taken())
+    }
+
+    #[test]
+    fn a_held_open_world_interaction_writes_one_play_line_per_press() {
+        let mut world = world();
+        let who = connection(1);
+        world
+            .admit(&admit_at(1, CELL_M / 2.0, true), NOW, SERVER_TIME)
+            .expect("admit");
+        let spawn_at = NOW + OWN_CARD_DELAY_MS;
+        tick(&mut world, spawn_at);
+        world.heard_from(&who);
+        let request = InteractionRequest {
+            target: [0x5b; nw_messages::wire::RAW_ID_LEN],
+            target_entity: STATION_ID,
+            interaction: 7,
+            kind: CRAFTING_STATION_KIND,
+            gatherable: None,
+        };
+        let (held, again, _) = interaction_play_lines(&mut world, &who, request, spawn_at);
+        assert_eq!(held, 1, "one line for the held press, not one per input");
+        assert_eq!(again, 2, "a new press after the pause gets its own line");
+    }
+
+    #[test]
+    fn a_held_tutorial_chest_writes_one_play_line_per_press_and_still_opens() {
+        let mut tutorial_settings = settings(MANY, MAX_PLAYERS);
+        tutorial_settings.level = TUTORIAL_LEVEL;
+        let mut world = SimWorld::new(
+            tutorial_settings,
+            WorldIds::random(0).expect("ids"),
+            Arc::new(NoGround),
+            slot("tut-1"),
+            encounter::tests::sailor_combat(),
+            Arc::new(PlayerContent {
+                kill_types: encounter::tests::kill_types(),
+                tutorial_quest: Some(encounter::tests::tree()),
+                ..PlayerContent::default()
+            }),
+        );
+        world.set_table(&table(&["sim-a"])).expect("table");
+        let who = connection(1);
+        let mut admit = admit_at(1, encounter::CHEST_AT.x, true);
+        admit.position = Point::from(encounter::CHEST_AT);
+        world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+        let spawn_at = NOW + OWN_CARD_DELAY_MS;
+        tick(&mut world, spawn_at);
+        world.heard_from(&who);
+        let mut target = [0; nw_messages::wire::RAW_ID_LEN];
+        target[..nw_content::ftue_entities::GDE_REF_PREFIX_LEN]
+            .copy_from_slice(&encounter::CHEST_PREFIX);
+        let request = InteractionRequest {
+            target,
+            target_entity: facet_of(&encounter::CHEST_PREFIX),
+            interaction: 7,
+            kind: 14,
+            gatherable: None,
+        };
+        let (held, again, lines) = interaction_play_lines(&mut world, &who, request, spawn_at);
+        assert_eq!(held, 1, "one line for the held press, not one per input");
+        assert_eq!(again, 2, "a new press after the pause gets its own line");
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("tutorial: the chest is opened"))
+                .count(),
+            1,
+            "the tutorial still takes the first press"
+        );
     }
 
     #[test]
