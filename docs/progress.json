@@ -4255,6 +4255,10 @@
             {
               "check": "A talk with an NPC counts for each NPC that shares its talk name (2026-12-15, live log). Bug: after the alpha, talking to Aventus at the Syndicate enclave did nothing. The client names an NPC by its GenericName (@9807_Aventus), which both Aventus records share; the step waits for the record id 9807_Aventus_01. The sim compared the two and never matched. 388 talk steps of the data had the same gap (NPC_04291 against @NPC_04291_name and more). The quest walk now talks by the name the client sends. Unit test written; builds and lints clean, test suites not run. Not seen live.",
               "proof": "tests"
+            },
+            {
+              "check": "A quest step that hands the player a carried item (`TaskGiveAndTakeItem`) gives it at the step's start, also when its row has a chest drop chance, and takes it back when the quest ends (2026-12-17, tests). Bug (live 2026-12-16): Woes of the Wise (`FactionIntro_Syndicate_Vector`) showed no task and could not go on, because the server waited for the note to drop from a chest; one player got it only by chance from a chest the next day. The Idle Squire (`C91_FQ_03_Vector`) stalled the same way. In 21 retail captures of such steps the step was done in the same update as its start, with no chest opened. A saved quest that waits on such a step gets its item at the next login. Not seen live.",
+              "proof": "tests"
             }
           ]
         },
@@ -5181,6 +5185,10 @@
             {
               "check": "Each sim world keeps its own lead of the own state number (retail 0, our client 128), where one value was shared by every world in the program (2026-12-15, tests). A test world that loaded a config set the lead of all others, so the mount test of a rider handed over mid ride failed in some runs by exactly 128. 50 of 50 runs of all mount tests passed, with the walk map off and on.",
               "proof": "tests"
+            },
+            {
+              "check": "Open (live 2026-12-17): after a mob knocks the rider off the mount during a quick course, the course ends; when the rider mounts again away from the start, the server starts the course again at its Start node, and the finish then does nothing (Dogma Tour). In 72 retail course starts the course went active at most 171 m and 44 s before the rider passed the Start node; what retail does on a dismount during a course is Unknown.",
+              "proof": "none"
             }
           ]
         },
@@ -6751,6 +6759,7 @@
     }
   ],
   "nextSteps": [
+    "**Quick course after a dismount (open, 2026-12-17):** a rider knocked off the mount mid course must not get a course that can not finish. Retail's rule for a dismount during a course is Unknown; the choice is between a course that starts only near its Start node and one that keeps its progress through the dismount.",
     "**Bow hip fire and musket hip fire (open, 2026-12-15):** the bow can still look like rapid fire on hip shots, and the musket crosshair and reload circle twitch. The changes of 2026-12-15 were undone (4d3be2a4): they came from retail data, not from the client's own rules, and the live test still showed both faults. A next fix starts from the client's real behavior (client trace or the client's C text), and holds for that weapon's own actions only. The retail bot (`bins/retail-bot`) is the judge for each fix.",
     "**Live test of the jump landing speed fix (2026-12-14):** run, jump and land on keys and on a game pad, on open ground and on a road, then run around as usual. The body should keep its sprint speed after the landing, with no rubber band and no camera jerk. It is on the PC and the VM. Since 2026-12-15 also on both: run up stairs and jump onto or over the railing, straight and with forward and a side key; no stop on the rail and no pull back into the jump.",
     "**Live test of the pad stick fixes (2026-12-14):** with a game pad, reverse, sweep and flick the stick at a sprint and hold a half tilt; with keys, run, stop and turn as usual. No snap back is expected. Open from the same work: a block held through a weapon swap (the server drops the block at the swap; a red test is ready) and the faster speed gain of retail's sprint turn.",
@@ -6888,6 +6897,7 @@
     "**Live test fixes 2026-12-12, content and live check:** run `content-tool random-encounters`, `creature-animations`, `seasonal-spawns` and `effect-areas`; then check an open inventory while running, an admin teleport to a shore town, a blunderbuss tap with a sword on the back bar, salvage of a rolled drop, and a new company crest."
   ],
   "done": [
+    "**Faction intro notes (2026-12-17):** Woes of the Wise and The Idle Squire no longer stall with an empty task list. The note that the player carries now comes at the step's start, as on retail, and a quest saved in that state gives the note at the next login. Tests only; not played live yet.",
     "**Sprint U-turn after a short stop (2026-12-16):** a fast left-right strafe with a short stop in between now waits for the stop to end before the sprint U-turn, as on retail, and the stop brakes at the client's own rate while a key is held. On the retail bot's movement block the start differences fell by about a quarter; the bow and sword windows did not get worse. Tests and the retail bot only; not played live yet.",
     "**Aim key no longer draws a sword (2026-12-16):** with block bound to its own key, right mouse (aim) still drew a sheathed sword and shield in an odd pose, and the next block then played the wrong animation. Now only the block key draws a melee weapon, and only the aim key draws a bow or gun. Tests only; not played live again yet.",
     "**Road speed after a roll (2026-12-16):** a dodge roll now starts the road sprint boost's 3 s wait again, as on retail. The body kept its sprint time across the roll and ran at road speed too early, so the client snapped it back. On the retail bot's bow window the place gap at the end fell from 1.17 m to 0.30 m. Checked with the retail bot on the local server; not played live by a player yet.",
@@ -7269,6 +7279,6 @@
     "Territory standing bonus caps and offers (2026-12-15, tests): the 14-point cap per bonus is gone (each bonus takes up to its `MaxLevel`, the pool up to 300), and the server refuses a bonus that the row of the next standing level does not offer."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-12-16",
-  "lastCommit": "855c73cb"
+  "updated": "2026-12-17",
+  "lastCommit": "54d7fddd"
 }
