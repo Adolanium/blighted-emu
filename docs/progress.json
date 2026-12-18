@@ -1827,6 +1827,14 @@
             {
               "check": "A dodge roll with no move key or stick held ends at its `CanTransition` mark (500 ms on standing rolls) and the body stands, with keyboard and controller (2026-12-18, tests). Retail: 16,655 of 21,552 rolls of 1,252 retail ledgers ended at 15 records. Bug, live 2026-12-18 UTC: the server played the full roll clip and the client was pulled back into the roll. With a move held the roll still goes straight to `Sprint` or `Nav`, as retail. Why the client ends a roll there is Unknown.",
               "proof": "tests"
+            },
+            {
+              "check": "A bow's aimed shot keeps its shot clip when it takes the `Bow_Charge` case, which has no clip in this client build: the aim layer plays on and the reload starts at the shot's own 467 ms, as in 15 of 16 retail aimed shots (2026-12-18, tests). Before, the server ended the shot a record later and restarted the aim, and the client was taken over about 12 times per aimed shot.",
+              "proof": "tests"
+            },
+            {
+              "check": "A bow hip shot press counts for the next hip shot only from the record that starts at or after the 400 ms buffer start: in 535 retail hip shots a last press at 12 records never gave a new shot (2026-12-18, tests, keyboard and game pad). Before, the server fired an extra hip shot from that press.",
+              "proof": "tests"
             }
           ]
         },
@@ -3860,6 +3868,10 @@
             {
               "check": "Open: explosive barrels looked missing in the play test of 2026-12-03, while the server stood 18 barrels in the pirate camp where the player was. Not known yet: whether the client got them. The barrels of the boat landing near the beach are not built.",
               "proof": "none"
+            },
+            {
+              "check": "The corruption growths of Amidst the Wreckage take hits at weapon range (swings, arrows, bullets, pellets, spell areas; retail hits landed 4 to 11 m out), and their card, hit and loot entry carry the player's phase as retail, so the client marks them depleted and they explode (2026-12-18, tests; not played live yet).",
+              "proof": "tests"
             }
           ]
         },
@@ -6907,6 +6919,7 @@
     }
   ],
   "nextSteps": [
+    "**Live test of the bow and growth fixes (2026-12-18, PC):** with the bow on keys and on a game pad, fire aimed shots and fast hip shots: the aim should not stutter and no extra arrow should fly. Start Amidst the Wreckage and hit the corruption growths from range with a bow or musket: each should take the hits, explode and count for the quest.",
     "**Live test of the roll end (2026-12-18, PC and VM):** with any weapon, dodge with no move key or stick held: the body should stand at the end of the roll, with no snap. Dodge while you hold forward: the sprint should start with no snap. On keys and on a game pad.",
     "**Live test of the jump and throw fixes (2026-12-17, PC only):** run out of stamina in a sprint, then press jump up and down some steps while you hold forward: the body should not jump and should not snap back when you land. Run and jump off a ledge or a flight of stairs while you hold forward: no snap at the landing. With the musket, throw the Sticky Bomb: the throw should play to its end. On keys and on a game pad.",
     "**Live test of the aimed walk, aimed jump and reload jump fixes (2026-12-17, PC only):** with the bow and the musket, aim and walk for a few seconds, jump while aimed, and jump right after an aimed shot while the reload plays; on keys and on a game pad. The aimed walk should not restart (no clip or sound repeat), the landing should not snap, and the jump in the reload should not snap.",
@@ -7048,6 +7061,7 @@
     "**Fountain climb (open, 2026-12-17):** a climb onto a town water fountain looks wrong on our server. Record the same climb on retail with the capture app and a client trace, then on our server, and compare the two before any fix."
   ],
   "done": [
+    "**Bow aim, bow hip shots and the wreck growths (2026-12-18):** an aimed bow shot keeps the aim, a hip shot press that came too early no longer fires an extra arrow, and the corruption growths of the wreck quest take hits at weapon range and explode. Tests only; not played live yet.",
     "**Jump on the key alone, fall from a jump's top, delayed tags (2026-12-17):** the server body now jumps only when the game's own jump action starts, a moving jump falls from its top as a fall from an edge does, and a delayed tag change counts from the start of its record. Tests only; not played live yet.",
     "**Play log fix (2026-12-17):** a held interaction (a crafting station, a trading post) now writes one play log line per press, not one per input. Tests only.",
     "**Faction intro notes (2026-12-17):** Woes of the Wise and The Idle Squire no longer stall with an empty task list. The note that the player carries now comes at the step's start, as on retail, and a quest saved in that state gives the note at the next login. Tests only; not played live yet.",
@@ -7434,5 +7448,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-18",
-  "lastCommit": "08c90eb9"
+  "lastCommit": "9c4993ba"
 }
