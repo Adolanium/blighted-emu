@@ -409,6 +409,14 @@ pub enum Effect {
     HeadshotShare(f64),
     /// A share added to the holder's hit from behind (`HitFromBehindDamage`).
     BehindShare(f64),
+    /// A share of the target's armor the holder's hit passes by (`ArmorPenetration`; Inferred
+    /// from `Passive_Musket_Trapper_StamDMGPenetrate`'s text: 0.1 "increases armor penetration
+    /// ... by 10%", so the hit meets 0.9 of the armor, as a rend lowers it).
+    ArmorPenetration(f64),
+    /// A share added to the stamina the holder's blocked hit takes from the guard
+    /// (`BlockDamage`; `Passive_Musket_Trapper_StamDMGPenetrate`'s text: 0.5 "increases the
+    /// stamina damage ... dealt to enemies blocking with shields by 50%").
+    BlockStamina(f64),
     /// A share of the hit's damage healed (`DmgPctToHealth`).
     LifeSteal(f64),
     /// A share of the mana max given (`Mana`; below 0 taken).
@@ -451,6 +459,8 @@ impl Effect {
                 | Self::CritDamage(_)
                 | Self::HeadshotShare(_)
                 | Self::BehindShare(_)
+                | Self::ArmorPenetration(_)
+                | Self::BlockStamina(_)
         )
     }
 }
@@ -799,6 +809,8 @@ fn effects_of(row: &AbilityData) -> Vec<Effect> {
         (row.crit_damage, Effect::CritDamage),
         (row.headshot_damage, Effect::HeadshotShare),
         (row.hit_from_behind_damage, Effect::BehindShare),
+        (row.armor_penetration, Effect::ArmorPenetration),
+        (row.block_damage, Effect::BlockStamina),
         (row.dmg_pct_to_health, Effect::LifeSteal),
         (row.mana, Effect::ManaShare),
         (row.stamina.map(|points| points as f64), Effect::Stamina),
@@ -938,11 +950,9 @@ const UNREAD_EFFECTS: &[Filled] = &[
         text(&row.damage_table_row_override)
     }),
     ("ThreatDamage", |row| number(row.threat_damage)),
-    ("ArmorPenetration", |row| number(row.armor_penetration)),
     ("CritDamageReduction", |row| {
         number(row.crit_damage_reduction)
     }),
-    ("BlockDamage", |row| number(row.block_damage)),
     ("BlockDamageReduction", |row| {
         number(row.block_damage_reduction)
     }),

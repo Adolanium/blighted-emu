@@ -2017,11 +2017,6 @@ impl SimWorld {
         if let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) {
             vitals.last_attack_ms = Some(now_ms);
         }
-        let armor_share = rent_share(
-            self.worn_armor_share(target, number, row.category),
-            self.player_armor_scale(target_entity, row.category),
-            row.category,
-        );
         let tag = row.damage_type.unwrap_or(HIT_TAG);
         // The attacker's passives the hit fires add to the sum of its modifiers (a crit fires
         // its own); the target's passives that a hit taken fires lower it.
@@ -2039,6 +2034,11 @@ impl SimWorld {
             .chain(aim.triggers())
             .collect();
         let mods = self.passive_hit_mods(entity, target, &hit_triggers, Some(row_key), now_ms);
+        let armor_share = rent_share(
+            self.worn_armor_share(target, number, row.category),
+            self.player_armor_scale(target_entity, row.category) * mods.armor_scale(),
+            row.category,
+        );
         let attack = PlayerAttack {
             crit_chance: if aim.behind {
                 CERTAIN_CRIT
@@ -2102,7 +2102,8 @@ impl SimWorld {
             tag,
             affix: row.affix,
             damage_scale: PLAIN_DAMAGE_FACTOR,
-            block_stamina: row.block_stamina(&weapon, stability) as f32,
+            block_stamina: (row.block_stamina(&weapon, stability) * mods.block_stamina_scale())
+                as f32,
             row: Some(row_key),
             ranged: false,
             blockable: row.blockable,
@@ -2377,7 +2378,6 @@ impl SimWorld {
                 row.category != DamageCategory::Elemental,
             )
         });
-        let armor_share = rent_share(plain_share, rend, row.category);
         let tag = row.damage_type.unwrap_or(HIT_TAG);
         // The mob's vitals row takes more or less of the damage type (`WKN*`, `ABS*`).
         let vitals_share = view
@@ -2395,6 +2395,7 @@ impl SimWorld {
             .chain(aim.triggers())
             .collect();
         let mods = self.passive_hit_mods(entity, target, &hit_triggers, Some(row_key), now_ms);
+        let armor_share = rent_share(plain_share, rend * mods.armor_scale(), row.category);
         let (crit_chance, crit_multiplier) = self.player_crit(entity, &weapon);
         let (crit_chance, crit_multiplier) = (
             if aim.headshot || aim.behind {
@@ -2453,7 +2454,8 @@ impl SimWorld {
             .flatten();
         let guard = block.and_then(|_| {
             // A few dozen stamina points.
-            let loss = row.block_stamina(&weapon, NO_BLOCK_STABILITY) as f32;
+            let loss = (row.block_stamina(&weapon, NO_BLOCK_STABILITY) * mods.block_stamina_scale())
+                as f32;
             self.mobs.guard_hit(target, loss, now_ms)
         });
         if let Some(blocked) = block {
