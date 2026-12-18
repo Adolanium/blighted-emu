@@ -264,6 +264,18 @@ pub(super) fn runner_facing_yaw(player: &Player, record: &InputRecord) -> Option
     }
 }
 
+/// Notes the capsule sizes `fits` that fit where a player's body stands in `noted`: whether they
+/// changed. The inventory and storage (`Inventory_UI`, `ResizeType` `Default`) and a gather
+/// (`Gather`, `Crouch`) start only where their capsule fits; where it does not, the client takes
+/// the server's state and closes the screen (live 2026-12-12). A Discord report (16 Dec): on one
+/// self-hosted server the inventory and storage closed at once and no gather started, on flat
+/// ground too; the change shows where the server found no room.
+pub(super) fn note_capsule_fits(noted: &mut ControllerFits, fits: ControllerFits) -> bool {
+    let changed = *noted != fits;
+    *noted = fits;
+    changed
+}
+
 /// Reads input `record` (frame time `frame_s`, counter `counter`) of `player` into its script
 /// runner `runner` at `now_ms` (`server_ms` on the server clock, which the status effect store
 /// keeps), with the body turned `body_turn_deg` clockwise of the camera, the weapon in the hand
@@ -311,6 +323,15 @@ pub(super) fn step(
     parts.input(InputPart::ActionFacts);
     let height_to_ground_m = height_to_ground(player, ground);
     let controller_fits = ControllerFits::at(ground, player.tracked.position());
+    if note_capsule_fits(&mut player.capsule_fits, controller_fits) {
+        tracing::debug!(
+            player = player.number,
+            at = ?player.tracked.position(),
+            standing = controller_fits.default,
+            crouched = controller_fits.crouch,
+            "capsule fit changed"
+        );
+    }
     let traversal = TraversalFacts::ahead(
         ground,
         player.tracked.position(),
@@ -505,6 +526,29 @@ mod tests {
     };
     use super::super::{Body, gear};
     use super::*;
+
+    /// A fit is noted once per change: the first step and each change of a size.
+    #[test]
+    fn a_capsule_fit_is_noted_when_it_changes() {
+        let open = ControllerFits {
+            default: true,
+            crouch: true,
+            prone: true,
+            mount: true,
+        };
+        let low_roof = ControllerFits {
+            default: false,
+            ..open
+        };
+        let mut noted = ControllerFits::default();
+        assert!(note_capsule_fits(&mut noted, open), "the first step");
+        assert!(!note_capsule_fits(&mut noted, open), "no change");
+        assert!(
+            note_capsule_fits(&mut noted, low_roof),
+            "the standing capsule"
+        );
+        assert_eq!(noted, low_roof);
+    }
 
     /// A record that asks for the interaction animation of an inn's mirrored bed (kind 64, the
     /// live target of 2026-12-09 17:11:14 UTC) gives the runner's `Interaction` source the bed's

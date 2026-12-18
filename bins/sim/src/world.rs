@@ -1253,6 +1253,9 @@ struct Player {
     gathers: GatherCounters,
     /// The impacts of its gather swings ([`gathering::GatherImpacts`]).
     gather_impacts: gathering::GatherImpacts,
+    /// The capsule sizes that fit where its body stood in its last cage step
+    /// ([`cage::note_capsule_fits`]).
+    capsule_fits: nw_sim_core::cage_body::ControllerFits,
     /// Its turns of each cyclic gatherable whose gatherable shows in many states (a puzzle
     /// stone), by lowercase variant id: the state it sees is the turns modulo its states, from 0
     /// (retail `99c_msq_03_ancientbridge`: the first turn of a stone was its state 0, the third
@@ -6514,6 +6517,7 @@ impl SimWorld {
                     social: social_states::PlayerSocial::default(),
                     gathers: GatherCounters::default(),
                     gather_impacts: gathering::GatherImpacts::default(),
+                    capsule_fits: nw_sim_core::cage_body::ControllerFits::default(),
                     cyclic_turns: arrival
                         .progression
                         .cyclic_turns
