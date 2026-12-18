@@ -61,6 +61,48 @@ fn explained_actions() -> &'static [String] {
 }
 
 const CLEARED_SLOT: u64 = 0;
+/// The musket's weapon tag: the load flags below hold only with it.
+const MUSKET_TAG: &str = "Rifle";
+/// The slayer script flags (`slayerScriptFlags`, [`UpperSlots::marker`]) of a loaded musket shot:
+/// the tag its load sets (`Musket_PowerShot_Upperbody`, `Musket_PowderBurn_Upperbody`) and the
+/// bit that holds while the tag does.
+///
+/// Observed (all 1,252 retail ledgers, 2026-12-18 scan, 449 loads that got their endless
+/// cooldown): one record after the press the server set bit `0x400` for Power Shot (250 of
+/// 267 loads) and `0x1000` for Powder Burn (171 of 182); the rest first echoed an older value.
+/// The bit held until after the shot, and no state carried both bits: a load over the other
+/// one swapped the bits in one record (16 of 16), as its tag puts the other out of their tag
+/// group (`GenericTags`). Observed (client C text): `FUN_142a2bc70` copies the field into the
+/// state's `+0x430`, and a take-over copies `+0x430` into the client's own state
+/// (`FUN_142a25ba0`). Our server sent no flags: every take-over of a loaded hip shot (live
+/// 2026-12-18, 17:55:15.977, 17:56:23.306, 17:56:43.306) played the shot's `GenericTagA` variant
+/// (3697) and then at once the plain one (73). The other bits (aim, shot) are not named here.
+const MUSKET_LOAD_FLAGS: [(&str, u64); 2] = [("GenericTagA", 0x400), ("GenericTagC", 0x1000)];
+
+/// The slayer script flags of the tags `tags` ([`MUSKET_LOAD_FLAGS`]).
+fn musket_load_flags(tags: &[String]) -> u64 {
+    let held = |name: &str| tags.iter().any(|tag| tag.eq_ignore_ascii_case(name));
+    if !held(MUSKET_TAG) {
+        return 0;
+    }
+    MUSKET_LOAD_FLAGS
+        .iter()
+        .filter(|(tag, _)| held(tag))
+        .fold(0, |flags, (_, bit)| flags | bit)
+}
+/// The upper slot change `slots` of one own state with the slayer script flags `marker`, when
+/// it carries them: a flags change alone keeps the slots unchanged. The flags go to the own
+/// client only: the scan behind [`MUSKET_LOAD_FLAGS`] read the own states, not what the
+/// players who see the loader got.
+fn with_flags(slots: Option<UpperSlots>, marker: Option<u64>) -> Option<UpperSlots> {
+    match marker {
+        None => slots,
+        marker => Some(UpperSlots {
+            marker,
+            ..slots.unwrap_or_default()
+        }),
+    }
+}
 /// How many own states carry one slayer change (Observed: retail sent a follow-up in the state
 /// that started it and the next one, 15c1 and 15c2 at 206528 to 206577 ms).
 const ECHO_STATES: u8 = 2;
@@ -189,6 +231,9 @@ struct CageDrive {
     settings: u32,
     /// The client climbs and vaults on its own (message 4272).
     auto_traverse: bool,
+    /// The slayer script flags the own states sent last ([`musket_load_flags`]); 0 after a
+    /// spawn, as the client's new state starts.
+    flags_sent: u64,
 }
 
 /// A fragment that the script runner's layer 0 (the full body) started in one record.
@@ -217,6 +262,7 @@ impl Default for CageDrive {
             body_starts: Vec::new(),
             settings: UNCHANGED_CLIENT_SETTINGS,
             auto_traverse: false,
+            flags_sent: 0,
         }
     }
 }
@@ -398,6 +444,8 @@ pub(super) struct SlayerTrack {
     upper_repeats: u8,
     /// The newest upper slot change came after the newest first-slot start.
     upper_after_state: bool,
+    /// How many more own states carry the newest slayer script flags change.
+    flags_repeats: u8,
     /// The last upper slot change sent, untimed, and the own state that sent it first
     /// ([`SlayerTrack::timed`]).
     upper_first: Option<(UpperSlots, u16)>,
@@ -442,6 +490,7 @@ impl SlayerTrack {
             sent,
             cleared: [false; CAGE_LAYERS],
             body_s,
+            flags_sent: 0,
             ..cage
         };
     }
@@ -505,6 +554,7 @@ impl SlayerTrack {
             body_starts: Vec::new(),
             settings: motion.settings,
             auto_traverse: motion.auto_traverse,
+            flags_sent: 0,
         };
         if let Some(counter) = counter {
             self.newest_counter = counter;
@@ -776,6 +826,22 @@ impl SlayerTrack {
         (body, upper)
     }
 
+    /// The slayer script flags of the next own state, of the runner's flags `flags`
+    /// ([`musket_load_flags`]): `flags` when they changed since the last own state that sent
+    /// them, else the last change once more ([`ECHO_STATES`]).
+    fn next_flags(&mut self, flags: u64) -> Option<u64> {
+        if flags != self.cage.flags_sent {
+            self.cage.flags_sent = flags;
+            self.flags_repeats = ECHO_STATES - 1;
+            return Some(flags);
+        }
+        if self.flags_repeats == 0 {
+            return None;
+        }
+        self.flags_repeats -= 1;
+        Some(flags)
+    }
+
     /// Seconds into the first slot's sequence: the runner's layer 0's.
     fn body_seconds(&self) -> f32 {
         self.cage.body_s.unwrap_or_default()
@@ -815,10 +881,11 @@ impl SlayerTrack {
             after_state: self.upper_after_state,
         });
         let upper_times = self.own_upper.times(self.own_upper_seconds());
+        let flags = musket_load_flags(self.cage.state.tags());
         self.due = SlayerDue {
             state,
             time,
-            slots,
+            slots: with_flags(slots, self.next_flags(flags)),
             upper_times,
         };
     }
@@ -1354,6 +1421,90 @@ mod tests {
         );
     }
 
+    /// The retail slayer script flags of a Power Shot load and a Powder Burn load.
+    const POWER_SHOT_FLAGS: u64 = 0x400;
+    const POWDER_BURN_FLAGS: u64 = 0x1000;
+
+    fn tag_names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|tag| (*tag).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_musket_load_tag_gives_its_retail_flag_and_only_with_the_musket() {
+        assert_eq!(
+            musket_load_flags(&tag_names(&["2H_Ranged", "Rifle", "GenericTagA"])),
+            POWER_SHOT_FLAGS
+        );
+        assert_eq!(
+            musket_load_flags(&tag_names(&["rifle", "generictagc"])),
+            POWDER_BURN_FLAGS
+        );
+        assert_eq!(musket_load_flags(&tag_names(&["Rifle"])), 0);
+        assert_eq!(
+            musket_load_flags(&tag_names(&["Bow", "GenericTagA"])),
+            0,
+            "another weapon's tag A is no musket load"
+        );
+    }
+
+    #[test]
+    fn a_flags_change_goes_in_two_own_states_and_a_swap_in_one_change() {
+        let mut track = spawned();
+        assert_eq!(track.next_flags(0), None, "no load after the spawn");
+        assert_eq!(track.next_flags(POWER_SHOT_FLAGS), Some(POWER_SHOT_FLAGS));
+        assert_eq!(
+            track.next_flags(POWER_SHOT_FLAGS),
+            Some(POWER_SHOT_FLAGS),
+            "the echo"
+        );
+        assert_eq!(track.next_flags(POWER_SHOT_FLAGS), None);
+        assert_eq!(
+            track.next_flags(POWDER_BURN_FLAGS),
+            Some(POWDER_BURN_FLAGS),
+            "the other load replaces the bit at once"
+        );
+        let _ = track.next_flags(POWDER_BURN_FLAGS);
+        assert_eq!(track.next_flags(0), Some(0), "the shot clears the bit");
+        assert_eq!(track.next_flags(0), Some(0));
+        assert_eq!(track.next_flags(0), None);
+        track.spawned();
+        assert_eq!(
+            track.next_flags(POWER_SHOT_FLAGS),
+            Some(POWER_SHOT_FLAGS),
+            "a new spawn sends a held load again"
+        );
+    }
+
+    #[test]
+    fn the_flags_join_the_upper_change_and_keep_its_slots_and_time() {
+        let started = UpperSlots {
+            second: SlotChange {
+                state: Some(u64::from(AIM) + CLIENT_STATE_OFFSET),
+                started: Some(FIRST),
+                sequence: Some(u64::from(AIM_SEQUENCE) + CLIENT_STATE_OFFSET),
+            },
+            ..UpperSlots::default()
+        }
+        .at_seconds(FRAME_S);
+        assert_eq!(with_flags(Some(started), None), Some(started));
+        assert_eq!(
+            with_flags(Some(started), Some(POWER_SHOT_FLAGS)),
+            Some(UpperSlots {
+                marker: Some(POWER_SHOT_FLAGS),
+                ..started
+            })
+        );
+        assert_eq!(
+            with_flags(None, Some(POWDER_BURN_FLAGS)),
+            Some(UpperSlots {
+                marker: Some(POWDER_BURN_FLAGS),
+                ..UpperSlots::default()
+            }),
+            "a flags change alone sends no slot and no time"
+        );
+        assert_eq!(with_flags(None, None), None);
+    }
+
     #[test]
     fn the_jump_holds_the_floor_bit_for_its_first_records() {
         /// More records than any floor bit window holds.
@@ -1379,12 +1530,7 @@ mod tests {
 
     #[test]
     fn the_posture_and_the_accuracy_come_from_the_runner_s_tags_and_state() {
-        let tags = |names: &[&str]| {
-            names
-                .iter()
-                .map(|tag| (*tag).to_owned())
-                .collect::<Vec<_>>()
-        };
+        let tags = tag_names;
         assert_eq!(posture_of(&tags(&["Stand"])), AlcPosture::Stand);
         assert_eq!(posture_of(&tags(&["Crouch"])), AlcPosture::Crouch);
         assert_eq!(posture_of(&tags(&["prone"])), AlcPosture::Prone);

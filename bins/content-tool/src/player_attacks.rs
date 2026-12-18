@@ -29,13 +29,15 @@
 //! whose activation holds for the stance with that effect gives the stance a variant built with
 //! the tag, when the variant differs.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use nw_content::Tables;
-use nw_content::player_abilities::SpellBlast;
+use nw_content::player_abilities::{SpellBlast, SpellRow};
 use nw_content::player_attacks::{
     AttackHit, AttackMotion, BasicAttack, ChargeStep, ComboLink, Flight, GritWindow, HitCase,
-    HitReaction, Homing, ItemUse, MeleeShape, ReactionEntry, Stance, StanceVariant, stance_tags,
+    HitReaction, Homing, ItemUse, MeleeShape, ReactionEntry, ShotLaunch, Stance, StanceVariant,
+    stance_tags,
 };
 use nw_content::sheathe::SheatheAction;
 use nw_formats::azcs::{decode_azcs, is_azcs};
@@ -59,7 +61,7 @@ use crate::melee_shapes::{
     PLAYER_DEFINITION, PLAYER_SKELETON, RootPath, WeaponBody, clip_folders, ends_in_loop,
     equip_attachments, melee_shape, ms, normalized, root_path,
 };
-use crate::player_abilities::TRANSITION_CLIP;
+use crate::player_abilities::{AbilityRows, TRANSITION_CLIP};
 use crate::source::GameSource;
 
 /// The root motion multiplier where no row of an attack's motion sets one.
@@ -210,6 +212,44 @@ const VALUE_FIELD: &str = "value2";
 const MAX_RANGE_FIELD: &str = "m_maxrange";
 const RADIUS_FIELD: &str = "m_projectileradius";
 const HIT_SCAN_FIELD: &str = "m_ishitscan";
+const FIRE_FROM_CHARACTER_FIELD: &str = "m_firefromcharacteroffset";
+const CHARACTER_OFFSET_FIELD: &str = "m_characteroffset";
+const FIRE_PITCH_FIELD: &str = "m_projectilefireangleoffsetpitchdeg";
+/// The player ranged attacks (profile, attack) that fire from the character
+/// (`m_fireFromCharacterOffset`) and whose retail spawns stand at their `m_characterOffset` and
+/// leave at their `m_projectileFireAngleOffsetPitchDeg` ([`ShotLaunch`]). Observed (the own
+/// player's projectiles of 1252 retail ledgers, 2026-12-18): the median spawn of each stands
+/// within 0.2 m of its offset on every axis and its median line within 3.5 degrees of its pitch
+/// (the rest of the gap: the line from the offset to the crosshair). The other attacks that set
+/// the flag keep the shot at the middle of the body: `Blunderbuss/SplittingGrenade_Mini` (423
+/// spawns 1.5 m behind and 0.15 m beside), and those no retail ledger shows (`Crossbow`,
+/// `Dagger`, `HealBall`, `Rune_BileBomb`, `Rune_FireStorm`, `Rune_CannonBlast/Greater`,
+/// `FireBall/Charged_Range`, `Charged_Speed`, `FireGrenade` and `Slow`, `Hatchet/Basic` and
+/// `Infected_Throw_AOE`, `LifeStaff/Siphon` and `Siphon_Upgrade`, `Spear/BonusDMGOverDistance`).
+const RETAIL_LAUNCHES: [(&str, &str); 22] = [
+    ("Blunderbuss", "ASB_Bomb"),
+    ("Bow", "ExplosionShot"),
+    ("FireBall", "Basic"),
+    ("FireBall", "Charged"),
+    ("FireBall", "Siege"),
+    ("GreatAxe", "GravityWell"),
+    ("Hatchet", "Aimed_Throw"),
+    ("Hatchet", "Infected_Throw"),
+    ("Hatchet", "QuickThrow"),
+    ("IceMagic", "Heavy"),
+    ("IceMagic", "Primary"),
+    ("LifeStaff", "Heavy"),
+    ("LifeStaff", "Primary"),
+    ("Musket", "StickyBomb"),
+    ("Rune_CannonBlast", "Basic"),
+    ("Spear", "Basic"),
+    ("Throwable", "Base"),
+    ("VoidGauntlet", "DecayingOrb"),
+    ("VoidGauntlet", "DrainingTether"),
+    ("VoidGauntlet", "EssenceRupture"),
+    ("VoidGauntlet", "Heavy"),
+    ("VoidGauntlet", "Primary"),
+];
 /// The projectile slice fields.
 const BASE_SPEED_FIELD: &str = "m_basespeed";
 const EXTRA_SPEED_FIELD: &str = "m_extraspeed";
@@ -375,6 +415,9 @@ pub struct RangedShot {
     pub radius_m: f32,
     /// It is a hit scan (`m_isHitScan`).
     pub hit_scan: bool,
+    /// Where it leaves the shooter, for an attack of [`RETAIL_LAUNCHES`] that fires from the
+    /// character.
+    pub launch: Option<ShotLaunch>,
 }
 
 /// The attacks of the ranged attack database in `root`, in stream order. The index counts every
@@ -428,6 +471,24 @@ pub fn ranged_attacks(root: &Element) -> HashMap<(String, String), RangedShot> {
             else {
                 return None;
             };
+            let from_character = entry
+                .data
+                .child(crc(FIRE_FROM_CHARACTER_FIELD))
+                .and_then(|value| value.as_bool().ok())
+                == Some(true);
+            let proven = RETAIL_LAUNCHES.contains(&(entry.profile.as_str(), entry.attack.as_str()));
+            let launch = (from_character && proven)
+                .then(|| {
+                    Some(ShotLaunch {
+                        offset_m: entry
+                            .data
+                            .child(crc(CHARACTER_OFFSET_FIELD))?
+                            .as_vec3()
+                            .ok()?,
+                        pitch_deg: float(FIRE_PITCH_FIELD)?,
+                    })
+                })
+                .flatten();
             Some((
                 (entry.profile, entry.attack),
                 RangedShot {
@@ -435,6 +496,7 @@ pub fn ranged_attacks(root: &Element) -> HashMap<(String, String), RangedShot> {
                     range_m: range,
                     radius_m: radius,
                     hit_scan,
+                    launch,
                 },
             ))
         })
@@ -539,6 +601,85 @@ fn slice_script_blasts(script: &SliceScript) -> Vec<SpellBlast> {
         .collect()
 }
 
+/// A slice that a spell slice spawns on its own: a prefab spawner that spawns on a trigger
+/// (`m_spawnOnTrigger`) and that a timed event of the slice triggers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SliceSpawn {
+    /// When it spawns, ms after the spell slice starts.
+    pub after_ms: u64,
+    /// The pak path of the spawned slice (`m_sliceAsset`).
+    pub slice: String,
+}
+
+/// Spawned slices by pak path: each one's own damage volumes and spawns.
+type SpawnedSlices = HashMap<String, (Vec<SpellBlast>, Vec<SliceSpawn>)>;
+
+/// The slices that the spell slice `root` spawns on its own ([`slice_script_spawns`]).
+pub fn slice_spawns(root: &Element) -> Vec<SliceSpawn> {
+    slice_script(root)
+        .map(|script| slice_script_spawns(&script))
+        .unwrap_or_default()
+}
+
+/// The slices that the spell slice `script` spawns on its own, in stream order: each timed
+/// `Trigger` of an entity whose prefab spawner spawns on a trigger. Observed in the client
+/// data: the musket's Sticky Bomb blast (`stickybomb_explosion`) triggers its `Delay` spawner at
+/// 2.9 s, which spawns `stickybomb_explosion2`, whose `Delay` entity holds the 3 m damage volume
+/// `Musket_StickyBomb_Explosion`. Retail (`20261010-122623-479`, 18 throws): the blast entity
+/// came 2.91 to 2.95 s after each bomb stuck.
+fn slice_script_spawns(script: &SliceScript) -> Vec<SliceSpawn> {
+    script
+        .timed_events()
+        .filter(|(_, _, event)| *event == TriggerEvent::Trigger)
+        .filter_map(|(delay_s, id, _)| {
+            let spawner = script.entity(id)?.spawner.as_ref()?;
+            let slice = spawner.slice.as_ref().filter(|_| spawner.on_trigger)?;
+            Some(SliceSpawn {
+                after_ms: delay_ms(delay_s),
+                slice: slice.path.to_lowercase(),
+            })
+        })
+        .collect()
+}
+
+/// The damage volumes of a spell slice whose own volumes are `own` and that spawns `spawns`:
+/// its own, then each spawned slice's (by `spawned`: a slice's pak path to its own volumes and
+/// spawns), later by the spawn's delay. A slice that spawns itself again inside its own chain
+/// adds nothing more.
+fn with_spawned_blasts(
+    own: Vec<SpellBlast>,
+    spawns: &[SliceSpawn],
+    spawned: &SpawnedSlices,
+) -> Vec<SpellBlast> {
+    fn add(
+        blasts: &mut Vec<SpellBlast>,
+        (spawns, delay_ms): (&[SliceSpawn], u64),
+        spawned: &SpawnedSlices,
+        chain: &mut Vec<String>,
+    ) {
+        for spawn in spawns {
+            let Some((own, inner)) = spawned.get(&spawn.slice) else {
+                continue;
+            };
+            if chain.contains(&spawn.slice) {
+                continue;
+            }
+            let after_ms = delay_ms + spawn.after_ms;
+            blasts.extend(own.iter().map(|blast| SpellBlast {
+                after_ms: blast.after_ms + after_ms,
+                until_ms: blast.until_ms.map(|until_ms| until_ms + after_ms),
+                ..blast.clone()
+            }));
+            chain.push(spawn.slice.clone());
+            add(blasts, (inner, after_ms), spawned, chain);
+            chain.pop();
+        }
+    }
+    let mut blasts = own;
+    add(&mut blasts, (spawns, 0), spawned, &mut Vec::new());
+    blasts
+}
+
 /// A slice delay of `delay_s` seconds in whole ms.
 fn delay_ms(delay_s: f32) -> u64 {
     // A delay of seconds.
@@ -563,6 +704,7 @@ pub fn slice_flight(root: &Element) -> Option<Flight> {
         time_for_max_speed_s: float(TIME_FOR_MAX_SPEED_FIELD)?,
         gravity_mps2: 0.0 - accel[UP_AXIS],
         lifetime_s: float(LIFETIME_FIELD)?,
+        launch: None,
     })
 }
 
@@ -600,7 +742,14 @@ pub struct BundleRows {
     /// The prefabs of the `SpellData` rows with a ranged attack (the ability spells' flights).
     ranged_spell_prefabs: BTreeSet<String>,
     /// The prefabs of the `SpellData` rows that do not fly and have no `Duration` above 0 (the
-    /// area spells whose slice keeps their area: [`slice_lasting_ms`]).
+    /// area spells whose slice keeps their area: [`slice_lasting_ms`]), and of those that do not
+    /// fly, name no damage row and are the secondary or tertiary spell of a row
+    /// (`SecondaryPrefabPath`, `TertiaryPrefabPath`): such a spell hurts only by its slice's
+    /// damage volumes ([`slice_blasts`]). Observed in the data: `Musket_StickyBomb_Explosion`
+    /// (`Duration` 5000, no damage row) is `Musket_StickyBomb`'s secondary, and its slice
+    /// spawns the volume `Musket_StickyBomb_Explosion` at 2.9 s. The secondary areas that name a
+    /// damage row (`IceMagic_Spell_Spikes_Spawn_End`, `_Reach`,
+    /// `Blunderbuss_Mortar_Charge_HeavyExplosion`) hurt by that row and are not read.
     area_spell_prefabs: BTreeSet<String>,
 }
 
@@ -676,12 +825,25 @@ impl BundleRows {
             .filter(|row| row.ranged_attack_profile.is_some() && row.ranged_attack_name.is_some())
             .filter_map(|row| row.spell_prefab_path.clone())
             .collect();
+        let inner_prefabs: BTreeSet<String> = tables
+            .spell_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .flat_map(|row| [&row.secondary_prefab_path, &row.tertiary_prefab_path])
+            .filter_map(|prefab| prefab.as_deref().map(str::to_lowercase))
+            .collect();
         let area_spell_prefabs = tables
             .spell_data
             .iter()
             .flat_map(|table| &table.rows)
+            .filter(|row| row.ranged_attack_profile.is_none())
             .filter(|row| {
-                row.ranged_attack_profile.is_none() && row.duration.is_none_or(|ms| ms <= 0)
+                let hurts_by_slice = row.damage_table_row.as_deref().is_none_or(str::is_empty)
+                    && row
+                        .spell_prefab_path
+                        .as_deref()
+                        .is_some_and(|prefab| inner_prefabs.contains(&prefab.to_lowercase()));
+                row.duration.is_none_or(|ms| ms <= 0) || hurts_by_slice
             })
             .filter_map(|row| row.spell_prefab_path.clone())
             .filter(|prefab| !prefab.trim().is_empty())
@@ -807,7 +969,7 @@ pub(crate) fn weapon_body<'a>(
 /// them).
 fn attack_of(
     sources: &AnimationSources,
-    rows: &BundleRows,
+    rows: (&BundleRows, SpellOf<'_>),
     weapon: &WeaponStance,
     body: Result<&Option<WeaponBody<'_>>, &String>,
     tags: &[&str],
@@ -837,14 +999,19 @@ fn with_damage_end(clip: &ProcClip, length_s: f64) -> ProcClip {
     }
 }
 
-/// The hit of one clip of an attack's fragment: its damage row, when and how it hits and its
-/// shot ([`RangedShot::index`]), else why it has none ([`fragment_attack`]).
-type ClipHit = Result<(String, AttackHit, u64), String>;
+/// The hit of one clip of an attack's fragment: its damage row, when and how it hits, its shot
+/// ([`RangedShot::index`]) and the flying spell of a cast clip ([`BasicAttack::spell`]), else
+/// why it has none ([`fragment_attack`]).
+type ClipHit = Result<(String, AttackHit, u64, Option<Box<SpellRow>>), String>;
+
+/// The spell row of a spell id, with its status effects and inner spells
+/// ([`crate::player_abilities::AbilityRows`]); `None` when the spell table has no such row.
+pub(crate) type SpellOf<'a> = &'a dyn Fn(&str) -> Option<SpellRow>;
 
 /// The attack of fragment `fragment_name` that action `action` plays for `tags` ([`attack_of`]).
 pub(crate) fn fragment_attack(
     sources: &AnimationSources,
-    rows: &BundleRows,
+    (rows, spell_of): (&BundleRows, SpellOf<'_>),
     weapon: &WeaponStance,
     body: Result<&Option<WeaponBody<'_>>, &String>,
     tags: &[&str],
@@ -997,6 +1164,7 @@ pub(crate) fn fragment_attack(
         grit: grit.clone(),
         hit_cases: Vec::new(),
         ranged_attack,
+        spell: None,
     };
     // A damage clip whose condition reads the character's state at run time stays, with the
     // condition (Observed: `Ability_Flail_Slam`'s `Slam_Upgrade_Standard_Damage` tests
@@ -1083,7 +1251,10 @@ pub(crate) fn fragment_attack(
             fire_ms,
             range_m: shot.range_m,
             radius_m: shot.radius_m,
-            flight,
+            flight: Flight {
+                launch: shot.launch,
+                ..flight
+            },
         })
     };
     let ranged_attack = |profile: &String, name: &str| {
@@ -1108,12 +1279,13 @@ pub(crate) fn fragment_attack(
             .into_iter()
             .take(kept)
             .map(|(clip, condition)| {
-                let (damage_row, hit, shot) = hit_of(clip)?;
+                let (damage_row, hit, shot, spell) = hit_of(clip)?;
                 Ok(HitCase {
                     condition: condition.unwrap_or(Condition::True),
                     damage_row,
                     hit,
                     ranged_attack: Some(shot),
+                    spell,
                 })
             })
             .collect::<Result<Vec<HitCase>, String>>()?;
@@ -1121,6 +1293,7 @@ pub(crate) fn fragment_attack(
             .first()
             .ok_or_else(|| format!("{fragment_name}: no clip to hit by"))?;
         let mut clip_attack = attack(&first.damage_row, first.hit.clone(), first.ranged_attack);
+        clip_attack.spell.clone_from(&first.spell);
         if cased {
             clip_attack.hit_cases = cases;
         }
@@ -1135,7 +1308,7 @@ pub(crate) fn fragment_attack(
             .param(DAMAGE_ROW)
             .ok_or_else(|| format!("{fragment_name}: ranged clip without a row"))?;
         let hit = ranged_hit(ms(clip.start_s), ranged, weapon.ammo_prefab.as_ref())?;
-        Ok((damage_row.to_owned(), hit, ranged.index))
+        Ok((damage_row.to_owned(), hit, ranged.index, None))
     };
     let (ranged_clips, _) = clips_in(RANGED_CLIP);
     if !ranged_clips.is_empty() {
@@ -1148,7 +1321,12 @@ pub(crate) fn fragment_attack(
             .ok_or_else(|| format!("{fragment_name}: no projectile spell {spell}"))?;
         let shot = ranged_attack(profile, name)?;
         let hit = ranged_hit(ms(start_s), shot, Some(prefab))?;
-        Ok((damage_row.clone(), hit, shot.index))
+        Ok((
+            damage_row.clone(),
+            hit,
+            shot.index,
+            spell_of(spell).map(Box::new),
+        ))
     };
     // Cast clips, else a spell the action casts while a marker clip is on.
     let (cast_clips, _) = clips_in(CAST_CLIP);
@@ -1168,8 +1346,11 @@ pub(crate) fn fragment_attack(
         })
     });
     if let Some((start_s, spell)) = marker_cast {
-        let (damage_row, hit, shot) = spell_hit(start_s, spell)?;
-        return Ok(attack(&damage_row, hit, Some(shot)));
+        let (damage_row, hit, shot, spell) = spell_hit(start_s, spell)?;
+        return Ok(BasicAttack {
+            spell,
+            ..attack(&damage_row, hit, Some(shot))
+        });
     }
     if fragments.is_empty() {
         return Err(format!("{fragment_name}: no entry for the stance"));
@@ -1356,7 +1537,7 @@ fn new_fragments(fragment: &Fragment) -> impl Iterator<Item = &str> {
 /// shot. A shot fragment with a ranged or cast clip that cannot be built goes to `skipped`.
 fn aimed_of(
     sources: &AnimationSources,
-    rows: &BundleRows,
+    rows: (&BundleRows, SpellOf<'_>),
     weapon: &WeaponStance,
     body: Result<&Option<WeaponBody<'_>>, &String>,
     tags: &[&str],
@@ -1588,7 +1769,7 @@ fn links_of(
 /// as well when given; the attacks it cannot build go to `skipped`.
 fn stance_of(
     sources: &AnimationSources,
-    rows: &BundleRows,
+    rows: (&BundleRows, SpellOf<'_>),
     cell: &str,
     extra: Option<&str>,
     weapon: &WeaponStance,
@@ -1652,7 +1833,8 @@ fn stance_of(
     let uses = sources
         .fragment_of(USE_ACTION)
         .map(|fragment| {
-            rows.use_tags
+            rows.0
+                .use_tags
                 .iter()
                 .filter_map(|tag| {
                     let with_tag: Vec<&str> = tags.iter().copied().chain([tag.as_str()]).collect();
@@ -1728,7 +1910,7 @@ fn tag_setters(sources: &AnimationSources, tags: &[&str]) -> Vec<(String, String
 /// The stance of `cell` with its variants.
 fn stance_with_variants(
     sources: &AnimationSources,
-    rows: &BundleRows,
+    rows: (&BundleRows, SpellOf<'_>),
     cell: &str,
     weapon: &WeaponStance,
     skipped: &mut Vec<(String, String)>,
@@ -1757,15 +1939,26 @@ fn stance_with_variants(
 pub fn build_stances(
     sources: &AnimationSources,
     rows: &BundleRows,
+    tables: &Tables,
 ) -> (Vec<Stance>, PlayerAttacksReport) {
     let mut report = PlayerAttacksReport::default();
+    let data = AbilityRows::of(tables);
+    let spell_notes = RefCell::new(Vec::new());
+    let spell_of = data.spell_of(sources, &spell_notes);
     let no_weapon = (String::new(), WeaponStance::default());
     let stances: Vec<Stance> = std::iter::once((&no_weapon.0, &no_weapon.1))
         .chain(rows.weapons.iter().filter(|(cell, _)| !cell.is_empty()))
         .map(|(cell, weapon)| {
-            stance_with_variants(sources, rows, cell, weapon, &mut report.skipped)
+            stance_with_variants(
+                sources,
+                (rows, &spell_of),
+                cell,
+                weapon,
+                &mut report.skipped,
+            )
         })
         .collect();
+    report.skipped.extend(spell_notes.take());
     report.stances = stances.len();
     report.skipped.sort();
     report.skipped.dedup();
@@ -1841,10 +2034,49 @@ fn keep_clip(bodies: &mut Bodies, name: &str, bytes: &[u8]) {
         .or_insert_with(|| Caf::parse(bytes).ok());
 }
 
+/// Reads the slices that `spawns` name from `source`, then the slices those spawn, until none is
+/// new: each slice's pak path to its own damage volumes and spawns ([`slice_blasts`],
+/// [`slice_spawns`]).
+///
+/// # Errors
+///
+/// Returns [`ToolError`] when the paks cannot be read.
+fn read_spawned_slices<'a>(
+    source: &GameSource,
+    spawns: impl IntoIterator<Item = &'a SliceSpawn>,
+) -> Result<SpawnedSlices, ToolError> {
+    let mut spawned: SpawnedSlices = HashMap::new();
+    let mut wanted: BTreeSet<String> = spawns
+        .into_iter()
+        .map(|spawn| spawn.slice.clone())
+        .collect();
+    while !wanted.is_empty() {
+        source.for_each_entry(
+            |path| wanted.contains(path),
+            |path, bytes| {
+                if let Some(root) = stream_root(&bytes) {
+                    spawned.insert(path.to_owned(), (slice_blasts(&root), slice_spawns(&root)));
+                }
+                Ok::<(), ToolError>(())
+            },
+        )?;
+        let read = std::mem::take(&mut wanted);
+        wanted = spawned
+            .values()
+            .flat_map(|(_, inner)| inner)
+            .map(|spawn| spawn.slice.clone())
+            .filter(|slice| !spawned.contains_key(slice) && !read.contains(slice))
+            .collect();
+    }
+    Ok(spawned)
+}
+
 /// Reads the animation sources of `rows` from `source`: a first walk for the databases, action
 /// lists, ranged attacks, projectile slices, character definitions, equip types and the
-/// player's animation lists, a second for the skeletons and the clips and blend spaces the
-/// databases name, in the folders of the player's animation list ([`clip_folders`]), a third for
+/// player's animation lists, walks for the slices the spell slices spawn
+/// ([`read_spawned_slices`]: their damage volumes join the spawning slice's,
+/// [`with_spawned_blasts`]), one for the skeletons and the clips and blend spaces the
+/// databases name, in the folders of the player's animation list ([`clip_folders`]), and one for
 /// the clips of the blend spaces' examples; then the databases' chained clips are timed with the
 /// animation lengths ([`AnimDatabase::time_chained_clips`], [`Bodies::animation_length_s`]).
 ///
@@ -1881,6 +2113,7 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
         player_settings: Vec::new(),
     };
     let mut animation_lists: HashMap<String, AnimationList> = HashMap::new();
+    let mut prefab_spawns: HashMap<String, Vec<SliceSpawn>> = HashMap::new();
     source.for_each_entry(
         |path| {
             (path.starts_with(PLAYER_ADB_PREFIX) && path.ends_with(ADB_SUFFIX))
@@ -1928,6 +2161,10 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
                     let blasts = slice_blasts(&root);
                     if !blasts.is_empty() {
                         sources.slice_blasts.insert(prefab.clone(), blasts);
+                    }
+                    let spawns = slice_spawns(&root);
+                    if !spawns.is_empty() {
+                        prefab_spawns.insert(prefab.clone(), spawns);
                     }
                 }
             } else if path == PLAYER_DEFINITION || definitions.contains(path) {
@@ -1988,6 +2225,14 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
             Ok::<(), ToolError>(())
         },
     )?;
+    let spawned = read_spawned_slices(source, prefab_spawns.values().flatten())?;
+    for (prefab, spawns) in &prefab_spawns {
+        let own = sources.slice_blasts.remove(prefab).unwrap_or_default();
+        let blasts = with_spawned_blasts(own, spawns, &spawned);
+        if !blasts.is_empty() {
+            sources.slice_blasts.insert(prefab.clone(), blasts);
+        }
+    }
     let names = clip_names(sources.player.iter().chain(sources.attach.values()));
     let folders = clip_folders(&animation_lists, PLAYER_ANIMATION_LIST);
     let skeletons: BTreeSet<String> = std::iter::once(PLAYER_SKELETON.to_owned())
@@ -2296,7 +2541,7 @@ mod tests {
     #[test]
     fn an_attack_moves_by_its_root_times_the_multiplier_of_its_markers() {
         const CLOSE: f32 = 1e-4;
-        let (stances, _) = build_stances(&sources(), &rows());
+        let (stances, _) = build_stances(&sources(), &rows(), &Tables::default());
         let sword = sword(&stances);
         let motion = sword
             .light
@@ -2334,7 +2579,7 @@ mod tests {
         /// The test clip's root way forward over its 30 frames, m.
         const CLIP_WAY_M: f32 = 1.0;
         const CLIP_END_MS: f32 = 1_000.0;
-        let (stances, _) = build_stances(&sources(), &rows());
+        let (stances, _) = build_stances(&sources(), &rows(), &Tables::default());
         let sword = sword(&stances);
         assert_eq!(
             sword.charge_motion, None,
@@ -2352,7 +2597,7 @@ mod tests {
 
     #[test]
     fn a_stance_has_the_reaction_rows_with_its_entries_and_its_attacks_grit() {
-        let (stances, _) = build_stances(&sources(), &rows());
+        let (stances, _) = build_stances(&sources(), &rows(), &Tables::default());
         let sword = sword(&stances);
         let fragments: Vec<(&str, Option<u32>)> = sword
             .reactions
@@ -2403,7 +2648,7 @@ mod tests {
 
     #[test]
     fn a_stance_has_its_charge_schedule_attacks_dodge_and_uses() {
-        let (stances, report) = build_stances(&sources(), &rows());
+        let (stances, report) = build_stances(&sources(), &rows(), &Tables::default());
         assert_eq!(stances.len(), 2, "no weapon and the sword");
         let sword = sword(&stances);
         assert_eq!(
@@ -2510,7 +2755,7 @@ mod tests {
 
     #[test]
     fn a_light_attack_links_to_the_next_combo_step_and_back() {
-        let (stances, _) = build_stances(&sources(), &rows());
+        let (stances, _) = build_stances(&sources(), &rows(), &Tables::default());
         let sword = sword(&stances);
         let light = sword.light.as_ref().expect("light");
         assert_eq!(
@@ -2547,7 +2792,7 @@ mod tests {
 
     #[test]
     fn a_status_effect_that_sets_a_tag_gives_a_stance_variant() {
-        let (stances, _) = build_stances(&sources(), &rows());
+        let (stances, _) = build_stances(&sources(), &rows(), &Tables::default());
         let sword = sword(&stances);
         assert_eq!(sword.variants.len(), 1, "not the bow's stance");
         let variant = &sword.variants[0];
@@ -2615,6 +2860,7 @@ mod tests {
             range_m: RANGE_M,
             radius_m: 0.0,
             hit_scan: true,
+            launch: None,
         };
         let weapon = |profile: &str| WeaponStance {
             attach: None,
@@ -2661,7 +2907,7 @@ mod tests {
             area_spell_prefabs: BTreeSet::new(),
             use_tags: BTreeSet::new(),
         };
-        let (stances, _) = build_stances(&sources, &rows);
+        let (stances, _) = build_stances(&sources, &rows, &Tables::default());
         let of = |tags: &str| {
             stances
                 .iter()
@@ -2727,6 +2973,7 @@ mod tests {
             time_for_max_speed_s: 0.33,
             gravity_mps2: 12.0,
             lifetime_s: 1.0,
+            launch: None,
         };
         const ADB: &str = r#"<AnimDB><FragmentList>
  <Ability_Blunderbuss_AzothShrapnelBlast><Fragment Tags="2H_Ranged+Blunderbuss"><ProcLayer>
@@ -2748,6 +2995,7 @@ mod tests {
                 range_m,
                 radius_m: 0.0,
                 hit_scan: false,
+                launch: None,
             };
             ((PROFILE.to_owned(), name.to_owned()), shot)
         };
@@ -2769,8 +3017,16 @@ mod tests {
             equip_types: BTreeSet::new(),
             definitions: BTreeSet::new(),
         };
-        let blast = fragment_attack(&sources, &rows(), &weapon, Ok(&None), &TAGS, BLAST, BLAST)
-            .expect("the blast");
+        let blast = fragment_attack(
+            &sources,
+            (&rows(), &|_| None),
+            &weapon,
+            Ok(&None),
+            &TAGS,
+            BLAST,
+            BLAST,
+        )
+        .expect("the blast");
         let case = |condition: &str, shot: u64, range_m: f32, fire_ms: u64| HitCase {
             condition: sources.actions[0]
                 .condition(condition)
@@ -2784,6 +3040,7 @@ mod tests {
                 flight: FLIGHT,
             },
             ranged_attack: Some(shot),
+            spell: None,
         };
         assert_eq!(
             blast.hit_cases,
@@ -2798,6 +3055,183 @@ mod tests {
             (ROW, &blast.hit_cases[0].hit, Some(PLAIN_SHOT)),
             "the first case's"
         );
+    }
+
+    /// The flying spell of a cast clip comes with the fragment's hit: the musket's Sticky Bomb
+    /// throw (`Ability_Musket_StickyBomb_Throw`, build 25810808) casts `Musket_StickyBomb`,
+    /// which holds `Musket_Sticky_Slow` and opens `Musket_StickyBomb_Explosion`. Before, the hit
+    /// kept only the spell's row and shot, and no live bomb exploded (2026-12-13 to 2026-12-18,
+    /// 26 throws).
+    #[test]
+    fn a_cast_clip_s_flying_spell_comes_with_its_hit() {
+        const THROW: &str = "Ability_Musket_StickyBomb_Throw";
+        const TAGS: [&str; 2] = ["2H_Ranged", "Rifle"];
+        const PROFILE: &str = "Musket";
+        const NAME: &str = "StickyBomb";
+        const PREFAB: &str = "Items/Weapons/StickyBomb_Projectile";
+        const BOMB: &str = "Musket_StickyBomb";
+        const ROW: &str = "Musket_StickyBomb_Projectile";
+        const SLOW: &str = "Musket_Sticky_Slow";
+        const SHOT: u64 = 301;
+        const RANGE_M: f32 = 50.0;
+        const RADIUS_M: f32 = 0.33;
+        const FLIGHT: Flight = Flight {
+            base_speed_mps: 20.0,
+            extra_speed_mps: 0.0,
+            time_for_max_speed_s: 0.0,
+            gravity_mps2: 9.8,
+            lifetime_s: 5.0,
+            launch: None,
+        };
+        const ADB: &str = r#"<AnimDB><FragmentList>
+ <Ability_Musket_StickyBomb_Throw><Fragment Tags="2H_Ranged+Rifle"><ProcLayer>
+  <Blend ExitTime="0.3"/><Procedural type="CAGE-CastSpell"><ProceduralParams><SpellName value="Musket_StickyBomb"/></ProceduralParams></Procedural>
+ </ProcLayer></Fragment></Ability_Musket_StickyBomb_Throw>
+</FragmentList></AnimDB>"#;
+        let sources = AnimationSources {
+            player: vec![AnimDatabase::parse(ADB).expect("player")],
+            ranged: HashMap::from([(
+                (PROFILE.to_owned(), NAME.to_owned()),
+                RangedShot {
+                    index: SHOT,
+                    range_m: RANGE_M,
+                    radius_m: RADIUS_M,
+                    hit_scan: false,
+                    launch: None,
+                },
+            )]),
+            flights: HashMap::from([(PREFAB.to_lowercase(), FLIGHT)]),
+            ..sources()
+        };
+        let rows = BundleRows {
+            spells: HashMap::from([(
+                BOMB.to_owned(),
+                (
+                    ROW.to_owned(),
+                    PROFILE.to_owned(),
+                    NAME.to_owned(),
+                    PREFAB.to_owned(),
+                ),
+            )]),
+            ..rows()
+        };
+        let bomb = SpellRow {
+            id: BOMB.to_owned(),
+            types: None,
+            shape: None,
+            radius_m: Some(RADIUS_M),
+            cast_distance_m: None,
+            duration_ms: None,
+            damage_row: Some(ROW.to_owned()),
+            status_effects: vec![SLOW.to_owned()],
+            target_types: None,
+            mana_cost: None,
+            projectile: None,
+            clear_on_exit: false,
+            clear_on_end: false,
+            secondary: None,
+            tertiary: None,
+            slice_lasting_ms: None,
+            attach_to_owner: false,
+            blasts: Vec::new(),
+        };
+        let spell_of = |id: &str| (id == BOMB).then(|| bomb.clone());
+        let weapon = WeaponStance {
+            attach: None,
+            profile: Some(PROFILE.to_owned()),
+            ammo_prefab: None,
+            equip_types: BTreeSet::new(),
+            definitions: BTreeSet::new(),
+        };
+        let throw = fragment_attack(
+            &sources,
+            (&rows, &spell_of),
+            &weapon,
+            Ok(&None),
+            &TAGS,
+            THROW,
+            THROW,
+        )
+        .expect("the throw");
+        assert_eq!(throw.damage_row, ROW);
+        assert_eq!(throw.ranged_attack, Some(SHOT));
+        assert_eq!(throw.spell.as_deref(), Some(&bomb));
+    }
+
+    /// A ranged attack that fires from the character (`m_fireFromCharacterOffset`) leaves its
+    /// `m_characterOffset` at its `m_projectileFireAngleOffsetPitchDeg` only when the retail
+    /// spawns showed it ([`RETAIL_LAUNCHES`]): `Musket/StickyBomb` does; the blunderbuss's
+    /// `SplittingGrenade_Mini` (423 retail spawns 1.5 m behind) and `Spear/Basic` without the
+    /// flag do not.
+    #[test]
+    fn a_shot_leaves_its_character_offset_only_with_the_flag_and_a_retail_match() {
+        const OFFSET_M: [f32; 3] = [0.4, 0.1, 1.75];
+        const PITCH_DEG: f32 = 10.0;
+        const RANGE_M: f32 = 50.0;
+        const RADIUS_M: f32 = 0.33;
+        let crc = lowercase_crc32;
+        let float =
+            |field: &str, value: f32| Element::with_value(crc(field), value.to_be_bytes().to_vec());
+        let attack = |name: &str, from_character: bool| {
+            Element::with_children(
+                0,
+                vec![
+                    Element::with_value(crc(KEY_FIELD), name.as_bytes().to_vec()),
+                    Element::with_children(
+                        crc(VALUE_FIELD),
+                        vec![
+                            float(MAX_RANGE_FIELD, RANGE_M),
+                            float(RADIUS_FIELD, RADIUS_M),
+                            Element::with_value(crc(HIT_SCAN_FIELD), vec![0]),
+                            Element::with_value(
+                                crc(FIRE_FROM_CHARACTER_FIELD),
+                                vec![u8::from(from_character)],
+                            ),
+                            Element::with_value(
+                                crc(CHARACTER_OFFSET_FIELD),
+                                OFFSET_M.iter().flat_map(|v| v.to_be_bytes()).collect(),
+                            ),
+                            float(FIRE_PITCH_FIELD, PITCH_DEG),
+                        ],
+                    ),
+                ],
+            )
+        };
+        let profile = |name: &str, attacks: Vec<Element>| {
+            Element::with_children(
+                0,
+                vec![
+                    Element::with_value(crc(KEY_FIELD), name.as_bytes().to_vec()),
+                    Element::with_children(
+                        crc(VALUE_FIELD),
+                        vec![Element::with_children(crc(ATTACKS_FIELD), attacks)],
+                    ),
+                ],
+            )
+        };
+        let root = Element::with_children(
+            0,
+            vec![Element::with_children(
+                crc(PROFILES_FIELD),
+                vec![
+                    profile("Blunderbuss", vec![attack("SplittingGrenade_Mini", true)]),
+                    profile("Musket", vec![attack("StickyBomb", true)]),
+                    profile("Spear", vec![attack("Basic", false)]),
+                ],
+            )],
+        );
+        let shots = ranged_attacks(&root);
+        let launch =
+            |profile: &str, name: &str| shots[&(profile.to_owned(), name.to_owned())].launch;
+        assert_eq!(
+            launch("Musket", "StickyBomb"),
+            Some(ShotLaunch {
+                offset_m: OFFSET_M,
+                pitch_deg: PITCH_DEG,
+            })
+        );
+        assert_eq!(launch("Blunderbuss", "SplittingGrenade_Mini"), None);
+        assert_eq!(launch("Spear", "Basic"), None);
     }
 
     #[test]
@@ -2898,6 +3332,7 @@ mod tests {
                 range_m: 100.0,
                 radius_m: 0.15,
                 hit_scan: false,
+                launch: None,
             })
         );
         // `basic_arrow.dynamicslice`: 100 m/s, 25 more over 1 s, `m_accel` (0, 0, -9.8), 10 s.
@@ -2927,6 +3362,7 @@ mod tests {
                 time_for_max_speed_s: 1.0,
                 gravity_mps2: 9.8,
                 lifetime_s: 10.0,
+                launch: None,
             }
         );
         assert_eq!(
@@ -2950,7 +3386,7 @@ mod tests {
             "<Blend ExitTime=\"0.1\"/><Procedural type=\"CAGE-TransitionInstant\"><ProceduralParams><Condition value=\"CanAttack_Heavy\"/><NewAction value=\"Attack_Start_Charge\"/></ProceduralParams></Procedural>\n </ProcLayer><ProcLayer>\n  <Blend ExitTime=\"0\"/><Procedural type=\"CAGE-Named\"><ProceduralParams><Name value=\"ForceWalk\"/></ProceduralParams></Procedural>",
         );
         sources.player = vec![AnimDatabase::parse(&with_force_walk).expect("player")];
-        let (stances, _) = build_stances(&sources, &rows());
+        let (stances, _) = build_stances(&sources, &rows(), &Tables::default());
         let sword = sword(&stances);
         let light = sword.light.as_ref().expect("light");
         assert_eq!(
@@ -3042,6 +3478,175 @@ mod tests {
                 },
             ],
         }
+    }
+
+    /// The musket's Sticky Bomb blast slices as the reader keeps them (client data,
+    /// `stickybomb_explosion.dynamicslice` and `stickybomb_explosion2.dynamicslice`): the first
+    /// triggers its `Delay` prefab spawner at 2.9 s, which spawns the second; the second's
+    /// damage volume (3 m, `Musket_StickyBomb_Explosion`) hits from its start to its removal at
+    /// 3.0 s.
+    const BOMB_BLAST_SLICE: &str = "slices/items/weapons/stickybomb_explosion2.dynamicslice";
+    const BOMB_SPAWN_MS: u64 = 2_900;
+    const BOMB_BLAST_MS: u64 = 3_000;
+    const BOMB_RADIUS_M: f32 = 3.0;
+    const BOMB_ROW: &str = "Musket_StickyBomb_Explosion";
+
+    fn bomb_blast() -> SpellBlast {
+        SpellBlast {
+            after_ms: 0,
+            until_ms: Some(BOMB_BLAST_MS),
+            radius_m: BOMB_RADIUS_M,
+            damage_row: BOMB_ROW.to_owned(),
+        }
+    }
+
+    fn bomb_spawn(slice: &str) -> SliceSpawn {
+        SliceSpawn {
+            after_ms: BOMB_SPAWN_MS,
+            slice: slice.to_owned(),
+        }
+    }
+
+    /// The slice of an area spell is read when its `Duration` is not above 0, or when it is a
+    /// secondary spell that names no damage row (the musket's Sticky Bomb blast, `Duration`
+    /// 5000, data build 25810808). A secondary area that names a damage row (the ice gauntlet's
+    /// `IceMagic_Spell_Spikes_Spawn_End`) and an area that is no secondary are not read.
+    #[test]
+    fn an_area_spell_s_slice_is_read_without_a_duration_or_as_a_secondary_without_a_row() {
+        use nw_content::generated::SpellData;
+        use nw_content::table::Table;
+        const BOMB: &str = "Items/Weapons/StickyBomb_Projectile";
+        const BLAST: &str = "Items/Weapons/StickyBomb_Explosion";
+        const SPIKES: &str = "Items/Weapons/Ice_Spike_End";
+        const TRAP: &str = "Items/Weapons/Trap_Bear";
+        const AREA: &str = "Items/Weapons/Ice_Pylon";
+        let row =
+            |value: serde_json::Value| -> SpellData { serde_json::from_value(value).expect("row") };
+        let tables = Tables {
+            spell_data: vec![Table {
+                source_path: String::new(),
+                unique_id: String::new(),
+                rows: vec![
+                    row(serde_json::json!({
+                        "spell_id": "Musket_StickyBomb",
+                        "ranged_attack_profile": "Musket",
+                        "ranged_attack_name": "StickyBomb",
+                        "spell_prefab_path": BOMB,
+                        "secondary_prefab_path": BLAST,
+                        "tertiary_prefab_path": SPIKES,
+                    })),
+                    row(serde_json::json!({
+                        "spell_id": "Musket_StickyBomb_Explosion",
+                        "duration": 5000,
+                        "spell_prefab_path": BLAST,
+                    })),
+                    row(serde_json::json!({
+                        "spell_id": "IceMagic_Spell_Spikes_Spawn_End",
+                        "duration": 1000,
+                        "damage_table_row": "IceMagic_Spikes_End",
+                        "spell_prefab_path": SPIKES,
+                    })),
+                    row(serde_json::json!({
+                        "spell_id": "Musket_Trap_Set",
+                        "duration": 60000,
+                        "spell_prefab_path": TRAP,
+                    })),
+                    row(serde_json::json!({
+                        "spell_id": "IceMagic_Spell_Pylon",
+                        "duration": -1,
+                        "spell_prefab_path": AREA,
+                    })),
+                ],
+            }],
+            ..Tables::default()
+        };
+        assert_eq!(
+            BundleRows::of(&tables).area_spell_prefabs,
+            BTreeSet::from([AREA.to_owned(), BLAST.to_owned()])
+        );
+    }
+
+    #[test]
+    fn a_timed_trigger_of_a_spawner_spawns_its_slice() {
+        use nw_world::level_script::{
+            AssetRef, ReplicatedComponent, ReplicatedKind, ScriptEntity, Spawner,
+        };
+        const TIMERS: u64 = 1;
+        const DELAY: u64 = 2;
+        const MESH: u64 = 3;
+        const ASSET_GUID_LEN: usize = 16;
+        let delayed = |entity: u64, event: TriggerEvent| ReplicatedComponent {
+            kind: ReplicatedKind::DelayedEvent {
+                delay_s: 2.9,
+                event: Some((entity, event)),
+                starts_on_init: true,
+            },
+            index: 1,
+        };
+        let spawner = |on_trigger: bool| Spawner {
+            slice: Some(AssetRef {
+                guid: [0; ASSET_GUID_LEN],
+                path: BOMB_BLAST_SLICE.to_owned(),
+            }),
+            on_trigger,
+            ..Spawner::default()
+        };
+        let script = |on_trigger: bool| SliceScript {
+            entities: vec![
+                ScriptEntity {
+                    id: TIMERS,
+                    replicated: vec![
+                        delayed(MESH, TriggerEvent::Deactivate),
+                        delayed(DELAY, TriggerEvent::Trigger),
+                    ],
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: DELAY,
+                    spawner: Some(spawner(on_trigger)),
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: MESH,
+                    ..ScriptEntity::default()
+                },
+            ],
+        };
+        assert_eq!(
+            slice_script_spawns(&script(true)),
+            [bomb_spawn(BOMB_BLAST_SLICE)]
+        );
+        assert_eq!(
+            slice_script_spawns(&script(false)),
+            [],
+            "a spawner that waits for no trigger"
+        );
+    }
+
+    #[test]
+    fn a_spawned_slice_s_damage_volumes_come_later_by_its_spawn() {
+        let spawned = HashMap::from([(
+            BOMB_BLAST_SLICE.to_owned(),
+            (vec![bomb_blast()], vec![bomb_spawn(BOMB_BLAST_SLICE)]),
+        )]);
+        assert_eq!(
+            with_spawned_blasts(Vec::new(), &[bomb_spawn(BOMB_BLAST_SLICE)], &spawned),
+            [SpellBlast {
+                after_ms: BOMB_SPAWN_MS,
+                until_ms: Some(BOMB_SPAWN_MS + BOMB_BLAST_MS),
+                ..bomb_blast()
+            }],
+            "once: the spawned slice spawns itself again"
+        );
+        assert_eq!(
+            with_spawned_blasts(
+                vec![bomb_blast()],
+                &[bomb_spawn("slices/unread.dynamicslice")],
+                &spawned
+            ),
+            [bomb_blast()],
+            "a slice the paks do not hold adds nothing"
+        );
     }
 
     #[test]

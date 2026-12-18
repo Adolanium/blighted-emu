@@ -5637,6 +5637,7 @@ pub mod test_support {
                 time_for_max_speed_s: 0.0,
                 gravity_mps2: 0.0,
                 lifetime_s: TEST_SHOT_LIFETIME_S,
+                launch: None,
             },
         }];
         let mut data = build.finish(root);

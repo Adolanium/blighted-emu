@@ -363,7 +363,7 @@ mod local_data_tests {
                 .map(String::as_str),
             Some("righthandattach")
         );
-        let (stances, _) = crate::player_attacks::build_stances(&sources, &rows);
+        let (stances, _) = crate::player_attacks::build_stances(&sources, &rows, &tables);
         let committed: Vec<nw_content::player_attacks::Stance> = serde_json::from_str(
             &std::fs::read_to_string(
                 repo_root().join("bins/sim/src/world/testdata/player-attacks-25810808.json"),

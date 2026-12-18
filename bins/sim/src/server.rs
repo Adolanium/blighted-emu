@@ -2881,9 +2881,6 @@ fn spreadshot(
     let now_ms = now_ms();
     tracing::debug!(pellets = request.pellets.len(), "spread shot");
     let results = world.spreadshot(connection, &request, now_ms);
-    if results.iter().any(Result::is_ok) {
-        world.shoot_at_quest_objects(connection, now_ms);
-    }
     Some(LoopCall::Attacks(results))
 }
 

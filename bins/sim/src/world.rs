@@ -2644,8 +2644,6 @@ impl SimWorld {
             None => {}
         }
         parts.input(InputPart::Interaction);
-        self.swing_at_quest_objects(connection, records, now_ms);
-        parts.input(InputPart::QuestSwings);
         // With the fishing pole out the attack key casts and reels, and while performing it
         // plays notes: no swing.
         self.fishing_input(connection, records, now_ms);
@@ -7790,11 +7788,14 @@ impl Neighbourhood<'_> {
                 }
                 if number >= quest_objects::QUEST_OBJECT_ENTITY_BASE {
                     kinds.at(BundleEntity::QuestObjects);
-                    groups.extend(
-                        player.slots.slot(number).and_then(|slot| {
-                            quest_objects::group(self.quest_objects, number, slot)
-                        }),
-                    );
+                    groups.extend(player.slots.slot(number).and_then(|slot| {
+                        quest_objects::group(
+                            self.quest_objects,
+                            number,
+                            slot,
+                            quest_objects::level_phase(player),
+                        )
+                    }));
                     continue;
                 }
                 if number >= STATIC_ENTITY_BASE {
@@ -11405,9 +11406,6 @@ mod tests {
         const X: f32 = CELL_M / 2.0 + 1.0;
         const BLUNDERBUSS: &str = "BlunderbussT2";
         const BLUNDERBUSS_STANCE: &str = "2H_Ranged,Blunderbuss";
-        /// The input counters of the swing that breaks the nodule and of a swing at it broken.
-        const FIRST_PRESS: u16 = 10;
-        const SECOND_PRESS: u16 = 20;
         let gatherable = |id: &str, event: &str, gather_ms, respawn_ms| Gatherable {
             id: id.to_owned(),
             gather_ms,
@@ -11632,12 +11630,17 @@ mod tests {
             "the whisper plays: {read:?}"
         );
 
-        // One swing breaks the nodule; a shot breaks it again once it is back. The client
-        // repeats the first press in its next input: it does not count again.
-        let here = InputPosition::from_metres(X, 10.0, 50.0).expect("finite");
-        let press = |counter| nw_messages::ClientInputMsg::attack(here, counter).records;
-        world.swing_at_quest_objects(&who, &press(FIRST_PRESS), at);
-        world.swing_at_quest_objects(&who, &press(FIRST_PRESS), at + TICK_MS);
+        // One hit breaks the nodule; a hit breaks it again once it is back.
+        let nodule_number =
+            quest_objects::numbers_near(&world.content.quest_objects, wreck_centre, WRECK_HALF_M)
+                .next()
+                .expect("the nodule");
+        let hit_nodule =
+            |world: &mut SimWorld, at| world.quest_object_hit(entity, 1, nodule_number, at);
+        assert!(matches!(
+            hit_nodule(&mut world, at),
+            Some(Ok(AttackOutcome::Hit { .. }))
+        ));
         assert!(
             world.quests_of_player(1)[0]
                 .run
@@ -11650,7 +11653,10 @@ mod tests {
             .map(|player| {
                 player
                     .loot
-                    .opened_kind(&nw_messages::entity_ids::gde_ref_of(NODULE_ID))
+                    .opened_kind(&nw_messages::entity_ids::phased_gde_ref(
+                        NODULE_ID,
+                        crate::login::OPEN_WORLD_PHASE_ID,
+                    ))
             })
             .expect("player");
         assert_eq!(
@@ -11676,8 +11682,12 @@ mod tests {
         let hit = messages_to(&hit, 1);
         assert!(
             hit.iter().any(|message| matches!(message,
-                ServerMessage::DamageDealt(dealt) if dealt.u64_c == NODULE_ID)),
-            "the swing's 2071 names the nodule: {hit:?}"
+            ServerMessage::DamageDealt(dealt) if dealt.u64_c == NODULE_ID
+                && dealt.raw_16 == nw_messages::entity_ids::phased_gde_ref(
+                    NODULE_ID,
+                    crate::login::OPEN_WORLD_PHASE_ID,
+                ))),
+            "the hit's 2071 names the nodule in the player's phase: {hit:?}"
         );
         assert!(
             hit.iter().any(|message| matches!(message,
@@ -11688,13 +11698,16 @@ mod tests {
                 })),
             "the retail 2724 of nodule A: {hit:?}"
         );
-        world.swing_at_quest_objects(&who, &press(SECOND_PRESS), at);
-        assert!(!done(&world, "Nodules"), "a broken nodule takes no hit");
+        hit_nodule(&mut world, at);
+        assert!(
+            !done(&world, "Nodules"),
+            "a broken nodule does not count again"
+        );
         let (_, at) = step(&mut world, SWING_GAP_MS);
-        world.shoot_at_quest_objects(&who, at);
+        hit_nodule(&mut world, at);
         assert!(!done(&world, "Nodules"), "broken until it grows back");
         let (_, at) = step(&mut world, NODULE_RESPAWN_MS);
-        world.shoot_at_quest_objects(&who, at);
+        hit_nodule(&mut world, at);
         assert!(done(&world, "Nodules"));
 
         // The treasure: a gather of its quest object drops it.
