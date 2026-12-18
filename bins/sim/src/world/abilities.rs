@@ -44,7 +44,7 @@ use super::progression::Masteries;
 use super::projectile::{
     AimLine, Shot, ShotEnd, ShotHit, first_on_line, flight_ms, look_meets_level, meets_head,
 };
-use super::spell_areas::SpellArea;
+use super::spell_areas::{AreaHolder, SpellArea};
 use super::status_effects::StatusEffects;
 use super::{Player, SimWorld};
 use crate::combat::{AttackOutcome, AttackRefusal};
@@ -1569,11 +1569,13 @@ impl SimWorld {
         if inner.is_empty() {
             return;
         }
-        let (at, flight_s) = self.shot_end(caster, shot, aim, stop, met_friend);
+        let (at, flight_s, holder) = self.shot_end(caster, shot, aim, stop, met_friend);
         let opens_ms = now_ms.saturating_add(flight_ms(flight_s));
         let heal_base = self.spell_heal_base(caster.entity);
         for inner in &inner {
-            self.open_spell_area(SpellArea::new(caster, inner, at, opens_ms, heal_base));
+            self.open_spell_area(
+                SpellArea::new(caster, inner, at, opens_ms, heal_base).held_by(holder),
+            );
         }
     }
 
@@ -1593,12 +1595,13 @@ impl SimWorld {
             .collect()
     }
 
-    /// Where `shot` of `caster` along `aim` ends, and after how long (seconds): at the friend it
-    /// meets first, else at its `stop` ([`SimWorld::shot_stop`]: the mob, or the solid or ground
-    /// in front of it), else at its end ([`Shot::end`]). Retail `general-other-01`: an Orb of
-    /// Protection cast at the caster's feet spawned its impact (80.743 s) and the caster got its
-    /// heal (80.826 s). Live 2026-12-12 03:27:55.356 (sim-4): the Orb stopped on the ground
-    /// 1.17 m away and its heal area opened at the end of its reach, 48 m away.
+    /// Where `shot` of `caster` along `aim` ends, after how long (seconds), and what it stuck
+    /// to ([`AreaHolder`]): the friend it meets first, else its `stop` ([`SimWorld::shot_stop`]:
+    /// the mob, or the solid or ground in front of it), else its end ([`Shot::end`]). Retail
+    /// `general-other-01`: an Orb of Protection cast at the caster's feet spawned its impact
+    /// (80.743 s) and the caster got its heal (80.826 s). Live 2026-12-12 03:27:55.356 (sim-4):
+    /// the Orb stopped on the ground 1.17 m away and its heal area opened at the end of its
+    /// reach, 48 m away.
     fn shot_end(
         &mut self,
         caster: &Caster,
@@ -1606,10 +1609,12 @@ impl SimWorld {
         aim: AimLine,
         stop: ShotEnd,
         met_friend: Option<(u64, f32)>,
-    ) -> (Position, f32) {
+    ) -> (Position, f32, AreaHolder) {
         let stopped = match stop {
-            ShotEnd::Body { target, flight_s } => self.target_at(target).map(|at| (at, flight_s)),
-            ShotEnd::Level { stop, flight_s } => Some((stop.at, flight_s)),
+            ShotEnd::Body { target, flight_s } => self
+                .target_at(target)
+                .map(|at| (at, flight_s, AreaHolder::Target(target))),
+            ShotEnd::Level { stop, flight_s } => Some((stop.at, flight_s, AreaHolder::Level)),
             ShotEnd::Free => None,
         };
         let friend = met_friend.and_then(|(bits, flight_s)| {
@@ -1618,7 +1623,7 @@ impl SimWorld {
                 .get::<super::Body>(Entity::from_bits(bits))?
                 .motion
                 .position();
-            Some((at, flight_s))
+            Some((at, flight_s, AreaHolder::Friend(bits)))
         });
         let first = match (stopped, friend) {
             (Some(stopped), Some(friend)) => Some(if friend.1 < stopped.1 {
@@ -1630,7 +1635,11 @@ impl SimWorld {
         };
         first.unwrap_or_else(|| {
             let (distance_m, time_s) = shot.end();
-            (ahead_of(caster.from, aim.yaw, distance_m), time_s)
+            (
+                ahead_of(caster.from, aim.yaw, distance_m),
+                time_s,
+                AreaHolder::Level,
+            )
         })
     }
 
