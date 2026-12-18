@@ -4022,6 +4022,8 @@ mod tests {
     const LAKESIDE_CART: &str = "io_preddieuencounter_lakeside_cart";
     /// The storm priest's swarmer portal, a nested object ([`NESTED_OBJECTS`]).
     const CHAPLAIN_PORTAL: &str = "damned_cultist_chaplain_portal";
+    /// The start object of `WorldEvent_Enc_99B_MSQ_YonasRetreat` (`The Gates of Great Cleave`).
+    const YONAS_RETREAT_OBJECT: &str = "io_99b_msq_05_yonasretreatprox";
     const ADD_VITALS: &str = "Risen_DG_Windsward_00";
     const LEVEL: u32 = 25;
     const T0: u64 = 1_000;
@@ -4075,9 +4077,15 @@ mod tests {
             at: [f32; 3],
             yaw_deg: f32,
         ) -> Option<u64> {
-            let object = [START_OBJECT, HAZARD_OBJECT, LAKESIDE_CART, CHAPLAIN_PORTAL]
-                .iter()
-                .any(|part| slice.contains(part));
+            let object = [
+                START_OBJECT,
+                HAZARD_OBJECT,
+                LAKESIDE_CART,
+                CHAPLAIN_PORTAL,
+                YONAS_RETREAT_OBJECT,
+            ]
+            .iter()
+            .any(|part| slice.contains(part));
             object.then(|| {
                 self.next += 1;
                 self.health.insert(self.next, OBJECT_HEALTH);
@@ -7700,6 +7708,60 @@ mod tests {
             "{after_ms} ms after the cart"
         );
         assert!(carts.len() >= 2, "the event comes back after its end");
+    }
+
+    /// `99B_MSQ_05_findingfort` (`The Gates of Great Cleave`) waits for the success event of
+    /// `WorldEvent_Enc_99B_MSQ_YonasRetreat`. A player uses its start object, then kills every
+    /// mob its waves spawn: the encounter ends, so its success event goes out (a Discord report:
+    /// the quest stayed at that step after the waves were cleared).
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_real_yonas_retreat_ends_when_its_waves_are_killed() {
+        use nw_content::layout::repo_layout;
+        use nw_world::dungeon_scripts::DungeonScripts;
+        const YONAS_RETREAT: &str = "WorldEvent_Enc_99B_MSQ_YonasRetreat";
+        const SUCCESS: &str = "99B_MSQ_05_YonasRetreat_WaveComplete";
+        /// The waves' spawns: six swarmers, two hounds, a cultist and a swordsman.
+        const WAVE_MOBS: usize = 10;
+        const STEP_MS: u64 = 500;
+        /// Past the last wave's last spawn (25 s) and its 30 s wave time.
+        const RUN_MS: u64 = 120_000;
+        let scripts = DungeonScripts::load(&repo_layout()).expect("dungeon scripts file");
+        let retreat = scripts
+            .game_mode(OPEN_WORLD_LEVEL)
+            .expect("open world")
+            .encounters
+            .iter()
+            .find(|encounter| encounter.name == YONAS_RETREAT)
+            .expect("the Yonas retreat")
+            .clone();
+        let at = retreat.position;
+        let mut run = DungeonRun::of_open_world(script(vec![retreat]), open_rules(), &|_| false);
+        assert_eq!(
+            run.success_event_of(0).map(|(_, _, event)| event),
+            Some(SUCCESS)
+        );
+        let mut host = Host::default();
+        let mut done_ms = None;
+        let mut now = T0;
+        while now < T0 + RUN_MS && done_ms.is_none() {
+            now += STEP_MS;
+            let outcomes = run.tick(&mut host, &view(&[at]), &[], now);
+            if outcomes.contains(&ScriptOutcome::EncounterDone(0)) {
+                done_ms = Some(now);
+            }
+            // The player uses the start object and kills each mob as it comes.
+            for entity in 1..=host.next {
+                host.health.entry(entity).and_modify(|health| *health = 0);
+            }
+        }
+        let mobs = host
+            .spawned
+            .iter()
+            .filter(|(spawned, _)| !spawned.contains(YONAS_RETREAT_OBJECT))
+            .count();
+        assert_eq!(mobs, WAVE_MOBS, "{:?}", host.spawned);
+        assert!(done_ms.is_some(), "the encounter ended: {:?}", host.spawned);
     }
 
     /// The open world script file keeps the spawn counts and comebacks the retail ledgers show:
