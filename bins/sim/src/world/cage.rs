@@ -31,7 +31,7 @@ use super::abilities::{
     PlayerHolder,
 };
 use super::fishing::FISHING_SLOT;
-use super::gathering::CageGather;
+use super::gathering::{CageGather, GATHER_IMPACT_MARKER};
 use super::gear::{Gear, HandMove, unix_ns};
 use super::hit_reaction::GRIT_MAX;
 use crate::player_content::PlayerContent;
@@ -426,6 +426,10 @@ pub(super) fn step(
         parts.input(InputPart::ActionRunner);
         let markers =
             MoveMarkers::read(|marker| runner.marker(player.slayer.cage_state(), &frame, marker));
+        player.gather_impacts.note(
+            runner.marker(player.slayer.cage_state(), &frame, GATHER_IMPACT_MARKER),
+            now_ms,
+        );
         // The body turns by the running actions' facing entries and rolls by their clip motion.
         let body_motion = runner.body_motion(player.slayer.cage_state(), &frame);
         parts.input(InputPart::ActionMarkers);

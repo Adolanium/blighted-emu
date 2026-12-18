@@ -1251,6 +1251,8 @@ struct Player {
     social: social_states::PlayerSocial,
     /// The counters of its own gather state ([`GatherCounters`]).
     gathers: GatherCounters,
+    /// The impacts of its gather swings ([`gathering::GatherImpacts`]).
+    gather_impacts: gathering::GatherImpacts,
     /// Its turns of each cyclic gatherable whose gatherable shows in many states (a puzzle
     /// stone), by lowercase variant id: the state it sees is the turns modulo its states, from 0
     /// (retail `99c_msq_03_ancientbridge`: the first turn of a stone was its state 0, the third
@@ -6511,6 +6513,7 @@ impl SimWorld {
                     game_events: game_event_log::GameEventLog::default(),
                     social: social_states::PlayerSocial::default(),
                     gathers: GatherCounters::default(),
+                    gather_impacts: gathering::GatherImpacts::default(),
                     cyclic_turns: arrival
                         .progression
                         .cyclic_turns
@@ -13926,6 +13929,183 @@ mod tests {
         world.combat.data = data;
     }
 
+    /// A world of the player script runner over `data`, with the gatherables `gatherables` and
+    /// the tool efficiencies of `tables`: player 1 is in the world with the pick in its mining
+    /// tool slot and a node of each gatherable of `nodes` at its place. Its connection and
+    /// entity.
+    #[cfg(feature = "local-data")]
+    fn pick_holder_world(
+        data: nw_content::combat::CombatData,
+        tables: &nw_content::generated::Tables,
+        gatherables: nw_content::gathering::Gatherables,
+        nodes: &[&str],
+    ) -> (SimWorld, ConnectionRef, Entity) {
+        let mut world = runner_world_over(data);
+        world.content = Arc::new(PlayerContent {
+            kits: gear::tests::kits_with(&[(gathering::tests::PICK, "EquippableTool+Axe+PickAxe")]),
+            gatherables,
+            tools: nw_content::gathering::ToolEfficiencies::from_tables(tables),
+            ..PlayerContent::default()
+        });
+        // A backstory gives the player its gear, so the pick can go in the tool slot.
+        let mut admit = admit_at(1, 0.0, true);
+        admit.backstory = Some(gear::tests::BACKSTORY.to_owned());
+        world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+        let a = connection(1);
+        let entity = world.by_connection[&a];
+        // In the world already, as `join` puts a player.
+        world
+            .world
+            .get_mut::<Vitals>(entity)
+            .expect("vitals")
+            .spawned = true;
+        gathering::tests::place_nodes(&mut world, 1, nodes);
+        let pick = world
+            .content
+            .kits
+            .item(gathering::tests::PICK)
+            .cloned()
+            .expect("pick");
+        let mining_slot = gathering::tradeskill_tool_slot("Mining").expect("tool slot");
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.gear.as_mut().expect("gear").renew(
+                &pick,
+                (1, mining_slot),
+                0,
+                ItemReason::GmGive,
+            );
+        }
+        (world, a, entity)
+    }
+
+    /// A mining gather of a vein whose `WaitForImpact` is true ends at the first impact of the
+    /// pick's swing after its work, not when its work is done: the runner plays the pick's
+    /// `Gather` (2H, 1,733 ms, its `GatherMomentOfImpact` from 867 ms, again from 1,700 ms), so
+    /// its impacts come one swing apart from 0.867 s after the gather's start (retail
+    /// `gathering_S-M-L_orichalcum_nodes`: 7.648 and 9.369 s for 6.587 and 8.525 s of work).
+    /// Discord report: an iron pick at 215% stuttered and the player stayed crouched; the
+    /// gather ended in the middle of a swing.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_mining_gather_that_waits_for_impact_ends_at_the_swing_s_impact() {
+        use nw_messages::ClientActivity;
+        use nw_messages::client_input::GATHER_KIND;
+        const FIRST: u16 = 40;
+        const FRAME_MS: u64 = 33;
+        const NODE_TARGET: u8 = 0x5b;
+        /// The pick's first impact after the gather's start, its swing's repeat (the
+        /// transition's start) and its fragment's length, ms.
+        const FIRST_IMPACT_MS: u64 = 867;
+        const SWING_MS: u64 = 1_700;
+        const FRAGMENT_MS: u64 = 1_733;
+        let layout = nw_content::layout::repo_layout();
+        let bundle = nw_content::ContentBundle::load(&layout).expect("bundle");
+        let rows = crate::config::tests::committed().combat.rows();
+        let data = nw_content::combat::CombatData::from_tables(&bundle.tables, &rows)
+            .expect("combat")
+            .with_player_attacks(crate::combat::test_support::test_player_attacks());
+        let gatherables = nw_content::gathering::Gatherables::from_tables(&bundle.tables);
+        let vein = gatherables
+            .iter()
+            .filter(|gatherable| {
+                !gatherable.by_hand
+                    && gatherable.action.as_deref() == Some("Mining")
+                    && gatherable.fragment.is_none()
+                    && !gatherable.loot_container
+                    && gatherable.game_event.is_none()
+                    && gatherables
+                        .ends_at_impact(nw_formats::objectstream::lowercase_crc32(&gatherable.id))
+            })
+            .map(|gatherable| gatherable.id.clone())
+            .min()
+            .expect("a vein that waits for impact");
+        let (mut world, a, entity) = pick_holder_world(data, &bundle.tables, gatherables, &[&vein]);
+        let _ = world.ask_interaction(&a, Some(GATHER_KIND));
+        let request = InteractionRequest {
+            target: [NODE_TARGET; nw_messages::wire::RAW_ID_LEN],
+            target_entity: u64::from(NODE_TARGET),
+            interaction: u64::from(NODE_TARGET),
+            kind: GATHER_KIND,
+            gatherable: Some(nw_formats::objectstream::lowercase_crc32(&vein)),
+        };
+        world.gather_open_world(entity, 1, request, &[], NOW);
+        let work_end_ms = world
+            .open_gathers
+            .first()
+            .expect("the gather runs")
+            .end_ms();
+        let at = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        let view = LookDir {
+            yaw: 0.0,
+            pitch: 0.3,
+        };
+        let mut now = NOW;
+        let mut before = standing();
+        let mut counter = FIRST;
+        let mut impacts: Vec<u64> = Vec::new();
+        while !world.open_gathers.is_empty() {
+            assert!(
+                now <= work_end_ms + 2 * FRAGMENT_MS,
+                "the gather ends within a swing of its work"
+            );
+            let activity = if counter == FIRST {
+                ClientActivity::Interaction
+            } else {
+                ClientActivity::Gathering
+            };
+            let controls = standing().with_activity(activity);
+            let record = camera_record(counter, at, view, [0.0; 2], &controls, &before);
+            before = controls;
+            let _ = world.move_from_input(&a, &[record], now);
+            let impact = world
+                .world
+                .get::<Player>(entity)
+                .and_then(|player| player.gather_impacts.last_start_ms());
+            if let Some(impact) = impact
+                && impacts.last() != Some(&impact)
+            {
+                impacts.push(impact);
+            }
+            now += FRAME_MS;
+            counter += 1;
+            let _ = tick(&mut world, now);
+        }
+        let first = *impacts.first().expect("the swing has impacts");
+        assert!(
+            (NOW + FIRST_IMPACT_MS - FRAME_MS..=NOW + FIRST_IMPACT_MS + FRAME_MS).contains(&first),
+            "first impact at {} ms",
+            first - NOW
+        );
+        assert!(
+            impacts
+                .windows(2)
+                .all(|pair| (SWING_MS..=FRAGMENT_MS + FRAME_MS).contains(&(pair[1] - pair[0]))),
+            "one impact a swing: {impacts:?}"
+        );
+        let impact_after_work = impacts
+            .iter()
+            .copied()
+            .find(|impact| *impact >= work_end_ms)
+            .expect("an impact after the work");
+        assert!(
+            impact_after_work - work_end_ms > FRAME_MS,
+            "the vein's work ends between two impacts, so the work alone would end it sooner"
+        );
+        assert!(
+            (impact_after_work..=impact_after_work + FRAME_MS).contains(&now),
+            "ended at {} ms, work done at {} ms, impact at {} ms",
+            now - NOW,
+            work_end_ms - NOW,
+            impact_after_work - NOW
+        );
+    }
+
     /// [`runner_world`] over the combat data `data` (its weapon and stance rows).
     fn runner_world_over(data: nw_content::combat::CombatData) -> SimWorld {
         let combat = crate::config::tests::committed().combat_settings(
@@ -14177,7 +14357,6 @@ mod tests {
     #[cfg(feature = "local-data")]
     #[test]
     fn the_runner_plays_the_retail_gather_and_station_sequences_from_the_game_data() {
-        use nw_content::gathering::ToolEfficiencies;
         use nw_messages::ClientActivity;
         use nw_messages::client_input::{CRAFTING_STATION_KIND, GATHER_KIND};
         /// The retail sequences (`player-sequences.json`).
@@ -14248,49 +14427,12 @@ mod tests {
                          open: &dyn Fn(&mut SimWorld, Entity),
                          activity: &dyn Fn(u16) -> ClientActivity|
          -> Vec<u64> {
-            let mut world = runner_world_over(data.clone());
-            world.content = Arc::new(PlayerContent {
-                kits: gear::tests::kits_with(&[(
-                    gathering::tests::PICK,
-                    "EquippableTool+Axe+PickAxe",
-                )]),
-                gatherables: gatherables.clone(),
-                tools: ToolEfficiencies::from_tables(&bundle.tables),
-                ..PlayerContent::default()
-            });
-            // A backstory gives the player its gear, so the pick can go in the tool slot.
-            let mut admit = admit_at(1, 0.0, true);
-            admit.backstory = Some(gear::tests::BACKSTORY.to_owned());
-            world.admit(&admit, NOW, SERVER_TIME).expect("admit");
-            let a = connection(1);
-            let entity = world.by_connection[&a];
-            // In the world already, as `join` puts a player.
-            world
-                .world
-                .get_mut::<Vitals>(entity)
-                .expect("vitals")
-                .spawned = true;
-            gathering::tests::place_nodes(
-                &mut world,
-                1,
+            let (mut world, a, entity) = pick_holder_world(
+                data.clone(),
+                &bundle.tables,
+                gatherables.clone(),
                 &[&vein, &by_hand, &handpicked, &pondered],
             );
-            let pick = world
-                .content
-                .kits
-                .item(gathering::tests::PICK)
-                .cloned()
-                .expect("pick");
-            let mining_slot = gathering::tradeskill_tool_slot("Mining").expect("tool slot");
-            {
-                let mut player = world.world.get_mut::<Player>(entity).expect("player");
-                player.gear.as_mut().expect("gear").renew(
-                    &pick,
-                    (1, mining_slot),
-                    0,
-                    ItemReason::GmGive,
-                );
-            }
             let _ = world.ask_interaction(&a, Some(kind));
             open(&mut world, entity);
             let at = world
