@@ -4370,6 +4370,9 @@
             },
             {
               "check": "A quest step that hands the player a carried item (`TaskGiveAndTakeItem`) gives it at the step's start, also when its row has a chest drop chance, and takes it back when the quest ends (2026-12-17, tests). Bug (live 2026-12-16): Woes of the Wise (`FactionIntro_Syndicate_Vector`) showed no task and could not go on, because the server waited for the note to drop from a chest; one player got it only by chance from a chest the next day. The Idle Squire (`C91_FQ_03_Vector`) stalled the same way. In 21 retail captures of such steps the step was done in the same update as its start, with no chest opened. A saved quest that waits on such a step gets its item at the next login. Not seen live.",
+              "proof": "tests"
+            },
+            {
               "check": "Brightwood's Yonas retreat encounter ends when its 10 wave mobs die and sends `99B_MSQ_05_YonasRetreat_WaveComplete` (2026-12-17, test on the real script). Open: a player stopped in `99B_MSQ_05_findingfort`; where it stops is Unknown and needs a log or the retail capture of that quest.",
               "proof": "tests"
             }
