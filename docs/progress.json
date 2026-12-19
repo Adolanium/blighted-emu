@@ -2496,6 +2496,10 @@
               "proof": "tests"
             },
             {
+              "check": "A bow staggered 0.27 s into Splinter Shot shoots its hip shot at the next click after the stagger, with keyboard and controller (2026-12-19, tests). A Discord report from a build of 2026-11-30: after that stagger the bow's basic shots stopped for the session while its abilities still fired. That build's shot path is gone since 2026-12-07; the shots now come from the game's action lists.",
+              "proof": "tests"
+            },
+            {
               "check": "A click in an ability's aim counts when two input messages come before one server tick (tests only, 2026-11-20). The client sends a message about every 30 ms and the server ticks every 33 ms, so often two messages come before one tick. Before, the second message took the first one's inputs away, and with them the click (`attack_shoot` is on only in the frame of the press, for the left mouse button and for a pad's right trigger alike): in the live test of the same night, two of three clicks in Rain of Arrows' aim placed nothing.",
               "proof": "tests"
             },
@@ -3098,6 +3102,10 @@
             {
               "check": "Some respawn points.",
               "proof": "none"
+            },
+            {
+              "check": "A new character that dies near its start beach respawns at the beach's watchtower, its own respawn point until its first inn (2026-12-19, tests only). Bug (Discord report): a character that died on the Windsward beach came back at the nearest open-world point, an outpost 970 m away. The watchtower is the client's `StartingBeach` respawn type (8).",
+              "proof": "tests"
             },
             {
               "check": "A player saved dead logs in dead and lives again at its respawn request (bots, 2026-11-21: two hunt bots saved at no health respawned at their login and were saved alive).",

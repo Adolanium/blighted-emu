@@ -11437,6 +11437,76 @@ mod tests {
                 );
             }
 
+            /// A discord report (a build of 2026-11-30): a stagger 0.27 s after the bow's Splinter
+            /// Shot went out (`Bow_SpreadShot`, `Bow_ExplosionShot_Projectile`), and the bow's
+            /// basic shots stopped for the rest of the session while its abilities still fired.
+            /// The shot of a click after the stagger goes out, with keyboard and controller.
+            #[test]
+            fn a_bow_staggered_in_its_splinter_shot_shoots_its_hip_shot_after_the_stagger() {
+                use crate::world::Vitals;
+                use crate::world::attack::Blow;
+                use crate::world::hit_reaction::test_support::with_reactions;
+                use crate::world::tests::replace_combat_data;
+                const SPLINTER_SHOT: &str = "Ability_Bow_SplinterShot";
+                /// From the shot to the stagger, as in the report.
+                const STAGGER_AFTER_MS: u64 = 270;
+                /// A front stagger of a mob: power level 2, a `HitStun` of 18 frames (retail
+                /// newchar 2026-09-18, the great sword's `r_R2_F`).
+                const STAGGER: Blow = Blow {
+                    stamina: 0.0,
+                    ranged: false,
+                    blockable: true,
+                    power_level: 2,
+                    hit_stun: 18,
+                    stagger: 0.0,
+                    breakout: 0.0,
+                    critical: false,
+                };
+                /// Long after the stagger and the ability's cooldown step.
+                const AFTER_MS: u64 = 3_000;
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven =
+                        Driven::facing_mob(RETAIL, &[Armed::of(BOW, &[SPLINTER_SHOT])]);
+                    let data = with_reactions((*driven.world.combat.data).clone());
+                    replace_combat_data(&mut driven.world, Arc::new(data));
+                    driven.device = device;
+                    driven.read(&[Q]);
+                    let shot_ms = driven.now_ms();
+                    driven.idle_until(shot_ms + STAGGER_AFTER_MS);
+                    assert!(
+                        driven.runs("Bow_SpreadShot"),
+                        "{device:?}: the Splinter Shot plays: {:?}",
+                        driven.running()
+                    );
+                    let entity = driven.entity;
+                    driven.world.react_to_hit(
+                        entity,
+                        mob_entity(0),
+                        STAGGER,
+                        None,
+                        NOW + driven.now_ms(),
+                    );
+                    let staggered = driven
+                        .world
+                        .world
+                        .get::<Vitals>(entity)
+                        .is_some_and(|vitals| vitals.reaction.is_some());
+                    assert!(staggered, "{device:?}: the hit staggers");
+                    driven.idle_until(shot_ms + AFTER_MS);
+                    let pressed_ms = driven.now_ms() + TICK_MS;
+                    let mut swings = driven.read(&[CLICK]).swings;
+                    swings.extend(swings_of(driven.idle_until(pressed_ms + RUN_MS)));
+                    assert_eq!(
+                        swings,
+                        [(
+                            shot_action(&driven, BOW, false),
+                            fragment_start_ms(pressed_ms)
+                        )],
+                        "{device:?}"
+                    );
+                }
+            }
+
             /// Retail musket (rifle study 2026-11-20): the first aimed shot goes out 267 ms after
             /// the aim's start; presses in the shot's reload before its `18=1716` step fire
             /// nothing; a later one waits for the next shot 1,734 ms after the shot before. Live
