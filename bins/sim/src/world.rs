@@ -2637,6 +2637,14 @@ impl SimWorld {
         // The records of the input read its interaction request as they run the lists.
         let request = input.interaction();
         let ended = self.ask_interaction(connection, request.as_ref().map(|request| request.kind));
+        let (gather, request) = match request {
+            Some(request) if opens_before_its_records(request.kind) => (Some(request), None),
+            other => (None, other),
+        };
+        if let Some(gather) = gather {
+            self.note_summoning_choice(connection, input.interaction_action());
+            self.interact(connection, gather, &input.interaction_name(), now_ms);
+        }
         parts.input(InputPart::Interaction);
         self.travel_input(connection, records);
         parts.input(InputPart::Travel);
@@ -6715,6 +6723,21 @@ fn facet_number(target: &[u8; nw_messages::wire::RAW_ID_LEN]) -> u64 {
     let mut first = [0; 8];
     first.copy_from_slice(&target[..8]);
     u64::from_be_bytes(first)
+}
+
+/// Whether an interaction request of kind `kind` (a gather or a water gather) opens before the
+/// records of its input run the player's lists ([`SimWorld::client_input`]): the client's
+/// `Gather` action picks its fragment entry in the record that asks, with the tag the
+/// gatherable gives (`InteractingGatherable`, [`gathering::cage_gather`]) and the tool in the
+/// gather hand already on. Ours opened the gather after the record ran: that record found no
+/// gatherable tag and played the default `Gather` entry, whose `SetCrouch` marker crouches
+/// (sequence 3832; Observed: live 2026-12-19 04:02:37.770 UTC, the `LootLargeT1` gather of
+/// a large chest started 3832 and its `Handcrafting` entry 3810 only 19 records later; a tree
+/// chop played the crouch before the chop). Retail plays the gatherable's own entry from the
+/// start (`player-sequences.json` `gathers`: `LootContainer` 3810, `Chopping` 3825, `Mining`
+/// 2161; only a gather of action `None`, `Cutting` or `Dressing` crouches).
+const fn opens_before_its_records(kind: u8) -> bool {
+    matches!(kind, GATHER_KIND | WATER_GATHER_KIND)
 }
 
 /// The answer to player `number`'s gather `request` (3743; ftue-static-entities note, section
@@ -14503,14 +14526,21 @@ mod tests {
     /// the retail sequences mined from the captures (`player-sequences.json` `gathers` and
     /// `stations`, wire numbers): a tool gather of a `Mining` vein with the pick in the gather
     /// hand plays `2161` (`Gather` entry `2H_Melee,Pick,Mining`), a gather by hand of a
-    /// `Handcrafting` gatherable `3810`, one of gathering action `None` (tag `Handpicking`)
+    /// `Handcrafting` gatherable or of a chest or crate (`LootContainer`) `3810`, one of gathering action `None` (tag `Handpicking`)
     /// `3832`, one whose gatherable names the fragment `Emote_Pondering` `2739`, and a smelter
     /// (`Smelting3`) `3490` (`Smelting_Craft`).
     /// The records hold the inputs of the retail client's activity: the first record of a
     /// gather request and the records at a station an interaction
     /// ([`nw_messages::client_keys::INTERACTION_INPUTS`]), the next ones of a gather
     /// [`nw_messages::client_keys::GATHERING_INPUTS`], the records while a station crafts
-    /// [`nw_messages::client_keys::CRAFTING_INPUTS`].
+    /// [`nw_messages::client_keys::CRAFTING_INPUTS`]. A gather's inputs ask for it in each
+    /// record, as the client's do, and its retail sequence is the first the server sends: the
+    /// crouching `3832` of a gather by hand of action `None` comes before no other
+    /// ([`opens_before_its_records`]; live 2026-12-19, a large chest's loot played `3832`
+    /// first). The chest's loot keeps its one start for as long as retail held it (5.1 s,
+    /// `newchar-retail-2026-09-18` record 9471), past the end of its 1.9 s `Handcrafting` row
+    /// (`CageRunner::request_holds`; live 2026-12-19, ours started it again every 1.9 s).
+    /// Discord bug: crouching and standing to loot a large chest.
     #[cfg(feature = "local-data")]
     #[test]
     fn the_runner_plays_the_retail_gather_and_station_sequences_from_the_game_data() {
@@ -14526,13 +14556,18 @@ mod tests {
         /// and the smelter's station entry.
         const MINING: &str = "Mining";
         const HANDCRAFTING: &str = "Handcrafting";
+        /// A chest's or a crate's gathering action (tag `Handcrafting`, retail `3810`).
+        const LOOT_CONTAINER: &str = "LootContainer";
         const NO_ACTION: &str = "None";
         const PONDERING: &str = "Emote_Pondering";
         const SMELTER: &str = "Smelting3";
-        /// The first slot's sequence child (slayer note).
+        /// The first slot's start record and sequence children (slayer note).
+        const START_CHILD: usize = 14;
         const SEQUENCE_CHILD: usize = 15;
         const FIRST: u16 = 40;
         const RECORDS: u16 = 30;
+        /// The large chest of retail's loot of one start (5.1 s).
+        const LARGE_CHEST: &str = "LootLargeT1";
         const FRAME_MS: u64 = 33;
         const NODE_TARGET: u8 = 0x5b;
         /// The records at the station before its craft starts.
@@ -14569,6 +14604,21 @@ mod tests {
             )
         };
         let by_hand = of_action(HANDCRAFTING, true);
+        // Retail's large chest: a loot container of no game event, taken by hand.
+        let chest = gatherables
+            .iter()
+            .find(|gatherable| {
+                gatherable.id == LARGE_CHEST
+                    && gatherable.by_hand
+                    && gatherable.loot_container
+                    && gatherable.action.as_deref() == Some(LOOT_CONTAINER)
+                    && gatherable.fragment.is_none()
+                    && gatherable.game_event.is_none()
+            })
+            .unwrap_or_else(|| panic!("{LARGE_CHEST} of gathering action {LOOT_CONTAINER}"));
+        // Its records from the first to the last of its gather.
+        let loot_records = u16::try_from(chest.gather_ms.div_ceil(FRAME_MS)).expect("records");
+        let chest = chest.id.clone();
         let handpicked = of_action(NO_ACTION, true);
         let vein = of_action(MINING, false);
         // Each gatherable of the fragment is a quest's scroll (a loot container with a game
@@ -14579,18 +14629,23 @@ mod tests {
         );
         // Each case runs in a new world: the player asks for `kind`, `open` starts its use, and
         // its records hold the inputs of the activity `activity` gives for their place from the
-        // first.
+        // first. A gather's records ask for it themselves (`asked`), and its input opens it.
+        // The first slot's sequences and starts it sends in `records` records.
         let sequences = |kind: u8,
+                         asked: Option<InteractionRequest>,
                          open: &dyn Fn(&mut SimWorld, Entity),
-                         activity: &dyn Fn(u16) -> ClientActivity|
-         -> Vec<u64> {
+                         activity: &dyn Fn(u16) -> ClientActivity,
+                         records: u16|
+         -> (Vec<u64>, Vec<Vec<u8>>) {
             let (mut world, a, entity) = pick_holder_world(
                 data.clone(),
                 &bundle.tables,
                 gatherables.clone(),
-                &[&vein, &by_hand, &handpicked, &pondered],
+                &[&vein, &by_hand, &chest, &handpicked, &pondered],
             );
-            let _ = world.ask_interaction(&a, Some(kind));
+            if asked.is_none() {
+                let _ = world.ask_interaction(&a, Some(kind));
+            }
             open(&mut world, entity);
             let at = world
                 .world
@@ -14602,43 +14657,57 @@ mod tests {
                 yaw: 0.0,
                 pitch: 0.3,
             };
-            let mut now = NOW;
+            // The own card goes out first, with its stand (`SPAWN_MOVEMENT`), as a live
+            // player's did long before a gather.
+            let mut now = NOW + OWN_CARD_DELAY_MS;
+            let _ = tick(&mut world, now);
             let mut sent = Vec::new();
+            let mut starts = Vec::new();
             let mut before = standing();
-            for counter in FIRST..FIRST + RECORDS {
+            for counter in FIRST..FIRST + records {
                 let controls = standing().with_activity(activity(counter - FIRST));
                 let record = camera_record(counter, at, view, [0.0; 2], &controls, &before);
                 before = controls;
-                let _ = world.move_from_input(&a, &[record], now);
+                match asked {
+                    Some(request) => {
+                        let input = ClientInputMsg {
+                            records: vec![record],
+                            ..ClientInputMsg::default()
+                        }
+                        .interacting(
+                            nw_messages::client_input::Bit8::of_interaction(request, &[])
+                                .expect("request body"),
+                        );
+                        let _ = world.client_input(&a, &input, now);
+                        assert!(
+                            gathering::cage_gather(&world.open_gathers, 1).is_some(),
+                            "the gather runs from its first record: record {counter}"
+                        );
+                    }
+                    None => {
+                        let _ = world.move_from_input(&a, &[record], now);
+                    }
+                }
                 now += FRAME_MS;
                 let out = tick(&mut world, now);
-                sent.extend(
-                    alc_children(&states_of(&world, &out.messages, &a, 1))
-                        .into_iter()
-                        .filter(|(child, _)| *child == SEQUENCE_CHILD)
-                        .filter_map(|(_, value)| {
-                            nw_messages::wire::Reader::new(&value).prefixed().ok()
-                        }),
-                );
+                for (child, value) in alc_children(&states_of(&world, &out.messages, &a, 1)) {
+                    match child {
+                        START_CHILD => starts.push(value),
+                        SEQUENCE_CHILD => {
+                            sent.extend(nw_messages::wire::Reader::new(&value).prefixed().ok());
+                        }
+                        _ => {}
+                    }
+                }
             }
-            sent
+            (sent, starts)
         };
-        let gather = |gatherable: &str| {
-            let gatherable = gatherable.to_owned();
-            move |world: &mut SimWorld, entity: Entity| {
-                let request = InteractionRequest {
-                    target: [NODE_TARGET; nw_messages::wire::RAW_ID_LEN],
-                    target_entity: u64::from(NODE_TARGET),
-                    interaction: u64::from(NODE_TARGET),
-                    kind: GATHER_KIND,
-                    gatherable: Some(nw_formats::objectstream::lowercase_crc32(&gatherable)),
-                };
-                world.gather_open_world(entity, 1, request, &[], NOW);
-                assert!(
-                    gathering::cage_gather(&world.open_gathers, 1).is_some(),
-                    "the gather of {gatherable} runs"
-                );
-            }
+        let gather_request = |gatherable: &str| InteractionRequest {
+            target: [NODE_TARGET; nw_messages::wire::RAW_ID_LEN],
+            target_entity: u64::from(NODE_TARGET),
+            interaction: u64::from(NODE_TARGET),
+            kind: GATHER_KIND,
+            gatherable: Some(nw_formats::objectstream::lowercase_crc32(gatherable)),
         };
         let gathering = |place: u16| {
             if place == 0 {
@@ -14647,28 +14716,45 @@ mod tests {
                 ClientActivity::Gathering
             }
         };
-        let mining = sequences(GATHER_KIND, &gather(&vein), &gathering);
-        assert!(
-            mining.contains(&MINING_SEQUENCE),
-            "{vein} mined: {mining:?}"
+        let gathered = |gatherable: &str, records: u16| {
+            sequences(
+                GATHER_KIND,
+                Some(gather_request(gatherable)),
+                &|_, _| {},
+                &gathering,
+                records,
+            )
+        };
+        for (gatherable, retail) in [
+            (&vein, MINING_SEQUENCE),
+            (&by_hand, HANDCRAFTING_SEQUENCE),
+            (&chest, HANDCRAFTING_SEQUENCE),
+            (&handpicked, HANDPICKING_SEQUENCE),
+            (&pondered, PONDERING_SEQUENCE),
+        ] {
+            let (sent, _) = gathered(gatherable, RECORDS);
+            assert_eq!(
+                sent.first(),
+                Some(&retail),
+                "{gatherable}: the retail sequence first: {sent:?}"
+            );
+            assert!(
+                retail == HANDPICKING_SEQUENCE || !sent.contains(&HANDPICKING_SEQUENCE),
+                "{gatherable}: no crouching gather: {sent:?}"
+            );
+        }
+        // Each start goes out with its echo ([`slayer`] `ECHO_STATES`).
+        let (mut loot, mut loot_starts) = gathered(&chest, loot_records);
+        loot.dedup();
+        loot_starts.dedup();
+        assert_eq!(
+            (loot.as_slice(), loot_starts.len()),
+            (&[HANDCRAFTING_SEQUENCE][..], 1),
+            "{chest}: one loot, one start, as retail: {loot:?} {loot_starts:?}"
         );
-        let by_hand_sent = sequences(GATHER_KIND, &gather(&by_hand), &gathering);
-        assert!(
-            by_hand_sent.contains(&HANDCRAFTING_SEQUENCE),
-            "{by_hand} by hand: {by_hand_sent:?}"
-        );
-        let handpicked_sent = sequences(GATHER_KIND, &gather(&handpicked), &gathering);
-        assert!(
-            handpicked_sent.contains(&HANDPICKING_SEQUENCE),
-            "{handpicked} picked by hand: {handpicked_sent:?}"
-        );
-        let pondered_sent = sequences(GATHER_KIND, &gather(&pondered), &gathering);
-        assert!(
-            pondered_sent.contains(&PONDERING_SEQUENCE),
-            "{pondered} with its own fragment: {pondered_sent:?}"
-        );
-        let smelting = sequences(
+        let (smelting, _) = sequences(
             CRAFTING_STATION_KIND,
+            None,
             &|world, entity| {
                 world
                     .world
@@ -14683,6 +14769,7 @@ mod tests {
                     ClientActivity::Crafting
                 }
             },
+            RECORDS,
         );
         assert!(
             smelting.contains(&SMELTING_SEQUENCE),

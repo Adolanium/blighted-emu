@@ -63,7 +63,7 @@ use nw_formats::mannequin_motion::{AnalogStick, BodyMotion, KeyMotion};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::client_input::GAMEPAD_FLAG_BIT;
 
-use crate::cage_body::{CAN_SPRINT_TEST, Damage, SpellSpawnState};
+use crate::cage_body::{CAN_SPRINT_TEST, Damage, REQUESTING_INTERACTION_TEST, SpellSpawnState};
 use crate::cage_sources::{
     ACTIVE_MAIN_HAND, MAIN_HAND_OPTIONS, OFF_HAND, PAPERDOLL_SOURCE, slot_key,
 };
@@ -3705,6 +3705,38 @@ impl CageRunner {
         }
     }
 
+    /// Whether the interaction request holds action `entry`: its deactivation tests the request
+    /// ([`REQUESTING_INTERACTION_TEST`]), so the action runs on after its fragment played out
+    /// and ends only by that deactivation ([`Self::play_again_held`]). Observed (client C text,
+    /// cage-engine notes 6.7): the CAGE action constructor `FUN_142a5e5d0` sets flag `0x2` on
+    /// every action, so an action ends by its own deactivation, not by the end of its fragment.
+    fn request_holds(&self, entry: usize) -> bool {
+        self.action(entry)
+            .deactivation
+            .as_ref()
+            .is_some_and(|condition| condition.tests(REQUESTING_INTERACTION_TEST))
+    }
+
+    /// The running action at `index` (`running`), which the interaction request holds
+    /// ([`Self::request_holds`]), plays its fragment again after it played out, from the same
+    /// layer start. Observed (retail own states): a gather keeps one start for the whole gather
+    /// (`LootLargeT1` 3810 held 5.1 s, `newchar-retail-2026-09-18` record 9471; an orichalcum
+    /// vein 2161 and a boar skinning 3811 held 7.7 s), and a vein's pick swings on in it (its
+    /// gather ended at the impacts of later swings: `gathering_S-M-L_orichalcum_nodes`, 7.648 and
+    /// 9.369 s). Ours ended `Gather` after each 1.9 s `Handcrafting` row and started it again
+    /// (live 2026-12-19 04:02:38 to 04:02:42 UTC, starts 2413, 2470 and 2527). Inferred: the
+    /// rows' own transition back to `Gather` (`IsItemValidForGathering`, which no answer of the
+    /// server gives) is what plays it again on the client.
+    fn play_again_held(&self, state: &mut RunnerState, index: usize, running: &Running) {
+        self.switch_fragment(
+            state,
+            index,
+            running.fragment.clone(),
+            running.scopes.clone(),
+        );
+        state.running[index].layer_start_us = running.layer_start_us;
+    }
+
     /// Whether the deactivation of the running action at `index` holds only by its
     /// `IfFragmentDone` tests: it does not hold when no fragment is done. Only such an end leaves
     /// a tail ([`LayerTail`]). Observed (patched client trace and live log 2026-12-13 04:20:34.018
@@ -4232,7 +4264,8 @@ impl CageRunner {
             let played_out = row.length_ms > 0
                 && row.done_at(running.fragment_time(state), 0, running.fragment_end);
             let layer = self.slayer_state(&running).map(|(layer, _)| layer);
-            let done = switch.is_none() && played_out && layer != Some(AIM_LAYER);
+            let held = switch.is_none() && played_out && self.request_holds(running.entry);
+            let done = switch.is_none() && played_out && layer != Some(AIM_LAYER) && !held;
             if which == GoOn::InstalledNow && !ends_at_install {
                 // The pass in the install record only shows an asked action
                 // ([`GoOn::InstalledNow`]), and ends an aimed walk's stop
@@ -4271,6 +4304,8 @@ impl CageRunner {
                         Self::hand_on(state, &ask, &mut asked, &mut finished);
                     }
                 }
+            } else if held && !deactivated {
+                self.play_again_held(state, index, &running);
             } else if deactivated || done {
                 if deactivated {
                     ended.push(running.entry);
