@@ -389,6 +389,18 @@ pub enum ObjectiveSpec {
         /// Completes on `Deactivate`.
         on_deactivated: bool,
     },
+    /// The players end the client cutscene `cutscene` (they play it to its end or skip it). The
+    /// client names the cutscene it plays by the CRC-32 of the lower-case name (6703, 6706)
+    /// and sends 6705 at its end with no name. Observed: `QuestGawain`'s
+    /// `12A_MSQ_24_GawainLochnirPreFight_IGC` is `28bc7cb3`; its stage ended 28 and 50 ms after
+    /// the client's 6705 of a skip (`MSQ5-lv25` 1526.92 s, 5.23 s in;
+    /// `Playthrough_Part_02` 1928.33 s, 12.83 s in), and at its 56 s limit when the player
+    /// watched it to the end (`12a_msq_24_defeatgawain-Lost-Legacy` 206.103 s, the 6705 at
+    /// 206.87 s).
+    CutsceneFinished {
+        /// The cutscene's name (`m_cutsceneName`).
+        cutscene: String,
+    },
     /// Completes with its stage's parent.
     WaitForParent,
     /// Every spawn of the stage's timeline spawned and died.
@@ -595,8 +607,9 @@ pub struct EncounterTasks {
 /// `time_limit_s` makes a task. Observed (74 retail encounter roots of 28 slices, encounter
 /// objectives note): WaitForParent makes none (2 of 2); EncounterEvent only with a time limit
 /// (overseerzane's 1 s `Wave_01_Intro` is task 3, morgaine's untimed `Intro` none); BossPhase
-/// only with a tracked slice or alias (8 of 8 with one, morgaine's two without none); every other
-/// kind always (SliceDestroyed also without a target, 35 of 35).
+/// only with a tracked slice or alias (8 of 8 with one, morgaine's two without none);
+/// CutsceneFinished none (`QuestGawain` in 3 retail runs: no `EncounterObjectiveCutsceneFinished`
+/// task); every other kind always (SliceDestroyed also without a target, 35 of 35).
 const fn task_class(kind: &ObjectiveSpec, time_limit_s: u32) -> Option<&'static str> {
     match kind {
         ObjectiveSpec::SliceDestroyed { .. } => Some("EncounterObjectiveSliceDestroyed"),
@@ -613,6 +626,7 @@ const fn task_class(kind: &ObjectiveSpec, time_limit_s: u32) -> Option<&'static 
         ObjectiveSpec::SliceSpawned { .. } => Some("EncounterObjectiveSliceSpawned"),
         ObjectiveSpec::BossPhase { target: None, .. }
         | ObjectiveSpec::EncounterEvent { .. }
+        | ObjectiveSpec::CutsceneFinished { .. }
         | ObjectiveSpec::WaitForParent => None,
     }
 }

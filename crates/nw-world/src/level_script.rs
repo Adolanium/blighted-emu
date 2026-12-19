@@ -364,6 +364,14 @@ pub mod objective_type {
         0xbf, 0xbd, 0x64, 0x66, 0x77, 0x38, 0x43, 0x78, 0xb2, 0x2d, 0x40, 0x2c, 0x00, 0xf2, 0x7a,
         0xb0,
     ];
+    /// `{5E59BFFB-6AF1-4330-A64A-B8B5F8C35C9F}` `CutsceneFinishedObjective` (type id
+    /// `FUN_1426f79e0`, reflection `FUN_1426dbb70`, field `m_cutsceneName` `FUN_1426f5850`).
+    /// Observed in `QuestGawain`'s `Intro Phase 1 - Play Intro IGC`: cutscene
+    /// `12A_MSQ_24_GawainLochnirPreFight_IGC`, 56 s, succeed on its time limit.
+    pub const CUTSCENE_FINISHED: [u8; UUID_SIZE] = [
+        0x5e, 0x59, 0xbf, 0xfb, 0x6a, 0xf1, 0x43, 0x30, 0xa6, 0x4a, 0xb8, 0xb5, 0xf8, 0xc3, 0x5c,
+        0x9f,
+    ];
     /// `{CDDD161A-9A85-4B81-9F7F-18845C6560C9}` `InvasionWaveObjective`.
     pub const INVASION_WAVE: [u8; UUID_SIZE] = [
         0xcd, 0xdd, 0x16, 0x1a, 0x9a, 0x85, 0x4b, 0x81, 0x9f, 0x7f, 0x18, 0x84, 0x5c, 0x65, 0x60,
@@ -580,6 +588,11 @@ pub enum ObjectiveKind {
         on_activated: bool,
         /// `m_completeOnDeactivated`.
         on_deactivated: bool,
+    },
+    /// `CutsceneFinishedObjective`: the players' client cutscene `cutscene` ends.
+    CutsceneFinished {
+        /// `m_cutsceneName`.
+        cutscene: String,
     },
     /// `WaitForParentObjective`.
     WaitForParent,
@@ -1187,6 +1200,7 @@ struct Names {
     required: u32,
     tracked_phase: u32,
     event_id: u32,
+    cutscene_name: u32,
     target_entity: u32,
     on_activated: u32,
     on_deactivated: u32,
@@ -1267,6 +1281,7 @@ impl Names {
             required: lowercase_crc32("m_requiredCount"),
             tracked_phase: lowercase_crc32("m_trackedPhase"),
             event_id: lowercase_crc32("m_eventId"),
+            cutscene_name: lowercase_crc32("m_cutsceneName"),
             target_entity: lowercase_crc32("m_targetEntityId"),
             on_activated: lowercase_crc32("m_completeOnActivated"),
             on_deactivated: lowercase_crc32("m_completeOnDeactivated"),
@@ -1637,6 +1652,9 @@ fn objective(class: &Element, names: &Names) -> Result<Option<Objective>, LevelS
                 .unwrap_or(NO_ENTITY),
             on_activated: flag(class, names.on_activated)?,
             on_deactivated: flag(class, names.on_deactivated)?,
+        },
+        objective_type::CUTSCENE_FINISHED => ObjectiveKind::CutsceneFinished {
+            cutscene: text(class, names.cutscene_name, FIELD_DEPTH)?,
         },
         objective_type::WAIT_FOR_PARENT => ObjectiveKind::WaitForParent,
         objective_type::INVASION_WAVE => ObjectiveKind::InvasionWave,
@@ -2614,6 +2632,35 @@ mod tests {
             ),
             entity(LOCATION, "Location", vec![transform(ENCOUNTER, OFFSET)]),
         ])
+    }
+
+    /// `QuestGawain`'s `Intro Phase 1 - Play Intro IGC` waits for its cutscene, 56 s, and
+    /// succeeds at that limit.
+    #[test]
+    fn a_cutscene_objective_reads_its_cutscene_and_its_time_limit() {
+        const IGC_S: u32 = 56;
+        const CUTSCENE: &str = "12A_MSQ_24_GawainLochnirPreFight_IGC";
+        let class = typed(
+            named(
+                "element",
+                vec![
+                    base(IGC_S, true),
+                    value("m_cutsceneName", CUTSCENE.as_bytes()),
+                ],
+            ),
+            objective_type::CUTSCENE_FINISHED,
+        );
+        assert_eq!(
+            objective(&class, &Names::new()).expect("objective"),
+            Some(Objective {
+                time_limit_s: IGC_S,
+                succeed_on_timeout: true,
+                failure: false,
+                kind: ObjectiveKind::CutsceneFinished {
+                    cutscene: CUTSCENE.to_owned(),
+                },
+            })
+        );
     }
 
     #[test]

@@ -1319,6 +1319,11 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                         on_activated: *on_activated,
                         on_deactivated: *on_deactivated,
                     },
+                    ObjectiveKind::CutsceneFinished { cutscene } => {
+                        ObjectiveSpec::CutsceneFinished {
+                            cutscene: cutscene.clone(),
+                        }
+                    }
                     ObjectiveKind::WaitForParent => ObjectiveSpec::WaitForParent,
                     ObjectiveKind::InvasionWave => ObjectiveSpec::InvasionWave,
                     ObjectiveKind::SliceSpawned {

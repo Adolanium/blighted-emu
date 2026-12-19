@@ -565,7 +565,7 @@ mod tests {
             living: vec![at],
             everyone: vec![at],
             present: true,
-            events: Vec::new(),
+            ..ScriptView::default()
         }
     }
 
