@@ -290,6 +290,14 @@ const VITALS_TABLE_FIELD: u32 = 0xa6b1_2c6a;
 const VITALS_ROW_FIELD: u32 = 0x5039_551e;
 /// The vitals table, which a spawner's vitals reference names.
 const VITALS_TABLE: &str = "javelindata_vitals";
+/// The start of the names of the vitals tables of one area or mode (`VitalsBaseData`), which a
+/// spawner's vitals reference names too. Observed (every spawner slice of the paks, build
+/// 25810808): 1,410 spawners name `javelindata_vitals_firstlight`, 757
+/// `javelindata_vitals_cutlasskeys`, 21 `javelindata_vitals_raid_cutlasskeys` and 13
+/// `javelindata_vitals_isleofnight`; `coatgen/bfe3fdb9/pointspawner_1wp_stand_1840994968` names
+/// `javelindata_vitals_firstlight` and `FL_AnubianGuardian_Archer_09FL03`, and the open world
+/// lists the vitals spawns of its capitals with that row.
+const AREA_VITALS_TABLE_PREFIX: &str = "javelindata_vitals_";
 /// The start of the names of the level variant vitals tables (`VitalsLevelVariantData`), which a
 /// spawner's vitals reference names too. Observed: `pointspawner_10wp_path_3661043671.dynamicslice`
 /// names `javelindata_levelvariantvitals_common` and `Damned_Rifleman`, and
@@ -298,9 +306,12 @@ const VITALS_TABLE: &str = "javelindata_vitals";
 /// rows.
 const LEVEL_VARIANT_VITALS_TABLE_PREFIX: &str = "javelindata_levelvariantvitals_";
 
-/// Whether `table` is a table of vitals rows: the vitals table or a level variant one.
+/// Whether `table` is a table of vitals rows: the vitals table, an area one or a level variant
+/// one.
 fn is_vitals_table(table: &str) -> bool {
-    table == VITALS_TABLE || table.starts_with(LEVEL_VARIANT_VITALS_TABLE_PREFIX)
+    table == VITALS_TABLE
+        || table.starts_with(AREA_VITALS_TABLE_PREFIX)
+        || table.starts_with(LEVEL_VARIANT_VITALS_TABLE_PREFIX)
 }
 
 /// What a point spawner slice spawns: the vitals row it gives its mob and the slice it spawns,
@@ -477,6 +488,31 @@ mod tests {
             None,
             "not a vitals table"
         );
+        assert_eq!(
+            spawner_with("javelindata_vitalscategories"),
+            None,
+            "the vitals categories are no vitals rows"
+        );
+    }
+
+    #[test]
+    fn a_point_spawner_may_name_a_row_of_an_area_vitals_table() {
+        // `coatgen/bfe3fdb9/pointspawner_1wp_stand_1840994968.dynamicslice`.
+        const ALIAS: &str = "sharedassets/genericassets/aliasassets/base_aliases/alias_base_anubianguardian_archer.aliasasset";
+        const ROW: &str = "FL_AnubianGuardian_Archer_09FL03";
+        let vitals = Element::with_children(
+            0,
+            vec![
+                Element::with_value(VITALS_TABLE_FIELD, b"javelindata_vitals_firstlight".to_vec()),
+                Element::with_value(VITALS_ROW_FIELD, ROW.as_bytes().to_vec()),
+            ],
+        );
+        let spawner = typed(
+            crate::level_script::POINT_SPAWNER_TYPE,
+            vec![reference(ALIAS_ASSET_FIELD, [5; 16], ALIAS)],
+        );
+        let found = SpawnerCreature::of(&Element::with_children(0, vec![vitals, spawner]));
+        assert_eq!(found.map(|found| found.vitals_id), Some(ROW.to_owned()));
     }
 
     #[test]

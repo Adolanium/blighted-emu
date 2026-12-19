@@ -3375,6 +3375,10 @@
             {
               "check": "The sim writes a log line when a timed spawn leaves or comes back, with the mob, its health, level and place (2026-12-13, tests only).",
               "proof": "tests"
+            },
+            {
+              "check": "Mobs of the area vitals tables show (2026-12-19, tests): 2,201 spawner slices name a row of `javelindata_vitals_firstlight`, `_cutlasskeys`, `_raid_cutlasskeys` or `_isleofnight`, and the content tool read none of them, so those rows got no creature slice. In the open world 132 such spawns (for example the dryads, Anubian guardians, beetles and corvids of Elysian Wilds near 9100 to 9400, 880 to 1100) were sent as bare places the client shows as nothing, with no AI. Their rows now take the slice their spawners spawn, as retail shows for the same kinds (`FL_Swamp_Dryad_Archer_09FL03` as `dryad_archer`). Needs the new tables: `content-tool creature-animations` and `content-tool alias-spawners`.",
+              "proof": "tests"
             }
           ]
         },
