@@ -341,7 +341,7 @@ const FTUE_SCRIPTED_TREES: [&str; 3] = [
 
 /// Missing trees whose exact sibling base tree exists in `Server.pak` (Inferred: newer
 /// parameter-override or solo variants of a creature family whose base tree Server.pak holds).
-const SIBLING_TREES: [(&str, &str); 13] = [
+const SIBLING_TREES: [(&str, &str); 14] = [
     (
         "sharedassets/ai/behaviortrees/rat/rat_plaguerat_base_overrides.behaviortree",
         "sharedassets/ai/behaviortrees/rat/rat_plaguerat_base.behaviortree",
@@ -393,6 +393,13 @@ const SIBLING_TREES: [(&str, &str); 13] = [
     (
         "sharedassets/ai/behaviortrees/hercyne/hercyne_pounce_base_behavior.behaviortree",
         "sharedassets/ai/behaviortrees/hercyne/hercyne_base_behavior.behaviortree",
+    ),
+    // The Lost Legacy trial boss (`Lost_Monarch`): its base tree's
+    // `Lost_Monarch_EncounterBehavior` picks its branch from `$Boss_Phase` 0 to 4, the five
+    // `Boss_Phase` entries of the boss's phase data.
+    (
+        "sharedassets/ai/behaviortrees/lostknight/lost_monarch_instance_basebehavior.behaviortree",
+        "sharedassets/ai/behaviortrees/lostknight/lost_monarch_basebehavior.behaviortree",
     ),
 ];
 
@@ -1643,6 +1650,44 @@ mod unit_tests {
         assert!(
             archetypes[2].trees[0].tree.is_some(),
             "spider receives a grid-built stand-in tree"
+        );
+    }
+
+    /// The Lost Legacy boss's instance tree is not in `Server.pak`; he runs his base tree, which
+    /// picks its branch from his `Boss_Phase` (live 2026-12-19: he stood with no tree).
+    #[test]
+    fn the_lost_legacy_boss_s_instance_tree_binds_to_his_base_tree() {
+        const INSTANCE_TREE: &str = "sharedassets/ai/behaviortrees/lostknight/lost_monarch_instance_basebehavior.behaviortree";
+        const BASE_TREE: &str =
+            "sharedassets/ai/behaviortrees/lostknight/lost_monarch_basebehavior.behaviortree";
+        let mut decoder = TreeDecoder::default();
+        let fake_name = decoder.intern("Fake");
+        let fake_node = decoder
+            .intern_node(Node {
+                name: fake_name,
+                utility: 0.0,
+                interruptable: true,
+                kind: NodeKind::Fake {
+                    indefinitely: false,
+                },
+            })
+            .expect("fake node");
+        decoder
+            .add_built_tree(BASE_TREE, fake_node, 1)
+            .expect("base tree");
+        let mut archetypes = vec![empty_archetype(
+            &mut decoder,
+            "slices/characters/lost_monarch_instance.dynamicslice",
+            INSTANCE_TREE,
+            None,
+            &["Lost_Monarch"],
+        )];
+        let filled = fill_missing_trees(&mut decoder, &mut archetypes, &[], &[], &[])
+            .expect("fill missing trees");
+        assert_eq!(filled, 1);
+        assert_eq!(
+            archetypes[0].trees[0].tree,
+            decoder.tree_by_path(BASE_TREE).map(|(index, _)| index)
         );
     }
 }
