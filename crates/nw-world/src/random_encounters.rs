@@ -28,8 +28,9 @@
 //! Not in the file: the 30 `WorldEvent_RandomEncounter_Spawner_Darkness_Hunt` masters. Their
 //! alias (`alias_randomencounter_darknesshunt_09fl`, stored by file name only) lists
 //! staged encounter slices (`enc_worldevent_09fl_darkness_hunt_*`), not scenes, and their
-//! locations lie 50 to 370 m from the capital. The level lists mobs on the places of 17 of
-//! them too; the sims hold back every spawn on a master's place ([`master_place_spawns`]).
+//! locations lie 50 to 370 m from the capital; nor its `..._Master_Hunt_The_Hunter` masters.
+//! The level lists mobs on the places of 17 of those 30 too; the sims hold back every spawn on
+//! a master's place ([`master_place_spawns`]).
 //!
 //! Observed (data, build 25810808, live 2026-12-12): the level also lists the mobs of every scene
 //! of a master at the master spawner's own place ([`RandomEncounter::listed`]): 44 mobs of two
@@ -395,12 +396,16 @@ pub fn is_master_capital(capital: &Capital) -> bool {
 ///
 /// Observed (data, build 25810808, open world): the level lists 946 vitals spawns on the
 /// places of the 212 masters of the file, which their scenes' mobs already hold back, and 133
-/// on the places of 17 of the 30 Darkness hunt masters the file does not hold (9 `FL_DH_*`
-/// named mobs, or 4 `FL_Armored_Dragon`, 4 `FL_Beetle_Baby`, a rat and a rabbit); live
-/// 2026-12-19, 9 beetles stood piled at 9736.0 1278.0. Observed (retail captures, 1,221
-/// ledgers): at the 5 master places of the file with a retail player within 40 m (103 samples),
-/// no retail mob card within 2 m; at the one Darkness hunt master with one (8670 1457, 150
-/// samples), the nearest card 3.9 m off and no two on one place.
+/// on the places of 17 of the 30 masters the file does not hold: 9 `FL_DH_*` named mobs on a
+/// `WorldEvent_RandomEncounter_Spawner_Darkness_Hunt` master, or 4 `FL_Armored_Dragon`, 4
+/// `FL_Beetle_Baby`, a rat and a rabbit on a `..._Master_Hunt_The_Hunter` one; live
+/// 2026-12-19, 9 beetles stood piled at 9736.0 1278.0. Observed (retail captures, 1,256
+/// ledgers): no card within 15 m of the Darkness hunt master at 9040.0 1147.0 (37 player
+/// samples within 40 m) or at 9646.0 1028.0 (17); 14 cards of the hunt's named mobs stood 38 m
+/// to 348 m from the nearest master, with their own minions (`MegaFlora_RazorLotus` round
+/// `FL_DH_MegaFlora_RazorLotus` at 9070 1034). At the Hunt the Hunter master at 9245.0 1723.0
+/// (70 samples), one `FL_Beetle_Baby` at a time stood on the place (two cards in turn, 0.1 m and
+/// 0.2 m off): which listed mob stands there is Unknown, so none stands.
 pub fn master_place_spawns(world: &WorldFile, masters: &[EncounterSpawns]) -> HashSet<usize> {
     let chosen: HashSet<usize> = masters
         .iter()

@@ -3385,7 +3385,7 @@
               "proof": "tests"
             },
             {
-              "check": "No pile on the Darkness hunt masters of Elysian Wilds (2026-12-19, tests): the level lists 133 mobs on the places of 17 of the 30 Darkness hunt masters (9 named hunt mobs, or dragons, beetles, a rat and a rabbit), which the random encounter file does not hold, so they stood piled (live: 9 beetles on one point at 9736 1278). The sim now holds back every spawn on a random encounter master's place, as retail showed no mob within 2 m of such a place. Open: how the hunt's stages run (no retail capture near a hunt).",
+              "check": "No pile on the Darkness hunt and Hunt the Hunter masters of Elysian Wilds (2026-12-19, tests): the level lists 133 mobs on the places of 17 of these 30 masters (9 named hunt mobs, or dragons, beetles, a rat and a rabbit), which the random encounter file does not hold, so they stood piled (live: 9 beetles on one point at 9736 1278). The sim now holds back every spawn on a random encounter master's place: retail showed no mob on two Darkness hunt master places. Open: the hunts themselves (retail shows the named hunt mobs with their minions 38 to 348 m from the nearest master; how the stages run is Unknown), and the one prey mob retail stands on a Hunt the Hunter master place (one beetle seen at 9245 1723; which mob is picked is Unknown).",
               "proof": "tests"
             }
           ]
