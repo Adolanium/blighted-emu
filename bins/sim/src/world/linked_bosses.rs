@@ -53,13 +53,17 @@ const INTRO_LIMIT_MS: u64 = 72_300;
 /// Play` 13.749 s (`09a_m12_fightmedusa-Garden-of-the-Gorgon` 238.158 -> 251.907 s; Unknown as
 /// Alecksi's); Asena's (`QuestWolf`) `Intro 0.1 - Play` 0.684 s (`quest_18018-The-Wolf-s-Den`
 /// 1294.927 -> 1295.611 s, the end of `_Wave 1 - Intro` too; live 2026-11-25 16:03-16:07Z no
-/// tree of ours sent it and the trial stayed in its intro after her death).
-const INTRO_EVENT_AFTER_MS: [(&str, u64); 5] = [
+/// tree of ours sent it and the trial stayed in its intro after her death); `Lost_Monarch`'s
+/// (`QuestGawain`) `Intro Phase 2 - Intro` 3.066 s (`12a_msq_24_defeatgawain-Lost-Legacy`
+/// 206.103 -> 209.169 s; his tree `lost_monarch_instance_basebehavior` is not in `Server.pak`,
+/// and live 2026-12-19 18:44-18:46Z the trial stayed in this stage).
+const INTRO_EVENT_AFTER_MS: [(&str, u64); 6] = [
     ("FL_Mammoth_Boss_DG_FirstLight_01", 2_667),
     ("Evil_Knight_Heavy_CommanderLoth_Boss", 7_002),
     ("Trial_Quest_Dracula_Boss_Alecksi", 7_052),
     ("FL_Medusa", 13_749),
     ("Werewolf_Asena_MSQ_Pt2", 684),
+    ("Lost_Monarch", 3_066),
 ];
 /// The game modes whose bosses take these rules: the expeditions and the trials (their ids
 /// start so).
@@ -299,6 +303,11 @@ impl SimWorld {
         for &(boss, intro_over) in &bosses {
             if pair.is_some_and(|((brute, _), (horus, _))| boss == brute || boss == horus)
                 || self.boss_fights.scripted(boss)
+                || self
+                    .mobs
+                    .vitals_of(boss)
+                    .and_then(super::boss_phases::intro_rule)
+                    .is_some()
             {
                 continue;
             }
@@ -464,6 +473,8 @@ mod tests {
     #[test]
     fn a_boss_whose_tree_plays_no_intro_sends_its_intro_end_at_the_retail_time() {
         const STARTED: u64 = 5_000;
+        // The Lost Legacy boss: `Intro Phase 2 - Intro` 206.103 -> 209.169 s (retail).
+        const GAWAIN_INTRO_MS: u64 = 3_066;
         let mammoth = lowercase_crc32("FL_Mammoth_Boss_DG_FirstLight_01");
         let awaited = || vec![("Intro_Complete".to_owned(), STARTED)];
         let (_, after_ms) = INTRO_EVENT_AFTER_MS[0];
@@ -475,6 +486,12 @@ mod tests {
         assert!(
             intro_events_due(lowercase_crc32(BRUTE), awaited(), STARTED + after_ms).is_empty(),
             "the Brute's own rules"
+        );
+        let gawain = lowercase_crc32("Lost_Monarch");
+        assert!(intro_events_due(gawain, awaited(), STARTED + GAWAIN_INTRO_MS - 1).is_empty());
+        assert_eq!(
+            intro_events_due(gawain, awaited(), STARTED + GAWAIN_INTRO_MS),
+            ["Intro_Complete"]
         );
     }
 

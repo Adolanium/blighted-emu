@@ -1597,6 +1597,8 @@ pub struct SimWorld {
     mob_health_shown: HashMap<u64, u32>,
     /// The boss phase of each boss mob that left phase 0.
     boss_phases: HashMap<u64, u32>,
+    /// How many `Boss_Phase` phases of each boss with phase data ended (its module `boss_phases`).
+    boss_fight_phases: HashMap<u64, u32>,
     /// The boss phase each shown boss mob last sent.
     boss_phases_shown: HashMap<u64, u32>,
     /// How each mob's last card showed its invulnerability ([`crate::mobs::Mobs::set_invulnerable`]).
@@ -1895,6 +1897,7 @@ impl SimWorld {
             creature_animations: animations_of(&content.creature_animations),
             mob_health_shown: HashMap::new(),
             boss_phases: HashMap::new(),
+            boss_fight_phases: HashMap::new(),
             boss_phases_shown: HashMap::new(),
             invulnerable_shown: HashMap::new(),
             boss_fights: boss_scripts::BossFights::default(),
@@ -6170,6 +6173,8 @@ impl SimWorld {
         self.look_targets.retain(|entity, _| shown.contains(entity));
         let mobs = &self.mobs;
         self.boss_phases
+            .retain(|entity, _| mobs.health(*entity).is_some());
+        self.boss_fight_phases
             .retain(|entity, _| mobs.health(*entity).is_some());
         // A corpse leaves the skinned ones when its mob lives again or is gone.
         self.skinned

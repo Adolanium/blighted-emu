@@ -94,6 +94,7 @@ use nw_world::dungeon_scripts::{
     RandomizerChoice, Spawn, SpawnRandomizer, Stage, StageAction, StageObjective, Target,
     TargetMob, TargetSlice,
 };
+use nw_world::level_script::BossPhaseConfig;
 use nw_world::records::PatrolPath;
 use nw_world::slice_data::GUID_LEN;
 use uuid::Uuid;
@@ -130,7 +131,29 @@ const DEFAULT_VOLUME_RADIUS_M: f32 = 30.0;
 /// the tutorial stayed 5.1 to 7.1 s after their death, encounter note).
 pub(super) const CORPSE_MS: u64 = 7_000;
 /// The blackboard key of a boss's phase (behavior-tree study, engine key table).
-const BOSS_PHASE_KEY: &str = "Boss_Phase";
+pub(super) const BOSS_PHASE_KEY: &str = "Boss_Phase";
+/// The stages that run a retail length that no objective of ours makes, by encounter slice and
+/// stage name: the stage ends that long after its start, and the next child stage of its parent
+/// waits for it. In the Lost Legacy trial (`QuestGawain`, `12a_msq_24_defeatgawain-Lost-Legacy`):
+/// - `Intro Phase 0 - Wait` ran 10.198 s (139.905 -> 150.103 s). Its one objective waits for its
+///   parent, which ran on to 306.381 s, and `Intro Phase 1` started at its end. What ended it is
+///   Unknown (Inferred: its retail length; at 150.103 s the player stood 12.6 m from the middle
+///   of `AreaBossIGC`, outside its 10 m box).
+/// - `Intro Phase 1 - Play Intro IGC` has no objective and ran 56.000 s (150.103 -> 206.103 s):
+///   the boss's intro cutscene, which the client asked for at 151.12 s (6703) and ended at
+///   206.87 s (6705).
+const RETAIL_STAGE_MS: [(&str, &str, u64); 2] = [
+    (
+        "slices/encounters/msq/ai_mb_sirgawain_encounter_nointro.dynamicslice",
+        "Intro Phase 0 - Wait",
+        10_198,
+    ),
+    (
+        "slices/encounters/msq/ai_mb_sirgawain_encounter_nointro.dynamicslice",
+        "Intro Phase 1 - Play Intro IGC",
+        56_000,
+    ),
+];
 /// The potency of a hazard object's area effects (Inferred: the effect's own potency; the
 /// persistent area status effect names none).
 const HAZARD_EFFECT_POTENCY: f64 = 1.0;
@@ -187,7 +210,9 @@ pub(super) trait ScriptHost {
     /// The health of mob `entity` (a standing start object has [`OBJECT_HEALTH`]); `None` when
     /// it is gone.
     fn health(&self, entity: u64) -> Option<u32>;
-    /// The boss phase of mob `entity`.
+    /// The boss phase of mob `entity` that a `BossPhase` objective waits for: how many of its
+    /// `Boss_Phase` phases ended ([`super::boss_phases`]), else its card's phase, else its tree's
+    /// `Boss_Phase` fact.
     fn boss_phase(&self, entity: u64) -> Option<u32>;
     /// Whether a player gathers start object `entity` now; a host where no one gathers says
     /// no.
@@ -292,6 +317,17 @@ enum EncounterStatus {
     Due(u64),
     Running,
     Done,
+}
+
+/// The boss phases of one encounter mob ([`DungeonRun::boss_phase_data`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct BossPhaseData {
+    /// The mob.
+    pub(super) mob: u64,
+    /// Its creature's phases ([`TargetSlice::boss_phases`]).
+    pub(super) phases: Vec<BossPhaseConfig>,
+    /// Whether each user wave of its encounter ended, by wave number.
+    pub(super) waves_ended: Vec<bool>,
 }
 
 /// One mob an encounter spawned.
@@ -1310,6 +1346,44 @@ impl DungeonRun {
     }
 
     /// The encounter that spawned mob `mob`, with its run.
+    /// The boss phases of each mob of its encounters whose creature has some
+    /// ([`TargetSlice::boss_phases`]), until its body goes, with which of its encounter's user
+    /// waves ended ([`Encounter::user_waves`]), by wave number.
+    pub(super) fn boss_phase_data(&self) -> Vec<BossPhaseData> {
+        self.script
+            .encounters
+            .iter()
+            .zip(&self.encounters)
+            .flat_map(|(encounter, run)| {
+                let waves_ended: Vec<bool> = encounter
+                    .user_waves()
+                    .iter()
+                    .map(|&stage| {
+                        run.stages
+                            .get(stage)
+                            .is_some_and(|stage| stage.status == StageStatus::Done)
+                    })
+                    .collect();
+                run.mobs
+                    .iter()
+                    .filter(|mob| !mob.gone)
+                    .filter_map(move |mob| {
+                        let phases = &encounter
+                            .targets
+                            .get(mob.target)?
+                            .slices
+                            .get(mob.slice)?
+                            .boss_phases;
+                        (!phases.is_empty()).then(|| BossPhaseData {
+                            mob: mob.entity,
+                            phases: phases.clone(),
+                            waves_ended: waves_ended.clone(),
+                        })
+                    })
+            })
+            .collect()
+    }
+
     fn encounter_of_mob(&self, mob: u64) -> Option<(&Encounter, &EncounterRun)> {
         self.script
             .encounters
@@ -2094,8 +2168,22 @@ fn start_stage(
     run_actions(encounter, run, host, &def.start_actions, stage, now_ms);
 }
 
-/// Whether every objective of `stage` waits for its parent.
+/// The retail length of stage `stage` of `encounter` ([`RETAIL_STAGE_MS`]); `None` for a stage
+/// that its objectives end.
+fn retail_stage_ms(encounter: &Encounter, stage: usize) -> Option<u64> {
+    let name = &encounter.stages.get(stage)?.name;
+    RETAIL_STAGE_MS
+        .iter()
+        .find(|(slice, known, _)| encounter.slice == *slice && name == known)
+        .map(|(_, _, length_ms)| *length_ms)
+}
+
+/// Whether every objective of `stage` waits for its parent, and no retail length holds it
+/// ([`retail_stage_ms`]).
 fn waits_for_parent(encounter: &Encounter, stage: usize) -> bool {
+    if retail_stage_ms(encounter, stage).is_some() {
+        return false;
+    }
     encounter.stages.get(stage).is_some_and(|def| {
         !def.objectives.is_empty()
             && def
@@ -2132,6 +2220,13 @@ fn step_stage(
         return run.stages[stage].status;
     }
     spawn_due(encounter, run, host, stage, now_ms);
+    if let Some(length_ms) = retail_stage_ms(encounter, stage) {
+        if now_ms < run.stages[stage].started_ms.saturating_add(length_ms) {
+            return StageStatus::Running;
+        }
+        end_stage(encounter, run, host, stage, now_ms);
+        return StageStatus::Done;
+    }
     // Its children, in order; a child that waits for its parent runs beside the next ones.
     while let Some(&child) = def.children.get(run.stages[stage].child) {
         if run.stages[child].status == StageStatus::Pending {
@@ -3594,7 +3689,12 @@ impl ScriptHost for SimHost<'_> {
     }
 
     fn boss_phase(&self, entity: u64) -> Option<u32> {
-        if let Some(phase) = self.world.boss_phases.get(&entity) {
+        if let Some(phase) = self
+            .world
+            .boss_fight_phases
+            .get(&entity)
+            .or_else(|| self.world.boss_phases.get(&entity))
+        {
             return Some(*phase);
         }
         let key = self.world.mobs.ai().data().key(BOSS_PHASE_KEY)?;
@@ -5017,6 +5117,131 @@ mod tests {
         run.tick(&mut host, &view(&[PLACE]), &[], T0 + 5);
         assert!(run.awaited_intro_events(BOSS_MOB).is_empty());
         assert_eq!(stage_status(&run, 0), StageStatus::Done);
+    }
+
+    /// Retail `QuestGawain` (`12a_msq_24_defeatgawain-Lost-Legacy`): `Intro Phase 0 - Wait`
+    /// ran 10.198 s and `Intro Phase 1 - Play Intro IGC` 56.000 s after it, and only then
+    /// `Intro Phase 2 - Intro` started ([`RETAIL_STAGE_MS`]); the stages of the same names in
+    /// another encounter keep their own rules.
+    #[test]
+    fn the_lost_legacy_intro_stages_run_their_retail_lengths_in_order() {
+        const GAWAIN_SLICE: &str =
+            "slices/encounters/msq/ai_mb_sirgawain_encounter_nointro.dynamicslice";
+        const WAIT_MS: u64 = 10_198;
+        const IGC_MS: u64 = 56_000;
+        const WAIT: usize = 1;
+        const IGC: usize = 2;
+        const INTRO: usize = 3;
+        let first_intro_phase = BossPhaseConfig {
+            key: "Intro_Phase".to_owned(),
+            end: nw_world::level_script::BossPhaseEnd::WaveEnded(0),
+        };
+        let mut boss = target(BOSS_VITALS);
+        boss.slices[0].boss_phases = vec![first_intro_phase.clone()];
+        let fight = Stage {
+            name: "Phase01 - Kill Sir Gawain".to_owned(),
+            children: vec![WAIT, IGC, INTRO],
+            spawns: vec![Spawn {
+                target: BOSS,
+                count: 1,
+                ..Spawn::default()
+            }],
+            objectives: vec![objective(
+                ObjectiveSpec::SliceDestroyed {
+                    target: Some(BOSS),
+                    required: 1,
+                },
+                0,
+                false,
+            )],
+            ..Stage::default()
+        };
+        let wait = Stage {
+            name: "Intro Phase 0 - Wait".to_owned(),
+            user_wave: true,
+            objectives: vec![objective(ObjectiveSpec::WaitForParent, 0, false)],
+            ..Stage::default()
+        };
+        let igc = Stage {
+            name: "Intro Phase 1 - Play Intro IGC".to_owned(),
+            user_wave: true,
+            ..Stage::default()
+        };
+        let intro = Stage {
+            name: "Intro Phase 2 - Intro".to_owned(),
+            user_wave: true,
+            objectives: vec![objective(
+                ObjectiveSpec::EncounterEvent {
+                    event: "Intro_Complete".to_owned(),
+                },
+                0,
+                false,
+            )],
+            ..Stage::default()
+        };
+        let encounter = Encounter {
+            name: "EncounterBoss".to_owned(),
+            slice: GAWAIN_SLICE.to_owned(),
+            position: PLACE,
+            auto_activate: true,
+            top_stages: vec![0],
+            stages: vec![fight, wait, igc, intro],
+            targets: vec![boss],
+            ..Encounter::default()
+        };
+        let mut other = encounter.clone();
+        other.slice = "slices/encounters/other.dynamicslice".to_owned();
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter]));
+        let mut host = Host::default();
+        let near = view(&[PLACE]);
+        run.tick(&mut host, &near, &[], T0);
+        assert_eq!(stage_status(&run, WAIT), StageStatus::Running);
+        assert_eq!(
+            stage_status(&run, IGC),
+            StageStatus::Pending,
+            "the IGC waits"
+        );
+        let wait_started = run.encounters[0].stages[WAIT].started_ms;
+        run.tick(&mut host, &near, &[], wait_started + WAIT_MS - 1);
+        assert_eq!(stage_status(&run, WAIT), StageStatus::Running);
+        let waves = |run: &DungeonRun| -> Vec<bool> {
+            let data = run.boss_phase_data();
+            assert_eq!(data.len(), 1, "the boss has phase data");
+            assert_eq!(data[0].phases, std::slice::from_ref(&first_intro_phase));
+            data[0].waves_ended.clone()
+        };
+        assert_eq!(waves(&run), [false, false, false]);
+        run.tick(&mut host, &near, &[], wait_started + WAIT_MS);
+        assert_eq!(stage_status(&run, WAIT), StageStatus::Done);
+        assert_eq!(waves(&run), [true, false, false], "wave 0 is the wait");
+        assert_eq!(stage_status(&run, IGC), StageStatus::Running);
+        let igc_started = run.encounters[0].stages[IGC].started_ms;
+        assert_eq!(igc_started, wait_started + WAIT_MS);
+        run.tick(&mut host, &near, &[], igc_started + IGC_MS - 1);
+        assert_eq!(stage_status(&run, IGC), StageStatus::Running);
+        assert_eq!(stage_status(&run, INTRO), StageStatus::Pending);
+        run.tick(&mut host, &near, &[], igc_started + IGC_MS);
+        assert_eq!(stage_status(&run, IGC), StageStatus::Done);
+        assert_eq!(stage_status(&run, INTRO), StageStatus::Running);
+        assert_eq!(
+            run.stage_started_ms(1, "Intro Phase 2 - Intro"),
+            Some(igc_started + IGC_MS),
+            "the intro event's clock starts here"
+        );
+
+        let mut other_run = DungeonRun::new(Uuid::nil(), script(vec![other]));
+        other_run.tick(&mut host, &near, &[], T0);
+        other_run.tick(&mut host, &near, &[], T0 + 1);
+        assert_eq!(
+            stage_status(&other_run, WAIT),
+            StageStatus::Running,
+            "another encounter's wait waits for its parent"
+        );
+        assert_eq!(
+            stage_status(&other_run, IGC),
+            StageStatus::Done,
+            "another encounter's stage of no objective ends at once"
+        );
     }
 
     /// A spawner slice of mixed mobs makes each member at its own place, and a wave that tracks
