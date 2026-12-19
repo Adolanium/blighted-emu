@@ -3100,6 +3100,10 @@
               "proof": "none"
             },
             {
+              "check": "A new character that dies near its start beach respawns at the beach's watchtower, its own respawn point until its first inn (2026-12-19, tests only). Bug (Discord report): a character that died on the Windsward beach came back at the nearest open-world point, an outpost 970 m away. The watchtower is the client's `StartingBeach` respawn type (8).",
+              "proof": "tests"
+            },
+            {
               "check": "A player saved dead logs in dead and lives again at its respawn request (bots, 2026-11-21: two hunt bots saved at no health respawned at their login and were saved alive).",
               "proof": "bots"
             },

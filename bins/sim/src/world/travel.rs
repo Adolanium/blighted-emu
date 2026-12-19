@@ -70,6 +70,7 @@ use nw_bus::{
 };
 use nw_content::camps::default_camp;
 use nw_content::progression::{AZOTH_PROGRESSION, CAMPING_PROGRESSION};
+use nw_content::respawn_points::nearest_respawn_point;
 use nw_messages::facet::component as player_component;
 use nw_messages::items::{FIRST_VERSION, FullList};
 use nw_messages::travel::{
@@ -2312,14 +2313,20 @@ impl SimWorld {
     }
 
     /// Where player `entity`, dead at `died_at`, respawns at its own home point `point`: its
-    /// camp's respawn point, when it died within [`CAMP_RESPAWN_RANGE_M`] of it, or one of its
-    /// houses.
+    /// camp's respawn point, when it died within [`CAMP_RESPAWN_RANGE_M`] of it, its start
+    /// beach's watchtower ([`Self::start_beach_point`]), or one of its houses.
     pub(super) fn own_spawn_point(
         &self,
         entity: Entity,
         point: u64,
         died_at: Position,
     ) -> Option<[f32; 3]> {
+        if let Some(beach) = self
+            .start_beach_point(entity)
+            .filter(|beach| beach.home_entity() == point)
+        {
+            return Some(beach.home_position());
+        }
         let travel = &self.world.get::<Player>(entity)?.travel;
         if let Some(camp) = travel.camp.filter(|camp| camp.facet() == point) {
             let Position { x, y, z } = camp.spawn_point;
@@ -2335,6 +2342,32 @@ impl SimWorld {
                 let Point { x, y, z } = home.position.point();
                 [x, y, z]
             })
+    }
+
+    /// The start beach whose watchtower is a home point of player `entity` ([`home_state`]): the
+    /// beach of its first quest, before its first inn check-in. The point is a respawn point of
+    /// the client's `StartingBeach` respawn type (8, the home point kind
+    /// [`home_point_kind::STARTING_BEACH`]; Observed, `RespawnTypeEnum` in `FUN_1434f8e30`).
+    pub(super) fn start_beach_point(&self, entity: Entity) -> Option<StartBeach> {
+        let player = self.world.get::<Player>(entity)?;
+        if player.travel.saved.inn.is_some() {
+            return None;
+        }
+        start_beach(&player.done_quests, self.quests_of_player(player.number))
+    }
+
+    /// The respawn place nearest `died_at` (horizontally) that player `entity` knows: the
+    /// Observed open-world respawn points ([`nearest_respawn_point`]) and its start beach's
+    /// watchtower while that is one of its home points ([`Self::start_beach_point`]). A discord
+    /// report: a new character that died on the Windsward beach came back at the nearest
+    /// open-world point, an outpost 970 m away, while its own respawn list held the beach.
+    pub(super) fn nearest_known_respawn(&self, entity: Entity, died_at: Position) -> [f32; 3] {
+        let open_world = nearest_respawn_point([died_at.x, died_at.y, died_at.z]);
+        let distance = |[x, y, _]: [f32; 3]| (x - died_at.x).hypot(y - died_at.y);
+        self.start_beach_point(entity)
+            .map(StartBeach::home_position)
+            .filter(|beach| distance(*beach) < distance(open_world))
+            .unwrap_or(open_world)
     }
 
     /// Player `number` moves item `index` of the home it is in.
@@ -4071,6 +4104,36 @@ mod tests {
             .travel;
         assert!(saved.inn_recalled_ms > 0);
         assert_eq!(world.content.travel.inn_cooldown_ms, INN_COOLDOWN_MS);
+    }
+
+    /// The start beach's watchtower is a respawn place of a new character dead near it, until
+    /// its first inn check-in takes the point's place in its home points.
+    #[test]
+    fn the_beach_watchtower_is_a_respawn_place_until_the_first_inn() {
+        let mut world = world();
+        let entity = entity(&mut world);
+        let died_at = StartBeach::Windsward.start();
+        let open_world = nearest_respawn_point([died_at.x, died_at.y, died_at.z]);
+        assert_eq!(world.nearest_known_respawn(entity, died_at), open_world);
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .done_quests
+            .push(StartBeach::Windsward.objective().to_owned());
+        assert_eq!(
+            world.nearest_known_respawn(entity, died_at),
+            StartBeach::Windsward.home_position()
+        );
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .travel
+            .saved
+            .inn = Some(INN);
+        assert_eq!(world.start_beach_point(entity), None);
+        assert_eq!(world.nearest_known_respawn(entity, died_at), open_world);
     }
 
     /// Retail (`Make_Characters`): a new character with no inn recalls to its start beach's

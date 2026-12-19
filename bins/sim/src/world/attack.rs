@@ -37,7 +37,7 @@ use nw_content::player_attacks::{
     AttackHit, AttackKind, AttackMotion, BasicAttack, GritWindow, Homing, MeleeShape, Stance,
 };
 use nw_content::player_sequences::{PlayerSequences, StanceSequences};
-use nw_content::respawn_points::{nearest_respawn_point, respawn_point};
+use nw_content::respawn_points::respawn_point;
 use nw_content::status_effects::{Control, RowKey};
 use nw_formats::mannequin::{CageWorld, StatusTest};
 use nw_formats::objectstream::lowercase_crc32;
@@ -2986,7 +2986,8 @@ impl SimWorld {
     /// (respawn note, 2026-09-18: retail moved its three open-world deaths 305 to 541 m): in the
     /// tutorial at the start of its newest fight ([`Tutorial::respawn_at`]); in the open world
     /// at the respawn point `point` its client chose, else at the known point nearest its death
-    /// ([`nw_content::respawn_points`]). In the open world a public point farther than
+    /// ([`SimWorld::nearest_known_respawn`]: the open world's, or its start beach's watchtower
+    /// before its first inn). In the open world a public point farther than
     /// [`RESPAWN_REACH_M`] from the death place is not taken: the player comes back at the point
     /// nearest its death, and the try counts for its flag score. No mob keeps it as a target, a respawn point is walked
     /// floor, and the body falls from its new place to the floor it finds (in the tutorial after
@@ -3073,7 +3074,7 @@ impl SimWorld {
                         .filter(|_| public.is_none())
                         .and_then(|point| self.own_spawn_point(entity, point, died_at))
                 })
-                .unwrap_or_else(|| nearest_respawn_point([died_at.x, died_at.y, died_at.z]));
+                .unwrap_or_else(|| self.nearest_known_respawn(entity, died_at));
             let at = Position {
                 x: at[0],
                 y: at[1],
@@ -5748,11 +5749,13 @@ mod tests {
     use nw_bus::{Ghost, MobGhost, Point};
     use nw_content::combat::{CombatData, CombatRows};
     use nw_content::player_attacks::stance_key;
+    use nw_content::respawn_points::nearest_respawn_point;
     use nw_messages::client_input::INPUT_FRAME_S;
     use nw_messages::{
         BodyCodec, ClientControls, ClientKey, CombatEffectMsg, DamageDealtMsg, DeathRecapMsg,
         FacetHeader, InputDevice, RAW_ID_LEN, ServerMessage, SlotBits, SpreadHit,
     };
+    use nw_sim_core::StartBeach;
 
     const LIGHT: &str = "1H_Sword_Attack1";
     /// Yaw toward -x: player 1 of [`fight`] stands east of the mob and faces it.
@@ -14763,6 +14766,56 @@ mod tests {
         assert!(
             world.take_audit_rows(NOW + MIN_RESPAWN_MS).is_empty(),
             "one try is no flag"
+        );
+    }
+
+    /// [`dead_fight`] with player 1 dead at `died_at` on the Windsward beach, its first quest
+    /// `06_GetOffBeach` taken.
+    fn dead_on_windsward(died_at: Position) -> SimWorld {
+        let mut world = dead_fight();
+        let entity = world.player_by_number(1).expect("player");
+        world.place_player(entity, died_at, None, Placement::Stand, NOW);
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .done_quests
+            .push(StartBeach::Windsward.objective().to_owned());
+        world
+    }
+
+    /// A discord report: a new character died by the Windsward wreck, near the beach start
+    /// (9625.99, 2310.47), and came back at the open-world point at (10030.7, 3194.7), 970 m
+    /// away. Its own respawn list holds its beach's watchtower (home point kind 8, the client's
+    /// `StartingBeach` respawn type), which is nearer.
+    #[test]
+    fn a_new_character_dead_on_its_beach_respawns_at_the_beach_watchtower() {
+        /// The Observed open-world point that the report's player came back at.
+        const ENCLAVE: [f32; 3] = [10030.7, 3194.7, 173.9];
+        let died_at = StartBeach::Windsward.start();
+        let mut world = dead_on_windsward(died_at);
+        assert_eq!(
+            nearest_respawn_point([died_at.x, died_at.y, died_at.z]),
+            ENCLAVE,
+            "the open world alone gives the report's place"
+        );
+        let at = world
+            .request_respawn(&connection(1), None, NOW + MIN_RESPAWN_MS)
+            .expect("respawn");
+        assert_eq!([at.x, at.y, at.z], StartBeach::Windsward.home_position());
+
+        let mut world = dead_on_windsward(died_at);
+        let at = world
+            .request_respawn(
+                &connection(1),
+                Some(StartBeach::Windsward.home_entity()),
+                NOW + MIN_RESPAWN_MS,
+            )
+            .expect("respawn");
+        assert_eq!(
+            [at.x, at.y, at.z],
+            StartBeach::Windsward.home_position(),
+            "the watchtower the client chose"
         );
     }
 
