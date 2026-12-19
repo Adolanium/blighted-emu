@@ -1838,17 +1838,15 @@ fn stance_of(
                 .iter()
                 .filter_map(|tag| {
                     let with_tag: Vec<&str> = tags.iter().copied().chain([tag.as_str()]).collect();
+                    // A tag with no entry of its own plays the entry the tags pick, as the
+                    // client's selection does: `Boost` (the gemstone dusts and oakflesh balms)
+                    // has no entry and no tag in `player.adb`, so its use plays the default
+                    // entry, whose `UsePaperdollItem` starts at 0 s (build 25810808).
                     let entry = sources.player_fragment_any_case(fragment, &with_tag)?;
-                    entry
-                        .tags
-                        .iter()
-                        .any(|own| own.eq_ignore_ascii_case(tag))
-                        .then(|| entry.clips_of(USE_CLIP).next())
-                        .flatten()
-                        .map(|clip| ItemUse {
-                            tag: tag.clone(),
-                            effect_ms: ms(clip.start_s),
-                        })
+                    entry.clips_of(USE_CLIP).next().map(|clip| ItemUse {
+                        tag: tag.clone(),
+                        effect_ms: ms(clip.start_s),
+                    })
                 })
                 .collect()
         })
@@ -2371,7 +2369,9 @@ mod tests {
   <Blend ExitTime="0"/><Procedural type="Invulnerability"><ProceduralParams/></Procedural>
   <Blend ExitTime="0.5"/><Procedural type=""/>
  </ProcLayer></Fragment></Dodge_Roll>
- <Use><Fragment Tags="Potion"><ProcLayer>
+ <Use><Fragment Tags=""><ProcLayer>
+  <Blend ExitTime="0"/><Procedural type="UsePaperdollItem"><ProceduralParams/></Procedural>
+ </ProcLayer></Fragment><Fragment Tags="Potion"><ProcLayer>
   <Blend ExitTime="0.33333334"/><Procedural type="UsePaperdollItem"><ProceduralParams/></Procedural>
   <Blend ExitTime="0.3"/><Procedural type=""/>
  </ProcLayer></Fragment><Fragment Tags="Crouch+Potion"><ProcLayer>
@@ -2490,7 +2490,7 @@ mod tests {
             weapon_classes: BTreeMap::new(),
             ranged_spell_prefabs: BTreeSet::new(),
             area_spell_prefabs: BTreeSet::new(),
-            use_tags: BTreeSet::from(["Potion".to_owned()]),
+            use_tags: BTreeSet::from(["Boost".to_owned(), "Potion".to_owned()]),
         }
     }
 
@@ -2700,6 +2700,11 @@ mod tests {
             sword.use_effect_ms("Potion"),
             Some(333),
             "not the crouch use"
+        );
+        assert_eq!(
+            sword.use_effect_ms("Boost"),
+            Some(0),
+            "a tag with no entry of its own plays the default entry"
         );
         assert!(
             report
