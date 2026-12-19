@@ -33,9 +33,9 @@ use nw_world::dungeon_scripts::{
     Target, TargetMob, TargetSlice, TimedMob, TriggerArea,
 };
 use nw_world::level_script::{
-    Action, AliasSlice, AssetRef, DYNAMIC_SLICE_SUFFIX, LevelScriptError, ObjectiveKind,
-    ReplicatedKind, ScriptEntity, SliceScript, Spawner, SpawnerKind, Transform, VitalsVariant,
-    alias_slices, pak_path, slice_script, timeline_clip_starts,
+    Action, AliasSlice, AssetRef, BossPhaseConfig, DYNAMIC_SLICE_SUFFIX, LevelScriptError,
+    ObjectiveKind, ReplicatedKind, ScriptEntity, SliceScript, Spawner, SpawnerKind, Transform,
+    VitalsVariant, alias_slices, pak_path, slice_script, timeline_clip_starts,
 };
 use nw_world::metadata::{MetadataRecords, SkipCounts, read_metadata};
 use nw_world::records::{Capital, PatrolPath};
@@ -1319,6 +1319,11 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                         on_activated: *on_activated,
                         on_deactivated: *on_deactivated,
                     },
+                    ObjectiveKind::CutsceneFinished { cutscene } => {
+                        ObjectiveSpec::CutsceneFinished {
+                            cutscene: cutscene.clone(),
+                        }
+                    }
                     ObjectiveKind::WaitForParent => ObjectiveSpec::WaitForParent,
                     ObjectiveKind::InvasionWave => ObjectiveSpec::InvasionWave,
                     ObjectiveKind::SliceSpawned {
@@ -1658,6 +1663,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             guid: slice.guid,
             percent,
             mob,
+            boss_phases: found.boss_phases,
             mobs_per_spawn: mobs_per_spawn.max(ONE_MOB),
             waypoints: self.waypoints(&slice.path)?,
             difficulty: slice_difficulty(&slice.path),
@@ -2053,7 +2059,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             .creature_vitals()
             .filter(|row| self.mobs.seen.contains(&(slice.guid, lowercase_crc32(row))));
         if let Some(vitals_id) = seen_row {
-            return Ok(SliceMobs::one(vitals_id, &path));
+            return Ok(SliceMobs::one(vitals_id, &path).with_boss_phases(&script));
         }
         if let Some(variant) = script.variant() {
             // A spawner slice with more than one spawner entity makes one mob for each (the
@@ -2065,10 +2071,11 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                 .collect();
             let members = self.spawner_members(&path, &script, &spawners)?;
             let mut variant = variant.clone();
+            let spawned = self.spawned_creature(&script)?;
             if variant.vitals_id.is_empty()
-                && let Some(row) = self.spawned_creature_row(&script)?
+                && let Some((row, _)) = &spawned
             {
-                variant.vitals_id = row;
+                variant.vitals_id.clone_from(row);
             }
             return Ok(SliceMobs {
                 variant: Some(variant),
@@ -2077,6 +2084,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                 refill: None,
                 alias_mobs: Vec::new(),
                 members,
+                boss_phases: spawned.map(|(_, phases)| phases).unwrap_or_default(),
             });
         }
         if let Some(vitals_id) = self
@@ -2084,7 +2092,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             .prefabs
             .and_then(|prefabs| prefabs.get(&slice.guid))
         {
-            return Ok(SliceMobs::one(vitals_id, &path));
+            return Ok(SliceMobs::one(vitals_id, &path).with_boss_phases(&script));
         }
         if depth == 0 {
             return Ok(SliceMobs::default());
@@ -2180,6 +2188,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                     };
                 found.by_difficulty = by_difficulty;
                 found.refill = area.or(mobs.refill);
+                found.boss_phases = mobs.boss_phases;
             }
         }
         // A creature slice whose own spawners spawn mobs is a body that calls its adds: its mob
@@ -2191,7 +2200,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
         if found.variant.is_some()
             && let Some(row) = script.creature_vitals()
         {
-            return Ok(SliceMobs::one(row, &path));
+            return Ok(SliceMobs::one(row, &path).with_boss_phases(&script));
         }
         Ok(found)
     }
@@ -2237,21 +2246,23 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
         Ok(Some(rows))
     }
 
-    /// The creature row of the slice that the first spawner of `script` spawns
+    /// The creature row and boss phases of the slice that the first spawner of `script` spawns
     /// ([`Self::spawned_slices`]): a point spawner whose `AIVariantProviderComponent` names no
     /// row spawns its creature slice with that slice's own row. Observed (game paks, build
     /// 25810808): `pointspawner_1wp_angryearth_sandworm_00` names no row and spawns
     /// `slices/characters/sandworm`, whose creature row is `Sandworm`, the row of the retail
     /// mob of that slice (mob prefab table); the world boss point spawners
     /// (`pointspawner_1wp_worldboss_admiralbrute`) are the same.
-    fn spawned_creature_row(
+    fn spawned_creature(
         &mut self,
         script: &SliceScript,
-    ) -> Result<Option<String>, DungeonScriptsBuildError> {
+    ) -> Result<Option<(String, Vec<BossPhaseConfig>)>, DungeonScriptsBuildError> {
         for path in self.spawned_slices(script)? {
             let spawned = read_script(&mut *self.source, &path, &mut self.report.missing_slices)?;
-            if let Some(row) = spawned.as_ref().and_then(SliceScript::creature_vitals) {
-                return Ok(Some(row.to_owned()));
+            if let Some(spawned) = &spawned
+                && let Some(row) = spawned.creature_vitals()
+            {
+                return Ok(Some((row.to_owned(), spawned.boss_phases().to_vec())));
             }
         }
         Ok(None)
@@ -2290,6 +2301,8 @@ struct SliceMobs {
     alias_mobs: Vec<(VitalsVariant, u32)>,
     /// Each point spawner of a spawner slice with mixed mobs ([`TargetSlice::members`]).
     members: Vec<Member>,
+    /// The boss phases of its mob's creature slice ([`TargetSlice::boss_phases`]).
+    boss_phases: Vec<BossPhaseConfig>,
 }
 
 /// One point spawner of a spawner slice with mixed mobs, as read ([`SpawnerMember`]).
@@ -2335,6 +2348,15 @@ impl SliceMobs {
             refill: None,
             alias_mobs: Vec::new(),
             members: Vec::new(),
+            boss_phases: Vec::new(),
+        }
+    }
+
+    /// It with the boss phases of creature slice `script` ([`SliceScript::boss_phases`]).
+    fn with_boss_phases(self, script: &SliceScript) -> Self {
+        Self {
+            boss_phases: script.boss_phases().to_vec(),
+            ..self
         }
     }
 }

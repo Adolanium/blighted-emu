@@ -1,96 +1,190 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The boss phases that the retail server sets from a boss's health
-//! (`Javelin::BossPhaseComponentReplicatedState` `m_bossPhase`) for the encounter bosses whose
-//! phase no tree of ours sets. The phase goes on the boss's card ([`SimWorld::boss_phases`]) and
-//! is what an encounter's `BossPhase` objective waits for
-//! ([`super::dungeon_script::ScriptHost::boss_phase`]).
+//! The boss phases that the retail server sets (`Javelin::BossPhaseComponentReplicatedState`
+//! `m_bossPhase`) from each encounter boss's phase data: its creature slice's `m_bossPhaseData`
+//! ([`nw_world::dungeon_scripts::TargetSlice::boss_phases`]). The phase goes on the boss's card
+//! ([`SimWorld::boss_phases`]), its count of ended `Boss_Phase` phases is what an encounter's
+//! `BossPhase` objective waits for ([`super::dungeon_script::ScriptHost::boss_phase`]), and the
+//! boss's tree reads its phase keys as facts.
 //!
-//! - Valoth, Tempest High Priest (`Damned_Cultist_Named_03`, encounter
-//!   `WorldEvent_SpawnGroup_Chaplain_Encounter`): phase 1 below 95 % of his health, phase 3 at
-//!   his death. His `Sub-Phase_00 - Fight Boss to 50` waits for phase 1, and only then his
-//!   `Sub-Phase_01 - Spawn Swarmer Portals` opens the portals of his swarmers. Observed: in the
-//!   retail fight of 2026-11-30 (`own/Valoth Retail Fight`) phase 1 came 22 ms after the hit that
-//!   took him from 2248.7 to 2191.6 of 2340 (96.1 % to 93.7 %, unix 1796043242.080 s), and his
-//!   first portal 72 ms after that hit; in `12-9_demonstorm2` it came with the first hit, 2340 to
-//!   2155.4 (92.1 %, 1790516556.715 s); his slice holds 95.0 beside its `Boss_Phase` entries
-//!   (Inferred: the threshold, the one round value in the observed range). In both fights he kept
-//!   fighting and took every hit in phase 1 (no invulnerability, no vanish: his tree's phase 1
-//!   branch reads the tree fact `Boss_Phase`, which this phase does not set), and his card showed
-//!   phase 3 at his death (1796043272.301 s, 1790516579.728 s). No phase 2 came.
+//! **Phases.** Phase `n` runs until the end of its own entry `n` comes: the end of the
+//! encounter's user wave of its number ([`nw_world::dungeon_scripts::Encounter::user_waves`]), or
+//! the boss's health below its percent; then phase `n + 1` runs. The boss's death sets the phase
+//! after its last entry. Observed:
+//! - `Lost_Monarch` (8 entries: waves 0, 1, 2, health 90 %, wave 4, health 55 %, wave 6,
+//!   health 0 %; `12a_msq_24_defeatgawain-Lost-Legacy`): phase 1 at 150.103 s, 2 at 206.119 s,
+//!   3 at 209.201 s (the ends of waves 0, 1 and 2), 4 at 218.133 s (his health 89.9 %), 5 at
+//!   254.386 s (wave 4), 6 at 266.732 s (below 55 %), 7 at 281.831 s (wave 6), 8 at his death
+//!   (306.397 s).
+//! - `Werewolf_Asena_MSQ_Pt2` (waves 0, 1, 2, 3, health 25 %, wave 6;
+//!   `quest_18018-The-Wolf-s-Den`): phases 1 to 6 with the ends of her waves and her health.
+//! - Valoth (`Damned_Cultist_Named_03`, health 95 %, wave 1, health 0 %; his encounter
+//!   `WorldEvent_SpawnGroup_Chaplain_Encounter` has no user wave): phase 1 came 22 ms after the
+//!   hit that took him from 96.1 % to 93.7 % (`own/Valoth Retail Fight`, unix 1796043242.080 s)
+//!   and with the first hit, to 92.1 %, in `12-9_demonstorm2` (1790516556.715 s); his card
+//!   showed phase 3 at his death (1796043272.301 s, 1790516579.728 s), no phase 2.
+//!
+//! **Phase keys.** Each entry counts in its key (`m_blackboardPhaseKey`: `Intro_Phase` or
+//! `Boss_Phase`); a key's value is how many phases of that key ended. Observed: the trial's
+//! `Phase1 - Fight to 90` waits for boss phase 1 and ended with `Lost_Monarch`'s first
+//! `Boss_Phase` phase (218.133 s), `Phase3 - Fight to 55` waits for 3 and ended with his third
+//! (266.732 s); Asena's `Phase 2b - Fight` waits for 3 and ended with her third (her phase 5,
+//! 1401.973 s); Valoth's `Sub-Phase_00 - Fight Boss to 50` waits for 1 (his first). The base tree
+//! of `Lost_Monarch` picks its branch from `$Boss_Phase` 0 to 4.
+//!
+//! **Intro rules.** The bosses of [`INTRO_RULES`] take no hits in the phases it names, without
+//! the "Immune" display, and stand by while a phase of key [`INTRO_PHASE_KEY`] runs: no tree of
+//! ours plays their intro.
 
+use std::collections::BTreeSet;
+
+use nw_ai::value::Value;
 use nw_formats::objectstream::lowercase_crc32;
+use nw_world::level_script::{BossPhaseConfig, BossPhaseEnd};
 
 use super::SimWorld;
+use super::dungeon_script::{BOSS_PHASE_KEY, BossPhaseData, DungeonRun};
+use crate::mob_ai::RemoteFact;
+use crate::mobs::Invulnerable;
 
-/// The phase rule of one boss.
-struct BossPhaseRule {
-    /// The boss's vitals id.
-    vitals_id: &'static str,
-    /// Each phase and the share of the max health below which it starts.
-    below_share: &'static [(f64, u32)],
-    /// The phase its death sets.
-    death_phase: u32,
+/// The phase key of a boss's intro phases (`m_blackboardPhaseKey`).
+const INTRO_PHASE_KEY: &str = "Intro_Phase";
+/// The phase keys a boss's tree reads.
+const PHASE_KEYS: [&str; 2] = [INTRO_PHASE_KEY, BOSS_PHASE_KEY];
+/// A health share in percent.
+const PERCENT: f64 = 100.0;
+/// How a boss of [`INTRO_RULES`] shows that it takes no hits: no "Immune".
+const UNTOUCHABLE: Invulnerable = Invulnerable {
+    display_immune: false,
+};
+/// The bosses whose intro no tree of ours plays, by vitals row, with the phases in which each
+/// takes no hits. Observed for `Lost_Monarch` (`12a_msq_24_defeatgawain-Lost-Legacy`): his vitals
+/// sent `invulnerability` 1 at his card (139.905 s, phase 0), 0 at 150.135 s (phase 1, his intro
+/// cutscene), 1 at 206.119 s (phase 2) and 0 at 209.235 s (phase 3) to his death, never
+/// `displayImmuneWhenInvulnerable`; his first hit on the player came at 211.68 s, after his
+/// intro phases (0 to 2).
+const INTRO_RULES: [(&str, &[u32]); 1] = [("Lost_Monarch", &[0, 2])];
+
+/// The phase of a boss of phase entries `phases` at `share` of its max health (0: dead), whose
+/// encounter's user waves ended as `waves_ended` says (by wave number): the number of its entries
+/// whose end came, in order; every entry at its death (module text).
+fn phase_of(phases: &[BossPhaseConfig], share: f64, waves_ended: &[bool]) -> u32 {
+    let ended = if share <= 0.0 {
+        phases.len()
+    } else {
+        phases
+            .iter()
+            .take_while(|phase| match phase.end {
+                BossPhaseEnd::WaveEnded(wave) => usize::try_from(wave)
+                    .ok()
+                    .and_then(|wave| waves_ended.get(wave))
+                    .is_some_and(|ended| *ended),
+                BossPhaseEnd::HealthBelow(percent) => share * PERCENT < f64::from(percent),
+            })
+            .count()
+    };
+    u32::try_from(ended).unwrap_or(u32::MAX)
 }
 
-/// Valoth's phase 1 (module text).
-const VALOTH_PHASE_1: (f64, u32) = (0.95, 1);
-/// Valoth's phase at his death (module text).
-const VALOTH_DEATH_PHASE: u32 = 3;
-
-/// The bosses whose phases follow their health.
-const RULES: [BossPhaseRule; 1] = [BossPhaseRule {
-    vitals_id: "Damned_Cultist_Named_03",
-    below_share: &[VALOTH_PHASE_1],
-    death_phase: VALOTH_DEATH_PHASE,
-}];
-
-/// The phase rule of the boss of vitals id `vitals` (CRC-32 of the lowercase id).
-fn rule_of(vitals: u32) -> Option<&'static BossPhaseRule> {
-    RULES
+/// How many phases of key `key` ended before phase `phase` of entries `phases` (module text).
+fn ended_of_key(phases: &[BossPhaseConfig], phase: u32, key: &str) -> u32 {
+    let ended = phases
         .iter()
-        .find(|rule| lowercase_crc32(rule.vitals_id) == vitals)
+        .take(usize::try_from(phase).unwrap_or(usize::MAX))
+        .filter(|entry| entry.key == key)
+        .count();
+    u32::try_from(ended).unwrap_or(u32::MAX)
 }
 
-/// The phase a boss of rule `rule` is in at `share` of its max health (0 is its death), when it
-/// left phase 0.
-fn phase_at(rule: &BossPhaseRule, share: f64) -> Option<u32> {
-    if share <= 0.0 {
-        return Some(rule.death_phase);
-    }
-    rule.below_share
+/// The phases in which the boss of vitals row `vitals` (CRC-32 of the lowercase row) takes no
+/// hits, when it has an intro rule ([`INTRO_RULES`]).
+pub(super) fn intro_rule(vitals: u32) -> Option<&'static [u32]> {
+    INTRO_RULES
         .iter()
-        .filter(|(below, _)| share < *below)
-        .map(|(_, phase)| *phase)
-        .max()
+        .find(|(row, _)| lowercase_crc32(row) == vitals)
+        .map(|(_, phases)| *phases)
+}
+
+/// What the intro rule of invulnerable phases `invulnerable` gives a living boss of entries
+/// `phases` in phase `phase`: how it takes no hits (`None`: it takes them), and whether it stands
+/// by (a phase of key [`INTRO_PHASE_KEY`] runs).
+fn intro_orders(
+    invulnerable: &[u32],
+    phases: &[BossPhaseConfig],
+    phase: u32,
+) -> (Option<Invulnerable>, bool) {
+    let in_intro = usize::try_from(phase)
+        .ok()
+        .and_then(|phase| phases.get(phase))
+        .is_some_and(|entry| entry.key == INTRO_PHASE_KEY);
+    (
+        invulnerable.contains(&phase).then_some(UNTOUCHABLE),
+        in_intro,
+    )
 }
 
 impl SimWorld {
-    /// The phases of the encounter bosses of this sim's open world and instance that have a phase
-    /// rule: each takes the phase of its health now, and never goes back to a lower one.
+    /// The phases of the encounter bosses of this sim's open world and instance that have phase
+    /// data (module text): each takes the phase of its encounter and health now and never goes
+    /// back to a lower one; its tree takes its phase keys, and the bosses of [`INTRO_RULES`]
+    /// their intro orders.
     pub(super) fn tick_boss_phases(&mut self) {
-        let mobs: Vec<u64> = self
+        let bosses: Vec<BossPhaseData> = self
             .world_events
             .iter()
             .chain(self.dungeon_run.iter())
-            .flat_map(super::dungeon_script::DungeonRun::mobs)
+            .flat_map(DungeonRun::boss_phase_data)
             .collect();
-        for mob in mobs {
-            let Some(rule) = self.mobs.vitals_of(mob).and_then(rule_of) else {
+        let mut standing_by = BTreeSet::new();
+        for boss in bosses {
+            let Some(health) = self.mobs.health(boss.mob) else {
                 continue;
             };
-            if self.mobs.health(mob).is_none() {
-                continue;
+            let known = self.boss_phases.get(&boss.mob).copied().unwrap_or_default();
+            let phase =
+                phase_of(&boss.phases, self.health_share(boss.mob), &boss.waves_ended).max(known);
+            if phase > known {
+                tracing::info!(mob = boss.mob, phase, "boss phase");
+                self.boss_phases.insert(boss.mob, phase);
             }
-            let Some(phase) = phase_at(rule, self.health_share(mob)) else {
+            self.boss_fight_phases
+                .insert(boss.mob, ended_of_key(&boss.phases, phase, BOSS_PHASE_KEY));
+            self.set_phase_facts(boss.mob, &boss.phases, phase);
+            let Some(invulnerable) = self.mobs.vitals_of(boss.mob).and_then(intro_rule) else {
                 continue;
             };
-            if self
-                .boss_phases
-                .get(&mob)
-                .is_none_or(|known| *known < phase)
-            {
-                tracing::info!(mob, phase, vitals = rule.vitals_id, "boss phase");
-                self.boss_phases.insert(mob, phase);
+            let (wanted, stands_by) = if health > 0 {
+                intro_orders(invulnerable, &boss.phases, phase)
+            } else {
+                (None, false)
+            };
+            if self.mobs.invulnerable(boss.mob) != wanted {
+                self.mobs.set_invulnerable(boss.mob, wanted);
+            }
+            if stands_by {
+                standing_by.insert(boss.mob);
+            }
+        }
+        self.mobs.set_standing_by(standing_by);
+    }
+
+    /// Sets the phase keys of boss `mob`'s tree ([`PHASE_KEYS`]) for phase `phase` of entries
+    /// `phases`, each when it changed: a changed fact runs the tree at once.
+    fn set_phase_facts(&mut self, mob: u64, phases: &[BossPhaseConfig], phase: u32) {
+        for name in PHASE_KEYS {
+            let Some(key) = self.mobs.ai().data().key(name) else {
+                continue;
+            };
+            let value = Value::Int(i64::from(ended_of_key(phases, phase, name)));
+            let Some(mind) = self.mobs.tree_mut(mob) else {
+                return;
+            };
+            if mind.brain().fact(key) != Some(value) {
+                mind.set_remote_fact(&RemoteFact {
+                    mob,
+                    key,
+                    value,
+                    overwrite: true,
+                });
             }
         }
     }
@@ -114,6 +208,56 @@ mod tests {
     };
 
     const VALOTH_ID: &str = "Damned_Cultist_Named_03";
+    /// Valoth's phase 1 and his phase at his death (module text).
+    const VALOTH_PHASE_1: u32 = 1;
+    const VALOTH_DEATH_PHASE: u32 = 3;
+    /// Valoth's health threshold and his wave (module text).
+    const VALOTH_PERCENT: f32 = 95.0;
+    const VALOTH_WAVE: u32 = 1;
+    /// `Lost_Monarch`'s waves and health thresholds (module text).
+    const GAWAIN_WAVES: [u32; 5] = [0, 1, 2, 4, 6];
+    const GAWAIN_FIGHT_TO_90: f32 = 90.0;
+    const GAWAIN_FIGHT_TO_55: f32 = 55.0;
+    const DEATH_PERCENT: f32 = 0.0;
+    /// The number of `Lost_Monarch`'s phase entries.
+    const GAWAIN_PHASES: u32 = 8;
+
+    fn entry(key: &str, end: BossPhaseEnd) -> BossPhaseConfig {
+        BossPhaseConfig {
+            key: key.to_owned(),
+            end,
+        }
+    }
+
+    /// Valoth's phase data, as his creature slice holds it.
+    fn valoth_phases() -> Vec<BossPhaseConfig> {
+        vec![
+            entry(BOSS_PHASE_KEY, BossPhaseEnd::HealthBelow(VALOTH_PERCENT)),
+            entry(BOSS_PHASE_KEY, BossPhaseEnd::WaveEnded(VALOTH_WAVE)),
+            entry(BOSS_PHASE_KEY, BossPhaseEnd::HealthBelow(DEATH_PERCENT)),
+        ]
+    }
+
+    /// `Lost_Monarch`'s phase data, as his creature slice holds it.
+    fn gawain_phases() -> Vec<BossPhaseConfig> {
+        let [wave_0, wave_1, wave_2, wave_4, wave_6] = GAWAIN_WAVES;
+        vec![
+            entry(INTRO_PHASE_KEY, BossPhaseEnd::WaveEnded(wave_0)),
+            entry(INTRO_PHASE_KEY, BossPhaseEnd::WaveEnded(wave_1)),
+            entry(INTRO_PHASE_KEY, BossPhaseEnd::WaveEnded(wave_2)),
+            entry(
+                BOSS_PHASE_KEY,
+                BossPhaseEnd::HealthBelow(GAWAIN_FIGHT_TO_90),
+            ),
+            entry(BOSS_PHASE_KEY, BossPhaseEnd::WaveEnded(wave_4)),
+            entry(
+                BOSS_PHASE_KEY,
+                BossPhaseEnd::HealthBelow(GAWAIN_FIGHT_TO_55),
+            ),
+            entry(BOSS_PHASE_KEY, BossPhaseEnd::WaveEnded(wave_6)),
+            entry(BOSS_PHASE_KEY, BossPhaseEnd::HealthBelow(DEATH_PERCENT)),
+        ]
+    }
 
     fn target(vitals_id: &str) -> Target {
         Target {
@@ -178,6 +322,8 @@ mod tests {
             }],
             ..Stage::default()
         };
+        let mut valoth = target(VALOTH_ID);
+        valoth.slices[0].boss_phases = valoth_phases();
         let encounter = Encounter {
             name: "WorldEvent_SpawnGroup_Chaplain_Encounter".to_owned(),
             position: [at.x, at.y, at.z],
@@ -189,7 +335,7 @@ mod tests {
                     VALOTH_TARGET,
                     ObjectiveSpec::BossPhase {
                         target: Some(VALOTH_TARGET),
-                        phase: VALOTH_PHASE_1.1,
+                        phase: VALOTH_PHASE_1,
                     },
                 ),
                 stage(
@@ -201,7 +347,7 @@ mod tests {
                     },
                 ),
             ],
-            targets: vec![target(VALOTH_ID), target(TEST_MOB)],
+            targets: vec![valoth, target(TEST_MOB)],
             ..Encounter::default()
         };
         world.settings.world_events = true;
@@ -259,7 +405,7 @@ mod tests {
         assert!(of_kind(&world, TEST_MOB).is_empty(), "no add in phase 0");
         take_to(&mut world, 0.94);
         run_for(&mut world, 3);
-        assert_eq!(world.boss_phases.get(&valoth), Some(&VALOTH_PHASE_1.1));
+        assert_eq!(world.boss_phases.get(&valoth), Some(&VALOTH_PHASE_1));
         assert_eq!(
             of_kind(&world, TEST_MOB).len(),
             1,
@@ -272,25 +418,95 @@ mod tests {
         assert_eq!(world.boss_phases.get(&valoth), Some(&VALOTH_DEATH_PHASE));
     }
 
+    /// Valoth's retail health in his two fights, of 2340 (module text): his encounter has no
+    /// user wave, so his wave entry never ends and his death sets phase 3.
     #[test]
     fn valoth_enters_phase_one_below_ninety_five_percent_and_three_at_his_death() {
-        let valoth = rule_of(lowercase_crc32("damned_cultist_named_03")).expect("Valoth's rule");
-        // The retail health of his two fights, of 2340 (module text).
-        let share = |health: f64| health / 2340.0;
-        assert_eq!(phase_at(valoth, 1.0), None, "a fresh boss");
+        const MAX_HEALTH: f64 = 2340.0;
+        let phases = valoth_phases();
+        let share = |health: f64| health / MAX_HEALTH;
+        let phase = |share| phase_of(&phases, share, &[]);
+        assert_eq!(phase(1.0), 0, "a fresh boss");
+        assert_eq!(phase(share(2248.7)), 0, "the first hit of the own fight");
+        assert_eq!(phase(share(2191.6)), VALOTH_PHASE_1, "its second hit");
         assert_eq!(
-            phase_at(valoth, share(2248.7)),
-            None,
-            "the first hit of the own fight"
-        );
-        assert_eq!(phase_at(valoth, share(2191.6)), Some(1), "its second hit");
-        assert_eq!(
-            phase_at(valoth, share(2155.4)),
-            Some(1),
+            phase(share(2155.4)),
+            VALOTH_PHASE_1,
             "the quest fight's first hit"
         );
-        assert_eq!(phase_at(valoth, share(43.7)), Some(1));
-        assert_eq!(phase_at(valoth, 0.0), Some(VALOTH_DEATH_PHASE));
-        assert!(rule_of(lowercase_crc32("damned_cultist_named_02")).is_none());
+        assert_eq!(phase(share(43.7)), VALOTH_PHASE_1);
+        assert_eq!(phase(0.0), VALOTH_DEATH_PHASE);
+        assert_eq!(
+            ended_of_key(&phases, VALOTH_PHASE_1, BOSS_PHASE_KEY),
+            VALOTH_PHASE_1,
+            "his objective's phase 1"
+        );
+    }
+
+    /// The Lost Legacy boss's eight retail phase changes (module text), each from the end of
+    /// its own entry, and the counts that his trial's `BossPhase` objectives and his tree read.
+    #[test]
+    fn the_lost_legacy_boss_takes_his_retail_phases_from_his_waves_and_health() {
+        const WAVES: usize = 9;
+        let phases = gawain_phases();
+        let ended = |waves: &[u32]| -> Vec<bool> {
+            (0..WAVES)
+                .map(|wave| waves.iter().any(|ended| *ended as usize == wave))
+                .collect()
+        };
+        let [wave_0, wave_1, wave_2, wave_4, wave_6] = GAWAIN_WAVES;
+        let fresh = 1.0;
+        let steps: [(f64, Vec<u32>, u32); 9] = [
+            (fresh, vec![], 0),
+            (fresh, vec![wave_0], 1),
+            (fresh, vec![wave_0, wave_1], 2),
+            (fresh, vec![wave_0, wave_1, wave_2], 3),
+            (0.899, vec![wave_0, wave_1, wave_2], 4),
+            (0.899, vec![wave_0, wave_1, wave_2, wave_4], 5),
+            (0.54, vec![wave_0, wave_1, wave_2, wave_4], 6),
+            (0.54, vec![wave_0, wave_1, wave_2, wave_4, wave_6], 7),
+            (
+                0.0,
+                vec![wave_0, wave_1, wave_2, wave_4, wave_6],
+                GAWAIN_PHASES,
+            ),
+        ];
+        for (share, waves, wanted) in steps {
+            assert_eq!(
+                phase_of(&phases, share, &ended(&waves)),
+                wanted,
+                "{waves:?} {share}"
+            );
+        }
+        assert_eq!(
+            phase_of(&phases, 0.5, &ended(&[wave_0, wave_1])),
+            2,
+            "a health entry waits for the intro entries before it"
+        );
+        // `Phase1 - Fight to 90` waits for 1, `Phase3 - Fight to 55` for 3.
+        assert_eq!(ended_of_key(&phases, 3, BOSS_PHASE_KEY), 0);
+        assert_eq!(ended_of_key(&phases, 4, BOSS_PHASE_KEY), 1);
+        assert_eq!(ended_of_key(&phases, 6, BOSS_PHASE_KEY), 3);
+        assert_eq!(
+            ended_of_key(&phases, 7, BOSS_PHASE_KEY),
+            4,
+            "his last branch"
+        );
+        assert_eq!(ended_of_key(&phases, 2, INTRO_PHASE_KEY), 2);
+    }
+
+    /// The Lost Legacy boss takes no hits in his phases 0 and 2, shown without "Immune", and
+    /// stands by in his intro phases 0 to 2 (module text, [`INTRO_RULES`]).
+    #[test]
+    fn the_lost_legacy_boss_takes_no_hits_and_stands_by_in_his_intro() {
+        let invulnerable = intro_rule(lowercase_crc32("Lost_Monarch")).expect("his rule");
+        let phases = gawain_phases();
+        for phase in 0..=GAWAIN_PHASES {
+            let (shown, stands_by) = intro_orders(invulnerable, &phases, phase);
+            let wanted = matches!(phase, 0 | 2).then_some(UNTOUCHABLE);
+            assert_eq!(shown, wanted, "phase {phase}");
+            assert_eq!(stands_by, phase <= 2, "phase {phase}");
+        }
+        assert!(intro_rule(lowercase_crc32(VALOTH_ID)).is_none());
     }
 }

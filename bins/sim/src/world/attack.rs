@@ -2505,7 +2505,7 @@ impl SimWorld {
         let outcome = match &view.owner {
             None => self
                 .apply_hit(target, number, hit.amount, threat, now_ms)
-                .ok_or(AttackRefusal::TargetDead)?,
+                .ok_or_else(|| self.refused_hit(target))?,
             Some(owner) => AttackOutcome::Remote(self.remote_hit(
                 owner.clone(),
                 (target, number),
@@ -4486,6 +4486,16 @@ impl SimWorld {
             self.open_inner_spells(&caster, spell, (&shot, line), (end, None), now_ms);
         }
         Landing::Done(outcomes)
+    }
+
+    /// Why mob `target` here took no hit ([`SimWorld::apply_hit`] gave none): it takes no hits
+    /// now ([`crate::mobs::Mobs::set_invulnerable`]), else it is dead.
+    fn refused_hit(&self, target: u64) -> AttackRefusal {
+        if self.mobs.invulnerable(target).is_some() {
+            AttackRefusal::Invulnerable
+        } else {
+            AttackRefusal::TargetDead
+        }
     }
 
     /// What an attack sees of the mob `target`: here, or a ghost of its owner.
@@ -14457,6 +14467,27 @@ mod tests {
             Err(AttackRefusal::TargetDead)
         );
         assert!(world.take_messages().is_empty());
+    }
+
+    /// A hit on a mob that takes no hits now (a boss in its intro) is refused as such, not as a
+    /// hit on a dead mob (live 2026-12-19: the Lost Legacy boss's hits read `target_dead`).
+    #[test]
+    fn a_hit_on_an_invulnerable_mob_is_refused_as_invulnerable() {
+        let mut world = fight();
+        let untouchable = crate::mobs::Invulnerable {
+            display_immune: false,
+        };
+        world.mobs.set_invulnerable(mob(), Some(untouchable));
+        let refused = world.attack(&connection(1), mob(), LIGHT, NOW);
+        assert_eq!(refused, Err(AttackRefusal::Invulnerable));
+        assert_eq!(AttackRefusal::Invulnerable.reason(), "target_invulnerable");
+        assert!(world.take_messages().is_empty());
+        world.mobs.set_invulnerable(mob(), None);
+        assert!(
+            world
+                .attack(&connection(1), mob(), LIGHT, NOW + INTERVAL_MS)
+                .is_ok()
+        );
     }
 
     #[test]

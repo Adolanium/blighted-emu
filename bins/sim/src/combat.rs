@@ -24,6 +24,9 @@ pub enum AttackRefusal {
     /// The target is dead.
     #[error("the target is dead")]
     TargetDead,
+    /// The target takes no hits now (a boss in its intro, [`crate::mobs::Mobs::set_invulnerable`]).
+    #[error("the target takes no hits")]
+    Invulnerable,
     /// The target walks back to its spawn and takes no damage.
     #[error("the target is returning")]
     Returning,
@@ -56,6 +59,7 @@ impl AttackRefusal {
             Self::Dead => "dead",
             Self::UnknownTarget => "unknown_target",
             Self::TargetDead => "target_dead",
+            Self::Invulnerable => "target_invulnerable",
             Self::Returning => "returning",
             Self::NotWeaponAttack => "not_weapon_attack",
             Self::OutOfReach => "out_of_reach",

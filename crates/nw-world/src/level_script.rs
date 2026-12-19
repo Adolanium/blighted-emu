@@ -109,6 +109,17 @@ pub const CREATURE_VITALS_TYPE: [u8; UUID_SIZE] = [
 /// `dg_catacombs_extraction_bloodbeast` holds `Lost_Bloodbeast_Catacombs_Extraction`, and the
 /// retail mob of that slice has the vitals CRC `0d513e33` of that row (`CATACOMBS5` 1604.9 s).
 pub const CREATURE_VITALS_NAME: u32 = 0x9304_da38;
+/// `m_bossPhaseData` of `Javelin::BossPhaseComponent` (field list `FUN_1425e0e40`): the boss's
+/// phases in order, each a `BossPhaseConfig` (fields `FUN_1425e1010`). Observed in the creature
+/// slices of `Lost_Monarch` (8 phases), `Werewolf_Asena_MSQ_Pt2` (6) and
+/// `Damned_Cultist_Named_03` (3).
+pub const BOSS_PHASE_DATA_NAME: u32 = 0xd814_49c1;
+/// `m_blackboardPhaseKey` of a `BossPhaseConfig`: the tree fact its phase counts in.
+const BLACKBOARD_PHASE_KEY_NAME: u32 = 0xcec2_c7f4;
+/// `m_waveNumber` of a `WaveEndedBossPhaseConfig` (`FUN_1425e19b0`).
+const WAVE_NUMBER_NAME: u32 = 0xed00_cccf;
+/// `m_healthPercent` of a `HealthThresholdBossPhaseConfig` (`FUN_1425e6a30`).
+const HEALTH_PERCENT_NAME: u32 = 0xf467_82de;
 /// `{8B86F1ED-3CA0-4E28-B816-4F5BA3267C13}` `AIVariantProviderComponent`.
 pub const VARIANT_PROVIDER_TYPE: [u8; UUID_SIZE] = [
     0x8b, 0x86, 0xf1, 0xed, 0x3c, 0xa0, 0x4e, 0x28, 0xb8, 0x16, 0x4f, 0x5b, 0xa3, 0x26, 0x7c, 0x13,
@@ -353,6 +364,14 @@ pub mod objective_type {
         0xbf, 0xbd, 0x64, 0x66, 0x77, 0x38, 0x43, 0x78, 0xb2, 0x2d, 0x40, 0x2c, 0x00, 0xf2, 0x7a,
         0xb0,
     ];
+    /// `{5E59BFFB-6AF1-4330-A64A-B8B5F8C35C9F}` `CutsceneFinishedObjective` (type id
+    /// `FUN_1426f79e0`, reflection `FUN_1426dbb70`, field `m_cutsceneName` `FUN_1426f5850`).
+    /// Observed in `QuestGawain`'s `Intro Phase 1 - Play Intro IGC`: cutscene
+    /// `12A_MSQ_24_GawainLochnirPreFight_IGC`, 56 s, succeed on its time limit.
+    pub const CUTSCENE_FINISHED: [u8; UUID_SIZE] = [
+        0x5e, 0x59, 0xbf, 0xfb, 0x6a, 0xf1, 0x43, 0x30, 0xa6, 0x4a, 0xb8, 0xb5, 0xf8, 0xc3, 0x5c,
+        0x9f,
+    ];
     /// `{CDDD161A-9A85-4B81-9F7F-18845C6560C9}` `InvasionWaveObjective`.
     pub const INVASION_WAVE: [u8; UUID_SIZE] = [
         0xcd, 0xdd, 0x16, 0x1a, 0x9a, 0x85, 0x4b, 0x81, 0x9f, 0x7f, 0x18, 0x84, 0x5c, 0x65, 0x60,
@@ -569,6 +588,11 @@ pub enum ObjectiveKind {
         on_activated: bool,
         /// `m_completeOnDeactivated`.
         on_deactivated: bool,
+    },
+    /// `CutsceneFinishedObjective`: the players' client cutscene `cutscene` ends.
+    CutsceneFinished {
+        /// `m_cutsceneName`.
+        cutscene: String,
     },
     /// `WaitForParentObjective`.
     WaitForParent,
@@ -813,6 +837,26 @@ pub struct ScriptEntity {
     /// The place in its slice of its [`ENGINE_TRANSFORM_TYPE`] component (`Transform`); `None`
     /// without one. [`SliceScript::placement_of`] does not read it.
     pub engine_place: Option<Transform>,
+    /// The phases of its boss phase component ([`BOSS_PHASE_DATA_NAME`]); empty without one.
+    pub boss_phases: Vec<BossPhaseConfig>,
+}
+
+/// One phase of a boss ([`BOSS_PHASE_DATA_NAME`]): the tree fact it counts in and what ends it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BossPhaseConfig {
+    /// `m_blackboardPhaseKey`: `Intro_Phase` or `Boss_Phase`.
+    pub key: String,
+    /// What ends it.
+    pub end: BossPhaseEnd,
+}
+
+/// What ends a boss phase.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum BossPhaseEnd {
+    /// `WaveEndedBossPhaseConfig`: the end of the encounter's user wave of this number.
+    WaveEnded(u32),
+    /// `HealthThresholdBossPhaseConfig`: the boss's health below this percent of its max.
+    HealthBelow(f32),
 }
 
 /// A damage volume of cast type [`EXPLOSION_CAST`] ([`DAMAGE_VOLUME_TYPE`]).
@@ -934,6 +978,15 @@ impl SliceScript {
         self.entities
             .iter()
             .find_map(|entity| entity.variant.as_ref())
+    }
+
+    /// The boss phases of the slice ([`ScriptEntity::boss_phases`]); empty when no entity has a
+    /// boss phase component.
+    pub fn boss_phases(&self) -> &[BossPhaseConfig] {
+        self.entities
+            .iter()
+            .find(|entity| !entity.boss_phases.is_empty())
+            .map_or(&[], |entity| entity.boss_phases.as_slice())
     }
 
     /// The creature vitals row of the slice, when it is a creature slice
@@ -1147,6 +1200,7 @@ struct Names {
     required: u32,
     tracked_phase: u32,
     event_id: u32,
+    cutscene_name: u32,
     target_entity: u32,
     on_activated: u32,
     on_deactivated: u32,
@@ -1227,6 +1281,7 @@ impl Names {
             required: lowercase_crc32("m_requiredCount"),
             tracked_phase: lowercase_crc32("m_trackedPhase"),
             event_id: lowercase_crc32("m_eventId"),
+            cutscene_name: lowercase_crc32("m_cutsceneName"),
             target_entity: lowercase_crc32("m_targetEntityId"),
             on_activated: lowercase_crc32("m_completeOnActivated"),
             on_deactivated: lowercase_crc32("m_completeOnDeactivated"),
@@ -1393,6 +1448,26 @@ fn damage_box(component: &Element, names: &Names) -> Result<Option<DamageBox>, L
         centre,
         half_extents,
     }))
+}
+
+/// The phases of a boss phase component's [`BOSS_PHASE_DATA_NAME`] list: each entry's config
+/// holds its key in its base class and its wave number or health percent beside it.
+fn boss_phases(data: &Element) -> Result<Vec<BossPhaseConfig>, LevelScriptError> {
+    data.children
+        .iter()
+        .map(|entry| {
+            let key = text(entry, BLACKBOARD_PHASE_KEY_NAME, FIELD_DEPTH)?;
+            let end = if let Some(wave) = find(entry, WAVE_NUMBER_NAME, FIELD_DEPTH) {
+                BossPhaseEnd::WaveEnded(wave.as_u32()?)
+            } else {
+                let percent = find(entry, HEALTH_PERCENT_NAME, FIELD_DEPTH).ok_or(
+                    LevelScriptError::Missing("boss phase", "m_waveNumber or m_healthPercent"),
+                )?;
+                BossPhaseEnd::HealthBelow(percent.as_f32()?)
+            };
+            Ok(BossPhaseConfig { key, end })
+        })
+        .collect()
 }
 
 fn flag(element: &Element, name_crc: u32) -> Result<bool, LevelScriptError> {
@@ -1577,6 +1652,9 @@ fn objective(class: &Element, names: &Names) -> Result<Option<Objective>, LevelS
                 .unwrap_or(NO_ENTITY),
             on_activated: flag(class, names.on_activated)?,
             on_deactivated: flag(class, names.on_deactivated)?,
+        },
+        objective_type::CUTSCENE_FINISHED => ObjectiveKind::CutsceneFinished {
+            cutscene: text(class, names.cutscene_name, FIELD_DEPTH)?,
         },
         objective_type::WAIT_FOR_PARENT => ObjectiveKind::WaitForParent,
         objective_type::INVASION_WAVE => ObjectiveKind::InvasionWave,
@@ -1878,6 +1956,9 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
             read.schedule = schedule_constraint(constraint, names)?;
         }
         read.replicated.extend(replicated(component, names)?);
+        if let Some(data) = component.child(BOSS_PHASE_DATA_NAME) {
+            read.boss_phases = boss_phases(data)?;
+        }
         read.destroys_slice |= component.type_id == DESTROY_GDE_TYPE;
         read.trigger_area |= component.type_id == TRIGGER_AREA_TYPE;
         match component.type_id {
@@ -2553,6 +2634,35 @@ mod tests {
         ])
     }
 
+    /// `QuestGawain`'s `Intro Phase 1 - Play Intro IGC` waits for its cutscene, 56 s, and
+    /// succeeds at that limit.
+    #[test]
+    fn a_cutscene_objective_reads_its_cutscene_and_its_time_limit() {
+        const IGC_S: u32 = 56;
+        const CUTSCENE: &str = "12A_MSQ_24_GawainLochnirPreFight_IGC";
+        let class = typed(
+            named(
+                "element",
+                vec![
+                    base(IGC_S, true),
+                    value("m_cutsceneName", CUTSCENE.as_bytes()),
+                ],
+            ),
+            objective_type::CUTSCENE_FINISHED,
+        );
+        assert_eq!(
+            objective(&class, &Names::new()).expect("objective"),
+            Some(Objective {
+                time_limit_s: IGC_S,
+                succeed_on_timeout: true,
+                failure: false,
+                kind: ObjectiveKind::CutsceneFinished {
+                    cutscene: CUTSCENE.to_owned(),
+                },
+            })
+        );
+    }
+
     #[test]
     fn an_encounter_reads_its_manager_stages_spawns_objectives_and_actions() {
         let script = slice_script(&encounter_slice()).expect("script");
@@ -2918,6 +3028,65 @@ mod tests {
         for (got, want) in placed.translation.iter().zip(DOOR_AT) {
             assert!((got - f64::from(want)).abs() < 1e-3, "{got} {want}");
         }
+    }
+
+    /// The first three phases of `Lost_Monarch`'s boss phase component as its creature slice
+    /// holds them: two intro waves and a health threshold, each config in a list entry with its
+    /// key in its base class.
+    #[test]
+    fn a_boss_phase_component_reads_its_keys_waves_and_health_threshold() {
+        const BOSS: u64 = 0x81;
+        const INTRO_WAVES: [u32; 2] = [0, 1];
+        const FIGHT_TO_PERCENT: f32 = 90.0;
+        let config = |key: &str, end: Element| {
+            pointer(named(
+                "element",
+                vec![
+                    named(
+                        "BaseClass1",
+                        vec![
+                            value("m_encounterOnlyBossPhaseConfig", &[1]),
+                            value("m_blackboardPhaseKey", key.as_bytes()),
+                        ],
+                    ),
+                    end,
+                ],
+            ))
+        };
+        let component = named(
+            "element",
+            vec![named(
+                "m_bossPhaseData",
+                vec![
+                    config(
+                        "Intro_Phase",
+                        value("m_waveNumber", &INTRO_WAVES[0].to_be_bytes()),
+                    ),
+                    config(
+                        "Intro_Phase",
+                        value("m_waveNumber", &INTRO_WAVES[1].to_be_bytes()),
+                    ),
+                    config(
+                        "Boss_Phase",
+                        value("m_healthPercent", &FIGHT_TO_PERCENT.to_be_bytes()),
+                    ),
+                ],
+            )],
+        );
+        let script = slice_script(&slice(vec![entity(BOSS, "Lost_Monarch", vec![component])]))
+            .expect("script");
+        let phase = |key: &str, end| BossPhaseConfig {
+            key: key.to_owned(),
+            end,
+        };
+        assert_eq!(
+            script.boss_phases(),
+            [
+                phase("Intro_Phase", BossPhaseEnd::WaveEnded(INTRO_WAVES[0])),
+                phase("Intro_Phase", BossPhaseEnd::WaveEnded(INTRO_WAVES[1])),
+                phase("Boss_Phase", BossPhaseEnd::HealthBelow(FIGHT_TO_PERCENT)),
+            ]
+        );
     }
 
     /// The stronghold siren's `Wave_02` shape: a user wave whose `SliceSpawnedObjective` tracks

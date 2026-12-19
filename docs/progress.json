@@ -5889,6 +5889,10 @@
               "proof": "none"
             },
             {
+              "check": "Lost Legacy trial boss (2026-12-19, tests only; Discord thread 1579834367860023417; needs `content-tool dungeon-scripts` and `content-tool ai-data`): the boss phase comes from the boss slice's `m_bossPhaseData` for every encounter boss, so `Lost_Monarch` goes through phases 0 to 8 at the retail stage ends and health shares (capture `12a_msq_24_defeatgawain-Lost-Legacy`). He takes no hits in phases 0 and 2 with no Immune display, stands by in his intro, the wait stage ends when a living player comes into the 14.142 m detection volume of `AreaBossIGC` (3 retail runs: 10.2, 7.1 and 7.6 s), the IGC stage ends when the players end or skip its cutscene (6705; retail skips at 5.23 and 12.83 s) or at its 56 s limit, `Intro_Complete` comes 3.066 s into his intro, and his instance tree runs his base tree. A hit on a mob that takes no hits is refused as `target_invulnerable`. Why his life bar did not show is still Unknown.",
+              "proof": "tests"
+            },
+            {
               "check": "A game mode with no level script starts its gates, nodes and encounter objects once (2026-12-19, tests). Before, the sim rebuilt its gates on every tick and logged them each 30 ms. A missing script now logs a warning with the game mode.",
               "proof": "tests"
             }
@@ -6959,6 +6963,7 @@
     }
   ],
   "nextSteps": [
+    "**Live test of the Lost Legacy trial boss (2026-12-19):** rebuild the content with `content-tool dungeon-scripts` and `content-tool ai-data` first. Enter the trial: the boss should stand still through the intro, then show his life bar, take hits and fight. Run it twice: once skip the intro cutscene (the fight should start about 3 s after the skip), once watch it to its end. Kill him: `Defeat Sir Gawain` should complete. Send the server log and a client trace of the run.",
     "**Live test of the autorun, boost items and scriptless modes (2026-12-19):** rebuild the content with `content-tool player-attacks` first. Press the autorun key: the body should run forward with no key held, and stop at the next press. Use a gemstone dust from a quick slot: its effect should start. On a game pad, the stick should move as before.",
     "**Live test of the gather start (2026-12-19):** chop a tree, mine a vein, loot a large chest and a supply crate that stands up high. Each should start with its own animation, with no crouch first. Picking plants by hand should still crouch. Loot a large chest for its whole time: the loot move should play without a stand between, and mining should swing once a swing to its end.",
     "**Live test of the bow and growth fixes (2026-12-18, PC):** with the bow on keys and on a game pad, fire aimed shots and fast hip shots: the aim should not stutter and no extra arrow should fly. Start Amidst the Wreckage and hit the corruption growths from range with a bow or musket: each should take the hits, explode and count for the quest.",
@@ -7103,6 +7108,7 @@
     "**Fountain climb (open, 2026-12-17):** a climb onto a town water fountain looks wrong on our server. Record the same climb on retail with the capture app and a client trace, then on our server, and compare the two before any fix."
   ],
   "done": [
+    "**Lost Legacy trial boss (2026-12-19):** the boss now goes through his retail phases, holds through his intro and then takes hits. A skip of the intro cutscene starts the fight at once. Tests only; not played live yet.",
     "**Autorun, boost items and scriptless modes (2026-12-19):** autorun now runs, gemstone dusts and oakflesh balms take effect, and a game mode with no level script no longer rebuilds its gates each tick. Tests only; not played live yet.",
     "**One loot, one animation (2026-12-19):** a gather keeps one animation start for as long as the player gathers, as retail. A large chest no longer crouches and stands again every 1.9 s, and a pick still swings once a swing. Tests only; not played live yet.",
     "**Gather and loot start animation (2026-12-19):** a tree chop, a mining vein, a chest or a supply crate now starts with its own animation, not with the crouched ground gather first. Tests only; not played live yet.",
@@ -7493,5 +7499,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-19",
-  "lastCommit": "e7bfaa1c"
+  "lastCommit": "4c53ed7b"
 }

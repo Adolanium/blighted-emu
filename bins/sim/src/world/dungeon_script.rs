@@ -86,6 +86,7 @@
 
 use bevy_ecs::entity::Entity;
 use nw_bus::Point;
+use nw_formats::objectstream::lowercase_crc32;
 use nw_sim_core::{Position, weighted};
 use nw_world::catacomb_tiles::turned_point;
 use nw_world::collision::Geometry;
@@ -94,6 +95,7 @@ use nw_world::dungeon_scripts::{
     RandomizerChoice, Spawn, SpawnRandomizer, Stage, StageAction, StageObjective, Target,
     TargetMob, TargetSlice,
 };
+use nw_world::level_script::BossPhaseConfig;
 use nw_world::records::PatrolPath;
 use nw_world::slice_data::GUID_LEN;
 use uuid::Uuid;
@@ -130,7 +132,36 @@ const DEFAULT_VOLUME_RADIUS_M: f32 = 30.0;
 /// the tutorial stayed 5.1 to 7.1 s after their death, encounter note).
 pub(super) const CORPSE_MS: u64 = 7_000;
 /// The blackboard key of a boss's phase (behavior-tree study, engine key table).
-const BOSS_PHASE_KEY: &str = "Boss_Phase";
+pub(super) const BOSS_PHASE_KEY: &str = "Boss_Phase";
+/// A stage that ends when a living player comes into a trigger area of its level, in the
+/// area's detection volume ([`AREA_STAGE_ENDS`]).
+struct AreaStageEnd {
+    /// The encounter slice.
+    slice: &'static str,
+    /// The stage's name.
+    stage: &'static str,
+    /// The trigger area ([`nw_world::dungeon_scripts::LevelScript::trigger_area`]), whose place
+    /// the volume takes.
+    area: &'static str,
+    /// Half the volume's size along each axis of the area, metres.
+    half_extents: [f32; 3],
+}
+
+/// The stages whose end is a player's arrival in an area, though their one objective waits for
+/// their parent; the next child stage of the parent waits for them. In the Lost Legacy trial
+/// (`QuestGawain`) `Intro Phase 0 - Wait` ended when the player came near the boss, after
+/// 10.198, 7.1 and 7.6 s (`12a_msq_24_defeatgawain-Lost-Legacy` 150.103 s, `MSQ5-lv25`
+/// 1520.468 s, `Playthrough_Part_02` 1914.458 s). In the axes of `AreaBossIGC` the player
+/// crossed 14.14 m from its middle 0.35, 0.30 and 0.19 s before each end, and stood 13.5 m or
+/// nearer at it. Observed: the area's detection volume is a box of 14.142, 14.142 and 10 m (its
+/// slice `gawainscript`, the box shape beside it is 20 m). Inferred: the box lies along the
+/// area's axes. Which entity ends the stage is Unknown: no client message came before the end.
+const AREA_STAGE_ENDS: [AreaStageEnd; 1] = [AreaStageEnd {
+    slice: "slices/encounters/msq/ai_mb_sirgawain_encounter_nointro.dynamicslice",
+    stage: "Intro Phase 0 - Wait",
+    area: "AreaBossIGC",
+    half_extents: [14.142, 14.142, 10.0],
+}];
 /// The potency of a hazard object's area effects (Inferred: the effect's own potency; the
 /// persistent area status effect names none).
 const HAZARD_EFFECT_POTENCY: f64 = 1.0;
@@ -187,7 +218,9 @@ pub(super) trait ScriptHost {
     /// The health of mob `entity` (a standing start object has [`OBJECT_HEALTH`]); `None` when
     /// it is gone.
     fn health(&self, entity: u64) -> Option<u32>;
-    /// The boss phase of mob `entity`.
+    /// The boss phase of mob `entity` that a `BossPhase` objective waits for: how many of its
+    /// `Boss_Phase` phases ended ([`super::boss_phases`]), else its card's phase, else its tree's
+    /// `Boss_Phase` fact.
     fn boss_phase(&self, entity: u64) -> Option<u32>;
     /// Whether a player gathers start object `entity` now; a host where no one gathers says
     /// no.
@@ -232,6 +265,11 @@ pub(super) struct ScriptView {
     pub(super) present: bool,
     /// The encounter events the mobs' trees sent: (mob, event id).
     pub(super) events: Vec<(u64, String)>,
+    /// The client cutscenes the players ended since the last tick (6705), by id: the CRC-32 of
+    /// the lower-case name ([`ObjectiveSpec::CutsceneFinished`]).
+    pub(super) cutscenes_ended: Vec<u32>,
+    /// The client cutscenes the players play now, by id.
+    pub(super) cutscenes_playing: Vec<u32>,
 }
 
 /// Where a stage is.
@@ -281,6 +319,8 @@ struct StageRun {
     child: usize,
     /// Which of its objectives are done.
     done: Vec<bool>,
+    /// A living player came into its area end's volume ([`reach_stage_areas`]).
+    area_reached: bool,
 }
 
 /// Where an encounter is.
@@ -292,6 +332,17 @@ enum EncounterStatus {
     Due(u64),
     Running,
     Done,
+}
+
+/// The boss phases of one encounter mob ([`DungeonRun::boss_phase_data`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct BossPhaseData {
+    /// The mob.
+    pub(super) mob: u64,
+    /// Its creature's phases ([`TargetSlice::boss_phases`]).
+    pub(super) phases: Vec<BossPhaseConfig>,
+    /// Whether each user wave of its encounter ended, by wave number.
+    pub(super) waves_ended: Vec<bool>,
 }
 
 /// One mob an encounter spawned.
@@ -492,6 +543,10 @@ struct EncounterRun {
     entity_events: Vec<(u64, u32, u64)>,
     /// Tree events of its mobs: (event id, time).
     events: Vec<(String, u64)>,
+    /// The client cutscenes the players ended: (id, time).
+    cutscenes_ended: Vec<(u32, u64)>,
+    /// The client cutscenes the players play now, by id.
+    cutscenes_playing: Vec<u32>,
     /// A living player is within its volume.
     engaged: bool,
     /// The players who were in its volume while it ran ([`DungeonRun::note_event_players`]).
@@ -1310,6 +1365,44 @@ impl DungeonRun {
     }
 
     /// The encounter that spawned mob `mob`, with its run.
+    /// The boss phases of each mob of its encounters whose creature has some
+    /// ([`TargetSlice::boss_phases`]), until its body goes, with which of its encounter's user
+    /// waves ended ([`Encounter::user_waves`]), by wave number.
+    pub(super) fn boss_phase_data(&self) -> Vec<BossPhaseData> {
+        self.script
+            .encounters
+            .iter()
+            .zip(&self.encounters)
+            .flat_map(|(encounter, run)| {
+                let waves_ended: Vec<bool> = encounter
+                    .user_waves()
+                    .iter()
+                    .map(|&stage| {
+                        run.stages
+                            .get(stage)
+                            .is_some_and(|stage| stage.status == StageStatus::Done)
+                    })
+                    .collect();
+                run.mobs
+                    .iter()
+                    .filter(|mob| !mob.gone)
+                    .filter_map(move |mob| {
+                        let phases = &encounter
+                            .targets
+                            .get(mob.target)?
+                            .slices
+                            .get(mob.slice)?
+                            .boss_phases;
+                        (!phases.is_empty()).then(|| BossPhaseData {
+                            mob: mob.entity,
+                            phases: phases.clone(),
+                            waves_ended: waves_ended.clone(),
+                        })
+                    })
+            })
+            .collect()
+    }
+
     fn encounter_of_mob(&self, mob: u64) -> Option<(&Encounter, &EncounterRun)> {
         self.script
             .encounters
@@ -1366,6 +1459,7 @@ impl DungeonRun {
                 let events_before = run.entity_events.len();
                 let mobs_before = run.mobs.len();
                 run.open_world = self.open_world.is_some();
+                reach_stage_areas(encounter, run, &self.script, view);
                 tick_encounter(encounter, run, host, view, now_ms);
                 let defended = aim_at_defended(run, host);
                 if let Some(rules) = self.open_world
@@ -1713,6 +1807,12 @@ fn tick_encounter(
             run.events.push((event.clone(), now_ms));
         }
     }
+    run.cutscenes_ended.extend(
+        view.cutscenes_ended
+            .iter()
+            .map(|cutscene| (*cutscene, now_ms)),
+    );
+    run.cutscenes_playing.clone_from(&view.cutscenes_playing);
     bury(run, host, now_ms);
     // A slice spawn's own timer runs on after its stage and its encounter ended.
     timed_due(run, host, now_ms);
@@ -2090,12 +2190,57 @@ fn start_stage(
             .collect(),
         child: 0,
         done: vec![false; def.objectives.len()],
+        area_reached: false,
     };
     run_actions(encounter, run, host, &def.start_actions, stage, now_ms);
 }
 
-/// Whether every objective of `stage` waits for its parent.
+/// The area end of stage `stage` of `encounter` ([`AREA_STAGE_ENDS`]); `None` for a stage that
+/// its objectives end.
+fn area_stage_end(encounter: &Encounter, stage: usize) -> Option<&'static AreaStageEnd> {
+    let name = &encounter.stages.get(stage)?.name;
+    AREA_STAGE_ENDS
+        .iter()
+        .find(|end| encounter.slice == end.slice && *name == end.stage)
+}
+
+/// Marks each running stage of `run` with an area end ([`area_stage_end`]) whose volume holds a
+/// living player of `view`; the areas are those of `script`.
+fn reach_stage_areas(
+    encounter: &Encounter,
+    run: &mut EncounterRun,
+    script: &LevelScript,
+    view: &ScriptView,
+) {
+    for (stage, stage_run) in run.stages.iter_mut().enumerate() {
+        if stage_run.status != StageStatus::Running || stage_run.area_reached {
+            continue;
+        }
+        let Some(end) = area_stage_end(encounter, stage) else {
+            continue;
+        };
+        let Some(area) = script.trigger_area(end.area) else {
+            continue;
+        };
+        let volume = nw_world::dungeon_scripts::Detector {
+            shape: Geometry::Box {
+                half_extents: end.half_extents,
+            },
+            place: area.place,
+        };
+        stage_run.area_reached = view
+            .living
+            .iter()
+            .any(|at| volume.contains([at.x, at.y, at.z]));
+    }
+}
+
+/// Whether every objective of `stage` waits for its parent, and no area end holds it
+/// ([`area_stage_end`]).
 fn waits_for_parent(encounter: &Encounter, stage: usize) -> bool {
+    if area_stage_end(encounter, stage).is_some() {
+        return false;
+    }
     encounter.stages.get(stage).is_some_and(|def| {
         !def.objectives.is_empty()
             && def
@@ -2132,6 +2277,13 @@ fn step_stage(
         return run.stages[stage].status;
     }
     spawn_due(encounter, run, host, stage, now_ms);
+    if area_stage_end(encounter, stage).is_some() {
+        if !run.stages[stage].area_reached {
+            return StageStatus::Running;
+        }
+        end_stage(encounter, run, host, stage, now_ms);
+        return StageStatus::Done;
+    }
     // Its children, in order; a child that waits for its parent runs beside the next ones.
     while let Some(&child) = def.children.get(run.stages[stage].child) {
         if run.stages[child].status == StageStatus::Pending {
@@ -3319,6 +3471,15 @@ fn objective_met(
                 sent(EVENT_TRIGGER) || (run.engaged && run.stages[stage].due.is_empty())
             }
         }
+        // A player ended it, and no player plays it now. Inferred: with more than one player
+        // the stage waits for the last one (each retail run of these trials had one player).
+        ObjectiveSpec::CutsceneFinished { cutscene } => {
+            let id = lowercase_crc32(cutscene);
+            run.cutscenes_ended
+                .iter()
+                .any(|(ended, at)| *ended == id && *at >= started_ms)
+                && !run.cutscenes_playing.contains(&id)
+        }
         ObjectiveSpec::WaitForParent => false,
         ObjectiveSpec::InvasionWave => {
             let spawned_all = run.stages[stage].due.is_empty()
@@ -3594,7 +3755,12 @@ impl ScriptHost for SimHost<'_> {
     }
 
     fn boss_phase(&self, entity: u64) -> Option<u32> {
-        if let Some(phase) = self.world.boss_phases.get(&entity) {
+        if let Some(phase) = self
+            .world
+            .boss_fight_phases
+            .get(&entity)
+            .or_else(|| self.world.boss_phases.get(&entity))
+        {
             return Some(*phase);
         }
         let key = self.world.mobs.ai().data().key(BOSS_PHASE_KEY)?;
@@ -3803,8 +3969,10 @@ impl SimWorld {
     }
 
     fn see_players(&mut self, view: &mut ScriptView) {
+        view.cutscenes_ended = std::mem::take(&mut self.cutscenes_ended);
         let mut query = self.world.query::<(&Player, &Body, &Vitals)>();
-        for (_, body, vitals) in query.iter(&self.world) {
+        for (player, body, vitals) in query.iter(&self.world) {
+            view.cutscenes_playing.extend(player.flow.cutscene());
             let at = body.motion.position();
             view.present = true;
             view.everyone.push(at);
@@ -4404,7 +4572,7 @@ mod tests {
             living: players.iter().map(|at| position(*at)).collect(),
             everyone: players.iter().map(|at| position(*at)).collect(),
             present: true,
-            events: Vec::new(),
+            ..ScriptView::default()
         }
     }
 
@@ -5017,6 +5185,234 @@ mod tests {
         run.tick(&mut host, &view(&[PLACE]), &[], T0 + 5);
         assert!(run.awaited_intro_events(BOSS_MOB).is_empty());
         assert_eq!(stage_status(&run, 0), StageStatus::Done);
+    }
+
+    /// The Lost Legacy trial's slice ([`AREA_STAGE_ENDS`]).
+    const GAWAIN_SLICE: &str =
+        "slices/encounters/msq/ai_mb_sirgawain_encounter_nointro.dynamicslice";
+    /// Its intro stages: the wait, the IGC and the intro, children of its fight stage.
+    const GAWAIN_WAIT: usize = 1;
+    const GAWAIN_IGC: usize = 2;
+    const GAWAIN_INTRO: usize = 3;
+    /// Its IGC's cutscene and the IGC stage's time limit, seconds.
+    const GAWAIN_CUTSCENE: &str = "12A_MSQ_24_GawainLochnirPreFight_IGC";
+    const GAWAIN_IGC_S: u32 = 56;
+    /// Places along the axis of the trial's `AreaBossIGC` (at [`PLACE`]): outside its detection
+    /// volume, and inside it but outside its 10 m box.
+    const OUTSIDE_IGC_AREA_M: f32 = 20.0;
+    const INSIDE_IGC_AREA_M: f32 = 14.0;
+
+    /// The Lost Legacy trial's boss encounter (`QuestGawain`), its `AreaBossIGC` at [`PLACE`],
+    /// and the boss's first phase entry.
+    fn gawain_script() -> (LevelScript, BossPhaseConfig) {
+        let first_intro_phase = BossPhaseConfig {
+            key: "Intro_Phase".to_owned(),
+            end: nw_world::level_script::BossPhaseEnd::WaveEnded(0),
+        };
+        let mut boss = target(BOSS_VITALS);
+        boss.slices[0].boss_phases = vec![first_intro_phase.clone()];
+        let fight = Stage {
+            name: "Phase01 - Kill Sir Gawain".to_owned(),
+            children: vec![GAWAIN_WAIT, GAWAIN_IGC, GAWAIN_INTRO],
+            spawns: vec![Spawn {
+                target: BOSS,
+                count: 1,
+                ..Spawn::default()
+            }],
+            objectives: vec![objective(
+                ObjectiveSpec::SliceDestroyed {
+                    target: Some(BOSS),
+                    required: 1,
+                },
+                0,
+                false,
+            )],
+            ..Stage::default()
+        };
+        let wait = Stage {
+            name: "Intro Phase 0 - Wait".to_owned(),
+            user_wave: true,
+            objectives: vec![objective(ObjectiveSpec::WaitForParent, 0, false)],
+            ..Stage::default()
+        };
+        let igc = Stage {
+            name: "Intro Phase 1 - Play Intro IGC".to_owned(),
+            user_wave: true,
+            objectives: vec![objective(
+                ObjectiveSpec::CutsceneFinished {
+                    cutscene: GAWAIN_CUTSCENE.to_owned(),
+                },
+                GAWAIN_IGC_S,
+                true,
+            )],
+            ..Stage::default()
+        };
+        let intro = Stage {
+            name: "Intro Phase 2 - Intro".to_owned(),
+            user_wave: true,
+            objectives: vec![objective(
+                ObjectiveSpec::EncounterEvent {
+                    event: "Intro_Complete".to_owned(),
+                },
+                0,
+                false,
+            )],
+            ..Stage::default()
+        };
+        let encounter = Encounter {
+            name: "EncounterBoss".to_owned(),
+            slice: GAWAIN_SLICE.to_owned(),
+            position: PLACE,
+            auto_activate: true,
+            top_stages: vec![0],
+            stages: vec![fight, wait, igc, intro],
+            targets: vec![boss],
+            ..Encounter::default()
+        };
+        let mut level = script(vec![encounter]);
+        level.trigger_areas = vec![nw_world::dungeon_scripts::TriggerArea {
+            name: "AreaBossIGC".to_owned(),
+            volume: nw_world::dungeon_scripts::Detector {
+                shape: Geometry::Box {
+                    half_extents: [10.0, 10.0, 10.0],
+                },
+                place: nw_world::collision::place_of([0.0, 0.0, 0.0, 1.0], 1.0, PLACE),
+            },
+        }];
+        (level, first_intro_phase)
+    }
+
+    /// Players at `along` metres along the trial's `AreaBossIGC` axis from its middle.
+    fn along_igc_area(along: &[f32]) -> ScriptView {
+        let places: Vec<[f32; 3]> = along
+            .iter()
+            .map(|metres| [PLACE[0] + metres, PLACE[1], PLACE[2]])
+            .collect();
+        view(&places)
+    }
+
+    /// A run of the Lost Legacy trial whose wait ended at `T0 + 1` and whose IGC stage
+    /// started then, with its host.
+    fn gawain_run_in_its_igc() -> (DungeonRun, Host) {
+        let (level, _) = gawain_script();
+        let mut run = DungeonRun::new(Uuid::nil(), level);
+        let mut host = Host::default();
+        run.tick(&mut host, &along_igc_area(&[OUTSIDE_IGC_AREA_M]), &[], T0);
+        run.tick(
+            &mut host,
+            &along_igc_area(&[INSIDE_IGC_AREA_M]),
+            &[],
+            T0 + 1,
+        );
+        assert_eq!(stage_status(&run, GAWAIN_IGC), StageStatus::Running);
+        (run, host)
+    }
+
+    /// Players at `along` (as [`along_igc_area`]) who play the trial's IGC (`playing`) or just
+    /// ended it (`ended`).
+    fn in_cutscene(along: &[f32], playing: usize, ended: usize) -> ScriptView {
+        let id = lowercase_crc32(GAWAIN_CUTSCENE);
+        ScriptView {
+            cutscenes_playing: vec![id; playing],
+            cutscenes_ended: vec![id; ended],
+            ..along_igc_area(along)
+        }
+    }
+
+    /// Retail `QuestGawain`: `Intro Phase 0 - Wait` ran until the player came into the
+    /// detection volume of `AreaBossIGC`, after 10.198, 7.1 and 7.6 s in three runs
+    /// ([`AREA_STAGE_ENDS`]); its IGC stage started then. The same stage of another encounter
+    /// waits for its parent.
+    #[test]
+    fn the_lost_legacy_wait_ends_when_a_player_comes_into_the_igc_area() {
+        const LONG_WAIT_MS: u64 = 60_000;
+        let (level, first_intro_phase) = gawain_script();
+        let mut other_level = level.clone();
+        other_level.encounters[0].slice = "slices/encounters/other.dynamicslice".to_owned();
+        let mut run = DungeonRun::new(Uuid::nil(), level);
+        let mut host = Host::default();
+        let far = along_igc_area(&[OUTSIDE_IGC_AREA_M]);
+        run.tick(&mut host, &far, &[], T0);
+        assert_eq!(stage_status(&run, GAWAIN_WAIT), StageStatus::Running);
+        assert_eq!(stage_status(&run, GAWAIN_IGC), StageStatus::Pending);
+        let waves = |run: &DungeonRun| -> Vec<bool> {
+            let data = run.boss_phase_data();
+            assert_eq!(data.len(), 1, "the boss has phase data");
+            assert_eq!(data[0].phases, std::slice::from_ref(&first_intro_phase));
+            data[0].waves_ended.clone()
+        };
+        run.tick(&mut host, &far, &[], T0 + LONG_WAIT_MS);
+        assert_eq!(
+            stage_status(&run, GAWAIN_WAIT),
+            StageStatus::Running,
+            "no time ends the wait"
+        );
+        assert_eq!(waves(&run), [false, false, false]);
+        let arrived = T0 + LONG_WAIT_MS + 1;
+        let near = along_igc_area(&[INSIDE_IGC_AREA_M]);
+        run.tick(&mut host, &near, &[], arrived);
+        assert_eq!(stage_status(&run, GAWAIN_WAIT), StageStatus::Done);
+        assert_eq!(waves(&run), [true, false, false], "wave 0 is the wait");
+        assert_eq!(stage_status(&run, GAWAIN_IGC), StageStatus::Running);
+        assert_eq!(run.encounters[0].stages[GAWAIN_IGC].started_ms, arrived);
+
+        let mut other_run = DungeonRun::new(Uuid::nil(), other_level);
+        other_run.tick(&mut host, &near, &[], T0);
+        other_run.tick(&mut host, &near, &[], T0 + 1);
+        assert_eq!(
+            stage_status(&other_run, GAWAIN_WAIT),
+            StageStatus::Running,
+            "another encounter's wait waits for its parent"
+        );
+    }
+
+    /// Retail `QuestGawain`: a skip of the IGC (the client's 6705 5.23 and 12.83 s in) ended its
+    /// stage at once, and `Intro Phase 2 - Intro` started ([`ObjectiveSpec::CutsceneFinished`]).
+    /// With two players the stage waits for the second one (Inferred).
+    #[test]
+    fn a_skipped_igc_ends_its_stage_at_once() {
+        const SKIP_MS: u64 = 5_230;
+        let (mut run, mut host) = gawain_run_in_its_igc();
+        let igc_started = run.encounters[0].stages[GAWAIN_IGC].started_ms;
+        let one = [INSIDE_IGC_AREA_M];
+        run.tick(&mut host, &in_cutscene(&one, 1, 0), &[], igc_started + 1);
+        assert_eq!(stage_status(&run, GAWAIN_IGC), StageStatus::Running);
+        let skipped = igc_started + SKIP_MS;
+        run.tick(&mut host, &in_cutscene(&one, 0, 1), &[], skipped);
+        assert_eq!(stage_status(&run, GAWAIN_IGC), StageStatus::Done);
+        assert_eq!(stage_status(&run, GAWAIN_INTRO), StageStatus::Running);
+        assert_eq!(
+            run.stage_started_ms(1, "Intro Phase 2 - Intro"),
+            Some(skipped),
+            "the intro event's clock starts at the skip"
+        );
+
+        let (mut pair, mut host) = gawain_run_in_its_igc();
+        let two = [INSIDE_IGC_AREA_M, INSIDE_IGC_AREA_M];
+        pair.tick(&mut host, &in_cutscene(&two, 1, 1), &[], skipped);
+        assert_eq!(
+            stage_status(&pair, GAWAIN_IGC),
+            StageStatus::Running,
+            "the other player still plays it"
+        );
+        pair.tick(&mut host, &in_cutscene(&two, 0, 1), &[], skipped + 1);
+        assert_eq!(stage_status(&pair, GAWAIN_IGC), StageStatus::Done);
+    }
+
+    /// Retail `QuestGawain`: a player who watched the IGC to its end (6705 at 206.87 s) saw its
+    /// stage end at its 56 s limit (150.103 -> 206.103 s).
+    #[test]
+    fn a_watched_igc_ends_its_stage_at_its_time_limit() {
+        let (mut run, mut host) = gawain_run_in_its_igc();
+        let igc_started = run.encounters[0].stages[GAWAIN_IGC].started_ms;
+        let limit = igc_started + u64::from(GAWAIN_IGC_S) * MS_PER_S;
+        let watching = in_cutscene(&[INSIDE_IGC_AREA_M], 1, 0);
+        run.tick(&mut host, &watching, &[], limit - 1);
+        assert_eq!(stage_status(&run, GAWAIN_IGC), StageStatus::Running);
+        assert_eq!(stage_status(&run, GAWAIN_INTRO), StageStatus::Pending);
+        run.tick(&mut host, &watching, &[], limit);
+        assert_eq!(stage_status(&run, GAWAIN_IGC), StageStatus::Done);
+        assert_eq!(stage_status(&run, GAWAIN_INTRO), StageStatus::Running);
     }
 
     /// A spawner slice of mixed mobs makes each member at its own place, and a wave that tracks
@@ -7617,7 +8013,6 @@ mod tests {
     fn the_real_standing_prefabs_spawn_as_retail_shows_them() {
         use nw_content::layout::repo_layout;
         use nw_content::mob_prefabs::{MobPrefabs, PrefabPlace};
-        use nw_formats::objectstream::lowercase_crc32;
         use nw_messages::MemberState;
         use nw_world::dungeon_scripts::DungeonScripts;
 

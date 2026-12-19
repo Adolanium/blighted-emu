@@ -1597,6 +1597,11 @@ pub struct SimWorld {
     mob_health_shown: HashMap<u64, u32>,
     /// The boss phase of each boss mob that left phase 0.
     boss_phases: HashMap<u64, u32>,
+    /// The client cutscenes the players ended since the encounters' last tick, by id
+    /// ([`dungeon_script::ScriptView::cutscenes_ended`]).
+    cutscenes_ended: Vec<u32>,
+    /// How many `Boss_Phase` phases of each boss with phase data ended (its module `boss_phases`).
+    boss_fight_phases: HashMap<u64, u32>,
     /// The boss phase each shown boss mob last sent.
     boss_phases_shown: HashMap<u64, u32>,
     /// How each mob's last card showed its invulnerability ([`crate::mobs::Mobs::set_invulnerable`]).
@@ -1895,6 +1900,8 @@ impl SimWorld {
             creature_animations: animations_of(&content.creature_animations),
             mob_health_shown: HashMap::new(),
             boss_phases: HashMap::new(),
+            boss_fight_phases: HashMap::new(),
+            cutscenes_ended: Vec::new(),
             boss_phases_shown: HashMap::new(),
             invulnerable_shown: HashMap::new(),
             boss_fights: boss_scripts::BossFights::default(),
@@ -5567,7 +5574,10 @@ impl SimWorld {
                 ClientFacetMsg::CinematicEnded { cinematic, .. } => {
                     Some(Event::CinematicEnded(cinematic))
                 }
-                ClientFacetMsg::CutsceneEnded { .. } => ended_cutscene.map(Event::CutsceneEnded),
+                ClientFacetMsg::CutsceneEnded { .. } => {
+                    self.cutscenes_ended.extend(ended_cutscene);
+                    ended_cutscene.map(Event::CutsceneEnded)
+                }
                 ClientFacetMsg::UiScreenOpened { screen, .. } => {
                     Some(Event::UiScreenOpened(screen))
                 }
@@ -6170,6 +6180,8 @@ impl SimWorld {
         self.look_targets.retain(|entity, _| shown.contains(entity));
         let mobs = &self.mobs;
         self.boss_phases
+            .retain(|entity, _| mobs.health(*entity).is_some());
+        self.boss_fight_phases
             .retain(|entity, _| mobs.health(*entity).is_some());
         // A corpse leaves the skinned ones when its mob lives again or is gone.
         self.skinned
@@ -10501,6 +10513,35 @@ mod tests {
                 .expect("loadout");
             assert_eq!(drawn(&world), Some(MAIN_HAND_OPTION_1), "looking {looking}");
         }
+    }
+
+    /// The end of a granted cutscene (6705, the end or a skip) goes to the encounters by the
+    /// cutscene's id; an end with no cutscene goes nowhere.
+    #[test]
+    fn a_player_s_cutscene_end_reaches_the_encounters_with_its_id() {
+        const PLAYER: u64 = 1;
+        // `12A_MSQ_24_GawainLochnirPreFight_IGC`.
+        const CUTSCENE: u32 = 0x28bc_7cb3;
+        let mut world = world();
+        join(&mut world, PLAYER, 0.0);
+        let who = connection(PLAYER);
+        let header =
+            nw_messages::FacetHeader::of(nw_messages::facet::component::PLAYER_CUTSCENE, 1);
+        let ended = ClientFacetMsg::CutsceneEnded { header };
+        world.facet_message(&who, ended.clone(), NOW).expect("end");
+        assert!(world.cutscenes_ended.is_empty(), "no cutscene played");
+        world
+            .facet_message(
+                &who,
+                ClientFacetMsg::RequestCutscene {
+                    header,
+                    cutscene: CUTSCENE,
+                },
+                NOW,
+            )
+            .expect("request");
+        world.facet_message(&who, ended, NOW).expect("end");
+        assert_eq!(world.cutscenes_ended, [CUTSCENE]);
     }
 
     /// Inputs that repeat one held interaction request (game VM 2026-12-13: a crafting station

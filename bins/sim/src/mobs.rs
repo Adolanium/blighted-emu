@@ -869,6 +869,8 @@ pub struct Mobs {
     paths: Option<PathPool>,
     /// The mobs that take no hits now, by spawn index ([`Mobs::set_invulnerable`]).
     invulnerable: FxHashMap<u32, Invulnerable>,
+    /// The mobs whose mind waits now ([`Mobs::set_standing_by`]).
+    standing_by: BTreeSet<u64>,
     /// The damageable structure spawns, by spawn index ([`Mobs::set_structure_boxes`]).
     structures: FxHashMap<u32, StructureSpawn>,
 }
@@ -1203,6 +1205,7 @@ impl Mobs {
             casts: Vec::new(),
             paths: None,
             invulnerable: FxHashMap::default(),
+            standing_by: BTreeSet::new(),
             structures: FxHashMap::default(),
         }
     }
@@ -2293,6 +2296,7 @@ impl Mobs {
                         .get(&mob_entity(*index))
                         .is_some_and(|held| !held.control.may_fight());
                 if stunned
+                    || self.standing_by.contains(&mob_entity(*index))
                     || self
                         .personal
                         .get(index)
@@ -2442,6 +2446,12 @@ impl Mobs {
     /// The status effects the sim holds on each mob, for the mobs' next tick.
     pub fn set_held_effects(&mut self, held: FxHashMap<u64, HeldEffects>) {
         self.held = held;
+    }
+
+    /// The mobs whose mind waits from the next tick on, in place of the last set: each stands
+    /// where it is and neither moves nor attacks (a boss in its intro phases).
+    pub fn set_standing_by(&mut self, mobs: BTreeSet<u64>) {
+        self.standing_by = mobs;
     }
 
     /// The status effects the mobs' trees put on them (`true`) or took off since the last call:
@@ -3782,6 +3792,25 @@ mod tests {
         run(&mut mobs, &[player], 0, 1_000);
         assert!(at(&mobs, 0).x > SPAWN_X, "it ran");
         assert_eq!(at(&mobs, 0).z, DECK, "the ground is far below the deck");
+    }
+
+    /// A mob that stands by neither walks nor hits; once it is let go it does both.
+    #[test]
+    fn a_mob_that_stands_by_neither_walks_nor_hits_until_it_is_let_go() {
+        const PLAYER_M: f32 = 1.5;
+        const FIGHT_MS: u64 = 10_000;
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.set_cells(every);
+        let entity = mob_entity(0);
+        let player = player_at(SPAWN_X + PLAYER_M);
+        mobs.set_standing_by([entity].into());
+        let start = at(&mobs, 0);
+        let hits = run(&mut mobs, std::slice::from_ref(&player), 0, FIGHT_MS);
+        assert!(hits.is_empty(), "no hit while it stands by");
+        assert_eq!(at(&mobs, 0), start, "it stood");
+        mobs.set_standing_by(BTreeSet::new());
+        let hits = run(&mut mobs, &[player], FIGHT_MS + TICK_MS, 2 * FIGHT_MS);
+        assert!(!hits.is_empty(), "it fights once let go");
     }
 
     #[test]
