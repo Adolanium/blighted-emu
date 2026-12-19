@@ -1835,6 +1835,10 @@
             {
               "check": "A bow hip shot press counts for the next hip shot only from the record that starts at or after the 400 ms buffer start: in 535 retail hip shots a last press at 12 records never gave a new shot (2026-12-18, tests, keyboard and game pad). Before, the server fired an extra hip shot from that press.",
               "proof": "tests"
+            },
+            {
+              "check": "Autorun (2026-12-19, tests only): a record with the forward navigation bit and no forward key gives the action lists the `AutoRun` tag, so their `ForwardNav` holds, as in the retail autorun capture `brim_runtoggle_spam`. Before, the server never set the tag. A record with the left stick moved is no autorun, so game pad moves stay as they were.",
+              "proof": "tests"
             }
           ]
         },
@@ -4598,6 +4602,10 @@
             {
               "check": "A swap of the two weapon options clears the ammo of both options, as retail does (2026-12-12, 8 swaps in 5 retail captures). Before, the old ammo times stayed.",
               "proof": "tests"
+            },
+            {
+              "check": "Gemstone dusts and oakflesh balms (`MannequinTag` `Boost`) take effect from a quick slot (2026-12-19, tests only; needs `content-tool player-attacks`): `player.adb` has no `Boost` use entry, so the client plays the default `Use` entry, whose `UsePaperdollItem` starts at 0 s. Before, the content had no use time for `Boost` and the use did nothing.",
+              "proof": "tests"
             }
           ]
         },
@@ -5871,6 +5879,10 @@
             {
               "check": "Not done (game VM 2026-12-14 and 2026-12-15): at the solo arena door of the `QuestGawain` quest the server opened the instance, but the player never went in: the client sent no request to go into the instance after the answer. The cause is Unknown; a client trace at that door is needed.",
               "proof": "none"
+            },
+            {
+              "check": "A game mode with no level script starts its gates, nodes and encounter objects once (2026-12-19, tests). Before, the sim rebuilt its gates on every tick and logged them each 30 ms. A missing script now logs a warning with the game mode.",
+              "proof": "tests"
             }
           ]
         },
@@ -6939,6 +6951,7 @@
     }
   ],
   "nextSteps": [
+    "**Live test of the autorun, boost items and scriptless modes (2026-12-19):** rebuild the content with `content-tool player-attacks` first. Press the autorun key: the body should run forward with no key held, and stop at the next press. Use a gemstone dust from a quick slot: its effect should start. On a game pad, the stick should move as before.",
     "**Live test of the gather start (2026-12-19):** chop a tree, mine a vein, loot a large chest and a supply crate that stands up high. Each should start with its own animation, with no crouch first. Picking plants by hand should still crouch. Loot a large chest for its whole time: the loot move should play without a stand between, and mining should swing once a swing to its end.",
     "**Live test of the bow and growth fixes (2026-12-18, PC):** with the bow on keys and on a game pad, fire aimed shots and fast hip shots: the aim should not stutter and no extra arrow should fly. Start Amidst the Wreckage and hit the corruption growths from range with a bow or musket: each should take the hits, explode and count for the quest.",
     "**Live test of the roll end (2026-12-18, PC and VM):** with any weapon, dodge with no move key or stick held: the body should stand at the end of the roll, with no snap. Dodge while you hold forward: the sprint should start with no snap. On keys and on a game pad.",
@@ -7082,6 +7095,7 @@
     "**Fountain climb (open, 2026-12-17):** a climb onto a town water fountain looks wrong on our server. Record the same climb on retail with the capture app and a client trace, then on our server, and compare the two before any fix."
   ],
   "done": [
+    "**Autorun, boost items and scriptless modes (2026-12-19):** autorun now runs, gemstone dusts and oakflesh balms take effect, and a game mode with no level script no longer rebuilds its gates each tick. Tests only; not played live yet.",
     "**One loot, one animation (2026-12-19):** a gather keeps one animation start for as long as the player gathers, as retail. A large chest no longer crouches and stands again every 1.9 s, and a pick still swings once a swing. Tests only; not played live yet.",
     "**Gather and loot start animation (2026-12-19):** a tree chop, a mining vein, a chest or a supply crate now starts with its own animation, not with the crouched ground gather first. Tests only; not played live yet.",
     "**Bow aim, bow hip shots and the wreck growths (2026-12-18):** an aimed bow shot keeps the aim, a hip shot press that came too early no longer fires an extra arrow, and the corruption growths of the wreck quest take hits at weapon range and explode. Tests only; not played live yet.",
@@ -7471,5 +7485,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-19",
-  "lastCommit": "505c6d16"
+  "lastCommit": "e7bfaa1c"
 }
