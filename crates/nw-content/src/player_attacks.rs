@@ -131,8 +131,9 @@ pub struct Flight {
     /// `m_flyingLifetime`: how long it flies before it is gone.
     pub lifetime_s: f32,
     /// Where it leaves the shooter, when its ranged attack fires from the character
-    /// ([`ShotLaunch`]); `None`: from the middle of the shooter's body.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// ([`ShotLaunch`]); `None`: from the middle of the shooter's body. Always written: the AI
+    /// data file holds flights in a postcard body, which has no field names.
+    #[serde(default)]
     pub launch: Option<ShotLaunch>,
 }
 
@@ -1166,6 +1167,12 @@ mod tests {
         launch: None,
     };
     const CLOSE: f32 = 0.01;
+
+    #[test]
+    fn a_flight_without_a_launch_reads_back_from_a_postcard_body() {
+        let body = postcard::to_allocvec(&ARROW).unwrap();
+        assert_eq!(postcard::from_bytes::<Flight>(&body).unwrap(), ARROW);
+    }
 
     fn melee(action: &str) -> BasicAttack {
         BasicAttack {
