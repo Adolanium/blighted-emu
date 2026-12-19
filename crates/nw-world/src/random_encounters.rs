@@ -28,7 +28,8 @@
 //! Not in the file: the 30 `WorldEvent_RandomEncounter_Spawner_Darkness_Hunt` masters. Their
 //! alias (`alias_randomencounter_darknesshunt_09fl`, stored by file name only) lists
 //! staged encounter slices (`enc_worldevent_09fl_darkness_hunt_*`), not scenes, and their
-//! locations lie 50 to 370 m from the capital.
+//! locations lie 50 to 370 m from the capital. The level lists mobs on the places of 17 of
+//! them too; the sims hold back every spawn on a master's place ([`master_place_spawns`]).
 //!
 //! Observed (data, build 25810808, live 2026-12-12): the level also lists the mobs of every scene
 //! of a master at the master spawner's own place ([`RandomEncounter::listed`]): 44 mobs of two
@@ -49,7 +50,7 @@ use nw_formats::objectstream::lowercase_crc32;
 use serde::{Deserialize, Serialize};
 
 use crate::alias_spawners::SPAWN_ON_CAPITAL_M;
-use crate::records::{Position, SpawnAi, VitalsSpawn, WorldFile};
+use crate::records::{Capital, Position, SpawnAi, VitalsSpawn, WorldFile};
 
 /// One mob of a choice.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -374,6 +375,55 @@ impl EncounterSpawns {
     }
 }
 
+/// The start of the slice file name (lower case) of a random encounter master's capital.
+pub const MASTER_PREFIX: &str = "worldevent_randomencounter_spawner_master_";
+
+/// The separators of the folders of a capital's slice path (the level writes `\`).
+const SLICE_PATH_SEPARATORS: [char; 2] = ['\\', '/'];
+
+/// Whether `capital` is a random encounter master's ([`MASTER_PREFIX`]).
+pub fn is_master_capital(capital: &Capital) -> bool {
+    capital
+        .slice_name
+        .rsplit(SLICE_PATH_SEPARATORS)
+        .next()
+        .is_some_and(|file| file.to_lowercase().starts_with(MASTER_PREFIX))
+}
+
+/// The indexes of the vitals spawns of `world` on the own place of a random encounter master's
+/// capital, the masters this file holds or not, but for the spawns of the choices of `masters`.
+///
+/// Observed (data, build 25810808, open world): the level lists 946 vitals spawns on the
+/// places of the 212 masters of the file, which their scenes' mobs already hold back, and 133
+/// on the places of 17 of the 30 Darkness hunt masters the file does not hold (9 `FL_DH_*`
+/// named mobs, or 4 `FL_Armored_Dragon`, 4 `FL_Beetle_Baby`, a rat and a rabbit); live
+/// 2026-12-19, 9 beetles stood piled at 9736.0 1278.0. Observed (retail captures, 1,221
+/// ledgers): at the 5 master places of the file with a retail player within 40 m (103 samples),
+/// no retail mob card within 2 m; at the one Darkness hunt master with one (8670 1457, 150
+/// samples), the nearest card 3.9 m off and no two on one place.
+pub fn master_place_spawns(world: &WorldFile, masters: &[EncounterSpawns]) -> HashSet<usize> {
+    let chosen: HashSet<usize> = masters
+        .iter()
+        .flat_map(|master| &master.choices)
+        .flat_map(|choice| choice.spawns.iter().copied())
+        .collect();
+    let places: Vec<&Position> = world
+        .capitals
+        .iter()
+        .filter(|capital| is_master_capital(capital))
+        .map(|capital| &capital.position)
+        .collect();
+    world
+        .vitals
+        .iter()
+        .enumerate()
+        .filter(|(index, spawn)| {
+            !chosen.contains(index) && places.iter().any(|place| on_place(&spawn.position, place))
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
 /// Whether `spawn` stands on `place` ([`SPAWN_ON_CAPITAL_M`] on each axis).
 fn on_place(spawn: &Position, place: &Position) -> bool {
     spawn
@@ -523,6 +573,47 @@ mod tests {
                 "the listed spawns go: {dropped:?}"
             );
         }
+    }
+
+    /// A Darkness hunt master the file does not hold, and a master it holds: the spawns on their
+    /// capitals' place go, but for a choice's own; a spawn on another capital stays (live
+    /// 2026-12-19: 9 beetles piled on the master at 9736.0 1278.0).
+    #[test]
+    fn the_spawns_on_a_masters_own_place_go_but_a_choices_own() {
+        const DARKNESS: Position = [9736.0, 1278.0, 60.91];
+        const BEETLE: &str = "FL_Beetle_Baby";
+        const GHOST: &str = "Ghost_Charred_Named_01";
+        let capital = |slice_name: &str, position| Capital {
+            slice_name: slice_name.to_owned(),
+            position,
+            ..Capital::default()
+        };
+        let mut world = WorldFile::default();
+        world.level.name = LEVEL.to_owned();
+        world.capitals = vec![
+            capital(
+                "CoatGen\\2e031f4a\\WorldEvent_RandomEncounter_Spawner_Master_422624471.dynamicslice",
+                DARKNESS,
+            ),
+            capital(
+                "CoatGen\\37f5fcb\\WorldEvent_RandomEncounter_Spawner_Master_551533534.dynamicslice",
+                FIRST,
+            ),
+            capital("CoatGen\\bfe3fdb9\\PointSpawner_1wp_Stand_1840994968.dynamicslice", SECOND),
+        ];
+        world.vitals = vec![
+            spawn(SOLDIER, FIRST),
+            spawn(SOLDIER, SECOND),
+            spawn(SHAMAN, FIRST),
+            spawn(BEETLE, DARKNESS),
+            spawn(BEETLE, [DARKNESS[0] + ROUNDING_M, DARKNESS[1], DARKNESS[2]]),
+            spawn(GHOST, FIRST),
+        ];
+        let (masters, _) = EncounterSpawns::of(&table(), LEVEL, &world.vitals);
+
+        let held = master_place_spawns(&world, &masters);
+
+        assert_eq!(held, HashSet::from([3, 4, 5]));
     }
 
     #[test]

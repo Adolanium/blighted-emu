@@ -43,7 +43,7 @@ use nw_world::dungeon_scripts::{DungeonScripts, Encounter, TargetSlice};
 use nw_world::interaction_animations::{ObjectAnimations, SliceAnimations, start_fragments};
 use nw_world::quest_volumes::LevelQuestVolumes;
 use nw_world::quick_courses::QuickCoursePaths;
-use nw_world::random_encounters::{EncounterSpawns, RandomEncounters};
+use nw_world::random_encounters::{EncounterSpawns, RandomEncounters, master_place_spawns};
 use nw_world::records::VitalsSpawn;
 use nw_world::roads::RoadMap;
 use nw_world::script::{DesignData, LevelDesign};
@@ -554,6 +554,12 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             "spawners held at load (inactive, behind a schedule or of a random encounter scene): their mobs do not stand from the start"
         );
         spawn_looks.drop_spawns(held);
+        let on_master_places = master_place_spawns(&world_file, &masters);
+        tracing::info!(
+            dropped_spawns = on_master_places.len(),
+            "random encounter masters: the spawns the level lists on a master's own place do not stand"
+        );
+        spawn_looks.drop_spawns(on_master_places);
     }
     content.spawn_looks = Arc::new(spawn_looks);
     content.seasonal_spawns = match nw_world::seasonal_spawns::SeasonalSpawns::load(&layout) {

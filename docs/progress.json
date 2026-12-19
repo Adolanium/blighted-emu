@@ -3383,6 +3383,10 @@
             {
               "check": "The sim logs at start each spawn that gets no mob, once, with why (no vitals row, no level row) and its place, and each mob kind without a look (a client shows those mobs as nothing), with its number of spawns and the first place (2026-12-19, tests).",
               "proof": "tests"
+            },
+            {
+              "check": "No pile on the Darkness hunt masters of Elysian Wilds (2026-12-19, tests): the level lists 133 mobs on the places of 17 of the 30 Darkness hunt masters (9 named hunt mobs, or dragons, beetles, a rat and a rabbit), which the random encounter file does not hold, so they stood piled (live: 9 beetles on one point at 9736 1278). The sim now holds back every spawn on a random encounter master's place, as retail showed no mob within 2 m of such a place. Open: how the hunt's stages run (no retail capture near a hunt).",
+              "proof": "tests"
             }
           ]
         },

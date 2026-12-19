@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use nw_content::layout::{ContentLayout, OPEN_WORLD_LEVEL, RANDOM_ENCOUNTERS};
 use nw_world::level_script::{ScriptEntity, SliceScript, Spawner, Transform, slice_script};
 use nw_world::random_encounters::{
-    EncounterChoice, HeldSpawner, RandomEncounter, RandomEncounters, SceneMob,
+    EncounterChoice, HeldSpawner, MASTER_PREFIX, RandomEncounter, RandomEncounters, SceneMob,
 };
 
 use crate::collision::PakIndex;
@@ -21,9 +21,6 @@ use crate::dungeon_scripts::{
 };
 use crate::error::ToolError;
 use crate::seasonal_spawns::area_spawner;
-
-/// The start of the slice file name (lower case) of a random encounter master's capital.
-pub const MASTER_PREFIX: &str = "worldevent_randomencounter_spawner_master_";
 
 /// The most slices from a master's spawner to a scene's: the master names a category, whose
 /// spawner names a scene (Observed: `randomencounter_category_16bs_sandelemental`), with one
