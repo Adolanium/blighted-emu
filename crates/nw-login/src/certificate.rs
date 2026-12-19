@@ -189,6 +189,29 @@ pub fn write_new(path: &Path, bytes: &[u8]) -> Result<(), CertificateError> {
         .map_err(io_error)
 }
 
+/// Writes a new certificate and its private key with [`write_new`]. Both files must be absent:
+/// an existing one is an error before anything is written, so a new key never lands next to a
+/// certificate it does not match.
+///
+/// # Errors
+///
+/// Returns [`CertificateError::Io`] when either file exists or cannot be written.
+pub fn write_new_pair(
+    (certificate_path, certificate): (&Path, &[u8]),
+    (key_path, key): (&Path, &[u8]),
+) -> Result<(), CertificateError> {
+    for path in [certificate_path, key_path] {
+        if path.exists() {
+            return Err(CertificateError::Io {
+                path: path.to_path_buf(),
+                source: std::io::ErrorKind::AlreadyExists.into(),
+            });
+        }
+    }
+    write_new(key_path, key)?;
+    write_new(certificate_path, certificate)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,5 +279,28 @@ mod tests {
             read_private_key(&certificate_path),
             Err(CertificateError::Pem { .. })
         ));
+    }
+
+    #[test]
+    fn a_pair_is_written_only_when_both_files_are_absent() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (certificate, key) =
+            self_signed_certificate("Test", &[], CertificateUse::Client, VALID_DAYS)
+                .expect("certificate");
+        let certificate_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        write_new(&certificate_path, b"old certificate").expect("old certificate");
+        assert!(matches!(
+            write_new_pair((&certificate_path, &certificate), (&key_path, &key)),
+            Err(CertificateError::Io { .. })
+        ));
+        assert!(
+            !key_path.exists(),
+            "no key next to a certificate it does not match"
+        );
+        std::fs::remove_file(&certificate_path).expect("remove");
+        write_new_pair((&certificate_path, &certificate), (&key_path, &key)).expect("pair");
+        assert_eq!(read_chain(&certificate_path).expect("chain").len(), 1);
+        assert!(read_private_key(&key_path).is_ok());
     }
 }

@@ -9,7 +9,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use nw_login::certificate::{
-    CertificateUse, read_chain, read_file, read_private_key, self_signed_certificate, write_new,
+    CertificateUse, read_chain, read_file, read_private_key, self_signed_certificate,
+    write_new_pair,
 };
 use nw_login::config::{AwsMirrorConfig, EdgeConfig};
 use rustls::ServerConfig;
@@ -108,8 +109,10 @@ fn mirror_certificate(hosts: &[String]) -> Result<(Vec<u8>, Vec<u8>), TlsError> 
 /// configured files. Existing files are never replaced: move them away to make a new one.
 pub fn write_mirror_certificate(mirror: &AwsMirrorConfig) -> Result<(), TlsError> {
     let (certificate, key) = mirror_certificate(&mirror.hosts)?;
-    write_new(&mirror.private_key_pem_path, &key)?;
-    write_new(&mirror.certificate_pem_path, &certificate)
+    write_new_pair(
+        (&mirror.certificate_pem_path, &certificate),
+        (&mirror.private_key_pem_path, &key),
+    )
 }
 
 /// Validity of the self-signed development certificate, in days. Browsers cap server
@@ -125,8 +128,10 @@ pub fn write_dev_certificate(config: &EdgeConfig) -> Result<(), TlsError> {
     let hosts = vec![common_name.clone(), config.game_host()];
     let (certificate, key) =
         self_signed_certificate(&common_name, &hosts, CertificateUse::Server, DEV_VALID_DAYS)?;
-    write_new(&config.tls.private_key_pem_path, &key)?;
-    write_new(&config.tls.certificate_pem_path, &certificate)
+    write_new_pair(
+        (&config.tls.certificate_pem_path, &certificate),
+        (&config.tls.private_key_pem_path, &key),
+    )
 }
 
 #[cfg(test)]
@@ -247,7 +252,6 @@ mod tests {
     async fn serve_ok(dir: &Path) -> std::net::SocketAddr {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/edge.toml");
         let mut config = nw_login::config::load_edge_config(&path).expect("config");
-        config.domain = "example.org".to_owned();
         config.aws_mirror = mirror_in(dir);
         let main_dir = dir.join("main");
         std::fs::create_dir(&main_dir).expect("folder");
