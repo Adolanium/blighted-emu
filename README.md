@@ -208,7 +208,7 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `mobs/mob-prefabs.json` | pack | The realm data pack (`just realm-data`), or: `content-tool mob-prefabs [folders]` (reads the ledgers in `local-data/captures` and `local-data/open world captures`) | Mobs are not shown to clients |
 | `mobs/creature-animations.json` | derived | `content-tool creature-animations` (reads the mob prefab table) | Mobs move without animations |
 | `mobs/ai-data.bin` | derived | `content-tool ai-data` (reads `local-data/server-pak/Server.pak` and the creature animation table) | Every mob stands at its spawn |
-| `instances/dungeon-scripts.json` | derived | `content-tool dungeon-scripts` (reads the breach tiers and the mob prefab table) | Instances run without encounters |
+| `instances/dungeon-scripts.json` | derived | `content-tool dungeon-scripts` (reads the breach tiers and the mob prefab table; each encounter boss keeps its fight stages, `m_bossPhaseData`, and each cutscene stage its retail time limit) | Instances run without encounters, and bosses without their fight stages |
 | `instances/dungeon-gates.json` | install | `content-tool dungeon-gates` | An instance shows no gate or door |
 | `instances/dungeon-gate-rules.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`gaterules.py` of the capture tools) | Every gate is open from the start |
 | `instances/dungeon-entrances.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`entrancetable` of the capture tools) | No entrance shows its runs |
@@ -295,30 +295,30 @@ Get one normal public certificate that covers both names (for example from Let's
 
 ### TLS certificate
 
-The certificate covers `login.<domain>` and `game.<domain>`. Which one you need depends on `domain` in `config/edge.toml`.
+The certificate covers `login.<domain>` and `game.<domain>`. The kind you need depends on `domain` in `config/edge.toml`.
 
-**Local development (`domain = "localhost"`).** Run `just cert` (or `edge-http --config config/edge.toml make-dev-certificate`) to make a self-signed certificate for `login.localhost` and `game.localhost`, valid 825 days. It never replaces an existing pair: delete the two files in `[tls]` to make a new one. Players must accept the self-signed certificate (or trust it) in the launcher.
+**Local development (`domain = "localhost"`).** Run `just cert` (or `edge-http --config config/edge.toml make-dev-certificate`) to make a self-signed certificate for `login.localhost` and `game.localhost`, valid 825 days. It never replaces an existing pair. To make a new one, delete the two files that `[tls]` names. Players must accept the self-signed certificate (or trust it) in the launcher.
 
-**A real domain (Let's Encrypt).** edge-http answers the ACME HTTP-01 challenge itself: it serves `/.well-known/acme-challenge/<token>` from the folder named in `[tls] acme_webroot` on its plain HTTP listener (port 80), so renewal needs no downtime and no separate web server. Point port 80 and 443 of your domain at the server (forward them on your router if it is behind NAT), set `acme_webroot`, and:
+**A real domain (Let's Encrypt).** edge-http answers the ACME HTTP-01 challenge itself. On its plain HTTP listener (port 80) it serves `/.well-known/acme-challenge/<token>` from the folder that `[tls] acme_webroot` names. Renewal needs no downtime and no second web server. Point ports 80 and 443 of your domain at the server (forward them on your router if it is behind NAT), set `acme_webroot`, then:
 
-1. Make a stand-in certificate first so edge-http can start: `edge-http --config config/edge.toml make-dev-certificate` self-signs for `login.<domain>` and `game.<domain>` (`just cert` alone will not do this for a real domain — it runs certbot).
-2. Start edge-http. It must stay running while certbot works, because it answers the challenge.
+1. Make a stand-in certificate first so edge-http can start: `edge-http --config config/edge.toml make-dev-certificate` self-signs for `login.<domain>` and `game.<domain>`. For a real domain `just cert` runs certbot instead, so use this command here.
+2. Start edge-http. Keep it running while certbot works: it answers the challenge.
 3. Issue the certificate with certbot, as described for your operating system below. Certbot names its folder after the first domain: `/etc/letsencrypt/live/login.<domain>/` on Linux, `C:\Certbot\live\login.<domain>\` on Windows.
 4. Copy certbot's `fullchain.pem` and `privkey.pem` over the two files `[tls]` names, and restart edge-http.
 
-**Linux.** Install certbot (`sudo apt install certbot`, or `pip install certbot`), then run `just cert` from the repository root. It reads `domain` and `acme_webroot` from the config and runs `sudo certbot certonly --webroot -w <acme_webroot> -d login.<domain> -d game.<domain>`: certbot writes under `/etc/letsencrypt`, which only root may change, so `sudo` asks for your password (as root, the script runs certbot as is). The first run asks for an email and your agreement to the terms; to skip the questions, run that certbot command yourself with `-m you@example.org --agree-tos --non-interactive` (or `--register-unsafely-without-email`). Only root can read `/etc/letsencrypt/live/`, so copy the two files to the `[tls]` paths as your own user, readable only by you:
+**Linux.** Install certbot (`sudo apt install certbot`, or `pip install certbot`), then run `just cert` from the repository root. It reads `domain` and `acme_webroot` from the config and runs `sudo certbot certonly --webroot -w <acme_webroot> -d login.<domain> -d game.<domain>`. Certbot writes under `/etc/letsencrypt`, which only root may change, so `sudo` asks for your password. When you are already root, the script runs certbot without `sudo`. The first run asks for an email and your agreement to the terms; to skip the questions, run that certbot command yourself with `-m you@example.org --agree-tos --non-interactive` (or `--register-unsafely-without-email`). Only root can read `/etc/letsencrypt/live/`. Copy the two files to the `[tls]` paths, owned by your own user and readable only by you:
 
 ```bash
 sudo install -o "$USER" -m 600 /etc/letsencrypt/live/login.example.org/fullchain.pem local-data/edge-http/fullchain.pem
 sudo install -o "$USER" -m 600 /etc/letsencrypt/live/login.example.org/privkey.pem local-data/edge-http/privkey.pem
 ```
 
-Then restart edge-http. Renewal is unattended: certbot renews a certificate when it has under 30 days left, so a monthly cron job or systemd timer running `certbot renew` followed by a copy-and-restart hook of edge-http keeps it current. `just cert` makes the same renewal check when you run it by hand.
+Then restart edge-http. Certbot renews a certificate when it has under 30 days left. A monthly cron job or systemd timer that runs `certbot renew`, then copies the files and restarts edge-http, keeps it current with no one at the keyboard. `just cert` makes the same renewal check when you run it by hand.
 
-**Windows.** Install certbot with `pip install certbot` (any recent Python 3). Certbot only runs from an elevated shell (UAC). `just` runs its recipes in bash (Git Bash on Windows): for `localhost` `just cert` works as on Linux, but for a real domain it stops before certbot unless Windows `sudo` is turned on. Wrap the command in a `.cmd` file with the output redirected to a log, and start it elevated from PowerShell:
+**Windows.** Install certbot with `pip install certbot` (any recent Python 3). Certbot runs only from an elevated shell (UAC). `just` runs its recipes in bash (Git Bash on Windows). For `localhost`, `just cert` works as on Linux. For a real domain it stops before certbot unless Windows `sudo` is turned on. Put the certbot command in a `.cmd` file that writes its output to a log, and start that file elevated from PowerShell:
 
 ```bat
-:: certbot.cmd — replace the domain and webroot with yours; the log lets you see what happened
+:: certbot.cmd: put your own domain and webroot here; the log shows what happened
 C:\Python315\Scripts\certbot.exe certonly --webroot -w local-data\acme-webroot -d login.example.org -d game.example.org --agree-tos --register-unsafely-without-email --non-interactive > C:\Certbot\certbot.log 2>&1
 ```
 
@@ -326,9 +326,9 @@ C:\Python315\Scripts\certbot.exe certonly --webroot -w local-data\acme-webroot -
 Start-Process -FilePath certbot.cmd -Verb RunAs -Wait
 ```
 
-`-RedirectStandardOutput` cannot combine with `-Verb RunAs`, hence the redirection inside the `.cmd`. The first run registers without an email; give a real one with `-m you@example.org` before you run a world players use. Copy `fullchain.pem` and `privkey.pem` from `C:\Certbot\live\login.<domain>\` into the `[tls]` paths (keep them under `local-data/`, which the normal user can read) and restart edge-http. Renewal is the same elevated run — certbot renews under 30 days — plus the copy and restart; the project sets up no scheduled task for it. Run any certificate script from the repository root: certbot resolves the webroot against the working directory.
+`-RedirectStandardOutput` does not work together with `-Verb RunAs`, so the `.cmd` file writes the log itself. This first run registers without an email. Give a real one with `-m you@example.org` before you run a world that players use. Copy `fullchain.pem` and `privkey.pem` from `C:\Certbot\live\login.<domain>\` into the `[tls]` paths (keep them under `local-data/`, which the normal user can read) and restart edge-http. To renew, do the same elevated run (certbot renews when under 30 days are left), then copy the files and restart. The project sets up no scheduled task for this. Run every certificate script from the repository root, because certbot finds the webroot from the working directory.
 
-`scripts/issue-cert.sh` (what `just cert` runs) picks the branch by itself: `localhost` makes the development certificate, a real domain runs certbot. It reads `domain` and `acme_webroot` from the config file, and `just cert [config]` takes another config than `config/edge.toml`.
+`just cert` runs `scripts/issue-cert.sh`. It reads `domain` and `acme_webroot` from the config file: for `localhost` it makes the development certificate, for a real domain it runs certbot. `just cert [config]` uses another config than `config/edge.toml`.
 
 Every server reads its file in `config/`, and `--config <file>` picks another. An environment variable can override any key. Its name is the program's prefix, then the key, with nested keys joined by `__` (for example `NW_EDGE_AUTH__LOGIN_FAIL_LIMIT=5000`).
 
