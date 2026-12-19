@@ -1926,6 +1926,54 @@ pub(super) mod tests {
         });
     }
 
+    /// Discord report 1582794184916738188 item 1: an instance sim whose game mode has gates but
+    /// no level script (the reporter's `QuestMedea` content) starts the gates once, not again on
+    /// every tick.
+    #[test]
+    fn a_game_mode_without_a_script_starts_its_gates_once() {
+        use crate::config::TICK_MS;
+        use crate::world::tests::NOW;
+
+        let mode = trial();
+        let mut gate_level = super::super::gates::tests::level();
+        gate_level.game_modes = vec![mode.id.clone()];
+        let content = std::sync::Arc::new(crate::player_content::PlayerContent {
+            instances: InstanceCatalog::build([trial()]),
+            dungeon_gates: nw_content::dungeon_gates::DungeonGates::new(
+                String::new(),
+                vec![gate_level],
+                std::collections::BTreeMap::new(),
+            ),
+            ..crate::player_content::PlayerContent::default()
+        });
+        let map = &mode.map;
+        let mut settings = crate::world::tests::settings(MANY_PLAYERS, MANY_PLAYERS as u32);
+        settings.instance_role = true;
+        settings.level =
+            LevelSpec::instance(&map.folder, &map.map_name, &map.coatlicue_path, map.frame);
+        let mut inside = SimWorld::new(
+            settings,
+            crate::login::WorldIds::random(0).expect("ids"),
+            std::sync::Arc::new(nw_sim_core::test_support::NoGround),
+            crate::world::tests::slot("inst-1"),
+            crate::combat::tests::test_combat(),
+            content,
+        );
+        assert_eq!(
+            inside.open_instance(Uuid::from_u128(7), &mode.id, PHASE, Vec::new(), None, NOW),
+            InstanceOpened::Opened
+        );
+        crate::world::tests::tick(&mut inside, NOW);
+        assert!(inside.dungeon_run.is_none(), "no script");
+        assert!(inside.dungeon_gates.is_some(), "the gates start");
+        inside.dungeon_gates = None;
+        crate::world::tests::tick(&mut inside, NOW + TICK_MS);
+        assert!(
+            inside.dungeon_gates.is_none(),
+            "the gates do not start again"
+        );
+    }
+
     /// A player goes into a solo trial and back by the handoff path; `exit` makes it leave the
     /// instance.
     fn trial_round_trip(exit: impl Fn(&mut SimWorld, &ConnectionRef, FacetHeader)) {

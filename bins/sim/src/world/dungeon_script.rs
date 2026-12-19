@@ -3655,11 +3655,8 @@ impl SimWorld {
         let daily = running
             .as_ref()
             .is_some_and(|(_, game_mode)| self.daily_trial_player(game_mode));
-        let current = self
-            .dungeon_run
-            .as_ref()
-            .map(|run| (run.instance, run.daily));
-        if current != running.as_ref().map(|(instance, _)| (*instance, daily)) {
+        let wanted = running.as_ref().map(|(instance, _)| (*instance, daily));
+        if self.dungeon_started != wanted {
             if let Some(old) = self.dungeon_run.take() {
                 let mobs: Vec<u64> = old.mobs().collect();
                 self.remove_gm(&mobs);
@@ -3679,7 +3676,14 @@ impl SimWorld {
                 // A catacombs run's script is made from its layout ([`super::catacombs`]).
                 let script = match self.catacomb_run() {
                     Some(catacomb) => catacomb.script().clone(),
-                    None => self.content.dungeon_scripts.game_mode(&game_mode)?.clone(),
+                    None => {
+                        let Some(script) = self.content.dungeon_scripts.game_mode(&game_mode)
+                        else {
+                            tracing::warn!(%instance, game_mode = %game_mode, "no dungeon script");
+                            return None;
+                        };
+                        script.clone()
+                    }
                 };
                 tracing::info!(
                     %instance,
@@ -3700,6 +3704,7 @@ impl SimWorld {
                 },
             );
         }
+        self.dungeon_started = wanted;
         let Some(mut run) = self.dungeon_run.take() else {
             return;
         };
