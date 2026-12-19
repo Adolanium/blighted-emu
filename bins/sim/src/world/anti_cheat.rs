@@ -361,32 +361,43 @@ struct DamageWindow {
     start_ms: u64,
     /// The damage since then.
     total: u64,
+    /// The highest ceiling of the hits since then: the rate holds the attacker's strongest
+    /// attack, not only the newest one. A row of coefficient 0 (the musket's Sticky Bomb as it
+    /// sticks, `Musket_StickyBomb_Projectile`) hits [`nw_sim_core::combat::MIN_HIT`] and has a ceiling of 2; live
+    /// 2026-12-19 04:15:19.842 (sim-3), its 1 point on a dragon the same player's bow hit for
+    /// some thousand points in the window flagged `above_rate`.
+    ceiling: u32,
 }
 
 impl DamageWindow {
+    /// A window that starts at `now_ms` with no damage.
+    const fn starting(now_ms: u64) -> Self {
+        Self {
+            start_ms: now_ms,
+            total: 0,
+            ceiling: 0,
+        }
+    }
+
     /// Adds a hit of `amount` at `now_ms` with the ceiling `ceiling` of the attacker's attacks
     /// paced `interval_ms` apart: whether the window's damage is now above the most that rate
-    /// deals ([`DPS_HITS_PER_ATTACK`]); a window above it starts again.
+    /// deals at the window's highest ceiling ([`DPS_HITS_PER_ATTACK`]); a window above it starts
+    /// again.
     #[allow(
         clippy::cast_precision_loss,
         reason = "some hundred thousand points in a window"
     )]
     fn add(&mut self, amount: u32, ceiling: u32, interval_ms: u64, now_ms: u64) -> bool {
         if now_ms.saturating_sub(self.start_ms) >= DPS_WINDOW_MS {
-            *self = Self {
-                start_ms: now_ms,
-                total: 0,
-            };
+            *self = Self::starting(now_ms);
         }
         self.total = self.total.saturating_add(u64::from(amount));
+        self.ceiling = self.ceiling.max(ceiling);
         let attacks = (DPS_WINDOW_MS / interval_ms.max(1) + 1) as f64;
-        let most = f64::from(ceiling) * attacks * DPS_HITS_PER_ATTACK;
+        let most = f64::from(self.ceiling) * attacks * DPS_HITS_PER_ATTACK;
         let above = self.total as f64 > most;
         if above {
-            *self = Self {
-                start_ms: now_ms,
-                total: 0,
-            };
+            *self = Self::starting(now_ms);
         }
         above
     }
@@ -854,6 +865,7 @@ impl SimWorld {
 #[cfg(test)]
 mod tests {
     use nw_sim_core::Position;
+    use nw_sim_core::combat::MIN_HIT;
 
     use super::*;
     use nw_messages::{ClientControls, ClientInputMsg, InputDevice, LookDir};
@@ -1203,6 +1215,33 @@ mod tests {
             .count();
         assert!(flags >= 1, "a flood of hits flags");
         assert!(flags < 1_000 / 10, "a flag starts the window again");
+    }
+
+    /// Live 2026-12-19 04:15:19.842 (sim-3): a bow hit a dragon for some thousand points in the
+    /// window, then the musket's Sticky Bomb stuck to it (`Musket_StickyBomb_Projectile`:
+    /// coefficient 0, no crit) for its 1 point, and the rate check flagged `above_rate` at the
+    /// bomb's ceiling of 2.
+    #[test]
+    fn a_weak_row_after_strong_paced_hits_is_no_damage_rate_flag() {
+        /// The bow hits of the window before the bomb.
+        const STRONG_HITS: u64 = 3;
+        let stick = PlayerAttack {
+            coefficient: 0.0,
+            can_crit: false,
+            ..ATTACK
+        };
+        let stick_ceiling = hit_ceiling(&stick);
+        assert_eq!(stick_ceiling, 2, "the least hit, doubled");
+        let ceiling = hit_ceiling(&ATTACK);
+        let mut window = DamageWindow::default();
+        for hit in 0..STRONG_HITS {
+            assert!(!window.add(ceiling, ceiling, INTERVAL_MS, START_MS + hit * INTERVAL_MS));
+        }
+        let stuck_ms = START_MS + STRONG_HITS * INTERVAL_MS;
+        assert!(
+            !window.add(MIN_HIT, stick_ceiling, INTERVAL_MS, stuck_ms),
+            "the bomb's 1 point"
+        );
     }
 
     /// VM 2026-12-10 12:45:54.770: a flail Slam's strike and its spell area hit one mob in one
