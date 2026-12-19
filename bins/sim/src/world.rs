@@ -2615,13 +2615,22 @@ impl SimWorld {
     /// a fishing pole or a song holds the attack key. Each record holds the fields it leaves out
     /// as the record before it in the input ([`ClientInputMsg::filled_records`]): an older record
     /// that is new to the server (a lost input before) reads the newer one's flags, view and
-    /// camera, as the client's own record held them.
+    /// camera, as the client's own record held them. A player frozen for its handoff reads no
+    /// input: its offer carries its last record, and the taker runs the newer ones (live
+    /// 2026-12-19 04:19:15: a teleport's giver ran record 16022 after its offer, and the taker
+    /// ran it again).
     pub fn client_input(
         &mut self,
         connection: &ConnectionRef,
         input: &ClientInputMsg,
         now_ms: u64,
     ) -> InputOutcome {
+        if let Some(frozen_at) = self.frozen_position(connection) {
+            return InputOutcome {
+                moved: Some((Err(MoveError::Frozen), frozen_at)),
+                attacks: Vec::new(),
+            };
+        }
         let mut parts = PartClock::new();
         let filled = input.filled_records();
         let records = filled.as_slice();
@@ -2656,6 +2665,15 @@ impl SimWorld {
             };
         parts.input(InputPart::Attack);
         InputOutcome { moved, attacks }
+    }
+
+    /// The body's place of the player of `connection` while it is frozen for its handoff.
+    fn frozen_position(&self, connection: &ConnectionRef) -> Option<Position> {
+        let entity = *self.by_connection.get(connection)?;
+        if !self.world.get::<Player>(entity)?.frozen {
+            return None;
+        }
+        Some(self.world.get::<Body>(entity)?.motion.position())
     }
 
     /// Moves the player of `connection` by the new records of its input `records` (newest first,
@@ -19423,6 +19441,53 @@ mod tests {
         assert!(tick(&mut world, NOW + 1).handoffs.is_empty());
         let near = world_with_one_near_the_border();
         assert!(near.is_empty());
+    }
+
+    #[test]
+    fn a_frozen_player_reads_no_input_and_its_offer_holds_its_last_record() {
+        // Live 2026-12-19 04:19:15: a teleport's giver ran record 16022 after its offer, and
+        // the taker ran it again.
+        const VIEW: LookDir = LookDir {
+            yaw: 0.0,
+            pitch: 0.2,
+        };
+        let (mut world, mover, _) = border_world();
+        let entity = world.by_connection[&mover];
+        let place = |world: &SimWorld| {
+            world
+                .world
+                .get::<Body>(entity)
+                .expect("body")
+                .motion
+                .position()
+        };
+        let input = |counter, at| ClientInputMsg {
+            records: vec![camera_record(
+                counter,
+                at,
+                VIEW,
+                [0.0; 2],
+                &running(),
+                &standing(),
+            )],
+            ..Default::default()
+        };
+        let _ = world.client_input(&mover, &input(1, place(&world)), NOW);
+        let first = tick(&mut world, NOW);
+        let motion = first.handoffs[0].offer.motion.as_ref().expect("motion");
+        assert_eq!(motion.counter, Some(1));
+        let frozen_at = place(&world);
+        let outcome = world.client_input(&mover, &input(2, frozen_at), NOW + A_BIT_LATER_MS);
+        assert_eq!(outcome.moved, Some((Err(MoveError::Frozen), frozen_at)));
+        assert_eq!(
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .input_counter,
+            Some(1),
+            "the taker runs record 2"
+        );
     }
 
     /// A player 3 m past the border (inside the margin) is not handed off.
