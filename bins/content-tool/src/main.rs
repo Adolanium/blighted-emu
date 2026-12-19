@@ -863,10 +863,12 @@ fn run_step(
         Step::AliasSpawners => {
             let report = build_alias_spawners(&source()?, layout)?;
             println!(
-                "{}: {} alias spawners with {} entries ({} aliases missing: {:?})",
+                "{}: {} alias spawners with {} entries, {} spawners of a named row ({} aliases \
+                 missing: {:?})",
                 report.path.display(),
                 report.spawners,
                 report.entries,
+                report.row_spawners,
                 report.missing_aliases.len(),
                 report.missing_aliases
             );

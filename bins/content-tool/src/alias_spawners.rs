@@ -2,8 +2,9 @@
 //! `content-tool alias-spawners`: the alias spawner file ([`nw_world::alias_spawners`]) from the
 //! game paks and the open world file: each capital of the open world whose slice is a point
 //! spawner without an `m_sliceAsset` and with an `m_aliasAsset` of more than one entry, with the
-//! spawner's vitals row and the alias's entries (slice, asset, `Percent`). An alias the paks do
-//! not hold is listed.
+//! spawner's vitals row and the alias's entries (slice, asset, `Percent`); and every capital
+//! whose point spawner names a vitals row, with that row. An alias the paks do not hold is
+//! listed.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -11,7 +12,7 @@ use std::path::PathBuf;
 use nw_content::layout::{ALIAS_SPAWNERS, ContentLayout, OPEN_WORLD_LEVEL};
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, AssetKey, paths_of};
 use nw_world::WorldFile;
-use nw_world::alias_spawners::{AliasSpawner, AliasSpawners, SpawnLook};
+use nw_world::alias_spawners::{AliasSpawner, AliasSpawners, RowSpawner, SpawnLook};
 use nw_world::level_script::alias_slices;
 use nw_world::records::Capital;
 use nw_world::spawner_slices::SpawnerCreature;
@@ -35,6 +36,8 @@ pub struct AliasSpawnersReport {
     pub spawners: usize,
     /// Their alias entries.
     pub entries: usize,
+    /// The spawners that name their row.
+    pub row_spawners: usize,
     /// The aliases the paks do not hold.
     pub missing_aliases: Vec<String>,
 }
@@ -58,6 +61,24 @@ fn alias_spawners_of(
                 capital: capital.position,
                 vitals_id: creature.vitals_id.clone(),
                 looks: looks.clone(),
+            })
+        })
+        .collect()
+}
+
+/// The spawners of `capitals` whose slice (by asset, in `creatures`) names a vitals row, in
+/// capital order.
+fn row_spawners_of(
+    capitals: &[Capital],
+    creatures: &HashMap<AssetKey, SpawnerCreature>,
+) -> Vec<RowSpawner> {
+    capitals
+        .iter()
+        .filter_map(|capital| {
+            let creature = creatures.get(&capital_asset(&capital.slice_asset_id)?)?;
+            (!creature.vitals_id.is_empty()).then(|| RowSpawner {
+                capital: capital.position,
+                vitals_id: creature.vitals_id.clone(),
             })
         })
         .collect()
@@ -148,6 +169,7 @@ pub fn build_alias_spawners(
     let table = AliasSpawners {
         level: OPEN_WORLD_LEVEL.to_owned(),
         spawners: alias_spawners_of(&world.capitals, &creatures, &aliases),
+        row_spawners: row_spawners_of(&world.capitals, &creatures),
     };
     let path = layout.file(ALIAS_SPAWNERS);
     table.write(&path)?;
@@ -159,6 +181,7 @@ pub fn build_alias_spawners(
             .iter()
             .map(|spawner| spawner.looks.len())
             .sum(),
+        row_spawners: table.row_spawners.len(),
         missing_aliases: missing_aliases.into_iter().collect(),
     })
 }
@@ -242,6 +265,46 @@ mod tests {
                 capital: place,
                 vitals_id: ROW.to_owned(),
                 looks,
+            }]
+        );
+    }
+
+    #[test]
+    fn every_capital_whose_spawner_names_a_row_is_a_row_spawner() {
+        let named = "{3D51B368-7E53-5FF9-AF51-58FD8602F34B}:2";
+        let unnamed = "{4E62C479-8F64-6AA0-B062-69AE9713A45C}:2";
+        let key = |asset: &str| capital_asset(asset).expect("asset");
+        let creatures = HashMap::from([
+            (
+                key(named),
+                SpawnerCreature {
+                    vitals_id: ROW.to_owned(),
+                    slice: Some(reference(
+                        "slices/characters/damned_villager_axethrower.dynamicslice",
+                    )),
+                    alias: None,
+                },
+            ),
+            (
+                key(unnamed),
+                SpawnerCreature {
+                    vitals_id: String::new(),
+                    slice: None,
+                    alias: Some(reference(ALIAS)),
+                },
+            ),
+        ]);
+        let place = [100.25, 200.5, 30.75];
+        let capitals = vec![
+            capital(unnamed, [1.0, 2.0, 3.0]),
+            capital(named, place),
+            capital("not an asset", [7.0, 8.0, 9.0]),
+        ];
+        assert_eq!(
+            row_spawners_of(&capitals, &creatures),
+            vec![RowSpawner {
+                capital: place,
+                vitals_id: ROW.to_owned(),
             }]
         );
     }

@@ -50,7 +50,7 @@ use nw_content::layout::{ContentLayout, RANDOM_ENCOUNTERS, write_atomic};
 use nw_formats::objectstream::lowercase_crc32;
 use serde::{Deserialize, Serialize};
 
-use crate::alias_spawners::SPAWN_ON_CAPITAL_M;
+use crate::alias_spawners::{NEXT_CELLS, cell_of, on_place};
 use crate::records::{Capital, Position, SpawnAi, VitalsSpawn, WorldFile};
 
 /// One mob of a choice.
@@ -256,16 +256,6 @@ struct SpawnIndex {
     by_cell: HashMap<(u32, [i32; 2]), Vec<usize>>,
 }
 
-/// The metre square that holds `position`.
-#[allow(clippy::cast_possible_truncation, reason = "world metres")]
-fn cell_of(position: &Position) -> [i32; 2] {
-    [position[0].floor() as i32, position[1].floor() as i32]
-}
-
-/// The squares next to a square, and itself: a place within [`SPAWN_ON_CAPITAL_M`] of a mob may
-/// lie in the next square.
-const NEXT_CELLS: [i32; 3] = [-1, 0, 1];
-
 impl SpawnIndex {
     fn of(vitals: &[VitalsSpawn]) -> Self {
         let mut index = Self {
@@ -427,14 +417,6 @@ pub fn master_place_spawns(world: &WorldFile, masters: &[EncounterSpawns]) -> Ha
         })
         .map(|(index, _)| index)
         .collect()
-}
-
-/// Whether `spawn` stands on `place` ([`SPAWN_ON_CAPITAL_M`] on each axis).
-fn on_place(spawn: &Position, place: &Position) -> bool {
-    spawn
-        .iter()
-        .zip(place)
-        .all(|(a, b)| (a - b).abs() <= SPAWN_ON_CAPITAL_M)
 }
 
 #[cfg(test)]
@@ -604,7 +586,10 @@ mod tests {
                 "CoatGen\\37f5fcb\\WorldEvent_RandomEncounter_Spawner_Master_551533534.dynamicslice",
                 FIRST,
             ),
-            capital("CoatGen\\bfe3fdb9\\PointSpawner_1wp_Stand_1840994968.dynamicslice", SECOND),
+            capital(
+                "CoatGen\\bfe3fdb9\\PointSpawner_1wp_Stand_1840994968.dynamicslice",
+                SECOND,
+            ),
         ];
         world.vitals = vec![
             spawn(SOLDIER, FIRST),

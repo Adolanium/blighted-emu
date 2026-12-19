@@ -4547,6 +4547,7 @@ mod tests {
                     })
                     .collect(),
             }],
+            ..AliasSpawners::default()
         };
         let looks = SpawnLooks::of(&table, LEVEL, &level_spawns);
         let mut mobs = mobs(looks.kept(&level_spawns));

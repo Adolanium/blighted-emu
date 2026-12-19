@@ -21,6 +21,14 @@
 //! there at a time (at the 3 others, mobs of nearby spawners walked through in a fight). The mob
 //! prefab table holds both slices of the row above, seen 91 and 92 times. After a death the next
 //! mob of 8 such spawners showed the other slice 4 times and the same one 4 times.
+//!
+//! The level also lists, on the place of some point spawners that name their row, a spawn of
+//! another row beside the spawner's own: 64 spawns on the open world (data, build 25810808), for
+//! example `Legion_Damned_Hound_ELITE` with `Legion_Desert_Coyote_ELITE` on a
+//! `pointspawner_1wp_stand` capital that names the coyote. Observed (retail captures, 1,256
+//! ledgers): at 17 of the 18 such places a player passed, retail showed the spawner's own row
+//! alone there (ledger 1236 at (5377.5, 7227.3): the coyote at 0.1 m four times, no hound); 3
+//! of the 17 other-row spawns had a card of their row within 10 m.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -58,6 +66,15 @@ pub struct AliasSpawner {
     pub looks: Vec<SpawnLook>,
 }
 
+/// One point spawner of the open world that names the vitals row of its mob.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RowSpawner {
+    /// The world place of its capital.
+    pub capital: Position,
+    /// The vitals row it gives its mob.
+    pub vitals_id: String,
+}
+
 /// The alias point spawners of one level.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AliasSpawners {
@@ -65,6 +82,10 @@ pub struct AliasSpawners {
     pub level: String,
     /// The spawners, in capital order.
     pub spawners: Vec<AliasSpawner>,
+    /// Every point spawner that names its row, alias or not, in capital order
+    /// ([`other_row_spawns`]); none in a file written before they were listed.
+    #[serde(default)]
+    pub row_spawners: Vec<RowSpawner>,
 }
 
 /// Why the file cannot be read or written.
@@ -121,6 +142,16 @@ impl AliasSpawners {
         })
     }
 }
+
+/// The metre square that holds `position`.
+#[allow(clippy::cast_possible_truncation, reason = "world metres")]
+pub(crate) fn cell_of(position: &Position) -> [i32; 2] {
+    [position[0].floor() as i32, position[1].floor() as i32]
+}
+
+/// The squares next to a square, and itself: a place within [`SPAWN_ON_CAPITAL_M`] of a spawn
+/// may lie in the next square.
+pub(crate) const NEXT_CELLS: [i32; 3] = [-1, 0, 1];
 
 /// A vitals spawn as a key: its vitals id and the bits of its place.
 type SpawnKey = (u32, [u32; 3]);
@@ -217,8 +248,55 @@ impl SpawnLooks {
     }
 }
 
+/// The indexes of the vitals spawns of `vitals` (of level `level`) that stand on the place of a
+/// row spawner of `spawners` with a row that no spawner on that place names, while a spawn of a
+/// row one of them names stands there too; none for another level. Retail shows that place's
+/// spawner's own mob only (see the module notes).
+pub fn other_row_spawns(
+    spawners: &AliasSpawners,
+    level: &str,
+    vitals: &[VitalsSpawn],
+) -> HashSet<usize> {
+    if spawners.level != level {
+        return HashSet::new();
+    }
+    let mut by_cell: HashMap<[i32; 2], Vec<usize>> = HashMap::new();
+    for (index, spawn) in vitals.iter().enumerate() {
+        by_cell
+            .entry(cell_of(&spawn.position))
+            .or_default()
+            .push(index);
+    }
+    let mut own_rows: HashMap<usize, HashSet<u32>> = HashMap::new();
+    let mut places: Vec<Vec<usize>> = Vec::new();
+    for spawner in &spawners.row_spawners {
+        let [x, y] = cell_of(&spawner.capital);
+        let on_capital: Vec<usize> = NEXT_CELLS
+            .iter()
+            .flat_map(|dx| NEXT_CELLS.iter().map(move |dy| [x + dx, y + dy]))
+            .filter_map(|cell| by_cell.get(&cell))
+            .flatten()
+            .copied()
+            .filter(|index| on_place(&vitals[*index].position, &spawner.capital))
+            .collect();
+        let row = lowercase_crc32(&spawner.vitals_id);
+        for index in &on_capital {
+            own_rows.entry(*index).or_default().insert(row);
+        }
+        places.push(on_capital);
+    }
+    let names_own_row = |index: &usize| own_rows[index].contains(&vitals[*index].vitals_id);
+    places
+        .iter()
+        .filter(|on_capital| on_capital.iter().any(names_own_row))
+        .flatten()
+        .filter(|index| !names_own_row(index))
+        .copied()
+        .collect()
+}
+
 /// Whether `spawn` stands on `capital` ([`SPAWN_ON_CAPITAL_M`] on each axis).
-fn on_place(spawn: &Position, capital: &Position) -> bool {
+pub(crate) fn on_place(spawn: &Position, capital: &Position) -> bool {
     spawn
         .iter()
         .zip(capital)
@@ -232,6 +310,8 @@ mod tests {
     const LEVEL: &str = "newworld_vitaeeterna";
     const ROW: &str = "Damned_Villager_AxeThrower_M-F_25";
     const PLACE: Position = [100.25, 200.5, 30.75];
+    const COYOTE: &str = "Legion_Desert_Coyote_ELITE";
+    const HOUND: &str = "Legion_Damned_Hound_ELITE";
 
     fn spawn(row: &str, position: Position) -> VitalsSpawn {
         VitalsSpawn {
@@ -267,6 +347,7 @@ mod tests {
                     ),
                 ],
             }],
+            ..AliasSpawners::default()
         }
     }
 
@@ -311,6 +392,46 @@ mod tests {
         let looks = SpawnLooks::of(&axe_throwers(), "nw_dungeon_windsward_00", &vitals);
         assert_eq!(looks.kept(&vitals), vitals);
         assert_eq!(looks.unmatched(), 0);
+    }
+
+    fn coyote_spawner() -> AliasSpawners {
+        AliasSpawners {
+            level: LEVEL.to_owned(),
+            row_spawners: vec![RowSpawner {
+                capital: PLACE,
+                vitals_id: COYOTE.to_owned(),
+            }],
+            ..AliasSpawners::default()
+        }
+    }
+
+    #[test]
+    fn another_row_beside_a_spawners_own_row_on_its_place_goes() {
+        let near = [PLACE[0] + 0.5, PLACE[1], PLACE[2]];
+        let vitals = vec![
+            spawn(HOUND, PLACE),
+            spawn(COYOTE, PLACE),
+            spawn(HOUND, near),
+            spawn(COYOTE, near),
+        ];
+        assert_eq!(
+            other_row_spawns(&coyote_spawner(), LEVEL, &vitals),
+            HashSet::from([0])
+        );
+    }
+
+    #[test]
+    fn another_row_stays_where_no_spawn_of_the_own_row_stands_or_a_spawner_names_it() {
+        let alone = vec![spawn(HOUND, PLACE)];
+        assert!(other_row_spawns(&coyote_spawner(), LEVEL, &alone).is_empty());
+        let mut both = coyote_spawner();
+        both.row_spawners.push(RowSpawner {
+            capital: PLACE,
+            vitals_id: HOUND.to_owned(),
+        });
+        let pair = vec![spawn(HOUND, PLACE), spawn(COYOTE, PLACE)];
+        assert!(other_row_spawns(&both, LEVEL, &pair).is_empty());
+        assert!(other_row_spawns(&coyote_spawner(), "nw_dungeon_windsward_00", &pair).is_empty());
     }
 
     #[test]

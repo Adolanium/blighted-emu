@@ -33,7 +33,7 @@ use nw_formats::objectstream::lowercase_crc32;
 use nw_sim_core::walk_map::{MOB_BODY, WalkMapGround};
 use nw_sim_core::{LevelGround, level_bounds};
 use nw_world::WorldFile;
-use nw_world::alias_spawners::{AliasSpawners, SpawnLooks};
+use nw_world::alias_spawners::{AliasSpawners, SpawnLooks, other_row_spawns};
 use nw_world::camps::CampSlices;
 use nw_world::catacomb_tiles::{CatacombSolids, CatacombTiles};
 use nw_world::claim_plots::ClaimPlots;
@@ -520,13 +520,21 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
     );
     let mut spawn_looks = match AliasSpawners::load(&layout) {
         Ok(spawners) => {
-            let looks = SpawnLooks::of(&spawners, &world_file.level.name, &world_file.vitals);
+            let mut looks = SpawnLooks::of(&spawners, &world_file.level.name, &world_file.vitals);
             tracing::info!(
                 spawners = looks.merged(),
                 extra_spawns = looks.dropped(),
                 unmatched = looks.unmatched(),
                 "alias spawners: one mob each, of a look picked at each spawn"
             );
+            let other_rows =
+                other_row_spawns(&spawners, &world_file.level.name, &world_file.vitals);
+            tracing::info!(
+                spawners = spawners.row_spawners.len(),
+                dropped_spawns = other_rows.len(),
+                "point spawners: another row the level lists beside a spawner's own row on its place does not stand"
+            );
+            looks.drop_spawns(other_rows);
             looks
         }
         Err(error) => {
