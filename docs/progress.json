@@ -4808,8 +4808,8 @@
               "proof": "tests"
             },
             {
-              "check": "Not done: one gather plays one animation start, as retail (seen in retail recordings: a large chest 5.1 s, a mining vein 7.7 s, a skinning 7.7 s, each one start). Ours starts the gather animation again each time its fragment plays out (a large chest every 1.9 s), so the loot move plays again and again. Needs the client's rule for a gather fragment that plays out while the player still gathers.",
-              "proof": "none"
+              "check": "One gather plays one animation start, as retail (2026-12-19, tests only): the interaction request keeps the gather running and its animation plays again from the same start, so a large chest's loot no longer stands up and crouches again every 1.9 s, and a pick still swings once a swing. Retail: a large chest held 5.1 s, a vein and a skinning 7.7 s, each one start.",
+              "proof": "tests"
             }
           ]
         },
@@ -6939,7 +6939,7 @@
     }
   ],
   "nextSteps": [
-    "**Live test of the gather start (2026-12-19):** chop a tree, mine a vein, loot a large chest and a supply crate that stands up high. Each should start with its own animation, with no crouch first. Picking plants by hand should still crouch.",
+    "**Live test of the gather start (2026-12-19):** chop a tree, mine a vein, loot a large chest and a supply crate that stands up high. Each should start with its own animation, with no crouch first. Picking plants by hand should still crouch. Loot a large chest for its whole time: the loot move should play without a stand between, and mining should swing once a swing to its end.",
     "**Live test of the bow and growth fixes (2026-12-18, PC):** with the bow on keys and on a game pad, fire aimed shots and fast hip shots: the aim should not stutter and no extra arrow should fly. Start Amidst the Wreckage and hit the corruption growths from range with a bow or musket: each should take the hits, explode and count for the quest.",
     "**Live test of the roll end (2026-12-18, PC and VM):** with any weapon, dodge with no move key or stick held: the body should stand at the end of the roll, with no snap. Dodge while you hold forward: the sprint should start with no snap. On keys and on a game pad.",
     "**Live test of the jump and throw fixes (2026-12-17, PC only):** run out of stamina in a sprint, then press jump up and down some steps while you hold forward: the body should not jump and should not snap back when you land. Run and jump off a ledge or a flight of stairs while you hold forward: no snap at the landing. With the musket, throw the Sticky Bomb: the throw should play to its end. On keys and on a game pad.",
@@ -7082,6 +7082,7 @@
     "**Fountain climb (open, 2026-12-17):** a climb onto a town water fountain looks wrong on our server. Record the same climb on retail with the capture app and a client trace, then on our server, and compare the two before any fix."
   ],
   "done": [
+    "**One loot, one animation (2026-12-19):** a gather keeps one animation start for as long as the player gathers, as retail. A large chest no longer crouches and stands again every 1.9 s, and a pick still swings once a swing. Tests only; not played live yet.",
     "**Gather and loot start animation (2026-12-19):** a tree chop, a mining vein, a chest or a supply crate now starts with its own animation, not with the crouched ground gather first. Tests only; not played live yet.",
     "**Bow aim, bow hip shots and the wreck growths (2026-12-18):** an aimed bow shot keeps the aim, a hip shot press that came too early no longer fires an extra arrow, and the corruption growths of the wreck quest take hits at weapon range and explode. Tests only; not played live yet.",
     "**Jump on the key alone, fall from a jump's top, delayed tags (2026-12-17):** the server body now jumps only when the game's own jump action starts, a moving jump falls from its top as a fall from an edge does, and a delayed tag change counts from the start of its record. Tests only; not played live yet.",
@@ -7470,5 +7471,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-19",
-  "lastCommit": "1b11901d"
+  "lastCommit": "505c6d16"
 }
