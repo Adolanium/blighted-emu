@@ -1143,6 +1143,18 @@ impl InputRecord {
         }
     }
 
+    /// Whether the autorun is on in this record: the forward navigation input is set with no
+    /// forward key. The client's `ForwardNav` is `moveforward` or the tag `AutoRun` (the virtual
+    /// input of `playeractions_nav.actionlist`), so its bit without the key is the client's
+    /// `AutoRun` tag (retail autorun capture `brim_runtoggle_spam`: from record 188 on the
+    /// records carry the forward navigation bit alone). A record with the left stick moved is
+    /// no autorun: no retail pad record shows the bit, so the stick's move stays as it was.
+    pub fn autorun_on(&self) -> bool {
+        self.slot_bit(FORWARD_NAV_KEY.0, FORWARD_NAV_KEY.1)
+            && !self.slot_bit(FORWARD_KEY.0, FORWARD_KEY.1)
+            && self.left_stick().is_none()
+    }
+
     /// Whether the player presses the walk toggle in this record.
     pub fn walk_toggle_pressed(&self) -> bool {
         self.slot_bit(WALK_TOGGLE_KEY.0, WALK_TOGGLE_KEY.1)
@@ -2385,12 +2397,15 @@ mod tests {
         assert!(!standing_with(SPRINT_HOLD_ONLY).move_keys().jump);
     }
 
+    /// A retail autorun record's slot values (`brim_runtoggle_spam` record 188 on): the forward
+    /// navigation bit alone.
+    const AUTORUN: [u64; 10] = [0x4000, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
     #[test]
     fn the_autorun_moves_forward_without_the_forward_key() {
         // Retail autorun capture (`brim_runtoggle_spam`): record 187 presses the autorun key,
         // records 188 on carry the forward navigation bit alone.
         const PRESS: [u64; 10] = [0, 0x100_0000, 0, 0, 0, 0, 0, 0, 0, 0];
-        const AUTORUN: [u64; 10] = [0x4000, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(standing_with(PRESS).move_keys(), MoveKeys::default());
         let running = standing_with(AUTORUN);
         assert_eq!(
@@ -2400,6 +2415,26 @@ mod tests {
                 ..MoveKeys::default()
             }
         );
+        assert!(running.autorun_on());
+        assert!(!standing_with(PRESS).autorun_on());
+    }
+
+    #[test]
+    fn the_forward_key_is_no_autorun() {
+        // Newchar capture: every record with the forward key carries the forward navigation bit.
+        const FORWARD_HELD: [u64; 10] = [0x4000, 0, 0, 0, 0, 0, 0x1_0000_0000, 0, 0, 0];
+        let held = standing_with(FORWARD_HELD);
+        assert!(held.move_keys().forward);
+        assert!(!held.autorun_on());
+    }
+
+    #[test]
+    fn a_moved_left_stick_is_no_autorun() {
+        const FULL_FORWARD: u8 = 255;
+        let mut stick = standing_with(AUTORUN);
+        stick.slots.bytes[LEFT_STICK_BYTES[1]] = FULL_FORWARD;
+        assert!(stick.left_stick().is_some());
+        assert!(!stick.autorun_on());
     }
 
     #[test]

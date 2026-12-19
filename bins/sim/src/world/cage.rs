@@ -51,6 +51,9 @@ const AMMOLESS_SETTING: &str = "javelin.enable-ammoless-weapons";
 /// read `IfCanSprint` false and played the `Run` row. Whether the other `NoSprint` effects stop
 /// `IfCanSprint`: Unknown.
 const SPRINT_DELAY_EFFECT: &str = "Sprint_Delay_Timer";
+/// The tag the client's autorun puts in its tag state: the action lists' `ForwardNav` is
+/// `moveforward` or this tag, and their sprint rows read it (`Not Tag AutoRun`).
+const AUTO_RUN_TAG: &str = "AutoRun";
 /// The facts of a player for its runner's tests that the world holds (its vitals, its mount,
 /// what it belongs to, its place), read before the player itself ([`step`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -245,6 +248,17 @@ fn gather_hand_tags(
     weapon_tags(data, gear.worn_item(tool_slot?)?)
 }
 
+/// The tags the server's state gives the tag state of `record`: the hand's `hand_tags`, and
+/// [`AUTO_RUN_TAG`] while the record's autorun is on ([`InputRecord::autorun_on`]). Retail
+/// autorun capture `brim_runtoggle_spam`: with the autorun on the client ran forward at the
+/// sprint speed with no movement key held.
+fn frame_tags(mut hand_tags: Vec<String>, record: &InputRecord) -> Vec<String> {
+    if record.autorun_on() {
+        hand_tags.push(AUTO_RUN_TAG.to_owned());
+    }
+    hand_tags
+}
+
 /// The item classes of the weapon in the hand of `gear` (`item`) and of its off-hand item: the
 /// lists that name one of them are on ([`CageRunner::lists_on`]).
 fn weapon_classes(data: &CombatData, gear: Option<&Gear>, item: Option<&str>) -> Vec<String> {
@@ -418,8 +432,11 @@ pub(super) fn step(
         },
     };
     let gather = health.gather.unwrap_or_default();
-    let tags: Vec<String> = gather_hand_tags(data, player.gear.as_ref(), gather.tool_slot)
-        .unwrap_or_else(|| holder.hand_tags(drawn));
+    let tags = frame_tags(
+        gather_hand_tags(data, player.gear.as_ref(), gather.tool_slot)
+            .unwrap_or_else(|| holder.hand_tags(drawn)),
+        record,
+    );
     let interacting = Interacting::of(
         runner.cage(),
         (gather.action, gather.fragment),
@@ -544,6 +561,27 @@ mod tests {
     };
     use super::super::{Body, gear};
     use super::*;
+
+    /// Discord report 1582794184916738188 item 9: a record of the autorun (the forward
+    /// navigation input with no forward key, retail `brim_runtoggle_spam` record 188 on) gives
+    /// the tag state `AutoRun`, so the action lists' `ForwardNav` holds; a held forward key
+    /// gives none.
+    #[test]
+    fn an_autorun_record_gives_the_tag_state_its_autorun_tag() {
+        const HAND: &str = "1H_Melee";
+        const MOVE_FORWARD_SLOT: usize = 6;
+        const MOVE_FORWARD_BIT: u32 = 32;
+        let rest = ClientControls::new(InputDevice::Keys);
+        let controls = ClientControls::new(InputDevice::Keys).with_keys(&[ClientKey::Forward]);
+        let held = InputRecord::of_controls(1, &controls, &rest);
+        assert_eq!(frame_tags(vec![HAND.to_owned()], &held), vec![HAND]);
+        let mut autorun = held;
+        autorun.slots.values[MOVE_FORWARD_SLOT] &= !(1 << MOVE_FORWARD_BIT);
+        assert_eq!(
+            frame_tags(vec![HAND.to_owned()], &autorun),
+            vec![HAND, AUTO_RUN_TAG]
+        );
+    }
 
     /// A fit is noted once per change: the first step and each change of a size.
     #[test]
