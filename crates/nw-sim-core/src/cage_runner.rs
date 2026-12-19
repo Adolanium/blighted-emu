@@ -1244,6 +1244,11 @@ struct StartFragment {
     played: String,
     /// The fragment whose slayer state it plays in.
     state: String,
+    /// The Mannequin tags the action's `SourceTags` state activity puts on as it starts
+    /// (`on_enter: Set`). Merged into the start-site row-pick tags so the start tick selects the
+    /// same row the live loop will — without them a gather starts on the untagged default row
+    /// (the crouch) and only stands on a later tick.
+    tags: Vec<String>,
 }
 
 /// What a running action does when it asks to start again ([`CageRunner::reinstall_of`]).
@@ -2697,8 +2702,13 @@ impl CageRunner {
     /// fragment on no scope) and a running `entry` stop, it is installed and the activities
     /// come on. The index of its running action.
     fn force_start(&self, state: &mut RunnerState, frame: &CageFrame<'_>, entry: usize) -> usize {
-        let tags = self.tag_state(&state.tags, &state.frame_tags_out, frame);
+        let mut tags = self.tag_state(&state.tags, &state.frame_tags_out, frame);
         let fragment = self.start_fragment(entry, &RunnerWorld::of(self, state, frame));
+        for tag in &fragment.tags {
+            if !tags.iter().any(|own| own.eq_ignore_ascii_case(tag)) {
+                tags.push(tag.as_str());
+            }
+        }
         let scopes = self
             .row(entry, &fragment.played, &tags, None)
             .map(|row| row.scopes.clone())
@@ -2962,15 +2972,21 @@ impl CageRunner {
             .find_map(|case| match case {
                 StateCase::SourceTags {
                     source,
+                    slot,
                     on_enter: TagChange::Set,
                     ..
-                } => world.frame.engine.source_fragment(source),
+                } => world
+                    .frame
+                    .engine
+                    .source_fragment(source)
+                    .map(|fragment| (fragment, world.source_tags(source, slot))),
                 StateCase::EmoteController => world
                     .frame
                     .engine
                     .emote()
                     .and_then(|emote| emote.fragment)
-                    .filter(|fragment| self.row(entry, fragment, &[], None).is_some()),
+                    .filter(|fragment| self.row(entry, fragment, &[], None).is_some())
+                    .map(|fragment| (fragment, Vec::new())),
                 _ => None,
             });
         let from_jump = jump_landings(world.state.jump_hold.landing_from())
@@ -2978,9 +2994,13 @@ impl CageRunner {
             .map(|(_, landed)| *landed)
             .filter(|landed| self.row(entry, landed, &[], None).is_some())
             .map(str::to_owned);
+        let (played, tags) = from_source
+            .or_else(|| from_jump.map(|fragment| (fragment, Vec::new())))
+            .unwrap_or_else(|| (own.clone(), Vec::new()));
         StartFragment {
-            played: from_source.or(from_jump).unwrap_or_else(|| own.clone()),
+            played,
             state: own,
+            tags,
         }
     }
 
@@ -4683,8 +4703,13 @@ impl CageRunner {
             {
                 continue;
             }
-            let tags = self.tag_state(&state.tags, &state.frame_tags_out, frame);
+            let mut tags = self.tag_state(&state.tags, &state.frame_tags_out, frame);
             let fragment = self.start_fragment(entry, &RunnerWorld::of(self, state, frame));
+            for tag in &fragment.tags {
+                if !tags.iter().any(|own| own.eq_ignore_ascii_case(tag)) {
+                    tags.push(tag.as_str());
+                }
+            }
             let scopes = self
                 .row(entry, &fragment.played, &tags, None)
                 .map(|row| row.scopes.clone())
@@ -6844,6 +6869,41 @@ mod tests {
             }
         }
     }
+
+    /// An engine whose `InteractingGatherable` source gives the `Handcrafting` tag and a gather
+    /// fragment, the way a chest's gatherable does: the gather action takes its tags as it
+    /// starts, so the standing row (the one carrying `Handcrafting`) wins on the first tick.
+    struct GatherEngine;
+
+    impl CageWorld for GatherEngine {
+        fn tag(&self, _tag: &str) -> bool {
+            false
+        }
+        fn marker(&self, _marker: &str) -> bool {
+            false
+        }
+        fn input(&self, _input: &str) -> bool {
+            false
+        }
+        fn source_tags(&self, source: &str, _slot: &str) -> Vec<String> {
+            if source.eq_ignore_ascii_case("InteractingGatherable") {
+                vec![HANDCRAFTING.to_owned()]
+            } else {
+                Vec::new()
+            }
+        }
+        fn source_fragment(&self, source: &str) -> Option<String> {
+            if source.eq_ignore_ascii_case("InteractingGatherable") {
+                Some(GATHER_FRAGMENT.to_owned())
+            } else {
+                None
+            }
+        }
+    }
+
+    const HANDCRAFTING: &str = "Handcrafting";
+    const GATHER_FRAGMENT: &str = "Gather";
+    const GATHER_KEY: &str = "gather";
 
     const NAV_GROUP: &str = "NavigationType";
     const WALK: &str = "Walk";
@@ -10209,6 +10269,52 @@ mod tests {
             state.tags(),
             [STAND_TAG],
             "the gear drew another weapon with no draw of the lists: the old weapon's tag leaves"
+        );
+    }
+
+    /// A gather takes the tags of its gatherable as it starts: the `Handcrafting` tag and the
+    /// gather fragment come from the `InteractingGatherable` source, so `force_start` and
+    /// `resolve_pass` can pick the standing row (the one carrying `Handcrafting`) on the first
+    /// tick instead of the crouch row. Observed (live, chest loot): the player crouched first and
+    /// stood a tick later because the first-tick row pick did not see the source's tags.
+    #[test]
+    fn a_gather_takes_the_tags_of_its_gatherable_as_it_starts() {
+        let gather = ListAction {
+            state_activities: vec![StateActivity {
+                condition: Condition::True,
+                resets: false,
+                cases: Vec::new(),
+                default: Some(StateCase::SourceTags {
+                    source: "InteractingGatherable".to_owned(),
+                    slot: "".to_owned(),
+                    on_enter: TagChange::Set,
+                    on_exit: TagChange::Keep,
+                }),
+            }],
+            ..action(
+                "Gather",
+                "Gather",
+                Condition::Input(InputTest::named(GATHER_KEY)),
+            )
+        };
+        let cage = one_list(vec![gather], &["Gather"], Vec::new(), Vec::new());
+        let runner = runner_of(cage);
+        let engine = GatherEngine;
+        let record = CageFrame {
+            inputs: vec![GATHER_KEY.to_owned()],
+            engine: &engine,
+            ..frame(&[], &[], &NoEngine)
+        };
+        let state = RunnerState::standing();
+        let start = runner.start_fragment(0, &RunnerWorld::of(&runner, &state, &record));
+        assert_eq!(
+            start.tags,
+            vec![HANDCRAFTING.to_owned()],
+            "the gatherable's Handcrafting tag is the row-pick tag the start carries"
+        );
+        assert_eq!(
+            start.played, GATHER_FRAGMENT,
+            "the gatherable's gather fragment plays in place of the action's own"
         );
     }
 
