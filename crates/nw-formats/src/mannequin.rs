@@ -2861,6 +2861,15 @@ impl Condition {
         })
     }
 
+    /// Whether a part of it is the test of element name `element` ([`Self::test_element`]).
+    pub fn tests(&self, element: &str) -> bool {
+        match self {
+            Self::All(parts) | Self::Any(parts) => parts.iter().any(|part| part.tests(element)),
+            Self::Not(part) => part.tests(element),
+            other => other.test_element() == Some(element),
+        }
+    }
+
     /// The markers it tests, in order.
     pub fn markers(&self) -> Vec<&str> {
         match self {
@@ -7742,5 +7751,24 @@ mod tests {
             })
         );
         assert!(ValueCompare::Above.holds(1, 0) && !ValueCompare::Above.holds(0, 0));
+    }
+
+    /// A condition tests an element through its `All`, `Any` and `Not` parts (the gather's
+    /// deactivation: `Not IsRequestingInteraction`, in an `Any` with other tests).
+    #[test]
+    fn a_condition_tests_an_element_through_its_logic_parts() {
+        const REQUEST: &str = "IsRequestingInteraction";
+        const BROKEN_TOOL: &str = "IfItemInSlotBroken";
+        const CAN_SPRINT: &str = "IfCanSprint";
+        let deactivation = Condition::All(vec![Condition::Any(vec![
+            Condition::Not(Box::new(Condition::Other(EngineTest::named(REQUEST)))),
+            Condition::Other(EngineTest::named(BROKEN_TOOL)),
+        ])]);
+        assert!(deactivation.tests(REQUEST));
+        assert!(!deactivation.tests(CAN_SPRINT));
+        assert!(
+            !Condition::Tag(REQUEST.to_owned()).tests(REQUEST),
+            "a tag is no test"
+        );
     }
 }

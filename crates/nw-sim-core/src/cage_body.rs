@@ -217,7 +217,7 @@ const RESIZE_TYPE_ATTRIBUTE: &str = "ResizeType";
 /// second time or 0). The test keeps the kind it last passed with (`+0x38`) and is false once
 /// when the kind changes to another listed kind with no input of no request between; the runner
 /// keeps no state per test, so a direct change from one listed kind to another passes.
-const REQUESTING_INTERACTION_TEST: &str = "IsRequestingInteraction";
+pub(crate) const REQUESTING_INTERACTION_TEST: &str = "IsRequestingInteraction";
 /// The attribute of one listed interaction of [`REQUESTING_INTERACTION_TEST`].
 const INTERACTION_ID_ATTRIBUTE: &str = "InteractionId";
 /// The `InteractionUIActions` names and values (Observed: the enum registration
