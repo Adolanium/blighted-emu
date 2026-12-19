@@ -18,7 +18,7 @@ use nw_content::layout::{ContentLayout, DUNGEON_SCRIPTS, write_atomic};
 use nw_formats::objectstream::lowercase_crc32;
 
 use crate::collision::{Affine, Geometry, shape_contains};
-use crate::level_script::{DifficultyRewards, ParticipantTracker, SpawnerRules};
+use crate::level_script::{BossPhaseConfig, DifficultyRewards, ParticipantTracker, SpawnerRules};
 use crate::records::PatrolPath;
 use crate::slice_data::GUID_LEN;
 
@@ -70,6 +70,11 @@ pub struct TargetSlice {
     /// The mob its spawner slice names; `None` for a creature slice (the sim looks its GUID up
     /// in the mob prefab table) or a slice that is no mob.
     pub mob: Option<TargetMob>,
+    /// The boss phases of its creature: of its own slice, else of the creature slice its
+    /// spawner spawns ([`crate::level_script::BOSS_PHASE_DATA_NAME`]); empty for a mob without
+    /// a boss phase component.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boss_phases: Vec<BossPhaseConfig>,
     /// How many mobs one spawn of the slice makes: 1 for a spawner slice; the spawns of a
     /// nested encounter slice (the storm priest's minion portal spawns two swarmers).
     #[serde(default = "one_mob")]
@@ -613,13 +618,16 @@ const fn task_class(kind: &ObjectiveSpec, time_limit_s: u32) -> Option<&'static 
 }
 
 impl Encounter {
-    /// The task tree of its objective (client `FUN_144466230`, encounter objectives note): the
-    /// objectives of its [`Stage::user_wave`] stages, the top stages in order and each stage
-    /// followed by its child stages, that make a task ([`task_class`]). Each task takes the next
-    /// index and its own `ConsecutiveTaskContainer<index>` the one after it; the root container
-    /// takes the index after the last. `None` when no objective makes a task or the indexes pass
-    /// the wire's one byte (Inferred: the client's counter is a byte).
-    pub fn objective_tasks(&self) -> Option<EncounterTasks> {
+    /// Its [`Stage::user_wave`] stages in tree order: the top stages in order, each stage
+    /// followed by its child stages. A boss's `WaveEndedBossPhaseConfig` counts its
+    /// `m_waveNumber` in this order. Observed: `Lost_Monarch`'s waves 0, 1, 2, 4 and 6 are the
+    /// first, second, third, fifth and seventh child of `Phase01 - Kill Sir Gawain`, and his
+    /// phase changed 16-32 ms after each of them ended (`12a_msq_24_defeatgawain-Lost-Legacy`
+    /// 150.103, 206.103, 209.169, 254.386 and 281.798 s); `Werewolf_Asena_MSQ_Pt2`'s waves 2, 3
+    /// and 6 are the first, second and fifth child of `_Wave 2 - Fight`, after the two children
+    /// of `_Wave 1 - Intro` (`quest_18018-The-Wolf-s-Den`: her phases 3, 4 and 6 came with the
+    /// ends of those children).
+    pub fn user_waves(&self) -> Vec<usize> {
         let mut order = Vec::new();
         let mut pending: Vec<usize> = self.top_stages.iter().rev().copied().collect();
         while let Some(stage) = pending.pop() {
@@ -631,10 +639,21 @@ impl Encounter {
                 pending.extend(def.children.iter().rev());
             }
         }
+        order.retain(|&stage| self.stages.get(stage).is_some_and(|def| def.user_wave));
+        order
+    }
+
+    /// The task tree of its objective (client `FUN_144466230`, encounter objectives note): the
+    /// objectives of its [`Stage::user_wave`] stages, the top stages in order and each stage
+    /// followed by its child stages, that make a task ([`task_class`]). Each task takes the next
+    /// index and its own `ConsecutiveTaskContainer<index>` the one after it; the root container
+    /// takes the index after the last. `None` when no objective makes a task or the indexes pass
+    /// the wire's one byte (Inferred: the client's counter is a byte).
+    pub fn objective_tasks(&self) -> Option<EncounterTasks> {
         let mut tasks = Vec::new();
         let mut index = FIRST_TASK_INDEX;
-        for stage in order {
-            let Some(def) = self.stages.get(stage).filter(|def| def.user_wave) else {
+        for stage in self.user_waves() {
+            let Some(def) = self.stages.get(stage) else {
                 continue;
             };
             for (objective, spec) in def.objectives.iter().enumerate() {
@@ -882,6 +901,7 @@ mod tests {
                     }),
                     mobs_per_spawn: 1,
                     waypoints: None,
+                    boss_phases: Vec::new(),
                     difficulty: None,
                     difficulty_mobs: BTreeMap::new(),
                     refill: None,
