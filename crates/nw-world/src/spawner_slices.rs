@@ -503,7 +503,10 @@ mod tests {
         let vitals = Element::with_children(
             0,
             vec![
-                Element::with_value(VITALS_TABLE_FIELD, b"javelindata_vitals_firstlight".to_vec()),
+                Element::with_value(
+                    VITALS_TABLE_FIELD,
+                    b"javelindata_vitals_firstlight".to_vec(),
+                ),
                 Element::with_value(VITALS_ROW_FIELD, ROW.as_bytes().to_vec()),
             ],
         );

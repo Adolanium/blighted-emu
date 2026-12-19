@@ -3022,7 +3022,11 @@ mod tests {
             ..VitalsSpawn::default()
         };
         assert_eq!(
-            looks.without_look(&[spawn(lion_61, 1.0), spawn(stranger, 2.0), spawn(stranger, 3.0)]),
+            looks.without_look(&[
+                spawn(lion_61, 1.0),
+                spawn(stranger, 2.0),
+                spawn(stranger, 3.0)
+            ]),
             BTreeMap::from([(stranger, (2, [2.0, 0.0, 0.0]))]),
             "a kind without a look, counted once with its first place"
         );
