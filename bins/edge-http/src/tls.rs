@@ -112,6 +112,23 @@ pub fn write_mirror_certificate(mirror: &AwsMirrorConfig) -> Result<(), TlsError
     write_new(&mirror.certificate_pem_path, &certificate)
 }
 
+/// Validity of the self-signed development certificate, in days. Browsers cap server
+/// certificates at roughly this length anyway, so a longer-lived dev certificate simply means
+/// fewer regenerations.
+pub const DEV_VALID_DAYS: u32 = 825;
+
+/// Makes the self-signed `[tls]` certificate covering `login.<domain>` and `game.<domain>`: the
+/// development certificate for local testing (`domain = "localhost"`), or a stand-in until an
+/// ACME tool issues the real one. Never replaces a file; delete the pair to regenerate.
+pub fn write_dev_certificate(config: &EdgeConfig) -> Result<(), TlsError> {
+    let common_name = config.login_host();
+    let hosts = vec![common_name.clone(), config.game_host()];
+    let (certificate, key) =
+        self_signed_certificate(&common_name, &hosts, CertificateUse::Server, DEV_VALID_DAYS)?;
+    write_new(&config.tls.private_key_pem_path, &key)?;
+    write_new(&config.tls.certificate_pem_path, &certificate)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,6 +247,7 @@ mod tests {
     async fn serve_ok(dir: &Path) -> std::net::SocketAddr {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/edge.toml");
         let mut config = nw_login::config::load_edge_config(&path).expect("config");
+        config.domain = "example.org".to_owned();
         config.aws_mirror = mirror_in(dir);
         let main_dir = dir.join("main");
         std::fs::create_dir(&main_dir).expect("folder");

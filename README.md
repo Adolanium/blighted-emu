@@ -149,6 +149,7 @@ Players use the launcher (see "Login server and launcher" and [docs/launcher.md]
 | `just check-design` | Checks the design files against the retail files; writes nothing |
 | `just collision` | Builds the collision files of the tutorial, the open world, the 12 expeditions and the 13 trial and raid levels into `local-data/content/<build>/levels/` |
 | `just realm-data <pack.zip>` | Installs the realm data pack and builds the tables made from it (see "Realm data pack") |
+| `just cert [config]` | Makes the TLS certificate of the config's domain: a self-signed one for `localhost`, or a Let's Encrypt one through certbot (see "TLS certificate") |
 | `just live <sims>` | Starts a local test world and the live panel (see "Live panel") |
 | `just capture-check` | Decodes every capture ledger under `local-data/captures/` and prints counts |
 | `just map-tiles` | Writes the open world map tiles into `local-data/content/map/` from your install |
@@ -291,6 +292,36 @@ The server needs a domain name of your own with two host names that point to the
 - `game.<domain>`: the game routes. Every game request carries the game session key in its path (`/s/<session>/...`).
 
 Get one normal public certificate that covers both names (for example from Let's Encrypt with `certbot` or `lego`). The DNS challenge also works when the names point to a LAN address. Put the PEM files where `[tls]` points. The default ports are 443 (`https_listen`) and 80 (`ping_listen`). On Linux, give the program the right to use them once after each build: `sudo setcap 'cap_net_bind_service=+ep' target/debug/edge-http`. To use other ports, set `public_https_port` and `public_ping_port` in `config/edge.toml` to the ports that players reach. Players then type the HTTPS port after the domain in the launcher (`example.org:8443`), and need a client patched with `--aws-proxy`. See "Servers on other ports" in [docs/client-patch.md](docs/client-patch.md).
+
+### TLS certificate
+
+The certificate covers `login.<domain>` and `game.<domain>`. Which one you need depends on `domain` in `config/edge.toml`.
+
+**Local development (`domain = "localhost"`).** Run `just cert` (or `edge-http --config config/edge.toml make-dev-certificate`) to make a self-signed certificate for `login.localhost` and `game.localhost`, valid 825 days. It never replaces an existing pair: delete the two files in `[tls]` to make a new one. Players must accept the self-signed certificate (or trust it) in the launcher.
+
+**A real domain (Let's Encrypt).** edge-http answers the ACME HTTP-01 challenge itself: it serves `/.well-known/acme-challenge/<token>` from the folder named in `[tls] acme_webroot` on its plain HTTP listener (port 80), so renewal needs no downtime and no separate web server. Point port 80 and 443 of your domain at the server (forward them on your router if it is behind NAT), set `acme_webroot`, and:
+
+1. Make a stand-in certificate first so edge-http can start: `edge-http --config config/edge.toml make-dev-certificate` self-signs for `login.<domain>` and `game.<domain>` (`just cert` alone will not do this for a real domain — it runs certbot).
+2. Start edge-http. It must stay running while certbot works, because it answers the challenge.
+3. Issue the certificate with certbot, as described for your operating system below. Certbot names its folder after the first domain: `/etc/letsencrypt/live/login.<domain>/` on Linux, `C:\Certbot\live\login.<domain>\` on Windows.
+4. Copy certbot's `fullchain.pem` and `privkey.pem` over the two files `[tls]` names, and restart edge-http.
+
+**Linux.** Install certbot (`sudo apt install certbot`, or `pip install certbot`), then run `just cert` from the repository root. It reads `domain` and `acme_webroot` from the config and runs `certbot certonly --webroot -w <acme_webroot> -d login.<domain> -d game.<domain>`. The first run asks for an email and your agreement to the terms; pass `-m you@example.org --agree-tos --non-interactive` (or `--register-unsafely-without-email`) to skip the questions. Copy the two files as in step 4 and restart edge-http. Renewal is unattended: certbot renews a certificate when it has under 30 days left, so a monthly cron job or systemd timer running `certbot renew` followed by a copy-and-restart hook of edge-http keeps it current. `just cert` makes the same renewal check when you run it by hand.
+
+**Windows.** Install certbot with `pip install certbot` (any recent Python 3). Certbot only runs from an elevated shell (UAC), so `just cert` — which runs it directly — is not enough for a real domain; wrap the command in a `.cmd` file with the output redirected to a log, and start it elevated from PowerShell:
+
+```bat
+:: certbot.cmd — replace the domain and webroot with yours; the log lets you see what happened
+C:\Python315\Scripts\certbot.exe certonly --webroot -w local-data\acme-webroot -d login.example.org -d game.example.org --agree-tos --register-unsafely-without-email --non-interactive > C:\Certbot\certbot.log 2>&1
+```
+
+```powershell
+Start-Process -FilePath certbot.cmd -Verb RunAs -Wait
+```
+
+`-RedirectStandardOutput` cannot combine with `-Verb RunAs`, hence the redirection inside the `.cmd`. The first run registers without an email; give a real one with `-m you@example.org` before you run a world players use. Copy `fullchain.pem` and `privkey.pem` from `C:\Certbot\live\login.<domain>\` into the `[tls]` paths (keep them under `local-data/`, which the normal user can read) and restart edge-http. Renewal is the same elevated run — certbot renews under 30 days — plus the copy and restart; the project sets up no scheduled task for it. Run any certificate script from the repository root: certbot resolves the webroot against the working directory.
+
+`scripts/issue-cert.sh` (what `just cert` runs) picks the branch by itself: `localhost` makes the development certificate, a real domain runs certbot. It reads `domain` and `acme_webroot` from the config file, and `just cert [config]` takes another config than `config/edge.toml`.
 
 Every server reads its file in `config/`, and `--config <file>` picks another. An environment variable can override any key. Its name is the program's prefix, then the key, with nested keys joined by `__` (for example `NW_EDGE_AUTH__LOGIN_FAIL_LIMIT=5000`).
 
