@@ -33,7 +33,7 @@ use nw_formats::objectstream::lowercase_crc32;
 use nw_sim_core::walk_map::{MOB_BODY, WalkMapGround};
 use nw_sim_core::{LevelGround, level_bounds};
 use nw_world::WorldFile;
-use nw_world::alias_spawners::{AliasSpawners, SpawnLooks};
+use nw_world::alias_spawners::{AliasSpawners, SpawnLooks, other_row_spawns};
 use nw_world::camps::CampSlices;
 use nw_world::catacomb_tiles::{CatacombSolids, CatacombTiles};
 use nw_world::claim_plots::ClaimPlots;
@@ -43,7 +43,7 @@ use nw_world::dungeon_scripts::{DungeonScripts, Encounter, TargetSlice};
 use nw_world::interaction_animations::{ObjectAnimations, SliceAnimations, start_fragments};
 use nw_world::quest_volumes::LevelQuestVolumes;
 use nw_world::quick_courses::QuickCoursePaths;
-use nw_world::random_encounters::{EncounterSpawns, RandomEncounters};
+use nw_world::random_encounters::{EncounterSpawns, RandomEncounters, master_place_spawns};
 use nw_world::records::VitalsSpawn;
 use nw_world::roads::RoadMap;
 use nw_world::script::{DesignData, LevelDesign};
@@ -520,13 +520,21 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
     );
     let mut spawn_looks = match AliasSpawners::load(&layout) {
         Ok(spawners) => {
-            let looks = SpawnLooks::of(&spawners, &world_file.level.name, &world_file.vitals);
+            let mut looks = SpawnLooks::of(&spawners, &world_file.level.name, &world_file.vitals);
             tracing::info!(
                 spawners = looks.merged(),
                 extra_spawns = looks.dropped(),
                 unmatched = looks.unmatched(),
                 "alias spawners: one mob each, of a look picked at each spawn"
             );
+            let other_rows =
+                other_row_spawns(&spawners, &world_file.level.name, &world_file.vitals);
+            tracing::info!(
+                spawners = spawners.row_spawners.len(),
+                dropped_spawns = other_rows.len(),
+                "point spawners: another row the level lists beside a spawner's own row on its place does not stand"
+            );
+            looks.drop_spawns(other_rows);
             looks
         }
         Err(error) => {
@@ -554,6 +562,12 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             "spawners held at load (inactive, behind a schedule or of a random encounter scene): their mobs do not stand from the start"
         );
         spawn_looks.drop_spawns(held);
+        let on_master_places = master_place_spawns(&world_file, &masters);
+        tracing::info!(
+            dropped_spawns = on_master_places.len(),
+            "random encounter masters: the spawns the level lists on a master's own place do not stand"
+        );
+        spawn_looks.drop_spawns(on_master_places);
     }
     content.spawn_looks = Arc::new(spawn_looks);
     content.seasonal_spawns = match nw_world::seasonal_spawns::SeasonalSpawns::load(&layout) {
@@ -999,6 +1013,16 @@ pub fn world_parts(config: &SimConfig, level: &LoadedLevel) -> Result<WorldParts
         left_out = level_spawns.len() - spawns.len(),
         "mob spawns; the encounter spawns the open map does not run are left out"
     );
+    for (vitals_id, (count, at)) in level.content.mob_looks.without_look(spawns.iter()) {
+        tracing::info!(
+            vitals_id,
+            spawns = count,
+            x = at[0],
+            y = at[1],
+            z = at[2],
+            "mob kind without a look: a client shows its mobs as nothing"
+        );
+    }
     tracing::info!(
         own_state_lead = config.own_state_lead_records(),
         "own state numbers"

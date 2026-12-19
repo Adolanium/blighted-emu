@@ -3375,6 +3375,22 @@
             {
               "check": "The sim writes a log line when a timed spawn leaves or comes back, with the mob, its health, level and place (2026-12-13, tests only).",
               "proof": "tests"
+            },
+            {
+              "check": "Mobs of the area vitals tables show (2026-12-19, tests): 2,201 spawner slices name a row of `javelindata_vitals_firstlight`, `_cutlasskeys`, `_raid_cutlasskeys` or `_isleofnight`, and the content tool read none of them, so those rows got no creature slice. In the open world 132 such spawns (for example the dryads, Anubian guardians, beetles and corvids of Elysian Wilds near 9100 to 9400, 880 to 1100) were sent as bare places the client shows as nothing, with no AI. Their rows now take the slice their spawners spawn, as retail shows for the same kinds (`FL_Swamp_Dryad_Archer_09FL03` as `dryad_archer`). Needs the new tables: `content-tool creature-animations` and `content-tool alias-spawners`.",
+              "proof": "tests"
+            },
+            {
+              "check": "The sim logs at start each spawn that gets no mob, once, with why (no vitals row, no level row) and its place, and each mob kind without a look (a client shows those mobs as nothing), with its number of spawns and the first place (2026-12-19, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "No pile on the Darkness hunt and Hunt the Hunter masters of Elysian Wilds (2026-12-19, tests): the level lists 133 mobs on the places of 17 of these 30 masters (9 named hunt mobs, or dragons, beetles, a rat and a rabbit), which the random encounter file does not hold, so they stood piled (live: 9 beetles on one point at 9736 1278). The sim now holds back every spawn on a random encounter master's place: retail showed no mob on two Darkness hunt master places. Open: the hunts themselves (retail shows the named hunt mobs with their minions 38 to 348 m from the nearest master; how the stages run is Unknown), and the one prey mob retail stands on a Hunt the Hunter master place (one beetle seen at 9245 1723; which mob is picked is Unknown).",
+              "proof": "tests"
+            },
+            {
+              "check": "One row per point spawner place on the open world (2026-12-19, tests): the level lists 64 spawns of another row beside a point spawner's own row on its place (a hound beside a coyote, an avalancher beside a frost fiend), so two mobs stood on one point. Retail showed the spawner's own row alone at 17 of the 18 such places a player passed. The alias spawner file now lists every spawner that names its row, and the sim drops the other row there. Needs a `content-tool alias-spawners` rerun.",
+              "proof": "tests"
             }
           ]
         },
