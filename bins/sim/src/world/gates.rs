@@ -821,7 +821,7 @@ impl SimWorld {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::world) mod tests {
     use nw_content::dungeon_gates::GateRuleSet;
     use nw_content::dungeon_gates::GateTimeline;
 
@@ -872,7 +872,7 @@ mod tests {
         }
     }
 
-    fn level() -> GateLevel {
+    pub(in crate::world) fn level() -> GateLevel {
         GateLevel {
             script_slice: "slices/dungeon/levelscripts/test.dynamicslice".to_owned(),
             level: "nw_dungeon_test_00".to_owned(),

@@ -1519,6 +1519,9 @@ pub struct SimWorld {
     social_inputs: Vec<nw_bus::SocialInput>,
     /// The encounters of the running instance's level script.
     dungeon_run: Option<dungeon_script::DungeonRun>,
+    /// The instance and daily choice whose gates, nodes and script this sim last started: a
+    /// game mode with no level script (a war) starts them once, not on every tick.
+    dungeon_started: Option<(Uuid, bool)>,
     /// The gates of the running instance ([`gates`]).
     dungeon_gates: Option<gates::LevelGates>,
     /// The encounters of the open world, on the sim of its level.
@@ -1965,6 +1968,7 @@ impl SimWorld {
             raids: raids::SimRaids::default(),
             social_inputs: Vec::new(),
             dungeon_run: None,
+            dungeon_started: None,
             dungeon_gates: None,
             world_events: None,
             world_map: world_map::WorldMap::default(),
