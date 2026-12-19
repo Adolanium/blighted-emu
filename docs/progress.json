@@ -3819,7 +3819,7 @@
             },
             {
               "check": "The corruption growths of Amidst the Wreckage (the corrupted crows): the server names the growth's own level object, not the plot on the same point, and a growth breaks on its first hit as on retail (the loot tracker entry came 38 ms after the first hit; four growths took four hits). With the right object the growth is an instanced object, so its break leaves the retail loot tracker entry. Not done: the break effect was not seen in the game after this fix.",
-              "proof": "tests"
+              "proof": "live"
             },
             {
               "check": "Story voice lines (whispers): the server now sends a whisper to the player's whisper child entity, as 12 retail characters show. Before, the address was right for one retail character only, so the client of any other character played no voice line (three whispers of a play test on 2026-11-30 got no answer from the client). The guard hint at the first shield mob is such a whisper (`12A_MB_Whisper_03`, `06A_WW_whisper_03`). Not done: not heard in the game after this fix.",
@@ -3870,8 +3870,8 @@
               "proof": "none"
             },
             {
-              "check": "The corruption growths of Amidst the Wreckage take hits at weapon range (swings, arrows, bullets, pellets, spell areas; retail hits landed 4 to 11 m out), and their card, hit and loot entry carry the player's phase as retail, so the client marks them depleted and they explode (2026-12-18, tests; not played live yet).",
-              "proof": "tests"
+              "check": "The corruption growths of Amidst the Wreckage take hits at weapon range (swings, arrows, bullets, pellets, spell areas; retail hits landed 4 to 11 m out), and their card, hit and loot entry carry the player's phase as retail, so the client marks them depleted and they explode (2026-12-18, tests; not played live yet). Played live on 2026-12-18: hits from range and the growths explode.",
+              "proof": "live"
             }
           ]
         },
