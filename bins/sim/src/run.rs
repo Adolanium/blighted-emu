@@ -999,6 +999,16 @@ pub fn world_parts(config: &SimConfig, level: &LoadedLevel) -> Result<WorldParts
         left_out = level_spawns.len() - spawns.len(),
         "mob spawns; the encounter spawns the open map does not run are left out"
     );
+    for (vitals_id, (count, at)) in level.content.mob_looks.without_look(spawns.iter()) {
+        tracing::info!(
+            vitals_id,
+            spawns = count,
+            x = at[0],
+            y = at[1],
+            z = at[2],
+            "mob kind without a look: a client shows its mobs as nothing"
+        );
+    }
     tracing::info!(
         own_state_lead = config.own_state_lead_records(),
         "own state numbers"

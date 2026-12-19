@@ -64,10 +64,10 @@ use nw_world::dungeon_areas::DungeonAreas;
 use nw_world::dungeon_scripts::DungeonScripts;
 use nw_world::interact_tags::TagOwner;
 use nw_world::quick_courses::QuickCoursePaths;
-use nw_world::records::{Capital, GatherablePoint, WorldFile};
+use nw_world::records::{Capital, GatherablePoint, VitalsSpawn, WorldFile};
 use nw_world::sign_boards::SignBoard;
 use nw_world::stations::CraftingStation;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use nw_content::Tables;
@@ -951,6 +951,24 @@ impl MobLooks {
             }
         }
         self
+    }
+
+    /// The vitals ids of `spawns` that no look shows, each with its number of spawns and the
+    /// place of its first: a client shows such a mob as nothing.
+    pub fn without_look<'a>(
+        &self,
+        spawns: impl IntoIterator<Item = &'a VitalsSpawn>,
+    ) -> BTreeMap<u32, (usize, nw_world::records::Position)> {
+        let mut missing: BTreeMap<u32, (usize, nw_world::records::Position)> = BTreeMap::new();
+        for spawn in spawns {
+            if self.look(spawn.vitals_id, None).is_none() {
+                missing
+                    .entry(spawn.vitals_id)
+                    .or_insert((0, spawn.position))
+                    .0 += 1;
+            }
+        }
+        missing
     }
 
     /// The vitals ids that show the prefab of their spawners' creature slice, with that asset.
@@ -2998,5 +3016,15 @@ mod tests {
         let mut want = vec![(lion_61, LION), (variant, WOLF)];
         want.sort_unstable();
         assert_eq!(borrowed, want);
+        let spawn = |vitals_id, x| VitalsSpawn {
+            vitals_id,
+            position: [x, 0.0, 0.0],
+            ..VitalsSpawn::default()
+        };
+        assert_eq!(
+            looks.without_look(&[spawn(lion_61, 1.0), spawn(stranger, 2.0), spawn(stranger, 3.0)]),
+            BTreeMap::from([(stranger, (2, [2.0, 0.0, 0.0]))]),
+            "a kind without a look, counted once with its first place"
+        );
     }
 }

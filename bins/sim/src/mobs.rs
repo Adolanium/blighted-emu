@@ -33,7 +33,7 @@ use std::sync::Arc;
 use nw_ai::data::SliceTriggerRef;
 use nw_ai::value::NameId;
 use nw_bus::{MOB_ENTITY_BASE, MOB_STATES, MobGhost, SnapMob};
-use nw_content::combat::{CombatData, MobGuard, PLAIN_SCALE};
+use nw_content::combat::{CombatData, LevelRow, MobGuard, MobType, PLAIN_SCALE};
 use nw_content::creature_animations::HitVolume;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_sim_core::{
@@ -295,6 +295,25 @@ pub struct MobAttackIntent {
 fn pick(moves: &[MobMove], dice: &mut Dice) -> Option<MobMove> {
     let count = u32::try_from(moves.len()).ok().filter(|count| *count > 0)?;
     moves.get(usize::try_from(dice.below(count)).ok()?).copied()
+}
+
+/// Why a spawn gets no mob: the combat row it lacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unmade {
+    /// Its vitals id has no mob type: no row of the vitals tables.
+    NoMobType,
+    /// Its level has no row of the level table (a war object of level 0).
+    NoLevelRow,
+}
+
+impl Unmade {
+    /// The reason as the log writes it.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoMobType => "no vitals row",
+            Self::NoLevelRow => "no level row",
+        }
+    }
 }
 
 /// What changes of cells did.
@@ -817,6 +836,8 @@ pub struct Mobs {
     /// Looked up many times per awake mob on every tick, so with a fast hash.
     live: LiveMobs,
     owned: FxHashSet<u32>,
+    /// The owned spawns that got no mob, each logged once with why ([`Mobs::set_cells`]).
+    rejected: FxHashSet<u32>,
     awake: BTreeSet<u32>,
     spawn_grid: Option<SpatialGrid<u32>>,
     /// The awake mobs by place for the group aggro, and when it was made.
@@ -1164,6 +1185,7 @@ impl Mobs {
             world_mobs_respawn: combat.world_mobs_respawn,
             live: LiveMobs::new(),
             owned: FxHashSet::default(),
+            rejected: FxHashSet::default(),
             awake: BTreeSet::new(),
             spawn_grid: None,
             aggro_grid: None,
@@ -1336,11 +1358,18 @@ impl Mobs {
         self.ai.archetype_for(spawn.vitals_id, asset)
     }
 
+    /// The combat rows of a thing of vitals id `vitals_id` at level `level`: its mob type and
+    /// its level row, or the one it lacks.
+    fn rows_of(&self, vitals_id: u32, level: u32) -> Result<(&MobType, &LevelRow), Unmade> {
+        let kind = self.data.mob_type(vitals_id).ok_or(Unmade::NoMobType)?;
+        let level = self.data.level(level).ok_or(Unmade::NoLevelRow)?;
+        Ok((kind, level))
+    }
+
     /// The attack of a thing of vitals id `vitals_id` at level `level` (a mob, or a start object
     /// that hits: an explosive barrel), or `None` without its rows.
     pub fn attack_of(&self, vitals_id: u32, level: u32) -> Option<MobAttack> {
-        let kind = self.data.mob_type(vitals_id)?;
-        let level = self.data.level(level)?;
+        let (kind, level) = self.rows_of(vitals_id, level).ok()?;
         Some(MobAttack {
             base_damage: mob_base_hit(level.base_damage, kind.damage_mod, kind.category_damage_mod),
             damage_mod: PLAIN_DAMAGE_MOD,
@@ -1353,8 +1382,7 @@ impl Mobs {
     /// `damage_mod` giving `amount=6` in live-20261206a), whereas `DamageTable_Structures`
     /// (`Gimmick_Explosive_Barrel`) scales off the level's plain base damage (like `turrets.rs`).
     pub fn gimmick_attack_of(&self, vitals_id: u32, level: u32) -> Option<MobAttack> {
-        let kind = self.data.mob_type(vitals_id)?;
-        let level = self.data.level(level)?;
+        let (kind, level) = self.rows_of(vitals_id, level).ok()?;
         let typed = mob_base_hit(level.base_damage, kind.damage_mod, kind.category_damage_mod);
         let plain = mob_base_hit(level.base_damage, PLAIN_DAMAGE_MOD, PLAIN_DAMAGE_MOD);
         Some(MobAttack {
@@ -1371,8 +1399,7 @@ impl Mobs {
         spawn: &VitalsSpawn,
         asset: Option<[u8; ASSET_ID_LEN]>,
     ) -> Option<Mob> {
-        let kind = self.data.mob_type(spawn.vitals_id)?;
-        let level = self.data.level(spawn.level)?;
+        let (kind, level) = self.rows_of(spawn.vitals_id, spawn.level).ok()?;
         let at = position_of(spawn);
         let overrides = self
             .overrides
@@ -2111,7 +2138,10 @@ impl Mobs {
                         }
                         changes.spawned += 1;
                     }
-                    None => changes.unspawned += 1,
+                    None => {
+                        changes.unspawned += 1;
+                        self.log_rejected(index, spawn);
+                    }
                 }
             } else if self.owned.remove(&index) {
                 self.awake.remove(&index);
@@ -2138,6 +2168,25 @@ impl Mobs {
             grid
         });
         changes
+    }
+
+    /// Logs once why the owned spawn `index` (`spawn`) got no mob.
+    fn log_rejected(&mut self, index: u32, spawn: &VitalsSpawn) {
+        if !self.rejected.insert(index) {
+            return;
+        }
+        if let Err(why) = self.rows_of(spawn.vitals_id, spawn.level) {
+            tracing::info!(
+                index,
+                vitals_id = spawn.vitals_id,
+                level = spawn.level,
+                x = spawn.position[0],
+                y = spawn.position[1],
+                z = spawn.position[2],
+                why = why.as_str(),
+                "spawn gets no mob"
+            );
+        }
     }
 
     /// Takes each owned spawn's mob out while `holds` (the spawn, whether its mob is in the
@@ -4573,6 +4622,21 @@ mod tests {
         assert_eq!((first.spawned, first.unspawned), (1, 2));
         let again = mobs.set_cells(every);
         assert_eq!((again.spawned, again.unspawned), (0, 0), "counted once");
+        let why = |index: usize| {
+            let spawn = &mobs.spawns[index];
+            mobs.rows_of(spawn.vitals_id, spawn.level).err()
+        };
+        assert_eq!(why(0), Some(Unmade::NoMobType));
+        assert_eq!(why(1), Some(Unmade::NoLevelRow));
+        assert_eq!(why(2), None);
+        mobs.set_cells(|_| false);
+        let back = mobs.set_cells(every);
+        assert_eq!(back.unspawned, 2, "a spawn owned again is made again");
+        assert_eq!(
+            mobs.rejected,
+            FxHashSet::from_iter([0, 1]),
+            "each rejected spawn is logged once"
+        );
     }
 
     #[test]
