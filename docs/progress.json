@@ -4806,6 +4806,10 @@
             {
               "check": "A gather starts with the gatherable's own animation (2026-12-19, tests only): a tree chop goes straight into the chop, a mining vein into the pick swing, and a chest or a supply crate is looted standing. Before, the first step played the crouched ground gather pose (the game's default gather entry), so a large chest loot crouched, stood and crouched again. Not checked live yet.",
               "proof": "tests"
+            },
+            {
+              "check": "Not done: one gather plays one animation start, as retail (seen in retail recordings: a large chest 5.1 s, a mining vein 7.7 s, a skinning 7.7 s, each one start). Ours starts the gather animation again each time its fragment plays out (a large chest every 1.9 s), so the loot move plays again and again. Needs the client's rule for a gather fragment that plays out while the player still gathers.",
+              "proof": "none"
             }
           ]
         },
