@@ -45,7 +45,8 @@ write_config() {
 
 run_script() {
   env ISSUE_CERT_ROOT="$work_dir/root" ISSUE_CERT_EDGE_HTTP="$work_dir/stub.sh" \
-    ISSUE_CERT_CERTBOT="$work_dir/stub.sh" STUB_LOG="$work_dir/log" \
+    ISSUE_CERT_CERTBOT="$work_dir/stub.sh" ISSUE_CERT_SUDO="${ISSUE_CERT_SUDO-}" \
+    STUB_LOG="$work_dir/log" \
     "$DATA_SCRIPT" "$@"
 }
 
@@ -72,6 +73,32 @@ run_script > /dev/null
 pass_if "real_domain_runs_certbot_webroot" \
   logged "certonly --webroot -w $work_dir/webroot -d login.example.org -d game.example.org"
 pass_if "real_domain_does_not_make_a_dev_certificate" not_logged "make-dev-certificate"
+
+# A normal user runs certbot through the root command (sudo); root runs it as is.
+setup
+mkdir -p "$work_dir/webroot"
+write_config "example.org" "$work_dir/webroot"
+ISSUE_CERT_SUDO="$work_dir/stub.sh" run_script > /dev/null
+if [[ "$EUID" -eq 0 ]]; then
+  pass_if "root_runs_certbot_as_is" \
+    logged "certonly --webroot -w $work_dir/webroot -d login.example.org -d game.example.org"
+else
+  pass_if "a_normal_user_runs_certbot_as_root" \
+    logged "$work_dir/stub.sh certonly --webroot -w $work_dir/webroot -d login.example.org -d game.example.org"
+fi
+
+# A missing root command is refused before certbot runs.
+setup
+mkdir -p "$work_dir/webroot"
+write_config "example.org" "$work_dir/webroot"
+status=0
+ISSUE_CERT_SUDO="$work_dir/no-such-sudo" run_script > /dev/null 2>&1 || status=$?
+if [[ "$EUID" -eq 0 ]]; then
+  pass_if "root_needs_no_root_command" test "$status" -eq 0
+else
+  pass_if "missing_root_command_is_refused" test "$status" -eq 2
+  pass_if "missing_root_command_runs_nothing" not_logged "certonly"
+fi
 
 # A real domain without acme_webroot is refused.
 setup

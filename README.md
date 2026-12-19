@@ -306,9 +306,16 @@ The certificate covers `login.<domain>` and `game.<domain>`. Which one you need 
 3. Issue the certificate with certbot, as described for your operating system below. Certbot names its folder after the first domain: `/etc/letsencrypt/live/login.<domain>/` on Linux, `C:\Certbot\live\login.<domain>\` on Windows.
 4. Copy certbot's `fullchain.pem` and `privkey.pem` over the two files `[tls]` names, and restart edge-http.
 
-**Linux.** Install certbot (`sudo apt install certbot`, or `pip install certbot`), then run `just cert` from the repository root. It reads `domain` and `acme_webroot` from the config and runs `certbot certonly --webroot -w <acme_webroot> -d login.<domain> -d game.<domain>`. The first run asks for an email and your agreement to the terms; pass `-m you@example.org --agree-tos --non-interactive` (or `--register-unsafely-without-email`) to skip the questions. Copy the two files as in step 4 and restart edge-http. Renewal is unattended: certbot renews a certificate when it has under 30 days left, so a monthly cron job or systemd timer running `certbot renew` followed by a copy-and-restart hook of edge-http keeps it current. `just cert` makes the same renewal check when you run it by hand.
+**Linux.** Install certbot (`sudo apt install certbot`, or `pip install certbot`), then run `just cert` from the repository root. It reads `domain` and `acme_webroot` from the config and runs `sudo certbot certonly --webroot -w <acme_webroot> -d login.<domain> -d game.<domain>`: certbot writes under `/etc/letsencrypt`, which only root may change, so `sudo` asks for your password (as root, the script runs certbot as is). The first run asks for an email and your agreement to the terms; to skip the questions, run that certbot command yourself with `-m you@example.org --agree-tos --non-interactive` (or `--register-unsafely-without-email`). Only root can read `/etc/letsencrypt/live/`, so copy the two files to the `[tls]` paths as your own user, readable only by you:
 
-**Windows.** Install certbot with `pip install certbot` (any recent Python 3). Certbot only runs from an elevated shell (UAC), so `just cert` — which runs it directly — is not enough for a real domain; wrap the command in a `.cmd` file with the output redirected to a log, and start it elevated from PowerShell:
+```bash
+sudo install -o "$USER" -m 600 /etc/letsencrypt/live/login.example.org/fullchain.pem local-data/edge-http/fullchain.pem
+sudo install -o "$USER" -m 600 /etc/letsencrypt/live/login.example.org/privkey.pem local-data/edge-http/privkey.pem
+```
+
+Then restart edge-http. Renewal is unattended: certbot renews a certificate when it has under 30 days left, so a monthly cron job or systemd timer running `certbot renew` followed by a copy-and-restart hook of edge-http keeps it current. `just cert` makes the same renewal check when you run it by hand.
+
+**Windows.** Install certbot with `pip install certbot` (any recent Python 3). Certbot only runs from an elevated shell (UAC). `just` runs its recipes in bash (Git Bash on Windows): for `localhost` `just cert` works as on Linux, but for a real domain it stops before certbot unless Windows `sudo` is turned on. Wrap the command in a `.cmd` file with the output redirected to a log, and start it elevated from PowerShell:
 
 ```bat
 :: certbot.cmd — replace the domain and webroot with yours; the log lets you see what happened

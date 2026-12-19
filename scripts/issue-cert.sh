@@ -15,6 +15,9 @@ readonly EXIT_USAGE=2
 root="${ISSUE_CERT_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 read -r -a edge_http <<< "${ISSUE_CERT_EDGE_HTTP:-cargo run --release -p edge-http --}"
 certbot="${ISSUE_CERT_CERTBOT:-certbot}"
+# certbot writes its account and certificates under /etc/letsencrypt, which only root may change:
+# a normal user runs it through this command (empty: run it as is).
+read -r -a run_as_root <<< "${ISSUE_CERT_SUDO-sudo}"
 
 config="${1:-config/edge.toml}"
 if [[ -z "$config" ]]; then
@@ -58,5 +61,14 @@ if [[ ! -d "$webroot" ]]; then
   echo "acme_webroot $webroot does not exist" >&2
   exit "$EXIT_USAGE"
 fi
+if [[ "$EUID" -eq 0 ]]; then
+  run_as_root=()
+fi
+if [[ "${#run_as_root[@]}" -gt 0 ]] && ! command -v "${run_as_root[0]}" >/dev/null 2>&1; then
+  echo "certbot needs root (administrator on Windows) and ${run_as_root[0]} is not here;" \
+    "run it elevated as README \"TLS certificate\" shows" >&2
+  exit "$EXIT_USAGE"
+fi
 
-exec "$certbot" certonly --webroot -w "$webroot" -d "login.$domain" -d "game.$domain"
+exec "${run_as_root[@]}" "$certbot" certonly --webroot -w "$webroot" \
+  -d "login.$domain" -d "game.$domain"
