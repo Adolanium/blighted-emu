@@ -396,6 +396,12 @@ impl OpenGather {
                 || now_ms >= self.end_ms.saturating_add(IMPACT_WAIT_LIMIT_MS))
     }
 
+    /// When its work is done, ms. Only the tests on the real content read it.
+    #[cfg(all(test, feature = "local-data"))]
+    pub(super) const fn end_ms(&self) -> u64 {
+        self.end_ms
+    }
+
     /// The encounter start object (or gate switch) it gathers; `None` for another gather.
     pub(super) const fn object(&self) -> Option<u64> {
         self.object
