@@ -64,6 +64,31 @@ function file(path, lines, changes) {
 }
 
 /** Most rolls of one simulation (the server's limit). */
+/**
+ * The fields shown first for each record kind, in this order; every other field is under
+ * "All fields". Each name is a column of that kind's game table.
+ */
+export const MAIN_FIELDS = Object.freeze({
+  item: ['name', 'item_type', 'item_class', 'tier', 'required_level', 'min_gear_score', 'max_gear_score', 'max_stack_size', 'weight', 'description'],
+  weapon: ['base_damage', 'crit_chance', 'crit_damage_multiplier', 'base_stagger_damage', 'block_stamina_damage', 'tier_number', 'equip_type'],
+  armor: ['weight_class', 'armor_rating_scale_factor', 'max_health_mod', 'health_rate'],
+  consumable: ['cooldown_duration', 'damage', 'use_count', 'add_status_effects'],
+  perk: ['display_name', 'description', 'perk_type', 'tier', 'item_class', 'category'],
+  loot_table: ['and_or', 'max_roll', 'conditions', 'roll_bonus_setting'],
+  mob: ['display_name', 'creature_type', 'health_base_max', 'health_mod', 'damage_mod', 'difficulty_tier_override', 'loot_table_id', 'loot_tags', 'can_drop_loot'],
+  npc: ['generic_name', 'title', 'shop_id', 'conversation_state_id', 'location1'],
+  objective: ['title', 'type', 'required_level', 'difficulty_level', 'experience_reward', 'objective_reward', 'item_reward_name', 'item_reward_qty', 'description'],
+  objective_task: ['type', 'target_qty', 'kill_enemy_type', 'item_name', 'loot_tag', 'required_level', 'duration'],
+});
+
+/** Splits the field names of a `kind` record: the main fields it has (in their order), then the rest. */
+export function splitFields(kind, fieldNames) {
+  const present = new Set(fieldNames);
+  const main = (MAIN_FIELDS[kind] ?? []).filter((name) => present.has(name));
+  const shown = new Set(main);
+  return { main, rest: fieldNames.filter((name) => !shown.has(name)) };
+}
+
 export const MAX_ROLLS = 100000;
 
 /** The drop simulator request of a loot table and the form texts (tags split by commas), or { error }. */

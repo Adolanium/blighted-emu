@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { addFile, changedFields, overrideFile, simulationRequest, treeRows, valueText } from './record-edit.js';
+import { MAIN_FIELDS, addFile, changedFields, overrideFile, simulationRequest, splitFields, treeRows, valueText } from './record-edit.js';
 
 const CLIENT = Object.freeze({ tier: 2, name: '@Sword_Name', can_salvage: true, perk1: null, weight: 1.5 });
 
@@ -73,4 +73,16 @@ test('a new record names its base and a new id', () => {
 test('a whole number past 2^53 is refused, not written as 1e+21', () => {
   assert.ok(changedFields(CLIENT, { tier: '1e21' }).error);
   assert.deepEqual(changedFields(CLIENT, { weight: '2.5' }), { ok: { weight: 2.5 } });
+});
+
+test('the main fields come first in their order and the rest keep the game order', () => {
+  const names = ['aba_bleed', 'loot_table_id', 'display_name', 'zz_extra'];
+  assert.deepEqual(splitFields('mob', names), {
+    main: ['display_name', 'loot_table_id'],
+    rest: ['aba_bleed', 'zz_extra'],
+  });
+  assert.deepEqual(splitFields('unknown_kind', names), { main: [], rest: names });
+  for (const fields of Object.values(MAIN_FIELDS)) {
+    assert.equal(new Set(fields).size, fields.length);
+  }
 });

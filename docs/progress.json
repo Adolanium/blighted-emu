@@ -722,6 +722,18 @@
             {
               "check": "The Gear page sends a visitor who is not logged in to the login page; its data routes answer 401 (2026-12-19, tests).",
               "proof": "tests"
+            },
+            {
+              "check": "Apply restarts the world by the restart setting: the live stack pipe, a restart command, or none (the button then says Save and check). Done says Live in game only when every sim is back (2026-12-19, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "Records shows the game value next to each field name, the main fields of the kind on top and the rest under All fields; a link to one record fills the list too (2026-12-19, tests and a browser check).",
+              "proof": "tests"
+            },
+            {
+              "check": "The Creatures page (was Studio) shows the retail mobs on the map; a click opens the mob card (change level, AI profile, walk route, or remove it); right-click places new mobs, picked by name (2026-12-19, tests and a browser check; Save into content/ was checked by route tests only).",
+              "proof": "tests"
             }
           ]
         },

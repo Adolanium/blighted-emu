@@ -738,7 +738,13 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 .empty-note { display: none; align-self: center; justify-self: center; max-width: 420px; padding: 14px 18px; font: italic 15px/1.5 var(--font-serif); color: var(--gm-ink); background: var(--gm-panel); border: 1px solid var(--gm-edge); }
 #editor-map-box[hidden] + .empty-note, #record[hidden] + .empty-note, #picked[hidden] + .empty-note { display: block; }
 /* Records: the finder on the left, the record filling the right. */
-.records-board { display: grid; grid-template-columns: 420px minmax(0, 1fr); gap: 22px; padding: 22px; height: 100%; min-height: 0; }
+.records-board { display: grid; grid-template-columns: 420px minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); gap: 14px 22px; padding: 22px; height: 100%; min-height: 0; }
+.records-board > .page-line { grid-column: 1 / -1; }
+/* Field, game value, your value: the game value is never pushed off screen. */
+.record-fields { table-layout: fixed; width: 100%; }
+.record-fields th:first-child { width: 34%; }
+.record-fields td { overflow-wrap: anywhere; }
+.all-fields > summary { cursor: pointer; font: 600 15px var(--font-body); padding: 6px 0; }
 .finder { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
 .finder .records-search { padding: 0; }
 .finder .records-search input[type="search"] { flex: 1; width: auto; }

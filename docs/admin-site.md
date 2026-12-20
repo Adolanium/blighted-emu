@@ -195,8 +195,10 @@ Every file format is in `content/README.md`.
 ### Records
 
 Find a game data record (items, weapons, armor, consumables, perks, loot tables, mobs, NPCs,
-quests, quest tasks) and change its fields. A change is saved as a design file; Apply on Studio
-puts it in the game. Mobs with no loot lists the mobs that drop nothing.
+quests, quest tasks) and change its fields. Each field shows its game value, then a box for your
+value. The main fields of the kind (for a mob: name, type, health, damage, loot) are on top; the
+rest are under All fields. A change is saved as a design file; Apply on Creatures puts it in the
+game. Mobs with no loot lists the mobs that drop nothing.
 
 ### To-do
 
