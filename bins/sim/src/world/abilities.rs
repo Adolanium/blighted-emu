@@ -6931,10 +6931,6 @@ mod tests {
                 const ROAD_BOOST: &str = "Traversal_Road_Sprint_Speed_Boost";
                 const INVENTORY: &str = "Inventory_UI";
                 const INVENTORY_TURN: &str = "Inventory_UpperBody";
-                /// The record of the key (live record 21237).
-                const TOGGLE: &str = "toggleInventoryWindow";
-                /// The record after the key (live record 21238): the screen is open.
-                const SCREEN_OPEN: [&str; 2] = ["PlayerActionMapDisabled", "Player_LoadoutOpen"];
                 /// The inputs that are on in every live record of a standing player.
                 const STANDING: [&str; 3] = [
                     "Stop_Committed_Interaction",
@@ -6947,19 +6943,10 @@ mod tests {
                 /// 0.4 s before each key).
                 const STAND_RECORDS: usize = 6;
                 const FORWARD_STICK: [f32; 2] = [0.0, 1.0];
-                let table =
-                    PlayerAbilities::load(&nw_content::layout::repo_layout()).expect("abilities");
-                let numbers = |names: &[&str]| -> Vec<u32> {
-                    names
-                        .iter()
-                        .chain(STANDING.iter())
-                        .map(|name| {
-                            table
-                                .input_number(name)
-                                .unwrap_or_else(|| panic!("no input {name}"))
-                        })
-                        .collect()
+                use crate::world::tests::{
+                    INVENTORY_KEY_INPUTS, INVENTORY_OPEN_INPUTS, input_numbers,
                 };
+                let numbers = |names: &[&str]| input_numbers(&[names, &STANDING[..]].concat());
                 for device in [InputDevice::Keys, InputDevice::Pad] {
                     let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
                     let feet = driven
@@ -6988,14 +6975,14 @@ mod tests {
                         "{device:?}: {:?}",
                         driven.running()
                     );
-                    driven.raw_step(&numbers(&[TOGGLE]), TICK_MS);
+                    driven.raw_step(&numbers(&INVENTORY_KEY_INPUTS), TICK_MS);
                     assert!(driven.runs(INVENTORY), "{device:?}: {:?}", driven.running());
                     assert!(
                         driven.runs(INVENTORY_TURN),
                         "{device:?}: {:?}",
                         driven.running()
                     );
-                    driven.raw_step(&numbers(&SCREEN_OPEN), TICK_MS);
+                    driven.raw_step(&numbers(&INVENTORY_OPEN_INPUTS), TICK_MS);
                     assert!(driven.runs(INVENTORY), "{device:?}: {:?}", driven.running());
                 }
             }
@@ -7186,9 +7173,6 @@ mod tests {
             #[test]
             fn an_open_inventory_keeps_a_running_body_at_its_pace_with_keyboard_and_controller() {
                 const INVENTORY_TURN: &str = "Inventory_UpperBody";
-                /// The inventory key's record, then the records of the open screen.
-                const KEY: [&str; 1] = ["toggleInventoryWindow"];
-                const OPEN: [&str; 2] = ["PlayerActionMapDisabled", "Player_LoadoutOpen"];
                 /// Past the run's start to its full pace.
                 const RUN_RECORDS: usize = 60;
                 /// The screen is open 0.46 s (live: 14 records).
@@ -7196,17 +7180,8 @@ mod tests {
                 const FORWARD_STICK: [f32; 2] = [0.0, 1.0];
                 /// How much slower than its pace the body may step, as a share of it.
                 const PACE_SHARE: f32 = 0.1;
-                let table =
-                    PlayerAbilities::load(&nw_content::layout::repo_layout()).expect("abilities");
-                let numbers = |names: &[&str]| -> Vec<u32> {
-                    names
-                        .iter()
-                        .map(|name| {
-                            table
-                                .input_number(name)
-                                .unwrap_or_else(|| panic!("no input {name}"))
-                        })
-                        .collect()
+                use crate::world::tests::{
+                    INVENTORY_KEY_INPUTS, INVENTORY_OPEN_INPUTS, input_numbers,
                 };
                 let feet = |driven: &Driven| {
                     driven
@@ -7233,9 +7208,11 @@ mod tests {
                     let pace_m = ground_m(before, feet(&driven));
                     assert!(pace_m > 0.0, "{device:?}: it runs");
                     let mut steps = Vec::new();
-                    for inputs in std::iter::once(&KEY[..]).chain([&OPEN[..]; OPEN_RECORDS]) {
+                    for inputs in std::iter::once(&INVENTORY_KEY_INPUTS[..])
+                        .chain([&INVENTORY_OPEN_INPUTS[..]; OPEN_RECORDS])
+                    {
                         let from = feet(&driven);
-                        driven.read_with(&numbers(inputs));
+                        driven.read_with(&input_numbers(inputs));
                         steps.push(ground_m(from, feet(&driven)));
                     }
                     assert!(

@@ -1416,25 +1416,27 @@ fn attack_motion(
 }
 
 /// The motion of the root path `(step_s, path)` ([`root_path`]) with no multiplier and no kept
-/// velocity: its offsets, one per step; `None` for a path that never moves [`STILL_ROOT_M`] from
-/// its start.
+/// velocity: its offsets, one per step ([`path_motion`]); `None` for a path that never moves
+/// [`STILL_ROOT_M`] from its start.
 pub(crate) fn root_motion((step_s, path): (f64, RootPath)) -> Option<AttackMotion> {
-    if !path
-        .iter()
+    path.iter()
         .any(|(_, offset)| offset[0].hypot(offset[1]) >= STILL_ROOT_M)
-    {
-        return None;
-    }
+        .then(|| path_motion((step_s, path)))
+}
+
+/// The motion of the root path `(step_s, path)` with no multiplier and no kept velocity, also
+/// for a root that stays: its offsets, one per step.
+pub(crate) fn path_motion((step_s, path): (f64, RootPath)) -> AttackMotion {
     // A frame time is a few tens of milliseconds.
     #[allow(clippy::cast_possible_truncation)]
     let step_ms = (step_s * MS_PER_SECOND) as f32;
-    Some(AttackMotion {
+    AttackMotion {
         step_ms,
         offsets: path.into_iter().map(|(_, offset)| offset).collect(),
         inherit_velocity: false,
         inherit_max_mps: None,
         decel_mps2: [0.0; 2],
-    })
+    }
 }
 
 /// The root motion of the main clip of fragment entry `fragment` over its first `length_s`

@@ -925,6 +925,19 @@ impl Player {
         self.slayer.jump_holds_floor() || (!self.tracked.is_lifted() && !self.tracked.is_swimming())
     }
 
+    /// Where its body faces, as its own client and every other player sees it: the yaw the
+    /// facing entries of its script runner turned the body to ([`nw_sim_core::TrackedBody::body_yaw`]),
+    /// else, before its first record, [`facing::Facing`]. Observed (1,267 retail ledgers):
+    /// another player's `rotation` lay within 30 degrees of its move in 172,820 moving states
+    /// whose `lookDir` was 120 to 180 degrees off it (freeform runners running toward their
+    /// camera), and it kept that facing at the stop; with the inventory open it turned round
+    /// with the inventory's clip ([`nw_sim_core::cage_runner::CageRunner::body_motion`]).
+    /// Retail sends the same `rotation` to the player's own client ([`nw_messages::OwnTurn`]),
+    /// which holds it while the inventory camera is held ([`Player::turn_change`]).
+    fn body_facing(&self) -> Option<f32> {
+        self.tracked.body_yaw().or(self.facing.yaw)
+    }
+
     /// Whether its client camera is the inventory's at `now_ms` ([`Player::camera_held_until_ms`]).
     fn camera_held(&self, now_ms: u64) -> bool {
         self.camera_held_until_ms
@@ -943,8 +956,7 @@ impl Player {
         let sent = self.facing_sent.map(nw_messages::alc::rotation_bytes);
         OwnTurn {
             facing: self
-                .tracked
-                .body_yaw()
+                .body_facing()
                 .filter(|yaw| !held && Some(nw_messages::alc::rotation_bytes(*yaw)) != sent),
             look: self.view.filter(|view| Some(*view) != self.view_sent),
         }
@@ -961,7 +973,7 @@ impl Player {
         StateSnapshot {
             place,
             view: self.view,
-            facing: self.facing.yaw,
+            facing: self.body_facing(),
             sequence: self.slayer.remote_sequence(),
             upper_sequence: self.slayer.remote_upper_seconds(),
             movement: self.slayer.card_movement(),
@@ -1050,8 +1062,8 @@ struct Player {
     state_snapshot: Option<StateSnapshot>,
     /// The view angles of its newest input: where other players see it look.
     view: Option<LookDir>,
-    /// Where other players see it face: the camera yaw, a game pad's run direction, or the way
-    /// its attack lunges ([`facing::Facing::after`]).
+    /// The camera's yaw or the way its attack lunges ([`facing::Facing`]): what the script
+    /// runner reads for a keyboard record with the strafe camera on.
     facing: facing::Facing,
     /// The camera point of its newest input.
     camera: Option<Position>,
@@ -2953,7 +2965,7 @@ impl SimWorld {
             }
             // The runner reads the tick's input before the body moves (eliminating the
             // one-record lag between body speed/state and ActionList transitions).
-            let body_turn_deg = cage::runner_facing_yaw(&player, record)
+            let body_turn_deg = cage::runner_facing_yaw(&self.cage_runner, &player, record)
                 .zip(seen.view)
                 .map_or(0.0, |(facing, view)| {
                     (view.yaw - facing).to_degrees().rem_euclid(FULL_TURN_DEG)
@@ -3133,9 +3145,7 @@ impl SimWorld {
             // facing and the camera.
             if !held {
                 player.view = seen.view;
-                player.facing = player.facing.after(
-                    input.character.intent,
-                    input.character.yaw,
+                player.facing = facing::Facing::after(
                     seen.view.map(|view| view.yaw),
                     player.tracked.attack_yaw(),
                 );
@@ -3347,6 +3357,12 @@ impl SimWorld {
                     player.tracked.drop_at(to);
                     player.last_grounded = None;
                 }
+            }
+            // The move's own state names the facing ([`OwnTeleport`]): the client's body turns
+            // there, and so does the server's.
+            if let Some(yaw) = facing {
+                player.tracked.face(yaw);
+                player.facing_sent = Some(yaw);
             }
         }
         self.note_placement(entity, now_ms);
@@ -19973,28 +19989,65 @@ mod tests {
         assert!(tick(&mut world, NOW).handoffs.is_empty());
     }
 
-    /// A keyboard player with the settings mask `settings` that stands, runs back with the back
-    /// key, stops and moves its camera a little, through the sim's own input path with the
-    /// installed tables: the turn of its body from the camera at the end, degrees, and each own
-    /// `rotation` it was sent, with the body's facing then.
+    /// The inventory key's record (`toggleInventoryWindow`), then each record of the open
+    /// screen: the inputs the client records hold (live record 21238).
     #[cfg(feature = "local-data")]
-    fn a_run_back_and_stop(settings: u32) -> (f32, Vec<(Vec<u8>, f32)>) {
-        use nw_messages::client_keys::ClientKey;
-        /// The own `rotation` child.
+    pub(super) const INVENTORY_KEY_INPUTS: [&str; 1] = ["toggleInventoryWindow"];
+    #[cfg(feature = "local-data")]
+    pub(super) const INVENTORY_OPEN_INPUTS: [&str; 2] =
+        ["PlayerActionMapDisabled", "Player_LoadoutOpen"];
+
+    /// The input numbers of the input names `names` in the installed tables.
+    #[cfg(feature = "local-data")]
+    pub(super) fn input_numbers(names: &[&str]) -> Vec<u32> {
+        let table =
+            nw_content::player_abilities::PlayerAbilities::load(&nw_content::layout::repo_layout())
+                .expect("abilities");
+        names
+            .iter()
+            .map(|name| {
+                table
+                    .input_number(name)
+                    .unwrap_or_else(|| panic!("no input {name}"))
+            })
+            .collect()
+    }
+
+    /// What [`a_watched_run`] gave: the turn of the runner's body from the camera at the end
+    /// (degrees), and each `rotation` the runner's own client and the watching player were sent,
+    /// with its record and the body's facing then.
+    #[cfg(feature = "local-data")]
+    struct WatchedRun {
+        turned_deg: f32,
+        own: Vec<(u16, Vec<u8>, f32)>,
+        seen: Vec<(u16, Vec<u8>, f32)>,
+    }
+
+    /// The camera of [`a_watched_run`].
+    #[cfg(feature = "local-data")]
+    const WATCHED_VIEW: LookDir = LookDir {
+        yaw: -0.8,
+        pitch: 0.2,
+    };
+
+    /// A player with the settings mask `settings` that stands, runs with the controls
+    /// `moving` from record [`WATCHED_MOVE_FROM`] to [`WATCHED_STOP`], stops, moves its camera a
+    /// little from [`WATCHED_NUDGE_FROM`], and opens its inventory over the records `inventory`,
+    /// through the sim's own input path with the installed tables; a second player stands 5 m
+    /// away and watches it.
+    #[cfg(feature = "local-data")]
+    fn a_watched_run(
+        settings: u32,
+        moving: &ClientControls,
+        inventory: Option<std::ops::Range<u16>>,
+    ) -> WatchedRun {
+        /// The `rotation` child.
         const ROTATION_CHILD: usize = 11;
-        const VIEW: LookDir = LookDir {
-            yaw: -0.8,
-            pitch: 0.2,
-        };
-        /// The camera's small turn after the stop, radians.
-        const NUDGE: f32 = 0.05;
-        const STAND_UNTIL: u16 = 10;
-        const BACK_UNTIL: u16 = 55;
-        const NUDGE_FROM: u16 = 80;
-        const LAST: u16 = 100;
+        const WATCHER_X: f32 = 5.0;
         let mut world = runner_world();
         join(&mut world, 1, 0.0);
-        let a = connection(1);
+        join(&mut world, 2, WATCHER_X);
+        let (a, b) = (connection(1), connection(2));
         let entity = world.by_connection[&a];
         world
             .world
@@ -20004,31 +20057,62 @@ mod tests {
             .set_settings(settings);
         let card_at = NOW + OWN_CARD_DELAY_MS;
         tick(&mut world, card_at);
-        let mut before = standing();
-        let mut sent = Vec::new();
-        for counter in 1..=LAST {
-            let controls = if (STAND_UNTIL..BACK_UNTIL).contains(&counter) {
-                standing().with_keys(&[ClientKey::Back])
+        let at_rest = ClientControls::new(moving.device);
+        let (key_inputs, open_inputs) = (
+            input_numbers(&INVENTORY_KEY_INPUTS),
+            input_numbers(&INVENTORY_OPEN_INPUTS),
+        );
+        let mut before = at_rest.clone();
+        let (mut own, mut seen) = (Vec::new(), Vec::new());
+        for counter in 1..=WATCHED_LAST {
+            let now = card_at + u64::from(counter) * u64::from(attack::INPUT_RECORD_MS);
+            if let Some(open) = &inventory {
+                for (looking, at) in [(true, open.start), (false, open.end)] {
+                    if counter == at {
+                        world
+                            .facet_message(
+                                &a,
+                                ClientFacetMsg::LookingThroughLoadout {
+                                    header: nw_messages::FacetHeader::of(
+                                        nw_messages::facet::component::PLAYER,
+                                        1,
+                                    ),
+                                    looking,
+                                },
+                                now,
+                            )
+                            .expect("loadout");
+                    }
+                }
+            }
+            let mut controls = if (WATCHED_MOVE_FROM..WATCHED_STOP).contains(&counter) {
+                moving.clone()
             } else {
-                standing()
+                at_rest.clone()
             };
+            if let Some(open) = &inventory {
+                if counter == open.start {
+                    controls = controls.with_recorded(&key_inputs);
+                } else if open.contains(&counter) {
+                    controls = controls.with_recorded(&open_inputs);
+                }
+            }
             let at = world
                 .world
                 .get::<Body>(entity)
                 .expect("body")
                 .motion
                 .position();
-            let view = if counter < NUDGE_FROM {
-                VIEW
+            let view = if counter < WATCHED_NUDGE_FROM {
+                WATCHED_VIEW
             } else {
                 LookDir {
-                    yaw: VIEW.yaw + NUDGE,
-                    ..VIEW
+                    yaw: WATCHED_VIEW.yaw + WATCHED_NUDGE_RAD,
+                    ..WATCHED_VIEW
                 }
             };
             let record = camera_record(counter, at, view, [0.0; 2], &controls, &before);
             before = controls;
-            let now = card_at + u64::from(counter) * u64::from(attack::INPUT_RECORD_MS);
             let _ = world.move_from_input(&a, &[record], now);
             let outgoing = tick(&mut world, now);
             let body_yaw = world
@@ -20038,12 +20122,14 @@ mod tests {
                 .tracked
                 .body_yaw()
                 .expect("a body yaw");
-            sent.extend(
-                alc_children(&states_of(&world, &outgoing.messages, &a, 1))
-                    .into_iter()
-                    .filter(|(child, _)| *child == ROTATION_CHILD)
-                    .map(|(_, bytes)| (bytes, body_yaw)),
-            );
+            for (who, sent) in [(&a, &mut own), (&b, &mut seen)] {
+                sent.extend(
+                    alc_children(&states_of(&world, &outgoing.messages, who, 1))
+                        .into_iter()
+                        .filter(|(child, _)| *child == ROTATION_CHILD)
+                        .map(|(_, bytes)| (counter, bytes, body_yaw)),
+                );
+            }
         }
         let body_yaw = world
             .world
@@ -20052,44 +20138,170 @@ mod tests {
             .tracked
             .body_yaw()
             .expect("a body yaw");
-        let turned = (body_yaw - VIEW.yaw - NUDGE)
+        let turned = (body_yaw - WATCHED_VIEW.yaw - WATCHED_NUDGE_RAD)
             .to_degrees()
             .rem_euclid(FULL_TURN_DEG);
-        (turned.min(FULL_TURN_DEG - turned), sent)
+        WatchedRun {
+            turned_deg: turned.min(FULL_TURN_DEG - turned),
+            own,
+            seen,
+        }
     }
 
-    /// Freeform movement on (retail mask `0x96c9`, bit 8 `LockedStrafeMovement` off): the back
-    /// key turns the body to run back, and after the stop and a small camera turn it keeps facing
-    /// back; each own `rotation` is the body's facing, never the camera's. Observed (retail
-    /// `arvaysa_running_back_freedom_movement`): the own `rotation` went to 180 degrees off the
-    /// camera in the run and no other came after the stop. With freeform off (`0x97c9`, the
-    /// unchanged client) the body runs back facing the camera
-    /// (`arvaysa_running_back_no_freedom`: the own `rotation` stayed on the camera).
+    /// The records of [`a_watched_run`]: the run, the stop, the camera's turn and the last.
     #[cfg(feature = "local-data")]
-    #[test]
-    fn a_freeform_run_back_keeps_facing_back_after_the_stop() {
-        const FREEFORM: u32 = 0x96c9;
-        const LOCKED_STRAFE: u32 = 0x97c9;
-        const BACK_DEG: f32 = 170.0;
-        const CAMERA_DEG: f32 = 5.0;
-        let (turned, sent) = a_run_back_and_stop(FREEFORM);
-        assert!(
-            turned >= BACK_DEG,
-            "freeform: {turned:.1} deg off the camera"
-        );
-        assert!(!sent.is_empty(), "the turn went back");
-        for (bytes, body_yaw) in &sent {
+    const WATCHED_MOVE_FROM: u16 = 10;
+    #[cfg(feature = "local-data")]
+    const WATCHED_STOP: u16 = 55;
+    #[cfg(feature = "local-data")]
+    const WATCHED_NUDGE_FROM: u16 = 80;
+    /// The camera's small turn from [`WATCHED_NUDGE_FROM`], radians.
+    #[cfg(feature = "local-data")]
+    const WATCHED_NUDGE_RAD: f32 = 0.05;
+    #[cfg(feature = "local-data")]
+    const WATCHED_LAST: u16 = 170;
+    /// Freeform movement on (retail mask `0x96c9`, bit 8 `LockedStrafeMovement` off) and off
+    /// (`0x97c9`, the unchanged client).
+    #[cfg(feature = "local-data")]
+    const FREEFORM_SETTINGS: u32 = 0x96c9;
+    #[cfg(feature = "local-data")]
+    const LOCKED_STRAFE_SETTINGS: u32 = 0x97c9;
+    /// The least turn from the camera of a body that runs back, and the most of one that faces
+    /// the camera, degrees.
+    #[cfg(feature = "local-data")]
+    const BACK_DEG: f32 = 170.0;
+    #[cfg(feature = "local-data")]
+    const CAMERA_DEG: f32 = 5.0;
+
+    /// Each `rotation` of `sent` is the body's facing of its record.
+    #[cfg(feature = "local-data")]
+    fn assert_body_facing(what: &str, sent: &[(u16, Vec<u8>, f32)]) {
+        assert!(!sent.is_empty(), "{what}: a rotation went");
+        for (counter, bytes, body_yaw) in sent {
             assert_eq!(
                 *bytes,
                 nw_messages::alc::rotation_bytes(*body_yaw),
-                "each rotation is the body's facing"
+                "{what}: record {counter} sends the body's facing"
             );
         }
-        let (turned, _) = a_run_back_and_stop(LOCKED_STRAFE);
+    }
+
+    /// Freeform movement on: the back key turns the body to run back, and after the stop and a
+    /// small camera turn it keeps facing back; each `rotation` its own client and a watching
+    /// player get is the body's facing, never the camera's. Observed (retail
+    /// `arvaysa_running_back_freedom_movement`): the own `rotation` went to 180 degrees off the
+    /// camera in the run and no other came after the stop; over 1,267 retail ledgers, other
+    /// players' `rotation` lay within 30 degrees of their move in 172,820 moving states whose
+    /// `lookDir` was 120 to 180 degrees off it, and 70,903 states at a stop faced 165 degrees or
+    /// more off the look. With freeform off (the unchanged client) the body runs back facing
+    /// the camera (`arvaysa_running_back_no_freedom`: the own `rotation` stayed on the camera).
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_freeform_run_back_keeps_facing_back_after_the_stop() {
+        let back = standing().with_keys(&[ClientKey::Back]);
+        let run = a_watched_run(FREEFORM_SETTINGS, &back, None);
         assert!(
-            turned <= CAMERA_DEG,
-            "locked strafe: {turned:.1} deg off the camera"
+            run.turned_deg >= BACK_DEG,
+            "freeform: {:.1} deg off the camera",
+            run.turned_deg
         );
+        assert_body_facing("freeform own", &run.own);
+        assert_body_facing("freeform seen", &run.seen);
+        let run = a_watched_run(LOCKED_STRAFE_SETTINGS, &back, None);
+        assert!(
+            run.turned_deg <= CAMERA_DEG,
+            "locked strafe: {:.1} deg off the camera",
+            run.turned_deg
+        );
+        assert_body_facing("locked strafe seen", &run.seen);
+    }
+
+    /// A game pad's stick pulled back runs the body back with freeform movement on or off (its
+    /// strafe camera, bit 17, is off in both masks): the watching player sees the body's facing
+    /// along the run, and the same facing after the stop.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn another_player_sees_a_pad_run_back_face_its_run_after_the_stop() {
+        /// The left stick pulled all the way back (right, forward).
+        const STICK_BACK: [f32; 2] = [0.0, -1.0];
+        let pulled = ClientControls::new(InputDevice::Pad).with_stick(STICK_BACK);
+        for settings in [FREEFORM_SETTINGS, LOCKED_STRAFE_SETTINGS] {
+            let run = a_watched_run(settings, &pulled, None);
+            assert!(
+                run.turned_deg >= BACK_DEG,
+                "{settings:x}: {:.1} deg off the camera",
+                run.turned_deg
+            );
+            assert_body_facing("pad seen", &run.seen);
+        }
+    }
+
+    /// A freeform runner that runs back, stops and opens its inventory for 1.5 s. Observed
+    /// (1,267 retail ledgers): another player who opened its inventory standing faced the look it
+    /// had before the open by 100 ms, turned round from 200 to 700 ms with the inventory's clip
+    /// (`Inventory_UpperBody_Turn`, its root 180 degrees by 800 ms), and faced that look again
+    /// 450 ms after the close (`Inventory_UpperBody_Exit`). The watching player sees each turn
+    /// as the body makes it; the own client gets no `rotation` while the inventory camera is
+    /// held (retail newchar 2026-09-18: the first own states after an open kept the rotation),
+    /// and the body's facing after.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn another_player_sees_a_freeform_runner_turn_round_with_its_inventory() {
+        /// The inventory's open and close records.
+        const OPEN: u16 = 85;
+        const CLOSE: u16 = 130;
+        /// The records the turn round takes (800 ms), and the turn back (450 ms).
+        const TURNED_ROUND: u16 = 25;
+        const TURNED_BACK: u16 = 14;
+        /// The least turn off the look of the body that faces the inventory camera, and the most
+        /// of one that faces the look, degrees.
+        const ROUND_DEG: f32 = 150.0;
+        const BACK_DEG: f32 = 30.0;
+        let back = standing().with_keys(&[ClientKey::Back]);
+        let run = a_watched_run(FREEFORM_SETTINGS, &back, Some(OPEN..CLOSE));
+        assert_body_facing("seen", &run.seen);
+        let look_gap_deg = |at: u16| {
+            let (_, _, yaw) = run
+                .seen
+                .iter()
+                .rev()
+                .find(|(counter, _, _)| *counter <= at)
+                .expect("a facing seen");
+            let gap = (yaw - WATCHED_VIEW.yaw - WATCHED_NUDGE_RAD)
+                .to_degrees()
+                .rem_euclid(FULL_TURN_DEG);
+            gap.min(FULL_TURN_DEG - gap)
+        };
+        let round = look_gap_deg(OPEN + TURNED_ROUND);
+        assert!(
+            round >= ROUND_DEG,
+            "turned round with the inventory: {round:.1} deg"
+        );
+        let again = look_gap_deg(CLOSE + TURNED_BACK);
+        assert!(
+            again <= BACK_DEG,
+            "turned back after the close: {again:.1} deg"
+        );
+        let settled = CLOSE
+            + u16::try_from(LOADOUT_CAMERA_SETTLE_MS.div_ceil(u64::from(attack::INPUT_RECORD_MS)))
+                .expect("a record count");
+        let own_held: Vec<u16> = run
+            .own
+            .iter()
+            .map(|(counter, _, _)| *counter)
+            .filter(|counter| (OPEN..settled).contains(counter))
+            .collect();
+        assert!(
+            own_held.is_empty(),
+            "own: rotations while held: {own_held:?}"
+        );
+        let own_after: Vec<_> = run
+            .own
+            .iter()
+            .filter(|(counter, _, _)| *counter >= settled)
+            .cloned()
+            .collect();
+        assert_body_facing("own", &own_after);
     }
 
     /// The turns a record, degrees (positive to the left), of a back roll's path through the sim's

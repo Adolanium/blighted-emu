@@ -1454,7 +1454,8 @@ pub const MOB_ENTITY_BASE: u64 = 1 << 34;
 /// visible item 7 bytes for its slot and index ([`GHOST_ITEM_BYTES`]) and 13 for its look: a
 /// 5-byte skin and two 4-byte dyes), its upper slayer slots ([`GHOST_UPPER_SLOTS_BYTES`]) and their sequence times
 /// (an optional float each), its public profile ([`GHOST_PROFILE_BYTES`]), its name tag (an
-/// optional `u32`) and its game mode team (an optional `u8`).
+/// optional `u32`), its game mode team (an optional `u8`) and its look's yaw apart from its
+/// facing (an optional float).
 pub const MAX_GHOST_BYTES: usize = 211
     + GHOST_VISIBLE_ITEMS * (GHOST_ITEM_BYTES + GHOST_ITEM_LOOK_BYTES)
     + GHOST_UPPER_SLOTS_BYTES
@@ -1465,7 +1466,8 @@ pub const MAX_GHOST_BYTES: usize = 211
     + OPTION_U64_PAIR_BYTES
     + GHOST_PROFILE_BYTES
     + OPTION_U32_BYTES
-    + OPTION_U8_BYTES;
+    + OPTION_U8_BYTES
+    + OPTION_F32_BYTES;
 /// Most `postcard` bytes of a player ghost's public profile: the title and the chatting state (a
 /// `u32` each), the pronoun and the faction (a `u8` each, one byte) and the three
 /// [`GhostPvpFlags`] (one byte each).
@@ -1596,8 +1598,12 @@ pub struct PlayerGhost {
     pub health: u32,
     /// Max health.
     pub max_health: u32,
-    /// Its facing (yaw, radians), when known.
+    /// Its body's facing (yaw, radians), when known.
     pub facing: Option<f32>,
+    /// The yaw of its view (radians), when known: apart from its body's facing, which with
+    /// freeform movement runs where the keys point.
+    #[serde(default)]
+    pub look_yaw: Option<f32>,
     /// The pitch of its view (radians, positive looks down), when known.
     pub pitch: Option<f32>,
     /// The entity it locks on or homes to (its newest input), when it has one.
@@ -2774,6 +2780,7 @@ mod tests {
                 health: u32::MAX,
                 max_health: u32::MAX,
                 facing: Some(f32::MAX),
+                look_yaw: Some(f32::MAX),
                 pitch: Some(f32::MAX),
                 target: Some(u64::MAX),
                 state_number: Some((u16::MAX, u64::MAX)),

@@ -178,6 +178,7 @@ impl ReplicaSource {
             health: self.health,
             max_health: self.max_health,
             facing: self.facing,
+            look_yaw: self.view.map(|view| view.yaw),
             pitch: self.view.map(|view| view.pitch),
             target: self.target,
             state_number: self.number.map(|number| (number.number, number.since_ms)),
@@ -237,7 +238,7 @@ impl ReplicaSource {
             look: ghost.look.map(PlayerLook::of_choices),
             health: ghost.health,
             max_health: ghost.max_health,
-            view: ghost.facing.map(|yaw| LookDir {
+            view: ghost.look_yaw.map(|yaw| LookDir {
                 yaw,
                 pitch: ghost.pitch.unwrap_or_default(),
             }),
@@ -1390,7 +1391,12 @@ pub(super) mod tests {
             },
             ..source()
         };
-        for source in [source(), aiming(), jumping, typing] {
+        // A freeform runner runs toward its camera: its body faces half a turn off its look.
+        let running_back = ReplicaSource {
+            facing: source().view.map(|view| view.yaw - std::f32::consts::PI),
+            ..source()
+        };
+        for source in [source(), aiming(), jumping, typing, running_back] {
             let back = ReplicaSource::of_ghost(&source.ghost());
             assert_eq!(back, source);
         }

@@ -2022,11 +2022,11 @@ impl SimWorld {
         // The attacker's passives the hit fires add to the sum of its modifiers (a crit fires
         // its own); the target's passives that a hit taken fires lower it.
         let row_key = RowKey::of(&row.table, &row.damage_id);
-        // A backstab from behind the foe's facing crits and fires its passives, as on a mob.
+        // A backstab from behind the foe's body crits and fires its passives, as on a mob.
         let facing = self
             .world
             .get::<Player>(target_entity)
-            .and_then(|player| player.facing.yaw);
+            .and_then(Player::body_facing);
         let aim = HitAim {
             headshot: false,
             behind: row.backstab && self.stands_behind(entity, facing, at),

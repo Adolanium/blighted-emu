@@ -29,10 +29,10 @@ use nw_formats::mannequin::{
     shared_condition,
 };
 
-use crate::melee_shapes::{WeaponBody, ends_in_loop, ms, root_yaws};
+use crate::melee_shapes::{WeaponBody, ends_in_loop, ms, root_path, root_yaws};
 use crate::player_attacks::{
     AnimationSources, BundleRows, CAST_CLIP, ClipPlay, NAMED_CLIP, NAMED_CLIP_NAME, SPELL_NAME,
-    WeaponStance, fragment_attack, fragment_root, weapon_body,
+    WeaponStance, fragment_attack, path_motion, root_motion, weapon_body,
 };
 
 /// Milliseconds per second.
@@ -666,10 +666,12 @@ fn root_scope_entry<'a>(
 }
 
 /// The root motion of fragment row `row` over its whole fragment: the main clip of its player
-/// database entry on its root scope ([`root_scope_entry`], [`fragment_root`]), with the yaw its
+/// database entry on its root scope ([`root_scope_entry`], [`root_path`]), with the yaw its
 /// root turns per offset ([`root_yaws`]; empty for a root that does not turn
-/// [`STILL_ROOT_YAW_RAD`]); `None` for a row with no such entry, no main clip or a root that does
-/// not move.
+/// [`STILL_ROOT_YAW_RAD`]); `None` for a row with no such entry, no main clip or a root that
+/// neither moves ([`root_motion`]) nor turns. A root that turns in place keeps its still path:
+/// the inventory's `Inventory_UpperBody_Turn` turns the body round with no step
+/// (`playeractions_inventory.actionlist`, `RotationMultiplier` 1).
 ///
 /// # Errors
 ///
@@ -686,15 +688,18 @@ pub(crate) fn row_root(
     let Some(length_s) = sources.bodies.fragment_length_s(fragment) else {
         return Err("an animation clip file is missing".to_owned());
     };
-    let Some(motion) = fragment_root(sources, fragment, length_s)? else {
+    let Some(clip) = fragment.main_animation() else {
         return Ok(None);
     };
-    let yaws_rad = fragment
-        .main_animation()
-        .map(|clip| root_yaws(&sources.bodies, clip, length_s))
-        .transpose()?
+    let path = root_path(&sources.bodies, clip, length_s)?;
+    let yaws_rad = Some(root_yaws(&sources.bodies, clip, length_s)?)
         .filter(|yaws| yaws.iter().any(|yaw| yaw.abs() >= STILL_ROOT_YAW_RAD))
         .unwrap_or_default();
+    let motion = match root_motion(path.clone()) {
+        Some(motion) => motion,
+        None if !yaws_rad.is_empty() => path_motion(path),
+        None => return Ok(None),
+    };
     Ok(Some((motion, yaws_rad)))
 }
 

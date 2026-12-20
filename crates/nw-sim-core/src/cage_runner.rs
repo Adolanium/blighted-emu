@@ -563,6 +563,10 @@ pub const UNCHANGED_CLIENT_SETTINGS: u32 = 0x97c9;
 const PLAYER_SETTING_TEST: &str = "IfPlayerSetting";
 const SETTING_NAME_ATTRIBUTE: &str = "PlayerSettingName";
 const GAMEPAD_SETTING_ATTRIBUTE: &str = "PlayerSettingNameForGamepad";
+/// The keyboard's strafe camera setting (`g_PlayerSetting_StrafeCamera`, bit 8 of message 2515,
+/// on in an unchanged client; off is the option "Freeform Movement", `ui_strafeCamera`;
+/// findings `2026-12-03-player-settings.md`).
+pub const KEYS_STRAFE_SETTING: &str = "LockedStrafeMovement";
 /// The game pad's strafe camera setting (`g_PlayerSetting_StrafeCamera_Alternate`, bit 17 of
 /// message 2515, off in an unchanged client; findings `2026-12-03-player-settings.md`).
 pub const GAMEPAD_STRAFE_SETTING: &str = "LockedStrafeMovement_Alternate";
@@ -2372,6 +2376,7 @@ impl CageRunner {
                 .find_map(|index| self.key_motion(state, frame, index))
                 .and_then(moving_keys),
             hip_fire_keys: self.hip_fire_keys(state, frame),
+            layer_turn: latest_first().find_map(|index| self.layer_turn_of(state, frame, index)),
         }
     }
 
@@ -2526,7 +2531,8 @@ impl CageRunner {
     /// while not idle; content table 25810808), and with the inventory open the client kept its
     /// forward key and ran (local live 2026-12-10 15:26:29 UTC, client trace counters 15057 to
     /// 15117). Ours stood the body for that entry, and the client was pulled back after the
-    /// close (live 2026-12-12 19:44:23 UTC mounted, 19:44:43 UTC on foot).
+    /// close (live 2026-12-12 19:44:23 UTC mounted, 19:44:43 UTC on foot). That clip's root
+    /// turns the body instead ([`Self::layer_turn_of`]).
     fn driven_step_of(
         &self,
         state: &RunnerState,
@@ -2537,7 +2543,7 @@ impl CageRunner {
             BodyMotion::Driven(row) => Some(*row),
             _ => None,
         })?;
-        if row.layer != i32::from(BODY_LAYER) {
+        if row.reads_other_layer() {
             return None;
         }
         let keys = self
@@ -2555,8 +2561,8 @@ impl CageRunner {
         let running = &state.running[index];
         let tags = self.tag_state(&state.tags, &state.frame_tags_out, frame);
         let fragment = self.row(running.entry, &running.fragment, &tags, running.row)?;
-        // A fragment entry with no root in the table has a clip whose root does not move (or a
-        // hit, whose attack moves the body: [`crate::tracking::TrackedBody`]): a root-only
+        // A fragment entry with no root in the table has a clip whose root neither moves nor
+        // turns (or a hit, whose attack moves the body: [`crate::tracking::TrackedBody`]): a root-only
         // action stands the body, any other leaves it to the keys. The jump's sprint landings
         // leave it to the keys too ([`SPRINT_LANDING_FRAGMENTS`]).
         let Some(root) = self
@@ -2577,13 +2583,7 @@ impl CageRunner {
         };
         let root = &self.cage.fragment_roots[*root];
         let motion = &root.motion;
-        let since_ms = |clock_us: u64| {
-            // A fragment's time is a few seconds.
-            #[allow(clippy::cast_precision_loss)]
-            let elapsed_us = clock_us.saturating_sub(running.fragment_us) as f32;
-            elapsed_us / US_PER_MS_F32
-        };
-        let (from_ms, to_ms) = (since_ms(state.record_start_us), since_ms(state.clock_us));
+        let (from_ms, to_ms) = record_span_ms(state, running);
         let turning = TURNING_CLIP_FRAGMENTS
             .iter()
             .any(|name| fragment.name.eq_ignore_ascii_case(name));
@@ -2601,15 +2601,8 @@ impl CageRunner {
         }
         let from = motion.offset_at(from_ms);
         let to = motion.offset_at(to_ms);
-        // Inferred: the root's yaw turns the body times the entry's `RotationMultiplier`, as its
-        // place moves it times its `MotionMultiplier`.
-        let turn = (turning && !root.yaws_rad.is_empty()).then(|| {
-            let from_rad = root.yaw_at(from_ms) * row.rotation_multiplier;
-            ClipTurn {
-                from_rad,
-                by_rad: root.yaw_at(to_ms) * row.rotation_multiplier - from_rad,
-            }
-        });
+        let turn = (turning && !root.yaws_rad.is_empty())
+            .then(|| clip_turn(root, row.rotation_multiplier, (from_ms, to_ms)));
         Some(DrivenStep {
             local_m: [
                 (to[0] - from[0]) * row.motion_multiplier,
@@ -2622,6 +2615,42 @@ impl CageRunner {
             fragment_start_us: running.fragment_us,
             kept,
             turn,
+        })
+    }
+
+    /// How the clip of another layer than the full body's turns the body in the record `frame`
+    /// ([`ActionMotion::layer_turn`]): the root yaw of running action `index`'s fragment entry
+    /// ([`PlayerCage::fragment_roots`]) from the record's start to its end, times the
+    /// `RotationMultiplier` of its `AnimationDrivenMotion` entry with another `UseLayer`; `None`
+    /// with no such entry, or a root that does not turn. Observed (the entry: content table
+    /// 25810808, `Inventory_UpperBody`, `UseLayer` 4 and `RotationMultiplier` 1 while idle;
+    /// 1,267 retail ledgers): another player who opened its inventory standing (3,077 opens of
+    /// 1.5 s or more) faced the look it had before the open by 100 ms (median 1 degree off),
+    /// turned round from 200 to 700 ms (median 175 degrees off at 700 ms), and faced that look
+    /// again 450 ms after the close (median 1 degree, 3,296 opens).
+    fn layer_turn_of(
+        &self,
+        state: &RunnerState,
+        frame: &CageFrame<'_>,
+        index: usize,
+    ) -> Option<ClipTurn> {
+        let (_, row) = self.motion_entry(state, frame, index, |entry| match entry {
+            BodyMotion::Driven(row) if row.turns_by_other_layer() => Some(*row),
+            _ => None,
+        })?;
+        let running = &state.running[index];
+        let tags = self.tag_state(&state.tags, &state.frame_tags_out, frame);
+        let fragment = self.row(running.entry, &running.fragment, &tags, running.row)?;
+        let root = self
+            .fragment_roots
+            .get(&(fragment.name.to_ascii_lowercase(), fragment.tags.clone()))?;
+        let root = &self.cage.fragment_roots[*root];
+        (!root.yaws_rad.is_empty()).then(|| {
+            clip_turn(
+                root,
+                row.rotation_multiplier,
+                record_span_ms(state, running),
+            )
         })
     }
 
@@ -6558,6 +6587,33 @@ impl CageWorld for RunnerWorld<'_> {
             self.frame.stick,
             self.frame.body_turn_deg,
         )
+    }
+}
+
+/// The times of the record of `state` from the start of the fragment of `running`, ms: when
+/// the record starts and when it ends.
+fn record_span_ms(state: &RunnerState, running: &Running) -> (f32, f32) {
+    let since_ms = |clock_us: u64| {
+        // A fragment's time is a few seconds.
+        #[allow(clippy::cast_precision_loss)]
+        let elapsed_us = clock_us.saturating_sub(running.fragment_us) as f32;
+        elapsed_us / US_PER_MS_F32
+    };
+    (since_ms(state.record_start_us), since_ms(state.clock_us))
+}
+
+/// How the root `root` turns the body from `from_ms` to `to_ms` after its fragment starts
+/// ([`ClipTurn`]). Inferred: the root's yaw turns the body times the entry's
+/// `RotationMultiplier`, as its place moves it times its `MotionMultiplier`.
+fn clip_turn(
+    root: &nw_content::player_cage::FragmentRoot,
+    rotation_multiplier: f32,
+    (from_ms, to_ms): (f32, f32),
+) -> ClipTurn {
+    let from_rad = root.yaw_at(from_ms) * rotation_multiplier;
+    ClipTurn {
+        from_rad,
+        by_rad: root.yaw_at(to_ms) * rotation_multiplier - from_rad,
     }
 }
 

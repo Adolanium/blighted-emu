@@ -3311,23 +3311,7 @@ mod tests {
             /// How much slower than its pace the horse may step, as a share of it.
             const PACE_SHARE: f32 = 0.1;
             const INVENTORY_TURN: &str = "Inventory_UpperBody";
-            /// The inventory key's record, then the records of the open screen.
-            const KEY: [&str; 1] = ["toggleInventoryWindow"];
-            const OPEN: [&str; 2] = ["PlayerActionMapDisabled", "Player_LoadoutOpen"];
-            let table = nw_content::player_abilities::PlayerAbilities::load(
-                &nw_content::layout::repo_layout(),
-            )
-            .expect("abilities");
-            let numbers = |names: &[&str]| -> Vec<u32> {
-                names
-                    .iter()
-                    .map(|name| {
-                        table
-                            .input_number(name)
-                            .unwrap_or_else(|| panic!("no input {name}"))
-                    })
-                    .collect()
-            };
+            use crate::world::tests::{INVENTORY_KEY_INPUTS, INVENTORY_OPEN_INPUTS, input_numbers};
             let feet = |rider: &Rider| {
                 rider
                     .world
@@ -3360,9 +3344,11 @@ mod tests {
                 let pace_m = ground_m(before, feet(&rider));
                 assert!(pace_m > 0.0, "{what}: the horse runs");
                 let mut steps = Vec::new();
-                for inputs in std::iter::once(&KEY[..]).chain([&OPEN[..]; OPEN_RECORDS]) {
+                for inputs in std::iter::once(&INVENTORY_KEY_INPUTS[..])
+                    .chain([&INVENTORY_OPEN_INPUTS[..]; OPEN_RECORDS])
+                {
                     let from = feet(&rider);
-                    rider.record(ahead.clone().with_recorded(&numbers(inputs)));
+                    rider.record(ahead.clone().with_recorded(&input_numbers(inputs)));
                     steps.push(ground_m(from, feet(&rider)));
                 }
                 let player = rider

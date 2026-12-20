@@ -1818,6 +1818,11 @@ pub struct ActionMotion {
     /// (`Bow_Hipfire_Movespeed`: 2.25 m/s, `Accel` and `Decel` 25): the keys move the body at
     /// that speed, rising and falling at its brake (the row's `Accel` and `Decel` are equal).
     pub hip_fire_keys: Option<AbilityKeys>,
+    /// How the clip of another layer than the full body's turns the body in the record, with no
+    /// step ([`crate::cage_runner::CageRunner::body_motion`]): the inventory's
+    /// `Inventory_UpperBody_Turn` turns it round to face the inventory camera and its
+    /// `Inventory_UpperBody_Exit` turns it back.
+    pub layer_turn: Option<ClipTurn>,
 }
 
 /// The key motion of an ability step that the keys move (`CharacterRelativeMovement` with a
@@ -2766,16 +2771,18 @@ impl Character {
     /// the record's yaw. The facing activity's `OnEnter` saves the input way and the camera's
     /// way. A mount's facing entry turns at the mount's rate for its speed now
     /// ([`MountPace::turn_rate`], the walk's while `walking`); with no mount it does not turn
-    /// (`FUN_142b27320` gives 0, Observed).
+    /// (`FUN_142b27320` gives 0, Observed). The clip of another layer turns it on top
+    /// ([`ActionMotion::layer_turn`]).
     fn turn_body(&mut self, (yaw, camera_yaw): (f32, f32), walking: bool, dt_s: f32) {
         let Some(motion) = self.action_motion else {
             self.body_yaw = Some(yaw);
             return;
         };
+        let layer_turn_rad = motion.layer_turn.map_or(0.0, |turn| turn.by_rad);
         let yaw = self.body_yaw.unwrap_or(yaw);
         let Some(mut facing) = motion.facing else {
             self.facing_enter = None;
-            self.body_yaw = Some(yaw);
+            self.body_yaw = Some(yaw + layer_turn_rad);
             return;
         };
         if let FacingAim::Input {
@@ -2800,7 +2807,7 @@ impl Character {
             },
         };
         self.facing_enter = Some(enter);
-        self.body_yaw = Some(facing_step(yaw, &facing, camera_yaw, &enter, dt_s));
+        self.body_yaw = Some(facing_step(yaw, &facing, camera_yaw, &enter, dt_s) + layer_turn_rad);
     }
 
     /// The keys move the body along its own facing (`CharacterRelativeMovement`): an
@@ -2924,6 +2931,13 @@ impl Character {
         self.vertical = Vertical::Grounded;
         self.dodge = None;
         self.step_up = None;
+    }
+
+    /// Turns its body to face `yaw` (radians, the camera yaw convention): a server move that
+    /// names a facing turns the client's body there.
+    pub const fn face(&mut self, yaw: f32) {
+        self.body_yaw = Some(yaw);
+        self.facing_enter = None;
     }
 
     /// Puts it at `at` in the air: from there it falls to the floor it finds (a server move that
@@ -5530,6 +5544,7 @@ mod tests {
             key_hold_brake_mps2: None,
             ability_keys: None,
             hip_fire_keys: None,
+            layer_turn: None,
             driven: Some(DrivenStep {
                 local_m: [local[0] * step_m, local[1] * step_m],
                 back: local[1] < 0.0,
@@ -5620,6 +5635,7 @@ mod tests {
             key_hold_brake_mps2: None,
             ability_keys: None,
             hip_fire_keys: None,
+            layer_turn: None,
             driven: Some(DrivenStep {
                 local_m: [0.0, ROOT_STEP_M],
                 back: false,
@@ -5697,6 +5713,7 @@ mod tests {
             key_hold_brake_mps2: None,
             ability_keys: None,
             hip_fire_keys: None,
+            layer_turn: None,
             driven: Some(DrivenStep {
                 local_m: [0.0, ahead_m],
                 back: false,
@@ -5883,6 +5900,7 @@ mod tests {
             key_hold_brake_mps2: None,
             ability_keys: None,
             hip_fire_keys: None,
+            layer_turn: None,
             driven: Some(DrivenStep {
                 local_m: [0.0, ROOT_STEP_M],
                 back: false,
@@ -5958,6 +5976,7 @@ mod tests {
             key_hold_brake_mps2: None,
             ability_keys: None,
             hip_fire_keys: None,
+            layer_turn: None,
             driven: Some(DrivenStep {
                 local_m: [0.0; 2],
                 back: false,
@@ -9374,6 +9393,47 @@ mod tests {
             wrap_angle(turned - std::f32::consts::PI).abs() < 1e-3,
             "it faces back: {turned}"
         );
+    }
+
+    /// The clip of another layer turns the body by its root in each record, with no facing
+    /// entry and on top of a facing entry that does not turn (the inventory's
+    /// `CameraRelativeFacing` with `TurnRate` 0 while `Inventory_UpperBody_Turn` turns it round),
+    /// and it does not move the body.
+    #[test]
+    fn a_layer_clip_turns_the_body_by_its_root() {
+        /// The root's turn in one record, rad.
+        const STEP_RAD: f32 = 0.3;
+        let turn = ClipTurn {
+            from_rad: 0.0,
+            by_rad: STEP_RAD,
+        };
+        let still_facing = BodyFacing {
+            turn_rate: 0.0,
+            exponential: false,
+            aim: FacingAim::Camera {
+                face_the_camera: false,
+                on_enter: false,
+            },
+            activity: (0, 0, 0),
+        };
+        for (what, facing) in [("no facing", None), ("a still facing", Some(still_facing))] {
+            let mut character = Character::new(origin());
+            character.set_action_motion(ActionMotion::default());
+            character.step(input(0, 0), &Flat, SEA);
+            let before = character.body_yaw.expect("a yaw");
+            character.set_action_motion(ActionMotion {
+                facing,
+                layer_turn: Some(turn),
+                ..ActionMotion::default()
+            });
+            character.step(input(0, 0), &Flat, SEA);
+            let turned = character.body_yaw.expect("a yaw") - before;
+            assert!((turned - STEP_RAD).abs() < 1e-5, "{what}: turned {turned}");
+            assert!(
+                character.position().horizontal_distance(origin()) < f32::EPSILON,
+                "{what}: it stays"
+            );
+        }
     }
 
     /// The roll's `ApplyRotation` (`InputRelativeFacing` 0.80, exponential,

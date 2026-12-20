@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nw_content::emotes::EmoteTable;
 use nw_content::generated::Tables;
+use nw_content::player_abilities::{AbilityList, ListAction, TransitionTo};
 use nw_content::player_attacks::stance_tags;
 use nw_content::player_cage::{
     CageAction, CageList, FragmentRoot, GATHERABLE_SOURCE, INTERACTION_SOURCE, PlayerCage,
@@ -411,7 +412,10 @@ pub fn build_cage(
 /// of an emote of `emotes` for an action that plays the record's emote) and that strikes no hit,
 /// once for each fragment name and tags ([`PlayerCage::fragment_roots`]); a root that cannot be
 /// built goes to `skipped`. The emote action's `UseTranslation` motion moves the body along the
-/// emote's root (`playeractions_social.actionlist`, action `Emote`).
+/// emote's root (`playeractions_social.actionlist`, action `Emote`). An action whose entry turns
+/// the body by the clip of another layer ([`action_turns_by_other_layer`]) adds the fragments its rows
+/// go on to: the inventory turns round in `Inventory_UpperBody_Turn` and back in
+/// `Inventory_UpperBody_Exit`, which only a transition plays.
 fn driven_roots(
     sources: &AnimationSources,
     lists: &[CageList],
@@ -449,6 +453,7 @@ fn driven_roots(
                     .map(str::to_ascii_lowercase)
             })
             .collect();
+        let driven = with_followed_fragments(list, driven);
         for row in &list.fragments {
             let known = roots
                 .iter()
@@ -469,6 +474,53 @@ fn driven_roots(
         }
     }
     roots
+}
+
+/// Whether `action` has an `AnimationDrivenMotion` entry that turns the body by the root of the
+/// clip on another layer than the full body's ([`nw_formats::mannequin_motion::AnimationMotion::turns_by_other_layer`]).
+fn action_turns_by_other_layer(action: &ListAction) -> bool {
+    action.motion_activities.iter().any(|activity| {
+        activity
+            .cases
+            .iter()
+            .map(|(_, case)| case)
+            .chain(&activity.default)
+            .any(|case| matches!(case, BodyMotion::Driven(row) if row.turns_by_other_layer()))
+    })
+}
+
+/// `driven` with the fragments that the rows of `list` go on to from the fragments of each
+/// action that turns by another layer's clip ([`action_turns_by_other_layer`]), and on from those.
+fn with_followed_fragments(list: &AbilityList, mut driven: BTreeSet<String>) -> BTreeSet<String> {
+    let mut to_follow: Vec<String> = list
+        .actions
+        .iter()
+        .filter(|action| action_turns_by_other_layer(action))
+        .flat_map(|action| {
+            std::iter::once(action.fragment.to_ascii_lowercase()).chain(
+                action
+                    .fragment_cases
+                    .iter()
+                    .map(|case| case.fragment.to_ascii_lowercase()),
+            )
+        })
+        .collect();
+    while let Some(name) = to_follow.pop() {
+        for row in list
+            .fragments
+            .iter()
+            .filter(|row| row.name.eq_ignore_ascii_case(&name))
+        {
+            for transition in &row.transitions {
+                if let TransitionTo::Fragment(to) = &transition.to
+                    && driven.insert(to.to_ascii_lowercase())
+                {
+                    to_follow.push(to.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    driven
 }
 
 #[cfg(test)]
@@ -811,6 +863,102 @@ mod tests {
     }
 
     /// A row of `(field, text)` pairs.
+    /// The inventory's action turns the body by the clip of layer 4 (`UseLayer` 4,
+    /// `RotationMultiplier` 1; `playeractions_inventory.actionlist`, build 25810808), and its
+    /// `Inventory_UpperBody` goes on to `Inventory_UpperBody_Exit`, which only that transition
+    /// plays: both are driven. A list whose turn reads the full body's layer, or that does not
+    /// turn, adds nothing.
+    #[test]
+    fn an_action_that_turns_by_another_layer_takes_the_fragments_it_goes_on_to() {
+        use nw_content::player_abilities::{FragmentRow, FragmentTransition};
+        use nw_formats::mannequin::MotionActivity;
+        use nw_formats::mannequin_motion::AnimationMotion;
+
+        const UPPER_BODY_LAYER: i32 = 4;
+        const CASE: &str = "Inventory_UpperBody";
+        const EXIT: &str = "Inventory_UpperBody_Exit";
+        const AFTER_EXIT: &str = "Inventory_UpperBody_Done";
+        let driven = |layer: i32, rotation_multiplier: f32| {
+            BodyMotion::Driven(AnimationMotion {
+                motion_multiplier: 1.0,
+                rotation_multiplier,
+                disable_gravity: false,
+                clear_motion_on_exit: false,
+                inherit_velocity: false,
+                inherit_xy_only: false,
+                inherit_output_velocity: false,
+                inherit_max_mps: -1.0,
+                reduce_initial_inherited_xy_mps: 0.0,
+                layer,
+                decel_mps2: [0.0; 3],
+            })
+        };
+        let goes_on = |name: &str, to: &str| FragmentRow {
+            name: name.to_owned(),
+            tags: Vec::new(),
+            scopes: Vec::new(),
+            length_ms: 1_000,
+            loops: false,
+            markers: Vec::new(),
+            transitions: vec![FragmentTransition {
+                to: TransitionTo::Fragment(to.to_owned()),
+                input: None,
+                condition: None,
+                start_ms: 0,
+                end_ms: None,
+                buffer_start_ms: None,
+                locked_key: None,
+            }],
+            hit: None,
+            casts: Vec::new(),
+            mana_pays: Vec::new(),
+        };
+        let list = |motion: BodyMotion| AbilityList {
+            actions: vec![ListAction {
+                name: "Inventory_UpperBody".to_owned(),
+                fragment: CASE.to_owned(),
+                activation: Some(Condition::True),
+                deactivation: None,
+                tag_activities: Vec::new(),
+                ability: None,
+                casts: Vec::new(),
+                charge_take: None,
+                move_clears: Vec::new(),
+                group_clears: Vec::new(),
+                fragment_cases: Vec::new(),
+                state_activities: Vec::new(),
+                motion_activities: vec![MotionActivity {
+                    condition: Condition::True,
+                    resets: false,
+                    cases: Vec::new(),
+                    default: Some(motion),
+                }],
+            }],
+            fragments: vec![goes_on(CASE, EXIT), goes_on(EXIT, AFTER_EXIT)],
+            ..AbilityList::default()
+        };
+        let names = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().map(|name| name.to_ascii_lowercase()).collect()
+        };
+        assert_eq!(
+            with_followed_fragments(&list(driven(UPPER_BODY_LAYER, 1.0)), BTreeSet::new()),
+            names(&[EXIT, AFTER_EXIT])
+        );
+        for (what, motion) in [
+            (
+                "the full body's layer",
+                driven(nw_formats::mannequin_motion::FULL_BODY_LAYER, 1.0),
+            ),
+            ("no turn", driven(UPPER_BODY_LAYER, 0.0)),
+        ] {
+            assert_eq!(
+                with_followed_fragments(&list(motion), BTreeSet::new()),
+                BTreeSet::new(),
+                "{what}"
+            );
+        }
+    }
+
     fn row(fields: &[(&str, &str)]) -> Element {
         Element::with_children(
             lowercase_crc32("element"),
@@ -949,6 +1097,47 @@ mod install_tests {
         assert!(reaction_list.list.fragments.iter().any(|row| {
             row.name == "r_B0" && row.tags.iter().any(|tag| tag == "2H_Melee") && !row.loops
         }));
+    }
+
+    /// Observed, build 25810808: the inventory's clips turn the body round and back by their
+    /// root (`Inventory_UpperBody_Turn` 180 degrees, `Inventory_UpperBody_Exit` -180 degrees,
+    /// each `Idle` entry), with no root move; retail ledgers show the same turn on other players
+    /// (`CageRunner::body_motion` of the sim core).
+    #[test]
+    fn the_inventory_clips_turn_the_body_round_and_back() {
+        const HALF_TURN_DEG: f32 = 180.0;
+        const TOLERANCE_DEG: f32 = 2.0;
+        let source = GameSource::open(&game_dir()).expect("game install");
+        let tables = nw_content::ContentBundle::load(&nw_content::layout::repo_layout())
+            .expect("content bundle")
+            .tables;
+        let rows = BundleRows::of(&tables);
+        let sources = crate::player_attacks::read_sources(&source, &rows).expect("paks");
+        let (cage, _) = build_cage(
+            &sources,
+            &rows,
+            &tables,
+            read_source_tags(&source).expect("paks"),
+        );
+        let idle = vec!["Idle".to_owned()];
+        let turned_deg = |fragment: &str| {
+            let root = cage
+                .fragment_roots
+                .iter()
+                .find(|root| root.fragment == fragment && root.tags == idle)
+                .unwrap_or_else(|| panic!("a root for {fragment}"));
+            root.yaws_rad.last().expect("a turn").to_degrees()
+        };
+        for (fragment, expected_deg) in [
+            ("Inventory_UpperBody_Turn", HALF_TURN_DEG),
+            ("Inventory_UpperBody_Exit", -HALF_TURN_DEG),
+        ] {
+            let turned = turned_deg(fragment);
+            assert!(
+                (turned - expected_deg).abs() <= TOLERANCE_DEG,
+                "{fragment}: {turned}"
+            );
+        }
     }
 
     /// Observed, build 25810808: the firearms list (`playeractions_firearms.actionlist`, item
