@@ -67,7 +67,6 @@ use nw_messages::{
     TownProjectCallMsg,
 };
 
-use nw_messages::wire::RAW_ID_LEN;
 use uuid::Uuid;
 
 use super::invasions::UPGRADE_IDS;
@@ -104,8 +103,6 @@ pub(super) enum Refusal {
     UnknownProject,
     /// The project raises no upgrade and gives no buff (always available, event).
     NoUpgrade,
-    /// No company owns the territory, or not the player's.
-    NotOwner,
     /// The project's slot runs a project.
     SlotBusy,
     /// The upgrade's tier is not one below the project's level.
@@ -120,7 +117,6 @@ impl Refusal {
             Self::NoBoard => "no_board",
             Self::UnknownProject => "unknown_project",
             Self::NoUpgrade => "no_upgrade",
-            Self::NotOwner => "not_owner",
             Self::SlotBusy => "slot_busy",
             Self::WrongTier => "wrong_tier",
             Self::NotRunning => "not_running",
@@ -285,8 +281,6 @@ impl ProjectSlots {
 struct StartAsk {
     /// The player.
     character: Uuid,
-    /// Its company.
-    company: Option<[u8; RAW_ID_LEN]>,
     /// The territory of its open planning board.
     board: Option<u16>,
     /// The CRC-32 of the project's lowercase `ProjectId`.
@@ -295,12 +289,13 @@ struct StartAsk {
     own_wallet: bool,
 }
 
-/// The start `ask` under the projects `projects`, the slots `slots`, the territory's owner
-/// company `owner` and the upgrade tiers `tier`, at Unix ms `now_ms`: the service's input, or why
-/// it is refused.
+/// The start `ask` under the projects `projects`, the slots `slots` and the upgrade tiers `tier`,
+/// at Unix ms `now_ms`: the service's input, or why it is refused. The owner is not checked
+/// here: this sim's owners are its last read (every [`super::land_claims::OWNER_READ_MS`]), so a
+/// new owner was refused until the next one; the social service checks the member's company
+/// and right, and the database the owner ([`nw_db::start_town_project`]).
 fn checked_start(
     ask: StartAsk,
-    owner: Option<[u8; RAW_ID_LEN]>,
     projects: &TerritoryProjects,
     slots: &ProjectSlots,
     tier: impl Fn(u8) -> u8,
@@ -308,7 +303,6 @@ fn checked_start(
 ) -> Result<TownProjectStart, Refusal> {
     let StartAsk {
         character,
-        company,
         board,
         project,
         own_wallet,
@@ -320,9 +314,6 @@ fn checked_start(
         (LIFESTYLE, _, Some(buff)) => (None, Some(buff)),
         _ => return Err(Refusal::NoUpgrade),
     };
-    if owner.is_none() || owner != company {
-        return Err(Refusal::NotOwner);
-    }
     if slots.busy(territory, project.kind, now_ms) {
         return Err(Refusal::SlotBusy);
     }
@@ -395,19 +386,14 @@ impl SimWorld {
                 own_wallet,
                 ..
             } => {
-                let owner = board
-                    .and_then(|territory| self.territories.owner(territory))
-                    .map(|owner| owner.guild_id);
                 let ask = StartAsk {
                     character: player.character,
-                    company: player.social.company(),
                     board,
                     project,
                     own_wallet,
                 };
                 checked_start(
                     ask,
-                    owner,
                     projects,
                     slots,
                     |upgrade| board.map_or(0, |territory| dominion.tier(territory, upgrade)),
@@ -505,7 +491,6 @@ mod tests {
     use super::*;
 
     const TERRITORY: u16 = 6;
-    const COMPANY: [u8; RAW_ID_LEN] = [7; RAW_ID_LEN];
     const COOKING: u8 = 3;
     const NOW_MS: u64 = 1_800_000_000_000;
     const DAY_MS: u64 = 86_400_000;
@@ -574,14 +559,12 @@ mod tests {
     ) -> Result<TownProjectStart, Refusal> {
         let ask = StartAsk {
             character: Uuid::from_u128(1),
-            company: Some(COMPANY),
             board,
             project: lowercase_crc32(id),
             own_wallet: true,
         };
         checked_start(
             ask,
-            Some(COMPANY),
             &projects(),
             slots,
             |upgrade| if upgrade == COOKING { cooking_tier } else { 0 },
@@ -590,7 +573,7 @@ mod tests {
     }
 
     #[test]
-    fn a_start_needs_the_board_an_upgrade_project_the_owner_a_free_slot_and_the_tier() {
+    fn a_start_needs_the_board_an_upgrade_project_a_free_slot_and_the_tier() {
         let empty = ProjectSlots::default();
         let started = start("CookingProjectId2", Some(TERRITORY), &empty, 1).expect("start");
         assert_eq!(
@@ -650,21 +633,19 @@ mod tests {
             start("HornUpgradeProjectId", Some(TERRITORY), &busy, 1).is_ok(),
             "another type"
         );
-        let other = StartAsk {
-            character: Uuid::from_u128(2),
-            company: Some([8; RAW_ID_LEN]),
-            board: Some(TERRITORY),
-            project: lowercase_crc32("CookingProjectId2"),
-            own_wallet: false,
-        };
-        assert_eq!(
-            checked_start(other, Some(COMPANY), &projects(), &empty, |_| 1, NOW_MS),
-            Err(Refusal::NotOwner)
+    }
+
+    #[test]
+    fn a_start_goes_to_the_service_before_this_sim_read_the_owner() {
+        let started = start(
+            "CookingProjectId2",
+            Some(TERRITORY),
+            &ProjectSlots::default(),
+            1,
         );
-        assert_eq!(
-            checked_start(other, None, &projects(), &empty, |_| 1, NOW_MS),
-            Err(Refusal::NotOwner),
-            "no owner"
+        assert!(
+            started.is_ok(),
+            "the database checks the owner: {started:?}"
         );
     }
 

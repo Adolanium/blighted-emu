@@ -6749,6 +6749,10 @@
             {
               "check": "A player bot takes town board missions, plays them and turns them in (bots, 2026-11-21): four missions complete (boar kills, alligator cooking, fasteners, blocks).",
               "proof": "bots"
+            },
+            {
+              "check": "A start no longer waits for this sim to read the new territory owner; the database checks the owner.",
+              "proof": "tests"
             }
           ]
         },
