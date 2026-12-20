@@ -3122,6 +3122,10 @@
             {
               "check": "a foe does not revive a downed player",
               "proof": "tests"
+            },
+            {
+              "check": "A downed player who holds the interact key to give up (3897) dies at once and can respawn; a player who is not down gets nothing (2026-12-19, tests). Before, the server did not read the call and the give up did nothing. The call's layout comes from the client, not from a capture: a live check is open.",
+              "proof": "tests"
             }
           ]
         },
@@ -7499,5 +7503,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-19",
-  "lastCommit": "63d3da6b"
+  "lastCommit": "45c2cbb8"
 }
