@@ -4924,6 +4924,10 @@
             {
               "check": "A bot plays all 12 refining and crafting skills from the raw material to the product (2026-11-24, bots): it gathers or skins each ingredient, refines it at a settlement station and crafts the skill's lowest recipe there (charcoal, timber, leather, cloth, a stone block, a light ration, a great axe, a blunderbuss, a flail, a trinket, armour, a lantern). Each skill gained its experience. Which recipe stands for a skill is our choice.",
               "proof": "bots"
+            },
+            {
+              "check": "A settlement station has the same slot key on every sim (2026-12-20, tests): its key comes from its slot and tier, not from the sim's camp count, so the town's stations stay after a fast travel to another sim.",
+              "proof": "tests"
             }
           ]
         },

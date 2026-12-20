@@ -112,8 +112,8 @@ impl TownStationsShown {
                 .zip(place_state(std::iter::once(slot.place.as_slice())))
                 .map(|((_, slice), place)| card_solids(solids, slice.asset, &place))
                 .unwrap_or_default();
-            self.shown[index] =
-                station.map(|station| (stations.place_camp(|_| station), station_type));
+            self.shown[index] = station
+                .map(|(id, station)| (stations.place_town_station(id, station), station_type));
             changed = true;
         }
         if changed {
@@ -218,23 +218,25 @@ fn scaled(factors: [f32; AXES]) -> Affine {
     place
 }
 
-/// The station slot `slot` (index `index` of `table`) shows at the claim tier `tier`; `None`
-/// when the table has no slice for it or its states do not read.
+/// The station slot `slot` (index `index` of `table`) shows at the claim tier `tier`, with its
+/// own number (the slot and the slice tier); `None` when the table has no slice for it or its
+/// states do not read.
 fn town_station(
     table: &TownStations,
     index: usize,
     slot: &TownStationSlot,
     tier: u8,
-) -> Option<Station> {
+) -> Option<(u64, Station)> {
     let slice = table.slice_of(slot, tier)?;
     let id = index * IDS_PER_SLOT + usize::from(slice.tier);
-    spawned_station(
+    let station = spawned_station(
         dynamic_ref(TOWN_STATION_NAMESPACE, id),
         slice.asset,
         std::iter::once(slot.place.as_slice()).chain(slice.members.iter().map(Vec::as_slice)),
         slice.station_type.clone(),
         slice.name.as_bytes().to_vec(),
-    )
+    )?;
+    Some((id as u64, station))
 }
 
 #[cfg(test)]
@@ -302,6 +304,24 @@ mod tests {
     }
 
     #[test]
+    fn every_sim_gives_a_settlement_station_the_same_slot_key() {
+        let mut first = world();
+        let mut second = world();
+        let table = TownStations::parse(TABLE).expect("table");
+        let (_, camp) = town_station(&table, 0, &table.slots()[0], 0).expect("station");
+        second.stations.place_camp(|_| camp);
+        first.tick_town_stations();
+        second.tick_town_stations();
+        let key = |world: &SimWorld| world.town_stations.shown[0].map(|(number, _)| number);
+        assert!(key(&first).is_some());
+        assert_eq!(
+            key(&first),
+            key(&second),
+            "a camp placed first on one sim does not move the station's key"
+        );
+    }
+
+    #[test]
     fn a_shown_station_s_solids_stand_in_the_players_ground() {
         use nw_world::collision::{DeferredSlice, Geometry, IDENTITY_AFFINE, LevelCollision};
         /// The smelter's floor: a box 0.5 m high on the station's place, as the carpentry
@@ -311,6 +331,7 @@ mod tests {
         let table = TownStations::parse(TABLE).expect("table");
         let at = town_station(&table, 0, &table.slots()[0], 0)
             .expect("station")
+            .1
             .position;
         let mut place = IDENTITY_AFFINE;
         place[2][3] = FLOOR_HALF_M;
