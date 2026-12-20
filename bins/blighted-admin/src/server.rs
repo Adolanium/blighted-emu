@@ -17,7 +17,8 @@ use crate::assets::asset;
 use crate::captures::Captures;
 use crate::captures::api::capture_routes;
 use crate::captures::catalog::search;
-use crate::config::IssuesConfig;
+use crate::config::{CoverageConfig, IssuesConfig};
+use crate::coverage::api::{Coverage, coverage_routes};
 use crate::gm::Commands;
 use crate::gm::api::gm_routes;
 use crate::gm::gear::gear_routes;
@@ -88,6 +89,8 @@ pub struct AppState {
     pub(crate) item_icons: Option<Arc<PathBuf>>,
     /// The outside issue list of `[issues]`.
     pub(crate) issues: Option<Arc<IssuesConfig>>,
+    /// The coverage list of `[coverage]`.
+    pub(crate) coverage: Option<Arc<Coverage>>,
 }
 
 impl AppState {
@@ -113,6 +116,7 @@ impl AppState {
             staff: None,
             item_icons: None,
             issues: None,
+            coverage: None,
         }
     }
 
@@ -157,6 +161,14 @@ impl AppState {
     pub fn with_issues(self, config: IssuesConfig) -> Self {
         Self {
             issues: Some(Arc::new(config)),
+            ..self
+        }
+    }
+
+    /// The same state with the coverage list of `config`.
+    pub fn with_coverage(self, config: CoverageConfig) -> Self {
+        Self {
+            coverage: Some(Arc::new(Coverage::new(config))),
             ..self
         }
     }
@@ -223,6 +235,7 @@ pub fn router(state: AppState) -> Router {
         .merge(loot_routes())
         .merge(quest_routes())
         .merge(issue_routes())
+        .merge(coverage_routes())
         .merge(access_routes())
         .merge(gm_routes())
         .merge(gear_routes())
@@ -569,7 +582,12 @@ mod tests {
         let (status, _, body) = get(app(dir.path()), ISSUES_PAGE_ROUTE).await;
         assert_eq!(status, StatusCode::OK);
         assert!(String::from_utf8_lossy(&body).contains("/web/issues.js"));
-        for file in ["issues.js", "issues-model.js"] {
+        for file in [
+            "issues.js",
+            "issues-model.js",
+            "coverage.js",
+            "coverage-model.js",
+        ] {
             let (status, _, _) = get(app(dir.path()), &format!("/web/{file}")).await;
             assert_eq!(status, StatusCode::OK, "{file}");
         }

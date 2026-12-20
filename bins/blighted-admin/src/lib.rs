@@ -6,6 +6,7 @@ pub mod access;
 pub mod assets;
 pub mod captures;
 pub mod config;
+pub mod coverage;
 pub mod gm;
 pub mod guard;
 pub mod host;

@@ -738,6 +738,10 @@
             {
               "check": "The Issues page (was To-do) keeps the issue list in the global database (migration 0014): add, status, take, the outside list import (off by default, a second import changes the same rows) and one GitHub issue (2026-12-19, route tests with the memory store, a database test on a test schema, and a browser check of the no-database message).",
               "proof": "tests"
+            },
+            {
+              "check": "Each sim counts the wire messages it handled, dropped, could not read and sent, by type, from its start (sim_wire_messages_total); the Issues page shows coverage per type and side from the retail capture index, those counts and the retail-bot runs, with a ranked record-next list (2026-12-20, unit and route tests, a counter test on the offline sim, and a browser check on the real capture index without sims).",
+              "proof": "tests"
             }
           ]
         },

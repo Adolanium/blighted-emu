@@ -211,6 +211,24 @@ on every site that has one (`[access] global_database`); a site without one says
   that shape), and one GitHub issue by its address. A second import changes the same rows and
   keeps who took them.
 
+The page has two more tabs; the top line is "What is broken, what is missing, and what to record
+next."
+
+- **Coverage** (`[coverage] capture_index`): one row per message type and side. Retail comes
+  from the capture index (retail ledgers only, a copy counted once). Our side comes from what
+  the sims did, not from the code: each sim counts the client messages it handled, dropped
+  ("ignored client message") or could not read, and the server messages it sent, by type
+  (`sim_wire_messages_total{way,type}` on its metrics page, from its last start). The live panel
+  reads those pages. The proof comes from retail-bot runs (`[coverage] judge_runs`, the folder
+  of the `retail-bot run --out` folders): a run passed when its report says `START DIFFERS
+  none` and `FIRST DIVERGENCE none`; its types are those of its `bot-ledger.bin`. States: no
+  retail recording, retail has it and our server does not, works but not proven, works and
+  proven, our side not read (no sim page shows counts). A row in no run is "Not judged".
+- **Record next**: the types with fewer than 3 retail recordings, fewest first, with steps: the
+  place it was recorded before and how many minutes to record there, else what the packet
+  catalog says to do. Bundle member classes (`...ReplicatedState`) are not message types and
+  have no row.
+
 ### Captures
 
 Watch a recording again. Recordings are the capture files (`ledger.bin`) under

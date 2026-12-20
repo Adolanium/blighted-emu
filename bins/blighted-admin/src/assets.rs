@@ -60,6 +60,8 @@ pub fn asset(name: &str) -> Option<Asset> {
         "issues.html" => (HTML, include_str!("../web/issues.html")),
         "issues.js" => (JS, include_str!("../web/issues.js")),
         "issues-model.js" => (JS, include_str!("../web/issues-model.js")),
+        "coverage.js" => (JS, include_str!("../web/coverage.js")),
+        "coverage-model.js" => (JS, include_str!("../web/coverage-model.js")),
         "captures.html" => (HTML, include_str!("../web/captures.html")),
         "captures.js" => (JS, include_str!("../web/captures.js")),
         "live3d.js" => (JS, include_str!("../web/live3d.js")),

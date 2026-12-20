@@ -16,6 +16,7 @@ use rep_gateway::server::{
 };
 use serde::Serialize;
 use sim::server::METRIC_BUNDLE_MEMBERS;
+use sim::wire_counts::{METRIC_WIRE_COUNTS_SINCE, METRIC_WIRE_MESSAGES, TYPE_LABEL, WAY_LABEL};
 use uuid::Uuid;
 
 use crate::config::SimSilence;
@@ -218,6 +219,17 @@ struct Page {
     last: Option<(u64, Scrape)>,
     /// Seconds between the two scrapes, and the change.
     delta: Option<(f64, Scrape)>,
+}
+
+/// The wire message counts of the sims, from their metrics pages (`sim::wire_counts`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WireTotals {
+    /// The metrics pages that show counts.
+    pub pages: Vec<String>,
+    /// The earliest sim start the counts run from.
+    pub since_unix_ms: Option<u64>,
+    /// The sum of every page, by `way` and `type` label.
+    pub counts: BTreeMap<(String, String), u64>,
 }
 
 /// The live state.
@@ -442,6 +454,42 @@ impl LiveState {
             self.snapshots.remove(&id);
             self.event(format!("sim {id} left"), now_ms);
         }
+    }
+
+    /// The wire message counts of the newest scrape of every page that is up and shows them.
+    pub fn wire_totals(&self) -> WireTotals {
+        let mut totals = WireTotals::default();
+        for (url, page) in &self.pages {
+            let Some((_, scrape)) = page.last.as_ref().filter(|_| page.up) else {
+                continue;
+            };
+            let Some(since) = scrape.max(METRIC_WIRE_COUNTS_SINCE) else {
+                continue;
+            };
+            totals.pages.push(url.clone());
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a Unix time in milliseconds and message counts are whole and positive"
+            )]
+            let since = since as u64;
+            totals.since_unix_ms = Some(totals.since_unix_ms.map_or(since, |at| at.min(since)));
+            for ([way, kind], count) in
+                scrape.by_labels(METRIC_WIRE_MESSAGES, [WAY_LABEL, TYPE_LABEL])
+            {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "message counts are whole and positive"
+                )]
+                let count = count as u64;
+                *totals
+                    .counts
+                    .entry((way.to_owned(), kind.to_owned()))
+                    .or_default() += count;
+            }
+        }
+        totals
     }
 
     /// The view for the page.
@@ -906,6 +954,36 @@ mod tests {
         let avg = tiles.tick_avg_ms.expect("avg");
         assert!((avg - 2.0).abs() < 1e-6, "0.2 s over 100 ticks: {avg}");
         assert_eq!(tiles.tick_p99_ms, Some(33.0));
+    }
+
+    #[test]
+    fn wire_totals_add_the_pages_that_show_them() {
+        let page = |since: u64, handled: u64| {
+            format!(
+                "sim_wire_counts_since_unix_ms {since}\n\
+                 sim_wire_messages_total{{way=\"handled\",type=\"1589\"}} {handled}\n\
+                 sim_wire_messages_total{{way=\"sent\",type=\"2071\"}} 3\n"
+            )
+        };
+        let mut state = LiveState::default();
+        assert_eq!(state.wire_totals(), WireTotals::default());
+        state.scrape(URL, Ok(Scrape::parse(&page(2_000, 5))), NOW);
+        state.scrape(OTHER_URL, Ok(Scrape::parse(&page(1_000, 7))), NOW);
+        state.scrape(
+            "http://127.0.0.1:9100/metrics",
+            Ok(Scrape::parse(&tick_text(1.0, 1, 1))),
+            NOW,
+        );
+        let totals = state.wire_totals();
+        assert_eq!(totals.pages, vec![URL.to_owned(), OTHER_URL.to_owned()]);
+        assert_eq!(totals.since_unix_ms, Some(1_000));
+        assert_eq!(
+            totals.counts[&("handled".to_owned(), "1589".to_owned())],
+            12
+        );
+        assert_eq!(totals.counts[&("sent".to_owned(), "2071".to_owned())], 6);
+        state.scrape(URL, Err("connection refused".to_owned()), NOW + SECOND_MS);
+        assert_eq!(state.wire_totals().pages, vec![OTHER_URL.to_owned()]);
     }
 
     #[test]

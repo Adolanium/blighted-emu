@@ -608,6 +608,7 @@ dependencies = [
  "png",
  "rep-gateway",
  "reqwest",
+ "retail-bot",
  "rustls",
  "serde",
  "serde_json",

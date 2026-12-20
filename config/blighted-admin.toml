@@ -156,3 +156,11 @@ mode = "local"
 # [issues]
 # import_url = "https://triage.example.test/issues.json"
 # import_name = "triage"
+
+# The coverage list of the Issues page: one row per message type, what retail sends (the capture
+# index), what our sims handled and sent since they started (their metrics pages, read by the
+# live panel) and the retail-bot proof. judge_runs is the folder of the `retail-bot run --out`
+# folders; without it every row is "not judged".
+[coverage]
+capture_index = "local-data/capture-index.tsv"
+# judge_runs = "local-data/retail-bot-runs"

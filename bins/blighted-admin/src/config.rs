@@ -49,6 +49,8 @@ pub struct AdminConfig {
     pub staff: Option<StaffConfig>,
     /// An outside issue list to import from; without it the import is off.
     pub issues: Option<IssuesConfig>,
+    /// The coverage list; without it the Issues page says how to set it.
+    pub coverage: Option<CoverageConfig>,
 }
 
 /// `[issues]`: an outside issue list (for example a bug triage ledger) that the Issues page can
@@ -340,6 +342,17 @@ impl Default for SimSilence {
     fn default() -> Self {
         Self::of(DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_HEARTBEAT_MISSES)
     }
+}
+
+/// The coverage list of the Issues page.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoverageConfig {
+    /// The capture index (`capindex` of the tools repo writes it).
+    pub capture_index: PathBuf,
+    /// The folder of the retail-bot run folders (`retail-bot run --out`), when there is one.
+    #[serde(default)]
+    pub judge_runs: Option<PathBuf>,
 }
 
 /// The capture viewer part of the configuration.

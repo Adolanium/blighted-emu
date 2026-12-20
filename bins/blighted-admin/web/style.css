@@ -899,8 +899,16 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 .records-hits { max-height: 75vh; }
 .records-form .table-scroll { max-height: 65vh; overflow: auto; }
 /* Issues: the new issue and import panels on the left, the issue list filling the right. */
-.issues-board { display: grid; grid-template-columns: 420px minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); gap: 14px 22px; padding: 22px; height: 100%; min-height: 0; }
-.issues-board > .page-line { grid-column: 1 / -1; }
+.issues-board { display: flex; flex-direction: column; gap: 14px; padding: 22px; height: 100%; min-height: 0; }
+.issues-board > .tabs { padding: 0; border-top: 0; }
+.issues-part { display: grid; grid-template-columns: 420px minmax(0, 1fr); gap: 22px; flex: 1; min-height: 0; }
+.issues-part[hidden], .coverage-part[hidden] { display: none; }
+.coverage-part { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.coverage-part h2 select { margin-left: auto; }
+.coverage-part .table-scroll { flex: 1; min-height: 0; overflow: auto; }
+.coverage-source { margin: 0 0 10px; padding-left: 18px; color: var(--gm-mute); }
+.next-list { flex: 1; min-height: 0; overflow-y: auto; }
+.next-list li { display: flex; flex-direction: column; gap: 6px; padding: 12px 0; }
 .issues-column { display: flex; flex-direction: column; gap: 22px; min-height: 0; }
 .issues-column .gm { padding: 0; margin-bottom: 8px; }
 .issues-column .gm .wide, .issue-form textarea { flex: 1 1 100%; width: auto; min-width: 0; }
@@ -973,7 +981,8 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
   .gm-board { grid-template-columns: minmax(0, 1fr); height: auto; padding: 12px; }
   .studio-board { grid-template-columns: minmax(0, 1fr); height: auto; }
   .records-board { grid-template-columns: minmax(0, 1fr); height: auto; padding: 12px; }
-  .issues-board { grid-template-columns: minmax(0, 1fr); height: auto; padding: 12px; }
+  .issues-board { height: auto; padding: 12px; }
+  .issues-part { grid-template-columns: minmax(0, 1fr); }
   .meters { grid-template-columns: minmax(0, 1fr); }
   .game .editor-map { height: 70vh; }
   .viewer-page .work { height: auto; min-height: 100vh; }
