@@ -9,7 +9,7 @@
     ['/gm', 'GM'],
     ['/gear', 'Gear'],
     ['/staff', 'Staff'],
-    ['/studio', 'Studio'],
+    ['/studio', 'Creatures'],
     ['/records', 'Records'],
     ['/todo', 'To-do'],
     ['/web/captures.html', 'Captures'],

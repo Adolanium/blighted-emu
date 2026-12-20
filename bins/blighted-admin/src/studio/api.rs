@@ -778,6 +778,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_mob_card_files_are_accepted() {
+        let fixture = fixture(false, LONG_TIMEOUT_S);
+        put(&fixture, PATH_FILE, PATH_TEXT).await;
+        let key = key();
+        let file = format!("spawns/{MAP}/{key}.toml");
+        let head = format!(
+            "schema = 1\nkind = \"spawn_point\"\naction = \"{{action}}\"\nid = \"{key}\"\nmap = \"{MAP}\"\n"
+        );
+        let (status, body) = put(
+            &fixture,
+            &file,
+            &format!(
+                "{}level = 30\npath = \"walk\"\n",
+                head.replace("{action}", "override")
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let (status, body) = put(&fixture, &file, &head.replace("{action}", "disable")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+
+    #[tokio::test]
     async fn a_delete_that_another_file_needs_is_refused() {
         let fixture = fixture(false, LONG_TIMEOUT_S);
         put(&fixture, PATH_FILE, PATH_TEXT).await;

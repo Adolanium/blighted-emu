@@ -36,7 +36,7 @@ export function editHeaders(headers, version) {
   return Object.freeze({ ...headers, ...(version === null ? { 'If-None-Match': '*' } : { 'If-Match': version }) });
 }
 
-const FOLDERS = Object.freeze({ ai_profile: 'ai', path: 'paths', spawn_group: 'spawns', script: 'scripts', event: 'events' });
+const FOLDERS = Object.freeze({ ai_profile: 'ai', path: 'paths', spawn_group: 'spawns', spawn_point: 'spawns', script: 'scripts', event: 'events' });
 
 /** The path under content/ of a file of `kind`; `map` adds its level folder. */
 export function designPath(kind, id, map) {
@@ -169,6 +169,36 @@ export function groupFile({ id, map, vitals, level, profile, path, points }) {
     lines.push(`path = ${quoted(path.trim())}`);
   }
   return file('spawn_group', id, map, lines);
+}
+
+/**
+ * The design file of one retail mob spawn (its point `key` on level `map`): `remove` takes the
+ * mob away (`disable`); otherwise an `override` of the level, AI profile and path that are
+ * filled in. Returns { path, text } or { error }.
+ */
+export function spawnPointFile({ key, map, level, profile, path, remove = false }) {
+  if (remove) {
+    return { path: designPath('spawn_point', key, map), text: `${header('spawn_point', 'disable', key, { map }).join('\n')}\n` };
+  }
+  const lines = [];
+  const levelText = String(level).trim();
+  if (levelText !== '') {
+    const levelValue = Number(levelText);
+    if (!(Number.isInteger(levelValue) && levelValue >= LOWEST_LEVEL && levelValue <= HIGHEST_LEVEL)) {
+      return { error: `The level must be ${LOWEST_LEVEL} to ${HIGHEST_LEVEL}.` };
+    }
+    lines.push(`level = ${levelValue}`);
+  }
+  if (profile.trim() !== '') {
+    lines.push(`ai_profile = ${quoted(profile.trim())}`);
+  }
+  if (path.trim() !== '') {
+    lines.push(`path = ${quoted(path.trim())}`);
+  }
+  if (lines.length === 0) {
+    return { error: 'Change the level, how it acts, or its walk route first.' };
+  }
+  return { path: designPath('spawn_point', key, map), text: `${[...header('spawn_point', 'override', key, { map }), ...lines].join('\n')}\n` };
 }
 
 function pointsOf(fields) {

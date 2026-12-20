@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { designPath, editHeaders, fieldsOf, groupFile, isWritableNumber, pathFile, profileFile, quoted } from './design.js';
+import { designPath, editHeaders, fieldsOf, groupFile, isWritableNumber, pathFile, profileFile, quoted, spawnPointFile } from './design.js';
 
 const MAP = 'newworld_vitaeeterna';
 
@@ -107,4 +107,18 @@ test('a number a file holds exactly is writable', () => {
   assert.equal(isWritableNumber(Number.NaN), false);
   assert.ok(profileFile({ id: 'g', behaviour: 'guard', numbers: { respawn_ms: '1e21' } }).error);
   assert.ok(pathFile({ id: 'w', map: 'lv', mode: 'loop', waits: '9223372036854775808', points: [{ x: 1, y: 2, z: 3 }] }).error);
+});
+
+test('a mob spawn file changes only what is filled in, or takes the mob away', () => {
+  const key = '123_100.0_200.0_30.5';
+  assert.deepEqual(spawnPointFile({ key, map: 'lv', level: '30', profile: '', path: 'round' }), {
+    path: `spawns/lv/${key}.toml`,
+    text: `schema = 1\nkind = "spawn_point"\naction = "override"\nid = "${key}"\nmap = "lv"\nlevel = 30\npath = "round"\n`,
+  });
+  assert.equal(
+    spawnPointFile({ key, map: 'lv', level: '', profile: '', path: '', remove: true }).text,
+    `schema = 1\nkind = "spawn_point"\naction = "disable"\nid = "${key}"\nmap = "lv"\n`,
+  );
+  assert.match(spawnPointFile({ key, map: 'lv', level: '', profile: ' ', path: '' }).error, /first/);
+  assert.match(spawnPointFile({ key, map: 'lv', level: '99', profile: '', path: '' }).error, /level/);
 });

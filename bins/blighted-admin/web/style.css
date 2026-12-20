@@ -708,7 +708,11 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 .game .pages p { margin-top: 8px; color: var(--gm-mute); }
 /* Studio: the apply, problems, editor and files panels on the left, the editor map filling
    the right. */
-.studio-board { display: grid; grid-template-columns: 460px minmax(0, 1fr); height: 100%; min-height: 0; }
+.studio-board { display: grid; grid-template-columns: 460px minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); height: 100%; min-height: 0; }
+.studio-board > .page-line { grid-column: 1 / -1; padding: 14px 22px 0; }
+/* Mob ids keep their exact spelling. */
+.game .mob-card h2 { text-transform: none; letter-spacing: 0.04em; }
+.game .mob-card input[name="level"] { width: 9em; }
 .studio-column { display: flex; flex-direction: column; gap: 22px; padding: 22px; overflow-y: auto; min-height: 0; }
 .how-to summary { list-style: none; cursor: pointer; }
 .how-to summary::-webkit-details-marker { display: none; }

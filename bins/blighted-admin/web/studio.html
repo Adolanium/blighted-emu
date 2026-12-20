@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Studio · Blighted Emu</title>
+  <title>Creatures · Blighted Emu</title>
   <link rel="stylesheet" href="/web/style.css">
   <script src="/web/theme.js"></script>
 </head>
@@ -19,19 +19,32 @@
     </span>
   </nav>
   <main class="work sheet">
-    <h1 class="unseen">Blighted Emu · Studio</h1>
+    <h1 class="unseen">Blighted Emu · Creatures</h1>
     <div class="studio-board">
+      <p class="page-line">Zoom in on the map to see the mobs. Click a mob to change it. Right-click to add mobs there.</p>
       <div class="studio-column">
-        <details class="game-panel how-to" open>
-          <summary><h2>How Studio works</h2></summary>
-          <p>Studio changes the game world with no code. Each change is one small design file in the <code>content/</code> folder of this checkout. The game data of the client is never changed.</p>
+        <section class="game-panel mob-card" id="mob-card" hidden aria-label="Mob">
+          <div class="section-head"><h2 id="mob-title"></h2><span class="status" id="mob-status" role="status"></span></div>
+          <p class="muted" id="mob-where"></p>
+          <form class="gm" id="mob-form">
+            <input type="text" name="level" inputmode="numeric" aria-label="level" placeholder="level">
+            <input type="text" name="profile" list="profile-ids" aria-label="how it acts (AI profile)" placeholder="how it acts" class="wide">
+            <input type="text" name="path" list="path-ids" aria-label="walk route (path)" placeholder="walk route" class="wide">
+            <button type="submit">Save change</button>
+            <button type="button" id="mob-like">Add more like this</button>
+            <button type="button" class="danger" id="mob-remove">Remove this mob</button>
+          </form>
+        </section>
+        <details class="game-panel how-to">
+          <summary><h2>How it works</h2></summary>
+          <p>Each change is one small design file in the <code>content/</code> folder of this checkout. The game data of the client is never changed.</p>
           <ol>
-            <li><b>Pick a kind</b> in the Editor: <b>AI profile</b> (how a mob acts: wander, guard, patrol or idle), <b>Path</b> (a walk route for a patrol) or <b>Spawn group</b> (new mobs at points you pick).</li>
-            <li><b>Fill in the fields.</b> For a path or a spawn group, right-click the map to add a point. Undo point and Clear points fix mistakes.</li>
-            <li><b>Save.</b> The file shows in Design files. The game does not change yet.</li>
+            <li><b>Change a mob:</b> zoom in, click the mob, fill in its level, how it acts or its walk route, and Save change. Remove this mob takes it out of the game.</li>
+            <li><b>Add mobs:</b> right-click the map where they go. Pick the mob by name, set its level, and Save.</li>
+            <li><b>How a mob acts</b> (wander, guard, patrol or idle) and <b>Walk route</b> (right-click the points) are files that mobs use by name.</li>
             <li><b>Apply</b> (top right). It checks every design file, writes the merged game data, and restarts the world. On a site that cannot restart the world, the button says <b>Save and check</b>: restart the world yourself after. If a check fails, Problems lists it, and Apply writes nothing.</li>
           </ol>
-          <p>Items, loot, mobs and quests are changed on the Records page. Every file format is in <code>content/README.md</code>.</p>
+          <p>The numbers of a mob kind (health, damage, loot) are on the Records page. Every file format is in <code>content/README.md</code>.</p>
         </details>
         <section class="game-panel apply" id="apply-line" data-phase="idle" aria-label="Apply">
           <h2>Apply</h2>
@@ -45,9 +58,9 @@
         <section class="game-panel editor" aria-label="Editors">
           <h2>Editor <span class="status" id="editor-status" role="status"></span></h2>
         <div class="tabs" role="group" aria-label="Kind">
-          <button type="button" data-editor="ai_profile">AI profile</button>
-          <button type="button" data-editor="path">Path</button>
-          <button type="button" data-editor="spawn_group">Spawn group</button>
+          <button type="button" data-editor="spawn_group">New mobs</button>
+          <button type="button" data-editor="ai_profile">How a mob acts</button>
+          <button type="button" data-editor="path">Walk route</button>
         </div>
       <form class="gm" id="form-ai_profile" data-kind="ai_profile">
         <input type="text" name="id" aria-label="profile id" placeholder="profile id" class="wide">
@@ -61,12 +74,13 @@
       </form>
       <form class="gm" id="form-spawn_group" data-kind="spawn_group" hidden>
         <input type="text" name="id" aria-label="group id" placeholder="group id" class="wide">
-        <input type="text" name="vitals" aria-label="vitals id" placeholder="vitals id" class="wide">
+        <input type="text" name="vitals" list="vitals-ids" aria-label="mob (type to search by name)" placeholder="mob: type a name" class="wide">
         <input type="text" name="level" inputmode="numeric" aria-label="level" placeholder="level">
         <input type="text" name="profile" list="profile-ids" aria-label="AI profile (optional)" placeholder="AI profile" class="wide">
         <input type="text" name="path" list="path-ids" aria-label="path (optional)" placeholder="path" class="wide">
       </form>
       <datalist id="profile-ids"></datalist>
+      <datalist id="vitals-ids"></datalist>
       <datalist id="path-ids"></datalist>
       <div class="gm">
         <span class="muted" id="editor-points"></span>
@@ -100,7 +114,6 @@
           <button type="button" id="editor-fit">Whole world</button>
         </form>
       </section>
-      <p class="empty-note">The map places points for paths and spawn groups. Pick Path or Spawn group to use it.</p>
     </div>
   </main>
   <script type="module" src="/web/studio.js"></script>

@@ -165,13 +165,15 @@ the one of `[auth] contact_key_file` of `edge-http`) and the global database of 
   not keep perks or gear score).
 - Roles: the lowest role of each action. A higher role does all a lower one does.
 
-### Studio
+### Creatures
 
-Changes the game world with no code. Each change is one small design file in `content/`.
+The mobs of the world on a map (`/studio`). Each change is one small design file in `content/`.
 
-1. Pick a kind in the Editor: AI profile (how a mob acts), Path (a patrol route) or Spawn group
-   (new mobs at points you pick).
-2. Fill in the fields. For a path or a spawn group, right-click the map to add a point.
+1. Zoom in: each retail mob shows with its name and level. Click one for its card. Fill in a new
+   level, how it acts (an AI profile) or its walk route (a path), then Save change. Remove this
+   mob takes it out of the game. Add more like this starts new mobs of the same kind and level.
+2. Right-click the map to place new mobs (New mobs). Type part of a name in the mob box to pick
+   the mob. How a mob acts and Walk route make the files that mobs use by name.
 3. Save. The file shows in Design files. The game does not change yet.
 4. Apply (top right). It checks every design file, writes the merged game data and restarts the
    world. If a check fails, Problems lists it and Apply writes nothing. It says "Live in game"
