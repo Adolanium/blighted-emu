@@ -1927,6 +1927,26 @@
             {
               "check": "Other players get the public part of a player's own states as retail sends it (2026-12-20, tests only; all 1,267 retail ledgers, 42,636 cards of other players): the group, company, game mode, interaction target, downed state, temporary sides, objectives grace time, invite, builder state and music (slot 0 of each), on the card from the first change on and as each change; the level up; the visual scripts of used potions and items",
               "proof": "tests"
+            },
+            {
+              "check": "Other players get the rest of a player's state as retail sends it (2026-12-20, tests only; 1,267 retail ledgers): the last card values, the stance and teleport children of the action state, the interact, align-to-terrain, swim and stealth children, and the grit, rest, stance and block children. Sims and the director must run the same build (the ghost format changed).",
+              "proof": "tests"
+            },
+            {
+              "check": "Invulnerability counts like retail (2026-12-20, tests only): the player script runner reads the invulnerability clips of the game data (a dodge is 0 to 0.5 s and shows the immune text on a hit), other players get the counts and death's door, and a hit in a shown clip shows the target its immune text (1924). The player-cage table must be built again for the dodge clips.",
+              "proof": "tests"
+            },
+            {
+              "check": "Other players get a player's world calls (2026-12-20, tests only): the mount enable (2749), the time answers and day phase changes, the converted items of a flagged death (6526), the company data changes (5429), and area and emote chat lines on the sender's header; instant status effect scripts and potion scripts (608) go to the holder and the players that see it; the hit scan codec (2832) reads the retail 97-byte body.",
+              "proof": "tests"
+            },
+            {
+              "check": "A revive answer names no object (2026-12-20, tests only; retail 134 of 134 empty), and every arena player, the dead one too, gets the death recap (4977).",
+              "proof": "tests"
+            },
+            {
+              "check": "A tether held by what its shot hit ties it to its caster for every player near (2909, 2026-12-20, tests only): the Claw Shot tether; retail 1,462 calls in 1,267 ledgers, the second id the caster in 996 of 996 calls with a known spell. The Draining Tether (no shot) sends none: what it ties to is Unknown.",
+              "proof": "tests"
             }
           ]
         },
