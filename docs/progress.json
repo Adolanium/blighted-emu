@@ -962,6 +962,10 @@
             {
               "check": "`content-tool dungeon-trace <ledger>` (2026-12-10, tests only): prints the cards, places, deaths, member states, objectives and messages of a capture ledger as lines, with the same bundle reader as the AI trace.",
               "proof": "tests"
+            },
+            {
+              "check": "A pak opens at byte 0 and reads only its directory, not its whole body; the pinned retail paks open.",
+              "proof": "tests"
             }
           ]
         }

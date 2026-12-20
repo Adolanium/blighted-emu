@@ -6,6 +6,7 @@ use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
 use flate2::read::DeflateDecoder;
+use zip::read::{ArchiveOffset, Config};
 use zip::{CompressionMethod, ZipArchive};
 
 /// ZIP method number that New World uses for Oodle entries.
@@ -180,9 +181,13 @@ impl PakArchive<File> {
 }
 
 impl<R: Read + Seek> PakArchive<R> {
-    /// Reads the ZIP central directory from `reader`. `label` names the pak in errors.
+    /// Reads the ZIP central directory from `reader`. `label` names the pak in errors. A pak
+    /// starts at byte 0: a detected start scans the whole file for header signatures.
     pub fn from_reader(reader: R, label: &Path) -> Result<Self, PakError> {
-        let zip = ZipArchive::new(reader).map_err(|source| PakError::Zip {
+        let config = Config {
+            archive_offset: ArchiveOffset::Known(0),
+        };
+        let zip = ZipArchive::with_config(config, reader).map_err(|source| PakError::Zip {
             path: label.to_path_buf(),
             source,
         })?;
@@ -503,6 +508,44 @@ mod tests {
             entries[1].compressed_size,
             u64::try_from(PACKED.len()).unwrap()
         );
+    }
+
+    /// A reader that counts the bytes read from it.
+    struct CountingReader {
+        inner: Cursor<Vec<u8>>,
+        read: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let read = self.inner.read(buf)?;
+            self.read.set(self.read.get() + read);
+            Ok(read)
+        }
+    }
+
+    impl Seek for CountingReader {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn opening_a_pak_reads_its_directory_not_its_body() {
+        const BODY_LEN: usize = 1 << 20;
+        const MOST_READ: usize = BODY_LEN / 16;
+        let body: &'static [u8] = Box::leak(vec![0; BODY_LEN].into_boxed_slice());
+        let read = std::rc::Rc::default();
+        let reader = CountingReader {
+            inner: Cursor::new(build_zip(&[
+                stored("big.bin", body),
+                stored("a.txt", b"hello"),
+            ])),
+            read: std::rc::Rc::clone(&read),
+        };
+        let mut pak = PakArchive::from_reader(reader, Path::new("big.pak")).unwrap();
+        assert!(read.get() < MOST_READ, "read {} bytes", read.get());
+        assert_eq!(pak.entries().unwrap().len(), 2);
     }
 
     #[test]
