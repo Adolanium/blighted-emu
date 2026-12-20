@@ -706,6 +706,14 @@
             {
               "check": "\"All characters\" reads its pages from the server, 25 at a time, with the count of every character the search finds (2026-12-19, tests only). Before, a search read the first 500 only: the PC world has about 40,000 characters, most of them bots, so most were never in the list.",
               "proof": "tests"
+            },
+            {
+              "check": "The 3D view shows the rocks, cliffs and buildings near the camera as solid shapes (2026-12-19, tests and a browser check on a test site). Before, one 256 m square near the world middle had more than 200,000 collision triangles, the answer stopped at that limit, so many buildings were missing, and the rest showed as a web of white lines. Now the shapes load in 256 m squares, near squares with more detail, each body cut to the square, sent as binary (a near square is 1.1 MB, was 6.4 MB); the ground comes in three rings (2 m, 8 m and 32 m faces). Not checked: the frame rate on screen (the test browser was hidden).",
+              "proof": "tests"
+            },
+            {
+              "check": "The admin bar is one shared list of pages on every page; the Scripts page is gone (the script engine of the sims stays, scripts are design files); the Map page is part of Live (Layers: ground, mob spawns, gatherables, landmarks) (2026-12-19, tests and a browser check).",
+              "proof": "tests"
             }
           ]
         },
@@ -6979,6 +6987,7 @@
     }
   ],
   "nextSteps": [
+    "**Admin panel stages 2 to 4 (2026-12-19):** replay in Captures (and the Live 3D tab goes), Apply on every stack with the restart setting, Records fix, Creatures (the Studio mob page) redesign, mob behaviour from retail, and To-do as Issues and coverage. Plan: the shared notes folder, admin-tabs-review-2026-12-19.md.",
     "**Live test of a death in an open world trial (2026-12-19):** enter the Lost Legacy trial and die there. Respawn: the player should stand at the trial's start, by the door inside the trial, not at a camp outside. Then leave the trial by its menu: the player should stand on the ground at the door outside.",
     "**Live test of the admin site with players in instances (2026-12-19):** restart the stack so the director starts new instance sims. Enter a trial or an expedition and die there. On the admin Live page the player should be in Players with the sim and game mode (for example `inst-3 · QuestGawain`), state dead, and the server standings should list the instance sim with the player's name. Press Send out of instance: the player should come back to life and load into the open world where it entered. Enter again, die, and use Teleport to a place: the player should stand there alive. Open All characters and page to the end: the last page should show the last name of the list.",
     "**Live test of the Lost Legacy trial boss (2026-12-19):** rebuild the content with `content-tool dungeon-scripts` and `content-tool ai-data` first. Enter the trial: the boss should stand still through the intro, then show his life bar, take hits and fight. Run it twice: once skip the intro cutscene (the fight should start about 3 s after the skip), once watch it to its end. Kill him: `Defeat Sir Gawain` should complete. Send the server log and a client trace of the run.",
@@ -7126,6 +7135,7 @@
     "**Fountain climb (open, 2026-12-17):** a climb onto a town water fountain looks wrong on our server. Record the same climb on retail with the capture app and a client trace, then on our server, and compare the two before any fix."
   ],
   "done": [
+    "**Admin panel stage 1 (2026-12-19):** the 3D view has solid rocks and buildings, a finer ground and cached map squares; the shapes route sends binary and cuts each body to the asked square; the Scripts and Map tabs are gone (Map is now the Layers of Live); one shared tab bar that scrolls in a narrow window.",
     "**Death in an open world trial (2026-12-19):** a player who dies in a soul trial on the open world map now respawns at the trial's start, not at a camp outside the trial under the ground. Tests only; not played live yet.",
     "**Admin site and players in instances (2026-12-19):** a player in an expedition or trial now shows on the admin site, also when dead, with the instance name. Teleport and Send out of instance bring a dead player back to life and move it. All characters now pages through every character. Tests only; not tried live yet.",
     "**Lost Legacy trial boss (2026-12-19):** the boss now goes through his retail phases, holds through his intro and then takes hits. A skip of the intro cutscene starts the fight at once. Tests only; not played live yet.",

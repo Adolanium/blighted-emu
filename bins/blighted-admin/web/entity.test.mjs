@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { KINDS, mobEntity, onThisMap, playerEntity, selectionRows, simLabel } from './entity.js';
+import { KINDS, mobEntity, onThisMap, playerEntity, selectionRows, simLabel, spawnText } from './entity.js';
 
 const player = (overrides) => ({
   entity: 7,
@@ -64,4 +64,9 @@ test('a mob shows its state name and health', () => {
     ['Health', '40 / 90'],
   ]);
   assert.equal(mobEntity({ entity: 1, state: 9 }).state, '9', 'an unknown state shows its number');
+});
+
+test('spawnText names a picked spawn point in plain words', () => {
+  assert.equal(spawnText({ kind: 'vitals', id: 'Wolf_Grey', level: 5, x: 10.04, y: 20 }), 'Mob spawn Wolf_Grey level 5 at 10.0, 20.0');
+  assert.equal(spawnText({ kind: 'landmarks', id: 'Shrine', level: null, x: 1, y: 2 }), 'Landmark Shrine at 1.0, 2.0');
 });

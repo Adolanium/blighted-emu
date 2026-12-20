@@ -493,6 +493,8 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
   box-shadow: inset 0 -2px #d8ecff;
 }
 .game .rail a[aria-current="page"]::after { display: none; }
+.rail .rail-links { display: flex; align-items: stretch; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.rail .rail-links::-webkit-scrollbar { display: none; }
 .game .bar-end { margin-left: auto; display: flex; align-items: center; gap: 14px; padding: 0 18px; white-space: nowrap; }
 .game .bar-end .stream { font: 12px var(--font-serif); letter-spacing: 0.14em; text-transform: uppercase; }
 .game .bar-end button, .game .rail .theme {
@@ -657,7 +659,7 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 :root[data-theme="light"] .game .sheet { background: radial-gradient(ellipse at 50% 30%, #d8cba4 0%, #bba977 70%, #8c7a4c 100%); }
 .game .bar-end .status { color: #bdb4a0; font: 12px/1.3 var(--font-serif); letter-spacing: 0.1em; }
 /* A long message wraps inside the bar; the page never scrolls sideways. */
-.game .bar-end { flex: 1 1 auto; min-width: 0; justify-content: flex-end; }
+.game .bar-end { flex: 1 0 auto; justify-content: flex-end; }
 .game .bar-end .status { white-space: normal; min-width: 0; max-width: 520px; }
 .game-panel {
   color: var(--gm-ink);
@@ -741,10 +743,10 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 .game .records-form { overflow-y: auto; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
 .game .records-form .section-head { padding: 0; }
 .game .records-form .table-scroll { max-height: none; overflow: visible; }
-/* Record ids and script node ids keep their exact spelling. */
-.game .records-form h2, .game .script-node h2 { text-transform: none; letter-spacing: 0.04em; }
+/* Record ids keep their exact spelling. */
+.game .records-form h2 { text-transform: none; letter-spacing: 0.04em; }
 .game .records-form input[type="text"], .game .records-form input[type="search"], .game .finder input[type="search"],
-.game .scripts-column input[type="text"], .game .picked input[type="text"], .game .todo-board input[type="text"], .game .todo-board input[type="url"] {
+.game .picked input[type="text"], .game .todo-board input[type="text"], .game .todo-board input[type="url"] {
   font: 14px var(--font-body);
   color: var(--gm-ink);
   background: transparent;
@@ -810,11 +812,11 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 
 /* Map ---------------------------------------------------------------------------------------- */
 /* Map: the layers panel top left, the zoom buttons top right, the cursor line bottom right. */
-.map-layers { position: absolute; z-index: 2; top: 22px; left: 22px; width: 280px; display: flex; flex-direction: column; gap: 10px; }
+.map-layers-menu { position: relative; }
+.map-layers-menu > summary { cursor: pointer; list-style: none; font: 600 14px var(--font-sign); }
+.map-layers { position: absolute; z-index: 3; top: calc(100% + 8px); right: 0; width: 240px; display: flex; flex-direction: column; gap: 10px; }
 .map-layers label { gap: 8px; }
 .map-layers select { margin-left: 8px; text-transform: none; letter-spacing: 0; font: 14px var(--font-body); padding: 4px 6px; }
-.map-page .map-tools { top: 22px; right: 22px; }
-.map-page .help:empty { display: none; }
 .live3d-page #scene { width: 100%; height: 100%; display: block; }
 .live3d-page .chart { height: 100%; border: 0; border-radius: 0; }
 .live3d-page .work { position: relative; }
@@ -915,43 +917,6 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 .records-search { padding: 14px var(--gutter) 0; }
 .records-hits { max-height: 75vh; }
 .records-form .table-scroll { max-height: 65vh; overflow: auto; }
-/* Script editor: the blocks, the canvas, the selected node. */
-/* Scripts: the script and block panels on the left, the canvas in the middle, the picked
-   block and the run log on the right. */
-.scripts-board { display: grid; grid-template-columns: 340px minmax(0, 1fr) 320px; gap: 22px; padding: 22px; height: 100%; min-height: 0; }
-.scripts-column { display: flex; flex-direction: column; gap: 22px; min-height: 0; }
-.scripts-column .records-search { padding: 0; }
-.scripts-column .problems:empty { display: none; }
-.script-palette { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.script-blocks { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
-.script-blocks h3 { margin: 10px 0 2px; font: 600 11px var(--font-serif); letter-spacing: 0.14em; text-transform: uppercase; color: var(--gm-mute); }
-.script-blocks h3:first-child { margin-top: 0; }
-.script-blocks button { text-align: left; font: 13px var(--font-body); letter-spacing: 0; text-transform: none; }
-.scripts-column #script-list { flex: 1; min-width: 0; }
-.script-canvas-box { overflow: auto; min-height: 0; padding: 0; }
-.run-log { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.run-log .log { flex: 1; min-height: 0; overflow-y: auto; }
-#node-panel[hidden] + .empty-note { display: block; align-self: stretch; }
-.game .script-node-box rect { fill: var(--gm-panel); stroke: var(--gm-edge); }
-.game .script-node-box rect.selected { stroke: var(--gm-gold); }
-.game .script-node-box text { fill: var(--gm-ink); }
-.script-canvas { display: block; }
-.script-node-box rect { fill: var(--raised); stroke: var(--edge); stroke-width: 1.5; }
-.script-node-box rect.selected { stroke: var(--accent); stroke-width: 2.5; }
-.script-node-box text { fill: var(--ink); font: 12px var(--font-body); pointer-events: none; }
-.script-node-box.trigger rect { stroke: var(--signal-green); }
-.script-node-box.condition rect { stroke: var(--signal-yellow); }
-.script-node-box.action rect { stroke: var(--signal-blue); }
-.script-node-box.flow rect { stroke: var(--signal-purple); }
-.script-node-box { cursor: grab; }
-.script-port { fill: var(--surface); stroke: var(--ink); stroke-width: 1.5; cursor: crosshair; }
-.script-port.linking { fill: var(--accent); }
-.script-link { fill: none; stroke: var(--mute); stroke-width: 2; cursor: pointer; }
-.script-link:hover { stroke: var(--alert); }
-.script-node { display: flex; flex-direction: column; gap: 8px; }
-.script-values { display: flex; flex-direction: column; gap: 6px; }
-.script-values label { flex-direction: column; align-items: stretch; gap: 2px; }
-
 /* To-do page. */
 /* To-do: the new task and changed file panels on the left, the task list filling the right. */
 .todo-board { display: grid; grid-template-columns: 420px minmax(0, 1fr); gap: 22px; padding: 22px; height: 100%; min-height: 0; }
@@ -968,8 +933,8 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 .todo-task a { color: var(--gm-gold); }
 .todo-text { margin: 0; white-space: pre-wrap; max-width: 90ch; color: var(--gm-mute); }
 
-/* Text fields of the forms (GM, studio, login, scripts). */
-.gm input, .login input, .script-values input, .gm textarea {
+/* Text fields of the forms (GM, studio, login). */
+.gm input, .login input, .gm textarea {
   font: 14px var(--font-body);
   color: var(--ink);
   background: var(--ground);
@@ -977,7 +942,7 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
   border-radius: var(--corner);
   padding: 5px 8px;
 }
-.gm input:focus, .login input:focus, .script-values input:focus { border-color: var(--accent); outline: none; }
+.gm input:focus, .login input:focus { border-color: var(--accent); outline: none; }
 
 /* Login page (server mode). */
 /* The login pages have no rail: one column. */
@@ -1028,10 +993,8 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
   .gm-board { grid-template-columns: minmax(0, 1fr); height: auto; padding: 12px; }
   .studio-board { grid-template-columns: minmax(0, 1fr); height: auto; }
   .records-board { grid-template-columns: minmax(0, 1fr); height: auto; padding: 12px; }
-  .scripts-board { grid-template-columns: minmax(0, 1fr); height: auto; padding: 12px; }
   .todo-board { grid-template-columns: minmax(0, 1fr); height: auto; padding: 12px; }
   .meters { grid-template-columns: minmax(0, 1fr); }
-  .script-canvas-box { height: 70vh; }
   .game .editor-map { height: 70vh; }
   .viewer-page .work { height: auto; min-height: 100vh; }
   .viewer { grid-template-columns: minmax(0, 1fr); }

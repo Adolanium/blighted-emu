@@ -134,10 +134,9 @@ get the keys `<group id>_1`, `<group id>_2`, and so on.
 
 ## Scripts and events
 
-Make scripts with the script editor (`/scripts`). It writes the form below. A script has nodes
-and links. A node has an `id`, a `block`, the editor place `x` and `y`, and the values of its
-block. A link goes from an output of one node to another node. A condition has the outputs
-`true` and `false`. Every other block has the output `next`.
+Write a script by hand in the form below. A script has nodes and links. A node has an `id`, a
+`block`, a drawing place `x` and `y`, and the values of its block. A link goes from an output of
+one node to another node. A condition has the outputs `true` and `false`. Every other block has the output `next`.
 
 ```toml
 # scripts/newworld_vitaeeterna/gate_greeting.toml

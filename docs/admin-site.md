@@ -61,27 +61,35 @@ The world map with every sim, player, bot and mob, live.
   The character starts at that place at its next login. Use it for a player whose game cannot
   load its place. A character in the game is selected as on "In the game", with its GM controls.
   The move needs the game master role and writes an audit row.
+- Layers (top right): the ground (map, relief, or relief over the map) and the spawn points to
+  show: Mob spawns, Gatherables and Landmarks. Zoomed out, each 256 m square is coloured by how
+  many it holds; zoomed in, each point shows. Click a point to see what it is and where.
 - Right-click the map to put that point in the GM mob spawn fields.
 - Bots (bottom): start test bots in batches of 1, 10, 100 or 1000, or stop them all.
 
 ### Live 3D
 
-The world as a low-poly wire model: the ground, rocks, cliffs, buildings and props, trees and
-bushes, the sea, and the players and mobs near the camera.
+The world in 3D: the ground, rocks, cliffs, buildings and props, trees and bushes, the sea, and
+the players and mobs near the camera.
 
 - The ground is coloured by height over the sea and by slope: seabed, shore, grass, highland, bare
-  peaks and cliffs (our choice of bands). Fine 6 m faces cover 1 km around the camera; coarse
-  32 m faces go on for 8 km to the horizon, into the fog.
-
+  peaks and cliffs (our choice of bands). It comes in three rings around the camera: 2 m faces out
+  to 256 m, 8 m faces out to 1 km, and 32 m faces out to 4 km, into the fog. Each ring loads
+  again on its own when the camera has moved a quarter of its size.
+- Rocks, cliffs, buildings and props are solid grey shapes from the level collision file. They
+  load in 256 m squares out to 512 m from the camera; a square stays loaded while it is near, so
+  a move only fetches the new squares. The squares next to the camera get up to 60,000 triangles
+  each, the farther ones 12,000; past that the largest shapes are kept, so far away the small
+  props drop out first.
 - Trees and bushes are the tree and bush gatherables of the world file (the ones players can
   chop or pick), drawn as green cones. Their height comes from the size word of the name (Tiny 5 m
   to Huge 24 m for a tree): the game data read here has no plant size, so these heights are our
   choice. Trees that cannot be chopped are not shown.
-
 - Follow: pick a player to follow. With no one online, the page looks at the middle of the world.
 - Go to: type x (metres east) and y (metres north) to look at any place.
-- Map colours on the ground: paints the map on the ground in place of the wire.
-- Left-drag turns, right-drag moves, the wheel zooms, `R` puts the camera behind the player.
+- Left-drag turns, right-drag moves, the wheel zooms, `R` puts the camera behind the player. The
+  world loads around the point the camera looks at, so dragging the view also moves the loaded
+  area.
 - The first load after a start takes several seconds: the site reads the level collision file
   (about 100 MB) once.
 
@@ -203,24 +211,10 @@ Find a game data record (items, weapons, armor, consumables, perks, loot tables,
 quests, quest tasks) and change its fields. A change is saved as a design file; Apply on Studio
 puts it in the game. Mobs with no loot lists the mobs that drop nothing.
 
-### Scripts
-
-Block scripts: a trigger (a player enters an area, a mob dies, a timer), conditions and actions
-(spawn mobs, give an item, start a quest). Click a block in the list to add it, click an output dot
-then a block to link them, click a link to remove it. Save writes the script as a design file. The
-run log shows the blocks a script passed on the local world.
-
 ### To-do
 
 The team's task list (`content/todo.toml`). Add a task or import a GitHub issue, set its state and
 who has it, and link the design files that belong to it before you commit.
-
-### Map
-
-The world map with its layers: map tiles, relief, or both. Mob spawns, Gatherables and Landmarks
-show where those points are; zoomed out, each 256 m square is coloured by how many it holds, and
-zoomed in, each point shows. Click a mob spawn to see its design key (the id a `spawn_point` design
-file uses).
 
 ### Captures
 

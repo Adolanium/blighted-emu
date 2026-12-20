@@ -18,18 +18,7 @@
 <body class="live3d-page game">
   <nav class="rail" aria-label="Pages">
     <span class="brand">Blighted Emu</span>
-    <a href="/">Home</a>
-    <a href="/live">Live</a>
-    <a href="/live3d" aria-current="page">Live 3D</a>
-    <a href="/studio">Studio</a>
-    <a href="/records">Records</a>
-    <a href="/scripts">Scripts</a>
-    <a href="/todo">To-do</a>
-    <a href="/gm">GM</a>
-    <a href="/gear">Gear</a>
-    <a href="/staff">Staff</a>
-    <a href="/web/map.html">Map</a>
-    <a href="/web/captures.html">Captures</a>
+    <script src="/web/nav.js"></script>
     <span class="bar-end">
       <button type="button" class="theme" id="theme"></button>
     </span>
@@ -37,7 +26,7 @@
   <main class="work">
     <h1 class="unseen">Blighted Emu · Live 3D</h1>
     <section class="chart" aria-label="Live 3D view">
-      <canvas id="scene" class="map"></canvas>
+      <canvas id="scene" class="map" data-page="live3d"></canvas>
     </section>
     <section class="follow" aria-label="Followed player">
       <h2><label for="player">Follow</label></h2>
@@ -48,14 +37,13 @@
         <input type="text" id="goto-y" inputmode="decimal" aria-label="y (metres north)" placeholder="y">
         <button type="submit">Go</button>
       </form>
-      <label><input type="checkbox" id="map-colours"> Map colours on the ground</label>
       <span class="status" id="status" role="status"></span>
     </section>
     <p class="help">
       Left-drag turns, right-drag moves, wheel zooms. Click a player to follow them.
       <kbd>R</kbd> puts the camera back behind the followed player.
       The ground is coloured by height and slope (sand, grass, highland, bare peaks, cliffs) out to the
-      horizon. Light outlines = rocks, buildings and props. Green cones = trees and bushes.
+      horizon. Grey solids = rocks, buildings and props. Green cones = trees and bushes.
       Yellow = followed player, blue = player, grey = bot, red = mob, faded = dead.
       Lines: attacker → target. Blue sheet = the sea.
     </p>

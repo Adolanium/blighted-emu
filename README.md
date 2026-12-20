@@ -630,7 +630,7 @@ Capture data stays on this PC. The pages run on a loopback address and keep noth
 
 `old-client-bot --ledger <file> <command>` writes the plain carrier datagrams of its first client as a capture ledger. Received datagrams are written after DTLS decryption, and sent datagrams before DTLS encryption. Put the ledger under `local-data/captures/`, and the capture viewer opens it like a recorded session. So you can compare a session with our servers to a session with the real game. The ledger holds the login token of the registration of the test account, so keep it in `local-data/`. `.gitignore` ignores every `ledger.bin`, and `scripts/no-game-data.sh` refuses any tracked file named `ledger.bin` or that starts with `NWDL`.
 
-The world map page (`/web/map.html`) shows the map tiles, the relief, or the relief over the tiles at half strength (the check that both line up). Closer than 4 m per pixel, it also shows the mob spawns, gatherables and landmarks of the world file. The page code is plain JavaScript modules built into the program. `just test-web` runs their tests with the built-in test runner of Node.
+The world map of the live page (`/live`, Layers) shows the map tiles, the relief, or the relief over the tiles at half strength (the check that both line up). Closer than 4 m per pixel, it also shows the mob spawns, gatherables and landmarks of the world file. The page code is plain JavaScript modules built into the program. `just test-web` runs their tests with the built-in test runner of Node.
 
 ### Live panel
 
@@ -662,7 +662,7 @@ The records page (`/records`) searches the client records of the table kinds by 
 
 On a loot table, the records page also has the **drop simulator**. It rolls the table up to 100,000 times with the server's own roll code over the client data and the design files, and shows the chance of each item. It writes nothing. For tables with a tag condition, give the loot tags of the mob (`Common`, ...). **Mobs with no loot** lists the mob types without a loot table. A mob killed by a player rolls its table for the killer and drops a loot bag at its corpse. The killer takes the items from the bag.
 
-The script editor (`/scripts`) builds visual block scripts for the level of the admin tools. Pick blocks (triggers, conditions, actions, `wait`) and drag them. Click an output dot and then a block to link them. Set the values of each block, and click Save. Apply runs the scripts on the sims. The run log under the canvas shows each block that a script passes. Events are waves of mobs (see [content/README.md](content/README.md)). A game master starts and stops them on the live page under "GM events", at the point picked with a right-click on the map.
+Block scripts (triggers, conditions, actions, `wait`) are design files in `content/` (see [content/README.md](content/README.md)); Apply runs them on the sims. The admin site has no script editor. Events are waves of mobs (see [content/README.md](content/README.md)). A game master starts and stops them on the live page under "GM events", at the point picked with a right-click on the map.
 
 The to-do page (`/todo`) keeps the team's tasks in `content/todo.toml`. You can add a task, or import a GitHub issue as a one-time copy. For a private repository, set `[studio] github_token_env`. You can mark who took a task and when it is done, and link the design files that it touches. "Changed design files" lists what differs from the last commit, so you can link those files before you commit.
 

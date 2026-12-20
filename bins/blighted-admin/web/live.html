@@ -10,18 +10,7 @@
 <body class="live-page game">
   <nav class="rail" aria-label="Pages">
     <span class="brand">Blighted Emu</span>
-    <a href="/">Home</a>
-    <a href="/live" aria-current="page">Live</a>
-    <a href="/live3d">Live 3D</a>
-    <a href="/studio">Studio</a>
-    <a href="/records">Records</a>
-    <a href="/scripts">Scripts</a>
-    <a href="/todo">To-do</a>
-    <a href="/gm">GM</a>
-    <a href="/gear">Gear</a>
-    <a href="/staff">Staff</a>
-    <a href="/web/map.html">Map</a>
-    <a href="/web/captures.html">Captures</a>
+    <script src="/web/nav.js"></script>
     <span class="bar-end">
       <span class="status error" id="status" role="status"></span>
       <span class="stream" id="socket" data-state="connecting">connecting</span>
@@ -41,7 +30,21 @@
         <canvas id="map" class="map"></canvas>
         <div class="map-tools">
           <label><input type="checkbox" id="trails" checked> Trails</label>
-          <label><input type="checkbox" id="sleeping"> Sleeping mob spawns</label>
+          <details class="map-layers-menu">
+            <summary>Layers</summary>
+            <div class="game-panel map-layers" aria-label="Layers">
+              <label>Ground
+                <select id="layer">
+                  <option value="tiles">Map</option>
+                  <option value="relief">Relief</option>
+                  <option value="both">Relief over map</option>
+                </select>
+              </label>
+              <label><input type="checkbox" value="vitals" class="spawn-kind"> <i class="swatch" data-kind="vitals"></i> Mob spawns</label>
+              <label><input type="checkbox" value="gatherables" class="spawn-kind"> <i class="swatch" data-kind="gatherables"></i> Gatherables</label>
+              <label><input type="checkbox" value="landmarks" class="spawn-kind"> <i class="swatch" data-kind="landmarks"></i> Landmarks</label>
+            </div>
+          </details>
           <button type="button" id="fit">Whole world</button>
           <button type="button" id="big-map" aria-pressed="false">Big map</button>
         </div>

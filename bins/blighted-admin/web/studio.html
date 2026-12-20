@@ -10,18 +10,7 @@
 <body class="studio-page game">
   <nav class="rail" aria-label="Pages">
     <span class="brand">Blighted Emu</span>
-    <a href="/">Home</a>
-    <a href="/live">Live</a>
-    <a href="/live3d">Live 3D</a>
-    <a href="/studio" aria-current="page">Studio</a>
-    <a href="/records">Records</a>
-    <a href="/scripts">Scripts</a>
-    <a href="/todo">To-do</a>
-    <a href="/gm">GM</a>
-    <a href="/gear">Gear</a>
-    <a href="/staff">Staff</a>
-    <a href="/web/map.html">Map</a>
-    <a href="/web/captures.html">Captures</a>
+    <script src="/web/nav.js"></script>
     <span class="bar-end">
       <span class="status" id="status" role="status"></span>
       <button type="button" id="check">Check</button>
@@ -42,7 +31,7 @@
             <li><b>Save.</b> The file shows in Design files. The game does not change yet.</li>
             <li><b>Apply</b> (top right). It checks every design file, writes the merged game data, and restarts the local world. If a check fails, Problems lists it, and Apply writes nothing.</li>
           </ol>
-          <p>Items, loot, mobs and quests are changed on the Records page. Block scripts are on the Scripts page. Every file format is in <code>content/README.md</code>.</p>
+          <p>Items, loot, mobs and quests are changed on the Records page. Every file format is in <code>content/README.md</code>.</p>
         </details>
         <section class="game-panel apply" id="apply-line" data-phase="idle" aria-label="Apply">
           <h2>Apply</h2>

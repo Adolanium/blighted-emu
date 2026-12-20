@@ -7,8 +7,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use nw_bus::{
-    BusId, CellTable, MOB_STATES, RunningInstance, ScriptLog, ScriptLogLine, SimHeartbeat,
-    SimSnapshot, SnapMob, SnapPlayer,
+    BusId, CellTable, MOB_STATES, RunningInstance, SimHeartbeat, SimSnapshot, SnapMob, SnapPlayer,
 };
 use nw_common::prometheus::Scrape;
 use nw_common::sim_metrics::{METRIC_TICK_SECONDS, ONE_TICK_SECONDS};
@@ -23,8 +22,6 @@ use crate::config::SimSilence;
 
 /// Events the log keeps.
 pub const EVENTS_KEPT: usize = 200;
-/// Script run log lines kept for the script editor.
-pub const SCRIPT_LINES_KEPT: usize = 500;
 /// The tick quantile of the p99 tile.
 const P99: f64 = 0.99;
 const MS_PER_SECOND: f64 = 1_000.0;
@@ -236,38 +233,9 @@ pub struct LiveState {
     bot_prefixes: Vec<String>,
     /// A sim silent for longer than this has left.
     silence: SimSilence,
-    script_lines: VecDeque<ScriptLineView>,
-}
-
-/// One script run log line with the sim that ran it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ScriptLineView {
-    /// The sim.
-    pub sim: String,
-    /// The line.
-    #[serde(flatten)]
-    pub line: ScriptLogLine,
 }
 
 impl LiveState {
-    /// The run log lines of a sim; the newest [`SCRIPT_LINES_KEPT`] stay.
-    pub fn script_log(&mut self, log: ScriptLog) {
-        for line in log.lines {
-            if self.script_lines.len() == SCRIPT_LINES_KEPT {
-                self.script_lines.pop_front();
-            }
-            self.script_lines.push_back(ScriptLineView {
-                sim: log.sim.to_string(),
-                line,
-            });
-        }
-    }
-
-    /// The kept run log lines, oldest first.
-    pub fn script_lines(&self) -> Vec<ScriptLineView> {
-        self.script_lines.iter().cloned().collect()
-    }
-
     /// An empty state that marks players whose names start with one of `bot_prefixes` as bots,
     /// and drops a sim after `silence` without a heartbeat.
     pub fn new(bot_prefixes: Vec<String>, silence: SimSilence) -> Self {
@@ -660,26 +628,6 @@ mod tests {
 
     const NOW: u64 = 1_000_000;
 
-    #[test]
-    fn script_lines_keep_the_newest() {
-        let mut state = LiveState::default();
-        let line = |node: usize| ScriptLogLine {
-            time_ms: 1,
-            script: "s".to_owned(),
-            node: node.to_string(),
-            block: "wait".to_owned(),
-            player: None,
-            note: String::new(),
-        };
-        state.script_log(ScriptLog {
-            sim: BusId::try_from("sim-1".to_owned()).expect("id"),
-            lines: (0..=SCRIPT_LINES_KEPT).map(line).collect(),
-        });
-        let lines = state.script_lines();
-        assert_eq!(lines.len(), SCRIPT_LINES_KEPT);
-        assert_eq!(lines[0].line.node, "1", "the oldest was dropped");
-        assert_eq!(lines[0].sim, "sim-1");
-    }
     const URL: &str = "http://127.0.0.1:9102/metrics";
     const OTHER_URL: &str = "http://127.0.0.1:9104/metrics";
     const SECOND_MS: u64 = 1_000;

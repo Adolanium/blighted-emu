@@ -44,8 +44,6 @@ const INDEX: &str = "index.html";
 const LIVE_PAGE: &str = "live.html";
 /// The home page.
 pub const HOME_PAGE_ROUTE: &str = "/";
-/// The map page, served from the web files.
-pub const MAP_PAGE_ROUTE: &str = "/web/map.html";
 /// The captures page, served from the web files.
 pub const CAPTURES_PAGE_ROUTE: &str = "/web/captures.html";
 /// The live page.
@@ -59,7 +57,6 @@ const GM_PAGE: &str = "gm.html";
 const GEAR_PAGE: &str = "gear.html";
 const RECORDS_PAGE: &str = "records.html";
 const TODO_PAGE: &str = "todo.html";
-const SCRIPTS_PAGE: &str = "scripts.html";
 const STAFF_PAGE: &str = "staff.html";
 /// The GM page.
 pub const GM_PAGE_ROUTE: &str = "/gm";
@@ -71,8 +68,6 @@ pub const STUDIO_PAGE_ROUTE: &str = "/studio";
 pub const RECORDS_PAGE_ROUTE: &str = "/records";
 /// The to-do page.
 pub const TODO_PAGE_ROUTE: &str = "/todo";
-/// The script editor page.
-pub const SCRIPTS_PAGE_ROUTE: &str = "/scripts";
 /// The staff page: the reports queue, the world audit log and the staff actions.
 pub const STAFF_PAGE_ROUTE: &str = "/staff";
 
@@ -192,10 +187,6 @@ pub fn router(state: AppState) -> Router {
         .route(
             TODO_PAGE_ROUTE,
             get(|| web_file(UrlPath(TODO_PAGE.to_owned()))),
-        )
-        .route(
-            SCRIPTS_PAGE_ROUTE,
-            get(|| web_file(UrlPath(SCRIPTS_PAGE.to_owned()))),
         )
         .route(
             STAFF_PAGE_ROUTE,
@@ -563,10 +554,7 @@ mod tests {
         let (status, _, body) = get(app(dir.path()), TODO_PAGE_ROUTE).await;
         assert_eq!(status, StatusCode::OK);
         assert!(String::from_utf8_lossy(&body).contains("/web/todo.js"));
-        let (status, _, body) = get(app(dir.path()), SCRIPTS_PAGE_ROUTE).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(String::from_utf8_lossy(&body).contains("/web/scripts.js"));
-        for file in ["todo.js", "todo-model.js", "scripts.js", "script-edit.js"] {
+        for file in ["todo.js", "todo-model.js"] {
             let (status, _, _) = get(app(dir.path()), &format!("/web/{file}")).await;
             assert_eq!(status, StatusCode::OK, "{file}");
         }
@@ -714,14 +702,29 @@ mod tests {
                 .with_shapes(LevelShapes::of_index(index.clone())),
             )
         };
-        let (status, _, body) = get(with_shapes(), "/api/world/shapes?x=0&y=0&half=10").await;
+        let word = |body: &[u8], at: usize| {
+            u32::from_le_bytes(body[at * 4..at * 4 + 4].try_into().expect("four bytes"))
+        };
+        let (status, content_type, body) =
+            get(with_shapes(), "/api/world/shapes?x=0&y=0&half=10").await;
         assert_eq!(status, StatusCode::OK);
-        let answer: serde_json::Value = serde_json::from_slice(&body).expect("json");
-        assert_eq!(answer["triangles"].as_array().map(Vec::len), Some(12 * 3));
-        assert_eq!(answer["points"].as_array().map(Vec::len), Some(8 * 3));
-        assert_eq!(answer["complete"], serde_json::Value::Bool(true));
+        assert_eq!(content_type.as_deref(), Some("application/octet-stream"));
+        let (corners, triangles) = (8, 12);
+        assert_eq!(word(&body, 0), corners);
+        assert_eq!(word(&body, 1), triangles);
+        assert_eq!(word(&body, 2), 1, "complete");
+        assert_eq!(
+            body.len(),
+            4 * (crate::shapes::SHAPES_HEADER_WORDS + 3 * 8 + 3 * 12)
+        );
+        let (status, _, body) = get(with_shapes(), "/api/world/shapes?x=0&y=0&half=10&max=5").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(word(&body, 1), 0, "the box does not fit five triangles");
+        assert_eq!(word(&body, 2), 0, "not complete");
         let (status, _, _) = get(with_shapes(), "/api/world/shapes?x=0&y=0&half=5000").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "too large a square");
+        let (status, _, _) = get(with_shapes(), "/api/world/shapes?x=0&y=0&half=10&max=0").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "no budget");
     }
 
     #[tokio::test]

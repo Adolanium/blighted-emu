@@ -22,7 +22,6 @@ pub fn asset(name: &str) -> Option<Asset> {
     let (content_type, body) = match name {
         "index.html" => (HTML, include_str!("../web/index.html")),
         "style.css" => (CSS, include_str!("../web/style.css")),
-        "map.html" => (HTML, include_str!("../web/map.html")),
         "map.js" => (JS, include_str!("../web/map.js")),
         "live.html" => (HTML, include_str!("../web/live.html")),
         "live.js" => (JS, include_str!("../web/live.js")),
@@ -31,6 +30,7 @@ pub fn asset(name: &str) -> Option<Asset> {
         "entity.js" => (JS, include_str!("../web/entity.js")),
         "palette.js" => (JS, include_str!("../web/palette.js")),
         "theme.js" => (JS, include_str!("../web/theme.js")),
+        "nav.js" => (JS, include_str!("../web/nav.js")),
         "view.js" => (JS, include_str!("../web/view.js")),
         "hex.js" => (JS, include_str!("../web/hex.js")),
         "tables.js" => (JS, include_str!("../web/tables.js")),
@@ -57,9 +57,6 @@ pub fn asset(name: &str) -> Option<Asset> {
         "records.js" => (JS, include_str!("../web/records.js")),
         "record-edit.js" => (JS, include_str!("../web/record-edit.js")),
         "todo.html" => (HTML, include_str!("../web/todo.html")),
-        "scripts.html" => (HTML, include_str!("../web/scripts.html")),
-        "scripts.js" => (JS, include_str!("../web/scripts.js")),
-        "script-edit.js" => (JS, include_str!("../web/script-edit.js")),
         "todo.js" => (JS, include_str!("../web/todo.js")),
         "todo-model.js" => (JS, include_str!("../web/todo-model.js")),
         "captures.html" => (HTML, include_str!("../web/captures.html")),
@@ -91,6 +88,7 @@ mod tests {
             "entity.js",
             "palette.js",
             "theme.js",
+            "nav.js",
             "map.js",
             "view.js",
             "hex.js",
@@ -101,7 +99,6 @@ mod tests {
         ] {
             assert_eq!(asset(script).map(|file| file.content_type), Some(JS));
         }
-        assert_eq!(asset("map.html").map(|file| file.content_type), Some(HTML));
         assert_eq!(asset("live.html").map(|file| file.content_type), Some(HTML));
         assert_eq!(
             asset("captures.html").map(|file| file.content_type),

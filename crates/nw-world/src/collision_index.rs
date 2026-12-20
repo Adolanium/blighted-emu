@@ -549,10 +549,12 @@ impl CollisionIndex {
             + size_of_val(self.grid.items.as_slice())
     }
 
-    /// The bodies whose ground-plane bounds meet the box from `min` to `max` (x, y), as
-    /// world-space triangles, at most `max_triangles` of them, the largest bodies first. A round
-    /// shape is a ring of [`ROUND_SIDES`] sides; a body that does not fit whole under the limit
-    /// is left out, and the answer is then not complete.
+    /// The triangles of the bodies whose ground-plane bounds meet the box from `min` to `max`
+    /// (x, y), in world space, at most `max_triangles` of them, the largest bodies first. Of each
+    /// body only the triangles whose own ground-plane bounds meet the box are kept, so a body as
+    /// wide as the level gives only its part in the box. A round shape is a ring of
+    /// [`ROUND_SIDES`] sides; a body whose kept triangles do not fit under the limit is left out,
+    /// and the answer is then not complete.
     pub fn triangles_in(
         &self,
         min: [f32; 2],
@@ -594,21 +596,34 @@ impl CollisionIndex {
                 continue;
             };
             let (points, triangles) = local_triangles(geometry);
-            if out.triangles.len() + triangles.len() > max_triangles {
+            let world: Vec<Vec3> = points
+                .iter()
+                .map(|&point| transform_point(&placed.body.place, point))
+                .collect();
+            let kept: Vec<[u32; 3]> = triangles
+                .into_iter()
+                .filter(|triangle| {
+                    (0..2).all(|axis| {
+                        let along = triangle.map(|corner| world[corner as usize][axis]);
+                        along.iter().copied().fold(f32::INFINITY, f32::min) <= max[axis]
+                            && along.iter().copied().fold(f32::NEG_INFINITY, f32::max) >= min[axis]
+                    })
+                })
+                .collect();
+            if out.triangles.len() + kept.len() > max_triangles {
                 out.complete = false;
                 continue;
             }
-            let base = small_index(out.points.len());
-            out.points.extend(
-                points
-                    .iter()
-                    .map(|&point| transform_point(&placed.body.place, point)),
-            );
-            out.triangles.extend(
-                triangles
-                    .iter()
-                    .map(|triangle| triangle.map(|corner| corner + base)),
-            );
+            let mut renumbered: HashMap<u32, u32> = HashMap::new();
+            for triangle in kept {
+                let corners = triangle.map(|corner| {
+                    *renumbered.entry(corner).or_insert_with(|| {
+                        out.points.push(world[corner as usize]);
+                        small_index(out.points.len() - 1)
+                    })
+                });
+                out.triangles.push(corners);
+            }
         }
         out
     }
@@ -2227,6 +2242,38 @@ mod tests {
         );
         let all = index.triangles_in([0.0, 0.0], [1_000.0, 1_000.0], usize::MAX);
         assert_eq!(all.triangles.len(), 24, "two boxes, each once");
+    }
+
+    #[test]
+    fn triangles_in_keep_only_the_part_of_a_wide_body_in_the_box() {
+        let far = 1_000.0;
+        let index = index(
+            vec![Geometry::Mesh {
+                points: vec![
+                    [0.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    [far, far, 0.0],
+                    [far + 1.0, far, 0.0],
+                    [far, far + 1.0, 0.0],
+                ],
+                triangles: vec![[0, 1, 2], [3, 4, 5]],
+            }],
+            vec![Body {
+                geometry: 0,
+                place: moved(0.0, 0.0, 0.0),
+            }],
+        );
+        let near = index.triangles_in([-5.0, -5.0], [5.0, 5.0], usize::MAX);
+        assert!(near.complete);
+        assert_eq!(
+            near.triangles,
+            vec![[0, 1, 2]],
+            "only the triangle in the box"
+        );
+        assert_eq!(near.points.len(), 3, "only its corners");
+        let both = index.triangles_in([-5.0, -5.0], [far + 5.0, far + 5.0], usize::MAX);
+        assert_eq!(both.triangles.len(), 2);
     }
 
     #[test]

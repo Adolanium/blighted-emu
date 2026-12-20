@@ -8,6 +8,8 @@ export const MOB_STATES = ['asleep', 'idle', 'chase', 'attack', 'return', 'dead'
 export const KINDS = Object.freeze({ PLAYER: 'player', BOT: 'bot', MOB: 'mob' });
 
 const KIND_NAMES = { [KINDS.PLAYER]: 'Player', [KINDS.BOT]: 'Bot', [KINDS.MOB]: 'Mob' };
+/** The plain name of each spawn layer kind. */
+const SPAWN_NAMES = { vitals: 'Mob spawn', gatherables: 'Gatherable', landmarks: 'Landmark' };
 const POSITION_DECIMALS = 1;
 
 /** A player's state word: dead, frozen (in a handoff) or alive. */
@@ -76,4 +78,10 @@ export function selectionRows(entity) {
     ['Position', position(entity.x, entity.y, entity.z)],
     ['State', entity.state],
   ];
+}
+
+/** The status line of a picked spawn point of the map layers (mob spawn, gatherable, landmark). */
+export function spawnText(spawn) {
+  const level = spawn.level === null || spawn.level === undefined ? '' : ` level ${spawn.level}`;
+  return `${SPAWN_NAMES[spawn.kind] ?? spawn.kind} ${spawn.id}${level} at ${spawn.x.toFixed(1)}, ${spawn.y.toFixed(1)}`;
 }
