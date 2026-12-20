@@ -13,6 +13,7 @@
     ['/records', 'Records'],
     ['/issues', 'Issues'],
     ['/web/captures.html', 'Captures'],
+    ['/settings', 'Settings'],
   ]);
 
   /** The links of the bar for the page at `pathname`, the current one marked. */

@@ -39,6 +39,8 @@ use crate::relay::config::load_relay_config;
 use crate::relay::front::{AgentLink, accept_agents, relay_agent_tls, relay_router};
 use crate::relay::keys::write_relay_keys;
 use crate::server::{AppState, router};
+use crate::settings::Roots;
+use crate::settings::api::apply_saved;
 use crate::shapes::LevelShapes;
 use crate::staff::{Staff, StaffStore};
 use crate::studio::{LoadWorld, Studio};
@@ -167,6 +169,14 @@ pub fn serve(config_path: &Path) -> Result<(), RunError> {
                 Some(coverage) => state.with_coverage(coverage.clone()),
                 None => state,
             };
+            // A site behind a relay serves no captures, so it picks no folder either.
+            let state = match (&config.folders, front) {
+                (Some(folders), Front::Local(_) | Front::Https(..)) => {
+                    state.with_folder_roots(Roots::new(&folders.roots))
+                }
+                _ => state,
+            };
+            tokio::spawn(apply_saved(state.clone()));
             let state = match &config.live {
                 Some(live) => {
                     state.with_commands(Commands::over_bus(&live.nats_url, live.world_id))

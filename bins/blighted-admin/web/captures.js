@@ -138,7 +138,7 @@ async function loadSessions() {
   if (page.sessions.length === 0) {
     const item = document.createElement('li');
     item.className = 'muted';
-    item.textContent = 'No recording matches. Clear the search, or put ledger.bin files in local-data/captures.';
+    item.textContent = 'No recording matches. Clear the search, or pick a captures folder on the Settings page.';
     list.append(item);
   }
   for (const session of page.sessions) {
@@ -644,6 +644,18 @@ async function start() {
   }
   showSpeeds();
   await loadSessions();
+  await openAsked();
+}
+
+/** Opens the recording and time the address asks for (a pin of the Issues page). */
+async function openAsked() {
+  const asked = new URLSearchParams(location.search);
+  const id = asked.get('session');
+  if (!id) return;
+  const session = page.sessions.find((listed) => listed.id === id) ?? { id };
+  await openSession(session);
+  const atMs = Number(asked.get('at'));
+  if (page.replay && Number.isFinite(atMs)) seekTo(atMs);
 }
 
 start().catch((error) => {

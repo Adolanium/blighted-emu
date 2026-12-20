@@ -908,6 +908,23 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 .coverage-part .table-scroll { flex: 1; min-height: 0; overflow: auto; }
 .coverage-source { margin: 0 0 10px; padding-left: 18px; color: var(--gm-mute); }
 .next-list { flex: 1; min-height: 0; overflow-y: auto; }
+/* Coverage and Record next: the list, and the map of the picked type beside it. */
+.coverage-split { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; flex: 1; min-height: 0; }
+.coverage-split.with-spots { grid-template-columns: minmax(0, 1fr) minmax(360px, 42%); }
+.coverage-split > .table-scroll, .coverage-split > .next-list { min-height: 0; overflow: auto; }
+.coverage-split tr.clickable:focus-visible { outline: 1px solid var(--gm-gold); }
+.spots-panel { display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow-y: auto; }
+.spots-panel[hidden] { display: none; }
+.spots-title { margin: 0; font: 600 15px var(--font-serif); letter-spacing: 0.04em; overflow-wrap: anywhere; }
+.spots-line { margin: 0; }
+.spots-map { flex: 1 0 300px; }
+.spots-near { margin: 0; padding-left: 18px; color: var(--gm-mute); max-height: 30%; overflow-y: auto; }
+.spots-near button { text-transform: none; letter-spacing: 0; }
+.next-go { margin: 0; color: var(--gm-gold); }
+.next-list li.next-group { padding: 14px 0 4px; font: 600 12px var(--font-serif); letter-spacing: 0.12em; text-transform: uppercase; color: var(--gm-mute); }
+@media (max-width: 900px) {
+  .coverage-split.with-spots { grid-template-columns: minmax(0, 1fr); }
+}
 .next-list li { display: flex; flex-direction: column; gap: 6px; padding: 12px 0; }
 .issues-column { display: flex; flex-direction: column; gap: 22px; min-height: 0; }
 .issues-column .gm { padding: 0; margin-bottom: 8px; }
@@ -1020,3 +1037,20 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 .gear-icon { width: 48px; height: 48px; background: var(--gm-row); }
 .gear-icon img { width: 100%; height: 100%; object-fit: contain; }
 .gear-pager { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+
+/* Settings: a card per folder the site reads, and the folder picker under them. */
+.settings-board { display: flex; flex-direction: column; gap: 14px; padding: 22px; height: 100%; min-height: 0; overflow-y: auto; }
+.settings-note { margin: 0; color: var(--warn); }
+.settings-folders { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 22px; }
+.folder-card { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
+.folder-card p { margin: 0; }
+.folder-path, .picker-path { overflow-wrap: anywhere; color: var(--gm-ink); }
+.folder-holds { color: var(--gm-mute); }
+.folder-holds.usable, .picker-holds.usable { color: var(--gm-gold); }
+.folder-picker { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+.folder-picker[hidden] { display: none; }
+.picker-bar, .picker-actions { padding: 0; }
+.picker-holds { margin: 0; color: var(--gm-mute); }
+.folder-rows { max-height: 50vh; margin: 0 -20px; }
+.folder-rows li { display: flex; flex-direction: row; align-items: baseline; gap: 14px; padding: 6px 20px; }
+.game .folder-open { text-transform: none; letter-spacing: 0; font: 14px var(--font-body); text-align: left; }

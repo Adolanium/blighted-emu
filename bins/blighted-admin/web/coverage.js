@@ -1,10 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The parts of the Issues page: the tabs, the coverage list (one row per message type and side)
-// and the record-next list. Coverage loads the first time its tab opens.
+// and the record-next list, each with the map of where retail saw the picked type. Coverage
+// loads the first time its tab opens.
 
-import { ALL, classTotals, firstFilter, shortName, classWord, judgeWord, ourText, rowsIn, sideWord, sourceLines } from '/web/coverage-model.js';
+import { ALL, classTotals, firstFilter, nearText, otherMapText, pinsLine, replayUrl, shortName, classWord, judgeWord, ourText, rowsIn, sideWord, sourceLines, spotsLine } from '/web/coverage-model.js';
+import { WorldMap } from '/web/map.js';
+import { SIGNAL } from '/web/palette.js';
+import { boxAround } from '/web/view.js';
 
 const COVERAGE_URL = '/api/coverage';
+const SPOTS_URL = '/api/coverage/spots';
+const WORLD_INFO_URL = '/api/world/info';
+/** How often a page asks again while the spots are read. */
+const SPOTS_POLL_MS = 4_000;
+/** Room around the pins when the map fits them, metres. */
+const PIN_MARGIN_M = 200;
+const KNOWN_PIN = SIGNAL.ORANGE;
+const UNKNOWN_PIN = SIGNAL.STONE;
 /** The most rows drawn at once; a filter shows the rest. */
 const ROWS_DRAWN = 400;
 const COLUMNS = Object.freeze(['Type', 'Side', 'Retail recordings', 'Our server', 'State', 'Proof']);
@@ -16,7 +28,94 @@ const elements = {
   source: document.getElementById('coverage-source'),
   table: document.getElementById('coverage-table'),
   next: document.getElementById('next-list'),
+  nextSpots: document.getElementById('next-spots'),
 };
+/** The world map facts, fetched once for both maps. */
+let worldInfo = null;
+
+/** Opens the recording of a pin at its time in a new tab. */
+function openReplay(session, atMs) {
+  window.open(replayUrl(session, atMs), '_blank', 'noopener');
+}
+
+/** The map of where retail saw one type, beside a list. */
+class SpotsPanel {
+  constructor(root) {
+    this.root = root;
+    this.split = root.closest('.coverage-split');
+    this.title = root.querySelector('[data-spots-title]');
+    this.line = root.querySelector('[data-spots-line]');
+    this.canvas = root.querySelector('[data-spots-map]');
+    this.near = root.querySelector('[data-spots-near]');
+    this.map = null;
+    this.request = 0;
+    this.timer = null;
+  }
+
+  async worldMap() {
+    if (this.map) return this.map;
+    worldInfo ??= fetch(WORLD_INFO_URL).then((response) => response.json());
+    this.map = new WorldMap(this.canvas, await worldInfo);
+    this.map.onSelect((item) => {
+      if (item?.session) openReplay(item.session, item.at_ms);
+    });
+    return this.map;
+  }
+
+  /** Shows where retail saw type `index` of `side`; asks again while the spots are read. */
+  async show(side, index, name) {
+    clearTimeout(this.timer);
+    const request = ++this.request;
+    this.root.hidden = false;
+    this.split.classList.add('with-spots');
+    this.title.textContent = `Where retail saw ${index} ${shortName(name)} · ${sideWord(side)}`;
+    const response = await fetch(`${SPOTS_URL}?${new URLSearchParams({ side, index: String(index) })}`);
+    if (request !== this.request) return;
+    if (!response.ok) {
+      this.line.textContent = `The spots did not load: ${response.status}. Click the type again.`;
+      return;
+    }
+    const view = await response.json();
+    if (request !== this.request) return;
+    if (!view.available) {
+      this.line.textContent = view.next_step;
+      return;
+    }
+    this.line.textContent = pinsLine(view);
+    if (!view.spots.ready) {
+      this.timer = setTimeout(() => this.show(side, index, name), SPOTS_POLL_MS);
+    }
+    const map = await this.worldMap();
+    const points = view.pins.map((pin, number) => ({
+      key: `pin-${number}`,
+      x: pin.x,
+      y: pin.y,
+      color: pin.known ? KNOWN_PIN : UNKNOWN_PIN,
+      session: pin.session,
+      at_ms: pin.at_ms,
+    }));
+    map.setPoints(points);
+    const box = boxAround(points, PIN_MARGIN_M);
+    if (box) map.fit(box);
+    else map.fit();
+    this.near.replaceChildren(
+      ...view.near.map((place) => Object.assign(document.createElement('li'), { textContent: `Near ${nearText(place)}` })),
+      ...view.other_maps.map((other) => {
+        const item = document.createElement('li');
+        const open = document.createElement('button');
+        open.type = 'button';
+        open.textContent = `Open ${otherMapText(other)}`;
+        open.title = 'Opens the first recording on this map at that time';
+        open.addEventListener('click', () => openReplay(other.session, other.at_ms));
+        item.append(open);
+        return item;
+      }),
+    );
+  }
+}
+
+const coverageSpots = new SpotsPanel(document.getElementById('coverage-spots'));
+const nextSpots = new SpotsPanel(document.getElementById('next-map'));
 /** The coverage view, once loaded. */
 let view = null;
 /** True once the first load started. */
@@ -38,6 +137,13 @@ function drawRows() {
   }
   const lines = shown.slice(0, ROWS_DRAWN).map((row) => {
     const line = document.createElement('tr');
+    line.className = 'clickable';
+    line.tabIndex = 0;
+    const showSpots = () => coverageSpots.show(row.side, row.index, row.name);
+    line.addEventListener('click', showSpots);
+    line.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') showSpots();
+    });
     cell(line, `${row.index} ${shortName(row.name)}`);
     line.firstChild.title = row.name ?? '';
     cell(line, sideWord(row.side));
@@ -67,7 +173,7 @@ function drawNext() {
     elements.next.replaceChildren(empty);
     return;
   }
-  elements.next.replaceChildren(...view.next.map((step) => {
+  elements.next.replaceChildren(...view.next.flatMap((step, number) => {
     const item = document.createElement('li');
     const title = document.createElement('b');
     title.textContent = `${step.index} ${shortName(step.name)} · ${sideWord(step.side)} · ${step.sessions} recordings now`;
@@ -75,8 +181,50 @@ function drawNext() {
     text.className = 'issue-text';
     text.textContent = step.steps;
     item.append(title, text);
-    return item;
+    if (step.go_to) {
+      const go = document.createElement('p');
+      go.className = 'next-go';
+      go.textContent = step.go_to;
+      item.append(go);
+    }
+    if (step.sessions > 0) {
+      const show = document.createElement('button');
+      show.type = 'button';
+      show.textContent = 'Show on the map';
+      show.addEventListener('click', () => nextSpots.show(step.side, step.index, step.name));
+      item.append(show);
+    }
+    const groupStarts = number === 0 || (view.next[number - 1].sessions === 0) !== (step.sessions === 0);
+    return groupStarts ? [groupHead(step.sessions === 0), item] : [item];
   }));
+  drawSpotsState();
+}
+
+/** The head of a Record next group: the types no retail recording has, or the few-seen ones. */
+function groupHead(neverSeen) {
+  const head = document.createElement('li');
+  head.className = 'next-group';
+  head.textContent = neverSeen
+    ? 'No retail recording has these yet.'
+    : 'Seen in only one or two retail recordings: record them again where retail saw them.';
+  return head;
+}
+
+/** The line over Record next while the spots are read; asks again until they are. */
+function drawSpotsState() {
+  elements.nextSpots.hidden = view.spots.ready;
+  elements.nextSpots.textContent = view.spots.ready ? '' : spotsLine(view.spots);
+  if (!view.spots.ready) setTimeout(refreshNext, SPOTS_POLL_MS);
+}
+
+/** Reads the coverage again and draws Record next with the new "go to" lines. */
+async function refreshNext() {
+  const response = await fetch(COVERAGE_URL);
+  if (!response.ok) return;
+  const fresh = await response.json();
+  if (!fresh.available) return;
+  view = fresh;
+  drawNext();
 }
 
 function lines(texts) {

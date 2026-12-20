@@ -7,10 +7,11 @@
 
 pub mod api;
 pub mod judge;
+pub mod spots;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::captures::catalog::is_retail;
 use crate::live::state::WireTotals;
@@ -72,7 +73,7 @@ const SECONDS_PER_MINUTE: u64 = 60;
 const NO_ACTIVITY: &str = "Other";
 
 /// Who sends a type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Side {
     /// The client sends it; our server handles it.
@@ -119,6 +120,8 @@ pub struct Hint {
 pub struct CaptureCounts {
     /// Retail ledgers read.
     pub ledgers: u32,
+    /// Their ids, sorted.
+    pub recordings: Vec<String>,
     /// By side and type.
     pub retail: BTreeMap<(Side, u64), Retail>,
     /// Class names by type.
@@ -245,6 +248,7 @@ impl CaptureCounts {
             .catalog_sides
             .retain(|index, _| !members.contains(index));
         counts.ledgers = u32::try_from(ledgers.len()).unwrap_or(u32::MAX);
+        counts.recordings = ledgers.into_keys().map(str::to_owned).collect();
         counts
     }
 }
@@ -422,6 +426,8 @@ pub struct NextRecording {
     pub sessions: u32,
     /// What to do.
     pub steps: String,
+    /// Where retail saw it, once the spots are read.
+    pub go_to: Option<String>,
 }
 
 /// The minutes of the ledger `spot` that held [`WANTED_MESSAGES`] messages, at least one.
@@ -466,9 +472,11 @@ fn steps(row: &Row, counts: &CaptureCounts) -> String {
 }
 
 /// The types to record next: those with fewer than [`ENOUGH_SESSIONS`] retail ledgers and a
-/// known side. Fewest ledgers first; among those, the types our sims met most (players send
-/// them to us, so retail's answer is wanted most), then the fewest retail messages (the widest
-/// range of what retail does).
+/// known side, in two groups of [`NEXT_LIMIT`] at most: the types no ledger has, then the types
+/// a few ledgers have (their spots say where to record them again). In each group, fewest
+/// ledgers first; among those, the types our sims met most (players send them to us, so
+/// retail's answer is wanted most), then the fewest retail messages (the widest range of what
+/// retail does).
 pub fn record_next(rows: &[Row], counts: &CaptureCounts) -> Vec<NextRecording> {
     let mut wanted: Vec<&Row> = rows
         .iter()
@@ -483,15 +491,23 @@ pub fn record_next(rows: &[Row], counts: &CaptureCounts) -> Vec<NextRecording> {
             row.index,
         )
     });
-    wanted
-        .into_iter()
-        .take(NEXT_LIMIT)
+    let never = wanted
+        .iter()
+        .filter(|row| row.sessions == 0)
+        .take(NEXT_LIMIT);
+    let few = wanted
+        .iter()
+        .filter(|row| row.sessions > 0)
+        .take(NEXT_LIMIT);
+    never
+        .chain(few)
         .map(|row| NextRecording {
             side: row.side,
             index: row.index,
             name: row.name.clone(),
             sessions: row.sessions,
             steps: steps(row, counts),
+            go_to: None,
         })
         .collect()
 }
@@ -546,6 +562,10 @@ total\tM\t12\tMB::Other\t5\t1\n";
     fn the_index_counts_retail_ledgers_once() {
         let counts = CaptureCounts::parse(INDEX);
         assert_eq!(counts.ledgers, 2);
+        assert_eq!(
+            counts.recordings,
+            ["retail/a/ledger.bin", "retail/b/ledger.bin"]
+        );
         let moves = &counts.retail[&(Side::Client, 1589)];
         assert_eq!((moves.sessions, moves.messages), (2, 150));
         let best = moves.best.as_ref().expect("best");
@@ -621,6 +641,30 @@ total\tM\t12\tMB::Other\t5\t1\n";
         let next = record_next(&listed, &counts);
         let order: Vec<u64> = next.iter().map(|step| step.index).collect();
         assert_eq!(order, vec![3000, 3002, 2071, 1589]);
+        let many: Vec<Row> = (0..2 * NEXT_LIMIT as u64)
+            .map(|index| Row {
+                index,
+                side: Side::Client,
+                sessions: 1,
+                ..listed[0].clone()
+            })
+            .collect();
+        let none_seen: Vec<Row> = many
+            .iter()
+            .map(|row| Row {
+                sessions: 0,
+                ..row.clone()
+            })
+            .collect();
+        let both: Vec<Row> = none_seen.into_iter().chain(many).collect();
+        let grouped = record_next(&both, &counts);
+        assert_eq!(
+            grouped.len(),
+            2 * NEXT_LIMIT,
+            "each group keeps its own limit"
+        );
+        assert_eq!(grouped[NEXT_LIMIT - 1].sessions, 0);
+        assert!(grouped[NEXT_LIMIT].sessions > 0);
         assert!(next[1].steps.contains("What it is: Watches a player."));
         assert!(next[0].steps.contains("Do this: Fishing. A cast."));
         assert!(next[2].steps.contains("First Town"));

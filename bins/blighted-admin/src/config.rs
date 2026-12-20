@@ -51,6 +51,17 @@ pub struct AdminConfig {
     pub issues: Option<IssuesConfig>,
     /// The coverage list; without it the Issues page says how to set it.
     pub coverage: Option<CoverageConfig>,
+    /// The folders the Settings page may pick from; without it the picker is off.
+    pub folders: Option<FoldersConfig>,
+}
+
+/// `[folders]`: the only folders the Settings page lists and accepts, with every folder below
+/// them. A folder outside them is refused, a link that leads out too.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FoldersConfig {
+    /// The allowed folders.
+    pub roots: Vec<PathBuf>,
 }
 
 /// `[issues]`: an outside issue list (for example a bug triage ledger) that the Issues page can
@@ -405,6 +416,16 @@ pub fn load_admin_config(path: &Path) -> Result<AdminConfig, AdminConfigError> {
         });
     }
     if config
+        .folders
+        .as_ref()
+        .is_some_and(|folders| folders.roots.is_empty())
+    {
+        return Err(AdminConfigError::Invalid {
+            key: "folders.roots",
+            reason: "must name at least one folder",
+        });
+    }
+    if config
         .issues
         .as_ref()
         .is_some_and(|issues| !crate::issues::is_web_link(issues.import_url.trim()))
@@ -627,6 +648,27 @@ mod tests {
             load_admin_config(&path),
             Err(AdminConfigError::Invalid {
                 key: "issues.import_url",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn the_folder_picker_is_off_by_default_and_needs_a_root() {
+        assert_eq!(
+            load_changed("[studio]", "[studio]\n")
+                .expect("config")
+                .folders,
+            None
+        );
+        let config = committed() + "\n[folders]\nroots = []\n";
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("blighted-admin.toml");
+        std::fs::write(&path, &config).expect("write");
+        assert!(matches!(
+            load_admin_config(&path),
+            Err(AdminConfigError::Invalid {
+                key: "folders.roots",
                 ..
             })
         ));

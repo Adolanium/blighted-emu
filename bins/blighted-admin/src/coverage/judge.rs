@@ -10,6 +10,7 @@ use nw_capture::{CLIENT_TO_SERVER, SERVER_TO_CLIENT, SessionIndex};
 use retail_bot::run::{BOT_LEDGER_FILE, REPORT_FILE};
 
 use super::{JudgeTypes, Side};
+use crate::settings::inside_fence;
 
 /// The report line of a run whose start matched retail.
 const SAME_START: &str = "START DIFFERS\tnone";
@@ -26,14 +27,15 @@ pub fn passed(text: &str) -> bool {
 }
 
 /// Every run folder below `dir` (one level) with its report's change time; a folder that does
-/// not read is skipped.
-pub fn run_folders(dir: &Path) -> RunList {
+/// not read, or a link out of `fence`, is skipped.
+pub fn run_folders(dir: &Path, fence: Option<&[PathBuf]>) -> RunList {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut runs: RunList = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
+        .filter(|folder| inside_fence(folder, fence))
         .filter_map(|folder| {
             let changed = std::fs::metadata(folder.join(REPORT_FILE))
                 .and_then(|meta| meta.modified())
@@ -101,10 +103,10 @@ mod tests {
         std::fs::create_dir(dir.path().join("run-1")).expect("run");
         std::fs::write(dir.path().join("run-1").join(REPORT_FILE), "x").expect("report");
         std::fs::create_dir(dir.path().join("empty")).expect("empty");
-        let runs = run_folders(dir.path());
+        let runs = run_folders(dir.path(), None);
         assert_eq!(runs.len(), 1);
         assert!(runs[0].0.ends_with("run-1"));
-        assert!(run_folders(&dir.path().join("missing")).is_empty());
+        assert!(run_folders(&dir.path().join("missing"), None).is_empty());
         let types = judge_types(&runs);
         assert_eq!(types.runs, 0, "a run with no ledger is not counted");
     }

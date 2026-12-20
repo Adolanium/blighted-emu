@@ -2,7 +2,10 @@
 //! Where logins, ranks, the audit log and the issue list are kept: the global database, or
 //! memory in tests.
 
-use nw_db::{AdminRank, AuditEntry, AuditRow, DbError, IssueFields, IssueRow, PgPool, RankRow};
+use nw_db::{
+    AdminRank, AuditEntry, AuditRow, DbError, FolderKind, IssueFields, IssueRow, PgPool,
+    PickedFolder, RankRow,
+};
 use uuid::Uuid;
 
 /// The login data of one username.
@@ -193,6 +196,39 @@ impl Store {
         }
     }
 
+    /// The folders picked on the Settings page.
+    pub async fn picked_folders(&self) -> Result<Vec<PickedFolder>, DbError> {
+        match self {
+            Self::Postgres(pool) => nw_db::picked_folders(pool).await,
+            #[cfg(test)]
+            Self::Memory(memory) => Ok(memory::lock(memory).folders.clone()),
+        }
+    }
+
+    /// Sets the folder of `kind` to `path`, picked by `changed_by`.
+    pub async fn pick_folder(
+        &self,
+        kind: FolderKind,
+        path: &str,
+        changed_by: &str,
+    ) -> Result<(), DbError> {
+        match self {
+            Self::Postgres(pool) => nw_db::pick_folder(pool, kind, path, changed_by).await,
+            #[cfg(test)]
+            Self::Memory(memory) => {
+                let mut memory = memory::lock(memory);
+                memory.folders.retain(|folder| folder.kind != kind);
+                memory.folders.push(PickedFolder {
+                    kind,
+                    path: path.to_owned(),
+                    changed_by: changed_by.to_owned(),
+                    changed_at_unix_ms: 0,
+                });
+                Ok(())
+            }
+        }
+    }
+
     /// Adds an issue; returns its number.
     pub async fn create_issue(&self, fields: &IssueFields) -> Result<i64, DbError> {
         match self {
@@ -254,6 +290,8 @@ pub mod memory {
         pub audit: Vec<AuditEntry>,
         /// The issues, oldest first.
         pub issues: Vec<IssueRow>,
+        /// The picked folders.
+        pub folders: Vec<PickedFolder>,
     }
 
     impl MemoryStore {

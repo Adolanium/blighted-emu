@@ -30,6 +30,8 @@ use crate::live::bots::bot_routes;
 use crate::live::stream::live_routes;
 use crate::places::PLACES_ROUTE;
 use crate::relief::relief_tile;
+use crate::settings::Roots;
+use crate::settings::api::settings_routes;
 use crate::shapes::{LevelShapes, SHAPES_ROUTE, shapes};
 use crate::staff::Staff;
 use crate::staff::api::staff_routes;
@@ -59,6 +61,7 @@ const GEAR_PAGE: &str = "gear.html";
 const RECORDS_PAGE: &str = "records.html";
 const ISSUES_PAGE: &str = "issues.html";
 const STAFF_PAGE: &str = "staff.html";
+const SETTINGS_PAGE: &str = "settings.html";
 /// The GM page.
 pub const GM_PAGE_ROUTE: &str = "/gm";
 /// The gear page: every item of the game, given to a player online.
@@ -71,6 +74,8 @@ pub const RECORDS_PAGE_ROUTE: &str = "/records";
 pub const ISSUES_PAGE_ROUTE: &str = "/issues";
 /// The staff page: the reports queue, the world audit log and the staff actions.
 pub const STAFF_PAGE_ROUTE: &str = "/staff";
+/// The Settings page: the folders the site reads.
+pub const SETTINGS_PAGE_ROUTE: &str = "/settings";
 
 /// What every route shares.
 #[derive(Debug, Clone)]
@@ -90,7 +95,9 @@ pub struct AppState {
     /// The outside issue list of `[issues]`.
     pub(crate) issues: Option<Arc<IssuesConfig>>,
     /// The coverage list of `[coverage]`.
-    pub(crate) coverage: Option<Arc<Coverage>>,
+    pub(crate) coverage: Arc<Coverage>,
+    /// The folders the Settings page may pick from (`[folders]`).
+    pub(crate) folder_roots: Option<Arc<Roots>>,
 }
 
 impl AppState {
@@ -116,7 +123,8 @@ impl AppState {
             staff: None,
             item_icons: None,
             issues: None,
-            coverage: None,
+            coverage: Arc::default(),
+            folder_roots: None,
         }
     }
 
@@ -168,7 +176,15 @@ impl AppState {
     /// The same state with the coverage list of `config`.
     pub fn with_coverage(self, config: CoverageConfig) -> Self {
         Self {
-            coverage: Some(Arc::new(Coverage::new(config))),
+            coverage: Arc::new(Coverage::new(Some(&config))),
+            ..self
+        }
+    }
+
+    /// The same state with the folder picker over `roots`.
+    pub fn with_folder_roots(self, roots: Roots) -> Self {
+        Self {
+            folder_roots: Some(Arc::new(roots)),
             ..self
         }
     }
@@ -212,6 +228,10 @@ pub fn router(state: AppState) -> Router {
             get(|| web_file(UrlPath(STAFF_PAGE.to_owned()))),
         )
         .route(
+            SETTINGS_PAGE_ROUTE,
+            get(|| web_file(UrlPath(SETTINGS_PAGE.to_owned()))),
+        )
+        .route(
             LOGIN_PAGE_ROUTE,
             get(|| web_file(UrlPath(LOGIN_PAGE.to_owned()))),
         )
@@ -236,6 +256,7 @@ pub fn router(state: AppState) -> Router {
         .merge(quest_routes())
         .merge(issue_routes())
         .merge(coverage_routes())
+        .merge(settings_routes())
         .merge(access_routes())
         .merge(gm_routes())
         .merge(gear_routes())
@@ -451,7 +472,7 @@ struct SessionParams {
 
 async fn sessions(State(state): State<AppState>, Query(params): Query<SessionParams>) -> Response {
     Json(search(
-        &state.captures.sessions,
+        &state.captures.sessions(),
         &params.q,
         params.non_retail,
     ))
@@ -772,10 +793,8 @@ mod tests {
             post_title: None,
             retail: true,
         };
-        let captures = Captures {
-            sessions: vec![entry("dummy/ledger.bin"), entry("raid/ledger.bin")],
-            ..Captures::default()
-        };
+        let captures =
+            Captures::with_sessions(vec![entry("dummy/ledger.bin"), entry("raid/ledger.bin")]);
         let (status, _, body) = get(
             app_with(dir.path(), captures),
             "/api/captures/sessions?q=raid",

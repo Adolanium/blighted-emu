@@ -164,3 +164,9 @@ mode = "local"
 [coverage]
 capture_index = "local-data/capture-index.tsv"
 # judge_runs = "local-data/retail-bot-runs"
+
+# The folders the Settings page (/settings) may pick the captures folder and the retail-bot
+# results folder from: only these folders and the folders below them, never the rest of the
+# disk. Off while this section is commented out. A picked folder is kept in the global database.
+# [folders]
+# roots = ["local-data"]

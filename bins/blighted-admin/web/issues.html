@@ -55,12 +55,30 @@
       <section class="game-panel coverage-part" data-part-body="coverage" aria-label="Coverage" hidden>
         <h2>Coverage <select id="coverage-filter" aria-label="show"></select></h2>
         <ul class="coverage-source" id="coverage-source"><li>Loading the coverage.</li></ul>
-        <div class="table-scroll"><table class="grid" id="coverage-table"></table></div>
+        <p class="muted">Click a type to see where retail saw it.</p>
+        <div class="coverage-split" id="coverage-split">
+          <div class="table-scroll"><table class="grid" id="coverage-table"></table></div>
+          <section class="spots-panel" id="coverage-spots" data-spots hidden aria-label="Where retail saw it">
+            <h3 class="spots-title" data-spots-title></h3>
+            <p class="muted spots-line" data-spots-line></p>
+            <div class="chart spots-map"><canvas class="map" data-spots-map></canvas></div>
+            <ul class="spots-near" data-spots-near></ul>
+          </section>
+        </div>
       </section>
       <section class="game-panel coverage-part" data-part-body="next" aria-label="Record next" hidden>
         <h2>Record next</h2>
         <p class="muted">Types with the fewest retail recordings first. Record in retail, then put the file in the captures folder and run capindex.</p>
-        <ol class="list next-list" id="next-list"><li class="empty">Loading the list.</li></ol>
+        <p class="muted" id="next-spots" hidden></p>
+        <div class="coverage-split" id="next-split">
+          <ol class="list next-list" id="next-list"><li class="empty">Loading the list.</li></ol>
+          <section class="spots-panel" id="next-map" data-spots hidden aria-label="Where retail saw it">
+            <h3 class="spots-title" data-spots-title></h3>
+            <p class="muted spots-line" data-spots-line></p>
+            <div class="chart spots-map"><canvas class="map" data-spots-map></canvas></div>
+            <ul class="spots-near" data-spots-near></ul>
+          </section>
+        </div>
       </section>
     </div>
   </main>

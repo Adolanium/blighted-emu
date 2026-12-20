@@ -224,15 +224,38 @@ next."
   none` and `FIRST DIVERGENCE none`; its types are those of its `bot-ledger.bin`. States: no
   retail recording, retail has it and our server does not, works but not proven, works and
   proven, our side not read (no sim page shows counts). A row in no run is "Not judged".
-- **Record next**: the types with fewer than 3 retail recordings, fewest first, with steps: the
-  place it was recorded before and how many minutes to record there, else what the packet
-  catalog says to do. Bundle member classes (`...ReplicatedState`) are not message types and
-  have no row.
+  Click a row to see on the map where retail saw that type (see "Where retail saw it" below).
+- **Record next**: the types with fewer than 3 retail recordings, in two groups of up to 20: the
+  types no retail recording has, then the types only one or two have. Fewest first, with steps:
+  the place it was recorded before and how many minutes to record there, else what the packet
+  catalog says to do. A type of the second group also says where retail saw it ("Retail saw it
+  near Corinth (12) ...") and has "Show on the map". Bundle member classes (`...ReplicatedState`)
+  are not message types and have no row.
+
+Where retail saw it: for each retail recording of the capture index, the site takes the place of
+the recording player when each message type came (the player's own track, the nearest point
+within 30 seconds), one spot per type and minute, at most 10 per type and recording and 2,000 per
+type. The map of a spot is the one the last level message (`LevelInfoChangedMsg`, 1635) of the
+recording named before it.
+
+- Open-world spots are pins on the map (orange). A recording that started after its last map
+  change does not say its map: its spots are grey pins (most of them are open world, some are
+  instances drawn on the open-world map, where they do not match).
+- Spots on other maps (expeditions, trials, raids, arenas) are listed by map name with a count,
+  as the admin map has open-world tiles only. "Open" opens the first one.
+- Click a pin to open its recording in the Captures replay at that time (a new tab).
+- "Near" names the towns, outposts, forts and shrines nearest the most pins.
+- The first build reads every retail recording once (about a minute for 1,252 recordings on the
+  team PC) in the background; the page says how far it is. The result is saved next to the
+  capture index (`capture-index.spots.tsv`) for that version of the index only, so a restart
+  reads it in seconds and a new capture index builds again.
 
 ### Captures
 
-Watch a recording again. Recordings are the capture files (`ledger.bin`) under
-`local-data/captures`. A site behind a relay serves no capture data.
+Watch a recording again. Recordings are the capture files (`ledger.bin`) under the captures
+folder (`local-data/captures`, or the folder picked on the Settings page). A site behind a relay
+serves no capture data. An address with `?session=<id>&at=<ms>` opens that recording at that
+time (the pins of the Issues page use it).
 
 - The list on the left shows the retail recordings. Recordings that are not retail (the folder
   `Not Retail Captures`, or a name with `not-live-retail`) are hidden: tick "Show non-retail
@@ -272,4 +295,30 @@ The 3D world:
 - The first load after a start takes several seconds: the site reads the level collision file
   (about 100 MB) once.
 
+### Settings
 
+The folders the site reads (`/settings`), each with what it holds now and who picked it:
+
+- **Captures folder**: the retail recordings for the Captures page, Coverage and Record next.
+  Its capture index (`capture-index.tsv` in it or one folder up) turns Coverage on.
+- **Retail-bot results folder**: the `retail-bot run --out` folders for the proof column of
+  Coverage.
+
+"Pick a folder" opens a folder list on the server. It lists only the allowed folders of
+`[folders] roots` in the admin config and the folders below them, never the rest of the disk,
+and shows what each folder holds (for example "1,273 recordings, capture index found" or "3
+retail-bot runs found"). "Use this folder" is on only for a folder that holds something to use.
+The site uses the new folder at once: the captures list is read again, and Coverage reads the
+new capture index and runs. No restart.
+
+- The picker is off until `[folders] roots` is set. A pick is kept in the global database
+  (`admin_folder`, migration 0015: run `edge-http migrate`); a site without one shows the folders
+  but cannot save a pick, and says so. A saved folder is used again at each start when it still
+  passes the checks; else the admin config's folder is used.
+- Only the game master rank and higher can open the folder list or pick (the rank check of the GM
+  routes); every pick, and every refused one, is in the audit log.
+- The server checks every path again: a full path with no `.` or `..` part, a folder (not a
+  file), its real place (links followed) inside a root, no hidden folder (a name that starts with
+  a dot) below the root, and a name that reads as text. A link inside a picked folder that leads
+  out of the roots is not followed. Only folder names and counts leave the server, never what a
+  file holds; the setting is a folder path and nothing else.

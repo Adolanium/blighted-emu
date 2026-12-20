@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Settings · Blighted Emu</title>
+  <link rel="stylesheet" href="/web/style.css">
+  <script src="/web/theme.js"></script>
+</head>
+<body class="settings-page game">
+  <nav class="rail" aria-label="Pages">
+    <span class="brand">Blighted Emu</span>
+    <script src="/web/nav.js"></script>
+    <span class="bar-end">
+      <span class="status" id="status" role="status"></span>
+      <button type="button" class="theme" id="theme"></button>
+    </span>
+  </nav>
+  <main class="work sheet">
+    <h1 class="unseen">Blighted Emu · Settings</h1>
+    <div class="settings-board">
+      <p class="page-line">The folders this site reads. Pick a folder and the site uses it at once.</p>
+      <p class="settings-note" id="next-step" hidden></p>
+      <div class="settings-folders" id="folders"><p class="muted">Loading the folders.</p></div>
+      <section class="game-panel folder-picker" id="picker" aria-label="Pick a folder" hidden>
+        <h2 id="picker-title">Pick a folder</h2>
+        <div class="gm picker-bar">
+          <button type="button" id="picker-up">Up</button>
+          <code class="picker-path" id="picker-path"></code>
+        </div>
+        <p class="picker-holds" id="picker-holds"></p>
+        <ul class="list folder-rows" id="picker-list"></ul>
+        <div class="gm picker-actions">
+          <button type="button" id="picker-use" class="active">Use this folder</button>
+          <button type="button" id="picker-close">Cancel</button>
+        </div>
+      </section>
+    </div>
+  </main>
+  <script type="module" src="/web/settings.js"></script>
+</body>
+</html>

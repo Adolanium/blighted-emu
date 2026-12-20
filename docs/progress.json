@@ -742,6 +742,14 @@
             {
               "check": "Each sim counts the wire messages it handled, dropped, could not read and sent, by type, from its start (sim_wire_messages_total); the Issues page shows coverage per type and side from the retail capture index, those counts and the retail-bot runs, with a ranked record-next list (2026-12-20, unit and route tests, a counter test on the offline sim, and a browser check on the real capture index without sims).",
               "proof": "tests"
+            },
+            {
+              "check": "The Settings page picks the captures folder and the retail-bot results folder from the allowed roots of [folders], saved in the global database (migration 0015) and used without a restart; game master rank, audit, and path checks for outside, dots, hidden folders and links out of the roots (2026-12-20, unit and route tests with the memory store, a database test on a test schema, and a browser check of the list and the no-database message).",
+              "proof": "tests"
+            },
+            {
+              "check": "Coverage and Record next show where retail saw each message type: the recording player's place at each type, once per minute, on the map of the last level message, as pins that open the recording in the replay at that time, built once per capture index version and cached (2026-12-20, place lookup tests on made-up ledgers, and a browser check on the 1,252 real retail recordings).",
+              "proof": "tests"
             }
           ]
         },

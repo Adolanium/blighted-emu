@@ -113,7 +113,7 @@ async fn open_session(State(state): State<AppState>, Json(request): Json<OpenReq
     };
     let Some(entry) = state
         .captures
-        .sessions
+        .sessions()
         .iter()
         .find(|entry| entry.id == request.id)
         .cloned()
@@ -597,9 +597,8 @@ mod tests {
             })
             .collect();
         let captures = Captures {
-            sessions,
             open,
-            ..Captures::default()
+            ..Captures::with_sessions(sessions)
         };
         let app = router(AppState::new(
             test_layer(CAP),

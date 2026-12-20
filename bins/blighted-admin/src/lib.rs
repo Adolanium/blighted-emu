@@ -17,6 +17,7 @@ pub mod relay;
 pub mod relief;
 pub mod run;
 pub mod server;
+pub mod settings;
 pub mod shapes;
 pub mod staff;
 pub mod studio;
