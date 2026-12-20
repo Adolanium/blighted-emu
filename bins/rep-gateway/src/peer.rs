@@ -885,16 +885,33 @@ mod tests {
         const LARGE_BODY_LEN: usize = 1000;
         /// More messages in one poll than the DTLS pipe holds records.
         const BURST: usize = nw_dtls::MAX_QUEUED_DATAGRAMS + 44;
+        /// Steps for the acks of the client to come in: longer than its ack delay, shorter than
+        /// the ping interval.
+        const SETTLE_STEPS: usize = 10;
         let (mut client, mut peer) = sides(SETTINGS);
         let entry = record();
-        let (_, _, now) = run(&mut client, &mut peer, START_MS, Ok(entry), |events| {
+        let (_, _, mut now) = run(&mut client, &mut peer, START_MS, Ok(entry), |events| {
             events.contains(&RepEvent::Pinged)
         });
+        // The client's acks reach the peer, so no datagram waits for one and the send window of
+        // the carrier is open for the whole burst.
+        for _ in 0..SETTLE_STEPS {
+            now += STEP_MS;
+            for datagram in client.poll(now).expect("client poll") {
+                peer.receive(now, &datagram).expect("peer receive");
+            }
+            for datagram in peer.poll(now).expect("peer poll") {
+                client.receive(now, &datagram).expect("client receive");
+            }
+        }
         let large = Envelope::message(TypeId::FileSlot(BUNDLE_TYPE_INDEX), vec![0; LARGE_BODY_LEN])
             .encode()
             .expect("envelope");
-        peer.send_envelopes(INPUT_CHANNEL, false, &vec![large; BURST])
-            .expect("queued");
+        // One unreliable message each: one datagram each, none of which waits for an ack.
+        for _ in 0..BURST {
+            peer.send_envelopes(INPUT_CHANNEL, false, std::slice::from_ref(&large))
+                .expect("queued");
+        }
         let datagrams = peer.poll(now + STEP_MS).expect("one poll keeps the peer");
         assert!(
             datagrams.len() > nw_dtls::MAX_QUEUED_DATAGRAMS,

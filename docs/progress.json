@@ -288,6 +288,10 @@
             {
               "check": "A burst of more than 256 datagrams in one gateway poll keeps the player (2026-12-20, tests): the DTLS pipe now gives out each sealed datagram at once. A dropped player connection logs one info line.",
               "proof": "tests"
+            },
+            {
+              "check": "The carrier keeps a send window (2026-12-20, tests): data frames wait while the oldest datagram without an ack is 256 datagrams back, half of what one ack can name; system frames still go. Our own choice: no capture shows a retail window.",
+              "proof": "tests"
             }
           ]
         },
