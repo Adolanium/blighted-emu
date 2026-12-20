@@ -31,6 +31,8 @@ const REVIVE_REACH_M: f32 = 25.0;
 const REVIVE_ACCEPTED: u8 = 1;
 /// The 3743 status of a refused one (the refusal of the other interactions).
 const REVIVE_REFUSED: u8 = 2;
+/// The object name of a revive answer: none.
+const NO_NAME: &[u8] = &[];
 
 /// Why a revive is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,13 +52,13 @@ pub(super) enum ReviveRefusal {
 impl SimWorld {
     /// Player `number` (`entity`) revives the dead player its interaction `request` names: the
     /// accept and the end of the interaction to the reviver, and the dead player alive at
-    /// [`REVIVED_HEALTH`]; a refusal gets the refused status alone.
+    /// [`REVIVED_HEALTH`]; a refusal gets the refused status alone. The answer names no object
+    /// (Observed, 1,267 retail ledgers: 134 of 134 revive answers had an empty name).
     pub(super) fn revive_player(
         &mut self,
         entity: Entity,
         number: u64,
         request: InteractionRequest,
-        name: &[u8],
     ) {
         let Some(connection) = self
             .world
@@ -69,7 +71,7 @@ impl SimWorld {
             Ok(target) => {
                 tracing::debug!(player = number, target, "player revived");
                 vec![
-                    gather_answer(number, request, REVIVE_ACCEPTED, name),
+                    gather_answer(number, request, REVIVE_ACCEPTED, NO_NAME),
                     ServerMessage::InteractionEnded(InteractionEndedMsg {
                         header: nw_messages::FacetHeader::of(
                             nw_messages::facet::component::INTERACTOR,
@@ -80,7 +82,7 @@ impl SimWorld {
             }
             Err(refusal) => {
                 tracing::debug!(player = number, ?refusal, "revive refused");
-                vec![gather_answer(number, request, REVIVE_REFUSED, name)]
+                vec![gather_answer(number, request, REVIVE_REFUSED, NO_NAME)]
             }
         };
         send_now(&mut self.combat_messages, &connection, &answers);
@@ -248,15 +250,15 @@ mod tests {
         world.apply_hit(DEAD, REVIVER, LETHAL, 0, 0);
         assert_eq!(health(&mut world, DEAD), 0);
         let _ = world.take_messages();
-        world.revive_player(reviver, REVIVER, revive_of(DEAD), &[]);
+        // The name the reviver's input gives is not echoed.
+        world.interact(&connection(REVIVER), revive_of(DEAD), b"name", NOW);
         assert_eq!(health(&mut world, DEAD), REVIVED_HEALTH);
-        let to_reviver = world
-            .take_messages()
-            .into_iter()
-            .filter(|out| out.connection == connection(REVIVER))
-            .flat_map(|out| out.envelopes)
-            .count();
-        assert_eq!(to_reviver, 2, "the accept and the end");
+        let to_reviver = crate::world::tests::messages_to(&world.take_messages(), REVIVER);
+        assert_eq!(to_reviver.len(), 2, "the accept and the end");
+        assert!(
+            matches!(&to_reviver[0], ServerMessage::InteractionValidated(answer) if answer.name.is_empty()),
+            "no name, as retail"
+        );
         assert_eq!(
             world.revive(reviver, &revive_of(DEAD)),
             Err(ReviveRefusal::NotDead)

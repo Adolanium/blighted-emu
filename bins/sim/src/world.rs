@@ -5389,7 +5389,7 @@ impl SimWorld {
             }
             WATER_GATHER_KIND => self.gather_water(number, request, now_ms),
             LOOT_KIND => self.take_loot_bag(entity, number, request, now_ms),
-            REVIVE_PLAYER_KIND => self.revive_player(entity, number, request, name),
+            REVIVE_PLAYER_KIND => self.revive_player(entity, number, request),
             item_calls::OPEN_STORAGE_KIND => {
                 if !self.open_outpost_rush_shed(entity, number, request, name) {
                     self.open_storage(entity, number, request, name);
