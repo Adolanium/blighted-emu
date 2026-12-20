@@ -6515,10 +6515,16 @@ impl SimWorld {
                     interaction: None,
                     territories: Vec::new(),
                     last_zone: None,
-                    travel: travel::TravelState::of(
-                        arrival.progression.travel.clone(),
-                        arrival.list_versions,
-                    ),
+                    travel: {
+                        let mut travel = travel::TravelState::of(
+                            arrival.progression.travel.clone(),
+                            arrival.list_versions,
+                        );
+                        if arrival.login {
+                            travel.logged_in();
+                        }
+                        travel
+                    },
                     strikes: quest_objects::Strikes::default(),
                     detected: HashSet::new(),
                     // The client gets the running ones with the first bundles.

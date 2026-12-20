@@ -1041,6 +1041,10 @@ pub struct PlayerTravel {
     /// town's home point. Empty in a state saved before it existed.
     #[serde(default)]
     pub visited_towns: Vec<u16>,
+    /// The plot of its own house it is inside: it logs in inside that house (retail
+    /// `login_into_an_expired_upkeep_house`). `None` in a state saved before it existed.
+    #[serde(default)]
+    pub inside_home: Option<[u8; RAW_ID_LEN]>,
 }
 
 /// A camp a player placed.
@@ -2362,6 +2366,7 @@ mod tests {
                 blueprint: 0x5e2a_0c11,
             }),
             visited_towns: vec![53_010, 40_406],
+            inside_home: Some([7; RAW_ID_LEN]),
         }
     }
 

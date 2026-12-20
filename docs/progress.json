@@ -6942,6 +6942,10 @@
             {
               "check": "A bot buys a house and furnishes it (2026-11-24, bots): the purchase screen of a plot, the purchase (a tier 3 house for 15,000 coins), the taxes asked and paid, the entry, a bed placed (it leaves the bag) and taken back, the exit, and the house given up.",
               "proof": "bots"
+            },
+            {
+              "check": "A player that logs out inside its own house logs in inside it: the save keeps the plot (world migration 0091) and the client loads into the house after its card.",
+              "proof": "tests"
             }
           ]
         },
