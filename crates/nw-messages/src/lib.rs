@@ -75,6 +75,7 @@ pub mod position;
 pub mod progression;
 pub mod progression_points;
 pub mod projectile_state;
+pub mod public_states;
 pub mod quick_course_state;
 pub mod seasons;
 pub mod self_ident;

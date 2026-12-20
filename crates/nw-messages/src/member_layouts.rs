@@ -25,8 +25,10 @@
 
 mod table;
 
-use crate::slots::read_children_64;
-use crate::wire::{MessageError, Reader};
+use std::convert::Infallible;
+
+use crate::slots::{read_children_64, write_children_64};
+use crate::wire::{MessageError, Reader, Writer};
 
 /// The field of the errors of this walk.
 const FIELD: &str = "member layout";
@@ -110,13 +112,33 @@ pub(crate) struct ClassLayout {
     pub(crate) slots: &'static [&'static [Child]],
 }
 
-/// The layout of class `class`, when the table has it.
+/// The layout of class `class`, when the table or [`READER_LAYOUTS`] has it.
 pub(crate) fn layout(class: u64) -> Option<&'static ClassLayout> {
-    let at = table::LAYOUTS
-        .binary_search_by_key(&class, |layout| layout.class)
-        .ok()?;
+    let Ok(at) = table::LAYOUTS.binary_search_by_key(&class, |layout| layout.class) else {
+        return READER_LAYOUTS.iter().find(|layout| layout.class == class);
+    };
     table::LAYOUTS.get(at)
 }
+
+/// One temporary affiliation: two big-endian `u32`
+/// ([`crate::temporary_affiliation::Affiliation`]).
+const AFFILIATION: Wire = Wire::Seq(&[Wire::Fixed(4), Wire::Fixed(4)]);
+
+/// Layouts of classes the generated table misses, from their readers here:
+/// `MB::TemporaryAffiliationReplicatedState` (3563, constructor `FUN_14405d4d0`), slot 0 child 0
+/// `affiliations`, a list of [`AFFILIATION`] keyed by index ([`crate::temporary_affiliation`]).
+const READER_LAYOUTS: [ClassLayout; 1] = [ClassLayout {
+    class: crate::temporary_affiliation::TEMPORARY_AFFILIATION_TYPE_INDEX,
+    name: "MB::TemporaryAffiliationReplicatedState",
+    slots: &[&[Child {
+        name: "affiliations",
+        wire: Wire::List {
+            value: &AFFILIATION,
+            key: &Wire::Wide,
+            full: &AFFILIATION,
+        },
+    }]],
+}];
 
 /// Reads past one body of `layout`.
 ///
@@ -147,6 +169,182 @@ pub(crate) fn skip_body(layout: &ClassLayout, reader: &mut Reader<'_>) -> Result
 
 const fn unsized_by(byte: u8) -> MessageError {
     MessageError::Unsized { field: FIELD, byte }
+}
+
+/// One child that a body sets: its slot, its place in the slot and its wire bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SetChild {
+    pub(crate) slot: u8,
+    pub(crate) child: u8,
+    pub(crate) value: Vec<u8>,
+}
+
+/// The children that `body`, one whole body of `layout`, sets, in wire order.
+///
+/// # Errors
+///
+/// Returns [`MessageError`] as [`skip_body`] does, and [`MessageError::LengthMismatch`] when bytes
+/// are left after the body.
+pub(crate) fn set_children(
+    layout: &ClassLayout,
+    body: &[u8],
+) -> Result<Vec<SetChild>, MessageError> {
+    let mut reader = Reader::new(body);
+    let slots = u8::try_from(layout.slots.len()).map_err(|_| unsized_by(u8::MAX))?;
+    let byte = crate::slots::read_slot_byte(&mut reader, FIELD, slots)?;
+    let mut set = Vec::new();
+    for (slot, children) in (0_u8..).zip(layout.slots.iter()) {
+        if byte & (1 << slot) == 0 {
+            continue;
+        }
+        let count = u8::try_from(children.len())
+            .ok()
+            .filter(|count| *count > 0)
+            .ok_or_else(|| unsized_by(byte))?;
+        read_children_64(&mut reader, FIELD, count, |reader, child| {
+            let wire = children
+                .get(usize::from(child))
+                .ok_or_else(|| unsized_by(child))?
+                .wire;
+            let value = measured(wire, reader)?;
+            set.push(SetChild { slot, child, value });
+            Ok(())
+        })?;
+    }
+    if reader.remaining() != 0 {
+        return Err(MessageError::LengthMismatch { field: FIELD });
+    }
+    Ok(set)
+}
+
+/// The body of `layout` that sets `children` (in slot and child order).
+pub(crate) fn body_of(layout: &ClassLayout, children: &[SetChild]) -> Vec<u8> {
+    let mut writer = Writer::new();
+    let slot_byte = children.iter().fold(0_u8, |byte, set| byte | 1 << set.slot);
+    writer.u8(slot_byte);
+    for (slot, slot_children) in (0_u8..).zip(layout.slots.iter()) {
+        let in_slot: Vec<&SetChild> = children.iter().filter(|set| set.slot == slot).collect();
+        if in_slot.is_empty() {
+            continue;
+        }
+        let bitmap = in_slot
+            .iter()
+            .fold(0_u64, |bitmap, set| bitmap | 1 << set.child);
+        // The table holds at most 64 children a slot (`table` test).
+        let count = u8::try_from(slot_children.len()).unwrap_or(u8::MAX);
+        let Ok(()) =
+            write_children_64::<Infallible>(&mut writer, bitmap, count, |writer, child| {
+                if let Some(set) = in_slot.iter().find(|set| set.child == child) {
+                    writer.bytes(&set.value);
+                }
+                Ok(())
+            });
+    }
+    writer.finish()
+}
+
+/// The value of a child of form `wire` after a change `change` to `held`: a list or map change
+/// in its delta form applies to the full form `held`, any other value replaces it.
+///
+/// # Errors
+///
+/// Returns [`MessageError`] when `held` is not a full form or the delta does not read.
+pub(crate) fn changed_value(
+    wire: Wire,
+    held: &[u8],
+    change: &[u8],
+) -> Result<Vec<u8>, MessageError> {
+    match wire {
+        Wire::List { value, key, full } if count(&mut Reader::new(change))? != 0 => {
+            apply_list_delta(ListForm { value, key, full }, held, change)
+        }
+        _ => Ok(change.to_vec()),
+    }
+}
+
+/// The forms of one replicated list or map.
+#[derive(Clone, Copy)]
+struct ListForm {
+    value: &'static Wire,
+    key: &'static Wire,
+    full: &'static Wire,
+}
+
+/// `held` (a full form) with the delta `delta` applied, at the version of its first entry. A list whose full entry is its delta
+/// value is keyed by index: an entry sets, appends or (without its value) removes that index. A
+/// map's full entry is its key and then its value: an entry sets, adds or removes that key.
+fn apply_list_delta(form: ListForm, held: &[u8], delta: &[u8]) -> Result<Vec<u8>, MessageError> {
+    let mut reader = Reader::new(held);
+    if count(&mut reader)? != 0 {
+        return Err(MessageError::LengthMismatch { field: FIELD });
+    }
+    let mut version = measured_version(&mut reader)?;
+    let mut entries = Vec::new();
+    for _ in 0..count(&mut reader)? {
+        entries.push(measured(*form.full, &mut reader)?);
+    }
+    let by_index = *form.full == *form.value;
+    let mut reader = Reader::new(delta);
+    let total = count(&mut reader)?;
+    let mut left = total;
+    while left > 0 {
+        let group = left.min(DELTA_GROUP);
+        let mask = reader.u8()?;
+        for entry in 0..group {
+            let key = measured(*form.key, &mut reader)?;
+            let entry_version = measured_version(&mut reader)?;
+            // The entries of one change share the version of its first entry (the others carry
+            // 0: [`crate::list_delta`]).
+            if left == total && entry == 0 {
+                version = entry_version;
+            }
+            let value = if mask & (1 << entry) != 0 {
+                Some(measured(*form.value, &mut reader)?)
+            } else {
+                None
+            };
+            if by_index {
+                let index = usize::try_from(Reader::new(&key).wide_prefixed()?)
+                    .map_err(|_| MessageError::LengthMismatch { field: FIELD })?;
+                match value {
+                    Some(value) if index < entries.len() => entries[index] = value,
+                    Some(value) if index == entries.len() => entries.push(value),
+                    None if index < entries.len() => drop(entries.remove(index)),
+                    _ => return Err(MessageError::LengthMismatch { field: FIELD }),
+                }
+            } else {
+                let at = entries.iter().position(|held| held.starts_with(&key));
+                match (value, at) {
+                    (Some(value), Some(at)) => entries[at] = [key, value].concat(),
+                    (Some(value), None) => entries.push([key, value].concat()),
+                    (None, Some(at)) => drop(entries.remove(at)),
+                    (None, None) => {}
+                }
+            }
+        }
+        left -= group;
+    }
+    let mut writer = Writer::new();
+    writer.prefixed(0)?.bytes(&version);
+    writer.prefixed(entries.len() as u64)?;
+    for entry in &entries {
+        writer.bytes(entry);
+    }
+    Ok(writer.finish())
+}
+
+/// The bytes of one value of form `wire` that `reader` reads past.
+fn measured(wire: Wire, reader: &mut Reader<'_>) -> Result<Vec<u8>, MessageError> {
+    let before = reader.rest();
+    skip(wire, reader)?;
+    Ok(before[..before.len() - reader.remaining()].to_vec())
+}
+
+/// The bytes of one list version that `reader` reads past.
+fn measured_version(reader: &mut Reader<'_>) -> Result<Vec<u8>, MessageError> {
+    let before = reader.rest();
+    skip_version(reader)?;
+    Ok(before[..before.len() - reader.remaining()].to_vec())
 }
 
 /// A count read before entries; a count beyond [`MAX_ENTRIES`] is a misread body.

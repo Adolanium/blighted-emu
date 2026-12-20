@@ -21,18 +21,17 @@
 use std::collections::HashMap;
 
 use nw_bus::{
-    GHOST_VISIBLE_ITEMS, GhostItem, GhostMount, GhostName, GhostPosture, GhostPvpFlags,
-    GhostSlayer, GhostSlotChange, GhostUpperSlots, ItemLookState, PlayerGhost,
+    GHOST_VISIBLE_ITEMS, GhostItem, GhostMount, GhostName, GhostPosture, GhostPublicState,
+    GhostPvpFlags, GhostSlayer, GhostSlotChange, GhostUpperSlots, ItemLookState, PlayerGhost,
 };
 use nw_messages::appearance::{
     LOOK_UNCHANGED, PLAYER_APPEARANCE_COMPONENT, PlayerAppearanceState, next_change_flag,
 };
 use nw_messages::faction_state::{FactionStateChange, PublicFaction};
-use nw_messages::game_mode_participant::{
-    GAME_MODE_PARTICIPANT_COMPONENT, GameModeParticipantState,
-};
 use nw_messages::mount::riding_active_map;
 use nw_messages::player_components::name_tag_member;
+use nw_messages::progression::PROGRESSION_COMPONENT;
+use nw_messages::public_states::PublicStates;
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
     AlcPosture, AlcStamp, AlcState, BundleGroup, BundleMember, CardPlace, DamageReceiverState,
@@ -131,10 +130,10 @@ pub(super) struct ReplicaSource {
     /// It has its inventory open (`lookingThroughLoadout`; retail sent others the change too,
     /// newchar 2026-09-18 at 1792696377099).
     pub(super) looking_through_loadout: bool,
-    /// Its team in its game mode ([`super::Player::last_team`]): the viewers tell friend from
-    /// foe by it (Observed: retail sent another player's game mode participant state with its
-    /// `lastTeamIndex` in a duel; the light bot's duel test reads it).
-    pub(super) team: Option<u8>,
+    /// The public parts of its own states ([`PublicStates`]): its game mode team (the viewers
+    /// tell friend from foe by it), group, company, interaction target, music, downed state and
+    /// the rest.
+    pub(super) public: PublicStates,
     /// The mount it rides as others see it (mount state slots 2 and 3; Observed: other players'
     /// cards carried the ridden mount, or 0 and the flags 0x04 for a player on foot).
     pub(super) mount: GhostMount,
@@ -190,7 +189,16 @@ impl ReplicaSource {
             attached: self.hands.attached,
             off_hand: self.hands.off_hand,
             looking_through_loadout: self.looking_through_loadout,
-            team: self.team,
+            public_states: self
+                .public
+                .bodies()
+                .into_iter()
+                .map(|(component, class, body)| GhostPublicState {
+                    component,
+                    class,
+                    body,
+                })
+                .collect(),
             name_tag: self.name_tag,
             title: self.social.title,
             pronoun: self.social.pronoun,
@@ -303,7 +311,7 @@ impl ReplicaSource {
             in_combat: false,
             target: ghost.target,
             looking_through_loadout: ghost.looking_through_loadout,
-            team: ghost.team,
+            public: public_of_ghost(ghost),
             mount: ghost.mount,
             name_tag: ghost.name_tag,
             social: ShownSocial {
@@ -385,13 +393,14 @@ const fn slot_of_ghost(slot: GhostSlotChange) -> SlotChange {
 /// What the viewers were last sent of one player.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct ReplicaMemory {
+    level: u32,
     health: u32,
     max_health: u32,
     blocking: bool,
     gear_version: u64,
     hands: Hands,
     looking_through_loadout: bool,
-    team: Option<u8>,
+    public: PublicStates,
     mount: GhostMount,
     name_tag: Option<u32>,
     social: ShownSocial,
@@ -441,13 +450,15 @@ pub(super) struct Replica {
     gear: PlayerGear,
     stamp: AlcStamp,
     health_change: Option<HealthChange>,
+    /// Its new level (a level up), which the viewers get as its level alone.
+    level_change: Option<u32>,
     /// The change of its public paperdoll: the whole of it after a change of its items, the
     /// changed hand maps alone after a change of its hands ([`PaperdollPublic::hands_change`]).
     paperdoll_change: Option<PaperdollPublic>,
     /// The change of its `lookingThroughLoadout`.
     loadout_change: Option<bool>,
-    /// The change of its game mode team.
-    team_change: Option<u8>,
+    /// The change of the public parts of its own states: the children that changed.
+    public_changes: Vec<BundleMember>,
     /// The change of its mount state as others see it.
     mount_change: Option<BundleMember>,
     /// The change of its name tag ([`name_tag_member`]).
@@ -604,12 +615,17 @@ impl Replica {
                 gear.paperdoll.public.clone()
             }
         });
+        // Retail sends other players each level up as the level alone (`01 01 <level>`: 333
+        // changes of other players over all retail ledgers, 2026-12-20).
+        let level_change = seen
+            .filter(|seen| seen.level != source.level)
+            .map(|_| source.level);
         let loadout_change = seen
             .filter(|seen| seen.looking_through_loadout != source.looking_through_loadout)
             .map(|_| source.looking_through_loadout);
-        let team_change = seen
-            .filter(|seen| seen.team != source.team)
-            .and(source.team);
+        let public_changes = seen
+            .map(|seen| source.public.changes_from(&seen.public))
+            .unwrap_or_default();
         let mount_change = seen.and_then(|seen| remote_member(Some(seen.mount), source.mount));
         let name_tag_change = seen
             .filter(|seen| seen.name_tag != source.name_tag)
@@ -649,13 +665,14 @@ impl Replica {
             }
         };
         let memory = ReplicaMemory {
+            level: source.level,
             health,
             max_health: source.max_health,
             blocking: source.blocking,
             gear_version: source.gear_version,
             hands: source.hands,
             looking_through_loadout: source.looking_through_loadout,
-            team: source.team,
+            public: source.public.clone(),
             mount: source.mount,
             name_tag: source.name_tag,
             social: source.social,
@@ -691,9 +708,10 @@ impl Replica {
             stamp: clock.stamp(),
             source,
             health_change,
+            level_change,
             paperdoll_change,
             loadout_change,
-            team_change,
+            public_changes,
             mount_change,
             name_tag_change,
             social_change,
@@ -724,9 +742,10 @@ impl Replica {
     /// Whether it changed this tick: it goes to every viewer now, whatever its priority.
     pub(super) const fn changed(&self) -> bool {
         self.health_change.is_some()
+            || self.level_change.is_some()
             || self.paperdoll_change.is_some()
             || self.loadout_change.is_some()
-            || self.team_change.is_some()
+            || !self.public_changes.is_empty()
             || self.mount_change.is_some()
             || self.name_tag_change.is_some()
             || self.social_change.is_some()
@@ -796,11 +815,7 @@ impl Replica {
                 objectives: None,
                 // Retail sends other players the level alone (general-other-01: `01 01 <level>`
                 // on every first card of another player).
-                progression: Some(ProgressionState {
-                    level: Some(source.level),
-                    experience: None,
-                    rested: None,
-                }),
+                progression: Some(level_only(source.level)),
                 categorical_progression: None,
                 progression_points: None,
                 currency: None,
@@ -825,8 +840,8 @@ impl Replica {
             // too (general-other-01: slot 2 child 4 `00`).
             put_looking_through_loadout(&mut group.members, source.looking_through_loadout);
             put_member(&mut group.members, source.faction.card().member()?);
-            if let Some(team) = source.team {
-                put_member(&mut group.members, team_member(team));
+            for member in source.public.card_members() {
+                put_member(&mut group.members, member);
             }
             if !source.remote_effects.is_empty() {
                 put_member(
@@ -898,6 +913,12 @@ impl Replica {
                 state: MemberState::Vitals(change.vitals()),
             });
         }
+        if let Some(level) = self.level_change {
+            members.push(BundleMember {
+                component: PROGRESSION_COMPONENT,
+                state: MemberState::Progression(level_only(level)),
+            });
+        }
         if let Some(public) = &self.paperdoll_change {
             members.push(BundleMember {
                 component: PAPERDOLL_COMPONENT,
@@ -910,7 +931,7 @@ impl Replica {
         if let Some(looking) = self.loadout_change {
             put_looking_through_loadout(&mut members, looking);
         }
-        members.extend(self.team_change.map(team_member));
+        members.extend(self.public_changes.iter().cloned());
         members.extend(self.mount_change.clone());
         members.extend(self.name_tag_change.clone());
         if let Some(social) = self.social_change.clone() {
@@ -1151,18 +1172,34 @@ impl RemotePlan {
 }
 
 /// The game mode participant state that tells the viewers a player's team.
-fn team_member(team: u8) -> BundleMember {
-    BundleMember {
-        component: GAME_MODE_PARTICIPANT_COMPONENT,
-        state: MemberState::GameModeParticipant(GameModeParticipantState {
-            last_team: Some(team),
-            ..GameModeParticipantState::default()
-        }),
+/// The progression state of another player: its level alone.
+const fn level_only(level: u32) -> ProgressionState {
+    ProgressionState {
+        level: Some(level),
+        experience: None,
+        rested: None,
     }
+}
+
+/// The public states of a ghost from a sim next door; none when its sim sent ones that do not
+/// read (a sim of another build).
+fn public_of_ghost(ghost: &PlayerGhost) -> PublicStates {
+    let bodies: Vec<(u64, u64, Vec<u8>)> = ghost
+        .public_states
+        .iter()
+        .map(|state| (state.component, state.class, state.body.clone()))
+        .collect();
+    PublicStates::of_bodies(&bodies).unwrap_or_else(|error| {
+        tracing::warn!(%error, "public states of a ghost do not read");
+        PublicStates::default()
+    })
 }
 
 #[cfg(test)]
 pub(super) mod tests {
+    use nw_messages::game_mode_participant::{
+        GAME_MODE_PARTICIPANT_COMPONENT, GameModeParticipantState,
+    };
     use nw_messages::player_components::{NAME_TAG_COMPONENT, NAME_TAG_GATHERING, NAME_TAG_IDLE};
 
     use super::*;
@@ -1228,7 +1265,7 @@ pub(super) mod tests {
             in_combat: false,
             target: None,
             looking_through_loadout: false,
-            team: None,
+            public: PublicStates::default(),
             mount: GhostMount::default(),
             name_tag: None,
             social: ShownSocial::default(),
@@ -1772,19 +1809,33 @@ pub(super) mod tests {
         };
         let (open, _) = Replica::new(looking, AT, Some(&seen), SPAWNED_MS + 99);
         assert_eq!(open.loadout_change, Some(true));
-        // A duel team goes to the viewers as the game mode participant state.
+        // A duel team goes to the viewers as the public part of the own participant state.
+        let team = BundleMember {
+            component: GAME_MODE_PARTICIPANT_COMPONENT,
+            state: MemberState::GameModeParticipant(GameModeParticipantState {
+                last_team: Some(1),
+                ..GameModeParticipantState::default()
+            }),
+        };
+        let mut public = PublicStates::default();
+        public.note(&team, false).expect("team");
         let dueling = ReplicaSource {
-            team: Some(1),
+            public,
             ..drawn.clone()
         };
         let (joined, _) = Replica::new(dueling, AT, Some(&seen), SPAWNED_MS + 99);
-        assert_eq!(joined.team_change, Some(1));
         assert!(joined.changed());
         let team_group = joined
             .group(9, 1, AT, false, HOME_WORLD, &mut ViewerSight::default())
             .expect("group")
             .expect("state");
-        assert!(team_group.members.contains(&team_member(1)));
+        let team_bytes = team.encode().expect("team");
+        assert!(
+            team_group
+                .members
+                .iter()
+                .any(|member| member.encode().expect("member") == team_bytes)
+        );
         let group = open
             .group(9, 1, AT, false, HOME_WORLD, &mut ViewerSight::default())
             .expect("group")
@@ -2067,5 +2118,96 @@ pub(super) mod tests {
             !has_effects(&quiet),
             "after echoes, no status effect member"
         );
+    }
+
+    /// A retail state as a member.
+    fn recorded(component: u64, class: u64, body: &str) -> BundleMember {
+        BundleMember {
+            component,
+            state: MemberState::Recorded {
+                class,
+                body: hex::decode(body).expect("hex"),
+            },
+        }
+    }
+
+    #[test]
+    fn others_see_the_public_parts_of_the_own_states() {
+        const INTERACTOR: u64 = 3752;
+        const INTERACTOR_COMPONENT: u64 = 26;
+        const DOWNED: u64 = 670;
+        const DOWNED_COMPONENT: u64 = 64;
+        // Retail other-player bodies (all retail ledgers): the gather target of
+        // `EXP-The-Ennead` and the downed state on.
+        let target = recorded(INTERACTOR_COMPONENT, INTERACTOR, "01014dde000ad4d148ca");
+        let downed = recorded(DOWNED_COMPONENT, DOWNED, "010101");
+        let mut public = PublicStates::default();
+        // The own card's downed state stays off the card for others until it changes (retail:
+        // in 3,492 of 42,636 cards of other players).
+        public
+            .note(&recorded(DOWNED_COMPONENT, DOWNED, "010100"), true)
+            .expect("own card");
+        let quiet = ReplicaSource {
+            public: public.clone(),
+            ..source()
+        };
+        let card_of = |replica: &Replica| {
+            replica
+                .group(9, 1, AT, true, HOME_WORLD, &mut ViewerSight::default())
+                .expect("group")
+                .expect("card")
+        };
+        let (first, seen) = Replica::new(quiet.clone(), AT, None, SPAWNED_MS);
+        assert!(
+            !card_of(&first)
+                .members
+                .iter()
+                .any(|member| member.state.type_index() == DOWNED)
+        );
+        public.note(&target, false).expect("target");
+        public.note(&downed, false).expect("downed");
+        let busy = ReplicaSource { public, ..quiet };
+        let (change, seen) = Replica::new(busy.clone(), AT, Some(&seen), SPAWNED_MS + 33);
+        assert!(change.changed(), "a public change wakes the viewers");
+        let state = change
+            .group(9, 1, AT, false, HOME_WORLD, &mut ViewerSight::default())
+            .expect("group")
+            .expect("state");
+        assert!(state.members.contains(&target));
+        assert!(state.members.contains(&downed));
+        let (same, _) = Replica::new(busy, AT, Some(&seen), SPAWNED_MS + 66);
+        let quiet_state = same
+            .group(9, 1, AT, false, HOME_WORLD, &mut ViewerSight::default())
+            .expect("group")
+            .expect("state");
+        assert!(!quiet_state.members.contains(&target), "sent once");
+        let card = card_of(&same);
+        assert!(card.members.contains(&target) && card.members.contains(&downed));
+    }
+
+    #[test]
+    fn others_get_a_level_up_as_the_level_alone() {
+        let (_, seen) = Replica::new(source(), AT, None, SPAWNED_MS);
+        let up = ReplicaSource {
+            level: source().level + 1,
+            ..source()
+        };
+        let (change, _) = Replica::new(up.clone(), AT, Some(&seen), SPAWNED_MS + 33);
+        assert!(change.changed());
+        let state = change
+            .group(9, 1, AT, false, HOME_WORLD, &mut ViewerSight::default())
+            .expect("group")
+            .expect("state");
+        let level = BundleMember {
+            component: PROGRESSION_COMPONENT,
+            state: MemberState::Progression(level_only(up.level)),
+        };
+        let mut body = nw_messages::Writer::new();
+        body.u8(0x01).u8(0x01).u32(up.level);
+        assert!(
+            level.encode().expect("level").ends_with(&body.finish()),
+            "retail: `01 01 <level>`"
+        );
+        assert!(state.members.contains(&level));
     }
 }

@@ -591,7 +591,7 @@ impl MemberState {
         }
     }
 
-    fn write(&self, writer: &mut Writer) -> Result<(), MessageError> {
+    pub(crate) fn write(&self, writer: &mut Writer) -> Result<(), MessageError> {
         match self {
             Self::Position(state) => state.write(writer),
             Self::GdeMetadata(state) => {

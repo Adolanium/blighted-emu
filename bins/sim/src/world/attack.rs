@@ -2790,14 +2790,8 @@ impl SimWorld {
             damage: lowercase_crc32(&row.damage_id),
             config,
         });
-        let viewers: Vec<ConnectionRef> = self
-            .players_within(position, self.settings.interest_radius_m)
-            .into_iter()
-            .filter_map(|viewer| Some(self.world.get::<Player>(viewer)?.connection.clone()))
-            .filter(|connection| connection != shooter)
-            .collect();
         self.send_reliable(shooter.clone(), &processed);
-        for viewer in viewers {
+        for viewer in self.seers_of(entity) {
             self.send_reliable(viewer, &processed);
         }
         let mut results =
@@ -2970,10 +2964,13 @@ impl SimWorld {
         let amount = ((heal.health + heal.health_share * max) * heal_scale).round() as u32;
         let healed = vitals.health.heal(amount);
         tracing::debug!(player = number, item, amount, healed, "drink");
-        self.send_reliable(
-            connection,
-            &ServerMessage::AdjustFxScripts(AdjustFxScriptsMsg::on(number, HEAL_SCRIPT)),
-        );
+        // The players who see it get the potion's visual script too (Observed: retail sent
+        // other players 59,527 608s on another player's entity in 212 ledgers).
+        let script = ServerMessage::AdjustFxScripts(AdjustFxScriptsMsg::on(number, HEAL_SCRIPT));
+        self.send_reliable(connection, &script);
+        for seer in self.seers_of(entity) {
+            self.send_reliable(seer, &script);
+        }
         self.run_own_passives(
             entity,
             (Trigger::UsedConsumable, EventCause::used(&item)),
@@ -5176,7 +5173,7 @@ impl SimWorld {
                 }
                 None => self
                     .ghost(number)
-                    .and_then(|(_, ghost)| ghost.player)
+                    .and_then(|(_, ghost)| ghost.player.as_ref())
                     .map(|player| {
                         player
                             .items
@@ -15003,7 +15000,7 @@ mod tests {
         let mut remote = None;
         for tick_number in 0..window_ticks {
             let now = NOW + tick_number * TICK_MS;
-            world.set_ghosts(&sim_b(), vec![player], now);
+            world.set_ghosts(&sim_b(), vec![player.clone()], now);
             remote = tick(&mut world, now)
                 .mob_hits
                 .into_iter()

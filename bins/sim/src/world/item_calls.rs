@@ -632,6 +632,11 @@ impl SimWorld {
             .map(|script| ServerMessage::AdjustFxScripts(AdjustFxScriptsMsg::on(number, script)))
             .collect();
         send_now(&mut self.combat_messages, &connection, &scripts);
+        // The players who see it get its visual scripts too (Observed: retail sent other players
+        // 59,527 608s on another player's entity in 212 ledgers).
+        for seer in self.seers_of(entity) {
+            send_now(&mut self.combat_messages, &seer, &scripts);
+        }
         self.quest_event(number, Event::ItemUsed(&item_id), now_ms);
         tracing::debug!(player = number, item = %item_id, "used");
     }
@@ -1755,6 +1760,34 @@ mod tests {
                 &[],
                 end_us
             ));
+        }
+
+        #[test]
+        fn a_used_potions_visual_script_goes_to_the_players_who_see_it() {
+            const SEER: u64 = 2;
+            const FAR: u64 = 3;
+            const NEAR_M: f32 = 5.0;
+            let mut world = world();
+            join(&mut world, SEER, NEAR_M);
+            let far_m = world.settings.interest_radius_m * 2.0;
+            join(&mut world, FAR, far_m);
+            let _ = tick(&mut world, NOW);
+            world.item_call(
+                &connection(1),
+                ItemCallMsg::UseItem {
+                    header: header(),
+                    bag_slot: 0,
+                },
+                NOW,
+            );
+            let messages = tick(&mut world, NOW).messages;
+            let scripted = |number| {
+                messages_to(&messages, number)
+                    .iter()
+                    .any(|message| matches!(message, ServerMessage::AdjustFxScripts(_)))
+            };
+            assert!(scripted(1) && scripted(SEER), "the user and its seer");
+            assert!(!scripted(FAR), "no player out of sight");
         }
 
         #[test]

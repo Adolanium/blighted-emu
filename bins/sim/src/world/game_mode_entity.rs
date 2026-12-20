@@ -466,7 +466,6 @@ impl SimWorld {
         state: GameModeParticipantState,
     ) {
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-            player.last_team = state.last_team.or(player.last_team);
             player.extra_members.push(BundleMember {
                 component: GAME_MODE_PARTICIPANT_COMPONENT,
                 state: MemberState::GameModeParticipant(state),

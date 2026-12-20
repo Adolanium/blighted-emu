@@ -1454,8 +1454,8 @@ pub const MOB_ENTITY_BASE: u64 = 1 << 34;
 /// visible item 7 bytes for its slot and index ([`GHOST_ITEM_BYTES`]) and 13 for its look: a
 /// 5-byte skin and two 4-byte dyes), its upper slayer slots ([`GHOST_UPPER_SLOTS_BYTES`]) and their sequence times
 /// (an optional float each), its public profile ([`GHOST_PROFILE_BYTES`]), its name tag (an
-/// optional `u32`), its game mode team (an optional `u8`) and its look's yaw apart from its
-/// facing (an optional float).
+/// optional `u32`), the public parts of its states ([`GHOST_PUBLIC_STATES_BYTES`]) and its
+/// look's yaw apart from its facing (an optional float).
 pub const MAX_GHOST_BYTES: usize = 211
     + GHOST_VISIBLE_ITEMS * (GHOST_ITEM_BYTES + GHOST_ITEM_LOOK_BYTES)
     + GHOST_UPPER_SLOTS_BYTES
@@ -1466,8 +1466,19 @@ pub const MAX_GHOST_BYTES: usize = 211
     + OPTION_U64_PAIR_BYTES
     + GHOST_PROFILE_BYTES
     + OPTION_U32_BYTES
-    + OPTION_U8_BYTES
+    + GHOST_PUBLIC_STATES_BYTES
     + OPTION_F32_BYTES;
+/// Most `postcard` bytes of a ghost's public states: their count, and per mirrored class its
+/// component and class (a `u64` each), its body's length (a 2-byte varint) and its body.
+const GHOST_PUBLIC_STATES_BYTES: usize = U8_BYTES
+    + nw_messages::public_states::MIRRORED_CLASS_COUNT
+        * (U64_BYTES
+            + U64_BYTES
+            + U16_VARINT_BYTES
+            + nw_messages::public_states::MAX_PUBLIC_BODY_BYTES);
+/// `postcard` bytes of the varint length of a body of at most
+/// [`nw_messages::public_states::MAX_PUBLIC_BODY_BYTES`].
+const U16_VARINT_BYTES: usize = 2;
 /// Most `postcard` bytes of a player ghost's public profile: the title and the chatting state (a
 /// `u32` each), the pronoun and the faction (a `u8` each, one byte) and the three
 /// [`GhostPvpFlags`] (one byte each).
@@ -1475,6 +1486,8 @@ const GHOST_PROFILE_BYTES: usize =
     U32_BYTES + U32_BYTES + U8_BYTES + U8_BYTES + GHOST_PVP_FLAGS * BOOL_BYTES;
 /// `postcard` bytes of a `u8`.
 const U8_BYTES: usize = 1;
+/// Most `postcard` bytes of a `u64`: a 10-byte varint.
+const U64_BYTES: usize = 10;
 /// `postcard` bytes of a `bool`.
 const BOOL_BYTES: usize = 1;
 /// The flags of a [`GhostPvpFlags`].
@@ -1485,8 +1498,6 @@ const OPTION_U64_PAIR_BYTES: usize = 21;
 const OPTION_TAG_BYTES: usize = 1;
 /// Most `postcard` bytes of an optional `u32`: the option tag and a 5-byte varint.
 const OPTION_U32_BYTES: usize = OPTION_TAG_BYTES + U32_BYTES;
-/// `postcard` bytes of an optional `u8`: the option tag and the byte.
-const OPTION_U8_BYTES: usize = OPTION_TAG_BYTES + U8_BYTES;
 /// Most `postcard` bytes of an optional `f32`: the option tag and 4 bytes.
 const OPTION_F32_BYTES: usize = 5;
 /// Most bytes of a character name (the character name rule: 3 to 16 letters).
@@ -1572,7 +1583,7 @@ pub struct GhostPvpFlags {
 /// What other players see of a player near a border (replication note): its look, health,
 /// stance, block, facing, clock and the items that show on it, so the players of the other sim
 /// see it move, turn, fight and change weapons, not a statue.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlayerGhost {
     /// The character.
     pub character: Uuid,
@@ -1627,10 +1638,11 @@ pub struct PlayerGhost {
     pub off_hand: Option<u32>,
     /// It has its inventory open (`lookingThroughLoadout`).
     pub looking_through_loadout: bool,
-    /// Its team in its game mode (`lastTeamIndex` of its game mode participant state), once it
-    /// joined one.
+    /// The public parts of its own states that other players get
+    /// ([`nw_messages::public_states::PublicStates::bodies`]): its game mode team, group,
+    /// company, interaction target and the rest.
     #[serde(default)]
-    pub team: Option<u8>,
+    pub public_states: Vec<GhostPublicState>,
     /// Its name tag's `replicatedHideLevel` (`nw_messages::player_components::name_tag_member`),
     /// which its card shows and its changes send; `None` before its name tag was first set since
     /// its login (its card then holds no name tag).
@@ -1771,8 +1783,20 @@ pub struct MobGhost {
     pub asset: Option<[u8; GDE_ID_LEN]>,
 }
 
+/// The public part of one own state of a player ghost
+/// ([`nw_messages::public_states::PublicStates::bodies`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GhostPublicState {
+    /// The own player component of the state.
+    pub component: u64,
+    /// The state class type index.
+    pub class: u64,
+    /// Its public body.
+    pub body: Vec<u8>,
+}
+
 /// A read-only copy of an entity near a border.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Ghost {
     /// The entity number.
     pub entity: u64,
@@ -2792,7 +2816,14 @@ mod tests {
                 attached: true,
                 off_hand: Some(u32::MAX),
                 looking_through_loadout: true,
-                team: Some(u8::MAX),
+                public_states: vec![
+                    GhostPublicState {
+                        component: u64::MAX,
+                        class: u64::MAX,
+                        body: vec![u8::MAX; nw_messages::public_states::MAX_PUBLIC_BODY_BYTES],
+                    };
+                    nw_messages::public_states::MIRRORED_CLASS_COUNT
+                ],
                 name_tag: Some(u32::MAX),
                 title: u32::MAX,
                 pronoun: 2,

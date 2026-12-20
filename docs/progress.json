@@ -1923,6 +1923,10 @@
             {
               "check": "Other players see the body's facing too (2026-12-20, tests only): a freeform or pad run back faces back after the stop; the keys with freeform off face the camera; the inventory turns the body round with its clip and back after the close; a server area hand-off keeps the look apart from the facing. Retail ledgers: 1,267 files, 3,077 standing inventory opens. The player-cage table must be built again for the inventory turn.",
               "proof": "tests"
+            },
+            {
+              "check": "Other players get the public part of a player's own states as retail sends it (2026-12-20, tests only; all 1,267 retail ledgers, 42,636 cards of other players): the group, company, game mode, interaction target, downed state, temporary sides, objectives grace time, invite, builder state and music (slot 0 of each), on the card from the first change on and as each change; the level up; the visual scripts of used potions and items",
+              "proof": "tests"
             }
           ]
         },

@@ -1752,6 +1752,23 @@ impl SimWorld {
             .collect()
     }
 
+    /// The connections of the players who see player `entity`: the other players within the
+    /// interest radius of it.
+    pub(super) fn seers_of(&mut self, entity: Entity) -> Vec<ConnectionRef> {
+        let Some(position) = self
+            .world
+            .get::<super::Body>(entity)
+            .map(|body| body.motion.position())
+        else {
+            return Vec::new();
+        };
+        self.players_within(position, self.settings.interest_radius_m)
+            .into_iter()
+            .filter(|seer| *seer != entity)
+            .filter_map(|seer| Some(self.world.get::<Player>(seer)?.connection.clone()))
+            .collect()
+    }
+
     /// Puts the spell `effects` of player `source`, whose spell hits for `hit_amount`, on player
     /// `entity`; with `keep_held`, an effect it holds stays as it is. An effect that scales with
     /// its healer (`UseHealScalingValue`) takes `hit_amount` times the healer's scaling

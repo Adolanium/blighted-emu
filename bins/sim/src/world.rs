@@ -43,6 +43,7 @@ use nw_messages::client_input::{
 use nw_messages::entity_ids::IdHolder;
 use nw_messages::items::{FIRST_VERSION, FullList};
 use nw_messages::paperdoll::slot::QUICK_SLOT_1;
+use nw_messages::public_states::PublicStates;
 use nw_messages::{
     ABILITY_COMPONENT, ATTRIBUTE_COMPONENT, Adopted, BundleGroup, BundleMember, ClientFacetMsg,
     ClientInputMsg, ConsumableCooldown, CooldownChange, CooldownMap, CooldownsState, CurrencyState,
@@ -1135,9 +1136,9 @@ struct Player {
     /// The change of [`Player::looking_through_loadout`] is not sent yet
     /// ([`put_looking_through_loadout`]).
     loadout_change_due: bool,
-    /// Its team in its game mode, the `lastTeamIndex` of its last game mode participant state
-    /// ([`game_mode_entity`]): other players see it too.
-    last_team: Option<u8>,
+    /// The public parts of its own states, which the other players near it get
+    /// ([`PublicStates`]): taken from each own bundle.
+    public_states: PublicStates,
     /// Server time of the first own state, the start of the own clock.
     own_spawned_ms: Option<u64>,
     /// Moves of the player by the server so far.
@@ -1498,7 +1499,7 @@ struct ReceivedGhosts {
 }
 
 /// One entity of another sim.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ReceivedGhost {
     entity: u64,
     position: Position,
@@ -3686,13 +3687,13 @@ impl SimWorld {
     }
 
     /// The ghost `entity` and the sim it belongs to.
-    fn ghost(&self, entity: u64) -> Option<(&BusId, ReceivedGhost)> {
+    fn ghost(&self, entity: u64) -> Option<(&BusId, &ReceivedGhost)> {
         self.ghosts.iter().find_map(|(owner, ghosts)| {
             ghosts
                 .entities
                 .iter()
                 .find(|ghost| ghost.entity == entity)
-                .map(|ghost| (owner, *ghost))
+                .map(|ghost| (owner, ghost))
         })
     }
 
@@ -5935,7 +5936,7 @@ impl SimWorld {
             in_combat: player.combat.in_combat(),
             target: vitals.lock_target(),
             looking_through_loadout: player.looking_through_loadout,
-            team: player.last_team,
+            public: player.public_states.clone(),
             mount: player.mount.remote(),
             name_tag: player.name_tag(),
             social: player.shown_social(),
@@ -5969,7 +5970,7 @@ impl SimWorld {
                             entity: player.number,
                             position: Point::from(position),
                             mob: None,
-                            player: Some(ghost),
+                            player: Some(ghost.clone()),
                         });
                     }
                 }
@@ -6481,7 +6482,10 @@ impl SimWorld {
                     camera_held_until_ms: None,
                     looking_through_loadout: false,
                     loadout_change_due: false,
-                    last_team: None,
+                    public_states: PublicStates::of_new_player().unwrap_or_else(|error| {
+                        tracing::warn!(%error, "first public states do not read");
+                        PublicStates::default()
+                    }),
                     own_spawned_ms: None,
                     teleports: 0,
                     migrations: 0,
@@ -7742,6 +7746,16 @@ impl Neighbourhood<'_> {
                         let version = player.list_version;
                         if let Some(member) = player.game_events.take_member(version) {
                             put_member(&mut group.members, member);
+                        }
+                    }
+                    for member in &group.members {
+                        if let Err(error) = player.public_states.note(member, first) {
+                            tracing::warn!(
+                                player = player.number,
+                                class = member.state.type_index(),
+                                %error,
+                                "own state not shown to other players"
+                            );
                         }
                     }
                     groups.push(group);
@@ -9077,7 +9091,7 @@ mod tests {
             player: None,
         };
         world.adopt_ghost_ids(&[(GHOST, id)]);
-        world.set_ghosts(&slot("sim-b").id, vec![ghost], NOW);
+        world.set_ghosts(&slot("sim-b").id, vec![ghost.clone()], NOW);
         let first = tick(&mut world, NOW);
         assert_eq!(nw_messages::entity_of_raw_id(&id), Some(GHOST));
         let seen = seen_by(&world, &first.messages, &who);
@@ -9268,10 +9282,17 @@ mod tests {
         // (1739), as in the retail spawn group (wars study 2026-11-12: 1739 goes in the same
         // group as 3780 and 3086); the arrival's arena state takes the place of the card's own.
         const SLOT_2_SPAWN_MEMBERS: u64 = 5;
+        // The public states on every card of another player: its music.
+        let every_card_public_states = nw_messages::public_states::PublicStates::of_new_player()
+            .expect("first public states")
+            .card_members()
+            .len() as u64;
         assert_eq!(
             tick(&mut world, NOW + OWN_CARD_DELAY_MS).bundle_members,
             PLAYERS * (2 + PLAYER_EMPTY_COMPONENTS.len() as u64)
-                + PLAYERS * (PLAYERS - 1) * (2 + REMOTE_PLAYER_CARD_CLASSES.len() as u64)
+                + PLAYERS
+                    * (PLAYERS - 1)
+                    * (2 + REMOTE_PLAYER_CARD_CLASSES.len() as u64 + every_card_public_states)
                 + PLAYERS * SLOT_2_SPAWN_MEMBERS,
             "3 bundles of 3 groups: the own player's card, its empty player components and its \
              position, each other player's card, the states retail shows of it and its \
@@ -9385,10 +9406,16 @@ mod tests {
             1,
             "one card while the other player stays in view, as on retail (general-other-01)"
         );
-        let retail: BTreeSet<u64> = [GDE_METADATA_TYPE_INDEX, ALC_TYPE_INDEX]
-            .into_iter()
-            .chain(REMOTE_PLAYER_CARD_CLASSES)
-            .collect();
+        // Retail: the musical performance on 42,355 of 42,636 cards of other players (all
+        // retail ledgers, 2026-12-20).
+        let retail: BTreeSet<u64> = [
+            GDE_METADATA_TYPE_INDEX,
+            ALC_TYPE_INDEX,
+            nw_messages::music::PERFORMANCE_PLAYER_TYPE_INDEX,
+        ]
+        .into_iter()
+        .chain(REMOTE_PLAYER_CARD_CLASSES)
+        .collect();
         assert_eq!(
             cards[0], retail,
             "the states retail shows of another player, never its coins, bags or progression \
@@ -15022,7 +15049,7 @@ mod tests {
                 ..replica::tests::source().ghost()
             }),
         };
-        world.set_ghosts(&slot("sim-b").id, vec![ghost], NOW);
+        world.set_ghosts(&slot("sim-b").id, vec![ghost.clone()], NOW);
         let card = tick(&mut world, NOW);
         let carded = states_of(&world, &card.messages, &connection(1), GHOST);
         assert!(
@@ -15044,12 +15071,16 @@ mod tests {
     #[test]
     fn a_crowd_goes_out_by_priority_within_the_budget() {
         const CROWD: u64 = 80;
+        const LOGIN_CHANGE_TICK_MS: u64 = 33;
         let mut world = world_of("sim-a", settings(MANY, CROWD as u32));
         for number in 1..=CROWD {
             #[allow(clippy::cast_precision_loss, reason = "a small crowd")]
             join(&mut world, number, number as f32 * 0.2);
         }
         tick(&mut world, NOW);
+        // The own login states (the empty game mode queue) change everyone's public states once:
+        // every viewer gets that change in the next tick, whatever the budget.
+        tick(&mut world, NOW + LOGIN_CHANGE_TICK_MS);
         // Past the cards: the viewer gets at most the budget of others in one tick, the ones it
         // waited longest for next.
         let viewer = connection(1);
@@ -15064,8 +15095,8 @@ mod tests {
                 .collect()
         };
         let mut seen = HashSet::new();
-        for step in 1..=4_u64 {
-            let outgoing = tick(&mut world, NOW + 33 * step).messages;
+        for step in 2..=5_u64 {
+            let outgoing = tick(&mut world, NOW + LOGIN_CHANGE_TICK_MS * step).messages;
             let others = others_in(&world, &outgoing);
             assert!(
                 others.len() <= replica::REMOTE_GROUPS_PER_TICK,
@@ -17841,7 +17872,7 @@ mod tests {
             }),
             player: None,
         };
-        world.set_ghosts(&slot("sim-b").id, vec![ghost], NOW);
+        world.set_ghosts(&slot("sim-b").id, vec![ghost.clone()], NOW);
         assert_eq!(
             next_classes_of(&mut world, NOW, &connection(1), mob),
             CARD_CLASSES
