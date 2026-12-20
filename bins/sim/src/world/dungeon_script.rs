@@ -3936,6 +3936,9 @@ impl SimWorld {
     /// trial's daily end ([`super::soul_trials`]).
     fn instance_run_ended(&mut self, run: &DungeonRun, why: &str, now_ms: u64) {
         tracing::info!(instance = %run.instance, why, "instance run ended");
+        if let Some(instance_run) = self.instance_run.as_mut() {
+            instance_run.mark_run_ended();
+        }
         self.complete_mutated_instance(now_ms);
         self.complete_expedition_run(now_ms);
         self.game_mode_completed(now_ms);
@@ -8597,5 +8600,33 @@ mod tests {
             run.success_event_of(0).map(|(_, _, event)| event),
             Some(SOUL_EVENT)
         );
+    }
+
+    /// Live 2026-12-20 01:05Z: the Lost Legacy run had ended (every encounter done), and the
+    /// next entry stood in the ended run. The run's end goes to the director in the instance
+    /// beat, which then gives the next entry a new run.
+    #[test]
+    fn an_ended_run_tells_the_director_in_the_instance_beat() {
+        use super::super::instances::tests::{content, instance_sim, trial};
+        use crate::world::tests::NOW;
+        const INSTANCE: Uuid = Uuid::from_u128(7);
+        const PHASE: u64 = 1;
+        let mode = trial();
+        let mut world = instance_sim(&mode, content());
+        assert_eq!(
+            world.open_instance(INSTANCE, &mode.id, PHASE, Vec::new(), None, NOW),
+            nw_bus::InstanceOpened::Opened
+        );
+        let run_ended = |world: &mut SimWorld| {
+            world
+                .instance_beat(NOW)
+                .and_then(|beat| beat.running)
+                .expect("running")
+                .run_ended
+        };
+        assert!(!run_ended(&mut world), "the run goes on");
+        let run = DungeonRun::new(INSTANCE, script(vec![boss_encounter()]));
+        world.instance_run_ended(&run, "every encounter done", NOW);
+        assert!(run_ended(&mut world), "the run ended");
     }
 }

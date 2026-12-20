@@ -249,6 +249,10 @@ pub struct RunningInstance {
     /// the war has its instance.
     #[serde(default)]
     pub war: Option<WarInstance>,
+    /// Whether its run ended (every encounter done, or an expedition's last boss task): a new
+    /// entry of its group gets a new instance once it is empty.
+    #[serde(default)]
+    pub run_ended: bool,
 }
 
 /// A player's stay in an instance, as its arena state keeps it (world migration 0015): the
@@ -396,6 +400,7 @@ mod tests {
                 capacity: 5,
                 ends_at_ms: Some(1_792_670_400_250),
                 war: None,
+                run_ended: false,
             }),
         };
         assert_eq!(

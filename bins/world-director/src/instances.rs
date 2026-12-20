@@ -144,6 +144,8 @@ pub struct Instances {
     /// The open instances that no player is in, by their sims' newest beats
     /// ([`Instances::review`]).
     empty: HashSet<Uuid>,
+    /// The open instances whose run ended, by their sims' newest beats ([`Instances::review`]).
+    run_ended: HashSet<Uuid>,
     /// The empty instances that their group left for another game mode, to close
     /// ([`Instances::take_left`]).
     left: Vec<Closing>,
@@ -207,15 +209,20 @@ impl Instances {
                 })
             })
             .map(|open| open.id);
-        // An instance of another game mode that no player is in any more is left: it closes,
-        // and the request opens its own. Live 2026-11-25 19:20Z: a player left the mammoth
-        // trial (`QuestMammoth`), walked to the next trial of the story (`QuestMedusa`,
-        // `09A_M12_FightMedusa`) and was refused three times, as the empty instance stays open
-        // for its empty timeout (300 s). **Inferred**: no retail capture of two trials within
-        // that time was read.
+        // An instance of another game mode, or one whose run ended, that no player is in any
+        // more is left: it closes, and the request opens its own. Live 2026-11-25 19:20Z: a
+        // player left the mammoth trial (`QuestMammoth`), walked to the next trial of the story
+        // (`QuestMedusa`, `09A_M12_FightMedusa`) and was refused three times, as the empty
+        // instance stays open for its empty timeout (300 s). Live 2026-12-20 01:14Z: a player
+        // whose Lost Legacy run had ended (`QuestGawain`, every encounter done) entered again
+        // and stood in the ended run, with no boss and no intro. **Inferred**: no retail
+        // capture of two entries within that time was read.
         let left = existing
             .and_then(|id| self.open.get(&id))
-            .filter(|open| open.game_mode != request.game_mode && self.empty.contains(&open.id))
+            .filter(|open| {
+                (open.game_mode != request.game_mode || self.run_ended.contains(&open.id))
+                    && self.empty.contains(&open.id)
+            })
             .map(|open| Closing {
                 sim: open.sim.clone(),
                 instance: open.id,
@@ -396,6 +403,7 @@ impl Instances {
         let mut closing = Vec::new();
         let mut gone = Vec::new();
         let mut now_empty = Vec::new();
+        let mut now_ended = Vec::new();
         for open in self.open.values() {
             let report = running
                 .iter()
@@ -417,6 +425,9 @@ impl Instances {
                     if running.empty_for_ms.is_some() {
                         now_empty.push(open.id);
                     }
+                    if running.run_ended {
+                        now_ended.push(open.id);
+                    }
                     let timed_out = open.ends_at_ms.is_some_and(|end| now_ms >= end);
                     let empty = running.empty_for_ms.is_some_and(|ms| ms >= empty_ms);
                     if timed_out || empty {
@@ -433,6 +444,7 @@ impl Instances {
             self.remove(id);
         }
         self.empty = now_empty.into_iter().collect();
+        self.run_ended = now_ended.into_iter().collect();
         closing
     }
 
@@ -1092,6 +1104,7 @@ mod tests {
                     capacity: first.capacity,
                     ends_at_ms: first.ends_at_ms,
                     war: None,
+                    run_ended: false,
                 }),
             )]
         };
@@ -1125,6 +1138,88 @@ mod tests {
         };
         assert_eq!(second.game_mode, "QuestMedusa");
         assert_ne!(second.sim, first.sim);
+        assert_eq!(
+            instances.take_left(),
+            vec![Closing {
+                sim: first.sim.clone(),
+                instance: first.id,
+            }]
+        );
+        assert_eq!(instances.take_ended(), vec![first.id]);
+    }
+
+    #[test]
+    fn a_new_entry_after_the_run_ended_gets_a_new_instance_and_a_running_run_takes_it_back() {
+        const NEXT_ID: u128 = 8;
+        const EMPTY_FOR_MS: u64 = 1;
+        let mut instances = Instances::default();
+        let trial = InstanceRequest {
+            game_mode: "QuestGawain".to_owned(),
+            capacity: 1,
+            min_group: 0,
+            ..request(1)
+        };
+        let free = [slot("inst-1"), slot("inst-2")];
+        let Decision::Open(first) = instances.decide(
+            &trial,
+            &GroupAnswer::Alone,
+            &free,
+            (Uuid::from_u128(7), PHASE),
+            NOW_MS,
+        ) else {
+            panic!("opens");
+        };
+        instances.opened(first.id, true, |_| CONFIRM_BEAT);
+        let report = |run_ended: bool| {
+            vec![(
+                first.sim.clone(),
+                Some(RunningInstance {
+                    instance: first.id,
+                    game_mode: first.game_mode.clone(),
+                    members: first.members.clone(),
+                    players: 0,
+                    empty_for_ms: Some(EMPTY_FOR_MS),
+                    open_for_ms: 0,
+                    phase: first.phase,
+                    capacity: first.capacity,
+                    ends_at_ms: first.ends_at_ms,
+                    war: None,
+                    run_ended,
+                }),
+            )]
+        };
+        let enter = |instances: &mut Instances| {
+            instances.decide(
+                &trial,
+                &GroupAnswer::Alone,
+                &free,
+                (Uuid::from_u128(NEXT_ID), PHASE),
+                NOW_MS,
+            )
+        };
+        assert!(
+            instances
+                .review(&report(false), &settings(), NOW_MS, |_| LATER_BEAT)
+                .is_empty()
+        );
+        assert_eq!(
+            enter(&mut instances),
+            Decision::Reply(granted(&first, false)),
+            "an empty run that did not end takes its player back"
+        );
+        assert!(instances.take_left().is_empty());
+        assert!(
+            instances
+                .review(&report(true), &settings(), NOW_MS, |_| LATER_BEAT)
+                .is_empty(),
+            "an ended run stays open until its timeout or a new entry"
+        );
+        let Decision::Open(second) = enter(&mut instances) else {
+            panic!("a new run opens");
+        };
+        assert_eq!(second.id, Uuid::from_u128(NEXT_ID));
+        assert_eq!(second.game_mode, first.game_mode);
+        assert_ne!(second.sim, first.sim, "the ended run's sim is not free yet");
         assert_eq!(
             instances.take_left(),
             vec![Closing {
@@ -1173,6 +1268,7 @@ mod tests {
                     capacity: open.capacity,
                     ends_at_ms: open.ends_at_ms,
                     war: None,
+                    run_ended: false,
                 }),
             )]
         };
@@ -1299,6 +1395,7 @@ mod tests {
                 capacity,
                 ends_at_ms: Some(NOW_MS + TRIAL_SECONDS * MS_PER_SECOND),
                 war: None,
+                run_ended: false,
             }),
         )]
     }
