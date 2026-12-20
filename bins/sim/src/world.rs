@@ -3855,6 +3855,7 @@ impl SimWorld {
         groups.play(PlayGroup::Abilities);
         self.tick_meta_achievements();
         self.tick_seasons();
+        self.send_owed_inventories();
         self.tick_travel(now_ms);
         self.tick_phasing();
         groups.play(PlayGroup::Misc);

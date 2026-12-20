@@ -5052,6 +5052,10 @@
             {
               "check": "The inventory answers read and write long strings, keep the page key and hold pool items with their SkinSlot child; a short change that starts like a fixed first body stops the bundle walk.",
               "proof": "tests"
+            },
+            {
+              "check": "The login item pool and skin collection go out after the own card; the collection goes in pages of 1000 skins in text order with the retail page key.",
+              "proof": "tests"
             }
           ]
         },
