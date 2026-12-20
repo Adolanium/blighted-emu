@@ -155,7 +155,9 @@ use nw_content::afflictions::AfflictionGain;
 use nw_content::instances::InstanceKind;
 use nw_content::mutations::{AppliedEffect, CurseExplosion, CurseFill, CurseMeter};
 use nw_formats::objectstream::lowercase_crc32;
-use nw_messages::game_mode_participant::{MutationContextWire, PARTICIPANT_FLAGS_LEN};
+use nw_messages::game_mode_participant::{
+    GameModeParticipantState, MutationContextWire, PARTICIPANT_FLAGS_LEN,
+};
 use nw_messages::game_mode_state::{GameModeState, Keyed};
 use nw_messages::list_delta::{ListChange, ReplicatedList};
 use nw_messages::wire::RAW_ID_LEN;
@@ -168,14 +170,18 @@ use nw_world::dungeon_scripts::{Detector, START_AREA_ENTITY};
 use super::afflictions::{AfflictionMeters, Change};
 use super::dungeon_script::DungeonRun;
 use super::encounter_roots::{
-    EncounterObjects, STATUS_IN_PROGRESS, STATUS_SUCCEEDED, STATUS_UNINITIALIZED,
+    EncounterObjects, STATUS_IN_PROGRESS, STATUS_NOT_STARTED, STATUS_SUCCEEDED,
+    STATUS_UNINITIALIZED,
 };
-use super::expedition_scripts::{AreaTask, ExpeditionScript, TaskEvent, expedition_script};
+use super::expedition_scripts::{
+    AreaTask, ExpeditionScript, ScriptObjective, TaskEvent, expedition_script,
+};
 use super::game_mode_entity::{
     FIRST_LIST_VERSION, GAME_MODE_COMPONENT, MatchEntry, MatchParticipant, full, left_state,
     match_joined_state, mode_facet, participant_lists,
 };
 use super::spell_areas::SpellArea;
+use super::trial_scripts::{BossFight, TrialScript, quest_twin, trial_script};
 use super::{Body, Player, SimWorld, Vitals, unix_ns};
 
 /// The namespace of the `GdeRef` of an expedition's game mode entity ("expemode").
@@ -193,6 +199,11 @@ const TRIAL_JOINED_FLAGS: [u8; PARTICIPANT_FLAGS_LEN] = [0x11, 0x00, 0x00, 0x00,
 /// The participant flag `AutoReviveOnExitedGameMode` in the first byte (bit 4, the client's
 /// flag list `FUN_1432d1d20`).
 const AUTO_REVIVE_ON_EXIT: u8 = 0x10;
+/// The byte of the participant flags that holds the flag `IsInBossFight` (bit 13).
+const BOSS_FIGHT_BYTE: usize = 1;
+/// The participant flag `IsInBossFight` in its byte (bit 13, the client's flag list
+/// `FUN_1432d1d20`; [`super::trial_scripts`]).
+const IS_IN_BOSS_FIGHT: u8 = 0x20;
 /// The byte of the participant flags that holds the event listen flags (bits 16 to 23).
 const LISTEN_FLAGS_BYTE: usize = 2;
 /// The trials whose script listens to events, and the listen flags byte it sets (module text).
@@ -416,6 +427,10 @@ pub(crate) struct ExpeditionMode {
     mode_crc: u32,
     /// The expedition's script values; `None` for a game mode the table lacks.
     script: Option<&'static ExpeditionScript>,
+    /// The trial's script values; `None` for an expedition or a trial the table lacks.
+    trial: Option<&'static TrialScript>,
+    /// The objective's tasks and what ends them: the expedition's or the trial's script.
+    objective: Option<ScriptObjective>,
     /// Its players, in arrival order.
     participants: Vec<MatchParticipant>,
     /// The characters of the participants that are offline (module text).
@@ -424,6 +439,8 @@ pub(crate) struct ExpeditionMode {
     start_area: Option<Detector>,
     /// The tasks that end in a trigger area, with the area's volume.
     task_areas: Vec<(AreaTask, Detector)>,
+    /// The players (by number) whose participant flags hold `IsInBossFight`.
+    boss_fighters: Vec<u64>,
     /// The manager status of each encounter of the level script at the last script step.
     managers: Vec<u32>,
     /// The status of each stage of each encounter of the level script at the last script step.
@@ -499,10 +516,10 @@ impl ExpeditionMode {
     /// task before them (Observed: Starstone runs 3 and 30, 360.171 s, the state 6 to 12, its
     /// `ampitheaterexit` and the five `_task_mut_` tasks).
     fn past_mutation_tasks(&self, done: u8) -> u8 {
-        let Some(script) = self.script else {
+        let Some(objective) = self.objective else {
             return done;
         };
-        let skipped = script
+        let skipped = objective
             .tasks
             .iter()
             .skip(usize::from(done))
@@ -513,7 +530,7 @@ impl ExpeditionMode {
 
     /// The objective's entries with the first `done` tasks done (module text).
     fn tasks_done(&mut self, done: u8) {
-        let Some(script) = self.script else {
+        let Some(objective) = self.objective else {
             return;
         };
         let instance = self.instance;
@@ -524,7 +541,7 @@ impl ExpeditionMode {
             progress,
             state: TaskWireState::Complete,
         };
-        let new = script
+        let new = objective
             .tasks
             .iter()
             .take(usize::from(done))
@@ -535,18 +552,28 @@ impl ExpeditionMode {
         }
         let root = TaskEntry {
             state: TaskWireState::Active,
-            ..entry(script.root_index, ROOT_TASK, u32::from(done))
+            ..entry(objective.root_index, ROOT_TASK, u32::from(done))
         };
         match self
             .tasks
             .iter_mut()
-            .find(|task| task.index == script.root_index)
+            .find(|task| task.index == objective.root_index)
         {
             Some(held) => *held = root,
             // The root comes after the first task (Observed: `[1, 27, 2, ...]`).
             None => self.tasks.insert(self.tasks.len().min(1), root),
         }
         self.done = done;
+    }
+
+    /// The participant flags of player `number`: the joined flags, with `IsInBossFight` while
+    /// it is in the boss fight.
+    fn flags_of(&self, number: u64) -> [u8; PARTICIPANT_FLAGS_LEN] {
+        let mut flags = self.flags;
+        if self.boss_fighters.contains(&number) {
+            flags[BOSS_FIGHT_BYTE] |= IS_IN_BOSS_FIGHT;
+        }
+        flags
     }
 }
 
@@ -634,6 +661,18 @@ fn reach_m(from: Position, to: Position) -> f32 {
     (east * east + north * north + up * up).sqrt()
 }
 
+/// What one script step did to the encounters of a trial's boss fight
+/// ([`super::trial_scripts::BossFight`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BossFightStep {
+    /// A living mob of a running one fights.
+    fighting: bool,
+    /// One was reset (its manager back to not started).
+    reset: bool,
+    /// One succeeded.
+    won: bool,
+}
+
 /// A change of the level script's encounters at a script step that may end an event task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RunEvent {
@@ -704,6 +743,10 @@ impl SimWorld {
             .map(|teleport| teleport.position)
             .unwrap_or_default();
         let script = expedition_script(&mode.id);
+        let trial = trial_script(&mode.id);
+        let objective = script
+            .map(ExpeditionScript::objective)
+            .or_else(|| trial.map(|trial| trial.objective));
         let level = content.dungeon_scripts.game_mode(&mode.id);
         let start_area = level
             .and_then(|level| level.trigger_area(START_AREA_ENTITY))
@@ -711,8 +754,8 @@ impl SimWorld {
         if start_area.is_none() && script.is_some_and(|script| script.scored) {
             tracing::warn!(game_mode = %mode.id, "a scored expedition without a start area");
         }
-        let task_areas: Vec<(AreaTask, Detector)> = script
-            .map_or(&[][..], |script| script.area_tasks)
+        let task_areas: Vec<(AreaTask, Detector)> = objective
+            .map_or(&[][..], |objective| objective.area_tasks)
             .iter()
             .filter_map(|task| {
                 let volume = level.and_then(|level| level.trigger_area(task.area)).cloned();
@@ -752,10 +795,13 @@ impl SimWorld {
                 flags: joined_flags(mode.kind, &mode.id),
                 mode_crc: mode.crc,
                 script,
+                trial,
+                objective,
                 participants: Vec::new(),
                 offline: Vec::new(),
                 start_area,
                 task_areas,
+                boss_fighters: Vec::new(),
                 managers: Vec::new(),
                 stages: Vec::new(),
                 version: FIRST_LIST_VERSION,
@@ -873,7 +919,7 @@ impl SimWorld {
             mode: expedition.mode_crc,
             map: expedition.mode_crc,
             phase,
-            flags: expedition.flags,
+            flags: expedition.flags_of(number),
             team: TEAM,
             list_version: expedition.version,
             eligible,
@@ -964,7 +1010,8 @@ impl SimWorld {
         let index = expedition.participants.iter().position(|participant| {
             participant.entity == entity && !expedition.offline.contains(&participant.character)
         })?;
-        expedition.participants.remove(index);
+        let number = expedition.participants.remove(index).number;
+        expedition.boss_fighters.retain(|held| *held != number);
         let lists = expedition.lists();
         let (version, slot) = (expedition.version, expedition.entity.0);
         self.change_game_mode_state(slot, lists);
@@ -1154,6 +1201,81 @@ impl SimWorld {
             .any(|at| area.contains([at.x, at.y, at.z]))
     }
 
+    /// The trial's boss fight after one script step ([`super::trial_scripts`]): a fight of its
+    /// boss fight encounters' mobs puts every online participant in it (participant flag
+    /// `IsInBossFight`); their reset ends it, and their success in a daily run or a raid; a
+    /// raid's also ends when their mobs stop their fight.
+    fn step_boss_fight(&mut self, step: BossFightStep, daily: bool) {
+        let Some((trial, any_fighter)) = self
+            .expedition()
+            .and_then(|expedition| Some((expedition.trial?, !expedition.boss_fighters.is_empty())))
+            .filter(|(trial, _)| trial.boss_fight != BossFight::NoFlag)
+        else {
+            return;
+        };
+        let chapters = matches!(trial.boss_fight, BossFight::Chapters(_));
+        let fight_over = chapters && !step.fighting && any_fighter;
+        if step.reset || (step.won && (daily || chapters)) || fight_over {
+            self.end_boss_fights();
+            return;
+        }
+        if !step.fighting {
+            return;
+        }
+        let Some(expedition) = self.expedition_mut() else {
+            return;
+        };
+        let joined: Vec<(u64, Entity)> = expedition
+            .participants
+            .iter()
+            .filter(|participant| !expedition.offline.contains(&participant.character))
+            .filter(|participant| !expedition.boss_fighters.contains(&participant.number))
+            .map(|participant| (participant.number, participant.entity))
+            .collect();
+        expedition
+            .boss_fighters
+            .extend(joined.iter().map(|(number, _)| *number));
+        for (number, entity) in joined {
+            self.send_participant_flags(number, entity);
+        }
+    }
+
+    /// The trial's boss fight ends for every participant in it: its participant flags lose
+    /// `IsInBossFight` ([`super::trial_scripts`]).
+    fn end_boss_fights(&mut self) {
+        let Some(expedition) = self.expedition_mut() else {
+            return;
+        };
+        let fighters = std::mem::take(&mut expedition.boss_fighters);
+        let online: Vec<(u64, Entity)> = expedition
+            .participants
+            .iter()
+            .filter(|participant| fighters.contains(&participant.number))
+            .filter(|participant| !expedition.offline.contains(&participant.character))
+            .map(|participant| (participant.number, participant.entity))
+            .collect();
+        for (number, entity) in online {
+            self.send_participant_flags(number, entity);
+        }
+    }
+
+    /// The participant flags of player `number` go to its participant state.
+    fn send_participant_flags(&mut self, number: u64, entity: Entity) {
+        let Some(flags) = self
+            .expedition()
+            .map(|expedition| expedition.flags_of(number))
+        else {
+            return;
+        };
+        self.put_participant_state(
+            entity,
+            GameModeParticipantState {
+                flags: Some(flags),
+                ..GameModeParticipantState::default()
+            },
+        );
+    }
+
     /// Whether a participant stands in the level's start area.
     fn participant_in_start_area(&self) -> bool {
         self.expedition()
@@ -1275,21 +1397,33 @@ impl SimWorld {
     /// The encounters of the instance's script `run` after its step: each stage that succeeded
     /// and each encounter that succeeded or started since the last step ends its event tasks
     /// (module text).
+    /// A boss encounter of a trial ([`TrialScript::bosses`]) that succeeds ends the trial's tasks
+    /// up to [`TrialScript::end_done`]; the boss fight encounters' mobs, resets and successes
+    /// step the boss fight ([`Self::step_boss_fight`]).
     pub(super) fn expedition_encounter_events(&mut self, run: &DungeonRun) {
         let Some(expedition) = self.expedition_mut() else {
             return;
         };
+        let trial = expedition.trial;
         let encounters = &run.script().encounters;
         expedition
             .managers
             .resize(encounters.len(), STATUS_UNINITIALIZED);
         expedition.stages.resize_with(encounters.len(), Vec::new);
         let mut events = Vec::new();
+        let mut boss_won = false;
+        let mut fight = BossFightStep::default();
+        let mut fight_mobs = Vec::new();
         for (index, encounter) in encounters.iter().enumerate() {
             let Some((manager, stages)) = run.client_status(index) else {
                 continue;
             };
-            let stem = slice_stem(&encounter.slice);
+            let stem = quest_twin(slice_stem(&encounter.slice));
+            let boss = trial.is_some_and(|trial| trial.is_boss(stem));
+            let fought = trial.is_some_and(|trial| trial.is_boss_fight(stem));
+            if fought && manager == STATUS_IN_PROGRESS {
+                fight_mobs.extend(run.living_mobs_of(index).into_iter().map(|(mob, _)| mob));
+            }
             let shown = &mut expedition.stages[index];
             shown.resize(stages.len(), STATUS_UNINITIALIZED);
             for (stage, (status, before)) in stages.into_iter().zip(shown.iter_mut()).enumerate() {
@@ -1305,11 +1439,19 @@ impl SimWorld {
             }
             expedition.managers[index] = manager;
             match manager {
-                STATUS_SUCCEEDED => events.push(RunEvent::Encounter(stem.to_owned(), true)),
+                STATUS_SUCCEEDED => {
+                    boss_won |= boss;
+                    fight.won |= fought;
+                    events.push(RunEvent::Encounter(stem.to_owned(), true));
+                }
                 STATUS_IN_PROGRESS => events.push(RunEvent::Encounter(stem.to_owned(), false)),
+                STATUS_NOT_STARTED => fight.reset |= fought,
                 _ => {}
             }
         }
+        fight.fighting = fight_mobs
+            .iter()
+            .any(|mob| self.mobs.fighting(*mob) == Some(true));
         for seen in events {
             self.end_event_tasks(|event| match (&seen, event) {
                 (RunEvent::Encounter(stem, succeeded), TaskEvent::EncounterSucceeded(slice)) => {
@@ -1324,6 +1466,18 @@ impl SimWorld {
                 _ => false,
             });
         }
+        if let Some(trial) = trial.filter(|_| boss_won) {
+            self.advance_expedition_tasks(trial.end_done(run.daily()));
+        }
+        self.step_boss_fight(fight, run.daily());
+    }
+
+    /// A player's gather of a node with the game event `event` ended: it ends the event tasks
+    /// of that event (module text).
+    pub(super) fn expedition_gathered_event(&mut self, event: &str) {
+        self.end_event_tasks(
+            |task| matches!(task, TaskEvent::Gathered(gathered) if gathered.eq_ignore_ascii_case(event)),
+        );
     }
 
     /// A player's gather of object `object` (a start object of an encounter or a gate of the
@@ -1350,7 +1504,7 @@ impl SimWorld {
         let Some(slice) = slice else {
             return;
         };
-        let stem = slice_stem(&slice).to_owned();
+        let stem = quest_twin(slice_stem(&slice)).to_owned();
         self.end_event_tasks(|event| matches!(event, TaskEvent::ObjectUsed(used) if used == stem));
     }
 
@@ -1368,8 +1522,8 @@ impl SimWorld {
             };
             let done = expedition.done;
             let Some(waiting) = expedition
-                .script
-                .map_or(&[][..], |script| script.event_tasks)
+                .objective
+                .map_or(&[][..], |objective| objective.event_tasks)
                 .iter()
                 .filter(|task| {
                     let due = if first {
@@ -1401,7 +1555,7 @@ impl SimWorld {
         let normal = self.instance_mutation().is_none();
         let Some(expedition) = self
             .expedition_mut()
-            .filter(|expedition| expedition.script.is_some())
+            .filter(|expedition| expedition.objective.is_some())
         else {
             return;
         };
@@ -1943,7 +2097,6 @@ pub(super) mod tests {
     use nw_content::instances::{InstanceCatalog, InstanceMode};
     use nw_content::status_effects::StatusEffectRules;
     use nw_messages::GlobalAffliction;
-    use nw_messages::game_mode_participant::GameModeParticipantState;
     use nw_messages::{LevelSpec, MemberState};
     use uuid::Uuid;
 
@@ -3524,5 +3677,179 @@ pub(super) mod tests {
         world.server_ms += 250;
         world.tick_expedition_mode();
         assert!(world.take_mutation_effects().is_empty(), "no target left");
+    }
+
+    /// A level script of one boss encounter of slice name `stem` that succeeds in its first
+    /// step (one stage without objectives).
+    fn one_boss(stem: &str) -> nw_world::dungeon_scripts::LevelScript {
+        use nw_world::dungeon_scripts::{Encounter, LevelScript, Stage};
+        LevelScript {
+            encounters: vec![Encounter {
+                name: "EncounterBoss".to_owned(),
+                slice: format!("slices/encounters/{stem}.dynamicslice"),
+                auto_activate: true,
+                top_stages: vec![0],
+                stages: vec![Stage::default()],
+                ..Encounter::default()
+            }],
+            ..LevelScript::default()
+        }
+    }
+
+    /// One script step of `run` in `world`, then its encounter events.
+    fn step(world: &mut SimWorld, run: &mut DungeonRun) {
+        let now = world.server_ms;
+        run.tick(
+            &mut NoHost,
+            &crate::world::dungeon_script::ScriptView::default(),
+            &[],
+            now,
+        );
+        world.expedition_encounter_events(run);
+    }
+
+    /// The flags byte that holds `IsInBossFight` of each participant state of `entity`.
+    fn boss_fight_bytes(world: &mut SimWorld, entity: Entity) -> Vec<u8> {
+        participant_states(world, entity)
+            .iter()
+            .filter_map(|state| state.flags)
+            .map(|flags| flags[BOSS_FIGHT_BYTE])
+            .collect()
+    }
+
+    /// Retail To Face the End (381.494 s, both quest runs): the player's entry into `AreaBoss`
+    /// ends the first task; the objective is the trial's, root 5 and task 1 the first key.
+    #[test]
+    fn a_trial_area_tie_ends_its_task() {
+        const BOSS_AT: [f32; 3] = [900.0, 600.0, 317.0];
+        const HALF: [f32; 3] = [4.0, 4.0, 4.0];
+        let mut world = opened_trial("QuestDracula", InstanceKind::SoloTrial);
+        let player = arrive(&mut world, PLAYER);
+        let trial = trial_script("QuestDracula").expect("Dracula");
+        world.expedition_mut().expect("expedition").task_areas =
+            vec![(trial.objective.area_tasks[0], box_at(BOSS_AT, HALF))];
+        world.tick_expedition_mode();
+        assert_eq!(tasks_of(&world).0, 0);
+        stand_at(&mut world, player, BOSS_AT);
+        world.tick_expedition_mode();
+        let (state, tasks) = tasks_of(&world);
+        assert_eq!(state, 1);
+        let first = lowercase_crc32(trial.objective.tasks[0].1);
+        assert_eq!(
+            tasks,
+            [
+                (1, first, DONE_PROGRESS, TaskWireState::Complete),
+                (5, ROOT_TASK, 1, TaskWireState::Active),
+            ]
+        );
+    }
+
+    /// Retail Lost Legacy (309.432 s, the main story run): the boss's success ends the tasks up
+    /// to the boss's own (4 of 7); the crown's gather then ends the crown task (340.630 s).
+    #[test]
+    fn a_main_story_trial_boss_ends_the_tasks_to_its_own() {
+        const CROWN_EVENT: &str = "MB_MSQ2_DefeatGawain_Crown_interact";
+        let mut world = opened_trial("QuestGawain", InstanceKind::SoloTrial);
+        arrive(&mut world, PLAYER);
+        let script = one_boss("ai_mb_sirgawain_encounter_nointro");
+        let mut run = DungeonRun::of_trial(Uuid::from_u128(INSTANCE), script, false);
+        world.expedition_encounter_events(&run);
+        assert_eq!(tasks_of(&world).0, 0, "not started");
+        step(&mut world, &mut run);
+        assert_eq!(tasks_of(&world).0, 4);
+        world.expedition_gathered_event(CROWN_EVENT);
+        assert_eq!(tasks_of(&world).0, 5);
+    }
+
+    /// Retail Beyond the Gates (154.166 s, a daily run): the boss's daily twin's success ends
+    /// every task but the exit; Lost Legacy's daily twin ends 6 of 7.
+    #[test]
+    fn a_daily_trial_boss_ends_every_task_but_the_exit() {
+        let mut world = opened_trial("QuestGawain", InstanceKind::SoloTrial);
+        arrive(&mut world, PLAYER);
+        let script = one_boss("ai_mb_sirgawain_encounter_nointro_daily");
+        let mut run = DungeonRun::of_trial(Uuid::from_u128(INSTANCE), script, true);
+        step(&mut world, &mut run);
+        assert_eq!(tasks_of(&world).0, 6);
+    }
+
+    /// A boss fight step: its encounters' mobs fight (`fighting`), one was `reset`, one `won`.
+    fn fight_step(fighting: bool, reset: bool, won: bool) -> BossFightStep {
+        BossFightStep {
+            fighting,
+            reset,
+            won,
+        }
+    }
+
+    /// Retail Eternal Frost (19.176 s, with the player's combat start; 115.225 s, 0.034 s after
+    /// the boss's success): the boss's fight sets `IsInBossFight` once, and the success of a
+    /// daily run clears it; the daily boss's success itself goes through the script step.
+    #[test]
+    fn the_boss_fight_sets_the_flag_and_a_daily_success_ends_it() {
+        let mut world = opened_trial("TrialSeason04Q06", InstanceKind::SoloTrial);
+        let player = arrive(&mut world, PLAYER);
+        participant_states(&mut world, player);
+        world.step_boss_fight(fight_step(false, false, false), true);
+        assert!(
+            boss_fight_bytes(&mut world, player).is_empty(),
+            "no fight yet"
+        );
+        world.step_boss_fight(fight_step(true, false, false), true);
+        world.step_boss_fight(fight_step(true, false, false), true);
+        assert_eq!(boss_fight_bytes(&mut world, player), [IS_IN_BOSS_FIGHT]);
+        let script = one_boss("enc_quest_season_04_mordred_daily");
+        let mut run = DungeonRun::of_trial(Uuid::from_u128(INSTANCE), script, true);
+        step(&mut world, &mut run);
+        assert_eq!(boss_fight_bytes(&mut world, player), [0]);
+        assert_eq!(tasks_of(&world).0, 2, "every task but the exit");
+    }
+
+    /// Retail Garden of the Gorgon (432.503 s) and To Face the End (522.003 s): a main story
+    /// run keeps `IsInBossFight` after the boss's success; Break Some Eggs (69.240 s, four
+    /// more): a reset of the boss encounter clears it, and the next fight sets it again.
+    #[test]
+    fn a_main_story_success_keeps_the_boss_fight_and_a_reset_ends_it() {
+        let mut world = opened_trial("TrialSeason04Q06", InstanceKind::SoloTrial);
+        let player = arrive(&mut world, PLAYER);
+        participant_states(&mut world, player);
+        world.step_boss_fight(fight_step(true, false, false), false);
+        assert_eq!(boss_fight_bytes(&mut world, player), [IS_IN_BOSS_FIGHT]);
+        world.step_boss_fight(fight_step(false, true, false), false);
+        assert_eq!(boss_fight_bytes(&mut world, player), [0], "the reset");
+        world.step_boss_fight(fight_step(true, false, false), false);
+        assert_eq!(boss_fight_bytes(&mut world, player), [IS_IN_BOSS_FIGHT]);
+        world.step_boss_fight(fight_step(false, false, true), false);
+        assert!(boss_fight_bytes(&mut world, player).is_empty(), "kept");
+        world.leave_expedition_mode(player);
+        assert_eq!(boss_fight_bytes(&mut world, player), [0], "the exit");
+    }
+
+    /// Retail Gorgon raid: a chapter boss's fight sets `IsInBossFight` (308.862 s), the end of
+    /// its fight clears it (752.610 s, set again 754.078 s) and so does its success (490.170 s,
+    /// a run that is no daily one).
+    #[test]
+    fn a_raid_chapter_boss_fight_ends_with_its_fight() {
+        let mut world = opened_trial("RaidCutlassKeys00", InstanceKind::RaidTrial);
+        let player = arrive(&mut world, PLAYER);
+        participant_states(&mut world, player);
+        world.step_boss_fight(fight_step(true, false, false), false);
+        world.step_boss_fight(fight_step(false, false, false), false);
+        world.step_boss_fight(fight_step(true, false, false), false);
+        world.step_boss_fight(fight_step(false, false, true), false);
+        assert_eq!(
+            boss_fight_bytes(&mut world, player),
+            [IS_IN_BOSS_FIGHT, 0, IS_IN_BOSS_FIGHT, 0]
+        );
+    }
+
+    /// Retail Lost Legacy (one run, with combat): its boss's fight sets no flag.
+    #[test]
+    fn a_trial_without_the_boss_fight_flag_sets_none() {
+        let mut world = opened_trial("QuestGawain", InstanceKind::SoloTrial);
+        let player = arrive(&mut world, PLAYER);
+        participant_states(&mut world, player);
+        world.step_boss_fight(fight_step(true, false, false), true);
+        assert!(boss_fight_bytes(&mut world, player).is_empty());
     }
 }

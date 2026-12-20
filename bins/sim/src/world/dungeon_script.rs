@@ -1031,6 +1031,11 @@ impl DungeonRun {
         &self.script
     }
 
+    /// Whether it runs the daily twins of a trial's encounters ([`trial_variant`]).
+    pub(super) const fn daily(&self) -> bool {
+        self.daily
+    }
+
     /// Whether its run ended (every encounter done, or an expedition's last boss task).
     pub(super) const fn completed(&self) -> bool {
         self.completed

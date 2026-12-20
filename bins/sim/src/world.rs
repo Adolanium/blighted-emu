@@ -209,6 +209,7 @@ mod tradeskill;
 mod trading_post_cards;
 pub mod transmog;
 mod travel;
+mod trial_scripts;
 mod turrets;
 mod walked_floor;
 mod wallet;

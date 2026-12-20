@@ -1608,6 +1608,7 @@ impl SimWorld {
             self.grant_scaled_event(gather.number, event, ONE_GATHER, scale, now_ms);
             self.gather_experience(entity, event);
             self.quest_event(gather.number, Event::GameEvent(event), now_ms);
+            self.expedition_gathered_event(event);
         }
         self.puzzle_gathered(gather.number, &gather.gatherable.id, now_ms);
         if let Some(tradeskill) = &gather.gatherable.tradeskill {

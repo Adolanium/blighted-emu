@@ -90,6 +90,9 @@ pub(super) enum TaskEvent {
     /// The stage of this index (the encounter's `EncounterComponent`s in stream order, as
     /// [`super::encounter_roots`] numbers them) of the encounter of this slice succeeded.
     StageSucceeded(&'static str, usize),
+    /// A player's gather of a node with this game event ended (a trial's quest object: Lost
+    /// Legacy's crown, [`super::trial_scripts`]).
+    Gathered(&'static str),
 }
 
 /// A task that ends at an event of the run.
@@ -102,7 +105,7 @@ pub(super) struct EventTask {
 }
 
 /// The task waiting at `done` ends when encounter `slice` succeeds.
-const fn succeeded(done: u8, slice: &'static str) -> EventTask {
+pub(super) const fn succeeded(done: u8, slice: &'static str) -> EventTask {
     EventTask {
         done,
         event: TaskEvent::EncounterSucceeded(slice),
@@ -110,7 +113,7 @@ const fn succeeded(done: u8, slice: &'static str) -> EventTask {
 }
 
 /// The task waiting at `done` ends when encounter `slice` starts.
-const fn started(done: u8, slice: &'static str) -> EventTask {
+pub(super) const fn started(done: u8, slice: &'static str) -> EventTask {
     EventTask {
         done,
         event: TaskEvent::EncounterStarted(slice),
@@ -118,19 +121,40 @@ const fn started(done: u8, slice: &'static str) -> EventTask {
 }
 
 /// The task waiting at `done` ends when a player uses an object of `slice`.
-const fn used(done: u8, slice: &'static str) -> EventTask {
+pub(super) const fn used(done: u8, slice: &'static str) -> EventTask {
     EventTask {
         done,
         event: TaskEvent::ObjectUsed(slice),
     }
 }
 
+/// The task waiting at `done` ends when a player gathers a node with the game event `event`.
+pub(super) const fn gathered(done: u8, event: &'static str) -> EventTask {
+    EventTask {
+        done,
+        event: TaskEvent::Gathered(event),
+    }
+}
+
 /// The task waiting at `done` ends when stage `stage` of encounter `slice` succeeds.
-const fn stage_succeeded(done: u8, slice: &'static str, stage: usize) -> EventTask {
+pub(super) const fn stage_succeeded(done: u8, slice: &'static str, stage: usize) -> EventTask {
     EventTask {
         done,
         event: TaskEvent::StageSucceeded(slice, stage),
     }
+}
+
+/// The objective of a slayer script: its root, its tasks and what ends them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ScriptObjective {
+    /// The index of the root task (Observed: the client's objective call).
+    pub(super) root_index: u8,
+    /// The tasks in the script's order: index and localization key (Observed: the client).
+    pub(super) tasks: &'static [(u8, &'static str)],
+    /// The tasks that end when a player stands in a trigger area.
+    pub(super) area_tasks: &'static [AreaTask],
+    /// The tasks that end at an event of the run, by their done counts.
+    pub(super) event_tasks: &'static [EventTask],
 }
 
 /// One expedition's script values.
@@ -164,6 +188,18 @@ pub(super) struct ExpeditionScript {
     /// The script keeps the run's score and times (Observed: Amrine sent no value change in 4
     /// runs, every other expedition did).
     pub(super) scored: bool,
+}
+
+impl ExpeditionScript {
+    /// Its objective.
+    pub(super) const fn objective(&self) -> ScriptObjective {
+        ScriptObjective {
+            root_index: self.root_index,
+            tasks: self.tasks,
+            area_tasks: self.area_tasks,
+            event_tasks: self.event_tasks,
+        }
+    }
 }
 
 /// The points of a Tempest's Heart normal kill in a mutated run (Observed: +20 at each scoring
