@@ -5869,7 +5869,7 @@
               "proof": "tests"
             },
             {
-              "check": "A trial or expedition on the open world level has its respawn points as retail (2026-12-19, tests only; live bug 2026-12-19, game VM). Bug: a player who died in the Lost Legacy trial (`QuestGawain`) came back at an open world camp 270 m away, outside the trial's area, under the ground the client had loaded; three relogs and the unstuck kept it there. Cause: the sim gave no respawn points to a run on the open world level. A run's points are now the level's points in its map's frame (`WorldBounds`): one for each of the 14 open world trials, 6 for Ebonscale, as retail (`QuestSeraphim`: three respawns on the open world's point at 4879.51 5202.16 97.49). The exit was right: retail and our server both put the player back where it entered (Lost Legacy, 6825.8 2901.9 77.2).",
+              "check": "A trial or expedition on the open world level has its respawn points as retail (2026-12-19, tests only; live bug 2026-12-19, game VM). Bug: a player who died in the Lost Legacy trial (`QuestGawain`) came back at an open world camp 270 m away, outside the trial's area, under the ground the client had loaded; three relogs and the unstuck kept it there. Cause: the sim gave no respawn points to a run on the open world level. A run's points are now the level's points in its map's frame (`WorldBounds`): one for each of the 14 open world trials, 6 for Ebonscale, as retail (`QuestSeraphim`: three respawns on the open world's point at 4879.51 5202.16 97.49). The exit was right: retail and our server both put the player back where it entered (Lost Legacy, 6825.8 2901.9 77.2). Retail Dracula trial (own level, `To-Face-the-End-1`): seven respawns landed on its level's two points, the same rule. Every trial, raid trial and expedition of build 25810808 has at least one point in its frame.",
               "proof": "tests"
             },
             {
@@ -7505,5 +7505,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-19",
-  "lastCommit": "c530e63b"
+  "lastCommit": "32bd79a9"
 }
