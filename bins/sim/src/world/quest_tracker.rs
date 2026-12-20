@@ -202,6 +202,7 @@ impl QuestTracker {
                         destination: take.board,
                         accept_time: take.accepted_ns,
                         origin_territory: take.territory,
+                        community_goal: take.community_goal,
                         ..record
                     },
                     None => record,

@@ -836,6 +836,11 @@ impl Territories {
     pub(super) fn gains_for_test(&self) -> &[InfluenceGain] {
         &self.gains
     }
+
+    /// The town project points that wait for the next read job.
+    pub(super) fn points_for_test(&self) -> &[ProjectPoints] {
+        &self.points
+    }
 }
 
 /// Adds `members` to the slot-2 group `group` of this tick, or makes the group (retail sends the

@@ -51,7 +51,7 @@
 use std::collections::BTreeMap;
 
 use nw_bus::{
-    ConnectionRef, SocialInput, TownProjectAnswer, TownProjectBuff, TownProjectCancel,
+    ConnectionRef, MissionTake, SocialInput, TownProjectAnswer, TownProjectBuff, TownProjectCancel,
     TownProjectStart,
 };
 use nw_content::territory_projects::{
@@ -448,9 +448,15 @@ impl SimWorld {
         }
     }
 
-    /// Player `number` finished the mission `mission`: a town board mission's points go to the
-    /// running project of its type and category in the mission's territory (module doc).
-    pub(super) fn gain_project_points(&mut self, number: u64, mission: &str) {
+    /// Player `number` finished the mission `mission` taken as `take`: a town board mission's
+    /// points go to the running project of its type and category in the territory of the board
+    /// it was taken at (module doc), not the row's `AvailableTerritoryID` (mostly empty).
+    pub(super) fn gain_project_points(
+        &mut self,
+        number: u64,
+        mission: &str,
+        take: Option<MissionTake>,
+    ) {
         let Some(goal) = self
             .content
             .territory_projects
@@ -462,14 +468,16 @@ impl SimWorld {
             tracing::debug!(player = number, mission, "points of a project not run here");
             return;
         }
-        let Some(territory) = self
-            .content
-            .quests
-            .mission(mission)
-            .map(|row| row.territory)
+        // A take saved before the community goal flag has it clear: its territory still counts.
+        let Some(territory) = take
+            .map(|take| take.territory)
             .filter(|territory| *territory != 0)
         else {
-            tracing::debug!(player = number, mission, "town mission without a territory");
+            tracing::debug!(
+                player = number,
+                mission,
+                "town mission without a board territory"
+            );
             return;
         };
         let at_ms = self.unix_ms();

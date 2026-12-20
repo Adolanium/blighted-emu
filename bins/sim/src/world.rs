@@ -4353,7 +4353,7 @@ impl SimWorld {
             self.give_progression_reward(number, &quest.def.id, reward);
         }
         if quest.def.mission.is_some() {
-            self.gain_project_points(number, &quest.def.id);
+            self.gain_project_points(number, &quest.def.id, quest.take);
         }
         let items: Vec<(String, u32)> = quest.def.reward.into_iter().chain(reward.item).collect();
         self.give_loot(number, items, ItemReason::Quest, self.last_now_ms);
@@ -17279,27 +17279,10 @@ mod tests {
             .expect("the record")
     }
 
-    #[test]
-    fn a_town_board_mission_runs_its_template_and_ends_at_its_turn_in() {
+    /// Player 1 brings the items of [`MISSION`] and turns it in at the open board.
+    fn turn_in_town_mission(world: &mut SimWorld) {
         use nw_messages::{FacetHeader, ObjectiveInteractorClientMsg};
-        let mut world = quest_world();
-        let who = connection(1);
-        let record = take_town_mission(&mut world, MISSION_TERRITORY);
-        let running: Vec<&str> = world
-            .quests_of_player(1)
-            .iter()
-            .map(|quest| quest.def.id.as_str())
-            .collect();
-        assert_eq!(running, [MISSION], "the mission runs under its own id");
         let entity = world.player_by_number(1).expect("player");
-        assert_eq!(
-            record.objective,
-            nw_formats::objectstream::lowercase_crc32(MISSION_TEMPLATE)
-        );
-        assert_eq!(record.mission, MISSION_CRC);
-        assert_eq!(record.destination, BOARD);
-        assert_eq!(record.origin_territory, MISSION_TERRITORY);
-        assert!(record.accept_time > 0);
         world.give_loot(
             1,
             vec![(gear::tests::FLINT.to_owned(), MISSION_FLINT)],
@@ -17321,7 +17304,28 @@ mod tests {
             header: FacetHeader::of(0, 1),
             instance,
         };
-        world.board_call(&who, turn_in, NOW);
+        world.board_call(&connection(1), turn_in, NOW);
+    }
+
+    #[test]
+    fn a_town_board_mission_runs_its_template_and_ends_at_its_turn_in() {
+        let mut world = quest_world();
+        let record = take_town_mission(&mut world, MISSION_TERRITORY);
+        let running: Vec<&str> = world
+            .quests_of_player(1)
+            .iter()
+            .map(|quest| quest.def.id.as_str())
+            .collect();
+        assert_eq!(running, [MISSION], "the mission runs under its own id");
+        assert_eq!(
+            record.objective,
+            nw_formats::objectstream::lowercase_crc32(MISSION_TEMPLATE)
+        );
+        assert_eq!(record.mission, MISSION_CRC);
+        assert_eq!(record.destination, BOARD);
+        assert_eq!(record.origin_territory, MISSION_TERRITORY);
+        assert!(record.accept_time > 0);
+        turn_in_town_mission(&mut world);
         assert!(world.quests_of_player(1).is_empty(), "the turn-in ends it");
         assert_eq!(flint_of(&mut world), 0, "its items go back");
     }
@@ -17335,6 +17339,42 @@ mod tests {
             record.origin_territory, OTHER_CLAIM,
             "the board's claim, whatever claim the row names"
         );
+        assert!(
+            record.community_goal,
+            "a town board take is a community goal"
+        );
+    }
+
+    #[test]
+    fn a_town_mission_gives_its_points_to_the_claim_of_its_board() {
+        use nw_content::territory_projects::{SETTLEMENT, TerritoryProject, TerritoryProjects};
+        const PROJECT: &str = "CookingProjectId";
+        const POINTS: u32 = 25;
+        let mut world = quest_world();
+        let project = TerritoryProject {
+            id: PROJECT.to_owned(),
+            crc: nw_formats::objectstream::lowercase_crc32(PROJECT),
+            kind: SETTLEMENT,
+            upgrade: Some(1),
+            level: 1,
+            cost: 0,
+            needed: 100,
+            run_ms: 1,
+            buff: None,
+        };
+        world.content = Arc::new(PlayerContent {
+            territory_projects: TerritoryProjects::build([project], [(MISSION, PROJECT, POINTS)]),
+            ..(*world.content).clone()
+        });
+        take_town_mission(&mut world, OTHER_CLAIM);
+        turn_in_town_mission(&mut world);
+        let gained: Vec<(u16, u32)> = world
+            .territories
+            .points_for_test()
+            .iter()
+            .map(|points| (points.territory, points.points))
+            .collect();
+        assert_eq!(gained, [(OTHER_CLAIM, POINTS)], "not the row's territory");
     }
 
     #[test]

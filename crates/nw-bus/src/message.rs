@@ -1223,6 +1223,10 @@ pub struct MissionTake {
     pub accepted_ns: u64,
     /// The territory id the record names.
     pub territory: u16,
+    /// Taken at a town board: the record's `m_isCommunityGoal` (Observed, `Hivetownboardmissions`:
+    /// set on every record of a town board take, clear on the other missions).
+    #[serde(default)]
+    pub community_goal: bool,
 }
 
 /// Bytes of a board's raw id.
@@ -2531,6 +2535,7 @@ mod tests {
                             board: [0x81; MISSION_BOARD_ID_LEN],
                             accepted_ns: 1_798_761_600_000_000_000,
                             territory: 300,
+                            community_goal: true,
                         }),
                     },
                 )],

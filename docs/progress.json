@@ -6773,6 +6773,10 @@
             {
               "check": "A start no longer waits for this sim to read the new territory owner; the database checks the owner.",
               "proof": "tests"
+            },
+            {
+              "check": "A town board take is a community goal in its journal record, and its points go to the territory of the board it was taken at.",
+              "proof": "tests"
             }
           ]
         },

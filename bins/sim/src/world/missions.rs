@@ -190,6 +190,7 @@ impl SimWorld {
             board: provider,
             accepted_ns: unix_ns(self.server_ms),
             territory,
+            community_goal: true,
         };
         match self.accept_quest(number, &row.id, Some(take), now_ms) {
             Ok(()) => {

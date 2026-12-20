@@ -225,6 +225,7 @@ impl SimWorld {
             board: provider,
             accepted_ns,
             territory: mission_territory(&id).unwrap_or_default(),
+            community_goal: false,
         };
         if let Err(refusal) = self.accept_quest(number, &id, Some(take), now_ms) {
             tracing::debug!(player = number, mission = %id, %refusal, "faction mission refused");
