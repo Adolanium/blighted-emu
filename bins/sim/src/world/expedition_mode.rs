@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The game mode entity of an expedition (`InstanceKind::Expedition`): its state, its objective,
-//! the run's score and times, and the mutation curse meter on it (findings
+//! The game mode entity of an expedition (`InstanceKind::Expedition`) and of a trial (module
+//! text): its state, its objective, the run's score and times, and the mutation curse meter on
+//! it (findings
 //! `2026-11-11-dungeon-gates-and-game-mode-state.md` section 5, `2026-11-13-catacomb-erosion.md`
 //! sections C11 to C15). The shared game mode entity code is [`super::game_mode_entity`]; the
 //! script values of each expedition are [`super::expedition_scripts`]; the meter runs on the
@@ -120,6 +121,28 @@
 //! **Not built**: the spawner list and the level script's timer (`66281118`): no capture shows
 //! what fills them. The tasks that meet no event in every run (talks, cutscenes) end with the
 //! next task that ends, and the run's end does the rest at once.
+//!
+//! **Trials** (`InstanceKind::SoloTrial` and `RaidTrial`) run a slayer script game mode too
+//! (Observed, scratch `local-data/scratch-work/bug-1579834367860023417/tm/`, `trialmode` on 30
+//! retail trial ledgers of 17 trials; Lost Legacy 138.692 s): the same game mode entity, first
+//! state (its `GameModeTimeout` the mode's `TimeoutSeconds`, 1800 s for `QuestGawain`; its
+//! `TimeLimit` the opening + 600 s), objectives, statuses `2` then `3`, and the participant
+//! state's empty mode list at the exit (347.550 s). A solo trial's state holds no value (17 of
+//! 17 solo trials); a raid trial's holds the expedition's 19 values (`RaidCutlassKeys00`, 5
+//! ledgers: time to beat 2400). A trial's player joins with the flags `11 00 00`
+//! (`DisableItemDurabilityLoss` and `AutoReviveOnExitedGameMode`, the client's flag list
+//! `FUN_1432d1d20`), and the third byte holds the script's listen flags ([`TRIAL_LISTEN_FLAGS`]:
+//! `TrialSeason04Q06` `02` from 3.868 s of `Eternal-Frost---SOUL-TRIAL`, `RaidCutlassKeys00` `03`
+//! from 589.870 s of `Hive gorgon raid first boss`; Inferred: they come at the join, retail sets
+//! them 0.2 s later, and a trial no ledger holds listens to none).
+//!
+//! - **The objective id** is the lower case CRC-32 of `SlayerScript ` and its instance, the game
+//!   mode entity's facet entity ([`slayer_objective`]; the client's objective maker
+//!   `FUN_143248d10` builds the name from `SlayerScript` and the entity id, `FUN_145ce6140`, and
+//!   takes its CRC, `FUN_1412f49b0`). Observed: it gives the objective of all 12 expeditions'
+//!   ledgers and of the 17 trials (Lost Legacy: entity `1b8e268f4cc3e384...`, instance
+//!   9575711966306405915, objective 1335203499). The client makes the objective from its own copy
+//!   of the entity, so the sim's objective follows the sim's entity.
 
 use bevy_ecs::entity::Entity;
 use nw_content::afflictions::AfflictionGain;
@@ -144,7 +167,7 @@ use super::encounter_roots::{
 use super::expedition_scripts::{AreaTask, ExpeditionScript, TaskEvent, expedition_script};
 use super::game_mode_entity::{
     FIRST_LIST_VERSION, GAME_MODE_COMPONENT, MatchEntry, MatchParticipant, full, left_state,
-    match_joined_state, participant_lists,
+    match_joined_state, mode_facet, participant_lists,
 };
 use super::spell_areas::SpellArea;
 use super::{Body, Player, SimWorld, Vitals, unix_ns};
@@ -159,6 +182,15 @@ const FIRST_SCRIPT_STATE: u8 = 0;
 const LINKED_MODE: u8 = 0;
 /// The participant flags of an expedition's player (Observed: `11 00 07`, Starstone 7.141 s).
 const JOINED_FLAGS: [u8; PARTICIPANT_FLAGS_LEN] = [0x11, 0x00, 0x07, 0x00, 0x00, 0x00];
+/// The participant flags of a trial's player (module text).
+const TRIAL_JOINED_FLAGS: [u8; PARTICIPANT_FLAGS_LEN] = [0x11, 0x00, 0x00, 0x00, 0x00, 0x00];
+/// The byte of the participant flags that holds the event listen flags (bits 16 to 23).
+const LISTEN_FLAGS_BYTE: usize = 2;
+/// The trials whose script listens to events, and the listen flags byte it sets (module text).
+const TRIAL_LISTEN_FLAGS: [(&str, u8); 2] =
+    [("TrialSeason04Q06", 0x02), ("RaidCutlassKeys00", 0x03)];
+/// The start of the name whose CRC is a slayer script objective's id (module text).
+const SLAYER_OBJECTIVE_PREFIX: &str = "SlayerScript ";
 /// The status bit of a participant whose client is in the game (module text).
 const LOADED_BIT: u8 = 0x01;
 /// `eGameModeParticipantStatus_ActiveFlag`.
@@ -362,11 +394,15 @@ impl Default for RunScore {
     }
 }
 
-/// The game mode entity of an expedition.
+/// The game mode entity of an expedition or a trial.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ExpeditionMode {
     /// Its slot key and raw id.
     entity: (u64, [u8; RAW_ID_LEN]),
+    /// The instance of its objective and of its task entries: its facet entity.
+    instance: u64,
+    /// The participant flags of a player who joins it.
+    flags: [u8; PARTICIPANT_FLAGS_LEN],
     /// The CRC of the game mode (and of its map).
     mode_crc: u32,
     /// The expedition's script values; `None` for a game mode the table lacks.
@@ -471,7 +507,7 @@ impl ExpeditionMode {
         let Some(script) = self.script else {
             return;
         };
-        let instance = script.instance;
+        let instance = self.instance;
         let entry = |index, task, progress| TaskEntry {
             instance,
             index,
@@ -540,10 +576,32 @@ fn first_state(mode_crc: u32, values: &[Keyed], timers: &[Keyed]) -> GameModeSta
     }
 }
 
-/// The first objectives of the expedition `script` opened at server ms `opened_ms`: no tracked
-/// objective, the active record, no task (module text).
-fn first_objectives(script: &ExpeditionScript, opened_ms: u64) -> ObjectivesState {
-    let mut record = ObjectiveRecord::available(script.objective, script.instance);
+/// The objective id of the slayer script game mode whose entity's facet entity is `instance`
+/// (module text).
+pub(super) fn slayer_objective(instance: u64) -> u32 {
+    lowercase_crc32(&format!("{SLAYER_OBJECTIVE_PREFIX}{instance}"))
+}
+
+/// The participant flags of a player who joins a game mode of kind `kind` and id `game_mode`
+/// (module text).
+fn joined_flags(kind: InstanceKind, game_mode: &str) -> [u8; PARTICIPANT_FLAGS_LEN] {
+    if kind == InstanceKind::Expedition {
+        return JOINED_FLAGS;
+    }
+    let mut flags = TRIAL_JOINED_FLAGS;
+    if let Some((_, listen)) = TRIAL_LISTEN_FLAGS
+        .iter()
+        .find(|(id, _)| id.eq_ignore_ascii_case(game_mode))
+    {
+        flags[LISTEN_FLAGS_BYTE] = *listen;
+    }
+    flags
+}
+
+/// The first objectives of the game mode whose entity's facet entity is `instance`, opened at
+/// server ms `opened_ms`: no tracked objective, the active record, no task (module text).
+fn first_objectives(instance: u64, opened_ms: u64) -> ObjectivesState {
+    let mut record = ObjectiveRecord::available(slayer_objective(instance), instance);
     record.accept_time = unix_ns(opened_ms);
     record.poi = true;
     ObjectivesState {
@@ -604,15 +662,20 @@ impl SimWorld {
             .and_then(super::instances::InstanceRun::expedition_mut)
     }
 
-    /// Places the game mode entity of the expedition this sim opened (module text), at the
-    /// map's first teleport; nothing for another kind of instance.
+    /// Places the game mode entity of the expedition or trial this sim opened (module text), at
+    /// the map's first teleport; nothing for another kind of instance.
     pub(super) fn place_expedition_mode(&mut self) {
         let content = std::sync::Arc::clone(&self.content);
         let Some(mode) = self
             .instance_run
             .as_ref()
             .and_then(|run| content.instances.by_id(run.game_mode()))
-            .filter(|mode| mode.kind == InstanceKind::Expedition)
+            .filter(|mode| {
+                matches!(
+                    mode.kind,
+                    InstanceKind::Expedition | InstanceKind::SoloTrial | InstanceKind::RaidTrial
+                )
+            })
         else {
             return;
         };
@@ -650,27 +713,34 @@ impl SimWorld {
                 Some((*task, volume?))
             })
             .collect();
-        let values = entry_values(script);
+        let values = if mode.kind == InstanceKind::SoloTrial {
+            Vec::new()
+        } else {
+            entry_values(script)
+        };
         let state = first_state(mode.crc, &values, &timers);
-        let objectives = script
-            .map(|script| BundleMember {
-                component: OBJECTIVES_COMPONENT,
-                state: MemberState::Objectives(first_objectives(script, opened_ms)),
-            })
-            .into_iter()
-            .collect();
         let entity = self.place_game_mode_entity_with(
             GAME_MODE_COMPONENT,
             NAMESPACE,
             None,
             Position { x, y, z },
             state,
-            objectives,
+            |gde_ref| {
+                vec![BundleMember {
+                    component: OBJECTIVES_COMPONENT,
+                    state: MemberState::Objectives(first_objectives(
+                        mode_facet(gde_ref),
+                        opened_ms,
+                    )),
+                }]
+            },
         );
-        tracing::info!(game_mode = %mode.id, "expedition game mode entity placed");
+        tracing::info!(game_mode = %mode.id, "slayer script game mode entity placed");
         if let Some(run) = self.instance_run.as_mut() {
             run.set_expedition(ExpeditionMode {
                 entity,
+                instance: mode_facet(&entity.1),
+                flags: joined_flags(mode.kind, &mode.id),
                 mode_crc: mode.crc,
                 script,
                 participants: Vec::new(),
@@ -794,7 +864,7 @@ impl SimWorld {
             mode: expedition.mode_crc,
             map: expedition.mode_crc,
             phase,
-            flags: JOINED_FLAGS,
+            flags: expedition.flags,
             team: TEAM,
             list_version: expedition.version,
             eligible,
@@ -2293,10 +2363,13 @@ pub(super) mod tests {
         );
         let objectives = objectives_of(&world);
         let record = &objectives.active.expect("active").elements[0];
+        let (_, gde_ref) = world.expedition().expect("expedition").entity;
         assert_eq!(
-            (record.objective, record.instance),
-            (650_374_807, 3_812_856_275_804_359_371)
+            record.instance,
+            mode_facet(&gde_ref),
+            "the entity's own facet"
         );
+        assert_eq!(record.objective, slayer_objective(record.instance));
         assert_eq!(record.accept_time, unix_ns(opened_ms));
         assert!(record.poi && record.available);
         assert!(objectives.tracked.expect("tracked").elements.is_empty());
@@ -2304,6 +2377,94 @@ pub(super) mod tests {
             objectives.tasks.expect("tasks"),
             full(FIRST_LIST_VERSION, Vec::new())
         );
+    }
+
+    /// The objective ids of retail ledgers come from their instances: Starstone and Amrine (all
+    /// 12 expeditions match), Lost Legacy, the Dracula trial and the Gorgon raid trial.
+    #[test]
+    fn a_slayer_objective_is_the_crc_of_its_instance() {
+        for (instance, objective) in [
+            (3_812_856_275_804_359_371, 650_374_807),
+            (483_597_892_780_232_859, 3_960_058_765),
+            (9_575_711_966_306_405_915, 1_335_203_499),
+            (3_476_047_567_743_448_651, 1_169_973_173),
+            (1_559_853_485_782_713_595, 447_133_955),
+        ] {
+            assert_eq!(slayer_objective(instance), objective, "{instance}");
+        }
+    }
+
+    /// An instance sim that opened the trial `id` of kind `kind`.
+    fn opened_trial(id: &str, kind: InstanceKind) -> SimWorld {
+        let mut mode = crate::world::instances::tests::mode(id, "NW_Trial_DW_Dracula", kind);
+        mode.crc = lowercase_crc32(id);
+        mode.timeout_seconds = Some(TRIAL_TIMEOUT_S);
+        let content = PlayerContent {
+            instances: InstanceCatalog::build([mode.clone()]),
+            ..content()
+        };
+        opened_with(mode, content)
+    }
+
+    /// The `TimeoutSeconds` of the retail solo trials (`QuestGawain`, `QuestDracula`).
+    const TRIAL_TIMEOUT_S: u64 = 1_800;
+
+    /// Retail Lost Legacy 138.692 s: a solo trial's game mode entity has the first state with no
+    /// value, the timeout of its mode, the time limit and the objective of its own instance; its
+    /// player joins with `11 00 00` and leaves with no mode.
+    #[test]
+    fn an_opened_solo_trial_places_its_game_mode_entity_and_its_player_joins_it() {
+        let mut world = opened_trial("QuestDracula", InstanceKind::SoloTrial);
+        let entity = mode_entity(&world);
+        let state = held_state(&world, entity);
+        let crc = lowercase_crc32("QuestDracula");
+        assert_eq!((state.mode, state.map), (Some(crc), Some(crc)));
+        assert_eq!(state.script_state, Some(FIRST_SCRIPT_STATE));
+        assert!(state.values.expect("values").elements.is_empty());
+        let opened_ms = world.server_ms;
+        assert_eq!(
+            state.timers.expect("timers").elements,
+            [
+                (GAME_MODE_TIMEOUT, opened_ms + TRIAL_TIMEOUT_S * MS_PER_S),
+                (TIME_LIMIT, opened_ms + TIME_LIMIT_MS),
+            ]
+        );
+        let record = objectives_of(&world).active.expect("active").elements[0].clone();
+        let (_, gde_ref) = world.expedition().expect("expedition").entity;
+        assert_eq!(record.instance, mode_facet(&gde_ref));
+        assert_eq!(record.objective, slayer_objective(record.instance));
+        let player = arrive(&mut world, PLAYER);
+        assert_eq!(statuses(&world), [PLAYING_STATUS]);
+        let joined = participant_states(&mut world, player)
+            .into_iter()
+            .find(|state| state.active.is_some())
+            .expect("the joined state");
+        assert_eq!(joined.flags, Some(TRIAL_JOINED_FLAGS));
+        assert_eq!(joined.active.expect("active").elements[0].raw_id, gde_ref);
+        world.leave_expedition_mode(player);
+        assert!(statuses(&world).is_empty());
+        let left = participant_states(&mut world, player);
+        assert!(
+            left.iter()
+                .any(|state| state.flags == Some([0; PARTICIPANT_FLAGS_LEN]))
+        );
+    }
+
+    /// Retail Gorgon raid (`Hive gorgon raid first boss` 589.639 to 589.870 s): a raid trial's
+    /// state holds the expedition's values, and its script's listen flags join the player's.
+    #[test]
+    fn a_raid_trial_holds_the_expedition_values_and_its_listen_flags() {
+        let mut world = opened_trial("RaidCutlassKeys00", InstanceKind::RaidTrial);
+        let state = held_state(&world, mode_entity(&world));
+        let values = state.values.expect("values").elements;
+        assert_eq!(values.len(), ENTRY_VALUES.len());
+        assert_eq!(values[0], (TIME_TO_BEAT_TWIN, DEFAULT_TIME_TO_BEAT_S));
+        let player = arrive(&mut world, PLAYER);
+        let joined = participant_states(&mut world, player)
+            .into_iter()
+            .find(|state| state.active.is_some())
+            .expect("the joined state");
+        assert_eq!(joined.flags, Some([0x11, 0x00, 0x03, 0x00, 0x00, 0x00]));
     }
 
     /// Retail Starstone: an arriving player joins the lists with status 3 and its participant
