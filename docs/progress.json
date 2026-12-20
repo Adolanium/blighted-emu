@@ -5881,6 +5881,10 @@
               "proof": "tests"
             },
             {
+              "check": "A trial or expedition on the open world level has its respawn points as retail (2026-12-19, tests only; live bug 2026-12-19, game VM). Bug: a player who died in the Lost Legacy trial (`QuestGawain`) came back at an open world camp 270 m away, outside the trial's area, under the ground the client had loaded; three relogs and the unstuck kept it there. Cause: the sim gave no respawn points to a run on the open world level. A run's points are now the level's points in its map's frame (`WorldBounds`): one for each of the 14 open world trials, 6 for Ebonscale, as retail (`QuestSeraphim`: three respawns on the open world's point at 4879.51 5202.16 97.49). The exit was right: retail and our server both put the player back where it entered (Lost Legacy, 6825.8 2901.9 77.2).",
+              "proof": "tests"
+            },
+            {
               "check": "The daily soul trial opens again after its daily reset (2026-12-12, tests): its reward counts on the reward's loot limit (`DailySoloTrialLimit`, 1 a day) and a second firing that day gives the limit's reached event; the done flag clears once that limit's count ended. Before, the done flag never cleared. Open: retail's own reset rule is Inferred from the data (no capture has one character on two days).",
               "proof": "tests"
             },
@@ -6975,6 +6979,7 @@
     }
   ],
   "nextSteps": [
+    "**Live test of a death in an open world trial (2026-12-19):** enter the Lost Legacy trial and die there. Respawn: the player should stand at the trial's start, by the door inside the trial, not at a camp outside. Then leave the trial by its menu: the player should stand on the ground at the door outside.",
     "**Live test of the admin site with players in instances (2026-12-19):** restart the stack so the director starts new instance sims. Enter a trial or an expedition and die there. On the admin Live page the player should be in Players with the sim and game mode (for example `inst-3 · QuestGawain`), state dead, and the server standings should list the instance sim with the player's name. Press Send out of instance: the player should come back to life and load into the open world where it entered. Enter again, die, and use Teleport to a place: the player should stand there alive. Open All characters and page to the end: the last page should show the last name of the list.",
     "**Live test of the Lost Legacy trial boss (2026-12-19):** rebuild the content with `content-tool dungeon-scripts` and `content-tool ai-data` first. Enter the trial: the boss should stand still through the intro, then show his life bar, take hits and fight. Run it twice: once skip the intro cutscene (the fight should start about 3 s after the skip), once watch it to its end. Kill him: `Defeat Sir Gawain` should complete. Send the server log and a client trace of the run.",
     "**Live test of the autorun, boost items and scriptless modes (2026-12-19):** rebuild the content with `content-tool player-attacks` first. Press the autorun key: the body should run forward with no key held, and stop at the next press. Use a gemstone dust from a quick slot: its effect should start. On a game pad, the stick should move as before.",
@@ -7121,6 +7126,7 @@
     "**Fountain climb (open, 2026-12-17):** a climb onto a town water fountain looks wrong on our server. Record the same climb on retail with the capture app and a client trace, then on our server, and compare the two before any fix."
   ],
   "done": [
+    "**Death in an open world trial (2026-12-19):** a player who dies in a soul trial on the open world map now respawns at the trial's start, not at a camp outside the trial under the ground. Tests only; not played live yet.",
     "**Admin site and players in instances (2026-12-19):** a player in an expedition or trial now shows on the admin site, also when dead, with the instance name. Teleport and Send out of instance bring a dead player back to life and move it. All characters now pages through every character. Tests only; not tried live yet.",
     "**Lost Legacy trial boss (2026-12-19):** the boss now goes through his retail phases, holds through his intro and then takes hits. A skip of the intro cutscene starts the fight at once. Tests only; not played live yet.",
     "**Autorun, boost items and scriptless modes (2026-12-19):** autorun now runs, gemstone dusts and oakflesh balms take effect, and a game mode with no level script no longer rebuilds its gates each tick. Tests only; not played live yet.",
@@ -7513,5 +7519,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-19",
-  "lastCommit": "1d0f8fcd"
+  "lastCommit": "7eb18439"
 }
