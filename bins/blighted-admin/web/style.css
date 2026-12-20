@@ -756,7 +756,7 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 /* Record ids keep their exact spelling. */
 .game .records-form h2 { text-transform: none; letter-spacing: 0.04em; }
 .game .records-form input[type="text"], .game .records-form input[type="search"], .game .finder input[type="search"],
-.game .picked input[type="text"], .game .todo-board input[type="text"], .game .todo-board input[type="url"] {
+.game .picked input[type="text"], .game .issues-board input[type="text"], .game .issues-board input[type="url"], .game .issues-board textarea {
   font: 14px var(--font-body);
   color: var(--gm-ink);
   background: transparent;
@@ -898,21 +898,20 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 .records-search { padding: 14px var(--gutter) 0; }
 .records-hits { max-height: 75vh; }
 .records-form .table-scroll { max-height: 65vh; overflow: auto; }
-/* To-do page. */
-/* To-do: the new task and changed file panels on the left, the task list filling the right. */
-.todo-board { display: grid; grid-template-columns: 420px minmax(0, 1fr); gap: 22px; padding: 22px; height: 100%; min-height: 0; }
-.todo-column { display: flex; flex-direction: column; gap: 22px; min-height: 0; }
-.todo-column .gm { padding: 0; margin-bottom: 8px; }
-.todo-column .gm .wide { flex: 1; width: auto; min-width: 0; }
-.changed-files h2 button, .todo-list h2 select { margin-left: auto; }
-.changed-files .list { overflow-y: auto; min-height: 0; }
-.todo-list { display: flex; flex-direction: column; min-height: 0; }
-.todo-tasks { flex: 1; min-height: 0; overflow-y: auto; margin: 0 -20px -18px; }
-.todo-list .list li { display: flex; flex-direction: column; gap: 6px; padding: 12px 20px; }
-.todo-task .gm { padding: 0; }
-.todo-task b { font: 600 15px var(--font-serif); letter-spacing: 0.04em; }
-.todo-task a { color: var(--gm-gold); }
-.todo-text { margin: 0; white-space: pre-wrap; max-width: 90ch; color: var(--gm-mute); }
+/* Issues: the new issue and import panels on the left, the issue list filling the right. */
+.issues-board { display: grid; grid-template-columns: 420px minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); gap: 14px 22px; padding: 22px; height: 100%; min-height: 0; }
+.issues-board > .page-line { grid-column: 1 / -1; }
+.issues-column { display: flex; flex-direction: column; gap: 22px; min-height: 0; }
+.issues-column .gm { padding: 0; margin-bottom: 8px; }
+.issues-column .gm .wide, .issue-form textarea { flex: 1 1 100%; width: auto; min-width: 0; }
+.issue-list h2 select { margin-left: auto; }
+.issue-list { display: flex; flex-direction: column; min-height: 0; }
+.issue-rows { flex: 1; min-height: 0; overflow-y: auto; margin: 0 -20px -18px; }
+.issue-list .list li { display: flex; flex-direction: column; gap: 6px; padding: 12px 20px; }
+.issue .gm { padding: 0; align-items: center; }
+.issue b { font: 600 15px var(--font-serif); letter-spacing: 0.04em; }
+.issue a { color: var(--gm-gold); overflow-wrap: anywhere; }
+.issue-text { margin: 0; white-space: pre-wrap; max-width: 90ch; color: var(--gm-mute); }
 
 /* Text fields of the forms (GM, studio, login). */
 .gm input, .login input, .gm textarea {
@@ -974,7 +973,7 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
   .gm-board { grid-template-columns: minmax(0, 1fr); height: auto; padding: 12px; }
   .studio-board { grid-template-columns: minmax(0, 1fr); height: auto; }
   .records-board { grid-template-columns: minmax(0, 1fr); height: auto; padding: 12px; }
-  .todo-board { grid-template-columns: minmax(0, 1fr); height: auto; padding: 12px; }
+  .issues-board { grid-template-columns: minmax(0, 1fr); height: auto; padding: 12px; }
   .meters { grid-template-columns: minmax(0, 1fr); }
   .game .editor-map { height: 70vh; }
   .viewer-page .work { height: auto; min-height: 100vh; }

@@ -149,3 +149,10 @@ mode = "local"
 # config/edge.toml (`edge-http make-contact-key` makes it, mode 600; never copy it to a tracked
 # file). With it the staff page lists and adds login bans (address, email, Discord user), shows
 # the opened email and last address of an account, and clears an authenticator.
+
+# An outside issue list the Issues page can import (off while this section is commented out).
+# The address answers a JSON list of { "id", "title", "status", "link", "updated" }; a second
+# import changes the same rows. Status words such as commented, fixed or not-a-bug are mapped.
+# [issues]
+# import_url = "https://triage.example.test/issues.json"
+# import_name = "triage"

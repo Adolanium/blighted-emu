@@ -15,13 +15,13 @@ use std::time::Duration;
 use nw_content::ContentBundle;
 use nw_content::layout::{ContentLayout, RETAIL_BUNDLE};
 use nw_design::DesignPaths;
-use tokio::sync::{Mutex as AsyncMutex, OnceCell, Semaphore};
+use tokio::sync::{OnceCell, Semaphore};
 
 use crate::config::{RestartMode, StudioConfig};
+use crate::issues::github::GitHub;
 use crate::live::SharedState;
 use crate::studio::apply::ApplyStatus;
 use crate::studio::catalog::Catalog;
-use crate::todo::github::GitHub;
 use crate::world::{WorldLayer, WorldSlot};
 
 /// Full design runs at a time.
@@ -40,9 +40,7 @@ pub struct Studio {
     work: Arc<Semaphore>,
     /// The client records, read from the retail bundle at the first editor request.
     catalog: Arc<OnceCell<Arc<Catalog>>>,
-    /// One change of the to-do list at a time.
-    pub(crate) todo_lock: Arc<AsyncMutex<()>>,
-    /// The issue source of the to-do import.
+    /// The GitHub API of the issue import.
     pub(crate) github: GitHub,
     /// The map's world layer and how to read it again after an Apply writes new merged files.
     world: Option<WorldReload>,
@@ -130,7 +128,6 @@ impl Studio {
             apply: Arc::default(),
             work: Arc::new(Semaphore::new(ONE_RUN)),
             catalog: Arc::default(),
-            todo_lock: Arc::default(),
             github,
             world: None,
         })

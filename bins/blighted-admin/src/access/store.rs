@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Where logins, ranks and the audit log are kept: the global database, or memory in tests.
+//! Where logins, ranks, the audit log and the issue list are kept: the global database, or
+//! memory in tests.
 
-use nw_db::{AdminRank, AuditEntry, AuditRow, DbError, PgPool, RankRow};
+use nw_db::{AdminRank, AuditEntry, AuditRow, DbError, IssueFields, IssueRow, PgPool, RankRow};
 use uuid::Uuid;
 
 /// The login data of one username.
@@ -182,6 +183,53 @@ impl Store {
             Self::Memory(memory) => Ok(memory::lock(memory).rows(account, limit)),
         }
     }
+
+    /// Every issue, the last changed first.
+    pub async fn issues(&self) -> Result<Vec<IssueRow>, DbError> {
+        match self {
+            Self::Postgres(pool) => nw_db::issues(pool).await,
+            #[cfg(test)]
+            Self::Memory(memory) => Ok(memory::lock(memory).issue_rows()),
+        }
+    }
+
+    /// Adds an issue; returns its number.
+    pub async fn create_issue(&self, fields: &IssueFields) -> Result<i64, DbError> {
+        match self {
+            Self::Postgres(pool) => nw_db::create_issue(pool, fields).await,
+            #[cfg(test)]
+            Self::Memory(memory) => Ok(memory::lock(memory).put_issue(None, fields.clone())),
+        }
+    }
+
+    /// Replaces what issue `id` says; false when there is no such issue.
+    pub async fn update_issue(&self, id: i64, fields: &IssueFields) -> Result<bool, DbError> {
+        match self {
+            Self::Postgres(pool) => nw_db::update_issue(pool, id, fields).await,
+            #[cfg(test)]
+            Self::Memory(memory) => Ok(memory::lock(memory).update_issue(id, fields.clone())),
+        }
+    }
+
+    /// Adds or refreshes the issue `source_id` of the import source `source`; returns its number.
+    pub async fn import_issue(
+        &self,
+        source: &str,
+        source_id: &str,
+        fields: &IssueFields,
+    ) -> Result<i64, DbError> {
+        match self {
+            Self::Postgres(pool) => nw_db::import_issue(pool, source, source_id, fields).await,
+            #[cfg(test)]
+            Self::Memory(memory) => {
+                let source = nw_db::IssueSource {
+                    name: source.to_owned(),
+                    id: source_id.to_owned(),
+                };
+                Ok(memory::lock(memory).put_issue(Some(source), fields.clone()))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -204,6 +252,8 @@ pub mod memory {
         pub ranks: HashMap<Uuid, AdminRank>,
         /// In order.
         pub audit: Vec<AuditEntry>,
+        /// The issues, oldest first.
+        pub issues: Vec<IssueRow>,
     }
 
     impl MemoryStore {
@@ -234,6 +284,61 @@ pub mod memory {
                 if record.account == account {
                     record.banned = banned;
                 }
+            }
+        }
+
+        pub(super) fn issue_rows(&self) -> Vec<IssueRow> {
+            let mut rows = self.issues.clone();
+            rows.sort_by_key(|row| std::cmp::Reverse((row.updated_at_unix_ms, row.id)));
+            rows
+        }
+
+        /// The next change time: one later than any before, so the order is the change order.
+        fn next_change(&self) -> i64 {
+            self.issues
+                .iter()
+                .map(|row| row.updated_at_unix_ms)
+                .max()
+                .unwrap_or(0)
+                + 1
+        }
+
+        /// Adds an issue, or refreshes the one of the same import source (who took it stays).
+        pub(super) fn put_issue(
+            &mut self,
+            source: Option<nw_db::IssueSource>,
+            mut fields: IssueFields,
+        ) -> i64 {
+            let updated_at_unix_ms = self.next_change();
+            if let Some(row) = self
+                .issues
+                .iter_mut()
+                .find(|row| source.is_some() && row.source == source)
+            {
+                fields.taken_by = row.fields.taken_by.take();
+                row.fields = fields;
+                row.updated_at_unix_ms = updated_at_unix_ms;
+                return row.id;
+            }
+            let id = i64::try_from(self.issues.len()).unwrap_or(i64::MAX) + 1;
+            self.issues.push(IssueRow {
+                id,
+                fields,
+                source,
+                updated_at_unix_ms,
+            });
+            id
+        }
+
+        pub(super) fn update_issue(&mut self, id: i64, fields: IssueFields) -> bool {
+            let updated_at_unix_ms = self.next_change();
+            match self.issues.iter_mut().find(|row| row.id == id) {
+                Some(row) => {
+                    row.fields = fields;
+                    row.updated_at_unix_ms = updated_at_unix_ms;
+                    true
+                }
+                None => false,
             }
         }
 

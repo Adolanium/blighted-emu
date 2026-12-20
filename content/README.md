@@ -5,8 +5,9 @@ itself is never stored here. It comes from your own New World install. `just des
 files over the client data and writes the files the servers read. The Apply button on the Creatures
 page of the admin site (`/studio`) does the same.
 
-`todo.toml` at the root of this folder is the team's to-do list. It is not a design file, and
-the loader skips it.
+`todo.toml` at the root of this folder is the old to-do list. It is not a design file, and the
+loader skips it. The admin site no longer reads it: its Issues page keeps the list in the global
+database.
 
 ## A file
 

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Issues · Blighted Emu</title>
+  <link rel="stylesheet" href="/web/style.css">
+  <script src="/web/theme.js"></script>
+</head>
+<body class="issues-page game">
+  <nav class="rail" aria-label="Pages">
+    <span class="brand">Blighted Emu</span>
+    <script src="/web/nav.js"></script>
+    <span class="bar-end">
+      <span class="status" id="status" role="status"></span>
+      <button type="button" class="theme" id="theme"></button>
+    </span>
+  </nav>
+  <main class="work sheet">
+    <h1 class="unseen">Blighted Emu · Issues</h1>
+    <div class="issues-board">
+      <p class="page-line">What is broken, and who is fixing it.</p>
+      <div class="issues-column">
+        <section class="game-panel" id="add-panel" aria-label="New issue">
+          <h2>New issue</h2>
+          <form class="gm issue-form" id="add">
+            <input type="text" name="title" aria-label="title" placeholder="what is wrong, in one line" class="wide">
+            <textarea name="body" rows="3" aria-label="text" placeholder="how to see it (optional)"></textarea>
+            <textarea name="links" rows="2" aria-label="links" placeholder="links: a commit, a Discord thread (optional)"></textarea>
+            <button type="submit">Add issue</button>
+          </form>
+        </section>
+        <section class="game-panel" id="import-panel" aria-label="Import" hidden>
+          <h2>Import</h2>
+          <div class="gm" id="outside-import" hidden>
+            <button type="button" id="import-outside"></button>
+          </div>
+          <form class="gm" id="github-import" hidden>
+            <input type="url" name="url" aria-label="GitHub issue address" placeholder="https://github.com/owner/repo/issues/1" class="wide">
+            <button type="submit">Import GitHub issue</button>
+          </form>
+        </section>
+      </div>
+      <section class="game-panel issue-list" aria-label="Issues">
+        <h2>Issues <select id="filter" aria-label="show"></select></h2>
+        <ul class="list issue-rows" id="issues"><li class="empty">Loading the issues.</li></ul>
+      </section>
+    </div>
+  </main>
+  <script type="module" src="/web/issues.js"></script>
+</body>
+</html>

@@ -11,7 +11,7 @@
     ['/staff', 'Staff'],
     ['/studio', 'Creatures'],
     ['/records', 'Records'],
-    ['/todo', 'To-do'],
+    ['/issues', 'Issues'],
     ['/web/captures.html', 'Captures'],
   ]);
 

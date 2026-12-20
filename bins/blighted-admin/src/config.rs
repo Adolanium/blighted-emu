@@ -47,6 +47,27 @@ pub struct AdminConfig {
     pub access: Option<AccessConfig>,
     /// The staff pages (reports, world audit, staff actions); without it their routes are 404.
     pub staff: Option<StaffConfig>,
+    /// An outside issue list to import from; without it the import is off.
+    pub issues: Option<IssuesConfig>,
+}
+
+/// `[issues]`: an outside issue list (for example a bug triage ledger) that the Issues page can
+/// import. Its address answers a JSON list of `{ "id", "title", "status", "link", "updated" }`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssuesConfig {
+    /// The address of the list (`http` or `https`).
+    pub import_url: String,
+    /// The name the imported rows show as their source.
+    #[serde(default = "default_import_name")]
+    pub import_name: String,
+}
+
+/// The source name of imported issues when `[issues]` names none.
+pub const DEFAULT_IMPORT_NAME: &str = "triage";
+
+fn default_import_name() -> String {
+    DEFAULT_IMPORT_NAME.to_owned()
 }
 
 /// `[staff]`: the world database of the staff pages. The world is the one of `[live]`, and the
@@ -202,7 +223,7 @@ pub struct StudioConfig {
     pub restart_command: Vec<String>,
     /// Longest wait for every sim to start again after Apply restarts them.
     pub restart_timeout_s: u64,
-    /// The GitHub API the to-do import reads issues from.
+    /// The GitHub API the issue import reads one issue from.
     #[serde(default = "default_github_api_url")]
     pub github_api_url: String,
     /// The environment variable with a GitHub token, for issues of a private repository.
@@ -368,6 +389,16 @@ pub fn load_admin_config(path: &Path) -> Result<AdminConfig, AdminConfigError> {
         return Err(AdminConfigError::Invalid {
             key: "max_spawns_per_request",
             reason: "must be at least 1",
+        });
+    }
+    if config
+        .issues
+        .as_ref()
+        .is_some_and(|issues| !crate::issues::is_web_link(issues.import_url.trim()))
+    {
+        return Err(AdminConfigError::Invalid {
+            key: "issues.import_url",
+            reason: "must start with https:// or http://",
         });
     }
     if let Some(studio) = &config.studio {
@@ -558,6 +589,34 @@ mod tests {
         )
         .expect("command");
         assert_eq!(command.studio.expect("studio").restart_command.len(), 3);
+    }
+
+    #[test]
+    fn the_issue_import_is_off_by_default_and_needs_a_web_address() {
+        assert_eq!(
+            load_changed("[studio]", "[studio]\n")
+                .expect("config")
+                .issues,
+            None
+        );
+        let config =
+            committed() + "\n[issues]\nimport_url = \"https://triage.example.test/list\"\n";
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("blighted-admin.toml");
+        std::fs::write(&path, &config).expect("write");
+        let issues = load_admin_config(&path)
+            .expect("config")
+            .issues
+            .expect("issues");
+        assert_eq!(issues.import_name, DEFAULT_IMPORT_NAME);
+        std::fs::write(&path, config.replace("https://", "file://")).expect("write");
+        assert!(matches!(
+            load_admin_config(&path),
+            Err(AdminConfigError::Invalid {
+                key: "issues.import_url",
+                ..
+            })
+        ));
     }
 
     #[test]

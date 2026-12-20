@@ -28,6 +28,7 @@ mod error;
 mod faction;
 mod gather_nodes;
 mod invasions;
+mod issues;
 mod items;
 mod log_out_state;
 mod login_ban;
@@ -122,6 +123,10 @@ pub use invasions::{
     TerritoryUpgrade, UPGRADE_TIER_MAX, apply_darkness, darkness_rows, fill_invasion_roster,
     lose_invasion, schedule_invasion, set_darkness, set_territory_upgrade, territory_darkness,
     territory_upgrades,
+};
+pub use issues::{
+    IssueFields, IssueRow, IssueSource, IssueStatus, create_issue, import_issue, issues,
+    update_issue,
 };
 pub use items::{
     AccountSkins, SavedInventory, SavedItem, SavedItemRolls, SavedLoadout, SavedPlace,

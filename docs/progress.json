@@ -734,6 +734,10 @@
             {
               "check": "The Creatures page (was Studio) shows the retail mobs on the map; a click opens the mob card (change level, AI profile, walk route, or remove it); right-click places new mobs, picked by name (2026-12-19, tests and a browser check; Save into content/ was checked by route tests only).",
               "proof": "tests"
+            },
+            {
+              "check": "The Issues page (was To-do) keeps the issue list in the global database (migration 0014): add, status, take, the outside list import (off by default, a second import changes the same rows) and one GitHub issue (2026-12-19, route tests with the memory store, a database test on a test schema, and a browser check of the no-database message).",
+              "proof": "tests"
             }
           ]
         },

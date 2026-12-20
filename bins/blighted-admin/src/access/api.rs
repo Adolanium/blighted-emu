@@ -18,7 +18,7 @@ use crate::access::session::{Actor, SESSION_TTL_MS};
 use crate::access::{Access, AccessMode, SESSION_COOKIE, session_token};
 use crate::server::{
     AppState, CAPTURES_PAGE_ROUTE, GEAR_PAGE_ROUTE, GM_PAGE_ROUTE, HOME_PAGE_ROUTE,
-    LIVE_PAGE_ROUTE, RECORDS_PAGE_ROUTE, STAFF_PAGE_ROUTE, STUDIO_PAGE_ROUTE, TODO_PAGE_ROUTE,
+    ISSUES_PAGE_ROUTE, LIVE_PAGE_ROUTE, RECORDS_PAGE_ROUTE, STAFF_PAGE_ROUTE, STUDIO_PAGE_ROUTE,
 };
 
 /// The login page.
@@ -46,7 +46,7 @@ const PAGES: [&str; 9] = [
     LIVE_PAGE_ROUTE,
     STUDIO_PAGE_ROUTE,
     RECORDS_PAGE_ROUTE,
-    TODO_PAGE_ROUTE,
+    ISSUES_PAGE_ROUTE,
     GM_PAGE_ROUTE,
     GEAR_PAGE_ROUTE,
     STAFF_PAGE_ROUTE,
@@ -54,7 +54,7 @@ const PAGES: [&str; 9] = [
 ];
 /// Changing routes that only local mode allows: design work and bot batches are for a
 /// team member's own PC (spec section 4).
-const LOCAL_ONLY_PREFIXES: [&str; 3] = ["/api/studio/", "/api/live/bots", "/api/todo"];
+const LOCAL_ONLY_PREFIXES: [&str; 2] = ["/api/studio/", "/api/live/bots"];
 pub(crate) const MS_PER_SECOND: u64 = 1000;
 /// The answer to a name and password on a site without password login.
 const PASSWORD_LOGIN_OFF: &str = "password login is off";

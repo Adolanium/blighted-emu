@@ -200,10 +200,16 @@ value. The main fields of the kind (for a mob: name, type, health, damage, loot)
 rest are under All fields. A change is saved as a design file; Apply on Creatures puts it in the
 game. Mobs with no loot lists the mobs that drop nothing.
 
-### To-do
+### Issues
 
-The team's task list (`content/todo.toml`). Add a task or import a GitHub issue, set its state and
-who has it, and link the design files that belong to it before you commit.
+What is broken, and who is fixing it (`/issues`). The list is in the global database, so it works
+on every site that has one (`[access] global_database`); a site without one says so.
+
+- Add an issue: one line, how to see it, and links (a commit, a Discord thread).
+- Change its status (new, seen again, being fixed, fixed, not a bug), or Take it.
+- Import: the outside list of `[issues] import_url` (off by default; our triage ledger gives
+  that shape), and one GitHub issue by its address. A second import changes the same rows and
+  keeps who took them.
 
 ### Captures
 

@@ -17,11 +17,13 @@ use crate::assets::asset;
 use crate::captures::Captures;
 use crate::captures::api::capture_routes;
 use crate::captures::catalog::search;
+use crate::config::IssuesConfig;
 use crate::gm::Commands;
 use crate::gm::api::gm_routes;
 use crate::gm::gear::gear_routes;
 use crate::guard::{AdminOrigin, admin_guard};
 use crate::host::{HOST_ROUTE, host};
+use crate::issues::api::issue_routes;
 use crate::live::Live;
 use crate::live::bots::bot_routes;
 use crate::live::stream::live_routes;
@@ -34,7 +36,6 @@ use crate::studio::Studio;
 use crate::studio::api::studio_routes;
 use crate::studio::loot::loot_routes;
 use crate::studio::quests::quest_routes;
-use crate::todo::api::todo_routes;
 use crate::world::{SPAWN_CELL_M, SpawnCell, SpawnKind, SpawnQuery, WorldLayer, WorldSlot};
 use nw_world::map_tiles::tile_file;
 
@@ -55,7 +56,7 @@ const LOGIN_PAGE: &str = "login.html";
 const GM_PAGE: &str = "gm.html";
 const GEAR_PAGE: &str = "gear.html";
 const RECORDS_PAGE: &str = "records.html";
-const TODO_PAGE: &str = "todo.html";
+const ISSUES_PAGE: &str = "issues.html";
 const STAFF_PAGE: &str = "staff.html";
 /// The GM page.
 pub const GM_PAGE_ROUTE: &str = "/gm";
@@ -65,8 +66,8 @@ pub const GEAR_PAGE_ROUTE: &str = "/gear";
 pub const STUDIO_PAGE_ROUTE: &str = "/studio";
 /// The record editor page.
 pub const RECORDS_PAGE_ROUTE: &str = "/records";
-/// The to-do page.
-pub const TODO_PAGE_ROUTE: &str = "/todo";
+/// The Issues page.
+pub const ISSUES_PAGE_ROUTE: &str = "/issues";
 /// The staff page: the reports queue, the world audit log and the staff actions.
 pub const STAFF_PAGE_ROUTE: &str = "/staff";
 
@@ -85,6 +86,8 @@ pub struct AppState {
     pub(crate) staff: Option<Staff>,
     /// The folder of the item icons (`content-tool item-icons`).
     pub(crate) item_icons: Option<Arc<PathBuf>>,
+    /// The outside issue list of `[issues]`.
+    pub(crate) issues: Option<Arc<IssuesConfig>>,
 }
 
 impl AppState {
@@ -109,6 +112,7 @@ impl AppState {
             shapes: None,
             staff: None,
             item_icons: None,
+            issues: None,
         }
     }
 
@@ -149,6 +153,14 @@ impl AppState {
         }
     }
 
+    /// The same state with the outside issue list of `config`.
+    pub fn with_issues(self, config: IssuesConfig) -> Self {
+        Self {
+            issues: Some(Arc::new(config)),
+            ..self
+        }
+    }
+
     /// The same state with the studio routes served by `studio`.
     pub fn with_studio(self, studio: Studio) -> Self {
         Self {
@@ -180,8 +192,8 @@ pub fn router(state: AppState) -> Router {
             get(|| web_file(UrlPath(RECORDS_PAGE.to_owned()))),
         )
         .route(
-            TODO_PAGE_ROUTE,
-            get(|| web_file(UrlPath(TODO_PAGE.to_owned()))),
+            ISSUES_PAGE_ROUTE,
+            get(|| web_file(UrlPath(ISSUES_PAGE.to_owned()))),
         )
         .route(
             STAFF_PAGE_ROUTE,
@@ -210,7 +222,7 @@ pub fn router(state: AppState) -> Router {
         .merge(studio_routes())
         .merge(loot_routes())
         .merge(quest_routes())
-        .merge(todo_routes())
+        .merge(issue_routes())
         .merge(access_routes())
         .merge(gm_routes())
         .merge(gear_routes())
@@ -554,10 +566,10 @@ mod tests {
         let (status, _, body) = get(app(dir.path()), RECORDS_PAGE_ROUTE).await;
         assert_eq!(status, StatusCode::OK);
         assert!(String::from_utf8_lossy(&body).contains("/web/records.js"));
-        let (status, _, body) = get(app(dir.path()), TODO_PAGE_ROUTE).await;
+        let (status, _, body) = get(app(dir.path()), ISSUES_PAGE_ROUTE).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(String::from_utf8_lossy(&body).contains("/web/todo.js"));
-        for file in ["todo.js", "todo-model.js"] {
+        assert!(String::from_utf8_lossy(&body).contains("/web/issues.js"));
+        for file in ["issues.js", "issues-model.js"] {
             let (status, _, _) = get(app(dir.path()), &format!("/web/{file}")).await;
             assert_eq!(status, StatusCode::OK, "{file}");
         }

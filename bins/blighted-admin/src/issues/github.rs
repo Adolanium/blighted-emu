@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Reads one GitHub issue for the to-do import (admin studio spec section 10): a one-time copy of
-//! its title and text through the public API, with an optional token for a private repository.
+//! Reads one GitHub issue for the issue list import: a one-time copy of its title and text
+//! through the public API, with an optional token for a private repository.
 
 use std::time::Duration;
 

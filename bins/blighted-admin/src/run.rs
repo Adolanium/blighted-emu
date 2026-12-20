@@ -159,6 +159,10 @@ pub fn serve(config_path: &Path) -> Result<(), RunError> {
                 None => state,
             };
             let state = state.with_access(access);
+            let state = match &config.issues {
+                Some(issues) => state.with_issues(issues.clone()),
+                None => state,
+            };
             let state = match &config.live {
                 Some(live) => {
                     state.with_commands(Commands::over_bus(&live.nats_url, live.world_id))
