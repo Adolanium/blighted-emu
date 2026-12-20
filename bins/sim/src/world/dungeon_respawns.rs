@@ -23,6 +23,11 @@
 //!   863.235 s) three 1938s named a point of the run (tag bits 0) and landed the player at
 //!   4879.51 5202.16 97.49 (936.135 s, 1104.979 s, 1204.310 s): the open world's landmark at
 //!   4879.506 5202.161 97.497.
+//! - A trial on a level of its own lands on its level's points too. In the retail ledger
+//!   `quest_18025-To-Face-the-End-1` (`NW_Trial_DW_Dracula`) six 1938s named point
+//!   4584054247708029058 and landed at 1249.69 899.21 252.99 (704.855 s to 1423.307 s), one named
+//!   7970898861074515323 and landed at 1248.88 899.83 253.04 (1586.770 s): the level's two
+//!   landmarks at 1249.687 899.206 253.0 and 1248.860 899.829 253.746.
 //! - A run's points are the level's points in the frame (`WorldBounds`) of the mode's map
 //!   ([`SimWorld::respawns_of`]). Data (build 25810808, every mode with
 //!   `DungeonRespawnsPermitted`): every point of a level of its own lies in its frame; of the
