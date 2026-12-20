@@ -49,10 +49,11 @@ use nw_messages::{
     ClientInputMsg, ConsumableCooldown, CooldownChange, CooldownMap, CooldownsState, CurrencyState,
     DisableCollisionMsg, GatheringInterruptedMsg, Hands, HealthChange, InputRecord,
     InteractionEndedMsg, InteractionRequest, InteractionValidatedMsg, LOGIN_CLIENT_CONTEXT,
-    LevelSpec, LookDir, LookupRequest, MeleeHitMsg, MemberState, MessageError, OwnMigration,
-    OwnTurn, PlayerIdentity, PlayerLook, PlayerSeenByAiMsg, PlayerStates, ProgressionState,
-    RemoteMoveFlags, SelectedAsTargetMsg, ServerMessage, ShownItem, TUTORIAL_LEVEL, TargetMsg,
-    TeleportStep, TimeSynchMsg, UnselectedAsTargetMsg, VitalsData, WorldPosition, facet_entity,
+    LevelSpec, LookDir, LookupRequest, MeleeHitMsg, MemberState, MessageError,
+    OWN_MIGRATION_EXTRAS, OWN_SPAWN_EXTRAS, OwnMigration, OwnTurn, PlayerExtras, PlayerIdentity,
+    PlayerLook, PlayerSeenByAiMsg, PlayerStates, ProgressionState, RemoteMoveFlags,
+    SelectedAsTargetMsg, ServerMessage, ShownItem, TUTORIAL_LEVEL, TargetMsg, TeleportStep,
+    TimeSynchMsg, UnselectedAsTargetMsg, VitalsData, WorldPosition, facet_entity,
     put_looking_through_loadout, put_member, teleport_and_migration_id,
 };
 use nw_messages::{SyncExecuteEntitiesMsg, TriggerAddress};
@@ -919,6 +920,7 @@ struct StateSnapshot {
     flags: RemoteMoveFlags,
     stamina_segments: u8,
     movement_accuracy: f32,
+    stance_accuracy: f32,
 }
 
 impl Player {
@@ -998,7 +1000,20 @@ impl Player {
             },
             stamina_segments: self.stamina.segments(),
             movement_accuracy: self.slayer.remote_movement_accuracy(),
+            stance_accuracy: self.slayer.stance_accuracy(),
         }
+    }
+
+    /// Its state children that go only when they change, every one of them
+    /// ([`replica::player_extras`]): its teleport number, its stance accuracy
+    /// `stance_accuracy`, its grit breaks `grit_breaks`, and the quantization of its load.
+    fn extras(&self, grit_breaks: u8, stance_accuracy: f32) -> PlayerExtras {
+        replica::player_extras(
+            teleport_and_migration_id(self.teleports, self.migrations),
+            stance_accuracy,
+            grit_breaks,
+            self.encumbered,
+        )
     }
 }
 
@@ -1174,6 +1189,12 @@ struct Player {
     teleports: u8,
     /// Sim changes of the player since its first own state.
     migrations: u8,
+    /// Its bag weighs more than its load allows ([`SimWorld::encumbered`]), as of its last input
+    /// record.
+    encumbered: bool,
+    /// The state children that go only when they change as its own client has them
+    /// ([`replica::ExtrasEcho`]).
+    own_extras: replica::ExtrasEcho,
     /// The quest tracker of its tutorial or active quest.
     quest: Option<QuestTracker>,
     /// The objectives it finished.
@@ -2813,6 +2834,7 @@ impl SimWorld {
         // A field borrow: the facts hold the open gather while the player is changed below.
         let open_gathers = &self.open_gathers;
         let encumbrance = self.encumbrance_share(entity);
+        let encumbered = self.encumbered(entity);
         let health = self
             .world
             .get::<Vitals>(entity)
@@ -2848,6 +2870,7 @@ impl SimWorld {
         // The key whose input holds the block or aim pace ([`crate::camera::RightClick::of`]).
         let right_click = crate::camera::RightClick::of(self.hand_stance(entity));
         let mut player = self.world.get_mut::<Player>(entity)?;
+        player.encumbered = encumbered;
         let with_solids = player
             .solids
             .clone()
@@ -6108,6 +6131,7 @@ impl SimWorld {
             flags: snap.flags,
             stamina_segments: snap.stamina_segments,
             movement_accuracy: snap.movement_accuracy,
+            extras: player.extras(vitals.grit.breaks(), snap.stance_accuracy),
             block: player.block,
             spawned_ms: clock.spawn_ms,
             gear_version,
@@ -6688,6 +6712,8 @@ impl SimWorld {
                     own_spawned_ms: None,
                     teleports: 0,
                     migrations: 0,
+                    encumbered: false,
+                    own_extras: replica::ExtrasEcho::default(),
                     quest: None,
                     done_quests: arrival.quests.done.clone(),
                     quest_cooldowns: arrival.quests.cooldowns.clone(),
@@ -7418,9 +7444,11 @@ impl Neighbourhood<'_> {
                     player.turn_sent(migration.turn);
                     player.footing_sent = player.footing;
                     player.slayer.migrated();
+                    player.own_extras = replica::ExtrasEcho::after_card(OWN_MIGRATION_EXTRAS);
                 } else {
                     player.own_spawned_ms = Some(self.server_time);
                     player.slayer.spawned();
+                    player.own_extras = replica::ExtrasEcho::after_card(OWN_SPAWN_EXTRAS);
                 }
             }
             let own_sent = first_card || vitals.spawned;
@@ -7847,6 +7875,18 @@ impl Neighbourhood<'_> {
                         .throttle
                         .data_bits(plain_tick, self.input_throttled, self.now_ms);
                 let on_floor = player.stands_on_floor();
+                // The own client's teleport number goes with its own teleport states.
+                let extras = if plain_tick {
+                    let now = PlayerExtras {
+                        teleport_id: None,
+                        ..player.extras(vitals.grit.breaks(), player.slayer.stance_accuracy())
+                    };
+                    let (had, sent) = player.own_extras.send(now);
+                    player.own_extras = had;
+                    sent
+                } else {
+                    PlayerExtras::NONE
+                };
                 let tick = OwnTick {
                     clock,
                     with_position: player.refused_since_ms.is_none() || player.push.is_some(),
@@ -7863,6 +7903,7 @@ impl Neighbourhood<'_> {
                     } else {
                         (None, None)
                     },
+                    extras,
                 };
                 player.turn_sent(tick.turn);
                 let plain_step = own_card == OwnCard::Without && teleport.is_none();

@@ -1025,7 +1025,7 @@ impl SimWorld {
 
     /// Whether the bag of `entity` weighs more than the player's encumbrance limit
     /// (`eCanFastTravelToSettlementResults_IsEncumbered`).
-    fn encumbered(&self, entity: Entity) -> bool {
+    pub(super) fn encumbered(&self, entity: Entity) -> bool {
         self.encumbrance_share(entity) > FULL_ENCUMBRANCE
     }
 

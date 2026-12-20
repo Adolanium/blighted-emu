@@ -1467,7 +1467,8 @@ pub const MOB_ENTITY_BASE: u64 = 1 << 34;
 /// ([`GHOST_PRESENCE_BYTES`]), its block's weapon slot alias (an optional `u32`), its territory
 /// (an optional `u16`, at most a 3-byte varint), its remote effects (a 1-byte count and
 /// [`MAX_GHOST_REMOTE_EFFECTS`] entries), its loadout swap count (a `u8`) and whether it opened its
-/// inventory (a `bool`).
+/// inventory (a `bool`), its teleport number (a `u8`), its stance accuracy (a float), its grit
+/// breaks (a `u8`) and whether it is encumbered (a `bool`).
 pub const MAX_GHOST_BYTES: usize = 211
     + GHOST_VISIBLE_ITEMS * (GHOST_ITEM_BYTES + GHOST_ITEM_LOOK_BYTES)
     + GHOST_UPPER_SLOTS_BYTES
@@ -1486,6 +1487,10 @@ pub const MAX_GHOST_BYTES: usize = 211
     + U16_MAX_VARINT_BYTES
     + U8_BYTES
     + MAX_GHOST_REMOTE_EFFECTS * GHOST_REMOTE_EFFECT_BYTES
+    + U8_BYTES
+    + BOOL_BYTES
+    + U8_BYTES
+    + F32_BYTES
     + U8_BYTES
     + BOOL_BYTES;
 /// Most `postcard` bytes of a [`GhostPresence`]: a `bool` and an optional `bool`.
@@ -1520,8 +1525,10 @@ const OPTION_U64_PAIR_BYTES: usize = 21;
 const OPTION_TAG_BYTES: usize = 1;
 /// Most `postcard` bytes of an optional `u32`: the option tag and a 5-byte varint.
 const OPTION_U32_BYTES: usize = OPTION_TAG_BYTES + U32_BYTES;
+/// `postcard` bytes of an `f32`.
+const F32_BYTES: usize = 4;
 /// Most `postcard` bytes of an optional `f32`: the option tag and 4 bytes.
-const OPTION_F32_BYTES: usize = 5;
+const OPTION_F32_BYTES: usize = OPTION_TAG_BYTES + F32_BYTES;
 /// Most bytes of a character name (the character name rule: 3 to 16 letters).
 pub const GHOST_NAME_BYTES: usize = 16;
 /// Most `postcard` bytes of a [`GhostName`]: its bytes and its length.
@@ -1737,6 +1744,20 @@ pub struct PlayerGhost {
     /// The weapon accuracy of its movement (ALC child 37).
     #[serde(default)]
     pub movement_accuracy: f32,
+    /// Its teleport and sim change number (ALC child 31,
+    /// `nw_messages::teleport_and_migration_id`).
+    #[serde(default)]
+    pub teleport_id: u8,
+    /// The weapon accuracy of its stance (ALC child 36).
+    #[serde(default)]
+    pub stance_accuracy: f32,
+    /// The grit breaks of its body (ALC child 45).
+    #[serde(default)]
+    pub grit_breaks: u8,
+    /// It carries more than its load allows (ALC child 53 at
+    /// `nw_messages::ENCUMBERED_QUANTIZATION`).
+    #[serde(default)]
+    pub encumbered: bool,
 }
 
 /// One entry of a player ghost's remote effect map: its key, its stacks and whether its potency
@@ -2958,6 +2979,10 @@ mod tests {
                 dodging: true,
                 stamina_segments: u8::MAX,
                 movement_accuracy: f32::MAX,
+                teleport_id: u8::MAX,
+                stance_accuracy: f32::MAX,
+                grit_breaks: u8::MAX,
+                encumbered: true,
             }),
             ..ghost
         };

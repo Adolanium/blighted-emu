@@ -2183,6 +2183,7 @@ mod tests {
             fragment_cases: Vec::new(),
             state_activities: Vec::new(),
             motion_activities: Vec::new(),
+            accuracy_activities: Vec::new(),
         }
     }
 

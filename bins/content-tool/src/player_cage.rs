@@ -933,6 +933,7 @@ mod tests {
                     cases: Vec::new(),
                     default: Some(motion),
                 }],
+                accuracy_activities: Vec::new(),
             }],
             fragments: vec![goes_on(CASE, EXIT), goes_on(EXIT, AFTER_EXIT)],
             ..AbilityList::default()

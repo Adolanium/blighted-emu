@@ -13,8 +13,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use nw_formats::mannequin::{
-    AbilityUse, CageWorld, CastKind, ChargeTake, Condition, FragmentCase, GroupClear,
-    MotionActivity, MoveClear, StateActivity, TagActivity, TagGroup,
+    AbilityUse, AccuracyActivity, CageWorld, CastKind, ChargeTake, Condition, FragmentCase,
+    GroupClear, MotionActivity, MoveClear, StateActivity, TagActivity, TagGroup,
 };
 use serde::{Deserialize, Serialize};
 
@@ -505,6 +505,11 @@ pub struct ListAction {
     /// before they were kept.
     #[serde(default)]
     pub motion_activities: Vec<MotionActivity>,
+    /// Its weapon accuracy activities (`SetWeaponAccuracyBonus`): the stance and movement
+    /// bonuses while it runs ([`AccuracyActivity`]). Empty in a table written before they were
+    /// kept.
+    #[serde(default)]
+    pub accuracy_activities: Vec<AccuracyActivity>,
 }
 
 impl ListAction {
@@ -676,6 +681,7 @@ mod tests {
                 fragment_cases: Vec::new(),
                 state_activities: Vec::new(),
                 motion_activities: Vec::new(),
+                accuracy_activities: Vec::new(),
                 name: "Smite".to_owned(),
                 fragment: "Smite".to_owned(),
                 activation: Some(Condition::True),

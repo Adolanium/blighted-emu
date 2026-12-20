@@ -918,6 +918,7 @@ pub(crate) fn list_of(
             fragment_cases: action.fragment_cases.clone(),
             state_activities: action.state_activities.clone(),
             motion_activities: action.motion_activities.clone(),
+            accuracy_activities: action.accuracy_activities.clone(),
             casts: action
                 .casts
                 .iter()
@@ -1449,6 +1450,7 @@ mod tests {
                 fragment_cases: Vec::new(),
                 state_activities: Vec::new(),
                 motion_activities: Vec::new(),
+                accuracy_activities: Vec::new(),
             })
             .collect();
         let tags = TagDefinition::parse(TAGS).expect("tags");

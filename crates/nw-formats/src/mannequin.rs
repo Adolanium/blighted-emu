@@ -269,6 +269,11 @@ const TAKE_VALUE: &str = "Take";
 /// `<ClearActiveAbilityMoveInput><Default AbilityName OnEnter OnExit>`: the action clears an
 /// ability key press ([`MoveClear`]).
 const CLEAR_MOVE_ELEMENT: &str = "ClearActiveAbilityMoveInput";
+/// `<SetWeaponAccuracyBonus><Default StanceBonus MovementBonus>`: the weapon accuracy bonus of
+/// the stance and the movement while the action runs ([`AccuracyActivity`]).
+const WEAPON_ACCURACY_ELEMENT: &str = "SetWeaponAccuracyBonus";
+const STANCE_BONUS_ATTRIBUTE: &str = "StanceBonus";
+const MOVEMENT_BONUS_ATTRIBUTE: &str = "MovementBonus";
 /// `<ClearMannequinTagGroup><Default TagGroupName OnEnter OnExit>`: the action clears every tag
 /// of a Mannequin tag group ([`GroupClear`]).
 const CLEAR_TAG_GROUP_ELEMENT: &str = "ClearMannequinTagGroup";
@@ -3037,6 +3042,8 @@ pub struct Action {
     /// Its body motion activities (`CameraRelativeFacing`, `InputRelativeFacing`,
     /// `AnimationDrivenMotion`), in file order, with the branches they are in.
     pub motion_activities: Vec<MotionActivity>,
+    /// Its `SetWeaponAccuracyBonus` activities, in file order, with the branches they are in.
+    pub accuracy_activities: Vec<AccuracyActivity>,
 }
 
 /// A body motion activity ([`BodyMotion`]): the body turns or moves by its entry, the first
@@ -3044,28 +3051,83 @@ pub struct Action {
 /// of `InputRelativeFacing` `FUN_142a731f0` and `CameraRelativeFacing` `FUN_142a730e0`). Each
 /// entry has the constructor's values where it leaves a value out, not its `<Default>`'s, and
 /// an entry whose value does not read is not kept ([`crate::mannequin_motion`]).
+pub type MotionActivity = CasedActivity<BodyMotion>;
+
+/// An activity whose entry is the first `<Conditional>` whose named condition holds, else its
+/// `<Default>` ([`MotionActivity`], [`AccuracyActivity`]).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct MotionActivity {
+pub struct CasedActivity<C> {
     /// The conditions of the branches it is in; `True` for none.
     pub condition: Condition,
     /// A reinstall of its action ends it and starts it again.
     #[serde(default)]
     pub resets: bool,
     /// Its `<Conditional>` entries, in file order: the named condition (resolved) and the entry.
-    pub cases: Vec<(Condition, BodyMotion)>,
+    pub cases: Vec<(Condition, C)>,
     /// Its `<Default>` entry.
-    pub default: Option<BodyMotion>,
+    pub default: Option<C>,
 }
 
-impl MotionActivity {
+impl<C> CasedActivity<C> {
     /// The entry it uses in `world`: the first `<Conditional>` whose condition holds, else its
     /// `<Default>`.
-    pub fn case_in(&self, world: &dyn CageWorld) -> Option<&BodyMotion> {
+    pub fn case_in(&self, world: &dyn CageWorld) -> Option<&C> {
         self.cases
             .iter()
             .find(|(condition, _)| condition.holds_in(world))
             .map(|(_, case)| case)
             .or(self.default.as_ref())
+    }
+
+    /// This activity with its conditions resolved from the list's own `conditions`.
+    fn resolved(self, conditions: &[(String, Condition)]) -> Self {
+        Self {
+            condition: self.condition.resolved(conditions, 0),
+            cases: self
+                .cases
+                .into_iter()
+                .map(|(condition, case)| (condition.resolved(conditions, 0), case))
+                .collect(),
+            ..self
+        }
+    }
+
+    /// Each of its conditions passed through `resolve`.
+    fn resolve_each(&mut self, resolve: impl Fn(&mut Condition)) {
+        resolve(&mut self.condition);
+        self.cases
+            .iter_mut()
+            .for_each(|(condition, _)| resolve(condition));
+    }
+}
+
+/// A `SetWeaponAccuracyBonus` activity: the weapon accuracy bonus of the character's stance and
+/// movement while it runs ([`AccuracyBonus`]).
+pub type AccuracyActivity = CasedActivity<AccuracyBonus>;
+
+/// One entry of a `SetWeaponAccuracyBonus` activity: `StanceBonus` and `MovementBonus`, each
+/// `None` where the entry leaves it out. The client's entry reader (`FUN_142bb85b0`) reads the
+/// two attributes into the entry at `+0x8` and `+0xc` and leaves an absent one at the entry's
+/// constructor value (Unknown: that value; the constructor of `MovementAccuracyBonus` sets the
+/// none value -101, `DAT_14811ba40`). Inferred: an absent bonus leaves the component's value as
+/// it was.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AccuracyBonus {
+    /// `StanceBonus`.
+    pub stance: Option<f32>,
+    /// `MovementBonus`.
+    pub movement: Option<f32>,
+}
+
+impl AccuracyBonus {
+    /// The entry `entry`; `None` when it sets neither bonus.
+    fn of(entry: &Node) -> Option<Self> {
+        let read = |key| entry.attribute(key).and_then(|value| value.parse().ok());
+        let bonus = Self {
+            stance: read(STANCE_BONUS_ATTRIBUTE),
+            movement: read(MOVEMENT_BONUS_ATTRIBUTE),
+        };
+        (bonus != Self::default()).then_some(bonus)
     }
 }
 
@@ -4007,13 +4069,31 @@ fn tag_activities(action: &Node) -> Vec<TagActivity> {
 /// with the conditions of the branches it is in, in file order. The client finds an entry's
 /// `Name` in any case ([`crate::mannequin_motion`]).
 fn motion_activities(action: &Node) -> Vec<MotionActivity> {
+    cased_activities(action, &BODY_MOTION_ELEMENTS, body_motion)
+}
+
+/// The `SetWeaponAccuracyBonus` activities of `action` (named conditions not resolved yet), with
+/// the branches they are in, in file order.
+fn accuracy_activities(action: &Node) -> Vec<AccuracyActivity> {
+    cased_activities(action, &[WEAPON_ACCURACY_ELEMENT], |_, entry| {
+        AccuracyBonus::of(entry)
+    })
+}
+
+/// The activities of `action` named in `kinds` (named conditions not resolved yet), with the
+/// branches they are in, in file order; `read` reads an entry of an activity of a kind.
+fn cased_activities<C>(
+    action: &Node,
+    kinds: &[&str],
+    read: impl Fn(&str, &Node) -> Option<C>,
+) -> Vec<CasedActivity<C>> {
     let mut found = Vec::new();
     walk_activities(action, &mut |activity, condition, resets| {
         let kind = activity.name.as_str();
-        if !BODY_MOTION_ELEMENTS.contains(&kind) {
+        if !kinds.contains(&kind) {
             return false;
         }
-        found.push(MotionActivity {
+        found.push(CasedActivity {
             condition,
             resets,
             cases: activity
@@ -4022,17 +4102,14 @@ fn motion_activities(action: &Node) -> Vec<MotionActivity> {
                 .filter(|entry| entry.name == CONDITIONAL_ELEMENT)
                 .filter_map(|entry| {
                     let name = entry.attribute_any_case(CASE_NAME_ATTRIBUTE)?;
-                    Some((
-                        Condition::External(name.to_owned()),
-                        body_motion(kind, entry)?,
-                    ))
+                    Some((Condition::External(name.to_owned()), read(kind, entry)?))
                 })
                 .collect(),
             default: activity
                 .children
                 .iter()
                 .find(|entry| entry.name == DEFAULT_ELEMENT)
-                .and_then(|entry| body_motion(kind, entry)),
+                .and_then(|entry| read(kind, entry)),
         });
         true
     });
@@ -4528,11 +4605,10 @@ impl ActionList {
                     .for_each(|(condition, _)| resolve(condition));
             }
             for activity in &mut action.motion_activities {
-                resolve(&mut activity.condition);
-                activity
-                    .cases
-                    .iter_mut()
-                    .for_each(|(condition, _)| resolve(condition));
+                activity.resolve_each(resolve);
+            }
+            for activity in &mut action.accuracy_activities {
+                activity.resolve_each(resolve);
             }
             action
                 .fragment_cases
@@ -4646,17 +4722,11 @@ impl ActionList {
                             .collect(),
                         motion_activities: motion_activities(action)
                             .into_iter()
-                            .map(|activity| MotionActivity {
-                                condition: activity.condition.resolved(&conditions, 0),
-                                cases: activity
-                                    .cases
-                                    .into_iter()
-                                    .map(|(condition, case)| {
-                                        (condition.resolved(&conditions, 0), case)
-                                    })
-                                    .collect(),
-                                ..activity
-                            })
+                            .map(|activity| activity.resolved(&conditions))
+                            .collect(),
+                        accuracy_activities: accuracy_activities(action)
+                            .into_iter()
+                            .map(|activity| activity.resolved(&conditions))
                             .collect(),
                         charge_take: charge_take(action).map(|take| ChargeTake {
                             condition: take.condition.resolved(&conditions, 0),
@@ -5861,6 +5931,59 @@ mod tests {
     /// 25810808, trimmed): each body motion activity keeps its branch, its `<Default>` and its
     /// `<Conditional>` entries in file order with their named conditions, and an entry starts
     /// from the constructor's values, not the `<Default>`'s.
+    /// `SetWeaponAccuracyBonus` (`playeractions_idle.actionlist` and
+    /// `playeractions_ability_blunderbuss.actionlist`, build 25810808, trimmed): the first
+    /// `<Conditional>` whose named condition holds gives the stance bonus, else the `<Default>`;
+    /// an entry keeps only the bonuses it names.
+    #[test]
+    fn accuracy_activities_pick_the_first_case_that_holds_else_the_default() {
+        let text = r#"<ActionList><Conditions>
+ <And Name="AimStandMusket"><IfMannequinTag TagName="Rifle"/><IfMannequinTag TagName="Stand"/><IfMannequinTag TagName="Aim"/></And>
+ <And Name="Leviathon"><And><IfMannequinTag TagName="Blunderbuss"/><Not><IfMannequinTag TagName="Aim"/></Not></And></And>
+ <And Name="AimStand"><IfMannequinTag TagName="Stand"/><Not><IfMannequinTag TagName="Rifle"/></Not><IfMannequinTag TagName="Aim"/></And>
+ <And Name="Crouch"><IfMannequinTag TagName="Crouch"/></And>
+</Conditions><Actions>
+<Action Name="Idle" FragmentName="Idle"><Activities>
+ <SetWeaponAccuracyBonus ResetWhenReinstalled="true">
+  <Default StanceBonus="12.25"/>
+  <Conditional Name="AimStandMusket" StanceBonus="13"/>
+  <Conditional Name="Leviathon" StanceBonus="12.0"/>
+  <Conditional Name="AimStand" StanceBonus="25.0"/>
+  <Conditional Name="Crouch" StanceBonus="12.5"/>
+ </SetWeaponAccuracyBonus>
+</Activities></Action>
+<Action Name="ClawShot" FragmentName="Ability_Blunderbuss_ClawShot"><Activities>
+ <SetWeaponAccuracyBonus ResetWhenReinstalled="true"><Default StanceBonus="0.0" MovementBonus="75.0"/></SetWeaponAccuracyBonus>
+</Activities></Action>
+</Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let idle = &list.action("Idle").expect("idle").accuracy_activities;
+        let [idle] = idle.as_slice() else {
+            panic!("one activity: {idle:?}");
+        };
+        assert!(idle.resets);
+        let stance = |tags: &[&str]| {
+            idle.case_in(&CageState {
+                tags,
+                ..CageState::default()
+            })
+            .and_then(|bonus| bonus.stance)
+        };
+        assert_eq!(stance(&["Stand"]), Some(12.25));
+        assert_eq!(stance(&["Stand", "Rifle", "Aim"]), Some(13.0));
+        assert_eq!(stance(&["Stand", "Blunderbuss"]), Some(12.0));
+        assert_eq!(stance(&["Stand", "Bow", "Aim"]), Some(25.0));
+        assert_eq!(stance(&["Crouch"]), Some(12.5));
+        let claw = &list.action("ClawShot").expect("claw").accuracy_activities;
+        assert_eq!(
+            claw.first().and_then(|activity| activity.default),
+            Some(AccuracyBonus {
+                stance: Some(0.0),
+                movement: Some(75.0),
+            })
+        );
+    }
+
     #[test]
     fn motion_activities_keep_their_branch_default_and_conditionals_in_file_order() {
         use crate::mannequin_motion::AnalogStick;

@@ -54,10 +54,10 @@ use nw_content::player_attacks::{AttackHit, BasicAttack};
 use nw_content::player_cage::PlayerCage;
 use nw_content::player_slayer::PlayerSlayer;
 use nw_formats::mannequin::{
-    ActionPhase, AmmoLoad, AnalogTest, CageWorld, CastKind, Condition, CooldownActivity,
-    CooldownLength, CooldownStart, CooldownTest, EngineTest, GridRule, InputTest, ManaCompare,
-    MoveClear, ReactionRow, RuleTransition, ScopeBehavior, SlotTest, StateCase, StatusTest,
-    TagCase, TagChange, TagGroup, TimeTest, ValueCompare,
+    AccuracyBonus, ActionPhase, AmmoLoad, AnalogTest, CageWorld, CastKind, Condition,
+    CooldownActivity, CooldownLength, CooldownStart, CooldownTest, EngineTest, GridRule, InputTest,
+    ManaCompare, MoveClear, ReactionRow, RuleTransition, ScopeBehavior, SlotTest, StateCase,
+    StatusTest, TagCase, TagChange, TagGroup, TimeTest, ValueCompare,
 };
 use nw_formats::mannequin_motion::{AnalogStick, BodyMotion, KeyMotion};
 use nw_formats::objectstream::lowercase_crc32;
@@ -1452,6 +1452,10 @@ pub struct RunnerState {
     emote_ended: Option<u32>,
     /// The records read.
     records: u64,
+    /// The weapon accuracy bonus the running actions' `SetWeaponAccuracyBonus` activities left
+    /// ([`CageRunner::note_weapon_accuracy`]).
+    #[serde(default)]
+    weapon_accuracy: AccuracyBonus,
     /// The active ability move.
     active_move: Option<ActiveMove>,
     /// The ability effects of the actions since the last drain, in order. A handoff carries
@@ -1766,6 +1770,14 @@ impl RunnerState {
     #[must_use]
     pub fn tags(&self) -> &[String] {
         &self.tags
+    }
+
+    /// The weapon accuracy bonus of the running actions ([`CageRunner::note_weapon_accuracy`]):
+    /// the stance bonus the newest activity left (`None` before one ran) and the movement bonus
+    /// of the newest one (`None` when it names none).
+    #[must_use]
+    pub const fn weapon_accuracy(&self) -> AccuracyBonus {
+        self.weapon_accuracy
     }
 
     /// The status effect changes of the actions since the last drain, in order.
@@ -4914,6 +4926,36 @@ impl CageRunner {
         for index in 0..state.running.len() {
             self.activities_of(state, frame, index);
         }
+        self.note_weapon_accuracy(state, frame);
+    }
+
+    /// The weapon accuracy bonus after an activities pass: the entry of the newest running
+    /// `SetWeaponAccuracyBonus` activity whose branches hold, picked in the pass's tag state (the
+    /// first `<Conditional>` that holds, else its `<Default>`); with none, the bonus stays.
+    /// Observed (retail, child 36 of 1,267 ledgers): `12.25` in the idle, nav and sprint
+    /// actions, `25.0` from an aim's start to its shot with the body action kept (own ledger
+    /// `20261002-184508-050` at 3,302,416 and 3,302,617 ms), `13.0` in a rifle aim, `12.0` with a
+    /// blunderbuss drawn, `12.5` crouched, `12.75` prone, and `0` with `37` at `25.0` or `75.0`
+    /// in the blunderbuss abilities. Inferred: the client picks the entry again as the tags
+    /// change, not only as the activity starts (the aim changes the value while the body action
+    /// runs on). An entry without a stance bonus leaves the stance bonus as it was; the movement
+    /// bonus is the newest entry's own ([`AccuracyBonus`]).
+    fn note_weapon_accuracy(&self, state: &mut RunnerState, frame: &CageFrame<'_>) {
+        let newest = (0..state.running.len()).rev().find_map(|index| {
+            let world = RunnerWorld::of(self, state, frame).of_running(index);
+            self.action(state.running[index].entry)
+                .accuracy_activities
+                .iter()
+                .rev()
+                .filter(|activity| activity.condition.holds_in(&world))
+                .find_map(|activity| activity.case_in(&world).copied())
+        });
+        if let Some(bonus) = newest {
+            state.weapon_accuracy = AccuracyBonus {
+                stance: bonus.stance.or(state.weapon_accuracy.stance),
+                movement: bonus.movement,
+            };
+        }
     }
 
     /// The activities pass ([`CageRunner::activities`]) of the running action at `index`.
@@ -6695,6 +6737,7 @@ mod tests {
             fragment_cases: Vec::new(),
             state_activities: Vec::new(),
             motion_activities: Vec::new(),
+            accuracy_activities: Vec::new(),
         }
     }
 
@@ -7715,6 +7758,71 @@ mod tests {
             "a switch that plays the fragment again starts it in the switch record"
         );
         assert_ne!(state.record_start_us, other_start_us);
+    }
+
+    /// The weapon accuracy follows the running actions' `SetWeaponAccuracyBonus` activities
+    /// ([`CageRunner::note_weapon_accuracy`]): the idle's `<Default>` 12.25, its `AimStand` case
+    /// 25.0 as the aim tag comes on while the idle runs on, and an ability's stance 0 with its
+    /// movement bonus 75.0 (`playeractions_idle.actionlist`,
+    /// `playeractions_ability_blunderbuss.actionlist`).
+    #[test]
+    fn the_weapon_accuracy_follows_the_newest_activity_and_the_tags() {
+        use nw_formats::mannequin::AccuracyActivity;
+        const IDLE: &str = "Idle";
+        const AIM_TAG: &str = "Aim";
+        const CLAW: &str = "Ability_Blunderbuss_ClawShot";
+        const CLAW_KEY: &str = "ability1";
+        const DEFAULT_STANCE: f32 = 12.25;
+        const AIM_STANCE: f32 = 25.0;
+        const CLAW_MOVEMENT: f32 = 75.0;
+        let stance = |bonus: f32| AccuracyBonus {
+            stance: Some(bonus),
+            movement: None,
+        };
+        let idle = ListAction {
+            accuracy_activities: vec![AccuracyActivity {
+                condition: Condition::True,
+                resets: true,
+                cases: vec![(Condition::Tag(AIM_TAG.to_owned()), stance(AIM_STANCE))],
+                default: Some(stance(DEFAULT_STANCE)),
+            }],
+            ..action(IDLE, IDLE, Condition::True)
+        };
+        let claw = ListAction {
+            accuracy_activities: vec![AccuracyActivity {
+                condition: Condition::True,
+                resets: true,
+                cases: Vec::new(),
+                default: Some(AccuracyBonus {
+                    stance: Some(0.0),
+                    movement: Some(CLAW_MOVEMENT),
+                }),
+            }],
+            ..action(CLAW, CLAW, Condition::Input(InputTest::named(CLAW_KEY)))
+        };
+        let runner = runner_of(one_list(
+            vec![idle, claw],
+            &[IDLE, CLAW],
+            vec![row(IDLE, ATTACK_MS, true), row(CLAW, ATTACK_MS, false)],
+            Vec::new(),
+        ));
+        let mut state = RunnerState::default();
+        let engine = NoEngine;
+        assert_eq!(state.weapon_accuracy(), AccuracyBonus::default());
+        runner.step(&mut state, &frame(&[], &[], &engine));
+        assert_eq!(state.weapon_accuracy(), stance(DEFAULT_STANCE));
+        state.tags.push(AIM_TAG.to_owned());
+        runner.step(&mut state, &frame(&[], &[], &engine));
+        assert_eq!(running_names(&runner, &state), [IDLE]);
+        assert_eq!(state.weapon_accuracy(), stance(AIM_STANCE));
+        runner.step(&mut state, &frame(&[CLAW_KEY], &[], &engine));
+        assert_eq!(
+            state.weapon_accuracy(),
+            AccuracyBonus {
+                stance: Some(0.0),
+                movement: Some(CLAW_MOVEMENT),
+            }
+        );
     }
 
     /// A walk that started an action is followed by one more in the record ([`RECORD_WALKS`]):
@@ -12852,6 +12960,7 @@ mod tests {
                     ],
                     default: Some(driven(1.0)),
                 }],
+                accuracy_activities: Vec::new(),
                 ..action(
                     EMOTE,
                     OWN_FRAGMENT,

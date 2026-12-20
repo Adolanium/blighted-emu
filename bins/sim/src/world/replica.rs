@@ -36,14 +36,15 @@ use nw_messages::progression::PROGRESSION_COMPONENT;
 use nw_messages::public_states::PublicStates;
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
-    AlcPosture, AlcStamp, AlcState, BundleGroup, BundleMember, CardPlace, DamageReceiverState,
-    EffectMap, Hands, HealthChange, InputPosition, ItemLook, KnownStamp, LookDir, MemberState,
-    MessageError, PaperdollPublic, PaperdollState, PlayerBlock, PlayerGear, PlayerIdentity,
-    PlayerLook, PlayerStates, ProgressionState, RemoteEffect, RemoteMoveFlags, RemoteSequenceClock,
-    RemoteStep, RemoteUpper, RemoteUpperClocks, SOCIAL_COMPONENT, SPAWN_MOVEMENT,
-    STATUS_EFFECTS_COMPONENT, SecondSlayerState, ShownItem, ShownSocial, SlayerState, SlotChange,
-    StatusEffectsState, StepPlace, UPPER_SLOTS, UpperSlots, VitalsData, put_is_in_store,
-    put_looking_through_loadout, put_member, put_player_connected,
+    AlcPosture, AlcStamp, AlcState, BundleGroup, BundleMember, CARRIED_SLAYER_LAYERS, CardPlace,
+    DamageReceiverState, ENCUMBERED_QUANTIZATION, EffectMap, Hands, HealthChange, InputPosition,
+    ItemLook, KnownStamp, LookDir, MemberState, MessageError, NORMAL_QUANTIZATION, PaperdollPublic,
+    PaperdollState, PlayerBlock, PlayerExtras, PlayerGear, PlayerIdentity, PlayerLook,
+    PlayerStates, ProgressionState, RemoteEffect, RemoteMoveFlags, RemoteSequenceClock, RemoteStep,
+    RemoteUpper, RemoteUpperClocks, SOCIAL_COMPONENT, SPAWN_MOVEMENT, SPAWN_STANCE_ACCURACY,
+    SPAWN_TELEPORT, STATUS_EFFECTS_COMPONENT, SecondSlayerState, ShownItem, ShownSocial,
+    SlayerState, SlotChange, StatusEffectsState, StepPlace, UPPER_SLOTS, UpperSlots, VitalsData,
+    put_is_in_store, put_looking_through_loadout, put_member, put_player_connected,
 };
 use nw_sim_core::Position;
 
@@ -122,6 +123,9 @@ pub(super) struct ReplicaSource {
     /// The weapon accuracy of its movement
     /// ([`super::slayer::SlayerTrack::remote_movement_accuracy`]).
     pub(super) movement_accuracy: f32,
+    /// Its state children that go only when they change, every one of them (its teleport
+    /// number, stance accuracy, grit breaks, slayer layers and quantization; [`PlayerExtras`]).
+    pub(super) extras: PlayerExtras,
     /// Its block and the weapon slot alias of it ([`PlayerBlock`]).
     pub(super) block: PlayerBlock,
     pub(super) spawned_ms: u64,
@@ -264,6 +268,10 @@ impl ReplicaSource {
             dodging: self.flags.dodging,
             stamina_segments: self.stamina_segments,
             movement_accuracy: self.movement_accuracy,
+            teleport_id: self.extras.teleport_id.unwrap_or(SPAWN_TELEPORT),
+            stance_accuracy: self.extras.stance_accuracy.unwrap_or(SPAWN_STANCE_ACCURACY),
+            grit_breaks: self.extras.grit_breaks.unwrap_or_default(),
+            encumbered: self.extras.quantization == Some(ENCUMBERED_QUANTIZATION),
         }
     }
 
@@ -316,6 +324,12 @@ impl ReplicaSource {
             },
             stamina_segments: ghost.stamina_segments,
             movement_accuracy: ghost.movement_accuracy,
+            extras: player_extras(
+                ghost.teleport_id,
+                ghost.stance_accuracy,
+                ghost.grit_breaks,
+                ghost.encumbered,
+            ),
             block: ghost.block_alias.map_or_else(
                 || PlayerBlock::default().next(ghost.blocking, false, false),
                 |alias| PlayerBlock::of(ghost.blocking, alias),
@@ -485,6 +499,8 @@ pub(super) struct ReplicaMemory {
     /// The weapon accuracy of its movement, and how many more states carry it.
     accuracy: f32,
     accuracy_echoes: u8,
+    /// Its state children that go only when they change, as the viewers have them.
+    extras: ExtrasEcho,
     /// Its remote status effects, their list version, and how many more states carry them.
     remote_effects: Vec<(u16, RemoteEffect)>,
     remote_effects_version: u64,
@@ -560,6 +576,11 @@ pub(super) struct Replica {
     /// Its state of this tick carries the weapon accuracy of its movement
     /// ([`REMOTE_ACTION_ECHO_STATES`]).
     sends_accuracy: bool,
+    /// The state children that go only when they change that its state of this tick carries
+    /// ([`ExtrasEcho`]).
+    extras_sent: PlayerExtras,
+    /// One of them changed: the others see it now.
+    extras_changed: bool,
     /// Its remote status effects changed: the others see them now.
     remote_effects_changed: bool,
     /// Its state of this tick carries its remote status effects ([`REMOTE_ACTION_ECHO_STATES`]).
@@ -664,6 +685,13 @@ impl Replica {
             seen.map(|seen| (seen.accuracy, seen.accuracy_echoes)),
             source.movement_accuracy,
         );
+        // Its teleport number, stance accuracy, grit breaks and quantization go from their
+        // change on; the card carries them as they are.
+        let (extras_echo, extras_sent) = seen.map_or(
+            (ExtrasEcho::after_card(source.extras), PlayerExtras::NONE),
+            |seen| seen.extras.send(source.extras),
+        );
+        let extras_changed = seen.is_some_and(|seen| seen.extras.had != extras_echo.had);
         let remote_effects_changed =
             seen.is_some_and(|seen| seen.remote_effects != source.remote_effects);
         let remote_effects_version = match seen {
@@ -802,6 +830,7 @@ impl Replica {
             stamina_echoes: stamina_echoes_left.saturating_sub(1),
             accuracy: source.movement_accuracy,
             accuracy_echoes: accuracy_echoes_left.saturating_sub(1),
+            extras: extras_echo,
             remote_effects: source.remote_effects.clone(),
             remote_effects_version,
             remote_effects_echoes: remote_effects_echoes_left.saturating_sub(1),
@@ -838,6 +867,8 @@ impl Replica {
             stamina_changed,
             sends_stamina: stamina_echoes_left > 0,
             sends_accuracy: accuracy_echoes_left > 0,
+            extras_sent,
+            extras_changed,
             remote_effects_changed,
             sends_remote_effects: remote_effects_echoes_left > 0,
             remote_effects_version,
@@ -872,6 +903,7 @@ impl Replica {
             || self.posture_changed
             || self.flags_changed
             || self.stamina_changed
+            || self.extras_changed
             || self.remote_effects_changed
             || self.territory_effects_changed
             || self.anchor_moved
@@ -1032,7 +1064,8 @@ impl Replica {
                         source.flags,
                     )?
                     .with_stamina_segments(source.stamina_segments)
-                    .with_movement_accuracy(source.movement_accuracy),
+                    .with_movement_accuracy(source.movement_accuracy)
+                    .with_card_extras(source.extras),
                 );
             }
             // The first state carries the own spawn's sequence time and the whole clock: the
@@ -1199,6 +1232,7 @@ impl Replica {
                 flags: self.sent_flags(),
                 stamina_segments: self.sent_stamina(),
                 movement_accuracy: self.sent_accuracy(),
+                extras: self.extras_sent,
             })?),
         };
         sight.stamp = sight.stamp.after(self.stamp);
@@ -1214,6 +1248,95 @@ fn echoes_from<T: PartialEq>(seen: Option<(T, u8)>, now: T) -> (bool, u8) {
         Some((before, _)) if before != now => (true, REMOTE_ACTION_ECHO_STATES),
         Some((_, left)) => (false, left),
         None => (false, 0),
+    }
+}
+
+/// The [`PlayerExtras`] of a player with teleport number `teleport_id`, stance accuracy
+/// `stance_accuracy`, `grit_breaks` grit breaks and its bag over its load (`encumbered`): every
+/// one of them, its slayer layers carried.
+pub(super) const fn player_extras(
+    teleport_id: u8,
+    stance_accuracy: f32,
+    grit_breaks: u8,
+    encumbered: bool,
+) -> PlayerExtras {
+    PlayerExtras {
+        teleport_id: Some(teleport_id),
+        stance_accuracy: Some(stance_accuracy),
+        grit_breaks: Some(grit_breaks),
+        slayer_layers: Some(CARRIED_SLAYER_LAYERS),
+        quantization: Some(if encumbered {
+            ENCUMBERED_QUANTIZATION
+        } else {
+            NORMAL_QUANTIZATION
+        }),
+    }
+}
+
+/// The [`PlayerExtras`] a client last got of a player, and how many more states send each again:
+/// each that changes goes in the state of the change and the next ones
+/// ([`REMOTE_ACTION_ECHO_STATES`] in all; Observed, 1,267 retail ledgers: a new value of 31, 36,
+/// 45, 47 or 53 in a run of states 16 to 50 ms apart, median 2 to 4 states). One that a value
+/// leaves out (`None`) is not sent.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct ExtrasEcho {
+    had: PlayerExtras,
+    echoes: [u8; EXTRAS],
+}
+
+/// The children of a [`PlayerExtras`].
+const EXTRAS: usize = 5;
+
+impl ExtrasEcho {
+    /// What a client has after a first state that carried `had`.
+    pub(super) const fn after_card(had: PlayerExtras) -> Self {
+        Self {
+            had,
+            echoes: [0; EXTRAS],
+        }
+    }
+
+    /// What a state with the values `now` sends, and what the client then has.
+    pub(super) fn send(self, now: PlayerExtras) -> (Self, PlayerExtras) {
+        let [teleport, stance, grit, layers, quantization] = self.echoes;
+        let (teleport_id, teleport) = echo(self.had.teleport_id, now.teleport_id, teleport);
+        let (stance_accuracy, stance) = echo(self.had.stance_accuracy, now.stance_accuracy, stance);
+        let (grit_breaks, grit) = echo(self.had.grit_breaks, now.grit_breaks, grit);
+        let (slayer_layers, layers) = echo(self.had.slayer_layers, now.slayer_layers, layers);
+        let (sent_quantization, quantization) =
+            echo(self.had.quantization, now.quantization, quantization);
+        let sent = PlayerExtras {
+            teleport_id,
+            stance_accuracy,
+            grit_breaks,
+            slayer_layers,
+            quantization: sent_quantization,
+        };
+        let had = PlayerExtras {
+            teleport_id: now.teleport_id.or(self.had.teleport_id),
+            stance_accuracy: now.stance_accuracy.or(self.had.stance_accuracy),
+            grit_breaks: now.grit_breaks.or(self.had.grit_breaks),
+            slayer_layers: now.slayer_layers.or(self.had.slayer_layers),
+            quantization: now.quantization.or(self.had.quantization),
+        };
+        (
+            Self {
+                had,
+                echoes: [teleport, stance, grit, layers, quantization],
+            },
+            sent,
+        )
+    }
+}
+
+/// One child of [`ExtrasEcho::send`]: the value `now` when it differs from `had` (the first of
+/// its [`REMOTE_ACTION_ECHO_STATES`]) or while `echoes` more states carry it, and the echoes
+/// left after this state.
+fn echo<T: PartialEq + Copy>(had: Option<T>, now: Option<T>, echoes: u8) -> (Option<T>, u8) {
+    match now {
+        Some(value) if had != now => (Some(value), REMOTE_ACTION_ECHO_STATES - 1),
+        Some(value) if echoes > 0 => (Some(value), echoes - 1),
+        _ => (None, echoes),
     }
 }
 
@@ -1409,6 +1532,7 @@ pub(super) mod tests {
             flags: RemoteMoveFlags::default(),
             stamina_segments: FULL_STAMINA_SEGMENTS,
             movement_accuracy: 0.0,
+            extras: player_extras(SPAWN_TELEPORT, SPAWN_STANCE_ACCURACY, 0, false),
             block: PlayerBlock::default(),
             spawned_ms: SPAWNED_MS,
             gear_version: 3,
@@ -1932,6 +2056,105 @@ pub(super) mod tests {
                 (false, None),
             ]
         );
+    }
+
+    /// Each extra goes in the state of its change and the next ones, [`REMOTE_ACTION_ECHO_STATES`]
+    /// in all, then no more; one a value leaves out is never sent. After the own state at a sim
+    /// change ([`nw_messages::OWN_MIGRATION_EXTRAS`]: no layers, stance 0) the next own states
+    /// send the four layers and the stance again (retail `Playthrough_Part_21`, 695,461 ms: 47
+    /// at 4 and 36 at `4a20` in the four states after the change); ours sent no 47 after it.
+    #[test]
+    fn an_extra_goes_from_its_change_in_the_echo_states_then_no_more() {
+        let now = player_extras(SPAWN_TELEPORT, SPAWN_STANCE_ACCURACY, 0, false);
+        let own_now = PlayerExtras {
+            teleport_id: None,
+            ..now
+        };
+        let mut echo = ExtrasEcho::after_card(nw_messages::OWN_MIGRATION_EXTRAS);
+        let mut sent = Vec::new();
+        for _ in 0..=REMOTE_ACTION_ECHO_STATES {
+            let (had, extras) = echo.send(own_now);
+            echo = had;
+            sent.push((
+                extras.slayer_layers,
+                extras.stance_accuracy,
+                extras.teleport_id,
+            ));
+        }
+        let again = (
+            Some(CARRIED_SLAYER_LAYERS),
+            Some(SPAWN_STANCE_ACCURACY),
+            None,
+        );
+        assert_eq!(sent, [again, again, again, (None, None, None)]);
+        let moved = player_extras(SPAWN_TELEPORT + 1, SPAWN_STANCE_ACCURACY, 0, true);
+        let (_, extras) = ExtrasEcho::after_card(now).send(moved);
+        assert_eq!(
+            extras,
+            PlayerExtras {
+                teleport_id: Some(SPAWN_TELEPORT + 1),
+                quantization: Some(ENCUMBERED_QUANTIZATION),
+                ..PlayerExtras::NONE
+            }
+        );
+    }
+
+    /// Retail 1,267 ledgers: another player's teleport number (child 31, 3,613 low-nibble
+    /// changes) and grit breaks (45) go in its states from the change on, and its card carries
+    /// its quantization (53 at 0.25 in 77 first states); ours sent them in the card alone, at
+    /// fixed values.
+    #[test]
+    fn others_get_the_teleport_number_grit_breaks_and_quantization() {
+        const MOVED_TELEPORT: u8 = SPAWN_TELEPORT + 1;
+        const GRIT_BREAKS: u8 = 2;
+        let children = |replica: &Replica, carded: bool, sight: &mut ViewerSight| {
+            let group = replica
+                .group(9, 1, AT, carded, HOME_WORLD, sight)
+                .expect("group")
+                .expect("state");
+            group
+                .members
+                .iter()
+                .find_map(|member| match &member.state {
+                    MemberState::Alc(alc) => Some(alc.slot0_children().expect("children")),
+                    _ => None,
+                })
+                .expect("an ALC")
+        };
+        let child = |children: &[(usize, Vec<u8>)], index: usize| {
+            children
+                .iter()
+                .find(|(child, _)| *child == index)
+                .map(|(_, bytes)| bytes.clone())
+        };
+        let moved = ReplicaSource {
+            extras: player_extras(MOVED_TELEPORT, SPAWN_STANCE_ACCURACY, GRIT_BREAKS, true),
+            ..source()
+        };
+        let (card, _) = Replica::new(moved.clone(), AT, None, SPAWNED_MS);
+        let card_children = children(&card, true, &mut ViewerSight::default());
+        assert_eq!(
+            child(&card_children, 53),
+            Some(ENCUMBERED_QUANTIZATION.to_be_bytes().to_vec()),
+            "the card's quantization"
+        );
+        assert_eq!(child(&card_children, 31), Some(vec![MOVED_TELEPORT]));
+        assert_eq!(child(&card_children, 45), Some(vec![GRIT_BREAKS]));
+        let (_, before) = Replica::new(source(), AT, None, SPAWNED_MS);
+        let (step, _) = Replica::new(moved, AT, Some(&before), SPAWNED_MS + 33);
+        assert!(step.changed(), "the others see it now");
+        let mut sight = ViewerSight {
+            stamp: KnownStamp::of(step.stamp),
+            ..ViewerSight::default()
+        };
+        let step_children = children(&step, false, &mut sight);
+        assert_eq!(child(&step_children, 31), Some(vec![MOVED_TELEPORT]));
+        assert_eq!(child(&step_children, 45), Some(vec![GRIT_BREAKS]));
+        assert_eq!(
+            child(&step_children, 53),
+            Some(ENCUMBERED_QUANTIZATION.to_be_bytes().to_vec())
+        );
+        assert_eq!(child(&step_children, 47), None, "the layers did not change");
     }
 
     /// Retail other players (1,195 ledgers): child 41 goes in the state of a change and in 1 to

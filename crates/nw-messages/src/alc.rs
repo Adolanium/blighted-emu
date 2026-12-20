@@ -123,6 +123,113 @@ const DATA_BITS_CHILD: usize = 41;
 /// Slot 0 child after `dataBits`: the high byte of the client's state flag word (`+0x450`), whose
 /// low byte is `dataBits`.
 const DATA_BITS_HIGH_CHILD: usize = 42;
+/// Slot 0 child of the weapon accuracy of the stance (`wpnaccrystance`, a big-endian `half`): the
+/// `StanceBonus` of the character's running `SetWeaponAccuracyBonus` activity (Observed: the
+/// field table of the ALC constructor `FUN_142a36d50`; the values of the player action lists,
+/// `nw_sim_core::cage_runner::CageRunner::note_weapon_accuracy`).
+const STANCE_ACCURACY_CHILD: usize = 36;
+/// The stance accuracy of the first own and remote states: `4a20`, 12.25, the `<Default>` of
+/// the idle, nav and sprint actions (Observed, 1,267 retail ledgers: 9,542 own and 41,642 remote
+/// first states with layers).
+pub const SPAWN_STANCE_ACCURACY: f32 = 12.25;
+/// [`SPAWN_STANCE_ACCURACY`] as a big-endian `half`.
+const SPAWN_STANCE_ACCURACY_BITS: u16 = 0x4a20;
+/// Slot 0 child of the count of the grit breaks (`gritBrokenCounter`, a `u8`). The own client
+/// compares it to the count it has (`FUN_14486e790`: state `+0x10` against client `+0xaf0`) and
+/// posts a grit event on a change. Observed (1,267 retail ledgers): one more in the state of a
+/// reaction's start (`13=04`), sent again in 3 to 5 states; 32 own and 61 remote changes.
+const GRIT_BREAKS_CHILD: usize = 45;
+/// Slot 0 child of the count of the slayer script layers the state carries
+/// (`slayerScriptLayers`, a `u8`; the field table of `FUN_142a36d50`). Observed (1,267 retail
+/// ledgers): 0 in every first state without the layers (994 remote, 3,527 own), 4 in every first
+/// state with them (41,642 remote, 9,542 own), no other value; after a sim change the own client
+/// gets 0, then 4 with every layer again 72 ms later (`Playthrough_Part_21`, 695,389 and
+/// 695,461 ms).
+const SLAYER_LAYERS_CHILD: usize = 47;
+/// The slayer layers a state with the layers carries ([`SLAYER_LAYERS_CHILD`]).
+pub const CARRIED_SLAYER_LAYERS: u8 = 4;
+/// Slot 0 child of the movement quantization of the client's interpolation (`quantization`, a
+/// big-endian `float`; client settings `javelin.alc-interpolation.normal-movement-quantization`
+/// `FUN_1400ec870` and `...encumbered-movement-quantization` `FUN_1400ec7d0`).
+const QUANTIZATION_CHILD: usize = 53;
+/// The quantization of a character that is not encumbered: 2.0 in every first state but 82 of
+/// 13,069 own and 42,636 remote (Observed, 1,267 retail ledgers).
+pub const NORMAL_QUANTIZATION: f32 = 2.0;
+/// The quantization of an encumbered character: 0.25. Observed (1,267 retail ledgers): 846
+/// remote and 209 own changes between the two values; `03-brightwood` remote 18 went to 0.25
+/// after a gather (246,149 ms) and back to 2.0 after an item drop from the inventory (262,085
+/// ms).
+pub const ENCUMBERED_QUANTIZATION: f32 = 0.25;
+
+/// The slot-0 children of a player's state that go only when they change, each `None` when the
+/// state leaves it out: they go in the state of the change and the next states
+/// (`REMOTE_ACTION_ECHO_STATES` of the sim; Observed, 1,267 retail ledgers: a new value of 31,
+/// 36, 45, 47 or 53 in a run of states 16 to 50 ms apart, median 2 to 4 states).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PlayerExtras {
+    /// `teleportAndMigrationId` ([`teleport_and_migration_id`]).
+    pub teleport_id: Option<u8>,
+    /// The stance accuracy ([`STANCE_ACCURACY_CHILD`]).
+    pub stance_accuracy: Option<f32>,
+    /// The grit breaks ([`GRIT_BREAKS_CHILD`]).
+    pub grit_breaks: Option<u8>,
+    /// The slayer layers carried ([`SLAYER_LAYERS_CHILD`]).
+    pub slayer_layers: Option<u8>,
+    /// The quantization ([`QUANTIZATION_CHILD`]).
+    pub quantization: Option<f32>,
+}
+
+/// What the client's own first state says of [`PlayerExtras`] ([`AlcState::spawn`]); its own
+/// teleport number goes by its own teleport states.
+pub const OWN_SPAWN_EXTRAS: PlayerExtras = PlayerExtras {
+    teleport_id: None,
+    stance_accuracy: Some(SPAWN_STANCE_ACCURACY),
+    grit_breaks: Some(0),
+    slayer_layers: Some(CARRIED_SLAYER_LAYERS),
+    quantization: Some(NORMAL_QUANTIZATION),
+};
+
+/// What the own state at a sim change says of [`PlayerExtras`] ([`AlcState::migration`]).
+pub const OWN_MIGRATION_EXTRAS: PlayerExtras = PlayerExtras {
+    teleport_id: None,
+    stance_accuracy: Some(0.0),
+    grit_breaks: Some(0),
+    slayer_layers: Some(0),
+    quantization: Some(NORMAL_QUANTIZATION),
+};
+
+impl PlayerExtras {
+    /// None of them.
+    pub const NONE: Self = Self {
+        teleport_id: None,
+        stance_accuracy: None,
+        grit_breaks: None,
+        slayer_layers: None,
+        quantization: None,
+    };
+
+    /// The children of the values it holds.
+    fn children(self) -> Vec<(usize, Vec<u8>)> {
+        [
+            self.teleport_id.map(|id| (TELEPORT_CHILD, vec![id])),
+            self.stance_accuracy.map(|accuracy| {
+                (
+                    STANCE_ACCURACY_CHILD,
+                    half_bits(accuracy).to_be_bytes().to_vec(),
+                )
+            }),
+            self.grit_breaks
+                .map(|count| (GRIT_BREAKS_CHILD, vec![count])),
+            self.slayer_layers
+                .map(|count| (SLAYER_LAYERS_CHILD, vec![count])),
+            self.quantization
+                .map(|value| (QUANTIZATION_CHILD, value.to_be_bytes().to_vec())),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+}
 /// The high flag byte of a retail mob after its card (newchar-retail-2026-09-18: `13` in 373 mob
 /// states, `33` in 94; a fresh card sends `10`).
 const MOB_DATA_BITS_HIGH: u8 = 0x13;
@@ -1203,6 +1310,8 @@ pub struct RemoteStep {
     /// The weapon accuracy of its movement ([`MOVEMENT_ACCURACY_CHILD`]), when it goes with the
     /// state.
     pub movement_accuracy: Option<f32>,
+    /// The children that go only when they change ([`PlayerExtras`]).
+    pub extras: PlayerExtras,
 }
 
 /// What a viewer's client has of another player's clock: its anchor and the high bytes of its
@@ -1716,11 +1825,17 @@ impl AlcState {
     /// is (Observed: every retail mob card of a blocking mob sends it).
     #[must_use]
     pub fn with_stamina_segments(&self, segments: u8) -> Self {
+        self.replacing(&[(STAMINA_SEGMENTS_CHILD, vec![segments])])
+    }
+
+    /// The same body with each of `values` in the place of the same slot-0 child; a child the
+    /// body does not send stays out, and a body that does not walk stays as it is.
+    fn replacing(&self, values: &[(usize, Vec<u8>)]) -> Self {
         let Ok(walked) = walk(&mut Reader::new(&self.bytes)) else {
             return self.clone();
         };
         Self {
-            bytes: self.with_children(walked, &[(STAMINA_SEGMENTS_CHILD, vec![segments])]),
+            bytes: self.with_children(walked, values),
             pos10: self.pos10,
         }
     }
@@ -1859,6 +1974,7 @@ impl AlcState {
         if let Some(accuracy) = step.movement_accuracy {
             children.push(accuracy_child(accuracy));
         }
+        children.extend(step.extras.children());
         Ok(Self::of_slot0(
             children,
             step.position.and_then(StepPlace::pos10),
@@ -1869,13 +1985,30 @@ impl AlcState {
     /// ([`MOVEMENT_ACCURACY_CHILD`]): a card of another player that moves.
     #[must_use]
     pub fn with_movement_accuracy(&self, accuracy: f32) -> Self {
-        let Ok(walked) = walk(&mut Reader::new(&self.bytes)) else {
-            return self.clone();
-        };
-        Self {
-            bytes: self.with_children(walked, &[accuracy_child(accuracy)]),
-            pos10: self.pos10,
+        self.replacing(&[accuracy_child(accuracy)])
+    }
+
+    /// The same first state with the values of `extras` in place of its own ([`PlayerExtras`]): a
+    /// card of another player carries its teleport number, stance accuracy, grit breaks and
+    /// quantization as they are now (Observed, 1,267 retail ledgers: the first remote states
+    /// carried 31 of every teleport count, 36 of every stance, 45 from 0 to `0x1c` and 53 at
+    /// 0.25 in 77).
+    #[must_use]
+    pub fn with_card_extras(&self, extras: PlayerExtras) -> Self {
+        self.replacing(&extras.children())
+    }
+
+    /// The same own state of slot 0 alone with the children of `extras` added ([`PlayerExtras`]).
+    /// Call it before [`AlcState::with_footing`]: a body that sends slot 1 stays as it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when the body does not walk.
+    pub fn with_extras(self, extras: PlayerExtras) -> Result<Self, MessageError> {
+        if extras == PlayerExtras::NONE {
+            return Ok(self);
         }
+        self.with_slot0_children(extras.children())
     }
 
     /// A state of the client's own player on its clock `stamp`: the client takes an own state
@@ -2503,8 +2636,9 @@ pub const fn teleport_and_migration_id(teleports: u8, migrations: u8) -> u8 {
 
 /// `dataBits` high byte (child 42) of the own state at a sim change (Observed: `03` in it).
 const MIGRATION_DATA_BITS_HIGH: u8 = 0x03;
-/// The `float` 2.0 of child 53 in every first own state and every state at a sim change.
-const CHILD_53_VALUE: [u8; 4] = 2.0_f32.to_be_bytes();
+/// Child 53 (`quantization`, a big-endian `float`) in every first own state and every state at
+/// a sim change ([`NORMAL_QUANTIZATION`]).
+const NORMAL_QUANTIZATION_BYTES: [u8; 4] = NORMAL_QUANTIZATION.to_be_bytes();
 /// The fixed slot-0 children of the own state at a sim change, as retail sent them
 /// (`Playthrough_Part_21`, 695,389 ms: `29=00 32=00 33=00 34=<12 zero bytes> 35=00000000
 /// 36=0000 37=0000 41=d3 42=03 44=14 45=00 46=f3dfc6f61d 47=00 53=40000000`).
@@ -2519,10 +2653,10 @@ const MIGRATION_SLOT0: [(usize, &[u8]); 14] = [
     (DATA_BITS_CHILD, &[DATA_BITS_ACTIVE]),
     (DATA_BITS_HIGH_CHILD, &[MIGRATION_DATA_BITS_HIGH]),
     (STAMINA_SEGMENTS_CHILD, &[PLAYER_STAMINA_SEGMENTS]),
-    (45, &[0]),
+    (GRIT_BREAKS_CHILD, &[0]),
     (46, &[0xf3, 0xdf, 0xc6, 0xf6, 0x1d]),
-    (47, &[0]),
-    (CHILD_53, &CHILD_53_VALUE),
+    (SLAYER_LAYERS_CHILD, &[0]),
+    (QUANTIZATION_CHILD, &NORMAL_QUANTIZATION_BYTES),
 ];
 /// The slot-1 children of the own state at a sim change after the ground and water bytes: the
 /// two empty blobs and three zero bytes (Observed: `7f 01 00 00 00 00 00 00`).
@@ -2533,8 +2667,6 @@ const MIGRATION_SLOT1_REST: [(usize, &[u8]); 5] = [
     (5, &[0]),
     (6, &[0]),
 ];
-/// Child 53 of the own state at a sim change.
-const CHILD_53: usize = 53;
 
 /// What the own state at a sim change says of the player ([`AlcState::migration`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2591,18 +2723,18 @@ const SPAWN_SLOT0: [(usize, SpawnValue); 46] = [
     (33, Raw(&EMPTY_BLOB)),
     (34, Raw(&ZERO_FRAG)),
     (35, Float(0.0)),
-    (36, Word(0x4a20)),
+    (STANCE_ACCURACY_CHILD, Word(SPAWN_STANCE_ACCURACY_BITS)),
     (37, Word(0)),
     (TIME_ANCHOR_CHILD, Anchor),
     (DATA_BITS_CHILD, DataBits),
     (DATA_BITS_HIGH_CHILD, DataBitsHigh),
     (POSTURE_CHILD, FirstPosture),
     (STAMINA_SEGMENTS_CHILD, Byte(PLAYER_STAMINA_SEGMENTS)),
-    (45, Byte(0)),
+    (GRIT_BREAKS_CHILD, Byte(0)),
     (46, Prefixed(PLAYER_SHAPE_CAST_FILTER)),
-    (47, Byte(4)),
+    (SLAYER_LAYERS_CHILD, Byte(CARRIED_SLAYER_LAYERS)),
     (48, Prefixed(0)),
-    (53, Float(2.0)),
+    (QUANTIZATION_CHILD, Float(NORMAL_QUANTIZATION)),
 ];
 
 /// Slot-1 children of the first own state: all 0 or empty.
@@ -3129,6 +3261,7 @@ mod tests {
             flags: None,
             stamina_segments: None,
             movement_accuracy: None,
+            extras: PlayerExtras::default(),
         };
         let child_of = |state: &AlcState, index: usize| {
             state
@@ -3516,6 +3649,105 @@ mod tests {
         let slot1_at = state.bytes.len() - SLOT1_BODY_LEN;
         let mut slot1 = Reader::new(&state.bytes[slot1_at..]);
         assert_eq!(slot1.wide_prefixed().expect("slot 1"), RETAIL_FIRST_SLOT1);
+    }
+
+    /// The extras ([`PlayerExtras`]): a remote state carries each one it holds, a card takes the
+    /// values of now in place of its own, and an own state adds them; the own first state and the
+    /// own state at a sim change carry what [`OWN_SPAWN_EXTRAS`] and [`OWN_MIGRATION_EXTRAS`] say.
+    #[test]
+    fn a_state_carries_the_extras_it_holds_and_the_cards_say_the_own_extras() {
+        const TELEPORT_ID: u8 = 0x12;
+        const STANCE: f32 = 25.0;
+        const STANCE_BITS: [u8; 2] = [0x4e, 0x40];
+        const GRIT_BREAKS: u8 = 3;
+        let extras = PlayerExtras {
+            teleport_id: Some(TELEPORT_ID),
+            stance_accuracy: Some(STANCE),
+            grit_breaks: Some(GRIT_BREAKS),
+            slayer_layers: Some(CARRIED_SLAYER_LAYERS),
+            quantization: Some(ENCUMBERED_QUANTIZATION),
+        };
+        let wanted = [
+            (TELEPORT_CHILD, vec![TELEPORT_ID]),
+            (STANCE_ACCURACY_CHILD, STANCE_BITS.to_vec()),
+            (GRIT_BREAKS_CHILD, vec![GRIT_BREAKS]),
+            (SLAYER_LAYERS_CHILD, vec![CARRIED_SLAYER_LAYERS]),
+            (
+                QUANTIZATION_CHILD,
+                ENCUMBERED_QUANTIZATION.to_be_bytes().to_vec(),
+            ),
+        ];
+        let stamp = AlcStamp {
+            id: SPAWN_STATE_ID,
+            anchor_us: 0x0003_01af_d01e_e5a5,
+            offset_ms: SPAWN_STATE_MS,
+        };
+        let step = AlcState::remote_step(&RemoteStep {
+            stamp,
+            known: KnownStamp::of(stamp),
+            position: None,
+            facing: None,
+            look: None,
+            slayer: None,
+            sequence_time: None,
+            upper: None,
+            upper_times: UpperSequenceTimes::default(),
+            posture: None,
+            flags: None,
+            stamina_segments: None,
+            movement_accuracy: None,
+            extras,
+        })
+        .expect("step");
+        let own = AlcState::own_step(stamp, None, None, false, None, OwnTurn::default(), None)
+            .expect("own")
+            .with_extras(extras)
+            .expect("extras");
+        let place = CardPlace {
+            anchor: None,
+            at: InputPosition {
+                x: POS10_X,
+                y: POS10_Y,
+                z_raw: POS10_Z_RAW,
+            },
+        };
+        let card = AlcState::remote_spawn(
+            place,
+            stamp,
+            SPAWN_MOVEMENT,
+            AlcPosture::Stand,
+            RemoteMoveFlags::default(),
+        )
+        .expect("card")
+        .with_card_extras(extras);
+        for state in [&step, &own, &card] {
+            for (index, value) in &wanted {
+                assert_eq!(child(state, *index).as_ref(), Some(value), "child {index}");
+            }
+        }
+        let extras_of = |state: &AlcState| PlayerExtras {
+            teleport_id: None,
+            stance_accuracy: child(state, STANCE_ACCURACY_CHILD)
+                .map(|bytes| half_value(u16::from_be_bytes([bytes[0], bytes[1]]))),
+            grit_breaks: child(state, GRIT_BREAKS_CHILD).map(|bytes| bytes[0]),
+            slayer_layers: child(state, SLAYER_LAYERS_CHILD).map(|bytes| bytes[0]),
+            quantization: child(state, QUANTIZATION_CHILD)
+                .map(|bytes| f32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+        };
+        let spawn = AlcState::spawn(place, stamp).expect("spawn");
+        assert_eq!(extras_of(&spawn), OWN_SPAWN_EXTRAS);
+        let migration = AlcState::migration(
+            stamp,
+            place.at,
+            OwnMigration {
+                teleport_id: SPAWN_TELEPORT,
+                turn: OwnTurn::default(),
+                posture: AlcPosture::Stand,
+                ground_distance: 0,
+                water_depth: 0,
+            },
+        );
+        assert_eq!(extras_of(&migration), OWN_MIGRATION_EXTRAS);
     }
 
     #[test]
@@ -4751,6 +4983,7 @@ mod tests {
             flags: None,
             stamina_segments: None,
             movement_accuracy: None,
+            extras: PlayerExtras::default(),
         };
         let state = AlcState::remote_step(&step).expect("step");
         assert_eq!(
@@ -4811,6 +5044,7 @@ mod tests {
             flags: None,
             stamina_segments: None,
             movement_accuracy: None,
+            extras: PlayerExtras::default(),
         };
         let ours = AlcState::remote_step(&step).expect("step");
         assert_eq!(child(&ours, POSTURE_CHILD), None, "no posture change");
