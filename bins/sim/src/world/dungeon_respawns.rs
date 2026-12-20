@@ -18,6 +18,16 @@
 //! - A 1938 that names the point lands the player on it (0 to 0.8 m, 30 to 35 ms later); the
 //!   state then names the point as used, and its cooldown ends 30 s after the respawn
 //!   ([`DUNGEON_POINT_COOLDOWN_MS`]).
+//! - A trial on the open world level has its points too. In the retail ledger
+//!   `quest_28002-SQ-The-Blind-Seraph` (`QuestSeraphim`, the 1635 of `NewWorld_VitaeEterna` at
+//!   863.235 s) three 1938s named a point of the run (tag bits 0) and landed the player at
+//!   4879.51 5202.16 97.49 (936.135 s, 1104.979 s, 1204.310 s): the open world's landmark at
+//!   4879.506 5202.161 97.497.
+//! - A run's points are the level's points in the frame (`WorldBounds`) of the mode's map
+//!   ([`SimWorld::respawns_of`]). Data (build 25810808, every mode with
+//!   `DungeonRespawnsPermitted`): every point of a level of its own lies in its frame; of the
+//!   open world's 20 points, each of its 14 trials' 96 m frames holds one and Ebonscale's frame
+//!   the other 6.
 //!
 //! Inferred: the entrance point (`@Respawn_EntranceName`) is the point nearest the spot where
 //! the group appears; the others are shrines (`@Respawn_ShrineName`).
@@ -25,7 +35,6 @@
 use bevy_ecs::entity::Entity;
 use nw_messages::NS_PER_MS;
 use nw_messages::items::FullList;
-use nw_messages::level_info::OPEN_WORLD_LEVEL;
 use nw_messages::travel_states::{HomePoint, PlayerHomeState, home_point_id};
 use nw_sim_core::Position;
 use nw_world::records::WorldFile;
@@ -194,18 +203,24 @@ pub(super) fn dungeon_home_state(version: u64, reached: ReachedPoint) -> PlayerH
 }
 
 impl SimWorld {
-    /// The respawn points of run `instance` of `mode` on this sim's level: none when the mode
-    /// has no respawns or the level is the open world's.
+    /// The respawn points of run `instance` of `mode` on this sim's level: the level's points
+    /// in the frame of the mode's map (module text); none when the mode has no respawns.
     pub(super) fn respawns_of(&self, mode: &InstanceMode, instance: Uuid) -> DungeonRespawns {
-        let folder = self.settings.level.folder;
-        if !mode.respawns || folder == OPEN_WORLD_LEVEL.folder {
+        let Some(map) = mode
+            .map_of(self.settings.level.folder)
+            .filter(|_| mode.respawns)
+        else {
             return DungeonRespawns::default();
-        }
-        let entry = mode
-            .map_of(folder)
-            .and_then(|map| map.teleports.first())
-            .map(|teleport| teleport.position);
-        DungeonRespawns::of(&self.content.dungeon_landmarks, entry, instance)
+        };
+        let landmarks: Vec<[f32; 3]> = self
+            .content
+            .dungeon_landmarks
+            .iter()
+            .copied()
+            .filter(|&[x, y, _]| map.frames(x, y))
+            .collect();
+        let entry = map.teleports.first().map(|teleport| teleport.position);
+        DungeonRespawns::of(&landmarks, entry, instance)
     }
 
     /// Each living player near a respawn point of the running expedition gets it as its home
