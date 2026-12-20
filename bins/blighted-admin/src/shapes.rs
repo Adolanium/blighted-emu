@@ -17,7 +17,7 @@ use nw_world::collision_index::WorldTriangles;
 use serde::Deserialize;
 use tokio::sync::OnceCell;
 
-use crate::server::AppState;
+use crate::server::{AppState, BINARY_CONTENT_TYPE};
 
 /// The route of the triangles around a point.
 pub const SHAPES_ROUTE: &str = "/api/world/shapes";
@@ -27,8 +27,6 @@ pub const SHAPES_MAX_HALF_M: f32 = 512.0;
 /// megabytes). Past it the largest bodies are kept, so a smaller budget keeps the rocks and
 /// buildings and drops the small props first.
 pub const SHAPES_MAX_TRIANGLES: usize = 200_000;
-/// The binary answer's content type.
-const BINARY: &str = "application/octet-stream";
 /// Words (`u32`) of the binary answer's header.
 pub const SHAPES_HEADER_WORDS: usize = 3;
 /// Bytes of one `u32` or `f32`.
@@ -158,5 +156,9 @@ pub(crate) async fn shapes(
         [params.x + params.half, params.y + params.half],
         budget,
     );
-    ([(header::CONTENT_TYPE, BINARY)], encode_shapes(&found)).into_response()
+    (
+        [(header::CONTENT_TYPE, BINARY_CONTENT_TYPE)],
+        encode_shapes(&found),
+    )
+        .into_response()
 }

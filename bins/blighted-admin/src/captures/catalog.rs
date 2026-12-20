@@ -28,6 +28,10 @@ const POST_FOLDER_END: &str = ".html_Files";
 const POST_NAME_SEPARATOR: &str = " - ";
 /// Parts of a saved Discord post's name: server, channel, title.
 const POST_NAME_PARTS: usize = 3;
+/// Folder of the sessions that are not retail (a test server, our own server): never proof.
+pub const NOT_RETAIL_DIR: &str = "Not Retail Captures";
+/// Name part of a session recorded on a test server, not retail.
+const NOT_RETAIL_NAME: &str = "not-live-retail";
 /// Deepest folder searched below the captures folder.
 const MAX_DEPTH: usize = 10;
 
@@ -47,6 +51,15 @@ pub struct SessionEntry {
     pub started_at: Option<String>,
     /// Title of the Discord post that holds its archive.
     pub post_title: Option<String>,
+    /// False for a session that is not retail: under [`NOT_RETAIL_DIR`] or named
+    /// [`NOT_RETAIL_NAME`].
+    pub retail: bool,
+}
+
+/// True unless the session `id` (its parts joined by `/`) is marked as not retail.
+pub fn is_retail(id: &str) -> bool {
+    !id.split('/').any(|part| part == NOT_RETAIL_DIR)
+        && !id.to_lowercase().contains(NOT_RETAIL_NAME)
 }
 
 #[derive(Deserialize)]
@@ -81,8 +94,10 @@ pub fn scan(captures_dir: &Path, discord_dir: &Path) -> Vec<SessionEntry> {
                 }
                 _ => None,
             };
+            let id = parts.join("/");
             Some(SessionEntry {
-                id: parts.join("/"),
+                retail: is_retail(&id),
+                id,
                 bytes,
                 name: metadata.as_ref().and_then(|facts| facts.name.clone()),
                 started_at: metadata.and_then(|facts| facts.started_at_utc),
@@ -96,10 +111,16 @@ pub fn scan(captures_dir: &Path, discord_dir: &Path) -> Vec<SessionEntry> {
 }
 
 /// The sessions whose id, name or post title holds `query` (any case); all for an empty one.
-pub fn search<'a>(sessions: &'a [SessionEntry], query: &str) -> Vec<&'a SessionEntry> {
+/// Sessions that are not retail are left out unless `with_non_retail`.
+pub fn search<'a>(
+    sessions: &'a [SessionEntry],
+    query: &str,
+    with_non_retail: bool,
+) -> Vec<&'a SessionEntry> {
     let query = query.to_lowercase();
     sessions
         .iter()
+        .filter(|entry| with_non_retail || entry.retail)
         .filter(|entry| {
             [
                 Some(&entry.id),
@@ -339,6 +360,7 @@ mod tests {
             name: name.map(str::to_owned),
             started_at: None,
             post_title: title.map(str::to_owned),
+            retail: is_retail(id),
         };
         let sessions = vec![
             entry("a/ledger.bin", Some("Training Dummy"), None),
@@ -346,7 +368,7 @@ mod tests {
             entry("catacombs/ledger.bin", None, None),
         ];
         let ids = |query: &str| -> Vec<String> {
-            search(&sessions, query)
+            search(&sessions, query, false)
                 .into_iter()
                 .map(|entry| entry.id.clone())
                 .collect()
@@ -355,5 +377,27 @@ mod tests {
         assert_eq!(ids("GORGON"), vec!["b/ledger.bin"]);
         assert_eq!(ids("catacombs"), vec!["catacombs/ledger.bin"]);
         assert_eq!(ids("").len(), 3);
+    }
+
+    #[test]
+    fn sessions_not_from_retail_are_marked_and_hidden_unless_asked() {
+        assert!(is_retail("ow captures extracted/run-01/ledger.bin"));
+        assert!(!is_retail("Not Retail Captures/run-02/ledger.bin"));
+        assert!(!is_retail("own/test-NOT-LIVE-RETAIL-01/ledger.bin"));
+        let entry = |id: &str| SessionEntry {
+            id: id.to_owned(),
+            path: PathBuf::from(id),
+            bytes: 0,
+            name: None,
+            started_at: None,
+            post_title: None,
+            retail: is_retail(id),
+        };
+        let sessions = vec![
+            entry("own/run-01/ledger.bin"),
+            entry("Not Retail Captures/run-02/ledger.bin"),
+        ];
+        assert_eq!(search(&sessions, "", false).len(), 1);
+        assert_eq!(search(&sessions, "", true).len(), 2);
     }
 }

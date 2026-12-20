@@ -2,16 +2,12 @@
 // The 3D world view: the ground from the height grid in three rings (fine near the camera,
 // coarser out to the horizon), coloured by height and slope; the rocks, buildings and props from
 // the level collision file as solid lit faces; the trees and bushes from the gatherables; the sea
-// at its level; and the players and mobs it is given. Rocks, buildings and plants load in square
-// cells that are kept while they stay near, so a move only fetches the new cells.
-// `createWorldView` is the view alone, for any source of players and mobs (the live stream here,
-// a recording in Captures); `run` is the live page. The pure helpers are exported so node:test
-// covers them without three.js.
+// at its level; and the players and things it is given. Rocks, buildings and plants load in
+// square cells that are kept while they stay near, so a move only fetches the new cells.
+// `createWorldView` is the view of the capture replay (captures.js). The pure helpers are
+// exported so node:test covers them without three.js.
 
-const VIEW_URL = '/api/live/view';
-const STREAM_URL = '/api/live/stream';
 const GRID_URL = '/api/world/height-grid';
-const INFO_URL = '/api/world/info';
 const SHAPES_URL = '/api/world/shapes';
 const SPAWNS_URL = '/api/world/spawns';
 
@@ -106,14 +102,10 @@ const LIGHT_THEME = 'light';
 /** The sea plane is this many far ring sides wide. */
 const SEA_SIDES = 2;
 
-/** The dead mob state in `MobState` order (`asleep, idle, chase, attack, return, dead`). */
-export const MOB_STATE_DEAD = 5;
-/** Opacity of a dead entity. */
-const DEAD_OPACITY = 0.35;
 /** Marker sizes, in metres. */
 const MARKER_RADIUS_M = 0.5;
 const PLAYER_HEIGHT_M = 2;
-const MOB_HEIGHT_M = 1.6;
+const THING_HEIGHT_M = 1.6;
 /** Height of the label above the top of the marker, in metres. */
 const LABEL_GAP_M = 1;
 /** Label texture size, in pixels, and its size in the scene, in metres. */
@@ -121,10 +113,8 @@ const LABEL_PX = [256, 64];
 const LABEL_M = [6, 1.5];
 /** Marker colours. */
 const PLAYER_COLOUR = 0x4a90e2;
-const BOT_COLOUR = 0x9aa5b1;
-const MOB_COLOUR = 0xd43f3f;
+const THING_COLOUR = 0xd43f3f;
 const FOLLOWED_COLOUR = 0xffd23f;
-const FIGHT_LINE_COLOUR = 0xffffff;
 /** Ring on the ground under the followed entity, in metres. */
 const RING_INNER_M = 1.2;
 const RING_OUTER_M = 1.6;
@@ -145,13 +135,6 @@ const MAX_PIXEL_RATIO = 2;
 /** A press that moves farther than this, in pixels, is a drag, not a click. */
 const CLICK_SLOP_PX = 6;
 
-/** Gap between two states when none is measured yet, and its bounds, in milliseconds. */
-const DEFAULT_STATE_GAP_MS = 250;
-const MIN_STATE_GAP_MS = 50;
-const MAX_STATE_GAP_MS = 1000;
-/** The player list refresh, in milliseconds. */
-const PICKER_REFRESH_MS = 5000;
-
 /**
  * The scene point of a world point. The world is x east, y north, z up; the scene is y up and
  * right-handed, so north goes to -z (a plain swap of y and z would mirror the map).
@@ -159,59 +142,6 @@ const PICKER_REFRESH_MS = 5000;
  */
 export function toScene(x, y, z) {
   return { x, y: z, z: -y };
-}
-
-/**
- * Where an entity is drawn `elapsedMs` after a state that moved it from `from` to `to`, when the
- * states come `gapMs` apart: a straight line, then it stays at `to`.
- */
-export function lerpPosition(from, to, elapsedMs, gapMs) {
-  const t = gapMs > 0 ? Math.max(0, Math.min(1, elapsedMs / gapMs)) : 1;
-  return {
-    x: from.x + (to.x - from.x) * t,
-    y: from.y + (to.y - from.y) * t,
-    z: from.z + (to.z - from.z) * t,
-  };
-}
-
-/** The measured gap between two states, kept inside the bounds. */
-export function stateGap(previousMs, nowMs) {
-  if (previousMs == null) return DEFAULT_STATE_GAP_MS;
-  return Math.max(MIN_STATE_GAP_MS, Math.min(MAX_STATE_GAP_MS, nowMs - previousMs));
-}
-
-/** True when an entity of `kind` ('player' or 'mob') is dead. */
-export function isDead(entity, kind) {
-  return kind === 'mob' ? entity.state === MOB_STATE_DEAD || entity.health === 0 : entity.dead;
-}
-
-/** The text of an entity's label. */
-export function labelText(entity, kind) {
-  const name = kind === 'mob' ? `Mob ${entity.entity}` : entity.name;
-  return `${name}  ${entity.health ?? 0}/${entity.max_health ?? 0}`;
-}
-
-/**
- * Fight lines from each live attacker to its target when the target is present and alive.
- * @returns {Array<{ fromEntity: number, toEntity: number }>}
- */
-export function fightLines(view) {
-  const players = view.players ?? [];
-  const mobs = view.mobs ?? [];
-  const alive = new Set();
-  for (const player of players) {
-    if (!isDead(player, 'player')) alive.add(player.entity);
-  }
-  for (const mob of mobs) {
-    if (!isDead(mob, 'mob')) alive.add(mob.entity);
-  }
-  const lines = [];
-  for (const attacker of [...players, ...mobs]) {
-    if (attacker.target_entity == null) continue;
-    if (!alive.has(attacker.entity) || !alive.has(attacker.target_entity)) continue;
-    lines.push({ fromEntity: attacker.entity, toEntity: attacker.target_entity });
-  }
-  return lines;
 }
 
 /**
@@ -463,7 +393,7 @@ async function fetchJson(url) {
   return response.json();
 }
 
-function labelCanvas(text, ratio) {
+function labelCanvas(text) {
   const canvas = document.createElement('canvas');
   [canvas.width, canvas.height] = LABEL_PX;
   const context = canvas.getContext('2d');
@@ -471,19 +401,16 @@ function labelCanvas(text, ratio) {
   context.fillRect(0, 0, canvas.width, canvas.height);
   context.font = 'bold 26px system-ui, sans-serif';
   context.textAlign = 'center';
+  context.textBaseline = 'middle';
   context.fillStyle = '#fff';
-  context.fillText(text, canvas.width / 2, 30);
-  context.fillStyle = '#333';
-  context.fillRect(10, 42, canvas.width - 20, 12);
-  context.fillStyle = ratio > 0.5 ? '#4caf50' : ratio > 0.2 ? '#ffb300' : '#e53935';
-  context.fillRect(10, 42, (canvas.width - 20) * ratio, 12);
+  context.fillText(text, canvas.width / 2, canvas.height / 2);
   return canvas;
 }
 
 /**
  * The 3D world view on `canvas`: the scene, the camera and its controls, the ground, rocks,
  * buildings and plants around the camera's ground point (loaded as the camera moves), and the
- * players and mobs it is given. `info` is `/api/world/info`; `say(text, isError)` shows a status.
+ * players and things it is given (showState). `info` is `/api/world/info`; `say(text, isError)` shows a status.
  */
 export function createWorldView(THREE, { OrbitControls }, { canvas, info, say }) {
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
@@ -754,29 +681,19 @@ export function createWorldView(THREE, { OrbitControls }, { canvas, info, say })
   focusRing.geometry.rotateX(-Math.PI / 2);
   focusRing.visible = false;
   scene.add(focusRing);
-  const lines = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: FIGHT_LINE_COLOUR }));
-  scene.add(lines);
-  let linePairs = [];
-  let lineCount = 0;
 
-  function colourOf(entity, kind) {
-    if (kind === 'mob') return MOB_COLOUR;
-    return entity.bot ? BOT_COLOUR : PLAYER_COLOUR;
-  }
-
-  function newMarker(entity, kind) {
-    const height = kind === 'mob' ? MOB_HEIGHT_M : PLAYER_HEIGHT_M;
+  function newMarker(entity) {
+    const height = entity.kind === 'player' ? PLAYER_HEIGHT_M : THING_HEIGHT_M;
     const body = new THREE.Mesh(
       new THREE.CapsuleGeometry(MARKER_RADIUS_M, height - 2 * MARKER_RADIUS_M, 4, 12),
-      new THREE.MeshLambertMaterial({ color: colourOf(entity, kind), transparent: true }),
+      new THREE.MeshLambertMaterial({ color: colourOf(entity) }),
     );
-    body.userData = { entity: entity.entity, kind };
+    body.userData = { entity: entity.entity };
     const label = new THREE.Sprite(new THREE.SpriteMaterial({ transparent: true, depthTest: false }));
     label.scale.set(LABEL_M[0], LABEL_M[1], 1);
     label.renderOrder = 1;
     markerGroup.add(body, label);
-    const at = toScene(entity.x, entity.y, entity.z);
-    return { body, label, kind, height, from: at, to: at, shown: at, labelKey: '' };
+    return { body, label, height, shown: toScene(entity.x, entity.y, entity.z), labelText: '' };
   }
 
   function dropMarker(entity) {
@@ -789,54 +706,41 @@ export function createWorldView(THREE, { OrbitControls }, { canvas, info, say })
     markers.delete(entity);
   }
 
-  function setLabel(marker, text, entity) {
-    if (text === marker.labelKey) return;
-    const ratio = entity.max_health > 0 ? Math.min(1, entity.health / entity.max_health) : 0;
+  function setLabel(marker, text) {
+    if (text === marker.labelText) return;
     marker.label.material.map?.dispose();
-    marker.label.material.map = new THREE.CanvasTexture(labelCanvas(text, ratio));
+    marker.label.material.map = new THREE.CanvasTexture(labelCanvas(text));
     marker.label.material.needsUpdate = true;
-    marker.labelKey = text;
+    marker.labelText = text;
   }
 
   let focus = null;
-  let lastStateMs = null;
-  let stateAtMs = performance.now();
-  let gapMs = DEFAULT_STATE_GAP_MS;
+
+  function colourOf(entity) {
+    if (entity.entity === focus) return FOLLOWED_COLOUR;
+    return entity.kind === 'player' ? PLAYER_COLOUR : THING_COLOUR;
+  }
 
   /**
-   * Shows the players and mobs of one state (`{ players, mobs }`, each with entity, x, y, z,
-   * health, max_health and the dead flags of `isDead`); they glide to it over the gap since the
-   * last state. `labelOf(entity, kind)` gives each label's text.
+   * Shows `entities` (each { entity, kind ('player' or 'thing'), label, x, y, z }) at their
+   * places; markers of entities not in the list go.
    */
-  function showState(view, labelOf = labelText) {
-    const now = performance.now();
-    gapMs = stateGap(lastStateMs, now);
-    lastStateMs = now;
-    stateAtMs = now;
+  function showState(entities) {
     const seen = new Set();
-    const place = (entity, kind) => {
+    for (const entity of entities) {
       seen.add(entity.entity);
-      const marker = markers.get(entity.entity) ?? newMarker(entity, kind);
+      const marker = markers.get(entity.entity) ?? newMarker(entity);
       markers.set(entity.entity, marker);
-      marker.from = marker.shown;
-      marker.to = toScene(entity.x, entity.y, entity.z);
-      marker.body.material.opacity = isDead(entity, kind) ? DEAD_OPACITY : 1;
-      marker.body.material.color.setHex(entity.entity === focus ? FOLLOWED_COLOUR : colourOf(entity, kind));
-      setLabel(marker, labelOf(entity, kind), entity);
-    };
-    for (const player of view.players ?? []) place(player, 'player');
-    for (const mob of view.mobs ?? []) place(mob, 'mob');
+      const at = toScene(entity.x, entity.y, entity.z);
+      marker.shown = at;
+      marker.body.position.set(at.x, at.y + marker.height / 2, at.z);
+      marker.label.position.set(at.x, at.y + marker.height + LABEL_GAP_M, at.z);
+      marker.body.material.color.setHex(colourOf(entity));
+      setLabel(marker, entity.label);
+    }
     for (const entity of [...markers.keys()]) {
       if (!seen.has(entity)) dropMarker(entity);
     }
-    linePairs = fightLines(view);
-  }
-
-  /** Takes every player and mob off the view. */
-  function clearState() {
-    for (const entity of [...markers.keys()]) dropMarker(entity);
-    linePairs = [];
-    lastStateMs = null;
   }
 
   /** Puts the camera behind and above the followed entity. */
@@ -870,42 +774,27 @@ export function createWorldView(THREE, { OrbitControls }, { canvas, info, say })
     );
     raycaster.setFromCamera(pointer, camera);
     const hit = raycaster.intersectObjects([...markers.values()].map((marker) => marker.body))[0];
-    if (hit) pickListeners.forEach((listener) => listener(hit.object.userData.entity, hit.object.userData.kind));
+    if (hit) pickListeners.forEach((listener) => listener(hit.object.userData.entity));
   });
   window.addEventListener('keydown', (event) => {
     if (event.key.toLowerCase() === 'r' && event.target === document.body) placeCamera();
   });
 
+  let followedAt = null;
   function frame() {
-    const now = performance.now();
     const followed = markers.get(focus);
-    const before = followed ? { ...followed.shown } : null;
-    for (const marker of markers.values()) {
-      const at = lerpPosition(marker.from, marker.to, now - stateAtMs, gapMs);
-      marker.shown = at;
-      marker.body.position.set(at.x, at.y + marker.height / 2, at.z);
-      marker.label.position.set(at.x, at.y + marker.height + LABEL_GAP_M, at.z);
-    }
-    if (followed && before) {
-      const step = { x: followed.shown.x - before.x, y: followed.shown.y - before.y, z: followed.shown.z - before.z };
+    if (followed && followedAt) {
+      const step = {
+        x: followed.shown.x - followedAt.x,
+        y: followed.shown.y - followedAt.y,
+        z: followed.shown.z - followedAt.z,
+      };
       controls.target.add(step);
       camera.position.add(step);
       focusRing.position.set(followed.shown.x, followed.shown.y + 0.05, followed.shown.z);
-      focusRing.visible = true;
-    } else {
-      focusRing.visible = false;
     }
-    const points = [];
-    for (const { fromEntity, toEntity } of linePairs) {
-      const from = markers.get(fromEntity);
-      const to = markers.get(toEntity);
-      if (from && to) points.push(from.body.position.clone(), to.body.position.clone());
-    }
-    if (points.length > 0 || lineCount > 0) {
-      lines.geometry.dispose();
-      lines.geometry = new THREE.BufferGeometry().setFromPoints(points);
-      lineCount = points.length;
-    }
+    focusRing.visible = Boolean(followed);
+    followedAt = followed ? { ...followed.shown } : null;
     controls.update();
     const ground = fromScene(controls.target);
     showAround(ground.x, ground.y);
@@ -918,122 +807,8 @@ export function createWorldView(THREE, { OrbitControls }, { canvas, info, say })
   return {
     lookAt,
     showState,
-    clearState,
     setFocus,
     placeCamera,
     onPick: (listener) => pickListeners.push(listener),
   };
-}
-
-/** The live page: the view, fed by the live stream of the followed player. */
-export async function run(THREE, addons) {
-  const statusElement = document.getElementById('status');
-  const playerSelect = document.getElementById('player');
-  const say = (text, isError = false) => {
-    statusElement.classList.toggle('error', isError);
-    statusElement.textContent = text;
-  };
-  const info = await fetchJson(INFO_URL);
-  const view = createWorldView(THREE, addons, { canvas: document.getElementById('scene'), info, say });
-  let focus = null;
-  let source = null;
-
-  function onState(state) {
-    view.showState(state);
-    const self = (state.players ?? []).find((player) => player.entity === focus);
-    if (self) {
-      const where = `${self.x.toFixed(1)}, ${self.y.toFixed(1)}, ${self.z.toFixed(1)}`;
-      say(`${self.name} at ${where} · HP ${self.health}/${self.max_health} · `
-        + `${(state.players ?? []).length} players · ${(state.mobs ?? []).length} mobs near`);
-    } else if (focus != null) {
-      say('The player is not in the world.', true);
-    }
-  }
-
-  function follow(entity) {
-    focus = entity;
-    playerSelect.value = String(entity);
-    view.clearState();
-    if (source) source.close();
-    source = new EventSource(`${STREAM_URL}?focus=${focus}`);
-    let first = true;
-    source.addEventListener('state', (event) => {
-      try {
-        onState(JSON.parse(event.data));
-        if (first) {
-          first = false;
-          view.setFocus(focus);
-        }
-      } catch (error) {
-        say(error.message, true);
-      }
-    });
-    source.addEventListener('error', () => say('Live stream lost; it reconnects by itself.', true));
-  }
-
-  async function goTo(x, y) {
-    focus = null;
-    if (source) source.close();
-    source = null;
-    view.clearState();
-    view.setFocus(null);
-    say(`Loading the world around ${x.toFixed(0)}, ${y.toFixed(0)}…`);
-    await view.lookAt(x, y);
-    say(`Looking at ${x.toFixed(0)}, ${y.toFixed(0)}. Pick a player above to follow one.`);
-  }
-
-  let lookedAround = false;
-  async function refreshPicker() {
-    const state = await fetchJson(VIEW_URL);
-    const players = [...(state.players ?? [])].sort((a, b) => Number(a.bot) - Number(b.bot)
-      || a.name.localeCompare(b.name));
-    playerSelect.replaceChildren(...players.map((player) => {
-      const option = document.createElement('option');
-      option.value = String(player.entity);
-      option.textContent = `${player.bot ? 'Bot · ' : ''}${player.name} · ${player.entity}`;
-      return option;
-    }));
-    if (focus != null && players.some((player) => player.entity === focus)) {
-      playerSelect.value = String(focus);
-    } else if (focus == null && players.length > 0) {
-      follow((players.find((player) => !player.bot) ?? players[0]).entity);
-    } else if (players.length === 0 && focus == null && !lookedAround) {
-      lookedAround = true;
-      const middle = info.world_m / 2;
-      await goTo(middle, middle);
-    }
-  }
-
-  document.getElementById('goto').addEventListener('submit', (event) => {
-    event.preventDefault();
-    const x = Number(document.getElementById('goto-x').value);
-    const y = Number(document.getElementById('goto-y').value);
-    if (!Number.isFinite(x) || !Number.isFinite(y)) {
-      say('Give x and y in metres.', true);
-      return;
-    }
-    goTo(x, y).catch((error) => say(error.message, true));
-  });
-  playerSelect.addEventListener('change', () => {
-    const entity = Number(playerSelect.value);
-    if (Number.isFinite(entity)) follow(entity);
-  });
-  view.onPick((entity, kind) => {
-    if (kind === 'player' && entity !== focus) follow(entity);
-  });
-
-  await refreshPicker();
-  setInterval(() => refreshPicker().catch((error) => say(error.message, true)), PICKER_REFRESH_MS);
-}
-
-if (typeof window !== 'undefined' && document.getElementById('scene')?.dataset.page === 'live3d') {
-  const [THREE, controls] = await Promise.all([
-    import('three'),
-    import('three/addons/controls/OrbitControls.js'),
-  ]);
-  run(THREE, controls).catch((error) => {
-    const statusElement = document.getElementById('status');
-    statusElement.classList.add('error');
-    statusElement.textContent = error.message;
-  });
 }

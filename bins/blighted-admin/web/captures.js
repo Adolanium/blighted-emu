@@ -1,11 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// The capture viewer page (admin tools spec section 4.5).
+// The capture viewer page (admin tools spec section 4.5): the recordings, a replay of one on the
+// map or in 3D with a timeline, and its messages, linked to the timeline both ways.
 
 import { hexRows } from './hex.js';
 import { WorldMap } from './map.js';
 import { SERIES, SIGNAL } from './palette.js';
 import { openOutcome } from './slots.js';
 import { factElements } from './tiles.js';
+import {
+  PLAY_SPEEDS,
+  buildReplay,
+  clockText,
+  decodeReplay,
+  pathUntil,
+  play,
+  sceneOf,
+  seek,
+  startState,
+  trackLabel,
+  trackPath,
+} from './replay.js';
 import { boxAround } from './view.js';
 import {
   directionText,
@@ -20,13 +34,19 @@ const ADMIN_HEADERS = { 'X-Blighted-Admin': '1', 'Content-Type': 'application/js
 const POLL_MS = 500;
 const SEARCH_DELAY_MS = 200;
 const MESSAGES_PAGE = 300;
-const DRAW_ALL_BATCH = 16;
-const PLAYER_KEY = 'player';
+const PLAYER_TRACK = 0;
 const PLAYER_COLOUR = SIGNAL.YELLOW;
 /** Track colours: the series without yellow, which is the player's. */
 const TRACK_COLOURS = SERIES.filter((colour) => colour !== PLAYER_COLOUR);
 const SELECTED_COLOUR = SIGNAL.WHITE;
 const FIT_MARGIN_M = 50;
+/** The message list is read again when the replay moved this far from its last read, in ms. */
+const MESSAGES_REFRESH_MS = 1000;
+/** The message list starts this long before the replay time, in ms. */
+const MESSAGES_BEFORE_MS = 1000;
+const MS_PER_SECOND = 1000;
+const NO_SESSION_LINE = 'Pick a recording on the left to watch it again.';
+const READY_LINE = 'Press Play, or drag the time bar. Click a message below to jump to it.';
 
 const $ = (id) => document.getElementById(id);
 const api = (path) => fetch(path).then((response) => {
@@ -42,11 +62,17 @@ const page = {
   summary: null,
   types: [],
   typeSort: { column: 'count', descending: true },
-  tracks: [],
-  trackPoints: new Map(),
-  player: [],
-  selectedKey: null,
+  replay: null,
+  state: null,
+  playing: false,
+  speed: PLAY_SPEEDS[0],
+  paths: new Map(),
+  selected: null,
+  view3d: null,
+  showing3d: false,
   messages: [],
+  messagesAtMs: null,
+  messagesLoading: false,
   bytes: null,
 };
 
@@ -60,8 +86,8 @@ function cell(row, text, className) {
   return element;
 }
 
-/** Fills a table: columns [{ key, label, format, numeric }], rows of objects. */
-function fillTable(table, columns, rows, onRow, sort) {
+/** Fills a table: columns [{ key, label, format, numeric }], rows of objects; returns the rows. */
+function fillTable(table, columns, rows, onRow, sort, emptyText = 'Nothing here.') {
   table.replaceChildren();
   const head = table.createTHead().insertRow();
   for (const column of columns) {
@@ -75,6 +101,12 @@ function fillTable(table, columns, rows, onRow, sort) {
     }
   }
   const body = table.createTBody();
+  const made = [];
+  if (rows.length === 0) {
+    const row = body.insertRow();
+    row.className = 'empty';
+    cell(row, emptyText).colSpan = columns.length;
+  }
   for (const item of rows) {
     const row = body.insertRow();
     for (const column of columns) {
@@ -85,22 +117,30 @@ function fillTable(table, columns, rows, onRow, sort) {
       row.classList.add('clickable');
       row.addEventListener('click', () => onRow(item, row));
     }
+    made.push(row);
   }
+  return made;
 }
 
+/** Text of a session time (Unix ms) as minutes and seconds after the start. */
 function timeText(ms) {
-  if (!page.summary) {
-    return '—';
-  }
-  return `${((ms - page.summary.first_ms) / 1000).toFixed(1)} s`;
+  return page.summary ? clockText(ms - page.summary.first_ms) : '—';
 }
 
 // Sessions -------------------------------------------------------------------------------------
 
-async function loadSessions(query) {
-  page.sessions = await api(`/api/captures/sessions?q=${encodeURIComponent(query)}`);
+async function loadSessions() {
+  const query = encodeURIComponent($('search').value);
+  const nonRetail = $('non-retail').checked ? '&non_retail=true' : '';
+  page.sessions = await api(`/api/captures/sessions?q=${query}${nonRetail}`);
   const list = $('sessions');
   list.replaceChildren();
+  if (page.sessions.length === 0) {
+    const item = document.createElement('li');
+    item.className = 'muted';
+    item.textContent = 'No recording matches. Clear the search, or put ledger.bin files in local-data/captures.';
+    list.append(item);
+  }
   for (const session of page.sessions) {
     const item = document.createElement('li');
     item.className = 'clickable';
@@ -110,6 +150,12 @@ async function loadSessions(query) {
     facts.className = 'muted';
     facts.textContent = `${session.id} · ${formatBytes(session.bytes)}`;
     item.append(title, facts);
+    if (!session.retail) {
+      const tag = document.createElement('span');
+      tag.className = 'tag';
+      tag.textContent = 'not retail';
+      title.append(tag);
+    }
     item.addEventListener('click', () => openSession(session));
     list.append(item);
   }
@@ -141,7 +187,9 @@ async function openSlot(id, slot) {
 }
 
 async function openSession(session) {
+  pause();
   $('session-title').textContent = `Reading ${session.id}`;
+  $('page-line').textContent = 'Reading the recording. A large one takes a few seconds.';
   const state = await openSlot(session.id, 'main');
   if (state.replaced) {
     // A later click opened another session; that open shows it.
@@ -149,28 +197,41 @@ async function openSession(session) {
   }
   if (state.state !== 'ready') {
     $('session-title').textContent = `${session.id}: ${state.error ?? state.state}`;
+    $('page-line').textContent = 'This recording cannot be read. Pick another one.';
     return;
   }
   $('session-title').textContent = session.post_title ?? session.name ?? session.id;
-  const [summary, types, tracks, player, coverage] = await Promise.all([
+  const [summary, types, coverage, replay] = await Promise.all([
     api('/api/captures/main/summary'),
     api('/api/captures/main/types'),
-    api('/api/captures/main/tracks'),
-    api('/api/captures/main/player'),
     api('/api/captures/main/coverage'),
+    fetch('/api/captures/main/replay').then((response) => {
+      if (!response.ok) throw new Error(`replay: ${response.status}`);
+      return response.arrayBuffer();
+    }),
   ]);
-  Object.assign(page, { summary, types, tracks, player, trackPoints: new Map(), selectedKey: null });
+  Object.assign(page, {
+    summary,
+    types,
+    replay: buildReplay(decodeReplay(replay)),
+    paths: new Map(),
+    selected: null,
+    messagesAtMs: null,
+  });
+  page.state = startState();
   showSummary();
   showTypes();
   showEntities();
   showCoverage(coverage);
   const time = $('time');
-  time.min = summary.first_ms;
-  time.max = summary.last_ms;
-  time.value = summary.last_ms;
-  drawPaths();
+  time.min = 0;
+  time.max = page.replay.endMs;
+  time.disabled = false;
+  $('play').disabled = false;
+  $('page-line').textContent = READY_LINE;
+  seekTo(0);
   fitToPlayer();
-  await loadMessages();
+  if (page.showing3d) await lookAtPlayer();
 }
 
 function showSummary() {
@@ -180,7 +241,7 @@ function showSummary() {
     ['Datagrams', summary.records.toLocaleString()],
     ['Messages', summary.messages.toLocaleString()],
     ['Bytes', formatBytes(summary.bytes)],
-    ['Entities', summary.tracks.toLocaleString()],
+    ['Things with places', (page.replay.tracks.length - 1).toLocaleString()],
     ['Player points', summary.player_points.toLocaleString()],
     ['Stream stops', summary.failure_count.toString()],
   ];
@@ -233,10 +294,11 @@ async function showRate(type) {
   await loadMessages();
 }
 
-// Entities and the map --------------------------------------------------------------------------
+// The replay: the list, the map, the 3D view and the timeline ------------------------------------
 
-function trackKey(track) {
-  return `${track.key}/${track.appearance}`;
+function trackColour(track) {
+  if (track === page.selected) return SELECTED_COLOUR;
+  return track === PLAYER_TRACK ? PLAYER_COLOUR : TRACK_COLOURS[track % TRACK_COLOURS.length];
 }
 
 function showEntities() {
@@ -244,91 +306,198 @@ function showEntities() {
   const list = $('entities');
   list.hidden = false;
   list.replaceChildren();
-  const tracks = sortRows(page.tracks, 'points', true);
-  for (const track of tracks) {
+  page.replay.tracks.forEach((track, index) => {
+    if (track.count === 0) return;
+    const { times, gapMs } = page.replay;
     const item = document.createElement('li');
     item.className = 'clickable';
-    item.textContent = `${track.key} #${track.appearance} · ${track.points} points · classes ${track.classes.join(', ')}`;
-    item.addEventListener('click', () => selectTrack(track));
+    const first = times[track.offset];
+    const last = times[track.offset + track.count - 1];
+    item.textContent = `${trackLabel(index)} · ${clockText(first)} to ${clockText(last)}`;
+    item.title = `${track.count} points; key ${track.key}, appearance ${track.appearance}; keyframe every ${gapMs / MS_PER_SECOND} s`;
+    item.addEventListener('click', () => selectTrack(index, true));
+    list.append(item);
+  });
+  if (list.childElementCount === 0) {
+    const item = document.createElement('li');
+    item.className = 'muted';
+    item.textContent = 'Nothing in this recording has a place. Its messages are in the tabs below.';
     list.append(item);
   }
 }
 
-async function trackPoints(track) {
-  const key = trackKey(track);
-  if (!page.trackPoints.has(key)) {
-    const points = track.points === 0
-      ? []
-      : await api(`/api/captures/main/tracks/${track.key}/${track.appearance}`);
-    page.trackPoints.set(key, points);
+/** Picks `track`: its path shows, the views follow it, and with `jump` the time goes to its start. */
+function selectTrack(track, jump) {
+  page.selected = track;
+  const row = page.replay.tracks[track];
+  const first = page.replay.times[row.offset];
+  const last = page.replay.times[row.offset + row.count - 1];
+  $('selection').textContent = [
+    trackLabel(track),
+    `from ${clockText(first)} to ${clockText(last)}`,
+    `${row.count} points`,
+    `key ${row.key}, appearance ${row.appearance}`,
+  ].join('\n');
+  if (jump && (page.state.atMs < first || page.state.atMs > last)) seekTo(first);
+  page.map.follow(trackLabel(track));
+  page.view3d?.setFocus(track);
+  render();
+}
+
+function pathOf(track) {
+  if (!page.paths.has(track)) page.paths.set(track, trackPath(page.replay, track));
+  return page.paths.get(track);
+}
+
+/** Draws the replay at its current time on the map, the 3D view and the timeline. */
+function render() {
+  const now = page.state.atMs;
+  const scene = sceneOf(page.replay, page.state);
+  const pathTracks = new Set([PLAYER_TRACK, page.selected].filter((track) => track !== null));
+  page.map.setPaths([...pathTracks].map((track) => ({
+    key: trackLabel(track),
+    track,
+    color: trackColour(track),
+    points: pathUntil(pathOf(track), now),
+  })));
+  page.map.setPoints(scene.map((entity) => ({
+    key: entity.label,
+    track: entity.entity,
+    x: entity.x,
+    y: entity.y,
+    color: trackColour(entity.entity),
+    label: entity.label,
+  })));
+  if (page.showing3d) page.view3d?.showState(scene);
+  $('time').value = String(now);
+  $('time-label').textContent = `${clockText(now)} / ${clockText(page.replay.endMs)}`;
+  if (page.messagesAtMs === null || Math.abs(now - page.messagesAtMs) >= MESSAGES_REFRESH_MS) {
+    loadMessages();
   }
-  return page.trackPoints.get(key);
 }
 
-async function selectTrack(track) {
-  await trackPoints(track);
-  page.selectedKey = trackKey(track);
-  $('selection').textContent = JSON.stringify(track, null, 2);
-  drawPaths();
-  page.map.follow(page.selectedKey);
+/** Rebuilds the state at `timeMs` (ms after the start) and shows it. */
+function seekTo(timeMs) {
+  page.state = seek(page.replay, Math.min(Math.max(0, timeMs), page.replay.endMs));
+  render();
 }
 
-async function drawAll() {
-  for (let start = 0; start < page.tracks.length; start += DRAW_ALL_BATCH) {
-    await Promise.all(page.tracks.slice(start, start + DRAW_ALL_BATCH).map(trackPoints));
-    drawPaths();
-  }
-}
-
-function until(points) {
-  const time = Number($('time').value);
-  return points.filter((point) => point.time_ms <= time);
-}
-
-function drawPaths() {
-  if (!page.map) {
+let lastFrameAt = null;
+function frame(now) {
+  if (!page.playing) return;
+  const elapsed = lastFrameAt === null ? 0 : now - lastFrameAt;
+  lastFrameAt = now;
+  const time = page.state.atMs + elapsed * page.speed;
+  page.state = play(page.replay, page.state, Math.min(time, page.replay.endMs));
+  render();
+  if (time >= page.replay.endMs) {
+    pause();
     return;
   }
-  const paths = [];
-  let colour = 0;
-  for (const track of page.tracks) {
-    const key = trackKey(track);
-    const points = page.trackPoints.get(key);
-    if (!points) {
-      continue;
-    }
-    paths.push({
-      key,
-      track,
-      color: key === page.selectedKey ? SELECTED_COLOUR : TRACK_COLOURS[colour++ % TRACK_COLOURS.length],
-      points: until(points),
-    });
+  requestAnimationFrame(frame);
+}
+
+function pause() {
+  page.playing = false;
+  $('play').textContent = 'Play';
+}
+
+function togglePlay() {
+  if (page.playing) {
+    pause();
+    return;
   }
-  const player = until(page.player);
-  paths.push({ key: PLAYER_KEY, color: PLAYER_COLOUR, points: player });
-  page.map.setPaths(paths);
-  const last = player[player.length - 1];
-  page.map.setPoints(last ? [{ key: PLAYER_KEY, x: last.x, y: last.y, color: PLAYER_COLOUR, label: 'player' }] : []);
-  $('time-label').textContent = timeText(Number($('time').value));
+  if (page.state.atMs >= page.replay.endMs) seekTo(0);
+  page.playing = true;
+  $('play').textContent = 'Pause';
+  lastFrameAt = null;
+  requestAnimationFrame(frame);
+}
+
+function showSpeeds() {
+  const group = $('speeds');
+  group.replaceChildren(...PLAY_SPEEDS.map((speed) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = `${speed}×`;
+    button.classList.toggle('active', speed === page.speed);
+    button.addEventListener('click', () => {
+      page.speed = speed;
+      for (const other of group.children) other.classList.toggle('active', other === button);
+    });
+    return button;
+  }));
 }
 
 function fitToPlayer() {
-  const points = page.player.length > 0 ? page.player : [...page.trackPoints.values()].flat();
+  const player = pathOf(PLAYER_TRACK).points;
+  const points = player.length > 0
+    ? player
+    : page.replay.tracks.flatMap((track, index) => (track.count > 0 ? pathOf(index).points : []));
   const box = boxAround(points, FIT_MARGIN_M);
   if (box) {
     page.map.fit(box);
   }
 }
 
+/** The 3D view looks at the player (or the first thing with a place) and follows it. */
+async function lookAtPlayer() {
+  const scene = sceneOf(page.replay, page.state);
+  const first = scene.find((entity) => entity.entity === PLAYER_TRACK) ?? scene[0];
+  if (!first) return;
+  await page.view3d.lookAt(first.x, first.y);
+  page.view3d.showState(scene);
+  page.view3d.setFocus(page.selected ?? first.entity);
+}
+
+async function showView(name) {
+  for (const button of document.querySelectorAll('.view-switch button')) {
+    button.classList.toggle('active', button.dataset.view === name);
+  }
+  page.showing3d = name === '3d';
+  $('map').hidden = page.showing3d;
+  $('scene').hidden = !page.showing3d;
+  if (!page.showing3d) {
+    page.map.resize();
+    return;
+  }
+  if (!page.view3d) {
+    $('page-line').textContent = 'Loading the 3D world. The first time takes a few seconds.';
+    const [THREE, controls] = await Promise.all([
+      import('three'),
+      import('three/addons/controls/OrbitControls.js'),
+    ]);
+    const { createWorldView } = await import('./live3d.js');
+    const say = (text, isError) => {
+      if (isError) $('page-line').textContent = text;
+    };
+    page.view3d = createWorldView(THREE, controls, { canvas: $('scene'), info: page.info, say });
+    page.view3d.onPick((track) => selectTrack(track, false));
+  }
+  if (page.replay) {
+    await lookAtPlayer();
+    $('page-line').textContent = READY_LINE;
+  } else {
+    $('page-line').textContent = NO_SESSION_LINE;
+  }
+}
+
 // Messages and bytes ---------------------------------------------------------------------------
 
 async function loadMessages() {
-  if (!page.summary) {
+  if (!page.summary || page.messagesLoading) {
     return;
   }
-  const from = Math.max(Number($('time').value) - 1000, page.summary.first_ms);
+  page.messagesLoading = true;
+  const atMs = page.state.atMs;
+  page.messagesAtMs = atMs;
+  const from = page.summary.first_ms + Math.max(atMs - MESSAGES_BEFORE_MS, 0);
   const type = page.messageType === undefined ? '' : `&type=${page.messageType}`;
-  page.messages = await api(`/api/captures/main/messages?from_ms=${from}&limit=${MESSAGES_PAGE}${type}`);
+  try {
+    page.messages = await api(`/api/captures/main/messages?from_ms=${from}&limit=${MESSAGES_PAGE}${type}`);
+  } finally {
+    page.messagesLoading = false;
+  }
   const columns = [
     { key: 'n', label: '#', numeric: true },
     { key: 'time_ms', label: 'Time', numeric: true, format: timeText },
@@ -340,7 +509,12 @@ async function loadMessages() {
     { key: 'members', label: 'Members', numeric: true },
     { key: 'stopped_at', label: 'Stopped at', numeric: true },
   ];
-  fillTable($('messages-table'), columns, page.messages, showBytes);
+  const rows = fillTable($('messages-table'), columns, page.messages, (message) => {
+    seekTo(message.time_ms - page.summary.first_ms);
+    showBytes(message);
+  }, null, 'No message from this time on.');
+  const now = page.summary.first_ms + atMs;
+  rows[page.messages.findIndex((message) => message.time_ms >= now)]?.classList.add('now');
 }
 
 async function showBytes(message) {
@@ -446,28 +620,30 @@ function switchTab(name) {
 }
 
 async function start() {
-  const info = await api('/api/world/info');
-  page.map = new WorldMap($('map'), info);
+  page.info = await api('/api/world/info');
+  page.map = new WorldMap($('map'), page.info);
   page.map.onSelect((item) => {
-    if (item?.track) {
-      selectTrack(item.track);
-    } else if (item) {
-      $('selection').textContent = JSON.stringify(item.key === PLAYER_KEY ? { player: true } : item, null, 2);
-    }
+    if (item?.track !== undefined) selectTrack(item.track, false);
   });
   let searchTimer = null;
-  $('search').addEventListener('input', (event) => {
+  $('search').addEventListener('input', () => {
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => loadSessions(event.target.value), SEARCH_DELAY_MS);
+    searchTimer = setTimeout(loadSessions, SEARCH_DELAY_MS);
   });
-  $('time').addEventListener('input', drawPaths);
-  $('time').addEventListener('change', loadMessages);
-  $('show-all').addEventListener('click', drawAll);
+  $('non-retail').addEventListener('change', loadSessions);
+  $('time').addEventListener('input', (event) => seekTo(Number(event.target.value)));
+  $('play').addEventListener('click', togglePlay);
+  for (const button of document.querySelectorAll('.view-switch button')) {
+    button.addEventListener('click', () => showView(button.dataset.view).catch((error) => {
+      $('page-line').textContent = `The 3D view cannot start: ${error.message}`;
+    }));
+  }
   $('compare-open').addEventListener('click', compare);
   for (const button of $('tabs').querySelectorAll('button')) {
     button.addEventListener('click', () => switchTab(button.dataset.tab));
   }
-  await loadSessions('');
+  showSpeeds();
+  await loadSessions();
 }
 
 start().catch((error) => {

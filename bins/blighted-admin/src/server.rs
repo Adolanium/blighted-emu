@@ -40,6 +40,8 @@ use nw_world::map_tiles::tile_file;
 
 /// Content type of map tiles.
 pub const PNG: &str = "image/png";
+/// Content type of the binary answers (shapes, replay).
+pub const BINARY_CONTENT_TYPE: &str = "application/octet-stream";
 const INDEX: &str = "index.html";
 const LIVE_PAGE: &str = "live.html";
 /// The home page.
@@ -48,9 +50,6 @@ pub const HOME_PAGE_ROUTE: &str = "/";
 pub const CAPTURES_PAGE_ROUTE: &str = "/web/captures.html";
 /// The live page.
 pub const LIVE_PAGE_ROUTE: &str = "/live";
-const LIVE3D_PAGE: &str = "live3d.html";
-/// The live 3D map page.
-pub const LIVE3D_PAGE_ROUTE: &str = "/live3d";
 const STUDIO_PAGE: &str = "studio.html";
 const LOGIN_PAGE: &str = "login.html";
 const GM_PAGE: &str = "gm.html";
@@ -166,10 +165,6 @@ pub fn router(state: AppState) -> Router {
         .route(
             LIVE_PAGE_ROUTE,
             get(|| web_file(UrlPath(LIVE_PAGE.to_owned()))),
-        )
-        .route(
-            LIVE3D_PAGE_ROUTE,
-            get(|| web_file(UrlPath(LIVE3D_PAGE.to_owned()))),
         )
         .route(
             STUDIO_PAGE_ROUTE,
@@ -424,10 +419,18 @@ async fn places(State(state): State<AppState>) -> Response {
 struct SessionParams {
     #[serde(default)]
     q: String,
+    /// Lists the sessions that are not retail too.
+    #[serde(default)]
+    non_retail: bool,
 }
 
 async fn sessions(State(state): State<AppState>, Query(params): Query<SessionParams>) -> Response {
-    Json(search(&state.captures.sessions, &params.q)).into_response()
+    Json(search(
+        &state.captures.sessions,
+        &params.q,
+        params.non_retail,
+    ))
+    .into_response()
 }
 
 async fn type_label(State(state): State<AppState>, UrlPath(idx): UrlPath<u64>) -> Response {
@@ -737,6 +740,7 @@ mod tests {
             name: None,
             started_at: None,
             post_title: None,
+            retail: true,
         };
         let captures = Captures {
             sessions: vec![entry("dummy/ledger.bin"), entry("raid/ledger.bin")],

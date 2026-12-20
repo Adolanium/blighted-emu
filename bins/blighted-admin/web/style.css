@@ -773,7 +773,7 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 .teleport-players .grid td { padding: 4px 10px; }
 .teleport-players .row-actions { display: flex; gap: 6px; justify-content: flex-end; }
 .game .teleport-players .row-actions button { padding: 2px 8px; font-size: 11px; }
-.teleport .tag { margin-left: 8px; padding: 0 5px; font: 600 10px var(--font-serif); letter-spacing: 0.12em; text-transform: uppercase; color: var(--gm-mute); border: 1px solid var(--gm-edge); }
+.teleport .tag { color: var(--gm-mute); border-color: var(--gm-edge); }
 .places summary { display: flex; align-items: baseline; gap: 10px; cursor: pointer; list-style: none; }
 .places summary::-webkit-details-marker { display: none; }
 .places summary::before { content: "▸"; color: var(--gm-gold); }
@@ -817,43 +817,6 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 .map-layers { position: absolute; z-index: 3; top: calc(100% + 8px); right: 0; width: 240px; display: flex; flex-direction: column; gap: 10px; }
 .map-layers label { gap: 8px; }
 .map-layers select { margin-left: 8px; text-transform: none; letter-spacing: 0; font: 14px var(--font-body); padding: 4px 6px; }
-.live3d-page #scene { width: 100%; height: 100%; display: block; }
-.live3d-page .chart { height: 100%; border: 0; border-radius: 0; }
-.live3d-page .work { position: relative; }
-.game .follow {
-  position: absolute;
-  z-index: 2;
-  top: 22px;
-  left: 22px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-width: 300px;
-  padding: 14px 16px 16px;
-  color: var(--gm-ink);
-  background: var(--gm-panel);
-  border: 1px solid var(--gm-edge);
-  border-top: 2px solid var(--gm-gold);
-}
-.game .follow h2 { font: 600 15px var(--font-serif); letter-spacing: 0.2em; text-transform: uppercase; }
-.game .follow select { width: 100%; padding: 6px 8px; text-transform: none; letter-spacing: 0; font: 14px var(--font-body); }
-.game .follow .status { color: var(--gm-mute); }
-.game .follow .goto { padding: 0; }
-.game .follow .goto input { width: 80px; font: 14px var(--font-body); color: var(--gm-ink); background: transparent; border: 1px solid var(--gm-edge); border-radius: 0; padding: 4px 8px; }
-.game .help {
-  position: absolute;
-  z-index: 2;
-  right: 22px;
-  bottom: 22px;
-  max-width: 460px;
-  margin: 0;
-  padding: 10px 14px;
-  font: italic 14px/1.5 var(--font-serif);
-  color: var(--gm-ink);
-  background: var(--gm-panel);
-  border: 1px solid var(--gm-edge);
-}
-.game .help kbd { font: 600 12px var(--font-body); font-style: normal; padding: 0 5px; border: 1px solid var(--gm-edge); }
 
 /* Capture viewer ----------------------------------------------------------------------------- */
 .viewer-page .work { height: 100vh; }
@@ -873,8 +836,16 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 .centre { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .centre .facts { padding: 10px var(--gutter) 8px; border-bottom: 1px solid var(--line); }
 .centre .chart { flex: 1; border-radius: 0; border-width: 0; }
-.timeline { display: flex; gap: 12px; align-items: center; padding: 8px var(--gutter); border-top: 1px solid var(--line); }
-.timeline input { flex: 1; }
+.timeline { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; padding: 8px var(--gutter); border-top: 1px solid var(--line); }
+.timeline input { flex: 1 1 160px; }
+.timeline .speeds { display: flex; gap: 4px; }
+.timeline #play { min-width: 76px; }
+.page-line { margin: 0; font: 16px var(--font-body); }
+.non-retail { display: flex; gap: 8px; align-items: center; padding: 0 20px 8px; color: var(--mute); }
+.tag { margin-left: 8px; padding: 0 5px; font: 600 10px var(--font-serif); letter-spacing: 0.12em; text-transform: uppercase; color: var(--alert); border: 1px solid currentColor; }
+.stage canvas[hidden] { display: none; }
+.view-switch { position: absolute; z-index: 2; top: 12px; right: 12px; display: flex; gap: 4px; }
+.grid tr.now td { background: var(--selection); }
 .tabs { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px var(--gutter) 8px; border-top: 1px solid var(--line); }
 .tab-body { height: 32vh; overflow: auto; padding: 0 var(--gutter); }
 .tab-body .list.inline { max-height: 30%; }
@@ -885,7 +856,7 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 .hex .mark { background: var(--selection); }
 /* Captures in the game style: the session, map and selection panels over the detail tabs. */
 .game.viewer-page .work { height: auto; display: flex; flex-direction: column; gap: 22px; padding: 22px; }
-.game .viewer { gap: 22px; }
+.game .viewer { gap: 22px; flex: none; height: max(560px, 74vh); }
 .game .pane, .game .centre { padding: 0; background: var(--gm-panel); }
 .game #left, .game #right { border: 1px solid var(--gm-edge); border-top: 2px solid var(--gm-gold); }
 .game .pane-head strong { font: 600 15px var(--font-serif); letter-spacing: 0.2em; text-transform: uppercase; }
@@ -998,6 +969,7 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
   .game .editor-map { height: 70vh; }
   .viewer-page .work { height: auto; min-height: 100vh; }
   .viewer { grid-template-columns: minmax(0, 1fr); }
+  .game .viewer { height: auto; }
   #left, #right { border: 0; border-bottom: 1px solid var(--line); max-height: 40vh; }
   .centre .chart { flex: none; height: 360px; }
 }

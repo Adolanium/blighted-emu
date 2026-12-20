@@ -5,6 +5,7 @@ pub mod api;
 pub mod catalog;
 pub mod open;
 pub mod packet_catalog;
+pub mod replay;
 
 use std::path::Path;
 

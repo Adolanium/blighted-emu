@@ -4,7 +4,6 @@ import assert from 'node:assert/strict';
 
 const {
   GROUND_BANDS,
-  MOB_STATE_DEAD,
   CELL_M,
   CELL_REACH_M,
   GROUND_RINGS,
@@ -14,16 +13,12 @@ const {
   decodeShapes,
   fromScene,
   faceShade,
-  fightLines,
   gridHeight,
   groundBand,
   groundTriangles,
-  labelText,
-  lerpPosition,
   plantOf,
   plantTriangles,
   sceneTriangles,
-  stateGap,
   gridHeightAt,
   holePlanes,
   ringHole,
@@ -46,56 +41,6 @@ test('toScene puts north away from a camera looking north, without a mirror', ()
     z: east.x * north.y - east.y * north.x,
   };
   assert.equal(cross.y > 0, true);
-});
-
-test('lerpPosition starts at from, ends at to, and holds after the gap', () => {
-  const from = { x: 0, y: 0, z: 0 };
-  const to = { x: 10, y: 20, z: 30 };
-  assert.deepEqual(lerpPosition(from, to, 0, 250), from);
-  assert.deepEqual(lerpPosition(from, to, 125, 250), { x: 5, y: 10, z: 15 });
-  assert.deepEqual(lerpPosition(from, to, 900, 250), to);
-  assert.deepEqual(lerpPosition(from, to, 10, 0), to);
-});
-
-test('stateGap is the default first, then the measured gap inside its bounds', () => {
-  assert.equal(stateGap(null, 1000), 250);
-  assert.equal(stateGap(1000, 1240), 240);
-  assert.equal(stateGap(1000, 1001), 50);
-  assert.equal(stateGap(1000, 9000), 1000);
-});
-
-test('labelText names a player and numbers a mob, with health', () => {
-  assert.equal(labelText({ name: 'Voks', health: 50, max_health: 100 }, 'player'), 'Voks  50/100');
-  assert.equal(labelText({ entity: 7, health: 0, max_health: 30 }, 'mob'), 'Mob 7  0/30');
-});
-
-test('fightLines skips a missing target', () => {
-  const view = { players: [{ entity: 1, dead: false, target_entity: 99 }], mobs: [] };
-  assert.deepEqual(fightLines(view), []);
-});
-
-test('fightLines skips a dead attacker and a dead target', () => {
-  const view = {
-    players: [
-      { entity: 1, dead: true, target_entity: 2 },
-      { entity: 2, dead: false, target_entity: null },
-    ],
-    mobs: [
-      { entity: 10, state: 2, health: 5, target_entity: 2 },
-      { entity: 11, state: MOB_STATE_DEAD, health: 0, target_entity: 2 },
-      { entity: 12, state: 3, health: 5, target_entity: 11 },
-    ],
-  };
-  assert.deepEqual(fightLines(view), [{ fromEntity: 10, toEntity: 2 }]);
-});
-
-test('fightLines pairs a live attacker with its live target both ways', () => {
-  const view = {
-    players: [{ entity: 1, dead: false, target_entity: 10 }],
-    mobs: [{ entity: 10, state: 3, health: 5, target_entity: 1 }],
-  };
-  const lines = fightLines(view).map((line) => `${line.fromEntity}->${line.toEntity}`);
-  assert.deepEqual(lines.sort(), ['1->10', '10->1']);
 });
 
 test('ringSquare snaps its corner to the ring step and centres on the point', () => {

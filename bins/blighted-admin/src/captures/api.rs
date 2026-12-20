@@ -7,14 +7,15 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{Path as UrlPath, Query, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
-use nw_capture::{Decoded, Detail, SessionIndex, TrackPoint, message_bytes};
+use nw_capture::{Decoded, Detail, SessionIndex, message_bytes};
 use serde::{Deserialize, Serialize};
 
 use crate::captures::open::{Slot, SlotState};
-use crate::server::AppState;
+use crate::captures::replay::encode_replay;
+use crate::server::{AppState, BINARY_CONTENT_TYPE};
 
 /// Most messages in one page.
 pub const MAX_MESSAGES_PER_PAGE: usize = 2_000;
@@ -31,15 +32,10 @@ pub fn capture_routes() -> Router<AppState> {
         .route("/api/captures/{slot}/summary", get(summary))
         .route("/api/captures/{slot}/types", get(types))
         .route("/api/captures/{slot}/types/{idx}/rate", get(type_rate))
-        .route("/api/captures/{slot}/tracks", get(tracks))
-        .route(
-            "/api/captures/{slot}/tracks/{key}/{appearance}",
-            get(track_points),
-        )
-        .route("/api/captures/{slot}/player", get(player))
         .route("/api/captures/{slot}/messages", get(messages))
         .route("/api/captures/{slot}/messages/{n}/bytes", get(bytes))
         .route("/api/captures/{slot}/coverage", get(coverage))
+        .route("/api/captures/{slot}/replay", get(replay))
 }
 
 #[derive(Debug, Serialize)]
@@ -256,83 +252,6 @@ async fn type_rate(
     }
 }
 
-#[derive(Debug, Serialize)]
-struct TrackView {
-    key: u64,
-    appearance: u32,
-    classes: Vec<u64>,
-    points: usize,
-    first_ms: u64,
-    last_ms: u64,
-}
-
-async fn tracks(State(state): State<AppState>, UrlPath(name): UrlPath<String>) -> Response {
-    let session = match ready(&state, &name) {
-        Ok(session) => session,
-        Err(not_ready) => return not_ready.into_response(),
-    };
-    let rows: Vec<TrackView> = session
-        .index
-        .tracks
-        .iter()
-        .map(|track| TrackView {
-            key: track.key,
-            appearance: track.appearance,
-            classes: track.classes.clone(),
-            points: track.points.len(),
-            first_ms: track.first_ms,
-            last_ms: track.last_ms,
-        })
-        .collect();
-    Json(rows).into_response()
-}
-
-#[derive(Debug, Serialize)]
-struct PointView {
-    time_ms: u64,
-    x: f32,
-    y: f32,
-    z: f32,
-}
-
-fn point_views(points: &[TrackPoint]) -> Vec<PointView> {
-    points
-        .iter()
-        .map(|point| PointView {
-            time_ms: point.time_ms,
-            x: point.x,
-            y: point.y,
-            z: point.z,
-        })
-        .collect()
-}
-
-async fn track_points(
-    State(state): State<AppState>,
-    UrlPath((name, key, appearance)): UrlPath<(String, u64, u32)>,
-) -> Response {
-    let session = match ready(&state, &name) {
-        Ok(session) => session,
-        Err(not_ready) => return not_ready.into_response(),
-    };
-    match session
-        .index
-        .tracks
-        .iter()
-        .find(|track| track.key == key && track.appearance == appearance)
-    {
-        Some(track) => Json(point_views(&track.points)).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
-}
-
-async fn player(State(state): State<AppState>, UrlPath(name): UrlPath<String>) -> Response {
-    match ready(&state, &name) {
-        Ok(session) => Json(point_views(&session.index.player)).into_response(),
-        Err(not_ready) => not_ready.into_response(),
-    }
-}
-
 #[derive(Debug, Deserialize)]
 struct MessageParams {
     from_ms: Option<u64>,
@@ -514,6 +433,17 @@ struct CoverageView {
     count: u64,
 }
 
+async fn replay(State(state): State<AppState>, UrlPath(name): UrlPath<String>) -> Response {
+    match ready(&state, &name) {
+        Ok(session) => (
+            [(header::CONTENT_TYPE, BINARY_CONTENT_TYPE)],
+            encode_replay(&session.index),
+        )
+            .into_response(),
+        Err(not_ready) => not_ready.into_response(),
+    }
+}
+
 async fn coverage(State(state): State<AppState>, UrlPath(name): UrlPath<String>) -> Response {
     let session = match ready(&state, &name) {
         Ok(session) => session,
@@ -662,6 +592,7 @@ mod tests {
                     name: None,
                     started_at: None,
                     post_title: None,
+                    retail: true,
                 }
             })
             .collect();
@@ -743,11 +674,48 @@ mod tests {
         assert_eq!(summary["messages"], 2);
         let (_, types) = get(&fixture.app, "/api/captures/main/types").await;
         assert_eq!(types.as_array().map(Vec::len), Some(2));
-        let (_, tracks) = get(&fixture.app, "/api/captures/main/tracks").await;
-        assert_eq!(tracks[0]["points"], 1);
-        let key = tracks[0]["key"].as_u64().expect("key");
-        let (_, points) = get(&fixture.app, &format!("/api/captures/main/tracks/{key}/0")).await;
-        assert_eq!(points[0]["x"], 1.0);
+        assert_eq!(summary["tracks"], 1);
+    }
+
+    #[tokio::test]
+    async fn the_replay_sends_the_player_and_each_track_with_places() {
+        let fixture = fixture(&[("a.bin", ledger(0))], OpenSessions::default());
+        open(&fixture.app, "a.bin", "main").await;
+        assert_eq!(ready(&fixture.app, "main").await["state"], "ready");
+        let mut request = Request::builder()
+            .uri("/api/captures/main/replay")
+            .body(Body::empty())
+            .expect("request");
+        request
+            .headers_mut()
+            .insert("host", LISTEN.parse().expect("host"));
+        let response = fixture
+            .app
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["content-type"],
+            crate::server::BINARY_CONTENT_TYPE
+        );
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let word =
+            |at: usize| u32::from_le_bytes(bytes[at * 4..at * 4 + 4].try_into().expect("word"));
+        // The player (no input here) and the one position track, with its one point at 500 ms.
+        assert_eq!((word(0), word(1)), (2, 1));
+        let first_point =
+            crate::captures::replay::REPLAY_HEADER_WORDS + 2 * crate::captures::replay::TRACK_WORDS;
+        assert_eq!(word(first_point), 500);
+        assert_eq!(f32::from_bits(word(first_point + 1)), 1.0);
+        let (status, _) = get(&fixture.app, "/api/captures/compare/replay").await;
+        assert_eq!(status, StatusCode::CONFLICT);
     }
 
     #[tokio::test]

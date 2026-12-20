@@ -6,6 +6,14 @@
   <title>Captures · Blighted Emu</title>
   <link rel="stylesheet" href="/web/style.css">
   <script src="/web/theme.js"></script>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/web/three.module.min.js",
+        "three/addons/controls/OrbitControls.js": "/web/OrbitControls.js"
+      }
+    }
+  </script>
 </head>
 <body class="viewer-page game">
   <nav class="rail" aria-label="Pages">
@@ -18,29 +26,39 @@
   </nav>
   <main class="work sheet">
   <h1 class="unseen">Blighted Emu · Captures</h1>
+  <p class="page-line" id="page-line">Pick a recording on the left to watch it again.</p>
   <div class="viewer">
     <aside class="pane game-panel" id="left">
       <div class="pane-head">
-        <input type="search" id="search" placeholder="Search sessions" aria-label="Search sessions">
+        <input type="search" id="search" placeholder="Search recordings" aria-label="Search recordings">
       </div>
+      <label class="non-retail"><input type="checkbox" id="non-retail"> Show non-retail recordings <span class="tag">not proof</span></label>
       <ul class="list" id="sessions"></ul>
       <div class="pane-head" id="entities-head" hidden>
-        <strong>Entities</strong>
-        <button type="button" id="show-all">Draw all</button>
+        <strong>On the map</strong>
       </div>
       <ul class="list" id="entities" hidden></ul>
     </aside>
     <section class="centre game-panel">
       <div class="facts" id="summary"></div>
-      <div class="chart stage" aria-label="Session map"><canvas id="map" class="map"></canvas></div>
+      <div class="chart stage" aria-label="Recording view">
+        <canvas id="map" class="map"></canvas>
+        <canvas id="scene" class="map" hidden></canvas>
+        <div class="view-switch" role="group" aria-label="View">
+          <button type="button" data-view="map" class="active">Map</button>
+          <button type="button" data-view="3d">3D</button>
+        </div>
+      </div>
       <div class="timeline">
-        <input type="range" id="time" min="0" max="0" value="0" aria-label="Time">
+        <button type="button" id="play" disabled>Play</button>
+        <span class="speeds" id="speeds" role="group" aria-label="Speed"></span>
+        <input type="range" id="time" min="0" max="0" value="0" aria-label="Time" disabled>
         <span class="status" id="time-label">—</span>
       </div>
     </section>
     <aside class="pane game-panel" id="right">
       <div class="pane-head"><strong>Selection</strong></div>
-      <pre class="detail" id="selection"><span class="hint">Click a path, an entity or a message.</span></pre>
+      <pre class="detail" id="selection"><span class="hint">Click a dot on the map, a row on the left or a message below.</span></pre>
     </aside>
   </div>
   <section class="game-panel capture-tabs" aria-label="Session details">

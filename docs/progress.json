@@ -714,6 +714,14 @@
             {
               "check": "The admin bar is one shared list of pages on every page; the Scripts page is gone (the script engine of the sims stays, scripts are design files); the Map page is part of Live (Layers: ground, mob spawns, gatherables, landmarks) (2026-12-19, tests and a browser check).",
               "proof": "tests"
+            },
+            {
+              "check": "Captures replays a recording on the map or in 3D: play at 1x to 20x, a time bar that jumps, and the message list linked both ways (2026-12-19, tests and a browser check on the largest retail capture, 3 h). A jump rebuilds the state from a saved state every 10 s; on that capture a jump equals a play to the same time at all 181 checked minutes. Things are named player 1 (the recorder) and thing N: the capture alone does not say which are players or mobs. Recordings that are not retail are hidden unless asked and marked. The Live 3D tab is gone; its 3D world is the replay view.",
+              "proof": "tests"
+            },
+            {
+              "check": "The Gear page sends a visitor who is not logged in to the login page; its data routes answer 401 (2026-12-19, tests).",
+              "proof": "tests"
             }
           ]
         },
@@ -7135,6 +7143,7 @@
     "**Fountain climb (open, 2026-12-17):** a climb onto a town water fountain looks wrong on our server. Record the same climb on retail with the capture app and a client trace, then on our server, and compare the two before any fix."
   ],
   "done": [
+    "**Admin panel stage 2 (2026-12-19):** replay in Captures (map and 3D, 1x to 20x, keyframes every 10 s, messages linked to the time bar), non-retail recordings hidden by default, the Live 3D tab and the live stream's focus filter removed, and the Gear page behind the login.",
     "**Admin panel stage 1 (2026-12-19):** the 3D view has solid rocks and buildings, a finer ground and cached map squares; the shapes route sends binary and cuts each body to the asked square; the Scripts and Map tabs are gone (Map is now the Layers of Live); one shared tab bar that scrolls in a narrow window.",
     "**Death in an open world trial (2026-12-19):** a player who dies in a soul trial on the open world map now respawns at the trial's start, not at a camp outside the trial under the ground. Tests only; not played live yet.",
     "**Admin site and players in instances (2026-12-19):** a player in an expedition or trial now shows on the admin site, also when dead, with the instance name. Teleport and Send out of instance bring a dead player back to life and move it. All characters now pages through every character. Tests only; not tried live yet.",

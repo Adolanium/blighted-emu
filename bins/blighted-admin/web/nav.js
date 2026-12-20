@@ -6,7 +6,6 @@
   const PAGES = Object.freeze([
     ['/', 'Home'],
     ['/live', 'Live'],
-    ['/live3d', 'Live 3D'],
     ['/gm', 'GM'],
     ['/gear', 'Gear'],
     ['/staff', 'Staff'],

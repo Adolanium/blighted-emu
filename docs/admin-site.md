@@ -20,7 +20,7 @@ The pages read the files that `just content` (or `just bundle`, `just world`, `j
 that `just map-tiles` writes into `<content folder>/map/`, and the item icons that
 `just item-icons` writes into `<content folder>/item-icons/`. The content folder is
 `NW_CONTENT_DIR`, default `local-data/content` (README, "Where the content folder lives"). Live,
-Live 3D, GM and the gives of Gear need the game servers running (`[live]` in the configuration).
+Live, GM and the gives of Gear need the game servers running (`[live]` in the configuration).
 
 ## The pages
 
@@ -66,32 +66,6 @@ The world map with every sim, player, bot and mob, live.
   many it holds; zoomed in, each point shows. Click a point to see what it is and where.
 - Right-click the map to put that point in the GM mob spawn fields.
 - Bots (bottom): start test bots in batches of 1, 10, 100 or 1000, or stop them all.
-
-### Live 3D
-
-The world in 3D: the ground, rocks, cliffs, buildings and props, trees and bushes, the sea, and
-the players and mobs near the camera.
-
-- The ground is coloured by height over the sea and by slope: seabed, shore, grass, highland, bare
-  peaks and cliffs (our choice of bands). It comes in three rings around the camera: 2 m faces out
-  to 256 m, 8 m faces out to 1 km, and 32 m faces out to 4 km, into the fog. Each ring loads
-  again on its own when the camera has moved a quarter of its size.
-- Rocks, cliffs, buildings and props are solid grey shapes from the level collision file. They
-  load in 256 m squares out to 512 m from the camera; a square stays loaded while it is near, so
-  a move only fetches the new squares. The squares next to the camera get up to 60,000 triangles
-  each, the farther ones 12,000; past that the largest shapes are kept, so far away the small
-  props drop out first.
-- Trees and bushes are the tree and bush gatherables of the world file (the ones players can
-  chop or pick), drawn as green cones. Their height comes from the size word of the name (Tiny 5 m
-  to Huge 24 m for a tree): the game data read here has no plant size, so these heights are our
-  choice. Trees that cannot be chopped are not shown.
-- Follow: pick a player to follow. With no one online, the page looks at the middle of the world.
-- Go to: type x (metres east) and y (metres north) to look at any place.
-- Left-drag turns, right-drag moves, the wheel zooms, `R` puts the camera behind the player. The
-  world loads around the point the camera looks at, so dragging the view also moves the loaded
-  area.
-- The first load after a start takes several seconds: the site reads the level collision file
-  (about 100 MB) once.
 
 ### GM
 
@@ -218,6 +192,45 @@ who has it, and link the design files that belong to it before you commit.
 
 ### Captures
 
-Reads capture files (`ledger.bin`) from `local-data/captures`: the session's paths on the map, a
-time slider, the message types, each message, its bytes, where the decoder stopped, and a compare
-of two sessions. A site behind a relay serves no capture data.
+Watch a recording again. Recordings are the capture files (`ledger.bin`) under
+`local-data/captures`. A site behind a relay serves no capture data.
+
+- The list on the left shows the retail recordings. Recordings that are not retail (the folder
+  `Not Retail Captures`, or a name with `not-live-retail`) are hidden: tick "Show non-retail
+  recordings" to see them. Each one is marked "not retail": it is never proof of retail.
+- Click a recording to open it. "On the map" lists what has places in it: the recording player is
+  "player 1", the rest are numbered things (a capture names no one, and the page shows no names).
+  Click a row, or a dot on the map, to pick it: the view follows it and its path shows.
+- The time bar: Play or Pause, the speed (1×, 3×, 7×, 12×, 20×), and a bar to drag. A jump
+  rebuilds what was present at that time from the nearest saved state (one every 10 seconds of
+  the recording), so a jump shows the same places as playing up to that time.
+- Map or 3D (top right of the view). The 3D view shows the ground, rocks, cliffs, buildings,
+  trees and the sea around the camera (see below). Left-drag turns,
+  right-drag moves, the wheel zooms, `R` puts the camera behind the picked thing.
+- An expedition or other instance plays on its own map. Its places are still drawn on the open
+  world map, where they do not match.
+- The tabs under the view: the message types, the messages, the bytes of one message, where the
+  decoder stopped, and a compare of two recordings. The message list follows the time bar, and a
+  click on a message moves the time bar to it.
+
+The 3D world:
+
+- The ground is coloured by height over the sea and by slope: seabed, shore, grass, highland, bare
+  peaks and cliffs (our choice of bands). It comes in three rings around the camera: 2 m faces out
+  to 256 m, 8 m faces out to 1 km, and 32 m faces out to 4 km, into the fog. Each ring loads
+  again on its own when the camera has moved a quarter of its size.
+- Rocks, cliffs, buildings and props are solid grey shapes from the level collision file. They
+  load in 256 m squares out to 512 m from the camera; a square stays loaded while it is near, so
+  a move only fetches the new squares. The squares next to the camera get up to 60,000 triangles
+  each, the farther ones 12,000; past that the largest shapes are kept, so far away the small
+  props drop out first.
+- Trees and bushes are the tree and bush gatherables of the world file (the ones players can
+  chop or pick), drawn as green cones. Their height comes from the size word of the name (Tiny 5 m
+  to Huge 24 m for a tree): the game data read here has no plant size, so these heights are our
+  choice. Trees that cannot be chopped are not shown.
+- The world loads around the point the camera looks at, so dragging the view also moves the
+  loaded area.
+- The first load after a start takes several seconds: the site reads the level collision file
+  (about 100 MB) once.
+
+
