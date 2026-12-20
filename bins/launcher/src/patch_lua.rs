@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use nw_formats::pak::{ASSETS_DIR, EntryMethod, PakArchive, PakEntry, PakError};
 use nw_oodle::KrakenDecompressor;
 
-use crate::patch_client::{FileFacts, MarkerFacts, PatchOutcome};
+use crate::patch_client::{MarkerFacts, PatchOutcome};
 
 /// The official pak that holds the target script. Never modified.
 pub const OFFICIAL_PAK_NAME: &str = "DataStrm-part3.pak";
@@ -39,6 +39,9 @@ pub const BACKUP_PAK_NAME: &str = "DataStrm-part3.pak.orig";
 pub const PATCHED_PAK_NAME: &str = "DataStrm-part3.blighted.pak";
 /// Marker next to the copy: the official and patched pak facts at the last build.
 pub const LUA_PATCH_MARKER_NAME: &str = ".blighted.lua-patched";
+/// The revision of the stubs [`AGID_SIGNATURE_STRINGS`] make. Raise it when a signature or the
+/// stub changes: a marker of another revision (or of none) rebuilds the copy once.
+pub const LUA_PATCH_REVISION: u32 = 1;
 
 /// The script that opens the Amazon account-link pop-up.
 pub const TARGET_ENTRY: &str = "lyshineui/main menu/landingscreenv2.luac";
@@ -110,12 +113,8 @@ fn ensure_lua_patched_in(assets: &Path) -> Result<PatchOutcome, LuaPatchError> {
     }
     let patched = assets.join(PATCHED_PAK_NAME);
     let marker = assets.join(LUA_PATCH_MARKER_NAME);
-    if let (Some(official_now), Some(patched_now), Some(recorded)) = (
-        FileFacts::of(&official),
-        patched.is_file().then(|| FileFacts::of(&patched)).flatten(),
-        MarkerFacts::read_from(&marker),
-    ) && recorded.matches(official_now, patched_now)
-    {
+    let current = MarkerFacts::of(LUA_PATCH_REVISION, &official, &patched);
+    if current.is_some() && current == MarkerFacts::read_from(&marker) {
         eprintln!(
             "lua patch: {} is already built for {} (marker {})",
             patched.display(),
@@ -137,13 +136,8 @@ fn ensure_lua_patched_in(assets: &Path) -> Result<PatchOutcome, LuaPatchError> {
         "lua patch: wrote {} ({touched} function(s) stubbed)",
         patched.display()
     );
-    if let (Some(official_now), Some(patched_now)) =
-        (FileFacts::of(&official), FileFacts::of(&patched))
-        && let Err(error) = (MarkerFacts {
-            official: official_now,
-            patched: patched_now,
-        })
-        .write_to(&marker)
+    if let Some(built) = MarkerFacts::of(LUA_PATCH_REVISION, &official, &patched)
+        && let Err(error) = built.write_to(&marker)
     {
         eprintln!(
             "lua patch: could not write marker {}: {error} (the next launch will rebuild)",
@@ -1189,6 +1183,49 @@ mod tests {
             PatchOutcome::Built
         );
         assert!(is_patched(&read_entry(&patched, TARGET_ENTRY)).expect("check"));
+    }
+
+    #[test]
+    fn a_marker_of_an_older_revision_rebuilds_once() {
+        let script = fixture_script(&fixture_root());
+        let (_dir, exe, assets) = fixture_game(&[(TARGET_ENTRY, &script)]);
+        assert_eq!(
+            ensure_lua_patched(&exe).expect("build"),
+            PatchOutcome::Built
+        );
+        let marker = assets.join(LUA_PATCH_MARKER_NAME);
+        let text = fs::read_to_string(&marker).expect("marker");
+        let older: String = text
+            .lines()
+            .take(4)
+            .map(|line| format!("{line}\n"))
+            .chain([format!("{}\n", LUA_PATCH_REVISION - 1)])
+            .collect();
+        fs::write(&marker, older).expect("older marker");
+        assert_eq!(
+            ensure_lua_patched(&exe).expect("rebuild"),
+            PatchOutcome::Built
+        );
+        assert_eq!(
+            ensure_lua_patched(&exe).expect("skip"),
+            PatchOutcome::SkippedByMarker
+        );
+    }
+
+    #[test]
+    fn new_signatures_raise_the_lua_patch_revision() {
+        const SIGNATURES_AT_REVISION: (u32, [&[u8]; 2]) = (
+            1,
+            [
+                b"javelin.enable-agid-account-linking",
+                b"Showing AGID account link modal",
+            ],
+        );
+        assert_eq!(
+            (LUA_PATCH_REVISION, AGID_SIGNATURE_STRINGS),
+            SIGNATURES_AT_REVISION,
+            "changed signatures need a new LUA_PATCH_REVISION and this list"
+        );
     }
 
     #[test]

@@ -134,6 +134,10 @@
             {
               "check": "Cert bypass, Steam offline login.",
               "proof": "live"
+            },
+            {
+              "check": "The patch markers hold an edit set revision: a new revision, or an old marker of none, rebuilds the patched exe or pak once.",
+              "proof": "tests"
             }
           ]
         },

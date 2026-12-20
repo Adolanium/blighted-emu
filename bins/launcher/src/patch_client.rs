@@ -62,6 +62,9 @@ pub const PATCHED_EXE_NAME: &str = "BlightedNewWorld.exe";
 /// Marker next to the patched copy: it records the official and patched file
 /// facts at the last confirmed build, so an unchanged pair skips the rebuild.
 pub const PATCH_MARKER_NAME: &str = ".blighted.patched";
+/// The revision of the edit set [`plan_patches`] makes. Raise it when an edit is added, removed
+/// or changed: a marker of another revision (or of none) rebuilds the copy once.
+pub const PATCH_SET_REVISION: u32 = 1;
 
 /// A CALL rel32 (opcode plus four offset bytes).
 const CALL_LEN: usize = 5;
@@ -943,12 +946,8 @@ pub fn ensure_patched(patched: &Path) -> Result<PatchOutcome, PatchError> {
     }
     let aws_proxy = cfg!(windows);
     let marker = patched.with_file_name(PATCH_MARKER_NAME);
-    let official_now = FileFacts::of(&official);
-    let patched_now = patched.is_file().then(|| FileFacts::of(patched)).flatten();
-    if let (Some(official_now), Some(patched_now), Some(recorded)) =
-        (official_now, patched_now, MarkerFacts::read_from(&marker))
-        && recorded.matches(official_now, patched_now)
-    {
+    let current = MarkerFacts::of(PATCH_SET_REVISION, &official, patched);
+    if current.is_some() && current == MarkerFacts::read_from(&marker) {
         eprintln!(
             "patch: {} is already built for {} (marker {})",
             patched.display(),
@@ -958,13 +957,8 @@ pub fn ensure_patched(patched: &Path) -> Result<PatchOutcome, PatchError> {
         return Ok(PatchOutcome::SkippedByMarker);
     }
     build_patched(&official, patched, aws_proxy)?;
-    if let (Some(official_now), Some(patched_now)) =
-        (FileFacts::of(&official), FileFacts::of(patched))
-        && let Err(error) = (MarkerFacts {
-            official: official_now,
-            patched: patched_now,
-        })
-        .write_to(&marker)
+    if let Some(built) = MarkerFacts::of(PATCH_SET_REVISION, &official, patched)
+        && let Err(error) = built.write_to(&marker)
     {
         eprintln!(
             "patch: could not write marker {}: {error} (the next launch will rebuild)",
@@ -1012,14 +1006,14 @@ fn build_patched(official: &Path, patched: &Path, aws_proxy: bool) -> Result<(),
 
 /// A file's length and whole-second modified time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FileFacts {
+struct FileFacts {
     size: u64,
     mtime_secs: i64,
 }
 
 impl FileFacts {
     /// The facts of the file at `path`, or `None` when it cannot be read.
-    pub(crate) fn of(path: &Path) -> Option<Self> {
+    fn of(path: &Path) -> Option<Self> {
         let meta = fs::metadata(path).ok()?;
         let mtime = meta.modified().ok()?;
         let mtime_secs = match mtime.duration_since(UNIX_EPOCH) {
@@ -1033,19 +1027,30 @@ impl FileFacts {
     }
 }
 
-/// The marker's record of the official and patched files at the last build.
+/// The marker's record of the official and patched files and the edit set revision at the
+/// last build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MarkerFacts {
     /// The official file the copy was made from.
-    pub(crate) official: FileFacts,
+    official: FileFacts,
     /// The patched copy.
-    pub(crate) patched: FileFacts,
+    patched: FileFacts,
+    /// The revision of the edits the copy holds.
+    revision: u32,
 }
 
 impl MarkerFacts {
-    /// Whether both files are unchanged since the marker was written.
-    pub(crate) fn matches(&self, official: FileFacts, patched: FileFacts) -> bool {
-        self.official == official && self.patched == patched
+    /// The facts of `official` and `patched` with the edit set `revision`, or `None` when a
+    /// file cannot be read.
+    pub(crate) fn of(revision: u32, official: &Path, patched: &Path) -> Option<Self> {
+        Some(Self {
+            official: FileFacts::of(official)?,
+            patched: patched
+                .is_file()
+                .then(|| FileFacts::of(patched))
+                .flatten()?,
+            revision,
+        })
     }
 
     /// Write the marker to `path`.
@@ -1055,6 +1060,7 @@ impl MarkerFacts {
         writeln!(file, "{}", self.official.mtime_secs)?;
         writeln!(file, "{}", self.patched.size)?;
         writeln!(file, "{}", self.patched.mtime_secs)?;
+        writeln!(file, "{}", self.revision)?;
         file.sync_all()
     }
 
@@ -1070,7 +1076,12 @@ impl MarkerFacts {
             size: lines.next()?.trim().parse().ok()?,
             mtime_secs: lines.next()?.trim().parse().ok()?,
         };
-        Some(Self { official, patched })
+        let revision = lines.next()?.trim().parse().ok()?;
+        Some(Self {
+            official,
+            patched,
+            revision,
+        })
     }
 }
 
@@ -1584,6 +1595,60 @@ mod tests {
             Err(PatchError::WrongBuild { .. })
         ));
         assert!(!patched.exists());
+    }
+
+    /// The edit names of [`plan_patches`] at [`PATCH_SET_REVISION`].
+    const EDITS_AT_REVISION: (u32, &[&str]) = (
+        1,
+        &[
+            "certificate bypass",
+            "exit to desktop",
+            "offline Steam ticket",
+            "typed chat",
+            "account link",
+            "account link enable",
+            "account link cooldown secs",
+            "account link button cooldown",
+        ],
+    );
+
+    #[test]
+    fn a_new_edit_set_raises_the_patch_revision() {
+        let image = fixture(true);
+        let edits = plan_patches(&image, false).expect("plan");
+        let base: Vec<&str> = edits.iter().map(|edit| edit.name.as_str()).collect();
+        assert_eq!(
+            (PATCH_SET_REVISION, base.as_slice()),
+            EDITS_AT_REVISION,
+            "a changed edit set needs a new PATCH_SET_REVISION and this list"
+        );
+    }
+
+    #[test]
+    fn a_marker_holds_the_files_and_the_revision() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let official = dir.path().join(OFFICIAL_EXE_NAME);
+        let patched = dir.path().join(PATCHED_EXE_NAME);
+        let marker = dir.path().join(PATCH_MARKER_NAME);
+        fs::write(&official, b"official").expect("official");
+        fs::write(&patched, b"patched").expect("patched");
+        let built = MarkerFacts::of(PATCH_SET_REVISION, &official, &patched).expect("facts");
+        built.write_to(&marker).expect("write");
+        assert_eq!(MarkerFacts::read_from(&marker), Some(built));
+        let next = MarkerFacts::of(PATCH_SET_REVISION + 1, &official, &patched);
+        assert_ne!(MarkerFacts::read_from(&marker), next, "another revision");
+        let text = fs::read_to_string(&marker).expect("read");
+        let without_revision: String = text
+            .lines()
+            .take(4)
+            .map(|line| format!("{line}\n"))
+            .collect();
+        fs::write(&marker, without_revision).expect("old marker");
+        assert_eq!(
+            MarkerFacts::read_from(&marker),
+            None,
+            "a marker of no revision"
+        );
     }
 
     #[test]
