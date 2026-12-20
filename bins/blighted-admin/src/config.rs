@@ -9,7 +9,7 @@ use nw_db::DatabaseConfig;
 use nw_login::config::TlsConfig;
 
 use crate::access::AccessMode;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Prefix of the environment overrides.
@@ -190,8 +190,16 @@ pub struct StudioConfig {
     /// The design files (`content/`). The retail files and the merged files are those of the
     /// content folder (`NW_CONTENT_DIR`).
     pub design_dir: PathBuf,
-    /// The control FIFO of `scripts/live-stack.sh`.
-    pub control_fifo: PathBuf,
+    /// How Apply restarts the world; `pipe` when the section names none.
+    #[serde(default)]
+    pub restart: RestartMode,
+    /// The control FIFO of `scripts/live-stack.sh` (needed by `restart = "pipe"`).
+    #[serde(default)]
+    pub control_fifo: Option<PathBuf>,
+    /// The program and its arguments that restart the world (needed by
+    /// `restart = "command"`).
+    #[serde(default)]
+    pub restart_command: Vec<String>,
     /// Longest wait for every sim to start again after Apply restarts them.
     pub restart_timeout_s: u64,
     /// The GitHub API the to-do import reads issues from.
@@ -200,6 +208,19 @@ pub struct StudioConfig {
     /// The environment variable with a GitHub token, for issues of a private repository.
     #[serde(default)]
     pub github_token_env: Option<String>,
+}
+
+/// How Apply restarts the world after it writes the merged files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestartMode {
+    /// Writes `restart-world` to the control FIFO that `scripts/live-stack.sh` reads.
+    #[default]
+    Pipe,
+    /// Runs `restart_command` (a stack that `live-stack.sh` does not run).
+    Command,
+    /// Restarts nothing: Apply checks and saves, and a person restarts the world.
+    None,
 }
 
 /// The public GitHub API.
@@ -349,15 +370,25 @@ pub fn load_admin_config(path: &Path) -> Result<AdminConfig, AdminConfigError> {
             reason: "must be at least 1",
         });
     }
-    if config
-        .studio
-        .as_ref()
-        .is_some_and(|studio| studio.restart_timeout_s == 0)
-    {
-        return Err(AdminConfigError::Invalid {
-            key: "studio.restart_timeout_s",
-            reason: "must be at least 1",
-        });
+    if let Some(studio) = &config.studio {
+        if studio.restart_timeout_s == 0 {
+            return Err(AdminConfigError::Invalid {
+                key: "studio.restart_timeout_s",
+                reason: "must be at least 1",
+            });
+        }
+        if studio.restart == RestartMode::Pipe && studio.control_fifo.is_none() {
+            return Err(AdminConfigError::Invalid {
+                key: "studio.control_fifo",
+                reason: "is needed by restart = \"pipe\"",
+            });
+        }
+        if studio.restart == RestartMode::Command && studio.restart_command.is_empty() {
+            return Err(AdminConfigError::Invalid {
+                key: "studio.restart_command",
+                reason: "is needed by restart = \"command\" (the program, then its arguments)",
+            });
+        }
     }
     let global_database = config
         .access
@@ -488,11 +519,45 @@ mod tests {
             load_admin_config(&repo_root().join("config/blighted-admin.toml")).expect("load");
         let studio = config.studio.expect("studio section");
         assert_eq!(studio.design_dir, Path::new("content"));
+        assert_eq!(studio.restart, RestartMode::Pipe);
         assert_eq!(
-            studio.control_fifo,
-            Path::new("local-data/logs/live/control")
+            studio.control_fifo.as_deref(),
+            Some(Path::new("local-data/logs/live/control"))
         );
         assert_eq!(studio.restart_timeout_s, 600);
+    }
+
+    #[test]
+    fn each_restart_mode_needs_its_own_setting() {
+        let none = load_changed(
+            "control_fifo = \"local-data/logs/live/control\"",
+            "restart = \"none\"",
+        )
+        .expect("none needs no pipe");
+        assert_eq!(none.studio.expect("studio").restart, RestartMode::None);
+        assert!(matches!(
+            load_changed("control_fifo = \"local-data/logs/live/control\"", ""),
+            Err(AdminConfigError::Invalid {
+                key: "studio.control_fifo",
+                ..
+            })
+        ));
+        assert!(matches!(
+            load_changed(
+                "control_fifo = \"local-data/logs/live/control\"",
+                "restart = \"command\"",
+            ),
+            Err(AdminConfigError::Invalid {
+                key: "studio.restart_command",
+                ..
+            })
+        ));
+        let command = load_changed(
+            "control_fifo = \"local-data/logs/live/control\"",
+            "restart = \"command\"\nrestart_command = [\"systemctl\", \"restart\", \"sims\"]",
+        )
+        .expect("command");
+        assert_eq!(command.studio.expect("studio").restart_command.len(), 3);
     }
 
     #[test]

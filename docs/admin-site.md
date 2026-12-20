@@ -174,8 +174,19 @@ Changes the game world with no code. Each change is one small design file in `co
 2. Fill in the fields. For a path or a spawn group, right-click the map to add a point.
 3. Save. The file shows in Design files. The game does not change yet.
 4. Apply (top right). It checks every design file, writes the merged game data and restarts the
-   local world. If a check fails, Problems lists it and Apply writes nothing. On Windows, Apply
-   writes the game data but cannot restart the world: restart the sims yourself.
+   world. If a check fails, Problems lists it and Apply writes nothing. It says "Live in game"
+   only when every sim has started again and sent its heartbeat.
+
+How Apply restarts the world is the `restart` setting of `[studio]`:
+
+- `pipe` (the default): through the control pipe of `just live` (`control_fifo`). When the pipe is
+  not there (the stack was started another way), Apply saves and checks and says to restart the
+  world yourself.
+- `command`: runs `restart_command` (the program, then its arguments), for a stack that `just
+  live` does not run.
+- `none`: restarts nothing. The button then says "Save and check". Restart the world yourself.
+
+On Windows the pipe does not exist: use `command` or `none`.
 
 Every file format is in `content/README.md`.
 

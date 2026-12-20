@@ -393,7 +393,9 @@ mod tests {
             std::fs::create_dir_all(&design_dir).expect("dir");
             let config = StudioConfig {
                 design_dir,
-                control_fifo: root.path().join("control"),
+                restart: crate::config::RestartMode::Pipe,
+                control_fifo: Some(root.path().join("control")),
+                restart_command: Vec::new(),
                 restart_timeout_s: 1,
                 github_api_url: GITHUB_API_URL.to_owned(),
                 github_token_env: None,

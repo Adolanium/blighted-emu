@@ -29,14 +29,14 @@
             <li><b>Pick a kind</b> in the Editor: <b>AI profile</b> (how a mob acts: wander, guard, patrol or idle), <b>Path</b> (a walk route for a patrol) or <b>Spawn group</b> (new mobs at points you pick).</li>
             <li><b>Fill in the fields.</b> For a path or a spawn group, right-click the map to add a point. Undo point and Clear points fix mistakes.</li>
             <li><b>Save.</b> The file shows in Design files. The game does not change yet.</li>
-            <li><b>Apply</b> (top right). It checks every design file, writes the merged game data, and restarts the local world. If a check fails, Problems lists it, and Apply writes nothing.</li>
+            <li><b>Apply</b> (top right). It checks every design file, writes the merged game data, and restarts the world. On a site that cannot restart the world, the button says <b>Save and check</b>: restart the world yourself after. If a check fails, Problems lists it, and Apply writes nothing.</li>
           </ol>
           <p>Items, loot, mobs and quests are changed on the Records page. Every file format is in <code>content/README.md</code>.</p>
         </details>
         <section class="game-panel apply" id="apply-line" data-phase="idle" aria-label="Apply">
           <h2>Apply</h2>
       <div class="apply-bar"><i id="apply-bar"></i></div>
-      <p><b id="apply-word">Idle</b> <span id="apply-detail" class="muted">Apply checks the design files, writes the merged content, and restarts the local world.</span></p>
+      <p><b id="apply-word">Idle</b> <span id="apply-detail" class="muted"></span></p>
         </section>
         <section class="game-panel" aria-label="Problems">
           <h2>Problems</h2>

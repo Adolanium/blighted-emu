@@ -83,8 +83,14 @@ heartbeat_misses = 3
 # (<build>/retail/, from `just bundle` and `just world`) and writes the result into the build
 # folder of the content folder.
 design_dir = "content"
-# The control pipe that `just live` (scripts/live-stack.sh) reads. Apply restarts the sims
-# through it.
+# How Apply restarts the world after it writes the game data:
+# - "pipe" (the default): through the control pipe that `just live` (scripts/live-stack.sh)
+#   reads, `control_fifo` below.
+# - "command": runs `restart_command`, the program and then its arguments, for a stack that
+#   live-stack.sh does not run (for example restart_command = ["systemctl", "restart", "sims"]).
+# - "none": restarts nothing. The button says "Save and check"; restart the world yourself.
+# restart = "pipe"
+# The control pipe that `just live` (scripts/live-stack.sh) reads.
 control_fifo = "local-data/logs/live/control"
 # The longest wait, in seconds, for every sim to start again after Apply. Each sim reads the
 # world files at its start. From a slow disk with a cold cache, that can take several minutes.

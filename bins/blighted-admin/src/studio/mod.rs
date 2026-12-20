@@ -17,7 +17,7 @@ use nw_content::layout::{ContentLayout, RETAIL_BUNDLE};
 use nw_design::DesignPaths;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, Semaphore};
 
-use crate::config::StudioConfig;
+use crate::config::{RestartMode, StudioConfig};
 use crate::live::SharedState;
 use crate::studio::apply::ApplyStatus;
 use crate::studio::catalog::Catalog;
@@ -31,7 +31,7 @@ const ONE_RUN: usize = 1;
 #[derive(Debug, Clone)]
 pub struct Studio {
     pub(crate) paths: Arc<DesignPaths>,
-    control_fifo: Arc<PathBuf>,
+    restart: Restart,
     restart_timeout: Duration,
     live: Option<SharedState>,
     apply: Arc<Mutex<ApplyStatus>>,
@@ -46,6 +46,27 @@ pub struct Studio {
     pub(crate) github: GitHub,
     /// The map's world layer and how to read it again after an Apply writes new merged files.
     world: Option<WorldReload>,
+}
+
+/// How Apply restarts the world (the `restart` setting with what it needs).
+#[derive(Debug, Clone)]
+enum Restart {
+    /// Through the control FIFO of `scripts/live-stack.sh`.
+    Pipe(Arc<PathBuf>),
+    /// By running this program with these arguments.
+    Command(Arc<[String]>),
+    /// Not at all: a person restarts the world.
+    None,
+}
+
+impl Restart {
+    fn mode(&self) -> RestartMode {
+        match self {
+            Self::Pipe(_) => RestartMode::Pipe,
+            Self::Command(_) => RestartMode::Command,
+            Self::None => RestartMode::None,
+        }
+    }
 }
 
 /// Reads the world layer from the merged files.
@@ -72,7 +93,9 @@ impl Studio {
     ///
     /// # Errors
     ///
-    /// Returns the reason when the HTTP client of the GitHub import cannot be made.
+    /// Returns the reason when the HTTP client of the GitHub import cannot be made, or when the
+    /// restart mode lacks its setting (`control_fifo` for a pipe, `restart_command` for a
+    /// command).
     pub fn new(
         config: &StudioConfig,
         layout: ContentLayout,
@@ -83,12 +106,25 @@ impl Studio {
             .as_ref()
             .and_then(|name| std::env::var(name).ok());
         let github = GitHub::new(&config.github_api_url, token)?;
+        let restart = match config.restart {
+            RestartMode::Pipe => Restart::Pipe(Arc::new(
+                config
+                    .control_fifo
+                    .clone()
+                    .ok_or("restart = \"pipe\" needs control_fifo")?,
+            )),
+            RestartMode::Command if config.restart_command.is_empty() => {
+                return Err("restart = \"command\" needs restart_command".to_owned());
+            }
+            RestartMode::Command => Restart::Command(config.restart_command.clone().into()),
+            RestartMode::None => Restart::None,
+        };
         Ok(Self {
             paths: Arc::new(DesignPaths {
                 design_dir: config.design_dir.clone(),
                 layout,
             }),
-            control_fifo: Arc::new(config.control_fifo.clone()),
+            restart,
             restart_timeout: Duration::from_secs(config.restart_timeout_s),
             live,
             apply: Arc::default(),

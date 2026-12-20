@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The studio page: the design files of content/, their editors, the full check, and Apply.
 
-import { applyLine, errorRows } from '/web/apply.js';
+import { applyLine, errorRows, restartPlan } from '/web/apply.js';
 import { startEditors } from '/web/editors.js';
 
 const FILES_URL = '/api/studio/files';
@@ -77,11 +77,13 @@ function showFiles(view) {
 
 function showApply(status) {
   const line = applyLine(status);
+  const plan = restartPlan(status.restart);
+  elements.apply.textContent = plan.button;
   elements.line.dataset.phase = status.phase;
   elements.bar.style.setProperty('--done', String(line.bar));
   elements.word.textContent = line.word;
-  if (line.detail) {
-    elements.detail.textContent = line.detail;
+  if (line.detail || status.phase === 'idle') {
+    elements.detail.textContent = line.detail || plan.idle;
   }
   const running = status.phase === 'running';
   elements.check.disabled = running;

@@ -379,7 +379,7 @@ mod tests {
 
     use super::*;
     use crate::captures::Captures;
-    use crate::config::StudioConfig;
+    use crate::config::{RestartMode, StudioConfig};
     use crate::guard::{ADMIN_HEADER, ADMIN_HEADER_VALUE};
     use crate::live::{SharedState, lock, shared};
     use crate::server::{AppState, router};
@@ -462,6 +462,15 @@ mod tests {
     }
 
     fn fixture(fifo: bool, restart_timeout_s: u64) -> Fixture {
+        fixture_restarting(fifo, restart_timeout_s, RestartMode::Pipe, Vec::new())
+    }
+
+    fn fixture_restarting(
+        fifo: bool,
+        restart_timeout_s: u64,
+        restart: RestartMode,
+        restart_command: Vec<String>,
+    ) -> Fixture {
         let root = tempfile::tempdir().expect("dir");
         let layout = ContentLayout::new(root.path().join("local-data"), BUILD);
         ContentBundle {
@@ -483,7 +492,9 @@ mod tests {
         }
         let config = StudioConfig {
             design_dir: root.path().join("content"),
-            control_fifo,
+            restart,
+            control_fifo: Some(control_fifo),
+            restart_command,
             restart_timeout_s,
             github_api_url: crate::config::GITHUB_API_URL.to_owned(),
             github_token_env: None,
@@ -847,6 +858,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn apply_without_restart_saves_and_says_to_restart() {
+        let fixture = fixture_restarting(false, LONG_TIMEOUT_S, RestartMode::None, Vec::new());
+        fixture.spawn_file(&key(), "level = 30");
+        let (_, idle) = call(&fixture, Method::GET, APPLY_ROUTE).await;
+        assert_eq!(idle["restart"], "none");
+        call(&fixture, Method::POST, APPLY_ROUTE).await;
+        let end = finished(&fixture).await;
+        assert_eq!(end["phase"], "done", "{end}");
+        assert_eq!(end["detail"], crate::studio::apply::SAVED_NO_RESTART);
+        assert!(fixture.merged_bundle().exists());
+    }
+
+    #[tokio::test]
+    async fn apply_runs_the_restart_command_and_waits_for_the_sims() {
+        if !cfg!(unix) {
+            return; // the test command is a shell line
+        }
+        let root = tempfile::tempdir().expect("dir");
+        let ran = root.path().join("ran");
+        let command = vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            format!("touch '{}'", ran.display()),
+        ];
+        let fixture = fixture_restarting(false, LONG_TIMEOUT_S, RestartMode::Command, command);
+        let live = fixture.live.clone();
+        std::thread::spawn(move || {
+            while !ran.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            lock(&live).heartbeat(beat(unix_ms() + 1), unix_ms());
+        });
+        lock(&fixture.live).heartbeat(beat(1), unix_ms());
+        call(&fixture, Method::POST, APPLY_ROUTE).await;
+        let end = finished(&fixture).await;
+        assert_eq!(end["phase"], "done", "{end}");
+        assert_eq!(end["detail"], "Live in game: 1 of 1 sims back");
+        assert_eq!(end["restart"], "command");
+    }
+
+    #[tokio::test]
+    async fn a_failing_restart_command_fails_the_apply() {
+        if !cfg!(unix) {
+            return; // `false` is a Unix program
+        }
+        let fixture = fixture_restarting(
+            false,
+            LONG_TIMEOUT_S,
+            RestartMode::Command,
+            vec!["false".to_owned()],
+        );
+        call(&fixture, Method::POST, APPLY_ROUTE).await;
+        let end = finished(&fixture).await;
+        assert_eq!(end["phase"], "failed", "{end}");
+        assert_eq!(end["step"], "restart");
+        assert!(
+            end["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("the restart command failed")
+        );
+    }
+
+    #[tokio::test]
     async fn apply_with_errors_fails_and_writes_nothing() {
         let fixture = fixture(false, LONG_TIMEOUT_S);
         fixture.spawn_file("1_0.0_0.0_0.0", "level = 30");
@@ -921,7 +996,7 @@ mod tests {
         call(&fixture, Method::POST, APPLY_ROUTE).await;
         let end = finished(&fixture).await;
         assert_eq!(end["phase"], "done", "{end}");
-        assert_eq!(end["detail"], "1 of 1 sims back");
+        assert_eq!(end["detail"], "Live in game: 1 of 1 sims back");
     }
 
     #[tokio::test]
@@ -941,7 +1016,7 @@ mod tests {
         assert_eq!(end["phase"], "done", "{end}");
         assert_eq!(
             end["detail"],
-            "1 sims back; no sim was known before the restart"
+            "Live in game: 1 sims back; no sim was known before the restart"
         );
     }
 

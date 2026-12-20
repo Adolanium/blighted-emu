@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The Apply job (spec section 5.4): check, write the merged files, restart the world through
-//! the control FIFO of `scripts/live-stack.sh`, and wait for every sim to start again.
+//! The Apply job (spec section 5.4): check, write the merged files, restart the world (through
+//! the control FIFO of `scripts/live-stack.sh`, a restart command, or not at all, by the
+//! `restart` setting), and wait for every sim to start again.
 
 #[cfg(unix)]
 use std::io::Write;
@@ -15,8 +16,9 @@ use nw_content::manifest::MADE_BY_UNKNOWN;
 use nw_design::{DesignError, DesignMode, DesignReport, run_design};
 use serde::Serialize;
 
+use crate::config::RestartMode;
 use crate::live::lock;
-use crate::studio::Studio;
+use crate::studio::{Restart, Studio};
 
 /// The line that restarts the world (`scripts/live-stack.sh`).
 #[cfg(unix)]
@@ -26,6 +28,12 @@ const RESTART_LINE: &[u8] = b"restart-world\n";
 const OPEN_NONBLOCK: i32 = 0o4000;
 /// Time between two looks at the sims while waiting.
 const SIM_POLL: Duration = Duration::from_millis(250);
+/// The end of an Apply that restarts nothing.
+pub const SAVED_NO_RESTART: &str = "Saved and checked. Restart the world to use it.";
+/// The end of a pipe Apply when nothing made the control pipe.
+pub const SAVED_NO_PIPE: &str = "Saved and checked. The live stack is not running (no control pipe): restart the world to use it.";
+/// The start of the end line once every sim is back.
+const LIVE_IN_GAME: &str = "Live in game";
 
 /// The step the job is at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -67,6 +75,8 @@ pub struct ApplyStatus {
     pub detail: String,
     /// The design problems that stopped the job.
     pub errors: Vec<DesignError>,
+    /// How this site restarts the world (the page names its button by it).
+    pub restart: RestartMode,
 }
 
 impl ApplyStatus {
@@ -79,7 +89,7 @@ impl ApplyStatus {
             phase,
             step: Some(step),
             detail: detail.into(),
-            errors: Vec::new(),
+            ..Self::default()
         }
     }
 }
@@ -87,10 +97,14 @@ impl ApplyStatus {
 impl Studio {
     /// The state of the Apply job.
     pub fn apply_status(&self) -> ApplyStatus {
-        self.apply
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        ApplyStatus {
+            restart: self.restart.mode(),
+            ..self
+                .apply
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
     }
 
     fn set_apply(&self, status: ApplyStatus) {
@@ -182,29 +196,45 @@ impl Studio {
                 ),
             );
         }
-        self.set_apply(ApplyStatus::running(
-            ApplyStep::Restart,
-            "restarting the world",
-        ));
-        if !self.control_fifo.exists() {
-            return ApplyStatus::ended(
-                ApplyPhase::Done,
-                ApplyStep::Restart,
-                "content written; no live stack control, restart the sims yourself",
-            );
-        }
         let ids = self
             .live
             .as_ref()
             .map(|live| lock(live).sim_ids())
             .unwrap_or_default();
         let restart_ms = unix_ms();
-        if let Err(error) = write_restart(&self.control_fifo) {
-            return ApplyStatus::ended(
-                ApplyPhase::Failed,
-                ApplyStep::Restart,
-                format!("cannot write the live stack control: {error}"),
-            );
+        match &self.restart {
+            Restart::None => {
+                return ApplyStatus::ended(ApplyPhase::Done, ApplyStep::Restart, SAVED_NO_RESTART);
+            }
+            Restart::Pipe(fifo) => {
+                if !fifo.exists() {
+                    return ApplyStatus::ended(ApplyPhase::Done, ApplyStep::Restart, SAVED_NO_PIPE);
+                }
+                self.set_apply(ApplyStatus::running(
+                    ApplyStep::Restart,
+                    "restarting the world",
+                ));
+                if let Err(error) = write_restart(fifo) {
+                    return ApplyStatus::ended(
+                        ApplyPhase::Failed,
+                        ApplyStep::Restart,
+                        format!("cannot write the live stack control: {error}"),
+                    );
+                }
+            }
+            Restart::Command(command) => {
+                self.set_apply(ApplyStatus::running(
+                    ApplyStep::Restart,
+                    "running the restart command",
+                ));
+                if let Err(error) = run_restart(command, self.restart_timeout).await {
+                    return ApplyStatus::ended(
+                        ApplyPhase::Failed,
+                        ApplyStep::Restart,
+                        format!("the restart command failed: {error}"),
+                    );
+                }
+            }
         }
         let Some(live) = &self.live else {
             return ApplyStatus::ended(
@@ -228,7 +258,11 @@ impl Studio {
                 (back, format!("{back} of {} sims back", ids.len()))
             };
             if back > 0 && back >= ids.len() {
-                return ApplyStatus::ended(ApplyPhase::Done, ApplyStep::WaitSims, detail);
+                return ApplyStatus::ended(
+                    ApplyPhase::Done,
+                    ApplyStep::WaitSims,
+                    format!("{LIVE_IN_GAME}: {detail}"),
+                );
             }
             if tokio::time::Instant::now() >= deadline {
                 return ApplyStatus::ended(
@@ -243,6 +277,24 @@ impl Studio {
             self.set_apply(ApplyStatus::running(ApplyStep::WaitSims, detail));
             tokio::time::sleep(SIM_POLL).await;
         }
+    }
+}
+
+/// Runs the restart command (`command[0]` with the rest as its arguments) and waits up to
+/// `timeout` for it to end well.
+async fn run_restart(command: &[String], timeout: Duration) -> Result<(), String> {
+    let (program, arguments) = command
+        .split_first()
+        .ok_or("the restart command is empty")?;
+    let run = tokio::process::Command::new(program)
+        .args(arguments)
+        .kill_on_drop(true)
+        .status();
+    match tokio::time::timeout(timeout, run).await {
+        Err(_) => Err(format!("it did not end in {} s", timeout.as_secs())),
+        Ok(Err(error)) => Err(format!("{program}: {error}")),
+        Ok(Ok(status)) if status.success() => Ok(()),
+        Ok(Ok(status)) => Err(format!("{program} ended with {status}")),
     }
 }
 
