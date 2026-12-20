@@ -7108,7 +7108,7 @@
     "**Fountain climb (open, 2026-12-17):** a climb onto a town water fountain looks wrong on our server. Record the same climb on retail with the capture app and a client trace, then on our server, and compare the two before any fix."
   ],
   "done": [
-    "**Lost Legacy trial boss (2026-12-19):** the boss now goes through his retail phases, holds through his intro and then takes hits. A skip of the intro cutscene starts the fight at once. Live 2026-12-20: fight and kill work. Mobs with no vitals category no longer send category 0 (retail sends none); this should bring back the boss life bar. Tests only for that part.",
+    "**Lost Legacy trial boss (2026-12-19):** the boss now goes through his retail phases, holds through his intro and then takes hits. A skip of the intro cutscene starts the fight at once. Live 2026-12-20: fight and kill work. Mobs with no vitals category no longer send category 0 (retail sends none); this should bring back the boss life bar. Tests only for that part. A new entry after the run ended now gets a new run (the director closes the empty ended instance); before, it joined the ended run (live 2026-12-20). A run that did not end still takes its player back. Tests only.",
     "**Autorun, boost items and scriptless modes (2026-12-19):** autorun now runs, gemstone dusts and oakflesh balms take effect, and a game mode with no level script no longer rebuilds its gates each tick. Tests only; not played live yet.",
     "**One loot, one animation (2026-12-19):** a gather keeps one animation start for as long as the player gathers, as retail. A large chest no longer crouches and stands again every 1.9 s, and a pick still swings once a swing. Tests only; not played live yet.",
     "**Gather and loot start animation (2026-12-19):** a tree chop, a mining vein, a chest or a supply crate now starts with its own animation, not with the crouched ground gather first. Tests only; not played live yet.",
@@ -7499,5 +7499,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-19",
-  "lastCommit": "437928ca"
+  "lastCommit": "c530e63b"
 }
