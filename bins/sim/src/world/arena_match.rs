@@ -1577,6 +1577,34 @@ pub(super) mod tests {
         ])
     }
 
+    /// Retail (`3v3` 447,906 and 478,639 ms): an arena death sends 4977 to every participant,
+    /// the dead one too, with the dead player's vitals header, its character and its killer's.
+    #[test]
+    fn an_arena_death_sends_every_participant_its_recap() {
+        let mut world = arena_sim();
+        world.arena_ready(FIRST, true);
+        tick_at(&mut world, START_MS + PREGAME_MS);
+        let character = |world: &SimWorld, number: u64| {
+            let running = world.arena_matches.running.as_ref().expect("the match");
+            running.of(number).expect("participant").character
+        };
+        let recap = ServerMessage::DeathRecapForAll(DeathRecapForAllMsg::of(
+            SECOND,
+            character(&world, SECOND),
+            character(&world, FIRST),
+        ));
+        world.take_messages();
+        world.arena_death(SECOND, FIRST);
+        let sent = world.take_messages();
+        for number in [FIRST, SECOND] {
+            let recaps: Vec<ServerMessage> = crate::world::tests::messages_to(&sent, number)
+                .into_iter()
+                .filter(|message| matches!(message, ServerMessage::DeathRecapForAll(_)))
+                .collect();
+            assert_eq!(recaps, std::slice::from_ref(&recap), "participant {number}");
+        }
+    }
+
     #[test]
     fn the_arena_board_counts_a_death_and_a_kill_and_goes_on_after_the_end() {
         use nw_content::warboard_stats as stat;
