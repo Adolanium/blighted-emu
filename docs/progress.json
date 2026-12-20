@@ -134,6 +134,14 @@
             {
               "check": "Cert bypass, Steam offline login.",
               "proof": "live"
+            },
+            {
+              "check": "The patch markers hold an edit set revision: a new revision, or an old marker of none, rebuilds the patched exe or pak once.",
+              "proof": "tests"
+            },
+            {
+              "check": "The patched client takes a paste of any text without control characters (paste filter edit, patch set revision 2).",
+              "proof": "tests"
             }
           ]
         },
@@ -283,6 +291,14 @@
             },
             {
               "check": "The gateway can cap the open connections from one IP address (one /64 network for IPv6) with `limits.max_connections_per_ip` (2026-12-11, tests). 0 is no limit, the default, because a bot run opens many connections from one address.",
+              "proof": "tests"
+            },
+            {
+              "check": "A burst of more than 256 datagrams in one gateway poll keeps the player (2026-12-20, tests): the DTLS pipe now gives out each sealed datagram at once. A dropped player connection logs one info line.",
+              "proof": "tests"
+            },
+            {
+              "check": "The carrier keeps a send window (2026-12-20, tests): data frames wait while the oldest datagram without an ack is 256 datagrams back, half of what one ack can name; system frames still go. Our own choice: no capture shows a retail window.",
               "proof": "tests"
             }
           ]
@@ -1009,6 +1025,10 @@
             },
             {
               "check": "`content-tool dungeon-trace <ledger>` (2026-12-10, tests only): prints the cards, places, deaths, member states, objectives and messages of a capture ledger as lines, with the same bundle reader as the AI trace.",
+              "proof": "tests"
+            },
+            {
+              "check": "A pak opens at byte 0 and reads only its directory, not its whole body; the pinned retail paks open.",
               "proof": "tests"
             }
           ]
@@ -4716,6 +4736,10 @@
             {
               "check": "A drop's gear score stops at the gear score ceiling of the mob that dropped it, also when that is above the item's own maximum (2026-12-13, tests only). Before, every drop of a mob at level 60 or higher came out at the item maximum, 600, and a tier 5 item at 600 has five perks, so it was legendary. Retail loot bags (861 items) have 195 drops above the item maximum, and their tier 5 gear scores are the mob ceilings. A level 50 mob now drops at 540 (epic). Live check of the drop share: not done.",
               "proof": "tests"
+            },
+            {
+              "check": "A perk swap looks up its old perk in an index built once with the table; every real item gets the same perks as a full walk.",
+              "proof": "tests"
             }
           ]
         },
@@ -4972,6 +4996,14 @@
             {
               "check": "A bot plays all 12 refining and crafting skills from the raw material to the product (2026-11-24, bots): it gathers or skins each ingredient, refines it at a settlement station and crafts the skill's lowest recipe there (charcoal, timber, leather, cloth, a stone block, a light ration, a great axe, a blunderbuss, a flail, a trinket, armour, a lantern). Each skill gained its experience. Which recipe stands for a skill is our choice.",
               "proof": "bots"
+            },
+            {
+              "check": "A settlement station has the same slot key on every sim (2026-12-20, tests): its key comes from its slot and tier, not from the sim's camp count, so the town's stations stay after a fast travel to another sim.",
+              "proof": "tests"
+            },
+            {
+              "check": "A settlement station's building follows its tier (2026-12-20, tests): `content-tool station-buildings` reads from the paks the building each station slice spawns (58 slices), and the sim spawns that building with the station and takes it away with it at a tier change. Refining tier 3 stations show the tier 4 building, as in retail. All 133 retail building cards of the captures are equal, byte for byte, to a building the sim makes. Before, each building stood at the tier its capture had.",
+              "proof": "tests"
             }
           ]
         },
@@ -5079,6 +5111,18 @@
             },
             {
               "check": "Salvage picks its table row by the item's own rarity (its rolled perks) when the item has no forced rarity: rolled drops no longer salvage to nothing (live 2026-12-12).",
+              "proof": "tests"
+            },
+            {
+              "check": "The inventory answers read and write long strings, keep the page key and hold pool items with their SkinSlot child; a short change that starts like a fixed first body stops the bundle walk.",
+              "proof": "tests"
+            },
+            {
+              "check": "The login item pool and skin collection go out after the own card; the collection goes in pages of 1000 skins in text order with the retail page key.",
+              "proof": "tests"
+            },
+            {
+              "check": "An armor skin enable that names the gendered appearance id takes the collected skin it stands for (the 7 retail calls).",
               "proof": "tests"
             }
           ]
@@ -5676,6 +5720,10 @@
             },
             {
               "check": "A new company with no crest symbol gets the retail default crest; before, both symbol indexes were 0 and the crest showed a white square.",
+              "proof": "tests"
+            },
+            {
+              "check": "A new claim owner shows at once (2026-12-20, tests): the claim lists raise their version with each change, so the client takes the re-sent state; before, it kept the old owner until a relog.",
               "proof": "tests"
             }
           ]
@@ -6793,6 +6841,14 @@
             {
               "check": "A player bot takes town board missions, plays them and turns them in (bots, 2026-11-21): four missions complete (boar kills, alligator cooking, fasteners, blocks).",
               "proof": "bots"
+            },
+            {
+              "check": "A start no longer waits for this sim to read the new territory owner; the database checks the owner.",
+              "proof": "tests"
+            },
+            {
+              "check": "A town board take is a community goal in its journal record, and its points go to the territory of the board it was taken at.",
+              "proof": "tests"
             }
           ]
         },
@@ -6950,6 +7006,14 @@
             {
               "check": "A bot buys a house and furnishes it (2026-11-24, bots): the purchase screen of a plot, the purchase (a tier 3 house for 15,000 coins), the taxes asked and paid, the entry, a bed placed (it leaves the bag) and taken back, the exit, and the house given up.",
               "proof": "bots"
+            },
+            {
+              "check": "A player that logs out inside its own house logs in inside it: the save keeps the plot (world migration 0091) and the client loads into the house after its card.",
+              "proof": "tests"
+            },
+            {
+              "check": "An overdue house can still be entered, left and entered again, and its tax paid late (retail enter_into_a_disabled_house).",
+              "proof": "tests"
             }
           ]
         },
@@ -7572,6 +7636,6 @@
     "Territory standing bonus caps and offers (2026-12-15, tests): the 14-point cap per bonus is gone (each bonus takes up to its `MaxLevel`, the pool up to 300), and the server refuses a bonus that the row of the next standing level does not offer."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-12-19",
-  "lastCommit": "679d781f"
+  "updated": "2026-12-20",
+  "lastCommit": "074302d2"
 }

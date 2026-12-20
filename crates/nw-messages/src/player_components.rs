@@ -497,21 +497,23 @@ impl EmptyState {
     ///
     /// # Errors
     ///
-    /// Returns [`MessageError::Unsized`] for another body that sets a slot: this server does not
-    /// know the children of these classes, so a bundle walk stops there.
+    /// Returns [`MessageError::Unsized`] for another body that sets a slot, a shorter one that
+    /// starts like the fixed one included: this server does not know the children of these
+    /// classes, so a bundle walk stops there.
     pub(crate) fn read(class: u64, reader: &mut Reader<'_>) -> Result<Self, MessageError> {
         let byte = reader.u8()?;
         let body = first_body(class);
-        let unsized_body = MessageError::Unsized {
-            field: "player component",
-            byte,
-        };
         if byte == NO_SLOT {
             return Ok(Self { class });
         }
-        if body.first() != Some(&byte) || reader.bytes(body.len() - 1)? != &body[1..] {
-            return Err(unsized_body);
+        let children = body.get(1..).unwrap_or_default();
+        if body.first() != Some(&byte) || !reader.rest().starts_with(children) {
+            return Err(MessageError::Unsized {
+                field: "player component",
+                byte,
+            });
         }
+        reader.bytes(children.len())?;
         Ok(Self { class })
     }
 
@@ -2343,6 +2345,21 @@ mod tests {
             EmptyState::read(class, &mut reader),
             Err(MessageError::Unsized { .. })
         ));
+    }
+
+    #[test]
+    fn a_short_body_that_starts_like_the_first_body_stops_the_walk() {
+        // Observed (a retail duel ledger, class 1927): a 6-byte change of a reaction tracking
+        // state, whose slot byte is the first body's.
+        let change = [0x01, 0xf3, 0x00, 0x00, 0x00, 0x06];
+        let mut reader = Reader::new(&change);
+        assert!(matches!(
+            EmptyState::read(REACTION_TRACKING_TYPE_INDEX, &mut reader),
+            Err(MessageError::Unsized { .. })
+        ));
+        let mut reader = Reader::new(first_body(REACTION_TRACKING_TYPE_INDEX));
+        assert!(EmptyState::read(REACTION_TRACKING_TYPE_INDEX, &mut reader).is_ok());
+        assert_eq!(reader.remaining(), 0);
     }
 
     #[test]

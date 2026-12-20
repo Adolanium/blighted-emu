@@ -22,6 +22,11 @@
 //! look).** Each armor slot holds the CRC-32 of the lowercase `ArmorAppearanceDefinitions`
 //! `ItemID` the character shows there, of its gender (`m_DynastyWarriorHeavy_Chest`): store
 //! skins appear in them, so a worn skin counts over its item ([`SkinCatalog::published_look`]).
+//!
+//! **Gendered skin calls (Observed: `Hive_Transmog`).** An armor skin enable (5692) names the
+//! CRC-32 of the gendered `ItemID` (`m_DynastyWarriorHeavy_Head`, 7 of 7 calls), never the
+//! collection's `AppearanceName` one; the owned and fit checks take its collection skin
+//! ([`SkinCatalog::collection_skin`]).
 
 use std::collections::HashMap;
 
@@ -152,6 +157,9 @@ pub struct SkinCatalog {
     armor_looks: HashMap<String, (usize, GenderedLook)>,
     /// The look of each armor skin: that of the first item that gives it.
     skin_looks: HashMap<u32, GenderedLook>,
+    /// The collection skin of each gendered armor appearance whose `AppearanceName` is another
+    /// id (CRC-32 of the lowercase `ItemID` to that of the lowercase name).
+    collection_skins: HashMap<u32, u32>,
 }
 
 /// The appearance CRCs of one armor look, male and female.
@@ -180,7 +188,17 @@ impl SkinCatalog {
             .into_iter()
             .map(|(item_id, name)| (item_id.to_lowercase(), name))
             .collect();
-        let mut catalog = Self::default();
+        let mut catalog = Self {
+            collection_skins: names
+                .iter()
+                .filter_map(|(item_id, name)| {
+                    let (gendered, skin) =
+                        (lowercase_crc32(item_id), lowercase_crc32(name.as_ref()?));
+                    (gendered != skin).then_some((gendered, skin))
+                })
+                .collect(),
+            ..Self::default()
+        };
         for row in &source.items {
             let weapon = row.classes.iter().any(|part| {
                 WEAPON_SLOTS
@@ -256,16 +274,26 @@ impl SkinCatalog {
             let Some((slot, item_look)) = self.armor_looks.get(&item_id.to_lowercase()) else {
                 continue;
             };
-            let shown = self.skin_looks.get(&skin).unwrap_or(item_look);
+            let shown = self
+                .skin_looks
+                .get(&self.collection_skin(skin))
+                .unwrap_or(item_look);
             look[*slot] = shown.of(female);
         }
         look
     }
 
-    /// Whether `skin` goes on an item of `classes`.
+    /// The collection skin of `skin`: its own, or the one a gendered armor appearance stands
+    /// for ([module notes](self)).
+    pub fn collection_skin(&self, skin: u32) -> u32 {
+        self.collection_skins.get(&skin).copied().unwrap_or(skin)
+    }
+
+    /// Whether `skin` (a collection skin or a gendered armor appearance) goes on an item of
+    /// `classes`.
     pub fn fits(&self, skin: u32, classes: &[String]) -> bool {
         self.kinds
-            .get(&skin)
+            .get(&self.collection_skin(skin))
             .is_some_and(|kind| skin_kind(classes).as_deref() == Some(kind.as_str()))
     }
 }
@@ -373,10 +401,9 @@ mod tests {
                 ),
                 row("PotionHealthT1", "Consumable+Potion", None, None),
             ],
-            armor_appearances: vec![(
-                "Conquistador_Chest_T2".to_owned(),
-                Some("Conquistador_Chest".to_owned()),
-            )],
+            armor_appearances: ["Conquistador_Chest_T2", "f_Conquistador_Chest_T2"]
+                .map(|item_id| (item_id.to_owned(), Some("Conquistador_Chest".to_owned())))
+                .to_vec(),
             free_items: vec!["Skin_Head_HideHelmet".to_owned(), "NoSuchItem".to_owned()],
         })
     }
@@ -448,6 +475,54 @@ mod tests {
             &parts(Some("Weapon+EquippableTwoHand+GreatSword+Melee"))
         ));
         assert!(!catalog.fits(0, &parts(Some("EquippableChest"))));
+    }
+
+    #[test]
+    fn a_gendered_appearance_stands_for_its_collection_skin() {
+        let catalog = catalog();
+        let chest = lowercase_crc32("Conquistador_Chest");
+        for gendered in ["Conquistador_Chest_T2", "f_Conquistador_Chest_T2"] {
+            assert_eq!(catalog.collection_skin(lowercase_crc32(gendered)), chest);
+            assert!(catalog.fits(
+                lowercase_crc32(gendered),
+                &parts(Some("EquippableChest+Armor+Light"))
+            ));
+        }
+        assert_eq!(
+            catalog.collection_skin(chest),
+            chest,
+            "a collection skin is its own"
+        );
+        let bow = lowercase_crc32("2hBowT3");
+        assert_eq!(catalog.collection_skin(bow), bow);
+    }
+
+    #[test]
+    fn the_retail_gendered_skin_calls_name_collected_skins() {
+        // Observed (`Hive_Transmog`): the skins of the 7 armor enables (5692) and the slot of
+        // each (`m_DynastyWarriorHeavy_Head`, `m_FrontWasteDeluxe_chest`, `_head`, `_legs`,
+        // `_feet`, `_gloves`, `m_SeanceMaskLeatherTeeth_head`).
+        const CALLS: [(u32, &str); 7] = [
+            (0xb051_8525, "EquippableHead"),
+            (0x9852_c157, "EquippableChest"),
+            (0xb7ed_cf81, "EquippableHead"),
+            (0xed06_7a97, "EquippableLegs"),
+            (0x2ee9_6dd2, "EquippableFeet"),
+            (0xba27_bcd4, "EquippableHands"),
+            (0x49a0_0f2e, "EquippableHead"),
+        ];
+        let bundle = crate::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
+        let catalog = SkinCatalog::from_tables(&bundle.tables);
+        for (call, slot) in CALLS {
+            let skin = catalog.collection_skin(call);
+            assert_ne!(skin, call, "{call:#010x} is a gendered appearance");
+            assert!(
+                catalog.by_item.values().any(|given| *given == skin),
+                "{call:#010x} stands for a skin an item gives"
+            );
+            let armor = parts(Some(&format!("{slot}+Armor+Heavy")));
+            assert!(catalog.fits(call, &armor), "{call:#010x} fits its {slot}");
+        }
     }
 
     #[test]

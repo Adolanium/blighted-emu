@@ -2164,7 +2164,7 @@ pub fn alias_slices(root: &Element) -> Result<Vec<AliasSlice>, LevelScriptError>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const ENCOUNTER: u64 = 0xa6;
@@ -2408,7 +2408,7 @@ mod tests {
         );
     }
 
-    fn named(name: &str, children: Vec<Element>) -> Element {
+    pub(crate) fn named(name: &str, children: Vec<Element>) -> Element {
         Element::with_children(lowercase_crc32(name), children)
     }
 
@@ -2416,7 +2416,7 @@ mod tests {
         Element::with_value(lowercase_crc32(name), bytes.to_vec())
     }
 
-    fn typed(mut element: Element, type_id: [u8; UUID_SIZE]) -> Element {
+    pub(crate) fn typed(mut element: Element, type_id: [u8; UUID_SIZE]) -> Element {
         element.type_id = type_id;
         element
     }
@@ -2429,7 +2429,7 @@ mod tests {
         named("element", vec![id_holder("EntityId", id)])
     }
 
-    fn asset_value(name: &str, guid: [u8; GUID_LEN], hint: &str) -> Element {
+    pub(crate) fn asset_value(name: &str, guid: [u8; GUID_LEN], hint: &str) -> Element {
         let mut bytes = guid.to_vec();
         bytes.resize(ASSET_HINT_LENGTH_AT, 0);
         bytes.extend(
@@ -2441,14 +2441,21 @@ mod tests {
         value(name, &bytes)
     }
 
-    fn transform(parent: u64, translation: [f32; 3]) -> Element {
+    /// The basis columns of an unturned transform.
+    pub(crate) const UNTURNED: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+    pub(crate) fn transform(parent: u64, translation: [f32; 3]) -> Element {
+        turned_transform(parent, UNTURNED, translation)
+    }
+
+    /// A transform component of the basis columns `columns`, then `translation`.
+    pub(crate) fn turned_transform(
+        parent: u64,
+        columns: [[f32; 3]; 3],
+        translation: [f32; 3],
+    ) -> Element {
         let mut floats = Vec::new();
-        for column in [
-            [1.0_f32, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0],
-            translation,
-        ] {
+        for column in [columns[0], columns[1], columns[2], translation] {
             for cell in column {
                 floats.extend(cell.to_be_bytes());
             }
@@ -2459,7 +2466,7 @@ mod tests {
         )
     }
 
-    fn entity(id: u64, name: &str, components: Vec<Element>) -> Element {
+    pub(crate) fn entity(id: u64, name: &str, components: Vec<Element>) -> Element {
         named(
             "element",
             vec![
@@ -2485,7 +2492,7 @@ mod tests {
         named("element", vec![class])
     }
 
-    fn slice(entities: Vec<Element>) -> Element {
+    pub(crate) fn slice(entities: Vec<Element>) -> Element {
         named(
             "root",
             vec![named(

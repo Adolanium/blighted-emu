@@ -1201,6 +1201,8 @@ pub struct PlayerContent {
     /// The settlements' crafting and refining station slots and slices; empty until the sim
     /// loads their file.
     pub town_stations: nw_content::town_stations::TownStations,
+    /// The building each settlement station slice spawns; empty until the sim loads their file.
+    pub station_buildings: nw_world::station_buildings::StationBuildings,
     /// The solids of the level's deferred slices, the settlement stations' among them; empty
     /// until the sim sets them from the level collision.
     pub slice_solids: SliceSolids,
@@ -2101,6 +2103,7 @@ impl PlayerContent {
             quick_course_paths: QuickCoursePaths::default(),
             town_props: nw_content::town_props::TownProps::default(),
             town_stations: nw_content::town_stations::TownStations::default(),
+            station_buildings: nw_world::station_buildings::StationBuildings::default(),
             slice_solids: SliceSolids::default(),
             encounter_roots: nw_content::town_props::TownProps::default(),
             encounter_objects: nw_content::town_props::TownProps::default(),

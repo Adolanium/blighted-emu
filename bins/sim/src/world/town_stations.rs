@@ -5,39 +5,59 @@
 //! into a view as a camp does; its use opens it as any crafting station
 //! ([`SimWorld::open_station`]), and recipes take its station type.
 //!
-//! A claim tier changes with a town project or a lost invasion ([`super::invasions`]): the slot
-//! then leaves every view and comes back as the new tier's slice, with a new id (Inferred: retail
-//! sent each tier as its own slice card at one place).
+//! Each shown station has its building beside it: the building slice its station slice spawns
+//! ([`nw_world::station_buildings`]), a card of its own with only a place state, on component
+//! [`BUILDING_PLACE_COMPONENT`], at the station's place moved by the building's offset turned
+//! as the station is ([`building_place`]). Observed: every retail building card of the
+//! captures named the building of the station at its place, refining `t3` stations the `t4`
+//! building (station buildings findings, 2026-12-20).
 //!
-//! A shown station's slice stands in every player's ground with its solids: the client stands on
-//! the station's floor, not on the terrain under it. So do the settlements' trading post
-//! buildings ([`super::trading_post_cards::solids`]) and the town props
-//! ([`nw_content::town_props`]: station buildings, lights, fireplaces, armories, house plots),
-//! which always stand. Each is a card of its slice with a place state, and the client puts the
-//! slice where that state places it, turned and scaled as it says; the open world's collision
-//! keeps each such slice at the origin of its own frame, and [`card_solids`] moves its solids to
-//! the card's place. Observed (live 2026-12-09, Monarch's Bluffs, patched client trace): the
-//! client stood on the trading post building's floors turned as its card sent it, where the
-//! level's own slice on that point stood 0.53 m lower and turned another way.
+//! A claim tier changes with a town project or a lost invasion ([`super::invasions`]): the slot
+//! then leaves every view and comes back as the new tier's slice with its building, each with a
+//! new id (Inferred: retail sent each tier as its own slice card at one place; the captures show
+//! a station and its building at another tier only between two visits).
+//!
+//! A shown station's slice and building stand in every player's ground with their solids: the
+//! client stands on the station's floor, not on the terrain under it. So do the settlements'
+//! trading post buildings ([`super::trading_post_cards::solids`]) and the town props
+//! ([`nw_content::town_props`]: lights, fireplaces, armories, house plots, and the station
+//! buildings of content without a building table), which always stand
+//! ([`super::town_props::standing`]). Each is a card of its slice with a place state, and the
+//! client puts the slice where that state places it, turned and scaled as it says; the open
+//! world's collision keeps each such slice at the origin of its own frame, and [`card_solids`]
+//! moves its solids to the card's place. Observed (live 2026-12-09, Monarch's Bluffs, patched
+//! client trace): the client stood on the trading post building's floors turned as its card
+//! sent it, where the level's own slice on that point stood 0.53 m lower and turned another
+//! way.
 
 use std::sync::Arc;
 
-use nw_content::town_props::TownProps;
+use nw_content::town_props::{ASSET_ID_LEN, TownProps};
 use nw_content::town_stations::{TownStationSlot, TownStations, station_tier};
 use nw_messages::{
     BundleMember, DYNAMIC_SLICE_SUB_ID, MemberState, PositionInTheWorldReplicatedState,
+    WorldPosition,
 };
-use nw_world::collision::{Affine, Body, IDENTITY_AFFINE, compose, place_of};
+use nw_world::collision::{Affine, Body, IDENTITY_AFFINE, compose, place_of, transform_vector};
 use nw_world::collision_index::CollisionIndex;
+use nw_world::station_buildings::StationBuildings;
 
 use crate::asset_solids::SliceSolids;
 
 use super::crafting::{Station, Stations, dynamic_ref};
-use super::town_props::spawned_station;
+use super::town_props::{spawned_station, standing, station_of};
 use super::{Player, SimWorld};
 
 /// Names the ids this server makes for settlement stations.
 const TOWN_STATION_NAMESPACE: u64 = 0x746f_776e_7374_6174;
+/// Names the ids this server makes for settlement station buildings.
+const TOWN_BUILDING_NAMESPACE: u64 = 0x746f_776e_6275_696c;
+/// The ids of the station buildings start here: a building's id is its station's above this,
+/// over the ids of every slot of a table.
+const BUILDING_IDS_AT: u64 = 1 << 20;
+/// The component of a station building's place state (Observed: all 133 retail building cards;
+/// the station's own place state is on component 2).
+const BUILDING_PLACE_COMPONENT: u64 = 1;
 /// Where the open world's collision keeps the solids of a slice the sim spawns by a card: the
 /// origin of the slice's own frame (content-tool `collision`).
 pub(super) const OWN_FRAME_ORIGIN: [f32; 3] = [0.0; 3];
@@ -50,12 +70,22 @@ const AXES: usize = 3;
 /// The ids of one slot: one per station type it can show.
 const IDS_PER_SLOT: usize = 8;
 
-/// The settlement stations this sim shows: per slot of the table, its slot key and the station
-/// type it shows.
+/// What one slot shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShownSlot {
+    /// The station's slot key.
+    station: u64,
+    /// The station building's slot key, when the station slice spawns one.
+    building: Option<u64>,
+    /// The station type it shows.
+    station_type: u8,
+}
+
+/// The settlement stations this sim shows: per slot of the table, what it shows.
 #[derive(Debug, Clone, Default)]
 pub(super) struct TownStationsShown {
-    shown: Vec<Option<(u64, u8)>>,
-    /// The solids of each slot's shown slice.
+    shown: Vec<Option<ShownSlot>>,
+    /// The solids of each slot's shown slice and building.
     bodies: Vec<Vec<Body>>,
     /// The solids of the trading post buildings and of the town props, which always stand;
     /// `None` before the first sync.
@@ -74,14 +104,15 @@ impl PartialEq for TownStationsShown {
 
 impl TownStationsShown {
     /// Shows each slot of `table` among `stations` as the slice of the claim tier `tier_of` gives
-    /// its territory and upgrade, with the slice's solids of `solids` at the slot's place; a
-    /// slot whose station type changed leaves every view and comes back as the new one (module
-    /// doc). The first sync adds the solids of the trading post buildings and of the town props
-    /// `props`.
+    /// its territory and upgrade with the building of `buildings` it spawns, with the solids of
+    /// `solids` of both; a slot whose station type changed leaves every view, with its
+    /// building, and comes back as the new one (module doc). The first sync adds the solids of
+    /// the trading post buildings and of the standing town props `props`.
     fn sync(
         &mut self,
         table: &TownStations,
         props: &TownProps,
+        buildings: &StationBuildings,
         stations: &mut Stations,
         solids: &SliceSolids,
         tier_of: impl Fn(u16, u8) -> u8,
@@ -92,29 +123,48 @@ impl TownStationsShown {
         let mut changed = self.standing.is_none();
         let standing = self.standing.get_or_insert_with(|| {
             let mut bodies = super::trading_post_cards::solids(solids);
-            bodies.extend(props_solids(props, solids));
+            bodies.extend(props_solids(props, buildings, solids));
             bodies
         });
         for (index, slot) in slots.iter().enumerate() {
             let tier = tier_of(slot.territory, slot.upgrade);
             let station_type = station_tier(slot.upgrade, tier);
             let shown = self.shown[index];
-            if shown.is_some_and(|(_, shown_type)| shown_type == station_type) {
+            if shown.is_some_and(|shown| shown.station_type == station_type) {
                 continue;
             }
-            if let Some((number, _)) = shown {
-                stations.remove_camp(number);
+            if let Some(shown) = shown {
+                stations.remove_camp(shown.station);
+                if let Some(building) = shown.building {
+                    stations.remove_camp(building);
+                }
             }
-            let station = town_station(table, index, slot, tier);
-            self.bodies[index] = station
-                .as_ref()
-                .zip(table.slice_of(slot, tier))
-                .zip(place_state(std::iter::once(slot.place.as_slice())))
-                .map(|((_, slice), place)| card_solids(solids, slice.asset, &place))
-                .unwrap_or_default();
-            self.shown[index] =
-                station.map(|station| (stations.place_camp(|_| station), station_type));
             changed = true;
+            self.shown[index] = None;
+            self.bodies[index].clear();
+            let Some(((id, station), slice)) =
+                town_station(table, index, slot, tier).zip(table.slice_of(slot, tier))
+            else {
+                continue;
+            };
+            let place = place_state(std::iter::once(slot.place.as_slice()));
+            let mut bodies = place
+                .as_ref()
+                .map(|place| card_solids(solids, slice.asset, place))
+                .unwrap_or_default();
+            let building = place
+                .as_ref()
+                .and_then(|place| town_building(buildings, solids, id, slice.asset, place))
+                .map(|(building_id, building, building_solids)| {
+                    bodies.extend(building_solids);
+                    stations.place_town_station(building_id, building)
+                });
+            self.bodies[index] = bodies;
+            self.shown[index] = Some(ShownSlot {
+                station: stations.place_town_station(id, station),
+                building,
+                station_type,
+            });
         }
         if changed {
             self.solids = solids.index([self.bodies.concat(), standing.clone()].concat());
@@ -133,6 +183,7 @@ impl SimWorld {
         self.town_stations.sync(
             &self.content.town_stations,
             &self.content.town_props,
+            &self.content.station_buildings,
             &mut self.stations,
             &self.content.slice_solids,
             |territory, upgrade| dominion.tier(territory, upgrade),
@@ -151,12 +202,16 @@ impl SimWorld {
     }
 }
 
-/// The solids of the town props `props`, each where its card's place state puts it
-/// ([`card_solids`]); a prop without a place state has none, as it is in no view.
-fn props_solids(props: &TownProps, solids: &SliceSolids) -> Vec<Body> {
-    props
-        .iter()
-        .filter_map(|prop| {
+/// The solids of the town props `props` that always stand (all but the station buildings of
+/// `buildings`), each where its card's place state puts it ([`card_solids`]); a prop without a
+/// place state has none, as it is in no view.
+fn props_solids(
+    props: &TownProps,
+    buildings: &StationBuildings,
+    solids: &SliceSolids,
+) -> Vec<Body> {
+    standing(props, buildings)
+        .filter_map(|(_, prop)| {
             place_state(prop.members.iter().map(Vec::as_slice))
                 .map(|place| card_solids(solids, prop.asset, &place))
         })
@@ -186,19 +241,9 @@ pub(super) fn card_solids(
     asset: [u8; 16],
     place: &PositionInTheWorldReplicatedState,
 ) -> Vec<Body> {
-    let Some(at) = place.position else {
+    let Some(card) = card_place(place) else {
         return Vec::new();
     };
-    let turn = place
-        .rotation
-        .map_or(NO_TURN, |rotation| rotation.quaternion());
-    let factors = place
-        .scale
-        .map_or([UNIT_SCALE; AXES], |scale| scale.factors());
-    let card = compose(
-        &place_of(turn, UNIT_SCALE, [at.x, at.y, at.z()]),
-        &scaled(factors),
-    );
     solids
         .bodies_of(asset, DYNAMIC_SLICE_SUB_ID, OWN_FRAME_ORIGIN)
         .into_iter()
@@ -207,6 +252,71 @@ pub(super) fn card_solids(
             place: compose(&card, &body.place),
         })
         .collect()
+}
+
+/// Where the place state `place` puts the slice of its card: moved, turned and scaled as it
+/// says; `None` when it holds no position.
+fn card_place(place: &PositionInTheWorldReplicatedState) -> Option<Affine> {
+    let at = place.position?;
+    let turn = place
+        .rotation
+        .map_or(NO_TURN, |rotation| rotation.quaternion());
+    let factors = place
+        .scale
+        .map_or([UNIT_SCALE; AXES], |scale| scale.factors());
+    Some(compose(
+        &place_of(turn, UNIT_SCALE, [at.x, at.y, at.z()]),
+        &scaled(factors),
+    ))
+}
+
+/// The place state of a station building whose station's place state is `place` and whose
+/// offset in the station's own frame is `offset`: the station's, moved east and north by the
+/// offset turned and scaled as the station is (Observed: the retail `alchemy_t2` buildings
+/// stood 1.451 m from their stations, in the direction of each station's turn, with the
+/// station's height, turn and scale bytes); `None` when it holds no position.
+fn building_place(
+    place: &PositionInTheWorldReplicatedState,
+    offset: [f32; 2],
+) -> Option<PositionInTheWorldReplicatedState> {
+    let at = place.position?;
+    let [east, north, _] = transform_vector(&card_place(place)?, [offset[0], offset[1], 0.0]);
+    Some(PositionInTheWorldReplicatedState {
+        position: Some(WorldPosition {
+            x: at.x + east,
+            y: at.y + north,
+            z_raw: at.z_raw,
+        }),
+        ..*place
+    })
+}
+
+/// The building that the station slice of asset `station_asset` spawns ([`StationBuildings`]),
+/// for the station of id `station_id` whose place state is `place`: its id (the station's above
+/// [`BUILDING_IDS_AT`]), a card of its slice with only its place state ([`building_place`]),
+/// and the solids of `solids` there. `None` when the slice spawns no building of `buildings`
+/// or the place holds no position.
+fn town_building(
+    buildings: &StationBuildings,
+    solids: &SliceSolids,
+    station_id: u64,
+    station_asset: [u8; ASSET_ID_LEN],
+    place: &PositionInTheWorldReplicatedState,
+) -> Option<(u64, Station, Vec<Body>)> {
+    let building = buildings.of_station(station_asset)?;
+    let placed = building_place(place, building.offset)?;
+    let id = BUILDING_IDS_AT + station_id;
+    let station = station_of(
+        dynamic_ref(TOWN_BUILDING_NAMESPACE, usize::try_from(id).ok()?),
+        building.asset,
+        vec![BundleMember {
+            component: BUILDING_PLACE_COMPONENT,
+            state: MemberState::Position(placed),
+        }],
+        String::new(),
+        Vec::new(),
+    )?;
+    Some((id, station, card_solids(solids, building.asset, &placed)))
 }
 
 /// The place that scales by `factors` along x, y and z.
@@ -218,23 +328,25 @@ fn scaled(factors: [f32; AXES]) -> Affine {
     place
 }
 
-/// The station slot `slot` (index `index` of `table`) shows at the claim tier `tier`; `None`
-/// when the table has no slice for it or its states do not read.
+/// The station slot `slot` (index `index` of `table`) shows at the claim tier `tier`, with its
+/// own number (the slot and the slice tier); `None` when the table has no slice for it or its
+/// states do not read.
 fn town_station(
     table: &TownStations,
     index: usize,
     slot: &TownStationSlot,
     tier: u8,
-) -> Option<Station> {
+) -> Option<(u64, Station)> {
     let slice = table.slice_of(slot, tier)?;
     let id = index * IDS_PER_SLOT + usize::from(slice.tier);
-    spawned_station(
+    let station = spawned_station(
         dynamic_ref(TOWN_STATION_NAMESPACE, id),
         slice.asset,
         std::iter::once(slot.place.as_slice()).chain(slice.members.iter().map(Vec::as_slice)),
         slice.station_type.clone(),
         slice.name.as_bytes().to_vec(),
-    )
+    )?;
+    Some((id as u64, station))
 }
 
 #[cfg(test)]
@@ -268,11 +380,128 @@ mod tests {
         world
     }
 
+    /// The asset ids of the test table's type-3 and type-4 smelter slices.
+    const SMELTER_3: &str = "3c6f2d1aa36a5a1b8a4f2e7b9d1c0e55";
+    const SMELTER_4: &str = "1170a97191f759ac97698f128ab0609a";
+    /// The buildings of the two smelter slices.
+    const BUILDING_3: [u8; ASSET_ID_LEN] = [0x33; ASSET_ID_LEN];
+    const BUILDING_4: [u8; ASSET_ID_LEN] = [0x44; ASSET_ID_LEN];
+    /// The type-4 building stands this far east in its station's frame, as the retail
+    /// `alchemy_t2` building does (paks 25810808).
+    const BUILDING_4_OFFSET: [f32; 2] = [1.450_927_7, 0.0];
+
+    fn asset(hex: &str) -> [u8; ASSET_ID_LEN] {
+        let mut asset = [0; ASSET_ID_LEN];
+        hex::decode_to_slice(hex, &mut asset).expect("asset id");
+        asset
+    }
+
+    /// [`world`] with a building for each smelter slice.
+    fn world_with_buildings() -> SimWorld {
+        use nw_world::station_buildings::StationBuilding;
+        let building = |station: &str, asset, offset| StationBuilding {
+            station: station.to_owned(),
+            station_asset: self::asset(station),
+            slice: String::new(),
+            asset,
+            offset,
+        };
+        let mut world = world();
+        world.content = Arc::new(PlayerContent {
+            town_stations: TownStations::parse(TABLE).expect("table"),
+            station_buildings: StationBuildings::of([
+                building(SMELTER_3, BUILDING_3, [0.0; 2]),
+                building(SMELTER_4, BUILDING_4, BUILDING_4_OFFSET),
+            ]),
+            ..PlayerContent::default()
+        });
+        world
+    }
+
+    /// The card asset and the place state of the station or building of slot key `number`.
+    fn card_and_place(world: &SimWorld, number: u64) -> ([u8; ASSET_ID_LEN], Vec<BundleMember>) {
+        let members = world.stations.members(number).expect("members");
+        let asset = match &members[0].state {
+            MemberState::GdeMetadata(card) => card.asset.expect("asset").id,
+            other => panic!("not a card: {other:?}"),
+        };
+        (asset, members[1..].to_vec())
+    }
+
+    #[test]
+    fn a_raised_claim_tier_swaps_the_building_with_the_station() {
+        let mut world = world_with_buildings();
+        world.tick_town_stations();
+        let station_place = place_state(std::iter::once(
+            world.content.town_stations.slots()[0].place.as_slice(),
+        ))
+        .expect("the slot's place");
+        let first = world.town_stations.shown[0].expect("shown");
+        let old = first.building.expect("the type-3 smelter's building");
+        assert_eq!(
+            card_and_place(&world, old),
+            (
+                BUILDING_3,
+                vec![BundleMember {
+                    component: BUILDING_PLACE_COMPONENT,
+                    state: MemberState::Position(station_place),
+                }]
+            ),
+            "a card of its slice and the station's place, on its own component"
+        );
+        let table = Arc::clone(&world.content);
+        world.town_stations.sync(
+            &table.town_stations,
+            &table.town_props,
+            &table.station_buildings,
+            &mut world.stations,
+            &table.slice_solids,
+            |territory, upgrade| u8::from(territory == 6 && upgrade == 9),
+        );
+        assert!(
+            world.stations.members(old).is_none(),
+            "the old building left the views with its station"
+        );
+        let new = world.town_stations.shown[0]
+            .and_then(|shown| shown.building)
+            .expect("the type-4 smelter's building");
+        assert_ne!(new, old, "a new slot key");
+        let (card, members) = card_and_place(&world, new);
+        assert_eq!(card, BUILDING_4);
+        let [
+            BundleMember {
+                component: BUILDING_PLACE_COMPONENT,
+                state: MemberState::Position(placed),
+            },
+        ] = members.as_slice()
+        else {
+            panic!("only its place: {members:?}");
+        };
+        let (from, to) = (
+            station_place.position.expect("station"),
+            placed.position.expect("building"),
+        );
+        let moved = (to.x - from.x).hypot(to.y - from.y);
+        assert!(
+            (moved - BUILDING_4_OFFSET[0]).abs() < 1e-3,
+            "it stands its offset from the station: {moved}"
+        );
+        assert_eq!(
+            (to.z_raw, placed.rotation, placed.scale),
+            (from.z_raw, station_place.rotation, station_place.scale),
+            "with the station's height, turn and scale"
+        );
+    }
+
     #[test]
     fn a_settlement_station_stands_at_its_place_as_its_tier_s_slice() {
         let mut world = world();
         world.tick_town_stations();
-        let (number, station_type) = world.town_stations.shown[0].expect("shown");
+        let ShownSlot {
+            station: number,
+            station_type,
+            ..
+        } = world.town_stations.shown[0].expect("shown");
         assert_eq!(station_type, 3, "a new town's smelter: claim tier 0 + 3");
         let members = world.stations.members(number).expect("members");
         assert_eq!(members.len(), 5, "card, place and the three slice states");
@@ -295,9 +524,27 @@ mod tests {
         assert_eq!(near, [number], "it stands at the retail smelter's place");
         world.tick_town_stations();
         assert_eq!(
-            world.town_stations.shown[0].map(|(shown, _)| shown),
+            world.town_stations.shown[0].map(|shown| shown.station),
             Some(number),
             "an unchanged tier keeps the station"
+        );
+    }
+
+    #[test]
+    fn every_sim_gives_a_settlement_station_the_same_slot_key() {
+        let mut first = world();
+        let mut second = world();
+        let table = TownStations::parse(TABLE).expect("table");
+        let (_, camp) = town_station(&table, 0, &table.slots()[0], 0).expect("station");
+        second.stations.place_camp(|_| camp);
+        first.tick_town_stations();
+        second.tick_town_stations();
+        let key = |world: &SimWorld| world.town_stations.shown[0].map(|shown| shown.station);
+        assert!(key(&first).is_some());
+        assert_eq!(
+            key(&first),
+            key(&second),
+            "a camp placed first on one sim does not move the station's key"
         );
     }
 
@@ -311,6 +558,7 @@ mod tests {
         let table = TownStations::parse(TABLE).expect("table");
         let at = town_station(&table, 0, &table.slots()[0], 0)
             .expect("station")
+            .1
             .position;
         let mut place = IDENTITY_AFFINE;
         place[2][3] = FLOOR_HALF_M;
@@ -438,7 +686,11 @@ mod tests {
             ..LevelCollision::default()
         };
         let index = Arc::new(CollisionIndex::new(collision.clone()));
-        let bodies = props_solids(&props, &SliceSolids::of(&collision, &index));
+        let bodies = props_solids(
+            &props,
+            &StationBuildings::default(),
+            &SliceSolids::of(&collision, &index),
+        );
         assert_eq!(bodies.len(), 1);
         let centre = nw_world::collision::transform_point(&bodies[0].place, [0.0; 3]);
         let expected = [AT[0], AT[1] + BOX_EAST_M * SCALE, AT[2]];
@@ -460,7 +712,7 @@ mod tests {
         const INTERACTION: u64 = 18_148_271_865_582_212_903;
         let mut world = world();
         world.tick_town_stations();
-        let (number, _) = world.town_stations.shown[0].expect("shown");
+        let number = world.town_stations.shown[0].expect("shown").station;
         let gde_ref = world
             .stations
             .members(number)
@@ -494,16 +746,21 @@ mod tests {
     fn a_raised_claim_tier_puts_the_next_slice_in_the_old_one_s_place() {
         let mut world = world();
         world.tick_town_stations();
-        let (old, _) = world.town_stations.shown[0].expect("shown");
+        let old = world.town_stations.shown[0].expect("shown").station;
         let table = Arc::clone(&world.content);
         world.town_stations.sync(
             &table.town_stations,
             &table.town_props,
+            &table.station_buildings,
             &mut world.stations,
             &table.slice_solids,
             |territory, upgrade| u8::from(territory == 6 && upgrade == 9),
         );
-        let (new, station_type) = world.town_stations.shown[0].expect("shown again");
+        let ShownSlot {
+            station: new,
+            station_type,
+            ..
+        } = world.town_stations.shown[0].expect("shown again");
         assert_eq!(station_type, 4, "claim tier 1: Smelting4");
         assert_ne!(new, old, "a new slot key: the old station left the views");
         assert!(world.stations.members(old).is_none());
@@ -570,6 +827,63 @@ mod retail_tests {
             );
         }
     }
+    /// The station buildings of build 25810808 (`content-tool station-buildings`).
+    const RETAIL_STATION_BUILDINGS: usize = 58;
+    /// The station building cards of the captures (`open-world/town-props.json`).
+    const RETAIL_BUILDING_CARDS: usize = 133;
+    /// The claim tiers a settlement has (its stations of type tier + 2 or + 3 reach 5 at 3).
+    const CLAIM_TIERS: std::ops::RangeInclusive<u8> = 0..=3;
+
+    /// Every retail building card the captures hold is a building the sim shows for a slot at
+    /// some claim tier, at the place and with the bytes retail sent: the station-to-building
+    /// link and the offset of the paks give the captured buildings.
+    #[test]
+    fn every_retail_station_building_is_the_building_of_its_station_at_its_place() {
+        use std::collections::HashSet;
+
+        use nw_content::layout::{TOWN_PROPS, repo_layout};
+        use nw_content::town_props::TownProps;
+        use nw_content::town_stations::TownStations;
+        use nw_world::station_buildings::StationBuildings;
+
+        use super::{SliceSolids, place_state, town_building, town_station};
+
+        let layout = repo_layout();
+        let table = TownStations::load(&layout).expect("town stations");
+        let props = TownProps::load(&layout, TOWN_PROPS).expect("town props");
+        let buildings = StationBuildings::load(&layout).expect("station buildings");
+        assert_eq!(buildings.len(), RETAIL_STATION_BUILDINGS);
+        let mut shown = HashSet::new();
+        for (index, slot) in table.slots().iter().enumerate() {
+            let place = place_state(std::iter::once(slot.place.as_slice())).expect("place");
+            for tier in CLAIM_TIERS {
+                let (id, _) = town_station(&table, index, slot, tier).expect("station");
+                let slice = table.slice_of(slot, tier).expect("slice");
+                let (_, building, _) =
+                    town_building(&buildings, &SliceSolids::default(), id, slice.asset, &place)
+                        .unwrap_or_else(|| panic!("slot {index} at tier {tier}: no building"));
+                let card = match &building.members[0].state {
+                    nw_messages::MemberState::GdeMetadata(card) => card.asset.expect("asset").id,
+                    other => panic!("not a card: {other:?}"),
+                };
+                shown.insert((card, building.members[1].encode().expect("place")));
+            }
+        }
+        let cards: Vec<_> = props
+            .iter()
+            .filter(|prop| buildings.is_building(prop.asset))
+            .collect();
+        assert_eq!(cards.len(), RETAIL_BUILDING_CARDS);
+        for prop in cards {
+            assert!(
+                shown.contains(&(prop.asset, prop.members[0].clone())),
+                "{}: {}",
+                hex::encode(prop.asset),
+                hex::encode(&prop.members[0])
+            );
+        }
+    }
+
     const CRAFTS_PER_SETTLEMENT: usize = 10;
     /// Monarch's Bluffs (`12A_MSQ` story).
     const MONARCHS_BLUFFS: u16 = 12;
@@ -605,8 +919,9 @@ mod retail_tests {
                 .town_stations
                 .slice_of(slot, tier)
                 .unwrap_or_else(|| panic!("slot {index}: no slice at tier {tier}"));
-            let (shown, _) = world.town_stations.shown[index]
-                .unwrap_or_else(|| panic!("slot {index}: not shown"));
+            let shown = world.town_stations.shown[index]
+                .unwrap_or_else(|| panic!("slot {index}: not shown"))
+                .station;
             let card = world
                 .stations
                 .members(shown)

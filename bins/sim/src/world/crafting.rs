@@ -48,6 +48,7 @@ use nw_messages::{
     committed_resource,
 };
 use nw_sim_core::Position;
+use nw_world::station_buildings::StationBuildings;
 use nw_world::stations::CraftingStation;
 use uuid::Uuid;
 
@@ -69,6 +70,10 @@ pub(super) const STATION_ENTITY_BASE: u64 = 1 << 37;
 /// take the upper half of the station range (the level has far fewer than `1 << 36` stations),
 /// below the loot bags (`1 << 38`).
 const CAMP_ENTITY_BASE: u64 = STATION_ENTITY_BASE | (1 << 36);
+/// First slot key of a settlement station ([`super::town_stations`]): the station's own number
+/// is added, so every sim gives one station the same key and a handed-over client keeps its
+/// slots. It takes the quarter of the station range below the camps.
+const TOWN_STATION_ENTITY_BASE: u64 = STATION_ENTITY_BASE | (1 << 35);
 /// The component of a spawn card.
 pub(super) const CARD_COMPONENT: u64 = 0;
 /// The status of an accepted and of a refused station interaction.
@@ -259,12 +264,13 @@ pub(super) const fn list_at<T>(version: u64, elements: Vec<T>) -> FullList<T> {
 
 impl Stations {
     /// The level's `stations`, whose blueprints cost `costs`, then the settlements' trading
-    /// posts ([`super::trading_post_cards`]) and the settlement props `props`
-    /// ([`super::town_props`]).
+    /// posts ([`super::trading_post_cards`]) and the settlement props `props` but the station
+    /// buildings of `buildings` ([`super::town_props::stations`]).
     pub(super) fn build(
         stations: &[CraftingStation],
         costs: &StructureCosts,
         props: &TownProps,
+        buildings: &StationBuildings,
     ) -> Self {
         let mut stations: Vec<Station> = stations
             .iter()
@@ -280,7 +286,7 @@ impl Stations {
             })
             .collect();
         stations.extend(super::trading_post_cards::stations());
-        stations.extend(super::town_props::stations(props));
+        stations.extend(super::town_props::stations(props, buildings));
         let by_ref = stations
             .iter()
             .enumerate()
@@ -319,6 +325,14 @@ impl Stations {
         let number = CAMP_ENTITY_BASE + self.camps_placed;
         self.camps_placed += 1;
         self.camps.insert(number, station(number));
+        number
+    }
+
+    /// Puts the settlement station `station` in at the slot key of its own number `id`, the same
+    /// on every sim; returns the key.
+    pub(super) fn place_town_station(&mut self, id: u64, station: Station) -> u64 {
+        let number = TOWN_STATION_ENTITY_BASE + id;
+        self.camps.insert(number, station);
         number
     }
 
@@ -1280,7 +1294,12 @@ mod tests {
 
     #[test]
     fn a_station_goes_out_on_view_entry_only_and_names_its_answer() {
-        let stations = Stations::build(&[campfire()], &costs(), &TownProps::default());
+        let stations = Stations::build(
+            &[campfire()],
+            &costs(),
+            &TownProps::default(),
+            &StationBuildings::default(),
+        );
         let number = STATION_ENTITY_BASE;
         assert_eq!(
             stations.numbers_near(NEAR, RADIUS_M).collect::<Vec<_>>(),

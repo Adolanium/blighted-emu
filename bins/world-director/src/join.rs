@@ -926,6 +926,7 @@ fn player_travel(saved: SavedTravel) -> PlayerTravel {
             blueprint: camp.blueprint,
         }),
         visited_towns: saved.visited_towns,
+        inside_home: saved.inside_home,
     }
 }
 
@@ -1612,6 +1613,7 @@ mod tests {
                 blueprint: CAMP_BLUEPRINT,
             }),
             visited_towns: vec![VISITED_TOWN],
+            inside_home: Some(plot),
         };
         let travel = player_travel(saved);
         assert_eq!(travel.waypoint.map(StoredPoint::bits), Some(position));
@@ -1664,6 +1666,7 @@ mod tests {
             })
         );
         assert_eq!(travel.visited_towns, [VISITED_TOWN]);
+        assert_eq!(travel.inside_home, Some(plot));
     }
 
     #[test]

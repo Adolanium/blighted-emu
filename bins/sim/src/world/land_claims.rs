@@ -72,7 +72,7 @@ use nw_db::{
     territory_wars,
 };
 use nw_messages::gde::AssetId;
-use nw_messages::items::FullList;
+use nw_messages::items::{FIRST_VERSION, FullList};
 use nw_messages::land_claim::CLAIM_POSITIONS;
 use nw_messages::position::{PositionInTheWorldReplicatedState, WorldPosition};
 use nw_messages::social::crest_of_bytes;
@@ -183,13 +183,16 @@ pub(super) fn station_fee(details: &RecipeDetails, crafts: u32) -> u32 {
 }
 
 /// One value per claim.
-fn per_claim<T: Clone>(value: T) -> Option<ReplicatedList<T>> {
-    all_claims(vec![value; CLAIM_KEYS.len()])
+fn per_claim<T: Clone>(version: u64, value: T) -> Option<ReplicatedList<T>> {
+    all_claims(version, vec![value; CLAIM_KEYS.len()])
 }
 
-/// A full list of the claims' `values`, by claim index.
-fn all_claims<T>(values: Vec<T>) -> Option<ReplicatedList<T>> {
-    Some(ReplicatedList::Full(FullList::first(values)))
+/// A full list of the claims' `values`, by claim index, of list `version`.
+fn all_claims<T>(version: u64, values: Vec<T>) -> Option<ReplicatedList<T>> {
+    Some(ReplicatedList::Full(FullList {
+        version: Some(version),
+        elements: values,
+    }))
 }
 
 /// The claim entry of `owner`: the company id is its UUID bytes, as the company states of the
@@ -446,46 +449,57 @@ pub(super) struct Territories {
 }
 
 impl Territories {
+    /// The version of the claim lists: it rises with [`Self::version`], so the client takes a
+    /// re-sent state (it keeps a list of the version it has; retail raises a list's version at
+    /// each send, town board note 2026-11-14, 1880 sign-up lists).
+    const fn list_version(&self) -> u64 {
+        FIRST_VERSION.saturating_add(self.version)
+    }
+
     /// The manager state of the claims.
     fn state(&self) -> LandClaimManagerState {
         LandClaimManagerState {
-            fcp_lock_timers: all_claims(self.control.locks()),
+            fcp_lock_timers: all_claims(self.list_version(), self.control.locks()),
             // Observed: one retail ledger leaves the anchor out; Inferred: no anchor while no
             // lock runs.
             fcp_lock_anchor: self.control.anchor_ms(),
-            claim_keys: all_claims(CLAIM_KEYS.to_vec()),
+            claim_keys: all_claims(self.list_version(), CLAIM_KEYS.to_vec()),
             conflict_faction: self.per_conflict(|conflict| conflict.conflict_faction, NO_FACTION),
             conflict_lottery_end_time: self
                 .per_conflict(|conflict| ns_of(conflict.lottery_end_ms), NO_TIME),
             conflict_start_time: self
                 .per_conflict(|conflict| ns_of(conflict.conflict_start_ms), NO_TIME),
             darkness_threshold: all_claims(
+                self.list_version(),
                 CLAIM_KEYS
                     .iter()
                     .map(|key| self.dominion.level(*key))
                     .collect(),
             ),
             darkness_cycle_end_time: all_claims(
+                self.list_version(),
                 CLAIM_KEYS
                     .iter()
                     .map(|key| self.dominion.cycle_end_ns(*key))
                     .collect(),
             ),
-            faction_control_point_data: all_claims(self.control.data()),
+            faction_control_point_data: all_claims(self.list_version(), self.control.data()),
             faction_influence: [0, 1, 2].map(|faction| {
                 self.per_conflict(|conflict| conflict.influence[faction], NO_INFLUENCE)
             }),
-            governance: per_claim(TERRITORY_GOVERNANCE),
+            governance: per_claim(self.list_version(), TERRITORY_GOVERNANCE),
             influence_race_start_time: self
                 .per_conflict(|conflict| ns_of(conflict.race_start_ms), NO_TIME),
-            positions: all_claims(CLAIM_POSITIONS.to_vec()),
+            positions: all_claims(self.list_version(), CLAIM_POSITIONS.to_vec()),
             progression: all_claims(
+                self.list_version(),
                 CLAIM_KEYS
                     .iter()
                     .map(|key| self.dominion.progression(*key))
                     .collect(),
             ),
             owners: all_claims(
+                self.list_version(),
                 CLAIM_KEYS
                     .iter()
                     .map(|key| self.owners.get(key).cloned().unwrap_or(ClaimOwner::NONE))
@@ -506,6 +520,7 @@ impl Territories {
         T: Clone,
     {
         all_claims(
+            self.list_version(),
             CLAIM_KEYS
                 .iter()
                 .map(|key| self.conflicts.get(key).map_or(none.clone(), &value))
@@ -820,6 +835,11 @@ impl Territories {
     /// The influence gains that wait for the next read job.
     pub(super) fn gains_for_test(&self) -> &[InfluenceGain] {
         &self.gains
+    }
+
+    /// The town project points that wait for the next read job.
+    pub(super) fn points_for_test(&self) -> &[ProjectPoints] {
+        &self.points
     }
 }
 
@@ -1144,6 +1164,37 @@ mod tests {
         );
         territories.read_soon();
         assert_eq!(territories.take_jobs(NOW_MS + 1, Vec::new(), 0).len(), 1);
+    }
+
+    #[test]
+    fn a_new_owner_goes_out_with_newer_claim_lists() {
+        let list_version = |state: &LandClaimManagerState| match &state.owners {
+            Some(ReplicatedList::Full(list)) => list.version,
+            other => panic!("full owners list, got {other:?}"),
+        };
+        let mut territories = Territories::default();
+        let mut sent = None;
+        let first = territories
+            .members_due(&mut sent)
+            .expect("members")
+            .expect("first");
+        let before = list_version(&claims_of(first.last().expect("claims")));
+        assert_eq!(before, Some(FIRST_VERSION));
+        territories.done(read_done(vec![owner()]));
+        let again = territories
+            .members_due(&mut sent)
+            .expect("members")
+            .expect("re-sent");
+        let after = claims_of(&again[0]);
+        assert!(
+            owners_of(&after)
+                .iter()
+                .any(|owner| owner.guild_name == COMPANY_NAME.as_bytes())
+        );
+        assert!(
+            list_version(&after) > before,
+            "the client keeps a list of the version it has"
+        );
     }
 
     #[test]

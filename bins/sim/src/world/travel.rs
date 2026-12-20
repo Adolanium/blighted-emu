@@ -337,6 +337,8 @@ pub(super) struct TravelState {
     plot: Option<[u8; RAW_ID_LEN]>,
     /// The plot of the house the player is in.
     inside: Option<[u8; RAW_ID_LEN]>,
+    /// The house it logged in inside: its client loads into it after the own card.
+    login_inside_due: bool,
     /// The states its client does not have yet.
     due: StatesDue,
     /// Its placed camp's entity in this sim.
@@ -360,16 +362,22 @@ pub(super) struct TravelState {
 }
 
 impl TravelState {
-    /// The state of a player with the saved state `saved`: its marker goes out after its card.
     /// The inn the player is bound to (its capital's entity id).
     pub(super) const fn bound_inn(&self) -> Option<u64> {
         self.saved.inn
     }
 
-    /// The client's house and home point lists go on above `versions` (0 for none).
+    /// The state of a player with the saved state `saved`: its marker goes out after its card,
+    /// and it is inside the own house it was inside. The client's house and home point lists go
+    /// on above `versions` (0 for none).
     pub(super) fn of(saved: PlayerTravel, versions: ListVersions) -> Self {
+        let inside = saved
+            .inside_home
+            .filter(|plot| saved.homes.iter().any(|home| &home.plot == plot));
         Self {
             waypoint_due: saved.waypoint.is_some(),
+            plot: inside,
+            inside,
             saved,
             due: StatesDue::ALL,
             houses_version: versions.houses.max(FIRST_VERSION),
@@ -414,9 +422,10 @@ impl TravelState {
     }
 
     /// What a save or a handoff carries: a camp that is not built yet stays out
-    /// ([`CampBuild`]).
+    /// ([`CampBuild`]), and the house it is in only when it is its own.
     pub(super) fn carried(&self) -> PlayerTravel {
         let mut carried = self.saved.clone();
+        carried.inside_home = self.inside.filter(|plot| self.home(plot).is_some());
         if self.camp_build.is_some() {
             carried.placed_camp = None;
         }
@@ -485,6 +494,12 @@ impl TravelState {
     /// The plot of the house it is in.
     pub(super) const fn inside(&self) -> Option<[u8; RAW_ID_LEN]> {
         self.inside
+    }
+
+    /// A login: a player inside its house loads into it after its card (retail
+    /// `login_into_an_expired_upkeep_house`: 3951 and 3696, 0.4 to 0.7 s after the login).
+    pub(super) const fn logged_in(&mut self) {
+        self.login_inside_due = self.inside.is_some();
     }
 
     /// The plot of its last housing interaction.
@@ -1123,9 +1138,14 @@ impl SimWorld {
         let ground = &*self.ground;
         let mut channels = Vec::new();
         let mut unstucks = Vec::new();
+        let mut homecomings = Vec::new();
         let mut query = self.world.query::<(Entity, &mut Player, &Vitals)>();
         for (entity, mut player, vitals) in query.iter_mut(&mut self.world) {
             let number = player.number;
+            if player.travel.login_inside_due && player.own_card_sent {
+                player.travel.login_inside_due = false;
+                homecomings.push((entity, number));
+            }
             if !vitals.health.is_dead()
                 && let Some(at) = player.last_grounded
                 && on_floor(ground, at)
@@ -1174,6 +1194,9 @@ impl SimWorld {
         }
         for (entity, number, target) in unstucks {
             self.complete_unstuck(entity, number, target, now_ms);
+        }
+        for (entity, number) in homecomings {
+            self.send_plot_transition(entity, number);
         }
     }
 
@@ -3940,6 +3963,151 @@ mod tests {
             plot_ref().extra,
             "the ids were learnt"
         );
+    }
+
+    /// A plot transition: the loading screen and the end of the channel.
+    const TRANSITION: usize = 2;
+
+    /// The plot transitions (3951 and 3696) among `messages`.
+    fn plot_transitions(messages: &[ServerMessage]) -> usize {
+        messages
+            .iter()
+            .filter(|message| {
+                matches!(
+                    message,
+                    ServerMessage::TeleportWithLoadingScreen(_)
+                        | ServerMessage::Travel(TravelServerMsg::FastTravelCompleted { .. })
+                )
+            })
+            .count()
+    }
+
+    #[test]
+    fn a_player_that_logs_out_in_its_house_logs_in_inside_it() {
+        use crate::world::tests::{SERVER_TIME, admit_at};
+        const AFTER_LOGIN_MS: u64 = NOW + 3;
+        /// The ticks after the card that may carry the transition.
+        const TICKS: u64 = 3;
+        let (mut world, entity) = home_owner(TIER_2_COST);
+        assert!(world.travel_interaction(
+            entity,
+            PLAYER,
+            request(kind::HOUSING_QUICK_ENTER, 0),
+            b"@ui_housing",
+            NOW + 2
+        ));
+        assert_eq!(
+            plot_transitions(&answers(&mut world, NOW + 2)),
+            TRANSITION,
+            "it went in"
+        );
+        let departure = world.leave(&connection(PLAYER)).expect("departure");
+        let travel = departure.progression.expect("saved").travel;
+        assert_eq!(travel.inside_home, Some(PLOT), "the save keeps the house");
+        let arrive = |world: &mut SimWorld, login: bool| {
+            let mut admit = admit_at(PLAYER, START_X, login);
+            admit.progression.travel = travel.clone();
+            world
+                .admit(&admit, AFTER_LOGIN_MS, SERVER_TIME)
+                .expect("admit");
+            let entity = world.player_by_number(PLAYER).expect("player");
+            let player = world.world.get::<Player>(entity).expect("player");
+            assert_eq!(player.travel.inside(), Some(PLOT));
+            let housing = housing_state(&player.travel, &world.content.travel, NOW);
+            assert_eq!(housing.is_within_a_plot, Some(true));
+            assert_eq!(housing.phased_plot, Some(plot_ref().facet));
+            assert_eq!(
+                plot_transitions(&answers(world, AFTER_LOGIN_MS)),
+                0,
+                "nothing before the card"
+            );
+            let after_card = AFTER_LOGIN_MS + crate::world::OWN_CARD_DELAY_MS;
+            (0..TICKS)
+                .map(|step| plot_transitions(&answers(world, after_card + step)))
+                .sum::<usize>()
+        };
+        assert_eq!(
+            arrive(&mut world, true),
+            TRANSITION,
+            "a login loads into the house once"
+        );
+        world.leave(&connection(PLAYER)).expect("departure");
+        assert_eq!(
+            arrive(&mut world, false),
+            0,
+            "a handoff keeps the client where it is"
+        );
+    }
+
+    #[test]
+    fn an_overdue_house_can_be_entered_again_and_its_tax_paid_late() {
+        // Retail `enter_into_a_disabled_house`: in, out, in again, then the tax paid (952 = 1).
+        const OVERDUE_MS: u64 = 86_400_000;
+        let (mut world, entity) = home_owner(TIER_2_COST);
+        travel_answers(&mut world, NOW + 2);
+        let tax = u64::from(
+            world
+                .content
+                .travel
+                .housing
+                .tax(world.content.travel.house_type(0).expect("house type")),
+        );
+        let overdue_ms = world.unix_ms() - OVERDUE_MS;
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.coins = tax;
+            player.travel.saved.homes[0].record.taxes_due_ms = overdue_ms;
+        }
+        let inside = |world: &SimWorld| {
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .travel
+                .inside()
+        };
+        let enter = |world: &mut SimWorld, now_ms: u64| {
+            assert!(world.travel_interaction(
+                entity,
+                PLAYER,
+                request(kind::HOUSING_QUICK_ENTER, 0),
+                b"@ui_housing",
+                now_ms
+            ));
+            plot_transitions(&answers(world, now_ms))
+        };
+        assert_eq!(
+            enter(&mut world, NOW + 3),
+            TRANSITION,
+            "an overdue house lets it in"
+        );
+        assert_eq!(inside(&world), Some(PLOT));
+        call(
+            &mut world,
+            TravelClientMsg::ExitPlot {
+                header: header(component::PLAYER_HOUSING, PLAYER),
+                plot: plot_ref(),
+            },
+            NOW + 4,
+        );
+        answers(&mut world, NOW + 4);
+        assert_eq!(inside(&world), None);
+        assert_eq!(enter(&mut world, NOW + 5), TRANSITION, "and again");
+        housing_call(
+            &mut world,
+            |header| TravelClientMsg::PayTaxes {
+                header,
+                plot: plot_ref(),
+            },
+            NOW + 6,
+        );
+        assert!(matches!(
+            travel_answers(&mut world, NOW + 6).as_slice(),
+            [TravelServerMsg::PayTaxFinished { paid: true, .. }]
+        ));
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert!(player.travel.saved.homes[0].record.taxes_due_ms > overdue_ms);
+        assert_eq!(player.coins, 0);
     }
 
     #[test]

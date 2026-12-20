@@ -38,6 +38,7 @@ pub mod settlements;
 pub mod sign_boards;
 pub mod slice_data;
 pub mod spawner_slices;
+pub mod station_buildings;
 pub mod stations;
 pub mod structure_boxes;
 pub mod territory_areas;

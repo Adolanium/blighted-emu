@@ -791,6 +791,9 @@ mod infra_tests {
                 blueprint: 0x5e2a_0c11,
             }),
             visited_towns: vec![53_010, 40_406],
+            inside_home: Some([
+                0xc7, 0x37, 0x66, 0xcd, 0xa0, 0x43, 0x41, 0x6a, 0, 0, 0, 0, 0, 0, 0, 0,
+            ]),
         }
     }
 

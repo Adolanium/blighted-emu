@@ -396,6 +396,8 @@ content_files! {
     CLAIM_PLOTS: BuildFile = "claim-plots", OpenWorld, "claim-plots.json", Scope::Build, Install;
     /// The camp slices.
     CAMP_SLICES: BuildFile = "camp-slices", OpenWorld, "camp-slices.json", Scope::Build, Install;
+    /// The building each settlement station slice spawns.
+    STATION_BUILDINGS: BuildFile = "station-buildings", OpenWorld, "station-buildings.json", Scope::Build, Install;
     /// The interaction animation of each open world slice that the player can lie, sit or pet on.
     INTERACTION_ANIMATIONS: BuildFile = "interaction-animations", OpenWorld, "interaction-animations.json", Scope::Build, Install;
     /// The alias point spawners of the open world: one mob per spawner, of one of its slices.
@@ -501,6 +503,8 @@ pub enum Step {
     MusicCharts,
     /// `camp-slices`.
     CampSlices,
+    /// `station-buildings`.
+    StationBuildings,
     /// `interaction-animations`.
     InteractionAnimations,
     /// `alias-spawners`.
@@ -617,7 +621,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 35] = [
+pub const STEPS: [StepSpec; 36] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -763,6 +767,13 @@ pub const STEPS: [StepSpec; 35] = [
         "camp-slices",
         StepLevels::None,
         &[StepFile::Build(CAMP_SLICES)],
+        &[],
+    ),
+    install_step(
+        Step::StationBuildings,
+        "station-buildings",
+        StepLevels::None,
+        &[StepFile::Build(STATION_BUILDINGS)],
         &[],
     ),
     install_step(

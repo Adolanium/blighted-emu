@@ -71,6 +71,9 @@ readonly AGID_BUTTON_SITE_OFFSET=$((0x980))
 readonly AGID_ENABLE_FLAG_OFFSET=$((AGID_ENABLE_SITE_OFFSET + 0x15))
 readonly AGID_SECS_IMM_OFFSET=$((AGID_SECS_SITE_OFFSET + 0x15))
 readonly AGID_BUTTON_IMM_OFFSET=$((AGID_BUTTON_SITE_OFFSET + 0x15))
+# The paste filter in .rdata, and the pattern the tool writes over it (NUL to the old length).
+readonly PASTE_FILTER_OFFSET=$((0xD40))
+readonly WIDE_PASTE_FILTER_HEX="$(printf '%s' '[^\x00-\x1f\x7f]+' | xxd -p)00000000000000"
 # Fake PE layout: image base, .text at RVA 0x1000 / file 0x200 (0xA00 bytes, through 0xC00),
 # .rdata at RVA 0x2000 / file 0xC00 (0x200 bytes, through 0xE00).
 readonly SIG_OFFSET=$((0x200))
@@ -237,6 +240,9 @@ if with_agid == "yes":
     put_bool_creation(int(agid_enable_site), agid_enable_name, int(agid_enable_name_offset), 1)
     put_int32_creation(int(agid_secs_site), agid_secs_name, int(agid_secs_name_offset), 0x0002A300)
     put_int32_creation(int(agid_button_site), agid_button_name, int(agid_button_name_offset), 0x14)
+# The paste filter of the text fields, NUL on each side.
+PASTE_FILTER = rb"[a-zA-Z0-9_ .+=()[\]~-]+"
+image[0xD3F : 0xD40 + len(PASTE_FILTER) + 1] = b"\0" + PASTE_FILTER + b"\0"
 open(path, "wb").write(image)
 PY
 }
@@ -304,6 +310,8 @@ check_bytes "the AGID link cooldown secs variable starts at 0x7FFFFFFF" \
   "$((AGID_SECS_IMM_OFFSET - 2))" "41b8ffffff7f488d9520100000"
 check_bytes "the AGID link button cooldown variable starts at 0x7FFFFFFF" \
   "$((AGID_BUTTON_IMM_OFFSET - 2))" "41b8ffffff7f488d9520100000"
+check_bytes "the paste filter takes any text without control characters" \
+  "$PASTE_FILTER_OFFSET" "$WIDE_PASTE_FILTER_HEX"
 check_bytes "the correction threshold keeps retail's 0.01 m" \
   "$CORRECTION_THRESHOLD_IMM_OFFSET" "0ad7233c"
 check_bytes "the idle horizontal correction threshold keeps retail's 0.3 m" \
@@ -329,6 +337,16 @@ if run_patch "$bin64" --verify >/dev/null; then
   fail "--verify fails when the shadow account yes byte is tampered to 1"
 else
   pass "--verify fails when the shadow account yes byte is tampered to 1"
+fi
+
+# --verify must also fail when the paste filter is the retail one again.
+run_patch "$bin64" >/dev/null
+printf '%s' '[a-zA-Z0-9_ .+=()[\]~-]+' \
+  | dd of="$bin64/BlightedNewWorld.exe" bs=1 seek="$PASTE_FILTER_OFFSET" conv=notrunc 2>/dev/null
+if run_patch "$bin64" --verify >/dev/null; then
+  fail "--verify fails when the paste filter is tampered back"
+else
+  pass "--verify fails when the paste filter is tampered back"
 fi
 
 # --verify must also fail when any one of the three AGID gate bytes is tampered back.

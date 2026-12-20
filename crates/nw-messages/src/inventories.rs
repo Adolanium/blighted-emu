@@ -17,8 +17,9 @@
 //! version data (an object of type 5762: source action, inventory key, version, transaction id,
 //! the item data object of type 5946 holding a JSON object of integer members, the child links)
 //! and a run of bytes after the links whose meaning is not known: each item form here writes
-//! the run retail sent with it ([`ItemData`]). Strings are a length byte and the bytes;
-//! integers are big-endian.
+//! the run retail sent with it ([`ItemData`]). In a 5792 a link is its name, an object of type
+//! 5763 and a whole child item. Strings are a wide prefix-coded length and the bytes (Observed:
+//! the 184-byte page key `b8 02`); integers are big-endian.
 
 use crate::facet::FacetHeader;
 use crate::wire::{MessageError, RAW_ID_LEN, Reader, Writer};
@@ -36,6 +37,8 @@ const REQUEST_CONTEXT_TYPE: u64 = 5828;
 const ITEM_VERSION_DATA_TYPE: u64 = 5762;
 /// The type index of the item data object (`m_jsonValue`).
 const ITEM_DATA_TYPE: u64 = 5946;
+/// The type index of a child item's object in a 5792 link.
+const CHILD_ITEM_TYPE: u64 = 5763;
 /// An object pointer that is set.
 const OBJECT_PRESENT: u8 = 1;
 /// The JSON kind of an object.
@@ -70,8 +73,11 @@ const SKIN_TAIL: [u8; 2] = [0, 1];
 const MISSING_TAIL: [u8; 3] = [0, 0, 0];
 /// The zero bytes that end a 5771 after its items (17 in every retail body).
 const GET_ITEMS_TRAILER: [u8; 17] = [0; 17];
-/// Longest string this server writes and reads: below the one-byte length form's limit.
-const MAX_STRING_BYTES: usize = 127;
+/// Longest string this server writes and reads (our own bound; the longest retail one seen is
+/// the 184-byte page key).
+const MAX_STRING_BYTES: usize = 0x400;
+/// Deepest child item this server reads (retail: one level, `SkinSlot`).
+const MAX_CHILD_DEPTH: u8 = 4;
 /// Most items of one answer this server reads.
 const MAX_ITEMS: u64 = 0x10_0000;
 const FIELD: &str = "inventory service";
@@ -103,8 +109,14 @@ pub struct InventoryKey {
 /// What an item holds and the byte run retail sent after it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ItemData {
-    /// An item of a listed inventory (5792) with integer members (`isCollected`).
-    Listed(Vec<(String, u64)>),
+    /// An item of a listed inventory (5792) with integer members (`isCollected`) and its linked
+    /// child items by link name (an `ItemPool` entry's `EquippedSkins` entry, `SkinSlot`).
+    Listed {
+        /// The integer members.
+        members: Vec<(String, u64)>,
+        /// The child items by link name.
+        children: Vec<(String, ServiceItem)>,
+    },
     /// A found skin entry (5771, `EquippedSkins`) with integer members (`a`, `b`, `g`, `r`).
     Skin(Vec<(String, u64)>),
     /// An item-pool entry (5771) with no members and at most one child link, named.
@@ -150,12 +162,14 @@ pub struct ServiceInventory {
 /// An answer of the inventory service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InventoriesMsg {
-    /// 5792: one inventory.
+    /// 5792: one inventory, or one page of it.
     QueryInventories {
         /// The request.
         request: ServiceRequest,
         /// The inventory.
         inventory: ServiceInventory,
+        /// The pagination key: where the next page starts; empty on the last page.
+        page_key: String,
     },
     /// 5771: items.
     GetItems {
@@ -173,20 +187,22 @@ fn write_string(writer: &mut Writer, text: &str) -> Result<(), MessageError> {
             limit: MAX_STRING_BYTES as u64,
         });
     }
-    // At most `MAX_STRING_BYTES`.
-    writer.u8(text.len() as u8).bytes(text.as_bytes());
+    writer
+        .wide_prefixed(text.len() as u64)
+        .bytes(text.as_bytes());
     Ok(())
 }
 
 fn read_string(reader: &mut Reader<'_>) -> Result<String, MessageError> {
-    let length = usize::from(reader.u8()?);
-    if length > MAX_STRING_BYTES {
+    let length = reader.wide_prefixed()?;
+    if length > MAX_STRING_BYTES as u64 {
         return Err(MessageError::CountTooLarge {
-            count: length as u64,
+            count: length,
             limit: MAX_STRING_BYTES as u64,
         });
     }
-    Ok(String::from_utf8_lossy(reader.bytes(length)?).into_owned())
+    // At most `MAX_STRING_BYTES`.
+    Ok(String::from_utf8_lossy(reader.bytes(length as usize)?).into_owned())
 }
 
 fn write_object(writer: &mut Writer, type_index: u64) {
@@ -306,9 +322,20 @@ impl ServiceItem {
         writer.u64(self.version).bytes(&self.transaction);
         write_object(writer, ITEM_DATA_TYPE);
         match &self.data {
-            ItemData::Listed(members) => {
+            ItemData::Listed { members, children } => {
                 write_members(writer, members)?;
-                writer.u8(0).bytes(&LISTED_TAIL);
+                let links =
+                    u8::try_from(children.len()).map_err(|_| MessageError::CountTooLarge {
+                        count: children.len() as u64,
+                        limit: u64::from(u8::MAX),
+                    })?;
+                writer.u8(links);
+                for (link, child) in children {
+                    write_string(writer, link)?;
+                    write_object(writer, CHILD_ITEM_TYPE);
+                    child.write(writer)?;
+                }
+                writer.bytes(&LISTED_TAIL);
             }
             ItemData::Skin(members) => {
                 write_members(writer, members)?;
@@ -334,8 +361,8 @@ impl ServiceItem {
         Ok(())
     }
 
-    /// Reads one item; `listed` is true in a 5792.
-    fn read(reader: &mut Reader<'_>, listed: bool) -> Result<Self, MessageError> {
+    /// Reads one item; `listed` is true in a 5792, where `depth` counts the parent items.
+    fn read(reader: &mut Reader<'_>, listed: bool, depth: u8) -> Result<Self, MessageError> {
         let item_type = reader.u32()?;
         let id = read_string(reader)?;
         let scope = read_string(reader)?;
@@ -355,8 +382,21 @@ impl ServiceItem {
                 let members = read_members(reader)?;
                 let links = reader.u8()?;
                 if listed {
+                    if links > 0 && depth >= MAX_CHILD_DEPTH {
+                        return Err(MessageError::CountTooLarge {
+                            count: u64::from(depth) + 1,
+                            limit: u64::from(MAX_CHILD_DEPTH),
+                        });
+                    }
+                    let children = (0..links)
+                        .map(|_| {
+                            let link = read_string(reader)?;
+                            read_object(reader, CHILD_ITEM_TYPE)?;
+                            Ok((link, Self::read(reader, listed, depth + 1)?))
+                        })
+                        .collect::<Result<_, MessageError>>()?;
                     read_run(reader, &LISTED_TAIL)?;
-                    ItemData::Listed(members)
+                    ItemData::Listed { members, children }
                 } else if members.is_empty() {
                     let link = match links {
                         0 => None,
@@ -398,7 +438,7 @@ fn read_items(reader: &mut Reader<'_>, listed: bool) -> Result<Vec<ServiceItem>,
         });
     }
     (0..count)
-        .map(|_| ServiceItem::read(reader, listed))
+        .map(|_| ServiceItem::read(reader, listed, 0))
         .collect()
 }
 
@@ -428,7 +468,11 @@ impl InventoriesMsg {
     pub fn encode(&self) -> Result<Vec<u8>, MessageError> {
         let mut writer = Writer::new();
         match self {
-            Self::QueryInventories { request, inventory } => {
+            Self::QueryInventories {
+                request,
+                inventory,
+                page_key,
+            } => {
                 request.write(&mut writer, REQUEST_QUERY_INVENTORIES);
                 // One inventory.
                 writer
@@ -438,11 +482,8 @@ impl InventoriesMsg {
                     item.write(&mut writer)?;
                 }
                 inventory.key.write(&mut writer)?;
-                writer
-                    .u64(inventory.version)
-                    .bytes(&inventory.transaction)
-                    // The pagination key: none.
-                    .u8(0);
+                writer.u64(inventory.version).bytes(&inventory.transaction);
+                write_string(&mut writer, page_key)?;
             }
             Self::GetItems { request, items } => {
                 request.write(&mut writer, REQUEST_GET_ITEMS);
@@ -478,7 +519,7 @@ impl InventoriesMsg {
                 let key = InventoryKey::read(&mut reader)?;
                 let version = reader.u64()?;
                 let transaction = reader.raw_id()?;
-                let _pagination = read_string(&mut reader)?;
+                let page_key = read_string(&mut reader)?;
                 Self::QueryInventories {
                     request,
                     inventory: ServiceInventory {
@@ -487,6 +528,7 @@ impl InventoriesMsg {
                         version,
                         transaction,
                     },
+                    page_key,
                 }
             }
             GET_ITEMS_TYPE_INDEX => {
@@ -564,6 +606,7 @@ mod tests {
                 version: 1,
                 transaction: TRANSACTION,
             },
+            page_key: String::new(),
         };
         let bytes = round_trip(&message);
         let mut expected = hex(POOL_HEAD);
@@ -585,7 +628,10 @@ mod tests {
             inventory: key("SkinCollection"),
             version: 1,
             transaction: TRANSACTION,
-            data: ItemData::Listed(vec![("isCollected".to_owned(), 1)]),
+            data: ItemData::Listed {
+                members: vec![("isCollected".to_owned(), 1)],
+                children: Vec::new(),
+            },
         };
         let mut writer = Writer::new();
         item.write(&mut writer).expect("item");
@@ -606,8 +652,106 @@ mod tests {
                 version: 1,
                 transaction: TRANSACTION,
             },
+            page_key: String::new(),
         };
         round_trip(&message);
+    }
+
+    /// A 5792 head of `regionality` with one inventory of `items` items.
+    fn query_head(regionality: u32, items: u8) -> Vec<u8> {
+        let mut head = hex(&POOL_HEAD[..POOL_HEAD.len() - 2]);
+        // The regionality: before the ids, the requester, three integers, the error text and
+        // the inventory count.
+        let at = head.len() - 4 - 2 * RAW_ID_LEN - 8 - 4 * 3 - 2;
+        head[at..at + 4].copy_from_slice(&regionality.to_be_bytes());
+        head.push(items);
+        head
+    }
+
+    /// An item's key, version data and data object up to its members, in a 5792.
+    fn item_head(item_type: u32, id: &str, scope: &str, kind: &str) -> Vec<u8> {
+        let mut bytes = item_type.to_be_bytes().to_vec();
+        for text in [id, scope] {
+            bytes.push(u8::try_from(text.len()).expect("short"));
+            bytes.extend_from_slice(text.as_bytes());
+        }
+        bytes.extend_from_slice(&hex("01825a00000000"));
+        bytes.push(u8::try_from(kind.len()).expect("short"));
+        bytes.extend_from_slice(kind.as_bytes());
+        bytes.push(u8::try_from(OWNER.len()).expect("short"));
+        bytes.extend_from_slice(OWNER.as_bytes());
+        bytes.extend_from_slice(&1_u64.to_be_bytes());
+        bytes.extend_from_slice(&TRANSACTION);
+        bytes.extend_from_slice(&hex("01ba5c"));
+        bytes
+    }
+
+    /// The inventory end of a 5792 of `kind`: its key, version 1, the transaction and `page`.
+    fn query_end(kind: &str, page: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![u8::try_from(kind.len()).expect("short")];
+        bytes.extend_from_slice(kind.as_bytes());
+        bytes.push(u8::try_from(OWNER.len()).expect("short"));
+        bytes.extend_from_slice(OWNER.as_bytes());
+        bytes.extend_from_slice(&1_u64.to_be_bytes());
+        bytes.extend_from_slice(&TRANSACTION);
+        bytes.extend_from_slice(page);
+        bytes
+    }
+
+    #[test]
+    fn a_pool_item_holds_its_skin_slot_child_as_retail_sends_it() {
+        // Observed (`Hive_Transmog`, the login 5792 `ItemPool`): 29 of 31 entries link their
+        // `EquippedSkins` entry under `SkinSlot`, as a whole child item; every item ends with 0.
+        let mut body = query_head(REGIONALITY_GLOBAL, 1);
+        body.extend(item_head(
+            ITEM_TYPE_INSTANCE,
+            &"A".repeat(32),
+            "global",
+            "ItemPool",
+        ));
+        body.extend_from_slice(&hex("0600010853"));
+        body.extend_from_slice(b"kinSlot");
+        body.extend_from_slice(&hex("01835a"));
+        body.extend(item_head(
+            ITEM_TYPE_SKIN,
+            "397857366",
+            OWNER,
+            "EquippedSkins",
+        ));
+        body.extend_from_slice(&hex("06000000"));
+        body.push(0);
+        body.extend(query_end("ItemPool", &[0]));
+        let decoded = InventoriesMsg::decode(QUERY_INVENTORIES_TYPE_INDEX, &body).expect("pool");
+        assert_eq!(decoded.encode().expect("encode"), body);
+        let InventoriesMsg::QueryInventories { inventory, .. } = decoded else {
+            panic!("a 5792");
+        };
+        let ItemData::Listed { children, .. } = &inventory.items[0].data else {
+            panic!("a listed item");
+        };
+        assert_eq!(children.len(), 1);
+        assert_eq!(
+            (children[0].0.as_str(), children[0].1.id.as_str()),
+            ("SkinSlot", "397857366")
+        );
+    }
+
+    #[test]
+    fn a_collection_page_keeps_its_long_page_key() {
+        // Observed (`Hive_Transmog`, the first `SkinCollection` page): a 184-byte key with the
+        // length `b8 02`.
+        let page_key = format!("{OWNER}##SkinCollection##Appearance##1##{OWNER}");
+        let long_key = page_key.repeat(2);
+        let mut page = hex("b802");
+        page.extend_from_slice(&long_key.as_bytes()[..184]);
+        let mut body = query_head(REGIONALITY_PERSONAL, 0);
+        body.extend(query_end("SkinCollection", &page));
+        let decoded = InventoriesMsg::decode(QUERY_INVENTORIES_TYPE_INDEX, &body).expect("page");
+        assert_eq!(decoded.encode().expect("encode"), body);
+        let InventoriesMsg::QueryInventories { page_key, .. } = decoded else {
+            panic!("a 5792");
+        };
+        assert_eq!(page_key.as_bytes(), &long_key.as_bytes()[..184]);
     }
 
     #[test]

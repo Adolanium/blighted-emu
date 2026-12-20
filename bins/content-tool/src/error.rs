@@ -108,6 +108,20 @@ pub enum ToolError {
     /// The alias spawner file cannot be written.
     #[error(transparent)]
     AliasSpawners(#[from] nw_world::alias_spawners::AliasSpawnersError),
+    /// A settlement station slice does not read.
+    #[error("{path}: {source}")]
+    StationSlice {
+        /// The station slice.
+        path: String,
+        /// Why.
+        source: nw_world::level_script::LevelScriptError,
+    },
+    /// A settlement station slice's building cannot be placed.
+    #[error(transparent)]
+    StationBuilding(#[from] nw_world::station_buildings::StationBuildingError),
+    /// The station building file cannot be written.
+    #[error(transparent)]
+    StationBuildings(#[from] nw_world::station_buildings::StationBuildingsError),
     /// The alias asset of a spawner does not read.
     #[error("{path}: {source}")]
     AliasEntries {

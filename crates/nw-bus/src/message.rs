@@ -1041,6 +1041,10 @@ pub struct PlayerTravel {
     /// town's home point. Empty in a state saved before it existed.
     #[serde(default)]
     pub visited_towns: Vec<u16>,
+    /// The plot of its own house it is inside: it logs in inside that house (retail
+    /// `login_into_an_expired_upkeep_house`). `None` in a state saved before it existed.
+    #[serde(default)]
+    pub inside_home: Option<[u8; RAW_ID_LEN]>,
 }
 
 /// A camp a player placed.
@@ -1223,6 +1227,10 @@ pub struct MissionTake {
     pub accepted_ns: u64,
     /// The territory id the record names.
     pub territory: u16,
+    /// Taken at a town board: the record's `m_isCommunityGoal` (Observed, `Hivetownboardmissions`:
+    /// set on every record of a town board take, clear on the other missions).
+    #[serde(default)]
+    pub community_goal: bool,
 }
 
 /// Bytes of a board's raw id.
@@ -2363,6 +2371,7 @@ mod tests {
                 blueprint: 0x5e2a_0c11,
             }),
             visited_towns: vec![53_010, 40_406],
+            inside_home: Some([7; RAW_ID_LEN]),
         }
     }
 
@@ -2536,6 +2545,7 @@ mod tests {
                             board: [0x81; MISSION_BOARD_ID_LEN],
                             accepted_ns: 1_798_761_600_000_000_000,
                             territory: 300,
+                            community_goal: true,
                         }),
                     },
                 )],

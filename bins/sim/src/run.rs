@@ -648,6 +648,19 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             nw_content::town_stations::TownStations::default()
         }
     };
+    content.station_buildings = match nw_world::station_buildings::StationBuildings::load(&layout) {
+        Ok(buildings) => {
+            tracing::info!(buildings = buildings.len(), "station buildings");
+            buildings
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "no station buildings: each station building stands at its captured tier"
+            );
+            nw_world::station_buildings::StationBuildings::default()
+        }
+    };
     content.encounter_roots =
         match nw_content::town_props::TownProps::load(&layout, nw_content::layout::ENCOUNTER_ROOTS)
         {

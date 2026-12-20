@@ -5,7 +5,7 @@
 //! copy is always current for the installed client.
 //!
 //! This is the Rust port of the exe-side patches of `scripts/patch-client.py`.
-//! It applies the same six changes, and a seventh (the AWS loopback proxy) on
+//! It applies the same seven changes, and an eighth (the AWS loopback proxy) on
 //! Windows only:
 //!
 //! 1. Certificate bypass. OpenSSL `SSL_CTX_set_verify`'s `verify_mode` write
@@ -24,7 +24,10 @@
 //! 6. Amazon account-link gates. The `javelin.enable-agid-account-linking`
 //!    bool default becomes 0, and the two cooldown defaults become
 //!    `0x7FFFFFFF` seconds, so the Lua gate stays closed as defense in depth.
-//! 7. AWS proxy (Windows only). The remote-config (S3), analytics (Kinesis),
+//! 7. Paste filter. The text fields' paste pattern `[a-zA-Z0-9_ .+=()[\]~-]+`
+//!    becomes `[^\x00-\x1f\x7f]+` (NUL to its length), so a paste may hold any
+//!    text without control characters.
+//! 8. AWS proxy (Windows only). The remote-config (S3), analytics (Kinesis),
 //!    analytics-credentials (STS) and news (CMS) clients and the region pinger
 //!    are routed through the launcher's loopback proxy with `verifySSL` off.
 //!
@@ -62,6 +65,9 @@ pub const PATCHED_EXE_NAME: &str = "BlightedNewWorld.exe";
 /// Marker next to the patched copy: it records the official and patched file
 /// facts at the last confirmed build, so an unchanged pair skips the rebuild.
 pub const PATCH_MARKER_NAME: &str = ".blighted.patched";
+/// The revision of the edit set [`plan_patches`] makes. Raise it when an edit is added, removed
+/// or changed: a marker of another revision (or of none) rebuilds the copy once.
+pub const PATCH_SET_REVISION: u32 = 2;
 
 /// A CALL rel32 (opcode plus four offset bytes).
 const CALL_LEN: usize = 5;
@@ -154,6 +160,14 @@ const DEFAULT_OFF: u8 = 0x00;
 const COOLDOWN_FOREVER: u32 = 0x7FFF_FFFF;
 /// The variable creation's bool default the official client ships (on).
 const DEFAULT_ON: u8 = 0x01;
+
+/// The paste filter of the text fields (`FUN_140704c10`, build 25810808: file offset 133291992).
+const PASTE_FILTER: &[u8] = br"[a-zA-Z0-9_ .+=()[\]~-]+";
+/// The pattern written over [`PASTE_FILTER`]: every character but the control characters.
+const WIDE_PASTE_FILTER: &[u8] = br"[^\x00-\x1f\x7f]+";
+/// The end of a C string.
+const NUL: u8 = 0x00;
+const NUL_LEN: usize = 1;
 
 /// Omni shadow-account check (build 25810808: FUN_145a8ef00): returns MOV AL,1
 /// when the session is valid and the account type is Shadow.
@@ -700,6 +714,20 @@ fn plan_typed_chat(data: &[u8]) -> Result<Edit, PatchError> {
     })
 }
 
+/// The paste filter edit: [`WIDE_PASTE_FILTER`], NUL to the length of [`PASTE_FILTER`].
+fn plan_paste_filter(data: &[u8]) -> Result<Edit, PatchError> {
+    let mut site = vec![NUL];
+    site.extend_from_slice(PASTE_FILTER);
+    site.push(NUL);
+    let mut bytes = WIDE_PASTE_FILTER.to_vec();
+    bytes.resize(PASTE_FILTER.len(), NUL);
+    Ok(Edit {
+        name: "paste filter".to_owned(),
+        offset: find_bytes(data, &site, "paste filter")? + NUL_LEN,
+        bytes,
+    })
+}
+
 /// The Amazon account-link edit: the shadow-account check answers 0.
 fn plan_account_link(data: &[u8]) -> Result<Edit, PatchError> {
     let pattern = vec![
@@ -881,6 +909,7 @@ fn plan_patches(data: &[u8], aws_proxy: bool) -> Result<Vec<Edit>, PatchError> {
         plan_account_link(data)?,
     ];
     edits.extend(plan_account_link_gates(data)?);
+    edits.push(plan_paste_filter(data)?);
     if aws_proxy {
         edits.extend(plan_aws_proxy(data)?);
     }
@@ -943,12 +972,8 @@ pub fn ensure_patched(patched: &Path) -> Result<PatchOutcome, PatchError> {
     }
     let aws_proxy = cfg!(windows);
     let marker = patched.with_file_name(PATCH_MARKER_NAME);
-    let official_now = FileFacts::of(&official);
-    let patched_now = patched.is_file().then(|| FileFacts::of(patched)).flatten();
-    if let (Some(official_now), Some(patched_now), Some(recorded)) =
-        (official_now, patched_now, MarkerFacts::read_from(&marker))
-        && recorded.matches(official_now, patched_now)
-    {
+    let current = MarkerFacts::of(PATCH_SET_REVISION, &official, patched);
+    if current.is_some() && current == MarkerFacts::read_from(&marker) {
         eprintln!(
             "patch: {} is already built for {} (marker {})",
             patched.display(),
@@ -958,13 +983,8 @@ pub fn ensure_patched(patched: &Path) -> Result<PatchOutcome, PatchError> {
         return Ok(PatchOutcome::SkippedByMarker);
     }
     build_patched(&official, patched, aws_proxy)?;
-    if let (Some(official_now), Some(patched_now)) =
-        (FileFacts::of(&official), FileFacts::of(patched))
-        && let Err(error) = (MarkerFacts {
-            official: official_now,
-            patched: patched_now,
-        })
-        .write_to(&marker)
+    if let Some(built) = MarkerFacts::of(PATCH_SET_REVISION, &official, patched)
+        && let Err(error) = built.write_to(&marker)
     {
         eprintln!(
             "patch: could not write marker {}: {error} (the next launch will rebuild)",
@@ -1012,14 +1032,14 @@ fn build_patched(official: &Path, patched: &Path, aws_proxy: bool) -> Result<(),
 
 /// A file's length and whole-second modified time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FileFacts {
+struct FileFacts {
     size: u64,
     mtime_secs: i64,
 }
 
 impl FileFacts {
     /// The facts of the file at `path`, or `None` when it cannot be read.
-    pub(crate) fn of(path: &Path) -> Option<Self> {
+    fn of(path: &Path) -> Option<Self> {
         let meta = fs::metadata(path).ok()?;
         let mtime = meta.modified().ok()?;
         let mtime_secs = match mtime.duration_since(UNIX_EPOCH) {
@@ -1033,19 +1053,30 @@ impl FileFacts {
     }
 }
 
-/// The marker's record of the official and patched files at the last build.
+/// The marker's record of the official and patched files and the edit set revision at the
+/// last build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MarkerFacts {
     /// The official file the copy was made from.
-    pub(crate) official: FileFacts,
+    official: FileFacts,
     /// The patched copy.
-    pub(crate) patched: FileFacts,
+    patched: FileFacts,
+    /// The revision of the edits the copy holds.
+    revision: u32,
 }
 
 impl MarkerFacts {
-    /// Whether both files are unchanged since the marker was written.
-    pub(crate) fn matches(&self, official: FileFacts, patched: FileFacts) -> bool {
-        self.official == official && self.patched == patched
+    /// The facts of `official` and `patched` with the edit set `revision`, or `None` when a
+    /// file cannot be read.
+    pub(crate) fn of(revision: u32, official: &Path, patched: &Path) -> Option<Self> {
+        Some(Self {
+            official: FileFacts::of(official)?,
+            patched: patched
+                .is_file()
+                .then(|| FileFacts::of(patched))
+                .flatten()?,
+            revision,
+        })
     }
 
     /// Write the marker to `path`.
@@ -1055,6 +1086,7 @@ impl MarkerFacts {
         writeln!(file, "{}", self.official.mtime_secs)?;
         writeln!(file, "{}", self.patched.size)?;
         writeln!(file, "{}", self.patched.mtime_secs)?;
+        writeln!(file, "{}", self.revision)?;
         file.sync_all()
     }
 
@@ -1070,7 +1102,12 @@ impl MarkerFacts {
             size: lines.next()?.trim().parse().ok()?,
             mtime_secs: lines.next()?.trim().parse().ok()?,
         };
-        Some(Self { official, patched })
+        let revision = lines.next()?.trim().parse().ok()?;
+        Some(Self {
+            official,
+            patched,
+            revision,
+        })
     }
 }
 
@@ -1215,6 +1252,7 @@ mod tests {
     const AGID_ENABLE_NAME_OFFSET: usize = 0xC80;
     const AGID_SECS_NAME_OFFSET: usize = 0xCB0;
     const AGID_BUTTON_NAME_OFFSET: usize = 0xCE0;
+    const PASTE_FILTER_OFFSET: usize = 0xD40;
 
     fn put(image: &mut [u8], offset: usize, bytes: &[u8]) {
         image[offset..offset + bytes.len()].copy_from_slice(bytes);
@@ -1365,6 +1403,8 @@ mod tests {
             &0x14u32.to_le_bytes(),
         );
 
+        put(&mut image, PASTE_FILTER_OFFSET, PASTE_FILTER);
+
         if proxy {
             for byte in image.iter_mut().take(0x800).skip(CAVE_OFFSET) {
                 *byte = INT3;
@@ -1471,7 +1511,7 @@ mod tests {
     }
 
     #[test]
-    fn plans_the_six_base_patches() {
+    fn plans_the_seven_base_patches() {
         let image = fixture(false);
         let edits = plan_patches(&image, false).expect("plan");
         let patched = apply_edits(&image, &edits);
@@ -1511,6 +1551,24 @@ mod tests {
         let site = request.marks["request_start"];
         assert_eq!(patched[site], 0xC7); // MOV_DWORD_RBX opcode
         assert_ne!(&patched[site..site + 2], &image[site..site + 2]);
+        // The paste filter: the wide pattern, NUL to the old length, then the old NUL.
+        let filter = &patched[PASTE_FILTER_OFFSET..=PASTE_FILTER_OFFSET + PASTE_FILTER.len()];
+        assert!(filter.starts_with(WIDE_PASTE_FILTER));
+        assert!(
+            filter[WIDE_PASTE_FILTER.len()..]
+                .iter()
+                .all(|byte| *byte == NUL)
+        );
+    }
+
+    #[test]
+    fn a_build_without_the_paste_filter_is_refused() {
+        let mut image = fixture(false);
+        image[PASTE_FILTER_OFFSET] = NUL;
+        assert!(matches!(
+            plan_paste_filter(&image),
+            Err(PatchError::SignatureMissing(_))
+        ));
     }
 
     #[test]
@@ -1584,6 +1642,61 @@ mod tests {
             Err(PatchError::WrongBuild { .. })
         ));
         assert!(!patched.exists());
+    }
+
+    /// The edit names of [`plan_patches`] at [`PATCH_SET_REVISION`].
+    const EDITS_AT_REVISION: (u32, &[&str]) = (
+        2,
+        &[
+            "certificate bypass",
+            "exit to desktop",
+            "offline Steam ticket",
+            "typed chat",
+            "account link",
+            "account link enable",
+            "account link cooldown secs",
+            "account link button cooldown",
+            "paste filter",
+        ],
+    );
+
+    #[test]
+    fn a_new_edit_set_raises_the_patch_revision() {
+        let image = fixture(true);
+        let edits = plan_patches(&image, false).expect("plan");
+        let base: Vec<&str> = edits.iter().map(|edit| edit.name.as_str()).collect();
+        assert_eq!(
+            (PATCH_SET_REVISION, base.as_slice()),
+            EDITS_AT_REVISION,
+            "a changed edit set needs a new PATCH_SET_REVISION and this list"
+        );
+    }
+
+    #[test]
+    fn a_marker_holds_the_files_and_the_revision() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let official = dir.path().join(OFFICIAL_EXE_NAME);
+        let patched = dir.path().join(PATCHED_EXE_NAME);
+        let marker = dir.path().join(PATCH_MARKER_NAME);
+        fs::write(&official, b"official").expect("official");
+        fs::write(&patched, b"patched").expect("patched");
+        let built = MarkerFacts::of(PATCH_SET_REVISION, &official, &patched).expect("facts");
+        built.write_to(&marker).expect("write");
+        assert_eq!(MarkerFacts::read_from(&marker), Some(built));
+        let next = MarkerFacts::of(PATCH_SET_REVISION + 1, &official, &patched);
+        assert_ne!(MarkerFacts::read_from(&marker), next, "another revision");
+        let text = fs::read_to_string(&marker).expect("read");
+        let without_revision: String = text
+            .lines()
+            .take(4)
+            .map(|line| format!("{line}\n"))
+            .collect();
+        fs::write(&marker, without_revision).expect("old marker");
+        assert_eq!(
+            MarkerFacts::read_from(&marker),
+            None,
+            "a marker of no revision"
+        );
     }
 
     #[test]

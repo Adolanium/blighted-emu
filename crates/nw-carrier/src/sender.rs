@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::datagram::{DATAGRAM_HEADER_LEN, MAX_DATAGRAM_LEN, encode_datagram};
 use crate::error::CarrierError;
-use crate::frame::{CHANNEL_COUNT, Frame, MAX_FRAME_HEADER_LEN, encode_frames};
-use crate::system::Acks;
+use crate::frame::{CHANNEL_COUNT, Frame, MAX_FRAME_HEADER_LEN, SYSTEM_CHANNEL, encode_frames};
+use crate::system::{Acks, MAX_ACK_BITMAP_LEN};
 
 /// Largest chunk payload: one chunk with the largest frame header fills one datagram.
 pub const MAX_CHUNK_PAYLOAD: usize = MAX_DATAGRAM_LEN - DATAGRAM_HEADER_LEN - MAX_FRAME_HEADER_LEN;
@@ -27,6 +27,12 @@ pub const MAX_SEND_ATTEMPTS: u32 = 10;
 pub const FIRST_DATAGRAM_SEQUENCE: u16 = 2;
 /// Largest chunk count (M3 spec section 5).
 pub const MAX_CHUNKS: usize = 1024;
+/// The send window: the most datagram sequence numbers from the oldest datagram that waits for
+/// an ack up to the next datagram. While it is full, only system frames (acks, keep-alives,
+/// connect and disconnect) go out; data frames wait in the queue for acks. Our own choice (no
+/// capture shows a retail window): half of the 512 datagrams one ack can name
+/// ([`MAX_ACK_BITMAP_LEN`] bytes of bits), so one ack of the peer names every waiting datagram.
+pub const SEND_WINDOW: u16 = (MAX_ACK_BITMAP_LEN * u8::BITS as usize / 2) as u16;
 
 /// How one message travels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,9 +210,28 @@ impl Sender {
         }
         let mut datagrams = Vec::new();
         while !self.queue.is_empty() {
+            if self.window_full() {
+                let (system, data) = std::mem::take(&mut self.queue)
+                    .into_iter()
+                    .partition(|(frame, _)| frame.channel == SYSTEM_CHANNEL);
+                self.queue = system;
+                while !self.queue.is_empty() {
+                    datagrams.push(self.pack(now_ms)?);
+                }
+                self.queue = data;
+                break;
+            }
             datagrams.push(self.pack(now_ms)?);
         }
         Ok(datagrams)
+    }
+
+    /// Whether the oldest datagram that waits for an ack is [`SEND_WINDOW`] or more datagrams
+    /// back.
+    fn window_full(&self) -> bool {
+        self.in_flight
+            .keys()
+            .any(|sequence| self.next_datagram.wrapping_sub(*sequence) >= SEND_WINDOW)
     }
 
     /// Packs queued frames into one datagram.
@@ -330,6 +355,69 @@ mod tests {
         assert!(first[0].reliable);
         let mut receiver = Receiver::new(ReceiveLimits::SESSION);
         assert_eq!(delivered(&mut receiver, &datagrams), vec![payload]);
+    }
+
+    /// The datagram sequence numbers from the oldest one that waits for an ack to the next one.
+    fn window_span(sender: &Sender) -> u16 {
+        sender
+            .in_flight
+            .keys()
+            .map(|sequence| sender.next_datagram.wrapping_sub(*sequence))
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn a_long_queue_goes_out_one_send_window_at_a_time() {
+        /// Messages that each fill one datagram: three windows of them.
+        const MESSAGES: usize = 3 * SEND_WINDOW as usize;
+        let mut sender = Sender::new();
+        let payloads: Vec<Vec<u8>> = (0..MESSAGES)
+            .map(|index| vec![index as u8; MAX_CHUNK_PAYLOAD])
+            .collect();
+        for payload in &payloads {
+            sender.send(DATA, payload).expect("send");
+        }
+        let first = sender.poll(NOW).expect("first window");
+        assert_eq!(first.len(), usize::from(SEND_WINDOW));
+        assert!(
+            sender.poll(NOW).expect("full").is_empty(),
+            "no ack, no room"
+        );
+        let mut receiver = Receiver::new(ReceiveLimits::SESSION);
+        let mut got = delivered(&mut receiver, &first);
+        while got.len() < MESSAGES {
+            sender.handle_acks(&receiver.take_acks().expect("acks"));
+            let more = sender.poll(NOW).expect("next");
+            assert!(!more.is_empty(), "acks free the window");
+            assert!(window_span(&sender) <= SEND_WINDOW);
+            got.extend(delivered(&mut receiver, &more));
+        }
+        assert_eq!(got, payloads, "every message, in order");
+    }
+
+    #[test]
+    fn system_frames_go_out_while_the_send_window_is_full() {
+        const SYSTEM: Delivery = Delivery {
+            channel: SYSTEM_CHANNEL,
+            reliable: false,
+            connecting: false,
+        };
+        let mut sender = Sender::new();
+        for _ in 0..=SEND_WINDOW {
+            sender.send(DATA, &[0; MAX_CHUNK_PAYLOAD]).expect("send");
+        }
+        assert_eq!(
+            sender.poll(NOW).expect("window").len(),
+            usize::from(SEND_WINDOW)
+        );
+        sender.send(SYSTEM, SMALL).expect("system");
+        let sent = sender.poll(NOW).expect("system only");
+        assert_eq!(sent.len(), 1);
+        let frames =
+            decode_frames(&decode_datagram(&sent[0]).expect("decode").body).expect("frames");
+        assert!(frames.iter().all(|frame| frame.channel == SYSTEM_CHANNEL));
+        assert!(!sender.queue.is_empty(), "the data frame still waits");
     }
 
     #[test]

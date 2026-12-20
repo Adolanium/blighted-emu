@@ -477,14 +477,18 @@ impl Peer {
             self.remember_ping(now_ms);
             self.send_message(PING_MSG_TYPE_INDEX, now_ms.to_be_bytes().to_vec())?;
         }
+        // The DTLS pipe holds at most `nw_dtls::MAX_QUEUED_DATAGRAMS` records: each one is taken
+        // out as soon as it is sealed, so a poll of any size never fills it.
+        let mut transmit = self.dtls.take_transmit();
         if self.dtls.is_established() {
             for datagram in self.carrier.poll(now_ms)? {
                 self.write_ledger(|ledger| ledger.record(SERVER_TO_CLIENT, &datagram));
                 self.dtls.send(&datagram)?;
+                transmit.append(&mut self.dtls.take_transmit());
             }
         }
         self.write_ledger(ConnectionLedger::flush);
-        Ok(self.dtls.take_transmit())
+        Ok(transmit)
     }
 }
 
@@ -873,6 +877,56 @@ mod tests {
         assert_eq!(peer.ping_echo(now, &first.to_be_bytes()), None);
         assert!(peer.ping_echo(now, &now.to_be_bytes()).is_some());
         assert!(peer.unanswered_pings.is_empty());
+    }
+
+    #[test]
+    fn a_poll_of_more_datagrams_than_the_dtls_pipe_holds_keeps_the_peer() {
+        /// A body that fills most of one carrier datagram, so each message takes its own.
+        const LARGE_BODY_LEN: usize = 1000;
+        /// More messages in one poll than the DTLS pipe holds records.
+        const BURST: usize = nw_dtls::MAX_QUEUED_DATAGRAMS + 44;
+        /// Steps for the acks of the client to come in: longer than its ack delay, shorter than
+        /// the ping interval.
+        const SETTLE_STEPS: usize = 10;
+        let (mut client, mut peer) = sides(SETTINGS);
+        let entry = record();
+        let (_, _, mut now) = run(&mut client, &mut peer, START_MS, Ok(entry), |events| {
+            events.contains(&RepEvent::Pinged)
+        });
+        // The client's acks reach the peer, so no datagram waits for one and the send window of
+        // the carrier is open for the whole burst.
+        for _ in 0..SETTLE_STEPS {
+            now += STEP_MS;
+            for datagram in client.poll(now).expect("client poll") {
+                peer.receive(now, &datagram).expect("peer receive");
+            }
+            for datagram in peer.poll(now).expect("peer poll") {
+                client.receive(now, &datagram).expect("client receive");
+            }
+        }
+        let large = Envelope::message(TypeId::FileSlot(BUNDLE_TYPE_INDEX), vec![0; LARGE_BODY_LEN])
+            .encode()
+            .expect("envelope");
+        // One unreliable message each: one datagram each, none of which waits for an ack.
+        for _ in 0..BURST {
+            peer.send_envelopes(INPUT_CHANNEL, false, std::slice::from_ref(&large))
+                .expect("queued");
+        }
+        let datagrams = peer.poll(now + STEP_MS).expect("one poll keeps the peer");
+        assert!(
+            datagrams.len() > nw_dtls::MAX_QUEUED_DATAGRAMS,
+            "{}",
+            datagrams.len()
+        );
+        let mut events = Vec::new();
+        for datagram in &datagrams {
+            events.extend(client.receive(now + STEP_MS, datagram).expect("client"));
+        }
+        let bundles = messages(&events)
+            .into_iter()
+            .filter(|message| *message == (INPUT_CHANNEL, Some(BUNDLE_TYPE_INDEX)))
+            .count();
+        assert_eq!(bundles, BURST);
     }
 
     #[test]

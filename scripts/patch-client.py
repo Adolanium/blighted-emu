@@ -3,8 +3,8 @@
 """Make the patched copy of the New World client that the emulator needs.
 
 This tool writes a patched copy, ``BlightedNewWorld.exe``, next to the official
-``NewWorld.exe`` (which it never modifies). The copy has six changes, and a
-seventh one with ``--aws-proxy``:
+``NewWorld.exe`` (which it never modifies). The copy has seven changes, and an
+eighth one with ``--aws-proxy``:
 
 1. Certificate bypass. The real client refuses the emulator's self-signed
    game-server certificate. The tool finds OpenSSL ``SSL_CTX_set_verify`` by a
@@ -56,7 +56,14 @@ seventh one with ``--aws-proxy``:
    the same as the typed-chat one, with the name's single occurrence in
    .rdata as the anchor.
 
-7. AWS proxy (``--aws-proxy``, for Windows only: Wine's WinHTTP cannot use the
+7. Paste filter. A paste (Ctrl+V) into a text field goes in only when the whole
+   clipboard text matches ``[a-zA-Z0-9_ .+=()[\\]~-]+``, so one comma, quote or
+   slash drops all of it. The tool writes ``[^\\x00-\\x1f\\x7f]+`` (any text
+   without control characters) over that pattern and fills the rest of its 24
+   bytes with NUL. The site is the pattern's one copy, NUL on each side. The
+   server's own chat text checks stay as they are.
+
+8. AWS proxy (``--aws-proxy``, for Windows only: Wine's WinHTTP cannot use the
    proxy, so a Linux client reaches these names through the launcher's private
    hosts file instead; docs/client-patch.md). The remote-config (S3), analytics
    (Kinesis), analytics-credentials (STS) and news (CMS) clients call fixed
@@ -214,6 +221,11 @@ VARIABLE_CREATION = re.compile(
 # The length of a RIP-relative LEA (opcode, ModRM, rel32): the first instruction of a creation.
 LEA_RIP_LEN = 7
 DEFAULT_OFF = b"\x00"
+
+# The paste filter of the text fields (FUN_140704c10, build 25810808: file offset 133291992), and
+# the pattern that takes its place: every character but the control characters.
+PASTE_FILTER = rb"[a-zA-Z0-9_ .+=()[\]~-]+"
+WIDE_PASTE_FILTER = rb"[^\x00-\x1f\x7f]+"
 
 # Amazon account link patch. The Omni auth backend's shadow account check (build 25810808:
 # FUN_145a8ef00, vtable slot 0x90; GameRequestsBus GetIsShadowAccount) returns MOV AL,1 when the
@@ -521,6 +533,13 @@ def plan_typed_chat(data: bytes) -> "list[tuple[str, int, bytes]]":
     return [("typed chat", site, DEFAULT_OFF)]
 
 
+def plan_paste_filter(data: bytes) -> "list[tuple[str, int, bytes]]":
+    """The edit that lets a paste hold any text without control characters: the paste filter
+    becomes ``WIDE_PASTE_FILTER``, NUL to the old pattern's length."""
+    site = find_unique(data, NUL + PASTE_FILTER + NUL, "paste filter") + len(NUL)
+    return [("paste filter", site, WIDE_PASTE_FILTER.ljust(len(PASTE_FILTER), NUL))]
+
+
 def plan_account_link(data: bytes) -> "list[tuple[str, int, bytes]]":
     """The edit that turns the Amazon account link pop-up off: the shadow account check
     answers 0."""
@@ -569,6 +588,7 @@ def plan_patches(data: bytes, aws_proxy: bool) -> "list[tuple[str, int, bytes]]"
         *plan_typed_chat(data),
         *plan_account_link(data),
         *plan_account_link_gates(data),
+        *plan_paste_filter(data),
     ]
     return edits + plan_aws_proxy(data) if aws_proxy else edits
 

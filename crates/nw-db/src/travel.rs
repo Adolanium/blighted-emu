@@ -111,12 +111,14 @@ pub struct SavedTravel {
     pub placed_camp: Option<SavedCamp>,
     /// The territory ids of the towns and outposts it has been in (migration 0033).
     pub visited_towns: Vec<u16>,
+    /// The plot of its own house it is inside (migration 0091).
+    pub inside_home: Option<[u8; PLOT_ID_LEN]>,
 }
 
 type TravelRow = (Option<Vec<i32>>, Option<i64>, Option<i64>, Option<i64>, i64);
 type TimeRow = (i64, i64, Option<Vec<i32>>, Option<i16>, Option<i64>);
-/// The camp rotation, the camp blueprint and the visited towns.
-type ShapeRow = (Option<Vec<i32>>, Option<i64>, Vec<i32>);
+/// The camp rotation, the camp blueprint, the visited towns and the house it is inside.
+type ShapeRow = (Option<Vec<i32>>, Option<i64>, Vec<i32>, Option<Vec<u8>>);
 type HomeRow = (
     Vec<u8>,
     Vec<i32>,
@@ -189,13 +191,21 @@ pub(crate) async fn character_travel(
     let (played_ms, inn_recalled_ms, camp_position, camp_tier, camp_placed_ms) =
         times.ok_or(DbError::NoSuchCharacter)?;
     let shape: Option<ShapeRow> = sqlx::query_as(
-        "SELECT camp_rotation_bits, camp_blueprint, visited_towns FROM player_character \
-         WHERE character_id = $1",
+        "SELECT camp_rotation_bits, camp_blueprint, visited_towns, inside_home \
+         FROM player_character WHERE character_id = $1",
     )
     .bind(character_id)
     .fetch_optional(world)
     .await?;
-    let (camp_rotation, camp_blueprint, visited_towns) = shape.ok_or(DbError::NoSuchCharacter)?;
+    let (camp_rotation, camp_blueprint, visited_towns, inside_home) =
+        shape.ok_or(DbError::NoSuchCharacter)?;
+    let inside_home = inside_home
+        .map(|plot| {
+            plot.try_into().map_err(|_| DbError::OutOfRange {
+                field: "inside_home",
+            })
+        })
+        .transpose()?;
     let visited_towns = visited_towns
         .into_iter()
         .map(|territory| from_column(i64::from(territory), "visited_towns"))
@@ -301,6 +311,7 @@ pub(crate) async fn character_travel(
         inn_recalled_ms: from_column(inn_recalled_ms, "inn_recalled_ms")?,
         placed_camp,
         visited_towns,
+        inside_home,
     })
 }
 
@@ -327,7 +338,7 @@ pub(crate) async fn save_character_travel(
     sqlx::query(
         "UPDATE player_character SET played_ms = $2, inn_recalled_ms = $3, \
          camp_position_bits = $4, camp_tier = $5, camp_placed_ms = $6, \
-         camp_rotation_bits = $7, camp_blueprint = $8, visited_towns = $9 \
+         camp_rotation_bits = $7, camp_blueprint = $8, visited_towns = $9, inside_home = $10 \
          WHERE character_id = $1",
     )
     .bind(character_id)
@@ -348,6 +359,7 @@ pub(crate) async fn save_character_travel(
             .map(|territory| i32::from(*territory))
             .collect::<Vec<i32>>(),
     )
+    .bind(travel.inside_home.map(Vec::from))
     .execute(&mut **transaction)
     .await?;
     // The items go with their homes (ON DELETE CASCADE).
