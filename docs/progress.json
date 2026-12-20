@@ -5056,6 +5056,10 @@
             {
               "check": "The login item pool and skin collection go out after the own card; the collection goes in pages of 1000 skins in text order with the retail page key.",
               "proof": "tests"
+            },
+            {
+              "check": "An armor skin enable that names the gendered appearance id takes the collected skin it stands for (the 7 retail calls).",
+              "proof": "tests"
             }
           ]
         },

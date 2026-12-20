@@ -532,11 +532,13 @@ impl SimWorld {
         })
     }
 
-    /// Whether the account of player `entity` collected `skin`.
+    /// Whether the account of player `entity` collected `skin`, or the collection skin a
+    /// gendered armor appearance stands for (`nw_content::skins` notes).
     fn has_skin(&self, entity: Entity, skin: u32) -> bool {
+        let owned = self.content.skins.collection_skin(skin);
         self.world
             .get::<Wardrobe>(entity)
-            .is_some_and(|wardrobe| wardrobe.collected.contains(&skin))
+            .is_some_and(|wardrobe| wardrobe.collected.contains(&owned))
     }
 
     /// Gives player `entity` the look `look` on slot `slot`.
@@ -866,6 +868,8 @@ mod tests {
         use crate::world::tests::{NOW, connection, join, messages_to, tick, world_with_spawns};
 
         const ACCOUNT: Uuid = Uuid::from_u128(0x5eed);
+        /// A gendered appearance that stands for the sword's skin (made up: retail's are armor).
+        const GENDERED_SWORD: &str = "m_1hSwordT2_FTUE";
         const SWORD_CLASS: &str = "Weapon+EquippableMainHand+Sword+Melee";
         /// The test flint is the dye of color 4 here.
         const DYE_COLOR: u8 = 4;
@@ -898,6 +902,7 @@ mod tests {
                         armor_appearance_female: None,
                         weapon_appearance: None,
                     }],
+                    armor_appearances: vec![(GENDERED_SWORD.to_owned(), Some(SWORD.to_owned()))],
                     ..SkinSource::default()
                 }),
                 dyes: DyeCatalog::build([(DYE_COLOR, false)], [(FLINT.to_owned(), DYE_COLOR)]),
@@ -965,6 +970,35 @@ mod tests {
             );
             assert_eq!(inventories(&mut world, now_ms + 1), 0, "once");
             assert!(world.take_skin_jobs(now_ms + SCAN_INTERVAL_MS).is_empty());
+        }
+
+        #[test]
+        fn an_enable_of_a_gendered_appearance_takes_its_collected_skin() {
+            let mut world = world();
+            let skin = world.content.skins.skin_of(SWORD).expect("skin");
+            world.transmog_arrived(1, false);
+            let jobs = world.take_skin_jobs(NOW);
+            world.skins_collected(
+                &jobs[0],
+                Ok(AccountSkins {
+                    account: ACCOUNT,
+                    skins: vec![skin],
+                }),
+            );
+            let gendered = nw_formats::objectstream::lowercase_crc32(GENDERED_SWORD);
+            world.transmog_call(
+                &connection(1),
+                TransmogClientMsg::EnableItemSkin {
+                    header: header(),
+                    slot: slot::MAIN_HAND_OPTION_1,
+                    skin: gendered,
+                },
+            );
+            assert_eq!(
+                sword_look(&world).appearance,
+                gendered,
+                "the look the call names"
+            );
         }
 
         #[test]
