@@ -2,11 +2,11 @@
 // The live panel: the state stream of blighted-admin (server status, figures, map, players,
 // events) and the bot batch buttons.
 
-import { KINDS, mobEntity, playerEntity, selectionRows } from './entity.js';
+import { KINDS, mobEntity, onThisMap, playerEntity, selectionRows, spawnText } from './entity.js';
 import { eventStartRequest, eventStopRequest, sendGmAndSay, spawnRequest } from './gm.js';
 import { mountCharacters } from './characters.js';
 import { mountPlayerControls } from './gm-player.js';
-import { WorldMap } from './map.js';
+import { LAYERS, WorldMap } from './map.js';
 import { SERIES, SIGNAL } from './palette.js';
 import { STATUS_GROUPS, isMarked, nextStatuses, statusText } from './status.js';
 import { sortRows, whenPressEnds } from './tables.js';
@@ -71,7 +71,8 @@ const eventsList = document.getElementById('events');
 const selectionBox = document.getElementById('selection');
 const playersBody = document.getElementById('players');
 const trailsBox = document.getElementById('trails');
-const sleepingBox = document.getElementById('sleeping');
+const layerSelect = document.getElementById('layer');
+const spawnKindBoxes = [...document.querySelectorAll('.spawn-kind')];
 
 const info = await (await fetch('/api/world/info')).json();
 const map = new WorldMap(document.getElementById('map'), info, (point) => {
@@ -253,10 +254,14 @@ function showMap() {
       : null,
   );
   const points = [];
+  const onMap = onThisMap(view?.sims ?? [], info.level);
   for (const mob of view?.mobs ?? []) {
+    if (!onMap(mob.sim)) continue;
     points.push({ key: `${MOB_KEY}${mob.entity}`, x: mob.x, y: mob.y, color: MOB_COLOURS[mob.state] ?? MOB_COLOURS[0] });
   }
   for (const player of view?.players ?? []) {
+    // A player of an instance on another level is listed under its sim, not drawn here.
+    if (!onMap(player.sim)) continue;
     const key = `${PLAYER_KEY}${player.entity}`;
     // Only the selected player carries its name: names on every dot would hide the map.
     const label = key === selectedKey ? player.name : undefined;
@@ -509,7 +514,7 @@ function showPlayers() {
         [player.name, false],
         [player.kind === KINDS.BOT ? 'bot' : 'player', false],
         [player.entity, false],
-        [player.sim, false],
+        [player.at, false],
         [player.x.toFixed(1), true],
         [player.y.toFixed(1), true],
         [player.z.toFixed(1), true],
@@ -645,7 +650,12 @@ bigMapButton.addEventListener('click', () => {
   showBigMap(on);
 });
 trailsBox.addEventListener('change', showMap);
-sleepingBox.addEventListener('change', () => map.setSpawnKinds(sleepingBox.checked ? ['vitals'] : []));
+layerSelect.value = info.map_tiles ? LAYERS.TILES : LAYERS.RELIEF;
+layerSelect.addEventListener('change', () => map.setLayer(layerSelect.value));
+for (const box of spawnKindBoxes) {
+  box.addEventListener('change', () =>
+    map.setSpawnKinds(spawnKindBoxes.filter((item) => item.checked).map((item) => item.value)));
+}
 // The table is drawn again with every state: a press selects, a click could miss its row.
 // The Selected drawer and the players drawer share one `name`: opening one closes the other, so
 // the drawer opens once the row's press ends (see whenPressEnds).
@@ -659,7 +669,9 @@ playersBody.addEventListener('pointerdown', (event) => {
   }
 });
 map.onSelect((item) => {
-  if (item?.key) {
+  if (item?.id) {
+    gmStatus.textContent = spawnText(item);
+  } else if (item?.key) {
     select(item.key);
     selectedPanel.open = true;
   }

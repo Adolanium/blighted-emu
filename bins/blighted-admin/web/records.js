@@ -4,7 +4,7 @@
 
 import { errorRows } from '/web/apply.js';
 import { CHANGED_TEXT, HTTP_CHANGED, editHeaders } from '/web/design.js';
-import { addFile, changedFields, overrideFile, simulationRequest, treeRows, valueText } from '/web/record-edit.js';
+import { addFile, changedFields, overrideFile, simulationRequest, splitFields, treeRows, valueText } from '/web/record-edit.js';
 
 const RECORDS_URL = '/api/studio/records';
 const FILE_URL = '/api/studio/file';
@@ -52,6 +52,9 @@ const elements = {
   filter: document.getElementById('field-filter'),
   changedOnly: document.getElementById('changed-only'),
   fields: document.getElementById('fields'),
+  mainFields: document.getElementById('main-fields'),
+  allFields: document.getElementById('all-fields'),
+  allFieldsTitle: document.getElementById('all-fields-title'),
   simulate: document.getElementById('simulate'),
   simulation: document.getElementById('simulation'),
   simulationRows: document.getElementById('simulation-rows'),
@@ -84,6 +87,13 @@ async function json(url) {
 }
 
 function showHits(kind, hits) {
+  if (hits.length === 0) {
+    const empty = document.createElement('li');
+    empty.className = 'empty';
+    empty.textContent = 'No record matches. Try a shorter word, or clear the box and Search to list them all.';
+    elements.hits.replaceChildren(empty);
+    return;
+  }
   elements.hits.replaceChildren(...hits.map((hit) => {
     const item = document.createElement('li');
     item.className = 'clickable';
@@ -146,20 +156,33 @@ async function simulate() {
   say(`${result.rolls} rolls of ${result.table}: ${result.items.length} items dropped.`);
 }
 
-/** The text inputs of the fields table, by field name. */
+/** The field rows of both tables: the main fields, then all the others. */
+function fieldRows() {
+  return [...elements.mainFields.rows, ...elements.fields.rows];
+}
+
+/** The text inputs of the fields tables, by field name. */
 function inputs() {
   return Object.fromEntries(
-    [...elements.fields.querySelectorAll('input')].map((input) => [input.name, input.value]),
+    fieldRows().map((row) => row.querySelector('input')).map((input) => [input.name, input.value]),
   );
 }
 
 function drawFields() {
   const filter = elements.filter.value.trim().toLowerCase();
-  for (const row of elements.fields.rows) {
+  let restShown = 0;
+  for (const row of fieldRows()) {
     const name = row.dataset.field;
     const changed = row.querySelector('input').value.trim() !== '';
     row.hidden = (filter !== '' && !name.includes(filter)) || (elements.changedOnly.checked && !changed);
+    if (!row.hidden && row.parentElement === elements.fields) {
+      restShown += 1;
+    }
   }
+  const narrowed = filter !== '' || elements.changedOnly.checked;
+  elements.allFields.hidden = elements.fields.rows.length === 0 || (narrowed && restShown === 0);
+  elements.allFields.open = elements.allFields.open || (narrowed && restShown > 0);
+  elements.allFieldsTitle.textContent = `All fields (${narrowed ? restShown : elements.fields.rows.length})`;
   elements.file.textContent = editing ? editing.path : 'no design file';
 }
 
@@ -177,10 +200,10 @@ function fieldRow(name, clientValue, designValue) {
   input.name = name;
   input.className = 'wide';
   input.value = valueText(designValue);
-  input.setAttribute('aria-label', `${name} design value`);
+  input.setAttribute('aria-label', `${name} your value`);
   input.addEventListener('input', drawFields);
   cell.append(input);
-  row.append(label, cell, client);
+  row.append(label, client, cell);
   return row;
 }
 
@@ -193,9 +216,11 @@ function show(record, file) {
     ? `${file.id} (new, from ${record.name ?? record.id})`
     : `${record.name ?? record.id} · ${record.id}`;
   const values = file?.fields ?? {};
-  elements.fields.replaceChildren(
-    ...record.field_names.map((name) => fieldRow(name, record.fields[name], values[name])),
-  );
+  const rowOf = (name) => fieldRow(name, record.fields[name], values[name]);
+  const { main, rest } = splitFields(record.kind, record.field_names);
+  elements.mainFields.replaceChildren(...main.map(rowOf));
+  elements.fields.replaceChildren(...rest.map(rowOf));
+  elements.allFields.open = main.length === 0;
   elements.copies.replaceChildren(...record.files.filter((copy) => copy !== file).map((copy) => {
     const button = document.createElement('button');
     button.type = 'button';
@@ -256,7 +281,7 @@ async function put(written) {
     return false;
   }
   showProblems([]);
-  say(`Saved ${written.path}. Apply on the Studio page to use it.`);
+  say(`Saved ${written.path}. Apply on the Creatures page to use it.`);
   return true;
 }
 
@@ -338,7 +363,10 @@ elements.changedOnly.addEventListener('change', drawFields);
 const start = new URL(window.location.href).searchParams;
 if (start.get(KIND_PARAMETER) && start.get(ID_PARAMETER)) {
   elements.kind.value = start.get(KIND_PARAMETER);
-  openRecord(start.get(KIND_PARAMETER), start.get(ID_PARAMETER)).catch(fail);
+  elements.query.value = start.get(ID_PARAMETER);
+  openRecord(start.get(KIND_PARAMETER), start.get(ID_PARAMETER))
+    .then(search)
+    .catch(fail);
 } else {
   say('Loading all records of this kind. The first load reads the client data and takes a few seconds.');
   search().catch(fail);

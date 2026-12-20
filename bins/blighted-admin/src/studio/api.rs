@@ -32,8 +32,6 @@ pub const FILE_ROUTE: &str = "/api/studio/file";
 pub const RECORDS_ROUTE: &str = "/api/studio/records/{kind}";
 /// One client record with its field names and the design files that change or copy it.
 pub const RECORD_ROUTE: &str = "/api/studio/records/{kind}/{id}";
-/// The script blocks, for the script editor.
-pub const BLOCKS_ROUTE: &str = "/api/studio/blocks";
 /// The full check; writes nothing.
 pub const CHECK_ROUTE: &str = "/api/studio/check";
 /// `GET`: the Apply state; `POST`: starts Apply.
@@ -60,10 +58,6 @@ pub fn studio_routes() -> Router<AppState> {
             get(read_design_file)
                 .put(put_design_file)
                 .delete(delete_design_file),
-        )
-        .route(
-            BLOCKS_ROUTE,
-            get(|| async { Json(nw_world::script::BLOCKS) }),
         )
         .route(RECORDS_ROUTE, get(search_records))
         .route(RECORD_ROUTE, get(read_record))
@@ -385,7 +379,7 @@ mod tests {
 
     use super::*;
     use crate::captures::Captures;
-    use crate::config::StudioConfig;
+    use crate::config::{RestartMode, StudioConfig};
     use crate::guard::{ADMIN_HEADER, ADMIN_HEADER_VALUE};
     use crate::live::{SharedState, lock, shared};
     use crate::server::{AppState, router};
@@ -468,6 +462,15 @@ mod tests {
     }
 
     fn fixture(fifo: bool, restart_timeout_s: u64) -> Fixture {
+        fixture_restarting(fifo, restart_timeout_s, RestartMode::Pipe, Vec::new())
+    }
+
+    fn fixture_restarting(
+        fifo: bool,
+        restart_timeout_s: u64,
+        restart: RestartMode,
+        restart_command: Vec<String>,
+    ) -> Fixture {
         let root = tempfile::tempdir().expect("dir");
         let layout = ContentLayout::new(root.path().join("local-data"), BUILD);
         ContentBundle {
@@ -489,7 +492,9 @@ mod tests {
         }
         let config = StudioConfig {
             design_dir: root.path().join("content"),
-            control_fifo,
+            restart,
+            control_fifo: Some(control_fifo),
+            restart_command,
             restart_timeout_s,
             github_api_url: crate::config::GITHUB_API_URL.to_owned(),
             github_token_env: None,
@@ -508,6 +513,7 @@ mod tests {
             level: MAP.to_owned(),
             instance: None,
             mob_id_block: 1,
+            snapshot_interval_ms: 0,
         }
     }
 
@@ -665,19 +671,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_blocks_route_lists_the_registry() {
-        let fixture = fixture(false, LONG_TIMEOUT_S);
-        let (status, blocks) = call(&fixture, Method::GET, BLOCKS_ROUTE).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            blocks.as_array().map(Vec::len),
-            Some(nw_world::script::BLOCKS.len())
-        );
-        assert_eq!(blocks[0]["category"], "trigger");
-        assert_eq!(blocks[0]["values"][0]["kind"], "position");
-    }
-
-    #[tokio::test]
     async fn a_put_writes_a_file_that_get_returns() {
         let fixture = fixture(false, LONG_TIMEOUT_S);
         let (status, _) = put(&fixture, PATH_FILE, PATH_TEXT).await;
@@ -785,6 +778,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_mob_card_files_are_accepted() {
+        let fixture = fixture(false, LONG_TIMEOUT_S);
+        put(&fixture, PATH_FILE, PATH_TEXT).await;
+        let key = key();
+        let file = format!("spawns/{MAP}/{key}.toml");
+        let head = format!(
+            "schema = 1\nkind = \"spawn_point\"\naction = \"{{action}}\"\nid = \"{key}\"\nmap = \"{MAP}\"\n"
+        );
+        let (status, body) = put(
+            &fixture,
+            &file,
+            &format!(
+                "{}level = 30\npath = \"walk\"\n",
+                head.replace("{action}", "override")
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let (status, body) = put(&fixture, &file, &head.replace("{action}", "disable")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+
+    #[tokio::test]
     async fn a_delete_that_another_file_needs_is_refused() {
         let fixture = fixture(false, LONG_TIMEOUT_S);
         put(&fixture, PATH_FILE, PATH_TEXT).await;
@@ -865,6 +881,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn apply_without_restart_saves_and_says_to_restart() {
+        let fixture = fixture_restarting(false, LONG_TIMEOUT_S, RestartMode::None, Vec::new());
+        fixture.spawn_file(&key(), "level = 30");
+        let (_, idle) = call(&fixture, Method::GET, APPLY_ROUTE).await;
+        assert_eq!(idle["restart"], "none");
+        call(&fixture, Method::POST, APPLY_ROUTE).await;
+        let end = finished(&fixture).await;
+        assert_eq!(end["phase"], "done", "{end}");
+        assert_eq!(end["detail"], crate::studio::apply::SAVED_NO_RESTART);
+        assert!(fixture.merged_bundle().exists());
+    }
+
+    #[tokio::test]
+    async fn apply_runs_the_restart_command_and_waits_for_the_sims() {
+        if !cfg!(unix) {
+            return; // the test command is a shell line
+        }
+        let root = tempfile::tempdir().expect("dir");
+        let ran = root.path().join("ran");
+        let command = vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            format!("touch '{}'", ran.display()),
+        ];
+        let fixture = fixture_restarting(false, LONG_TIMEOUT_S, RestartMode::Command, command);
+        let live = fixture.live.clone();
+        std::thread::spawn(move || {
+            while !ran.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            lock(&live).heartbeat(beat(unix_ms() + 1), unix_ms());
+        });
+        lock(&fixture.live).heartbeat(beat(1), unix_ms());
+        call(&fixture, Method::POST, APPLY_ROUTE).await;
+        let end = finished(&fixture).await;
+        assert_eq!(end["phase"], "done", "{end}");
+        assert_eq!(end["detail"], "Live in game: 1 of 1 sims back");
+        assert_eq!(end["restart"], "command");
+    }
+
+    #[tokio::test]
+    async fn a_failing_restart_command_fails_the_apply() {
+        if !cfg!(unix) {
+            return; // `false` is a Unix program
+        }
+        let fixture = fixture_restarting(
+            false,
+            LONG_TIMEOUT_S,
+            RestartMode::Command,
+            vec!["false".to_owned()],
+        );
+        call(&fixture, Method::POST, APPLY_ROUTE).await;
+        let end = finished(&fixture).await;
+        assert_eq!(end["phase"], "failed", "{end}");
+        assert_eq!(end["step"], "restart");
+        assert!(
+            end["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("the restart command failed")
+        );
+    }
+
+    #[tokio::test]
     async fn apply_with_errors_fails_and_writes_nothing() {
         let fixture = fixture(false, LONG_TIMEOUT_S);
         fixture.spawn_file("1_0.0_0.0_0.0", "level = 30");
@@ -939,7 +1019,7 @@ mod tests {
         call(&fixture, Method::POST, APPLY_ROUTE).await;
         let end = finished(&fixture).await;
         assert_eq!(end["phase"], "done", "{end}");
-        assert_eq!(end["detail"], "1 of 1 sims back");
+        assert_eq!(end["detail"], "Live in game: 1 of 1 sims back");
     }
 
     #[tokio::test]
@@ -959,7 +1039,7 @@ mod tests {
         assert_eq!(end["phase"], "done", "{end}");
         assert_eq!(
             end["detail"],
-            "1 sims back; no sim was known before the restart"
+            "Live in game: 1 sims back; no sim was known before the restart"
         );
     }
 

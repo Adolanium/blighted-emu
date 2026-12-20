@@ -203,6 +203,7 @@ pub(crate) mod tests {
             name: None,
             started_at: None,
             post_title: None,
+            retail: true,
         }
     }
 

@@ -60,6 +60,28 @@ impl Scrape {
             .sum()
     }
 
+    /// Each sample of the series `name`: the values of the labels `keys` (empty for a label
+    /// the sample does not have) and the sample's value.
+    pub fn by_labels<'a, const N: usize>(
+        &'a self,
+        name: &'a str,
+        keys: [&'a str; N],
+    ) -> impl Iterator<Item = ([&'a str; N], f64)> + 'a {
+        self.samples
+            .iter()
+            .filter(move |sample| sample.name == name)
+            .map(move |sample| {
+                let values = keys.map(|key| {
+                    sample
+                        .labels
+                        .iter()
+                        .find(|(sample_key, _)| sample_key == key)
+                        .map_or("", |(_, value)| value.as_str())
+                });
+                (values, sample.value)
+            })
+    }
+
     /// The largest value of the series `name` over every label set; `None` when there is none.
     pub fn max(&self, name: &str) -> Option<f64> {
         self.samples
@@ -195,6 +217,17 @@ sim_handoff_seconds_sum 0.2
 sim_handoff_seconds_count 13
 sim_players 4
 ";
+
+    #[test]
+    fn samples_are_read_by_their_labels() {
+        let scrape = Scrape::parse(TEXT);
+        let by_result: Vec<([&str; 1], f64)> =
+            scrape.by_labels("sim_handoffs_total", ["result"]).collect();
+        assert_eq!(by_result, vec![(["moved"], 12.0), (["timeout"], 1.0)]);
+        let unlabelled: Vec<([&str; 2], f64)> =
+            scrape.by_labels("sim_players", ["result", "le"]).collect();
+        assert_eq!(unlabelled, vec![(["", ""], 4.0)]);
+    }
 
     #[test]
     fn a_text_without_samples_is_empty() {

@@ -203,6 +203,7 @@ impl SimWorld {
         let Some(target) = self.player_by_number(entity) else {
             return AdminReply::NotMine;
         };
+        self.raise_for_move(entity);
         let drop_start = nw_sim_core::Position {
             x: to.x,
             y: to.y,
@@ -284,8 +285,22 @@ impl SimWorld {
         reply
     }
 
+    /// Brings the fallen (dead or downed) player `entity` back as a GM heal does, before a GM
+    /// move. Its client keeps the death screen at a move, and the sim moves no dead player out
+    /// of an instance ([`SimWorld::instance_transfers`]). Owner report 2026-12-19: a player dead
+    /// in a quest trial could not be sent out.
+    fn raise_for_move(&mut self, entity: u64) {
+        let fallen = self
+            .player_by_number(entity)
+            .is_some_and(|target| self.world.get::<Vitals>(target).is_some_and(Vitals::fallen));
+        if fallen {
+            self.admin_heal(entity);
+        }
+    }
+
     /// Sends the player back from this instance sim to where it entered from
-    /// ([`SimWorld::exit_instance`]); done also when its way out has already started.
+    /// ([`SimWorld::exit_instance`]), alive ([`SimWorld::raise_for_move`]); done also when its
+    /// way out has already started.
     fn admin_exit_instance(&mut self, entity: u64) -> AdminReply {
         let Some(target) = self.player_by_number(entity) else {
             return AdminReply::NotMine;
@@ -295,6 +310,7 @@ impl SimWorld {
                 reason: NOT_IN_INSTANCE.to_owned(),
             };
         }
+        self.raise_for_move(entity);
         self.exit_instance(target);
         if self
             .world
@@ -923,6 +939,31 @@ mod tests {
             world.admin(&teleport(PLAYER, off), NOW),
             AdminReply::Failed { .. }
         ));
+    }
+
+    /// A GM teleport of a dead player brings it back to life at the new place: a dead client
+    /// keeps its death screen.
+    #[test]
+    fn a_teleport_of_a_dead_player_moves_it_alive() {
+        let mut world = admitted();
+        let full = health(&mut world);
+        assert_eq!(
+            world.admin(&command(AdminAction::Kill { entity: PLAYER }), NOW),
+            AdminReply::Done
+        );
+        assert_eq!(health(&mut world), 0);
+        assert_eq!(
+            world.admin(&teleport(PLAYER, TARGET), NOW),
+            AdminReply::Done
+        );
+        assert_eq!(health(&mut world), full);
+        let (players, _, _) = world.snapshot();
+        let player = players
+            .iter()
+            .find(|player| player.entity == PLAYER)
+            .expect("player");
+        assert!(!player.dead);
+        assert_eq!((player.x, player.y), (TARGET.x, TARGET.y));
     }
 
     #[test]

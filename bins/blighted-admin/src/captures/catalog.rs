@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::settings::inside_fence;
+
 /// File name of a ledger.
 pub const LEDGER_FILE: &str = "ledger.bin";
 /// End of the original name of a ledger attached to a saved Discord post (`ledger`,
@@ -28,6 +30,10 @@ const POST_FOLDER_END: &str = ".html_Files";
 const POST_NAME_SEPARATOR: &str = " - ";
 /// Parts of a saved Discord post's name: server, channel, title.
 const POST_NAME_PARTS: usize = 3;
+/// Folder of the sessions that are not retail (a test server, our own server): never proof.
+pub const NOT_RETAIL_DIR: &str = "Not Retail Captures";
+/// Name part of a session recorded on a test server, not retail.
+const NOT_RETAIL_NAME: &str = "not-live-retail";
 /// Deepest folder searched below the captures folder.
 const MAX_DEPTH: usize = 10;
 
@@ -47,6 +53,15 @@ pub struct SessionEntry {
     pub started_at: Option<String>,
     /// Title of the Discord post that holds its archive.
     pub post_title: Option<String>,
+    /// False for a session that is not retail: under [`NOT_RETAIL_DIR`] or named
+    /// [`NOT_RETAIL_NAME`].
+    pub retail: bool,
+}
+
+/// True unless the session `id` (its parts joined by `/`) is marked as not retail.
+pub fn is_retail(id: &str) -> bool {
+    !id.split('/').any(|part| part == NOT_RETAIL_DIR)
+        && !id.to_lowercase().contains(NOT_RETAIL_NAME)
 }
 
 #[derive(Deserialize)]
@@ -55,13 +70,22 @@ struct Metadata {
     started_at_utc: Option<String>,
 }
 
-/// Every ledger under `captures_dir`, sorted by id. Unreadable folders and files are skipped
-/// with a warning.
-pub fn scan(captures_dir: &Path, discord_dir: &Path) -> Vec<SessionEntry> {
+/// Every ledger under `captures_dir`, sorted by id; a link out of `fence` is not followed.
+/// Unreadable folders and files are skipped with a warning.
+pub fn scan(
+    captures_dir: &Path,
+    discord_dir: &Path,
+    fence: Option<&[PathBuf]>,
+) -> Vec<SessionEntry> {
     let titles = post_titles(discord_dir);
     let discord_folder = discord_dir.strip_prefix(captures_dir).ok();
-    let mut ledgers = Vec::new();
-    find_ledgers(captures_dir, 0, &mut ledgers);
+    let (ledgers, _) = ledger_files(
+        captures_dir,
+        LedgerSearch {
+            fence,
+            budget: EVERY_ENTRY,
+        },
+    );
     let mut sessions: Vec<SessionEntry> = ledgers
         .into_iter()
         .filter_map(|path| {
@@ -81,8 +105,10 @@ pub fn scan(captures_dir: &Path, discord_dir: &Path) -> Vec<SessionEntry> {
                 }
                 _ => None,
             };
+            let id = parts.join("/");
             Some(SessionEntry {
-                id: parts.join("/"),
+                retail: is_retail(&id),
+                id,
                 bytes,
                 name: metadata.as_ref().and_then(|facts| facts.name.clone()),
                 started_at: metadata.and_then(|facts| facts.started_at_utc),
@@ -96,10 +122,16 @@ pub fn scan(captures_dir: &Path, discord_dir: &Path) -> Vec<SessionEntry> {
 }
 
 /// The sessions whose id, name or post title holds `query` (any case); all for an empty one.
-pub fn search<'a>(sessions: &'a [SessionEntry], query: &str) -> Vec<&'a SessionEntry> {
+/// Sessions that are not retail are left out unless `with_non_retail`.
+pub fn search<'a>(
+    sessions: &'a [SessionEntry],
+    query: &str,
+    with_non_retail: bool,
+) -> Vec<&'a SessionEntry> {
     let query = query.to_lowercase();
     sessions
         .iter()
+        .filter(|entry| with_non_retail || entry.retail)
         .filter(|entry| {
             [
                 Some(&entry.id),
@@ -113,29 +145,67 @@ pub fn search<'a>(sessions: &'a [SessionEntry], query: &str) -> Vec<&'a SessionE
         .collect()
 }
 
-fn find_ledgers(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
+/// Where a ledger search may go, and how much it may read.
+#[derive(Debug, Clone, Copy)]
+pub struct LedgerSearch<'a> {
+    /// The real folders a link may lead into; `None` follows every link (a folder of the admin
+    /// config).
+    pub fence: Option<&'a [PathBuf]>,
+    /// The most folder entries read; the search stops after them.
+    pub budget: usize,
+}
+
+/// A search budget with no end.
+const EVERY_ENTRY: usize = usize::MAX;
+
+/// The ledger files below `dir`, and true when the search stopped at its budget.
+pub fn ledger_files(dir: &Path, search: LedgerSearch<'_>) -> (Vec<PathBuf>, bool) {
+    let mut found = Vec::new();
+    let mut left = search.budget;
+    let stopped = find_ledgers(dir, 0, search.fence, &mut left, &mut found);
+    (found, stopped)
+}
+
+/// Adds the ledgers below `dir` to `found`; true when `left` ran out first.
+fn find_ledgers(
+    dir: &Path,
+    depth: usize,
+    fence: Option<&[PathBuf]>,
+    left: &mut usize,
+    found: &mut Vec<PathBuf>,
+) -> bool {
     if depth > MAX_DEPTH {
-        return;
+        return false;
     }
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) => {
             tracing::warn!(dir = %dir.display(), %error, "folder skipped");
-            return;
+            return false;
         }
     };
     for entry in entries.flatten() {
+        let Some(rest) = left.checked_sub(1) else {
+            return true;
+        };
+        *left = rest;
         let path = entry.path();
+        if !inside_fence(&path, fence) {
+            continue;
+        }
         // `metadata` follows links, as `find -L` of `just capture-check`.
         let Ok(kind) = std::fs::metadata(&path) else {
             continue;
         };
         if kind.is_dir() {
-            find_ledgers(&path, depth + 1, found);
+            if find_ledgers(&path, depth + 1, fence, left, found) {
+                return true;
+            }
         } else if is_ledger_file(&entry.file_name().to_string_lossy()) {
             found.push(path);
         }
     }
+    false
 }
 
 /// `ledger.bin`, or an attached ledger as a saved Discord post names it: the original name,
@@ -232,7 +302,7 @@ mod tests {
         )
         .expect("metadata");
         ledger(&captures, "side-quests/zone/session/dtls");
-        let sessions = scan(&captures, &root.path().join("discord"));
+        let sessions = scan(&captures, &root.path().join("discord"), None);
         let found: Vec<(&str, Option<&str>, u64)> = sessions
             .iter()
             .map(|entry| (entry.id.as_str(), entry.name.as_deref(), entry.bytes))
@@ -260,7 +330,7 @@ mod tests {
             r#"{"name":"Run"}"#,
         )
         .expect("metadata");
-        let sessions = scan(&captures, &root.path().join("discord"));
+        let sessions = scan(&captures, &root.path().join("discord"), None);
         assert_eq!(sessions[0].name.as_deref(), Some("Run"));
     }
 
@@ -270,7 +340,7 @@ mod tests {
         let captures = root.path().join("captures");
         let folder = ledger(&captures, "broken");
         std::fs::write(folder.join(METADATA_FILE), b"{not json").expect("metadata");
-        let sessions = scan(&captures, &root.path().join("discord"));
+        let sessions = scan(&captures, &root.path().join("discord"), None);
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].name, None);
     }
@@ -287,7 +357,7 @@ mod tests {
         std::fs::create_dir_all(&post).expect("dir");
         std::fs::write(post.join("run-1-abc.rar"), b"archive").expect("archive");
         std::fs::write(post.join("style.css"), b"").expect("page file");
-        let sessions = scan(&captures, &root.path().join("discord"));
+        let sessions = scan(&captures, &root.path().join("discord"), None);
         assert_eq!(
             sessions[0].post_title.as_deref(),
             Some("Gorgon raid - part 2")
@@ -317,7 +387,7 @@ mod tests {
         ] {
             std::fs::write(post.join(name), b"").expect("page file");
         }
-        let sessions = scan(&captures, &discord);
+        let sessions = scan(&captures, &discord, None);
         let found: Vec<(String, Option<&str>)> = sessions
             .iter()
             .map(|entry| (entry.id.clone(), entry.post_title.as_deref()))
@@ -339,6 +409,7 @@ mod tests {
             name: name.map(str::to_owned),
             started_at: None,
             post_title: title.map(str::to_owned),
+            retail: is_retail(id),
         };
         let sessions = vec![
             entry("a/ledger.bin", Some("Training Dummy"), None),
@@ -346,7 +417,7 @@ mod tests {
             entry("catacombs/ledger.bin", None, None),
         ];
         let ids = |query: &str| -> Vec<String> {
-            search(&sessions, query)
+            search(&sessions, query, false)
                 .into_iter()
                 .map(|entry| entry.id.clone())
                 .collect()
@@ -355,5 +426,27 @@ mod tests {
         assert_eq!(ids("GORGON"), vec!["b/ledger.bin"]);
         assert_eq!(ids("catacombs"), vec!["catacombs/ledger.bin"]);
         assert_eq!(ids("").len(), 3);
+    }
+
+    #[test]
+    fn sessions_not_from_retail_are_marked_and_hidden_unless_asked() {
+        assert!(is_retail("ow captures extracted/run-01/ledger.bin"));
+        assert!(!is_retail("Not Retail Captures/run-02/ledger.bin"));
+        assert!(!is_retail("own/test-NOT-LIVE-RETAIL-01/ledger.bin"));
+        let entry = |id: &str| SessionEntry {
+            id: id.to_owned(),
+            path: PathBuf::from(id),
+            bytes: 0,
+            name: None,
+            started_at: None,
+            post_title: None,
+            retail: is_retail(id),
+        };
+        let sessions = vec![
+            entry("own/run-01/ledger.bin"),
+            entry("Not Retail Captures/run-02/ledger.bin"),
+        ];
+        assert_eq!(search(&sessions, "", false).len(), 1);
+        assert_eq!(search(&sessions, "", true).len(), 2);
     }
 }

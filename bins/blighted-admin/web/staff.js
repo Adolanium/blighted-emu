@@ -165,9 +165,12 @@ export function economyUrl(character) {
   return withQuery(`${STAFF_PREFIX}economy`, { character });
 }
 
-/** The address of the character list for a part of a name (every character for an empty text). */
-export function charactersUrl(search, limit) {
-  return withQuery(`${STAFF_PREFIX}characters`, { search, limit });
+/**
+ * The address of one page of the character list for a part of a name (every character for an
+ * empty text): `limit` rows after the first `offset`.
+ */
+export function charactersUrl(search, limit, offset) {
+  return withQuery(`${STAFF_PREFIX}characters`, { search, limit, offset });
 }
 
 /**

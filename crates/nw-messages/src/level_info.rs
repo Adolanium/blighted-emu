@@ -399,6 +399,13 @@ impl BodyCodec for LevelInfoChangedMsg {
 }
 
 /// Reads a prefix-coded string.
+/// The level name (`map <name>`) a `LevelInfoChangedMsg` body names first, without the rest
+/// of the body; `None` when it does not read.
+pub fn level_name_of(body: &[u8]) -> Option<&str> {
+    let mut reader = Reader::new(body);
+    std::str::from_utf8(read_string(&mut reader).ok()?).ok()
+}
+
 fn read_string<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8], MessageError> {
     let len = reader.prefixed()?;
     reader.bytes(usize::try_from(len).unwrap_or(usize::MAX))
@@ -490,6 +497,8 @@ mod tests {
         let message = LevelInfoChangedMsg::decode(&body).expect("decode");
         assert_eq!(message.level.folder, "nw_arena01");
         assert_eq!(message.level.map_name, b"NW_Arena01");
+        assert_eq!(level_name_of(&body), Some("NW_Arena01"));
+        assert_eq!(level_name_of(&body[..3]), None);
         assert_eq!(message.level.phasing_origin, [864.0, 832.0]);
         assert_eq!(message.level.phasing_bounds, [992.0, 960.0]);
         assert!(message.level.private);

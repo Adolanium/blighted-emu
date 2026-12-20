@@ -129,7 +129,9 @@ match_size = 5
 accept_timeout_ms = 45000
 
 # The director can start the instance sims itself, on this machine, and stop the ones it started
-# when they stay free. Leave this section out to start instance sims by hand.
+# when they stay free. Leave this section out to start instance sims by hand. A sim it starts gets
+# the admin snapshot interval of the open-map sims (NW_SIM_ADMIN__SNAPSHOT_INTERVAL_MS), so the
+# admin site lists its players.
 # [instances.launch]
 # The sim program and its arguments.
 # program = "target/release/sim"

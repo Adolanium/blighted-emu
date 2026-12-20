@@ -10,18 +10,7 @@
 <body class="records-page game">
   <nav class="rail" aria-label="Pages">
     <span class="brand">Blighted Emu</span>
-    <a href="/">Home</a>
-    <a href="/live">Live</a>
-    <a href="/live3d">Live 3D</a>
-    <a href="/studio">Studio</a>
-    <a href="/records" aria-current="page">Records</a>
-    <a href="/scripts">Scripts</a>
-    <a href="/todo">To-do</a>
-    <a href="/gm">GM</a>
-    <a href="/gear">Gear</a>
-    <a href="/staff">Staff</a>
-    <a href="/web/map.html">Map</a>
-    <a href="/web/captures.html">Captures</a>
+    <script src="/web/nav.js"></script>
     <span class="bar-end">
       <span class="status" id="status" role="status"></span>
       <button type="button" class="theme" id="theme"></button>
@@ -30,6 +19,7 @@
   <main class="work sheet">
     <h1 class="unseen">Blighted Emu · Records</h1>
     <div class="records-board">
+      <p class="page-line">Look up any item, mob or quest in the game data, and change a field.</p>
       <section class="game-panel finder" aria-label="Find a record">
         <h2>Find a record</h2>
         <form class="gm records-search" id="search">
@@ -73,13 +63,22 @@
           <label><input type="checkbox" id="changed-only"> Changed only</label>
         </div>
         <div class="table-scroll">
-          <table class="grid">
-            <thead><tr><th>Field</th><th>Design value</th><th>Client value</th></tr></thead>
-            <tbody id="fields"></tbody>
+          <table class="grid record-fields">
+            <thead><tr><th>Field</th><th>Game value</th><th>Your value</th></tr></thead>
+            <tbody id="main-fields"></tbody>
           </table>
         </div>
+        <details class="all-fields" id="all-fields">
+          <summary id="all-fields-title">All fields</summary>
+          <div class="table-scroll">
+            <table class="grid record-fields">
+              <thead><tr><th>Field</th><th>Game value</th><th>Your value</th></tr></thead>
+              <tbody id="fields"></tbody>
+            </table>
+          </div>
+        </details>
       </section>
-      <p class="empty-note">Pick a record on the left to see and edit its fields.</p>
+      <p class="empty-note">Pick a record on the left. Type a value in "Your value", then Save. Apply on Creatures puts it in the game.</p>
     </div>
   </main>
   <script type="module" src="/web/records.js"></script>

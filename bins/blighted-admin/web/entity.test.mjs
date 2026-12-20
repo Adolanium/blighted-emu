@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { KINDS, mobEntity, playerEntity, selectionRows } from './entity.js';
+import { KINDS, mobEntity, onThisMap, playerEntity, selectionRows, simLabel, spawnText } from './entity.js';
 
 const player = (overrides) => ({
   entity: 7,
@@ -35,6 +35,24 @@ test('a player and a bot are told apart and get their rows', () => {
   assert.equal(playerEntity(player({ dead: true, frozen: true })).state, 'dead', 'dead wins');
 });
 
+test('a dead player of an instance sim shows the sim with its game mode (owner report 2026-12-19)', () => {
+  const trial = playerEntity(player({ sim: 'inst-3', game_mode: 'QuestGawain', dead: true }));
+  assert.equal(trial.at, 'inst-3 · QuestGawain');
+  assert.equal(trial.state, 'dead');
+  assert.deepEqual(selectionRows(trial)[3], ['Sim', 'inst-3 · QuestGawain']);
+  assert.equal(simLabel('sim-1', null), 'sim-1');
+});
+
+test('only sims of the map level are drawn on the map', () => {
+  const sims = [
+    { id: 'sim-1', level: 'newworld_vitaeeterna' },
+    { id: 'inst-3', level: 'newworld_vitaeeterna' },
+    { id: 'inst-5', level: 'nw_dungeon_windsward_00' },
+  ];
+  const onMap = onThisMap(sims, 'NewWorld_VitaeEterna');
+  assert.deepEqual(['sim-1', 'inst-3', 'inst-5', 'sim-9'].map(onMap), [true, true, false, true]);
+});
+
 test('a mob shows its state name and health', () => {
   const mob = mobEntity({ entity: 17179869184, sim: 'sim-b', x: 10, y: 20, state: 3, health: 40, max_health: 90 });
   assert.deepEqual(selectionRows(mob), [
@@ -46,4 +64,9 @@ test('a mob shows its state name and health', () => {
     ['Health', '40 / 90'],
   ]);
   assert.equal(mobEntity({ entity: 1, state: 9 }).state, '9', 'an unknown state shows its number');
+});
+
+test('spawnText names a picked spawn point in plain words', () => {
+  assert.equal(spawnText({ kind: 'vitals', id: 'Wolf_Grey', level: 5, x: 10.04, y: 20 }), 'Mob spawn Wolf_Grey level 5 at 10.0, 20.0');
+  assert.equal(spawnText({ kind: 'landmarks', id: 'Shrine', level: null, x: 1, y: 2 }), 'Landmark Shrine at 1.0, 2.0');
 });

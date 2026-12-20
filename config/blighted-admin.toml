@@ -83,8 +83,14 @@ heartbeat_misses = 3
 # (<build>/retail/, from `just bundle` and `just world`) and writes the result into the build
 # folder of the content folder.
 design_dir = "content"
-# The control pipe that `just live` (scripts/live-stack.sh) reads. Apply restarts the sims
-# through it.
+# How Apply restarts the world after it writes the game data:
+# - "pipe" (the default): through the control pipe that `just live` (scripts/live-stack.sh)
+#   reads, `control_fifo` below.
+# - "command": runs `restart_command`, the program and then its arguments, for a stack that
+#   live-stack.sh does not run (for example restart_command = ["systemctl", "restart", "sims"]).
+# - "none": restarts nothing. The button says "Save and check"; restart the world yourself.
+# restart = "pipe"
+# The control pipe that `just live` (scripts/live-stack.sh) reads.
 control_fifo = "local-data/logs/live/control"
 # The longest wait, in seconds, for every sim to start again after Apply. Each sim reads the
 # world files at its start. From a slow disk with a cold cache, that can take several minutes.
@@ -143,3 +149,24 @@ mode = "local"
 # config/edge.toml (`edge-http make-contact-key` makes it, mode 600; never copy it to a tracked
 # file). With it the staff page lists and adds login bans (address, email, Discord user), shows
 # the opened email and last address of an account, and clears an authenticator.
+
+# An outside issue list the Issues page can import (off while this section is commented out).
+# The address answers a JSON list of { "id", "title", "status", "link", "updated" }; a second
+# import changes the same rows. Status words such as commented, fixed or not-a-bug are mapped.
+# [issues]
+# import_url = "https://triage.example.test/issues.json"
+# import_name = "triage"
+
+# The coverage list of the Issues page: one row per message type, what retail sends (the capture
+# index), what our sims handled and sent since they started (their metrics pages, read by the
+# live panel) and the retail-bot proof. judge_runs is the folder of the `retail-bot run --out`
+# folders; without it every row is "not judged".
+[coverage]
+capture_index = "local-data/capture-index.tsv"
+# judge_runs = "local-data/retail-bot-runs"
+
+# The folders the Settings page (/settings) may pick the captures folder and the retail-bot
+# results folder from: only these folders and the folders below them, never the rest of the
+# disk. Off while this section is commented out. A picked folder is kept in the global database.
+# [folders]
+# roots = ["local-data"]

@@ -38,6 +38,22 @@ test('a sim that left stays silent, then its status is taken down', () => {
   assert.equal(statuses.has('sim:sim-2'), false);
 });
 
+test('an instance sim shows its game mode and players; one without snapshots is strained (owner report 2026-12-19)', () => {
+  const trial = { ...sim('inst-3', 1, 1000), instance_role: true, game_mode: 'QuestGawain', snapshots: true };
+  const players = [{ name: 'Ada', sim: 'inst-3' }, { name: 'Bob', sim: 'sim-1' }];
+  const statuses = nextStatuses(null, { ...view([trial]), players }, START_MS);
+  const shown = statuses.get('sim:inst-3');
+  assert.equal(shown.name, 'inst-3 · QuestGawain');
+  assert.equal(shown.state, STATUS_STATES.READY);
+  assert.deepEqual(statusText(shown, START_MS), { reason: 'ready', detail: '1 / 1000 players: Ada' });
+  const blind = nextStatuses(null, view([{ ...trial, snapshots: false }]), START_MS).get('sim:inst-3');
+  assert.equal(blind.state, STATUS_STATES.STRAINED);
+  assert.deepEqual(statusText(blind, START_MS), {
+    reason: 'no snapshots',
+    detail: '1 / 1000 players: its players are not listed',
+  });
+});
+
 test('a full sim and a slow tick are strained, a failed scrape is silent', () => {
   const statuses = nextStatuses(null, view([sim('sim-1', 10, 10), sim('sim-2', 0, 0)], [page(true, 41.24)]), START_MS);
   assert.deepEqual(states(statuses), [

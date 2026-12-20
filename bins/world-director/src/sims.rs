@@ -32,6 +32,8 @@ struct Live {
     instance: Option<InstanceBeat>,
     /// The block of entity numbers of its own mobs ([`SimHeartbeat::mob_id_block`]).
     mob_id_block: u16,
+    /// Milliseconds between its admin snapshots; 0 when it sends none.
+    snapshot_interval_ms: u64,
 }
 
 impl Live {
@@ -89,6 +91,7 @@ impl SimRegistry {
             beats,
             instance: beat.instance.clone(),
             mob_id_block: beat.mob_id_block,
+            snapshot_interval_ms: beat.snapshot_interval_ms,
         };
         let before = self.sims.insert(beat.id.clone(), live);
         let changed = before.is_none_or(|known| known.generation != beat.started_at_ms);
@@ -201,6 +204,19 @@ impl SimRegistry {
             .get(&slot.id)
             .filter(|live| live.generation == slot.generation)
             .map_or(NO_BEATS, |live| live.beats)
+    }
+
+    /// The admin snapshot interval an instance sim starts with: the shortest one of the live
+    /// open-map sims, in milliseconds. `None` when none of them sends snapshots: the started sim
+    /// keeps the director's own environment. Bug, game VM 2026-12-19: the stack gave the
+    /// interval to its own sims only, so the instance sims the director started sent no
+    /// snapshot, and the admin site did not list their players.
+    pub fn admin_snapshot_interval_ms(&self) -> Option<u64> {
+        self.sims
+            .values()
+            .filter(|live| live.open_map() && live.snapshot_interval_ms > 0)
+            .map(|live| live.snapshot_interval_ms)
+            .min()
     }
 
     /// The level of the live sim `id`.
@@ -392,6 +408,7 @@ mod tests {
                 .next()
                 .and_then(|number| number.parse().ok())
                 .expect("a sim name that ends in its block number"),
+            snapshot_interval_ms: 0,
         }
     }
 
@@ -676,6 +693,43 @@ mod tests {
             war: None,
             run_ended: false,
         }
+    }
+
+    #[test]
+    fn instance_sims_start_with_the_shortest_snapshot_interval_of_the_open_map_sims() {
+        const SLOW_MS: u64 = 1_000;
+        const FAST_MS: u64 = 250;
+        const INSTANCE_MS: u64 = 100;
+        let now = Instant::now();
+        let mut sims = SimRegistry::new(INTERVAL, MISSES);
+        sims.beat(&beat("sim-1", STARTED_AT_MS, 0), now);
+        assert_eq!(
+            sims.admin_snapshot_interval_ms(),
+            None,
+            "no open-map sim sends snapshots"
+        );
+        sims.beat(
+            &SimHeartbeat {
+                snapshot_interval_ms: INSTANCE_MS,
+                ..instance_beat("inst-1", None)
+            },
+            now,
+        );
+        assert_eq!(
+            sims.admin_snapshot_interval_ms(),
+            None,
+            "an instance sim's own interval is not copied"
+        );
+        for (name, interval_ms) in [("sim-2", SLOW_MS), ("sim-3", FAST_MS)] {
+            sims.beat(
+                &SimHeartbeat {
+                    snapshot_interval_ms: interval_ms,
+                    ..beat(name, STARTED_AT_MS, 0)
+                },
+                now,
+            );
+        }
+        assert_eq!(sims.admin_snapshot_interval_ms(), Some(FAST_MS));
     }
 
     #[test]

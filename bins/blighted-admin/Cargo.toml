@@ -27,6 +27,7 @@ hex.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 rep-gateway.workspace = true
+retail-bot.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 sim.workspace = true

@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Issues · Blighted Emu</title>
+  <link rel="stylesheet" href="/web/style.css">
+  <script src="/web/theme.js"></script>
+</head>
+<body class="issues-page game">
+  <nav class="rail" aria-label="Pages">
+    <span class="brand">Blighted Emu</span>
+    <script src="/web/nav.js"></script>
+    <span class="bar-end">
+      <span class="status" id="status" role="status"></span>
+      <button type="button" class="theme" id="theme"></button>
+    </span>
+  </nav>
+  <main class="work sheet">
+    <h1 class="unseen">Blighted Emu · Issues</h1>
+    <div class="issues-board">
+      <p class="page-line">What is broken, what is missing, and what to record next.</p>
+      <div class="tabs" role="group" aria-label="Part">
+        <button type="button" data-part="issues" class="active">Issues</button>
+        <button type="button" data-part="coverage">Coverage</button>
+        <button type="button" data-part="next">Record next</button>
+      </div>
+      <div class="issues-part" data-part-body="issues">
+        <div class="issues-column">
+          <section class="game-panel" id="add-panel" aria-label="New issue">
+            <h2>New issue</h2>
+            <form class="gm issue-form" id="add">
+              <input type="text" name="title" aria-label="title" placeholder="what is wrong, in one line" class="wide">
+              <textarea name="body" rows="3" aria-label="text" placeholder="how to see it (optional)"></textarea>
+              <textarea name="links" rows="2" aria-label="links" placeholder="links: a commit, a Discord thread (optional)"></textarea>
+              <button type="submit">Add issue</button>
+            </form>
+          </section>
+          <section class="game-panel" id="import-panel" aria-label="Import" hidden>
+            <h2>Import</h2>
+            <div class="gm" id="outside-import" hidden>
+              <button type="button" id="import-outside"></button>
+            </div>
+            <form class="gm" id="github-import" hidden>
+              <input type="url" name="url" aria-label="GitHub issue address" placeholder="https://github.com/owner/repo/issues/1" class="wide">
+              <button type="submit">Import GitHub issue</button>
+            </form>
+          </section>
+        </div>
+        <section class="game-panel issue-list" aria-label="Issues">
+          <h2>Issues <select id="filter" aria-label="show"></select></h2>
+          <ul class="list issue-rows" id="issues"><li class="empty">Loading the issues.</li></ul>
+        </section>
+      </div>
+      <section class="game-panel coverage-part" data-part-body="coverage" aria-label="Coverage" hidden>
+        <h2>Coverage <select id="coverage-filter" aria-label="show"></select></h2>
+        <ul class="coverage-source" id="coverage-source"><li>Loading the coverage.</li></ul>
+        <p class="muted">Click a type to see where retail saw it.</p>
+        <div class="coverage-split" id="coverage-split">
+          <div class="table-scroll"><table class="grid" id="coverage-table"></table></div>
+          <section class="spots-panel" id="coverage-spots" data-spots hidden aria-label="Where retail saw it">
+            <h3 class="spots-title" data-spots-title></h3>
+            <p class="muted spots-line" data-spots-line></p>
+            <label class="spots-maps" hidden>Map <select data-spots-maps></select></label>
+            <div class="chart spots-map"><canvas class="map" data-spots-map></canvas></div>
+            <ul class="spots-near" data-spots-near></ul>
+          </section>
+        </div>
+      </section>
+      <section class="game-panel coverage-part" data-part-body="next" aria-label="Record next" hidden>
+        <h2>Record next</h2>
+        <p class="muted">Types with the fewest retail recordings first. Record in retail, then put the file in the captures folder and run capindex.</p>
+        <p class="muted" id="next-spots" hidden></p>
+        <div class="coverage-split" id="next-split">
+          <ol class="list next-list" id="next-list"><li class="empty">Loading the list.</li></ol>
+          <section class="spots-panel" id="next-map" data-spots hidden aria-label="Where retail saw it">
+            <h3 class="spots-title" data-spots-title></h3>
+            <p class="muted spots-line" data-spots-line></p>
+            <label class="spots-maps" hidden>Map <select data-spots-maps></select></label>
+            <div class="chart spots-map"><canvas class="map" data-spots-map></canvas></div>
+            <ul class="spots-near" data-spots-near></ul>
+          </section>
+        </div>
+      </section>
+    </div>
+  </main>
+  <script type="module" src="/web/issues.js"></script>
+  <script type="module" src="/web/coverage.js"></script>
+</body>
+</html>

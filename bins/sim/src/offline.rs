@@ -256,6 +256,7 @@ mod tests {
 
     use super::*;
     use crate::quest_walk::tests::retail_config_and_world;
+    use crate::wire_counts::{WIRE_COUNTS, Way};
     use crate::world::OWN_CARD_DELAY_MS;
 
     /// A place of the level where a retail player stood (the retail run's bow window start).
@@ -315,5 +316,40 @@ mod tests {
         .expect("envelope");
         sim.client_message(&envelope);
         assert_eq!(sim.unanswered().get(GUILDS), Some(&1));
+    }
+
+    #[test]
+    fn a_client_message_is_counted_handled_ignored_or_unread() {
+        /// A file slot past the client's type table: no sim code reads it.
+        const NOT_READ_TYPE: u64 = 8_100;
+        let (_, _, world) = retail_config_and_world("offline-wire-counts");
+        let mut sim = OfflineSim::of(world, START_UNIX_MS).expect("sim");
+        sim.admit(RETAIL_PLACE, None).expect("admit");
+        let envelope = |index, body: Vec<u8>| {
+            Envelope::message(TypeId::FileSlot(index), body)
+                .encode()
+                .expect("envelope")
+        };
+        let request = GuildsRequest {
+            header: FacetHeader {
+                target: 1,
+                entity: OFFLINE_ENTITY,
+            },
+            request: [1; RAW_ID_LEN],
+            guilds: vec![[2; RAW_ID_LEN]],
+        };
+        let counts = |way| WIRE_COUNTS.get(way, REQUEST_GET_GUILDS_TYPE_INDEX);
+        let unread_before = counts(Way::Unread);
+        let ignored_before = WIRE_COUNTS.get(Way::Ignored, NOT_READ_TYPE);
+        sim.client_message(&envelope(REQUEST_GET_GUILDS_TYPE_INDEX, request.encode()));
+        sim.client_message(&envelope(REQUEST_GET_GUILDS_TYPE_INDEX, vec![1]));
+        sim.client_message(&envelope(NOT_READ_TYPE, vec![1]));
+        assert!(counts(Way::Handled) > 0);
+        assert_eq!(counts(Way::Unread), unread_before + 1);
+        assert_eq!(
+            WIRE_COUNTS.get(Way::Ignored, NOT_READ_TYPE),
+            ignored_before + 1
+        );
+        assert_eq!(WIRE_COUNTS.get(Way::Handled, NOT_READ_TYPE), 0);
     }
 }

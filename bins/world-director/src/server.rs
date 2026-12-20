@@ -727,6 +727,7 @@ mod tests {
                 level: LEVEL.to_owned(),
                 instance: None,
                 mob_id_block: NEXT_MOB_ID_BLOCK.fetch_add(1, Ordering::Relaxed),
+                snapshot_interval_ms: 0,
             };
             let beats = tokio::spawn(async move {
                 loop {

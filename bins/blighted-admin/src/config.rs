@@ -9,7 +9,7 @@ use nw_db::DatabaseConfig;
 use nw_login::config::TlsConfig;
 
 use crate::access::AccessMode;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Prefix of the environment overrides.
@@ -47,6 +47,40 @@ pub struct AdminConfig {
     pub access: Option<AccessConfig>,
     /// The staff pages (reports, world audit, staff actions); without it their routes are 404.
     pub staff: Option<StaffConfig>,
+    /// An outside issue list to import from; without it the import is off.
+    pub issues: Option<IssuesConfig>,
+    /// The coverage list; without it the Issues page says how to set it.
+    pub coverage: Option<CoverageConfig>,
+    /// The folders the Settings page may pick from; without it the picker is off.
+    pub folders: Option<FoldersConfig>,
+}
+
+/// `[folders]`: the only folders the Settings page lists and accepts, with every folder below
+/// them. A folder outside them is refused, a link that leads out too.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FoldersConfig {
+    /// The allowed folders.
+    pub roots: Vec<PathBuf>,
+}
+
+/// `[issues]`: an outside issue list (for example a bug triage ledger) that the Issues page can
+/// import. Its address answers a JSON list of `{ "id", "title", "status", "link", "updated" }`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssuesConfig {
+    /// The address of the list (`http` or `https`).
+    pub import_url: String,
+    /// The name the imported rows show as their source.
+    #[serde(default = "default_import_name")]
+    pub import_name: String,
+}
+
+/// The source name of imported issues when `[issues]` names none.
+pub const DEFAULT_IMPORT_NAME: &str = "triage";
+
+fn default_import_name() -> String {
+    DEFAULT_IMPORT_NAME.to_owned()
 }
 
 /// `[staff]`: the world database of the staff pages. The world is the one of `[live]`, and the
@@ -190,16 +224,37 @@ pub struct StudioConfig {
     /// The design files (`content/`). The retail files and the merged files are those of the
     /// content folder (`NW_CONTENT_DIR`).
     pub design_dir: PathBuf,
-    /// The control FIFO of `scripts/live-stack.sh`.
-    pub control_fifo: PathBuf,
+    /// How Apply restarts the world; `pipe` when the section names none.
+    #[serde(default)]
+    pub restart: RestartMode,
+    /// The control FIFO of `scripts/live-stack.sh` (needed by `restart = "pipe"`).
+    #[serde(default)]
+    pub control_fifo: Option<PathBuf>,
+    /// The program and its arguments that restart the world (needed by
+    /// `restart = "command"`).
+    #[serde(default)]
+    pub restart_command: Vec<String>,
     /// Longest wait for every sim to start again after Apply restarts them.
     pub restart_timeout_s: u64,
-    /// The GitHub API the to-do import reads issues from.
+    /// The GitHub API the issue import reads one issue from.
     #[serde(default = "default_github_api_url")]
     pub github_api_url: String,
     /// The environment variable with a GitHub token, for issues of a private repository.
     #[serde(default)]
     pub github_token_env: Option<String>,
+}
+
+/// How Apply restarts the world after it writes the merged files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestartMode {
+    /// Writes `restart-world` to the control FIFO that `scripts/live-stack.sh` reads.
+    #[default]
+    Pipe,
+    /// Runs `restart_command` (a stack that `live-stack.sh` does not run).
+    Command,
+    /// Restarts nothing: Apply checks and saves, and a person restarts the world.
+    None,
 }
 
 /// The public GitHub API.
@@ -300,6 +355,17 @@ impl Default for SimSilence {
     }
 }
 
+/// The coverage list of the Issues page.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoverageConfig {
+    /// The capture index (`capindex` of the tools repo writes it).
+    pub capture_index: PathBuf,
+    /// The folder of the retail-bot run folders (`retail-bot run --out`), when there is one.
+    #[serde(default)]
+    pub judge_runs: Option<PathBuf>,
+}
+
 /// The capture viewer part of the configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -350,14 +416,44 @@ pub fn load_admin_config(path: &Path) -> Result<AdminConfig, AdminConfigError> {
         });
     }
     if config
-        .studio
+        .folders
         .as_ref()
-        .is_some_and(|studio| studio.restart_timeout_s == 0)
+        .is_some_and(|folders| folders.roots.is_empty())
     {
         return Err(AdminConfigError::Invalid {
-            key: "studio.restart_timeout_s",
-            reason: "must be at least 1",
+            key: "folders.roots",
+            reason: "must name at least one folder",
         });
+    }
+    if config
+        .issues
+        .as_ref()
+        .is_some_and(|issues| !crate::issues::is_web_link(issues.import_url.trim()))
+    {
+        return Err(AdminConfigError::Invalid {
+            key: "issues.import_url",
+            reason: "must start with https:// or http://",
+        });
+    }
+    if let Some(studio) = &config.studio {
+        if studio.restart_timeout_s == 0 {
+            return Err(AdminConfigError::Invalid {
+                key: "studio.restart_timeout_s",
+                reason: "must be at least 1",
+            });
+        }
+        if studio.restart == RestartMode::Pipe && studio.control_fifo.is_none() {
+            return Err(AdminConfigError::Invalid {
+                key: "studio.control_fifo",
+                reason: "is needed by restart = \"pipe\"",
+            });
+        }
+        if studio.restart == RestartMode::Command && studio.restart_command.is_empty() {
+            return Err(AdminConfigError::Invalid {
+                key: "studio.restart_command",
+                reason: "is needed by restart = \"command\" (the program, then its arguments)",
+            });
+        }
     }
     let global_database = config
         .access
@@ -488,11 +584,94 @@ mod tests {
             load_admin_config(&repo_root().join("config/blighted-admin.toml")).expect("load");
         let studio = config.studio.expect("studio section");
         assert_eq!(studio.design_dir, Path::new("content"));
+        assert_eq!(studio.restart, RestartMode::Pipe);
         assert_eq!(
-            studio.control_fifo,
-            Path::new("local-data/logs/live/control")
+            studio.control_fifo.as_deref(),
+            Some(Path::new("local-data/logs/live/control"))
         );
         assert_eq!(studio.restart_timeout_s, 600);
+    }
+
+    #[test]
+    fn each_restart_mode_needs_its_own_setting() {
+        let none = load_changed(
+            "control_fifo = \"local-data/logs/live/control\"",
+            "restart = \"none\"",
+        )
+        .expect("none needs no pipe");
+        assert_eq!(none.studio.expect("studio").restart, RestartMode::None);
+        assert!(matches!(
+            load_changed("control_fifo = \"local-data/logs/live/control\"", ""),
+            Err(AdminConfigError::Invalid {
+                key: "studio.control_fifo",
+                ..
+            })
+        ));
+        assert!(matches!(
+            load_changed(
+                "control_fifo = \"local-data/logs/live/control\"",
+                "restart = \"command\"",
+            ),
+            Err(AdminConfigError::Invalid {
+                key: "studio.restart_command",
+                ..
+            })
+        ));
+        let command = load_changed(
+            "control_fifo = \"local-data/logs/live/control\"",
+            "restart = \"command\"\nrestart_command = [\"systemctl\", \"restart\", \"sims\"]",
+        )
+        .expect("command");
+        assert_eq!(command.studio.expect("studio").restart_command.len(), 3);
+    }
+
+    #[test]
+    fn the_issue_import_is_off_by_default_and_needs_a_web_address() {
+        assert_eq!(
+            load_changed("[studio]", "[studio]\n")
+                .expect("config")
+                .issues,
+            None
+        );
+        let config =
+            committed() + "\n[issues]\nimport_url = \"https://triage.example.test/list\"\n";
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("blighted-admin.toml");
+        std::fs::write(&path, &config).expect("write");
+        let issues = load_admin_config(&path)
+            .expect("config")
+            .issues
+            .expect("issues");
+        assert_eq!(issues.import_name, DEFAULT_IMPORT_NAME);
+        std::fs::write(&path, config.replace("https://", "file://")).expect("write");
+        assert!(matches!(
+            load_admin_config(&path),
+            Err(AdminConfigError::Invalid {
+                key: "issues.import_url",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn the_folder_picker_is_off_by_default_and_needs_a_root() {
+        assert_eq!(
+            load_changed("[studio]", "[studio]\n")
+                .expect("config")
+                .folders,
+            None
+        );
+        let config = committed() + "\n[folders]\nroots = []\n";
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("blighted-admin.toml");
+        std::fs::write(&path, &config).expect("write");
+        assert!(matches!(
+            load_admin_config(&path),
+            Err(AdminConfigError::Invalid {
+                key: "folders.roots",
+                ..
+            })
+        ));
     }
 
     #[test]

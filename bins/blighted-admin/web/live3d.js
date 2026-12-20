@@ -1,37 +1,43 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// The live 3D admin page: the world as a low-poly wire model (the terrain from the height grid,
-// coloured by height and slope out to the horizon, the rocks, buildings and props from the level
-// collision file, the trees from the gatherables, the sea at its level) with every
-// player and mob the server sends for the render radius. It follows a picked player, or looks at
-// a place picked by its coordinates. The pure helpers are exported so node:test covers them
-// without three.js.
+// The 3D world view: the ground from the height grid in three rings (fine near the camera,
+// coarser out to the horizon), coloured by height and slope; the rocks, buildings and props from
+// the level collision file as solid lit faces; the trees and bushes from the gatherables; the sea
+// at its level; and the players and things it is given. Rocks, buildings and plants load in
+// square cells that are kept while they stay near, so a move only fetches the new cells.
+// `createWorldView` is the view of the capture replay (captures.js). The pure helpers are
+// exported so node:test covers them without three.js.
 
-import { visibleTiles } from './view.js';
-
-const VIEW_URL = '/api/live/view';
-const STREAM_URL = '/api/live/stream';
 const GRID_URL = '/api/world/height-grid';
-const INFO_URL = '/api/world/info';
-const TILE_URL = '/api/world/tiles';
 const SHAPES_URL = '/api/world/shapes';
 const SPAWNS_URL = '/api/world/spawns';
 
-/** Half side of the fine terrain square around the followed player, in metres (the shapes route
- * reads at most this far). */
-const TERRAIN_HALF_M = 512;
-/** Spacing of two height samples, in metres: one wire square of the ground. */
-export const TERRAIN_STEP_M = 6;
-/** Pixels per metre of the ground picture. */
-const GROUND_PX_PER_M = 2;
-/** The terrain loads again when the player is this far from its centre, in metres. */
-const TERRAIN_RELOAD_M = TERRAIN_HALF_M / 2;
-/** The coarse terrain out to the horizon: its half side and sample spacing, in metres. Where the
- * fine square covers it, it has a hole; the band they share sits this much lower. */
-const FAR_HALF_M = 4096;
-export const FAR_STEP_M = 32;
-const FAR_DROP_M = 1.5;
-/** Depth used for a terrain sample with no height (off the terrain), below the sea, in metres. */
+/**
+ * The ground rings, nearest first: half side and sample spacing in metres. Each has 257 samples a
+ * side (the height-grid route takes at most 512). The near ring is fine enough to read a path or
+ * a ditch; each outer ring has a hole where the ring inside it lies.
+ */
+export const GROUND_RINGS = Object.freeze([
+  Object.freeze({ half: 256, step: 2 }),
+  Object.freeze({ half: 1024, step: 8 }),
+  Object.freeze({ half: 4096, step: 32 }),
+]);
+/** A ring loads again when the camera is this share of its half side from the ring's centre. */
+const RING_RELOAD_SHARE = 0.25;
+/** An outer ring sits this much lower where it meets the ring inside it, so they never flicker. */
+const RING_DROP_M = 1.5;
+/** Depth used for a ground sample with no height (off the terrain), below the sea, in metres. */
 const NO_GROUND_DEPTH_M = 5;
+/** Side of one cell of rocks, buildings and plants, in metres. */
+export const CELL_M = 256;
+/** Cells are shown out to this far from the camera's ground point, in metres. */
+export const CELL_REACH_M = 512;
+/** Most rock and building triangles of a near cell (the camera's cell and the eight around it)
+ * and of a far one. Past it the server keeps the largest bodies, so far cells keep the cliffs and
+ * walls and drop the small props (our choice: about a million triangles in all, smooth on a PC). */
+export const NEAR_CELL_TRIANGLES = 60000;
+export const FAR_CELL_TRIANGLES = 12000;
+/** `u32` words of the shapes answer's header (shapes.rs). */
+const SHAPES_HEADER_WORDS = 3;
 /**
  * The ground colour bands, by height over the sea and slope (our choice, for a readable relief):
  * under the sea, the shore up to SHORE_M, grass, highland from HIGHLAND_M, bare peaks from PEAK_M,
@@ -42,16 +48,15 @@ const SHORE_M = 1.5;
 const HIGHLAND_M = 120;
 const PEAK_M = 320;
 const CLIFF_UP_SHARE = 0.72;
-/** Colour of the ground picture where a map tile is missing. */
-const GROUND_FALLBACK = '#8a8061';
-/** Opacity of the sea and of the ground wire. */
+/** Opacity of the sea. */
 const SEA_OPACITY = 0.7;
-const GROUND_WIRE_OPACITY = 0.14;
 /** Each ground face is up to this share lighter or darker than its band (from its place), so a
  * plain of one band still shows its faces. */
 const FACE_SHADE_SPREAD = 0.14;
-/** A solid's outline shows an edge where its faces meet at this angle or more, in degrees. */
-const EDGE_ANGLE_DEG = 25;
+/** A building's outline shows an edge where its faces meet at this angle or more, in degrees, at
+ * this opacity: enough to read a wall corner, never a web of lines. */
+const EDGE_ANGLE_DEG = 40;
+const EDGE_OPACITY = 0.35;
 /** Fog: where it starts and where it hides everything, in metres from the camera. */
 const FOG_NEAR_M = 600;
 const FOG_FAR_M = 4200;
@@ -61,13 +66,13 @@ const SKY_RADIUS_M = 15000;
  * from `skyTop` overhead to `horizon`, which is also the fog. */
 const PALETTES = Object.freeze({
   dark: {
-    skyTop: 0x06080b, horizon: 0x24303a, groundWire: 0xd9c27e, shapeFill: 0x5d5850, shapeEdge: 0xefe6cf,
-    plantFill: 0x24402a, plantEdge: 0x9cc77f, sea: 0x173f5f,
+    skyTop: 0x06080b, horizon: 0x24303a, shapeFill: 0x8d867a, shapeEdge: 0x2a2620,
+    plantFill: 0x2f5a33, sea: 0x173f5f,
     seabed: 0x3a3a2f, shore: 0x7a6d4c, grass: 0x3d5130, highland: 0x55603c, peak: 0x77736a, cliff: 0x5a554c,
   },
   light: {
-    skyTop: 0x7fa7c4, horizon: 0xe2dccb, groundWire: 0x3b321f, shapeFill: 0xc9bc9c, shapeEdge: 0x231c11,
-    plantFill: 0x4f7a3a, plantEdge: 0x1f3317, sea: 0x4f86ad,
+    skyTop: 0x7fa7c4, horizon: 0xe2dccb, shapeFill: 0xc9bc9c, shapeEdge: 0x4a3f2c,
+    plantFill: 0x4f7a3a, sea: 0x4f86ad,
     seabed: 0xa59a74, shore: 0xd8c696, grass: 0x86a35a, highland: 0xa3a466, peak: 0xc8c2b4, cliff: 0x9d9384,
   },
 });
@@ -92,22 +97,15 @@ const BUSH_RADIUS = 0.6;
 /** Sides of a trunk and of a cone. */
 const TRUNK_SIDES = 4;
 const CONE_SIDES = 6;
-/** The square around the camera is read in this many pieces per side: each piece is one spawn
- * request, under the server's point limit even in a forest. */
-const PLANT_PIECES = 2;
 const THEME_ATTRIBUTE = 'data-theme';
 const LIGHT_THEME = 'light';
-/** The sea plane is this many coarse terrain sides wide. */
+/** The sea plane is this many far ring sides wide. */
 const SEA_SIDES = 2;
 
-/** The dead mob state in `MobState` order (`asleep, idle, chase, attack, return, dead`). */
-export const MOB_STATE_DEAD = 5;
-/** Opacity of a dead entity. */
-const DEAD_OPACITY = 0.35;
 /** Marker sizes, in metres. */
 const MARKER_RADIUS_M = 0.5;
 const PLAYER_HEIGHT_M = 2;
-const MOB_HEIGHT_M = 1.6;
+const THING_HEIGHT_M = 1.6;
 /** Height of the label above the top of the marker, in metres. */
 const LABEL_GAP_M = 1;
 /** Label texture size, in pixels, and its size in the scene, in metres. */
@@ -115,10 +113,9 @@ const LABEL_PX = [256, 64];
 const LABEL_M = [6, 1.5];
 /** Marker colours. */
 const PLAYER_COLOUR = 0x4a90e2;
-const BOT_COLOUR = 0x9aa5b1;
-const MOB_COLOUR = 0xd43f3f;
+const THING_COLOUR = 0xd43f3f;
 const FOLLOWED_COLOUR = 0xffd23f;
-/** Ring on the ground under the followed player, in metres. */
+/** Ring on the ground under the followed entity, in metres. */
 const RING_INNER_M = 1.2;
 const RING_OUTER_M = 1.6;
 
@@ -127,20 +124,16 @@ const MIN_ZOOM_M = 5;
 const MAX_ZOOM_M = 3000;
 const START_BACK_M = 70;
 const START_UP_M = 40;
-/** The camera offset over a place picked by Go to: high enough to clear its rocks and cliffs. */
+/** The camera offset over a place looked at from above: high enough to clear its rocks and cliffs. */
 const PLACE_BACK_M = 340;
 const PLACE_UP_M = 110;
+const NEAR_PLANE_M = 0.5;
 const FAR_PLANE_M = 20000;
 const FIELD_OF_VIEW_DEG = 55;
 /** Pixel ratio cap. */
 const MAX_PIXEL_RATIO = 2;
-
-/** Gap between two states when none is measured yet, and its bounds, in milliseconds. */
-const DEFAULT_STATE_GAP_MS = 250;
-const MIN_STATE_GAP_MS = 50;
-const MAX_STATE_GAP_MS = 1000;
-/** The player list refresh, in milliseconds. */
-const PICKER_REFRESH_MS = 5000;
+/** A press that moves farther than this, in pixels, is a drag, not a click. */
+const CLICK_SLOP_PX = 6;
 
 /**
  * The scene point of a world point. The world is x east, y north, z up; the scene is y up and
@@ -152,93 +145,8 @@ export function toScene(x, y, z) {
 }
 
 /**
- * Where an entity is drawn `elapsedMs` after a state that moved it from `from` to `to`, when the
- * states come `gapMs` apart: a straight line, then it stays at `to`.
- */
-export function lerpPosition(from, to, elapsedMs, gapMs) {
-  const t = gapMs > 0 ? Math.max(0, Math.min(1, elapsedMs / gapMs)) : 1;
-  return {
-    x: from.x + (to.x - from.x) * t,
-    y: from.y + (to.y - from.y) * t,
-    z: from.z + (to.z - from.z) * t,
-  };
-}
-
-/** The measured gap between two states, kept inside the bounds. */
-export function stateGap(previousMs, nowMs) {
-  if (previousMs == null) return DEFAULT_STATE_GAP_MS;
-  return Math.max(MIN_STATE_GAP_MS, Math.min(MAX_STATE_GAP_MS, nowMs - previousMs));
-}
-
-/** True when an entity of `kind` ('player' or 'mob') is dead. */
-export function isDead(entity, kind) {
-  return kind === 'mob' ? entity.state === MOB_STATE_DEAD || entity.health === 0 : entity.dead;
-}
-
-/** The text of an entity's label. */
-export function labelText(entity, kind) {
-  const name = kind === 'mob' ? `Mob ${entity.entity}` : entity.name;
-  return `${name}  ${entity.health ?? 0}/${entity.max_health ?? 0}`;
-}
-
-/**
- * Fight lines from each live attacker to its target when the target is present and alive.
- * @returns {Array<{ fromEntity: number, toEntity: number }>}
- */
-export function fightLines(view) {
-  const players = view.players ?? [];
-  const mobs = view.mobs ?? [];
-  const alive = new Set();
-  for (const player of players) {
-    if (!isDead(player, 'player')) alive.add(player.entity);
-  }
-  for (const mob of mobs) {
-    if (!isDead(mob, 'mob')) alive.add(mob.entity);
-  }
-  const lines = [];
-  for (const attacker of [...players, ...mobs]) {
-    if (attacker.target_entity == null) continue;
-    if (!alive.has(attacker.entity) || !alive.has(attacker.target_entity)) continue;
-    lines.push({ fromEntity: attacker.entity, toEntity: attacker.target_entity });
-  }
-  return lines;
-}
-
-/**
- * The terrain square around (cx, cy): its south-west corner, side and sample count. The corner
- * snaps to the sample step so a reload lines up with the last one.
- */
-export function terrainSquare(cx, cy) {
-  const x0 = Math.floor((cx - TERRAIN_HALF_M) / TERRAIN_STEP_M) * TERRAIN_STEP_M;
-  const y0 = Math.floor((cy - TERRAIN_HALF_M) / TERRAIN_STEP_M) * TERRAIN_STEP_M;
-  return { x0, y0, side: 2 * TERRAIN_HALF_M };
-}
-
-/**
- * The finest map tiles over a square, each with where it goes on the ground picture (pixels from
- * the north-west corner; the picture is north up).
- */
-export function groundTiles(tilesIndex, square, pxPerM) {
-  const level = tilesIndex.levels[0].level;
-  const view = {
-    centerX: square.x0 + square.side / 2,
-    centerY: square.y0 + square.side / 2,
-    width: square.side,
-    height: square.side,
-    metresPerPixel: 1,
-  };
-  const north = square.y0 + square.side;
-  return visibleTiles(view, tilesIndex, level).map((tile) => ({
-    tile,
-    px: (tile.west - square.x0) * pxPerM,
-    py: (north - (tile.south + tile.size)) * pxPerM,
-    sizePx: tile.size * pxPerM,
-  }));
-}
-
-/**
- * The scene buffers of `/api/world/shapes` (flat world x, y, z corners and corner indices): the
- * corners turned into scene space (see toScene) and the indices as they are.
+ * The scene buffers of a shapes answer (flat world x, y, z corners and corner indices, see
+ * decodeShapes): the corners turned into scene space (see toScene) and the indices as they are.
  */
 export function sceneTriangles(answer) {
   const positions = new Float32Array(answer.points.length);
@@ -340,29 +248,98 @@ export function groundBand(height, upShare, oceanLevel) {
 }
 
 /**
+ * The square of `ring` around (cx, cy): its south-west corner and side. The corner snaps to the
+ * ring's step so a reload lines up with the last one.
+ */
+export function ringSquare(cx, cy, ring) {
+  const x0 = Math.floor((cx - ring.half) / ring.step) * ring.step;
+  const y0 = Math.floor((cy - ring.half) / ring.step) * ring.step;
+  return { x0, y0, side: 2 * ring.half };
+}
+
+/** The hole an outer ring with samples `outerStep` apart leaves for the square inside it: one outer
+ * cell in from its edge, so the two rings overlap by one cell. */
+export function ringHole(inner, outerStep) {
+  return { x0: inner.x0 + outerStep, y0: inner.y0 + outerStep, side: inner.side - 2 * outerStep };
+}
+
+/** True when a ring loaded around `centre` (null: never loaded) must load again for (x, y). */
+export function ringNeedsLoad(centre, x, y, ring) {
+  return centre == null || Math.hypot(x - centre.x, y - centre.y) > ring.half * RING_RELOAD_SHARE;
+}
+
+/**
+ * The cells of rocks, buildings and plants to show around (x, y): every CELL_M cell that meets the
+ * square of half side CELL_REACH_M, near cells first and then by distance, each with its triangle
+ * budget (near cells more).
+ * `key` names a cell and its detail for the cache, so a far cell that comes near loads again.
+ * @returns {Array<{ key: string, x0: number, y0: number, budget: number }>}
+ */
+export function cellsAround(x, y) {
+  const first = (value) => Math.floor((value - CELL_REACH_M) / CELL_M);
+  const last = (value) => Math.floor((value + CELL_REACH_M) / CELL_M);
+  const home = { column: Math.floor(x / CELL_M), row: Math.floor(y / CELL_M) };
+  const cells = [];
+  for (let row = first(y); row <= last(y); row += 1) {
+    for (let column = first(x); column <= last(x); column += 1) {
+      const x0 = column * CELL_M;
+      const y0 = row * CELL_M;
+      const near = Math.max(Math.abs(column - home.column), Math.abs(row - home.row)) <= 1;
+      const budget = near ? NEAR_CELL_TRIANGLES : FAR_CELL_TRIANGLES;
+      const away = Math.hypot(x0 + CELL_M / 2 - x, y0 + CELL_M / 2 - y);
+      cells.push({ key: `${column}:${row}:${budget}`, x0, y0, budget, away });
+    }
+  }
+  return cells.sort((a, b) => b.budget - a.budget || a.away - b.away).map(({ away, ...cell }) => cell);
+}
+
+/**
+ * The shapes answer (shapes.rs: a header of three `u32`, then the corners as `f32`, then the
+ * triangles as `u32`, little-endian) as `{ points, triangles, complete }` over the same bytes.
+ */
+export function decodeShapes(buffer) {
+  const [corners, triangles, complete] = new Uint32Array(buffer, 0, SHAPES_HEADER_WORDS);
+  const pointsAt = SHAPES_HEADER_WORDS * 4;
+  const trianglesAt = pointsAt + corners * 3 * 4;
+  return {
+    points: new Float32Array(buffer, pointsAt, corners * 3),
+    triangles: new Uint32Array(buffer, trianglesAt, triangles * 3),
+    complete: complete === 1,
+  };
+}
+
+/** The ground height at (x, y) from a loaded grid (`{ x0, y0, step, size, heights }`): the nearest
+ * sample, or null outside the grid or off the terrain. */
+export function gridHeightAt(grid, x, y) {
+  const column = Math.round((x - grid.x0) / grid.step);
+  const row = Math.round((y - grid.y0) / grid.step);
+  if (row < 0 || column < 0 || row >= grid.size || column >= grid.size) return null;
+  return grid.heights[row]?.[column] ?? null;
+}
+
+/**
  * The flat-faced ground of a height grid (`heights[row][column]`, row 0 south) over `square`
  * (`{ x0, y0, side }`, `step` metres apart): two triangles a cell, in scene space, facing up, each
- * with its colour band and its place on the square's ground picture (u east, v north). Missing
- * samples take `fill`. A cell whose four corners all lie inside `hole` (a square, or null) is left
- * out; `drop` lowers every corner by that many metres.
- * @returns {{ positions: Float32Array, uvs: Float32Array, bands: Uint8Array }}
+ * with its colour band. Missing samples take `fill`; `drop` lowers every corner by that many
+ * metres.
+ * @returns {{ positions: Float32Array, bands: Uint8Array }}
  */
-export function groundTriangles(heights, size, square, step, { fill, oceanLevel, hole = null, drop = 0 }) {
-  const inside = (x, y) => hole != null && x >= hole.x0 && x <= hole.x0 + hole.side
-    && y >= hole.y0 && y <= hole.y0 + hole.side;
-  const positions = [];
-  const uvs = [];
-  const bands = [];
+export function groundTriangles(heights, size, square, step, { fill, oceanLevel, drop = 0 }) {
+  const positions = new Float32Array((size - 1) * (size - 1) * 2 * 9);
+  const bands = new Uint8Array((size - 1) * (size - 1) * 2);
+  let faces = 0;
   const corner = (row, column) => {
     const x = square.x0 + column * step;
     const y = square.y0 + row * step;
     return { x, y, z: gridHeight(heights, row, column, fill) - drop };
   };
   const face = (a, b, c) => {
+    let at = faces * 9;
     for (const point of [a, b, c]) {
-      const at = toScene(point.x, point.y, point.z);
-      positions.push(at.x, at.y, at.z);
-      uvs.push((point.x - square.x0) / square.side, (point.y - square.y0) / square.side);
+      positions[at] = point.x;
+      positions[at + 1] = point.z;
+      positions[at + 2] = -point.y;
+      at += 3;
     }
     const [ux, uy, uz] = [b.x - a.x, b.y - a.y, b.z - a.z];
     const [vx, vy, vz] = [c.x - a.x, c.y - a.y, c.z - a.z];
@@ -370,7 +347,8 @@ export function groundTriangles(heights, size, square, step, { fill, oceanLevel,
     const ny = uz * vx - ux * vz;
     const nz = ux * vy - uy * vx;
     const upShare = Math.abs(nz) / Math.hypot(nx, ny, nz);
-    bands.push(groundBand((a.z + b.z + c.z) / 3 + drop, upShare, oceanLevel));
+    bands[faces] = groundBand((a.z + b.z + c.z) / 3 + drop, upShare, oceanLevel);
+    faces += 1;
   };
   for (let row = 0; row < size - 1; row += 1) {
     for (let column = 0; column < size - 1; column += 1) {
@@ -378,12 +356,33 @@ export function groundTriangles(heights, size, square, step, { fill, oceanLevel,
       const southEast = corner(row, column + 1);
       const northWest = corner(row + 1, column);
       const northEast = corner(row + 1, column + 1);
-      if ([southWest, southEast, northWest, northEast].every((point) => inside(point.x, point.y))) continue;
       face(southWest, southEast, northEast);
       face(southWest, northEast, northWest);
     }
   }
-  return { positions: Float32Array.from(positions), uvs: Float32Array.from(uvs), bands: Uint8Array.from(bands) };
+  return { positions, bands };
+}
+
+/**
+ * The four planes of a hole (`{ x0, y0, side }`, world metres) in scene space, as normal and
+ * constant: a point is inside the hole when it is on the negative side of all four (three.js
+ * clips a fragment that is on the negative side of every plane of a `clipIntersection` material).
+ * @returns {Array<{ normal: [number, number, number], constant: number }>}
+ */
+export function holePlanes(hole) {
+  const east = hole.x0 + hole.side;
+  const north = hole.y0 + hole.side;
+  return [
+    { normal: [-1, 0, 0], constant: hole.x0 },
+    { normal: [1, 0, 0], constant: -east },
+    { normal: [0, 0, -1], constant: -north },
+    { normal: [0, 0, 1], constant: hole.y0 },
+  ];
+}
+
+/** The world point (x east, y north) under a scene point. */
+export function fromScene(at) {
+  return { x: at.x, y: -at.z };
 }
 
 async function fetchJson(url) {
@@ -394,7 +393,7 @@ async function fetchJson(url) {
   return response.json();
 }
 
-function labelCanvas(text, ratio) {
+function labelCanvas(text) {
   const canvas = document.createElement('canvas');
   [canvas.width, canvas.height] = LABEL_PX;
   const context = canvas.getContext('2d');
@@ -402,49 +401,39 @@ function labelCanvas(text, ratio) {
   context.fillRect(0, 0, canvas.width, canvas.height);
   context.font = 'bold 26px system-ui, sans-serif';
   context.textAlign = 'center';
+  context.textBaseline = 'middle';
   context.fillStyle = '#fff';
-  context.fillText(text, canvas.width / 2, 30);
-  context.fillStyle = '#333';
-  context.fillRect(10, 42, canvas.width - 20, 12);
-  context.fillStyle = ratio > 0.5 ? '#4caf50' : ratio > 0.2 ? '#ffb300' : '#e53935';
-  context.fillRect(10, 42, (canvas.width - 20) * ratio, 12);
+  context.fillText(text, canvas.width / 2, canvas.height / 2);
   return canvas;
 }
 
-/** The browser entry: the scene, the terrain, the stream and the controls. */
-export async function run(THREE, { OrbitControls }) {
-  const canvas = document.getElementById('scene');
-  const statusElement = document.getElementById('status');
-  const playerSelect = document.getElementById('player');
-  const mapColours = document.getElementById('map-colours');
-  const say = (text, isError = false) => {
-    statusElement.classList.toggle('error', isError);
-    statusElement.textContent = text;
-  };
-
-  const info = await fetchJson(INFO_URL);
-
+/**
+ * The 3D world view on `canvas`: the scene, the camera and its controls, the ground, rocks,
+ * buildings and plants around the camera's ground point (loaded as the camera moves), and the
+ * players and things it is given (showState). `info` is `/api/world/info`; `say(text, isError)` shows a status.
+ */
+export function createWorldView(THREE, { OrbitControls }, { canvas, info, say }) {
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio ?? 1, MAX_PIXEL_RATIO));
+  renderer.localClippingEnabled = true;
   const scene = new THREE.Scene();
   const palette = () => PALETTES[document.documentElement.getAttribute(THEME_ATTRIBUTE) === LIGHT_THEME ? 'light' : 'dark'];
   scene.background = new THREE.Color();
   scene.fog = new THREE.Fog(0, FOG_NEAR_M, FOG_FAR_M);
-  // One material of each kind for the whole page; a reload swaps only the geometry.
   const solid = (extra) => new THREE.MeshLambertMaterial({
     flatShading: true, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1, ...extra,
   });
-  // The ground faces carry their colour band; `paint` turns bands into the theme's colours.
-  const groundMaterials = {
-    groundFill: solid({ vertexColors: true }),
-    farFill: solid({ vertexColors: true }),
-  };
+  // One ground material a ring: an outer ring clips the hole where the ring inside it lies.
+  const ringMaterials = GROUND_RINGS.map((_, ring) => solid({
+    vertexColors: true,
+    clipIntersection: true,
+    clippingPlanes: ring === 0 ? [] : [0, 1, 2, 3].map(() => new THREE.Plane()),
+  }));
+  // Collision meshes are not all wound one way: both sides are drawn so no wall goes missing.
   const materials = {
-    groundWire: new THREE.LineBasicMaterial({ transparent: true, opacity: GROUND_WIRE_OPACITY }),
-    shapeFill: solid({}),
-    shapeEdge: new THREE.LineBasicMaterial({}),
+    shapeFill: solid({ side: THREE.DoubleSide }),
+    shapeEdge: new THREE.LineBasicMaterial({ transparent: true, opacity: EDGE_OPACITY }),
     plantFill: solid({}),
-    plantEdge: new THREE.LineBasicMaterial({}),
     sea: new THREE.MeshLambertMaterial({ transparent: true, opacity: SEA_OPACITY }),
   };
   const sky = new THREE.Mesh(
@@ -453,8 +442,6 @@ export async function run(THREE, { OrbitControls }) {
   );
   sky.renderOrder = -1;
   scene.add(sky);
-  /** The ground meshes on show, recoloured by `paint`. */
-  const groundMeshes = new Set();
 
   /** Sets the colour of each corner of a ground mesh from its face's band. */
   function colourGround(mesh) {
@@ -489,24 +476,32 @@ export async function run(THREE, { OrbitControls }) {
     sky.geometry.setAttribute('color', new THREE.BufferAttribute(colour, 3));
   }
 
+  /** The ground mesh of each ring (null until loaded), its grid and the centre it was loaded at. */
+  const rings = GROUND_RINGS.map(() => ({
+    mesh: null, grid: null, centre: null, loading: false, promise: Promise.resolve(),
+  }));
+
   function paint() {
     const colours = palette();
     scene.background.setHex(colours.horizon);
     scene.fog.color.setHex(colours.horizon);
     for (const [name, material] of Object.entries(materials)) material.color.setHex(colours[name]);
     colourSky();
-    for (const mesh of groundMeshes) colourGround(mesh);
+    for (const ring of rings) {
+      if (ring.mesh) colourGround(ring.mesh);
+    }
   }
   paint();
   new MutationObserver(paint).observe(document.documentElement, { attributes: true, attributeFilter: [THEME_ATTRIBUTE] });
-  const camera = new THREE.PerspectiveCamera(FIELD_OF_VIEW_DEG, 1, 0.5, FAR_PLANE_M);
+
+  const camera = new THREE.PerspectiveCamera(FIELD_OF_VIEW_DEG, 1, NEAR_PLANE_M, FAR_PLANE_M);
   const controls = new OrbitControls(camera, renderer.domElement);
   controls.minDistance = MIN_ZOOM_M;
   controls.maxDistance = MAX_ZOOM_M;
   controls.maxPolarAngle = Math.PI / 2.05;
   controls.enableDamping = true;
   scene.add(new THREE.HemisphereLight(0xffffff, 0x3a4a5a, 1.1));
-  // A low sun from the south-west, so the faces of the hills read by their shade.
+  // A low sun from the south-west, so the faces of the hills and walls read by their shade.
   const sun = new THREE.DirectionalLight(0xfff2cc, 1.8);
   sun.position.set(-400, 450, 300);
   scene.add(sun);
@@ -519,83 +514,79 @@ export async function run(THREE, { OrbitControls }) {
     camera.updateProjectionMatrix();
   };
   new ResizeObserver(resize).observe(canvas);
+  resize();
 
   const sea = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), materials.sea);
   sea.geometry.rotateX(-Math.PI / 2);
   sea.visible = false;
   scene.add(sea);
 
-  let terrain = null;
-  let farTerrain = null;
-  let shapes = null;
-  let plants = null;
-  let terrainCentre = null;
-  let terrainLoading = false;
-  /** Whether the level collision file was found; the page says it once when it is not. */
-  let shapesMissingSaid = false;
+  /** Takes `object` out of the scene and frees its geometry (the materials stay). */
+  function drop(object) {
+    if (!object) return;
+    scene.remove(object);
+    object.traverse((part) => part.geometry?.dispose());
+  }
 
-  /** Takes `group` out of the scene and frees its geometry (the materials stay). */
-  function drop(group) {
-    if (!group) return;
-    scene.remove(group);
-    group.traverse((part) => {
-      groundMeshes.delete(part);
-      part.geometry?.dispose();
+  /** Points the hole planes of the ring outside `index` at that ring's current square. */
+  function cutHole(index) {
+    const outer = index + 1;
+    if (outer >= GROUND_RINGS.length || !rings[index].centre) return;
+    const square = ringSquare(rings[index].centre.x, rings[index].centre.y, GROUND_RINGS[index]);
+    const planes = holePlanes(ringHole(square, GROUND_RINGS[outer].step));
+    ringMaterials[outer].clippingPlanes.forEach((plane, side) => {
+      plane.normal.set(...planes[side].normal);
+      plane.constant = planes[side].constant;
     });
   }
 
-  /** The coloured, wired ground of `groundTriangles` buffers, filled with `fill`. */
-  function groundGroup({ positions, uvs, bands }, fill) {
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
-    geometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(positions.length), 3));
-    geometry.computeVertexNormals();
-    const faces = new THREE.Mesh(geometry, fill);
-    faces.userData.bands = bands;
-    colourGround(faces);
-    groundMeshes.add(faces);
-    const group = new THREE.Group();
-    group.add(faces, new THREE.LineSegments(new THREE.WireframeGeometry(geometry), materials.groundWire));
-    return group;
-  }
+  const noGround = info.ocean_level - NO_GROUND_DEPTH_M;
 
-  /** The map tiles painted on a ground picture of `square`, as a texture. */
-  function groundPicture(square) {
-    const picture = document.createElement('canvas');
-    picture.width = picture.height = square.side * GROUND_PX_PER_M;
-    const context = picture.getContext('2d');
-    context.fillStyle = GROUND_FALLBACK;
-    context.fillRect(0, 0, picture.width, picture.height);
-    const texture = new THREE.CanvasTexture(picture);
-    texture.colorSpace = THREE.SRGBColorSpace;
-    texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
-    if (info.map_tiles) {
-      for (const { tile, px, py, sizePx } of groundTiles(info.tiles, square, GROUND_PX_PER_M)) {
-        const image = new Image();
-        image.onload = () => {
-          context.drawImage(image, px, py, sizePx, sizePx);
-          texture.needsUpdate = true;
-        };
-        image.src = `${TILE_URL}/${tile.level}/${tile.row}/${tile.column}`;
+  /** Loads ring `index` around (x, y): its height grid, then its mesh, then the holes. */
+  async function loadRing(index, x, y) {
+    const ring = rings[index];
+    const shape = GROUND_RINGS[index];
+    ring.loading = true;
+    try {
+      const square = ringSquare(x, y, shape);
+      const half = square.side / 2;
+      const grid = await fetchJson(`${GRID_URL}?x=${square.x0 + half}&y=${square.y0 + half}&half=${half}&step=${shape.step}`);
+      const { positions, bands } = groundTriangles(grid.heights, grid.size, square, shape.step, {
+        fill: noGround, oceanLevel: info.ocean_level, drop: index === 0 ? 0 : RING_DROP_M,
+      });
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      geometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(positions.length), 3));
+      geometry.computeVertexNormals();
+      const mesh = new THREE.Mesh(geometry, ringMaterials[index]);
+      mesh.userData.bands = bands;
+      colourGround(mesh);
+      drop(ring.mesh);
+      ring.mesh = mesh;
+      ring.grid = grid;
+      ring.centre = { x: square.x0 + half, y: square.y0 + half };
+      scene.add(mesh);
+      cutHole(index);
+      if (index === GROUND_RINGS.length - 1) {
+        const side = square.side * SEA_SIDES;
+        const at = toScene(ring.centre.x, ring.centre.y, info.ocean_level);
+        sea.scale.set(side, 1, side);
+        sea.position.set(at.x, at.y, at.z);
+        sea.visible = true;
       }
+    } finally {
+      ring.loading = false;
     }
-    return texture;
   }
 
-  /** Puts the map tiles on the fine ground in place of the height colours, or takes them off, as
-   * the Map colours box says. */
-  function paintGround() {
-    const fill = groundMaterials.groundFill;
-    fill.map?.dispose();
-    fill.map = mapColours.checked && terrain ? groundPicture(terrain.userData.square) : null;
-    fill.vertexColors = fill.map == null;
-    fill.needsUpdate = true;
-  }
+  /** The cells of rocks, buildings and plants on show or loading, by key. */
+  const cells = new Map();
+  /** Whether the site serves no level shapes; said once. */
+  let shapesMissingSaid = false;
 
-  async function loadShapes(square) {
-    const half = square.side / 2;
-    const response = await fetch(`${SHAPES_URL}?x=${square.x0 + half}&y=${square.y0 + half}&half=${half}`);
+  async function loadCellShapes(cell) {
+    const half = CELL_M / 2;
+    const response = await fetch(`${SHAPES_URL}?x=${cell.x0 + half}&y=${cell.y0 + half}&half=${half}&max=${cell.budget}`);
     if (!response.ok) {
       if (!shapesMissingSaid) {
         shapesMissingSaid = true;
@@ -603,131 +594,106 @@ export async function run(THREE, { OrbitControls }) {
       }
       return null;
     }
-    return outlined(sceneTriangles(await response.json()), materials.shapeFill, materials.shapeEdge);
-  }
-
-  /** The filled and outlined solid of scene buffers, with `fill` and `edge` materials. */
-  function outlined({ positions, index }, fill, edge) {
+    const { positions, index } = sceneTriangles(decodeShapes(await response.arrayBuffer()));
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
     geometry.setIndex(new THREE.BufferAttribute(index, 1));
+    geometry.computeVertexNormals();
     const group = new THREE.Group();
-    group.add(new THREE.Mesh(geometry, fill), new THREE.LineSegments(new THREE.EdgesGeometry(geometry, EDGE_ANGLE_DEG), edge));
+    group.add(
+      new THREE.Mesh(geometry, materials.shapeFill),
+      new THREE.LineSegments(new THREE.EdgesGeometry(geometry, EDGE_ANGLE_DEG), materials.shapeEdge),
+    );
     return group;
   }
 
-  /** The trees and bushes of the square: its gatherables, read in pieces. */
-  async function loadPlants(square) {
-    const piece = square.side / PLANT_PIECES;
-    const requests = [];
-    for (let row = 0; row < PLANT_PIECES; row += 1) {
-      for (let column = 0; column < PLANT_PIECES; column += 1) {
-        const minX = square.x0 + column * piece;
-        const minY = square.y0 + row * piece;
-        const box = new URLSearchParams({
-          min_x: minX, min_y: minY, max_x: minX + piece, max_y: minY + piece, kinds: 'gatherables',
-        });
-        requests.push(fetchJson(`${SPAWNS_URL}?${box}`));
+  async function loadCellPlants(cell) {
+    const box = new URLSearchParams({
+      min_x: cell.x0, min_y: cell.y0, max_x: cell.x0 + CELL_M, max_y: cell.y0 + CELL_M, kinds: 'gatherables',
+    });
+    const { positions, index } = plantTriangles(await fetchJson(`${SPAWNS_URL}?${box}`));
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geometry.setIndex(new THREE.BufferAttribute(index, 1));
+    geometry.computeVertexNormals();
+    return new THREE.Mesh(geometry, materials.plantFill);
+  }
+
+  /** Loads the cells near (x, y) that are not on show yet, and drops the ones now too far. */
+  function showCells(x, y) {
+    const wanted = cellsAround(x, y);
+    const keys = new Set(wanted.map((cell) => cell.key));
+    for (const [key, entry] of cells) {
+      if (keys.has(key)) continue;
+      entry.parts.forEach(drop);
+      cells.delete(key);
+    }
+    for (const cell of wanted) {
+      if (cells.has(cell.key)) continue;
+      const entry = { parts: [] };
+      cells.set(cell.key, entry);
+      Promise.all([loadCellShapes(cell), loadCellPlants(cell)]).then((parts) => {
+        const shown = parts.filter(Boolean);
+        if (cells.get(cell.key) !== entry) {
+          shown.forEach((part) => part.traverse((piece) => piece.geometry?.dispose()));
+          return;
+        }
+        entry.parts = shown;
+        shown.forEach((part) => scene.add(part));
+      }).catch((error) => {
+        cells.delete(cell.key);
+        say(error.message, true);
+      });
+    }
+  }
+
+  /** Brings the ground rings and the cells up to date for the world point (x, y). */
+  function showAround(x, y) {
+    GROUND_RINGS.forEach((shape, index) => {
+      const ring = rings[index];
+      if (!ring.loading && ringNeedsLoad(ring.centre, x, y, shape)) {
+        ring.promise = loadRing(index, x, y).catch((error) => say(error.message, true));
       }
+    });
+    showCells(x, y);
+  }
+
+  /** Looks at the world point (x, y) from above and to the south, once the ground there is in. */
+  async function lookAt(x, y) {
+    while (ringNeedsLoad(rings[0].centre, x, y, GROUND_RINGS[0])) {
+      showAround(x, y);
+      await rings[0].promise;
     }
-    return outlined(plantTriangles((await Promise.all(requests)).flat()), materials.plantFill, materials.plantEdge);
+    const ground = gridHeightAt(rings[0].grid, x, y) ?? info.ocean_level;
+    const at = toScene(x, y, ground);
+    controls.target.set(at.x, at.y, at.z);
+    camera.position.set(at.x, at.y + PLACE_UP_M, at.z + PLACE_BACK_M);
+    controls.update();
   }
-
-  /** The height grid of a square around (cx, cy) with `half` and `step` in metres. */
-  function fetchGrid(cx, cy, half, step) {
-    return fetchJson(`${GRID_URL}?x=${cx}&y=${cy}&half=${half}&step=${step}`);
-  }
-
-  /** Loads the ground, the solids and the sea around (cx, cy); returns the ground height there. */
-  async function loadTerrain(cx, cy) {
-    terrainLoading = true;
-    try {
-      const square = terrainSquare(cx, cy);
-      const half = square.side / 2;
-      const middleX = square.x0 + half;
-      const middleY = square.y0 + half;
-      const [grid, farGrid, solids, trees] = await Promise.all([
-        fetchGrid(middleX, middleY, half, TERRAIN_STEP_M),
-        fetchGrid(middleX, middleY, FAR_HALF_M, FAR_STEP_M),
-        loadShapes(square),
-        loadPlants(square),
-      ]);
-      const fill = info.ocean_level - NO_GROUND_DEPTH_M;
-      const ground = groundGroup(groundTriangles(grid.heights, grid.size, square, TERRAIN_STEP_M, {
-        fill, oceanLevel: info.ocean_level,
-      }), groundMaterials.groundFill);
-      ground.userData.square = square;
-      drop(terrain);
-      terrain = ground;
-      scene.add(terrain);
-      paintGround();
-      const farSquare = { x0: farGrid.x0, y0: farGrid.y0, side: 2 * FAR_HALF_M };
-      const hole = {
-        x0: square.x0 + FAR_STEP_M, y0: square.y0 + FAR_STEP_M, side: square.side - 2 * FAR_STEP_M,
-      };
-      const far = groundGroup(groundTriangles(farGrid.heights, farGrid.size, farSquare, FAR_STEP_M, {
-        fill, oceanLevel: info.ocean_level, hole, drop: FAR_DROP_M,
-      }), groundMaterials.farFill);
-      drop(farTerrain);
-      farTerrain = far;
-      scene.add(farTerrain);
-      drop(shapes);
-      shapes = solids;
-      if (shapes) scene.add(shapes);
-      drop(plants);
-      plants = trees;
-      scene.add(plants);
-
-      const seaSide = 2 * FAR_HALF_M * SEA_SIDES;
-      const centre = toScene(middleX, middleY, info.ocean_level);
-      sea.scale.set(seaSide, 1, seaSide);
-      sea.position.set(centre.x, centre.y, centre.z);
-      sea.visible = true;
-      terrainCentre = { x: cx, y: cy };
-      const middle = Math.floor(grid.size / 2);
-      return gridHeight(grid.heights, middle, middle, info.ocean_level);
-    } finally {
-      terrainLoading = false;
-    }
-  }
-
-  mapColours.addEventListener('change', paintGround);
 
   const markerGroup = new THREE.Group();
   scene.add(markerGroup);
   const markers = new Map();
-  const ring = new THREE.Mesh(
+  const focusRing = new THREE.Mesh(
     new THREE.RingGeometry(RING_INNER_M, RING_OUTER_M, 32),
     new THREE.MeshBasicMaterial({ color: FOLLOWED_COLOUR, side: THREE.DoubleSide }),
   );
-  ring.geometry.rotateX(-Math.PI / 2);
-  ring.visible = false;
-  scene.add(ring);
-  const lines = new THREE.LineSegments(
-    new THREE.BufferGeometry(),
-    new THREE.LineBasicMaterial({ color: 0xffffff }),
-  );
-  scene.add(lines);
-  let linePairs = [];
+  focusRing.geometry.rotateX(-Math.PI / 2);
+  focusRing.visible = false;
+  scene.add(focusRing);
 
-  function colourOf(entity, kind) {
-    if (kind === 'mob') return MOB_COLOUR;
-    return entity.bot ? BOT_COLOUR : PLAYER_COLOUR;
-  }
-
-  function newMarker(entity, kind) {
-    const height = kind === 'mob' ? MOB_HEIGHT_M : PLAYER_HEIGHT_M;
+  function newMarker(entity) {
+    const height = entity.kind === 'player' ? PLAYER_HEIGHT_M : THING_HEIGHT_M;
     const body = new THREE.Mesh(
       new THREE.CapsuleGeometry(MARKER_RADIUS_M, height - 2 * MARKER_RADIUS_M, 4, 12),
-      new THREE.MeshLambertMaterial({ color: colourOf(entity, kind), transparent: true }),
+      new THREE.MeshLambertMaterial({ color: colourOf(entity) }),
     );
-    body.userData = { entity: entity.entity, kind };
+    body.userData = { entity: entity.entity };
     const label = new THREE.Sprite(new THREE.SpriteMaterial({ transparent: true, depthTest: false }));
     label.scale.set(LABEL_M[0], LABEL_M[1], 1);
     label.renderOrder = 1;
     markerGroup.add(body, label);
-    const at = toScene(entity.x, entity.y, entity.z);
-    return { body, label, kind, height, from: at, to: at, shown: at, labelKey: '' };
+    return { body, label, height, shown: toScene(entity.x, entity.y, entity.z), labelText: '' };
   }
 
   function dropMarker(entity) {
@@ -740,60 +706,44 @@ export async function run(THREE, { OrbitControls }) {
     markers.delete(entity);
   }
 
-  function setLabel(marker, entity) {
-    const text = labelText(entity, marker.kind);
-    if (text === marker.labelKey) return;
-    const ratio = entity.max_health > 0 ? Math.min(1, entity.health / entity.max_health) : 0;
+  function setLabel(marker, text) {
+    if (text === marker.labelText) return;
     marker.label.material.map?.dispose();
-    marker.label.material.map = new THREE.CanvasTexture(labelCanvas(text, ratio));
+    marker.label.material.map = new THREE.CanvasTexture(labelCanvas(text));
     marker.label.material.needsUpdate = true;
-    marker.labelKey = text;
+    marker.labelText = text;
   }
 
   let focus = null;
-  let lastStateMs = null;
-  let stateAtMs = performance.now();
-  let gapMs = DEFAULT_STATE_GAP_MS;
-  let source = null;
 
-  function onState(view) {
-    const now = performance.now();
-    gapMs = stateGap(lastStateMs, now);
-    lastStateMs = now;
-    stateAtMs = now;
+  function colourOf(entity) {
+    if (entity.entity === focus) return FOLLOWED_COLOUR;
+    return entity.kind === 'player' ? PLAYER_COLOUR : THING_COLOUR;
+  }
+
+  /**
+   * Shows `entities` (each { entity, kind ('player' or 'thing'), label, x, y, z }) at their
+   * places; markers of entities not in the list go.
+   */
+  function showState(entities) {
     const seen = new Set();
-    const place = (entity, kind) => {
+    for (const entity of entities) {
       seen.add(entity.entity);
-      const marker = markers.get(entity.entity) ?? newMarker(entity, kind);
+      const marker = markers.get(entity.entity) ?? newMarker(entity);
       markers.set(entity.entity, marker);
-      marker.from = marker.shown;
-      marker.to = toScene(entity.x, entity.y, entity.z);
-      marker.body.material.opacity = isDead(entity, kind) ? DEAD_OPACITY : 1;
-      const followed = kind === 'player' && entity.entity === focus;
-      marker.body.material.color.setHex(followed ? FOLLOWED_COLOUR : colourOf(entity, kind));
-      setLabel(marker, entity);
-    };
-    for (const player of view.players ?? []) place(player, 'player');
-    for (const mob of view.mobs ?? []) place(mob, 'mob');
+      const at = toScene(entity.x, entity.y, entity.z);
+      marker.shown = at;
+      marker.body.position.set(at.x, at.y + marker.height / 2, at.z);
+      marker.label.position.set(at.x, at.y + marker.height + LABEL_GAP_M, at.z);
+      marker.body.material.color.setHex(colourOf(entity));
+      setLabel(marker, entity.label);
+    }
     for (const entity of [...markers.keys()]) {
       if (!seen.has(entity)) dropMarker(entity);
     }
-    linePairs = fightLines(view);
-
-    const self = (view.players ?? []).find((player) => player.entity === focus);
-    if (self) {
-      const moved = terrainCentre && Math.hypot(self.x - terrainCentre.x, self.y - terrainCentre.y);
-      if (!terrainLoading && (!terrainCentre || moved > TERRAIN_RELOAD_M)) {
-        loadTerrain(self.x, self.y).catch((error) => say(error.message, true));
-      }
-      const where = `${self.x.toFixed(1)}, ${self.y.toFixed(1)}, ${self.z.toFixed(1)}`;
-      say(`${self.name} at ${where} · HP ${self.health}/${self.max_health} · `
-        + `${(view.players ?? []).length} players · ${(view.mobs ?? []).length} mobs near`);
-    } else if (focus != null) {
-      say('The player is not in the world.', true);
-    }
   }
 
+  /** Puts the camera behind and above the followed entity. */
   function placeCamera() {
     const marker = markers.get(focus);
     if (!marker) return;
@@ -803,161 +753,62 @@ export async function run(THREE, { OrbitControls }) {
     controls.update();
   }
 
-  function openStream() {
-    if (source) source.close();
-    source = new EventSource(`${STREAM_URL}?focus=${focus}`);
-    let first = true;
-    source.addEventListener('state', (event) => {
-      try {
-        onState(JSON.parse(event.data));
-        if (first) {
-          first = false;
-          placeCamera();
-        }
-      } catch (error) {
-        say(error.message, true);
-      }
-    });
-    source.addEventListener('error', () => say('Live stream lost; it reconnects by itself.', true));
-  }
-
-  /** Stops following and looks at the world point (x, y) from above and to the south. */
-  async function goTo(x, y) {
-    focus = null;
-    if (source) source.close();
-    source = null;
-    for (const id of [...markers.keys()]) dropMarker(id);
-    linePairs = [];
-    say(`Loading the world around ${x.toFixed(0)}, ${y.toFixed(0)}…`);
-    const ground = await loadTerrain(x, y);
-    const at = toScene(x, y, ground);
-    controls.target.set(at.x, at.y, at.z);
-    camera.position.set(at.x, at.y + PLACE_UP_M, at.z + PLACE_BACK_M);
-    controls.update();
-    say(`Looking at ${x.toFixed(0)}, ${y.toFixed(0)}. Pick a player above to follow one.`);
-  }
-
-  function follow(entity) {
+  /** Follows the entity `entity` (null: none); the camera moves with it. */
+  function setFocus(entity) {
     focus = entity;
-    playerSelect.value = String(entity);
-    for (const id of [...markers.keys()]) dropMarker(id);
-    terrainCentre = null;
-    lastStateMs = null;
-    openStream();
+    placeCamera();
   }
 
-  async function refreshPicker() {
-    const view = await fetchJson(VIEW_URL);
-    const players = [...(view.players ?? [])].sort((a, b) => Number(a.bot) - Number(b.bot)
-      || a.name.localeCompare(b.name));
-    playerSelect.replaceChildren(...players.map((player) => {
-      const option = document.createElement('option');
-      option.value = String(player.entity);
-      option.textContent = `${player.bot ? 'Bot · ' : ''}${player.name} · ${player.entity}`;
-      return option;
-    }));
-    if (focus != null && players.some((player) => player.entity === focus)) {
-      playerSelect.value = String(focus);
-    } else if (focus == null && players.length > 0) {
-      follow((players.find((player) => !player.bot) ?? players[0]).entity);
-    } else if (players.length === 0 && focus == null && !terrainCentre && !terrainLoading) {
-      const middle = info.world_m / 2;
-      await goTo(middle, middle);
-    }
-  }
-
-  document.getElementById('goto').addEventListener('submit', (event) => {
-    event.preventDefault();
-    const x = Number(document.getElementById('goto-x').value);
-    const y = Number(document.getElementById('goto-y').value);
-    if (!Number.isFinite(x) || !Number.isFinite(y)) {
-      say('Give x and y in metres.', true);
-      return;
-    }
-    goTo(x, y).catch((error) => say(error.message, true));
-  });
-  playerSelect.addEventListener('change', () => {
-    const entity = Number(playerSelect.value);
-    if (Number.isFinite(entity)) follow(entity);
-  });
-  window.addEventListener('keydown', (event) => {
-    if (event.key.toLowerCase() === 'r' && event.target === document.body) placeCamera();
-  });
-
+  const pickListeners = [];
   const raycaster = new THREE.Raycaster();
   let pressAt = null;
   canvas.addEventListener('pointerdown', (event) => {
     pressAt = { x: event.clientX, y: event.clientY };
   });
   canvas.addEventListener('pointerup', (event) => {
-    if (!pressAt || Math.hypot(event.clientX - pressAt.x, event.clientY - pressAt.y) > 6) return;
+    if (!pressAt || Math.hypot(event.clientX - pressAt.x, event.clientY - pressAt.y) > CLICK_SLOP_PX) return;
     const rect = canvas.getBoundingClientRect();
     const pointer = new THREE.Vector2(
       ((event.clientX - rect.left) / rect.width) * 2 - 1,
       -((event.clientY - rect.top) / rect.height) * 2 + 1,
     );
     raycaster.setFromCamera(pointer, camera);
-    const bodies = [...markers.values()].map((marker) => marker.body);
-    const hit = raycaster.intersectObjects(bodies)[0];
-    if (hit?.object.userData.kind === 'player' && hit.object.userData.entity !== focus) {
-      follow(hit.object.userData.entity);
-    }
+    const hit = raycaster.intersectObjects([...markers.values()].map((marker) => marker.body))[0];
+    if (hit) pickListeners.forEach((listener) => listener(hit.object.userData.entity));
+  });
+  window.addEventListener('keydown', (event) => {
+    if (event.key.toLowerCase() === 'r' && event.target === document.body) placeCamera();
   });
 
+  let followedAt = null;
   function frame() {
-    const now = performance.now();
     const followed = markers.get(focus);
-    const before = followed ? { ...followed.shown } : null;
-    for (const marker of markers.values()) {
-      const at = lerpPosition(marker.from, marker.to, now - stateAtMs, gapMs);
-      marker.shown = at;
-      marker.body.position.set(at.x, at.y + marker.height / 2, at.z);
-      marker.label.position.set(at.x, at.y + marker.height + LABEL_GAP_M, at.z);
+    if (followed && followedAt) {
+      const step = {
+        x: followed.shown.x - followedAt.x,
+        y: followed.shown.y - followedAt.y,
+        z: followed.shown.z - followedAt.z,
+      };
+      controls.target.add(step);
+      camera.position.add(step);
+      focusRing.position.set(followed.shown.x, followed.shown.y + 0.05, followed.shown.z);
     }
-    if (followed && before) {
-      const dx = followed.shown.x - before.x;
-      const dy = followed.shown.y - before.y;
-      const dz = followed.shown.z - before.z;
-      controls.target.x += dx;
-      controls.target.y += dy;
-      controls.target.z += dz;
-      camera.position.x += dx;
-      camera.position.y += dy;
-      camera.position.z += dz;
-      ring.position.set(followed.shown.x, followed.shown.y + 0.05, followed.shown.z);
-      ring.visible = true;
-    } else {
-      ring.visible = false;
-    }
-    const points = [];
-    for (const { fromEntity, toEntity } of linePairs) {
-      const from = markers.get(fromEntity);
-      const to = markers.get(toEntity);
-      if (!from || !to) continue;
-      points.push(from.body.position.clone(), to.body.position.clone());
-    }
-    lines.geometry.dispose();
-    lines.geometry = new THREE.BufferGeometry().setFromPoints(points);
+    focusRing.visible = Boolean(followed);
+    followedAt = followed ? { ...followed.shown } : null;
     controls.update();
+    const ground = fromScene(controls.target);
+    showAround(ground.x, ground.y);
     sky.position.copy(camera.position);
     renderer.render(scene, camera);
     requestAnimationFrame(frame);
   }
+  requestAnimationFrame(frame);
 
-  resize();
-  await refreshPicker();
-  setInterval(() => refreshPicker().catch((error) => say(error.message, true)), PICKER_REFRESH_MS);
-  frame();
-}
-
-if (typeof window !== 'undefined' && typeof document !== 'undefined') {
-  const [THREE, controls] = await Promise.all([
-    import('three'),
-    import('three/addons/controls/OrbitControls.js'),
-  ]);
-  run(THREE, controls).catch((error) => {
-    const statusElement = document.getElementById('status');
-    statusElement.classList.add('error');
-    statusElement.textContent = error.message;
-  });
+  return {
+    lookAt,
+    showState,
+    setFocus,
+    placeCamera,
+    onPick: (listener) => pickListeners.push(listener),
+  };
 }

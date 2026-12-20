@@ -11,6 +11,7 @@ mod account;
 mod account_delete;
 mod account_totp;
 mod admin;
+mod admin_folders;
 mod analytics;
 mod arena;
 mod character;
@@ -28,6 +29,7 @@ mod error;
 mod faction;
 mod gather_nodes;
 mod invasions;
+mod issues;
 mod items;
 mod log_out_state;
 mod login_ban;
@@ -80,6 +82,7 @@ pub use admin::{
     AdminRank, AuditEntry, AuditRow, RankRow, admin_rank, admin_ranks, audit_rows, insert_audit,
     remove_admin_rank, set_admin_rank,
 };
+pub use admin_folders::{FolderKind, PickedFolder, pick_folder, picked_folders};
 pub use analytics::{AnalyticsRecord, delete_old_analytics_events, insert_analytics_events};
 pub use arena::{DUNGEON_ID_LEN, SavedArena, SavedStay};
 pub use character::{
@@ -123,6 +126,10 @@ pub use invasions::{
     lose_invasion, schedule_invasion, set_darkness, set_territory_upgrade, territory_darkness,
     territory_upgrades,
 };
+pub use issues::{
+    IssueFields, IssueRow, IssueSource, IssueStatus, create_issue, import_issue, issues,
+    update_issue,
+};
 pub use items::{
     AccountSkins, SavedInventory, SavedItem, SavedItemRolls, SavedLoadout, SavedPlace,
     SavedStoredItem, character_inventory, character_items, collect_account_skins,
@@ -144,7 +151,7 @@ pub use notifications::SavedNotifications;
 pub use player_raids::{PlayerRaidRecord, delete_player_raid, load_player_raids, save_player_raid};
 pub use position::{
     SaveOutcome, SavedCharacter, SavedPosition, character_position, save_character_position,
-    saved_characters,
+    saved_character_count, saved_characters,
 };
 pub use privacy::{
     AccountPrivacySetting, PRIVACY_EVERYONE, PRIVACY_FRIEND_REQUESTS, PRIVACY_FRIENDS,

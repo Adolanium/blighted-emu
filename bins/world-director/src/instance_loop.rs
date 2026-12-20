@@ -60,6 +60,8 @@ const SIM_ID_ENV: &str = "NW_SIM_SIM_ID";
 const SIM_LEVEL_ENV: &str = "NW_SIM_LEVEL";
 const SIM_ROLE_ENV: &str = "NW_SIM_ROLE";
 const SIM_METRICS_ENV: &str = "NW_SIM_METRICS_LISTEN";
+/// The sim's `admin.snapshot_interval_ms`.
+const SIM_SNAPSHOT_ENV: &str = "NW_SIM_ADMIN__SNAPSHOT_INTERVAL_MS";
 /// The role value of an instance sim.
 const INSTANCE_ROLE: &str = "instance";
 /// A started sim's metrics on a port the system picks, so many sims share one host.
@@ -870,8 +872,9 @@ impl InstanceLoop {
         };
         let free = |level: &str| u32::try_from(idle(level).len()).unwrap_or(u32::MAX);
         let live = |id: &BusId| sims.level_of(id).is_some();
+        let snapshot_interval_ms = sims.admin_snapshot_interval_ms();
         for Launch { id, level } in self.launches.to_start(settings, free, live, now) {
-            match start_sim(settings, &id, &level) {
+            match start_sim(settings, &id, &level, snapshot_interval_ms) {
                 Ok(child) => {
                     tracing::info!(sim = %id, %level, "instance sim started");
                     self.children.insert(id, child);
@@ -975,17 +978,40 @@ async fn open_on_sim(
     ok
 }
 
-/// Starts one instance sim process of `level` with id `id`.
-fn start_sim(settings: &LaunchSettings, id: &BusId, level: &str) -> std::io::Result<Child> {
-    Command::new(&settings.program)
-        .args(&settings.args)
-        .env(SIM_ID_ENV, id.to_string())
-        .env(SIM_LEVEL_ENV, level)
-        .env(SIM_ROLE_ENV, INSTANCE_ROLE)
-        .env(SIM_METRICS_ENV, ANY_LOCAL_PORT)
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
+/// Starts one instance sim process of `level` with id `id`, with the admin snapshot interval of
+/// the open-map sims when they send snapshots
+/// ([`SimRegistry::admin_snapshot_interval_ms`]).
+fn start_sim(
+    settings: &LaunchSettings,
+    id: &BusId,
+    level: &str,
+    snapshot_interval_ms: Option<u64>,
+) -> std::io::Result<Child> {
+    let mut command = Command::new(&settings.program);
+    command.args(&settings.args);
+    for (name, value) in sim_env(id, level, snapshot_interval_ms) {
+        command.env(name, value);
+    }
+    command.stdin(Stdio::null()).kill_on_drop(true).spawn()
+}
+
+/// The environment the director gives an instance sim it starts: its id, level, role and a free
+/// metrics port, and the admin snapshot interval when one is known.
+fn sim_env(
+    id: &BusId,
+    level: &str,
+    snapshot_interval_ms: Option<u64>,
+) -> Vec<(&'static str, String)> {
+    let mut env = vec![
+        (SIM_ID_ENV, id.to_string()),
+        (SIM_LEVEL_ENV, level.to_owned()),
+        (SIM_ROLE_ENV, INSTANCE_ROLE.to_owned()),
+        (SIM_METRICS_ENV, ANY_LOCAL_PORT.to_owned()),
+    ];
+    if let Some(interval_ms) = snapshot_interval_ms {
+        env.push((SIM_SNAPSHOT_ENV, interval_ms.to_string()));
+    }
+    env
 }
 
 async fn answer(bus: &Bus, request: &Incoming<InstanceRequest>, reply: &InstanceReply) {
@@ -1037,6 +1063,20 @@ mod tests {
             "group_timeout"
         );
         assert!(unix_ms() > 0);
+    }
+
+    #[test]
+    fn a_started_instance_sim_gets_the_snapshot_interval_when_one_is_known() {
+        const INTERVAL_MS: u64 = 250;
+        const LEVEL: &str = "newworld_vitaeeterna";
+        let id = BusId::try_from("inst-3".to_owned()).expect("a bus id");
+        let with = sim_env(&id, LEVEL, Some(INTERVAL_MS));
+        assert!(with.contains(&(SIM_SNAPSHOT_ENV, INTERVAL_MS.to_string())));
+        assert!(with.contains(&(SIM_ID_ENV, id.to_string())));
+        assert!(with.contains(&(SIM_ROLE_ENV, INSTANCE_ROLE.to_owned())));
+        let without = sim_env(&id, LEVEL, None);
+        assert!(without.iter().all(|(name, _)| *name != SIM_SNAPSHOT_ENV));
+        assert_eq!(without.len() + 1, with.len());
     }
 
     #[test]

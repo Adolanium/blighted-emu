@@ -3,7 +3,7 @@
 //! level and spawn points with their datasheet ids, the map tile index, and a grid index for
 //! box queries.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -21,7 +21,7 @@ use nw_world::script::DesignData;
 use serde::Serialize;
 
 use crate::config::AdminConfig;
-use crate::places::{Place, places_of_bundle};
+use crate::places::{Place, map_names_of_bundle, places_of_bundle};
 
 /// Edge of one cell of the spawn index, in metres.
 pub const SPAWN_CELL_M: f32 = 256.0;
@@ -238,6 +238,8 @@ pub struct WorldLayer {
     places: Vec<Place>,
     /// Every item a game master can give, for the gear page.
     items: ItemCatalog,
+    /// The English name of each instance level, by level folder.
+    map_names: BTreeMap<String, String>,
 }
 
 impl WorldLayer {
@@ -289,6 +291,7 @@ impl WorldLayer {
             progression: Progression::default(),
             places: Vec::new(),
             items: ItemCatalog::default(),
+            map_names: BTreeMap::new(),
         }
     }
 
@@ -302,13 +305,14 @@ impl WorldLayer {
             load_client_build(&config.client_build_config).map_err(WorldLayerError::ClientBuild)?;
         let layout = ContentLayout::open(content_dir(), &build)?;
         let world = WorldFile::load(&layout, &config.level)?;
-        let (names, progression, places, items) = {
+        let (names, progression, places, items, map_names) = {
             let bundle = ContentBundle::load(&layout)?;
             (
                 SpawnNames::from_tables(&bundle.tables),
                 Progression::of_tables(&bundle.tables),
                 places_of_bundle(&world, &bundle),
                 ItemCatalog::from_tables(&bundle.tables, &bundle.text),
+                map_names_of_bundle(&bundle),
             )
         };
         let path = map_dir(&layout, &config.level).join(TILES_FILE);
@@ -333,6 +337,7 @@ impl WorldLayer {
             progression,
             places,
             items,
+            map_names,
             ..Self::new(world, names, tiles, config.max_spawns_per_request)
         })
     }
@@ -378,6 +383,11 @@ impl WorldLayer {
     /// The level table and the weapon masteries.
     pub fn progression(&self) -> &Progression {
         &self.progression
+    }
+
+    /// The English name of the instance level `folder`, when the game data names it.
+    pub fn map_name(&self, folder: &str) -> Option<&str> {
+        self.map_names.get(folder).map(String::as_str)
     }
 
     /// The places a game master sends players to.

@@ -2,11 +2,12 @@
 
 This folder holds the team's changes to the game world, one TOML file per record. The game data
 itself is never stored here. It comes from your own New World install. `just design` merges these
-files over the client data and writes the files the servers read. The Apply button on the Studio
+files over the client data and writes the files the servers read. The Apply button on the Creatures
 page of the admin site (`/studio`) does the same.
 
-`todo.toml` at the root of this folder is the team's to-do list. It is not a design file, and
-the loader skips it.
+`todo.toml` at the root of this folder is the old to-do list. It is not a design file, and the
+loader skips it. The admin site no longer reads it: its Issues page keeps the list in the global
+database.
 
 ## A file
 
@@ -59,8 +60,8 @@ of that level. The other kinds take no `map`.
 
 A retail point has no id of its own, so it gets a point key: `<type id>_<x>_<y>_<z>`. Each
 coordinate is rounded to 0.1 m, and a second or later point with the same key gets `_2`, `_3`,
-and so on. To find the key of a mob spawn, turn on "Mob spawns" on the Map page of the admin
-site, zoom in, and click the spawn. The status line then shows its design key. NPC points are
+and so on. To find the key of a mob spawn, open the Creatures page of the admin site, zoom in,
+and click the mob. Its card shows the key, and its Save change writes the file. NPC points are
 not on the map yet.
 
 ```toml
@@ -134,10 +135,9 @@ get the keys `<group id>_1`, `<group id>_2`, and so on.
 
 ## Scripts and events
 
-Make scripts with the script editor (`/scripts`). It writes the form below. A script has nodes
-and links. A node has an `id`, a `block`, the editor place `x` and `y`, and the values of its
-block. A link goes from an output of one node to another node. A condition has the outputs
-`true` and `false`. Every other block has the output `next`.
+Write a script by hand in the form below. A script has nodes and links. A node has an `id`, a
+`block`, a drawing place `x` and `y`, and the values of its block. A link goes from an output of
+one node to another node. A condition has the outputs `true` and `false`. Every other block has the output `next`.
 
 ```toml
 # scripts/newworld_vitaeeterna/gate_greeting.toml
@@ -214,5 +214,5 @@ The scripts and events go into `game-data/design.json` of the build folder
 - `just check` runs on any PC and needs no game. Its tests check the files of this folder: the
   file format, the folders, the field names and the values.
 - `just check-design` needs `just bundle` and `just world` first. It also checks every id
-  against the client data. Apply on the Studio page runs this check first and writes nothing
+  against the client data. Apply on the Creatures page runs this check first and writes nothing
   when it finds an error.

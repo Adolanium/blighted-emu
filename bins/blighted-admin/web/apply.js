@@ -29,6 +29,18 @@ export function applyLine(status) {
   return { word: PHASE_WORDS[status.phase], detail, bar };
 }
 
+/** What Apply does on a site with the restart mode `restart` (the server's `RestartMode`). */
+const RESTART_PLANS = Object.freeze({
+  pipe: { button: 'Apply', idle: 'Apply checks the design files, saves the game data, and restarts the world.' },
+  command: { button: 'Apply', idle: 'Apply checks the design files, saves the game data, and runs the restart command.' },
+  none: { button: 'Save and check', idle: 'This site cannot restart the world. Save and check, then restart the world yourself.' },
+});
+
+/** The Apply button text and the idle line for the restart mode `restart`. */
+export function restartPlan(restart) {
+  return RESTART_PLANS[restart] ?? RESTART_PLANS.pipe;
+}
+
 function problemText(problem) {
   const { code, detail } = problem;
   if (detail === undefined || detail === null) {

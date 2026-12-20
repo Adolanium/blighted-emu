@@ -1,28 +1,36 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The placed solids of the level (rocks, buildings, props) for the 3D page: the level collision
 //! file that the sims read, loaded the first time a page asks for it, and its triangles around a
-//! point (`GET /api/world/shapes?x=&y=&half=`).
+//! point (`GET /api/world/shapes?x=&y=&half=&max=`), sent as little-endian binary: three `u32`
+//! (corner count, triangle count, 1 when complete), then x, y, z of each corner as `f32`, then
+//! the three corner indices of each triangle as `u32`.
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use nw_content::layout::{COLLISION, ContentLayout};
 use nw_world::collision::LevelCollision;
 use nw_world::collision_index::CollisionIndex;
-use serde::{Deserialize, Serialize};
+use nw_world::collision_index::WorldTriangles;
+use serde::Deserialize;
 use tokio::sync::OnceCell;
 
-use crate::server::AppState;
+use crate::server::{AppState, BINARY_CONTENT_TYPE};
 
 /// The route of the triangles around a point.
 pub const SHAPES_ROUTE: &str = "/api/world/shapes";
 /// Largest half side of the asked square, metres (our choice: the 3D page's view distance).
 pub const SHAPES_MAX_HALF_M: f32 = 512.0;
-/// Most triangles of one answer (our choice: a few megabytes of JSON).
+/// Most triangles of one answer, and the budget when the page names none (our choice: a few
+/// megabytes). Past it the largest bodies are kept, so a smaller budget keeps the rocks and
+/// buildings and drops the small props first.
 pub const SHAPES_MAX_TRIANGLES: usize = 200_000;
+/// Words (`u32`) of the binary answer's header.
+pub const SHAPES_HEADER_WORDS: usize = 3;
+/// Bytes of one `u32` or `f32`.
+const WORD_BYTES: usize = 4;
 
 /// The level collision file, read once on first use.
 #[derive(Debug, Clone)]
@@ -85,21 +93,29 @@ pub(crate) struct ShapeParams {
     x: f32,
     y: f32,
     half: f32,
+    /// Most triangles of the answer; [`SHAPES_MAX_TRIANGLES`] when absent.
+    max: Option<usize>,
 }
 
-/// Triangles as flat lists, for the page's buffers.
-#[derive(Debug, Serialize)]
-struct ShapesView {
-    /// x, y, z of each corner, metres.
-    points: Vec<f32>,
-    /// Three corner indices for each triangle.
-    triangles: Vec<u32>,
-    /// False when the triangle limit left bodies out.
-    complete: bool,
+/// The binary answer of `found` (see the module text).
+pub fn encode_shapes(found: &WorldTriangles) -> Vec<u8> {
+    let words = SHAPES_HEADER_WORDS + 3 * found.points.len() + 3 * found.triangles.len();
+    let mut bytes = Vec::with_capacity(words * WORD_BYTES);
+    let count = |length: usize| u32::try_from(length).unwrap_or(u32::MAX);
+    bytes.extend_from_slice(&count(found.points.len()).to_le_bytes());
+    bytes.extend_from_slice(&count(found.triangles.len()).to_le_bytes());
+    bytes.extend_from_slice(&u32::from(found.complete).to_le_bytes());
+    for value in found.points.iter().flatten() {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    for corner in found.triangles.iter().flatten() {
+        bytes.extend_from_slice(&corner.to_le_bytes());
+    }
+    bytes
 }
 
-/// `GET`: the triangles of the solids whose ground-plane bounds meet the square of half side
-/// `half` around (`x`, `y`). A bad square is a 400; a site without the collision file is a 404.
+/// `GET`: the triangles of the solids that meet the square of half side `half` around (`x`, `y`),
+/// at most `max`. A bad square or budget is a 400; a site without the collision file is a 404.
 pub(crate) async fn shapes(
     State(state): State<AppState>,
     Query(params): Query<ShapeParams>,
@@ -117,6 +133,14 @@ pub(crate) async fn shapes(
         )
             .into_response();
     }
+    let budget = params.max.unwrap_or(SHAPES_MAX_TRIANGLES);
+    if budget == 0 || budget > SHAPES_MAX_TRIANGLES {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("max must be above 0 and at most {SHAPES_MAX_TRIANGLES}"),
+        )
+            .into_response();
+    }
     let Some(shapes) = &state.shapes else {
         return (StatusCode::NOT_FOUND, "this site serves no level shapes").into_response();
     };
@@ -130,12 +154,11 @@ pub(crate) async fn shapes(
     let found = index.triangles_in(
         [params.x - params.half, params.y - params.half],
         [params.x + params.half, params.y + params.half],
-        SHAPES_MAX_TRIANGLES,
+        budget,
     );
-    Json(ShapesView {
-        points: found.points.into_iter().flatten().collect(),
-        triangles: found.triangles.into_iter().flatten().collect(),
-        complete: found.complete,
-    })
-    .into_response()
+    (
+        [(header::CONTENT_TYPE, BINARY_CONTENT_TYPE)],
+        encode_shapes(&found),
+    )
+        .into_response()
 }

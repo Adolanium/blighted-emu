@@ -1356,6 +1356,7 @@ pub(crate) mod tests {
                     level: "lv".to_owned(),
                     instance: None,
                     mob_id_block: 1,
+                    snapshot_interval_ms: 0,
                 },
                 1,
             );
@@ -1590,6 +1591,45 @@ pub(crate) mod tests {
             results(&fixture),
             ["refused: rank", "done", "refused: rank"]
         );
+    }
+
+    /// Owner report 2026-12-19: a player dead in a quest trial (instance sim `inst-3`) could
+    /// not be teleported or sent out. Its sim's snapshot holds it, so both go to that sim.
+    #[tokio::test]
+    async fn a_dead_player_on_an_instance_sim_is_sent_out_and_teleported_there() {
+        const INSTANCE_SIM: &str = "inst-3";
+        const TRIAL: u64 = 77;
+        let fixture = fixture();
+        let instance_sim = BusId::try_from(INSTANCE_SIM.to_owned()).expect("id");
+        {
+            let live = fixture.state.live.as_ref().expect("live");
+            lock(live.state()).snapshot_part(SimSnapshot {
+                sim: instance_sim.clone(),
+                time_ms: 1,
+                part: 0,
+                parts: 1,
+                players: vec![SnapPlayer {
+                    dead: true,
+                    ..snap_player(TRIAL, 1.0)
+                }],
+                awake_mobs: Vec::new(),
+                mob_counts: None,
+            });
+        }
+        answer_next(&fixture, Some(AdminReply::Done));
+        answer_next(&fixture, Some(AdminReply::Done));
+        let exit = post(EXIT_INSTANCE_ROUTE, &serde_json::json!({ "entity": TRIAL }));
+        assert_eq!(status(&fixture, exit).await, StatusCode::OK);
+        let teleport = post(TELEPORT_ROUTE, &teleport_body(TRIAL));
+        assert_eq!(status(&fixture, teleport).await, StatusCode::OK);
+        let sent = sent_to(&fixture);
+        assert!(matches!(
+            &sent[..],
+            [
+                (Target::Sim(first), AdminAction::ExitInstance { entity: TRIAL }),
+                (Target::Sim(second), AdminAction::TeleportPlayer { entity: TRIAL, .. }),
+            ] if *first == instance_sim && *second == instance_sim
+        ));
     }
 
     #[tokio::test]

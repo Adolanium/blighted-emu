@@ -694,6 +694,62 @@
             {
               "check": "A game master can send a player out of an instance from the admin site, through the sim's own instance exit (2026-12-13, tests only).",
               "proof": "tests"
+            },
+            {
+              "check": "Players in an instance show on the admin site (2026-12-19, tests only; owner reports 2026-12-13 and 2026-12-19). Cause: the instance sims the director starts got no admin snapshot interval, so they sent no snapshot and the site never saw their players (game VM, quest trial on `inst-3`). The director now starts each instance sim with the snapshot interval of the open-map sims (from their heartbeats). The Live and GM pages list every player of every sim, dead ones too, with the sim and the game mode of its instance (`inst-3 · QuestGawain`); the server standings name each instance sim with its game mode and players, and mark a sim with players but no snapshots. Players of an instance on another level are listed, not drawn on the world map.",
+              "proof": "tests"
+            },
+            {
+              "check": "A game master's teleport or instance exit of a dead or downed player brings it back to life first, as a GM heal does (2026-12-19, tests only). Before, the sim never moved a dead player out of an instance, so a dead player sent out stayed in.",
+              "proof": "tests"
+            },
+            {
+              "check": "\"All characters\" reads its pages from the server, 25 at a time, with the count of every character the search finds (2026-12-19, tests only). Before, a search read the first 500 only: the PC world has about 40,000 characters, most of them bots, so most were never in the list.",
+              "proof": "tests"
+            },
+            {
+              "check": "The 3D view shows the rocks, cliffs and buildings near the camera as solid shapes (2026-12-19, tests and a browser check on a test site). Before, one 256 m square near the world middle had more than 200,000 collision triangles, the answer stopped at that limit, so many buildings were missing, and the rest showed as a web of white lines. Now the shapes load in 256 m squares, near squares with more detail, each body cut to the square, sent as binary (a near square is 1.1 MB, was 6.4 MB); the ground comes in three rings (2 m, 8 m and 32 m faces). Not checked: the frame rate on screen (the test browser was hidden).",
+              "proof": "tests"
+            },
+            {
+              "check": "The admin bar is one shared list of pages on every page; the Scripts page is gone (the script engine of the sims stays, scripts are design files); the Map page is part of Live (Layers: ground, mob spawns, gatherables, landmarks) (2026-12-19, tests and a browser check).",
+              "proof": "tests"
+            },
+            {
+              "check": "Captures replays a recording on the map or in 3D: play at 1x to 20x, a time bar that jumps, and the message list linked both ways (2026-12-19, tests and a browser check on the largest retail capture, 3 h). A jump rebuilds the state from a saved state every 10 s; on that capture a jump equals a play to the same time at all 181 checked minutes. Things are named player 1 (the recorder) and thing N: the capture alone does not say which are players or mobs. Recordings that are not retail are hidden unless asked and marked. The Live 3D tab is gone; its 3D world is the replay view.",
+              "proof": "tests"
+            },
+            {
+              "check": "The Gear page sends a visitor who is not logged in to the login page; its data routes answer 401 (2026-12-19, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "Apply restarts the world by the restart setting: the live stack pipe, a restart command, or none (the button then says Save and check). Done says Live in game only when every sim is back (2026-12-19, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "Records shows the game value next to each field name, the main fields of the kind on top and the rest under All fields; a link to one record fills the list too (2026-12-19, tests and a browser check).",
+              "proof": "tests"
+            },
+            {
+              "check": "The Creatures page (was Studio) shows the retail mobs on the map; a click opens the mob card (change level, AI profile, walk route, or remove it); right-click places new mobs, picked by name (2026-12-19, tests and a browser check; Save into content/ was checked by route tests only).",
+              "proof": "tests"
+            },
+            {
+              "check": "The Issues page (was To-do) keeps the issue list in the global database (migration 0014): add, status, take, the outside list import (off by default, a second import changes the same rows) and one GitHub issue (2026-12-19, route tests with the memory store, a database test on a test schema, and a browser check of the no-database message).",
+              "proof": "tests"
+            },
+            {
+              "check": "Each sim counts the wire messages it handled, dropped, could not read and sent, by type, from its start (sim_wire_messages_total); the Issues page shows coverage per type and side from the retail capture index, those counts and the retail-bot runs, with a ranked record-next list (2026-12-20, unit and route tests, a counter test on the offline sim, and a browser check on the real capture index without sims).",
+              "proof": "tests"
+            },
+            {
+              "check": "The Settings page picks the captures folder and the retail-bot results folder from the allowed roots of [folders], saved in the global database (migration 0015) and used without a restart; game master rank, audit, and path checks for outside, dots, hidden folders and links out of the roots (2026-12-20, unit and route tests with the memory store, a database test on a test schema, and a browser check of the list and the no-database message).",
+              "proof": "tests"
+            },
+            {
+              "check": "Coverage and Record next show where retail saw each message type: the recording player's place at each type, once per minute, on the map of the last level message, or, before the first one, on the level whose floors carry the player's path; open-world pins on the world map and instance pins on the instance's floor plan drawn from its collision file, each pin opening the recording in the replay at that time; built once per capture index version and cached (2026-12-20, place lookup and floor tests on made-up ledgers and slabs, a measure of the map rule on the recordings whose level message names their map, and a browser check on the 1,252 real retail recordings).",
+              "proof": "tests"
             }
           ]
         },
@@ -6973,6 +7029,8 @@
   "nextSteps": [
     "**Live test of a death in an open world trial (2026-12-19):** enter the Lost Legacy trial and die there. Respawn: the player should stand at the trial's start, by the door inside the trial, not at a camp outside. Then leave the trial by its menu: the player should stand on the ground at the door outside.",
     "**Live test of the Lost Legacy trial boss (2026-12-19):** rebuild the content with `content-tool dungeon-scripts` and `content-tool ai-data` first. Live 2026-12-20: the intro, skip, hits, kill and task worked; the life bar did not show. Next run (with the no-category card fix): the boss should show his life bar. Other expedition mobs should keep theirs. Send the server log and a client trace of the run.",
+    "**Admin panel stages 2 to 4 (2026-12-19):** replay in Captures (and the Live 3D tab goes), Apply on every stack with the restart setting, Records fix, Creatures (the Studio mob page) redesign, mob behaviour from retail, and To-do as Issues and coverage. Plan: the shared notes folder, admin-tabs-review-2026-12-19.md.",
+    "**Live test of the admin site with players in instances (2026-12-19):** restart the stack so the director starts new instance sims. Enter a trial or an expedition and die there. On the admin Live page the player should be in Players with the sim and game mode (for example `inst-3 · QuestGawain`), state dead, and the server standings should list the instance sim with the player's name. Press Send out of instance: the player should come back to life and load into the open world where it entered. Enter again, die, and use Teleport to a place: the player should stand there alive. Open All characters and page to the end: the last page should show the last name of the list.",
     "**Live test of the autorun, boost items and scriptless modes (2026-12-19):** rebuild the content with `content-tool player-attacks` first. Press the autorun key: the body should run forward with no key held, and stop at the next press. Use a gemstone dust from a quick slot: its effect should start. On a game pad, the stick should move as before.",
     "**Live test of the gather start (2026-12-19):** chop a tree, mine a vein, loot a large chest and a supply crate that stands up high. Each should start with its own animation, with no crouch first. Picking plants by hand should still crouch. Loot a large chest for its whole time: the loot move should play without a stand between, and mining should swing once a swing to its end.",
     "**Live test of the bow and growth fixes (2026-12-18, PC):** with the bow on keys and on a game pad, fire aimed shots and fast hip shots: the aim should not stutter and no extra arrow should fly. Start Amidst the Wreckage and hit the corruption growths from range with a bow or musket: each should take the hits, explode and count for the quest.",
@@ -7122,6 +7180,9 @@
     "**Cutscene shield (2026-12-20):** a player in a cutscene now takes no damage, and the client shows it, as in the retail recordings: on in the open world, the expeditions, the catacombs and most trials; off in the tutorial and the four trials whose cutscenes never shielded. Asena (The Wolf's Den) no longer shows Immune; she takes no hits in her intro, her two channels and the Morgaine scene.",
     "**Death in an open world trial (2026-12-19):** a player who dies in a soul trial on the open world map now respawns at the trial's start, not at a camp outside the trial under the ground. Tests only; not played live yet.",
     "**Lost Legacy trial boss (2026-12-19):** the boss now goes through his retail phases, holds through his intro and then takes hits. A skip of the intro cutscene starts the fight at once. Live 2026-12-20: fight and kill work. Mobs with no vitals category no longer send category 0 (retail sends none); this should bring back the boss life bar. Tests only for that part. A new entry after the run ended now gets a new run (the director closes the empty ended instance); before, it joined the ended run (live 2026-12-20). A run that did not end still takes its player back. Tests only.",
+    "**Admin panel stage 2 (2026-12-19):** replay in Captures (map and 3D, 1x to 20x, keyframes every 10 s, messages linked to the time bar), non-retail recordings hidden by default, the Live 3D tab and the live stream's focus filter removed, and the Gear page behind the login.",
+    "**Admin panel stage 1 (2026-12-19):** the 3D view has solid rocks and buildings, a finer ground and cached map squares; the shapes route sends binary and cuts each body to the asked square; the Scripts and Map tabs are gone (Map is now the Layers of Live); one shared tab bar that scrolls in a narrow window.",
+    "**Admin site and players in instances (2026-12-19):** a player in an expedition or trial now shows on the admin site, also when dead, with the instance name. Teleport and Send out of instance bring a dead player back to life and move it. All characters now pages through every character. Tests only; not tried live yet.",
     "**Autorun, boost items and scriptless modes (2026-12-19):** autorun now runs, gemstone dusts and oakflesh balms take effect, and a game mode with no level script no longer rebuilds its gates each tick. Tests only; not played live yet.",
     "**One loot, one animation (2026-12-19):** a gather keeps one animation start for as long as the player gathers, as retail. A large chest no longer crouches and stands again every 1.9 s, and a pick still swings once a swing. Tests only; not played live yet.",
     "**Gather and loot start animation (2026-12-19):** a tree chop, a mining vein, a chest or a supply crate now starts with its own animation, not with the crouched ground gather first. Tests only; not played live yet.",

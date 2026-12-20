@@ -17,16 +17,21 @@ use crate::assets::asset;
 use crate::captures::Captures;
 use crate::captures::api::capture_routes;
 use crate::captures::catalog::search;
+use crate::config::{CoverageConfig, IssuesConfig};
+use crate::coverage::api::{Coverage, coverage_routes};
 use crate::gm::Commands;
 use crate::gm::api::gm_routes;
 use crate::gm::gear::gear_routes;
 use crate::guard::{AdminOrigin, admin_guard};
 use crate::host::{HOST_ROUTE, host};
+use crate::issues::api::issue_routes;
 use crate::live::Live;
 use crate::live::bots::bot_routes;
 use crate::live::stream::live_routes;
 use crate::places::PLACES_ROUTE;
 use crate::relief::relief_tile;
+use crate::settings::Roots;
+use crate::settings::api::settings_routes;
 use crate::shapes::{LevelShapes, SHAPES_ROUTE, shapes};
 use crate::staff::Staff;
 use crate::staff::api::staff_routes;
@@ -34,33 +39,30 @@ use crate::studio::Studio;
 use crate::studio::api::studio_routes;
 use crate::studio::loot::loot_routes;
 use crate::studio::quests::quest_routes;
-use crate::todo::api::todo_routes;
 use crate::world::{SPAWN_CELL_M, SpawnCell, SpawnKind, SpawnQuery, WorldLayer, WorldSlot};
+use nw_content::layout::ContentLayout;
 use nw_world::map_tiles::tile_file;
 
 /// Content type of map tiles.
 pub const PNG: &str = "image/png";
+/// Content type of the binary answers (shapes, replay).
+pub const BINARY_CONTENT_TYPE: &str = "application/octet-stream";
 const INDEX: &str = "index.html";
 const LIVE_PAGE: &str = "live.html";
 /// The home page.
 pub const HOME_PAGE_ROUTE: &str = "/";
-/// The map page, served from the web files.
-pub const MAP_PAGE_ROUTE: &str = "/web/map.html";
 /// The captures page, served from the web files.
 pub const CAPTURES_PAGE_ROUTE: &str = "/web/captures.html";
 /// The live page.
 pub const LIVE_PAGE_ROUTE: &str = "/live";
-const LIVE3D_PAGE: &str = "live3d.html";
-/// The live 3D map page.
-pub const LIVE3D_PAGE_ROUTE: &str = "/live3d";
 const STUDIO_PAGE: &str = "studio.html";
 const LOGIN_PAGE: &str = "login.html";
 const GM_PAGE: &str = "gm.html";
 const GEAR_PAGE: &str = "gear.html";
 const RECORDS_PAGE: &str = "records.html";
-const TODO_PAGE: &str = "todo.html";
-const SCRIPTS_PAGE: &str = "scripts.html";
+const ISSUES_PAGE: &str = "issues.html";
 const STAFF_PAGE: &str = "staff.html";
+const SETTINGS_PAGE: &str = "settings.html";
 /// The GM page.
 pub const GM_PAGE_ROUTE: &str = "/gm";
 /// The gear page: every item of the game, given to a player online.
@@ -69,12 +71,12 @@ pub const GEAR_PAGE_ROUTE: &str = "/gear";
 pub const STUDIO_PAGE_ROUTE: &str = "/studio";
 /// The record editor page.
 pub const RECORDS_PAGE_ROUTE: &str = "/records";
-/// The to-do page.
-pub const TODO_PAGE_ROUTE: &str = "/todo";
-/// The script editor page.
-pub const SCRIPTS_PAGE_ROUTE: &str = "/scripts";
+/// The Issues page.
+pub const ISSUES_PAGE_ROUTE: &str = "/issues";
 /// The staff page: the reports queue, the world audit log and the staff actions.
 pub const STAFF_PAGE_ROUTE: &str = "/staff";
+/// The Settings page: the folders the site reads.
+pub const SETTINGS_PAGE_ROUTE: &str = "/settings";
 
 /// What every route shares.
 #[derive(Debug, Clone)]
@@ -91,6 +93,14 @@ pub struct AppState {
     pub(crate) staff: Option<Staff>,
     /// The folder of the item icons (`content-tool item-icons`).
     pub(crate) item_icons: Option<Arc<PathBuf>>,
+    /// The outside issue list of `[issues]`.
+    pub(crate) issues: Option<Arc<IssuesConfig>>,
+    /// The coverage list of `[coverage]`.
+    pub(crate) coverage: Arc<Coverage>,
+    /// The folders the Settings page may pick from (`[folders]`).
+    pub(crate) folder_roots: Option<Arc<Roots>>,
+    /// The content folder of the client build (the level files of the coverage maps).
+    pub(crate) content: Option<ContentLayout>,
 }
 
 impl AppState {
@@ -115,6 +125,18 @@ impl AppState {
             shapes: None,
             staff: None,
             item_icons: None,
+            issues: None,
+            coverage: Arc::default(),
+            folder_roots: None,
+            content: None,
+        }
+    }
+
+    /// The same state with the content folder `layout`.
+    pub fn with_content(self, layout: ContentLayout) -> Self {
+        Self {
+            content: Some(layout),
+            ..self
         }
     }
 
@@ -155,6 +177,30 @@ impl AppState {
         }
     }
 
+    /// The same state with the outside issue list of `config`.
+    pub fn with_issues(self, config: IssuesConfig) -> Self {
+        Self {
+            issues: Some(Arc::new(config)),
+            ..self
+        }
+    }
+
+    /// The same state with the coverage list of `config`.
+    pub fn with_coverage(self, config: CoverageConfig) -> Self {
+        Self {
+            coverage: Arc::new(Coverage::new(Some(&config))),
+            ..self
+        }
+    }
+
+    /// The same state with the folder picker over `roots`.
+    pub fn with_folder_roots(self, roots: Roots) -> Self {
+        Self {
+            folder_roots: Some(Arc::new(roots)),
+            ..self
+        }
+    }
+
     /// The same state with the studio routes served by `studio`.
     pub fn with_studio(self, studio: Studio) -> Self {
         Self {
@@ -173,10 +219,6 @@ pub fn router(state: AppState) -> Router {
             get(|| web_file(UrlPath(LIVE_PAGE.to_owned()))),
         )
         .route(
-            LIVE3D_PAGE_ROUTE,
-            get(|| web_file(UrlPath(LIVE3D_PAGE.to_owned()))),
-        )
-        .route(
             STUDIO_PAGE_ROUTE,
             get(|| web_file(UrlPath(STUDIO_PAGE.to_owned()))),
         )
@@ -190,16 +232,16 @@ pub fn router(state: AppState) -> Router {
             get(|| web_file(UrlPath(RECORDS_PAGE.to_owned()))),
         )
         .route(
-            TODO_PAGE_ROUTE,
-            get(|| web_file(UrlPath(TODO_PAGE.to_owned()))),
-        )
-        .route(
-            SCRIPTS_PAGE_ROUTE,
-            get(|| web_file(UrlPath(SCRIPTS_PAGE.to_owned()))),
+            ISSUES_PAGE_ROUTE,
+            get(|| web_file(UrlPath(ISSUES_PAGE.to_owned()))),
         )
         .route(
             STAFF_PAGE_ROUTE,
             get(|| web_file(UrlPath(STAFF_PAGE.to_owned()))),
+        )
+        .route(
+            SETTINGS_PAGE_ROUTE,
+            get(|| web_file(UrlPath(SETTINGS_PAGE.to_owned()))),
         )
         .route(
             LOGIN_PAGE_ROUTE,
@@ -224,7 +266,9 @@ pub fn router(state: AppState) -> Router {
         .merge(studio_routes())
         .merge(loot_routes())
         .merge(quest_routes())
-        .merge(todo_routes())
+        .merge(issue_routes())
+        .merge(coverage_routes())
+        .merge(settings_routes())
         .merge(access_routes())
         .merge(gm_routes())
         .merge(gear_routes())
@@ -433,10 +477,18 @@ async fn places(State(state): State<AppState>) -> Response {
 struct SessionParams {
     #[serde(default)]
     q: String,
+    /// Lists the sessions that are not retail too.
+    #[serde(default)]
+    non_retail: bool,
 }
 
 async fn sessions(State(state): State<AppState>, Query(params): Query<SessionParams>) -> Response {
-    Json(search(&state.captures.sessions, &params.q)).into_response()
+    Json(search(
+        &state.captures.sessions(),
+        &params.q,
+        params.non_retail,
+    ))
+    .into_response()
 }
 
 async fn type_label(State(state): State<AppState>, UrlPath(idx): UrlPath<u64>) -> Response {
@@ -560,13 +612,15 @@ mod tests {
         let (status, _, body) = get(app(dir.path()), RECORDS_PAGE_ROUTE).await;
         assert_eq!(status, StatusCode::OK);
         assert!(String::from_utf8_lossy(&body).contains("/web/records.js"));
-        let (status, _, body) = get(app(dir.path()), TODO_PAGE_ROUTE).await;
+        let (status, _, body) = get(app(dir.path()), ISSUES_PAGE_ROUTE).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(String::from_utf8_lossy(&body).contains("/web/todo.js"));
-        let (status, _, body) = get(app(dir.path()), SCRIPTS_PAGE_ROUTE).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(String::from_utf8_lossy(&body).contains("/web/scripts.js"));
-        for file in ["todo.js", "todo-model.js", "scripts.js", "script-edit.js"] {
+        assert!(String::from_utf8_lossy(&body).contains("/web/issues.js"));
+        for file in [
+            "issues.js",
+            "issues-model.js",
+            "coverage.js",
+            "coverage-model.js",
+        ] {
             let (status, _, _) = get(app(dir.path()), &format!("/web/{file}")).await;
             assert_eq!(status, StatusCode::OK, "{file}");
         }
@@ -714,14 +768,29 @@ mod tests {
                 .with_shapes(LevelShapes::of_index(index.clone())),
             )
         };
-        let (status, _, body) = get(with_shapes(), "/api/world/shapes?x=0&y=0&half=10").await;
+        let word = |body: &[u8], at: usize| {
+            u32::from_le_bytes(body[at * 4..at * 4 + 4].try_into().expect("four bytes"))
+        };
+        let (status, content_type, body) =
+            get(with_shapes(), "/api/world/shapes?x=0&y=0&half=10").await;
         assert_eq!(status, StatusCode::OK);
-        let answer: serde_json::Value = serde_json::from_slice(&body).expect("json");
-        assert_eq!(answer["triangles"].as_array().map(Vec::len), Some(12 * 3));
-        assert_eq!(answer["points"].as_array().map(Vec::len), Some(8 * 3));
-        assert_eq!(answer["complete"], serde_json::Value::Bool(true));
+        assert_eq!(content_type.as_deref(), Some("application/octet-stream"));
+        let (corners, triangles) = (8, 12);
+        assert_eq!(word(&body, 0), corners);
+        assert_eq!(word(&body, 1), triangles);
+        assert_eq!(word(&body, 2), 1, "complete");
+        assert_eq!(
+            body.len(),
+            4 * (crate::shapes::SHAPES_HEADER_WORDS + 3 * 8 + 3 * 12)
+        );
+        let (status, _, body) = get(with_shapes(), "/api/world/shapes?x=0&y=0&half=10&max=5").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(word(&body, 1), 0, "the box does not fit five triangles");
+        assert_eq!(word(&body, 2), 0, "not complete");
         let (status, _, _) = get(with_shapes(), "/api/world/shapes?x=0&y=0&half=5000").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "too large a square");
+        let (status, _, _) = get(with_shapes(), "/api/world/shapes?x=0&y=0&half=10&max=0").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "no budget");
     }
 
     #[tokio::test]
@@ -734,11 +803,10 @@ mod tests {
             name: None,
             started_at: None,
             post_title: None,
+            retail: true,
         };
-        let captures = Captures {
-            sessions: vec![entry("dummy/ledger.bin"), entry("raid/ledger.bin")],
-            ..Captures::default()
-        };
+        let captures =
+            Captures::with_sessions(vec![entry("dummy/ledger.bin"), entry("raid/ledger.bin")]);
         let (status, _, body) = get(
             app_with(dir.path(), captures),
             "/api/captures/sessions?q=raid",

@@ -10,19 +10,32 @@ export const CHANGE_HOLD_MS = 10_000;
 /** The status of a sim that left stays this long after the sim went silent. */
 export const SILENT_KEPT_MS = 300_000;
 
+import { simLabel } from './entity.js';
+
 const SIM_KEY = 'sim:';
 const PAGE_KEY = 'page:';
 const GROUP_ORDER = [STATUS_GROUPS.SIMS, STATUS_GROUPS.PAGES];
 const MS_PER_SECOND = 1000;
 const P99_DECIMALS = 1;
 
-function simStatus(sim) {
+/**
+ * The status of a sim. An instance sim is named with its game mode and lists its players by
+ * name (`players` of the view). A sim with players but no snapshot is strained: its players are
+ * in no list and GM commands cannot find them.
+ */
+function simStatus(sim, players) {
   const full = sim.max_players > 0 && sim.players >= sim.max_players;
+  const blind = sim.players > 0 && sim.snapshots === false;
+  const names = sim.instance_role
+    ? players.filter((player) => player.sim === sim.id).map((player) => player.name).sort()
+    : [];
   return {
     key: `${SIM_KEY}${sim.id}`,
     group: STATUS_GROUPS.SIMS,
-    name: sim.id,
-    state: full ? STATUS_STATES.STRAINED : STATUS_STATES.READY,
+    name: simLabel(sim.id, sim.game_mode),
+    state: full || blind ? STATUS_STATES.STRAINED : STATUS_STATES.READY,
+    blind,
+    names,
     players: sim.players,
     maxPlayers: sim.max_players,
     p99Ms: null,
@@ -72,7 +85,7 @@ export function nextStatuses(previous, view, nowMs) {
   const first = previous === null;
   const before = previous ?? new Map();
   const statuses = [
-    ...view.sims.map(simStatus),
+    ...view.sims.map((sim) => simStatus(sim, view.players ?? [])),
     ...view.metrics.map((page) => pageStatus(page, view.tick_budget_ms)),
   ].map((status) => settle(before.get(status.key), status, nowMs, first));
   const shown = new Set(statuses.map((status) => status.key));
@@ -100,8 +113,13 @@ export function statusText(status, nowMs) {
       const silentSeconds = Math.floor((nowMs - status.sinceMs) / MS_PER_SECOND);
       return { reason: 'silent', detail: `left ${silentSeconds} s ago` };
     }
+    const count = `${status.players} / ${status.maxPlayers} players`;
+    if (status.blind) {
+      return { reason: 'no snapshots', detail: `${count}: its players are not listed` };
+    }
     const reason = status.state === STATUS_STATES.STRAINED ? 'full' : 'ready';
-    return { reason, detail: `${status.players} / ${status.maxPlayers} players` };
+    const names = status.names?.length ? `: ${status.names.join(', ')}` : '';
+    return { reason, detail: `${count}${names}` };
   }
   if (status.state === STATUS_STATES.SILENT) {
     return { reason: 'no answer', detail: 'the last scrape failed' };

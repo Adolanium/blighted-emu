@@ -22,7 +22,6 @@ pub fn asset(name: &str) -> Option<Asset> {
     let (content_type, body) = match name {
         "index.html" => (HTML, include_str!("../web/index.html")),
         "style.css" => (CSS, include_str!("../web/style.css")),
-        "map.html" => (HTML, include_str!("../web/map.html")),
         "map.js" => (JS, include_str!("../web/map.js")),
         "live.html" => (HTML, include_str!("../web/live.html")),
         "live.js" => (JS, include_str!("../web/live.js")),
@@ -31,6 +30,8 @@ pub fn asset(name: &str) -> Option<Asset> {
         "entity.js" => (JS, include_str!("../web/entity.js")),
         "palette.js" => (JS, include_str!("../web/palette.js")),
         "theme.js" => (JS, include_str!("../web/theme.js")),
+        "nav.js" => (JS, include_str!("../web/nav.js")),
+        "replay.js" => (JS, include_str!("../web/replay.js")),
         "view.js" => (JS, include_str!("../web/view.js")),
         "hex.js" => (JS, include_str!("../web/hex.js")),
         "tables.js" => (JS, include_str!("../web/tables.js")),
@@ -56,15 +57,16 @@ pub fn asset(name: &str) -> Option<Asset> {
         "records.html" => (HTML, include_str!("../web/records.html")),
         "records.js" => (JS, include_str!("../web/records.js")),
         "record-edit.js" => (JS, include_str!("../web/record-edit.js")),
-        "todo.html" => (HTML, include_str!("../web/todo.html")),
-        "scripts.html" => (HTML, include_str!("../web/scripts.html")),
-        "scripts.js" => (JS, include_str!("../web/scripts.js")),
-        "script-edit.js" => (JS, include_str!("../web/script-edit.js")),
-        "todo.js" => (JS, include_str!("../web/todo.js")),
-        "todo-model.js" => (JS, include_str!("../web/todo-model.js")),
+        "issues.html" => (HTML, include_str!("../web/issues.html")),
+        "issues.js" => (JS, include_str!("../web/issues.js")),
+        "issues-model.js" => (JS, include_str!("../web/issues-model.js")),
+        "coverage.js" => (JS, include_str!("../web/coverage.js")),
+        "coverage-model.js" => (JS, include_str!("../web/coverage-model.js")),
+        "settings.html" => (HTML, include_str!("../web/settings.html")),
+        "settings.js" => (JS, include_str!("../web/settings.js")),
+        "settings-model.js" => (JS, include_str!("../web/settings-model.js")),
         "captures.html" => (HTML, include_str!("../web/captures.html")),
         "captures.js" => (JS, include_str!("../web/captures.js")),
-        "live3d.html" => (HTML, include_str!("../web/live3d.html")),
         "live3d.js" => (JS, include_str!("../web/live3d.js")),
         "three.module.min.js" => (JS, include_str!("../web/vendor/three/three.module.min.js")),
         "OrbitControls.js" => (JS, include_str!("../web/vendor/three/OrbitControls.js")),
@@ -91,6 +93,8 @@ mod tests {
             "entity.js",
             "palette.js",
             "theme.js",
+            "nav.js",
+            "replay.js",
             "map.js",
             "view.js",
             "hex.js",
@@ -101,7 +105,6 @@ mod tests {
         ] {
             assert_eq!(asset(script).map(|file| file.content_type), Some(JS));
         }
-        assert_eq!(asset("map.html").map(|file| file.content_type), Some(HTML));
         assert_eq!(asset("live.html").map(|file| file.content_type), Some(HTML));
         assert_eq!(
             asset("captures.html").map(|file| file.content_type),

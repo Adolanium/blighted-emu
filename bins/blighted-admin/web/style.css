@@ -493,6 +493,8 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
   box-shadow: inset 0 -2px #d8ecff;
 }
 .game .rail a[aria-current="page"]::after { display: none; }
+.rail .rail-links { display: flex; align-items: stretch; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.rail .rail-links::-webkit-scrollbar { display: none; }
 .game .bar-end { margin-left: auto; display: flex; align-items: center; gap: 14px; padding: 0 18px; white-space: nowrap; }
 .game .bar-end .stream { font: 12px var(--font-serif); letter-spacing: 0.14em; text-transform: uppercase; }
 .game .bar-end button, .game .rail .theme {
@@ -657,7 +659,7 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 :root[data-theme="light"] .game .sheet { background: radial-gradient(ellipse at 50% 30%, #d8cba4 0%, #bba977 70%, #8c7a4c 100%); }
 .game .bar-end .status { color: #bdb4a0; font: 12px/1.3 var(--font-serif); letter-spacing: 0.1em; }
 /* A long message wraps inside the bar; the page never scrolls sideways. */
-.game .bar-end { flex: 1 1 auto; min-width: 0; justify-content: flex-end; }
+.game .bar-end { flex: 1 0 auto; justify-content: flex-end; }
 .game .bar-end .status { white-space: normal; min-width: 0; max-width: 520px; }
 .game-panel {
   color: var(--gm-ink);
@@ -706,7 +708,11 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 .game .pages p { margin-top: 8px; color: var(--gm-mute); }
 /* Studio: the apply, problems, editor and files panels on the left, the editor map filling
    the right. */
-.studio-board { display: grid; grid-template-columns: 460px minmax(0, 1fr); height: 100%; min-height: 0; }
+.studio-board { display: grid; grid-template-columns: 460px minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); height: 100%; min-height: 0; }
+.studio-board > .page-line { grid-column: 1 / -1; padding: 14px 22px 0; }
+/* Mob ids keep their exact spelling. */
+.game .mob-card h2 { text-transform: none; letter-spacing: 0.04em; }
+.game .mob-card input[name="level"] { width: 9em; }
 .studio-column { display: flex; flex-direction: column; gap: 22px; padding: 22px; overflow-y: auto; min-height: 0; }
 .how-to summary { list-style: none; cursor: pointer; }
 .how-to summary::-webkit-details-marker { display: none; }
@@ -732,7 +738,13 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 .empty-note { display: none; align-self: center; justify-self: center; max-width: 420px; padding: 14px 18px; font: italic 15px/1.5 var(--font-serif); color: var(--gm-ink); background: var(--gm-panel); border: 1px solid var(--gm-edge); }
 #editor-map-box[hidden] + .empty-note, #record[hidden] + .empty-note, #picked[hidden] + .empty-note { display: block; }
 /* Records: the finder on the left, the record filling the right. */
-.records-board { display: grid; grid-template-columns: 420px minmax(0, 1fr); gap: 22px; padding: 22px; height: 100%; min-height: 0; }
+.records-board { display: grid; grid-template-columns: 420px minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); gap: 14px 22px; padding: 22px; height: 100%; min-height: 0; }
+.records-board > .page-line { grid-column: 1 / -1; }
+/* Field, game value, your value: the game value is never pushed off screen. */
+.record-fields { table-layout: fixed; width: 100%; }
+.record-fields th:first-child { width: 34%; }
+.record-fields td { overflow-wrap: anywhere; }
+.all-fields > summary { cursor: pointer; font: 600 15px var(--font-body); padding: 6px 0; }
 .finder { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
 .finder .records-search { padding: 0; }
 .finder .records-search input[type="search"] { flex: 1; width: auto; }
@@ -741,10 +753,10 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 .game .records-form { overflow-y: auto; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
 .game .records-form .section-head { padding: 0; }
 .game .records-form .table-scroll { max-height: none; overflow: visible; }
-/* Record ids and script node ids keep their exact spelling. */
-.game .records-form h2, .game .script-node h2 { text-transform: none; letter-spacing: 0.04em; }
+/* Record ids keep their exact spelling. */
+.game .records-form h2 { text-transform: none; letter-spacing: 0.04em; }
 .game .records-form input[type="text"], .game .records-form input[type="search"], .game .finder input[type="search"],
-.game .scripts-column input[type="text"], .game .picked input[type="text"], .game .todo-board input[type="text"], .game .todo-board input[type="url"] {
+.game .picked input[type="text"], .game .issues-board input[type="text"], .game .issues-board input[type="url"], .game .issues-board textarea {
   font: 14px var(--font-body);
   color: var(--gm-ink);
   background: transparent;
@@ -771,7 +783,7 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 .teleport-players .grid td { padding: 4px 10px; }
 .teleport-players .row-actions { display: flex; gap: 6px; justify-content: flex-end; }
 .game .teleport-players .row-actions button { padding: 2px 8px; font-size: 11px; }
-.teleport .tag { margin-left: 8px; padding: 0 5px; font: 600 10px var(--font-serif); letter-spacing: 0.12em; text-transform: uppercase; color: var(--gm-mute); border: 1px solid var(--gm-edge); }
+.teleport .tag { color: var(--gm-mute); border-color: var(--gm-edge); }
 .places summary { display: flex; align-items: baseline; gap: 10px; cursor: pointer; list-style: none; }
 .places summary::-webkit-details-marker { display: none; }
 .places summary::before { content: "▸"; color: var(--gm-gold); }
@@ -810,48 +822,11 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 
 /* Map ---------------------------------------------------------------------------------------- */
 /* Map: the layers panel top left, the zoom buttons top right, the cursor line bottom right. */
-.map-layers { position: absolute; z-index: 2; top: 22px; left: 22px; width: 280px; display: flex; flex-direction: column; gap: 10px; }
+.map-layers-menu { position: relative; }
+.map-layers-menu > summary { cursor: pointer; list-style: none; font: 600 14px var(--font-sign); }
+.map-layers { position: absolute; z-index: 3; top: calc(100% + 8px); right: 0; width: 240px; display: flex; flex-direction: column; gap: 10px; }
 .map-layers label { gap: 8px; }
 .map-layers select { margin-left: 8px; text-transform: none; letter-spacing: 0; font: 14px var(--font-body); padding: 4px 6px; }
-.map-page .map-tools { top: 22px; right: 22px; }
-.map-page .help:empty { display: none; }
-.live3d-page #scene { width: 100%; height: 100%; display: block; }
-.live3d-page .chart { height: 100%; border: 0; border-radius: 0; }
-.live3d-page .work { position: relative; }
-.game .follow {
-  position: absolute;
-  z-index: 2;
-  top: 22px;
-  left: 22px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-width: 300px;
-  padding: 14px 16px 16px;
-  color: var(--gm-ink);
-  background: var(--gm-panel);
-  border: 1px solid var(--gm-edge);
-  border-top: 2px solid var(--gm-gold);
-}
-.game .follow h2 { font: 600 15px var(--font-serif); letter-spacing: 0.2em; text-transform: uppercase; }
-.game .follow select { width: 100%; padding: 6px 8px; text-transform: none; letter-spacing: 0; font: 14px var(--font-body); }
-.game .follow .status { color: var(--gm-mute); }
-.game .follow .goto { padding: 0; }
-.game .follow .goto input { width: 80px; font: 14px var(--font-body); color: var(--gm-ink); background: transparent; border: 1px solid var(--gm-edge); border-radius: 0; padding: 4px 8px; }
-.game .help {
-  position: absolute;
-  z-index: 2;
-  right: 22px;
-  bottom: 22px;
-  max-width: 460px;
-  margin: 0;
-  padding: 10px 14px;
-  font: italic 14px/1.5 var(--font-serif);
-  color: var(--gm-ink);
-  background: var(--gm-panel);
-  border: 1px solid var(--gm-edge);
-}
-.game .help kbd { font: 600 12px var(--font-body); font-style: normal; padding: 0 5px; border: 1px solid var(--gm-edge); }
 
 /* Capture viewer ----------------------------------------------------------------------------- */
 .viewer-page .work { height: 100vh; }
@@ -871,8 +846,16 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 .centre { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .centre .facts { padding: 10px var(--gutter) 8px; border-bottom: 1px solid var(--line); }
 .centre .chart { flex: 1; border-radius: 0; border-width: 0; }
-.timeline { display: flex; gap: 12px; align-items: center; padding: 8px var(--gutter); border-top: 1px solid var(--line); }
-.timeline input { flex: 1; }
+.timeline { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; padding: 8px var(--gutter); border-top: 1px solid var(--line); }
+.timeline input { flex: 1 1 160px; }
+.timeline .speeds { display: flex; gap: 4px; }
+.timeline #play { min-width: 76px; }
+.page-line { margin: 0; font: 16px var(--font-body); }
+.non-retail { display: flex; gap: 8px; align-items: center; padding: 0 20px 8px; color: var(--mute); }
+.tag { margin-left: 8px; padding: 0 5px; font: 600 10px var(--font-serif); letter-spacing: 0.12em; text-transform: uppercase; color: var(--alert); border: 1px solid currentColor; }
+.stage canvas[hidden] { display: none; }
+.view-switch { position: absolute; z-index: 2; top: 12px; right: 12px; display: flex; gap: 4px; }
+.grid tr.now td { background: var(--selection); }
 .tabs { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px var(--gutter) 8px; border-top: 1px solid var(--line); }
 .tab-body { height: 32vh; overflow: auto; padding: 0 var(--gutter); }
 .tab-body .list.inline { max-height: 30%; }
@@ -883,7 +866,7 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 .hex .mark { background: var(--selection); }
 /* Captures in the game style: the session, map and selection panels over the detail tabs. */
 .game.viewer-page .work { height: auto; display: flex; flex-direction: column; gap: 22px; padding: 22px; }
-.game .viewer { gap: 22px; }
+.game .viewer { gap: 22px; flex: none; height: max(560px, 74vh); }
 .game .pane, .game .centre { padding: 0; background: var(--gm-panel); }
 .game #left, .game #right { border: 1px solid var(--gm-edge); border-top: 2px solid var(--gm-gold); }
 .game .pane-head strong { font: 600 15px var(--font-serif); letter-spacing: 0.2em; text-transform: uppercase; }
@@ -915,61 +898,51 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 .records-search { padding: 14px var(--gutter) 0; }
 .records-hits { max-height: 75vh; }
 .records-form .table-scroll { max-height: 65vh; overflow: auto; }
-/* Script editor: the blocks, the canvas, the selected node. */
-/* Scripts: the script and block panels on the left, the canvas in the middle, the picked
-   block and the run log on the right. */
-.scripts-board { display: grid; grid-template-columns: 340px minmax(0, 1fr) 320px; gap: 22px; padding: 22px; height: 100%; min-height: 0; }
-.scripts-column { display: flex; flex-direction: column; gap: 22px; min-height: 0; }
-.scripts-column .records-search { padding: 0; }
-.scripts-column .problems:empty { display: none; }
-.script-palette { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.script-blocks { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
-.script-blocks h3 { margin: 10px 0 2px; font: 600 11px var(--font-serif); letter-spacing: 0.14em; text-transform: uppercase; color: var(--gm-mute); }
-.script-blocks h3:first-child { margin-top: 0; }
-.script-blocks button { text-align: left; font: 13px var(--font-body); letter-spacing: 0; text-transform: none; }
-.scripts-column #script-list { flex: 1; min-width: 0; }
-.script-canvas-box { overflow: auto; min-height: 0; padding: 0; }
-.run-log { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.run-log .log { flex: 1; min-height: 0; overflow-y: auto; }
-#node-panel[hidden] + .empty-note { display: block; align-self: stretch; }
-.game .script-node-box rect { fill: var(--gm-panel); stroke: var(--gm-edge); }
-.game .script-node-box rect.selected { stroke: var(--gm-gold); }
-.game .script-node-box text { fill: var(--gm-ink); }
-.script-canvas { display: block; }
-.script-node-box rect { fill: var(--raised); stroke: var(--edge); stroke-width: 1.5; }
-.script-node-box rect.selected { stroke: var(--accent); stroke-width: 2.5; }
-.script-node-box text { fill: var(--ink); font: 12px var(--font-body); pointer-events: none; }
-.script-node-box.trigger rect { stroke: var(--signal-green); }
-.script-node-box.condition rect { stroke: var(--signal-yellow); }
-.script-node-box.action rect { stroke: var(--signal-blue); }
-.script-node-box.flow rect { stroke: var(--signal-purple); }
-.script-node-box { cursor: grab; }
-.script-port { fill: var(--surface); stroke: var(--ink); stroke-width: 1.5; cursor: crosshair; }
-.script-port.linking { fill: var(--accent); }
-.script-link { fill: none; stroke: var(--mute); stroke-width: 2; cursor: pointer; }
-.script-link:hover { stroke: var(--alert); }
-.script-node { display: flex; flex-direction: column; gap: 8px; }
-.script-values { display: flex; flex-direction: column; gap: 6px; }
-.script-values label { flex-direction: column; align-items: stretch; gap: 2px; }
+/* Issues: the new issue and import panels on the left, the issue list filling the right. */
+.issues-board { display: flex; flex-direction: column; gap: 14px; padding: 22px; height: 100%; min-height: 0; }
+.issues-board > .tabs { padding: 0; border-top: 0; }
+.issues-part { display: grid; grid-template-columns: 420px minmax(0, 1fr); gap: 22px; flex: 1; min-height: 0; }
+.issues-part[hidden], .coverage-part[hidden] { display: none; }
+.coverage-part { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.coverage-part h2 select { margin-left: auto; }
+.coverage-part .table-scroll { flex: 1; min-height: 0; overflow: auto; }
+.coverage-source { margin: 0 0 10px; padding-left: 18px; color: var(--gm-mute); }
+.next-list { flex: 1; min-height: 0; overflow-y: auto; }
+/* Coverage and Record next: the list, and the map of the picked type beside it. */
+.coverage-split { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; flex: 1; min-height: 0; }
+.coverage-split.with-spots { grid-template-columns: minmax(0, 1fr) minmax(360px, 42%); }
+.coverage-split > .table-scroll, .coverage-split > .next-list { min-height: 0; overflow: auto; }
+.coverage-split tr.clickable:focus-visible { outline: 1px solid var(--gm-gold); }
+.spots-panel { display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow-y: auto; }
+.spots-panel[hidden] { display: none; }
+.spots-title { margin: 0; font: 600 15px var(--font-serif); letter-spacing: 0.04em; overflow-wrap: anywhere; }
+.spots-line { margin: 0; }
+.spots-map { flex: 1 0 300px; }
+.spots-near { margin: 0; padding-left: 18px; color: var(--gm-mute); max-height: 30%; overflow-y: auto; }
+.spots-near button { text-transform: none; letter-spacing: 0; }
+.spots-maps { display: flex; align-items: center; gap: 8px; }
+.spots-maps[hidden] { display: none; }
+.spots-maps select { flex: 1; min-width: 0; }
+.next-go { margin: 0; color: var(--gm-gold); }
+.next-list li.next-group { padding: 14px 0 4px; font: 600 12px var(--font-serif); letter-spacing: 0.12em; text-transform: uppercase; color: var(--gm-mute); }
+@media (max-width: 900px) {
+  .coverage-split.with-spots { grid-template-columns: minmax(0, 1fr); }
+}
+.next-list li { display: flex; flex-direction: column; gap: 6px; padding: 12px 0; }
+.issues-column { display: flex; flex-direction: column; gap: 22px; min-height: 0; }
+.issues-column .gm { padding: 0; margin-bottom: 8px; }
+.issues-column .gm .wide, .issue-form textarea { flex: 1 1 100%; width: auto; min-width: 0; }
+.issue-list h2 select { margin-left: auto; }
+.issue-list { display: flex; flex-direction: column; min-height: 0; }
+.issue-rows { flex: 1; min-height: 0; overflow-y: auto; margin: 0 -20px -18px; }
+.issue-list .list li { display: flex; flex-direction: column; gap: 6px; padding: 12px 20px; }
+.issue .gm { padding: 0; align-items: center; }
+.issue b { font: 600 15px var(--font-serif); letter-spacing: 0.04em; }
+.issue a { color: var(--gm-gold); overflow-wrap: anywhere; }
+.issue-text { margin: 0; white-space: pre-wrap; max-width: 90ch; color: var(--gm-mute); }
 
-/* To-do page. */
-/* To-do: the new task and changed file panels on the left, the task list filling the right. */
-.todo-board { display: grid; grid-template-columns: 420px minmax(0, 1fr); gap: 22px; padding: 22px; height: 100%; min-height: 0; }
-.todo-column { display: flex; flex-direction: column; gap: 22px; min-height: 0; }
-.todo-column .gm { padding: 0; margin-bottom: 8px; }
-.todo-column .gm .wide { flex: 1; width: auto; min-width: 0; }
-.changed-files h2 button, .todo-list h2 select { margin-left: auto; }
-.changed-files .list { overflow-y: auto; min-height: 0; }
-.todo-list { display: flex; flex-direction: column; min-height: 0; }
-.todo-tasks { flex: 1; min-height: 0; overflow-y: auto; margin: 0 -20px -18px; }
-.todo-list .list li { display: flex; flex-direction: column; gap: 6px; padding: 12px 20px; }
-.todo-task .gm { padding: 0; }
-.todo-task b { font: 600 15px var(--font-serif); letter-spacing: 0.04em; }
-.todo-task a { color: var(--gm-gold); }
-.todo-text { margin: 0; white-space: pre-wrap; max-width: 90ch; color: var(--gm-mute); }
-
-/* Text fields of the forms (GM, studio, login, scripts). */
-.gm input, .login input, .script-values input, .gm textarea {
+/* Text fields of the forms (GM, studio, login). */
+.gm input, .login input, .gm textarea {
   font: 14px var(--font-body);
   color: var(--ink);
   background: var(--ground);
@@ -977,7 +950,7 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
   border-radius: var(--corner);
   padding: 5px 8px;
 }
-.gm input:focus, .login input:focus, .script-values input:focus { border-color: var(--accent); outline: none; }
+.gm input:focus, .login input:focus { border-color: var(--accent); outline: none; }
 
 /* Login page (server mode). */
 /* The login pages have no rail: one column. */
@@ -1028,13 +1001,13 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
   .gm-board { grid-template-columns: minmax(0, 1fr); height: auto; padding: 12px; }
   .studio-board { grid-template-columns: minmax(0, 1fr); height: auto; }
   .records-board { grid-template-columns: minmax(0, 1fr); height: auto; padding: 12px; }
-  .scripts-board { grid-template-columns: minmax(0, 1fr); height: auto; padding: 12px; }
-  .todo-board { grid-template-columns: minmax(0, 1fr); height: auto; padding: 12px; }
+  .issues-board { height: auto; padding: 12px; }
+  .issues-part { grid-template-columns: minmax(0, 1fr); }
   .meters { grid-template-columns: minmax(0, 1fr); }
-  .script-canvas-box { height: 70vh; }
   .game .editor-map { height: 70vh; }
   .viewer-page .work { height: auto; min-height: 100vh; }
   .viewer { grid-template-columns: minmax(0, 1fr); }
+  .game .viewer { height: auto; }
   #left, #right { border: 0; border-bottom: 1px solid var(--line); max-height: 40vh; }
   .centre .chart { flex: none; height: 360px; }
 }
@@ -1067,3 +1040,20 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 .gear-icon { width: 48px; height: 48px; background: var(--gm-row); }
 .gear-icon img { width: 100%; height: 100%; object-fit: contain; }
 .gear-pager { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+
+/* Settings: a card per folder the site reads, and the folder picker under them. */
+.settings-board { display: flex; flex-direction: column; gap: 14px; padding: 22px; height: 100%; min-height: 0; overflow-y: auto; }
+.settings-note { margin: 0; color: var(--warn); }
+.settings-folders { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 22px; }
+.folder-card { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
+.folder-card p { margin: 0; }
+.folder-path, .picker-path { overflow-wrap: anywhere; color: var(--gm-ink); }
+.folder-holds { color: var(--gm-mute); }
+.folder-holds.usable, .picker-holds.usable { color: var(--gm-gold); }
+.folder-picker { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+.folder-picker[hidden] { display: none; }
+.picker-bar, .picker-actions { padding: 0; }
+.picker-holds { margin: 0; color: var(--gm-mute); }
+.folder-rows { max-height: 50vh; margin: 0 -20px; }
+.folder-rows li { display: flex; flex-direction: row; align-items: baseline; gap: 14px; padding: 6px 20px; }
+.game .folder-open { text-transform: none; letter-spacing: 0; font: 14px var(--font-body); text-align: left; }
