@@ -132,8 +132,6 @@ fn rent_share(share: f64, scale: f64, category: DamageCategory) -> f64 {
     armor / (armor + 1.0)
 }
 
-/// The visual script of a heal: crc32 of `potionheal` (retail 608 after the potion).
-const HEAL_SCRIPT: u32 = 0xf7e1_e0d6;
 /// Microseconds per millisecond.
 const US_PER_MS: u64 = 1000;
 /// When a mount food takes effect after its quick slot press (its `MannequinTag` `MountItem` is
@@ -2948,7 +2946,6 @@ impl SimWorld {
         }
         gear.use_one(quick_slot, ItemReason::Use);
         player.cooldowns_changed = true;
-        let connection = player.connection.clone();
         // The held `HealMod`s and `ConsumableHealMod`s scale the potion (disease: less).
         let heal_scale = player
             .status_effects
@@ -2963,11 +2960,8 @@ impl SimWorld {
         tracing::debug!(player = number, item, amount, healed, "drink");
         // The players who see it get the potion's visual script too (Observed: retail sent
         // other players 59,527 608s on another player's entity in 212 ledgers).
-        let script = ServerMessage::AdjustFxScripts(AdjustFxScriptsMsg::on(number, HEAL_SCRIPT));
-        self.send_reliable(connection, &script);
-        for seer in self.seers_of(entity) {
-            self.send_reliable(seer, &script);
-        }
+        let script = AdjustFxScriptsMsg::on(number, heal.script);
+        self.send_with_seers(entity, &[ServerMessage::AdjustFxScripts(script)]);
         self.run_own_passives(
             entity,
             (Trigger::UsedConsumable, EventCause::used(&item)),
@@ -5335,12 +5329,28 @@ impl SimWorld {
         }
         // The `Invulnerability` clips of its running fragments: the dodge rolls, Rapier
         // Evasion, Entombed, death's door and the rise from it ([`Player::action_shields`]).
-        if self
+        // A clip with `ShowImmuneOnHit` (the dodges, Evasion, the rise) shows the player its
+        // Immune text, naming the attacker (Observed, 1,267 retail ledgers: 1924 on the own
+        // damage receiver with another player at 16 in 382 calls, a mob in 306; never on
+        // another player's).
+        let shields = self
             .world
             .get::<Player>(entity)
-            .is_some_and(|player| player.action_shields.any())
-        {
+            .map(|player| (player.action_shields, player.connection.clone()));
+        if let Some((shields, connection)) = shields.filter(|(shields, _)| shields.any()) {
             tracing::debug!(attacker, target, "hit on a player missed: invulnerable");
+            if shields.shown > 0 {
+                self.send_reliable(
+                    connection,
+                    &ServerMessage::CombatEffect(CombatEffectMsg::DisplayImmuneText {
+                        header: FacetHeader::of(
+                            nw_messages::facet::component::DAMAGE_RECEIVER,
+                            target,
+                        ),
+                        attacker: facet_entity(attacker),
+                    }),
+                );
+            }
             self.run_passives(
                 (entity, attacker),
                 &[Trigger::HitTakenWhileInvulnerable],
@@ -10852,6 +10862,39 @@ mod tests {
         assert!((with - plain - back).abs() < 1e-3, "{plain} then {with}");
     }
 
+    /// Retail (1,267 ledgers): 1924 on the own damage receiver naming the attacker, 382 times
+    /// for a player's hit and 306 for a mob's, never on another player's. A hit in a clip that
+    /// shows it (`ShowImmuneOnHit`: the dodge) sends the immune player its Immune text and
+    /// the attacker nothing; a clip without it (death's door) sends none. Ours sent none.
+    #[test]
+    fn a_hit_in_a_shown_invulnerable_clip_shows_the_player_its_immune_text() {
+        let immune_texts = |shields: nw_messages::Shields| {
+            let mut world = fight();
+            let entity = world.player_by_number(1).expect("player");
+            world
+                .world
+                .get_mut::<Player>(entity)
+                .expect("player")
+                .action_shields = shields;
+            world.take_messages();
+            assert_eq!(
+                world.defend(entity, (1, mob()), (SWORD_HIT, None), blow(0.0, false), NOW),
+                None
+            );
+            messages_to(&world.take_messages(), 1)
+        };
+        assert_eq!(
+            immune_texts(nw_messages::Shields::one(true)),
+            [ServerMessage::CombatEffect(
+                CombatEffectMsg::DisplayImmuneText {
+                    header: FacetHeader::of(nw_messages::facet::component::DAMAGE_RECEIVER, 1),
+                    attacker: nw_messages::facet_entity(mob()),
+                }
+            )]
+        );
+        assert!(immune_texts(nw_messages::Shields::one(false)).is_empty());
+    }
+
     /// `AbilityData.OnContributedKill` (`Foc_Bonus_250_1`): another player's kill of a mob
     /// fires it for a player whose hits earned credit on the mob, here or by a credit from
     /// another sim, and not for one that never hit.
@@ -11216,7 +11259,7 @@ mod tests {
                         .status_effects
                         .add_by_id(&rules, applied, 1.0, 1, NOW)
                 );
-                world.run_applied_passives(NOW);
+                world.run_applied_effects(NOW);
             })
         };
         #[allow(clippy::cast_precision_loss, reason = "ten points")]

@@ -423,7 +423,7 @@ impl StatusEffects {
 
     /// The effects applied since the last call, one per application, oldest first: the
     /// `OnStatusEffectApplied` events of the holder's passives
-    /// ([`SimWorld::run_applied_passives`]).
+    /// ([`SimWorld::run_applied_effects`]).
     pub(super) fn take_applied(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.applied)
     }
@@ -1786,7 +1786,7 @@ impl SimWorld {
                 self.player_vitals_tick(entity, number, tick, now_ms);
             }
         }
-        self.run_applied_passives(now_ms);
+        self.run_applied_effects(now_ms);
         self.tick_mob_effects(now_ms);
         self.refresh_carry_bonuses();
     }
@@ -2200,6 +2200,59 @@ mod tests {
             message.triple,
             [source_at.x, source_at.y, source_at.z].map(f32::to_bits)
         );
+    }
+
+    /// Retail (1,267 ledgers): the 608 of an instant effect on another player
+    /// (`Rapier_BonusStamOnHit` 16,180 times), with that player's header; none for a timed one.
+    /// The holder and each player that sees it get one per application; ours sent none.
+    #[test]
+    fn an_instant_effect_plays_its_script_for_its_holder_and_the_players_that_see_it() {
+        use nw_messages::AdjustFxScriptsMsg;
+
+        use crate::world::tests::{NOW, join, messages_to, world_with_spawns};
+        const HOLDER: u64 = 41;
+        const SEER: u64 = 42;
+        const INSTANT: &str = "Rapier_BonusStamOnHit";
+        let mut world = world_with_spawns(Vec::new());
+        Arc::make_mut(&mut world.content).status_effects =
+            StatusEffectRules::build(StatusEffectSource {
+                effects: vec![
+                    EffectSourceRow {
+                        base_duration_s: Some(0.0),
+                        ..row(INSTANT)
+                    },
+                    EffectSourceRow {
+                        base_duration_s: Some(10.0),
+                        ..row(BLEED)
+                    },
+                ],
+                ..StatusEffectSource::default()
+            });
+        join(&mut world, HOLDER, 0.0);
+        join(&mut world, SEER, 1.0);
+        let entity = world.player_by_number(HOLDER).expect("holder");
+        let rules = world.content.status_effects.clone();
+        world.take_messages();
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("holder");
+            for id in [INSTANT, BLEED] {
+                assert!(player.status_effects.add_by_id(&rules, id, 1.0, SEER, NOW));
+            }
+        }
+        world.run_applied_effects(NOW);
+        let sent = world.take_messages();
+        let scripts = |number: u64| -> Vec<AdjustFxScriptsMsg> {
+            messages_to(&sent, number)
+                .into_iter()
+                .filter_map(|message| match message {
+                    ServerMessage::AdjustFxScripts(script) => Some(script),
+                    _ => None,
+                })
+                .collect()
+        };
+        let played = [AdjustFxScriptsMsg::on(HOLDER, crc(&rules, INSTANT))];
+        assert_eq!(scripts(HOLDER), played);
+        assert_eq!(scripts(SEER), played);
     }
 
     #[test]

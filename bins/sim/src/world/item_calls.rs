@@ -592,7 +592,6 @@ impl SimWorld {
         for effect in &consumable.effects {
             player.item_effects.start(effect, server_ms);
         }
-        let connection = player.connection.clone();
         let instant: Vec<&VitalsEffect> = consumable
             .effects
             .iter()
@@ -608,34 +607,25 @@ impl SimWorld {
             (Trigger::UsedConsumable, EventCause::used(&item_id)),
             now_ms,
         );
-        let mut played: Vec<u32> = consumable
+        // A potion's effect has no end (-1) and a visual script: its use plays it, for the user
+        // and the players that see it (Observed: the 10 potion effects of the 68 scripts in
+        // retail 608s, `PotionHealT5` 5,234 times). An instant effect plays its own at its
+        // application ([`SimWorld::run_applied_effects`]).
+        let scripts: Vec<ServerMessage> = consumable
             .effects
             .iter()
             .filter(|effect| effect.has_fx)
             .map(|effect| lowercase_crc32(&effect.status_id))
-            .collect();
-        let texts: Vec<u32> = consumable
-            .status_effects
-            .iter()
-            .copied()
             .filter(|crc| {
-                !played.contains(crc)
-                    && content
-                        .status_effects
-                        .get(*crc)
-                        .is_some_and(|rule| rule.shows_damage_text)
+                !content
+                    .status_effects
+                    .get(*crc)
+                    .is_some_and(|rule| rule.instant || rule.duration_ms.is_some())
             })
-            .collect();
-        played.extend(texts);
-        let scripts: Vec<ServerMessage> = played
-            .into_iter()
             .map(|script| ServerMessage::AdjustFxScripts(AdjustFxScriptsMsg::on(number, script)))
             .collect();
-        send_now(&mut self.combat_messages, &connection, &scripts);
-        // The players who see it get its visual scripts too (Observed: retail sent other players
-        // 59,527 608s on another player's entity in 212 ledgers).
-        for seer in self.seers_of(entity) {
-            send_now(&mut self.combat_messages, &seer, &scripts);
+        if !scripts.is_empty() {
+            self.send_with_seers(entity, &scripts);
         }
         self.quest_event(number, Event::ItemUsed(&item_id), now_ms);
         tracing::debug!(player = number, item = %item_id, "used");

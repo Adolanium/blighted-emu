@@ -30,7 +30,7 @@ use nw_formats::mannequin::{
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::paperdoll::slot;
 use nw_messages::player_components::{CHARGE_COMPONENT, CHARGE_TYPE_INDEX};
-use nw_messages::{AbilityCooldown, BundleMember, LookDir, MemberState};
+use nw_messages::{AbilityCooldown, BundleMember, LookDir, MemberState, ServerMessage};
 use nw_sim_core::cage_runner::{AbilityEffect, ActionRef, CageRunner, hit_start_ms};
 use nw_sim_core::cage_sources::{self, MAIN_HAND_OPTIONS, SlotTags};
 use nw_sim_core::{Ground, Position, weapon_damage_scale};
@@ -1767,6 +1767,20 @@ impl SimWorld {
             .filter(|seer| *seer != entity)
             .filter_map(|seer| Some(self.world.get::<Player>(seer)?.connection.clone()))
             .collect()
+    }
+
+    /// Sends `messages` to player `entity` and to the players that see it.
+    pub(super) fn send_with_seers(&mut self, entity: Entity, messages: &[ServerMessage]) {
+        let Some(owner) = self
+            .world
+            .get::<Player>(entity)
+            .map(|player| player.connection.clone())
+        else {
+            return;
+        };
+        for connection in std::iter::once(owner).chain(self.seers_of(entity)) {
+            super::send_now(&mut self.combat_messages, &connection, messages);
+        }
     }
 
     /// Puts the spell `effects` of player `source`, whose spell hits for `hit_amount`, on player

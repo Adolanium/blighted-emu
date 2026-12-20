@@ -307,6 +307,12 @@ pub struct StatusEffectRule {
     pub key: u16,
     /// How long it lasts; `None`: until something removes it.
     pub duration_ms: Option<u64>,
+    /// `BaseDuration` is 0 or not set: an instant effect, whose application plays its visual
+    /// script (608) for its holder and the players that see it. Observed (1,267 retail ledgers,
+    /// 68 scripts in 608s): 55 effects of `BaseDuration` 0 (`Rapier_BonusStamOnHit`, 16,180 on
+    /// other players) and 3 without one; the other 10 are the potions (-1, a consumable's own
+    /// script); none of the 2,671 timed effects.
+    pub instant: bool,
     /// `DurationMax`: the longest it may last after the mods.
     pub duration_max_ms: Option<u64>,
     /// `TickRate`: the time between two of its vitals changes; `None`: it does not tick.
@@ -448,12 +454,6 @@ pub struct StatusEffectRule {
     /// `GameEventID`: the game event its application fires (the mount foods'
     /// `Mount_GrantRidingXP_*`: riding experience, and the quest step `9401_TutorialFood`).
     pub game_event: Option<String>,
-    /// `ShowTextInDamageNumbers`: its application by a consumable plays its visual script
-    /// (608). Observed: retail sent 608 with `Status_Mount_GrantRidingXP_Small` 730 ms after the
-    /// mount food press of `9401_tutorialfood-Hungry-as-a-horse` (67.85 s), and none at the
-    /// `FoodRecoveryT2` use of `general-other-01` (502.111 s), an effect without it. Inferred:
-    /// the column is what sends it.
-    pub shows_damage_text: bool,
     /// `StackDuration` is set: a new application adds its duration to the time left
     /// (the `Token_*` boosts; Observed, `Playthrough_Part_02`: a `Token_Proficiency_1` use at
     /// 1792686639126 ended at 1792695508531, its 5,400 s after the 3,469 s the token held from an
@@ -728,8 +728,6 @@ pub struct EffectSourceRow {
     pub initial_stacks: Option<i64>,
     /// `GameEventID`.
     pub game_event: Option<String>,
-    /// `ShowTextInDamageNumbers`.
-    pub shows_damage_text: bool,
     /// `StackDuration` is above 0.
     pub stack_duration: bool,
     /// `JumpModType`.
@@ -916,7 +914,6 @@ impl EffectSourceRow {
             on_death: row.on_death_status_effect.clone(),
             initial_stacks: row.initial_stack_size,
             game_event: row.game_event_id.clone().filter(|event| !event.is_empty()),
-            shows_damage_text: row.show_text_in_damage_numbers.unwrap_or(false),
             stack_duration: row.stack_duration.is_some_and(|stack| stack > 0.0),
             jump_mod_type: row.jump_mod_type.clone(),
             jump_mod_scalar: row.jump_mod_scalar,
@@ -1134,6 +1131,9 @@ fn rule(
         crc,
         key,
         duration_ms: positive_ms(row.base_duration_s),
+        instant: row
+            .base_duration_s
+            .is_none_or(|seconds| seconds.abs() < f64::EPSILON),
         duration_max_ms: positive_ms(row.duration_max_s),
         tick_ms: positive_ms(row.tick_s),
         first_tick_ms: positive_ms(row.delay_s).unwrap_or(0),
@@ -1201,7 +1201,6 @@ fn rule(
             .and_then(|stacks| u8::try_from(stacks).ok())
             .filter(|stacks| *stacks > 1),
         game_event: row.game_event.clone(),
-        shows_damage_text: row.shows_damage_text,
         stack_duration: row.stack_duration,
         jump: row
             .jump_mod_type
@@ -1331,6 +1330,24 @@ mod tests {
                 status_effects: "AI_Bleed_9, AI_Bleed_9".to_owned(),
             }],
         }
+    }
+
+    /// Retail 608s (1,267 ledgers): instant effects (`BaseDuration` 0 or not set) play their
+    /// script at each application; timed ones and those without an end (-1) do not.
+    #[test]
+    fn an_effect_without_a_time_is_instant() {
+        let mut source = source();
+        // The retail `Rapier_BonusStamOnHit` row (`BaseDuration` 0).
+        source.effects.push(EffectSourceRow {
+            base_duration_s: Some(0.0),
+            ..row("Rapier_BonusStamOnHit")
+        });
+        let rules = StatusEffectRules::build(source);
+        let instant = |id: &str| rules.by_id(id).expect("rule").instant;
+        assert!(instant("Rapier_BonusStamOnHit"));
+        assert!(instant("Sanctuary"), "no BaseDuration");
+        assert!(!instant("AI_Bleed_9"), "timed");
+        assert!(!instant("EquipLoad_CCDurReduction_Heavy"), "-1: no end");
     }
 
     #[test]

@@ -572,6 +572,9 @@ pub struct HealingConsumable {
     pub health_share: f64,
     /// Its `MannequinTag`: the item use it plays (`Potion`); empty for none.
     pub use_tag: String,
+    /// The CRC-32 of the lowercase id of its healing status effect: the visual script its use
+    /// plays (608; retail `PotionHealT5` for a `PotionHealthT5`, 5,234 times).
+    pub script: u32,
 }
 
 /// One row of `ConsumableItemDefinitions` that has a cooldown.
@@ -1482,10 +1485,14 @@ impl CombatData {
             .consumables
             .iter()
             .filter_map(|row| {
-                let (health, health_share) = row
+                let (effect, (health, health_share)) = row
                     .status_effects
                     .split(EFFECT_SEPARATOR)
-                    .find_map(|effect| heals.get(&effect.trim().to_lowercase()))?;
+                    .find_map(|effect| {
+                    let effect = effect.trim().to_lowercase();
+                    let heal = heals.get(&effect)?;
+                    Some((effect, heal))
+                })?;
                 Some((
                     row.id.to_lowercase(),
                     HealingConsumable {
@@ -1494,6 +1501,7 @@ impl CombatData {
                         health: *health,
                         health_share: *health_share,
                         use_tag: row.use_tag.clone(),
+                        script: lowercase_crc32(&effect),
                     },
                 ))
             })
@@ -2578,6 +2586,7 @@ mod tests {
                 health: POTION_HEAL,
                 health_share: POTION_SHARE,
                 use_tag: "Potion".to_owned(),
+                script: lowercase_crc32("PotionHeal"),
             })
         );
         assert_eq!(

@@ -58,7 +58,7 @@ use nw_world::records::{Position, VitalsSpawn, WorldFile};
 use nw_world::time_of_day::TimeOfDay;
 use sqlx::PgPool;
 
-use super::{Player, SimWorld, send_now};
+use super::{Player, SimWorld};
 use crate::login::{WorldIds, time_answers};
 
 /// How often a sim reads the world clock anchor again, ms (Player's design choice).
@@ -247,9 +247,9 @@ impl SimWorld {
     pub(super) fn tick_day_phase(&mut self) {
         let phase = self.day_phase();
         let changed = self.set_day_phases(phase, |sent| sent != Some(phase));
-        for (entity, connection, header) in changed {
+        for (entity, header) in changed {
             let [_, change] = time_answers(&self.ids, header, phase);
-            self.send_with_seers(entity, &connection, &[change]);
+            self.send_with_seers(entity, &[change]);
         }
     }
 
@@ -262,19 +262,19 @@ impl SimWorld {
         tracing::info!(anchor_ns, "world clock anchor changed");
         self.ids.time_change_time = anchor_ns;
         let phase = self.day_phase();
-        for (entity, connection, header) in self.set_day_phases(phase, |_| true) {
+        for (entity, header) in self.set_day_phases(phase, |_| true) {
             let answers = time_answers(&self.ids, header, phase);
-            self.send_with_seers(entity, &connection, &answers);
+            self.send_with_seers(entity, &answers);
         }
     }
 
     /// Notes phase `phase` as sent to each player with a time component whose phase sent
-    /// `due` holds for: those players, their connections and their time headers.
+    /// `due` holds for: those players and their time headers.
     fn set_day_phases(
         &mut self,
         phase: u32,
         due: impl Fn(Option<u32>) -> bool,
-    ) -> Vec<(Entity, ConnectionRef, FacetHeader)> {
+    ) -> Vec<(Entity, FacetHeader)> {
         let mut query = self.world.query::<(Entity, &mut Player)>();
         query
             .iter_mut(&mut self.world)
@@ -284,22 +284,9 @@ impl SimWorld {
                     return None;
                 }
                 player.day_phase = Some((header, Some(phase)));
-                Some((entity, player.connection.clone(), header))
+                Some((entity, header))
             })
             .collect()
-    }
-
-    /// Sends `messages` to player `entity` on `connection` and to the players that see it.
-    fn send_with_seers(
-        &mut self,
-        entity: Entity,
-        connection: &ConnectionRef,
-        messages: &[ServerMessage],
-    ) {
-        send_now(&mut self.combat_messages, connection, messages);
-        for seer in self.seers_of(entity) {
-            send_now(&mut self.combat_messages, &seer, messages);
-        }
     }
 
     /// The world clock jobs due at sim ms `now_ms`: a waiting set, else a read each

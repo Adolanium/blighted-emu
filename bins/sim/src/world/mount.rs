@@ -2231,7 +2231,6 @@ mod tests {
                     status_id: FOOD_EFFECT.to_owned(),
                     categories: Some("MountFoodUtility+Food".to_owned()),
                     game_event: Some(FOOD_EVENT.to_owned()),
-                    shows_damage_text: true,
                     ..EffectSourceRow::default()
                 }],
                 ..StatusEffectSource::default()
@@ -2345,6 +2344,7 @@ mod tests {
                 world.drink_due(at_ms + MOUNT_FOOD_USE_MS - 1, SERVER_TIME);
                 assert_eq!(left(world), before, "nothing before the use time");
                 world.drink_due(at_ms + MOUNT_FOOD_USE_MS, SERVER_TIME);
+                world.run_applied_effects(at_ms + MOUNT_FOOD_USE_MS);
             };
             feed(&mut world, 1, NOW);
             assert_eq!(

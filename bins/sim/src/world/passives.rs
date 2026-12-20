@@ -42,6 +42,7 @@ use nw_content::perk_effects::PerkEffects;
 use nw_content::status_effects::{RowKey, StatusEffectRules};
 use nw_formats::mannequin::CastKind;
 use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::{AdjustFxScriptsMsg, ServerMessage};
 use nw_sim_core::EquipLoad;
 use nw_sim_core::cage_runner::CageRunner;
 
@@ -1075,22 +1076,35 @@ impl SimWorld {
         self.run_passives((entity, target), &[Trigger::Healed], (None, healed), now_ms);
     }
 
-    /// Runs the passives of the players whose status effects were applied since the last call
-    /// (`OnStatusEffectApplied`), one event per application, with the effects held after it.
+    /// Plays the visual script (608) of each instant effect applied to a player since the last
+    /// call ([`nw_content::status_effects::StatusEffectRule::instant`]), for it and the players
+    /// that see it, and runs the passives of those players (`OnStatusEffectApplied`), one event
+    /// per application, with the effects held after it.
     /// Observed (heavy hold study 2026-11-29, own status effect maps of 1,220 retail ledgers):
     /// `Passive_Greatsword_Off_4` (`StatusEffectBeingApplied` `Greatsword_Stance_Offense`)
     /// added `Greatsword_Passive_NextHitCrit` a median 52 ms after the stance (3,461 times,
     /// p90 230 ms), `Passive_Greatsword_Def_4` `Greatsword_Passive_NextHitReduce` 50 ms after
     /// `Greatsword_Stance_Defense` (1,293). An effect a passive applies here fires the next
     /// call's events.
-    pub(super) fn run_applied_passives(&mut self, now_ms: u64) {
+    pub(super) fn run_applied_effects(&mut self, now_ms: u64) {
         let mut query = self.world.query::<(Entity, &mut Player)>();
-        let applied: Vec<(Entity, Vec<u32>)> = query
+        let applied: Vec<(Entity, u64, Vec<u32>)> = query
             .iter_mut(&mut self.world)
-            .map(|(entity, mut player)| (entity, player.status_effects.take_applied()))
-            .filter(|(_, applied)| !applied.is_empty())
+            .map(|(entity, mut player)| {
+                (entity, player.number, player.status_effects.take_applied())
+            })
+            .filter(|(_, _, applied)| !applied.is_empty())
             .collect();
-        for (entity, effects) in applied {
+        for (entity, number, effects) in applied {
+            let rules = &self.content.status_effects;
+            let scripts: Vec<ServerMessage> = effects
+                .iter()
+                .filter(|crc| rules.get(**crc).is_some_and(|rule| rule.instant))
+                .map(|crc| ServerMessage::AdjustFxScripts(AdjustFxScriptsMsg::on(number, *crc)))
+                .collect();
+            if !scripts.is_empty() {
+                self.send_with_seers(entity, &scripts);
+            }
             for effect in effects {
                 let cause = EventCause {
                     applied: Some(effect),
