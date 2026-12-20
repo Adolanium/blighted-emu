@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The "All characters" tab of the Live page's players drawer: every character of the world, in
-// the game or not, found by a part of its name, and the move of one that is not in the game to
+// the game or not, found by a part of its name, one page read from the server at a time (a world
+// can hold tens of thousands), and the move of one that is not in the game to
 // another place (a player locked out by its place comes back somewhere else). A character in the
 // game is handed to the Live page, which selects it with its GM controls.
 
@@ -15,8 +16,6 @@ const POSITION_DECIMALS = 1;
 const COLUMNS = 6;
 /** The rows of one page of the list. */
 export const PAGE_ROWS = 25;
-/** The most characters one search asks the server for; a narrower name finds the rest. */
-const SEARCH_ROWS = 500;
 const AXES = ['x', 'y', 'z'];
 const MARKUP = `
   <div class="place-filter">
@@ -54,21 +53,20 @@ const MARKUP = `
 `;
 
 /**
- * Page `page` (from 0) of `rows`, `size` rows a page: its rows, the page it is after the bounds
- * of the list, the count of pages, and the first and last row numbers it shows (from 1; 0 for an
- * empty list).
+ * Page `page` (from 0) of a list of `total` rows, `size` rows a page: the page it is after the
+ * bounds of the list, the count of pages, the rows before it, and the first and last row numbers
+ * it shows (from 1; 0 for an empty list).
  */
-export function pageOf(rows, page, size) {
-  const pages = Math.max(1, Math.ceil(rows.length / size));
+export function pageSpan(total, page, size) {
+  const pages = Math.max(1, Math.ceil(total / size));
   const shown = Math.min(Math.max(page, 0), pages - 1);
-  const start = shown * size;
-  const slice = rows.slice(start, start + size);
+  const offset = shown * size;
   return {
-    rows: slice,
     page: shown,
     pages,
-    first: slice.length === 0 ? 0 : start + 1,
-    last: start + slice.length,
+    offset,
+    first: total === 0 ? 0 : offset + 1,
+    last: Math.min(offset + size, total),
   };
 }
 
@@ -118,7 +116,7 @@ export function mountCharacters(box, onInGame) {
   const moveBox = box.querySelector('[data-move]');
   const moveForm = box.querySelector('[data-form="move"]');
   const status = box.querySelector('[data-status]');
-  const state = { rows: [], picked: null, places: null, timer: null, page: 0 };
+  const state = { rows: [], total: 0, picked: null, places: null, timer: null, page: 0 };
   const say = (text) => {
     status.textContent = text;
   };
@@ -179,12 +177,9 @@ export function mountCharacters(box, onInGame) {
   }
 
   function showRows() {
-    const shown = pageOf(state.rows, state.page, PAGE_ROWS);
-    state.page = shown.page;
-    count('characters').textContent = state.rows.length === SEARCH_ROWS
-      ? `first ${SEARCH_ROWS}: type more of the name`
-      : `${state.rows.length}`;
-    count('page').textContent = `${shown.first} to ${shown.last} of ${state.rows.length}`;
+    const shown = pageSpan(state.total, state.page, PAGE_ROWS);
+    count('characters').textContent = `${state.total}`;
+    count('page').textContent = `${shown.first} to ${shown.last} of ${state.total}`;
     box.querySelector('[data-page="previous"]').disabled = shown.page === 0;
     box.querySelector('[data-page="next"]').disabled = shown.page >= shown.pages - 1;
     if (state.rows.length === 0) {
@@ -195,7 +190,7 @@ export function mountCharacters(box, onInGame) {
       list('characters').replaceChildren(row);
       return;
     }
-    list('characters').replaceChildren(...shown.rows.map((row) => {
+    list('characters').replaceChildren(...state.rows.map((row) => {
       const made = element('tr', 'clickable');
       if (state.picked?.character === row.character) made.setAttribute('aria-selected', 'true');
       characterCells(row).forEach((text, index) => {
@@ -208,13 +203,24 @@ export function mountCharacters(box, onInGame) {
 
   async function load() {
     try {
-      const response = await fetch(charactersUrl(search.value, SEARCH_ROWS));
+      state.page = Math.max(state.page, 0);
+      const response = await fetch(charactersUrl(search.value, PAGE_ROWS, state.page * PAGE_ROWS));
       if (!response.ok) {
         say(await response.text());
         return;
       }
-      state.rows = await response.json();
-      state.picked = state.rows.find((row) => row.character === state.picked?.character) ?? null;
+      const answer = await response.json();
+      const shown = pageSpan(answer.total, state.page, PAGE_ROWS);
+      if (shown.page !== state.page) {
+        // The list got shorter than the page asked: read its last page.
+        state.page = shown.page;
+        await load();
+        return;
+      }
+      state.rows = answer.rows;
+      state.total = answer.total;
+      // A picked character on another page stays picked.
+      state.picked = state.rows.find((row) => row.character === state.picked?.character) ?? state.picked;
       moveBox.hidden = !(state.picked && mayMove(state.picked));
       showRows();
     } catch (failure) {
@@ -230,7 +236,7 @@ export function mountCharacters(box, onInGame) {
   for (const [name, step] of [['previous', -1], ['next', 1]]) {
     box.querySelector(`[data-page="${name}"]`).addEventListener('click', () => {
       state.page += step;
-      showRows();
+      load();
     });
   }
   placeQuery.addEventListener('input', showPlaces);

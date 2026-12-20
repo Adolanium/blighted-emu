@@ -498,20 +498,24 @@ impl Staff {
         }
     }
 
-    /// The world's characters whose name holds `search` (any case; every one for an empty
-    /// text), by name, `limit` at most, each with its saved position
+    /// How many of the world's characters have a name that holds `search`, and of those, by
+    /// name, `limit` at most after the first `offset`, each with its saved position
     /// ([`nw_db::saved_characters`]).
     pub async fn characters(
         &self,
         search: &str,
         limit: i64,
-    ) -> Result<Vec<SavedCharacter>, DbError> {
+        offset: i64,
+    ) -> Result<(i64, Vec<SavedCharacter>), DbError> {
         match &self.store {
-            StaffStore::Postgres { world, .. } => {
-                nw_db::saved_characters(world, search, limit).await
-            }
+            StaffStore::Postgres { world, .. } => Ok((
+                nw_db::saved_character_count(world, search).await?,
+                nw_db::saved_characters(world, search, limit, offset).await?,
+            )),
             #[cfg(test)]
-            StaffStore::Memory(memory) => Ok(memory::lock(memory).characters_named(search, limit)),
+            StaffStore::Memory(memory) => {
+                Ok(memory::lock(memory).characters_named(search, limit, offset))
+            }
         }
     }
 
@@ -835,7 +839,12 @@ pub mod memory {
             true
         }
 
-        pub(super) fn characters_named(&self, search: &str, limit: i64) -> Vec<SavedCharacter> {
+        pub(super) fn characters_named(
+            &self,
+            search: &str,
+            limit: i64,
+            offset: i64,
+        ) -> (i64, Vec<SavedCharacter>) {
             let wanted = search.to_lowercase();
             let mut found: Vec<SavedCharacter> = self
                 .places
@@ -844,8 +853,13 @@ pub mod memory {
                 .cloned()
                 .collect();
             found.sort_by_key(|saved| saved.name.to_lowercase());
-            found.truncate(usize::try_from(limit).unwrap_or_default());
-            found
+            let total = i64::try_from(found.len()).unwrap_or(i64::MAX);
+            let page = found
+                .into_iter()
+                .skip(usize::try_from(offset).unwrap_or_default())
+                .take(usize::try_from(limit).unwrap_or_default())
+                .collect();
+            (total, page)
         }
 
         pub(super) fn move_saved(

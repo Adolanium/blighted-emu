@@ -116,21 +116,26 @@ fn position_of((level, x, y, z, yaw, saved_at_ms): PositionRow) -> Option<SavedP
     })
 }
 
+/// The condition of the characters whose name holds `$1` (any case; every one for an empty
+/// text).
+const NAME_HOLDS: &str = "position(lower($1) in lower(name)) > 0 OR $1 = ''";
+
 /// The characters of a world whose name holds `search` (any case; every character for an empty
-/// text), by name, `limit` at most, each with its saved position.
+/// text), by name, `limit` at most after the first `offset`, each with its saved position.
 pub async fn saved_characters(
     world: &PgPool,
     search: &str,
     limit: i64,
+    offset: i64,
 ) -> Result<Vec<SavedCharacter>, DbError> {
-    let rows: Vec<SavedCharacterRow> = sqlx::query_as(
+    let rows: Vec<SavedCharacterRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT character_id, account_id, name, level_name, pos_x, pos_y, pos_z, yaw, \
          (EXTRACT(EPOCH FROM position_saved_at) * 1000)::BIGINT FROM player_character \
-         WHERE position(lower($1) in lower(name)) > 0 OR $1 = '' \
-         ORDER BY lower(name), character_id LIMIT $2",
-    )
+         WHERE {NAME_HOLDS} ORDER BY lower(name), character_id LIMIT $2 OFFSET $3"
+    )))
     .bind(search)
     .bind(limit)
+    .bind(offset)
     .fetch_all(world)
     .await?;
     Ok(rows
@@ -144,6 +149,18 @@ pub async fn saved_characters(
             },
         )
         .collect())
+}
+
+/// How many characters of a world have a name that holds `search` (any case; every character
+/// for an empty text): the length of the whole list [`saved_characters`] gives in pages.
+pub async fn saved_character_count(world: &PgPool, search: &str) -> Result<i64, DbError> {
+    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM player_character WHERE {NAME_HOLDS}"
+    )))
+    .bind(search)
+    .fetch_one(world)
+    .await?;
+    Ok(count)
 }
 
 /// Saves the position of a character when no newer position is stored.
@@ -228,18 +245,22 @@ mod tests {
     #[tokio::test]
     async fn the_character_list_finds_names_in_any_case_with_their_positions() {
         const ROWS: i64 = 10;
-        let (placed, all, by_part, none) = with_test_schema(async |pool| {
+        let (placed, all, by_part, none, counts) = with_test_schema(async |pool| {
             WORLD_MIGRATOR.run(pool).await.expect("migrate");
             let placed = new_character(pool).await;
             save_character_position(pool, placed, &spot())
                 .await
                 .expect("save");
-            let all = saved_characters(pool, "", ROWS).await.expect("all");
-            let by_part = saved_characters(pool, "aD", ROWS).await.expect("part");
-            let none = saved_characters(pool, "no such name", ROWS)
+            let all = saved_characters(pool, "", ROWS, 0).await.expect("all");
+            let by_part = saved_characters(pool, "aD", ROWS, 0).await.expect("part");
+            let none = saved_characters(pool, "no such name", ROWS, 0)
                 .await
                 .expect("none");
-            (placed, all, by_part, none)
+            let mut counts = Vec::new();
+            for search in ["", "aD", "no such name"] {
+                counts.push(saved_character_count(pool, search).await.expect("count"));
+            }
+            (placed, all, by_part, none, counts)
         })
         .await;
         assert_eq!(all.len(), 1);
@@ -247,6 +268,39 @@ mod tests {
         assert_eq!(all[0].character_id, placed);
         assert_eq!(all[0].position, Some(spot()));
         assert!(none.is_empty());
+        assert_eq!(counts, [1, 1, 0]);
+    }
+
+    /// The 2026-12-13 owner report: the list stopped at its first rows. Every character is in
+    /// one of the pages, and the count holds them all.
+    #[tokio::test]
+    async fn the_character_list_reaches_every_character_in_pages() {
+        const CHARACTERS: usize = 5;
+        const PAGE: i64 = 2;
+        let (pages, count) = with_test_schema(async |pool| {
+            WORLD_MIGRATOR.run(pool).await.expect("migrate");
+            for _ in 0..CHARACTERS {
+                new_character(pool).await;
+            }
+            let mut pages = Vec::new();
+            let mut offset = 0;
+            loop {
+                let page = saved_characters(pool, "", PAGE, offset)
+                    .await
+                    .expect("page");
+                if page.is_empty() {
+                    break;
+                }
+                offset += PAGE;
+                pages.extend(page.into_iter().map(|saved| saved.character_id));
+            }
+            let count = saved_character_count(pool, "").await.expect("count");
+            (pages, count)
+        })
+        .await;
+        let unique: std::collections::HashSet<_> = pages.iter().collect();
+        assert_eq!((pages.len(), unique.len()), (CHARACTERS, CHARACTERS));
+        assert_eq!(count, i64::try_from(CHARACTERS).expect("small"));
     }
 
     #[test]

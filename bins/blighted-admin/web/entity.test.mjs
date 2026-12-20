@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { KINDS, mobEntity, playerEntity, selectionRows } from './entity.js';
+import { KINDS, mobEntity, onThisMap, playerEntity, selectionRows, simLabel } from './entity.js';
 
 const player = (overrides) => ({
   entity: 7,
@@ -33,6 +33,24 @@ test('a player and a bot are told apart and get their rows', () => {
   assert.deepEqual(selectionRows(bot).slice(0, 2), [['Name', 'Adminbotab'], ['Kind', 'Bot']]);
   assert.equal(bot.state, 'frozen');
   assert.equal(playerEntity(player({ dead: true, frozen: true })).state, 'dead', 'dead wins');
+});
+
+test('a dead player of an instance sim shows the sim with its game mode (owner report 2026-12-19)', () => {
+  const trial = playerEntity(player({ sim: 'inst-3', game_mode: 'QuestGawain', dead: true }));
+  assert.equal(trial.at, 'inst-3 · QuestGawain');
+  assert.equal(trial.state, 'dead');
+  assert.deepEqual(selectionRows(trial)[3], ['Sim', 'inst-3 · QuestGawain']);
+  assert.equal(simLabel('sim-1', null), 'sim-1');
+});
+
+test('only sims of the map level are drawn on the map', () => {
+  const sims = [
+    { id: 'sim-1', level: 'newworld_vitaeeterna' },
+    { id: 'inst-3', level: 'newworld_vitaeeterna' },
+    { id: 'inst-5', level: 'nw_dungeon_windsward_00' },
+  ];
+  const onMap = onThisMap(sims, 'NewWorld_VitaeEterna');
+  assert.deepEqual(['sim-1', 'inst-3', 'inst-5', 'sim-9'].map(onMap), [true, true, false, true]);
 });
 
 test('a mob shows its state name and health', () => {

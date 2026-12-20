@@ -2048,6 +2048,9 @@ impl Loop {
             level: self.settings.level.clone(),
             instance: self.world.instance_beat(now_ms),
             mob_id_block: self.settings.combat.mob_id_block,
+            snapshot_interval_ms: self.settings.snapshot_interval.map_or(0, |interval| {
+                u64::try_from(interval.as_millis()).unwrap_or(u64::MAX)
+            }),
         };
         let subject = subject::sim_heartbeat(self.settings.world_id, &self.settings.sim_id);
         if !self.beats.send(subject, beat) {

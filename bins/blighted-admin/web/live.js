@@ -2,7 +2,7 @@
 // The live panel: the state stream of blighted-admin (server status, figures, map, players,
 // events) and the bot batch buttons.
 
-import { KINDS, mobEntity, playerEntity, selectionRows } from './entity.js';
+import { KINDS, mobEntity, onThisMap, playerEntity, selectionRows } from './entity.js';
 import { eventStartRequest, eventStopRequest, sendGmAndSay, spawnRequest } from './gm.js';
 import { mountCharacters } from './characters.js';
 import { mountPlayerControls } from './gm-player.js';
@@ -253,10 +253,14 @@ function showMap() {
       : null,
   );
   const points = [];
+  const onMap = onThisMap(view?.sims ?? [], info.level);
   for (const mob of view?.mobs ?? []) {
+    if (!onMap(mob.sim)) continue;
     points.push({ key: `${MOB_KEY}${mob.entity}`, x: mob.x, y: mob.y, color: MOB_COLOURS[mob.state] ?? MOB_COLOURS[0] });
   }
   for (const player of view?.players ?? []) {
+    // A player of an instance on another level is listed under its sim, not drawn here.
+    if (!onMap(player.sim)) continue;
     const key = `${PLAYER_KEY}${player.entity}`;
     // Only the selected player carries its name: names on every dot would hide the map.
     const label = key === selectedKey ? player.name : undefined;
@@ -509,7 +513,7 @@ function showPlayers() {
         [player.name, false],
         [player.kind === KINDS.BOT ? 'bot' : 'player', false],
         [player.entity, false],
-        [player.sim, false],
+        [player.at, false],
         [player.x.toFixed(1), true],
         [player.y.toFixed(1), true],
         [player.z.toFixed(1), true],

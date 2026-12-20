@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use nw_bus::{
-    BusId, CellTable, MOB_STATES, ScriptLog, ScriptLogLine, SimHeartbeat, SimSnapshot, SnapMob,
-    SnapPlayer,
+    BusId, CellTable, MOB_STATES, RunningInstance, ScriptLog, ScriptLogLine, SimHeartbeat,
+    SimSnapshot, SnapMob, SnapPlayer,
 };
 use nw_common::prometheus::Scrape;
 use nw_common::sim_metrics::{METRIC_TICK_SECONDS, ONE_TICK_SECONDS};
@@ -17,6 +17,7 @@ use rep_gateway::server::{
 };
 use serde::Serialize;
 use sim::server::METRIC_BUNDLE_MEMBERS;
+use uuid::Uuid;
 
 use crate::config::SimSilence;
 
@@ -72,6 +73,17 @@ pub struct SimView {
     pub players: u32,
     /// Players it takes at most.
     pub max_players: u32,
+    /// The level it runs (its world-file folder name).
+    pub level: String,
+    /// It has the instance role (an expedition, trial or other instance sim).
+    pub instance_role: bool,
+    /// The instance it runs, when it runs one.
+    pub instance: Option<Uuid>,
+    /// The game mode of that instance (for example `QuestGawain`).
+    pub game_mode: Option<String>,
+    /// A complete snapshot of it is shown: without one, its players are not in the lists and
+    /// GM commands cannot find them (its `admin.snapshot_interval_ms` is 0).
+    pub snapshots: bool,
 }
 
 /// One metrics page.
@@ -98,6 +110,9 @@ pub struct PlayerView {
     pub bot: bool,
     /// Its sim.
     pub sim: String,
+    /// The game mode of the instance its sim runs (for example `QuestGawain`); `None` on an
+    /// open-map or tutorial sim.
+    pub game_mode: Option<String>,
     /// East.
     pub x: f32,
     /// North.
@@ -175,6 +190,17 @@ struct SimEntry {
     players: u32,
     max_players: u32,
     last_seen_ms: u64,
+    level: String,
+    instance_role: bool,
+    running: Option<RunningInstance>,
+}
+
+impl SimEntry {
+    fn game_mode(&self) -> Option<String> {
+        self.running
+            .as_ref()
+            .map(|running| running.game_mode.clone())
+    }
 }
 
 /// The newest complete snapshot of one sim, and the parts of a newer one.
@@ -265,6 +291,9 @@ impl LiveState {
             players: beat.players,
             max_players: beat.max_players,
             last_seen_ms: now_ms,
+            level: beat.level,
+            instance_role: beat.instance.is_some(),
+            running: beat.instance.and_then(|instance| instance.running),
         };
         match self.sims.insert(beat.id.clone(), entry) {
             None => self.event(format!("sim {} joined", beat.id), now_ms),
@@ -503,6 +532,14 @@ impl LiveState {
                     id: id.to_string(),
                     players: sim.players,
                     max_players: sim.max_players,
+                    level: sim.level.clone(),
+                    instance_role: sim.instance_role,
+                    instance: sim.running.as_ref().map(|running| running.instance),
+                    game_mode: sim.game_mode(),
+                    snapshots: self
+                        .snapshots
+                        .get(id)
+                        .is_some_and(|snapshots| snapshots.shown_ms.is_some()),
                 })
                 .collect(),
             metrics: self
@@ -527,11 +564,13 @@ impl LiveState {
                 .snapshots
                 .iter()
                 .flat_map(|(sim, snapshots)| {
+                    let game_mode = self.sims.get(sim).and_then(SimEntry::game_mode);
                     snapshots.players.iter().map(move |player| PlayerView {
                         entity: player.entity,
                         name: player.name.clone(),
                         bot: self.is_bot(&player.name),
                         sim: sim.to_string(),
+                        game_mode: game_mode.clone(),
                         x: player.x,
                         y: player.y,
                         z: player.z,
@@ -615,7 +654,7 @@ fn ticks(delta: &Scrape) -> (Option<f64>, Option<f64>) {
 
 #[cfg(test)]
 mod tests {
-    use nw_bus::SimSlot;
+    use nw_bus::{InstanceBeat, SimSlot};
 
     use super::*;
 
@@ -658,6 +697,7 @@ mod tests {
             level: "newworld_vitaeeterna".to_owned(),
             instance: None,
             mob_id_block: 1,
+            snapshot_interval_ms: 0,
         }
     }
 
@@ -717,6 +757,99 @@ mod tests {
             Some("sim-a".to_owned())
         );
         assert_eq!(state.sim_of_player(7), None);
+    }
+
+    /// Owner report 2026-12-19: a player dead in the quest trial on `inst-3` was not listed.
+    /// Every player of every sim's snapshot is listed, the dead too, with its sim and the game
+    /// mode of the instance that sim runs; a sim without a snapshot says so.
+    #[test]
+    fn players_of_an_instance_sim_are_listed_with_their_game_mode_and_dead_ones_too() {
+        const INSTANCE: Uuid = Uuid::from_u128(0x7da1);
+        const GAME_MODE: &str = "QuestGawain";
+        const DEAD: u64 = 3039;
+        const ALIVE: u64 = 5;
+        let mut state = LiveState::default();
+        state.heartbeat(beat("sim-a", 1, 1), NOW);
+        state.heartbeat(
+            SimHeartbeat {
+                instance: Some(InstanceBeat {
+                    running: Some(RunningInstance {
+                        instance: INSTANCE,
+                        game_mode: GAME_MODE.to_owned(),
+                        members: Vec::new(),
+                        players: 1,
+                        empty_for_ms: None,
+                        open_for_ms: 0,
+                        phase: 0,
+                        capacity: 1,
+                        ends_at_ms: None,
+                        war: None,
+                    }),
+                }),
+                ..beat("inst-3", 1, 1)
+            },
+            NOW,
+        );
+        state.heartbeat(
+            SimHeartbeat {
+                instance: Some(InstanceBeat { running: None }),
+                ..beat("inst-4", 1, 0)
+            },
+            NOW,
+        );
+        state.snapshot_part(part(NOW, 0, 1, &[ALIVE]));
+        let view = state.view();
+        assert!(
+            !sim_of_view(&view, "inst-3").snapshots,
+            "no snapshot of inst-3 yet"
+        );
+        let free = sim_of_view(&view, "inst-4");
+        assert!(free.instance_role);
+        assert_eq!(free.game_mode, None, "a free instance sim");
+        state.snapshot_part(SimSnapshot {
+            sim: sim("inst-3"),
+            players: vec![SnapPlayer {
+                dead: true,
+                ..player(DEAD)
+            }],
+            ..part(NOW, 0, 1, &[])
+        });
+        let view = state.view();
+        let trial = sim_of_view(&view, "inst-3");
+        assert!(trial.snapshots && trial.instance_role);
+        assert_eq!(
+            (trial.instance, trial.game_mode.as_deref()),
+            (Some(INSTANCE), Some(GAME_MODE))
+        );
+        let dead = view
+            .players
+            .iter()
+            .find(|player| player.entity == DEAD)
+            .expect("the dead player is listed");
+        assert!(dead.dead);
+        assert_eq!(
+            (dead.sim.as_str(), dead.game_mode.as_deref()),
+            ("inst-3", Some(GAME_MODE))
+        );
+        let open = view
+            .players
+            .iter()
+            .find(|player| player.entity == ALIVE)
+            .expect("the open-world player");
+        assert_eq!(
+            (open.sim.as_str(), open.game_mode.as_deref()),
+            ("sim-a", None)
+        );
+        assert_eq!(
+            state.sim_of_player(DEAD).map(|sim| sim.to_string()),
+            Some("inst-3".to_owned()),
+            "GM commands find the dead player's instance sim"
+        );
+        assert!(state.has_player_named(&format!("Player{DEAD}")));
+    }
+
+    fn sim_of_view<'a>(view: &'a LiveView, id: &str) -> &'a SimView {
+        view.sims.iter().find(|sim| sim.id == id).expect("sim")
     }
 
     #[test]

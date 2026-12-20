@@ -109,6 +109,7 @@ mod tests {
             level: "newworld_vitaeeterna".to_owned(),
             instance: None,
             mob_id_block: 1,
+            snapshot_interval_ms: 0,
         };
         let part = SimSnapshot {
             sim: sim.clone(),

@@ -40,13 +40,22 @@ The tab bar at the top opens each page. The button at its right end switches nig
 The world map with every sim, player, bot and mob, live.
 
 - Server standings (top right): each sim with its state and player count, then the main figures.
+  An instance sim shows the game mode of the instance it runs (for example `inst-3 ·
+  QuestGawain`) and the names of its players. A sim marked "no snapshots" has players but sends
+  no snapshot (its `admin.snapshot_interval_ms` is 0): its players are in no list, and GM commands
+  cannot reach them. The director starts each instance sim with the snapshot interval of the
+  open-map sims, so this shows only when those sims send none either.
 - The tool column (left): Selected, Events, Players, GM tools, Server and Key. One opens at a time.
 - Click a player, bot or mob on the map (or a row of Players) to select it. Selected then shows it
   and the GM controls for it.
-- Players has two tabs. "In the game" shows the players on the sims now. "All characters" shows
-  every character of the world, in the game or not, 25 to a page (Previous and Next under
-  the list): type a part of a name to find one. A search reads up to 500 characters; type more of
-  the name for the rest. It needs `[staff]` in the configuration (the VM's agent config too: a
+- Players has two tabs. "In the game" shows the players on every sim now (open world, tutorial
+  and instance sims), dead ones too, each with its sim and, on an instance sim, the game mode of
+  the instance. A player of an instance on another level (an expedition) is in the list but not
+  drawn on the world map. "All characters" shows every character of the world, in the game or
+  not, 25 to a page (Previous and Next under the list), with the count of all of them: type a
+  part of a name to find one. Each page is read from the server, so the last page holds the last
+  character also in a world of tens of thousands. It needs `[staff]` in the configuration (the
+  VM's agent config too: a
   deploy does not copy that file). Pick a character that is not in the game to move it: the move
   form opens above the list; click a place (or type x, y and z), give a reason and press Move.
   The character starts at that place at its next login. Use it for a player whose game cannot
@@ -78,10 +87,13 @@ bushes, the sea, and the players and mobs near the camera.
 
 ### GM
 
-- Players online: everyone in the game now, on every sim. Pick one to get their controls:
-  teleport, heal, god mode, send out of instance (back to where the player entered an expedition
-  or other instance from), kill, kick, give or take items, start a quest, set the level, give
-  experience, set weapon mastery, set coins.
+- Players online: everyone in the game now, on every sim, instance sims included (`name · sim ·
+  game mode · state`). Pick one to get their controls: teleport, heal, god mode, send out of
+  instance (back to where the player entered an expedition or other instance from), kill, kick,
+  give or take items, start a quest, set the level, give experience, set weapon mastery, set
+  coins. A teleport or a send out of instance of a dead or downed player first brings it back to
+  life, as Heal does: a dead client stays on its death screen, and the game server moves no dead
+  player out of an instance.
 - Teleport (also in GM tools on the Live page), for the picked player:
   - Type x, y and z and press Move.
   - Other players: each one's position and distance, with Bring here (moves that player to the

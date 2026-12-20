@@ -144,7 +144,7 @@ pub use notifications::SavedNotifications;
 pub use player_raids::{PlayerRaidRecord, delete_player_raid, load_player_raids, save_player_raid};
 pub use position::{
     SaveOutcome, SavedCharacter, SavedPosition, character_position, save_character_position,
-    saved_characters,
+    saved_character_count, saved_characters,
 };
 pub use privacy::{
     AccountPrivacySetting, PRIVACY_EVERYONE, PRIVACY_FRIEND_REQUESTS, PRIVACY_FRIENDS,

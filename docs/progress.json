@@ -694,6 +694,18 @@
             {
               "check": "A game master can send a player out of an instance from the admin site, through the sim's own instance exit (2026-12-13, tests only).",
               "proof": "tests"
+            },
+            {
+              "check": "Players in an instance show on the admin site (2026-12-19, tests only; owner reports 2026-12-13 and 2026-12-19). Cause: the instance sims the director starts got no admin snapshot interval, so they sent no snapshot and the site never saw their players (game VM, quest trial on `inst-3`). The director now starts each instance sim with the snapshot interval of the open-map sims (from their heartbeats). The Live and GM pages list every player of every sim, dead ones too, with the sim and the game mode of its instance (`inst-3 · QuestGawain`); the server standings name each instance sim with its game mode and players, and mark a sim with players but no snapshots. Players of an instance on another level are listed, not drawn on the world map.",
+              "proof": "tests"
+            },
+            {
+              "check": "A game master's teleport or instance exit of a dead or downed player brings it back to life first, as a GM heal does (2026-12-19, tests only). Before, the sim never moved a dead player out of an instance, so a dead player sent out stayed in.",
+              "proof": "tests"
+            },
+            {
+              "check": "\"All characters\" reads its pages from the server, 25 at a time, with the count of every character the search finds (2026-12-19, tests only). Before, a search read the first 500 only: the PC world has about 40,000 characters, most of them bots, so most were never in the list.",
+              "proof": "tests"
             }
           ]
         },
@@ -6963,6 +6975,7 @@
     }
   ],
   "nextSteps": [
+    "**Live test of the admin site with players in instances (2026-12-19):** restart the stack so the director starts new instance sims. Enter a trial or an expedition and die there. On the admin Live page the player should be in Players with the sim and game mode (for example `inst-3 · QuestGawain`), state dead, and the server standings should list the instance sim with the player's name. Press Send out of instance: the player should come back to life and load into the open world where it entered. Enter again, die, and use Teleport to a place: the player should stand there alive. Open All characters and page to the end: the last page should show the last name of the list.",
     "**Live test of the Lost Legacy trial boss (2026-12-19):** rebuild the content with `content-tool dungeon-scripts` and `content-tool ai-data` first. Enter the trial: the boss should stand still through the intro, then show his life bar, take hits and fight. Run it twice: once skip the intro cutscene (the fight should start about 3 s after the skip), once watch it to its end. Kill him: `Defeat Sir Gawain` should complete. Send the server log and a client trace of the run.",
     "**Live test of the autorun, boost items and scriptless modes (2026-12-19):** rebuild the content with `content-tool player-attacks` first. Press the autorun key: the body should run forward with no key held, and stop at the next press. Use a gemstone dust from a quick slot: its effect should start. On a game pad, the stick should move as before.",
     "**Live test of the gather start (2026-12-19):** chop a tree, mine a vein, loot a large chest and a supply crate that stands up high. Each should start with its own animation, with no crouch first. Picking plants by hand should still crouch. Loot a large chest for its whole time: the loot move should play without a stand between, and mining should swing once a swing to its end.",
@@ -7108,6 +7121,7 @@
     "**Fountain climb (open, 2026-12-17):** a climb onto a town water fountain looks wrong on our server. Record the same climb on retail with the capture app and a client trace, then on our server, and compare the two before any fix."
   ],
   "done": [
+    "**Admin site and players in instances (2026-12-19):** a player in an expedition or trial now shows on the admin site, also when dead, with the instance name. Teleport and Send out of instance bring a dead player back to life and move it. All characters now pages through every character. Tests only; not tried live yet.",
     "**Lost Legacy trial boss (2026-12-19):** the boss now goes through his retail phases, holds through his intro and then takes hits. A skip of the intro cutscene starts the fight at once. Tests only; not played live yet.",
     "**Autorun, boost items and scriptless modes (2026-12-19):** autorun now runs, gemstone dusts and oakflesh balms take effect, and a game mode with no level script no longer rebuilds its gates each tick. Tests only; not played live yet.",
     "**One loot, one animation (2026-12-19):** a gather keeps one animation start for as long as the player gathers, as retail. A large chest no longer crouches and stands again every 1.9 s, and a pick still swings once a swing. Tests only; not played live yet.",
@@ -7499,5 +7513,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-19",
-  "lastCommit": "63d3da6b"
+  "lastCommit": "1d0f8fcd"
 }

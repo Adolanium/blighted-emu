@@ -1926,6 +1926,34 @@ pub(super) mod tests {
         });
     }
 
+    /// Owner report 2026-12-19 (a quest trial): a game master's instance exit of a dead player
+    /// brings it back to life and takes it out. The sim moves no dead player, so a dead player
+    /// sent out stayed in the instance.
+    #[test]
+    fn an_admin_exit_takes_a_dead_player_out_of_its_instance() {
+        trial_round_trip(|inside, _, _| {
+            use crate::world::tests::NOW;
+            let dead = |world: &mut SimWorld| {
+                let (players, _, _) = world.snapshot();
+                players
+                    .iter()
+                    .find(|player| player.entity == PLAYER)
+                    .expect("player")
+                    .dead
+            };
+            assert_eq!(
+                inside.admin_action(&nw_bus::AdminAction::Kill { entity: PLAYER }, NOW),
+                nw_bus::AdminReply::Done
+            );
+            assert!(dead(inside));
+            assert_eq!(
+                inside.admin_action(&nw_bus::AdminAction::ExitInstance { entity: PLAYER }, NOW),
+                nw_bus::AdminReply::Done
+            );
+            assert!(!dead(inside));
+        });
+    }
+
     /// Discord report 1582794184916738188 item 1: an instance sim whose game mode has gates but
     /// no level script (the reporter's `QuestMedea` content) starts the gates once, not again on
     /// every tick.

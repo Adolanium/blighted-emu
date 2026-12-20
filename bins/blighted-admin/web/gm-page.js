@@ -124,7 +124,7 @@ function showOnline() {
     button.type = 'button';
     button.className = 'online-player';
     button.setAttribute('aria-pressed', String(player.entity === pickedEntity));
-    button.textContent = `${player.name} · ${player.sim} · ${player.state}`;
+    button.textContent = `${player.name} · ${player.at} · ${player.state}`;
     button.addEventListener('click', () => {
       const first = pickedEntity !== player.entity;
       pickedEntity = player.entity;

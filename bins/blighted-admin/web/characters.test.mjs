@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { characterCells, mayMove, pageOf, PAGE_ROWS, stateWord } from './characters.js';
+import { characterCells, mayMove, pageSpan, PAGE_ROWS, stateWord } from './characters.js';
 
 const PLACE = { level: 'newworld_vitaeeterna', x: 7131.725, y: 2392.5615, z: 80.686615, saved_at_ms: 0 };
 
@@ -23,14 +23,20 @@ test('only an offline character with a saved place can be moved', () => {
   assert.equal(mayMove({ online: false, place: null }), false);
 });
 
-test('the list shows one page of rows and stays inside its pages', () => {
-  const rows = Array.from({ length: 60 }, (_, index) => index);
+test('the list asks one page at a time and stays inside its pages', () => {
   assert.equal(PAGE_ROWS, 25);
-  const first = pageOf(rows, 0, PAGE_ROWS);
-  assert.deepEqual([first.rows.length, first.first, first.last, first.pages], [25, 1, 25, 3]);
-  const last = pageOf(rows, 2, PAGE_ROWS);
-  assert.deepEqual([last.rows.length, last.first, last.last], [10, 51, 60]);
-  assert.equal(pageOf(rows, 9, PAGE_ROWS).page, 2, 'a page past the end is the last page');
-  assert.equal(pageOf(rows, -1, PAGE_ROWS).page, 0);
-  assert.deepEqual(pageOf([], 0, PAGE_ROWS), { rows: [], page: 0, pages: 1, first: 0, last: 0 });
+  const first = pageSpan(60, 0, PAGE_ROWS);
+  assert.deepEqual([first.offset, first.first, first.last, first.pages], [0, 1, 25, 3]);
+  const last = pageSpan(60, 2, PAGE_ROWS);
+  assert.deepEqual([last.offset, last.first, last.last], [50, 51, 60]);
+  assert.equal(pageSpan(60, 9, PAGE_ROWS).page, 2, 'a page past the end is the last page');
+  assert.equal(pageSpan(60, -1, PAGE_ROWS).page, 0);
+  assert.deepEqual(pageSpan(0, 0, PAGE_ROWS), { page: 0, pages: 1, offset: 0, first: 0, last: 0 });
+});
+
+test('a world of 40,000 characters reaches its last character (owner report 2026-12-13)', () => {
+  const total = 40_119;
+  const lastPage = pageSpan(total, Number.MAX_SAFE_INTEGER, PAGE_ROWS);
+  assert.equal(lastPage.pages, 1605);
+  assert.deepEqual([lastPage.offset, lastPage.first, lastPage.last], [40_100, 40_101, total]);
 });

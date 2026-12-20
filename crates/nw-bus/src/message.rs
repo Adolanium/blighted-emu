@@ -1912,6 +1912,11 @@ pub struct SimHeartbeat {
     /// `mob_id_block`). Two open-map sims of one level with the same block could give one number
     /// to two mobs: the director gives cells to the first of them only.
     pub mob_id_block: u16,
+    /// Milliseconds between two of its admin snapshots (the sim's
+    /// `admin.snapshot_interval_ms`); 0 when it sends none. The director starts its instance
+    /// sims with the interval of the open-map sims, so the admin site sees their players too.
+    #[serde(default)]
+    pub snapshot_interval_ms: u64,
 }
 
 /// Largest batch, in envelope bytes: well below [`MAX_BUS_MESSAGE_BYTES`] (M5 load spec
@@ -2631,6 +2636,7 @@ mod tests {
             level: "newworld_vitaeeterna".to_owned(),
             instance: None,
             mob_id_block: 1,
+            snapshot_interval_ms: 0,
         });
         round_trip(SimHeartbeat {
             id: sim(),
@@ -2653,6 +2659,7 @@ mod tests {
                 }),
             }),
             mob_id_block: 2,
+            snapshot_interval_ms: 250,
         });
     }
 

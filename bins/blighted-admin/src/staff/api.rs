@@ -177,6 +177,19 @@ struct CharactersParams {
     #[serde(default)]
     search: String,
     limit: Option<i64>,
+    /// The characters to skip: the start of the page.
+    offset: Option<i64>,
+}
+
+/// One page of the character list.
+#[derive(Debug, Serialize)]
+struct CharacterPage {
+    /// Every character the search finds, in all pages.
+    total: i64,
+    /// The characters before this page.
+    offset: i64,
+    /// The characters of this page, by name.
+    rows: Vec<CharacterView>,
 }
 
 /// A character of the world as the character list shows it.
@@ -570,12 +583,15 @@ async fn characters(
     let Some(staff) = &state.staff else {
         return no_staff();
     };
+    let offset = params.offset.unwrap_or_default().max(0);
     match staff
-        .characters(params.search.trim(), rows(params.limit))
+        .characters(params.search.trim(), rows(params.limit), offset)
         .await
     {
-        Ok(found) => Json(
-            found
+        Ok((total, found)) => Json(CharacterPage {
+            total,
+            offset,
+            rows: found
                 .into_iter()
                 .map(|saved| CharacterView {
                     character: saved.character_id,
@@ -589,8 +605,8 @@ async fn characters(
                         saved_at_ms: position.saved_at_ms,
                     }),
                 })
-                .collect::<Vec<_>>(),
-        )
+                .collect(),
+        })
         .into_response(),
         Err(error) => failed(&error),
     }
@@ -1979,8 +1995,10 @@ mod tests {
         let (status, all) = send(&staffed, get(CHARACTERS_ROUTE)).await;
         assert_eq!(status, StatusCode::OK);
         let all = json_of(&all);
+        assert_eq!(all["total"], json!(3));
         let online_of = |name: &str| {
-            all.as_array()
+            all["rows"]
+                .as_array()
                 .expect("rows")
                 .iter()
                 .find(|row| row["name"] == name)
@@ -1990,9 +2008,9 @@ mod tests {
         assert_eq!(online_of(OFFLINE_NAME), Some(json!(false)));
         let (_, found) = send(&staffed, get(&format!("{CHARACTERS_ROUTE}?search=mA"))).await;
         let found = json_of(&found);
-        assert_eq!(found.as_array().expect("rows").len(), 1, "a part of a name");
-        assert_eq!(found[0]["character"], json!(OFFLINE));
-        assert_eq!(found[0]["place"]["x"], json!(stored.x));
+        assert_eq!(found["total"], json!(1), "a part of a name");
+        assert_eq!(found["rows"][0]["character"], json!(OFFLINE));
+        assert_eq!(found["rows"][0]["place"]["x"], json!(stored.x));
         let to = |character: Uuid| {
             let [x, y, z] = TO;
             json!({ "character": character, "x": x, "y": y, "z": z, "reason": REASON })
@@ -2024,6 +2042,48 @@ mod tests {
                 "the character was never in the world: it has no place to move",
                 "done; moved to 7131.7, 2392.6, 80.7",
             ]
+        );
+    }
+
+    /// Owner report 2026-12-13: "All characters" stopped at the first 500 of a world with many
+    /// more (the PC world holds about 40,000, most of them bots). Every character is in one of
+    /// the pages, and the total counts them all.
+    #[tokio::test]
+    async fn every_character_is_in_a_page_of_the_list() {
+        const CHARACTERS: usize = 1_203;
+        const PAGE: usize = 500;
+        let staffed = staffed();
+        {
+            let mut memory = lock(&staffed.staff);
+            for index in 0..CHARACTERS {
+                let character = Uuid::from_u128(0x1000 + index as u128);
+                memory.characters.insert(character, ACCOUNT);
+                memory.places.push(nw_db::SavedCharacter {
+                    character_id: character,
+                    account_id: ACCOUNT,
+                    name: format!("Swarm{index:05}"),
+                    position: None,
+                });
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for offset in (0..CHARACTERS).step_by(PAGE) {
+            let uri = format!("{CHARACTERS_ROUTE}?limit={PAGE}&offset={offset}");
+            let (status, page) = send(&staffed, get(&uri)).await;
+            assert_eq!(status, StatusCode::OK);
+            let page = json_of(&page);
+            assert_eq!(page["total"], json!(CHARACTERS));
+            assert_eq!(page["offset"], json!(offset));
+            for row in page["rows"].as_array().expect("rows") {
+                seen.insert(row["character"].as_str().expect("id").to_owned());
+            }
+        }
+        assert_eq!(seen.len(), CHARACTERS, "every character once");
+        let (_, past) = send(&staffed, get(&format!("{CHARACTERS_ROUTE}?offset=-5"))).await;
+        assert_eq!(
+            json_of(&past)["offset"],
+            json!(0),
+            "a negative offset is the start"
         );
     }
 
