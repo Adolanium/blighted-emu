@@ -5633,6 +5633,10 @@
             {
               "check": "A new company with no crest symbol gets the retail default crest; before, both symbol indexes were 0 and the crest showed a white square.",
               "proof": "tests"
+            },
+            {
+              "check": "A new claim owner shows at once (2026-12-20, tests): the claim lists raise their version with each change, so the client takes the re-sent state; before, it kept the old owner until a relog.",
+              "proof": "tests"
             }
           ]
         },
