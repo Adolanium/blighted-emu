@@ -7114,6 +7114,7 @@
   ],
   "done": [
     "**Trial game mode (2026-12-20):** soul trials and raid trials now get the same hidden game mode object retail sends: the trial's objective, its timers and the player's trial flags (no durability loss, revive on exit). A player who leaves a trial dead now comes back to life, so the exit no longer waits for a respawn. Expeditions now name their objective from their own object, as the client expects. Tests only; not played live yet.",
+    "**Trial steps and boss fight (2026-12-20):** the soul trial and raid trial tracker now shows its steps and moves like retail: walking into the right place, an encounter or stage ending, the Lost Legacy crown and the boss kill each tick off their step. A daily run ends every step but the exit at the boss kill; a story run ends up to the boss step. The boss fight flag now comes on when the boss starts its fight and goes at a wipe reset or a daily kill, as in the retail recordings.",
     "**Death in an open world trial (2026-12-19):** a player who dies in a soul trial on the open world map now respawns at the trial's start, not at a camp outside the trial under the ground. Tests only; not played live yet.",
     "**Lost Legacy trial boss (2026-12-19):** the boss now goes through his retail phases, holds through his intro and then takes hits. A skip of the intro cutscene starts the fight at once. Live 2026-12-20: fight and kill work. Mobs with no vitals category no longer send category 0 (retail sends none); this should bring back the boss life bar. Tests only for that part. A new entry after the run ended now gets a new run (the director closes the empty ended instance); before, it joined the ended run (live 2026-12-20). A run that did not end still takes its player back. Tests only.",
     "**Autorun, boost items and scriptless modes (2026-12-19):** autorun now runs, gemstone dusts and oakflesh balms take effect, and a game mode with no level script no longer rebuilds its gates each tick. Tests only; not played live yet.",
@@ -7506,5 +7507,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-19",
-  "lastCommit": "0b2bad97"
+  "lastCommit": "7b7b3851"
 }
