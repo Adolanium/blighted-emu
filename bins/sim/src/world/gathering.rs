@@ -2146,6 +2146,8 @@ impl Player {
             None
         } else if self.name_tag_gather.is_some() {
             Some(NAME_TAG_GATHERING)
+        } else if self.prone_sent {
+            Some(nw_messages::player_components::NAME_TAG_PRONE)
         } else {
             Some(NAME_TAG_IDLE)
         }

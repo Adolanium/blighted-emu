@@ -123,14 +123,30 @@ impl ShownItem {
     }
 }
 
-/// Whether paperdoll slot `slot_id` shows on the character: the armor, the gather hand and the
-/// weapon options. Other slots (amulet, ring, tools, quick slots, ...) are the paperdoll's hidden
-/// items (retail: the amulet in slot 5 and potions in slot 14). The gather hand holds a tool while
-/// it is used (retail `Fishing` at 1782652225355: the pole of hidden slot 37 shown in slot 9).
+/// Whether paperdoll slot `slot_id` shows on the character: the armor, the gather hand, the
+/// weapon options and the mount attachments. Other slots (amulet, ring, tools, quick slots, mount
+/// buffs, ...) are the paperdoll's hidden items (retail: the amulet in slot 5 and potions in slot
+/// 14). The gather hand holds a tool while it is used (retail `Fishing` at 1782652225355: the pole
+/// of hidden slot 37 shown in slot 9). The mount attachments are visible items and the mount
+/// buffs hidden ones (Observed: 12 retail own paperdolls with a mount, `9405_rescuelion` at
+/// 308945 ms among them, list 48 and 49 in the public slots and 46 and 47 in the hidden slots;
+/// 6,197 public lists of other players hold slot 48 and 3,190 slot 49, items 2589 to 2641).
 pub const fn is_visible_slot(slot_id: u32) -> bool {
     slot_id <= slot::FEET
         || slot_id == slot::GATHERABLE_HAND
         || slot::MAIN_HAND_OPTION_1 <= slot_id && slot_id <= slot::OFF_HAND_OPTION_3
+        || is_mount_attachment_slot(slot_id)
+}
+
+/// `loadoutSwapIncrement` as a whole paperdoll sends it: only after a first swap (Observed: retail
+/// sent it on 1,083 of 9,127 first cards of other players, 1 to 19, and never 0).
+pub const fn loadout_swaps_sent(swaps: u8) -> Option<u8> {
+    if swaps == 0 { None } else { Some(swaps) }
+}
+
+/// Whether paperdoll slot `slot_id` holds a mount attachment.
+pub const fn is_mount_attachment_slot(slot_id: u32) -> bool {
+    slot_id == slot::MOUNT_ATTACHMENT_1 || slot_id == slot::MOUNT_ATTACHMENT_2
 }
 
 /// The gear states of one player.
@@ -263,6 +279,8 @@ pub struct GearExtras {
     /// perks, held effects and attribute thresholds (Observed: retail's own bag state carries it
     /// as `bonusMaxEncumbrance`, 11,862 for three worn bags).
     pub bag_carry_bonus: u32,
+    /// The loadout swaps (`loadoutSwapIncrement`, [`loadout_swaps_sent`]).
+    pub loadout_swaps: u8,
 }
 
 /// The weapon a player holds and the ammo of its first two main-hand options (client-gates
@@ -471,11 +489,14 @@ impl PlayerGear {
                 hide_skins: (!extras.hidden_skins.is_empty())
                     .then(|| list(version, extras.hidden_skins.clone())),
             }),
-            public: Some(PaperdollPublic::of(
-                &equipped.iter().map(ShownItem::of).collect::<Vec<_>>(),
-                version,
-                hands,
-            )),
+            public: Some(PaperdollPublic {
+                loadout_swaps: loadout_swaps_sent(extras.loadout_swaps),
+                ..PaperdollPublic::of(
+                    &equipped.iter().map(ShownItem::of).collect::<Vec<_>>(),
+                    version,
+                    hands,
+                )
+            }),
         };
         let owned = equipped
             .iter()
@@ -943,6 +964,15 @@ pub(crate) mod tests {
             PaperdollState::read(&mut Reader::new(&bytes)),
             Ok(gear.paperdoll)
         );
+    }
+
+    #[test]
+    fn the_mount_attachments_are_visible_and_the_mount_buffs_hidden() {
+        /// `MOUNT_BUFF_1` and `MOUNT_BUFF_2`.
+        const MOUNT_BUFFS: [u32; 2] = [46, 47];
+        assert!(is_visible_slot(slot::MOUNT_ATTACHMENT_1));
+        assert!(is_visible_slot(slot::MOUNT_ATTACHMENT_2));
+        assert!(MOUNT_BUFFS.iter().all(|buff| !is_visible_slot(*buff)));
     }
 
     #[test]

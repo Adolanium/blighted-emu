@@ -241,6 +241,11 @@ pub const NAME_TAG_IDLE: u32 = 0;
 /// (3743 kind 14, status 1; 73 of 73 own changes to 1, `newchar-retail-2026-09-18`
 /// 1792696195640 ms).
 pub const NAME_TAG_GATHERING: u32 = 1;
+/// `replicatedHideLevel` of a prone body: retail set it in the same tick as align-to-terrain 2
+/// and set it back to 0 with align-to-terrain 0 (Observed: own, 6 changes to 2 and 6 back in
+/// `EXP-Starstone-Barrows`, `3v3_arena_group` and `aasdf`, each with 2850 `01 01 02` or
+/// `01 01 00` in the same bundle; others, 180 changes to 2 in 25 ledgers).
+pub const NAME_TAG_PRONE: u32 = 2;
 /// Type index of `MB::ChargeComponentReplicatedState` (component 48): slot 0 child 0
 /// `chrgPcnt`, the heart rune charge in whole percent.
 pub const CHARGE_TYPE_INDEX: u64 = 5257;

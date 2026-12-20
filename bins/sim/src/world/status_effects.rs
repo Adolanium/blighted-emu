@@ -1192,6 +1192,12 @@ impl StatusEffects {
 
     /// The running lifestyle buffs of the territory the holder is in are `buffs` (`None`
     /// outside every territory); the next state carries them when they changed.
+    /// The running lifestyle buffs of the territory the holder is in; `None` outside every
+    /// territory.
+    pub(super) fn territory_effects(&self) -> Option<&[(u32, u64)]> {
+        self.territory_effects.as_deref()
+    }
+
     pub(super) fn set_territory_effects(&mut self, buffs: Option<Vec<(u32, u64)>>) {
         if self.territory_effects != buffs {
             self.territory_effects = buffs;

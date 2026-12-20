@@ -157,17 +157,21 @@ pub struct ShownSocial {
     pub pronoun: u8,
     /// The chatting state ([`NOT_CHATTING`] when it does not type).
     pub chatting: u32,
+    /// The player typed since it came, so the chatting state was set.
+    pub chatted: bool,
 }
 
 impl ShownSocial {
     /// The social state that shows all of it: the title and the pronoun type, and the chatting
-    /// state of a player that types (Inferred: a first state that retail sent of a player that
-    /// did not type held no chatting state).
+    /// state once the player typed (Observed: 14,192 retail cards of other players held
+    /// `chattingStateMessageType` 0; Inferred: a first state that retail sent of a player that
+    /// never typed held no chatting state).
     pub fn state(self) -> MemberState {
         MemberState::Social(SocialState {
             title: Some(self.title),
             pronoun: Some(self.pronoun),
-            chatting_state: (self.chatting != NOT_CHATTING).then_some(self.chatting),
+            chatting_state: (self.chatting != NOT_CHATTING || self.chatted)
+                .then_some(self.chatting),
             ..SocialState::default()
         })
     }
@@ -275,6 +279,7 @@ mod tests {
             title: STOIC,
             pronoun: 1,
             chatting: NOT_CHATTING,
+            chatted: false,
         };
         let MemberState::Social(card) = shown.state() else {
             panic!("a social state");
@@ -282,6 +287,18 @@ mod tests {
         assert_eq!(
             (card.title, card.pronoun, card.chatting_state),
             (Some(STOIC), Some(1), None)
+        );
+        let typed = ShownSocial {
+            chatted: true,
+            ..shown
+        };
+        let MemberState::Social(card) = typed.state() else {
+            panic!("a social state");
+        };
+        assert_eq!(
+            card.chatting_state,
+            Some(NOT_CHATTING),
+            "a player that typed shows chatting state 0 after it"
         );
     }
 
@@ -330,6 +347,7 @@ mod tests {
             title: STOIC,
             pronoun: 1,
             chatting: NOT_CHATTING,
+            chatted: false,
         };
         let typing = ShownSocial {
             chatting: RETAIL_CHATTING,

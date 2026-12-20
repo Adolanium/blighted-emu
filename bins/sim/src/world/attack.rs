@@ -13788,11 +13788,14 @@ mod tests {
         };
         assert!(align_sent(&mut world).is_empty(), "standing: nothing");
         let _ = world.move_from_input(&connection(1), &prone_record(1, Key::Press), record_at(1));
+        use nw_messages::player_components::{NAME_TAG_IDLE, NAME_TAG_PRONE, name_tag_member};
         assert_eq!(
             align_sent(&mut world),
-            [nw_messages::align_to_terrain_member(
-                nw_messages::ALIGN_TO_TERRAIN_PRONE
-            )]
+            [
+                nw_messages::align_to_terrain_member(nw_messages::ALIGN_TO_TERRAIN_PRONE),
+                name_tag_member(NAME_TAG_PRONE)
+            ],
+            "retail: the name tag's hide level 2 in the same tick"
         );
         assert!(align_sent(&mut world).is_empty(), "a change only");
         for counter in 2..PRONE_SETTLE_RECORDS {
@@ -13819,11 +13822,12 @@ mod tests {
                 record_at(counter),
             );
             align_sent(&mut world)
-                == [nw_messages::align_to_terrain_member(
-                    nw_messages::ALIGN_TO_TERRAIN_NONE,
-                )]
+                == [
+                    nw_messages::align_to_terrain_member(nw_messages::ALIGN_TO_TERRAIN_NONE),
+                    name_tag_member(NAME_TAG_IDLE),
+                ]
         });
-        assert!(stood, "the stand-up sends 0");
+        assert!(stood, "the stand-up sends 0 and the name tag 0");
     }
 
     #[test]

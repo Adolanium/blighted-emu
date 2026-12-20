@@ -18,7 +18,7 @@ use nw_messages::paperdoll::slot;
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
     EquippedItem, GearItem, Hands, ItemLook, LoadedAmmo, NS_PER_MS, PlayerGear, STARTER_BAG_SLOTS,
-    is_visible_slot,
+    is_mount_attachment_slot, is_visible_slot,
 };
 use uuid::Uuid;
 
@@ -124,7 +124,7 @@ fn fits(kind: Option<EquipSlot>, slot_id: u32) -> bool {
         Some(EquipSlot::OffHand) => {
             (slot::OFF_HAND_OPTION_1..=slot::OFF_HAND_OPTION_3).contains(&slot_id)
         }
-        None => !is_visible_slot(slot_id),
+        None => !is_visible_slot(slot_id) || is_mount_attachment_slot(slot_id),
     }
 }
 
@@ -1934,6 +1934,32 @@ pub(crate) mod tests {
             "retail: the flute went to 39"
         );
         assert_eq!(tool_slot_of(&["Resource".to_owned()]), None);
+    }
+
+    #[test]
+    fn a_mount_attachment_is_worn_in_its_slot_and_shows_to_others() {
+        const SHIELD: &str = "MountAttachmentItem_Shield5";
+        let kits = kits_with(&[(SHIELD, "MountAttachment")]);
+        let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("kit");
+        assert!(gear.add(kits.item(SHIELD).expect("shield"), 1, ItemReason::GmGive));
+        let bag_slot = gear.bag_slot_of(SHIELD).expect("in the bag");
+        let instance = gear.bag_item(bag_slot).expect("bag item").1.instance;
+        assert_eq!(
+            gear.equip(
+                bag_slot,
+                slot::MOUNT_ATTACHMENT_1,
+                1,
+                instance,
+                none_disabled
+            ),
+            Ok(SHIELD.to_owned())
+        );
+        assert!(
+            gear.visible_items()
+                .iter()
+                .any(|worn| worn.slot == slot::MOUNT_ATTACHMENT_1 && worn.item.is_some()),
+            "retail lists slot 48 with the visible items"
+        );
     }
 
     #[test]

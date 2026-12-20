@@ -216,6 +216,8 @@ pub(super) struct PvpFlagWait {
     ends_ms: Option<u64>,
     /// Whether the player is in a sanctuary (`hasSanctuary`); `None` before the first check.
     in_sanctuary: Option<bool>,
+    /// The player was in a sanctuary since it came, so `hasSanctuary` was set.
+    sanctuary_set: bool,
     /// What was left of the countdown on the sim the player came from (ms); the first check
     /// outside a sanctuary runs this rest, not a whole countdown.
     carried_left_ms: Option<u64>,
@@ -231,6 +233,7 @@ impl PvpFlagWait {
             pending: wanted,
             ends_ms: None,
             in_sanctuary: None,
+            sanctuary_set: false,
             carried_left_ms,
         }
     }
@@ -248,6 +251,11 @@ impl PvpFlagWait {
     /// Whether the player is in a sanctuary (`hasSanctuary`), as the last check saw it.
     pub(super) fn in_sanctuary(&self) -> bool {
         self.in_sanctuary == Some(true)
+    }
+
+    /// Whether `hasSanctuary` was set: the player was in a sanctuary since it came.
+    pub(super) const fn sanctuary_set(&self) -> bool {
+        self.sanctuary_set
     }
 }
 use crate::objectives::Event;
@@ -377,6 +385,7 @@ impl SimWorld {
             let was = player.pvp_wait.in_sanctuary;
             if was != Some(inside) {
                 player.pvp_wait.in_sanctuary = Some(inside);
+                player.pvp_wait.sanctuary_set |= inside;
                 // Only the first check after a handoff runs the rest of a carried countdown.
                 let carried_left_ms = player.pvp_wait.carried_left_ms.take();
                 // A first check outside changes nothing the client shows (its default is 0).
@@ -473,6 +482,7 @@ impl Player {
             faction: self.faction.faction,
             pvp_flag: self.pvp_flagged || self.ffa.flagged(),
             sanctuary: self.pvp_wait.in_sanctuary(),
+            sanctuary_set: self.pvp_wait.sanctuary_set(),
             ffa_flag: self.ffa.flagged(),
         }
     }
@@ -687,6 +697,15 @@ mod tests {
         move_to(&mut world, entity, OUTSIDE_M);
         let left_ms = NOW + PVP_FLAG_DELAY_MS * 2;
         world.tick_pvp_flags(left_ms);
+        let public = world
+            .world
+            .get::<Player>(entity)
+            .expect("player")
+            .public_faction();
+        assert!(
+            !public.sanctuary && public.sanctuary_set,
+            "others' cards hold `hasSanctuary` 0 after it left (11,266 retail cards)"
+        );
         let end_ns = unix_ns(world.server_ms + PVP_FLAG_DELAY_MS);
         let mut left = vec![0x06, 0x04];
         left.extend(end_ns.to_be_bytes());

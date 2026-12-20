@@ -222,7 +222,7 @@ pub use gde::{
 };
 pub use gear::{
     EquippedItem, GearExtras, GearItem, Hands, ItemLook, OpenContainer, PlayerGear,
-    STARTER_BAG_SLOTS, ShownItem, is_visible_slot,
+    STARTER_BAG_SLOTS, ShownItem, is_mount_attachment_slot, is_visible_slot, loadout_swaps_sent,
 };
 pub use gm_client::GmClientMsg;
 pub use guild_lookup::{GuildsRequest, OtherGuildData, SiegeWindow, UnorderedGuildsMsg};
@@ -320,8 +320,8 @@ pub use travel_states::{
     home_point_kind,
 };
 pub use vitals::{
-    FIRST_DAMAGE_FLAGS, PLAYER_VITALS_ID, VITALS_TYPE_INDEX, VitalsData, VitalsSlot0, VitalsSlot1,
-    VitalsState,
+    FIRST_DAMAGE_FLAGS, NO_HEALTH_CHANGE_FLAGS, PLAYER_VITALS_ID, VITALS_TYPE_INDEX, VitalsData,
+    VitalsSlot0, VitalsSlot1, VitalsState,
 };
 pub use war::{WarClientMsg, WarServerMsg, WarboardManifest};
 pub use war_roster::{

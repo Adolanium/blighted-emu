@@ -1464,7 +1464,10 @@ pub const MOB_ENTITY_BASE: u64 = 1 << 34;
 /// (an optional float each), its public profile ([`GHOST_PROFILE_BYTES`]), its name tag (an
 /// optional `u32`), the public parts of its states ([`GHOST_PUBLIC_STATES_BYTES`]), its
 /// look's yaw apart from its facing (an optional float), its presence
-/// ([`GHOST_PRESENCE_BYTES`]) and its block's weapon slot alias (an optional `u32`).
+/// ([`GHOST_PRESENCE_BYTES`]), its block's weapon slot alias (an optional `u32`), its territory
+/// (an optional `u16`, at most a 3-byte varint), its remote effects (a 1-byte count and
+/// [`MAX_GHOST_REMOTE_EFFECTS`] entries), its loadout swap count (a `u8`) and whether it opened its
+/// inventory (a `bool`).
 pub const MAX_GHOST_BYTES: usize = 211
     + GHOST_VISIBLE_ITEMS * (GHOST_ITEM_BYTES + GHOST_ITEM_LOOK_BYTES)
     + GHOST_UPPER_SLOTS_BYTES
@@ -1478,7 +1481,13 @@ pub const MAX_GHOST_BYTES: usize = 211
     + GHOST_PUBLIC_STATES_BYTES
     + OPTION_F32_BYTES
     + GHOST_PRESENCE_BYTES
-    + OPTION_U32_BYTES;
+    + OPTION_U32_BYTES
+    + OPTION_TAG_BYTES
+    + U16_MAX_VARINT_BYTES
+    + U8_BYTES
+    + MAX_GHOST_REMOTE_EFFECTS * GHOST_REMOTE_EFFECT_BYTES
+    + U8_BYTES
+    + BOOL_BYTES;
 /// Most `postcard` bytes of a [`GhostPresence`]: a `bool` and an optional `bool`.
 const GHOST_PRESENCE_BYTES: usize = BOOL_BYTES + OPTION_TAG_BYTES + BOOL_BYTES;
 /// Most `postcard` bytes of a ghost's public states: their count, and per mirrored class its
@@ -1493,10 +1502,10 @@ const GHOST_PUBLIC_STATES_BYTES: usize = U8_BYTES
 /// [`nw_messages::public_states::MAX_PUBLIC_BODY_BYTES`].
 const U16_VARINT_BYTES: usize = 2;
 /// Most `postcard` bytes of a player ghost's public profile: the title and the chatting state (a
-/// `u32` each), the pronoun and the faction (a `u8` each, one byte) and the three
-/// [`GhostPvpFlags`] (one byte each).
+/// `u32` each), whether it typed (a `bool`), the pronoun and the faction (a `u8` each, one byte)
+/// and the [`GhostPvpFlags`] (one byte each).
 const GHOST_PROFILE_BYTES: usize =
-    U32_BYTES + U32_BYTES + U8_BYTES + U8_BYTES + GHOST_PVP_FLAGS * BOOL_BYTES;
+    U32_BYTES + U32_BYTES + BOOL_BYTES + U8_BYTES + U8_BYTES + GHOST_PVP_FLAGS * BOOL_BYTES;
 /// `postcard` bytes of a `u8`.
 const U8_BYTES: usize = 1;
 /// Most `postcard` bytes of a `u64`: a 10-byte varint.
@@ -1504,7 +1513,7 @@ const U64_BYTES: usize = 10;
 /// `postcard` bytes of a `bool`.
 const BOOL_BYTES: usize = 1;
 /// The flags of a [`GhostPvpFlags`].
-const GHOST_PVP_FLAGS: usize = 3;
+const GHOST_PVP_FLAGS: usize = 4;
 /// Most `postcard` bytes of an optional pair of `u64`: the option tag and two 10-byte varints.
 const OPTION_U64_PAIR_BYTES: usize = 21;
 /// `postcard` bytes of an option's tag.
@@ -1591,6 +1600,9 @@ pub struct GhostPvpFlags {
     pub sanctuary: bool,
     /// `ffaFlag`.
     pub free_for_all: bool,
+    /// It was in a sanctuary, so its card holds `hasSanctuary` (0 after it left).
+    #[serde(default)]
+    pub sanctuary_set: bool,
 }
 
 /// What other players see of a player near a border (replication note): its look, health,
@@ -1654,9 +1666,23 @@ pub struct PlayerGhost {
     pub off_hand: Option<u32>,
     /// It has its inventory open (`lookingThroughLoadout`).
     pub looking_through_loadout: bool,
+    /// Its loadout swaps (3183 `loadoutSwapIncrement`).
+    #[serde(default)]
+    pub loadout_swaps: u8,
+    /// It opened its inventory since it came, so its card holds `lookingThroughLoadout`.
+    #[serde(default)]
+    pub loadout_looked: bool,
     /// Its client left while its body stays, and its store flag.
     #[serde(default)]
     pub presence: GhostPresence,
+    /// The claimed territory it stands in, whose running lifestyle buffs others see on it
+    /// (4236 `m_territoryStatusEffects`); each sim knows the buffs of every territory.
+    #[serde(default)]
+    pub territory: Option<u16>,
+    /// The effects others see on it (4236 `m_remoteEffectsMap`), by key, at most
+    /// [`MAX_GHOST_REMOTE_EFFECTS`].
+    #[serde(default)]
+    pub remote_effects: Vec<GhostRemoteEffect>,
     /// The public parts of its own states that other players get
     /// ([`nw_messages::public_states::PublicStates::bodies`]): its game mode team, group,
     /// company, interaction target and the rest.
@@ -1676,6 +1702,9 @@ pub struct PlayerGhost {
     /// Its chatting state (2507; 0 when it does not type), which its card shows.
     #[serde(default)]
     pub chatting: u32,
+    /// It typed since it came, so its card shows the chatting state (0 after it stopped).
+    #[serde(default)]
+    pub chatted: bool,
     /// Its faction, which its card shows.
     #[serde(default)]
     pub faction: u8,
@@ -1709,6 +1738,27 @@ pub struct PlayerGhost {
     #[serde(default)]
     pub movement_accuracy: f32,
 }
+
+/// One entry of a player ghost's remote effect map: its key, its stacks and whether its potency
+/// is above 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GhostRemoteEffect {
+    /// The key of the effect in the holder's maps.
+    pub key: u16,
+    /// Its stacks.
+    pub stacks: u8,
+    /// Its potency is above 0.
+    pub potent: bool,
+}
+
+/// The most remote effects a player ghost carries: far above the largest retail remote map of
+/// another player's card (8 entries in a sample of 6,000 class 4236 bodies of the capture
+/// index, `12a_msq_19_meetpercilla` 232,331 ms).
+pub const MAX_GHOST_REMOTE_EFFECTS: usize = 64;
+/// Most `postcard` bytes of a [`GhostRemoteEffect`]: a 3-byte varint key, a `u8` and a `bool`.
+const GHOST_REMOTE_EFFECT_BYTES: usize = U16_MAX_VARINT_BYTES + U8_BYTES + BOOL_BYTES;
+/// Most `postcard` bytes of a `u16` (a varint).
+const U16_MAX_VARINT_BYTES: usize = 3;
 
 /// The presence children of a player ghost's player component (3935 slot 2) past its
 /// inventory flag.
@@ -2840,6 +2890,15 @@ mod tests {
                 state_number: Some((u16::MAX, u64::MAX)),
                 blocking: true,
                 block_alias: Some(u32::MAX),
+                territory: Some(u16::MAX),
+                remote_effects: vec![
+                    GhostRemoteEffect {
+                        key: u16::MAX,
+                        stacks: u8::MAX,
+                        potent: true,
+                    };
+                    MAX_GHOST_REMOTE_EFFECTS
+                ],
                 spawned_ms: u64::MAX,
                 gear_version: u64::MAX,
                 drawn: Some(u32::MAX),
@@ -2847,6 +2906,8 @@ mod tests {
                 attached: true,
                 off_hand: Some(u32::MAX),
                 looking_through_loadout: true,
+                loadout_swaps: u8::MAX,
+                loadout_looked: true,
                 presence: GhostPresence {
                     disconnected: true,
                     in_store: Some(true),
@@ -2863,11 +2924,13 @@ mod tests {
                 title: u32::MAX,
                 pronoun: 2,
                 chatting: u32::MAX,
+                chatted: true,
                 faction: 3,
                 pvp_flags: GhostPvpFlags {
                     pvp: true,
                     sanctuary: false,
                     free_for_all: true,
+                    sanctuary_set: true,
                 },
                 mount: GhostMount {
                     mount_id: u32::MAX,

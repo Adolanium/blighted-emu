@@ -22,13 +22,14 @@ use std::collections::HashMap;
 
 use nw_bus::{
     GHOST_VISIBLE_ITEMS, GhostItem, GhostMount, GhostName, GhostPosture, GhostPresence,
-    GhostPublicState, GhostPvpFlags, GhostSlayer, GhostSlotChange, GhostUpperSlots, ItemLookState,
-    PlayerGhost,
+    GhostPublicState, GhostPvpFlags, GhostRemoteEffect, GhostSlayer, GhostSlotChange,
+    GhostUpperSlots, ItemLookState, MAX_GHOST_REMOTE_EFFECTS, PlayerGhost,
 };
 use nw_messages::appearance::{
     LOOK_UNCHANGED, PLAYER_APPEARANCE_COMPONENT, PlayerAppearanceState, next_change_flag,
 };
 use nw_messages::faction_state::{FactionStateChange, PublicFaction};
+use nw_messages::keyed_list::KeyedList;
 use nw_messages::mount::riding_active_map;
 use nw_messages::player_components::name_tag_member;
 use nw_messages::progression::PROGRESSION_COMPONENT;
@@ -127,12 +128,16 @@ pub(super) struct ReplicaSource {
     pub(super) gear_version: u64,
     pub(super) items: Vec<ShownItem>,
     pub(super) hands: Hands,
+    /// Its loadout swaps (3183 `loadoutSwapIncrement`, [`super::gear::Gear::loadout_swaps`]).
+    pub(super) loadout_swaps: u8,
     pub(super) in_combat: bool,
     /// The entity it locks on or homes to.
     pub(super) target: Option<u64>,
     /// It has its inventory open (`lookingThroughLoadout`; retail sent others the change too,
     /// newchar 2026-09-18 at 1792696377099).
     pub(super) looking_through_loadout: bool,
+    /// It opened its inventory since it came, so its card holds `lookingThroughLoadout`.
+    pub(super) loadout_looked: bool,
     /// Its client left while its body stays (`playerConnected` 0), and its store flag
     /// (`isInStore`, once set since its login: retail cards carry it only then, 627 of 42,636).
     pub(super) presence: GhostPresence,
@@ -155,6 +160,11 @@ pub(super) struct ReplicaSource {
     pub(super) faction: PublicFaction,
     /// The non-lightweight status effects others see on it (`m_remoteEffectsMap`, component 44).
     pub(super) remote_effects: Vec<(u16, RemoteEffect)>,
+    /// The claimed territory it stands in.
+    pub(super) territory: Option<u16>,
+    /// The running lifestyle buffs of that territory (`m_territoryStatusEffects`): CRC-32 of the
+    /// buff, end in ns since 1970-01-01; `None` outside every claimed territory.
+    pub(super) territory_effects: Option<Vec<(u32, u64)>>,
 }
 
 impl ReplicaSource {
@@ -196,7 +206,20 @@ impl ReplicaSource {
             attached: self.hands.attached,
             off_hand: self.hands.off_hand,
             looking_through_loadout: self.looking_through_loadout,
+            loadout_looked: self.loadout_looked,
+            loadout_swaps: self.loadout_swaps,
             presence: self.presence,
+            territory: self.territory,
+            remote_effects: self
+                .remote_effects
+                .iter()
+                .take(MAX_GHOST_REMOTE_EFFECTS)
+                .map(|(key, effect)| GhostRemoteEffect {
+                    key: *key,
+                    stacks: effect.stacks,
+                    potent: effect.potent,
+                })
+                .collect(),
             public_states: self
                 .public
                 .bodies()
@@ -211,11 +234,13 @@ impl ReplicaSource {
             title: self.social.title,
             pronoun: self.social.pronoun,
             chatting: self.social.chatting,
+            chatted: self.social.chatted,
             faction: self.faction.faction,
             pvp_flags: GhostPvpFlags {
                 pvp: self.faction.pvp_flag,
                 sanctuary: self.faction.sanctuary,
                 free_for_all: self.faction.ffa_flag,
+                sanctuary_set: self.faction.sanctuary_set,
             },
             mount: self.mount,
             items,
@@ -322,6 +347,8 @@ impl ReplicaSource {
             in_combat: false,
             target: ghost.target,
             looking_through_loadout: ghost.looking_through_loadout,
+            loadout_looked: ghost.loadout_looked,
+            loadout_swaps: ghost.loadout_swaps,
             presence: ghost.presence,
             public: public_of_ghost(ghost),
             mount: ghost.mount,
@@ -330,14 +357,31 @@ impl ReplicaSource {
                 title: ghost.title,
                 pronoun: ghost.pronoun,
                 chatting: ghost.chatting,
+                chatted: ghost.chatted,
             },
             faction: PublicFaction {
                 faction: ghost.faction,
                 pvp_flag: ghost.pvp_flags.pvp,
                 sanctuary: ghost.pvp_flags.sanctuary,
+                sanctuary_set: ghost.pvp_flags.sanctuary_set,
                 ffa_flag: ghost.pvp_flags.free_for_all,
             },
-            remote_effects: Vec::new(),
+            remote_effects: ghost
+                .remote_effects
+                .iter()
+                .map(|effect| {
+                    (
+                        effect.key,
+                        RemoteEffect {
+                            stacks: effect.stacks,
+                            potent: effect.potent,
+                        },
+                    )
+                })
+                .collect(),
+            territory: ghost.territory,
+            // The sim that takes the ghost fills in the buffs of its territory.
+            territory_effects: None,
         }
     }
 
@@ -351,6 +395,7 @@ impl ReplicaSource {
                 owner: None,
                 public: Some(PaperdollPublic {
                     active: Some(riding_active_map(self.hands, self.riding())),
+                    loadout_swaps: nw_messages::loadout_swaps_sent(self.loadout_swaps),
                     ..PaperdollPublic::of(&self.items, self.gear_version, self.hands)
                 }),
             },
@@ -411,6 +456,7 @@ pub(super) struct ReplicaMemory {
     block: PlayerBlock,
     gear_version: u64,
     hands: Hands,
+    loadout_swaps: u8,
     looking_through_loadout: bool,
     presence: GhostPresence,
     public: PublicStates,
@@ -443,6 +489,11 @@ pub(super) struct ReplicaMemory {
     remote_effects: Vec<(u16, RemoteEffect)>,
     remote_effects_version: u64,
     remote_effects_echoes: u8,
+    /// Its territory buffs and their list version.
+    territory_effects: Option<Vec<(u32, u64)>>,
+    territory_effects_version: u64,
+    /// The `healthChangeFlags` of its last health change the viewers got.
+    health_flags: u8,
     /// The server time of its last new life (ms since 2000-01-01).
     life_ms: u64,
     /// The `pos10` every viewer places it from: its states move it by offsets from it (Observed:
@@ -515,6 +566,10 @@ pub(super) struct Replica {
     sends_remote_effects: bool,
     /// The version of its remote status effects map.
     remote_effects_version: u64,
+    /// Its territory buffs changed: the others get them whole.
+    territory_effects_changed: bool,
+    /// The version of its territory buffs list.
+    territory_effects_version: u64,
     /// Its own state echoes a change of its upper slots: the others see it now.
     upper_due: bool,
     /// Where its state of this tick puts it: an offset from its anchor, or a new anchor.
@@ -523,6 +578,8 @@ pub(super) struct Replica {
     anchor: Option<InputPosition>,
     /// The server time of its last new life (ms since 2000-01-01): its card's life block.
     life_ms: u64,
+    /// The `healthChangeFlags` of its last health change: its card's.
+    health_flags: u8,
     /// It got a new anchor while the viewers had an older one: every viewer gets it now, so no
     /// viewer places its later offsets from the old one.
     anchor_moved: bool,
@@ -619,6 +676,15 @@ impl Replica {
             Some(seen) => seen.remote_effects_echoes,
             None => 0,
         };
+        let territory_effects_changed =
+            seen.is_some_and(|seen| seen.territory_effects != source.territory_effects);
+        let territory_effects_version = match seen {
+            Some(seen) if territory_effects_changed => {
+                seen.territory_effects_version.saturating_add(1)
+            }
+            Some(seen) => seen.territory_effects_version,
+            None => 1,
+        };
         let upper_due = seen.is_some() && source.upper.is_some();
         let gear = source.gear();
         let paperdoll_change = seen.and_then(|seen| {
@@ -628,6 +694,9 @@ impl Replica {
                 let mut change = PaperdollPublic::hands_change(seen.hands, source.hands);
                 if riding_changed || change.active.is_some() {
                     change.active = Some(riding_active_map(source.hands, source.riding()));
+                }
+                if seen.loadout_swaps != source.loadout_swaps {
+                    change.loadout_swaps = Some(source.loadout_swaps);
                 }
                 Some(change).filter(|change| *change != PaperdollPublic::default())
             } else {
@@ -689,6 +758,16 @@ impl Replica {
                 (change, source.block.change_from(seen.block), life_ms)
             }
         };
+        // Our changes carry flags 3 on a first damage and on a death or a new life
+        // ([`HealthChange::vitals`]); the flags stay until the next change with flags.
+        let health_flags = match &health_change {
+            Some(change) if change.first_damage || change.life.is_some() => {
+                nw_messages::FIRST_DAMAGE_FLAGS
+            }
+            _ => seen.map_or(nw_messages::NO_HEALTH_CHANGE_FLAGS, |seen| {
+                seen.health_flags
+            }),
+        };
         let memory = ReplicaMemory {
             level: source.level,
             health,
@@ -696,6 +775,7 @@ impl Replica {
             block: source.block,
             gear_version: source.gear_version,
             hands: source.hands,
+            loadout_swaps: source.loadout_swaps,
             looking_through_loadout: source.looking_through_loadout,
             presence: source.presence,
             public: source.public.clone(),
@@ -725,7 +805,10 @@ impl Replica {
             remote_effects: source.remote_effects.clone(),
             remote_effects_version,
             remote_effects_echoes: remote_effects_echoes_left.saturating_sub(1),
+            territory_effects: source.territory_effects.clone(),
+            territory_effects_version,
             life_ms,
+            health_flags,
             anchor,
             anchor_echoes,
         };
@@ -758,11 +841,14 @@ impl Replica {
             remote_effects_changed,
             sends_remote_effects: remote_effects_echoes_left > 0,
             remote_effects_version,
+            territory_effects_changed,
+            territory_effects_version,
             upper_due,
             place,
             anchor,
             anchor_moved,
             life_ms,
+            health_flags,
         };
         (replica, memory)
     }
@@ -787,6 +873,7 @@ impl Replica {
             || self.flags_changed
             || self.stamina_changed
             || self.remote_effects_changed
+            || self.territory_effects_changed
             || self.anchor_moved
             || self.upper_due
     }
@@ -866,9 +953,23 @@ impl Replica {
             ) else {
                 return Ok(None);
             };
-            // Retail sends `lookingThroughLoadout` on every first card of another player, false
-            // too (general-other-01: slot 2 child 4 `00`).
-            put_looking_through_loadout(&mut group.members, source.looking_through_loadout);
+            for member in &mut group.members {
+                match &mut member.state {
+                    MemberState::Vitals(vitals) => {
+                        *vitals = vitals.clone().with_health_change_flags(self.health_flags);
+                    }
+                    // Retail cards of other players always hold the title and the pronoun type
+                    // (`01 03 00000000 00` on 2,448 cards of players with neither).
+                    MemberState::Social(_) => member.state = source.social.state(),
+                    _ => {}
+                }
+            }
+            // Retail sends `lookingThroughLoadout` on the cards of a player that opened its
+            // inventory, false too (general-other-01: slot 2 child 4 `00`; 28,340 of 42,636
+            // retail cards of other players held it).
+            if source.looking_through_loadout || source.loadout_looked {
+                put_looking_through_loadout(&mut group.members, source.looking_through_loadout);
+            }
             // A new viewer of a player whose client left gets it as not connected (459 retail
             // cards), and the store flag once set (Observed, 627 retail cards).
             if source.presence.disconnected {
@@ -890,21 +991,25 @@ impl Replica {
             for member in source.public.card_members() {
                 put_member(&mut group.members, member);
             }
-            if !source.remote_effects.is_empty() {
-                put_member(
-                    &mut group.members,
-                    BundleMember {
-                        component: STATUS_EFFECTS_COMPONENT,
-                        state: MemberState::StatusEffects(StatusEffectsState {
-                            remote: Some(EffectMap::full(
-                                self.remote_effects_version,
-                                source.remote_effects.clone(),
-                            )),
-                            ..StatusEffectsState::default()
-                        }),
-                    },
-                );
-            }
+            // Retail cards hold the remote map always, empty too (41,912 of 42,144), and the
+            // territory buffs of a player in a claimed territory (35,098).
+            put_member(
+                &mut group.members,
+                BundleMember {
+                    component: STATUS_EFFECTS_COMPONENT,
+                    state: MemberState::StatusEffects(StatusEffectsState {
+                        territory: source
+                            .territory_effects
+                            .clone()
+                            .map(|buffs| KeyedList::full(self.territory_effects_version, buffs)),
+                        remote: Some(EffectMap::full(
+                            self.remote_effects_version,
+                            source.remote_effects.clone(),
+                        )),
+                        ..StatusEffectsState::default()
+                    }),
+                },
+            );
             if let Some(mount) = remote_member(None, source.mount) {
                 put_member(&mut group.members, mount);
             }
@@ -1008,14 +1113,19 @@ impl Replica {
                 state: MemberState::DamageReceiver(block),
             });
         }
-        if self.sends_remote_effects {
+        // Out of every claimed territory the list goes empty, so no old buff stays shown.
+        let territory_change = self
+            .territory_effects_changed
+            .then(|| source.territory_effects.clone().unwrap_or_default());
+        if self.sends_remote_effects || territory_change.is_some() {
             members.push(BundleMember {
                 component: STATUS_EFFECTS_COMPONENT,
                 state: MemberState::StatusEffects(StatusEffectsState {
-                    remote: Some(EffectMap::full(
-                        self.remote_effects_version,
-                        source.remote_effects.clone(),
-                    )),
+                    territory: territory_change
+                        .map(|buffs| KeyedList::full(self.territory_effects_version, buffs)),
+                    remote: self.sends_remote_effects.then(|| {
+                        EffectMap::full(self.remote_effects_version, source.remote_effects.clone())
+                    }),
                     ..StatusEffectsState::default()
                 }),
             });
@@ -1312,9 +1422,11 @@ pub(super) mod tests {
                 },
             }],
             hands: Hands::default(),
+            loadout_swaps: 0,
             in_combat: false,
             target: None,
             looking_through_loadout: false,
+            loadout_looked: false,
             presence: GhostPresence::default(),
             public: PublicStates::default(),
             mount: GhostMount::default(),
@@ -1322,6 +1434,8 @@ pub(super) mod tests {
             social: ShownSocial::default(),
             faction: PublicFaction::default(),
             remote_effects: Vec::new(),
+            territory: None,
+            territory_effects: None,
         }
     }
 
@@ -1599,6 +1713,129 @@ pub(super) mod tests {
             back.look_change.and_then(|change| change.change_flag),
             Some(LOOK_UNCHANGED),
             "the second change sets the flag back"
+        );
+    }
+
+    /// The `healthChangeFlags` of the vitals of `group`.
+    fn health_flags_of(group: &BundleGroup) -> Option<u8> {
+        group.members.iter().find_map(|member| match &member.state {
+            MemberState::Vitals(vitals) => vitals.slot_0.as_ref()?.health_change_flags,
+            _ => None,
+        })
+    }
+
+    /// Retail: a card of another player holds the flags of its last health change (3 on 14,639
+    /// first cards), 0 before any.
+    #[test]
+    fn a_card_holds_the_flags_of_the_last_health_change() {
+        let card_of = |replica: &Replica| {
+            replica
+                .group(9, 1, AT, true, HOME_WORLD, &mut ViewerSight::default())
+                .expect("group")
+                .expect("card")
+        };
+        let (first, seen) = Replica::new(source(), AT, None, SPAWNED_MS);
+        assert_eq!(
+            health_flags_of(&card_of(&first)),
+            Some(nw_messages::NO_HEALTH_CHANGE_FLAGS)
+        );
+        let hit = ReplicaSource {
+            health: 500,
+            ..source()
+        };
+        let (_, seen) = Replica::new(hit.clone(), AT, Some(&seen), SPAWNED_MS + 33);
+        let (later, _) = Replica::new(hit, AT, Some(&seen), SPAWNED_MS + 66);
+        assert_eq!(
+            health_flags_of(&card_of(&later)),
+            Some(nw_messages::FIRST_DAMAGE_FLAGS)
+        );
+    }
+
+    /// Retail sent others `loadoutSwapIncrement` on the cards after a first swap and as a
+    /// change of its own at each swap.
+    #[test]
+    fn others_get_the_loadout_swaps_on_the_card_and_at_each_swap() {
+        let (first, seen) = Replica::new(source(), AT, None, SPAWNED_MS);
+        assert_eq!(
+            first
+                .source
+                .gear()
+                .paperdoll
+                .public
+                .and_then(|public| public.loadout_swaps),
+            None,
+            "no count before a swap"
+        );
+        let swapped = ReplicaSource {
+            loadout_swaps: 1,
+            ..source()
+        };
+        let (changed, _) = Replica::new(swapped.clone(), AT, Some(&seen), SPAWNED_MS + 33);
+        assert_eq!(
+            changed.paperdoll_change,
+            Some(PaperdollPublic {
+                loadout_swaps: Some(1),
+                ..PaperdollPublic::default()
+            })
+        );
+        assert_eq!(
+            swapped
+                .gear()
+                .paperdoll
+                .public
+                .and_then(|public| public.loadout_swaps),
+            Some(1)
+        );
+    }
+
+    /// The parts of a card that retail sends once set: `lookingThroughLoadout` after a first
+    /// open, the chatting state after a first 2507; the title and the pronoun type always.
+    #[test]
+    fn a_card_holds_the_once_set_states_and_always_the_title_and_pronoun() {
+        let card_states = |source: ReplicaSource| {
+            let (first, _) = Replica::new(source, AT, None, SPAWNED_MS);
+            first
+                .group(9, 1, AT, true, HOME_WORLD, &mut ViewerSight::default())
+                .expect("group")
+                .expect("card")
+                .members
+                .into_iter()
+                .map(|member| member.state)
+                .collect::<Vec<_>>()
+        };
+        let looking = |states: &[MemberState]| {
+            states.iter().find_map(|state| match state {
+                MemberState::PlayerComponent(player) => player.looking_through_loadout,
+                _ => None,
+            })
+        };
+        let social = |states: &[MemberState]| {
+            states.iter().find_map(|state| match state {
+                MemberState::Social(social) => {
+                    Some((social.title, social.pronoun, social.chatting_state))
+                }
+                _ => None,
+            })
+        };
+        let never = card_states(source());
+        assert_eq!(looking(&never), None);
+        assert_eq!(
+            social(&never),
+            Some((Some(0), Some(0), None)),
+            "retail `01 03 00000000 00`"
+        );
+        let opened_and_typed = card_states(ReplicaSource {
+            loadout_looked: true,
+            social: ShownSocial {
+                chatted: true,
+                ..ShownSocial::default()
+            },
+            ..source()
+        });
+        assert_eq!(looking(&opened_and_typed), Some(false));
+        assert_eq!(
+            social(&opened_and_typed),
+            Some((Some(0), Some(0), Some(nw_messages::NOT_CHATTING)))
         );
     }
 
@@ -2224,6 +2461,89 @@ pub(super) mod tests {
             matches!(plain.place, Some(StepPlace::Offset(_))),
             "after the echoes, plain offset alone"
         );
+    }
+
+    /// The status effects state of `group`.
+    fn effects_of(group: &BundleGroup) -> Option<StatusEffectsState> {
+        group.members.iter().find_map(|member| match &member.state {
+            MemberState::StatusEffects(state) if member.component == STATUS_EFFECTS_COMPONENT => {
+                Some(state.clone())
+            }
+            _ => None,
+        })
+    }
+
+    /// Retail: every card of another player holds its remote map, empty too (`08 02 0001b90d00`,
+    /// 41,912 of 42,144 cards), and its territory buffs in a claimed territory (35,098 cards);
+    /// a buff change sends the buffs whole (9,790 changes).
+    #[test]
+    fn others_see_the_territory_effects_on_the_card_and_after_a_change() {
+        /// Two retail territory buffs (CRC, end in ns since 1970) of `Open World` 963,741 ms.
+        const CHEF: (u32, u64) = (0x337b_4bc8, 0x18d5_42ec_6a9d_11ec);
+        const FORGE: (u32, u64) = (0x4b81_b031, 0x18d4_a42e_655f_46e4);
+        let in_town = ReplicaSource {
+            territory: Some(2),
+            territory_effects: Some(vec![CHEF]),
+            ..source()
+        };
+        let (card_replica, seen) = Replica::new(in_town.clone(), AT, None, SPAWNED_MS);
+        let card = card_replica
+            .group(9, 1, AT, true, HOME_WORLD, &mut ViewerSight::default())
+            .expect("group")
+            .expect("card");
+        assert_eq!(
+            effects_of(&card),
+            Some(StatusEffectsState {
+                territory: Some(KeyedList::full(1, vec![CHEF])),
+                remote: Some(EffectMap::full(1, Vec::new())),
+                ..StatusEffectsState::default()
+            })
+        );
+        let (still, seen) = Replica::new(in_town.clone(), AT, Some(&seen), SPAWNED_MS + 33);
+        assert!(!still.changed());
+        let two = ReplicaSource {
+            territory_effects: Some(vec![CHEF, FORGE]),
+            ..in_town
+        };
+        let (change, seen) = Replica::new(two.clone(), AT, Some(&seen), SPAWNED_MS + 66);
+        assert!(change.changed());
+        let group = change
+            .group(9, 1, AT, false, HOME_WORLD, &mut ViewerSight::default())
+            .expect("group")
+            .expect("state");
+        assert_eq!(
+            effects_of(&group).and_then(|state| state.territory),
+            Some(KeyedList::full(2, vec![CHEF, FORGE]))
+        );
+        let out = ReplicaSource {
+            territory: None,
+            territory_effects: None,
+            ..two
+        };
+        let (left, _) = Replica::new(out, AT, Some(&seen), SPAWNED_MS + 99);
+        let group = left
+            .group(9, 1, AT, false, HOME_WORLD, &mut ViewerSight::default())
+            .expect("group")
+            .expect("state");
+        assert_eq!(
+            effects_of(&group).and_then(|state| state.territory),
+            Some(KeyedList::full(3, Vec::new())),
+            "out of the territory: no buff stays shown"
+        );
+    }
+
+    /// The ghost carries the territory and the remote effects to the sim next door.
+    #[test]
+    fn a_ghost_carries_the_territory_and_the_remote_effects() {
+        let burn = vec![(17_u16, RemoteEffect::of(2, 1.0))];
+        let shown = ReplicaSource {
+            territory: Some(2),
+            remote_effects: burn.clone(),
+            ..source()
+        };
+        let back = ReplicaSource::of_ghost(&shown.ghost());
+        assert_eq!(back.territory, Some(2));
+        assert_eq!(back.remote_effects, burn);
     }
 
     #[test]

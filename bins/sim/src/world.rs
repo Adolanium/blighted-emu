@@ -1147,6 +1147,9 @@ struct Player {
     /// The change of [`Player::looking_through_loadout`] is not sent yet
     /// ([`put_looking_through_loadout`]).
     loadout_change_due: bool,
+    /// It opened its inventory since it came: its card holds `lookingThroughLoadout` from then
+    /// on.
+    loadout_looked: bool,
     /// Its store flag (`isInStore`), once its client set it since its login.
     in_store: Option<bool>,
     /// Its block and the weapon slot alias of it, as its client and the others have it.
@@ -1215,6 +1218,8 @@ struct Player {
     chatting: u32,
     chatting_until_ms: u64,
     chatting_changed: bool,
+    /// It typed since it came: its card shows the chatting state from then on.
+    chatted: bool,
     /// The barber change of its look that its client was not sent yet, and the change flag its
     /// look has now ([`barber`]; Inferred: a new sim starts it again from the first body's).
     look_change: Option<nw_messages::PlayerAppearanceState>,
@@ -5601,6 +5606,7 @@ impl SimWorld {
                     if changed {
                         player.loadout_change_due = true;
                     }
+                    player.loadout_looked |= *looking;
                     // The camera glides back once, from the close: the client repeats the close
                     // for 1.8 s, and a glide started again at each repeat held the view of the
                     // open for 2.5 s (live 2026-12-13 01:01:12 UTC: the lists read a 205 degree
@@ -5990,7 +5996,8 @@ impl SimWorld {
 
     /// The align-to-terrain state of `player` follows the posture of its body (child 43): mode
     /// 2 while prone, 0 out of it, in the tick of the state that shows the new posture (retail:
-    /// 0 to 32 ms after it, own 27 and others 228 changes).
+    /// 0 to 32 ms after it, own 27 and others 228 changes). The name tag goes with it
+    /// ([`nw_messages::player_components::NAME_TAG_PRONE`]); a gather's name tag stays first.
     fn step_prone(player: &mut Player) {
         let prone = player.slayer.remote_posture() == nw_messages::AlcPosture::Prone;
         if prone != player.prone_sent {
@@ -6002,6 +6009,14 @@ impl SimWorld {
                     nw_messages::ALIGN_TO_TERRAIN_NONE
                 }));
             player.prone_sent = prone;
+            if player.name_tag_gather.is_none() {
+                player.name_tag_set = true;
+                if let Some(hide_level) = player.name_tag() {
+                    player
+                        .extra_members
+                        .push(nw_messages::player_components::name_tag_member(hide_level));
+                }
+            }
         }
     }
 
@@ -6047,15 +6062,19 @@ impl SimWorld {
         player: &Player,
         vitals: &Vitals,
         server_ms: u64,
-        progression: &Progression,
-        status_effects: &nw_content::status_effects::StatusEffectRules,
+        content: &PlayerContent,
     ) -> ReplicaSource {
         let clock = Self::alc_clock(player, server_ms);
-        let (items, hands, gear_version) = player.gear.as_ref().map_or_else(
-            || (Vec::new(), Hands::default(), 0),
+        let (items, hands, gear_version, loadout_swaps) = player.gear.as_ref().map_or_else(
+            || (Vec::new(), Hands::default(), 0, 0),
             |gear| {
                 let shown = gear.visible_items().iter().map(ShownItem::of).collect();
-                (shown, gear.hands(), gear.shown_version())
+                (
+                    shown,
+                    gear.hands(),
+                    gear.shown_version(),
+                    gear.loadout_swaps(),
+                )
             },
         );
         let fallback;
@@ -6073,7 +6092,7 @@ impl SimWorld {
         ReplicaSource {
             character: *player.character.as_bytes(),
             name: GhostName::of(&player.name),
-            level: progression.level_of(player.experience),
+            level: content.progression.level_of(player.experience),
             sequence: snap.sequence,
             upper_sequence: snap.upper_sequence,
             movement: snap.movement,
@@ -6094,9 +6113,11 @@ impl SimWorld {
             gear_version,
             items,
             hands,
+            loadout_swaps,
             in_combat: player.combat.in_combat(),
             target: vitals.lock_target(),
             looking_through_loadout: player.looking_through_loadout,
+            loadout_looked: player.loadout_looked,
             presence: nw_bus::GhostPresence {
                 disconnected: player.left_ms.is_some(),
                 in_store: player.in_store,
@@ -6106,7 +6127,11 @@ impl SimWorld {
             name_tag: player.name_tag(),
             social: player.shown_social(),
             faction: player.public_faction(),
-            remote_effects: player.status_effects.remote_entries(status_effects),
+            remote_effects: player
+                .status_effects
+                .remote_entries(&content.status_effects),
+            territory: governance::claim_of(&player.territories, &content.charting),
+            territory_effects: player.status_effects.territory_effects().map(<[_]>::to_vec),
         }
     }
 
@@ -6121,14 +6146,8 @@ impl SimWorld {
                 .filter(|(_, _, vitals)| !vitals.health.is_dead())
             {
                 let position = body.motion.position();
-                let ghost = Self::replica_source(
-                    player,
-                    vitals,
-                    self.server_ms,
-                    &self.content.progression,
-                    &self.content.status_effects,
-                )
-                .ghost();
+                let ghost =
+                    Self::replica_source(player, vitals, self.server_ms, &self.content).ghost();
                 for owner in cells.owners.others_within(cells.me, position, radius) {
                     if let Some(sim) = cells.sims.get(usize::from(owner)) {
                         lists.entry(sim.id.clone()).or_default().push(Ghost {
@@ -6228,13 +6247,7 @@ impl SimWorld {
             .map(|(player, vitals)| {
                 (
                     player.number,
-                    Self::replica_source(
-                        player,
-                        vitals,
-                        server_time,
-                        &self.content.progression,
-                        &self.content.status_effects,
-                    ),
+                    Self::replica_source(player, vitals, server_time, &self.content),
                     player.state_place(),
                 )
             })
@@ -6243,7 +6256,15 @@ impl SimWorld {
             if ghost.mob.is_none() && !own.contains(&ghost.entity) {
                 everyone.push((ghost.entity, ghost.position));
                 if let Some(player) = &ghost.player {
-                    sources.push((ghost.entity, ReplicaSource::of_ghost(player), None));
+                    let mut source = ReplicaSource::of_ghost(player);
+                    // The buffs of its territory as this sim knows them (the same projects).
+                    source.territory_effects = source.territory.map(|territory| {
+                        self.territories
+                            .dominion()
+                            .projects()
+                            .running_buffs(territory, gear::unix_ns(server_time))
+                    });
+                    sources.push((ghost.entity, source, None));
                 }
             }
         }
@@ -6653,6 +6674,7 @@ impl SimWorld {
                     camera_held_until_ms: None,
                     looking_through_loadout: false,
                     loadout_change_due: false,
+                    loadout_looked: false,
                     in_store: None,
                     block: nw_messages::PlayerBlock::default(),
                     interact_enabled: true,
@@ -6718,6 +6740,7 @@ impl SimWorld {
                     chatting: nw_messages::NOT_CHATTING,
                     chatting_until_ms: 0,
                     chatting_changed: false,
+                    chatted: false,
                     look_change: None,
                     look_flag: nw_messages::appearance::LOOK_UNCHANGED,
                     afk: afk::AfkWatch::default(),
@@ -9624,7 +9647,10 @@ mod tests {
             "its name (retail: every other player's first card)"
         );
         assert_eq!(player.home_world_id, Some(*TEST_WORLD_ID.as_bytes()));
-        assert_eq!(player.looking_through_loadout, Some(false));
+        assert_eq!(
+            player.looking_through_loadout, None,
+            "a player that never opened its inventory (14,296 of 42,636 retail cards)"
+        );
         assert!(
             card_states.iter().any(|state| matches!(
                 state,

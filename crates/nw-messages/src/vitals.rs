@@ -43,7 +43,7 @@ pub const PLAYER_STAMINA_TICK_RATE: u16 = 0x5100;
 /// `HealthTickRate` and `ManaTickRate` on every captured local-player body.
 pub const PLAYER_TICK_RATE: u16 = 0;
 /// `healthChangeFlags` of a first state: no change (retail first player cards).
-const NO_HEALTH_CHANGE_FLAGS: u8 = 0;
+pub const NO_HEALTH_CHANGE_FLAGS: u8 = 0;
 /// The `vitalsData` head byte of a dead creature (mob-cards note, section 5).
 const DEAD_HEAD: u8 = 1;
 /// The `vitalsData` head byte of a player at death's door (status effects note 2026-10-31:
@@ -286,6 +286,17 @@ impl VitalsState {
         let slot = self.slot_0.get_or_insert_with(VitalsSlot0::default);
         slot.vitals_data = Some(life);
         slot.health_change_flags = Some(NO_HEALTH_CHANGE_FLAGS);
+        self
+    }
+
+    /// This state with the `healthChangeFlags` `flags` in slot 0: retail cards of other players
+    /// hold the last flags their changes sent (first cards: 0 on 18,023, 3 on 14,639, 1 on
+    /// 9,974).
+    #[must_use]
+    pub fn with_health_change_flags(mut self, flags: u8) -> Self {
+        self.slot_0
+            .get_or_insert_with(VitalsSlot0::default)
+            .health_change_flags = Some(flags);
         self
     }
 
