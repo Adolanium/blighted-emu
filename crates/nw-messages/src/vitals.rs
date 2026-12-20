@@ -53,6 +53,11 @@ const DEATHS_DOOR_HEAD: u8 = 2;
 const DEATHS_DOOR_INVULNERABLE: u8 = 1;
 /// The `invulnerability` (and `displayImmuneWhenInvulnerable`) of a creature that takes hits.
 const TAKES_HITS: u8 = 0;
+/// The category id of a creature with no vitals category (the CRC-32 of the empty id). Retail
+/// leaves `vitalsCategoryId` out for such a creature: 821 creature cards in four boss-fight
+/// recordings had no category child (the `QuestGawain` boss `Lost_Monarch` at 139.905 s among
+/// them), 1,985 had a non-zero one, and none had 0.
+pub const NO_CATEGORY_ID: u32 = 0;
 /// The `vitalsData` head byte of a live creature's first state (ship-mobs-lockon-ai note,
 /// section 3.3: every retail tutorial creature card).
 const ALIVE_HEAD: u8 = 0;
@@ -215,7 +220,8 @@ impl VitalsState {
 
     /// The first vitals of a creature: `health` of `health_max`, its vitals and category ids and
     /// its level (the children of a retail first creature body that this server knows; the
-    /// meaning of the others is Unknown).
+    /// meaning of the others is Unknown). A creature with no category ([`NO_CATEGORY_ID`]) sends
+    /// no category child, as retail.
     pub fn creature(
         health: u32,
         health_max: u32,
@@ -228,7 +234,7 @@ impl VitalsState {
                 health_amount: Some(health as f32),
                 health_max: Some(health_max as f32),
                 vitals_id: Some(vitals_id),
-                vitals_category_id: Some(category_id),
+                vitals_category_id: (category_id != NO_CATEGORY_ID).then_some(category_id),
                 vitals_level: Some(level),
                 max_health: Some(u16::try_from(health_max).unwrap_or(u16::MAX)),
                 ..VitalsSlot0::default()
@@ -341,6 +347,40 @@ impl VitalsState {
         }
     }
 
+    /// A player's new `invulnerability` and `displayImmuneWhenInvulnerable` alone: both 1
+    /// while `invulnerable`, else both 0 (retail Lost Legacy, the cutscene shield: children
+    /// 11 and 12 only, 151.218 s both 1, 206.901 s both 0).
+    pub fn player_invulnerability(invulnerable: bool) -> Self {
+        let flag = u8::from(invulnerable);
+        Self {
+            slot_0: Some(VitalsSlot0 {
+                invulnerability: Some(flag),
+                display_immune: Some(flag),
+                ..VitalsSlot0::default()
+            }),
+            slot_1: None,
+        }
+    }
+
+    /// Takes the children `later` sends into this state: a child both send takes `later`'s
+    /// value, a child only this state sends keeps its own.
+    pub fn merge(&mut self, later: Self) {
+        self.slot_0 = match (self.slot_0, later.slot_0) {
+            (Some(mut earlier), Some(later)) => {
+                earlier.merge(later);
+                Some(earlier)
+            }
+            (earlier, later) => later.or(earlier),
+        };
+        self.slot_1 = match (self.slot_1.take(), later.slot_1) {
+            (Some(mut earlier), Some(later)) => {
+                earlier.merge(later);
+                Some(earlier)
+            }
+            (earlier, later) => later.or(earlier),
+        };
+    }
+
     #[allow(clippy::cast_precision_loss, reason = "health stays far below 2^24")]
     fn creature_change(health: u32, health_change_flags: Option<u8>) -> Self {
         Self {
@@ -431,6 +471,24 @@ pub struct VitalsSlot0 {
 }
 
 impl VitalsSlot0 {
+    /// Takes the children `later` sends ([`VitalsState::merge`]).
+    fn merge(&mut self, later: Self) {
+        self.health_amount = later.health_amount.or(self.health_amount);
+        self.stamina_amount = later.stamina_amount.or(self.stamina_amount);
+        self.vitals_data = later.vitals_data.or(self.vitals_data);
+        self.health_change_flags = later.health_change_flags.or(self.health_change_flags);
+        self.health_max = later.health_max.or(self.health_max);
+        self.health_tick_rate = later.health_tick_rate.or(self.health_tick_rate);
+        self.stamina_max = later.stamina_max.or(self.stamina_max);
+        self.stamina_tick_rate = later.stamina_tick_rate.or(self.stamina_tick_rate);
+        self.vitals_id = later.vitals_id.or(self.vitals_id);
+        self.vitals_category_id = later.vitals_category_id.or(self.vitals_category_id);
+        self.vitals_level = later.vitals_level.or(self.vitals_level);
+        self.invulnerability = later.invulnerability.or(self.invulnerability);
+        self.display_immune = later.display_immune.or(self.display_immune);
+        self.max_health = later.max_health.or(self.max_health);
+    }
+
     fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
         let mut slot = Self::default();
         read_children(reader, FIELD, SLOT_0_CHILDREN, |reader, child| {
@@ -516,6 +574,15 @@ pub struct VitalsSlot1 {
 }
 
 impl VitalsSlot1 {
+    /// Takes the children `later` sends ([`VitalsState::merge`]).
+    fn merge(&mut self, later: Self) {
+        self.mana_amount = later.mana_amount.or(self.mana_amount);
+        self.afflictions_hot = later.afflictions_hot.or(self.afflictions_hot.take());
+        self.afflictions_cold = later.afflictions_cold.or(self.afflictions_cold.take());
+        self.mana_max = later.mana_max.or(self.mana_max);
+        self.mana_tick_rate = later.mana_tick_rate.or(self.mana_tick_rate);
+    }
+
     fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
         let mut slot = Self::default();
         read_children(reader, FIELD, SLOT_1_CHILDREN, |reader, child| {
@@ -976,5 +1043,48 @@ mod tests {
         assert_eq!(now.invulnerability, Some(TAKES_HITS));
         assert_eq!(now.display_immune, was.display_immune.map(|_| TAKES_HITS));
         assert_eq!(now.vitals_data, was.vitals_data, "the recorded data stays");
+    }
+
+    /// Retail `QuestGawain` 139.905 s: the first vitals of `Lost_Monarch`, a creature with no
+    /// category, carry no `vitalsCategoryId`; a creature with a category carries it.
+    #[test]
+    fn a_creature_with_no_category_sends_no_category_child() {
+        const HEALTH: u32 = 12_160;
+        const VITALS_ID: u32 = 1_157_721_312;
+        const LEVEL: u32 = 17;
+        const CATEGORY_ID: u32 = 2;
+        let category_of =
+            |state: VitalsState| state.slot_0.and_then(|slot| slot.vitals_category_id);
+        assert_eq!(
+            category_of(VitalsState::creature(
+                HEALTH,
+                HEALTH,
+                VITALS_ID,
+                NO_CATEGORY_ID,
+                LEVEL
+            )),
+            None
+        );
+        assert_eq!(
+            category_of(VitalsState::creature(
+                HEALTH,
+                HEALTH,
+                VITALS_ID,
+                CATEGORY_ID,
+                LEVEL
+            )),
+            Some(CATEGORY_ID)
+        );
+        let recorded = VitalsState::creature(HEALTH, HEALTH, VITALS_ID, CATEGORY_ID, LEVEL);
+        let ours = recorded.creature_as_recorded(HEALTH, HEALTH, VITALS_ID, NO_CATEGORY_ID, LEVEL);
+        assert_eq!(category_of(ours), None, "a recorded category does not stay");
+        let sent = round(&VitalsState::creature(
+            HEALTH,
+            HEALTH,
+            VITALS_ID,
+            NO_CATEGORY_ID,
+            LEVEL,
+        ));
+        assert_eq!(category_of(sent), None, "no category child on the wire");
     }
 }

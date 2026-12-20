@@ -339,6 +339,9 @@ pub(crate) struct InstanceRun {
     visited: bool,
     /// The director ended it: its players go back, and the sim is free once they left.
     closing: bool,
+    /// Its run ended (every encounter done, or an expedition's last boss task): the director
+    /// gives a new entry a new instance once it is empty.
+    run_ended: bool,
     /// Its mutation, from the first player that arrived with one.
     mutation: Option<InstanceMutation>,
     /// The fight of the territory war it runs ([`super::war_fight`]); `None` for every other
@@ -354,6 +357,11 @@ pub(crate) struct InstanceRun {
 }
 
 impl InstanceRun {
+    /// Its run ended: the director gives a new entry a new instance once it is empty.
+    pub(super) const fn mark_run_ended(&mut self) {
+        self.run_ended = true;
+    }
+
     /// Its mutation.
     pub(super) const fn mutation(&self) -> Option<&InstanceMutation> {
         self.mutation.as_ref()
@@ -1339,6 +1347,7 @@ impl SimWorld {
             empty_since_ms: None,
             visited: false,
             closing: false,
+            run_ended: false,
             mutation: None,
             war: None,
             catacomb,
@@ -1451,6 +1460,7 @@ impl SimWorld {
             empty_since_ms: None,
             visited: false,
             closing: false,
+            run_ended: false,
             mutation: None,
             war: Some(fight),
             catacomb: None,
@@ -1548,6 +1558,7 @@ impl SimWorld {
                 capacity,
                 ends_at_ms: run.ends_at_ms,
                 war,
+                run_ended: run.run_ended,
             }),
         })
     }
@@ -1850,6 +1861,26 @@ pub(super) mod tests {
     }
 
     /// The solo trial of the end-to-end test: one player, its level and teleport spot.
+    /// An instance sim (`inst-1`) on the level of `mode`'s map, with `content`.
+    pub(in crate::world) fn instance_sim(
+        mode: &InstanceMode,
+        content: std::sync::Arc<crate::player_content::PlayerContent>,
+    ) -> SimWorld {
+        let map = &mode.map;
+        let mut settings = crate::world::tests::settings(MANY_PLAYERS, MANY_PLAYERS as u32);
+        settings.instance_role = true;
+        settings.level =
+            LevelSpec::instance(&map.folder, &map.map_name, &map.coatlicue_path, map.frame);
+        SimWorld::new(
+            settings,
+            crate::login::WorldIds::random(0).expect("ids"),
+            std::sync::Arc::new(nw_sim_core::test_support::NoGround),
+            crate::world::tests::slot("inst-1"),
+            crate::combat::tests::test_combat(),
+            content,
+        )
+    }
+
     pub(in crate::world) fn trial() -> InstanceMode {
         InstanceMode {
             capacity: 1,
@@ -1871,7 +1902,8 @@ pub(super) mod tests {
     /// Where the player stands in the open world.
     const ENTRY_X: f32 = 100.0;
 
-    fn content() -> std::sync::Arc<crate::player_content::PlayerContent> {
+    /// Content with the test trial ([`trial`]).
+    pub(in crate::world) fn content() -> std::sync::Arc<crate::player_content::PlayerContent> {
         std::sync::Arc::new(crate::player_content::PlayerContent {
             instances: InstanceCatalog::build([trial()]),
             ..crate::player_content::PlayerContent::default()
@@ -1946,19 +1978,7 @@ pub(super) mod tests {
             ),
             ..crate::player_content::PlayerContent::default()
         });
-        let map = &mode.map;
-        let mut settings = crate::world::tests::settings(MANY_PLAYERS, MANY_PLAYERS as u32);
-        settings.instance_role = true;
-        settings.level =
-            LevelSpec::instance(&map.folder, &map.map_name, &map.coatlicue_path, map.frame);
-        let mut inside = SimWorld::new(
-            settings,
-            crate::login::WorldIds::random(0).expect("ids"),
-            std::sync::Arc::new(nw_sim_core::test_support::NoGround),
-            crate::world::tests::slot("inst-1"),
-            crate::combat::tests::test_combat(),
-            content,
-        );
+        let mut inside = instance_sim(&mode, content);
         assert_eq!(
             inside.open_instance(Uuid::from_u128(7), &mode.id, PHASE, Vec::new(), None, NOW),
             InstanceOpened::Opened
@@ -2070,19 +2090,7 @@ pub(super) mod tests {
             super::super::HandoffEnd::Moved
         );
         // The instance sim.
-        let map = &mode.map;
-        let mut settings = crate::world::tests::settings(MANY_PLAYERS, MANY_PLAYERS as u32);
-        settings.instance_role = true;
-        settings.level =
-            LevelSpec::instance(&map.folder, &map.map_name, &map.coatlicue_path, map.frame);
-        let mut inside = SimWorld::new(
-            settings,
-            crate::login::WorldIds::random(0).expect("ids"),
-            std::sync::Arc::new(nw_sim_core::test_support::NoGround),
-            crate::world::tests::slot("inst-1"),
-            crate::combat::tests::test_combat(),
-            content(),
-        );
+        let mut inside = instance_sim(&mode, content());
         assert_eq!(
             inside.open_instance(instance, &mode.id, PHASE, vec![character], None, NOW),
             InstanceOpened::Opened
@@ -2100,7 +2108,10 @@ pub(super) mod tests {
             })
             .expect("level info");
         let body = &level_info.body;
-        assert_eq!(&body[1..1 + map.map_name.len()], map.map_name.as_bytes());
+        assert_eq!(
+            &body[1..1 + mode.map.map_name.len()],
+            mode.map.map_name.as_bytes()
+        );
         assert!(
             body.windows(8).any(|window| window == PHASE.to_be_bytes()),
             "the instance phase"

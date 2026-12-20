@@ -352,11 +352,14 @@ impl SimWorld {
         position: Position,
         state: GameModeState,
     ) -> (u64, [u8; RAW_ID_LEN]) {
-        self.place_game_mode_entity_with(component, namespace, asset, position, state, Vec::new())
+        self.place_game_mode_entity_with(component, namespace, asset, position, state, |_| {
+            Vec::new()
+        })
     }
 
-    /// [`Self::place_game_mode_entity_on`] with the members `extra` after the game mode state
-    /// (an expedition's objectives, [`super::expedition_mode`]).
+    /// [`Self::place_game_mode_entity_on`] with the members `extra` makes from the entity's raw
+    /// id after the game mode state (the objectives of a slayer script game mode,
+    /// [`super::expedition_mode`]).
     pub(super) fn place_game_mode_entity_with(
         &mut self,
         component: u64,
@@ -364,7 +367,7 @@ impl SimWorld {
         asset: Option<[u8; RAW_ID_LEN]>,
         position: Position,
         state: GameModeState,
-        extra: Vec<BundleMember>,
+        extra: impl FnOnce(&[u8; RAW_ID_LEN]) -> Vec<BundleMember>,
     ) -> (u64, [u8; RAW_ID_LEN]) {
         let namespace = namespace ^ self.me.generation;
         let mut gde_ref = [0; RAW_ID_LEN];
@@ -393,7 +396,7 @@ impl SimWorld {
                     },
                 ]
                 .into_iter()
-                .chain(extra)
+                .chain(extra(&gde_ref))
                 .collect(),
             }
         });

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! What the game mode script of each expedition holds that the sim needs for its game mode
 //! entity ([`super::expedition_mode`]): the objective's tasks and what ends them, the run's time
-//! to beat, the objective's id and instance, where the run's end leaves the script state, the
+//! to beat, where the run's end leaves the script state, the
 //! delay of the state after it, what a mutated run's normal kill scores and what a gathered
 //! resource node scores (findings `2026-11-13-catacomb-erosion.md`, sections C15, C16 and E2).
 //!
@@ -13,10 +13,8 @@
 //! the entity sent in the retail expedition ledgers is one of these keys' CRC (811 ids counted
 //! once per ledger).
 //!
-//! **Observed** (ledgers, scratch `local-data/scratch-work/c15-expedition/runs/`): the
-//! objective id and instance are the same in every run of one expedition (Starstone
-//! `650374807`/`3812856275804359371` in runs 3, 30, 43 and 44); the run's end (the end time and
-//! the final score) leaves the script state at [`ExpeditionScript::end_done`] (24 runs), and one
+//! **Observed** (ledgers, scratch `local-data/scratch-work/c15-expedition/runs/`): the run's
+//! end (the end time and the final score) leaves the script state at [`ExpeditionScript::end_done`] (24 runs), and one
 //! more state follows after [`ExpeditionScript::victory_delay_ms`] (the shortest of each
 //! expedition's runs); a mutated run's normal kill points and kills for bonus are the score's
 //! rise at each `f963dc0c` step and the count that set `6974d92c` (Empyrean run 16, Tempest
@@ -58,8 +56,8 @@
 //! index is the rank of its component among the root row's stage components (the encounter
 //! roots file, [`super::encounter_roots`]).
 //!
-//! The objective id is the CRC of `SlayerScript` and a runtime entity id
-//! (`FUN_143248d10`): no capture explains its number, so the observed one is kept.
+//! The objective's id and instance come from the game mode entity's own id
+//! ([`super::expedition_mode::slayer_objective`]), not from this table.
 //!
 //! **Observed** (batch E2, `gwrun.sh` and `gathertie.py`: the gatherable states of 14 runs
 //! beside each rise of `gatherablesCollected`, `8f3d2f0e`): every rise comes 0.00 to 0.04 s
@@ -92,6 +90,9 @@ pub(super) enum TaskEvent {
     /// The stage of this index (the encounter's `EncounterComponent`s in stream order, as
     /// [`super::encounter_roots`] numbers them) of the encounter of this slice succeeded.
     StageSucceeded(&'static str, usize),
+    /// A player's gather of a node with this game event ended (a trial's quest object: Lost
+    /// Legacy's crown, [`super::trial_scripts`]).
+    Gathered(&'static str),
 }
 
 /// A task that ends at an event of the run.
@@ -104,7 +105,7 @@ pub(super) struct EventTask {
 }
 
 /// The task waiting at `done` ends when encounter `slice` succeeds.
-const fn succeeded(done: u8, slice: &'static str) -> EventTask {
+pub(super) const fn succeeded(done: u8, slice: &'static str) -> EventTask {
     EventTask {
         done,
         event: TaskEvent::EncounterSucceeded(slice),
@@ -112,7 +113,7 @@ const fn succeeded(done: u8, slice: &'static str) -> EventTask {
 }
 
 /// The task waiting at `done` ends when encounter `slice` starts.
-const fn started(done: u8, slice: &'static str) -> EventTask {
+pub(super) const fn started(done: u8, slice: &'static str) -> EventTask {
     EventTask {
         done,
         event: TaskEvent::EncounterStarted(slice),
@@ -120,19 +121,40 @@ const fn started(done: u8, slice: &'static str) -> EventTask {
 }
 
 /// The task waiting at `done` ends when a player uses an object of `slice`.
-const fn used(done: u8, slice: &'static str) -> EventTask {
+pub(super) const fn used(done: u8, slice: &'static str) -> EventTask {
     EventTask {
         done,
         event: TaskEvent::ObjectUsed(slice),
     }
 }
 
+/// The task waiting at `done` ends when a player gathers a node with the game event `event`.
+pub(super) const fn gathered(done: u8, event: &'static str) -> EventTask {
+    EventTask {
+        done,
+        event: TaskEvent::Gathered(event),
+    }
+}
+
 /// The task waiting at `done` ends when stage `stage` of encounter `slice` succeeds.
-const fn stage_succeeded(done: u8, slice: &'static str, stage: usize) -> EventTask {
+pub(super) const fn stage_succeeded(done: u8, slice: &'static str, stage: usize) -> EventTask {
     EventTask {
         done,
         event: TaskEvent::StageSucceeded(slice, stage),
     }
+}
+
+/// The objective of a slayer script: its root, its tasks and what ends them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ScriptObjective {
+    /// The index of the root task (Observed: the client's objective call).
+    pub(super) root_index: u8,
+    /// The tasks in the script's order: index and localization key (Observed: the client).
+    pub(super) tasks: &'static [(u8, &'static str)],
+    /// The tasks that end when a player stands in a trigger area.
+    pub(super) area_tasks: &'static [AreaTask],
+    /// The tasks that end at an event of the run, by their done counts.
+    pub(super) event_tasks: &'static [EventTask],
 }
 
 /// One expedition's script values.
@@ -142,10 +164,6 @@ pub(super) struct ExpeditionScript {
     pub(super) game_mode: &'static str,
     /// `timeToBeat`, seconds (Observed: the first state of every retail run).
     pub(super) time_to_beat_s: u64,
-    /// The objective id of the game mode entity's objective (Observed).
-    pub(super) objective: u32,
-    /// The objective's instance (Observed).
-    pub(super) instance: u64,
     /// The index of the objective's root task (Observed: the client's objective call).
     pub(super) root_index: u8,
     /// The tasks in the script's order: index and localization key (Observed: the client).
@@ -172,6 +190,18 @@ pub(super) struct ExpeditionScript {
     pub(super) scored: bool,
 }
 
+impl ExpeditionScript {
+    /// Its objective.
+    pub(super) const fn objective(&self) -> ScriptObjective {
+        ScriptObjective {
+            root_index: self.root_index,
+            tasks: self.tasks,
+            area_tasks: self.area_tasks,
+            event_tasks: self.event_tasks,
+        }
+    }
+}
+
 /// The points of a Tempest's Heart normal kill in a mutated run (Observed: +20 at each scoring
 /// `f963dc0c` step of runs 20 and 34).
 const TEMPEST_KILL_POINTS: u64 = 20;
@@ -185,8 +215,6 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
     ExpeditionScript {
         game_mode: "DungeonAmrine",
         time_to_beat_s: 1_200,
-        objective: 3_960_058_765,
-        instance: 483_597_892_780_232_859,
         root_index: 16,
         tasks: &[
             (1, "@dungeon_amrine_task_explore"),
@@ -228,8 +256,6 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
     ExpeditionScript {
         game_mode: "DungeonShatteredObelisk",
         time_to_beat_s: 2_400,
-        objective: 650_374_807,
-        instance: 3_812_856_275_804_359_371,
         root_index: 27,
         tasks: &[
             (1, "@dungeon_everfall_task_explore"),
@@ -309,8 +335,6 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
     ExpeditionScript {
         game_mode: "DungeonRestlessShores01",
         time_to_beat_s: 2_400,
-        objective: 3_105_997_767,
-        instance: 9_788_660_262_788_316_467,
         root_index: 27,
         tasks: &[
             (2, "@dungeon_restlessshores01_task_break_in"),
@@ -400,8 +424,6 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
     ExpeditionScript {
         game_mode: "DungeonEbonscale00",
         time_to_beat_s: 2_400,
-        objective: 1_427_766_700,
-        instance: 11_749_352_901_103_350_115,
         root_index: 18,
         tasks: &[
             (1, "@dungeon_ebonscale00_task_enter_cave"),
@@ -468,8 +490,6 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
     ExpeditionScript {
         game_mode: "DungeonEdengrove00",
         time_to_beat_s: 1_800,
-        objective: 405_724_038,
-        instance: 7_198_467_369_654_310_299,
         root_index: 21,
         tasks: &[
             (1, "@dungeon_edengrove00_task_find_source"),
@@ -527,8 +547,6 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
     ExpeditionScript {
         game_mode: "DungeonReekwater00",
         time_to_beat_s: 2_100,
-        objective: 3_523_980_708,
-        instance: 2_638_339_741_526_741_819,
         root_index: 25,
         tasks: &[
             (1, "@dungeon_reekwater_task_entry_01"),
@@ -603,8 +621,6 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
     ExpeditionScript {
         game_mode: "DungeonCutlassKeys00",
         time_to_beat_s: 2_700,
-        objective: 65_364_582,
-        instance: 1_875_509_471_452_988_795,
         root_index: 30,
         tasks: &[
             (1, "@dungeon_cutlasskeys00_task_explore"),
@@ -670,8 +686,6 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
     ExpeditionScript {
         game_mode: "DungeonGreatCleave01",
         time_to_beat_s: 2_400,
-        objective: 2_740_710_793,
-        instance: 2_179_753_549_594_230_851,
         root_index: 22,
         tasks: &[
             (1, "@dungeon_greatcleave01_task_explore"),
@@ -721,8 +735,6 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
     ExpeditionScript {
         game_mode: "DungeonShatterMtn00",
         time_to_beat_s: 3_600,
-        objective: 3_709_721_095,
-        instance: 629_729_803_651_660_827,
         root_index: 35,
         tasks: &[
             (1, "@dungeon_shattermtn00_task_explore_entry"),
@@ -813,8 +825,6 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
     ExpeditionScript {
         game_mode: "DungeonBrimstoneSands00",
         time_to_beat_s: 3_300,
-        objective: 2_736_271_093,
-        instance: 5_055_147_868_575_381_779,
         root_index: 11,
         tasks: &[
             (1, "@dungeon_brimstone_task_defeat_shai"),
@@ -849,8 +859,6 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
     ExpeditionScript {
         game_mode: "DungeonFirstLight01",
         time_to_beat_s: 2_700,
-        objective: 1_404_333_755,
-        instance: 6_374_506_798_861_968_947,
         root_index: 25,
         tasks: &[
             (1, "@dungeon_firstlight01_task_explore"),
@@ -916,8 +924,6 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
     ExpeditionScript {
         game_mode: "DungeonGreatCleave00",
         time_to_beat_s: 2_400,
-        objective: 3_352_378_451,
-        instance: 10_359_328_732_029_568_963,
         root_index: 19,
         tasks: &[
             (1, "@dungeon_greatcleave00_task_explore"),

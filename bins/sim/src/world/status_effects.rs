@@ -1808,7 +1808,7 @@ impl SimWorld {
         };
         // Health values of a few thousand.
         let amount = tick.health.abs().round() as u32;
-        let god = self.is_god(entity);
+        let damage_proof = self.takes_no_damage(entity);
         // The max health after a damage that does not kill; `None` for a kill.
         let survived = {
             let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) else {
@@ -1824,8 +1824,8 @@ impl SimWorld {
                 self.healed_passives((tick.source, number), healed, now_ms);
                 return;
             }
-            // A player in god mode takes no damage over time.
-            if god {
+            // A player in god mode or in a shielding cutscene takes no damage over time.
+            if damage_proof {
                 return;
             }
             (amount < vitals.health.current()).then(|| {

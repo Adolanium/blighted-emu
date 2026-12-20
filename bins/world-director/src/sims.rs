@@ -674,6 +674,7 @@ mod tests {
             capacity: 5,
             ends_at_ms: None,
             war: None,
+            run_ended: false,
         }
     }
 

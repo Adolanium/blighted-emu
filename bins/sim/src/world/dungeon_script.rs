@@ -343,6 +343,8 @@ pub(super) struct BossPhaseData {
     pub(super) phases: Vec<BossPhaseConfig>,
     /// Whether each user wave of its encounter ended, by wave number.
     pub(super) waves_ended: Vec<bool>,
+    /// The names of its encounter's stages that run now.
+    pub(super) running_stages: Vec<String>,
 }
 
 /// One mob an encounter spawned.
@@ -1031,6 +1033,11 @@ impl DungeonRun {
         &self.script
     }
 
+    /// Whether it runs the daily twins of a trial's encounters ([`trial_variant`]).
+    pub(super) const fn daily(&self) -> bool {
+        self.daily
+    }
+
     /// Whether its run ended (every encounter done, or an expedition's last boss task).
     pub(super) const fn completed(&self) -> bool {
         self.completed
@@ -1383,6 +1390,13 @@ impl DungeonRun {
                             .is_some_and(|stage| stage.status == StageStatus::Done)
                     })
                     .collect();
+                let running_stages: Vec<String> = encounter
+                    .stages
+                    .iter()
+                    .zip(&run.stages)
+                    .filter(|(_, stage)| stage.status == StageStatus::Running)
+                    .map(|(stage, _)| stage.name.clone())
+                    .collect();
                 run.mobs
                     .iter()
                     .filter(|mob| !mob.gone)
@@ -1397,6 +1411,7 @@ impl DungeonRun {
                             mob: mob.entity,
                             phases: phases.clone(),
                             waves_ended: waves_ended.clone(),
+                            running_stages: running_stages.clone(),
                         })
                     })
             })
@@ -3471,8 +3486,9 @@ fn objective_met(
                 sent(EVENT_TRIGGER) || (run.engaged && run.stages[stage].due.is_empty())
             }
         }
-        // A player ended it, and no player plays it now. Inferred: with more than one player
-        // the stage waits for the last one (each retail run of these trials had one player).
+        // The player ended it, and does not play it now. All 12 cutscene objectives of build
+        // 25810808 are in solo trials (`IsSoloTrial`, one player: `SOLO_CAPACITY`), so no
+        // second player can still play it.
         ObjectiveSpec::CutsceneFinished { cutscene } => {
             let id = lowercase_crc32(cutscene);
             run.cutscenes_ended
@@ -3936,6 +3952,9 @@ impl SimWorld {
     /// trial's daily end ([`super::soul_trials`]).
     fn instance_run_ended(&mut self, run: &DungeonRun, why: &str, now_ms: u64) {
         tracing::info!(instance = %run.instance, why, "instance run ended");
+        if let Some(instance_run) = self.instance_run.as_mut() {
+            instance_run.mark_run_ended();
+        }
         self.complete_mutated_instance(now_ms);
         self.complete_expedition_run(now_ms);
         self.game_mode_completed(now_ms);
@@ -7587,6 +7606,41 @@ mod tests {
         assert_eq!(host.removed, [1, 2, 3], "the slice's end takes them");
     }
 
+    /// Every cutscene objective of the level scripts is in a solo trial, which takes one player
+    /// ([`ObjectiveSpec::CutsceneFinished`]): no second player can still play the cutscene.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn every_cutscene_objective_is_in_a_one_player_trial() {
+        use nw_content::ContentBundle;
+        use nw_content::instances::{InstanceCatalog, InstanceKind};
+        use nw_world::dungeon_scripts::DungeonScripts;
+        /// The cutscene objectives of build 25810808.
+        const CUTSCENE_OBJECTIVES: usize = 12;
+        let layout = nw_content::layout::repo_layout();
+        let scripts = DungeonScripts::load(&layout).expect("dungeon scripts file");
+        let bundle = ContentBundle::load(&layout).expect("bundle");
+        let catalog = InstanceCatalog::from_tables(&bundle.tables);
+        let mut found = 0;
+        for (mode, level) in &scripts.game_modes {
+            let objectives = level
+                .encounters
+                .iter()
+                .flat_map(|encounter| &encounter.stages)
+                .flat_map(|stage| &stage.objectives)
+                .filter(|objective| {
+                    matches!(objective.kind, ObjectiveSpec::CutsceneFinished { .. })
+                })
+                .count();
+            if objectives > 0 {
+                let instance = catalog.by_id(mode).expect(mode);
+                assert_eq!(instance.kind, InstanceKind::SoloTrial, "{mode}");
+                assert_eq!(instance.capacity, 1, "{mode}");
+                found += objectives;
+            }
+        }
+        assert_eq!(found, CUTSCENE_OBJECTIVES);
+    }
+
     /// The retail hallway waves room (`dg_enc_catacombs_hallway_waves` of the tile file): four
     /// waves of 2, 2, 2 and 3 of one family, each 3 s after the kill that ends the one before:
     /// one death since the first wave, then two since each later wave began, as in `CATACOMBS5`
@@ -8597,5 +8651,33 @@ mod tests {
             run.success_event_of(0).map(|(_, _, event)| event),
             Some(SOUL_EVENT)
         );
+    }
+
+    /// Live 2026-12-20 01:05Z: the Lost Legacy run had ended (every encounter done), and the
+    /// next entry stood in the ended run. The run's end goes to the director in the instance
+    /// beat, which then gives the next entry a new run.
+    #[test]
+    fn an_ended_run_tells_the_director_in_the_instance_beat() {
+        use super::super::instances::tests::{content, instance_sim, trial};
+        use crate::world::tests::NOW;
+        const INSTANCE: Uuid = Uuid::from_u128(7);
+        const PHASE: u64 = 1;
+        let mode = trial();
+        let mut world = instance_sim(&mode, content());
+        assert_eq!(
+            world.open_instance(INSTANCE, &mode.id, PHASE, Vec::new(), None, NOW),
+            nw_bus::InstanceOpened::Opened
+        );
+        let run_ended = |world: &mut SimWorld| {
+            world
+                .instance_beat(NOW)
+                .and_then(|beat| beat.running)
+                .expect("running")
+                .run_ended
+        };
+        assert!(!run_ended(&mut world), "the run goes on");
+        let run = DungeonRun::new(INSTANCE, script(vec![boss_encounter()]));
+        world.instance_run_ended(&run, "every encounter done", NOW);
+        assert!(run_ended(&mut world), "the run ended");
     }
 }

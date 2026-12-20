@@ -5873,6 +5873,10 @@
               "proof": "tests"
             },
             {
+              "check": "A trial or expedition on the open world level has its respawn points as retail (2026-12-19, tests only; live bug 2026-12-19, game VM). Bug: a player who died in the Lost Legacy trial (`QuestGawain`) came back at an open world camp 270 m away, outside the trial's area, under the ground the client had loaded; three relogs and the unstuck kept it there. Cause: the sim gave no respawn points to a run on the open world level. A run's points are now the level's points in its map's frame (`WorldBounds`): one for each of the 14 open world trials, 6 for Ebonscale, as retail (`QuestSeraphim`: three respawns on the open world's point at 4879.51 5202.16 97.49). The exit was right: retail and our server both put the player back where it entered (Lost Legacy, 6825.8 2901.9 77.2). Retail Dracula trial (own level, `To-Face-the-End-1`): seven respawns landed on its level's two points, the same rule. Every trial, raid trial and expedition of build 25810808 has at least one point in its frame.",
+              "proof": "tests"
+            },
+            {
               "check": "The daily soul trial opens again after its daily reset (2026-12-12, tests): its reward counts on the reward's loot limit (`DailySoloTrialLimit`, 1 a day) and a second firing that day gives the limit's reached event; the done flag clears once that limit's count ended. Before, the done flag never cleared. Open: retail's own reset rule is Inferred from the data (no capture has one character on two days).",
               "proof": "tests"
             },
@@ -5893,7 +5897,7 @@
               "proof": "none"
             },
             {
-              "check": "Lost Legacy trial boss (2026-12-19, tests only; Discord thread 1579834367860023417; needs `content-tool dungeon-scripts` and `content-tool ai-data`): the boss phase comes from the boss slice's `m_bossPhaseData` for every encounter boss, so `Lost_Monarch` goes through phases 0 to 8 at the retail stage ends and health shares (capture `12a_msq_24_defeatgawain-Lost-Legacy`). He takes no hits in phases 0 and 2 with no Immune display, stands by in his intro, the wait stage ends when a living player comes into the 14.142 m detection volume of `AreaBossIGC` (3 retail runs: 10.2, 7.1 and 7.6 s), the IGC stage ends when the players end or skip its cutscene (6705; retail skips at 5.23 and 12.83 s) or at its 56 s limit, `Intro_Complete` comes 3.066 s into his intro, and his instance tree runs his base tree. A hit on a mob that takes no hits is refused as `target_invulnerable`. Why his life bar did not show is still Unknown.",
+              "check": "Lost Legacy trial boss (2026-12-19, tests only; Discord thread 1579834367860023417; needs `content-tool dungeon-scripts` and `content-tool ai-data`): the boss phase comes from the boss slice's `m_bossPhaseData` for every encounter boss, so `Lost_Monarch` goes through phases 0 to 8 at the retail stage ends and health shares (capture `12a_msq_24_defeatgawain-Lost-Legacy`). He takes no hits in phases 0 and 2 with no Immune display, stands by in his intro, the wait stage ends when a living player comes into the 14.142 m detection volume of `AreaBossIGC` (3 retail runs: 10.2, 7.1 and 7.6 s), the IGC stage ends when the players end or skip its cutscene (6705; retail skips at 5.23 and 12.83 s) or at its 56 s limit, `Intro_Complete` comes 3.066 s into his intro, and his instance tree runs his base tree. A hit on a mob that takes no hits is refused as `target_invulnerable`. Live 2026-12-20 (VM): the fight, phases, kill and task worked, but the life bar still did not show. A mob card with no vitals category now leaves the category out, as retail does (retail sent no category on 821 creature cards, `Lost_Monarch` among them, and never 0; we sent 0). That this brings the life bar back is Inferred until a live test.",
               "proof": "tests"
             },
             {
@@ -6967,7 +6971,8 @@
     }
   ],
   "nextSteps": [
-    "**Live test of the Lost Legacy trial boss (2026-12-19):** rebuild the content with `content-tool dungeon-scripts` and `content-tool ai-data` first. Enter the trial: the boss should stand still through the intro, then show his life bar, take hits and fight. Run it twice: once skip the intro cutscene (the fight should start about 3 s after the skip), once watch it to its end. Kill him: `Defeat Sir Gawain` should complete. Send the server log and a client trace of the run.",
+    "**Live test of a death in an open world trial (2026-12-19):** enter the Lost Legacy trial and die there. Respawn: the player should stand at the trial's start, by the door inside the trial, not at a camp outside. Then leave the trial by its menu: the player should stand on the ground at the door outside.",
+    "**Live test of the Lost Legacy trial boss (2026-12-19):** rebuild the content with `content-tool dungeon-scripts` and `content-tool ai-data` first. Live 2026-12-20: the intro, skip, hits, kill and task worked; the life bar did not show. Next run (with the no-category card fix): the boss should show his life bar. Other expedition mobs should keep theirs. Send the server log and a client trace of the run.",
     "**Live test of the autorun, boost items and scriptless modes (2026-12-19):** rebuild the content with `content-tool player-attacks` first. Press the autorun key: the body should run forward with no key held, and stop at the next press. Use a gemstone dust from a quick slot: its effect should start. On a game pad, the stick should move as before.",
     "**Live test of the gather start (2026-12-19):** chop a tree, mine a vein, loot a large chest and a supply crate that stands up high. Each should start with its own animation, with no crouch first. Picking plants by hand should still crouch. Loot a large chest for its whole time: the loot move should play without a stand between, and mining should swing once a swing to its end.",
     "**Live test of the bow and growth fixes (2026-12-18, PC):** with the bow on keys and on a game pad, fire aimed shots and fast hip shots: the aim should not stutter and no extra arrow should fly. Start Amidst the Wreckage and hit the corruption growths from range with a bow or musket: each should take the hits, explode and count for the quest.",
@@ -7112,7 +7117,11 @@
     "**Fountain climb (open, 2026-12-17):** a climb onto a town water fountain looks wrong on our server. Record the same climb on retail with the capture app and a client trace, then on our server, and compare the two before any fix."
   ],
   "done": [
-    "**Lost Legacy trial boss (2026-12-19):** the boss now goes through his retail phases, holds through his intro and then takes hits. A skip of the intro cutscene starts the fight at once. Tests only; not played live yet.",
+    "**Trial game mode (2026-12-20):** soul trials and raid trials now get the same hidden game mode object retail sends: the trial's objective, its timers and the player's trial flags (no durability loss, revive on exit). A player who leaves a trial dead now comes back to life, so the exit no longer waits for a respawn. Expeditions now name their objective from their own object, as the client expects. Tests only; not played live yet.",
+    "**Trial steps and boss fight (2026-12-20):** the soul trial and raid trial tracker now shows its steps and moves like retail: walking into the right place, an encounter or stage ending, the Lost Legacy crown and the boss kill each tick off their step. A daily run ends every step but the exit at the boss kill; a story run ends up to the boss step. The boss fight flag now comes on when the boss starts its fight and goes at a wipe reset or a daily kill, as in the retail recordings.",
+    "**Cutscene shield (2026-12-20):** a player in a cutscene now takes no damage, and the client shows it, as in the retail recordings: on in the open world, the expeditions, the catacombs and most trials; off in the tutorial and the four trials whose cutscenes never shielded. Asena (The Wolf's Den) no longer shows Immune; she takes no hits in her intro, her two channels and the Morgaine scene.",
+    "**Death in an open world trial (2026-12-19):** a player who dies in a soul trial on the open world map now respawns at the trial's start, not at a camp outside the trial under the ground. Tests only; not played live yet.",
+    "**Lost Legacy trial boss (2026-12-19):** the boss now goes through his retail phases, holds through his intro and then takes hits. A skip of the intro cutscene starts the fight at once. Live 2026-12-20: fight and kill work. Mobs with no vitals category no longer send category 0 (retail sends none); this should bring back the boss life bar. Tests only for that part. A new entry after the run ended now gets a new run (the director closes the empty ended instance); before, it joined the ended run (live 2026-12-20). A run that did not end still takes its player back. Tests only.",
     "**Autorun, boost items and scriptless modes (2026-12-19):** autorun now runs, gemstone dusts and oakflesh balms take effect, and a game mode with no level script no longer rebuilds its gates each tick. Tests only; not played live yet.",
     "**One loot, one animation (2026-12-19):** a gather keeps one animation start for as long as the player gathers, as retail. A large chest no longer crouches and stands again every 1.9 s, and a pick still swings once a swing. Tests only; not played live yet.",
     "**Gather and loot start animation (2026-12-19):** a tree chop, a mining vein, a chest or a supply crate now starts with its own animation, not with the crouched ground gather first. Tests only; not played live yet.",
@@ -7503,5 +7512,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-19",
-  "lastCommit": "45c2cbb8"
+  "lastCommit": "679d781f"
 }

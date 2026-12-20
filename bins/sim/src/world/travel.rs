@@ -4344,23 +4344,21 @@ mod tests {
         );
     }
 
-    /// Inside an expedition a respawn point near the player becomes its only home point (kind
-    /// 10, as retail's); a death respawns on it and names it as used, with its 30 s cooldown.
-    #[test]
-    fn an_expedition_respawn_point_is_the_home_point_and_the_respawn_lands_on_it() {
-        use super::super::dungeon_respawns::{
-            DUNGEON_POINT_COOLDOWN_MS, DUNGEON_POINT_KIND, DUNGEON_POINT_REACH_M,
-        };
+    /// The test player of the instance runs.
+    const DIVER: u64 = 77;
+
+    /// A sim of `mode`'s map with the respawn landmarks `landmarks` that runs an instance of
+    /// `mode` and holds [`DIVER`], spawned.
+    fn instance_run_with(
+        mode: &nw_content::instances::InstanceMode,
+        landmarks: Vec<[f32; 3]>,
+    ) -> (SimWorld, Entity) {
         use crate::world::tests::{SERVER_TIME, admit_at, settings, slot};
         /// Players the test sim takes.
         const PLAYERS: usize = 4;
         /// The test run's phase.
         const RUN_PHASE: u64 = 3;
-        /// The test player.
-        const DIVER: u64 = 77;
-        const POINT: [f32; 3] = [40.0, 30.0, 5.0];
-        let mode = crate::world::instances::tests::trial();
-        let map = mode.map.clone();
+        let map = &mode.map;
         let mut settings = settings(PLAYERS, PLAYERS as u32);
         settings.instance_role = true;
         settings.level = nw_messages::LevelSpec::instance(
@@ -4371,7 +4369,7 @@ mod tests {
         );
         let content = Arc::new(crate::player_content::PlayerContent {
             instances: nw_content::instances::InstanceCatalog::build([mode.clone()]),
-            dungeon_landmarks: vec![POINT],
+            dungeon_landmarks: landmarks,
             ..crate::player_content::PlayerContent::default()
         });
         let mut world = SimWorld::new(
@@ -4401,6 +4399,30 @@ mod tests {
             .get_mut::<Vitals>(entity)
             .expect("vitals")
             .spawned = true;
+        (world, entity)
+    }
+
+    /// Player `entity` dies at `now_ms`.
+    fn kill(world: &mut SimWorld, entity: Entity, now_ms: u64) {
+        let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
+        let max = vitals.health.max();
+        vitals.health.take(max);
+        vitals.dead_since_ms = Some(now_ms);
+    }
+
+    /// Inside an expedition a respawn point near the player becomes its only home point (kind
+    /// 10, as retail's); a death respawns on it and names it as used, with its 30 s cooldown.
+    #[test]
+    fn an_expedition_respawn_point_is_the_home_point_and_the_respawn_lands_on_it() {
+        use super::super::dungeon_respawns::{
+            DUNGEON_POINT_COOLDOWN_MS, DUNGEON_POINT_KIND, DUNGEON_POINT_REACH_M,
+        };
+        const POINT: [f32; 3] = [40.0, 30.0, 5.0];
+        /// The map's frame: it holds the point.
+        const FRAME: [f32; 4] = [0.0, 0.0, 64.0, 64.0];
+        let mut mode = crate::world::instances::tests::trial();
+        mode.map.frame = FRAME;
+        let (mut world, entity) = instance_run_with(&mode, vec![POINT]);
         let near = Position {
             x: POINT[0] + DUNGEON_POINT_REACH_M - 1.0,
             y: POINT[1],
@@ -4417,12 +4439,7 @@ mod tests {
             (DUNGEON_POINT_KIND, POINT)
         );
         assert!(homes.home_point_id.is_none(), "not used yet");
-        {
-            let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
-            let max = vitals.health.max();
-            vitals.health.take(max);
-            vitals.dead_since_ms = Some(NOW);
-        }
+        kill(&mut world, entity, NOW);
         let later = NOW + world.combat.min_respawn_ms;
         let at = world
             .request_respawn(&connection(DIVER), None, later)
@@ -4435,6 +4452,45 @@ mod tests {
         assert_eq!(
             point.cooldown_end_ns,
             (world.unix_ms() + DUNGEON_POINT_COOLDOWN_MS) * NS_PER_MS
+        );
+    }
+
+    /// Live 2026-12-19 (game VM): a player who died in the `QuestGawain` soul trial named an open
+    /// world camp and came back 270 m away (6685.15 3135.69 47.19), outside the trial's frame,
+    /// under the ground the client had loaded. Retail `QuestSeraphim` (see
+    /// [`super::super::dungeon_respawns`]): a death in a trial on the open world level lands on
+    /// the trial's point, the landmark in its frame.
+    #[test]
+    fn a_death_in_an_open_world_trial_respawns_at_the_trial_s_point() {
+        /// The `QuestGawain` map row (data, build 25810808): `WorldBounds` and its teleport.
+        const GAWAIN_FRAME: [f32; 4] = [6_786.0, 2_882.0, 96.0, 96.0];
+        const GAWAIN_TELEPORT: [f32; 3] = [6_831.0, 2_907.0, 78.0];
+        /// The open world's respawn landmarks of `QuestGawain` and `QuestSeraphim` (data).
+        const GAWAIN_POINT: [f32; 3] = [6_828.627_4, 2_905.132_3, 76.999_99];
+        const SERAPHIM_POINT: [f32; 3] = [4_879.506, 5_202.161, 97.497_19];
+        /// The live death place and the camp the client named.
+        const DIED_AT: Position = Position {
+            x: 6_831.332_5,
+            y: 2_903.434_6,
+            z: 77.121_88,
+        };
+        const NAMED_CAMP: u64 = 1_865_035_563_940_369_187;
+        let mut mode = crate::world::instances::tests::trial();
+        mode.id = "QuestGawain".to_owned();
+        mode.map.folder = nw_messages::level_info::OPEN_WORLD_LEVEL.folder.to_owned();
+        mode.map.frame = GAWAIN_FRAME;
+        mode.map.teleports[0].position = GAWAIN_TELEPORT;
+        let (mut world, entity) = instance_run_with(&mode, vec![SERAPHIM_POINT, GAWAIN_POINT]);
+        world.place_player(entity, DIED_AT, None, Placement::Drop, NOW);
+        kill(&mut world, entity, NOW);
+        let later = NOW + world.combat.min_respawn_ms;
+        let at = world
+            .request_respawn(&connection(DIVER), Some(NAMED_CAMP), later)
+            .expect("respawn");
+        assert_eq!(
+            [at.x, at.y, at.z],
+            GAWAIN_POINT,
+            "the trial's point, not the camp or another trial's point"
         );
     }
 
