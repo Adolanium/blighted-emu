@@ -343,6 +343,8 @@ pub(super) struct BossPhaseData {
     pub(super) phases: Vec<BossPhaseConfig>,
     /// Whether each user wave of its encounter ended, by wave number.
     pub(super) waves_ended: Vec<bool>,
+    /// The names of its encounter's stages that run now.
+    pub(super) running_stages: Vec<String>,
 }
 
 /// One mob an encounter spawned.
@@ -1388,6 +1390,13 @@ impl DungeonRun {
                             .is_some_and(|stage| stage.status == StageStatus::Done)
                     })
                     .collect();
+                let running_stages: Vec<String> = encounter
+                    .stages
+                    .iter()
+                    .zip(&run.stages)
+                    .filter(|(_, stage)| stage.status == StageStatus::Running)
+                    .map(|(stage, _)| stage.name.clone())
+                    .collect();
                 run.mobs
                     .iter()
                     .filter(|mob| !mob.gone)
@@ -1402,6 +1411,7 @@ impl DungeonRun {
                             mob: mob.entity,
                             phases: phases.clone(),
                             waves_ended: waves_ended.clone(),
+                            running_stages: running_stages.clone(),
                         })
                     })
             })
