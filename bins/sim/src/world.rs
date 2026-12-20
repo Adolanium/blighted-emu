@@ -5276,6 +5276,10 @@ impl SimWorld {
             return Ok(());
         };
         match &message {
+            ClientFacetMsg::RequestSuicide { .. } => {
+                self.give_up_deaths_door(entity, number, now_ms);
+                return Ok(());
+            }
             ClientFacetMsg::CancelInteraction { interaction, .. } => {
                 self.interaction_ended(entity, *interaction, now_ms);
                 self.cancel_gather(entity, *interaction, now_ms);

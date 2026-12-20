@@ -432,6 +432,7 @@ impl LevelFlow {
             | ClientFacetMsg::EquipItem { .. }
             | ClientFacetMsg::ReturnToMainWorld { .. }
             | ClientFacetMsg::LookingThroughLoadout { .. }
+            | ClientFacetMsg::RequestSuicide { .. }
             | ClientFacetMsg::AcceptObjective { .. }
             | ClientFacetMsg::CompleteObjective { .. }
             | ClientFacetMsg::SetCraftingDetails { .. }

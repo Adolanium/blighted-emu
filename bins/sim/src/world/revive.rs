@@ -172,6 +172,32 @@ impl SimWorld {
             self.player_died(entity, number, number, connection);
         }
     }
+
+    /// Player `number` (`entity`) gives up at death's door at `now_ms` (3897 `RequestSuicide`,
+    /// the hold-interact prompt of the downed screen): it dies now, as at the door's end, and
+    /// may ask for its respawn. A player that is not down gets nothing (Inferred: the client
+    /// asks it at death's door; the alive form is its debug command `nw_requestSuicide`).
+    /// Returns whether the player died.
+    pub(super) fn give_up_deaths_door(&mut self, entity: Entity, number: u64, now_ms: u64) -> bool {
+        let Some(connection) = self
+            .world
+            .get::<Player>(entity)
+            .map(|player| player.connection.clone())
+        else {
+            return false;
+        };
+        let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) else {
+            return false;
+        };
+        let Some(since) = vitals.deaths_door_since_ms else {
+            tracing::debug!(player = number, "give up refused: not at death's door");
+            return false;
+        };
+        vitals.close_deaths_door(now_ms.saturating_sub(since), now_ms);
+        tracing::debug!(player = number, "gave up at death's door");
+        self.player_died(entity, number, number, connection);
+        true
+    }
 }
 
 #[cfg(test)]
@@ -283,6 +309,35 @@ mod tests {
             (dead.downed(), dead.dead_since_ms, dead.deaths_door_ms),
             (false, Some(NOW + 2_430), Some(2_430)),
             "retail NH-MSQ-5.1: b 2430"
+        );
+    }
+
+    #[test]
+    fn a_downed_player_that_gives_up_dies_at_once_and_an_upright_one_does_not() {
+        /// The time from the fall to the give up.
+        const HELD_MS: u64 = 3_000;
+        let mut world = door_world();
+        let dead = world.player_by_number(DEAD).expect("player");
+        assert!(
+            !world.give_up_deaths_door(dead, DEAD, NOW),
+            "not at death's door"
+        );
+        assert_eq!(vitals_of(&mut world, DEAD).dead_since_ms, None);
+        world.apply_hit(DEAD, REVIVER, LETHAL, 0, NOW);
+        assert!(vitals_of(&mut world, DEAD).downed());
+        assert!(world.give_up_deaths_door(dead, DEAD, NOW + HELD_MS));
+        let given_up = vitals_of(&mut world, DEAD);
+        assert_eq!(
+            (
+                given_up.downed(),
+                given_up.dead_since_ms,
+                given_up.deaths_door_ms
+            ),
+            (false, Some(NOW + HELD_MS), Some(HELD_MS))
+        );
+        assert!(
+            !world.give_up_deaths_door(dead, DEAD, NOW + HELD_MS + 1),
+            "dead already"
         );
     }
 

@@ -204,6 +204,8 @@ pub const GAME_MODE_SCHEDULER_REFRESHED_TYPE_INDEX: u64 = 6426;
 pub const RECEIVE_STORAGE_SEARCH_ITEMS_TYPE_INDEX: u64 = 7048;
 /// Type index of `PlayerComponentServerFacet_RequestSetIsLookingThroughLoadout`.
 pub const LOOKING_THROUGH_LOADOUT_TYPE_INDEX: u64 = 3970;
+/// Type index of `VitalsComponentServerFacet_RequestSuicide`.
+pub const REQUEST_SUICIDE_TYPE_INDEX: u64 = 3897;
 /// The ingredient kind of an item named by its id (beach-quests note: every captured ingredient).
 pub const INGREDIENT_ITEM: u8 = 1;
 
@@ -490,6 +492,16 @@ pub enum ClientFacetMsg {
         header: FacetHeader,
         /// Whether the inventory is open.
         looking: bool,
+    },
+    /// 3897: the client gives up: the downed player holds the interact key at death's door.
+    /// One flag after the header (Inferred from the client: its debug command
+    /// `nw_requestSuicide`, `FUN_141018f30`, sends one bool, 1 for an argument above 0; its
+    /// death action `FUN_14290a630` sends its `SkipDeathsDoor` value). No retail capture has it.
+    RequestSuicide {
+        /// The header (the player's `VitalsComponent`).
+        header: FacetHeader,
+        /// Whether the player skips death's door (dies at once instead of going down first).
+        skip_deaths_door: bool,
     },
     /// 502: the client asks to leave the tutorial for the open world.
     ReturnToMainWorld {
@@ -797,6 +809,12 @@ impl ClientFacetMsg {
                     looking: reader.u8()? != 0,
                 })
             }),
+            REQUEST_SUICIDE_TYPE_INDEX => read(|header, reader| {
+                Ok(Self::RequestSuicide {
+                    header,
+                    skip_deaths_door: reader.u8()? != 0,
+                })
+            }),
             RETURN_TO_MAIN_WORLD_TYPE_INDEX => read(|header, reader| {
                 Ok(Self::ReturnToMainWorld {
                     header,
@@ -942,6 +960,7 @@ impl ClientFacetMsg {
             Self::SetReplicateStorage { .. } => SET_REPLICATE_STORAGE_TYPE_INDEX,
             Self::CancelInteraction { .. } => CANCEL_INTERACTION_TYPE_INDEX,
             Self::LookingThroughLoadout { .. } => LOOKING_THROUGH_LOADOUT_TYPE_INDEX,
+            Self::RequestSuicide { .. } => REQUEST_SUICIDE_TYPE_INDEX,
             Self::ReturnToMainWorld { .. } => RETURN_TO_MAIN_WORLD_TYPE_INDEX,
             Self::AcceptObjective { .. } => ACCEPT_OBJECTIVE_TYPE_INDEX,
             Self::CompleteObjective { .. } => COMPLETE_OBJECTIVE_TYPE_INDEX,
@@ -992,6 +1011,10 @@ impl ClientFacetMsg {
             | Self::LookingThroughLoadout {
                 header,
                 looking: flag,
+            }
+            | Self::RequestSuicide {
+                header,
+                skip_deaths_door: flag,
             } => {
                 header.write(&mut writer);
                 writer.boolean(*flag);
@@ -2099,6 +2122,33 @@ mod tests {
             }))
         );
         assert_writes_back(SET_REPLICATE_STORAGE_TYPE_INDEX, &body);
+    }
+
+    #[test]
+    fn the_give_up_call_reads_its_header_and_its_flag() {
+        // Made up: the header of the loadout test with the flag set and clear.
+        const SKIP: &str = "8e03e9c98d27619daef701000000000001";
+        const DOOR: &str = "8e03e9c98d27619daef701000000000000";
+        let header = FacetHeader {
+            target: 0x8e03_e9c9_8d27_619d,
+            entity: 0xaef7_0100_0000_0000,
+        };
+        assert_eq!(
+            ClientFacetMsg::decode(REQUEST_SUICIDE_TYPE_INDEX, &hex(SKIP)),
+            Some(Ok(ClientFacetMsg::RequestSuicide {
+                header,
+                skip_deaths_door: true
+            }))
+        );
+        assert_eq!(
+            ClientFacetMsg::decode(REQUEST_SUICIDE_TYPE_INDEX, &hex(DOOR)),
+            Some(Ok(ClientFacetMsg::RequestSuicide {
+                header,
+                skip_deaths_door: false
+            }))
+        );
+        assert_writes_back(REQUEST_SUICIDE_TYPE_INDEX, &hex(SKIP));
+        assert_writes_back(REQUEST_SUICIDE_TYPE_INDEX, &hex(DOOR));
     }
 
     #[test]

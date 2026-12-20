@@ -1138,6 +1138,7 @@ impl Tutorial {
             | ClientFacetMsg::RequestUnlockMilestoneModal { .. }
             | ClientFacetMsg::TimeSyncRequest { .. }
             | ClientFacetMsg::LookingThroughLoadout { .. }
+            | ClientFacetMsg::RequestSuicide { .. }
             | ClientFacetMsg::SwapItems { .. }
             | ClientFacetMsg::UnequipItem { .. }
             | ClientFacetMsg::CancelInteraction { .. }
