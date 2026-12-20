@@ -284,6 +284,10 @@
             {
               "check": "The gateway can cap the open connections from one IP address (one /64 network for IPv6) with `limits.max_connections_per_ip` (2026-12-11, tests). 0 is no limit, the default, because a bot run opens many connections from one address.",
               "proof": "tests"
+            },
+            {
+              "check": "A burst of more than 256 datagrams in one gateway poll keeps the player (2026-12-20, tests): the DTLS pipe now gives out each sealed datagram at once. A dropped player connection logs one info line.",
+              "proof": "tests"
             }
           ]
         },
@@ -7502,6 +7506,6 @@
     "Territory standing bonus caps and offers (2026-12-15, tests): the 14-point cap per bonus is gone (each bonus takes up to its `MaxLevel`, the pool up to 300), and the server refuses a bonus that the row of the next standing level does not offer."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-12-19",
+  "updated": "2026-12-20",
   "lastCommit": "45c2cbb8"
 }

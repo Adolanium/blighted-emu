@@ -436,6 +436,8 @@ impl<Q: QueueStore, W: World> Loop<Q, W> {
         // of each one shows.
         if error.is_malformed() {
             tracing::warn!(%error, %address, "connection dropped: a datagram did not read");
+        } else if self.peers.get(&address).is_some_and(Peer::is_registered) {
+            tracing::info!(%error, %address, "player connection dropped");
         } else {
             tracing::debug!(%error, %address, "connection dropped");
         }
