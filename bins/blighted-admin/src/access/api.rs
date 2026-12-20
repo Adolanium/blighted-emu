@@ -17,8 +17,9 @@ use crate::access::discord::{
 use crate::access::session::{Actor, SESSION_TTL_MS};
 use crate::access::{Access, AccessMode, SESSION_COOKIE, session_token};
 use crate::server::{
-    AppState, CAPTURES_PAGE_ROUTE, GM_PAGE_ROUTE, HOME_PAGE_ROUTE, LIVE_PAGE_ROUTE,
-    LIVE3D_PAGE_ROUTE, RECORDS_PAGE_ROUTE, STAFF_PAGE_ROUTE, STUDIO_PAGE_ROUTE, TODO_PAGE_ROUTE,
+    AppState, CAPTURES_PAGE_ROUTE, GEAR_PAGE_ROUTE, GM_PAGE_ROUTE, HOME_PAGE_ROUTE,
+    LIVE_PAGE_ROUTE, LIVE3D_PAGE_ROUTE, RECORDS_PAGE_ROUTE, STAFF_PAGE_ROUTE, STUDIO_PAGE_ROUTE,
+    TODO_PAGE_ROUTE,
 };
 
 /// The login page.
@@ -41,7 +42,7 @@ const PUBLIC_ROUTES: [&str; 5] = [
 const WEB_PREFIX: &str = "/web/";
 /// Pages that send a visitor without a session to the login page (the captures page too, though
 /// it sits among the public web files).
-const PAGES: [&str; 9] = [
+const PAGES: [&str; 10] = [
     HOME_PAGE_ROUTE,
     LIVE_PAGE_ROUTE,
     LIVE3D_PAGE_ROUTE,
@@ -49,6 +50,7 @@ const PAGES: [&str; 9] = [
     RECORDS_PAGE_ROUTE,
     TODO_PAGE_ROUTE,
     GM_PAGE_ROUTE,
+    GEAR_PAGE_ROUTE,
     STAFF_PAGE_ROUTE,
     CAPTURES_PAGE_ROUTE,
 ];
@@ -434,8 +436,10 @@ mod tests {
             assert_eq!(page.status(), StatusCode::SEE_OTHER, "{path}");
             assert_eq!(page.headers()[header::LOCATION], LOGIN_PAGE_ROUTE, "{path}");
         }
-        let data = send(&fixture, request(Method::GET, "/api/world/info", None, "")).await;
-        assert_eq!(data.status(), StatusCode::UNAUTHORIZED);
+        for data_route in ["/api/world/info", crate::gm::gear::ITEMS_ROUTE] {
+            let data = send(&fixture, request(Method::GET, data_route, None, "")).await;
+            assert_eq!(data.status(), StatusCode::UNAUTHORIZED, "{data_route}");
+        }
         let login_page = send(&fixture, request(Method::GET, LOGIN_PAGE_ROUTE, None, "")).await;
         assert_eq!(login_page.status(), StatusCode::OK);
         let script = send(&fixture, request(Method::GET, "/web/login.js", None, "")).await;
