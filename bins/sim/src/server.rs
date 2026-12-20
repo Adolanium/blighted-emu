@@ -8,6 +8,7 @@
 //! Gateway outputs and forwarded inputs wait in batches and go out once per tick, one batch per
 //! receiver (split at [`nw_bus::MAX_BATCH_BYTES`]).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use nw_common::logging::PLAY_TARGET;
 
+use crate::wire_counts::{WIRE_COUNTS, Way};
 use crate::world::day_night::ClockDone;
 use crate::world::land_claims::TerritoryDone;
 use crate::world::store_purchase::{GrantAnswer, StoreGrant};
@@ -2052,6 +2054,7 @@ impl Loop {
                 u64::try_from(interval.as_millis()).unwrap_or(u64::MAX)
             }),
         };
+        WIRE_COUNTS.publish(self.started_at_ms);
         let subject = subject::sim_heartbeat(self.settings.world_id, &self.settings.sim_id);
         if !self.beats.send(subject, beat) {
             tracing::warn!("heartbeat dropped; NATS is behind");
@@ -2079,6 +2082,11 @@ impl Loop {
     }
 
     fn send(&mut self, outgoing: Outgoing) {
+        for envelope in &outgoing.envelopes {
+            if let Some(index) = Envelope::type_index_of(envelope) {
+                WIRE_COUNTS.count(Way::Sent, index);
+            }
+        }
         self.world
             .note_sent(&outgoing.connection, &outgoing.envelopes);
         self.publish(
@@ -2541,6 +2549,8 @@ pub fn client_message(
         metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
         return None;
     };
+    let unread_before = unread_here();
+    let mut ignored = false;
     let mut calls = Vec::new();
     if says_in_game(envelope.type_index()) {
         world.heard_from(connection);
@@ -2563,7 +2573,7 @@ pub fn client_message(
             match request {
                 Ok(request) => world.lookup(connection, &request),
                 Err(error) => {
-                    metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+                    unread_message();
                     tracing::warn!(type_index = index, %error, "lookup does not read");
                 }
             }
@@ -2571,7 +2581,7 @@ pub fn client_message(
         Some(index) if let Some(call) = GmClientMsg::decode(index, &envelope.body) => match call {
             Ok(call) => world.gm_call(connection, call, now_ms()),
             Err(error) => {
-                metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+                unread_message();
                 tracing::warn!(
                     type_index = index,
                     %error,
@@ -2586,7 +2596,7 @@ pub fn client_message(
             match request {
                 Ok(request) => world.meta_achievement_call(connection, &request),
                 Err(error) => {
-                    metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+                    unread_message();
                     tracing::warn!(
                         type_index = index,
                         %error,
@@ -2600,7 +2610,7 @@ pub fn client_message(
             match request {
                 Ok(request) => world.set_pronoun(connection, &request),
                 Err(error) => {
-                    metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+                    unread_message();
                     tracing::warn!(type_index = index, %error, "pronoun choice does not read");
                 }
             }
@@ -2609,7 +2619,7 @@ pub fn client_message(
             match request {
                 Ok(request) => world.set_title(connection, &request),
                 Err(error) => {
-                    metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+                    unread_message();
                     tracing::warn!(type_index = index, %error, "title choice does not read");
                 }
             }
@@ -2622,7 +2632,7 @@ pub fn client_message(
                     world.set_chatting_state(connection, &request, now_ms());
                 }
                 Err(error) => {
-                    metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+                    unread_message();
                     tracing::warn!(type_index = index, %error, "chatting state does not read");
                 }
             }
@@ -2631,7 +2641,7 @@ pub fn client_message(
         {
             Ok(call) => world.mount_call(connection, call, now_ms()),
             Err(error) => {
-                metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+                unread_message();
                 tracing::warn!(
                     type_index = index,
                     %error,
@@ -2644,7 +2654,7 @@ pub fn client_message(
             match call {
                 Ok(call) => world.points_call(connection, call),
                 Err(error) => {
-                    metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+                    unread_message();
                     tracing::warn!(
                         type_index = index,
                         %error,
@@ -2836,7 +2846,7 @@ pub fn client_message(
                         tracing::warn!(%error, "facet answer not sent");
                     }
                 }
-                Err(_) => metrics::counter!(METRIC_BAD_MESSAGES).increment(1),
+                Err(_) => unread_message(),
             }
         }
         _ => {
@@ -2846,7 +2856,18 @@ pub fn client_message(
                 "ignored client message"
             );
             metrics::counter!(METRIC_IGNORED_MESSAGES).increment(1);
+            ignored = true;
         }
+    }
+    if let Some(index) = envelope.type_index() {
+        let way = if ignored {
+            Way::Ignored
+        } else if unread_here() == unread_before {
+            Way::Handled
+        } else {
+            Way::Unread
+        };
+        WIRE_COUNTS.count(way, index);
     }
     Some(Dispatched { is_input, calls })
 }
@@ -2860,7 +2881,7 @@ fn client_input(
     now_ms: &impl Fn() -> u64,
 ) -> Option<LoopCall> {
     let Ok(input) = ClientInputMsg::decode(body) else {
-        metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+        unread_message();
         return None;
     };
     let outcome = world.client_input(connection, &input, now_ms());
@@ -2878,7 +2899,7 @@ fn spreadshot(
     now_ms: &impl Fn() -> u64,
 ) -> Option<LoopCall> {
     let Ok(request) = SpreadshotRequestMsg::decode(body) else {
-        metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+        unread_message();
         return None;
     };
     let now_ms = now_ms();
@@ -2895,7 +2916,7 @@ fn respawn_request(
     now_ms: &impl Fn() -> u64,
 ) {
     let Ok(request) = RequestRespawnMsg::decode(body) else {
-        metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+        unread_message();
         return;
     };
     let point = request.respawn_point();
@@ -3352,13 +3373,29 @@ fn count_mob_death(outcome: &AttackOutcome) {
     }
 }
 
-/// `bytes` as lowercase hex, for the debug log.
+thread_local! {
+    /// Client messages whose body did not read, on this thread: [`client_message`] compares it
+    /// before and after a message to tell an unread message from a handled one.
+    static UNREAD_HERE: Cell<u64> = const { Cell::new(0) };
+}
+
+fn unread_here() -> u64 {
+    UNREAD_HERE.get()
+}
+
+/// Counts a client message whose body did not read.
+fn unread_message() {
+    metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+    UNREAD_HERE.set(UNREAD_HERE.get() + 1);
+}
+
 /// Counts and logs a client call of type `index` whose body does not read.
 fn bad_call(index: u64, error: &nw_messages::MessageError, body: &[u8]) {
-    metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+    unread_message();
     tracing::warn!(type_index = index, %error, body = %hex_of(body), "client call does not read");
 }
 
+/// `bytes` as lowercase hex, for the debug log.
 fn hex_of(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -4388,6 +4425,8 @@ mod tests {
                     _ => None,
                 })
                 .await;
+            assert!(WIRE_COUNTS.get(Way::Sent, DAMAGE_DEALT_TYPE_INDEX) > 0);
+            assert!(WIRE_COUNTS.get(Way::Handled, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX) > 0);
             tables.abort();
             sim.stop().await;
         })

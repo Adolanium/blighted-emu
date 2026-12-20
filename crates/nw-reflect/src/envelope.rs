@@ -114,6 +114,35 @@ impl Envelope {
     /// Returns [`EnvelopeError`] when the bytes are short, a flag or the presence byte is not
     /// supported, or the type id is cut short.
     pub fn decode(bytes: &[u8]) -> Result<Self, EnvelopeError> {
+        let head = Head::read(bytes)?;
+        Ok(Self {
+            sender: head.sender,
+            recipient: head.recipient,
+            type_id: head.type_id,
+            body: head.body.to_vec(),
+        })
+    }
+
+    /// The file slot of the message type of the envelope `bytes`, read without copying the
+    /// body; `None` for an inline UUID or bytes that do not read.
+    pub fn type_index_of(bytes: &[u8]) -> Option<u64> {
+        match Head::read(bytes).ok()?.type_id {
+            TypeId::FileSlot(index) => Some(index),
+            TypeId::InlineUuid(_) => None,
+        }
+    }
+}
+
+/// The fields before the body, and the body bytes.
+struct Head<'a> {
+    sender: Option<[u8; PEER_ID_LEN]>,
+    recipient: Option<[u8; PEER_ID_LEN]>,
+    type_id: TypeId,
+    body: &'a [u8],
+}
+
+impl<'a> Head<'a> {
+    fn read(bytes: &'a [u8]) -> Result<Self, EnvelopeError> {
         let mut rest = bytes;
         let flags = take(&mut rest, FLAGS_LEN)?[0];
         if flags & !KNOWN_FLAGS != 0 {
@@ -130,7 +159,7 @@ impl Envelope {
             sender,
             recipient,
             type_id,
-            body: rest[used..].to_vec(),
+            body: &rest[used..],
         })
     }
 }
@@ -186,6 +215,16 @@ mod tests {
         assert_eq!(envelope.body, PING_BODY);
         assert_eq!(envelope.sender, None);
         assert_eq!(envelope.encode().expect("encode"), CAPTURED_PING);
+    }
+
+    #[test]
+    fn the_type_index_reads_without_the_body() {
+        assert_eq!(
+            Envelope::type_index_of(&CAPTURED_PING),
+            Some(PING_MSG_TYPE_INDEX)
+        );
+        assert_eq!(Envelope::type_index_of(&[0x04, 0x01]), None);
+        assert_eq!(Envelope::type_index_of(&[]), None);
     }
 
     #[test]

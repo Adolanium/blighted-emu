@@ -37,4 +37,5 @@ pub mod territory_map;
 pub mod tick_pool;
 pub mod trading_post;
 pub mod travel_rules;
+pub mod wire_counts;
 pub mod world;
