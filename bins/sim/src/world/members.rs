@@ -1173,6 +1173,7 @@ fn group_bytes(group: &BundleGroup) -> Result<usize, MessageError> {
 
 #[cfg(test)]
 mod tests {
+    use nw_messages::vitals::NO_CATEGORY_ID;
     use nw_messages::{
         EntitySlots, GDE_ID_LEN, LOGIN_CLIENT_CONTEXT, PLAYER_COMPONENT_TYPE_INDEX, POS_REL_CHILD,
         PlayerLook, SPAWN_TELEPORT, SlotRead, TemporaryAffiliationState,
@@ -1772,6 +1773,56 @@ mod tests {
             .expect("its place");
         assert_eq!(place.rotation, Some(Rotation::of_quaternion(VEIL_TURN)));
         assert_eq!(place.scale, Some(nw_messages::Scale::Uniform(SCALE_BITS)));
+    }
+
+    /// Retail leaves `vitalsCategoryId` out of the card of a creature with no category (the
+    /// `QuestGawain` boss `Lost_Monarch` at 139.905 s; none of 2,806 boss-fight creature cards
+    /// had 0) and sends a spawn's category when it has one.
+    #[test]
+    fn a_mob_with_no_category_sends_no_category_child() {
+        const MOB: u64 = (1 << 34) + 0x7c03;
+        const SPAWN_CATEGORY: u32 = 2;
+        let look = MobLook {
+            asset: AssetId {
+                id: [0xde; GDE_ID_LEN],
+                sub_id: DYNAMIC_SLICE_SUB_ID,
+            },
+            place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
+            vitals_component: 1,
+            alc: None,
+            vitals: None,
+            position: None,
+            first: Vec::new(),
+            death: Vec::new(),
+            drawn: Vec::new(),
+            object: false,
+        };
+        let category_sent = |category_id| {
+            let state = MobGhost {
+                health: 100,
+                max_health: 100,
+                returning: false,
+                vitals_id: 1,
+                category_id,
+                level: 17,
+                asset: None,
+            };
+            let card = card_of(MOB, at(), state, None);
+            let group = mob_group(FIRST_REMOTE_INTEREST, &card, Some(&look), true)
+                .expect("encode")
+                .expect("group");
+            group
+                .members
+                .iter()
+                .find_map(|member| match &member.state {
+                    MemberState::Vitals(vitals) => vitals.slot_0,
+                    _ => None,
+                })
+                .expect("the card carries vitals")
+                .vitals_category_id
+        };
+        assert_eq!(category_sent(NO_CATEGORY_ID), None);
+        assert_eq!(category_sent(SPAWN_CATEGORY), Some(SPAWN_CATEGORY));
     }
 
     #[test]

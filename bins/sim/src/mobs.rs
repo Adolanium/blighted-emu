@@ -36,6 +36,7 @@ use nw_bus::{MOB_ENTITY_BASE, MOB_STATES, MobGhost, SnapMob};
 use nw_content::combat::{CombatData, LevelRow, MobGuard, MobType, PLAIN_SCALE};
 use nw_content::creature_animations::HitVolume;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
+use nw_messages::vitals::NO_CATEGORY_ID;
 use nw_sim_core::{
     BrainAction, CharacterBody, ChaseBrain, ChaseSettings, Dice, Gait, Ground, Health, MobAttack,
     MobState, Position, Seen, SpatialGrid, TUTORIAL_FOLDER, mob_base_hit, mob_max_health,
@@ -87,8 +88,6 @@ const UNRUN_ENCOUNTER_CATEGORIES: [&str; 2] = ["Invasion_", "Darkness"];
 /// mob (`MOB_ENTITY_BASE` itself, the tutorial's sailor 1) stayed invisible while it fought,
 /// and the mobs after it, with the same card bytes, showed (2026-09-14).
 const FIRST_MOB_OFFSET: u64 = 1;
-/// The category CRC of a spawn whose spawner names none (the CRC-32 of the empty id).
-const NO_SPAWN_CATEGORY: u32 = 0;
 
 /// Mobs per thread below which the minds run on fewer threads (our engineering limit: a thread
 /// costs about as much to start as a few hundred mind steps on flat ground, but on the level's
@@ -2028,7 +2027,7 @@ impl Mobs {
     pub fn category_of(&self, entity: u64) -> Option<u32> {
         self.spawn_of(spawn_index(entity)?)
             .map(|spawn| spawn.category_id)
-            .filter(|category| *category != NO_SPAWN_CATEGORY)
+            .filter(|category| *category != NO_CATEGORY_ID)
     }
 
     /// The entity mob `entity` chases or hits, when it lives here.
