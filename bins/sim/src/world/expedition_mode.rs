@@ -136,6 +136,12 @@
 //! from 589.870 s of `Hive gorgon raid first boss`; Inferred: they come at the join, retail sets
 //! them 0.2 s later, and a trial no ledger holds listens to none).
 //!
+//! - **A dead or downed player who leaves** comes back to life with full health, so its exit
+//!   goes on (the flag `AutoReviveOnExitedGameMode` every trial and expedition player holds).
+//!   Inferred: no ledger shows a player leave while dead (the Dracula trial's player respawned at
+//!   1586.911 s and left at 1593.467 s); the flag `RestoreVitalsOnExitedGameMode` (bit 5) is off,
+//!   so the revive is a respawn's full health, not the vitals at the entry.
+//!
 //! - **The objective id** is the lower case CRC-32 of `SlayerScript ` and its instance, the game
 //!   mode entity's facet entity ([`slayer_objective`]; the client's objective maker
 //!   `FUN_143248d10` builds the name from `SlayerScript` and the entity id, `FUN_145ce6140`, and
@@ -184,6 +190,9 @@ const LINKED_MODE: u8 = 0;
 const JOINED_FLAGS: [u8; PARTICIPANT_FLAGS_LEN] = [0x11, 0x00, 0x07, 0x00, 0x00, 0x00];
 /// The participant flags of a trial's player (module text).
 const TRIAL_JOINED_FLAGS: [u8; PARTICIPANT_FLAGS_LEN] = [0x11, 0x00, 0x00, 0x00, 0x00, 0x00];
+/// The participant flag `AutoReviveOnExitedGameMode` in the first byte (bit 4, the client's
+/// flag list `FUN_1432d1d20`).
+const AUTO_REVIVE_ON_EXIT: u8 = 0x10;
 /// The byte of the participant flags that holds the event listen flags (bits 16 to 23).
 const LISTEN_FLAGS_BYTE: usize = 2;
 /// The trials whose script listens to events, and the listen flags byte it sets (module text).
@@ -875,12 +884,33 @@ impl SimWorld {
         self.put_participant_state(entity, joined);
     }
 
-    /// Player `entity` leaves this sim's expedition (its exit): it goes from the lists and its
-    /// participant state names no mode (Observed: Starstone 913.618 s).
+    /// Player `entity` leaves this sim's expedition or trial (its exit): it goes from the lists,
+    /// a dead or downed one comes back to life (module text), and its participant state names
+    /// no mode (Observed: Starstone 913.618 s).
     pub(super) fn leave_expedition_mode(&mut self, entity: Entity) {
+        let revives = self
+            .expedition()
+            .is_some_and(|expedition| expedition.flags[0] & AUTO_REVIVE_ON_EXIT != 0);
         if let Some(version) = self.drop_expedition_participant(entity) {
+            if revives {
+                self.revive_on_exit(entity);
+            }
             self.put_participant_state(entity, left_state(version));
         }
+    }
+
+    /// Player `entity`, dead or downed, leaves a game mode that revives on exit: it comes back
+    /// with full health, as a respawn does (module text).
+    fn revive_on_exit(&mut self, entity: Entity) {
+        let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) else {
+            return;
+        };
+        if !vitals.fallen() {
+            return;
+        }
+        vitals.health.refill();
+        vitals.rise();
+        tracing::info!(?entity, "player revived on its game mode exit");
     }
 
     /// A participant of this sim's expedition leaves the sim to another place (a handoff): it
@@ -2448,6 +2478,21 @@ pub(super) mod tests {
             left.iter()
                 .any(|state| state.flags == Some([0; PARTICIPANT_FLAGS_LEN]))
         );
+    }
+
+    /// A dead player who leaves a trial comes back to life with full health (module text).
+    #[test]
+    fn a_dead_player_who_leaves_a_trial_comes_back_to_life() {
+        let mut world = opened_trial("QuestGawain", InstanceKind::SoloTrial);
+        let player = arrive(&mut world, PLAYER);
+        let mut vitals = world.world.get_mut::<Vitals>(player).expect("vitals");
+        let max = vitals.health.max();
+        vitals.health = nw_sim_core::Health::at(0, max);
+        vitals.dead_since_ms = Some(world.server_ms);
+        world.leave_expedition_mode(player);
+        let vitals = world.world.get::<Vitals>(player).expect("vitals");
+        assert!(!vitals.fallen());
+        assert_eq!(vitals.health.current(), max);
     }
 
     /// Retail Gorgon raid (`Hive gorgon raid first boss` 589.639 to 589.870 s): a raid trial's
