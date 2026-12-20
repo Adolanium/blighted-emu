@@ -748,6 +748,7 @@ mod tests {
                         capacity: 1,
                         ends_at_ms: None,
                         war: None,
+                        run_ended: false,
                     }),
                 }),
                 ..beat("inst-3", 1, 1)
