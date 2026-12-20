@@ -11,6 +11,7 @@ mod account;
 mod account_delete;
 mod account_totp;
 mod admin;
+mod admin_folders;
 mod analytics;
 mod arena;
 mod character;
@@ -81,6 +82,7 @@ pub use admin::{
     AdminRank, AuditEntry, AuditRow, RankRow, admin_rank, admin_ranks, audit_rows, insert_audit,
     remove_admin_rank, set_admin_rank,
 };
+pub use admin_folders::{FolderKind, PickedFolder, pick_folder, picked_folders};
 pub use analytics::{AnalyticsRecord, delete_old_analytics_events, insert_analytics_events};
 pub use arena::{DUNGEON_ID_LEN, SavedArena, SavedStay};
 pub use character::{
