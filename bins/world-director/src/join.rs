@@ -205,6 +205,9 @@ pub struct Released {
     pub saved: Vec<BusId>,
     /// The sims that did not answer within the takeover timeout (stopped or stuck).
     pub silent: Vec<BusId>,
+    /// The entity number of the character's body that a sim keeps after its client left: the
+    /// login takes it over ([`ReleaseReply::Lingering`]).
+    pub lingering: Option<u64>,
 }
 
 /// Before the login `join`: each of `sims` ends a session of the character on another connection
@@ -240,6 +243,10 @@ pub async fn release_old_session(context: &JoinContext, sims: &[BusId], join: &J
         };
         match answer {
             Ok(ReleaseReply::Saved) => released.saved.push(sim),
+            Ok(ReleaseReply::Lingering { entity }) => {
+                released.saved.push(sim);
+                released.lingering = Some(entity);
+            }
             Ok(ReleaseReply::NotHere) => {}
             Err(error) => {
                 tracing::warn!(%sim, %error, character = %join.character, "the sim did not end the old session in time; the login goes on");
@@ -253,7 +260,8 @@ pub async fn release_old_session(context: &JoinContext, sims: &[BusId], join: &J
 /// Places `join`: a new player to the tutorial sim `tutorial` (when one is live) at the tutorial
 /// start, a player with an instance stay back into its open instance (`instances`) or to its
 /// return spot, every other player to the owner of its cell in `assignment`. Returns the sim and
-/// the admit for it, with the entity number (a new one, or the resumed one).
+/// the admit for it, with the entity number (the resumed one, the one of the character's body
+/// that a sim keeps (`lingering`), or a new one).
 ///
 /// # Errors
 ///
@@ -264,6 +272,7 @@ pub async fn place_join(
     instances: &InstanceTable,
     tutorial: Option<&SimSlot>,
     join: &Join,
+    lingering: Option<u64>,
 ) -> Result<(SimSlot, Admit), JoinRefusal> {
     let database = |error: nw_db::DbError| JoinRefusal::Database(error.to_string());
     let character = character_by_id(&context.db, join.character)
@@ -283,7 +292,10 @@ pub async fn place_join(
             resume.bundles_sent,
         ),
         None => (
-            player_entity(next_entity_number(&context.db).await.map_err(database)?)?,
+            player_entity(match lingering {
+                Some(entity) => entity,
+                None => next_entity_number(&context.db).await.map_err(database)?,
+            })?,
             NEW_PLAYER_COUNT,
             NEW_PLAYER_COUNT,
         ),

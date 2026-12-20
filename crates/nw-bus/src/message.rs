@@ -100,6 +100,14 @@ pub enum ReleaseReply {
     Saved,
     /// The sim had neither.
     NotHere,
+    /// The sim saved the session and keeps the body of the character, whose client left
+    /// (`playerConnected` 0, for the others near it): the login takes over its entity number,
+    /// so the others keep seeing it (Observed: 194 retail flips back to connected with no stop
+    /// and no new card).
+    Lingering {
+        /// The entity number of the body.
+        entity: u64,
+    },
 }
 
 /// Gateway to sim, after a join.
@@ -1454,8 +1462,9 @@ pub const MOB_ENTITY_BASE: u64 = 1 << 34;
 /// visible item 7 bytes for its slot and index ([`GHOST_ITEM_BYTES`]) and 13 for its look: a
 /// 5-byte skin and two 4-byte dyes), its upper slayer slots ([`GHOST_UPPER_SLOTS_BYTES`]) and their sequence times
 /// (an optional float each), its public profile ([`GHOST_PROFILE_BYTES`]), its name tag (an
-/// optional `u32`), the public parts of its states ([`GHOST_PUBLIC_STATES_BYTES`]) and its
-/// look's yaw apart from its facing (an optional float).
+/// optional `u32`), the public parts of its states ([`GHOST_PUBLIC_STATES_BYTES`]), its
+/// look's yaw apart from its facing (an optional float), its presence
+/// ([`GHOST_PRESENCE_BYTES`]) and its block's weapon slot alias (an optional `u32`).
 pub const MAX_GHOST_BYTES: usize = 211
     + GHOST_VISIBLE_ITEMS * (GHOST_ITEM_BYTES + GHOST_ITEM_LOOK_BYTES)
     + GHOST_UPPER_SLOTS_BYTES
@@ -1467,7 +1476,11 @@ pub const MAX_GHOST_BYTES: usize = 211
     + GHOST_PROFILE_BYTES
     + OPTION_U32_BYTES
     + GHOST_PUBLIC_STATES_BYTES
-    + OPTION_F32_BYTES;
+    + OPTION_F32_BYTES
+    + GHOST_PRESENCE_BYTES
+    + OPTION_U32_BYTES;
+/// Most `postcard` bytes of a [`GhostPresence`]: a `bool` and an optional `bool`.
+const GHOST_PRESENCE_BYTES: usize = BOOL_BYTES + OPTION_TAG_BYTES + BOOL_BYTES;
 /// Most `postcard` bytes of a ghost's public states: their count, and per mirrored class its
 /// component and class (a `u64` each), its body's length (a 2-byte varint) and its body.
 const GHOST_PUBLIC_STATES_BYTES: usize = U8_BYTES
@@ -1624,6 +1637,9 @@ pub struct PlayerGhost {
     pub state_number: Option<(u16, u64)>,
     /// It holds block.
     pub blocking: bool,
+    /// The weapon slot alias of its block (`blockWeaponSlotAlias`), once it blocked.
+    #[serde(default)]
+    pub block_alias: Option<u32>,
     /// The server time of its first own state (ms since 2000-01-01): its ALC clock.
     pub spawned_ms: u64,
     /// The version of its gear: a new one is a gear change.
@@ -1638,6 +1654,9 @@ pub struct PlayerGhost {
     pub off_hand: Option<u32>,
     /// It has its inventory open (`lookingThroughLoadout`).
     pub looking_through_loadout: bool,
+    /// Its client left while its body stays, and its store flag.
+    #[serde(default)]
+    pub presence: GhostPresence,
     /// The public parts of its own states that other players get
     /// ([`nw_messages::public_states::PublicStates::bodies`]): its game mode team, group,
     /// company, interaction target and the rest.
@@ -1689,6 +1708,16 @@ pub struct PlayerGhost {
     /// The weapon accuracy of its movement (ALC child 37).
     #[serde(default)]
     pub movement_accuracy: f32,
+}
+
+/// The presence children of a player ghost's player component (3935 slot 2) past its
+/// inventory flag.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GhostPresence {
+    /// Its client left while its body stays in the world (`playerConnected` 0).
+    pub disconnected: bool,
+    /// It has the store open (`isInStore`), once it was set since its login.
+    pub in_store: Option<bool>,
 }
 
 /// How the body of a player ghost holds itself (ALC child 43).
@@ -2139,6 +2168,7 @@ mod tests {
         });
         round_trip(ReleaseReply::Saved);
         round_trip(ReleaseReply::NotHere);
+        round_trip(ReleaseReply::Lingering { entity: u64::MAX });
         round_trip(SimInput::ClientMessage {
             connection: connection(),
             envelope: vec![1, 2, 3],
@@ -2809,6 +2839,7 @@ mod tests {
                 target: Some(u64::MAX),
                 state_number: Some((u16::MAX, u64::MAX)),
                 blocking: true,
+                block_alias: Some(u32::MAX),
                 spawned_ms: u64::MAX,
                 gear_version: u64::MAX,
                 drawn: Some(u32::MAX),
@@ -2816,6 +2847,10 @@ mod tests {
                 attached: true,
                 off_hand: Some(u32::MAX),
                 looking_through_loadout: true,
+                presence: GhostPresence {
+                    disconnected: true,
+                    in_store: Some(true),
+                },
                 public_states: vec![
                     GhostPublicState {
                         component: u64::MAX,

@@ -2209,6 +2209,52 @@ mod tests {
         assert!(!held.holds(sprint), "gone at its end");
     }
 
+    /// Retail (`WEAPON-CODEX` own): `m_isStealthed` goes on with the first dagger stealth
+    /// effect and off when the last one goes; the players near get it with the own change.
+    #[test]
+    fn a_stealth_effect_sets_is_stealthed_and_the_last_ones_end_clears_it() {
+        const STEALTH_S: f64 = 10.0;
+        let rules = StatusEffectRules::build(StatusEffectSource {
+            effects: crate::world::STEALTH_EFFECTS
+                .iter()
+                .map(|id| EffectSourceRow {
+                    base_duration_s: Some(STEALTH_S),
+                    ..row(id)
+                })
+                .collect(),
+            ..StatusEffectSource::default()
+        });
+        let mut world = crate::world::tests::world();
+        crate::world::tests::join(&mut world, PLAYER, 0.0);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        let mut stealth_sent = |change: &dyn Fn(&mut StatusEffects)| {
+            change(&mut player.status_effects);
+            player.extra_members.clear();
+            SimWorld::step_stealth(&mut player);
+            std::mem::take(&mut player.extra_members)
+        };
+        let [ooc, in_combat] = crate::world::STEALTH_EFFECTS;
+        let rules = &rules;
+        let add = |id: &'static str| {
+            move |held: &mut StatusEffects| {
+                assert!(held.add_by_id(rules, id, 1.0, PLAYER, START_MS));
+            }
+        };
+        let remove = |id: &'static str| {
+            move |held: &mut StatusEffects| {
+                held.remove(nw_formats::objectstream::lowercase_crc32(id))
+            }
+        };
+        assert_eq!(stealth_sent(&add(ooc)), [nw_messages::stealth_member(true)]);
+        assert!(stealth_sent(&add(in_combat)).is_empty(), "on already");
+        assert!(stealth_sent(&remove(ooc)).is_empty(), "one is left");
+        assert_eq!(
+            stealth_sent(&remove(in_combat)),
+            [nw_messages::stealth_member(false)]
+        );
+    }
+
     /// `Status_Ability_Lifestaff_LightsEmbrace` (build 25810808): `BaseDuration` 1,
     /// `TickRate` 2, `HealthModifierDamageBased` 0.8. It heals once, when it comes, by its share
     /// of the spell's hit.

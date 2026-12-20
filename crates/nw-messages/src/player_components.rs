@@ -252,8 +252,31 @@ const AUDIO_PROXY_TYPE_INDEX: u64 = 603;
 const INCAPACITATED_TYPE_INDEX: u64 = 670;
 /// The own player component of the incapacitated state (retail own cards: 64).
 const INCAPACITATED_COMPONENT: u64 = 64;
-/// The child byte bit of the incapacitated state's child 0, `enabled`.
-const INCAPACITATED_ENABLED_CHILD: u8 = 0x01;
+/// The child byte bit of child 0 of a slot-0 state that holds one byte there (the
+/// incapacitated `enabled` and the four states below).
+const CHILD_0: u8 = 0x01;
+
+/// The player component of `MB::InteractReplicatedState` (retail own and other players: 78).
+const INTERACT_COMPONENT: u64 = 78;
+/// Type index of `MB::AlignToTerrainComponentReplicatedState`: slot 0 child 0 `AlignmentMode`.
+const ALIGN_TO_TERRAIN_TYPE_INDEX: u64 = 2850;
+/// The player component of the align-to-terrain state (retail own and other players: 30).
+const ALIGN_TO_TERRAIN_COMPONENT: u64 = 30;
+/// `AlignmentMode` of a prone body (retail: every change to 2 came while child 43 showed prone,
+/// own 18 of 18, others 117 of 117).
+pub const ALIGN_TO_TERRAIN_PRONE: u8 = 2;
+/// `AlignmentMode` of a body that stands or crouches.
+pub const ALIGN_TO_TERRAIN_NONE: u8 = 0;
+/// Type index of `MB::WaterLevelComponentReplicatedState`: slot 0 child 0
+/// `m_isBeingGatheredFrom`.
+const WATER_LEVEL_TYPE_INDEX: u64 = 4320;
+/// The player component of the water level state (retail own and other players: 37).
+const WATER_LEVEL_COMPONENT: u64 = 37;
+/// Type index of `MB::StealthInvisibilityComponentReplicatedState`: slot 0 child 0
+/// `m_isStealthed`.
+const STEALTH_TYPE_INDEX: u64 = 6883;
+/// The player component of the stealth state (retail own and other players: 8).
+const STEALTH_COMPONENT: u64 = 8;
 
 /// Type index of `Javelin::PointsAccumulatorComponentReplicatedState` (component 1).
 const POINTS_ACCUMULATOR_TYPE_INDEX: u64 = 6951;
@@ -634,6 +657,24 @@ impl PlayerComponentState {
             player_connected: None,
             looking_through_loadout: None,
             is_in_store: Some(in_store),
+        }
+    }
+
+    /// The change of `playerConnected` to `connected`: retail sends every viewer `04 08 00`
+    /// when a player's client leaves while its body stays, and `04 08 01` when the character
+    /// logs in again in time (2,931 changes of other players over all retail ledgers).
+    pub const fn connection(connected: bool) -> Self {
+        Self {
+            account_in_probation: None,
+            session_start: None,
+            on_death_respawn_cooldown: None,
+            is_changing_mount: None,
+            character_id: None,
+            character_name: None,
+            home_world_id: None,
+            player_connected: Some(connected),
+            looking_through_loadout: None,
+            is_in_store: None,
         }
     }
 
@@ -1089,19 +1130,59 @@ fn public_state(state: MemberState) -> MemberState {
     }
 }
 
-/// The incapacitated state with `enabled`: slot 0, child 0, the flag.
-fn incapacitated_member(enabled: bool) -> BundleMember {
+/// A state of `class` at `component` whose slot 0 child 0 is the byte `value`: `01 01 value`.
+fn child_0_member(component: u64, class: u64, value: u8) -> BundleMember {
     BundleMember {
-        component: INCAPACITATED_COMPONENT,
+        component,
         state: MemberState::Recorded {
-            class: INCAPACITATED_TYPE_INDEX,
-            body: vec![
-                crate::slots::SLOT_0,
-                INCAPACITATED_ENABLED_CHILD,
-                u8::from(enabled),
-            ],
+            class,
+            body: vec![crate::slots::SLOT_0, CHILD_0, value],
         },
     }
+}
+
+/// The incapacitated state with `enabled`: slot 0, child 0, the flag.
+fn incapacitated_member(enabled: bool) -> BundleMember {
+    child_0_member(
+        INCAPACITATED_COMPONENT,
+        INCAPACITATED_TYPE_INDEX,
+        u8::from(enabled),
+    )
+}
+
+/// The interact state of a player with `Enabled` `enabled`: whether it can be revived (retail
+/// sends child 0 only, with each incapacitated change of the same value).
+pub fn interact_member(enabled: bool) -> BundleMember {
+    child_0_member(
+        INTERACT_COMPONENT,
+        crate::components::INTERACT_TYPE_INDEX,
+        u8::from(enabled),
+    )
+}
+
+/// The align-to-terrain state with `AlignmentMode` `mode` ([`ALIGN_TO_TERRAIN_PRONE`],
+/// [`ALIGN_TO_TERRAIN_NONE`]).
+pub fn align_to_terrain_member(mode: u8) -> BundleMember {
+    child_0_member(
+        ALIGN_TO_TERRAIN_COMPONENT,
+        ALIGN_TO_TERRAIN_TYPE_INDEX,
+        mode,
+    )
+}
+
+/// The water level state with `m_isBeingGatheredFrom` `gathered`: on while the player gathers
+/// water.
+pub fn water_level_member(gathered: bool) -> BundleMember {
+    child_0_member(
+        WATER_LEVEL_COMPONENT,
+        WATER_LEVEL_TYPE_INDEX,
+        u8::from(gathered),
+    )
+}
+
+/// The stealth state with `m_isStealthed` `stealthed`.
+pub fn stealth_member(stealthed: bool) -> BundleMember {
+    child_0_member(STEALTH_COMPONENT, STEALTH_TYPE_INDEX, u8::from(stealthed))
 }
 
 /// The name tag state with `replicatedHideLevel` `hide_level` ([`NAME_TAG_IDLE`],
@@ -1456,6 +1537,18 @@ pub fn put_is_in_store(members: &mut Vec<BundleMember>, in_store: bool) {
     put_player_change(members, PlayerComponentState::in_store(in_store), |state| {
         state.is_in_store = Some(in_store);
     });
+}
+
+/// Puts the change of `playerConnected` to `connected` into the group `members`, as
+/// [`put_looking_through_loadout`] puts its change.
+pub fn put_player_connected(members: &mut Vec<BundleMember>, connected: bool) {
+    put_player_change(
+        members,
+        PlayerComponentState::connection(connected),
+        |state| {
+            state.player_connected = Some(connected);
+        },
+    );
 }
 
 /// Puts the change of `isChangingMount` to `changing` into the own group `members`, as

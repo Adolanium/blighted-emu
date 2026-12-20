@@ -13754,27 +13754,88 @@ mod tests {
     /// (`playeractions_sheathe.actionlist`, build 25810808), when the stand-up's transition
     /// lets the upper body go (client trace 2026-12-03 01:11:01 UTC: ours kept the flail drawn,
     /// so its standing sprint `2615` played on the crawling body).
+    /// The record `counter` of the prone key in `phase`, one frame long.
+    fn prone_record(counter: u16, phase: Key) -> Vec<InputRecord> {
+        const FRAME_S: f32 = 1.0 / 30.0;
+        let mut records = held_message(
+            InputDevice::Keys,
+            (ClientKey::Prone, &[]),
+            counter,
+            &[phase],
+        );
+        records[0].bit_5 = Some(FRAME_S);
+        records
+    }
+
+    /// Past the prone change's marker, after which the body takes the next toggle.
+    const PRONE_SETTLE_RECORDS: u16 = 60;
+
+    /// The time of the input record `counter`.
+    fn record_at(counter: u16) -> u64 {
+        NOW + u64::from(counter) * u64::from(INPUT_RECORD_MS)
+    }
+
+    /// Retail: the align-to-terrain state goes to 2 with a prone body and back to 0 when it
+    /// stands up (`RS_offensive_war` own 725,226 ms `010102`, 32 ms after child 43 prone).
+    #[test]
+    fn prone_sends_align_to_terrain_2_and_standing_sends_0() {
+        let (mut world, entity, _) = drawn_sword();
+        let align_sent = |world: &mut SimWorld| {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.extra_members.clear();
+            SimWorld::step_prone(&mut player);
+            std::mem::take(&mut player.extra_members)
+        };
+        assert!(align_sent(&mut world).is_empty(), "standing: nothing");
+        let _ = world.move_from_input(&connection(1), &prone_record(1, Key::Press), record_at(1));
+        assert_eq!(
+            align_sent(&mut world),
+            [nw_messages::align_to_terrain_member(
+                nw_messages::ALIGN_TO_TERRAIN_PRONE
+            )]
+        );
+        assert!(align_sent(&mut world).is_empty(), "a change only");
+        for counter in 2..PRONE_SETTLE_RECORDS {
+            let phase = if counter == 2 {
+                Key::Release
+            } else {
+                Key::Hold
+            };
+            let _ = world.move_from_input(
+                &connection(1),
+                &prone_record(counter, phase),
+                record_at(counter),
+            );
+        }
+        let _ = world.move_from_input(
+            &connection(1),
+            &prone_record(PRONE_SETTLE_RECORDS, Key::Press),
+            record_at(PRONE_SETTLE_RECORDS),
+        );
+        let stood = (PRONE_SETTLE_RECORDS + 1..PRONE_SETTLE_RECORDS * 2).any(|counter| {
+            let _ = world.move_from_input(
+                &connection(1),
+                &prone_record(counter, Key::Hold),
+                record_at(counter),
+            );
+            align_sent(&mut world)
+                == [nw_messages::align_to_terrain_member(
+                    nw_messages::ALIGN_TO_TERRAIN_NONE,
+                )]
+        });
+        assert!(stood, "the stand-up sends 0");
+    }
+
     #[test]
     fn a_change_to_prone_puts_the_weapon_away_and_standing_up_draws_it_again() {
         const SHEATHE_STATE: u64 = 44;
-        const FRAME_S: f32 = 1.0 / 30.0;
-        /// Past the change's marker, after which the body takes the next toggle.
-        const SETTLE_RECORDS: u16 = 60;
+        const SETTLE_RECORDS: u16 = PRONE_SETTLE_RECORDS;
         /// The records the draw may take after the stand-up: within the stand-up's transition.
         const DRAW_RECORDS: u16 = 30;
         const DRAW_ACTION: &str = "Unsheathe_MainHand_1_UB";
         let (mut world, entity, _) = drawn_sword();
-        let record = |counter: u16, phase: Key| {
-            let mut records = held_message(
-                InputDevice::Keys,
-                (ClientKey::Prone, &[]),
-                counter,
-                &[phase],
-            );
-            records[0].bit_5 = Some(FRAME_S);
-            records
-        };
-        let at = |counter: u16| NOW + u64::from(counter) * u64::from(INPUT_RECORD_MS);
+        let record = prone_record;
+        let at = record_at;
         let posture = |world: &SimWorld| {
             world
                 .world

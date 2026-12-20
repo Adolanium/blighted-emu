@@ -81,6 +81,7 @@ use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::items::{SYNC_GATHERED, SYNC_MOVED};
 use nw_messages::player_components::{NAME_TAG_GATHERING, NAME_TAG_IDLE, name_tag_member};
 use nw_messages::timeline_state::TimelineState;
+use nw_messages::water_level_member;
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
     BundleGroup, BundleMember, GatherableControllerState, GdeMetadataReplicatedState,
@@ -429,18 +430,20 @@ impl OpenGather {
         }
     }
 
-    /// The own done state of the gather that ends (or stops) with the player's counters
-    /// `counters`, after `ended_before` other gatherers of its group node ended in the same tick.
-    fn done_state(&self, counters: &mut GatherCounters, ended_before: u32) -> BundleMember {
+    /// The own states of the gather that ends (or stops) with the player's counters
+    /// `counters`, after `ended_before` other gatherers of its group node ended in the same tick:
+    /// the done state, and for water the end of `m_isBeingGatheredFrom` (retail: 72 of 80 water
+    /// gathers 3,000 to 3,249 ms on, the 8 others cancelled earlier).
+    fn end_states(&self, counters: &mut GatherCounters, ended_before: u32) -> Vec<BundleMember> {
         if self.water {
-            water_gather_ended(counters)
+            vec![water_gather_ended(counters), water_level_member(false)]
         } else {
-            gather_ended(
+            vec![gather_ended(
                 self.request.target_entity,
                 counters,
                 self.gatherers,
                 ended_before,
-            )
+            )]
         }
     }
 }
@@ -889,9 +892,12 @@ impl SimWorld {
         if let Some(entity) = self.player_by_number(number)
             && let Some(mut player) = self.world.get_mut::<Player>(entity)
         {
-            player
-                .extra_members
-                .push(interactor_target(request.target_entity));
+            // Retail: `m_isBeingGatheredFrom` goes on with the own target (`Hive_Dye` own
+            // 70.92 s); the players near get it too.
+            player.extra_members.extend([
+                interactor_target(request.target_entity),
+                water_level_member(true),
+            ]);
         }
         self.open_gathers.push(OpenGather {
             number,
@@ -1556,8 +1562,8 @@ impl SimWorld {
             ),
         });
         send_now(&mut self.combat_messages, &player.connection, &[end]);
-        let ended = gather.done_state(&mut player.gathers, ended_before);
-        player.extra_members.push(ended);
+        let ended = gather.end_states(&mut player.gathers, ended_before);
+        player.extra_members.extend(ended);
         if !gather.water {
             player.ended_gather = Some(gather.request);
         }
@@ -2100,8 +2106,8 @@ impl SimWorld {
                     self.encounter_objects.gather_stopped(object);
                 }
                 if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-                    let stopped = gather.done_state(&mut player.gathers, 0);
-                    player.extra_members.push(stopped);
+                    let stopped = gather.end_states(&mut player.gathers, 0);
+                    player.extra_members.extend(stopped);
                 }
                 gather.request
             }
@@ -3586,6 +3592,25 @@ pub(crate) mod tests {
 
     /// Retail `Playthrough_Part_02`: a gather with no rank up gives character experience (its
     /// event's `UniversalExpAmount` through the character gain).
+    /// Retail: a node gather never sets `m_isBeingGatheredFrom` (13,287 own target changes,
+    /// 19 water level ons, all at water).
+    #[test]
+    fn a_node_gather_sends_no_water_level_state() {
+        let (mut world, entity) = admitted();
+        world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
+        let end_ms = world.open_gathers.first().expect("a gather runs").end_ms;
+        world.gathers_due(end_ms);
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert!(!player.extra_members.is_empty());
+        assert!(
+            !player
+                .extra_members
+                .iter()
+                .any(|member| *member == water_level_member(false)
+                    || *member == water_level_member(true))
+        );
+    }
+
     #[test]
     fn a_gather_end_gives_the_character_experience_of_its_event() {
         use nw_content::rewards::{Reward, Rewards};
@@ -4638,6 +4663,30 @@ pub(crate) mod tests {
         );
     }
 
+    /// Retail: 8 of 80 water gathers ended early (32 to 1,765 ms), each with
+    /// `m_isBeingGatheredFrom` off.
+    #[test]
+    fn a_cancelled_water_gather_clears_being_gathered_from() {
+        const CANCEL_MS: u64 = 1_000;
+        let (mut world, entity) = admitted();
+        let mut content = (*world.content).clone();
+        content.gatherables = Gatherables::build([gatherable(WATER_GATHERABLE, true)]);
+        world.content = Arc::new(content);
+        let water = InteractionRequest {
+            kind: nw_messages::client_input::WATER_GATHER_KIND,
+            gatherable: None,
+            ..request(1, 0x14, WATER_GATHERABLE)
+        };
+        world.gather_water(NUMBER, water, NOW);
+        world.cancel_gather(entity, water.interaction, NOW + CANCEL_MS);
+        assert!(world.open_gathers.is_empty());
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert_eq!(
+            player.extra_members.last(),
+            Some(&water_level_member(false))
+        );
+    }
+
     #[test]
     fn a_water_gather_targets_the_player_and_ends_with_a_done_state_and_no_2724() {
         let (mut world, entity) = admitted();
@@ -4652,9 +4701,13 @@ pub(crate) mod tests {
         world.gather_water(NUMBER, water, NOW);
         let player = world.world.get::<Player>(entity).expect("player");
         assert_eq!(
-            player.extra_members.last(),
-            Some(&interactor_target(water.target_entity)),
-            "the own interactor's target, no running gather (retail Hive_Dye 70.92 s)"
+            player.extra_members[player.extra_members.len() - 2..],
+            [
+                interactor_target(water.target_entity),
+                water_level_member(true)
+            ],
+            "the own interactor's target and the water level, no running gather (retail \
+             Hive_Dye 70.92 s)"
         );
         let [gather] = world.open_gathers.as_slice() else {
             panic!("one water gather runs: {:?}", world.open_gathers);
@@ -4672,9 +4725,10 @@ pub(crate) mod tests {
         let done = water_gather_ended(&mut gathers);
         assert_eq!(player.gathers, gathers, "one whole gather counted");
         assert_eq!(
-            player.extra_members.last(),
-            Some(&done),
-            "the done state (retail Hive_Dye 74.05 s: status 3, no gatherable)"
+            player.extra_members[player.extra_members.len() - 2..],
+            [done, water_level_member(false)],
+            "the done state (retail Hive_Dye 74.05 s: status 3, no gatherable) and the water \
+             level off"
         );
         assert_eq!(world.nodes.numbers_near(AT, RADIUS_M).count(), 0, "no node");
         let sent = world.combat_messages.len();

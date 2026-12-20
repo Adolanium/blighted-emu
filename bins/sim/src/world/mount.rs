@@ -453,10 +453,12 @@ impl PlayerMount {
         }
     }
 
-    /// What other players see: the mount it rides (0 on foot), the dash and stamina flags and
-    /// the mount's dye.
+    /// What other players see: the chosen mount on foot too (else the one it rides, 0 for
+    /// none), the dash and stamina flags and that mount's dye (retail: every card names a mount,
+    /// expedition cards too; 37 `m_mountId` changes against 66,910 flag changes in all ledgers,
+    /// so a mount-up does not change it).
     pub(super) fn remote(&self) -> GhostMount {
-        let mount_id = self.riding().unwrap_or_default();
+        let mount_id = self.selected.or(self.riding()).unwrap_or_default();
         GhostMount {
             mount_id,
             flags: RemoteFlags::of(
@@ -1729,6 +1731,33 @@ mod tests {
         assert_eq!(again.customized, mount.customized);
         assert_eq!(again.riding(), Some(LION_BASIC), "a handoff keeps the ride");
         assert!(again.card().persistent.is_some());
+    }
+
+    #[test]
+    fn others_get_the_chosen_mount_on_a_card_of_a_player_on_foot() {
+        const DYE: [u8; MOUNT_DYE_LEN] = [0x18; MOUNT_DYE_LEN];
+        let mut mount = PlayerMount::of(&PlayerMounts::default(), 0, 0);
+        mount.select(LION_BASIC);
+        mount.customize(LION_BASIC, |customized| customized.dye = DYE);
+        let on_foot = mount.remote();
+        assert_eq!(on_foot.mount_id, LION_BASIC);
+        assert_eq!(on_foot.dye, DYE);
+        let card = state_of(&remote_member(None, on_foot).expect("card"));
+        assert_eq!(card.mount_id, Some(LION_BASIC));
+        assert_eq!(card.remote_dye, Some(DYE));
+    }
+
+    #[test]
+    fn a_mount_up_sends_no_new_mount() {
+        let mut mount = PlayerMount::of(&PlayerMounts::default(), 0, 0);
+        mount.select(LION_BASIC);
+        let on_foot = mount.remote();
+        mount.mount_up(LION_BASIC, riding_stamina(), 10.0);
+        assert!(
+            remote_member(Some(on_foot), mount.remote())
+                .is_none_or(|up| state_of(&up).mount_id.is_none()),
+            "the chosen mount did not change"
+        );
     }
 
     #[test]

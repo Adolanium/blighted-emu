@@ -170,12 +170,13 @@ pub use combat::{
 };
 pub use combat_effects::{CombatEffectMsg, HitScanEffects};
 pub use components::{
-    BOSS_PHASE_TYPE_INDEX, COMBAT_STATUS_TYPE_INDEX, CURRENCY_COMPONENT, CURRENCY_TYPE_INDEX,
-    CombatStatusState, CurrencyState, DAMAGE_RECEIVER_TYPE_INDEX, DELAYED_EVENT_TYPE_INDEX,
-    DEPLETED_GATHERABLE, DamageReceiverState, DelayedEventState, GATHERABLE_CONTROLLER_TYPE_INDEX,
+    ACTIVE_MAIN_HAND_WEAPON_ALIAS, ACTIVE_OFF_HAND_WEAPON_ALIAS, BOSS_PHASE_TYPE_INDEX,
+    COMBAT_STATUS_TYPE_INDEX, CURRENCY_COMPONENT, CURRENCY_TYPE_INDEX, CombatStatusState,
+    CurrencyState, DAMAGE_RECEIVER_TYPE_INDEX, DELAYED_EVENT_TYPE_INDEX, DEPLETED_GATHERABLE,
+    DamageReceiverState, DelayedEventState, GATHERABLE_CONTROLLER_TYPE_INDEX,
     GatherableControllerState, HEALTHY_GATHERABLE, INTERACT_TYPE_INDEX, InteractCooldown,
     InteractCooldownState, InteractState, LOOK_TARGETING_TYPE_INDEX, LookTargetingState,
-    MANA_TYPE_INDEX, ManaState, STAMINA_TYPE_INDEX, StaminaState, boss_phase_change,
+    MANA_TYPE_INDEX, ManaState, PlayerBlock, STAMINA_TYPE_INDEX, StaminaState, boss_phase_change,
 };
 pub use connected::{
     Block1415acc30, CALENDAR_CONNECTED_MSG_TYPE_INDEX, CalendarConnectedMsg, ConnectedBody,
@@ -264,11 +265,13 @@ pub use paperdoll::{
 };
 pub use payload::{BundleGroup, BundleMember, BundlePayload, KnownMembers, MemberState};
 pub use player_components::{
-    EmptyState, HealthChange, PLAYER_COMPONENT_COMPONENT, PLAYER_COMPONENT_TYPE_INDEX,
-    PLAYER_EMPTY_COMPONENTS, PLAYER_VITALS_COMPONENT, PlayerComponentState, PlayerIdentity,
-    PlayerStates, REMOTE_PLAYER_CARD_CLASSES, SessionStart, change_members, empty_state,
-    gear_members, player_members, put_account_in_probation, put_is_changing_mount, put_is_in_store,
-    put_looking_through_loadout, put_member, put_session_start, remote_player_members,
+    ALIGN_TO_TERRAIN_NONE, ALIGN_TO_TERRAIN_PRONE, EmptyState, HealthChange,
+    PLAYER_COMPONENT_COMPONENT, PLAYER_COMPONENT_TYPE_INDEX, PLAYER_EMPTY_COMPONENTS,
+    PLAYER_VITALS_COMPONENT, PlayerComponentState, PlayerIdentity, PlayerStates,
+    REMOTE_PLAYER_CARD_CLASSES, SessionStart, align_to_terrain_member, change_members, empty_state,
+    gear_members, interact_member, player_members, put_account_in_probation, put_is_changing_mount,
+    put_is_in_store, put_looking_through_loadout, put_member, put_player_connected,
+    put_session_start, remote_player_members, stealth_member, water_level_member,
 };
 pub use player_data::{
     NO_GUILD, NO_PLATFORM, NO_PLATFORM_PRESENCE, PlayerDataRequest, PlayerDataResponseMsg,

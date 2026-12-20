@@ -1026,6 +1026,15 @@ impl SlayerTrack {
         self.played_state == Some(body_state::DODGE) && self.since_start_s() < DODGE_FLAG_S
     }
 
+    /// Whether its body plays an attack or an ability now: a block that goes up there keeps its
+    /// weapon slot alias when it goes down ([`nw_messages::PlayerBlock`]).
+    pub(super) fn in_attack_or_ability(&self) -> bool {
+        matches!(
+            self.card_movement().0,
+            body_state::ATTACK | body_state::ABILITY
+        )
+    }
+
     /// How its body holds itself now, for the players who see this one, by the runner's tags
     /// ([`posture_of`]). A gather crouches by its `SetCrouch` marker, which sets `Crouch`
     /// (`playeractions_gather.actionlist`; Observed, 2026-11-19 study: child 43's crouch bit `40`

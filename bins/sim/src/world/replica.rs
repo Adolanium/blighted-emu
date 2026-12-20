@@ -21,8 +21,9 @@
 use std::collections::HashMap;
 
 use nw_bus::{
-    GHOST_VISIBLE_ITEMS, GhostItem, GhostMount, GhostName, GhostPosture, GhostPublicState,
-    GhostPvpFlags, GhostSlayer, GhostSlotChange, GhostUpperSlots, ItemLookState, PlayerGhost,
+    GHOST_VISIBLE_ITEMS, GhostItem, GhostMount, GhostName, GhostPosture, GhostPresence,
+    GhostPublicState, GhostPvpFlags, GhostSlayer, GhostSlotChange, GhostUpperSlots, ItemLookState,
+    PlayerGhost,
 };
 use nw_messages::appearance::{
     LOOK_UNCHANGED, PLAYER_APPEARANCE_COMPONENT, PlayerAppearanceState, next_change_flag,
@@ -36,11 +37,12 @@ use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
     AlcPosture, AlcStamp, AlcState, BundleGroup, BundleMember, CardPlace, DamageReceiverState,
     EffectMap, Hands, HealthChange, InputPosition, ItemLook, KnownStamp, LookDir, MemberState,
-    MessageError, PaperdollPublic, PaperdollState, PlayerGear, PlayerIdentity, PlayerLook,
-    PlayerStates, ProgressionState, RemoteEffect, RemoteMoveFlags, RemoteSequenceClock, RemoteStep,
-    RemoteUpper, RemoteUpperClocks, SOCIAL_COMPONENT, SPAWN_MOVEMENT, STATUS_EFFECTS_COMPONENT,
-    SecondSlayerState, ShownItem, ShownSocial, SlayerState, SlotChange, StatusEffectsState,
-    StepPlace, UPPER_SLOTS, UpperSlots, VitalsData, put_looking_through_loadout, put_member,
+    MessageError, PaperdollPublic, PaperdollState, PlayerBlock, PlayerGear, PlayerIdentity,
+    PlayerLook, PlayerStates, ProgressionState, RemoteEffect, RemoteMoveFlags, RemoteSequenceClock,
+    RemoteStep, RemoteUpper, RemoteUpperClocks, SOCIAL_COMPONENT, SPAWN_MOVEMENT,
+    STATUS_EFFECTS_COMPONENT, SecondSlayerState, ShownItem, ShownSocial, SlayerState, SlotChange,
+    StatusEffectsState, StepPlace, UPPER_SLOTS, UpperSlots, VitalsData, put_is_in_store,
+    put_looking_through_loadout, put_member, put_player_connected,
 };
 use nw_sim_core::Position;
 
@@ -50,7 +52,7 @@ use super::mount::remote_member;
 /// The own player component of the vitals.
 const VITALS_COMPONENT: u64 = nw_messages::PLAYER_VITALS_COMPONENT;
 /// The player component of the damage receiver (`isBlockActive`; player component table).
-const DAMAGE_RECEIVER_COMPONENT: u64 = 14;
+pub(super) const DAMAGE_RECEIVER_COMPONENT: u64 = 14;
 /// The player component of the paperdoll (player component table).
 pub(super) const PAPERDOLL_COMPONENT: u64 = 62;
 /// A remote player this near the viewer goes every tick (our choice: a melee and short-range
@@ -119,7 +121,8 @@ pub(super) struct ReplicaSource {
     /// The weapon accuracy of its movement
     /// ([`super::slayer::SlayerTrack::remote_movement_accuracy`]).
     pub(super) movement_accuracy: f32,
-    pub(super) blocking: bool,
+    /// Its block and the weapon slot alias of it ([`PlayerBlock`]).
+    pub(super) block: PlayerBlock,
     pub(super) spawned_ms: u64,
     pub(super) gear_version: u64,
     pub(super) items: Vec<ShownItem>,
@@ -130,6 +133,9 @@ pub(super) struct ReplicaSource {
     /// It has its inventory open (`lookingThroughLoadout`; retail sent others the change too,
     /// newchar 2026-09-18 at 1792696377099).
     pub(super) looking_through_loadout: bool,
+    /// Its client left while its body stays (`playerConnected` 0), and its store flag
+    /// (`isInStore`, once set since its login: retail cards carry it only then, 627 of 42,636).
+    pub(super) presence: GhostPresence,
     /// The public parts of its own states ([`PublicStates`]): its game mode team (the viewers
     /// tell friend from foe by it), group, company, interaction target, music, downed state and
     /// the rest.
@@ -181,7 +187,8 @@ impl ReplicaSource {
             pitch: self.view.map(|view| view.pitch),
             target: self.target,
             state_number: self.number.map(|number| (number.number, number.since_ms)),
-            blocking: self.blocking,
+            blocking: self.block.active,
+            block_alias: Some(self.block.alias),
             spawned_ms: self.spawned_ms,
             gear_version: self.gear_version,
             drawn: self.hands.drawn,
@@ -189,6 +196,7 @@ impl ReplicaSource {
             attached: self.hands.attached,
             off_hand: self.hands.off_hand,
             looking_through_loadout: self.looking_through_loadout,
+            presence: self.presence,
             public_states: self
                 .public
                 .bodies()
@@ -283,7 +291,10 @@ impl ReplicaSource {
             },
             stamina_segments: ghost.stamina_segments,
             movement_accuracy: ghost.movement_accuracy,
-            blocking: ghost.blocking,
+            block: ghost.block_alias.map_or_else(
+                || PlayerBlock::default().next(ghost.blocking, false, false),
+                |alias| PlayerBlock::of(ghost.blocking, alias),
+            ),
             spawned_ms: ghost.spawned_ms,
             gear_version: ghost.gear_version,
             items: ghost
@@ -311,6 +322,7 @@ impl ReplicaSource {
             in_combat: false,
             target: ghost.target,
             looking_through_loadout: ghost.looking_through_loadout,
+            presence: ghost.presence,
             public: public_of_ghost(ghost),
             mount: ghost.mount,
             name_tag: ghost.name_tag,
@@ -396,10 +408,11 @@ pub(super) struct ReplicaMemory {
     level: u32,
     health: u32,
     max_health: u32,
-    blocking: bool,
+    block: PlayerBlock,
     gear_version: u64,
     hands: Hands,
     looking_through_loadout: bool,
+    presence: GhostPresence,
     public: PublicStates,
     mount: GhostMount,
     name_tag: Option<u32>,
@@ -457,6 +470,11 @@ pub(super) struct Replica {
     paperdoll_change: Option<PaperdollPublic>,
     /// The change of its `lookingThroughLoadout`.
     loadout_change: Option<bool>,
+    /// The change of its `playerConnected`: false when its client left, true when it came
+    /// back in time.
+    connected_change: Option<bool>,
+    /// The change of its `isInStore`.
+    store_change: Option<bool>,
     /// The change of the public parts of its own states: the children that changed.
     public_changes: Vec<BundleMember>,
     /// The change of its mount state as others see it.
@@ -470,7 +488,8 @@ pub(super) struct Replica {
     look_change: Option<PlayerAppearanceState>,
     /// The change of its faction or PvP flags as others see them.
     faction_change: Option<FactionStateChange>,
-    block_changed: bool,
+    /// The change of its block: the block, and its alias when that changed.
+    block_change: Option<DamageReceiverState>,
     /// It started an action: the others see it now.
     action_changed: bool,
     /// Its state of this tick carries its action ([`REMOTE_ACTION_ECHO_STATES`]).
@@ -623,6 +642,12 @@ impl Replica {
         let loadout_change = seen
             .filter(|seen| seen.looking_through_loadout != source.looking_through_loadout)
             .map(|_| source.looking_through_loadout);
+        let connected_change = seen
+            .filter(|seen| seen.presence.disconnected != source.presence.disconnected)
+            .map(|_| !source.presence.disconnected);
+        let store_change = seen
+            .filter(|seen| seen.presence.in_store != source.presence.in_store)
+            .and(source.presence.in_store);
         let public_changes = seen
             .map(|seen| source.public.changes_from(&seen.public))
             .unwrap_or_default();
@@ -640,8 +665,8 @@ impl Replica {
                 PlayerAppearanceState::change(&before, &after, next_change_flag(look_flag))
             });
         let faction_change = seen.and_then(|seen| source.faction.change_from(&seen.faction));
-        let (health_change, block_changed, life_ms) = match seen {
-            None => (None, false, source.spawned_ms),
+        let (health_change, block_change, life_ms) = match seen {
+            None => (None, None, source.spawned_ms),
             Some(seen) => {
                 let life = match (seen.health, health) {
                     (shown, 0) if shown > 0 => Some(VitalsData::player_dead(seen.life_ms)),
@@ -661,17 +686,18 @@ impl Replica {
                     max,
                     incapacitated: None,
                 });
-                (change, seen.blocking != source.blocking, life_ms)
+                (change, source.block.change_from(seen.block), life_ms)
             }
         };
         let memory = ReplicaMemory {
             level: source.level,
             health,
             max_health: source.max_health,
-            blocking: source.blocking,
+            block: source.block,
             gear_version: source.gear_version,
             hands: source.hands,
             looking_through_loadout: source.looking_through_loadout,
+            presence: source.presence,
             public: source.public.clone(),
             mount: source.mount,
             name_tag: source.name_tag,
@@ -711,13 +737,15 @@ impl Replica {
             level_change,
             paperdoll_change,
             loadout_change,
+            connected_change,
+            store_change,
             public_changes,
             mount_change,
             name_tag_change,
             social_change,
             look_change,
             faction_change,
-            block_changed,
+            block_change,
             action_changed,
             sends_action: action_echoes_left > 0,
             posture_changed,
@@ -745,13 +773,15 @@ impl Replica {
             || self.level_change.is_some()
             || self.paperdoll_change.is_some()
             || self.loadout_change.is_some()
+            || self.connected_change.is_some()
+            || self.store_change.is_some()
             || !self.public_changes.is_empty()
             || self.mount_change.is_some()
             || self.name_tag_change.is_some()
             || self.social_change.is_some()
             || self.look_change.is_some()
             || self.faction_change.is_some()
-            || self.block_changed
+            || self.block_change.is_some()
             || self.action_changed
             || self.posture_changed
             || self.flags_changed
@@ -839,7 +869,24 @@ impl Replica {
             // Retail sends `lookingThroughLoadout` on every first card of another player, false
             // too (general-other-01: slot 2 child 4 `00`).
             put_looking_through_loadout(&mut group.members, source.looking_through_loadout);
+            // A new viewer of a player whose client left gets it as not connected (459 retail
+            // cards), and the store flag once set (Observed, 627 retail cards).
+            if source.presence.disconnected {
+                put_player_connected(&mut group.members, false);
+            }
+            if let Some(in_store) = source.presence.in_store {
+                put_is_in_store(&mut group.members, in_store);
+            }
             put_member(&mut group.members, source.faction.card().member()?);
+            // The card holds the block as it is now (retail: 4,296 cards of players that had
+            // blocked carry 0x37, 230 carry 0x34).
+            put_member(
+                &mut group.members,
+                BundleMember {
+                    component: DAMAGE_RECEIVER_COMPONENT,
+                    state: MemberState::DamageReceiver(source.block.state()),
+                },
+            );
             for member in source.public.card_members() {
                 put_member(&mut group.members, member);
             }
@@ -931,6 +978,12 @@ impl Replica {
         if let Some(looking) = self.loadout_change {
             put_looking_through_loadout(&mut members, looking);
         }
+        if let Some(connected) = self.connected_change {
+            put_player_connected(&mut members, connected);
+        }
+        if let Some(in_store) = self.store_change {
+            put_is_in_store(&mut members, in_store);
+        }
         members.extend(self.public_changes.iter().cloned());
         members.extend(self.mount_change.clone());
         members.extend(self.name_tag_change.clone());
@@ -949,13 +1002,10 @@ impl Replica {
         if let Some(faction) = self.faction_change {
             members.push(faction.member()?);
         }
-        if self.block_changed {
+        if let Some(block) = self.block_change {
             members.push(BundleMember {
                 component: DAMAGE_RECEIVER_COMPONENT,
-                state: MemberState::DamageReceiver(DamageReceiverState {
-                    is_block_active: Some(source.blocking),
-                    ..DamageReceiverState::default()
-                }),
+                state: MemberState::DamageReceiver(block),
             });
         }
         if self.sends_remote_effects {
@@ -1249,7 +1299,7 @@ pub(super) mod tests {
             flags: RemoteMoveFlags::default(),
             stamina_segments: FULL_STAMINA_SEGMENTS,
             movement_accuracy: 0.0,
-            blocking: false,
+            block: PlayerBlock::default(),
             spawned_ms: SPAWNED_MS,
             gear_version: 3,
             items: vec![ShownItem {
@@ -1265,6 +1315,7 @@ pub(super) mod tests {
             in_combat: false,
             target: None,
             looking_through_loadout: false,
+            presence: GhostPresence::default(),
             public: PublicStates::default(),
             mount: GhostMount::default(),
             name_tag: None,
@@ -1557,7 +1608,7 @@ pub(super) mod tests {
         assert!(!first.changed(), "a first sight is its card");
         let hit = ReplicaSource {
             health: 500,
-            blocking: true,
+            block: PlayerBlock::default().next(true, false, false),
             gear_version: 4,
             ..source()
         };
@@ -1569,7 +1620,7 @@ pub(super) mod tests {
             Some((500, true)),
             "the first damage from full health"
         );
-        assert!(changed.paperdoll_change.is_some() && changed.block_changed);
+        assert!(changed.paperdoll_change.is_some() && changed.block_change.is_some());
         let (dead, seen) = Replica::new(
             ReplicaSource { health: 0, ..hit },
             AT,
@@ -1847,6 +1898,118 @@ pub(super) mod tests {
                         nw_messages::PlayerComponentState::looking_through_loadout(true),
                     )
         }));
+    }
+
+    /// The damage receiver state of `group`.
+    fn block_of(group: &BundleGroup) -> Option<DamageReceiverState> {
+        group.members.iter().find_map(|member| match member.state {
+            MemberState::DamageReceiver(state) if member.component == DAMAGE_RECEIVER_COMPONENT => {
+                Some(state)
+            }
+            _ => None,
+        })
+    }
+
+    /// Retail: the viewers get the block with its weapon slot alias when that changed, and a new
+    /// viewer's card holds the alias as it is now (4,296 cards with 0x37 after a block).
+    #[test]
+    fn viewers_get_the_block_alias_and_a_new_card_holds_it() {
+        let (_, seen) = Replica::new(source(), AT, None, SPAWNED_MS);
+        let up = ReplicaSource {
+            block: PlayerBlock::default().next(true, false, false),
+            ..source()
+        };
+        let (blocking, seen) = Replica::new(up.clone(), AT, Some(&seen), SPAWNED_MS + 33);
+        let group = blocking
+            .group(9, 1, AT, false, HOME_WORLD, &mut ViewerSight::default())
+            .expect("group")
+            .expect("state");
+        assert_eq!(
+            block_of(&group).and_then(|block| block.block_weapon_slot_alias),
+            Some(nw_messages::ACTIVE_MAIN_HAND_WEAPON_ALIAS)
+        );
+        let down = ReplicaSource {
+            block: up.block.next(false, false, false),
+            ..source()
+        };
+        let (lowered, _) = Replica::new(down, AT, Some(&seen), SPAWNED_MS + 66);
+        let card = lowered
+            .group(9, 2, AT, true, HOME_WORLD, &mut ViewerSight::default())
+            .expect("group")
+            .expect("card");
+        assert_eq!(
+            block_of(&card),
+            Some(DamageReceiverState {
+                is_block_active: Some(false),
+                block_weapon_slot_alias: Some(nw_messages::ACTIVE_OFF_HAND_WEAPON_ALIAS),
+                debug_crit_chance: None,
+            })
+        );
+    }
+
+    /// The player component of `group`, merged.
+    fn player_component_of(group: &BundleGroup) -> nw_messages::PlayerComponentState {
+        group
+            .members
+            .iter()
+            .find_map(|member| match &member.state {
+                MemberState::PlayerComponent(state)
+                    if member.component == nw_messages::PLAYER_COMPONENT_COMPONENT =>
+                {
+                    Some(state.clone())
+                }
+                _ => None,
+            })
+            .expect("player component")
+    }
+
+    /// Retail: every viewer gets `04 40 xx` when a player opens or closes the store (349
+    /// changes of other players) and `04 08 00` when its client leaves while its body stays
+    /// (2,442), `04 08 01` when it comes back (489); a new viewer's card carries both (627 and
+    /// 459 cards).
+    #[test]
+    fn viewers_get_the_store_flag_and_the_connection_when_they_change() {
+        let (first, seen) = Replica::new(source(), AT, None, SPAWNED_MS);
+        let card = first
+            .group(9, 1, AT, true, HOME_WORLD, &mut ViewerSight::default())
+            .expect("group")
+            .expect("card");
+        let carded = player_component_of(&card);
+        assert_eq!(carded.player_connected, Some(true));
+        assert_eq!(carded.is_in_store, None, "no store flag before the first");
+        let shopping = ReplicaSource {
+            presence: GhostPresence {
+                disconnected: false,
+                in_store: Some(true),
+            },
+            ..source()
+        };
+        let (store, seen) = Replica::new(shopping.clone(), AT, Some(&seen), SPAWNED_MS + 33);
+        assert_eq!(store.store_change, Some(true));
+        let changed = store
+            .group(9, 1, AT, false, HOME_WORLD, &mut ViewerSight::default())
+            .expect("group")
+            .expect("state");
+        assert_eq!(player_component_of(&changed).is_in_store, Some(true));
+        let gone = ReplicaSource {
+            presence: GhostPresence {
+                disconnected: true,
+                in_store: Some(true),
+            },
+            ..shopping.clone()
+        };
+        let (left, seen) = Replica::new(gone.clone(), AT, Some(&seen), SPAWNED_MS + 66);
+        assert_eq!(left.connected_change, Some(false));
+        assert_eq!(left.store_change, None);
+        let late = left
+            .group(9, 2, AT, true, HOME_WORLD, &mut ViewerSight::default())
+            .expect("group")
+            .expect("card");
+        let late_card = player_component_of(&late);
+        assert_eq!(late_card.player_connected, Some(false));
+        assert_eq!(late_card.is_in_store, Some(true));
+        let (back, _) = Replica::new(shopping, AT, Some(&seen), SPAWNED_MS + 99);
+        assert_eq!(back.connected_change, Some(true));
     }
 
     /// Retail (29 changes on 5 other players in 3 sessions, `Hivebushflint` 24 of them): other

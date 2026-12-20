@@ -380,6 +380,61 @@ mod tests {
         assert_eq!(revived.health.current(), REVIVED_HEALTH);
     }
 
+    /// The interact states (`Enabled`) the client of `who` got of player `number` at `now_ms`.
+    fn interact_sent(world: &mut SimWorld, now_ms: u64, who: u64, number: u64) -> Vec<bool> {
+        let outgoing = crate::world::tests::tick(world, now_ms);
+        crate::world::tests::states_of(world, &outgoing.messages, &connection(who), number)
+            .into_iter()
+            .filter_map(|state| match state {
+                nw_messages::MemberState::Interact(interact) => interact.enabled,
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Retail (`quest_18025-To-Face-the-End-1` own, `Barnacles` others): the first death's door
+    /// after a world entry sends no interact state, its end sends `Enabled` 0, and each later
+    /// door sends `Enabled` 1 with the incapacitated state; the players near get the same.
+    #[test]
+    fn the_interact_state_is_off_at_a_doors_end_and_on_from_the_second_door() {
+        /// A tick, after the own cards.
+        const STEP_MS: u64 = 33;
+        let mut world = door_world();
+        let mut at = NOW + crate::world::OWN_CARD_DELAY_MS;
+        for _ in 0..2 {
+            crate::world::tests::tick(&mut world, at);
+            at += STEP_MS;
+        }
+        world.apply_hit(DEAD, REVIVER, LETHAL, 0, at);
+        assert!(vitals_of(&mut world, DEAD).downed());
+        assert!(
+            interact_sent(&mut world, at, DEAD, DEAD).is_empty(),
+            "first door"
+        );
+        at += STEP_MS;
+        let reviver = world.player_by_number(REVIVER).expect("reviver");
+        assert_eq!(world.revive(reviver, &revive_of(DEAD)), Ok(DEAD));
+        let mut seen = Vec::new();
+        let own = interact_sent(&mut world, at, DEAD, DEAD);
+        assert_eq!(own, [false], "the door's end");
+        for _ in 0..2 {
+            at += STEP_MS;
+            seen.extend(interact_sent(&mut world, at, REVIVER, DEAD));
+        }
+        at += DELAY_MS;
+        world.apply_hit(DEAD, REVIVER, LETHAL, 0, at);
+        assert_eq!(
+            interact_sent(&mut world, at, DEAD, DEAD),
+            [true],
+            "second door"
+        );
+        for _ in 0..2 {
+            at += STEP_MS;
+            seen.extend(interact_sent(&mut world, at, REVIVER, DEAD));
+        }
+        assert!(seen.ends_with(&[true]), "the players near: {seen:?}");
+    }
+
     #[test]
     fn a_far_or_unknown_target_is_refused() {
         let mut world = world();
