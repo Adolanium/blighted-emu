@@ -5668,6 +5668,14 @@ impl SimWorld {
             _ => {}
         }
         let tutorial = self.is_tutorial();
+        // The players that see it get its time answer too, with its header (Observed, 1,267
+        // retail ledgers: another player's 4246 and 4247 together in 429 windows, at that
+        // player's world entry, 1 to 4 s after it came into view).
+        let time_seers = if matches!(message, ClientFacetMsg::TimeSyncRequest { .. }) {
+            self.seers_of(entity)
+        } else {
+            Vec::new()
+        };
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return Ok(());
         };
@@ -5767,6 +5775,9 @@ impl SimWorld {
             }
         };
         send_now(&mut self.combat_messages, connection, &answers);
+        for seer in &time_seers {
+            send_now(&mut self.combat_messages, seer, &answers);
+        }
         if let Some(fail) = equip_fail {
             send_now(&mut self.combat_messages, connection, &[fail]);
         }

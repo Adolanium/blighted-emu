@@ -652,7 +652,7 @@ impl SocialWorld {
             return;
         }
         match call {
-            SocialCall::Chat(call) => self.chat_call(character, call, now_ms),
+            SocialCall::Chat(call) => self.chat_call(character, header, call, now_ms),
             SocialCall::Player(call) => self.player_call(character, header, call, now_ms),
             SocialCall::Group(call) => self.group_call(character, call, now_ms),
             SocialCall::GroupFinder(call) => self.group_finder_call(character, call),
@@ -706,11 +706,17 @@ impl SocialWorld {
 
     /// Sends `push` to `caller` as the answer of the call with header `header`.
     pub(crate) fn answer(&mut self, caller: Uuid, header: FacetHeader, push: SocialPush) {
+        self.push_on(&[caller], header, &push);
+    }
+
+    /// Sends `push` to the online characters of `recipients` (each once), all with the one
+    /// header `header`.
+    pub(crate) fn push_on(&mut self, recipients: &[Uuid], header: FacetHeader, push: &SocialPush) {
         let header = SocialHeader::Echo {
             target: header.target,
             entity: header.entity,
         };
-        self.deliver(&[caller], header, &push);
+        self.deliver(recipients, header, push);
     }
 
     fn deliver(&mut self, recipients: &[Uuid], header: SocialHeader, push: &SocialPush) {

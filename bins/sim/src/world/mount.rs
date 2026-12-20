@@ -802,6 +802,7 @@ impl SimWorld {
     }
 
     fn tick_mount(&mut self, entity: Entity, now_ms: u64) {
+        let mut enabled = None;
         let due = {
             let rules = &self.achievement_rules;
             let mounts = &self.content.mounts;
@@ -815,15 +816,7 @@ impl SimWorld {
                 && Self::rides(mounts, rules, player)
             {
                 player.mount.enabled_sent = true;
-                let enable = MountServerMsg::EnableMounts {
-                    header: FacetHeader::of(MOUNT_FACET, player.number),
-                    enabled: true,
-                };
-                push_mount_message(
-                    &mut self.combat_messages,
-                    player.connection.clone(),
-                    &enable,
-                );
+                enabled = Some((player.connection.clone(), player.number));
             }
             let dt_s = player.mount.last_tick_ms.map_or(0.0, |last| {
                 now_ms.saturating_sub(last) as f32 / MS_PER_SECOND
@@ -877,6 +870,18 @@ impl SimWorld {
                 Phase::Idle | Phase::Summoning { .. } | Phase::Mounted { .. } => Due::Nothing,
             }
         };
+        // The players that see it get its 2749 too, with its header (Observed, 1,267 retail
+        // ledgers: 260 calls with another player's mount facet in 99 ledgers, the last byte 1 in
+        // every one).
+        if let Some((owner, number)) = enabled {
+            let enable = MountServerMsg::EnableMounts {
+                header: FacetHeader::of(MOUNT_FACET, number),
+                enabled: true,
+            };
+            for connection in std::iter::once(owner).chain(self.seers_of(entity)) {
+                push_mount_message(&mut self.combat_messages, connection, &enable);
+            }
+        }
         match due {
             Due::Cancel(reason) => self.cancel_summon(entity, reason, now_ms),
             Due::Dismount(reason) => self.dismount(entity, reason, true, now_ms),
@@ -2502,6 +2507,42 @@ mod tests {
                 now_ms,
             );
             ticked(world, now_ms)
+        }
+
+        /// Retail (1,267 ledgers): 260 2749 calls with another player's mount facet in 99
+        /// ledgers. The players that see a player with mounts get its 2749 with its header when
+        /// its own client does; ours sent it to the owner only.
+        #[test]
+        fn the_players_that_see_it_get_its_enable_mounts() {
+            const SEER: u64 = PLAYER + 1;
+            let mut world = world_with(vec![UNLOCK_BIT, GIFT_BIT]);
+            world
+                .admit(&admit_at(SEER, 1.0, false), NOW, SERVER_TIME)
+                .expect("admit");
+            let mut seen = Vec::new();
+            for tick in 0..2 {
+                let messages = world
+                    .tick(NOW + tick * TICK_MS, SERVER_TIME)
+                    .expect("tick")
+                    .messages;
+                seen.extend(
+                    messages
+                        .iter()
+                        .filter(|out| out.connection == connection(SEER))
+                        .flat_map(|out| &out.envelopes)
+                        .filter_map(|bytes| {
+                            let envelope = Envelope::decode(bytes).ok()?;
+                            MountServerMsg::decode(envelope.type_index()?, &envelope.body)?.ok()
+                        })
+                        .filter_map(|message| match message {
+                            MountServerMsg::EnableMounts { header, enabled } => {
+                                Some((header, enabled))
+                            }
+                            _ => None,
+                        }),
+                );
+            }
+            assert_eq!(seen, [(FacetHeader::of(MOUNT_FACET, PLAYER), true)]);
         }
 
         #[test]

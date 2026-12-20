@@ -22,6 +22,7 @@
 //! table ("{playerName} has do not disturb mode enabled") and in no client script or code, so the
 //! server sends it; 1886 is the client's one message for a server line of a key.
 
+use nw_messages::FacetHeader;
 use nw_messages::social::chat::{
     MESSAGE_RESERVED, MESSAGE_TRAILER, MUTE_FOREVER, MuteNotice, SENDER_KIND,
 };
@@ -52,14 +53,27 @@ const PLAYER_NAME: u32 = 0x6e69_26df;
 const THROTTLED: &str = "throttled";
 
 impl SocialWorld {
-    pub(crate) fn chat_call(&mut self, character: Uuid, call: ChatCall, now_ms: u64) {
+    pub(crate) fn chat_call(
+        &mut self,
+        character: Uuid,
+        header: FacetHeader,
+        call: ChatCall,
+        now_ms: u64,
+    ) {
         match call {
             ChatCall::Send {
                 channel,
                 body,
                 recipient_name,
                 links,
-            } => self.say(character, channel, body, &recipient_name, links, now_ms),
+            } => self.say(
+                (character, header),
+                channel,
+                body,
+                &recipient_name,
+                links,
+                now_ms,
+            ),
             ChatCall::SetProfanityFilter { enabled } => {
                 if let Some(person) = self.people.get_mut(&character) {
                     person.settings.profanity_filter = enabled;
@@ -139,9 +153,10 @@ impl SocialWorld {
         self.push(&[character], SocialPush::Chat(push));
     }
 
+    /// A line of `sender` (its character and the header of its call) on `channel`.
     fn say(
         &mut self,
-        sender: Uuid,
+        (sender, sender_header): (Uuid, FacetHeader),
         channel: u32,
         body: String,
         recipient_name: &str,
@@ -228,22 +243,29 @@ impl SocialWorld {
             body: String::new(),
             ..message.clone()
         });
+        // An area or emote line goes on the sender's chat header to every listener (Observed,
+        // 1,267 retail ledgers: over 366 (ledger, facet) keys of 4118, each key holds one
+        // sender and no sender has two keys); a batched line goes on each listener's own.
         let local = matches!(kind, ChatChannel::Area | ChatChannel::Emote);
-        let wrap = |line: ChatMessage| {
-            SocialPush::Chat(if local {
-                ChatPush::Message(line)
+        let mut send = |listeners: &[Uuid], line: ChatMessage| {
+            if local {
+                self.push_on(
+                    listeners,
+                    sender_header,
+                    &SocialPush::Chat(ChatPush::Message(line)),
+                );
             } else {
-                ChatPush::Batch(vec![line])
-            })
+                self.push(listeners, SocialPush::Chat(ChatPush::Batch(vec![line])));
+            }
         };
         match starred {
             Some(starred) => {
-                self.push(&filtering, wrap(starred));
-                self.push(&raw, wrap(message));
+                send(&filtering, starred);
+                send(&raw, message);
             }
             None => {
                 let everyone: Vec<Uuid> = filtering.into_iter().chain(raw).collect();
-                self.push(&everyone, wrap(message));
+                send(&everyone, message);
             }
         }
         metrics::counter!(METRIC_LINES, RESULT_LABEL => TAKEN).increment(1);
@@ -375,6 +397,39 @@ mod tests {
         assert_eq!(heard[0].1.body, "hello");
         assert_eq!(heard[0].1.sender_name, "Ann");
         assert!(heard[0].1.filtered_body.is_empty());
+    }
+
+    /// Retail (1,267 ledgers): another player's area or emote line (4118) comes on the
+    /// sender's chat header, one sender per header over 366 (ledger, facet) keys. Ours put each
+    /// listener's own header on it.
+    #[test]
+    fn an_area_line_goes_on_the_sender_s_header_to_every_listener() {
+        let mut world = world();
+        join(&mut world, 1, "Ann", "sim-a");
+        join(&mut world, 2, "Bob", "sim-a");
+        let effects = call(
+            &mut world,
+            1,
+            "sim-a",
+            SEND_CHAT_MESSAGE_TYPE_INDEX,
+            &line(ChatChannel::Area, "hello", ""),
+            NOW_MS,
+        );
+        let heard = crate::world::tests::deliveries(&effects, RECEIVE_CHAT_MESSAGE_TYPE_INDEX);
+        let sender = crate::world::tests::HEADER;
+        assert_eq!(
+            heard
+                .iter()
+                .map(|delivery| (delivery.recipients.clone(), delivery.header))
+                .collect::<Vec<_>>(),
+            [(
+                vec![character(1), character(2)],
+                nw_bus::SocialHeader::Echo {
+                    target: sender.target,
+                    entity: sender.entity,
+                }
+            )]
+        );
     }
 
     #[test]

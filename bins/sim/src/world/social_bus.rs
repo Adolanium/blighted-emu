@@ -11,6 +11,7 @@ use nw_bus::{
 };
 use nw_messages::FacetHeader;
 use nw_messages::appearance::PlayerIconData;
+use nw_messages::social::guilds::GUILD_DATA_UPDATED_TYPE_INDEX;
 use nw_messages::social::{SocialFacet, icon_bytes, push_envelope};
 use uuid::Uuid;
 
@@ -89,34 +90,53 @@ impl SimWorld {
     }
 
     /// The messages of `deliveries` for the players of this sim, as outgoing envelopes. A
-    /// recipient that is not here (it left or moved on) is skipped.
-    pub fn social_outgoing(&self, deliveries: &[SocialDelivery]) -> Vec<Outgoing> {
-        let here: HashMap<Uuid, (u64, &nw_bus::ConnectionRef)> = self
+    /// recipient that is not here (it left or moved on) is skipped. A company data change
+    /// (5429) on a recipient's own header goes to the players that see it too (Observed, 1,267
+    /// retail ledgers: another player's 5429 in 45 ledgers, three at its world entry like the
+    /// own three, for its company or another).
+    pub fn social_outgoing(&mut self, deliveries: &[SocialDelivery]) -> Vec<Outgoing> {
+        let here: HashMap<Uuid, (Entity, u64, nw_bus::ConnectionRef)> = self
             .by_connection
             .values()
-            .filter_map(|entity| self.world.get::<Player>(*entity))
-            .map(|player| (player.character, (player.number, &player.connection)))
+            .filter_map(|entity| {
+                let player = self.world.get::<Player>(*entity)?;
+                Some((
+                    player.character,
+                    (*entity, player.number, player.connection.clone()),
+                ))
+            })
             .collect();
         let mut outgoing = Vec::new();
         for delivery in deliveries {
             for recipient in &delivery.recipients {
-                let Some((number, connection)) = here.get(recipient) else {
+                let Some((entity, number, connection)) = here.get(recipient) else {
                     continue;
                 };
                 let header = match delivery.header {
                     SocialHeader::Echo { target, entity } => FacetHeader { target, entity },
                     SocialHeader::Facet(kind) => facet_of(kind).header(*number),
                 };
-                match push_envelope(delivery.type_index, header, &delivery.args) {
-                    Ok(envelope) => outgoing.push(Outgoing {
-                        connection: (*connection).clone(),
-                        channel: MESSAGE_CHANNEL,
-                        reliable: true,
-                        envelopes: vec![envelope],
-                    }),
+                let envelope = match push_envelope(delivery.type_index, header, &delivery.args) {
+                    Ok(envelope) => envelope,
                     Err(error) => {
                         tracing::warn!(type_index = delivery.type_index, %error, "social message not sent");
+                        continue;
                     }
+                };
+                let seen = delivery.type_index == GUILD_DATA_UPDATED_TYPE_INDEX
+                    && matches!(delivery.header, SocialHeader::Facet(_));
+                let seers = if seen {
+                    self.seers_of(*entity)
+                } else {
+                    Vec::new()
+                };
+                for connection in std::iter::once(connection.clone()).chain(seers) {
+                    outgoing.push(Outgoing {
+                        connection,
+                        channel: MESSAGE_CHANNEL,
+                        reliable: true,
+                        envelopes: vec![envelope.clone()],
+                    });
                 }
             }
         }
@@ -195,7 +215,7 @@ mod tests {
 
     #[test]
     fn a_delivery_reaches_its_player_with_its_own_header() {
-        let (world, character) = admitted();
+        let (mut world, character) = admitted();
         let sim = BusId::try_from("sim-1".to_owned()).expect("id");
         let player = world
             .social_player(&connection(PLAYER), &sim)
@@ -213,6 +233,44 @@ mod tests {
         let envelope = Envelope::decode(&outgoing[0].envelopes[0]).expect("envelope");
         assert_eq!(envelope.type_index(), Some(RECEIVE_CHAT_MESSAGE_TYPE_INDEX));
         assert_eq!(envelope.body.last(), Some(&7));
+    }
+
+    /// Retail (1,267 ledgers): another player's 5429 in 45 ledgers, three at its world entry
+    /// like its own three. A player that sees the receiver gets each of its company data
+    /// changes with the receiver's header; ours sent them to the receiver alone. A chat line
+    /// goes to its recipients alone.
+    #[test]
+    fn the_players_that_see_it_get_its_company_data_changes() {
+        const SEER: u64 = PLAYER + 1;
+        let (mut world, character) = admitted();
+        world
+            .admit(&admit_at(SEER, 1.0, true), NOW, SERVER_TIME)
+            .expect("seer");
+        let to_seer = |world: &mut SimWorld, type_index: u64| {
+            let delivery = SocialDelivery {
+                recipients: vec![character],
+                header: SocialHeader::Facet(SocialFacetKind::Guilds),
+                type_index,
+                args: vec![7],
+            };
+            world
+                .social_outgoing(&[delivery])
+                .into_iter()
+                .filter(|out| out.connection == connection(SEER))
+                .map(|out| {
+                    let envelope = Envelope::decode(&out.envelopes[0]).expect("envelope");
+                    (envelope.type_index(), envelope.body[..16].to_vec())
+                })
+                .collect::<Vec<_>>()
+        };
+        let header = facet_of(SocialFacetKind::Guilds).header(PLAYER);
+        let mut own = header.target.to_be_bytes().to_vec();
+        own.extend(header.entity.to_be_bytes());
+        assert_eq!(
+            to_seer(&mut world, GUILD_DATA_UPDATED_TYPE_INDEX),
+            [(Some(GUILD_DATA_UPDATED_TYPE_INDEX), own)]
+        );
+        assert!(to_seer(&mut world, RECEIVE_CHAT_MESSAGE_TYPE_INDEX).is_empty());
     }
 
     /// Live 2026-12-08: the 405 after a recall listed the channels of the place before it (the

@@ -51,6 +51,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
 use nw_messages::{DAY_PHASE, DayCycle, FacetHeader, ServerMessage};
 use nw_world::records::{Position, VitalsSpawn, WorldFile};
@@ -240,25 +241,20 @@ impl SimWorld {
     }
 
     /// Sends `SyncDayPhase` alone to each client whose phase changed, as retail does at each
-    /// change, and to a client that came by a handoff (its first one on this sim).
+    /// change, and to a client that came by a handoff (its first one on this sim); the players
+    /// that see it get it too (Observed, 1,267 retail ledgers: another player's 4247 in the
+    /// window of the own one at a phase change).
     pub(super) fn tick_day_phase(&mut self) {
         let phase = self.day_phase();
-        let mut query = self.world.query::<&mut Player>();
-        for mut player in query.iter_mut(&mut self.world) {
-            let Some((header, sent)) = player.day_phase else {
-                continue;
-            };
-            if sent == Some(phase) {
-                continue;
-            }
-            player.day_phase = Some((header, Some(phase)));
+        let changed = self.set_day_phases(phase, |sent| sent != Some(phase));
+        for (entity, connection, header) in changed {
             let [_, change] = time_answers(&self.ids, header, phase);
-            send_now(&mut self.combat_messages, &player.connection, &[change]);
+            self.send_with_seers(entity, &connection, &[change]);
         }
     }
 
     /// Puts a new anchor in force: each client with a time component gets the anchor and the
-    /// phase again.
+    /// phase again, and the players that see it get them too.
     fn set_anchor(&mut self, anchor_ns: u64) {
         if anchor_ns == self.ids.time_change_time {
             return;
@@ -266,17 +262,43 @@ impl SimWorld {
         tracing::info!(anchor_ns, "world clock anchor changed");
         self.ids.time_change_time = anchor_ns;
         let phase = self.day_phase();
-        let mut query = self.world.query::<&mut Player>();
-        for mut player in query.iter_mut(&mut self.world) {
-            let Some((header, _)) = player.day_phase else {
-                continue;
-            };
-            player.day_phase = Some((header, Some(phase)));
-            send_now(
-                &mut self.combat_messages,
-                &player.connection,
-                &time_answers(&self.ids, header, phase),
-            );
+        for (entity, connection, header) in self.set_day_phases(phase, |_| true) {
+            let answers = time_answers(&self.ids, header, phase);
+            self.send_with_seers(entity, &connection, &answers);
+        }
+    }
+
+    /// Notes phase `phase` as sent to each player with a time component whose phase sent
+    /// `due` holds for: those players, their connections and their time headers.
+    fn set_day_phases(
+        &mut self,
+        phase: u32,
+        due: impl Fn(Option<u32>) -> bool,
+    ) -> Vec<(Entity, ConnectionRef, FacetHeader)> {
+        let mut query = self.world.query::<(Entity, &mut Player)>();
+        query
+            .iter_mut(&mut self.world)
+            .filter_map(|(entity, mut player)| {
+                let (header, sent) = player.day_phase?;
+                if !due(sent) {
+                    return None;
+                }
+                player.day_phase = Some((header, Some(phase)));
+                Some((entity, player.connection.clone(), header))
+            })
+            .collect()
+    }
+
+    /// Sends `messages` to player `entity` on `connection` and to the players that see it.
+    fn send_with_seers(
+        &mut self,
+        entity: Entity,
+        connection: &ConnectionRef,
+        messages: &[ServerMessage],
+    ) {
+        send_now(&mut self.combat_messages, connection, messages);
+        for seer in self.seers_of(entity) {
+            send_now(&mut self.combat_messages, &seer, messages);
         }
     }
 
@@ -403,10 +425,15 @@ pub(crate) mod tests {
 
     /// The time messages queued for the player.
     fn time_messages(world: &mut SimWorld) -> Vec<ServerMessage> {
+        time_messages_to(world, PLAYER)
+    }
+
+    /// The time messages queued for player `number`; the others' are dropped.
+    fn time_messages_to(world: &mut SimWorld, number: u64) -> Vec<ServerMessage> {
         world
             .take_messages()
             .into_iter()
-            .filter(|outgoing| outgoing.connection == connection(PLAYER))
+            .filter(|outgoing| outgoing.connection == connection(number))
             .flat_map(|outgoing| outgoing.envelopes)
             .filter_map(|bytes| {
                 let envelope = Envelope::decode(&bytes).expect("envelope");
@@ -447,6 +474,34 @@ pub(crate) mod tests {
         let change = time_messages(&mut world);
         assert!(
             matches!(change.as_slice(), [ServerMessage::DayPhase(phase)] if phase.u32_at_16 == NIGHT_PHASE),
+            "{change:?}"
+        );
+    }
+
+    /// Retail (1,267 ledgers): another player's 4246 and 4247 at its world entry (429 windows),
+    /// and its 4247 at a phase change with the own one. A player that sees the asker gets the
+    /// asker's answer and phase change with the asker's header; ours sent them to the asker
+    /// alone.
+    #[test]
+    fn the_players_that_see_it_get_its_time_answer_and_phase_change() {
+        const SEER: u64 = PLAYER + 1;
+        let mut world = world_at(DAY_MS);
+        world
+            .admit(&admit_at(SEER, 1.0, true), NOW, SERVER_TIME)
+            .expect("seer");
+        world.take_messages();
+        let time = FacetHeader::of(component::TIME, PLAYER);
+        ask_time(&mut world);
+        let answer = time_messages_to(&mut world, SEER);
+        assert!(
+            matches!(answer.as_slice(), [ServerMessage::TimeChange(change), ServerMessage::DayPhase(phase)] if change.ids == [time.target, time.entity] && phase.u64_at_8 == time.entity),
+            "{answer:?}"
+        );
+        world.server_ms = NIGHT_MS;
+        world.tick_day_phase();
+        let change = time_messages_to(&mut world, SEER);
+        assert!(
+            matches!(change.as_slice(), [ServerMessage::DayPhase(phase)] if (phase.u64_at_8, phase.u32_at_16) == (time.entity, NIGHT_PHASE)),
             "{change:?}"
         );
     }
