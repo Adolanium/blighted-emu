@@ -26,8 +26,8 @@ pub use ledger::{
 };
 pub use names::TypeNames;
 pub use places::{
-    LedgerPlaces, PLACE_GAP_MS, PLACE_SPAN_MS, TypePlace, is_open_world_level, place_at,
-    type_places,
+    LedgerPlaces, PLACE_GAP_MS, PLACE_SPAN_MS, TypePlace, UNNAMED_TRACK_POINTS, evenly,
+    is_open_world_level, place_at, type_places,
 };
 pub use raw::{
     CONNECTION_SEPARATOR, ConnectionId, ConnectionMessages, ConnectionSpan, NOT_RETAIL_PARTS,

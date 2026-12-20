@@ -19,6 +19,8 @@ use crate::ledger::{CLIENT_TO_SERVER, SERVER_TO_CLIENT, ledger_records};
 pub const PLACE_GAP_MS: u64 = 30_000;
 /// One place per type, direction and this long.
 pub const PLACE_SPAN_MS: u64 = 60_000;
+/// The most points of [`LedgerPlaces::unnamed_track`] (evenly spread).
+pub const UNNAMED_TRACK_POINTS: usize = 64;
 
 /// Where the recording player was when a message type came.
 #[derive(Debug, Clone, PartialEq)]
@@ -42,13 +44,18 @@ pub struct LedgerPlaces {
     pub places: Vec<TypePlace>,
     /// The time of the first record (Unix milliseconds): a replay counts from it.
     pub first_ms: u64,
+    /// The player's track before the first level message (all of it when none came), at most
+    /// [`UNNAMED_TRACK_POINTS`] points evenly spread: the places whose level no message names.
+    pub unnamed_track: Vec<TrackPoint>,
     /// The ledger error that ended the pass.
     pub error: Option<String>,
 }
 
-/// True when `level` (a [`TypePlace::level`]) is the open world.
+/// True when `level` (a [`TypePlace::level`] or a level folder name) is the open world.
 pub fn is_open_world_level(level: &str) -> bool {
-    level.as_bytes() == OPEN_WORLD_LEVEL.map_name
+    level
+        .as_bytes()
+        .eq_ignore_ascii_case(OPEN_WORLD_LEVEL.map_name)
 }
 
 /// The point of `track` (sorted by time) nearest `time_ms`, when it is at most [`PLACE_GAP_MS`]
@@ -61,6 +68,14 @@ pub fn place_at(track: &[TrackPoint], time_ms: u64) -> Option<TrackPoint> {
         .flatten()
         .min_by_key(|point| point.time_ms.abs_diff(time_ms))
         .filter(|point| point.time_ms.abs_diff(time_ms) <= PLACE_GAP_MS)
+}
+
+/// At most `most` of `items`, evenly spread, in order.
+pub fn evenly<T: Copy>(items: &[T], most: usize) -> Vec<T> {
+    if items.len() <= most {
+        return items.to_vec();
+    }
+    (0..most).map(|n| items[n * items.len() / most]).collect()
 }
 
 /// The level of `levels` (sorted by time) in force at `time_ms`.
@@ -123,6 +138,9 @@ pub fn type_places(ledger: &[u8]) -> LedgerPlaces {
     }
     track.sort_by_key(|point| point.time_ms);
     levels.sort_by_key(|(at, _)| *at);
+    let named_from = levels.first().map_or(u64::MAX, |(at, _)| *at);
+    let unnamed = &track[..track.partition_point(|point| point.time_ms < named_from)];
+    out.unnamed_track = evenly(unnamed, UNNAMED_TRACK_POINTS);
     out.places = firsts
         .into_iter()
         .filter_map(|((type_index, direction, _), time_ms)| {
@@ -162,6 +180,10 @@ mod tests {
     fn only_the_open_world_level_is_the_open_world() {
         let open = std::str::from_utf8(OPEN_WORLD_LEVEL.map_name).expect("utf-8");
         assert!(is_open_world_level(open));
+        assert!(
+            is_open_world_level(&open.to_ascii_lowercase()),
+            "the folder name"
+        );
         assert!(!is_open_world_level("NW_Dungeon_Test"));
     }
 
@@ -236,5 +258,25 @@ mod tests {
         assert_eq!((pings[1].point.x, pings[1].point.y), (300.0, 400.0));
         assert_eq!(pings[1].level.as_deref(), Some("NW_Test01"));
         assert_eq!(pings[1].direction, SERVER_TO_CLIENT);
+        let unnamed: Vec<f32> = places.unnamed_track.iter().map(|at| at.x).collect();
+        assert_eq!(unnamed, [100.0], "only the track before the level message");
+    }
+
+    #[test]
+    fn the_unnamed_track_is_spread_evenly_and_capped() {
+        let mut ledger = Vec::new();
+        let count = u16::try_from(UNNAMED_TRACK_POINTS * 2).expect("small");
+        for n in 0..count {
+            ledger.extend(input_at(
+                START_MS + u64::from(n) * 100,
+                n,
+                f32::from(n),
+                0.0,
+            ));
+        }
+        let places = type_places(&ledger);
+        assert_eq!(places.unnamed_track.len(), UNNAMED_TRACK_POINTS);
+        assert_eq!(places.unnamed_track[0].x, 0.0);
+        assert_eq!(places.unnamed_track[1].x, 2.0, "every second point");
     }
 }
