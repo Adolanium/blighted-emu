@@ -6946,6 +6946,10 @@
             {
               "check": "A player that logs out inside its own house logs in inside it: the save keeps the plot (world migration 0091) and the client loads into the house after its card.",
               "proof": "tests"
+            },
+            {
+              "check": "An overdue house can still be entered, left and entered again, and its tax paid late (retail enter_into_a_disabled_house).",
+              "proof": "tests"
             }
           ]
         },

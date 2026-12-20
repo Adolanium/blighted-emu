@@ -3965,6 +3965,9 @@ mod tests {
         );
     }
 
+    /// A plot transition: the loading screen and the end of the channel.
+    const TRANSITION: usize = 2;
+
     /// The plot transitions (3951 and 3696) among `messages`.
     fn plot_transitions(messages: &[ServerMessage]) -> usize {
         messages
@@ -3983,8 +3986,6 @@ mod tests {
     fn a_player_that_logs_out_in_its_house_logs_in_inside_it() {
         use crate::world::tests::{SERVER_TIME, admit_at};
         const AFTER_LOGIN_MS: u64 = NOW + 3;
-        /// The loading screen and the end of the channel.
-        const TRANSITION: usize = 2;
         /// The ticks after the card that may carry the transition.
         const TICKS: u64 = 3;
         let (mut world, entity) = home_owner(TIER_2_COST);
@@ -4036,6 +4037,77 @@ mod tests {
             0,
             "a handoff keeps the client where it is"
         );
+    }
+
+    #[test]
+    fn an_overdue_house_can_be_entered_again_and_its_tax_paid_late() {
+        // Retail `enter_into_a_disabled_house`: in, out, in again, then the tax paid (952 = 1).
+        const OVERDUE_MS: u64 = 86_400_000;
+        let (mut world, entity) = home_owner(TIER_2_COST);
+        travel_answers(&mut world, NOW + 2);
+        let tax = u64::from(
+            world
+                .content
+                .travel
+                .housing
+                .tax(world.content.travel.house_type(0).expect("house type")),
+        );
+        let overdue_ms = world.unix_ms() - OVERDUE_MS;
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.coins = tax;
+            player.travel.saved.homes[0].record.taxes_due_ms = overdue_ms;
+        }
+        let inside = |world: &SimWorld| {
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .travel
+                .inside()
+        };
+        let enter = |world: &mut SimWorld, now_ms: u64| {
+            assert!(world.travel_interaction(
+                entity,
+                PLAYER,
+                request(kind::HOUSING_QUICK_ENTER, 0),
+                b"@ui_housing",
+                now_ms
+            ));
+            plot_transitions(&answers(world, now_ms))
+        };
+        assert_eq!(
+            enter(&mut world, NOW + 3),
+            TRANSITION,
+            "an overdue house lets it in"
+        );
+        assert_eq!(inside(&world), Some(PLOT));
+        call(
+            &mut world,
+            TravelClientMsg::ExitPlot {
+                header: header(component::PLAYER_HOUSING, PLAYER),
+                plot: plot_ref(),
+            },
+            NOW + 4,
+        );
+        answers(&mut world, NOW + 4);
+        assert_eq!(inside(&world), None);
+        assert_eq!(enter(&mut world, NOW + 5), TRANSITION, "and again");
+        housing_call(
+            &mut world,
+            |header| TravelClientMsg::PayTaxes {
+                header,
+                plot: plot_ref(),
+            },
+            NOW + 6,
+        );
+        assert!(matches!(
+            travel_answers(&mut world, NOW + 6).as_slice(),
+            [TravelServerMsg::PayTaxFinished { paid: true, .. }]
+        ));
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert!(player.travel.saved.homes[0].record.taxes_due_ms > overdue_ms);
+        assert_eq!(player.coins, 0);
     }
 
     #[test]
