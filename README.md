@@ -220,6 +220,7 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `open-world/encounter-objects.json` | pack | The realm data pack (`just realm-data`), or: Mined with `town-props` | World events that wait for a start object do not go on |
 | `open-world/claim-plots.json` | install | `content-tool claim-plots` | No land claim entity is shown |
 | `open-world/camp-slices.json` | install | `content-tool camp-slices` | No camp can be placed |
+| `open-world/station-buildings.json` | install | `content-tool station-buildings` | Each station building stands at the tier its town props capture had |
 | `open-world/interaction-animations.json` | install | `content-tool interaction-animations` (reads the open world file) | The sim does not start: the player script runner needs it |
 | `open-world/alias-spawners.json` | install | `content-tool alias-spawners` (reads the open world file) | An alias point spawner spawns one mob per alias entry on one place (two axe throwers where retail has one), all with the row's most seen look |
 | `open-world/random-encounters.json` | install | `content-tool random-encounters` | A random encounter master stands the mobs of all its scenes at once (20 to 69 mobs where retail shows one scene), and world boss props and shrine rabbits stand at load |

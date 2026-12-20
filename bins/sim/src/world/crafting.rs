@@ -48,6 +48,7 @@ use nw_messages::{
     committed_resource,
 };
 use nw_sim_core::Position;
+use nw_world::station_buildings::StationBuildings;
 use nw_world::stations::CraftingStation;
 use uuid::Uuid;
 
@@ -263,12 +264,13 @@ pub(super) const fn list_at<T>(version: u64, elements: Vec<T>) -> FullList<T> {
 
 impl Stations {
     /// The level's `stations`, whose blueprints cost `costs`, then the settlements' trading
-    /// posts ([`super::trading_post_cards`]) and the settlement props `props`
-    /// ([`super::town_props`]).
+    /// posts ([`super::trading_post_cards`]) and the settlement props `props` but the station
+    /// buildings of `buildings` ([`super::town_props::stations`]).
     pub(super) fn build(
         stations: &[CraftingStation],
         costs: &StructureCosts,
         props: &TownProps,
+        buildings: &StationBuildings,
     ) -> Self {
         let mut stations: Vec<Station> = stations
             .iter()
@@ -284,7 +286,7 @@ impl Stations {
             })
             .collect();
         stations.extend(super::trading_post_cards::stations());
-        stations.extend(super::town_props::stations(props));
+        stations.extend(super::town_props::stations(props, buildings));
         let by_ref = stations
             .iter()
             .enumerate()
@@ -1292,7 +1294,12 @@ mod tests {
 
     #[test]
     fn a_station_goes_out_on_view_entry_only_and_names_its_answer() {
-        let stations = Stations::build(&[campfire()], &costs(), &TownProps::default());
+        let stations = Stations::build(
+            &[campfire()],
+            &costs(),
+            &TownProps::default(),
+            &StationBuildings::default(),
+        );
         let number = STATION_ENTITY_BASE;
         assert_eq!(
             stations.numbers_near(NEAR, RADIUS_M).collect::<Vec<_>>(),

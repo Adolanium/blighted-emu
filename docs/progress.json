@@ -4944,6 +4944,10 @@
             {
               "check": "A settlement station has the same slot key on every sim (2026-12-20, tests): its key comes from its slot and tier, not from the sim's camp count, so the town's stations stay after a fast travel to another sim.",
               "proof": "tests"
+            },
+            {
+              "check": "A settlement station's building follows its tier (2026-12-20, tests): `content-tool station-buildings` reads from the paks the building each station slice spawns (58 slices), and the sim spawns that building with the station and takes it away with it at a tier change. Refining tier 3 stations show the tier 4 building, as in retail. All 133 retail building cards of the captures are equal, byte for byte, to a building the sim makes. Before, each building stood at the tier its capture had.",
+              "proof": "tests"
             }
           ]
         },

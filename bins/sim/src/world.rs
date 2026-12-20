@@ -1856,6 +1856,7 @@ impl SimWorld {
             &content.stations,
             &content.structure_costs,
             &content.town_props,
+            &content.station_buildings,
         );
         let claim_entities = claim_entities::ClaimEntities::place(
             &mut stations,

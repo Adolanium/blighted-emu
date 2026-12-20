@@ -65,6 +65,7 @@ use content_tool::roads::{RoadsReport, build_level_roads};
 use content_tool::seasonal_spawns::build_seasonal_spawns;
 use content_tool::slayer_recipes::{SlayerRecipesReport, build_recipes, recipes_text};
 use content_tool::source::GameSource;
+use content_tool::station_buildings::build_station_buildings;
 use content_tool::store::write_store_table;
 use content_tool::structure_boxes::build_structure_boxes;
 use content_tool::table_check::{Severity, check_tables};
@@ -87,8 +88,8 @@ use nw_content::layout::{
     LevelFile, MOB_PREFABS, MUSIC_CHARTS, OPEN_WORLD_LEVEL, PLAYER_ABILITIES, PLAYER_ATTACKS,
     PLAYER_BUILDS, PLAYER_CAGE, PLAYER_SLAYER, QUEST_GUIDE, QUEST_VOLUMES, QUEST_VOLUMES_LEVELS,
     QUICK_COURSES, RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS, ROADS_LEVELS,
-    SEASONAL_SPAWNS, SLAYER_RECIPES, STEPS, STORE, STRUCTURE_BOXES, Step, StepLevels, StepSpec,
-    TERRITORY_AREAS, TERRITORY_NAMES, WATER, WATER_LEVELS, write_atomic,
+    SEASONAL_SPAWNS, SLAYER_RECIPES, STATION_BUILDINGS, STEPS, STORE, STRUCTURE_BOXES, Step,
+    StepLevels, StepSpec, TERRITORY_AREAS, TERRITORY_NAMES, WATER, WATER_LEVELS, write_atomic,
 };
 use nw_content::manifest::{record, record_made_from};
 use nw_content::mob_prefabs::MobPrefabs;
@@ -351,6 +352,9 @@ enum Command {
     /// Writes the camp slice file: the spawn group components, asset id and respawn point of
     /// every camp slice, from the game paks.
     CampSlices,
+    /// Writes the station building file: the building slice, asset id and offset that every
+    /// settlement station slice spawns, from the game paks.
+    StationBuildings,
     /// Writes the interaction animation file: the `InteractionAnimationID` of each slice that
     /// the open world's spawners and capitals name, from the game paks and the open world file.
     InteractionAnimations,
@@ -847,6 +851,16 @@ fn run_step(
             );
             vec![FileRef::build(CAMP_SLICES)]
         }
+        Step::StationBuildings => {
+            let report = build_station_buildings(&source()?, layout)?;
+            println!(
+                "{}: {} buildings of {} station folder slices",
+                report.path.display(),
+                report.buildings,
+                report.slices
+            );
+            vec![FileRef::build(STATION_BUILDINGS)]
+        }
         Step::InteractionAnimations => {
             let report = build_interaction_animations(&source()?, layout)?;
             println!(
@@ -1121,6 +1135,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::MusicCharts => with_build_levels(Step::MusicCharts)?,
         Command::CatacombTiles => with_build_levels(Step::CatacombTiles)?,
         Command::CampSlices => with_build_levels(Step::CampSlices)?,
+        Command::StationBuildings => with_build_levels(Step::StationBuildings)?,
         Command::InteractionAnimations => with_build_levels(Step::InteractionAnimations)?,
         Command::AliasSpawners => with_build_levels(Step::AliasSpawners)?,
         Command::RandomEncounters => with_build_levels(Step::RandomEncounters)?,
