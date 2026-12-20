@@ -7,6 +7,7 @@
 
 pub mod api;
 pub mod judge;
+pub mod maps;
 pub mod spots;
 
 use std::collections::{BTreeMap, BTreeSet};

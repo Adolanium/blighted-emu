@@ -920,6 +920,9 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 .spots-map { flex: 1 0 300px; }
 .spots-near { margin: 0; padding-left: 18px; color: var(--gm-mute); max-height: 30%; overflow-y: auto; }
 .spots-near button { text-transform: none; letter-spacing: 0; }
+.spots-maps { display: flex; align-items: center; gap: 8px; }
+.spots-maps[hidden] { display: none; }
+.spots-maps select { flex: 1; min-width: 0; }
 .next-go { margin: 0; color: var(--gm-gold); }
 .next-list li.next-group { padding: 14px 0 4px; font: 600 12px var(--font-serif); letter-spacing: 0.12em; text-transform: uppercase; color: var(--gm-mute); }
 @media (max-width: 900px) {

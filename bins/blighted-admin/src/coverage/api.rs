@@ -1,34 +1,46 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The coverage routes: the rows, what to record next, where each part came from, and where
-//! retail saw each type ([`super::spots`]). The capture index and the judge runs are read again
-//! only when their files change; the spots are built once per capture index version.
+//! retail saw each type ([`super::spots`]), with the floor plan of each map that has no map
+//! tiles ([`super::maps`]). The capture index and the judge runs are read again only when their
+//! files change; the spots are built once per capture index version, and each floor plan once
+//! per version and map.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::extract::{Query, State};
-use axum::response::Json;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Json, Response};
 use axum::routing::get;
+use nw_capture::is_open_world_level;
+use nw_content::layout::ContentLayout;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
 use super::judge::{RunList, judge_types, run_folders};
-use super::spots::{SpotMap, SpotsNow, SpotsSlot, TypeSpot};
+use super::maps::{LevelGrounds, PlanBox, floor_plan, load_ground};
+use super::spots::{SpotJobs, SpotMap, SpotsNow, SpotsSlot, TypeSpot};
 use super::{CaptureCounts, JudgeTypes, NextRecording, Row, Side, record_next, rows};
 use crate::captures::Captures;
 use crate::config::CoverageConfig;
 use crate::live::lock;
 use crate::live::state::WireTotals;
 use crate::places::Place;
-use crate::server::AppState;
+use crate::server::{AppState, png_response};
+use crate::world::WorldLayer;
 
 /// `GET`: the coverage view.
 pub const COVERAGE_ROUTE: &str = "/api/coverage";
 /// `GET`: where retail saw one type.
 pub const SPOTS_ROUTE: &str = "/api/coverage/spots";
+/// `GET ?level=`: the floor plan of a map that has no map tiles (PNG).
+pub const PLAN_ROUTE: &str = "/api/coverage/plan";
+/// The name of the open world in the map list.
+const OPEN_WORLD_NAME: &str = "Open world";
+const NO_PLAN: &str = "no floor plan for this map";
 /// The places a "go to" line names at most.
 const NEAR_LIMIT: usize = 3;
 const NOT_SET: &str = "Coverage is off. On the Settings page, pick a captures folder that holds \
@@ -57,6 +69,17 @@ pub struct Coverage {
     index: AsyncMutex<Option<(IndexVersion, Arc<CaptureCounts>)>>,
     judges: AsyncMutex<Option<(RunList, Arc<JudgeTypes>)>>,
     spots: Arc<SpotsSlot>,
+    plans: Mutex<Plans>,
+}
+
+/// A floor plan drawn once: the PNG bytes, `None` when the map could not be drawn.
+type DrawnPlan = Arc<OnceCell<Option<Arc<Vec<u8>>>>>;
+
+/// The floor plans of one capture index version, by level folder.
+#[derive(Debug, Default)]
+struct Plans {
+    stamp: String,
+    drawn: HashMap<String, DrawnPlan>,
 }
 
 /// The cache stamp of a capture index version.
@@ -137,12 +160,15 @@ impl Coverage {
     }
 
     /// The spots of the capture index `version`: the retail recordings of `counts` that the
-    /// captures folder lists are read once, in the background.
+    /// captures folder lists are read once, in the background, with the levels of `content`
+    /// (and the open world terrain of `world`) for the paths that name no level.
     fn spots(
         &self,
         version: &IndexVersion,
         counts: &CaptureCounts,
         captures: &Captures,
+        content: Option<&ContentLayout>,
+        world: Arc<WorldLayer>,
     ) -> SpotsNow {
         self.spots.get(&version.0, &stamp_of(version), || {
             let sessions = captures.sessions();
@@ -150,12 +176,54 @@ impl Coverage {
                 .iter()
                 .map(|session| (session.id.as_str(), &session.path))
                 .collect();
-            counts
-                .recordings
-                .iter()
-                .filter_map(|id| Some((id.clone(), (*paths.get(id.as_str())?).clone())))
-                .collect()
+            let open_world = is_open_world_level(&world.world().level.name).then_some(world);
+            SpotJobs {
+                recordings: counts
+                    .recordings
+                    .iter()
+                    .filter_map(|id| Some((id.clone(), (*paths.get(id.as_str())?).clone())))
+                    .collect(),
+                grounds: content.map_or_else(LevelGrounds::default, |layout| {
+                    LevelGrounds::of_content(layout, open_world)
+                }),
+            }
         })
+    }
+
+    /// The floor plan PNG of the level `level` of `map` (capture index version `stamp`), drawn
+    /// from the collision file of `content` once; `None` when it cannot be drawn.
+    async fn plan(
+        &self,
+        stamp: &str,
+        map: Arc<SpotMap>,
+        level: &str,
+        content: ContentLayout,
+    ) -> Option<Arc<Vec<u8>>> {
+        let number = map.level_of_name(level)?;
+        let plan_box = map.plan_box(number)?;
+        let drawn = {
+            let mut plans = self.plans.lock().unwrap_or_else(PoisonError::into_inner);
+            if plans.stamp != stamp {
+                *plans = Plans {
+                    stamp: stamp.to_owned(),
+                    drawn: HashMap::new(),
+                };
+            }
+            plans.drawn.entry(level.to_owned()).or_default().clone()
+        };
+        let level = level.to_owned();
+        drawn
+            .get_or_init(|| async move {
+                tokio::task::spawn_blocking(move || {
+                    let ground = load_ground(&content, None, &level)?;
+                    floor_plan(&ground, &plan_box).map(Arc::new)
+                })
+                .await
+                .ok()
+                .flatten()
+            })
+            .await
+            .clone()
     }
 
     /// The judge run types, read again when a run was added, removed or changed.
@@ -223,25 +291,29 @@ struct NearPlace {
     count: u32,
 }
 
-/// A map other than the open world where retail saw a type.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-struct OtherMap {
-    level: String,
-    count: u32,
-    /// The first spot there: its recording and time, for the replay.
-    session: String,
-    at_ms: u64,
-}
-
-/// One pin on the open-world map.
+/// One pin: where a spot was, and its recording and time for the replay.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 struct Pin {
     session: String,
     at_ms: u64,
     x: f32,
     y: f32,
-    /// False when the recording did not say the map (most such recordings are open world).
+    /// False when the map of the spot is not known (drawn on the open-world map).
     known: bool,
+}
+
+/// One map where retail saw a type, with its pins.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct MapPins {
+    /// The level folder; `None` for the open-world map (with the spots of no known map).
+    level: Option<String>,
+    /// Its English name, else its level folder.
+    name: String,
+    /// Spots on it.
+    count: u32,
+    pins: Vec<Pin>,
+    /// The ground area of its floor plan ([`PLAN_ROUTE`]); `None` on the open-world map.
+    plan: Option<PlanBox>,
 }
 
 /// Where retail saw one type.
@@ -251,54 +323,85 @@ struct SpotsView {
     available: bool,
     next_step: Option<String>,
     spots: SpotsState,
-    pins: Vec<Pin>,
-    other_maps: Vec<OtherMap>,
+    /// The open world first, then the other maps, most spots first.
+    maps: Vec<MapPins>,
     near: Vec<NearPlace>,
+    /// Recordings whose map was found from the ground under the player.
+    guessed: u32,
 }
 
-/// The pins (open world, or a map not known) and the other maps of `spots`.
-fn split(map: &SpotMap, spots: &[TypeSpot]) -> (Vec<Pin>, Vec<OtherMap>) {
-    let mut pins = Vec::new();
-    let mut others: BTreeMap<u32, OtherMap> = BTreeMap::new();
+/// The maps of `spots`: the open world (with the spots of no known map), then each other map,
+/// most spots first; `name_of` names a level folder. An open world with no spot is left out.
+fn maps_of(
+    map: &SpotMap,
+    spots: &[TypeSpot],
+    name_of: impl Fn(&str) -> Option<String>,
+) -> Vec<MapPins> {
+    let mut open = MapPins {
+        level: None,
+        name: OPEN_WORLD_NAME.to_owned(),
+        count: 0,
+        pins: Vec::new(),
+        plan: None,
+    };
+    let mut others: BTreeMap<u32, MapPins> = BTreeMap::new();
     for spot in spots {
-        let session = map
-            .recordings
-            .get(spot.recording as usize)
-            .cloned()
-            .unwrap_or_default();
-        match (map.open_world(spot.level), spot.level) {
-            (Some(false), Some(level)) => {
-                others
-                    .entry(level)
-                    .or_insert_with(|| OtherMap {
-                        level: map.levels.get(level as usize).cloned().unwrap_or_default(),
-                        count: 0,
-                        session,
-                        at_ms: spot.at_ms,
-                    })
-                    .count += 1;
-            }
-            (known, _) => pins.push(Pin {
-                session,
-                at_ms: spot.at_ms,
-                x: spot.x,
-                y: spot.y,
-                known: known.is_some(),
+        let pin = Pin {
+            session: map
+                .recordings
+                .get(spot.recording as usize)
+                .cloned()
+                .unwrap_or_default(),
+            at_ms: spot.at_ms,
+            x: spot.x,
+            y: spot.y,
+            known: spot.level.is_some(),
+        };
+        let other = match (map.open_world(spot.level), spot.level) {
+            (Some(false), Some(level)) => Some(level),
+            _ => None,
+        };
+        let held = match other {
+            Some(level) => others.entry(level).or_insert_with(|| {
+                let folder = map.levels.get(level as usize).cloned().unwrap_or_default();
+                MapPins {
+                    name: name_of(&folder).unwrap_or_else(|| folder.clone()),
+                    level: Some(folder),
+                    count: 0,
+                    pins: Vec::new(),
+                    plan: map.plan_box(level),
+                }
             }),
-        }
+            None => &mut open,
+        };
+        held.count += 1;
+        held.pins.push(pin);
     }
-    let mut others: Vec<OtherMap> = others.into_values().collect();
+    let mut others: Vec<MapPins> = others.into_values().collect();
     others.sort_by(|left, right| {
         right
             .count
             .cmp(&left.count)
-            .then(left.level.cmp(&right.level))
+            .then(left.name.cmp(&right.name))
     });
-    (pins, others)
+    (open.count > 0)
+        .then_some(open)
+        .into_iter()
+        .chain(others)
+        .collect()
+}
+
+/// The known pins of the open-world map of `maps`.
+fn open_world_pins(maps: &[MapPins]) -> Vec<&Pin> {
+    maps.iter()
+        .filter(|held| held.level.is_none())
+        .flat_map(|held| &held.pins)
+        .filter(|pin| pin.known)
+        .collect()
 }
 
 /// The places nearest the most pins, [`NEAR_LIMIT`] at most.
-fn near(pins: &[Pin], places: &[Place]) -> Vec<NearPlace> {
+fn near(pins: &[&Pin], places: &[Place]) -> Vec<NearPlace> {
     let mut counts: BTreeMap<usize, u32> = BTreeMap::new();
     for pin in pins {
         let nearest = places.iter().enumerate().min_by(|(_, left), (_, right)| {
@@ -327,8 +430,10 @@ fn near(pins: &[Pin], places: &[Place]) -> Vec<NearPlace> {
     near
 }
 
-/// "Retail saw it near ..." for the places and the other maps; `None` when there is none.
-fn go_to_text(near: &[NearPlace], others: &[OtherMap]) -> Option<String> {
+/// "Retail saw it near ..." for the places and the other maps of `maps`; `None` when there is
+/// none.
+fn go_to_text(near: &[NearPlace], maps: &[MapPins]) -> Option<String> {
+    let others: Vec<&MapPins> = maps.iter().filter(|held| held.level.is_some()).collect();
     let named = |items: Vec<String>| items.join(", ");
     let mut parts = Vec::new();
     if !near.is_empty() {
@@ -348,7 +453,7 @@ fn go_to_text(near: &[NearPlace], others: &[OtherMap]) -> Option<String> {
                 others
                     .iter()
                     .take(NEAR_LIMIT)
-                    .map(|other| format!("{} ({})", other.level, other.count))
+                    .map(|other| format!("{} ({})", other.name, other.count))
                     .collect()
             )
         ));
@@ -401,6 +506,7 @@ pub fn coverage_routes() -> Router<AppState> {
     Router::new()
         .route(COVERAGE_ROUTE, get(view))
         .route(SPOTS_ROUTE, get(spots))
+        .route(PLAN_ROUTE, get(plan))
 }
 
 /// The capture index version and counts, or what to do.
@@ -440,15 +546,22 @@ async fn view(State(state): State<AppState>) -> Json<CoverageView> {
         row.name = state.captures.labels.label(row.index).name;
     }
     let mut next = record_next(&rows, &counts);
-    let spots = coverage.spots(&version, &counts, &state.captures);
+    let world = state.world.get();
+    let spots = coverage.spots(
+        &version,
+        &counts,
+        &state.captures,
+        state.content.as_ref(),
+        world.clone(),
+    );
     if let SpotsNow::Ready(map) = &spots {
-        let world = state.world.get();
+        let name_of = |folder: &str| world.map_name(folder).map(str::to_owned);
         for item in &mut next {
             let Some(found) = map.by_type.get(&(item.side, item.index)) else {
                 continue;
             };
-            let (pins, others) = split(map, found);
-            item.go_to = go_to_text(&near(&pins, world.places()), &others);
+            let maps = maps_of(map, found, name_of);
+            item.go_to = go_to_text(&near(&open_world_pins(&maps), world.places()), &maps);
         }
     }
     Json(CoverageView {
@@ -482,21 +595,68 @@ async fn spots(State(state): State<AppState>, Query(query): Query<SpotsQuery>) -
             });
         }
     };
-    let now = state.coverage.spots(&version, &counts, &state.captures);
+    let world = state.world.get();
+    let now = state.coverage.spots(
+        &version,
+        &counts,
+        &state.captures,
+        state.content.as_ref(),
+        world.clone(),
+    );
     let mut view = SpotsView {
         available: true,
         spots: SpotsState::of(&now),
         ..SpotsView::default()
     };
-    if let SpotsNow::Ready(map) = &now
-        && let Some(found) = map.by_type.get(&(query.side, query.index))
-    {
-        let (pins, others) = split(map, found);
-        view.near = near(&pins, state.world.get().places());
-        view.pins = pins;
-        view.other_maps = others;
+    if let SpotsNow::Ready(map) = &now {
+        view.guessed = map.guessed;
+        if let Some(found) = map.by_type.get(&(query.side, query.index)) {
+            view.maps = maps_of(map, found, |folder| {
+                world.map_name(folder).map(str::to_owned)
+            });
+            view.near = near(&open_world_pins(&view.maps), world.places());
+        }
     }
     Json(view)
+}
+
+/// A map to draw the floor plan of.
+#[derive(Debug, Deserialize)]
+struct PlanQuery {
+    /// Its level folder.
+    level: String,
+}
+
+/// The floor plan of a map where retail saw types; only a level the spots name is drawn.
+async fn plan(State(state): State<AppState>, Query(query): Query<PlanQuery>) -> Response {
+    let not_found = |text: &str| (StatusCode::NOT_FOUND, text.to_owned()).into_response();
+    if is_open_world_level(&query.level) {
+        return not_found(NO_PLAN);
+    }
+    let Some(content) = state.content.clone() else {
+        return not_found("this site has no content folder");
+    };
+    let (version, counts) = match counts_now(&state).await {
+        Ok(read) => read,
+        Err(next_step) => return not_found(&next_step),
+    };
+    let SpotsNow::Ready(map) = state.coverage.spots(
+        &version,
+        &counts,
+        &state.captures,
+        Some(&content),
+        state.world.get(),
+    ) else {
+        return not_found("the recordings are still being read");
+    };
+    match state
+        .coverage
+        .plan(&stamp_of(&version), map, &query.level, content)
+        .await
+    {
+        Some(png) => png_response(png.as_ref().clone()),
+        None => not_found(NO_PLAN),
+    }
 }
 
 #[cfg(test)]
@@ -509,11 +669,13 @@ mod tests {
 
     use super::*;
     use crate::captures::Captures;
+    use crate::coverage::maps::PLAN_MARGIN_M;
     use crate::guard::AdminOrigin;
     use crate::server::router;
     use crate::world::tests::test_layer;
 
     const CAP: usize = 5_000;
+    const MOVE: u64 = 1589;
     const LISTEN: &str = "127.0.0.1:9180";
     const INDEX: &str = "ledger\tretail/a/ledger.bin\t1\t1\tc\t1\t1\t600\t\tFirst Town\tp\t2026\t\n\
                          type\tretail/a/ledger.bin\tC\t1589\tMoveMsg\t100\n";
@@ -549,6 +711,23 @@ mod tests {
         serde_json::from_slice(&bytes).expect("json")
     }
 
+    async fn get_text(state: AppState, uri: &str) -> (StatusCode, String) {
+        let request = Request::builder()
+            .uri(uri)
+            .header(header::HOST, LISTEN)
+            .body(Body::empty())
+            .expect("request");
+        let response = router(state).oneshot(request).await.expect("answer");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
     fn town(name: &str, x: f32) -> Place {
         Place {
             kind: crate::places::PlaceKind::Settlement,
@@ -561,11 +740,11 @@ mod tests {
     }
 
     #[test]
-    fn pins_other_maps_and_the_go_to_line_come_from_the_spots() {
+    fn each_map_gets_its_pins_and_the_go_to_line_names_them() {
         let open = std::str::from_utf8(nw_messages::OPEN_WORLD_LEVEL.map_name).expect("utf-8");
-        let map = SpotMap {
+        let mut map = SpotMap {
             recordings: vec!["a/ledger.bin".to_owned()],
-            levels: vec![open.to_owned(), "NW_Dungeon_Test".to_owned()],
+            levels: vec![open.to_ascii_lowercase(), "nw_dungeon_test".to_owned()],
             ..SpotMap::default()
         };
         let spot = |at_ms, level, x| TypeSpot {
@@ -574,33 +753,82 @@ mod tests {
             level,
             x,
             y: 0.0,
+            z: 7.0,
         };
-        let spots = [
+        let spots = vec![
             spot(1, Some(0), 10.0),
             spot(2, None, 95.0),
             spot(3, Some(0), 12.0),
             spot(4, Some(1), 0.0),
-            spot(5, Some(1), 0.0),
+            spot(5, Some(1), 30.0),
         ];
-        let (pins, others) = split(&map, &spots);
-        assert_eq!(pins.len(), 3);
-        assert!(pins[0].known && !pins[1].known);
-        assert_eq!(pins[1].session, "a/ledger.bin");
-        assert_eq!(others.len(), 1);
+        map.by_type.insert((Side::Client, MOVE), spots.clone());
+        let maps = maps_of(&map, &spots, |folder| {
+            (folder == "nw_dungeon_test").then(|| "Test Dungeon".to_owned())
+        });
+        assert_eq!(maps.len(), 2);
+        assert_eq!((maps[0].name.as_str(), maps[0].count), (OPEN_WORLD_NAME, 3));
+        assert!(maps[0].pins[0].known && !maps[0].pins[1].known);
+        assert_eq!(maps[0].pins[1].session, "a/ledger.bin");
+        assert_eq!(maps[0].plan, None);
+        let dungeon = &maps[1];
         assert_eq!(
-            (others[0].level.as_str(), others[0].count, others[0].at_ms),
-            ("NW_Dungeon_Test", 2, 4)
+            (
+                dungeon.level.as_deref(),
+                dungeon.name.as_str(),
+                dungeon.count
+            ),
+            (Some("nw_dungeon_test"), "Test Dungeon", 2)
         );
-        let near = near(&pins, &[town("First Town", 0.0), town("Far Town", 100.0)]);
-        assert_eq!(near[0].name, "First Town");
-        assert_eq!((near[0].count, near[1].count), (2, 1));
+        assert_eq!(dungeon.pins[1].at_ms, 5);
+        let plan = dungeon.plan.expect("a plan box");
         assert_eq!(
-            go_to_text(&near, &others).as_deref(),
-            Some(
-                "Retail saw it near First Town (2), Far Town (1) and on the map NW_Dungeon_Test (2)."
-            )
+            (plan.min_x, plan.max_x),
+            (-PLAN_MARGIN_M, 30.0 + PLAN_MARGIN_M)
+        );
+        let pins = open_world_pins(&maps);
+        assert_eq!(pins.len(), 2, "only the known open-world pins");
+        let near = near(&pins, &[town("First Town", 0.0), town("Far Town", 100.0)]);
+        assert_eq!(near.len(), 1);
+        assert_eq!((near[0].name.as_str(), near[0].count), ("First Town", 2));
+        assert_eq!(
+            go_to_text(&near, &maps).as_deref(),
+            Some("Retail saw it near First Town (2) and on the map Test Dungeon (2).")
         );
         assert_eq!(go_to_text(&[], &[]), None);
+    }
+
+    #[test]
+    fn a_type_seen_only_in_an_instance_has_no_open_world_map() {
+        let map = SpotMap {
+            recordings: vec!["a/ledger.bin".to_owned()],
+            levels: vec!["nw_dungeon_test".to_owned()],
+            ..SpotMap::default()
+        };
+        let spots = [TypeSpot {
+            recording: 0,
+            at_ms: 1,
+            level: Some(0),
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        }];
+        let maps = maps_of(&map, &spots, |_| None);
+        assert_eq!(maps.len(), 1);
+        assert_eq!(
+            maps[0].name, "nw_dungeon_test",
+            "the folder when the data names none"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_plan_route_refuses_the_open_world_and_a_site_without_content() {
+        let open = std::str::from_utf8(nw_messages::OPEN_WORLD_LEVEL.map_name).expect("utf-8");
+        let (status, _) = get_text(state(None), &format!("{PLAN_ROUTE}?level={open}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, text) = get_text(state(None), &format!("{PLAN_ROUTE}?level=nw_x")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(text, "this site has no content folder");
     }
 
     #[tokio::test]

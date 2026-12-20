@@ -3,17 +3,18 @@
 // and the record-next list, each with the map of where retail saw the picked type. Coverage
 // loads the first time its tab opens.
 
-import { ALL, classTotals, firstFilter, nearText, otherMapText, pinsLine, replayUrl, shortName, classWord, judgeWord, ourText, rowsIn, sideWord, sourceLines, spotsLine } from '/web/coverage-model.js';
+import { ALL, classTotals, firstFilter, firstMap, foundText, mapButtonText, nearText, pinsLine, replayUrl, shortName, classWord, judgeWord, ourText, rowsIn, sideWord, sourceLines, spotsLine } from '/web/coverage-model.js';
 import { WorldMap } from '/web/map.js';
 import { SIGNAL } from '/web/palette.js';
 import { boxAround } from '/web/view.js';
 
 const COVERAGE_URL = '/api/coverage';
 const SPOTS_URL = '/api/coverage/spots';
+const PLAN_URL = '/api/coverage/plan';
 const WORLD_INFO_URL = '/api/world/info';
 /** How often a page asks again while the spots are read. */
 const SPOTS_POLL_MS = 4_000;
-/** Room around the pins when the map fits them, metres. */
+/** Room around the pins when the open-world map fits them, metres. */
 const PIN_MARGIN_M = 200;
 const KNOWN_PIN = SIGNAL.ORANGE;
 const UNKNOWN_PIN = SIGNAL.STONE;
@@ -45,9 +46,12 @@ class SpotsPanel {
     this.split = root.closest('.coverage-split');
     this.title = root.querySelector('[data-spots-title]');
     this.line = root.querySelector('[data-spots-line]');
+    this.mapList = root.querySelector('[data-spots-maps]');
+    this.mapList.addEventListener('change', () => this.showMap(this.view.maps[Number(this.mapList.value)]));
     this.canvas = root.querySelector('[data-spots-map]');
     this.near = root.querySelector('[data-spots-near]');
     this.map = null;
+    this.view = null;
     this.request = 0;
     this.timer = null;
   }
@@ -81,12 +85,27 @@ class SpotsPanel {
       this.line.textContent = view.next_step;
       return;
     }
-    this.line.textContent = pinsLine(view);
+    this.view = view;
     if (!view.spots.ready) {
       this.timer = setTimeout(() => this.show(side, index, name), SPOTS_POLL_MS);
     }
+    this.mapList.parentElement.hidden = view.maps.length < 2;
+    this.mapList.replaceChildren(...view.maps.map((map, number) => (
+      Object.assign(document.createElement('option'), { value: String(number), textContent: mapButtonText(map) })
+    )));
+    await this.showMap(firstMap(view.maps));
+  }
+
+  /** Draws the pins of `shown`, one map of the type shown, on its own map. */
+  async showMap(shown) {
+    const view = this.view;
+    this.line.textContent = pinsLine(view, shown);
+    this.line.title = foundText(view);
+    if (shown) this.mapList.value = String(view.maps.indexOf(shown));
     const map = await this.worldMap();
-    const points = view.pins.map((pin, number) => ({
+    if (this.view !== view) return;
+    const pins = shown?.pins ?? [];
+    const points = pins.map((pin, number) => ({
       key: `pin-${number}`,
       x: pin.x,
       y: pin.y,
@@ -94,22 +113,22 @@ class SpotsPanel {
       session: pin.session,
       at_ms: pin.at_ms,
     }));
-    map.setPoints(points);
-    const box = boxAround(points, PIN_MARGIN_M);
-    if (box) map.fit(box);
-    else map.fit();
+    const plan = shown?.plan;
+    if (plan) {
+      const box = { minX: plan.min_x, minY: plan.min_y, maxX: plan.max_x, maxY: plan.max_y };
+      map.setBackdrop({ url: `${PLAN_URL}?${new URLSearchParams({ level: shown.level })}`, box });
+      map.setPoints(points);
+      map.fit(box);
+    } else {
+      map.setBackdrop(null);
+      map.setPoints(points);
+      const box = boxAround(points, PIN_MARGIN_M);
+      if (box) map.fit(box);
+      else map.fit();
+    }
+    const near = shown?.level === null ? view.near : [];
     this.near.replaceChildren(
-      ...view.near.map((place) => Object.assign(document.createElement('li'), { textContent: `Near ${nearText(place)}` })),
-      ...view.other_maps.map((other) => {
-        const item = document.createElement('li');
-        const open = document.createElement('button');
-        open.type = 'button';
-        open.textContent = `Open ${otherMapText(other)}`;
-        open.title = 'Opens the first recording on this map at that time';
-        open.addEventListener('click', () => openReplay(other.session, other.at_ms));
-        item.append(open);
-        return item;
-      }),
+      ...near.map((place) => Object.assign(document.createElement('li'), { textContent: `Near ${nearText(place)}` })),
     );
   }
 }

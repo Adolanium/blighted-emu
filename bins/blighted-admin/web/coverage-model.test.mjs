@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { ALL, agoText, classTotals, firstFilter, nearText, otherMapText, pinsLine, replayUrl, shortName, classWord, judgeWord, ourText, rowsIn, sideWord, sourceLines, spotsLine } from './coverage-model.js';
+import { ALL, agoText, classTotals, firstFilter, firstMap, foundText, mapButtonText, nearText, pinsLine, replayUrl, shortName, classWord, judgeWord, ourText, rowsIn, sideWord, sourceLines, spotsLine } from './coverage-model.js';
 
 const ROWS = [
   { side: 'client', index: 1, class: 'missing_code', handled: 0, ignored: 4, unread: 1, sent: 0, judge: 'not_judged' },
@@ -55,12 +55,19 @@ test('the spots line says how far the read is', () => {
   assert.match(spotsLine({ ready: true, read: 10, total: 10, failed: 2 }), /8 retail recordings\. 2 could not/);
 });
 
-test('the pins line counts the maps and the grey pins', () => {
+test('the pins line speaks of the map shown and the first map has the most spots', () => {
   const ready = { ready: true, read: 1, total: 1, failed: 0 };
-  assert.match(pinsLine({ spots: ready, pins: [], other_maps: [] }), /No retail recording/);
-  const view = { spots: ready, pins: [{ known: true }, { known: false }], other_maps: [{ level: 'NW_Test', count: 3 }] };
-  assert.match(pinsLine(view), /^2 on the open-world map, 3 on other maps\. 1 grey/);
-  assert.match(pinsLine({ spots: { ready: false, read: 0, total: 4 }, pins: [], other_maps: [] }), /0 of 4/);
+  assert.match(pinsLine({ spots: ready, maps: [], guessed: 0 }, null), /No retail recording/);
+  const open = { level: null, name: 'Open world', count: 2, pins: [{ known: true }, { known: false }] };
+  const dungeon = { level: 'nw_test', name: 'Test Dungeon', count: 1, pins: [] };
+  const view = { spots: ready, maps: [open, dungeon], guessed: 0 };
+  assert.equal(pinsLine(view, open), '2 spots in the open world. 1 grey: map not found. Click a pin to open its recording at that time.');
+  assert.match(pinsLine(view, dungeon), /^1 spot in Test Dungeon, on its floor plan/);
+  assert.match(pinsLine({ spots: { ready: false, read: 0, total: 4 }, maps: [] }, null), /0 of 4/);
+  assert.equal(firstMap(view.maps), open);
+  assert.equal(firstMap([]), null);
+  assert.equal(foundText(view), 'The map of each spot is the one the recording named last.');
+  assert.match(foundText({ ...view, guessed: 800 }), /800 recordings started after their last map change/);
   assert.equal(nearText({ name: 'First Town', region: 'Shore', count: 2 }), 'First Town (Shore): 2');
-  assert.equal(otherMapText({ level: 'NW_Test', count: 3 }), 'NW_Test: 3');
+  assert.equal(mapButtonText(dungeon), 'Test Dungeon · 1');
 });

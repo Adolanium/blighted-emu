@@ -106,17 +106,31 @@ export function spotsLine(spots) {
   return `Spots from ${(spots.total - spots.failed).toLocaleString()} retail recordings.${failed}`;
 }
 
-/** What the map of one type says under it. */
-export function pinsLine(view) {
+/** The map of `maps` shown first: the one with the most spots. */
+export function firstMap(maps) {
+  return maps.reduce((best, map) => (best === null || map.count > best.count ? map : best), null);
+}
+
+/** What the map `shown` of one type's spots `view` says under it. */
+export function pinsLine(view, shown) {
   if (!view.spots.ready) return spotsLine(view.spots);
-  const pins = view.pins.length;
-  const others = view.other_maps.reduce((sum, other) => sum + other.count, 0);
-  if (pins === 0 && others === 0) {
+  if (!shown) {
     return 'No retail recording has this type with a player place. Record it where its name points to.';
   }
-  const unknown = view.pins.filter((pin) => !pin.known).length;
-  const grey = unknown > 0 ? ` ${unknown} grey: the recording does not say the map (most are open world).` : '';
-  return `${pins} on the open-world map, ${others} on other maps.${grey} Click a pin to open its recording at that time.`;
+  const click = 'Click a pin to open its recording at that time.';
+  const spots = `${shown.count.toLocaleString()} spot${shown.count === 1 ? '' : 's'}`;
+  if (shown.level === null) {
+    const unknown = shown.pins.filter((pin) => !pin.known).length;
+    const grey = unknown > 0 ? ` ${unknown} grey: map not found.` : '';
+    return `${spots} in the open world.${grey} ${click}`;
+  }
+  return `${spots} in ${shown.name}, on its floor plan (lighter is higher). ${click}`;
+}
+
+/** How the maps of the spots `view` were found, for a tooltip. */
+export function foundText(view) {
+  if (!view.guessed) return 'The map of each spot is the one the recording named last.';
+  return `The map of each spot is the one the recording named last. ${view.guessed.toLocaleString()} recordings started after their last map change: their map came from the ground under the player.`;
 }
 
 /** One place near which retail saw a type. */
@@ -124,7 +138,7 @@ export function nearText(place) {
   return `${place.name} (${place.region}): ${place.count}`;
 }
 
-/** One other map where retail saw a type. */
-export function otherMapText(other) {
-  return `${other.level}: ${other.count}`;
+/** The button of one map where retail saw a type. */
+export function mapButtonText(map) {
+  return `${map.name} · ${map.count}`;
 }

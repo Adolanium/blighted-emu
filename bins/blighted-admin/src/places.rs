@@ -159,22 +159,11 @@ impl Territories {
     }
 }
 
-/// The places of the level of `bundle`.
-pub fn places_of_bundle(world: &WorldFile, bundle: &ContentBundle) -> Vec<Place> {
-    let territories = Territories::of_tables(&bundle.tables, &bundle.text);
-    let catalog = InstanceCatalog::from_tables(&bundle.tables);
-    let areas = DungeonAreas::of_level(world, &bundle.tables);
-    let display_names: HashMap<&str, &str> = bundle
-        .tables
-        .game_mode_data
-        .iter()
-        .flat_map(|table| &table.rows)
-        .filter_map(|row| {
-            let name = english(&bundle.text, row.display_name.as_deref()?)?;
-            Some((row.game_mode_id.as_str(), name))
-        })
-        .collect();
-    let territory_names: HashMap<&str, &str> = bundle
+/// The English name of each game mode of `bundle`, by game mode id: its `DisplayName`, else the
+/// name of the territory definition of that `GameMode` (some trials have no display name; a
+/// later entry of the same id wins when collected, so the display names come last).
+fn mode_names(bundle: &ContentBundle) -> HashMap<&str, &str> {
+    let territory_names = bundle
         .tables
         .territory_definition
         .iter()
@@ -182,8 +171,46 @@ pub fn places_of_bundle(world: &WorldFile, bundle: &ContentBundle) -> Vec<Place>
         .filter_map(|row| {
             let name = english(&bundle.text, row.name_localization_key.as_deref()?)?;
             Some((row.game_mode.as_deref()?, name))
-        })
-        .collect();
+        });
+    let display_names = bundle
+        .tables
+        .game_mode_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            let name = english(&bundle.text, row.display_name.as_deref()?)?;
+            Some((row.game_mode_id.as_str(), name))
+        });
+    territory_names.chain(display_names).collect()
+}
+
+/// The English name of each instance level of `bundle`, by level folder: the display name of
+/// its first game mode that is not a mutated one and has a name, else of any.
+pub fn map_names_of_bundle(bundle: &ContentBundle) -> BTreeMap<String, String> {
+    let mode_names = mode_names(bundle);
+    let catalog = InstanceCatalog::from_tables(&bundle.tables);
+    let mut modes: Vec<_> = catalog.modes().collect();
+    modes.sort_by_key(|mode| (mode.mutable, mode.id.clone()));
+    let mut names = BTreeMap::new();
+    for mode in modes {
+        let Some(name) = mode_names.get(mode.id.as_str()) else {
+            continue;
+        };
+        for map in mode.maps() {
+            names
+                .entry(map.folder.clone())
+                .or_insert_with(|| (*name).to_owned());
+        }
+    }
+    names
+}
+
+/// The places of the level of `bundle`.
+pub fn places_of_bundle(world: &WorldFile, bundle: &ContentBundle) -> Vec<Place> {
+    let territories = Territories::of_tables(&bundle.tables, &bundle.text);
+    let catalog = InstanceCatalog::from_tables(&bundle.tables);
+    let areas = DungeonAreas::of_level(world, &bundle.tables);
+    let mode_names = mode_names(bundle);
     places_of(world, &territories, |capital| {
         let mode = entrance_mode(
             catalog.modes(),
@@ -198,9 +225,8 @@ pub fn places_of_bundle(world: &WorldFile, bundle: &ContentBundle) -> Vec<Place>
                 return None;
             }
         };
-        let name = display_names
+        let name = mode_names
             .get(mode.id.as_str())
-            .or_else(|| territory_names.get(mode.id.as_str()))
             .map_or_else(|| mode.id.clone(), |name| (*name).to_owned());
         Some(Entrance {
             mode: mode.id.clone(),
@@ -477,6 +503,23 @@ mod tests {
             .map(|place| (place.name.as_str(), place.kind, [place.x, place.y, place.z]))
             .collect();
         assert!(without.is_empty(), "no landing: {without:?}");
+    }
+
+    /// The instance levels of the installed game data have their English names.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn instance_levels_have_their_english_names() {
+        let layout = nw_content::layout::repo_layout();
+        let bundle = ContentBundle::load(&layout).expect("the bundle");
+        let names = map_names_of_bundle(&bundle);
+        assert_eq!(
+            names.get("nw_dungeon_windsward_00").map(String::as_str),
+            Some("Amrine Excavation")
+        );
+        assert_eq!(
+            names.get("nw_trial_dw_dracula").map(String::as_str),
+            Some("Lilith's Dream")
+        );
     }
 
     #[test]

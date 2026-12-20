@@ -76,6 +76,8 @@ export class WorldMap {
     this.paths = [];
     this.points = [];
     this.cells = null;
+    // One image over a ground box in place of the world tiles (a map with no tiles), or null.
+    this.backdrop = null;
     this.followKey = null;
     this.selectHandler = () => {};
     this.images = new Map();
@@ -133,6 +135,23 @@ export class WorldMap {
     this.redraw();
   }
 
+  /**
+   * Draws the image of `backdrop.url` over the ground box `backdrop.box` ({ minX, minY, maxX,
+   * maxY }, north up) in place of the world tiles, the sim cells and the spawns; null shows the
+   * world again.
+   */
+  setBackdrop(backdrop) {
+    if (backdrop && this.backdrop?.url !== backdrop.url) {
+      const image = new Image();
+      image.onload = () => this.redraw();
+      image.src = backdrop.url;
+      this.backdrop = { ...backdrop, image };
+    } else if (!backdrop) {
+      this.backdrop = null;
+    }
+    this.redraw();
+  }
+
   /** Keeps the point or the path end of `key` in the centre; null stops. */
   follow(key) {
     this.followKey = key;
@@ -147,8 +166,9 @@ export class WorldMap {
     this.selectHandler = handler;
   }
 
-  /** The box of the whole world. */
+  /** The box of the whole world, or of the backdrop when one is set. */
   worldBox() {
+    if (this.backdrop) return { ...this.backdrop.box };
     return { minX: 0, minY: 0, maxX: this.info.world_m, maxY: this.info.world_m };
   }
 
@@ -351,6 +371,12 @@ export class WorldMap {
     this.labelFont = `${LABEL_WEIGHT_SIZE} ${style.getPropertyValue(SIGN_FONT_PROPERTY)}`;
     context.fillStyle = style.getPropertyValue(SEA_PROPERTY);
     context.fillRect(0, 0, this.view.width, this.view.height);
+    if (this.backdrop) {
+      this.drawBackdrop();
+      this.drawPaths();
+      this.drawPoints();
+      return;
+    }
     if (this.layer !== LAYERS.RELIEF && this.info.map_tiles) {
       this.drawTiles('tiles', MAP_TILE_PX, 1);
     }
@@ -366,6 +392,14 @@ export class WorldMap {
     }
     this.drawPaths();
     this.drawPoints();
+  }
+
+  drawBackdrop() {
+    const { image, box } = this.backdrop;
+    if (!image.complete || image.naturalWidth === 0) return;
+    const topLeft = worldToScreen(this.view, box.minX, box.maxY);
+    const bottomRight = worldToScreen(this.view, box.maxX, box.minY);
+    this.context.drawImage(image, topLeft.px, topLeft.py, bottomRight.px - topLeft.px, bottomRight.py - topLeft.py);
   }
 
   drawTiles(kind, tilePx, alpha) {

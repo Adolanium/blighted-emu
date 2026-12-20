@@ -748,7 +748,7 @@
               "proof": "tests"
             },
             {
-              "check": "Coverage and Record next show where retail saw each message type: the recording player's place at each type, once per minute, on the map of the last level message, as pins that open the recording in the replay at that time, built once per capture index version and cached (2026-12-20, place lookup tests on made-up ledgers, and a browser check on the 1,252 real retail recordings).",
+              "check": "Coverage and Record next show where retail saw each message type: the recording player's place at each type, once per minute, on the map of the last level message, or, before the first one, on the level whose floors carry the player's path; open-world pins on the world map and instance pins on the instance's floor plan drawn from its collision file, each pin opening the recording in the replay at that time; built once per capture index version and cached (2026-12-20, place lookup and floor tests on made-up ledgers and slabs, a measure of the map rule on the recordings whose level message names their map, and a browser check on the 1,252 real retail recordings).",
               "proof": "tests"
             }
           ]

@@ -40,6 +40,7 @@ use crate::studio::api::studio_routes;
 use crate::studio::loot::loot_routes;
 use crate::studio::quests::quest_routes;
 use crate::world::{SPAWN_CELL_M, SpawnCell, SpawnKind, SpawnQuery, WorldLayer, WorldSlot};
+use nw_content::layout::ContentLayout;
 use nw_world::map_tiles::tile_file;
 
 /// Content type of map tiles.
@@ -98,6 +99,8 @@ pub struct AppState {
     pub(crate) coverage: Arc<Coverage>,
     /// The folders the Settings page may pick from (`[folders]`).
     pub(crate) folder_roots: Option<Arc<Roots>>,
+    /// The content folder of the client build (the level files of the coverage maps).
+    pub(crate) content: Option<ContentLayout>,
 }
 
 impl AppState {
@@ -125,6 +128,15 @@ impl AppState {
             issues: None,
             coverage: Arc::default(),
             folder_roots: None,
+            content: None,
+        }
+    }
+
+    /// The same state with the content folder `layout`.
+    pub fn with_content(self, layout: ContentLayout) -> Self {
+        Self {
+            content: Some(layout),
+            ..self
         }
     }
 

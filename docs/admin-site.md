@@ -235,20 +235,42 @@ next."
 Where retail saw it: for each retail recording of the capture index, the site takes the place of
 the recording player when each message type came (the player's own track, the nearest point
 within 30 seconds), one spot per type and minute, at most 10 per type and recording and 2,000 per
-type. The map of a spot is the one the last level message (`LevelInfoChangedMsg`, 1635) of the
-recording named before it.
+type. The map of a spot:
 
-- Open-world spots are pins on the map (orange). A recording that started after its last map
-  change does not say its map: its spots are grey pins (most of them are open world, some are
-  instances drawn on the open-world map, where they do not match).
-- Spots on other maps (expeditions, trials, raids, arenas) are listed by map name with a count,
-  as the admin map has open-world tiles only. "Open" opens the first one.
+- The map the last level message (`LevelInfoChangedMsg`, 1635) of the recording named before it.
+- Before the first level message (a recording that started after its last map change, 892 of
+  the 1,252 on the team PC): the level whose floors carry the player's path. Floors are the
+  solids of each level's collision file, and the terrain for the open world; a point stands on
+  a floor when it is at most 1 m under it or 6 m over it (jumps, stairs, floors the file does not
+  hold), and a level is the path's when it carries at least half of the path and a quarter more
+  than any other level. On the recordings whose level message names their map, this rule chose
+  the named map 497 times, no map 50 times, and another map 37 times; 34 of those 37 were
+  recordings of that same instance, where the level message came a little before or after the
+  player changed map.
+- A level message comes a little before or after the player changes map, and a recording may
+  end back in the open world with no message. So a spot that the floors of its named map do not
+  carry takes the one other map that does, among the maps its recording named and the open
+  world.
+
+The page:
+
+- **Map**: the maps where retail saw the type, with their counts; the map with the most spots
+  shows first. Instance maps have their English names from the game data (the display name of
+  their game mode, else their territory), else their level folder.
+- The open world: pins on the world map (orange). A spot whose map was not found is a grey pin.
+  "Near" names the towns, outposts, forts and shrines nearest the most pins.
+- An instance (expedition, trial, raid, arena, Outpost Rush): pins on its floor plan, drawn from
+  its level collision file around its spots: each pixel is the highest floor at most 3 m over the
+  highest spot, lighter when higher, dark at walls and drops (the plan leaves out the 2 % of
+  spots farthest out on each side). A plan is drawn once per capture index version and map (a
+  second or two).
 - Click a pin to open its recording in the Captures replay at that time (a new tab).
-- "Near" names the towns, outposts, forts and shrines nearest the most pins.
-- The first build reads every retail recording once (about a minute for 1,252 recordings on the
-  team PC) in the background; the page says how far it is. The result is saved next to the
-  capture index (`capture-index.spots.tsv`) for that version of the index only, so a restart
-  reads it in seconds and a new capture index builds again.
+- The first build reads every retail recording once (about two minutes for 1,252 recordings on
+  the team PC, with each level collision file read once) in the background; the page says how
+  far it is. The result is saved next to the capture index (`capture-index.spots.tsv`) for that
+  version of the index only, so a restart reads it in seconds and a new capture index builds
+  again. The build holds the collision files of every level while it runs (the admin grew by
+  about 330 MB on the team PC).
 
 ### Captures
 
