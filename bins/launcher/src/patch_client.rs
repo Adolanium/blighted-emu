@@ -5,7 +5,7 @@
 //! copy is always current for the installed client.
 //!
 //! This is the Rust port of the exe-side patches of `scripts/patch-client.py`.
-//! It applies the same six changes, and a seventh (the AWS loopback proxy) on
+//! It applies the same seven changes, and an eighth (the AWS loopback proxy) on
 //! Windows only:
 //!
 //! 1. Certificate bypass. OpenSSL `SSL_CTX_set_verify`'s `verify_mode` write
@@ -24,7 +24,10 @@
 //! 6. Amazon account-link gates. The `javelin.enable-agid-account-linking`
 //!    bool default becomes 0, and the two cooldown defaults become
 //!    `0x7FFFFFFF` seconds, so the Lua gate stays closed as defense in depth.
-//! 7. AWS proxy (Windows only). The remote-config (S3), analytics (Kinesis),
+//! 7. Paste filter. The text fields' paste pattern `[a-zA-Z0-9_ .+=()[\]~-]+`
+//!    becomes `[^\x00-\x1f\x7f]+` (NUL to its length), so a paste may hold any
+//!    text without control characters.
+//! 8. AWS proxy (Windows only). The remote-config (S3), analytics (Kinesis),
 //!    analytics-credentials (STS) and news (CMS) clients and the region pinger
 //!    are routed through the launcher's loopback proxy with `verifySSL` off.
 //!
@@ -64,7 +67,7 @@ pub const PATCHED_EXE_NAME: &str = "BlightedNewWorld.exe";
 pub const PATCH_MARKER_NAME: &str = ".blighted.patched";
 /// The revision of the edit set [`plan_patches`] makes. Raise it when an edit is added, removed
 /// or changed: a marker of another revision (or of none) rebuilds the copy once.
-pub const PATCH_SET_REVISION: u32 = 1;
+pub const PATCH_SET_REVISION: u32 = 2;
 
 /// A CALL rel32 (opcode plus four offset bytes).
 const CALL_LEN: usize = 5;
@@ -157,6 +160,14 @@ const DEFAULT_OFF: u8 = 0x00;
 const COOLDOWN_FOREVER: u32 = 0x7FFF_FFFF;
 /// The variable creation's bool default the official client ships (on).
 const DEFAULT_ON: u8 = 0x01;
+
+/// The paste filter of the text fields (`FUN_140704c10`, build 25810808: file offset 133291992).
+const PASTE_FILTER: &[u8] = br"[a-zA-Z0-9_ .+=()[\]~-]+";
+/// The pattern written over [`PASTE_FILTER`]: every character but the control characters.
+const WIDE_PASTE_FILTER: &[u8] = br"[^\x00-\x1f\x7f]+";
+/// The end of a C string.
+const NUL: u8 = 0x00;
+const NUL_LEN: usize = 1;
 
 /// Omni shadow-account check (build 25810808: FUN_145a8ef00): returns MOV AL,1
 /// when the session is valid and the account type is Shadow.
@@ -703,6 +714,20 @@ fn plan_typed_chat(data: &[u8]) -> Result<Edit, PatchError> {
     })
 }
 
+/// The paste filter edit: [`WIDE_PASTE_FILTER`], NUL to the length of [`PASTE_FILTER`].
+fn plan_paste_filter(data: &[u8]) -> Result<Edit, PatchError> {
+    let mut site = vec![NUL];
+    site.extend_from_slice(PASTE_FILTER);
+    site.push(NUL);
+    let mut bytes = WIDE_PASTE_FILTER.to_vec();
+    bytes.resize(PASTE_FILTER.len(), NUL);
+    Ok(Edit {
+        name: "paste filter".to_owned(),
+        offset: find_bytes(data, &site, "paste filter")? + NUL_LEN,
+        bytes,
+    })
+}
+
 /// The Amazon account-link edit: the shadow-account check answers 0.
 fn plan_account_link(data: &[u8]) -> Result<Edit, PatchError> {
     let pattern = vec![
@@ -884,6 +909,7 @@ fn plan_patches(data: &[u8], aws_proxy: bool) -> Result<Vec<Edit>, PatchError> {
         plan_account_link(data)?,
     ];
     edits.extend(plan_account_link_gates(data)?);
+    edits.push(plan_paste_filter(data)?);
     if aws_proxy {
         edits.extend(plan_aws_proxy(data)?);
     }
@@ -1226,6 +1252,7 @@ mod tests {
     const AGID_ENABLE_NAME_OFFSET: usize = 0xC80;
     const AGID_SECS_NAME_OFFSET: usize = 0xCB0;
     const AGID_BUTTON_NAME_OFFSET: usize = 0xCE0;
+    const PASTE_FILTER_OFFSET: usize = 0xD40;
 
     fn put(image: &mut [u8], offset: usize, bytes: &[u8]) {
         image[offset..offset + bytes.len()].copy_from_slice(bytes);
@@ -1376,6 +1403,8 @@ mod tests {
             &0x14u32.to_le_bytes(),
         );
 
+        put(&mut image, PASTE_FILTER_OFFSET, PASTE_FILTER);
+
         if proxy {
             for byte in image.iter_mut().take(0x800).skip(CAVE_OFFSET) {
                 *byte = INT3;
@@ -1482,7 +1511,7 @@ mod tests {
     }
 
     #[test]
-    fn plans_the_six_base_patches() {
+    fn plans_the_seven_base_patches() {
         let image = fixture(false);
         let edits = plan_patches(&image, false).expect("plan");
         let patched = apply_edits(&image, &edits);
@@ -1522,6 +1551,24 @@ mod tests {
         let site = request.marks["request_start"];
         assert_eq!(patched[site], 0xC7); // MOV_DWORD_RBX opcode
         assert_ne!(&patched[site..site + 2], &image[site..site + 2]);
+        // The paste filter: the wide pattern, NUL to the old length, then the old NUL.
+        let filter = &patched[PASTE_FILTER_OFFSET..=PASTE_FILTER_OFFSET + PASTE_FILTER.len()];
+        assert!(filter.starts_with(WIDE_PASTE_FILTER));
+        assert!(
+            filter[WIDE_PASTE_FILTER.len()..]
+                .iter()
+                .all(|byte| *byte == NUL)
+        );
+    }
+
+    #[test]
+    fn a_build_without_the_paste_filter_is_refused() {
+        let mut image = fixture(false);
+        image[PASTE_FILTER_OFFSET] = NUL;
+        assert!(matches!(
+            plan_paste_filter(&image),
+            Err(PatchError::SignatureMissing(_))
+        ));
     }
 
     #[test]
@@ -1599,7 +1646,7 @@ mod tests {
 
     /// The edit names of [`plan_patches`] at [`PATCH_SET_REVISION`].
     const EDITS_AT_REVISION: (u32, &[&str]) = (
-        1,
+        2,
         &[
             "certificate bypass",
             "exit to desktop",
@@ -1609,6 +1656,7 @@ mod tests {
             "account link enable",
             "account link cooldown secs",
             "account link button cooldown",
+            "paste filter",
         ],
     );
 

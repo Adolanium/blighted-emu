@@ -22,7 +22,7 @@ We never change the official `NewWorld.exe`. We make a separate patched copy,
 - Our launcher runs `BlightedNewWorld.exe` directly. `NewWorldLauncher.exe` starts Easy
   Anti-Cheat, so Easy Anti-Cheat never runs.
 
-The copy has six changes. A seventh change is added with `--aws-proxy`. No change alters the
+The copy has seven changes. An eighth change is added with `--aws-proxy`. No change alters the
 file length. The tool then runs `scripts/patch-client-lua.py` on the client's `assets/` folder
 (next to `Bin64/`) for the [Lua pop-up patch](#lua-pop-up-patch); `--skip-lua` leaves it out.
 
@@ -214,13 +214,26 @@ tool finds each site by its variable creation shape (`LEA RDX,[name]` / `LEA RCX
 
 The launcher makes the patched copy itself before each play, on Windows and on Linux
 (`bins/launcher/src/patch_client.rs`, `ensure_patched`), with no Python. It applies the same
-six exe-side changes, and the seventh (AWS proxy) on Windows only, from the official
+seven exe-side changes, and the eighth (AWS proxy) on Windows only, from the official
 `NewWorld.exe` next to the Game option. Before it patches, it checks the official exe's SHA-256
 against build `25810808` and refuses with a clear message when they do not match. It skips the
 rebuild when a marker next to the copy shows the official and patched files are unchanged. Keep
 the signatures and offsets in `patch_client.rs` the same as in `scripts/patch-client.py`. The
 Python tool stays the source of truth for the signatures and still makes the copy by hand.
 After the exe copy, the launcher also makes the [Lua pop-up patch](#lua-pop-up-patch) itself.
+
+## Seventh change: paste filter
+
+A paste (Ctrl+V) into a game text field goes in only when the whole clipboard text matches the
+pattern `[a-zA-Z0-9_ .+=()[\]~-]+` (research findings `2026-12-20-paste-filter.md`: the paste
+function `FUN_140704c10` tests it with a whole-text match). One comma, quote, `!`, `?`, `:`, `/`
+or `@` drops all of the paste. The pattern is a 24-byte string in `.rdata` (build 25810808: file
+offset `0x7F1DFD8`). The tool writes `[^\x00-\x1f\x7f]+` there (any text without control
+characters) and fills the rest of the 24 bytes with NUL. The site is the pattern's one copy, with
+a NUL on each side. The pattern is compiled with the ECMAScript grammar flag (Inferred: flag 1),
+which reads the `\x` escapes. If the client cannot compile the new pattern, its paste stays off,
+as before the change (Inferred: the paste function checks the compiled pattern first). The
+server's own checks of chat text and commands stay as they are. Retail has no such change.
 
 ## Lua pop-up patch
 
@@ -245,7 +258,7 @@ new central directory and the end record, and checks the written copy. A marker
 (`assets/.blighted.lua-patched`) skips the rebuild while both paks are unchanged. Keep the target
 and the signature strings in `patch_lua.rs` the same as in `scripts/patch-client-lua.py`.
 
-## Seventh change: AWS proxy (`--aws-proxy`)
+## Eighth change: AWS proxy (`--aws-proxy`)
 
 This change is for Windows only. Windows has no `bwrap` sandbox to give the game process a
 private hosts file and trust file.
@@ -520,7 +533,7 @@ When `public_https_port` is not 443:
 When `public_ping_port` is not 80, the launcher's proxy sends the region ping to it.
 
 The launcher runs the loopback proxy on Windows and on Linux, but only a Windows client can use
-it (seventh change). A Linux client uses the private hosts file, which leads to ports 443 and 80
+it (eighth change). A Linux client uses the private hosts file, which leads to ports 443 and 80
 only, so point 3 above is needed for Linux players.
 
 Unknown: the game client reads a link with a port (`game.example.org:8443/s/<session>`). The
@@ -586,7 +599,7 @@ You need a Windows PC with Steam and New World installed, and the project launch
 - `scripts/patch-client-lua.py`: makes, checks and reverts the Lua pop-up patch of the client's
   pak; `scripts/patch-client-lua.test.sh` tests it on a synthetic pak (`just test-scripts`).
 - `bins/launcher/src/patch_client.rs`: makes the patched copy in the launcher before each play
-  (all six exe-side changes, plus the AWS proxy on Windows), with a build-25810808 SHA-256 check.
+  (all seven exe-side changes, plus the AWS proxy on Windows), with a build-25810808 SHA-256 check.
 - `bins/launcher/src/patch_lua.rs`: makes the Lua-patched pak copy in the launcher before each
   play, on Windows and on Linux.
 - `bins/launcher/src/aws_proxy.rs`: the loopback proxy (Windows, and Linux with a client patched

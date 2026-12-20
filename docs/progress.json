@@ -138,6 +138,10 @@
             {
               "check": "The patch markers hold an edit set revision: a new revision, or an old marker of none, rebuilds the patched exe or pak once.",
               "proof": "tests"
+            },
+            {
+              "check": "The patched client takes a paste of any text without control characters (paste filter edit, patch set revision 2).",
+              "proof": "tests"
             }
           ]
         },
