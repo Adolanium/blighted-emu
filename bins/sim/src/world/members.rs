@@ -25,8 +25,8 @@ use nw_messages::{
     BundlePayload, CardPlace, DAMAGE_RECEIVER_TYPE_INDEX, DEPLETED_GATHERABLE,
     DYNAMIC_SLICE_SUB_ID, DamageReceiverState, EffectMap, GATHERABLE_CONTROLLER_TYPE_INDEX,
     GDE_METADATA_COMPONENT, GatherableControllerState, GdeMetadataReplicatedState, InputPosition,
-    LOCAL_PLAYER_INTEREST, LookDir, LookTargetingState, MAX_BUNDLE_INDEXES, MemberState,
-    MessageError, MobStep, OwnMigration, PLAYER_SLICE_ASSET, POS3_LEN, PlayerStates,
+    LOCAL_PLAYER_INTEREST, LookTargetingState, MAX_BUNDLE_INDEXES, MemberState, MessageError,
+    MobStep, OwnMigration, OwnTurn, PLAYER_SLICE_ASSET, POS3_LEN, PlayerStates,
     PositionInTheWorldReplicatedState, RemoteEffect, RemoteMoveFlags, ReplicatedStateBundle,
     SPAWN_MOVEMENT, SPAWN_STATE_ID, SPAWN_STATE_MS, STATUS_EFFECTS_TYPE_INDEX, ServerMessage,
     StatusEffectsState, StepPlace, TeleportStep, VitalsData, VitalsSlot0, VitalsState,
@@ -991,9 +991,9 @@ pub(super) struct OwnTick {
     pub(super) data_bits: Option<u8>,
     /// The slayer state and sequence time that go with this state ([`super::slayer`]).
     pub(super) slayer: SlayerDue,
-    /// The facing and look direction of the client's newest input, when they changed since the
-    /// last own state (retail sends them back in the own state; lock-on note).
-    pub(super) view: Option<LookDir>,
+    /// The body's facing and the look direction of the client's newest input, each when it
+    /// changed since the last own state (retail sends them back in the own state; lock-on note).
+    pub(super) turn: OwnTurn,
     /// The `distGround` and `waterDepth` bytes of the ground and water under the player, each
     /// when it changed since its client got it ([`nw_sim_core::Footing::change_since`]).
     pub(super) footing: (Option<u8>, Option<u8>),
@@ -1100,7 +1100,7 @@ pub(super) fn own_group(
                 tick.data_bits,
                 tick.clock.anchored(),
                 tick.slayer.state,
-                tick.view,
+                tick.turn,
                 tick.slayer.time,
             )?
             .with_upper_slots(tick.slayer.slots.unwrap_or_default())?
@@ -1417,7 +1417,10 @@ mod tests {
             slots: None,
             upper_times: nw_messages::UpperSequenceTimes([None; nw_messages::UPPER_SLOTS]),
         },
-        view: None,
+        turn: OwnTurn {
+            facing: None,
+            look: None,
+        },
         footing: (None, None),
     };
     const REFUSED: OwnTick = OwnTick {
@@ -1527,8 +1530,16 @@ mod tests {
         };
         assert_eq!(
             refused,
-            AlcState::own_step(SPAWN_CLOCK.stamp(), None, None, true, None, None, None)
-                .expect("step")
+            AlcState::own_step(
+                SPAWN_CLOCK.stamp(),
+                None,
+                None,
+                true,
+                None,
+                OwnTurn::default(),
+                None
+            )
+            .expect("step")
         );
         let MemberState::Alc(spawn) = alc_of(OwnCard::Spawn, REFUSED) else {
             panic!("an ALC");
@@ -1550,7 +1561,7 @@ mod tests {
                     Some(nw_messages::DATA_BITS_ACTIVE),
                     true,
                     None,
-                    None,
+                    OwnTurn::default(),
                     None
                 )
                 .expect("step")
@@ -1597,7 +1608,7 @@ mod tests {
                 None,
                 true,
                 None,
-                None,
+                OwnTurn::default(),
                 None,
             )
             .expect("step"),
@@ -1633,8 +1644,16 @@ mod tests {
             };
             alc
         };
-        let plain = AlcState::own_step(SPAWN_CLOCK.stamp(), None, None, true, None, None, None)
-            .expect("step");
+        let plain = AlcState::own_step(
+            SPAWN_CLOCK.stamp(),
+            None,
+            None,
+            true,
+            None,
+            OwnTurn::default(),
+            None,
+        )
+        .expect("step");
         assert_eq!(
             alc(None),
             plain.with_footing(SWIM_FOOTING.0, SWIM_FOOTING.1)

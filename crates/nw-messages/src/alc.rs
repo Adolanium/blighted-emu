@@ -1321,6 +1321,21 @@ impl LookDir {
     }
 }
 
+/// The turn children of an own state ([`AlcState::own_step`]): the body's facing (`rotation`)
+/// and the camera's look (`lookDir`), apart. Observed (retail
+/// `arvaysa_running_back_freedom_movement`, freeform movement on): with the camera at -45 to
+/// -48 degrees and the back key held, the own `rotation` turned from -9 to 131 degrees (the
+/// way the body ran) while `lookDir` stayed on the camera; after the stop no `rotation` came,
+/// so the body kept that facing. With freeform off (`arvaysa_running_back_no_freedom`) the
+/// `rotation` stayed on the camera's 147 degrees.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct OwnTurn {
+    /// The yaw the body faces ([`rotation_bytes`]).
+    pub facing: Option<f32>,
+    /// Where the camera looks.
+    pub look: Option<LookDir>,
+}
+
 /// The smallest-three form of the unit quat or direction `parts` (x, y, z, w;
 /// `FUN_14087a8d0`): a tag with the index of the largest part in bits 5 and 6 (derived from
 /// the others), its sign in bit 0 and a flag per part that is 0 in bits 1 to 4, then one byte
@@ -1873,11 +1888,12 @@ impl AlcState {
     /// cause, as for the moving mob). With `data_bits`, the movement flags; when
     /// `anchored`, the clock's anchor (the client's 'now' for its cooldowns is the anchor plus
     /// the offset; clock note). With `slayer`, the slayer state the client started or the
-    /// server's follow-up (slayer note). With `view`, the facing and the look direction of the
-    /// client's newest input (lock-on note: retail sent the own `rotation` in 938 and the own
-    /// `lookDir` in 408 of 1,193 own states around the first lock; ours sent neither, and the
-    /// client's locks broke within 0.35 to 1.1 s). With `sequence_time`, the time into the
-    /// slayer state's sequence (retail sends it in 86,132 of 86,677 own states).
+    /// server's follow-up (slayer note). With `turn`, the body's facing and the look direction
+    /// of the client's newest input, each that changed ([`OwnTurn`]; lock-on note: retail sent
+    /// the own `rotation` in 938 and the own `lookDir` in 408 of 1,193 own states around the
+    /// first lock; ours sent neither, and the client's locks broke within 0.35 to 1.1 s). With
+    /// `sequence_time`, the time into the slayer state's sequence (retail sends it in 86,132 of
+    /// 86,677 own states).
     ///
     /// # Errors
     ///
@@ -1888,16 +1904,18 @@ impl AlcState {
         data_bits: Option<u8>,
         anchored: bool,
         slayer: Option<SlayerState>,
-        view: Option<LookDir>,
+        turn: OwnTurn,
         sequence_time: Option<SequenceTime>,
     ) -> Result<Self, MessageError> {
         let mut children: Vec<(usize, Vec<u8>)> = stamp_children(stamp).into();
         if let Some(time) = sequence_time {
             children.extend(time.children());
         }
-        if let Some(view) = view {
-            children.push((ROTATION_CHILD, rotation_bytes(view.yaw)));
-            children.push((LOOK_DIR_CHILD, view.bytes()));
+        if let Some(yaw) = turn.facing {
+            children.push((ROTATION_CHILD, rotation_bytes(yaw)));
+        }
+        if let Some(look) = turn.look {
+            children.push((LOOK_DIR_CHILD, look.bytes()));
         }
         if let Some(slayer) = slayer {
             children.extend(slayer.children()?);
@@ -2172,9 +2190,11 @@ impl AlcState {
     pub fn migration(stamp: AlcStamp, pos: InputPosition, migration: OwnMigration) -> Self {
         let mut slot0: Vec<(usize, Vec<u8>)> = stamp_children(stamp).into();
         slot0.extend(position_children(pos));
-        if let Some(view) = migration.view {
-            slot0.push((ROTATION_CHILD, rotation_bytes(view.yaw)));
-            slot0.push((LOOK_DIR_CHILD, view.bytes()));
+        if let Some(yaw) = migration.turn.facing {
+            slot0.push((ROTATION_CHILD, rotation_bytes(yaw)));
+        }
+        if let Some(look) = migration.turn.look {
+            slot0.push((LOOK_DIR_CHILD, look.bytes()));
         }
         slot0.push((TELEPORT_CHILD, vec![migration.teleport_id]));
         slot0.push((TIME_ANCHOR_CHILD, stamp.anchor_us.to_be_bytes().to_vec()));
@@ -2521,8 +2541,9 @@ const CHILD_53: usize = 53;
 pub struct OwnMigration {
     /// `teleportAndMigrationId` ([`teleport_and_migration_id`]).
     pub teleport_id: u8,
-    /// The view of the client's newest input: the `rotation` and `lookDir` the own states sent.
-    pub view: Option<LookDir>,
+    /// The body's facing and the camera's look: the `rotation` and `lookDir` the own states
+    /// sent.
+    pub turn: OwnTurn,
     /// How the body holds itself (child 43).
     pub posture: AlcPosture,
     /// The `distGround` byte (slot 1 child 0).
@@ -2855,8 +2876,10 @@ mod tests {
             anchor_us: 0,
             offset_ms: 0x0304,
         };
-        let plain =
-            || AlcState::own_step(stamp, None, None, false, None, None, None).expect("step");
+        let plain = || {
+            AlcState::own_step(stamp, None, None, false, None, OwnTurn::default(), None)
+                .expect("step")
+        };
         let both = plain().with_footing(Some(SWIM_DISTANCE), Some(SHALLOW));
         assert_eq!(both.bytes[0], SLOT_BITS[0] | SLOT_BITS[1]);
         assert!(both.bytes.ends_with(&RETAIL_SLOT1), "{:02x?}", both.bytes);
@@ -2886,8 +2909,10 @@ mod tests {
             anchor_us: 0,
             offset_ms: 0x0304,
         };
-        let plain =
-            || AlcState::own_step(stamp, None, None, false, None, None, None).expect("step");
+        let plain = || {
+            AlcState::own_step(stamp, None, None, false, None, OwnTurn::default(), None)
+                .expect("step")
+        };
         let second = |rel, abs| UpperSequenceTimes([Some(SequenceTime { rel, abs }), None, None]);
         let child = |state: &AlcState, index: usize| {
             state
@@ -2958,8 +2983,10 @@ mod tests {
             anchor_us: 0,
             offset_ms: 0x0304,
         };
-        let plain =
-            || AlcState::own_step(stamp, None, None, false, None, None, None).expect("step");
+        let plain = || {
+            AlcState::own_step(stamp, None, None, false, None, OwnTurn::default(), None)
+                .expect("step")
+        };
         let aim = UpperSlots {
             third: SlotChange {
                 state: Some(AIM_STATE),
@@ -3151,7 +3178,8 @@ mod tests {
                 .collect()
         };
         let clock_only =
-            AlcState::own_step(stamp, None, None, false, None, None, None).expect("step");
+            AlcState::own_step(stamp, None, None, false, None, OwnTurn::default(), None)
+                .expect("step");
         assert_eq!(
             children_of(&clock_only),
             [ID_REL_CHILD, TIME_REL_CHILD, ID_ABS_CHILD, TIME_ABS_CHILD]
@@ -3164,7 +3192,7 @@ mod tests {
             Some(DATA_BITS_ACTIVE),
             false,
             None,
-            None,
+            OwnTurn::default(),
             None,
         )
         .expect("step");
@@ -3202,7 +3230,7 @@ mod tests {
             None,
             true,
             None,
-            None,
+            OwnTurn::default(),
             None,
         )
         .expect("step");
@@ -3241,8 +3269,16 @@ mod tests {
         .expect("finite");
         let place = StepPlace::of(Some(anchor), at);
         assert_eq!(place, StepPlace::Offset(RETAIL_OFFSET));
-        let state =
-            AlcState::own_step(stamp, Some(place), None, false, None, None, None).expect("step");
+        let state = AlcState::own_step(
+            stamp,
+            Some(place),
+            None,
+            false,
+            None,
+            OwnTurn::default(),
+            None,
+        )
+        .expect("step");
         assert_eq!(state.pos10, None, "the client keeps its pos10");
         let children = state.slot0_children().expect("walk");
         assert_eq!(
@@ -3263,7 +3299,7 @@ mod tests {
             None,
             false,
             None,
-            None,
+            OwnTurn::default(),
             None,
         )
         .expect("step");
@@ -3810,7 +3846,7 @@ mod tests {
             None,
             false,
             None,
-            None,
+            OwnTurn::default(),
             None,
         )
         .expect("step");
@@ -4438,37 +4474,58 @@ mod tests {
     }
 
     #[test]
-    fn an_own_state_carries_back_the_view_of_the_input() {
-        // Retail own state of the duel capture with its input's view (yaw, pitch); the own
-        // states around the first lock of the newchar capture sent `rotation` and `lookDir`.
-        let view = LookDir {
+    fn an_own_state_carries_the_body_facing_and_the_look_apart() {
+        // Retail own state of the duel capture with its input's view (yaw, pitch); with
+        // freeform movement on, the own `rotation` followed the body, half a turn off the
+        // camera's `lookDir` (`arvaysa_running_back_freedom_movement`, [`OwnTurn`]).
+        let look = LookDir {
             yaw: -1.549_167_8,
             pitch: 0.269_884_56,
         };
+        let facing = look.yaw + std::f32::consts::PI;
         let stamp = AlcStamp {
             id: 0x0102,
             offset_ms: 0x0304,
             anchor_us: 0,
         };
-        let with_view =
-            AlcState::own_step(stamp, None, None, false, None, Some(view), None).expect("step");
-        let children = with_view.slot0_children().expect("walk");
-        let child = |index: usize| {
-            children
-                .iter()
-                .find(|(child, _)| *child == index)
-                .map(|(_, bytes)| bytes.clone())
+        let turn_children = |turn: OwnTurn| {
+            let state =
+                AlcState::own_step(stamp, None, None, false, None, turn, None).expect("step");
+            let children = state.slot0_children().expect("walk");
+            let child = |index: usize| {
+                children
+                    .iter()
+                    .find(|(child, _)| *child == index)
+                    .map(|(_, bytes)| bytes.clone())
+            };
+            (child(ROTATION_CHILD), child(LOOK_DIR_CHILD))
         };
-        assert_eq!(child(ROTATION_CHILD), Some(rotation_bytes(view.yaw)));
-        assert_eq!(child(LOOK_DIR_CHILD), Some(view.bytes()));
-        let without = AlcState::own_step(stamp, None, None, false, None, None, None).expect("step");
-        assert!(
-            without
-                .slot0_children()
-                .expect("walk")
-                .iter()
-                .all(|(child, _)| *child != ROTATION_CHILD && *child != LOOK_DIR_CHILD),
-            "no view, no facing or look"
+        assert_eq!(
+            turn_children(OwnTurn {
+                facing: Some(facing),
+                look: Some(look),
+            }),
+            (Some(rotation_bytes(facing)), Some(look.bytes()))
+        );
+        assert_eq!(
+            turn_children(OwnTurn {
+                facing: None,
+                look: Some(look),
+            }),
+            (None, Some(look.bytes())),
+            "a new look alone keeps the body's facing"
+        );
+        assert_eq!(
+            turn_children(OwnTurn {
+                facing: Some(facing),
+                look: None,
+            }),
+            (Some(rotation_bytes(facing)), None)
+        );
+        assert_eq!(
+            turn_children(OwnTurn::default()),
+            (None, None),
+            "no turn, no facing or look"
         );
     }
 
@@ -4535,8 +4592,16 @@ mod tests {
             offset_ms: 0,
         };
         let slayer = SlayerState::of_input(input, STARTED);
-        let state =
-            AlcState::own_step(stamp, None, None, false, Some(slayer), None, None).expect("step");
+        let state = AlcState::own_step(
+            stamp,
+            None,
+            None,
+            false,
+            Some(slayer),
+            OwnTurn::default(),
+            None,
+        )
+        .expect("step");
         let slayer_children: Vec<(usize, Vec<u8>)> = state
             .slot0_children()
             .expect("walk")
@@ -4586,7 +4651,7 @@ mod tests {
                 None,
                 false,
                 Some(SlayerState::of_input(plain, started)),
-                None,
+                OwnTurn::default(),
                 None,
             )
             .expect("step");
@@ -5029,8 +5094,16 @@ mod tests {
             rel: 0x85,
             abs: Some(RETAIL_ABS_0X2AA),
         };
-        let own =
-            AlcState::own_step(STAMP, None, None, false, None, None, Some(time)).expect("step");
+        let own = AlcState::own_step(
+            STAMP,
+            None,
+            None,
+            false,
+            None,
+            OwnTurn::default(),
+            Some(time),
+        )
+        .expect("step");
         assert_eq!(child(&own, SEQUENCE_TIME_REL_CHILD), Some(vec![0x85]));
         assert_eq!(child(&own, SEQUENCE_TIME_ABS_CHILD), Some(vec![0x2a, 0x66]));
         let without_abs = AlcState::own_step(
@@ -5039,7 +5112,7 @@ mod tests {
             None,
             false,
             None,
-            None,
+            OwnTurn::default(),
             Some(SequenceTime { abs: None, ..time }),
         )
         .expect("step");
@@ -5143,17 +5216,19 @@ mod tests {
         const RETAIL_WATER: u8 = 0;
         /// Slot 1 of the retail state: all seven children, the ground byte 1.
         const RETAIL_SLOT1: &str = "7f01000000000000";
-        const VIEW: LookDir = LookDir {
+        const LOOK: LookDir = LookDir {
             yaw: -1.5,
             pitch: 0.2,
         };
+        /// The body faces away from the camera (freeform movement, [`OwnTurn`]).
+        const FACING: f32 = 1.6;
         let bytes = hex(RETAIL_MIGRATION);
         let retail = AlcState::read(&mut Reader::new(&bytes)).expect("read");
         assert_eq!(retail.bytes, bytes, "the retail state walks whole");
         let pos = retail.pos10.expect("the retail pos10");
         let migration = OwnMigration {
             teleport_id: RETAIL_TELEPORT_ID,
-            view: None,
+            turn: OwnTurn::default(),
             posture: AlcPosture::Riding,
             ground_distance: RETAIL_GROUND,
             water_depth: RETAIL_WATER,
@@ -5176,15 +5251,19 @@ mod tests {
             stamp,
             pos,
             OwnMigration {
-                view: Some(VIEW),
+                turn: OwnTurn {
+                    facing: Some(FACING),
+                    look: Some(LOOK),
+                },
                 ..migration
             },
         );
         assert_eq!(
             child(&viewed, ROTATION_CHILD),
-            Some(rotation_bytes(VIEW.yaw))
+            Some(rotation_bytes(FACING)),
+            "the body's facing, not the camera's"
         );
-        assert_eq!(child(&viewed, LOOK_DIR_CHILD), Some(VIEW.bytes()));
+        assert_eq!(child(&viewed, LOOK_DIR_CHILD), Some(LOOK.bytes()));
         assert_eq!(
             children_of(&viewed).len(),
             children_of(&retail).len(),

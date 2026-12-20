@@ -1915,6 +1915,10 @@
             {
               "check": "Autorun (2026-12-19, tests only): a record with the forward navigation bit and no forward key gives the action lists the `AutoRun` tag, so their `ForwardNav` holds, as in the retail autorun capture `brim_runtoggle_spam`. Before, the server never set the tag. A record with the left stick moved is no autorun, so game pad moves stay as they were.",
               "proof": "tests"
+            },
+            {
+              "check": "The own state's rotation is the body's facing, sent when it turns, and lookDir the camera's: with freeform movement on, a run back keeps facing back after the stop and after the inventory closes (retail arvaysa_running_back_freedom_movement)",
+              "proof": "tests"
             }
           ]
         },

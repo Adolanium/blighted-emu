@@ -49,9 +49,9 @@ use nw_messages::{
     DisableCollisionMsg, GatheringInterruptedMsg, Hands, HealthChange, InputRecord,
     InteractionEndedMsg, InteractionRequest, InteractionValidatedMsg, LOGIN_CLIENT_CONTEXT,
     LevelSpec, LookDir, LookupRequest, MeleeHitMsg, MemberState, MessageError, OwnMigration,
-    PlayerIdentity, PlayerLook, PlayerSeenByAiMsg, PlayerStates, ProgressionState, RemoteMoveFlags,
-    SelectedAsTargetMsg, ServerMessage, ShownItem, TUTORIAL_LEVEL, TargetMsg, TeleportStep,
-    TimeSynchMsg, UnselectedAsTargetMsg, VitalsData, WorldPosition, facet_entity,
+    OwnTurn, PlayerIdentity, PlayerLook, PlayerSeenByAiMsg, PlayerStates, ProgressionState,
+    RemoteMoveFlags, SelectedAsTargetMsg, ServerMessage, ShownItem, TUTORIAL_LEVEL, TargetMsg,
+    TeleportStep, TimeSynchMsg, UnselectedAsTargetMsg, VitalsData, WorldPosition, facet_entity,
     put_looking_through_loadout, put_member, teleport_and_migration_id,
 };
 use nw_messages::{SyncExecuteEntitiesMsg, TriggerAddress};
@@ -925,6 +925,37 @@ impl Player {
         self.slayer.jump_holds_floor() || (!self.tracked.is_lifted() && !self.tracked.is_swimming())
     }
 
+    /// Whether its client camera is the inventory's at `now_ms` ([`Player::camera_held_until_ms`]).
+    fn camera_held(&self, now_ms: u64) -> bool {
+        self.camera_held_until_ms
+            .is_some_and(|until| now_ms < until)
+    }
+
+    /// The turn its next own state at `now_ms` carries back ([`OwnTurn`]): the body's facing
+    /// when its `rotation` changed since the last own state, and the camera's look when it
+    /// changed; neither while the camera is held (the inventory, run 17: the inventory camera's
+    /// turn closed the client's inventory). The facing is the body's, not the camera's: with
+    /// freeform movement on, the camera's yaw in the state after a stop, or after the inventory
+    /// turned the body to its camera, turned the client's body back to the camera's way (a
+    /// Discord chat report).
+    fn turn_change(&self, now_ms: u64) -> OwnTurn {
+        let held = self.camera_held(now_ms);
+        let sent = self.facing_sent.map(nw_messages::alc::rotation_bytes);
+        OwnTurn {
+            facing: self
+                .tracked
+                .body_yaw()
+                .filter(|yaw| !held && Some(nw_messages::alc::rotation_bytes(*yaw)) != sent),
+            look: self.view.filter(|view| Some(*view) != self.view_sent),
+        }
+    }
+
+    /// Notes the turn `turn` an own state carried back ([`Player::turn_change`]).
+    fn turn_sent(&mut self, turn: OwnTurn) {
+        self.facing_sent = turn.facing.or(self.facing_sent);
+        self.view_sent = turn.look.or(self.view_sent);
+    }
+
     /// Snapshots the live ALC fields at `place` for the current `state_number`.
     fn snapshot_state(&self, place: Position) -> StateSnapshot {
         StateSnapshot {
@@ -1029,6 +1060,8 @@ struct Player {
     aim: Option<(Position, u64)>,
     /// The view angles the newest own state carried back to its client.
     view_sent: Option<LookDir>,
+    /// The body facing the newest own state carried back to its client ([`Player::turn_change`]).
+    facing_sent: Option<f32>,
     /// Its slayer state: the action its client started, then the server's follow-up, or its
     /// movement ([`slayer`]).
     slayer: slayer::SlayerTrack,
@@ -2777,9 +2810,7 @@ impl SimWorld {
             characters: &characters,
             player_height_m: player.tracked.capsule_shape().height_m(),
         };
-        let held = player
-            .camera_held_until_ms
-            .is_some_and(|until| now_ms < until);
+        let held = player.camera_held(now_ms);
         // The weapon in the hand and whether it is out ([`HandWeapon`]): the runner's tags and
         // the body read them.
         let mut weapon = player
@@ -6408,6 +6439,7 @@ impl SimWorld {
                     camera: None,
                     aim: None,
                     view_sent: None,
+                    facing_sent: None,
                     slayer: slayer::SlayerTrack::default(),
                     remote_plan: replica::RemotePlan::default(),
                     throttle: input_throttle::OwnThrottle::default(),
@@ -7150,7 +7182,10 @@ impl Neighbourhood<'_> {
                 (true, None) => OwnCard::Spawn,
                 (true, Some(_)) => OwnCard::Migrated(OwnMigration {
                     teleport_id: teleport_and_migration_id(player.teleports, player.migrations),
-                    view: player.view,
+                    turn: OwnTurn {
+                        facing: player.tracked.body_yaw(),
+                        look: player.view,
+                    },
                     posture: player.slayer.remote_posture(),
                     ground_distance: player.footing.ground_distance,
                     water_depth: player.footing.water.wire(),
@@ -7160,7 +7195,7 @@ impl Neighbourhood<'_> {
                 player.own_card_sent = true;
                 player.life_ms = self.server_time;
                 if let OwnCard::Migrated(migration) = own_card {
-                    player.view_sent = migration.view;
+                    player.turn_sent(migration.turn);
                     player.footing_sent = player.footing;
                     player.slayer.migrated();
                 } else {
@@ -7598,7 +7633,7 @@ impl Neighbourhood<'_> {
                     slayer,
                     // Retail sent `rotation` and `lookDir` in most own states; the lock holds
                     // only while the client has a current look (lock-on note, section 15.2).
-                    view: player.view.filter(|view| Some(*view) != player.view_sent),
+                    turn: player.turn_change(self.now_ms),
                     // Retail's server moves carry no slot 1: a change waits for a plain state.
                     footing: if plain_tick {
                         player.footing.change_since(player.footing_sent)
@@ -7606,9 +7641,7 @@ impl Neighbourhood<'_> {
                         (None, None)
                     },
                 };
-                if tick.view.is_some() {
-                    player.view_sent = tick.view;
-                }
+                player.turn_sent(tick.turn);
                 let plain_step = own_card == OwnCard::Without && teleport.is_none();
                 if let Some(mut group) = own_group(
                     own,
@@ -9747,50 +9780,83 @@ mod tests {
     }
 
     #[test]
-    fn the_own_state_carries_back_a_new_view_once() {
-        /// The own `rotation` and `lookDir` children (retail sends them back in own states).
+    fn a_camera_turn_alone_sends_the_look_and_keeps_the_body_facing() {
+        // A Discord chat report: with freeform movement on, the body that ran back kept facing
+        // back after the stop on retail, and snapped to the camera's way on ours. Retail's own
+        // `rotation` is the body's facing and comes only when the body turns; `lookDir` is the
+        // camera's (`OwnTurn`, `arvaysa_running_back_freedom_movement`).
+        /// The own `rotation` and `lookDir` children.
         const ROTATION_CHILD: usize = 11;
         const LOOK_DIR_CHILD: usize = 12;
-        let mut world = world_with_spawns(Vec::new());
-        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
-        world
-            .admit(&admit_at(1, CELL_M / 2.0, true), NOW, SERVER_TIME)
-            .expect("admit");
-        let entity = world.player_by_number(1).expect("player");
+        const FRAME_MS: u64 = 33;
+        let mut world = world();
+        join(&mut world, 1, 0.0);
+        let a = connection(1);
+        let entity = world.by_connection[&a];
         let card_at = NOW + OWN_CARD_DELAY_MS;
         tick(&mut world, card_at);
-        world.heard_from(&connection(1));
-        let own_children = |world: &mut SimWorld, now: u64| {
-            let messages = tick(world, now).messages;
-            bundle_of(&messages, &connection(1))
-                .map(|bundle| SlotRead::of(&bundle).expect("read").updates)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(SlotUpdate::is_local_player)
-                .flat_map(|update| update.members)
-                .filter_map(|member| match member.state {
-                    MemberState::Alc(alc) => alc.slot0_children().ok(),
-                    _ => None,
-                })
-                .flatten()
-                .map(|(child, _)| child)
-                .collect::<Vec<_>>()
+        let at = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        let own_turn = |world: &mut SimWorld, now: u64| {
+            let outgoing = tick(world, now);
+            let children = alc_children(&states_of(world, &outgoing.messages, &a, 1));
+            let child = |index: usize| {
+                children
+                    .iter()
+                    .find(|(found, _)| *found == index)
+                    .map(|(_, bytes)| bytes.clone())
+            };
+            (child(ROTATION_CHILD), child(LOOK_DIR_CHILD))
         };
-        own_children(&mut world, card_at + 33);
         let view = LookDir {
             yaw: 0.5,
             pitch: 0.1,
         };
-        world.world.get_mut::<Player>(entity).expect("player").view = Some(view);
-        let first = own_children(&mut world, card_at + 66);
-        assert!(
-            first.contains(&ROTATION_CHILD) && first.contains(&LOOK_DIR_CHILD),
-            "the new view goes back: {first:?}"
+        let _ = world.move_from_input(
+            &a,
+            &[camera_record(
+                1,
+                at,
+                view,
+                [0.0; 2],
+                &standing(),
+                &standing(),
+            )],
+            card_at,
         );
-        let next = own_children(&mut world, card_at + 99);
-        assert!(
-            !next.contains(&ROTATION_CHILD) && !next.contains(&LOOK_DIR_CHILD),
-            "an unchanged view is not sent again: {next:?}"
+        let body_yaw = world
+            .world
+            .get::<Player>(entity)
+            .expect("player")
+            .tracked
+            .body_yaw()
+            .expect("a body yaw");
+        assert_eq!(
+            own_turn(&mut world, card_at + FRAME_MS),
+            (
+                Some(nw_messages::alc::rotation_bytes(body_yaw)),
+                Some(view.bytes())
+            ),
+            "the body's facing and the new look go back"
+        );
+        assert_eq!(
+            own_turn(&mut world, card_at + 2 * FRAME_MS),
+            (None, None),
+            "an unchanged turn is not sent again"
+        );
+        let turned = LookDir {
+            yaw: view.yaw + std::f32::consts::PI,
+            ..view
+        };
+        world.world.get_mut::<Player>(entity).expect("player").view = Some(turned);
+        assert_eq!(
+            own_turn(&mut world, card_at + 3 * FRAME_MS),
+            (None, Some(turned.bytes())),
+            "the camera turned alone: the body keeps its facing"
         );
     }
 
@@ -19905,6 +19971,125 @@ mod tests {
         assert_eq!(world.set_table(&wrong), Err(TableError::WrongSize));
         join(&mut world, 1, BORDER_X + 50.0);
         assert!(tick(&mut world, NOW).handoffs.is_empty());
+    }
+
+    /// A keyboard player with the settings mask `settings` that stands, runs back with the back
+    /// key, stops and moves its camera a little, through the sim's own input path with the
+    /// installed tables: the turn of its body from the camera at the end, degrees, and each own
+    /// `rotation` it was sent, with the body's facing then.
+    #[cfg(feature = "local-data")]
+    fn a_run_back_and_stop(settings: u32) -> (f32, Vec<(Vec<u8>, f32)>) {
+        use nw_messages::client_keys::ClientKey;
+        /// The own `rotation` child.
+        const ROTATION_CHILD: usize = 11;
+        const VIEW: LookDir = LookDir {
+            yaw: -0.8,
+            pitch: 0.2,
+        };
+        /// The camera's small turn after the stop, radians.
+        const NUDGE: f32 = 0.05;
+        const STAND_UNTIL: u16 = 10;
+        const BACK_UNTIL: u16 = 55;
+        const NUDGE_FROM: u16 = 80;
+        const LAST: u16 = 100;
+        let mut world = runner_world();
+        join(&mut world, 1, 0.0);
+        let a = connection(1);
+        let entity = world.by_connection[&a];
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .slayer
+            .set_settings(settings);
+        let card_at = NOW + OWN_CARD_DELAY_MS;
+        tick(&mut world, card_at);
+        let mut before = standing();
+        let mut sent = Vec::new();
+        for counter in 1..=LAST {
+            let controls = if (STAND_UNTIL..BACK_UNTIL).contains(&counter) {
+                standing().with_keys(&[ClientKey::Back])
+            } else {
+                standing()
+            };
+            let at = world
+                .world
+                .get::<Body>(entity)
+                .expect("body")
+                .motion
+                .position();
+            let view = if counter < NUDGE_FROM {
+                VIEW
+            } else {
+                LookDir {
+                    yaw: VIEW.yaw + NUDGE,
+                    ..VIEW
+                }
+            };
+            let record = camera_record(counter, at, view, [0.0; 2], &controls, &before);
+            before = controls;
+            let now = card_at + u64::from(counter) * u64::from(attack::INPUT_RECORD_MS);
+            let _ = world.move_from_input(&a, &[record], now);
+            let outgoing = tick(&mut world, now);
+            let body_yaw = world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .tracked
+                .body_yaw()
+                .expect("a body yaw");
+            sent.extend(
+                alc_children(&states_of(&world, &outgoing.messages, &a, 1))
+                    .into_iter()
+                    .filter(|(child, _)| *child == ROTATION_CHILD)
+                    .map(|(_, bytes)| (bytes, body_yaw)),
+            );
+        }
+        let body_yaw = world
+            .world
+            .get::<Player>(entity)
+            .expect("player")
+            .tracked
+            .body_yaw()
+            .expect("a body yaw");
+        let turned = (body_yaw - VIEW.yaw - NUDGE)
+            .to_degrees()
+            .rem_euclid(FULL_TURN_DEG);
+        (turned.min(FULL_TURN_DEG - turned), sent)
+    }
+
+    /// Freeform movement on (retail mask `0x96c9`, bit 8 `LockedStrafeMovement` off): the back
+    /// key turns the body to run back, and after the stop and a small camera turn it keeps facing
+    /// back; each own `rotation` is the body's facing, never the camera's. Observed (retail
+    /// `arvaysa_running_back_freedom_movement`): the own `rotation` went to 180 degrees off the
+    /// camera in the run and no other came after the stop. With freeform off (`0x97c9`, the
+    /// unchanged client) the body runs back facing the camera
+    /// (`arvaysa_running_back_no_freedom`: the own `rotation` stayed on the camera).
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_freeform_run_back_keeps_facing_back_after_the_stop() {
+        const FREEFORM: u32 = 0x96c9;
+        const LOCKED_STRAFE: u32 = 0x97c9;
+        const BACK_DEG: f32 = 170.0;
+        const CAMERA_DEG: f32 = 5.0;
+        let (turned, sent) = a_run_back_and_stop(FREEFORM);
+        assert!(
+            turned >= BACK_DEG,
+            "freeform: {turned:.1} deg off the camera"
+        );
+        assert!(!sent.is_empty(), "the turn went back");
+        for (bytes, body_yaw) in &sent {
+            assert_eq!(
+                *bytes,
+                nw_messages::alc::rotation_bytes(*body_yaw),
+                "each rotation is the body's facing"
+            );
+        }
+        let (turned, _) = a_run_back_and_stop(LOCKED_STRAFE);
+        assert!(
+            turned <= CAMERA_DEG,
+            "locked strafe: {turned:.1} deg off the camera"
+        );
     }
 
     /// The turns a record, degrees (positive to the left), of a back roll's path through the sim's
