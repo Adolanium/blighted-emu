@@ -1390,7 +1390,9 @@ fn has_own_reader(class: u64) -> bool {
 /// component, and the client must get what both set (live 2026-11-23 03:52:08Z: an Outpost
 /// Rush invite in the tick of its pop took the pop's match id away, and no player could accept).
 /// A second global storage state merges the same way ([`GlobalStorageState::merge`]): the
-/// answer to a storage request and the weight change of a deposit may go in one tick.
+/// answer to a storage request and the weight change of a deposit may go in one tick. So does a
+/// second vitals state ([`VitalsState::merge`]): the cutscene shield's invulnerability and a
+/// health change may go in one tick.
 pub fn put_member(members: &mut Vec<BundleMember>, member: BundleMember) {
     match members
         .iter_mut()
@@ -1404,6 +1406,9 @@ pub fn put_member(members: &mut Vec<BundleMember>, member: BundleMember) {
                 earlier.merge(later);
             }
             (MemberState::GlobalStorage(earlier), MemberState::GlobalStorage(later)) => {
+                earlier.merge(later);
+            }
+            (MemberState::Vitals(earlier), MemberState::Vitals(later)) => {
                 earlier.merge(later);
             }
             (state, later) => *state = later,
@@ -1525,6 +1530,39 @@ mod tests {
             card,
             [state(INVITED, None)],
             "the card's empty state is replaced"
+        );
+    }
+
+    /// A second vitals state of the tick merges into the first: the cutscene shield's
+    /// invulnerability goes with the health change, and the health stays.
+    #[test]
+    fn a_second_vitals_state_merges_into_the_first() {
+        const HEALTH: u32 = 900;
+        let vitals = |state| BundleMember {
+            component: PLAYER_VITALS_COMPONENT,
+            state: MemberState::Vitals(state),
+        };
+        let mut members = vec![vitals(VitalsState::creature_health(HEALTH))];
+        put_member(
+            &mut members,
+            vitals(VitalsState::player_invulnerability(true)),
+        );
+        let mut merged = VitalsState::creature_health(HEALTH);
+        merged.merge(VitalsState::player_invulnerability(true));
+        assert_eq!(members, [vitals(merged.clone())]);
+        let slot_0 = merged.slot_0.expect("slot 0");
+        assert_eq!(
+            (slot_0.invulnerability, slot_0.display_immune),
+            (Some(1), Some(1))
+        );
+        #[allow(clippy::cast_precision_loss, reason = "a small health")]
+        let health = HEALTH as f32;
+        assert_eq!(slot_0.health_amount, Some(health));
+        merged.merge(VitalsState::player_invulnerability(false));
+        assert_eq!(
+            merged.slot_0.and_then(|slot| slot.invulnerability),
+            Some(0),
+            "the later child wins"
         );
     }
     use crate::payload::{BundleGroup, BundlePayload};

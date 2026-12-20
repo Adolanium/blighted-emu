@@ -698,6 +698,15 @@ fn rank_of(score: i64) -> u64 {
 }
 
 impl SimWorld {
+    /// Whether a cutscene in this sim shields its player: in the open world, an expedition and
+    /// every trial but the four of [`super::trial_scripts`]'s no-shield list
+    /// ([`super::cutscene_shield`]).
+    pub(super) fn mode_shields_cutscenes(&self) -> bool {
+        self.expedition()
+            .and_then(|expedition| expedition.trial)
+            .is_none_or(|trial| trial.shields_cutscenes())
+    }
+
     /// The game mode entity of this sim's expedition.
     fn expedition(&self) -> Option<&ExpeditionMode> {
         self.instance_run.as_ref()?.expedition()
@@ -3851,5 +3860,19 @@ pub(super) mod tests {
         participant_states(&mut world, player);
         world.step_boss_fight(fight_step(true, false, false), true);
         assert!(boss_fight_bytes(&mut world, player).is_empty());
+    }
+
+    /// Retail: a cutscene in `QuestDracula` gives no shield (14 starts), one in `QuestGawain`
+    /// does (151.218 s); an expedition's does (`DungeonEbonscale00`).
+    #[test]
+    fn a_dracula_cutscene_gives_no_shield_and_a_lost_legacy_one_does() {
+        for (id, kind, shields) in [
+            ("QuestDracula", InstanceKind::SoloTrial, false),
+            ("QuestGawain", InstanceKind::SoloTrial, true),
+            ("DungeonEbonscale00", InstanceKind::Expedition, true),
+        ] {
+            let world = opened_trial(id, kind);
+            assert_eq!(world.mode_shields_cutscenes(), shields, "{id}");
+        }
     }
 }

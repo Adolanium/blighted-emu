@@ -92,6 +92,7 @@ mod company_looks;
 mod control_points;
 mod conversation;
 mod crafting;
+mod cutscene_shield;
 pub(crate) mod day_night;
 mod duel;
 mod dungeon_entrances;
@@ -5403,6 +5404,10 @@ impl SimWorld {
             ClientFacetMsg::RequestCutscene { .. } | ClientFacetMsg::AckLevelInfo { .. } => {
                 self.put_weapon_away(connection);
             }
+            ClientFacetMsg::CutsceneStarted { cutscene, .. } => {
+                self.start_cutscene_shield(entity, *cutscene);
+            }
+            ClientFacetMsg::CutsceneEnded { .. } => self.end_cutscene_shield(entity),
             ClientFacetMsg::SetObjectiveAutoPin { flags, .. } => {
                 if let Some(mut player) = self.world.get_mut::<Player>(entity) {
                     let pin = flags.iter().any(|flag| *flag != 0);
@@ -10044,7 +10049,7 @@ mod tests {
         );
     }
 
-    fn tutorial_world() -> SimWorld {
+    pub(super) fn tutorial_world() -> SimWorld {
         let mut tutorial = settings(MANY, MAX_PLAYERS);
         tutorial.level = TUTORIAL_LEVEL;
         world_of("tut-1", tutorial)

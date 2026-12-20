@@ -4573,7 +4573,8 @@ impl SimWorld {
 
     /// Applies a hit of `amount` with `threat` from `attacker` on `target`, a mob or a player of
     /// this sim. Returns `None` when the target is not here, is dead, (a mob) is returning, or
-    /// (a player) is frozen for a handoff, whose offer already carries its health.
+    /// (a player) is frozen for a handoff, whose offer already carries its health, or takes no
+    /// damage ([`SimWorld::takes_no_damage`]).
     pub fn apply_hit(
         &mut self,
         target: u64,
@@ -4693,7 +4694,7 @@ impl SimWorld {
         }
         let entity = self.player_by_number(target)?;
         let player = self.world.get::<Player>(entity)?;
-        if player.frozen || self.is_god(entity) {
+        if player.frozen || self.takes_no_damage(entity) {
             return None;
         }
         let connection = player.connection.clone();

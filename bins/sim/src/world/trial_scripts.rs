@@ -57,6 +57,17 @@
 //! Monarch's Bluffs raid as the Gorgon raid, the other main story trials set none as most
 //! recorded ones (8 of 12). The status effect `Dungeon_IsInBossFight` of the game data is
 //! never on a player of these ledgers (scratch `effectlog`): it is not the cause.
+//!
+//! **The cutscene shield** ([`super::cutscene_shield`]): a cutscene of most trials shields
+//! the player, but not one of [`NO_CUTSCENE_SHIELD`] (Observed, scratch `cut-modes.txt` and
+//! `cutinv-clean.txt`: no `invulnerability` 1 at any of 14 `QuestDracula`, 3 `QuestIsabella`,
+//! 1 `QuestAdiana` and 5 `QuestVarlaam` cutscene starts, while every start of `QuestGawain`,
+//! `QuestMedusa`, `QuestMedea`, `QuestWolf`, `QuestMorgaine`, `QuestHeartforge`,
+//! `QuestEmpressZhou` and `RaidCutlassKeys00` has it). No client
+//! data tells them apart: not the cutscene slices, the level script slices, the
+//! `GameModeData` row, the map, the participant flags or the combat state. **Inferred**: the
+//! trials with no recorded cutscene shield as most recorded ones (8 of 12), and a daily twin
+//! as its quest twin.
 
 use super::expedition_scripts::{
     AreaTask, ScriptObjective, gathered, stage_succeeded, started, succeeded, used,
@@ -64,6 +75,14 @@ use super::expedition_scripts::{
 
 /// The end of the slice name of an encounter's daily twin ([`quest_twin`]).
 const DAILY_TWIN_END: &str = "_daily";
+
+/// The trials whose cutscenes do not shield the player (module text).
+const NO_CUTSCENE_SHIELD: [&str; 4] = [
+    "QuestAdiana",
+    "QuestDracula",
+    "QuestIsabella",
+    "QuestVarlaam",
+];
 
 /// One trial's script values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +129,11 @@ impl TrialScript {
     /// Whether the encounter of slice name `stem` is one of its bosses (either twin).
     pub(super) fn is_boss(&self, stem: &str) -> bool {
         named(self.bosses, stem)
+    }
+
+    /// Whether its cutscenes shield the player (module text).
+    pub(super) fn shields_cutscenes(&self) -> bool {
+        !named(&NO_CUTSCENE_SHIELD, self.game_mode)
     }
 
     /// Whether the fight of the mobs of the encounter of slice name `stem` (either twin) puts
@@ -962,6 +986,22 @@ mod tests {
         assert_eq!(
             quest_twin("enc_quest_season_04_mordred_daily"),
             "enc_quest_season_04_mordred"
+        );
+    }
+
+    /// The four trials whose cutscenes give no shield (module text); Lost Legacy's do.
+    #[test]
+    fn four_trials_give_no_cutscene_shield() {
+        let unshielded: Vec<&str> = TRIAL_SCRIPTS
+            .iter()
+            .filter(|script| !script.shields_cutscenes())
+            .map(|script| script.game_mode)
+            .collect();
+        assert_eq!(unshielded, NO_CUTSCENE_SHIELD);
+        assert!(
+            trial_script("QuestGawain")
+                .expect("Lost Legacy")
+                .shields_cutscenes()
         );
     }
 
