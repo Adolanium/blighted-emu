@@ -3476,8 +3476,9 @@ fn objective_met(
                 sent(EVENT_TRIGGER) || (run.engaged && run.stages[stage].due.is_empty())
             }
         }
-        // A player ended it, and no player plays it now. Inferred: with more than one player
-        // the stage waits for the last one (each retail run of these trials had one player).
+        // The player ended it, and does not play it now. All 12 cutscene objectives of build
+        // 25810808 are in solo trials (`IsSoloTrial`, one player: `SOLO_CAPACITY`), so no
+        // second player can still play it.
         ObjectiveSpec::CutsceneFinished { cutscene } => {
             let id = lowercase_crc32(cutscene);
             run.cutscenes_ended
@@ -7593,6 +7594,41 @@ mod tests {
         assert!(host.removed.is_empty());
         tick(&mut host, 33);
         assert_eq!(host.removed, [1, 2, 3], "the slice's end takes them");
+    }
+
+    /// Every cutscene objective of the level scripts is in a solo trial, which takes one player
+    /// ([`ObjectiveSpec::CutsceneFinished`]): no second player can still play the cutscene.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn every_cutscene_objective_is_in_a_one_player_trial() {
+        use nw_content::ContentBundle;
+        use nw_content::instances::{InstanceCatalog, InstanceKind};
+        use nw_world::dungeon_scripts::DungeonScripts;
+        /// The cutscene objectives of build 25810808.
+        const CUTSCENE_OBJECTIVES: usize = 12;
+        let layout = nw_content::layout::repo_layout();
+        let scripts = DungeonScripts::load(&layout).expect("dungeon scripts file");
+        let bundle = ContentBundle::load(&layout).expect("bundle");
+        let catalog = InstanceCatalog::from_tables(&bundle.tables);
+        let mut found = 0;
+        for (mode, level) in &scripts.game_modes {
+            let objectives = level
+                .encounters
+                .iter()
+                .flat_map(|encounter| &encounter.stages)
+                .flat_map(|stage| &stage.objectives)
+                .filter(|objective| {
+                    matches!(objective.kind, ObjectiveSpec::CutsceneFinished { .. })
+                })
+                .count();
+            if objectives > 0 {
+                let instance = catalog.by_id(mode).expect(mode);
+                assert_eq!(instance.kind, InstanceKind::SoloTrial, "{mode}");
+                assert_eq!(instance.capacity, 1, "{mode}");
+                found += objectives;
+            }
+        }
+        assert_eq!(found, CUTSCENE_OBJECTIVES);
     }
 
     /// The retail hallway waves room (`dg_enc_catacombs_hallway_waves` of the tile file): four
