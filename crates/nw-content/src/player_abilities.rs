@@ -51,6 +51,32 @@ pub struct FragmentMarker {
     pub end_ms: Option<u64>,
 }
 
+/// An `Invulnerability` clip of a fragment: while it plays, hits miss its player, and the
+/// player's vitals count it (`invulnerability`, and `displayImmuneWhenInvulnerable` when it shows
+/// the immune text). Observed (the player databases, build 25810808): every dodge fragment
+/// (`Dodge_Roll` 0 to 0.5 s, `Dodge_Stunlock` 0 to 0.467 s), `Ability_Rapier_Evasion` (0 to
+/// 0.444 s), the Entombed fragments (no immune text), `r_DeathsDoor` (0 to 1 s, no immune text)
+/// and `r_DeathsDoorRecover` (0 to 2 s). Retail vitals count one per running clip (two
+/// overlapping dodges: 2 and 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FragmentShield {
+    /// When it starts, ms after the fragment starts.
+    pub start_ms: u64,
+    /// When it ends, ms after the fragment starts; `None` for a clip that is the last of its
+    /// layer: it lasts while its fragment plays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u64>,
+    /// `ShowImmuneOnHit`: a hit shows the clip's immune text.
+    pub shows_immune: bool,
+}
+
+impl FragmentShield {
+    /// Whether it is on `since_start_ms` after its fragment started.
+    pub fn on_at(&self, since_start_ms: u64) -> bool {
+        clip_on(self.start_ms, self.end_ms, since_start_ms)
+    }
+}
+
 /// Whether a clip from `start_ms` to `end_ms` (`None`: while its fragment plays) is on
 /// `since_start_ms` after its fragment started. A clip that is the last of its procedural layer
 /// has no end of its own and stays on while its action keeps the fragment, also past the end of
@@ -169,6 +195,9 @@ pub struct FragmentRow {
     /// Its `CAGE-PayManaCost` clips, by start.
     #[serde(default)]
     pub mana_pays: Vec<ManaPay>,
+    /// Its `Invulnerability` clips, by start.
+    #[serde(default)]
+    pub shields: Vec<FragmentShield>,
 }
 
 /// A `CAGE-CastSpell` clip of a fragment: it casts its spell from the caster when it starts,
@@ -731,6 +760,7 @@ mod tests {
                 hit: None,
                 casts: Vec::new(),
                 mana_pays: Vec::new(),
+                shields: Vec::new(),
             }],
             cooldowns_ms: BTreeMap::from([(COOLDOWN.to_owned(), COOLDOWN_MS)]),
             mana_costs: BTreeMap::from([("LifeStaff_Smite".to_owned(), 16.0)]),
@@ -868,6 +898,7 @@ mod tests {
             hit: None,
             casts: Vec::new(),
             mana_pays: Vec::new(),
+            shields: Vec::new(),
         };
         let mut list = smite_list();
         list.fragments = vec![entry(&["Bow"], 1), entry(&["Bow", "PenetratingAim"], 2)];
@@ -913,6 +944,7 @@ mod tests {
             hit: None,
             casts: Vec::new(),
             mana_pays: Vec::new(),
+            shields: Vec::new(),
         };
         assert!(
             !fragment.done_at(time(LONG_AFTER_MS), 0, FragmentEnd::Reached),

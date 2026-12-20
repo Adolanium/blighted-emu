@@ -61,6 +61,7 @@ use nw_formats::mannequin::{
 };
 use nw_formats::mannequin_motion::{AnalogStick, BodyMotion, KeyMotion};
 use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::Shields;
 use nw_messages::client_input::GAMEPAD_FLAG_BIT;
 
 use crate::cage_body::{CAN_SPRINT_TEST, Damage, REQUESTING_INTERACTION_TEST, SpellSpawnState};
@@ -2350,6 +2351,18 @@ impl CageRunner {
         RunnerWorld::of(self, state, frame)
             .with_clips_now()
             .marker(marker)
+    }
+
+    /// The `Invulnerability` clips that are on in the running actions' fragments in `state`
+    /// after the record `frame`, one source each ([`nw_content::player_abilities::FragmentShield`]):
+    /// a clip ends at its own end or when its fragment stops. Inferred from the client data:
+    /// the clip is a procedural clip of its fragment (`FUN_14461b090` reflects the class with
+    /// `m_showImmuneOnHit` and `m_immuneText`), and retail counts one per running source.
+    #[must_use]
+    pub fn shields(&self, state: &RunnerState, frame: &CageFrame<'_>) -> Shields {
+        RunnerWorld::of(self, state, frame)
+            .with_clips_now()
+            .shields()
     }
 
     /// What the running actions in `state` after the record `frame` give the body
@@ -6305,6 +6318,20 @@ impl<'r> RunnerWorld<'r> {
         since.is_some_and(|since| time.is_none_or(|time| time.holds(span_ms(since, now))))
     }
 
+    /// The `Invulnerability` clips on in the running fragments ([`CageRunner::shields`]).
+    fn shields(&self) -> Shields {
+        self.rows()
+            .filter_map(|(running, row)| Some((running.fragment_elapsed_ms(self.clips_us), row?)))
+            .flat_map(|(elapsed, row)| {
+                row.shields
+                    .iter()
+                    .filter(move |shield| shield.on_at(elapsed))
+            })
+            .fold(Shields::NONE, |sum, shield| {
+                sum.and(Shields::one(shield.shows_immune))
+            })
+    }
+
     fn rows(&self) -> impl Iterator<Item = (&'r Running, Option<&'r FragmentRow>)> + '_ {
         let tags = self
             .runner
@@ -6663,7 +6690,7 @@ fn clip_turn(
 mod tests {
     use nw_content::fragment_states::FragmentState;
     use nw_content::player_abilities::{
-        AbilityCast, AbilityList, FragmentMarker, FragmentTransition,
+        AbilityCast, AbilityList, FragmentMarker, FragmentShield, FragmentTransition,
     };
     use nw_content::player_cage::{CageAction, CageList};
     use nw_content::player_slayer::{SlayerFragment, SlayerRecipe, SlayerTable};
@@ -6753,6 +6780,7 @@ mod tests {
             hit: None,
             casts: Vec::new(),
             mana_pays: Vec::new(),
+            shields: Vec::new(),
         }
     }
 
@@ -12219,6 +12247,64 @@ mod tests {
     /// records after its start record. Observed (patched client trace, live play 2026-12-08):
     /// the client left `Land_Sprint_Diagonal` on its 100 ms `CanTransition` marker one record
     /// after the server in 5 of 5 landings.
+    /// Each `Invulnerability` clip on in a running fragment is one source; one with the immune
+    /// text counts in the shown sources too. A roll's clip (0 to 0.5 s, the text on) and a clip
+    /// with no end and no text (`r_DeathsDoor`'s form): 2 and 1 from the press, 1 and 0 after
+    /// the roll's clip. Before, only the roll held a window (from
+    /// the press, by the stance table), and no other fragment held its player invulnerable.
+    #[test]
+    fn each_running_invulnerability_clip_is_one_source() {
+        const ROLL: &str = "Roll";
+        const LONG_MS: u64 = 2_000;
+        const ROLL_SHIELD_MS: u64 = 500;
+        let rolled = FragmentRow {
+            shields: vec![
+                FragmentShield {
+                    start_ms: 0,
+                    end_ms: Some(ROLL_SHIELD_MS),
+                    shows_immune: true,
+                },
+                FragmentShield {
+                    start_ms: 0,
+                    end_ms: None,
+                    shows_immune: false,
+                },
+            ],
+            ..row(ROLL, LONG_MS, false)
+        };
+        let cage = one_list(
+            vec![action(
+                ROLL,
+                ROLL,
+                Condition::Input(InputTest::named(GO_KEY)),
+            )],
+            &[ROLL],
+            vec![rolled],
+            Vec::new(),
+        );
+        let runner = runner_of(cage);
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        assert_eq!(
+            runner.shields(&state, &frame(&[], &[], &engine)),
+            Shields::NONE
+        );
+        runner.step(&mut state, &frame(&[GO_KEY], &[], &engine));
+        assert_eq!(
+            runner.shields(&state, &frame(&[GO_KEY], &[], &engine)),
+            Shields::one(true).and(Shields::one(false))
+        );
+        let past_roll_records = ROLL_SHIELD_MS / FRAME_MS + 1;
+        for _ in 0..past_roll_records {
+            runner.step(&mut state, &frame(&[GO_KEY], &[], &engine));
+        }
+        assert_eq!(running_names(&runner, &state), [ROLL]);
+        assert_eq!(
+            runner.shields(&state, &frame(&[GO_KEY], &[], &engine)),
+            Shields::one(false)
+        );
+    }
+
     #[test]
     fn a_marker_starts_its_action_one_record_after_a_transition_of_its_time() {
         const SHOOT: &str = "Shoot";

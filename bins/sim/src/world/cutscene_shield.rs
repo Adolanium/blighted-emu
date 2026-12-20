@@ -21,9 +21,7 @@
 //! ([`SimWorld::takes_no_damage`]). **Inferred**: it takes no damage at all (retail recorded no
 //! hit on a shielded player).
 
-use bevy_ecs::component::Component;
 use bevy_ecs::entity::Entity;
-use nw_messages::{BundleMember, MemberState, PLAYER_VITALS_COMPONENT, VitalsState};
 
 use super::{Player, SimWorld};
 
@@ -33,56 +31,41 @@ const NAMELESS_CUTSCENE: u32 = 0;
 /// `99d_msq_03_thorpefortwarning_vignette`.
 const THORPE_FORT_WARNING_VIGNETTE: u32 = 0xbef1_8083;
 
-/// A player whose cutscene shields it (module text).
-#[derive(Component, Debug, Clone, Copy)]
-pub(super) struct CutsceneShield;
-
 impl SimWorld {
     /// The client of player `entity` started cutscene `cutscene`: the player takes no damage
-    /// until it ends, and its client sees it (module text).
+    /// until it ends, and its vitals count the shield (module text; the counts go to its client
+    /// and to the players that see it with its other invulnerability sources).
     pub(super) fn start_cutscene_shield(&mut self, entity: Entity, cutscene: u32) {
         let shields = !self.is_tutorial()
             && cutscene != NAMELESS_CUTSCENE
             && cutscene != THORPE_FORT_WARNING_VIGNETTE
             && self.mode_shields_cutscenes();
-        if shields && self.world.get::<CutsceneShield>(entity).is_none() {
-            self.world.entity_mut(entity).insert(CutsceneShield);
-            show_shield(self, entity, true);
+        if shields && let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            player.cutscene_shielded = true;
         }
     }
 
     /// The cutscene of player `entity` ended: its shield ends too (module text).
     pub(super) fn end_cutscene_shield(&mut self, entity: Entity) {
-        if self
-            .world
-            .entity_mut(entity)
-            .take::<CutsceneShield>()
-            .is_some()
-        {
-            show_shield(self, entity, false);
+        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            player.cutscene_shielded = false;
         }
     }
 
     /// Whether player `entity` takes no damage: god mode or its cutscene's shield.
     pub(super) fn takes_no_damage(&self, entity: Entity) -> bool {
-        self.is_god(entity) || self.world.get::<CutsceneShield>(entity).is_some()
-    }
-}
-
-/// Puts the vitals `invulnerability` of player `entity` into its next own state.
-fn show_shield(sim: &mut SimWorld, entity: Entity, shielded: bool) {
-    if let Some(mut player) = sim.world.get_mut::<Player>(entity) {
-        player.extra_members.push(BundleMember {
-            component: PLAYER_VITALS_COMPONENT,
-            state: MemberState::Vitals(VitalsState::player_invulnerability(shielded)),
-        });
+        self.is_god(entity)
+            || self
+                .world
+                .get::<Player>(entity)
+                .is_some_and(|player| player.cutscene_shielded)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use nw_formats::objectstream::lowercase_crc32;
-    use nw_messages::{ClientFacetMsg, FacetHeader, MemberState, facet::component};
+    use nw_messages::{ClientFacetMsg, FacetHeader, Shields, facet::component};
 
     use super::*;
     use crate::world::tests::{connection, join, tutorial_world, world};
@@ -117,23 +100,10 @@ mod tests {
             .expect("end");
     }
 
-    /// The `invulnerability` children of the vitals members the player's next own state holds.
-    fn shown(world: &mut SimWorld) -> Vec<u8> {
+    /// The player's invulnerability sources.
+    fn shields(world: &mut SimWorld) -> Shields {
         let entity = world.player_by_number(PLAYER).expect("player");
-        let mut player = world.world.get_mut::<Player>(entity).expect("player");
-        player
-            .extra_members
-            .drain(..)
-            .filter_map(|member| match member.state {
-                MemberState::Vitals(vitals) => vitals.slot_0.and_then(|slot| slot.invulnerability),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn shielded(world: &mut SimWorld) -> bool {
-        let entity = world.player_by_number(PLAYER).expect("player");
-        world.world.get::<CutsceneShield>(entity).is_some()
+        world.world.get::<Player>(entity).expect("player").shields()
     }
 
     #[test]
@@ -145,26 +115,26 @@ mod tests {
     }
 
     /// Retail Lost Legacy 151.169 s to 206.867 s: an open world cutscene shields its player
-    /// from its start to its end, and the client sees 1 then 0.
+    /// from its start to its end, and its vitals count it, 1 and 1 then 0 and 0.
     #[test]
     fn an_open_world_cutscene_shields_its_player_until_it_ends() {
         let mut world = world();
         join(&mut world, PLAYER, 0.0);
         start(&mut world, GAWAIN_PRE_FIGHT);
-        assert!(shielded(&mut world));
-        assert_eq!(shown(&mut world), [1]);
+        assert_eq!(shields(&mut world), Shields::one(true));
         assert_eq!(
             world.apply_hit(PLAYER, PLAYER, LETHAL, 0, NOW),
             None,
             "no hit"
         );
         start(&mut world, GAWAIN_PRE_FIGHT);
-        assert!(shown(&mut world).is_empty(), "a second start sends nothing");
+        assert_eq!(
+            shields(&mut world),
+            Shields::one(true),
+            "one cutscene, one source"
+        );
         end(&mut world);
-        assert!(!shielded(&mut world));
-        assert_eq!(shown(&mut world), [0]);
-        end(&mut world);
-        assert!(shown(&mut world).is_empty(), "a second end sends nothing");
+        assert_eq!(shields(&mut world), Shields::NONE);
         assert!(
             world.apply_hit(PLAYER, PLAYER, LETHAL, 0, NOW).is_some(),
             "the hit lands after the cutscene"
@@ -177,13 +147,12 @@ mod tests {
         let mut tutorial = tutorial_world();
         join(&mut tutorial, PLAYER, 0.0);
         start(&mut tutorial, GAWAIN_PRE_FIGHT);
-        assert!(!shielded(&mut tutorial), "tutorial");
+        assert_eq!(shields(&mut tutorial), Shields::NONE, "tutorial");
         for cutscene in [THORPE_FORT_WARNING_VIGNETTE, NAMELESS_CUTSCENE] {
             let mut world = world();
             join(&mut world, PLAYER, 0.0);
             start(&mut world, cutscene);
-            assert!(!shielded(&mut world), "{cutscene:08x}");
-            assert!(shown(&mut world).is_empty(), "{cutscene:08x}");
+            assert_eq!(shields(&mut world), Shields::NONE, "{cutscene:08x}");
         }
     }
 }

@@ -1468,7 +1468,8 @@ pub const MOB_ENTITY_BASE: u64 = 1 << 34;
 /// (an optional `u16`, at most a 3-byte varint), its remote effects (a 1-byte count and
 /// [`MAX_GHOST_REMOTE_EFFECTS`] entries), its loadout swap count (a `u8`) and whether it opened its
 /// inventory (a `bool`), its teleport number (a `u8`), its stance accuracy (a float), its grit
-/// breaks (a `u8`) and whether it is encumbered (a `bool`).
+/// breaks (a `u8`), whether it is encumbered (a `bool`), its two invulnerability counts (a `u8`
+/// each), whether it is downed (a `bool`) and how long its death's door lasted (a `u64`).
 pub const MAX_GHOST_BYTES: usize = 211
     + GHOST_VISIBLE_ITEMS * (GHOST_ITEM_BYTES + GHOST_ITEM_LOOK_BYTES)
     + GHOST_UPPER_SLOTS_BYTES
@@ -1492,7 +1493,11 @@ pub const MAX_GHOST_BYTES: usize = 211
     + U8_BYTES
     + F32_BYTES
     + U8_BYTES
-    + BOOL_BYTES;
+    + BOOL_BYTES
+    + U8_BYTES
+    + U8_BYTES
+    + BOOL_BYTES
+    + U64_BYTES;
 /// Most `postcard` bytes of a [`GhostPresence`]: a `bool` and an optional `bool`.
 const GHOST_PRESENCE_BYTES: usize = BOOL_BYTES + OPTION_TAG_BYTES + BOOL_BYTES;
 /// Most `postcard` bytes of a ghost's public states: their count, and per mirrored class its
@@ -1758,6 +1763,19 @@ pub struct PlayerGhost {
     /// `nw_messages::ENCUMBERED_QUANTIZATION`).
     #[serde(default)]
     pub encumbered: bool,
+    /// Its invulnerability sources (vitals `invulnerability`, `nw_messages::Shields`).
+    #[serde(default)]
+    pub shield_sources: u8,
+    /// Its invulnerability sources that show the immune text (vitals
+    /// `displayImmuneWhenInvulnerable`).
+    #[serde(default)]
+    pub shields_shown: u8,
+    /// It is at death's door: at 0 health, not dead yet.
+    #[serde(default)]
+    pub downed: bool,
+    /// How long its last death's door lasted, ms (its dead block's time).
+    #[serde(default)]
+    pub deaths_door_ms: u64,
 }
 
 /// One entry of a player ghost's remote effect map: its key, its stacks and whether its potency
@@ -2983,6 +3001,10 @@ mod tests {
                 stance_accuracy: f32::MAX,
                 grit_breaks: u8::MAX,
                 encumbered: true,
+                shield_sources: u8::MAX,
+                shields_shown: u8::MAX,
+                downed: true,
+                deaths_door_ms: u64::MAX,
             }),
             ..ghost
         };

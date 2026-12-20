@@ -912,6 +912,7 @@ mod tests {
             hit: None,
             casts: Vec::new(),
             mana_pays: Vec::new(),
+            shields: Vec::new(),
         };
         let list = |motion: BodyMotion| AbilityList {
             actions: vec![ListAction {

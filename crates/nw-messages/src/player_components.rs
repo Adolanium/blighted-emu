@@ -1645,10 +1645,10 @@ mod tests {
         let mut members = vec![vitals(VitalsState::creature_health(HEALTH))];
         put_member(
             &mut members,
-            vitals(VitalsState::player_invulnerability(true)),
+            vitals(VitalsState::shields_change(Some(1), Some(1)).expect("change")),
         );
         let mut merged = VitalsState::creature_health(HEALTH);
-        merged.merge(VitalsState::player_invulnerability(true));
+        merged.merge(VitalsState::shields_change(Some(1), Some(1)).expect("change"));
         assert_eq!(members, [vitals(merged.clone())]);
         let slot_0 = merged.slot_0.expect("slot 0");
         assert_eq!(
@@ -1658,7 +1658,7 @@ mod tests {
         #[allow(clippy::cast_precision_loss, reason = "a small health")]
         let health = HEALTH as f32;
         assert_eq!(slot_0.health_amount, Some(health));
-        merged.merge(VitalsState::player_invulnerability(false));
+        merged.merge(VitalsState::shields_change(Some(0), Some(0)).expect("change"));
         assert_eq!(
             merged.slot_0.and_then(|slot| slot.invulnerability),
             Some(0),

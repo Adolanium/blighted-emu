@@ -56,7 +56,7 @@ use nw_messages::{
     TimeSynchMsg, UnselectedAsTargetMsg, VitalsData, WorldPosition, facet_entity,
     put_looking_through_loadout, put_member, teleport_and_migration_id,
 };
-use nw_messages::{SyncExecuteEntitiesMsg, TriggerAddress};
+use nw_messages::{PLAYER_VITALS_COMPONENT, Shields, SyncExecuteEntitiesMsg, TriggerAddress};
 use nw_sim_core::cage_runner::CageRunner;
 use nw_sim_core::equip_load::EQUIP_LOAD_SLOTS;
 use nw_sim_core::{
@@ -341,6 +341,10 @@ fn input_clock_after(clock: Option<u64>, frame_s: f32, now_ms: u64) -> u64 {
 const STOP_SYNC_MOVED_M: f32 = 0.05;
 /// The input records a body stands at one place before it is at rest.
 const STOP_SYNC_REST_RECORDS: u8 = 3;
+/// The own states that carry a change of the invulnerability counts ([`replica::ShieldsEcho`]):
+/// retail sent a change of the own player in 4 states in 36,314 of 63,946 changes (1,267
+/// ledgers).
+const OWN_SHIELDS_STATES: u8 = 4;
 
 /// When the server gives a client its body's place again: once each time the body comes to rest
 /// after it moved. Own rule (the rollback of a server that alone places the body, for a client
@@ -1007,6 +1011,17 @@ impl Player {
     /// Its state children that go only when they change, every one of them
     /// ([`replica::player_extras`]): its teleport number, its stance accuracy
     /// `stance_accuracy`, its grit breaks `grit_breaks`, and the quantization of its load.
+    /// Its invulnerability sources: the clips of its running actions and its cutscene, which
+    /// shows the immune text (retail Lost Legacy 151.218 s: 1 and 1).
+    fn shields(&self) -> Shields {
+        let cutscene = if self.cutscene_shielded {
+            Shields::one(true)
+        } else {
+            Shields::NONE
+        };
+        self.action_shields.and(cutscene)
+    }
+
     fn extras(&self, grit_breaks: u8, stance_accuracy: f32) -> PlayerExtras {
         replica::player_extras(
             teleport_and_migration_id(self.teleports, self.migrations),
@@ -1195,6 +1210,13 @@ struct Player {
     /// The state children that go only when they change as its own client has them
     /// ([`replica::ExtrasEcho`]).
     own_extras: replica::ExtrasEcho,
+    /// The `Invulnerability` clips on in its running actions' fragments after its last input
+    /// record ([`CageRunner::shields`]): hits miss it while one runs.
+    action_shields: Shields,
+    /// Its cutscene shields it ([`cutscene_shield`]).
+    cutscene_shielded: bool,
+    /// The invulnerability counts as its own client has them ([`replica::ShieldsEcho`]).
+    own_shields: replica::ShieldsEcho,
     /// The quest tracker of its tutorial or active quest.
     quest: Option<QuestTracker>,
     /// The objectives it finished.
@@ -6132,6 +6154,9 @@ impl SimWorld {
             stamina_segments: snap.stamina_segments,
             movement_accuracy: snap.movement_accuracy,
             extras: player.extras(vitals.grit.breaks(), snap.stance_accuracy),
+            shields: player.shields(),
+            downed: vitals.downed(),
+            deaths_door_ms: vitals.deaths_door_ms.unwrap_or_default(),
             block: player.block,
             spawned_ms: clock.spawn_ms,
             gear_version,
@@ -6714,6 +6739,9 @@ impl SimWorld {
                     migrations: 0,
                     encumbered: false,
                     own_extras: replica::ExtrasEcho::default(),
+                    action_shields: Shields::NONE,
+                    cutscene_shielded: false,
+                    own_shields: replica::ShieldsEcho::default(),
                     quest: None,
                     done_quests: arrival.quests.done.clone(),
                     quest_cooldowns: arrival.quests.cooldowns.clone(),
@@ -7440,6 +7468,8 @@ impl Neighbourhood<'_> {
             if first_card {
                 player.own_card_sent = true;
                 player.life_ms = self.server_time;
+                // A first state carries no count: the counts go as their own change.
+                player.own_shields = replica::ShieldsEcho::after_card(Shields::NONE);
                 if let OwnCard::Migrated(migration) = own_card {
                     player.turn_sent(migration.turn);
                     player.footing_sent = player.footing;
@@ -7756,27 +7786,27 @@ impl Neighbourhood<'_> {
                     // A player that comes in dead (a saved death, or a dead one handed over):
                     // its client shows the death screen and asks for a respawn.
                     None if health == 0 => Some(VitalsData::player_dead(player.life_ms)),
-                    Some(sent) if sent > 0 && health == 0 => {
-                        player.deaths_door_sent = vitals.downed();
-                        Some(if vitals.downed() {
-                            VitalsData::player_at_deaths_door(player.life_ms)
-                        } else {
-                            VitalsData::player_dead(player.life_ms)
-                        })
+                    None => None,
+                    Some(sent) => {
+                        let (life, at_door) = replica::life_change(
+                            replica::LifeSeen {
+                                health: sent,
+                                at_door: player.deaths_door_sent,
+                                life_ms: player.life_ms,
+                            },
+                            replica::LifeNow {
+                                health,
+                                downed: vitals.downed(),
+                                deaths_door_ms: vitals.deaths_door_ms.unwrap_or_default(),
+                            },
+                            self.server_time,
+                        );
+                        player.deaths_door_sent = at_door;
+                        if sent == 0 && health > 0 {
+                            player.life_ms = self.server_time;
+                        }
+                        life
                     }
-                    Some(0) if health == 0 && player.deaths_door_sent && !vitals.downed() => {
-                        player.deaths_door_sent = false;
-                        Some(VitalsData::player_dead_after_door(
-                            player.life_ms,
-                            vitals.deaths_door_ms.unwrap_or_default(),
-                        ))
-                    }
-                    Some(0) if health > 0 => {
-                        player.deaths_door_sent = false;
-                        player.life_ms = self.server_time;
-                        Some(VitalsData::player_alive(self.server_time))
-                    }
-                    _ => None,
                 };
                 // A new max goes as its own vitals change too (retail: `healthMax` alone after a
                 // level up or a Constitution spend).
@@ -7807,6 +7837,16 @@ impl Neighbourhood<'_> {
                 let stamina = player.stamina.take_change();
                 if let Some(percent) = player.abilities.charge.take_change() {
                     player.extra_members.push(abilities::charge_member(percent));
+                }
+                let (shields_had, shields_change) = player
+                    .own_shields
+                    .send(player.shields(), OWN_SHIELDS_STATES);
+                player.own_shields = shields_had;
+                if let Some(vitals) = shields_change {
+                    player.extra_members.push(BundleMember {
+                        component: PLAYER_VITALS_COMPONENT,
+                        state: MemberState::Vitals(vitals),
+                    });
                 }
                 player.combat.tick(self.now_ms);
                 let combat_status = player.combat.take_change(self.now_ms, self.server_time);
@@ -10067,6 +10107,77 @@ mod tests {
         assert!(
             health_changes(&mut world, card_at + 132).is_empty(),
             "sent once"
+        );
+    }
+
+    /// Retail (`Amrine_Excavation` 53,907 ms: the own player's dodge `1/1` in four own states,
+    /// then `0/0` at its end): a change of the invulnerability counts goes in the next own state
+    /// and the three after it, the counts alone when the health did not change. Ours sent no
+    /// count but the cutscene shield's, once.
+    #[test]
+    fn a_change_of_the_invulnerability_counts_goes_in_four_own_states() {
+        let mut world = world_with_spawns(Vec::new());
+        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        world
+            .admit(&admit_at(1, CELL_M / 2.0, true), NOW, SERVER_TIME)
+            .expect("admit");
+        let entity = world.player_by_number(1).expect("player");
+        world
+            .world
+            .get_mut::<Vitals>(entity)
+            .expect("vitals")
+            .spawned = true;
+        let card_at = NOW + OWN_CARD_DELAY_MS;
+        tick(&mut world, card_at);
+        let counts = |world: &mut SimWorld, now: u64| {
+            let messages = tick(world, now).messages;
+            bundle_of(&messages, &connection(1))
+                .map(|bundle| SlotRead::of(&bundle).expect("read").updates)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(SlotUpdate::is_local_player)
+                .flat_map(|update| update.members)
+                .filter_map(|member| match member.state {
+                    MemberState::Vitals(vitals) => vitals.slot_0.map(|slot| {
+                        (
+                            slot.invulnerability,
+                            slot.display_immune,
+                            slot.health_amount,
+                        )
+                    }),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .action_shields = Shields::one(true);
+        let mut sent = Vec::new();
+        for state in 1..=u64::from(OWN_SHIELDS_STATES) + 1 {
+            sent.push(counts(&mut world, card_at + state * 33));
+        }
+        let dodge = vec![(Some(1), Some(1), None)];
+        assert_eq!(
+            sent,
+            [
+                dodge.clone(),
+                dodge.clone(),
+                dodge.clone(),
+                dodge,
+                Vec::new()
+            ]
+        );
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .action_shields = Shields::NONE;
+        assert_eq!(
+            counts(&mut world, card_at + 200),
+            [(Some(0), Some(0), None)],
+            "the end"
         );
     }
 

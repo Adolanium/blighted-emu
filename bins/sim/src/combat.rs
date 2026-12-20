@@ -199,7 +199,7 @@ pub mod test_support {
         WeaponRow,
     };
     use nw_content::fragment_states::FragmentStates;
-    use nw_content::player_abilities::PlayerAbilities;
+    use nw_content::player_abilities::{FragmentShield, PlayerAbilities};
     use nw_content::player_attacks::{AttackKind, PlayerAttacks, stance_key};
     use nw_content::player_cage::PlayerCage;
     use nw_content::player_slayer::PlayerSlayer;
@@ -277,6 +277,33 @@ pub mod test_support {
         data.with_player_abilities(tables.abilities.clone())
             .with_player_cage(Arc::clone(&tables.cage), Arc::clone(&tables.states))
             .with_player_sequences(sequences)
+    }
+
+    /// The fragments of the dodge rolls.
+    const ROLL_FRAGMENT_PREFIX: &str = "Dodge_Roll";
+    /// The end of a roll's `Invulnerability` clip, ms after the roll starts.
+    pub const ROLL_SHIELD_END_MS: u64 = 500;
+
+    /// `data` whose roll rows (`Dodge_Roll`, `_Fast` and `_Slow`) carry the roll's
+    /// `Invulnerability` clip of the client data, 0 to 0.5 s with the immune text (`player.adb`,
+    /// build 25810808; [`FragmentShield`]): an installed table built by a content tool that kept
+    /// no such clip has none.
+    pub fn with_roll_shields(data: CombatData) -> CombatData {
+        let mut cage = PlayerCage::clone(data.player_cage());
+        for row in cage
+            .lists
+            .iter_mut()
+            .flat_map(|list| list.list.fragments.iter_mut())
+            .filter(|row| row.name.starts_with(ROLL_FRAGMENT_PREFIX))
+        {
+            row.shields = vec![FragmentShield {
+                start_ms: 0,
+                end_ms: Some(ROLL_SHIELD_END_MS),
+                shows_immune: true,
+            }];
+        }
+        let states = Arc::clone(data.fragment_states());
+        data.with_player_cage(Arc::new(cage), states)
     }
 
     /// Rows with the default config ids: one plain mob type, one level, the sword, the player,
@@ -678,9 +705,7 @@ pub(crate) mod tests {
             (Some(333), Some(667))
         );
         assert_eq!(stance("1H_Melee,Flail").charged_at_ms, Some(500));
-        // `Dodge_Roll` `Invulnerability` 0-500 ms; `Use` `UsePaperdollItem`: a potion at 333 ms,
-        // a drink, food and a bandage at 1000 ms.
-        assert_eq!(sword.dodge_invulnerable_ms, Some([0, 500]));
+        // `Use` `UsePaperdollItem`: a potion at 333 ms, a drink, food and a bandage at 1000 ms.
         assert_eq!(sword.use_effect_ms("Potion"), Some(333));
         for tag in ["Drink", "Eat", "Bandage"] {
             assert_eq!(sword.use_effect_ms(tag), Some(1_000), "{tag}");

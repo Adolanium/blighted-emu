@@ -321,8 +321,8 @@ pub use travel_states::{
     home_point_kind,
 };
 pub use vitals::{
-    FIRST_DAMAGE_FLAGS, NO_HEALTH_CHANGE_FLAGS, PLAYER_VITALS_ID, VITALS_TYPE_INDEX, VitalsData,
-    VitalsSlot0, VitalsSlot1, VitalsState,
+    FIRST_DAMAGE_FLAGS, NO_HEALTH_CHANGE_FLAGS, PLAYER_VITALS_ID, Shields, VITALS_TYPE_INDEX,
+    VitalsData, VitalsSlot0, VitalsSlot1, VitalsState,
 };
 pub use war::{WarClientMsg, WarServerMsg, WarboardManifest};
 pub use war_roster::{

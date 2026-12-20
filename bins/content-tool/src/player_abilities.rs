@@ -19,8 +19,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use nw_content::generated::{SpellData, Tables};
 use nw_content::player_abilities::{
-    AbilityCast, AbilityList, FragmentCast, FragmentMarker, FragmentRow, FragmentTransition,
-    ListAction, ManaPay, PlayerAbilities, SpellProjectile, SpellRow, TransitionTo,
+    AbilityCast, AbilityList, FragmentCast, FragmentMarker, FragmentRow, FragmentShield,
+    FragmentTransition, ListAction, ManaPay, PlayerAbilities, SpellProjectile, SpellRow,
+    TransitionTo,
 };
 use nw_content::player_attacks::{AttackHit, AttackMotion, Flight, stance_tags};
 use nw_formats::input_profile::input_actions;
@@ -31,8 +32,9 @@ use nw_formats::mannequin::{
 
 use crate::melee_shapes::{WeaponBody, ends_in_loop, ms, root_path, root_yaws};
 use crate::player_attacks::{
-    AnimationSources, BundleRows, CAST_CLIP, ClipPlay, NAMED_CLIP, NAMED_CLIP_NAME, SPELL_NAME,
-    WeaponStance, fragment_attack, path_motion, root_motion, weapon_body,
+    AnimationSources, BundleRows, CAST_CLIP, ClipPlay, INVULNERABILITY_CLIP, NAMED_CLIP,
+    NAMED_CLIP_NAME, SPELL_NAME, WeaponStance, fragment_attack, path_motion, root_motion,
+    weapon_body,
 };
 
 /// Milliseconds per second.
@@ -60,6 +62,8 @@ const ALWAYS_ON_INPUT: &str = "Test_AlwaysTrue";
 /// The clip that makes the player pay a mana cost, and its cost id.
 const PAY_MANA_CLIP: &str = "CAGE-PayManaCost";
 const PAY_MANA_COST_ID: &str = "CostID";
+/// The `Invulnerability` clip's flag that shows its immune text on a hit.
+const SHOW_IMMUNE_ON_HIT: &str = "ShowImmuneOnHit";
 
 /// What the build made and left out.
 #[derive(Debug, Default)]
@@ -403,6 +407,23 @@ fn mana_pays_of(
         .collect();
     pays.sort_by_key(|pay| pay.start_ms);
     pays
+}
+
+/// The `Invulnerability` clips of `fragments`, by start ([`FragmentShield`]).
+fn shields_of(fragments: &[&Fragment]) -> Vec<FragmentShield> {
+    let mut shields: Vec<FragmentShield> = fragments
+        .iter()
+        .flat_map(|fragment| fragment.clips_of(INVULNERABILITY_CLIP))
+        .map(|clip| FragmentShield {
+            start_ms: ms(clip.start_s),
+            end_ms: clip.end_s.map(ms),
+            shows_immune: clip
+                .param(SHOW_IMMUNE_ON_HIT)
+                .is_some_and(|flag| flag.eq_ignore_ascii_case(FLAG_ON)),
+        })
+        .collect();
+    shields.sort_by_key(|shield| shield.start_ms);
+    shields
 }
 
 /// The start (ms) of the `CAGE-TransitionBuffered` clip of `fragment` that keeps a press for the
@@ -788,6 +809,7 @@ fn fragment_row(
         hit,
         casts: casts_of((sources, data), &found, entry, skipped),
         mana_pays: mana_pays_of(data, &found, skipped),
+        shields: shields_of(&found),
     })
 }
 
@@ -1250,6 +1272,44 @@ mod tests {
             }]
         );
         assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    /// A dodge entry and the death's door entry, cut (`player.adb`, build 25810808): each
+    /// `Invulnerability` clip goes into the row with its window and its immune text flag; the
+    /// last clip of its layer has no end. Before, the rows held no such clip, and no fragment but
+    /// the dodge roll held its player invulnerable.
+    #[test]
+    fn a_fragment_keeps_its_invulnerability_clips() {
+        use nw_formats::mannequin::AnimDatabase;
+
+        const ADB: &str = r#"<AnimDB><FragmentList>
+ <Dodge_Roll><Fragment Tags="">
+  <ProcLayer><Blend ExitTime="0"/><Procedural type="Invulnerability"><ProceduralParams><ShowImmuneOnHit value="true"/><ImmuneText value="@Attack_Dodged"/></ProceduralParams></Procedural><Blend ExitTime="0.5"/><Procedural type=""/></ProcLayer>
+ </Fragment></Dodge_Roll>
+ <r_DeathsDoor><Fragment Tags="">
+  <ProcLayer><Blend ExitTime="0"/><Procedural type="Invulnerability"><ProceduralParams><ShowImmuneOnHit value="false"/><ImmuneText value=""/></ProceduralParams></Procedural></ProcLayer>
+ </Fragment></r_DeathsDoor>
+</FragmentList></AnimDB>"#;
+        const DODGE_END_MS: u64 = 500;
+        let adb = AnimDatabase::parse(ADB).expect("adb");
+        let dodge = adb.best("Dodge_Roll", &[]).expect("dodge");
+        let door = adb.best("r_DeathsDoor", &[]).expect("door");
+        assert_eq!(
+            shields_of(&[dodge]),
+            [FragmentShield {
+                start_ms: 0,
+                end_ms: Some(DODGE_END_MS),
+                shows_immune: true,
+            }]
+        );
+        assert_eq!(
+            shields_of(&[door]),
+            [FragmentShield {
+                start_ms: 0,
+                end_ms: None,
+                shows_immune: false,
+            }]
+        );
     }
 
     /// The fire staff's Burn Out loop, cut (`player_magicstaff_fire.adb`, build 25810808): its

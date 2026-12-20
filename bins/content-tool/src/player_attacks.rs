@@ -108,8 +108,7 @@ const PLAYER_ATTACH_PREFIX: &str = "animations/mannequin/adb/playermaleanims_";
 /// of that fragment; their full-body fragment (heavy at 0.167 s) is the crouched one
 /// (`Attack_Start_Charge` wants no `UseUpperBodyAttacks`, the upper-body action wants it).
 const CHARGE_ACTIONS: [&str; 2] = ["Attack_Start_Charge_Upperbody", "Attack_Start_Charge"];
-/// The dodge action and the item use of quick slot 1.
-const DODGE_ACTION: &str = "Dodge";
+/// The item use of quick slot 1.
 const USE_ACTION: &str = "Use_QuickSlot_1";
 /// The sheathe action of main-hand option 1 (`playeractions_sheathe.actionlist`).
 const SHEATHE_ACTION: &str = "Sheathe_MainHand_1_UB";
@@ -153,7 +152,8 @@ const ANIMATION_SEPARATOR: &str = "+";
 /// A root path that moves less than this, m, is no motion ([`ReactionEntry::motion`],
 /// [`root_motion`]).
 const STILL_ROOT_M: f32 = 0.001;
-const INVULNERABILITY_CLIP: &str = "Invulnerability";
+/// The clip that holds its player invulnerable while it plays.
+pub(crate) const INVULNERABILITY_CLIP: &str = "Invulnerability";
 const USE_CLIP: &str = "UsePaperdollItem";
 const CONDITION: &str = "Condition";
 /// The damage clip parameter of a clip that strikes allies only.
@@ -1827,11 +1827,6 @@ fn stance_of(
             charge_motion,
         });
     }
-    let dodge = sources
-        .fragment_of(DODGE_ACTION)
-        .and_then(|fragment| sources.player_fragment_any_case(fragment, &tags))
-        .and_then(|fragment| fragment.clips_of(INVULNERABILITY_CLIP).next())
-        .and_then(|clip| Some([ms(clip.start_s), ms(clip.end_s?)]));
     let uses = sources
         .fragment_of(USE_ACTION)
         .map(|fragment| {
@@ -1873,7 +1868,6 @@ fn stance_of(
         charged: first.as_ref().and_then(|step| step.charged.clone()),
         charge_motion: first.and_then(|step| step.charge_motion),
         light_when_not_held: lights_when_not_held(&light_conditions),
-        dodge_invulnerable_ms: dodge,
         sheathe_ms,
         uses,
         combo: steps.collect(),
@@ -2692,7 +2686,6 @@ mod tests {
             sword.light_when_not_held,
             "both steps take their light on Attack_Heavy_NotHeld"
         );
-        assert_eq!(sword.dodge_invulnerable_ms, Some([0, 500]));
         assert_eq!(
             sword.sheathe_ms,
             Some(400),

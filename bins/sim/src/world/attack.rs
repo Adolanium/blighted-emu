@@ -251,8 +251,6 @@ pub(super) struct Vitals {
     dodge_waiting: Option<u64>,
     /// The quick slot key (0 to 3) the player pressed in the newest input record.
     quick_slot_held: Option<usize>,
-    /// The invulnerability of its dodge roll, from and until: mob hits miss.
-    invulnerable_ms: Option<(u64, u64)>,
     /// It went down to death's door then ([`nw_content::deaths_door`]): at 0 health, not dead
     /// yet.
     pub(super) deaths_door_since_ms: Option<u64>,
@@ -302,7 +300,6 @@ impl Vitals {
             dodge_held: false,
             dodge_waiting: None,
             quick_slot_held: None,
-            invulnerable_ms: None,
             deaths_door_since_ms: None,
             deaths_door_ms: None,
             reaction: None,
@@ -4027,17 +4024,6 @@ impl SimWorld {
                 vitals.drop_attack_keys();
             }
         }
-        if dodged
-            && kind == Dodge::Roll
-            && let Some([from_ms, until_ms]) =
-                stance.and_then(|stance| stance.dodge_invulnerable_ms)
-            && let Some(mut vitals) = self.world.get_mut::<Vitals>(entity)
-        {
-            vitals.invulnerable_ms = Some((
-                now_ms.saturating_add(from_ms),
-                now_ms.saturating_add(until_ms),
-            ));
-        }
     }
 
     /// Runs the stamina of every player one tick at `now_ms`.
@@ -5347,11 +5333,14 @@ impl SimWorld {
         if !vitals.spawned {
             return None;
         }
-        if vitals
-            .invulnerable_ms
-            .is_some_and(|(from, until)| from <= now_ms && now_ms < until)
+        // The `Invulnerability` clips of its running fragments: the dodge rolls, Rapier
+        // Evasion, Entombed, death's door and the rise from it ([`Player::action_shields`]).
+        if self
+            .world
+            .get::<Player>(entity)
+            .is_some_and(|player| player.action_shields.any())
         {
-            tracing::debug!(attacker, target, "hit on a player missed: dodge");
+            tracing::debug!(attacker, target, "hit on a player missed: invulnerable");
             self.run_passives(
                 (entity, attacker),
                 &[Trigger::HitTakenWhileInvulnerable],
@@ -10845,14 +10834,13 @@ mod tests {
     /// the dodge's invulnerable time took fires it.
     #[test]
     fn a_hit_in_the_dodge_s_invulnerable_time_fires_the_dodge_success_passives() {
-        const INVULNERABLE_MS: u64 = 500;
         let (plain, with) = stamina_after("on_hit_taken_while_invulnerable", |world| {
             let entity = world.player_by_number(1).expect("player");
             world
                 .world
-                .get_mut::<Vitals>(entity)
-                .expect("vitals")
-                .invulnerable_ms = Some((NOW, NOW + INVULNERABLE_MS));
+                .get_mut::<Player>(entity)
+                .expect("player")
+                .action_shields = nw_messages::Shields::one(true);
             assert_eq!(
                 world.defend(entity, (1, mob()), (SWORD_HIT, None), blow(0.0, false), NOW),
                 None,
@@ -12560,38 +12548,6 @@ mod tests {
                 .mob_hits(vec![(swing(MOB_X - 10.0), None)], NOW)
                 .is_empty()
         );
-    }
-
-    #[test]
-    fn a_swing_into_a_dodge_roll_misses() {
-        let mut world = fight();
-        let dodge = dodge_record(Key::Press);
-        let mut now = NOW;
-        assert!(
-            world
-                .attack_input(&connection(1), std::slice::from_ref(&dodge), now)
-                .is_empty()
-        );
-        let [_, invulnerable_until] = sword().dodge_invulnerable_ms.expect("a roll");
-        while now < NOW + invulnerable_until {
-            let output = tick(&mut world, now);
-            assert!(output.mob_hits.is_empty(), "a hit landed in the roll");
-            assert!(
-                messages_to(&output.messages, 1)
-                    .iter()
-                    .all(|message| !matches!(message, ServerMessage::MeleeHit(_)))
-            );
-            now += TICK_MS;
-        }
-        // Holding the key does not roll again; only a new press does.
-        assert!(world.attack_input(&connection(1), &[dodge], now).is_empty());
-        while now < NOW + LONG_AFTER_MS {
-            if !tick(&mut world, now).mob_hits.is_empty() {
-                return;
-            }
-            now += TICK_MS;
-        }
-        panic!("the mob never hit after the roll");
     }
 
     /// Retail's sword light attack (`player_sword.adb`, `1H_Melee+Sword` `Attack_Primary`):

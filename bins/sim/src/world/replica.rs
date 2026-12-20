@@ -42,9 +42,9 @@ use nw_messages::{
     PaperdollState, PlayerBlock, PlayerExtras, PlayerGear, PlayerIdentity, PlayerLook,
     PlayerStates, ProgressionState, RemoteEffect, RemoteMoveFlags, RemoteSequenceClock, RemoteStep,
     RemoteUpper, RemoteUpperClocks, SOCIAL_COMPONENT, SPAWN_MOVEMENT, SPAWN_STANCE_ACCURACY,
-    SPAWN_TELEPORT, STATUS_EFFECTS_COMPONENT, SecondSlayerState, ShownItem, ShownSocial,
+    SPAWN_TELEPORT, STATUS_EFFECTS_COMPONENT, SecondSlayerState, Shields, ShownItem, ShownSocial,
     SlayerState, SlotChange, StatusEffectsState, StepPlace, UPPER_SLOTS, UpperSlots, VitalsData,
-    put_is_in_store, put_looking_through_loadout, put_member, put_player_connected,
+    VitalsState, put_is_in_store, put_looking_through_loadout, put_member, put_player_connected,
 };
 use nw_sim_core::Position;
 
@@ -126,6 +126,12 @@ pub(super) struct ReplicaSource {
     /// Its state children that go only when they change, every one of them (its teleport
     /// number, stance accuracy, grit breaks, slayer layers and quantization; [`PlayerExtras`]).
     pub(super) extras: PlayerExtras,
+    /// Its invulnerability sources ([`super::Player::shields`]).
+    pub(super) shields: Shields,
+    /// It is at death's door ([`super::attack::Vitals::downed`]).
+    pub(super) downed: bool,
+    /// How long its last death's door lasted, ms.
+    pub(super) deaths_door_ms: u64,
     /// Its block and the weapon slot alias of it ([`PlayerBlock`]).
     pub(super) block: PlayerBlock,
     pub(super) spawned_ms: u64,
@@ -272,6 +278,10 @@ impl ReplicaSource {
             stance_accuracy: self.extras.stance_accuracy.unwrap_or(SPAWN_STANCE_ACCURACY),
             grit_breaks: self.extras.grit_breaks.unwrap_or_default(),
             encumbered: self.extras.quantization == Some(ENCUMBERED_QUANTIZATION),
+            shield_sources: self.shields.sources,
+            shields_shown: self.shields.shown,
+            downed: self.downed,
+            deaths_door_ms: self.deaths_door_ms,
         }
     }
 
@@ -330,6 +340,12 @@ impl ReplicaSource {
                 ghost.grit_breaks,
                 ghost.encumbered,
             ),
+            shields: Shields {
+                sources: ghost.shield_sources,
+                shown: ghost.shields_shown,
+            },
+            downed: ghost.downed,
+            deaths_door_ms: ghost.deaths_door_ms,
             block: ghost.block_alias.map_or_else(
                 || PlayerBlock::default().next(ghost.blocking, false, false),
                 |alias| PlayerBlock::of(ghost.blocking, alias),
@@ -501,6 +517,10 @@ pub(super) struct ReplicaMemory {
     accuracy_echoes: u8,
     /// Its state children that go only when they change, as the viewers have them.
     extras: ExtrasEcho,
+    /// Its invulnerability counts as the viewers have them.
+    shields: ShieldsEcho,
+    /// The viewers see it at death's door.
+    at_door: bool,
     /// Its remote status effects, their list version, and how many more states carry them.
     remote_effects: Vec<(u16, RemoteEffect)>,
     remote_effects_version: u64,
@@ -530,6 +550,8 @@ pub(super) struct Replica {
     gear: PlayerGear,
     stamp: AlcStamp,
     health_change: Option<HealthChange>,
+    /// The change of its invulnerability counts ([`ShieldsEcho`]).
+    shields_change: Option<VitalsState>,
     /// Its new level (a level up), which the viewers get as its level alone.
     level_change: Option<u32>,
     /// The change of its public paperdoll: the whole of it after a change of its items, the
@@ -762,30 +784,49 @@ impl Replica {
                 PlayerAppearanceState::change(&before, &after, next_change_flag(look_flag))
             });
         let faction_change = seen.and_then(|seen| source.faction.change_from(&seen.faction));
-        let (health_change, block_change, life_ms) = match seen {
-            None => (None, None, source.spawned_ms),
+        let (health_change, block_change, life_ms, at_door) = match seen {
+            None => (None, None, source.spawned_ms, source.downed),
             Some(seen) => {
-                let life = match (seen.health, health) {
-                    (shown, 0) if shown > 0 => Some(VitalsData::player_dead(seen.life_ms)),
-                    (0, now) if now > 0 => Some(VitalsData::player_alive(server_ms)),
-                    _ => None,
-                };
+                let (life, at_door) = life_change(
+                    LifeSeen {
+                        health: seen.health,
+                        at_door: seen.at_door,
+                        life_ms: seen.life_ms,
+                    },
+                    LifeNow {
+                        health,
+                        downed: source.downed,
+                        deaths_door_ms: source.deaths_door_ms,
+                    },
+                    server_ms,
+                );
                 let life_ms = if health > 0 && seen.health == 0 {
                     server_ms
                 } else {
                     seen.life_ms
                 };
                 let max = (seen.max_health != source.max_health).then_some(source.max_health);
-                let change = (seen.health != health || max.is_some()).then_some(HealthChange {
-                    health,
-                    first_damage: seen.health == source.max_health,
-                    life,
-                    max,
-                    incapacitated: None,
-                });
-                (change, source.block.change_from(seen.block), life_ms)
+                let change = (seen.health != health || max.is_some() || life.is_some()).then_some(
+                    HealthChange {
+                        health,
+                        first_damage: seen.health == source.max_health,
+                        life,
+                        max,
+                        incapacitated: None,
+                    },
+                );
+                (
+                    change,
+                    source.block.change_from(seen.block),
+                    life_ms,
+                    at_door,
+                )
             }
         };
+        let (shields_echo, shields_change) = seen
+            .map_or((ShieldsEcho::after_card(source.shields), None), |seen| {
+                seen.shields.send(source.shields, REMOTE_ACTION_ECHO_STATES)
+            });
         // Our changes carry flags 3 on a first damage and on a death or a new life
         // ([`HealthChange::vitals`]); the flags stay until the next change with flags.
         let health_flags = match &health_change {
@@ -831,6 +872,8 @@ impl Replica {
             accuracy: source.movement_accuracy,
             accuracy_echoes: accuracy_echoes_left.saturating_sub(1),
             extras: extras_echo,
+            shields: shields_echo,
+            at_door,
             remote_effects: source.remote_effects.clone(),
             remote_effects_version,
             remote_effects_echoes: remote_effects_echoes_left.saturating_sub(1),
@@ -846,6 +889,7 @@ impl Replica {
             stamp: clock.stamp(),
             source,
             health_change,
+            shields_change,
             level_change,
             paperdoll_change,
             loadout_change,
@@ -887,6 +931,7 @@ impl Replica {
     /// Whether it changed this tick: it goes to every viewer now, whatever its priority.
     pub(super) const fn changed(&self) -> bool {
         self.health_change.is_some()
+            || self.shields_change.is_some()
             || self.level_change.is_some()
             || self.paperdoll_change.is_some()
             || self.loadout_change.is_some()
@@ -944,10 +989,10 @@ impl Replica {
         };
         let source = &self.source;
         if carded {
-            let life = if source.health == 0 {
-                VitalsData::player_dead(self.life_ms)
-            } else {
-                VitalsData::player_alive(self.life_ms)
+            let life = match (source.health, source.downed) {
+                (0, true) => VitalsData::player_at_deaths_door(self.life_ms),
+                (0, false) => VitalsData::player_dead(self.life_ms),
+                _ => VitalsData::player_alive(self.life_ms),
             };
             let states = PlayerStates {
                 character_id: source.character,
@@ -988,7 +1033,10 @@ impl Replica {
             for member in &mut group.members {
                 match &mut member.state {
                     MemberState::Vitals(vitals) => {
-                        *vitals = vitals.clone().with_health_change_flags(self.health_flags);
+                        *vitals = vitals
+                            .clone()
+                            .with_health_change_flags(self.health_flags)
+                            .with_shields(source.shields);
                     }
                     // Retail cards of other players always hold the title and the pronoun type
                     // (`01 03 00000000 00` on 2,448 cards of players with neither).
@@ -1092,10 +1140,20 @@ impl Replica {
             );
         }
         let mut members = vec![self.step_member(sight)?];
-        if let Some(change) = self.health_change {
+        let vitals = match (
+            self.health_change.map(|change| change.vitals()),
+            self.shields_change.clone(),
+        ) {
+            (Some(mut health), Some(shields)) => {
+                health.merge(shields);
+                Some(health)
+            }
+            (health, shields) => health.or(shields),
+        };
+        if let Some(vitals) = vitals {
             members.push(BundleMember {
                 component: VITALS_COMPONENT,
-                state: MemberState::Vitals(change.vitals()),
+                state: MemberState::Vitals(vitals),
             });
         }
         if let Some(level) = self.level_change {
@@ -1299,12 +1357,23 @@ impl ExtrasEcho {
     /// What a state with the values `now` sends, and what the client then has.
     pub(super) fn send(self, now: PlayerExtras) -> (Self, PlayerExtras) {
         let [teleport, stance, grit, layers, quantization] = self.echoes;
-        let (teleport_id, teleport) = echo(self.had.teleport_id, now.teleport_id, teleport);
-        let (stance_accuracy, stance) = echo(self.had.stance_accuracy, now.stance_accuracy, stance);
-        let (grit_breaks, grit) = echo(self.had.grit_breaks, now.grit_breaks, grit);
-        let (slayer_layers, layers) = echo(self.had.slayer_layers, now.slayer_layers, layers);
-        let (sent_quantization, quantization) =
-            echo(self.had.quantization, now.quantization, quantization);
+        const STATES: u8 = REMOTE_ACTION_ECHO_STATES;
+        let (teleport_id, teleport) = echo(self.had.teleport_id, now.teleport_id, teleport, STATES);
+        let (stance_accuracy, stance) = echo(
+            self.had.stance_accuracy,
+            now.stance_accuracy,
+            stance,
+            STATES,
+        );
+        let (grit_breaks, grit) = echo(self.had.grit_breaks, now.grit_breaks, grit, STATES);
+        let (slayer_layers, layers) =
+            echo(self.had.slayer_layers, now.slayer_layers, layers, STATES);
+        let (sent_quantization, quantization) = echo(
+            self.had.quantization,
+            now.quantization,
+            quantization,
+            STATES,
+        );
         let sent = PlayerExtras {
             teleport_id,
             stance_accuracy,
@@ -1329,12 +1398,110 @@ impl ExtrasEcho {
     }
 }
 
-/// One child of [`ExtrasEcho::send`]: the value `now` when it differs from `had` (the first of
-/// its [`REMOTE_ACTION_ECHO_STATES`]) or while `echoes` more states carry it, and the echoes
-/// left after this state.
-fn echo<T: PartialEq + Copy>(had: Option<T>, now: Option<T>, echoes: u8) -> (Option<T>, u8) {
+/// What a client was told of a player's life ([`life_change`]).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LifeSeen {
+    /// The health it got.
+    pub(super) health: u32,
+    /// It got the death's door head.
+    pub(super) at_door: bool,
+    /// The server time of the life it got (ms since 2000-01-01).
+    pub(super) life_ms: u64,
+}
+
+/// A player's life now ([`life_change`]).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LifeNow {
+    pub(super) health: u32,
+    /// At death's door ([`super::attack::Vitals::downed`]).
+    pub(super) downed: bool,
+    /// How long its last death's door lasted, ms.
+    pub(super) deaths_door_ms: u64,
+}
+
+/// The `vitalsData` of the change from what a client was told, `seen`, to the life `now` at
+/// `server_ms`, and whether the client then sees the player at death's door. Death's door goes
+/// first with its own head, then its end with the dead head and the time spent in it, or a new
+/// life (status effects note 2026-10-31). The own client and the players that see it get the
+/// same (retail `The_Depths` 815,708 ms: another player's death's door head with its
+/// invulnerability, then its dead block).
+pub(super) const fn life_change(
+    seen: LifeSeen,
+    now: LifeNow,
+    server_ms: u64,
+) -> (Option<VitalsData>, bool) {
+    match (seen.health, now.health) {
+        (sent, 0) if sent > 0 => (
+            Some(if now.downed {
+                VitalsData::player_at_deaths_door(seen.life_ms)
+            } else {
+                VitalsData::player_dead(seen.life_ms)
+            }),
+            now.downed,
+        ),
+        (0, 0) if seen.at_door && !now.downed => (
+            Some(VitalsData::player_dead_after_door(
+                seen.life_ms,
+                now.deaths_door_ms,
+            )),
+            false,
+        ),
+        (0, health) if health > 0 => (Some(VitalsData::player_alive(server_ms)), false),
+        _ => (None, seen.at_door),
+    }
+}
+
+/// The invulnerability counts a client has of a player ([`Shields`]): each count that changes
+/// goes in the state of the change and the next ones, `states` in all (Observed, the 1,267
+/// retail ledgers: a count change of the own player in 4 states in 36,314 of 63,946 changes;
+/// another player's in 1 to 4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct ShieldsEcho {
+    had: Shields,
+    echoes: [u8; 2],
+}
+
+impl ShieldsEcho {
+    /// What a client has after a first state that carried `had`.
+    pub(super) const fn after_card(had: Shields) -> Self {
+        Self {
+            had,
+            echoes: [0; 2],
+        }
+    }
+
+    /// What a state with the counts `now` sends ([`VitalsState::shields_change`]), each in
+    /// `states` states from its change, and what the client then has.
+    pub(super) fn send(self, now: Shields, states: u8) -> (Self, Option<VitalsState>) {
+        let [sources_left, shown_left] = self.echoes;
+        let (sources, sources_left) = echo(
+            Some(self.had.sources),
+            Some(now.sources),
+            sources_left,
+            states,
+        );
+        let (shown, shown_left) = echo(Some(self.had.shown), Some(now.shown), shown_left, states);
+        (
+            Self {
+                had: now,
+                echoes: [sources_left, shown_left],
+            },
+            VitalsState::shields_change(sources, shown),
+        )
+    }
+}
+
+/// One child of an echo ([`ExtrasEcho`], [`ShieldsEcho`]): the value `now` when it differs from
+/// `had` (the first of its `states`) or while `echoes` more states carry it, and the echoes left
+/// after this state.
+fn echo<T: PartialEq + Copy>(
+    had: Option<T>,
+    now: Option<T>,
+    echoes: u8,
+    states: u8,
+) -> (Option<T>, u8) {
     match now {
-        Some(value) if had != now => (Some(value), REMOTE_ACTION_ECHO_STATES - 1),
+        Some(value) if had != now => (Some(value), states.saturating_sub(1)),
         Some(value) if echoes > 0 => (Some(value), echoes - 1),
         _ => (None, echoes),
     }
@@ -1533,6 +1700,9 @@ pub(super) mod tests {
             stamina_segments: FULL_STAMINA_SEGMENTS,
             movement_accuracy: 0.0,
             extras: player_extras(SPAWN_TELEPORT, SPAWN_STANCE_ACCURACY, 0, false),
+            shields: Shields::NONE,
+            downed: false,
+            deaths_door_ms: 0,
             block: PlayerBlock::default(),
             spawned_ms: SPAWNED_MS,
             gear_version: 3,
@@ -2155,6 +2325,61 @@ pub(super) mod tests {
             Some(ENCUMBERED_QUANTIZATION.to_be_bytes().to_vec())
         );
         assert_eq!(child(&step_children, 47), None, "the layers did not change");
+    }
+
+    /// Retail (`Tempests_Heart` 53,317 to 53,369 ms: another player's `01 80 30 01 01` in four
+    /// states; `The_Depths` 815,708 ms: its death's door head with `invulnerability` 1): the
+    /// others get the counts from their change in the echo states, the death's door head, and
+    /// a card with the running counts. Ours sent them no count and the dead head at once.
+    #[test]
+    fn others_get_the_invulnerability_counts_and_death_s_door() {
+        let vitals_of = |replica: &Replica, carded: bool| {
+            let group = replica
+                .group(9, 1, AT, carded, HOME_WORLD, &mut ViewerSight::default())
+                .expect("group")
+                .expect("state");
+            group.members.iter().find_map(|member| match &member.state {
+                MemberState::Vitals(vitals) => vitals.slot_0,
+                _ => None,
+            })
+        };
+        let counts = |slot: Option<nw_messages::VitalsSlot0>| {
+            slot.map(|slot| (slot.invulnerability, slot.display_immune))
+        };
+        let dodging = ReplicaSource {
+            shields: Shields::one(true),
+            ..source()
+        };
+        let (card, _) = Replica::new(dodging.clone(), AT, None, SPAWNED_MS);
+        assert_eq!(counts(vitals_of(&card, true)), Some((Some(1), Some(1))));
+        let (_, mut seen) = Replica::new(source(), AT, None, SPAWNED_MS);
+        let mut sent = Vec::new();
+        for tick in 1..=u64::from(REMOTE_ACTION_ECHO_STATES) + 1 {
+            let (replica, now_seen) =
+                Replica::new(dodging.clone(), AT, Some(&seen), SPAWNED_MS + tick * 33);
+            sent.push(counts(vitals_of(&replica, false)));
+            seen = now_seen;
+        }
+        let dodge = Some((Some(1), Some(1)));
+        assert_eq!(sent, [dodge, dodge, dodge, None]);
+        let door = ReplicaSource {
+            health: 0,
+            downed: true,
+            shields: Shields::one(false),
+            ..source()
+        };
+        let (_, alive) = Replica::new(source(), AT, None, SPAWNED_MS);
+        let (at_door, _) = Replica::new(door, AT, Some(&alive), SPAWNED_MS + 33);
+        let slot = vitals_of(&at_door, false).expect("vitals");
+        assert!(
+            slot.vitals_data.expect("life").is_at_deaths_door(),
+            "the death's door head"
+        );
+        assert_eq!(
+            (slot.invulnerability, slot.display_immune),
+            (Some(1), None),
+            "only the changed count, as retail's mask `0805`"
+        );
     }
 
     /// Retail other players (1,195 ledgers): child 41 goes in the state of a change and in 1 to
