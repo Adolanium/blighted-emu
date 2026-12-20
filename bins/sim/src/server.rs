@@ -5609,25 +5609,25 @@ mod tests {
             let world_id = Uuid::new_v4();
             let mut gateway = TestGateway::start(&bus, world_id, true).await;
             let taker = Running::start(&bus, settings(world_id, "sim"), db).await;
-            let id = taker.id().clone();
+            let taker_id = taker.id().clone();
             let (account, character) = character(db).await;
             let offer = test_offer(gateway.connection(CONNECTION), account, character);
             assert_eq!(
-                offer_until(&bus, world_id, &id, &offer, &HandoffReply::Accepted).await,
+                offer_until(&bus, world_id, &taker_id, &offer, &HandoffReply::Accepted).await,
                 HandoffReply::Accepted
             );
-            own_x_from(&mut gateway, &id).await;
+            own_x_from(&mut gateway, &taker_id).await;
             let cancel = HandoffMessage::Cancel {
                 connection: offer.connection.clone(),
                 handoffs: FIRST_HANDOFF,
                 from: id("giver"),
             };
-            bus.publish(subject::sim_handoff(world_id, &id), &cancel)
+            bus.publish(subject::sim_handoff(world_id, &taker_id), &cancel)
                 .await
                 .expect("cancel");
             tokio::time::sleep(QUIET).await;
             gateway.drain().await;
-            let bundle = tokio::time::timeout(QUIET, own_x_from(&mut gateway, &id)).await;
+            let bundle = tokio::time::timeout(QUIET, own_x_from(&mut gateway, &taker_id)).await;
             assert!(bundle.is_err(), "no bundle after the cancel");
             taker.stop().await;
         })
