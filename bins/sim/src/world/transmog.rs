@@ -233,6 +233,7 @@ fn login_inventories(
             version: FIRST_VERSION,
             transaction: random_id(),
         },
+        page_key: String::new(),
     };
     let collection = InventoriesMsg::QueryInventories {
         request: service_request(number, REGIONALITY_PERSONAL),
@@ -254,13 +255,17 @@ fn login_inventories(
                     },
                     version: FIRST_VERSION,
                     transaction: random_id(),
-                    data: ItemData::Listed(vec![(IS_COLLECTED.to_owned(), MEMBER_SET)]),
+                    data: ItemData::Listed {
+                        members: vec![(IS_COLLECTED.to_owned(), MEMBER_SET)],
+                        children: Vec::new(),
+                    },
                 })
                 .collect(),
             // Best guess: one version per collected skin (retail 310 for 423 skins).
             version: skins.len() as u64,
             transaction: random_id(),
         },
+        page_key: String::new(),
     };
     [
         ServerMessage::Inventories(pool),

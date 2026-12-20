@@ -5048,6 +5048,10 @@
             {
               "check": "Salvage picks its table row by the item's own rarity (its rolled perks) when the item has no forced rarity: rolled drops no longer salvage to nothing (live 2026-12-12).",
               "proof": "tests"
+            },
+            {
+              "check": "The inventory answers read and write long strings, keep the page key and hold pool items with their SkinSlot child; a short change that starts like a fixed first body stops the bundle walk.",
+              "proof": "tests"
             }
           ]
         },
