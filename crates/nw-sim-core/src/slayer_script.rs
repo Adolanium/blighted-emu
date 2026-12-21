@@ -157,6 +157,15 @@ pub enum MachineError {
     /// A paperdoll slot map the script left names a slot past the paperdoll's slot ids.
     #[error("the paperdoll slot map {0:#x} names a slot past the last")]
     SlotPastLast(u64),
+    /// An input record the server asks for past the input's last.
+    #[error("the input has no record {0}")]
+    NoRecord(usize),
+    /// An input whose records cannot be written as the client sends them.
+    #[error("the input's records cannot be written: {0}")]
+    Input(String),
+    /// A record the client's record reader stops in.
+    #[error("the client's record reader stops in record {0}")]
+    RecordUnread(usize),
     /// An error inside a function of the table.
     #[error("in {function:#x} (block {block:#x}): {source}")]
     In {
