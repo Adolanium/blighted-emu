@@ -44,7 +44,8 @@ pub fn category_of<'a>(
     Some(limits.category(load))
 }
 
-/// The equip load category.
+/// The equip load category, in the client's order: the paperdoll's category numbers 0 to 3
+/// (`FUN_1467f7da0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EquipLoad {
     /// Under the normal ratio: the light roll.

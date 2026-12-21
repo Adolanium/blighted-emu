@@ -33,6 +33,7 @@ use super::machine::{Arguments, Host, Machine, Returned, Target};
 use super::memory::{Pieces, Spans};
 use super::template::make_instance;
 use super::value::{Address, Code, DWORD, ObjectId, QWORD, Region, VECTOR, Value};
+use crate::EquipLoad;
 use crate::character::{CapsuleShape, PLAYER_CAPSULE_LINE_M, PLAYER_RADIUS_M};
 
 /// Where the ALC holds its interface: the table the ALC maker `FUN_14482b130` sets at
@@ -138,6 +139,13 @@ const BODY_ON_CHARACTER: i64 = 0x611;
 ///   `FUN_14483d440`) take x, y and z, and the reset `FUN_142a24260` clears all four lanes.
 const BODY_VELOCITY: i64 = 0x500;
 
+/// Whether the ALC divides by its `+0xb20`: `FUN_14483c950` gives one over that float while
+/// this byte is set, else one. The ALC maker `FUN_14482b130` clears it, and no client code sets
+/// it (the writers of the ALC's `+0xb24` to `+0xb2a`, and of its interface's `+0xa8c` to
+/// `+0xa92`, are the maker, `FUN_14486d870` at `+0xb24` and `FUN_14486e790` at `+0xb25` to
+/// `+0xb28`).
+const ALC_DIVIDES: i64 = 0xb2a;
+
 /// Where the ALC holds its game transform component: `FUN_144843310` sets it from the component
 /// cache's `GameTransformComponent` (cache field `0x118`, `FUN_1406e0330`).
 const ALC_TRANSFORM: i64 = 0xef8;
@@ -173,9 +181,18 @@ const TRUE: u128 = 1;
 ///   type at its second argument (`CharacterControllerResizeTypes`), with the radius and half
 ///   line of that shape. The server's character takes that shape.
 const FACET_RESIZE: u64 = 0x1_4486_4ac0;
+/// - the ctx's entry `0xb58` (`FUN_14488bfe0`): puts on the player the status effect whose id
+///   CRC is at the second argument's `+8`, while the ALC's entity is the local player and has a
+///   body (the ALC's entries `0x1c0` and `0x50`): `FUN_14401d530` finds the effect in the
+///   status effect database of the entity's `StatusEffectsComponent` and stacks it. The
+///   server's status effects put it on: the host keeps the CRC for them
+///   ([`PlayerHost::take_status_effects`]).
+const STATUS_EFFECT_PUT_ON: u64 = 0x1_4488_bfe0;
+const STATUS_EFFECT_ID: i64 = 0x8;
 /// The client functions the host answers: the table leaves them out, so that the machine asks
 /// the host for them.
-pub const HOST_FUNCTIONS: [u64; 4] = [
+pub const HOST_FUNCTIONS: [u64; 5] = [
+    STATUS_EFFECT_PUT_ON,
     FACET_RESIZE,
     PAPERDOLL_SLOT_ITEM,
     PAPERDOLL_SHEATHED,
@@ -260,6 +277,14 @@ const SLOT_DATA_SLOT: i64 = 0x8;
 const SLOT_DATA_FLAGS: i64 = 0xc;
 const PAPERDOLL_SHEATHED_MAP: i64 = 0x1d0;
 const PAPERDOLL_ATTACHED: i64 = 0x1d8;
+/// The paperdoll's equip load category, a byte: the paperdoll's update `FUN_146957d50` stores
+/// there what its interface's entry `0x100` (`FUN_1467f7da0`) gives: 3 above the overburdened
+/// percent (`+0x2774`), 2 from the slow percent (`+0x2770`), 1 from the normal percent
+/// (`+0x276c`), else 0, of the load's percent of the most load. The interface's entry `0xf8`
+/// (`FUN_1467f7d90`, which the ctx's entry `0x1090` asks) reads it, and the script puts on the
+/// equip-load status effects of the category. The server fills it with its own category
+/// ([`crate::EquipLoad`], in the client's order).
+const PAPERDOLL_EQUIP_LOAD: i64 = 0x2690;
 /// The table's entry `0x130` (`FUN_146800290`): the address of the hold of the item in a slot
 /// below [`PAPERDOLL_SLOTS`] (the item, then its count's holder; `FUN_14682fd10` finds it in the
 /// paperdoll's item map), and for any other slot, and a slot with no item, the address of an
@@ -423,6 +448,9 @@ pub struct PlayerHost {
     shape: CapsuleShape,
     /// The objects of the item of each slot the player wore one in ([`set_gear`]).
     worn: BTreeMap<u32, WornObjects>,
+    /// The id CRCs of the status effects the script put on, in order, since the server last
+    /// took them.
+    status_effects: Vec<u32>,
 }
 
 /// The objects of the item in a paperdoll slot: its hold, the item and its definition.
@@ -451,7 +479,14 @@ impl PlayerHost {
             states: vec![InputState::default(); inputs.len()],
             shape: CapsuleShape::Default,
             worn: BTreeMap::new(),
+            status_effects: Vec::new(),
         }
+    }
+
+    /// Takes the id CRCs of the status effects the script put on since the last take, in order,
+    /// for the server's status effects to put on.
+    pub fn take_status_effects(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.status_effects)
     }
 
     /// The shape of the player's character: standing until the script asks for another.
@@ -574,6 +609,15 @@ impl Host for PlayerHost {
                     .map_or(NO_INPUT, |number| number as u128);
                 Ok(Returned::integer(Value::Bits(number)))
             }
+            Target::Code(Code::Function(STATUS_EFFECT_PUT_ON)) => {
+                let name = arguments.integers[1].address()?;
+                let id = machine.read(name.at(STATUS_EFFECT_ID), DWORD)?.bits()?;
+                machine
+                    .host
+                    .status_effects
+                    .push(u32::try_from(id).map_err(|_| MachineError::NotBits(Value::Bits(id)))?);
+                Ok(Returned::integer(Value::Bits(0)))
+            }
             Target::Code(Code::Function(FACET_RESIZE)) => {
                 let resize = arguments.integers[1].bits()? & u128::from(u32::MAX);
                 machine.host.shape = usize::try_from(resize)
@@ -672,6 +716,8 @@ pub struct PlayerGear {
     pub attached: SlotBits,
     /// The worn items.
     pub worn: Vec<WornItem>,
+    /// The equip load category of the worn items.
+    pub equip_load: EquipLoad,
 }
 
 /// An item a player wears.
@@ -761,6 +807,7 @@ pub fn make_player(
     )?;
     let transform = components[cache_index(COMPONENT_TRANSFORM)].address()?;
     host.fill(alc.at(ALC_TRANSFORM), QWORD, Value::Address(transform))?;
+    host.fill(alc.at(ALC_DIVIDES), BYTE, Value::Bits(0))?;
     host.fill(
         transform.at(TRANSFORM_INTERFACE),
         QWORD,
@@ -924,6 +971,11 @@ pub fn set_gear(
     ] {
         host.fill(objects.paperdoll.at(field), QWORD, slot_map(map))?;
     }
+    host.fill(
+        objects.paperdoll.at(PAPERDOLL_EQUIP_LOAD),
+        BYTE,
+        Value::Bits(u128::from(gear.equip_load as u8)),
+    )?;
     let held: Vec<Address> = host.worn.values().map(|worn| worn.hold).collect();
     for hold in held {
         host.fill(hold.at(HOLD_ITEM), QWORD, Value::Bits(0))?;
@@ -1351,6 +1403,7 @@ mod local_data_tests {
                     classes: classes(&["EquippableTwoHand", "Bow", "Ranged"]),
                 },
             ],
+            equip_load: EquipLoad::Slow,
         }
     }
 
@@ -1670,6 +1723,62 @@ mod local_data_tests {
                 "lane {lane}: {got} for {wanted}"
             );
         }
+    }
+
+    /// The paperdoll's equip load category (its interface's entry `0xf8`, which the ctx's entry
+    /// `0x1090` asks) is the server's, in the client's numbers: 2 for a slow load.
+    #[test]
+    fn the_paperdoll_s_equip_load_category_is_the_server_s() {
+        const CATEGORY: i64 = 0xf8;
+        const SLOW: u128 = 2;
+        let script = PlayerScript::load(&repo_layout()).unwrap();
+        let (mut machine, objects) = player_machine(&script);
+        let interface = objects.paperdoll.at(PAPERDOLL_INTERFACE);
+        let table = machine.read(interface, QWORD).unwrap().address().unwrap();
+        let category = machine
+            .call(
+                Target::Slot {
+                    table,
+                    slot: CATEGORY,
+                },
+                &Arguments::integers(&[Value::Address(interface)]),
+            )
+            .unwrap()
+            .integer
+            .bits()
+            .unwrap();
+        assert_eq!(category & u128::from(u8::MAX), SLOW);
+    }
+
+    /// A status effect the script puts on (the ctx's entry `0xb58`) goes to the server's status
+    /// effects by its id CRC.
+    #[test]
+    fn a_status_effect_the_script_puts_on_goes_to_the_server() {
+        const PUT_ON: i64 = 0xb58;
+        /// `equipload_ccdurreduction_heavy`.
+        const EFFECT: u128 = 0x1e00_b1a1;
+        let script = PlayerScript::load(&repo_layout()).unwrap();
+        let (mut machine, objects) = player_machine(&script);
+        let table = machine.read(objects.ctx, QWORD).unwrap().address().unwrap();
+        let name = machine.host.object();
+        machine
+            .host
+            .fill(name.at(STATUS_EFFECT_ID), DWORD, Value::Bits(EFFECT))
+            .unwrap();
+        machine
+            .call(
+                Target::Slot {
+                    table,
+                    slot: PUT_ON,
+                },
+                &Arguments::integers(&[Value::Address(objects.ctx), Value::Address(name)]),
+            )
+            .unwrap();
+        assert_eq!(
+            machine.host.take_status_effects(),
+            [u32::try_from(EFFECT).unwrap()]
+        );
+        assert!(machine.host.take_status_effects().is_empty());
     }
 
     /// The script's character resize (the ctx's entry `0xaf0`, which the step of a sequence's

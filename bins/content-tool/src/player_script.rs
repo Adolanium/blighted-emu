@@ -102,11 +102,14 @@ const CTX_TABLE: u64 = 0x1_4839_0380;
 /// 0x58), and the entries of it they call that read the ALC: the script instance's owner
 /// (0x190), the input record (0x70), the object at the ALC's offset 0xcd0 (0x50), the component
 /// cache (0x8f0), the input history (0x410), the number of an input's name (0x828), the
-/// character resize (0x5c0), and 0x1d8, 0x210, 0x3f8 and 0x400. They are build roots, so that
+/// character resize (0x5c0), the kept velocity at the interface's `+0x14f8` (0x640,
+/// `FUN_144843d30`: the body's velocity, with a limit, and a direction at `+0x1508`), its clear
+/// (0x670, `FUN_144836fa0`), the stop (0x348, `FUN_144836ff0`: the clear, then the body's
+/// moves, `FUN_142a24260`), and 0x1d8, 0x210, 0x3f8 and 0x400. They are build roots, so that
 /// the machine runs them as client code on the ALC the server builds.
 const ALC_INTERFACE_TABLE: u64 = 0x1_4838_7B70;
-const ALC_INTERFACE_ENTRIES: [u64; 11] = [
-    0x50, 0x70, 0x190, 0x1D8, 0x210, 0x3F8, 0x400, 0x410, 0x5C0, 0x828, 0x8F0,
+const ALC_INTERFACE_ENTRIES: [u64; 14] = [
+    0x50, 0x70, 0x190, 0x1D8, 0x210, 0x348, 0x3F8, 0x400, 0x410, 0x5C0, 0x640, 0x670, 0x828, 0x8F0,
 ];
 /// The function table of the ALC's input history (the object the ALC's entry 0x410 gives; its
 /// constructor `FUN_1464d19a0` stores the table), and the entries of it the ctx's functions
@@ -117,22 +120,24 @@ const ALC_INTERFACE_ENTRIES: [u64; 11] = [
 /// keeps.
 const INPUT_HISTORY_TABLE: u64 = 0x1_4850_D240;
 const INPUT_HISTORY_ENTRIES: [u64; 5] = [0x20, 0x30, 0x60, 0x70, 0x108];
-/// The tables of the two bit sets of the script's data (`PlayerState`, which the template's
-/// entry [`DATA_MAKER_ENTRY`] makes; findings 2026-12-20 section 7): the tags at its `+0xa8`
-/// and the sequence markers at its `+0xc8`. The script's functions test and set their bits
-/// through these tables, so their entries are build roots.
-const DATA_BIT_SET_TABLES: [u64; 2] = [0x1_4805_9B08, 0x1_4805_9B88];
+/// The tables of the parts of the script's data (`PlayerState`, which the template's entry
+/// [`DATA_MAKER_ENTRY`] makes; findings 2026-12-20 section 7) that the script's functions call:
+/// the bit sets of the tags at its `+0xa8` and of the sequence markers at its `+0xc8`, and the
+/// part at its `+0x100` (its entry 0x48, `FUN_142399cb0`, keeps 16 bytes at the part's
+/// `+0xd0`). Their entries are build roots.
+const DATA_PART_TABLES: [u64; 3] = [0x1_4805_9B08, 0x1_4805_9B88, 0x1_4805_9C18];
 /// The function table of the ALC's body state (the actor state the ALC's entry 0x50 gives; its
 /// constructor `FUN_142a1e9c0` stores the table), and the entries of it the ctx's functions
-/// call: the state's number (0x8), the place (0x20), the velocity (0xa8), the water depth
+/// call: the state's number (0x8), the place (0x20), the move velocity at the state's `+0x480`
+/// (0x30, which the ALC's kept velocity takes), the velocity (0xa8), the water depth
 /// (0xb8), the ground distance (0xc0), the ground normal (0xc8), whether the ground is a
 /// character (0xd8), on the ground (0xe0), two bits of the extra network data (0x1c8, 0x1d8),
 /// the state's time (0x240), and the setters of three bits of the extra network data the ALC's
 /// character resize calls (0x1d0, 0x1e0, 0x1f0). They are build roots, so that the machine runs
 /// them as client code on the body state the server fills.
 const BODY_STATE_TABLE: u64 = 0x1_480F_F208;
-const BODY_STATE_ENTRIES: [u64; 14] = [
-    0x8, 0x20, 0xA8, 0xB8, 0xC0, 0xC8, 0xD8, 0xE0, 0x1C8, 0x1D0, 0x1D8, 0x1E0, 0x1F0, 0x240,
+const BODY_STATE_ENTRIES: [u64; 15] = [
+    0x8, 0x20, 0x30, 0xA8, 0xB8, 0xC0, 0xC8, 0xD8, 0xE0, 0x1C8, 0x1D0, 0x1D8, 0x1E0, 0x1F0, 0x240,
 ];
 /// The function table of the paperdoll component (its constructor `FUN_14670b4f0` stores it),
 /// and the entry of it the ctx's weapon tests call: the slot of a slot alias (0x118,
@@ -140,11 +145,11 @@ const BODY_STATE_ENTRIES: [u64; 14] = [
 const PAPERDOLL_TABLE: u64 = 0x1_4853_A220;
 const PAPERDOLL_ENTRIES: [u64; 1] = [0x118];
 /// The function table of the paperdoll's interface at its offset 0x98 (the constructor stores
-/// it), and the entry of it the alias's slot calls: the slot an alias holds now (0x78,
-/// `FUN_1467eb620`, from the active map). Its entry 0xa0, whether a slot is sheathed, the
-/// server answers.
+/// it), and the entries of it the ctx calls: the slot an alias holds now (0x78,
+/// `FUN_1467eb620`, from the active map) and the equip load category (0xf8, `FUN_1467f7d90`,
+/// the ctx's entry 0x1090). Its entry 0xa0, whether a slot is sheathed, the server answers.
 const PAPERDOLL_INTERFACE_TABLE: u64 = 0x1_4853_A6D8;
-const PAPERDOLL_INTERFACE_ENTRIES: [u64; 1] = [0x78];
+const PAPERDOLL_INTERFACE_ENTRIES: [u64; 2] = [0x78, 0xF8];
 /// The function table of the game transform component's transform interface at its offset 0x98
 /// (the constructor `FUN_14161c520` stores it), and the entry of it the ALC's local velocity
 /// `FUN_14483d440` calls: the address of the world transform (0x48, `FUN_140ca34a0`).
@@ -161,6 +166,12 @@ const OBJECT_ENTRIES: [(u64, &[u64]); 6] = [
     (PAPERDOLL_INTERFACE_TABLE, &PAPERDOLL_INTERFACE_ENTRIES),
     (TRANSFORM_INTERFACE_TABLE, &TRANSFORM_INTERFACE_ENTRIES),
 ];
+/// The client's container code that the runtime's functions call, outside the [`READ_AREAS`]:
+/// the clear of a hash table (`FUN_140d7e310`: it frees the nodes of its list and empties its
+/// buckets), the swap of two ordered trees (`FUN_1417fb2a0`) and the clear of an ordered tree
+/// (`FUN_1431b65e0`: it frees its nodes). They are build roots, so that the machine runs them
+/// as client code.
+const RUNTIME_CONTAINER_CODE: [u64; 3] = [0x1_40D7_E310, 0x1_417F_B2A0, 0x1_431B_65E0];
 const RUNTIME_AREA: Range<u64> = 0x1_4607_0000..0x1_460A_0000;
 const STEP_AREA: Range<u64> = 0x1_445D_0000..0x1_4463_0000;
 /// The areas whose functions the reader follows a call into; a call out of them is a built-in.
@@ -662,7 +673,8 @@ fn outside_library(callee: u64) -> bool {
 /// the template's set-up (with the members' set-ups, from [`roots`]) and the making of an
 /// instance and of its owner; the ctx's class ([`CTX_TABLE`]): its table's entries and its
 /// loaders; the entries of the server's objects the script's code calls ([`OBJECT_ENTRIES`]);
-/// and the entries of the script data's bit sets ([`DATA_BIT_SET_TABLES`]).
+/// the entries of the script data's parts ([`DATA_PART_TABLES`]); and the runtime's container
+/// code ([`RUNTIME_CONTAINER_CODE`]). The [`HOST_FUNCTIONS`] are none of them.
 fn build_roots(
     image: &ProgramImage,
     unwind: &(Vec<u64>, HashMap<u64, u64>),
@@ -697,10 +709,12 @@ fn build_roots(
             roots.insert(entry(table, offset / program::ENTRY_BYTES)?);
         }
     }
-    for table in DATA_BIT_SET_TABLES {
+    for table in DATA_PART_TABLES {
         roots.extend(table_entries(image, &code, &loads, table));
     }
     roots.extend(loaders(&loads, unwind, CTX_TABLE)?);
+    roots.extend(RUNTIME_CONTAINER_CODE);
+    roots.retain(|root| !HOST_FUNCTIONS.contains(root));
     Ok(roots)
 }
 
@@ -1289,8 +1303,8 @@ mod tests {
             }
         }
         let loads = table_loads(&image).unwrap();
-        for bit_set in DATA_BIT_SET_TABLES {
-            let entries = table_entries(&image, &code, &loads, bit_set);
+        for part in DATA_PART_TABLES {
+            let entries = table_entries(&image, &code, &loads, part);
             assert!(!entries.is_empty());
             for entry in entries {
                 assert!(table.function(entry).is_some(), "{entry:#x}");
@@ -1303,10 +1317,13 @@ mod tests {
         for function in HOST_FUNCTIONS {
             assert!(table.function(function).is_none(), "{function:#x}");
         }
+        for function in RUNTIME_CONTAINER_CODE {
+            assert!(table.function(function).is_some(), "{function:#x}");
+        }
         for entry in ctx_entries {
             assert_eq!(
                 table.function(entry).is_some(),
-                !LEFT_OUT.contains(&entry),
+                !LEFT_OUT.contains(&entry) && !HOST_FUNCTIONS.contains(&entry),
                 "{entry:#x}"
             );
         }
