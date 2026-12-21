@@ -14,7 +14,11 @@
 //! - the input history the ALC holds at [`ALC_INPUT_HISTORY`], which [`set_input`] moves on
 //!   by one record as the client's moves on before it makes each record;
 //! - the body state the ALC holds at [`ALC_BODY_STATE`] ([`set_body`]), filled from the
-//!   server's own state of the player's body.
+//!   server's own state of the player's body;
+//! - the ALC's client facet at [`ALC_CLIENT_FACET`], whose character resize the server
+//!   answers with the player's own character shape ([`PlayerHost::shape`]);
+//! - the components the ALC's cache holds at [`ALC_COMPONENTS`]: the character component and
+//!   the traversal component, filled with the player slice's character shapes.
 
 use nw_messages::client_input::{Bit8, InputRecord};
 
@@ -24,6 +28,7 @@ use super::machine::{Arguments, Host, Machine, Returned, Target};
 use super::memory::{Pieces, Spans};
 use super::template::make_instance;
 use super::value::{Address, Code, DWORD, ObjectId, QWORD, Region, VECTOR, Value};
+use crate::character::{CapsuleShape, PLAYER_CAPSULE_LINE_M, PLAYER_RADIUS_M};
 
 /// Where the ALC holds its interface: the table the ALC maker `FUN_14482b130` sets at
 /// `+0x98` (`param_1[0x13]`), [`ALC_INTERFACE_TABLE`]. The ctx calls the ALC through it.
@@ -131,6 +136,51 @@ const ALC_ENTITY_ID: u64 = 0x1_4483_c990;
 ///   script as that player's own client runs it, so it answers true.
 const ALC_LOCAL_PLAYER: u64 = 0x1_4484_1b90;
 const TRUE: u128 = 1;
+/// - the client facet's character resize (`FUN_144864ac0`, from the ALC's entry `0x5c0`,
+///   `FUN_144848e20`): it asks the entity's character controller for the shape of the resize
+///   type at its second argument (`CharacterControllerResizeTypes`), with the radius and half
+///   line of that shape. The server's character takes that shape.
+const FACET_RESIZE: u64 = 0x1_4486_4ac0;
+/// The client functions the host answers that the client's code calls directly: the table
+/// leaves them out, so that the machine asks the host for them.
+pub const HOST_FUNCTIONS: [u64; 1] = [FACET_RESIZE];
+
+/// Where the ALC holds its client facet: the facet maker `FUN_1448394e0` makes the
+/// `ActionListComponentClientFacet` (`FUN_14482c2b0`) and stores it here. The ALC's entry
+/// `0x5c0` asks it for the character resize ([`FACET_RESIZE`]), which the host answers, so the
+/// facet has no field the client's code reads.
+const ALC_CLIENT_FACET: i64 = 0x80;
+/// Where the ALC's component cache starts: the interface's entry `0x8f0` (`FUN_14483c1e0`:
+/// interface `+0xe68`) gives it. Each field holds a component of the ALC's entity, as the
+/// type getters of the cache name them:
+const ALC_COMPONENTS: i64 = 0xf00;
+/// - the `TraversalComponent` (`FUN_14416f780`);
+const COMPONENT_TRAVERSAL: i64 = 0x40;
+/// - the `CharacterComponent` (`FUN_141798d90`).
+const COMPONENT_CHARACTER: i64 = 0x48;
+/// The character component's shape (`m_shape`, its reflection `FUN_1417601d0`): the address of
+/// a shape configuration.
+const CHARACTER_SHAPE: i64 = 0x188;
+/// The character component's collider configurations (`m_characterColliderConfigs`, a vector:
+/// its start and its end). `FUN_141713140` takes [`CHARACTER_SHAPE`] when it is empty, and the
+/// player slice (`slices/player.dynamicslice`, build 25810808) holds none.
+const CHARACTER_COLLIDERS_START: i64 = 0x258;
+const CHARACTER_COLLIDERS_END: i64 = 0x260;
+/// The capsule shape configuration's middle line and radius, m (`m_height`, `m_radius`; its
+/// reflection `FUN_141773d90`); the player slice's are 0.8 and 0.41
+/// ([`PLAYER_CAPSULE_LINE_M`], [`PLAYER_RADIUS_M`]).
+const SHAPE_LINE: i64 = 0x10;
+const SHAPE_RADIUS: i64 = 0x14;
+/// The traversal component's resize params (`m_characterControllerResizeParams`, its
+/// reflection `FUN_14416bc60`), and in them the half lines of the shapes other than the
+/// standing one (`m_crouchCapsuleHalfHeight`, `m_crawlCapsuleHalfHeight`,
+/// `m_mountCapsuleHalfHeight`; reflection `FUN_14416b760`).
+const TRAVERSAL_RESIZE: i64 = 0x108;
+const RESIZE_HALF_LINES: [(CapsuleShape, i64); 3] = [
+    (CapsuleShape::Crouch, 0x8),
+    (CapsuleShape::Prone, 0xc),
+    (CapsuleShape::Mount, 0x10),
+];
 
 /// The ctx's tables and its ALC, as its constructor `FUN_144889e30` sets them: its table at
 /// `+0`, the tables of its parts at `+0x8` and `+0x30`, and the ALC at `+0x58`.
@@ -213,7 +263,7 @@ impl InputState {
 }
 
 /// The server's objects of one player script.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PlayerHost {
     objects: Vec<Object>,
     entity: u64,
@@ -221,6 +271,8 @@ pub struct PlayerHost {
     inputs: Vec<u32>,
     /// The state of each input at the current record, by number.
     states: Vec<InputState>,
+    /// The shape of the player's character, as the script last asked for it.
+    shape: CapsuleShape,
 }
 
 impl PlayerHost {
@@ -237,7 +289,14 @@ impl PlayerHost {
                 .map(|name| name_crc(name.as_bytes()))
                 .collect(),
             states: vec![InputState::default(); inputs.len()],
+            shape: CapsuleShape::Default,
         }
+    }
+
+    /// The shape of the player's character: standing until the script asks for another.
+    #[must_use]
+    pub const fn shape(&self) -> CapsuleShape {
+        self.shape
     }
 
     /// A new object with no field.
@@ -337,6 +396,14 @@ impl Host for PlayerHost {
                     .map_or(NO_INPUT, |number| number as u128);
                 Ok(Returned::integer(Value::Bits(number)))
             }
+            Target::Code(Code::Function(FACET_RESIZE)) => {
+                let resize = arguments.integers[1].bits()? & u128::from(u32::MAX);
+                machine.host.shape = usize::try_from(resize)
+                    .ok()
+                    .and_then(|resize| CapsuleShape::ALL.get(resize).copied())
+                    .ok_or(MachineError::NoShape(resize))?;
+                Ok(Returned::integer(Value::Bits(0)))
+            }
             target => Err(MachineError::NoCall(target)),
         }
     }
@@ -412,6 +479,9 @@ pub fn make_player(
     host.fill(alc.at(ALC_INPUT_RECORD), QWORD, Value::Address(record))?;
     host.fill(body_state, QWORD, program(BODY_TABLE))?;
     host.fill(alc.at(ALC_BODY_STATE), QWORD, Value::Address(body_state))?;
+    let facet = host.object();
+    host.fill(alc.at(ALC_CLIENT_FACET), QWORD, Value::Address(facet))?;
+    make_components(host, alc)?;
     host.fill(ctx, QWORD, program(CTX_TABLE))?;
     host.fill(
         ctx.at(CTX_SECOND_TABLE_AT),
@@ -491,7 +561,7 @@ pub fn set_body(
     host.fill(
         at.at(BODY_GROUND_DISTANCE),
         DWORD,
-        Value::Bits(u128::from(body.ground_distance_m.to_bits())),
+        float(body.ground_distance_m),
     )?;
     host.fill(
         at.at(BODY_GROUND_NORMAL),
@@ -503,6 +573,45 @@ pub fn set_body(
         BYTE,
         Value::Bits(u128::from(body.on_character)),
     )
+}
+
+/// Makes the components the ALC's cache holds: the character component, whose shape is the
+/// player's standing capsule, and the traversal component, whose resize params hold the half
+/// lines of the other shapes.
+fn make_components(host: &mut PlayerHost, alc: Address) -> Result<(), MachineError> {
+    let character = host.object();
+    let shape = host.object();
+    let traversal = host.object();
+    let components = alc.at(ALC_COMPONENTS);
+    host.fill(
+        components.at(COMPONENT_CHARACTER),
+        QWORD,
+        Value::Address(character),
+    )?;
+    host.fill(
+        components.at(COMPONENT_TRAVERSAL),
+        QWORD,
+        Value::Address(traversal),
+    )?;
+    host.fill(character.at(CHARACTER_SHAPE), QWORD, Value::Address(shape))?;
+    for offset in [CHARACTER_COLLIDERS_START, CHARACTER_COLLIDERS_END] {
+        host.fill(character.at(offset), QWORD, Value::Bits(0))?;
+    }
+    host.fill(shape.at(SHAPE_LINE), DWORD, float(PLAYER_CAPSULE_LINE_M))?;
+    host.fill(shape.at(SHAPE_RADIUS), DWORD, float(PLAYER_RADIUS_M))?;
+    for (resize, offset) in RESIZE_HALF_LINES {
+        host.fill(
+            traversal.at(TRAVERSAL_RESIZE + offset),
+            DWORD,
+            float(resize.half_line_m()),
+        )?;
+    }
+    Ok(())
+}
+
+/// A float as its bits.
+fn float(value: f32) -> Value {
+    Value::Bits(u128::from(value.to_bits()))
 }
 
 /// Four floats as the bits of a vector, the first in the low bytes.
@@ -1052,5 +1161,42 @@ mod local_data_tests {
             low_byte(ctx_slot(&mut machine, &objects, EXTRA_BIT_7, &[])),
             ON
         );
+    }
+
+    /// The script's character resize (the ctx's entry `0xaf0`, which the step of a sequence's
+    /// stance marker calls) gives the server's character the shape of its resize type and sets
+    /// the body state's stance bits as the client's ALC does (`FUN_144848e20`: bit 6 for
+    /// `Crouch`, bit 7 for `Prone`, bit 5 for `Mount`, none for `Default`).
+    #[test]
+    fn the_script_s_resize_sets_the_server_s_character_shape() {
+        /// The ctx's entries: the resize, and bits 6 and 7 of the extra network data.
+        const RESIZE: i64 = 0xaf0;
+        const EXTRA_BIT_6: i64 = 0xe90;
+        const EXTRA_BIT_7: i64 = 0xe98;
+        /// The extra network data byte of the body state, and its bit 5.
+        const EXTRA_AT: i64 = 0x452;
+        const BIT_5: u128 = 0x20;
+        let script = PlayerScript::load(&repo_layout()).unwrap();
+        let (mut machine, objects) = player_machine(&script);
+        assert_eq!(machine.host.shape(), CapsuleShape::Default);
+        for (resize, shape, bit_6, bit_7, bit_5) in [
+            (1, CapsuleShape::Crouch, ON, OFF, OFF),
+            (2, CapsuleShape::Prone, OFF, ON, OFF),
+            (3, CapsuleShape::Mount, OFF, OFF, BIT_5),
+            (0, CapsuleShape::Default, OFF, OFF, OFF),
+        ] {
+            ctx_slot(&mut machine, &objects, RESIZE, &[Value::Bits(resize)]);
+            assert_eq!(machine.host.shape(), shape);
+            assert_eq!(
+                low_byte(ctx_slot(&mut machine, &objects, EXTRA_BIT_6, &[])),
+                bit_6
+            );
+            assert_eq!(
+                low_byte(ctx_slot(&mut machine, &objects, EXTRA_BIT_7, &[])),
+                bit_7
+            );
+            let extra = machine.read(objects.body.at(EXTRA_AT), BYTE).unwrap();
+            assert_eq!(low_byte(extra) & BIT_5, bit_5);
+        }
     }
 }

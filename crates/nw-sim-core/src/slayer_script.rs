@@ -19,7 +19,9 @@ mod value;
 pub use library::{Environment, Library};
 pub use machine::{Arguments, Host, Machine, Returned, Target};
 pub use memory::Pieces;
-pub use player::{PlayerBody, PlayerHost, PlayerObjects, make_player, set_body, set_input};
+pub use player::{
+    HOST_FUNCTIONS, PlayerBody, PlayerHost, PlayerObjects, make_player, set_body, set_input,
+};
 pub use template::{build_template, make_instance};
 pub use value::{Address, Code, Flags, Instruction, ObjectId, Region, Value};
 
@@ -110,6 +112,9 @@ pub enum MachineError {
         /// The field.
         offset: i64,
     },
+    /// A character shape the client's code asks for that the server's character has not.
+    #[error("the client asks for character shape {0}, which the server's character has not")]
+    NoShape(u128),
     /// A lock another thread holds.
     #[error("{0:?} is held by another thread")]
     Locked(Address),

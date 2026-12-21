@@ -759,11 +759,11 @@ impl CapsuleShape {
     pub const ALL: [Self; 4] = [Self::Default, Self::Crouch, Self::Prone, Self::Mount];
 
     /// Half the shape's middle line, m: the standing shape's half of [`PLAYER_CAPSULE_LINE_M`],
-    /// the others' from the resize params. Inferred: a resize param's half height is half the
-    /// middle line, as the standing shape's `m_height` is its middle line (half a whole capsule
-    /// could not be 0.17 m with the 0.41 m radius). The radius stays [`PLAYER_RADIUS_M`]
-    /// (Inferred: the resize params hold no radius).
-    const fn half_line_m(self) -> f32 {
+    /// the others' from the resize params. Observed: the client's resize (`FUN_1448a2c60`, the
+    /// script context's entry `0xaf0`) gives the controller the standing shape's `m_height`
+    /// times 0.5 and a resize param's half height in the same argument, with the standing
+    /// shape's `m_radius` for every shape: the resize params hold no radius.
+    pub(crate) const fn half_line_m(self) -> f32 {
         match self {
             Self::Default => PLAYER_CAPSULE_LINE_M / 2.0,
             Self::Crouch => CROUCH_CAPSULE_HALF_LINE_M,
