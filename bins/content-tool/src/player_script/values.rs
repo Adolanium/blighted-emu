@@ -98,10 +98,6 @@ impl Values {
                     .map_or(u128::MAX, |bit| bit - 1);
                 self.add(Node::Const(number.checked_shr(shift).unwrap_or(0) & mask))
             }
-            Node::Out { call, slot } => self.add(Node::Out {
-                call,
-                slot: slot + offset,
-            }),
             Node::Unset => value,
             Node::Part {
                 value: inner,
@@ -188,10 +184,6 @@ pub(super) fn map_inputs(node: &Node, map: &mut impl FnMut(NodeId) -> NodeId) ->
             index: index.map(&mut *map),
             scale: *scale,
         },
-        Node::Object { start, pieces } => Node::Object {
-            start: *start,
-            pieces: map_pieces(pieces, map),
-        },
         Node::Join(pieces) => Node::Join(map_pieces(pieces, map)),
         Node::Part {
             value,
@@ -222,8 +214,8 @@ pub(super) fn map_inputs(node: &Node, map: &mut impl FnMut(NodeId) -> NodeId) ->
             result: map(*result),
             size: *size,
         },
-        Node::Slot { object, offset } => Node::Slot {
-            object: map(*object),
+        Node::Slot { table, offset } => Node::Slot {
+            table: map(*table),
             offset: *offset,
         },
         Node::Load {
@@ -238,32 +230,6 @@ pub(super) fn map_inputs(node: &Node, map: &mut impl FnMut(NodeId) -> NodeId) ->
             size: *size,
             index: index.map(&mut *map),
             scale: *scale,
-        },
-        Node::StackLoad {
-            object,
-            size,
-            index,
-            scale,
-        } => Node::StackLoad {
-            object: map_pieces(object, map),
-            size: *size,
-            index: index.map(&mut *map),
-            scale: *scale,
-        },
-        Node::ArrayStore {
-            array,
-            array_size,
-            size,
-            index,
-            scale,
-            value,
-        } => Node::ArrayStore {
-            array: map(*array),
-            array_size: *array_size,
-            size: *size,
-            index: index.map(&mut *map),
-            scale: *scale,
-            value: map(*value),
         },
         Node::Op {
             mnemonic,
@@ -303,7 +269,6 @@ pub(super) fn map_inputs(node: &Node, map: &mut impl FnMut(NodeId) -> NodeId) ->
         | Node::Temp(_)
         | Node::Result(_)
         | Node::FloatResult(_)
-        | Node::Out { .. }
         | Node::StackPointer(_)
         | Node::Unset
         | Node::Var { .. }
@@ -360,6 +325,17 @@ pub(super) fn map_operation(
         } => Operation::Copy {
             target: map(*target),
             source: map(*source),
+            count: map(*count),
+            size: *size,
+        },
+        Operation::Fill {
+            target,
+            value,
+            count,
+            size,
+        } => Operation::Fill {
+            target: map(*target),
+            value: map(*value),
             count: map(*count),
             size: *size,
         },

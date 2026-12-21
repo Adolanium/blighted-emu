@@ -8,12 +8,16 @@
 //! its context and data) and the tools repository `slayer-ctx/` (the reader that checks the
 //! table).
 
+mod library;
 mod machine;
 mod memory;
+mod template;
 mod value;
 
+pub use library::{Environment, Library};
 pub use machine::{Arguments, Host, Machine, Returned, Target};
 pub use memory::Pieces;
+pub use template::build_template;
 pub use value::{Address, Code, Flags, Instruction, ObjectId, Region, Value};
 
 /// A run of the script that cannot go on.
@@ -40,6 +44,10 @@ pub enum MachineError {
     /// Two values that cannot be compared.
     #[error("{0:?} and {1:?} cannot be compared")]
     Compare(Value, Value),
+    /// An instruction with inputs the processor faults on or gives no defined result for (a
+    /// divide by 0, `bsf` of 0).
+    #[error("{0:?} has no defined result for its inputs")]
+    Undefined(Instruction),
     /// An instruction lacks an input.
     #[error("{0:?} lacks input {1}")]
     MissingInput(Instruction, usize),
@@ -99,25 +107,43 @@ pub enum MachineError {
         /// The field.
         offset: i64,
     },
+    /// A variable of the engine's environment the machine does not have, by name CRC.
+    #[error("the environment has no variable {0:#x}")]
+    NoEnvironmentVariable(u32),
+    /// A lock another thread holds.
+    #[error("{0:?} is held by another thread")]
+    Locked(Address),
+    /// A drop of the last hold of a variable the environment keeps.
+    #[error("the last hold of variable holder {0:?} is dropped")]
+    Undropped(Address),
+    /// The code tests an order of two values that have no order.
+    #[error("the code orders two values that have no order ({0:?})")]
+    Unordered(nw_content::player_script::Condition),
+    /// The code called a function that ends the program.
+    #[error("the code called {0:?}, which ends the program")]
+    Ended(Library),
     /// A call the host does not have.
     #[error("the host has no call {0:?}")]
     NoCall(Target),
     /// An error inside a function of the table.
-    #[error("in {function:#x}: {source}")]
+    #[error("in {function:#x} (block {block:#x}): {source}")]
     In {
         /// The function.
         function: u64,
+        /// The block it ran.
+        block: u64,
         /// The error.
         source: Box<MachineError>,
     },
 }
 
 impl MachineError {
-    /// The error as one inside `function`.
+    /// The error as one inside `block` of `function`.
     #[must_use]
-    pub fn within(self, function: u64) -> Self {
+    pub fn within(self, function: u64, block: u64) -> Self {
         Self::In {
             function,
+            block,
             source: Box::new(self),
         }
     }
@@ -128,7 +154,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use nw_content::player_script::{
-        Block, Condition, DataBytes, End, FlagKind, Function, Node, Operation, Piece, PlayerScript,
+        Block, Condition, DataBytes, End, FlagKind, Function, Node, Operation, PlayerScript,
         TempKey, VarKey,
     };
 
@@ -221,7 +247,8 @@ mod tests {
 
     /// The entry: `if ctx.slot_0x770(ctx, 5) != 0x775 { return 0 }`; else it loops a counter
     /// from the ctx field 0x58 down to 0 and returns the helper's result on the count of
-    /// loops.
+    /// loops. The loop's test is the client's `sub reg, 1; jne`: it compares the counter from
+    /// before the loop's path variables are set.
     fn script() -> PlayerScript {
         let entry = function(
             ENTRY,
@@ -230,7 +257,7 @@ mod tests {
                 /* 1 */ Node::Const(5),
                 /* 2 */
                 Node::Slot {
-                    object: 0,
+                    table: 0,
                     offset: INPUT_ON_SLOT,
                 },
                 /* 3 */ Node::Result(ENTRY),
@@ -278,27 +305,24 @@ mod tests {
                 },
                 /* 15 */ Node::Temp(temp(LOOP + 1)),
                 /* 16 */
-                Node::SignFlags {
-                    result: 12,
+                Node::Flags {
+                    kind: FlagKind::Cmp,
+                    first: 9,
+                    second: 13,
                     size: 4,
                 },
                 /* 17 */ Node::Direct(HELPER),
                 /* 18 */ Node::Result(DONE),
                 /* 19 */ Node::Unset,
                 /* 20 */
-                Node::Object {
-                    start: -0x20,
-                    pieces: vec![Piece {
-                        offset: 0,
-                        size: 4,
-                        value: 15,
-                    }],
+                Node::Load {
+                    base: 22,
+                    offset: 0,
+                    size: 4,
+                    index: None,
+                    scale: None,
                 },
-                /* 21 */
-                Node::Out {
-                    call: DONE,
-                    slot: -0x20,
-                },
+                /* 21 */ Node::Temp(temp(DONE)),
                 /* 22 */ Node::StackPointer(-0x20),
             ],
             vec![
@@ -352,12 +376,24 @@ mod tests {
                 Block {
                     start: DONE,
                     operations: vec![
+                        Operation::Store {
+                            base: 22,
+                            offset: 0,
+                            size: 4,
+                            index: None,
+                            scale: None,
+                            value: 15,
+                        },
                         Operation::Call {
                             at: DONE,
                             callee: 17,
-                            arguments: [20, 6, 6, 6],
+                            arguments: [22, 6, 6, 6],
                             floats: [19; 4],
                             stack: Vec::new(),
+                        },
+                        Operation::Let {
+                            key: temp(DONE),
+                            value: 20,
                         },
                         Operation::Store {
                             base: 0,

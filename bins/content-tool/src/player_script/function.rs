@@ -4,9 +4,11 @@
 //! The reader follows the machine code (Windows x64: integer arguments in rcx, rdx, r8, r9,
 //! float arguments in xmm0 to xmm3, then on the stack from entry +0x28) and keeps what each
 //! register and stack slot holds as a value. It gives no value a meaning: an argument stays its
-//! position, a table call on an object stays the object and the offset. Where two paths into a
-//! block hold different values, the block reads a path variable that each path sets on its way
-//! in ([`Operation::Assign`]).
+//! position, a call through an object's table stays the table and the offset. Where two paths
+//! into a block hold different values, the block reads a path variable that each path sets on
+//! its way in ([`Operation::Assign`]). A stack object whose address the code takes (passes on,
+//! stores, or reads and writes at an index) is kept in the frame's memory instead: each read
+//! and write of it is a load or a store, so a write through any copy of its address is seen.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -47,17 +49,35 @@ const RCX: Register = Register::General(1);
 const RSI: Register = Register::General(6);
 const RDI: Register = Register::General(7);
 const XMM0: Register = Register::Vector(0);
-/// The bytes of a vector register: the longest stack copy read as one value.
-const VECTOR_BYTES: u32 = 16;
-/// The caller's stack arguments start this far above the stack pointer at entry; below it is
-/// the caller's spill area.
+/// The caller's stack arguments start this far above the stack pointer at entry (and at a jump
+/// to another function); below it is the caller's spill area.
 const STACK_ARGUMENT_START: i64 = 0x28;
+/// At a call the stack arguments start this far above the stack pointer: the call has not yet
+/// pushed its return address.
+const CALL_STACK_ARGUMENT_START: i64 = STACK_ARGUMENT_START - RETURN_ADDRESS_BYTES;
+const RETURN_ADDRESS_BYTES: i64 = 8;
 /// Bytes of a stack slot, a dword and a vector register.
 const QWORD: u32 = 8;
 const DWORD: u32 = 4;
-/// The end of the frame: the stack slot of the return address (entry rsp). A stack object passed
-/// by pointer may reach this far, and no further.
+/// The end of the frame: the stack slot of the return address (entry rsp). A stack object in the
+/// frame may reach this far, and no further.
 const FRAME_END: i64 = 0;
+/// The end of the home space (the four argument slots the caller keeps above the return
+/// address): a stack object the function keeps there may reach this far.
+const HOME_END: i64 = 0x28;
+/// The end of a stack object that starts at stack slot `start`: the frame's end for one in the
+/// frame, the home space's end for one in the home space; one further up (an argument on the
+/// stack) holds nothing the function wrote.
+const fn object_end(start: i64) -> i64 {
+    if start < FRAME_END {
+        FRAME_END
+    } else if start < HOME_END {
+        HOME_END
+    } else {
+        start
+    }
+}
+
 /// The stack probe a large frame calls before it moves rsp by rax: it touches the new stack
 /// pages and keeps every register.
 const STACK_PROBE: u64 = 0x1_47AA_7EF0;
@@ -402,6 +422,17 @@ fn copy_element(instruction: &Instruction) -> Option<u32> {
     }
 }
 
+/// The element size of a string fill (`stos`).
+fn fill_element(instruction: &Instruction) -> Option<u32> {
+    match instruction.code() {
+        Code::Stosb_m8_AL => Some(1),
+        Code::Stosw_m16_AX => Some(2),
+        Code::Stosd_m32_EAX => Some(4),
+        Code::Stosq_m64_RAX => Some(8),
+        _ => None,
+    }
+}
+
 /// The condition of a conditional jump.
 fn jump_condition(instruction: &Instruction) -> Option<Condition> {
     CONDITION_JUMPS
@@ -452,6 +483,14 @@ impl State {
             _ => self.registers.get(&key).copied(),
         }
     }
+
+    /// Whether a write covers any of the `size` bytes at `slot`.
+    fn touches(&self, slot: i64, size: u32) -> bool {
+        let end = slot + i64::from(size);
+        self.stack
+            .range(..end)
+            .any(|(start, (_, held))| start + i64::from(*held) > slot)
+    }
 }
 
 /// A function as read.
@@ -465,38 +504,62 @@ pub(super) struct Translated {
     pub(super) first_unread: Option<String>,
 }
 
-/// Reads the function at `address` from `code` (its instructions to its end).
+/// Reads the function at `address` from `code` (its instructions to its end). When the code
+/// takes the address of a stack object, the function is read again with the object kept in
+/// memory (see `Reader::memory_objects`).
 pub(super) fn translate(
     address: u64,
     code: &[Instruction],
     program: &mut Program<'_>,
     texts: &mut Texts,
 ) -> Result<Translated, PlayerScriptError> {
-    let mut reader = Reader {
-        program,
-        texts,
-        code,
-        index: code
-            .iter()
-            .enumerate()
-            .map(|(place, instruction)| (instruction.ip(), place))
-            .collect(),
-        values: Values::default(),
-        calls: BTreeSet::new(),
-        first_unread: None,
-        starts: HashSet::new(),
-        operations: Vec::new(),
-        lets: HashMap::new(),
-        flag_uses: Vec::new(),
-        at: address,
-    };
-    let blocks = reader.translate(address)?;
-    Ok(Translated {
-        values: reader.values,
-        blocks,
-        calls: reader.calls,
-        first_unread: reader.first_unread,
-    })
+    let mut memory_objects = Vec::new();
+    loop {
+        let mut reader = Reader {
+            program,
+            texts,
+            code,
+            index: code
+                .iter()
+                .enumerate()
+                .map(|(place, instruction)| (instruction.ip(), place))
+                .collect(),
+            values: Values::default(),
+            calls: BTreeSet::new(),
+            first_unread: None,
+            starts: HashSet::new(),
+            operations: Vec::new(),
+            lets: HashMap::new(),
+            flag_uses: Vec::new(),
+            at: address,
+            memory_objects: memory_objects.clone(),
+            escapes: Vec::new(),
+        };
+        let blocks = reader.translate(address)?;
+        if reader.escapes.is_empty() {
+            return Ok(Translated {
+                values: reader.values,
+                blocks,
+                calls: reader.calls,
+                first_unread: reader.first_unread,
+            });
+        }
+        memory_objects.extend(reader.escapes);
+        memory_objects = joined_objects(memory_objects);
+    }
+}
+
+/// The stack objects (start, end) with the ones that overlap or touch joined, in order.
+fn joined_objects(mut objects: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    objects.sort_unstable();
+    let mut joined: Vec<(i64, i64)> = Vec::new();
+    for (start, end) in objects {
+        match joined.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => joined.push((start, end)),
+        }
+    }
+    joined
 }
 
 /// How a block ends, and the blocks it goes on to with the state on the way in.
@@ -523,6 +586,12 @@ struct Reader<'r, 'p> {
     flag_uses: Vec<(NodeId, Condition, u64)>,
     /// The instruction being read.
     at: u64,
+    /// The stack objects (start, end) kept in memory: each read and write of their bytes is a
+    /// load or a store through the frame.
+    memory_objects: Vec<(i64, i64)>,
+    /// The stack objects (start, end) whose address the code takes and that are not kept in
+    /// memory yet.
+    escapes: Vec<(i64, i64)>,
 }
 
 impl Reader<'_, '_> {
@@ -610,6 +679,19 @@ impl Reader<'_, '_> {
     /// `size` bytes of the value of a stack slot: a whole write, a part of a larger one, smaller
     /// writes joined, the caller's spill area, or unread.
     fn stack_read(&mut self, state: &State, slot: i64, size: u32) -> NodeId {
+        if self.in_memory(slot, size) {
+            let base = self.add(Node::StackPointer(slot));
+            return self.bind(
+                Node::Load {
+                    base,
+                    offset: 0,
+                    size,
+                    index: None,
+                    scale: None,
+                },
+                false,
+            );
+        }
         if let Some((value, held)) = state.stack.get(&slot).copied()
             && held >= size
         {
@@ -668,21 +750,83 @@ impl Reader<'_, '_> {
         self.unread(&format!("stack {}", signed_hex(slot)))
     }
 
-    /// The stack slots from `start` to the frame's end.
-    fn snapshot(state: &State, start: i64) -> Vec<Piece> {
+    /// Whether the bytes from `start` to `end` lie in a stack object kept in memory.
+    fn kept_in_memory(&self, start: i64, end: i64) -> bool {
+        self.memory_objects
+            .iter()
+            .any(|(first, stop)| *first <= start && end <= *stop)
+    }
+
+    /// Whether the `size` bytes at `slot` lie in a stack object kept in memory; bytes across
+    /// the edge of one are kept in memory too from the next reading on.
+    fn in_memory(&mut self, slot: i64, size: u32) -> bool {
+        let end = slot + i64::from(size);
+        if self.kept_in_memory(slot, end) {
+            return true;
+        }
+        if self
+            .memory_objects
+            .iter()
+            .any(|(first, stop)| slot < *stop && *first < end)
+        {
+            self.escapes.push((slot, end));
+        }
+        false
+    }
+
+    /// Keeps the stack object at `start`, to its end or the first saved register, in memory
+    /// from the next reading on: the code reaches it through its address.
+    fn keep_in_memory(&mut self, state: &State, start: i64) {
+        let end = self.unsaved_end(state, start);
+        if start < end && !self.kept_in_memory(start, end) {
+            self.escapes.push((start, end));
+        }
+    }
+
+    /// A value the code passes on or stores: it may reach any place, so the stack object it
+    /// points into, if any, is kept in memory.
+    fn taken(&mut self, state: &State, value: NodeId) {
+        let start = match self.values.node(value) {
+            Node::StackPointer(slot) => Some(*slot),
+            Node::Pointer { base, offset, .. } => {
+                let offset = *offset;
+                self.stack_pointer_of(*base).map(|slot| slot + offset)
+            }
+            _ => None,
+        };
+        if let Some(start) = start {
+            self.keep_in_memory(state, start);
+        }
+    }
+
+    /// The end of the stack object at `start` that holds no saved register: the object's end
+    /// ([`object_end`]) or the first saved register past `start`.
+    fn unsaved_end(&self, state: &State, start: i64) -> i64 {
         state
             .stack
-            .range(start..FRAME_END.max(start))
-            .map(|(slot, (value, size))| Piece {
-                offset: slot - start,
-                size: *size,
-                value: *value,
-            })
-            .collect()
+            .iter()
+            .filter(|(slot, (held, _))| **slot >= start && self.is_saved(*held))
+            .map(|(slot, _)| *slot)
+            .chain([object_end(start)])
+            .min()
+            .expect("the object's end")
     }
 
     /// Writes `value`; a write it overlaps keeps only its bytes outside.
     fn stack_write(&mut self, state: &mut State, slot: i64, size: u32, value: NodeId) {
+        if self.in_memory(slot, size) {
+            let base = self.add(Node::StackPointer(slot));
+            self.operations.push(Operation::Store {
+                base,
+                offset: 0,
+                size,
+                index: None,
+                scale: None,
+                value,
+            });
+            state.fresh.insert(slot);
+            return;
+        }
         let end = slot + i64::from(size);
         let overlapped: Vec<i64> = state
             .stack
@@ -706,34 +850,6 @@ impl Reader<'_, '_> {
         }
         state.stack.insert(slot, (value, size));
         state.fresh.insert(slot);
-    }
-
-    /// A call got a pointer to the stack object at `start`: it may have written anything up to
-    /// the frame's end, but not a saved register (no object holds one) nor the caller's frame. The objects of one call are written back in argument order.
-    fn call_wrote(&mut self, state: &mut State, start: i64, call: u64) {
-        let mut kept = HashSet::new();
-        for (slot, (value, size)) in &state.stack {
-            if self.is_saved(*value) {
-                kept.extend(*slot..*slot + i64::from(*size));
-            }
-        }
-        let mut offset = 0;
-        while start + offset < FRAME_END {
-            let mut run = 0;
-            while start + offset + run < FRAME_END && !kept.contains(&(start + offset + run)) {
-                run += 1;
-            }
-            if run > 0 {
-                let out = self.add(Node::Out {
-                    call,
-                    slot: start + offset,
-                });
-                let size = u32::try_from(run).expect("inside an object");
-                self.stack_write(state, start + offset, size, out);
-                state.fresh.remove(&(start + offset));
-            }
-            offset += run.max(1);
-        }
     }
 
     /// Merges `other` into `entry` (the state on the way into `block`): what both paths agree
@@ -874,28 +990,18 @@ impl Reader<'_, '_> {
                     scale,
                 } => {
                     if let Some(slot) = self.stack_pointer_of(base) {
-                        let object = Self::snapshot(state, slot + offset);
-                        self.bind(
-                            Node::StackLoad {
-                                object,
-                                size,
-                                index,
-                                scale,
-                            },
-                            false,
-                        )
-                    } else {
-                        self.bind(
-                            Node::Load {
-                                base,
-                                offset,
-                                size,
-                                index,
-                                scale,
-                            },
-                            false,
-                        )
+                        self.keep_in_memory(state, slot + offset);
                     }
+                    self.bind(
+                        Node::Load {
+                            base,
+                            offset,
+                            size,
+                            index,
+                            scale,
+                        },
+                        false,
+                    )
                 }
             },
             Operand::Other(text) => self.unread(text),
@@ -963,26 +1069,6 @@ impl Reader<'_, '_> {
             }),
             _ => Err(self.code_error("an address of no memory operand")),
         }
-    }
-
-    /// A stack pointer argument becomes the object written past it.
-    fn argument(&mut self, state: &State, value: NodeId, escaped: &mut Vec<i64>) -> NodeId {
-        if let Some(start) = self.stack_pointer_of(value) {
-            if !escaped.contains(&start) {
-                escaped.push(start);
-            }
-            let object = Self::snapshot(state, start);
-            return self.add(Node::Object {
-                start,
-                pieces: object,
-            });
-        }
-        if let Node::Pointer { base, .. } = self.values.node(value)
-            && self.stack_pointer_of(*base).is_some()
-        {
-            return self.unread("pointer into a stack object");
-        }
-        value
     }
 
     fn flags(&mut self, state: &State) -> NodeId {
@@ -1059,13 +1145,12 @@ impl Reader<'_, '_> {
 
     // Code -----------------------------------------------------------------------------------
 
-    /// The callee and the inputs of a call or a tail jump, and the stack objects it got
-    /// pointers to.
+    /// The callee and the inputs of a call or a tail jump.
     fn call(
         &mut self,
         state: &State,
         instruction: &Instruction,
-    ) -> (NodeId, [NodeId; 4], [NodeId; 4], Vec<NodeId>, Vec<i64>) {
+    ) -> (NodeId, [NodeId; 4], [NodeId; 4], Vec<NodeId>) {
         let callee = if let Some(target) = direct_target(instruction) {
             self.direct(target)
         } else {
@@ -1081,45 +1166,52 @@ impl Reader<'_, '_> {
                     index: None,
                     ..
                 }) => self.add(Node::Slot {
-                    object: base,
+                    table: base,
                     offset,
                 }),
                 _ => callee,
             }
         };
-        self.call_inputs(state, callee)
+        let stack_start = if instruction.mnemonic() == Mnemonic::Call {
+            CALL_STACK_ARGUMENT_START
+        } else {
+            STACK_ARGUMENT_START
+        };
+        self.call_inputs(state, callee, stack_start)
     }
 
-    /// The callee `target`, a function the reader reads next when it lies in a read area.
+    /// The callee `target`, a function the reader reads next when it follows the call.
     fn direct(&mut self, target: u64) -> NodeId {
         self.calls.insert(target);
         self.add(Node::Direct(target))
     }
 
-    /// A call of `callee` from `state`: the callee, the integer, float and stack arguments, and
-    /// the stack objects it gets a pointer to.
+    /// A call of `callee` from `state`, its stack arguments from `stack_start` above the stack
+    /// pointer: the callee and the integer, float and stack arguments.
     fn call_inputs(
         &mut self,
         state: &State,
         callee: NodeId,
-    ) -> (NodeId, [NodeId; 4], [NodeId; 4], Vec<NodeId>, Vec<i64>) {
-        let mut escaped = Vec::new();
+        stack_start: i64,
+    ) -> (NodeId, [NodeId; 4], [NodeId; 4], Vec<NodeId>) {
         let arguments = ARGUMENT_REGISTERS.map(|register| {
             let value = self.full(state, register);
-            self.argument(state, value, &mut escaped)
+            self.taken(state, value);
+            value
         });
         let floats = FLOAT_ARGUMENTS.map(|register| self.full(state, register));
         let mut stack = Vec::new();
-        let mut slot = state.depth + STACK_ARGUMENT_START;
+        let mut slot = state.depth + stack_start;
         while state.fresh.contains(&slot) {
             let value = self.stack_read(state, slot, QWORD);
-            stack.push(self.argument(state, value, &mut escaped));
+            self.taken(state, value);
+            stack.push(value);
             slot += i64::from(QWORD);
         }
-        (callee, arguments, floats, stack, escaped)
+        (callee, arguments, floats, stack)
     }
 
-    fn after_call(&mut self, state: &mut State, at: u64, escaped: &[i64]) {
+    fn after_call(&mut self, state: &mut State, at: u64) {
         for number in VOLATILE_GENERAL {
             state
                 .registers
@@ -1134,9 +1226,6 @@ impl Reader<'_, '_> {
         state.registers.insert(VarKey::Register(RAX), result);
         let float = self.add(Node::FloatResult(at));
         state.registers.insert(VarKey::Register(XMM0), float);
-        for start in escaped {
-            self.call_wrote(state, *start, at);
-        }
         state.fresh.clear();
     }
 
@@ -1178,7 +1267,10 @@ impl Reader<'_, '_> {
                 state.registers.insert(key, value);
             }
             Operand::Memory(memory) => match self.memory(state, memory) {
-                Place::Stack { slot, size } => self.stack_write(state, slot, size, value),
+                Place::Stack { slot, size } => {
+                    self.taken(state, value);
+                    self.stack_write(state, slot, size, value);
+                }
                 Place::Memory {
                     base,
                     offset,
@@ -1187,65 +1279,22 @@ impl Reader<'_, '_> {
                     scale,
                 } => {
                     if let Some(slot) = self.stack_pointer_of(base) {
-                        self.array_store(state, slot + offset, size, index, scale, value)?;
-                    } else {
-                        let base = self.use_value(base, "store");
-                        self.operations.push(Operation::Store {
-                            base,
-                            offset,
-                            size,
-                            index,
-                            scale,
-                            value,
-                        });
+                        self.keep_in_memory(state, slot + offset);
                     }
+                    self.taken(state, value);
+                    let base = self.use_value(base, "store");
+                    self.operations.push(Operation::Store {
+                        base,
+                        offset,
+                        size,
+                        index,
+                        scale,
+                        value,
+                    });
                 }
             },
             _ => return Err(self.code_error("a write to no register or memory")),
         }
-        Ok(())
-    }
-
-    /// A store at index * scale into a stack array: the array (to the frame's end, not past a
-    /// saved register) becomes one value with that element changed.
-    fn array_store(
-        &mut self,
-        state: &mut State,
-        start: i64,
-        size: u32,
-        index: Option<NodeId>,
-        scale: Option<u8>,
-        value: NodeId,
-    ) -> Result<(), PlayerScriptError> {
-        let end = state
-            .stack
-            .iter()
-            .filter(|(slot, (held, _))| **slot >= start && self.is_saved(*held))
-            .map(|(slot, _)| *slot)
-            .chain([FRAME_END])
-            .min()
-            .expect("the frame's end");
-        let array_size = u32::try_from(end - start)
-            .ok()
-            .filter(|size| *size > 0)
-            .ok_or_else(|| self.code_error("a stack array store past the frame"))?;
-        let mut array = self.stack_read(state, start, array_size);
-        if self.is_unread(array) {
-            array = self.add(Node::Unset);
-        }
-        let value = self.use_value(value, "store");
-        let stored = self.bind(
-            Node::ArrayStore {
-                array,
-                array_size,
-                size,
-                index,
-                scale,
-                value,
-            },
-            false,
-        );
-        self.stack_write(state, start, array_size, stored);
         Ok(())
     }
 
@@ -1257,7 +1306,8 @@ impl Reader<'_, '_> {
             // target.
             self.at = start;
             let callee = self.direct(start);
-            let (callee, arguments, floats, stack, _) = self.call_inputs(&state, callee);
+            let (callee, arguments, floats, stack) =
+                self.call_inputs(&state, callee, STACK_ARGUMENT_START);
             let callee = self.use_value(callee, "tail");
             let end = End::Tail {
                 callee,
@@ -1286,7 +1336,7 @@ impl Reader<'_, '_> {
                     {
                         return Ok(self.finish(End::Goto(Some(target)), vec![(target, state)]));
                     }
-                    let (callee, arguments, floats, stack, _) = self.call(&state, &instruction);
+                    let (callee, arguments, floats, stack) = self.call(&state, &instruction);
                     let callee = self.use_value(callee, "tail");
                     let end = End::Tail {
                         callee,
@@ -1305,7 +1355,7 @@ impl Reader<'_, '_> {
                 {
                     // A call the compiler marks as one that does not return (an int3 after it):
                     // the path ends in it, as in a tail call.
-                    let (callee, arguments, floats, stack, _) = self.call(&state, &instruction);
+                    let (callee, arguments, floats, stack) = self.call(&state, &instruction);
                     let callee = self.use_value(callee, "tail");
                     let end = End::Tail {
                         callee,
@@ -1316,8 +1366,7 @@ impl Reader<'_, '_> {
                     return Ok(self.finish(end, Vec::new()));
                 }
                 Mnemonic::Call => {
-                    let (callee, arguments, floats, stack, escaped) =
-                        self.call(&state, &instruction);
+                    let (callee, arguments, floats, stack) = self.call(&state, &instruction);
                     let callee = self.use_value(callee, "call");
                     self.operations.push(Operation::Call {
                         at: address,
@@ -1326,7 +1375,7 @@ impl Reader<'_, '_> {
                         floats,
                         stack,
                     });
-                    self.after_call(&mut state, address, &escaped);
+                    self.after_call(&mut state, address);
                     continue;
                 }
                 Mnemonic::Nop | Mnemonic::Int3 | Mnemonic::Endbr64 => continue,
@@ -1383,6 +1432,12 @@ impl Reader<'_, '_> {
             && instruction.has_rep_prefix()
         {
             return self.repeat_copy(state, element);
+        }
+        if let Some(element) = fill_element(instruction)
+            && instruction.has_rep_prefix()
+        {
+            self.repeat_fill(state, element);
+            return Ok(());
         }
         if name == "xadd" {
             let size = destination.size();
@@ -1603,9 +1658,10 @@ impl Reader<'_, '_> {
         let target = self.full(state, RDI);
         let source = self.full(state, RSI);
         let count = self.full(state, RCX);
-        if self.stack_pointer_of(target).is_some() || self.stack_pointer_of(source).is_some() {
-            self.stack_copy(state, element, target, source, count);
-            return Ok(());
+        for start in [target, source] {
+            if let Some(slot) = self.stack_pointer_of(start) {
+                self.keep_in_memory(state, slot);
+            }
         }
         let target = self.use_value(target, "copy");
         let source = self.use_value(source, "copy");
@@ -1616,19 +1672,8 @@ impl Reader<'_, '_> {
             count,
             size: element,
         });
-        let scale = Some(u8::try_from(element).expect("an element size"));
-        let after_target = self.add(Node::Pointer {
-            base: target,
-            offset: 0,
-            index: Some(count),
-            scale,
-        });
-        let after_source = self.add(Node::Pointer {
-            base: source,
-            offset: 0,
-            index: Some(count),
-            scale,
-        });
+        let after_target = self.run_end(target, count, element);
+        let after_source = self.run_end(source, count, element);
         let zero = self.constant(0);
         state.registers.insert(VarKey::Register(RDI), after_target);
         state.registers.insert(VarKey::Register(RSI), after_source);
@@ -1636,72 +1681,37 @@ impl Reader<'_, '_> {
         Ok(())
     }
 
-    /// A copy to or from the stack of a constant count, at most one vector: one read and one
-    /// write of the whole run.
-    fn stack_copy(
-        &mut self,
-        state: &mut State,
-        element: u32,
-        target: NodeId,
-        source: NodeId,
-        count: NodeId,
-    ) {
-        let total = match *self.values.node(count) {
-            Node::Const(count) => u32::try_from(count)
-                .ok()
-                .and_then(|count| count.checked_mul(element))
-                .filter(|total| (1..=VECTOR_BYTES).contains(total)),
-            _ => None,
-        };
-        let Some(total) = total else {
-            self.unsupported("rep movs on the stack");
-            return;
-        };
-        let value = match self.stack_pointer_of(source) {
-            Some(slot) => self.stack_read(state, slot, total),
-            None => {
-                let base = self.use_value(source, "copy");
-                self.bind(
-                    Node::Load {
-                        base,
-                        offset: 0,
-                        size: total,
-                        index: None,
-                        scale: None,
-                    },
-                    false,
-                )
-            }
-        };
-        match self.stack_pointer_of(target) {
-            Some(slot) => self.stack_write(state, slot, total, value),
-            None => {
-                let base = self.use_value(target, "copy");
-                self.operations.push(Operation::Store {
-                    base,
-                    offset: 0,
-                    size: total,
-                    index: None,
-                    scale: None,
-                    value,
-                });
-            }
+    /// `rep stos`: writes rcx elements of the low bytes of rax from [rdi] on.
+    fn repeat_fill(&mut self, state: &mut State, element: u32) {
+        let target = self.full(state, RDI);
+        if let Some(slot) = self.stack_pointer_of(target) {
+            self.keep_in_memory(state, slot);
         }
-        for (register, start) in [(RDI, target), (RSI, source)] {
-            let after = match self.stack_pointer_of(start) {
-                Some(slot) => Node::StackPointer(slot + i64::from(total)),
-                None => Node::Pointer {
-                    base: start,
-                    offset: i64::from(total),
-                    index: None,
-                    scale: None,
-                },
-            };
-            let after = self.add(after);
-            state.registers.insert(VarKey::Register(register), after);
-        }
+        let value = self.full(state, RAX);
+        let count = self.full(state, RCX);
+        let target = self.use_value(target, "fill");
+        let value = self.use_value(value, "fill");
+        let count = self.use_value(count, "fill");
+        self.operations.push(Operation::Fill {
+            target,
+            value,
+            count,
+            size: element,
+        });
+        let after_target = self.run_end(target, count, element);
         let zero = self.constant(0);
+        state.registers.insert(VarKey::Register(RDI), after_target);
         state.registers.insert(VarKey::Register(RCX), zero);
+    }
+
+    /// The end of a run of `count` elements of `element` bytes from `start`.
+    fn run_end(&mut self, start: NodeId, count: NodeId, element: u32) -> NodeId {
+        self.add(Node::Pointer {
+            base: start,
+            offset: 0,
+            index: Some(count),
+            scale: Some(u8::try_from(element).expect("an element size")),
+        })
     }
 
     /// The stack depth after an instruction that writes rsp.
@@ -1801,25 +1811,33 @@ impl Reader<'_, '_> {
             let keys = at_entry
                 .registers
                 .iter()
-                .map(|(key, held)| (*key, *held))
+                .map(|(key, held)| (*key, *held, 0))
                 .chain(
                     at_entry
                         .stack
                         .iter()
-                        .map(|(slot, (held, _))| (VarKey::Stack(*slot), *held)),
+                        .map(|(slot, (held, size))| (VarKey::Stack(*slot), *held, *size)),
                 )
                 .collect::<Vec<_>>();
-            for (key, held) in keys {
+            for (key, held, size) in keys {
                 // A path that never set the key leaves the variable as it is: the code reads it
                 // only on the paths that set it. An unread value here is checked where it is
-                // used.
+                // used. A stack slot is read as the path holds it: in a wider write (a call's
+                // output) or from smaller writes.
                 let variable = self.add(Node::Var {
                     block: *target,
                     key,
                 });
-                if held == variable
-                    && let Some(value) = state.held(key)
-                {
+                if held != variable {
+                    continue;
+                }
+                let value = match key {
+                    VarKey::Stack(slot) => state
+                        .touches(slot, size)
+                        .then(|| self.stack_read(state, slot, size)),
+                    _ => state.held(key),
+                };
+                if let Some(value) = value {
                     sets.push((variable, value));
                 }
             }

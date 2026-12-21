@@ -8,9 +8,10 @@ use nw_content::player_script::{
 };
 
 use super::MachineError;
+use super::library::{Environment, Library};
 use super::memory::{Pieces, Spans};
 use super::value::{
-    Address, Code, Flags, Instruction, ObjectId, QWORD, Region, Value, flags_of, mask,
+    Address, Code, Flags, Instruction, ObjectId, QWORD, Region, VECTOR, Value, flags_of, mask,
 };
 
 /// The deepest call chain the machine runs (the client's script code calls no deeper than a few
@@ -73,10 +74,10 @@ impl Returned {
 /// What a call goes to that the table does not hold.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Target {
-    /// The function at `slot` of the table of a host object.
+    /// The function at `slot` of a function table the host has.
     Slot {
-        /// The object.
-        object: Address,
+        /// The table.
+        table: Address,
         /// The offset in its table.
         slot: i64,
     },
@@ -135,22 +136,27 @@ pub struct Machine<'s, H> {
     program_held: Spans,
     /// The thread's data.
     pub thread: Pieces,
-    heap: Vec<Pieces>,
+    /// The heap: each allocation, `None` once freed.
+    heap: Vec<Option<Pieces>>,
     frames: HashMap<u32, Pieces>,
     next_frame: u32,
     depth: usize,
+    /// The functions the code registered to run when the program ends (`atexit`).
+    pub exit_functions: Vec<Value>,
+    /// The engine's environment of named variables.
+    pub environment: Environment,
 }
 
 /// What a running function holds.
 struct Run<'f> {
     function: &'f Function,
+    /// The block it runs.
+    block: u64,
     frame: u32,
     arguments: &'f Arguments,
     temps: HashMap<TempKey, Value>,
     variables: HashMap<(u64, VarKey), Value>,
     results: HashMap<u64, Returned>,
-    /// The function's stack right after each call that got a pointer into it.
-    outs: HashMap<u64, Pieces>,
 }
 
 impl<'s, H: Host> Machine<'s, H> {
@@ -177,6 +183,8 @@ impl<'s, H: Host> Machine<'s, H> {
             frames: HashMap::new(),
             next_frame: 0,
             depth: 0,
+            exit_functions: Vec::new(),
+            environment: Environment::default(),
         };
         for function in &script.functions {
             for node in &function.nodes {
@@ -210,11 +218,115 @@ impl<'s, H: Host> Machine<'s, H> {
     /// New memory of the heap.
     pub fn allocate(&mut self) -> Address {
         let number = u32::try_from(self.heap.len()).unwrap_or(u32::MAX);
-        self.heap.push(Pieces::default());
+        self.heap.push(Some(Pieces::default()));
         Address {
             region: Region::Heap(number),
             offset: 0,
         }
+    }
+
+    /// Frees the heap memory at `address` (its start).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError::Gone`] for memory that is no heap allocation or is freed.
+    pub fn free(&mut self, address: Address) -> Result<(), MachineError> {
+        let Region::Heap(number) = address.region else {
+            return Err(MachineError::Gone(address.region));
+        };
+        match self.heap.get_mut(number as usize) {
+            Some(memory @ Some(_)) if address.offset == 0 => {
+                *memory = None;
+                Ok(())
+            }
+            _ => Err(MachineError::Gone(address.region)),
+        }
+    }
+
+    /// The bytes of the C string at `address`, without its 0.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError`] for memory that does not exist or holds no bytes.
+    pub fn c_string(&mut self, address: Address) -> Result<Vec<u8>, MachineError> {
+        let mut bytes = Vec::new();
+        loop {
+            let at =
+                i64::try_from(bytes.len()).map_err(|_| MachineError::Offset(address.offset))?;
+            match self.read(address.at(at), 1)?.bits()? {
+                0 => return Ok(bytes),
+                byte => bytes.push(byte as u8),
+            }
+        }
+    }
+
+    /// Writes `count` bytes of `byte` from `target`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError`] for memory that does not exist or cannot be written.
+    pub fn fill_bytes(
+        &mut self,
+        target: Address,
+        byte: u8,
+        count: u32,
+    ) -> Result<(), MachineError> {
+        let pattern = u128::from_le_bytes([byte; VECTOR as usize]);
+        let mut at = 0;
+        while at < count {
+            let size = (count - at).min(VECTOR);
+            self.write(
+                target.at(i64::from(at)),
+                size,
+                Value::Bits(pattern & mask(size)),
+            )?;
+            at += size;
+        }
+        Ok(())
+    }
+
+    /// Copies `count` bytes from `source` to `target` as memory holds them (whole values, and
+    /// the inside bytes of bits across an end); bytes no write covers are 0. The source is read
+    /// whole before the first write, so the two may overlap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError`] for memory that does not exist, or an end that cuts an address.
+    pub fn copy_bytes(
+        &mut self,
+        target: Address,
+        source: Address,
+        count: u32,
+    ) -> Result<(), MachineError> {
+        let values = match source.region {
+            Region::Heap(_) | Region::Frame(_) | Region::Thread => {
+                self.pieces(source.region)?.range(source.offset, count)?
+            }
+            // Memory the machine reads through its owner (a text, the host, the program's held
+            // bytes): read a qword at a time.
+            Region::Text(_) | Region::Object(_) | Region::Program => {
+                let mut values = Vec::new();
+                let mut at = 0;
+                while at < count {
+                    let size = (count - at).min(QWORD);
+                    let value = self.read(source.at(i64::from(at)), size)?;
+                    values.push((i64::from(at), size, value));
+                    at += size;
+                }
+                values
+            }
+        };
+        self.fill_bytes(target, 0, count)?;
+        for (at, size, value) in values {
+            self.write(target.at(at), size, value)?;
+        }
+        Ok(())
+    }
+
+    /// The id of the thread the code runs on.
+    #[must_use]
+    pub const fn thread_id(&self) -> u128 {
+        THREAD_ID
     }
 
     /// Reads `size` bytes at `address`.
@@ -269,6 +381,7 @@ impl<'s, H: Host> Machine<'s, H> {
             Region::Heap(number) => self
                 .heap
                 .get_mut(number as usize)
+                .and_then(Option::as_mut)
                 .ok_or(MachineError::Gone(region)),
             Region::Program => Ok(&mut self.program),
             Region::Thread => Ok(&mut self.thread),
@@ -276,9 +389,9 @@ impl<'s, H: Host> Machine<'s, H> {
         }
     }
 
-    /// Calls `target` with `arguments`: a function of the table runs here; a table call on an
-    /// object of the machine's memory goes to the function its table names; anything else goes
-    /// to the host.
+    /// Calls `target` with `arguments`: a function of the table or of the library
+    /// ([`Library`]) runs here; a call through a function table of the machine's memory goes to
+    /// the function the table names; anything else goes to the host.
     ///
     /// # Errors
     ///
@@ -292,8 +405,16 @@ impl<'s, H: Host> Machine<'s, H> {
             Target::Code(Code::Function(address)) if self.script.function(address).is_some() => {
                 self.run(address, arguments)
             }
-            Target::Slot { object, slot } if !matches!(object.region, Region::Object(_)) => {
-                let table = self.read(object, QWORD)?.address()?;
+            Target::Code(Code::Function(address)) if let Some(library) = Library::at(address) => {
+                library.run(self, arguments)
+            }
+            Target::Code(Code::Library(library)) => library.run(self, arguments),
+            Target::Code(Code::Import(text))
+                if let Some(library) = Library::import(self.script.text(text)) =>
+            {
+                library.run(self, arguments)
+            }
+            Target::Slot { table, slot } if !matches!(table.region, Region::Object(_)) => {
                 match self.read(table.at(slot), QWORD)? {
                     Value::Code(code) => self.call(Target::Code(code), arguments),
                     Value::Bits(address) => {
@@ -321,35 +442,41 @@ impl<'s, H: Host> Machine<'s, H> {
         }
         let frame = self.next_frame;
         self.next_frame = self.next_frame.wrapping_add(1);
+
         self.frames.insert(frame, Pieces::default());
         self.depth += 1;
         let mut run = Run {
             function,
+            block: address,
             frame,
             arguments,
             temps: HashMap::new(),
             variables: HashMap::new(),
             results: HashMap::new(),
-            outs: HashMap::new(),
         };
         let returned = self.blocks(&mut run);
         self.depth -= 1;
         self.frames.remove(&frame);
-        returned.map_err(|error| error.within(address))
+        returned.map_err(|error| error.within(address, run.block))
     }
 
     fn blocks(&mut self, run: &mut Run<'_>) -> Result<Returned, MachineError> {
         let function = run.function;
         let mut block = Self::block(function, function.address)?;
         loop {
-            for operation in &block.operations {
+            // The path variables are set on the way out: the end reads the values from before.
+            let (moves, body) = match block.operations.split_last() {
+                Some((moves @ Operation::Assign(_), body)) => (Some(moves), body),
+                _ => (None, block.operations.as_slice()),
+            };
+            for operation in body {
                 self.operation(run, operation)?;
             }
             let next = match &block.end {
                 End::Return { rax, xmm0 } => {
                     return Ok(Returned {
-                        integer: self.value(run, *rax)?,
-                        float: self.value(run, *xmm0)?,
+                        integer: self.passed(run, *rax)?,
+                        float: self.passed(run, *xmm0)?,
                     });
                 }
                 End::Branch {
@@ -358,7 +485,7 @@ impl<'s, H: Host> Machine<'s, H> {
                     taken,
                     next,
                 } => {
-                    if self.flags(run, *flags)?.holds(*condition) {
+                    if self.flags(run, *flags)?.holds(*condition)? {
                         *taken
                     } else {
                         *next
@@ -377,7 +504,11 @@ impl<'s, H: Host> Machine<'s, H> {
                     return self.call(target, &arguments);
                 }
             };
+            if let Some(moves) = moves {
+                self.operation(run, moves)?;
+            }
             block = Self::block(function, next)?;
+            run.block = block.start;
         }
     }
 
@@ -408,8 +539,6 @@ impl<'s, H: Host> Machine<'s, H> {
                 let arguments = self.arguments(run, arguments, floats, stack)?;
                 let returned = self.call(target, &arguments)?;
                 run.results.insert(*at, returned);
-                let frame = self.pieces(Region::Frame(run.frame))?.clone();
-                run.outs.insert(*at, frame);
             }
             Operation::Store {
                 base,
@@ -433,24 +562,58 @@ impl<'s, H: Host> Machine<'s, H> {
                     self.value(run, *target)?.address()?,
                     self.value(run, *source)?.address()?,
                 );
+                let total = u32::try_from(self.value(run, *count)?.bits()?)
+                    .ok()
+                    .and_then(|count| count.checked_mul(*size))
+                    .ok_or(MachineError::Size(*size))?;
+                // `rep movs` copies element by element from the start: a target that starts
+                // inside the source reads elements it wrote (the repeated-element fill).
+                let overlaps_forward = target.region == source.region
+                    && source.offset < target.offset
+                    && target.offset < source.offset + i64::from(total);
+                if overlaps_forward {
+                    for at in (0..i64::from(total)).step_by(*size as usize) {
+                        let value = self.read(source.at(at), *size)?;
+                        self.write(target.at(at), *size, value)?;
+                    }
+                } else {
+                    self.copy_bytes(target, source, total)?;
+                }
+            }
+            Operation::Fill {
+                target,
+                value,
+                count,
+                size,
+            } => {
+                let target = self.value(run, *target)?.address()?;
+                let value = self.value(run, *value)?.part(0, *size)?;
                 let count = i64::try_from(self.value(run, *count)?.bits()?)
                     .map_err(|_| MachineError::Size(*size))?;
                 for element in 0..count {
-                    let at = element * i64::from(*size);
-                    let value = self.read(source.at(at), *size)?;
-                    self.write(target.at(at), *size, value)?;
+                    self.write(target.at(element * i64::from(*size)), *size, value)?;
                 }
             }
             Operation::Assign(pairs) => {
+                // A path variable that no path into this block set leaves the variable it would
+                // set as it is: the code reads a variable only on the paths that set it. A value
+                // the reader cannot give is passed on as such (see `passed`).
                 let values = pairs
                     .iter()
-                    .map(|(_, value)| self.value(run, *value))
+                    .map(|(_, value)| match run.function.nodes[*value as usize] {
+                        Node::Var { block, key } if !run.variables.contains_key(&(block, key)) => {
+                            Ok(None)
+                        }
+                        _ => self.passed(run, *value).map(Some),
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 for ((variable, _), value) in pairs.iter().zip(values) {
                     let Node::Var { block, key } = run.function.nodes[*variable as usize] else {
                         return Err(MachineError::NotVariable(*variable));
                     };
-                    run.variables.insert((block, key), value);
+                    if let Some(value) = value {
+                        run.variables.insert((block, key), value);
+                    }
                 }
             }
         }
@@ -459,8 +622,8 @@ impl<'s, H: Host> Machine<'s, H> {
 
     fn target(&mut self, run: &mut Run<'_>, callee: NodeId) -> Result<Target, MachineError> {
         match &run.function.nodes[callee as usize] {
-            Node::Slot { object, offset } => Ok(Target::Slot {
-                object: self.value(run, *object)?.address()?,
+            Node::Slot { table, offset } => Ok(Target::Slot {
+                table: self.value(run, *table)?.address()?,
                 slot: *offset,
             }),
             _ => match self.value(run, callee)? {
@@ -483,7 +646,7 @@ impl<'s, H: Host> Machine<'s, H> {
         stack: &[NodeId],
     ) -> Result<Arguments, MachineError> {
         let mut values = |nodes: &[NodeId]| -> Result<Vec<Value>, MachineError> {
-            nodes.iter().map(|node| self.value(run, *node)).collect()
+            nodes.iter().map(|node| self.passed(run, *node)).collect()
         };
         let as_array = |values: Vec<Value>| -> [Value; REGISTER_ARGUMENTS] {
             std::array::from_fn(|number| values.get(number).copied().unwrap_or(Value::Bits(0)))
@@ -493,6 +656,19 @@ impl<'s, H: Host> Machine<'s, H> {
             floats: as_array(values(floats)?),
             stack: values(stack)?,
         })
+    }
+
+    /// A value passed to a callee or back to the caller. A register the function never set,
+    /// also through a path variable no path into the block set, is passed as such: the table's
+    /// reader checked that no function of the table uses it where it matters.
+    fn passed(&mut self, run: &mut Run<'_>, node: NodeId) -> Result<Value, MachineError> {
+        match run.function.nodes[node as usize] {
+            Node::Unread(_) => Ok(Value::Unset),
+            Node::Var { block, key } if !run.variables.contains_key(&(block, key)) => {
+                Ok(Value::Unset)
+            }
+            _ => self.value(run, node),
+        }
     }
 
     fn flags(&mut self, run: &mut Run<'_>, node: NodeId) -> Result<Flags, MachineError> {
@@ -511,14 +687,20 @@ impl<'s, H: Host> Machine<'s, H> {
         index: Option<NodeId>,
         scale: Option<u8>,
     ) -> Result<Value, MachineError> {
+        let mut base = self.value(run, base)?;
         let by = match index {
             Some(index) => {
-                let index = self.value(run, index)?.bits()? as i64;
+                let mut index = self.value(run, index)?;
+                // With no scale the base and the index add alike: the address may be either.
+                if scale.unwrap_or(1) == 1 && matches!(index, Value::Address(_)) {
+                    std::mem::swap(&mut base, &mut index);
+                }
+                let index = index.bits()? as i64;
                 offset.wrapping_add(index.wrapping_mul(i64::from(scale.unwrap_or(1))))
             }
             None => offset,
         };
-        Ok(match self.value(run, base)? {
+        Ok(match base {
             Value::Address(address) => Value::Address(address.at(by)),
             Value::Bits(bits) => Value::Bits(bits.wrapping_add(by as u128) & mask(QWORD)),
             other => return Err(MachineError::NotAddress(other)),
@@ -577,11 +759,6 @@ impl<'s, H: Host> Machine<'s, H> {
                     .ok_or(MachineError::NoResult(*at))?
                     .float
             }
-            Node::Out { call, slot } => run
-                .outs
-                .get(call)
-                .ok_or(MachineError::NoResult(*call))?
-                .read_from(*slot),
             Node::Pointer {
                 base,
                 offset,
@@ -592,17 +769,6 @@ impl<'s, H: Host> Machine<'s, H> {
                 region: Region::Frame(run.frame),
                 offset: *slot,
             }),
-            Node::Object { start, pieces } => {
-                let object = Address {
-                    region: Region::Frame(run.frame),
-                    offset: *start,
-                };
-                for piece in pieces {
-                    let value = self.value(run, piece.value)?;
-                    self.write(object.at(piece.offset), piece.size, value)?;
-                }
-                Value::Address(object)
-            }
             Node::Part {
                 value,
                 offset,
@@ -653,7 +819,7 @@ impl<'s, H: Host> Machine<'s, H> {
                 Value::Flags(flags_of(*kind, first, second, *size)?)
             }
             Node::SignFlags { result, size } => {
-                Value::Flags(Flags::of_result(self.value(run, *result)?.bits()?, *size))
+                Value::Flags(Flags::of_value(self.value(run, *result)?, *size)?)
             }
             Node::Direct(address) => Value::Code(Code::Function(*address)),
             Node::Slot { .. } => return Err(MachineError::SlotAsValue(node)),
@@ -666,40 +832,6 @@ impl<'s, H: Host> Machine<'s, H> {
             } => {
                 let address = self.place(run, *base, *offset, *index, *scale)?.address()?;
                 self.read(address, *size)?
-            }
-            Node::StackLoad {
-                object,
-                size,
-                index,
-                scale,
-            } => {
-                let object = self.joined(run, object)?;
-                let at = match index {
-                    Some(index) => {
-                        self.value(run, *index)?.bits()? as i64 * i64::from(scale.unwrap_or(1))
-                    }
-                    None => 0,
-                };
-                object.read(at, *size)?
-            }
-            Node::ArrayStore {
-                array,
-                array_size,
-                size,
-                index,
-                scale,
-                value,
-            } => {
-                let mut stored = Pieces::default();
-                stored.write(0, *array_size, self.value(run, *array)?)?;
-                let at = match index {
-                    Some(index) => {
-                        self.value(run, *index)?.bits()? as i64 * i64::from(scale.unwrap_or(1))
-                    }
-                    None => 0,
-                };
-                stored.write(at, *size, self.value(run, *value)?)?;
-                stored.read(0, *array_size)?
             }
             Node::Op {
                 mnemonic,
@@ -723,7 +855,7 @@ impl<'s, H: Host> Machine<'s, H> {
                 instruction.apply(*size, values)?
             }
             Node::Predicate { condition, flags } => {
-                Value::Bits(u128::from(self.flags(run, *flags)?.holds(*condition)))
+                Value::Bits(u128::from(self.flags(run, *flags)?.holds(*condition)?))
             }
             Node::Select {
                 condition,
@@ -732,7 +864,7 @@ impl<'s, H: Host> Machine<'s, H> {
                 kept,
                 size,
             } => {
-                let picked = if self.flags(run, *flags)?.holds(*condition) {
+                let picked = if self.flags(run, *flags)?.holds(*condition)? {
                     chosen
                 } else {
                     kept

@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use super::MachineError;
-use super::value::{VECTOR, Value, mask};
+use super::value::{QWORD, VECTOR, Value, mask};
 
 const BITS_PER_BYTE: u32 = 8;
 
@@ -26,6 +26,11 @@ impl Pieces {
     pub fn write(&mut self, offset: i64, size: u32, value: Value) -> Result<(), MachineError> {
         if size == 0 || size > VECTOR {
             return Err(MachineError::Size(size));
+        }
+        if size == VECTOR && !matches!(value, Value::Bits(_) | Value::Flags(_)) {
+            let qword = i64::from(QWORD);
+            self.write(offset, QWORD, value.half(0)?)?;
+            return self.write(offset + qword, QWORD, value.half(1)?);
         }
         let end = offset + i64::from(size);
         let touched: Vec<(i64, (u32, Value))> = self
@@ -90,25 +95,29 @@ impl Pieces {
         if size == 0 || size > VECTOR {
             return Err(MachineError::Size(size));
         }
+        let end = offset + i64::from(size);
+        if size == VECTOR
+            && self
+                .covered(offset, end)
+                .any(|(_, _, value)| !matches!(value, Value::Bits(_)))
+        {
+            let qword = i64::from(QWORD);
+            return Value::of_halves(self.read(offset, QWORD)?, self.read(offset + qword, QWORD)?);
+        }
         if let Some((_, value)) = self.pieces.get(&offset)
             && !matches!(value, Value::Bits(_))
         {
             return value.part(0, size);
         }
-        let end = offset + i64::from(size);
         let mut bits = 0u128;
-        for (start, (held, value)) in self
-            .pieces
-            .range(offset - i64::from(VECTOR) + 1..end)
-            .filter(|(start, (held, _))| **start + i64::from(*held) > offset)
-        {
-            let Value::Bits(piece) = *value else {
-                return Err(MachineError::PartOfAddress(*value));
+        for (start, held, value) in self.covered(offset, end) {
+            let Value::Bits(piece) = value else {
+                return Err(MachineError::PartOfAddress(value));
             };
-            let piece = piece & mask(*held);
-            let placed = if *start >= offset {
+            let piece = piece & mask(held);
+            let placed = if start >= offset {
                 let shift =
-                    u32::try_from(start - offset).map_err(|_| MachineError::Offset(*start))?;
+                    u32::try_from(start - offset).map_err(|_| MachineError::Offset(start))?;
                 piece.checked_shl(shift * BITS_PER_BYTE).unwrap_or(0)
             } else {
                 let shift =
@@ -120,23 +129,35 @@ impl Pieces {
         Ok(Value::Bits(bits & mask(size)))
     }
 
-    /// The value from `offset` on: a whole value that starts there, else the bits of the 16
-    /// bytes from it up to the first value that is not bits.
-    #[must_use]
-    pub fn read_from(&self, offset: i64) -> Value {
-        if let Some((_, value)) = self.pieces.get(&offset)
-            && !matches!(value, Value::Bits(_))
-        {
-            return *value;
+    /// The values of the `size` bytes from `offset`, each with its offset from `offset` and its
+    /// size: whole values that lie inside, and the inside bytes of bits that lie across an end.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError::PartOfAddress`] when an end cuts an address or other value that
+    /// is not bits.
+    pub fn range(&self, offset: i64, size: u32) -> Result<Vec<(i64, u32, Value)>, MachineError> {
+        let end = offset + i64::from(size);
+        let mut values = Vec::new();
+        for (start, held, value) in self.covered(offset, end) {
+            let (from, to) = (start.max(offset), (start + i64::from(held)).min(end));
+            let inside = u32::try_from(to - from).map_err(|_| MachineError::Offset(from))?;
+            let value = if inside == held {
+                value
+            } else {
+                value.part(from - start, inside)?
+            };
+            values.push((from - offset, inside, value));
         }
-        let mut size = VECTOR;
-        while size > 0 {
-            if let Ok(value) = self.read(offset, size) {
-                return value;
-            }
-            size -= 1;
-        }
-        Value::Bits(0)
+        Ok(values)
+    }
+
+    /// The values written over the bytes from `offset` to `end`: (start, size, value).
+    fn covered(&self, offset: i64, end: i64) -> impl Iterator<Item = (i64, u32, Value)> + '_ {
+        self.pieces
+            .range(offset - i64::from(VECTOR) + 1..end)
+            .filter(move |(start, (held, _))| **start + i64::from(*held) > offset)
+            .map(|(start, (held, value))| (*start, *held, *value))
     }
 
     /// Forgets every value.
@@ -229,12 +250,37 @@ mod tests {
     }
 
     #[test]
-    fn bytes_and_the_value_from_an_offset() {
+    fn bytes_read_back_at_any_offset() {
         let mut memory = Pieces::default();
         memory.write_bytes(0x10, &[1, 2, 3, 4, 5]).unwrap();
         assert_eq!(memory.read(0x11, 2).unwrap(), Value::Bits(0x0302));
-        assert_eq!(memory.read_from(0x13), Value::Bits(0x0504));
-        memory.write(0x20, 8, address()).unwrap();
-        assert_eq!(memory.read_from(0x20), address());
+        assert_eq!(memory.read(0x13, 2).unwrap(), Value::Bits(0x0504));
+    }
+
+    #[test]
+    fn a_vector_over_a_pointer_keeps_both_halves() {
+        let mut memory = Pieces::default();
+        memory.write(0, QWORD, address()).unwrap();
+        memory.write(8, QWORD, Value::Bits(7)).unwrap();
+        let vector = memory.read(0, VECTOR).unwrap();
+        assert_eq!(vector.part(0, QWORD).unwrap(), address());
+        assert_eq!(vector.part(8, QWORD).unwrap(), Value::Bits(7));
+        memory.write(0x20, VECTOR, vector).unwrap();
+        assert_eq!(memory.read(0x20, QWORD).unwrap(), address());
+        assert_eq!(memory.read(0x28, QWORD).unwrap(), Value::Bits(7));
+        memory.write(0x40, VECTOR, address()).unwrap();
+        assert_eq!(memory.read(0x48, QWORD).unwrap(), Value::Bits(0));
+    }
+
+    #[test]
+    fn a_range_gives_whole_values_and_cut_bits() {
+        let mut memory = Pieces::default();
+        memory.write(0, 4, Value::Bits(0x4433_2211)).unwrap();
+        memory.write(8, 8, address()).unwrap();
+        assert_eq!(
+            memory.range(2, 0x20).unwrap(),
+            vec![(0, 2, Value::Bits(0x4433)), (6, 8, address())]
+        );
+        assert!(memory.range(10, 4).is_err());
     }
 }

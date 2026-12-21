@@ -7,7 +7,7 @@
 use std::fmt::Write as _;
 
 use nw_content::player_script::{
-    Block, End, Function, Node, NodeId, Operation, Piece, PlayerScript, TempKey, VarKey,
+    Block, End, Function, Node, NodeId, Operation, PlayerScript, TempKey, VarKey,
 };
 
 use super::function::signed_hex;
@@ -123,6 +123,17 @@ impl Writer<'_> {
                 self.rest_open(out, &[*source, *count]);
                 let _ = write!(out, ", {size}]");
             }
+            Operation::Fill {
+                target,
+                value,
+                count,
+                size,
+            } => {
+                out.push_str("[\"fill\", ");
+                self.value(out, *target);
+                self.rest_open(out, &[*value, *count]);
+                let _ = write!(out, ", {size}]");
+            }
             Operation::Assign(pairs) => {
                 out.push_str("[\"assign\", [");
                 for (number, (variable, value)) in pairs.iter().enumerate() {
@@ -211,20 +222,6 @@ impl Writer<'_> {
         }
     }
 
-    /// `{"0x0": [size, value], ...}`: a stack object.
-    fn object(&self, out: &mut String, pieces: &[Piece]) {
-        out.push('{');
-        for (number, piece) in pieces.iter().enumerate() {
-            if number > 0 {
-                out.push_str(", ");
-            }
-            let _ = write!(out, "\"{}\": [{}, ", signed_hex(piece.offset), piece.size);
-            self.value(out, piece.value);
-            out.push(']');
-        }
-        out.push('}');
-    }
-
     fn value(&self, out: &mut String, id: NodeId) {
         match &self.nodes[id as usize] {
             Node::Arg(number) => {
@@ -269,9 +266,6 @@ impl Writer<'_> {
             Node::FloatResult(call) => {
                 let _ = write!(out, "[\"fresult\", {call}]");
             }
-            Node::Out { call, slot } => {
-                let _ = write!(out, "[\"out\", {call}, {slot}]");
-            }
             Node::Pointer {
                 base,
                 offset,
@@ -288,11 +282,6 @@ impl Writer<'_> {
             }
             Node::StackPointer(slot) => {
                 let _ = write!(out, "[\"stack_pointer\", {slot}]");
-            }
-            Node::Object { start, pieces } => {
-                let _ = write!(out, "[\"object\", {start}, ");
-                self.object(out, pieces);
-                out.push(']');
             }
             Node::Part {
                 value,
@@ -361,9 +350,9 @@ impl Writer<'_> {
             Node::Direct(address) => {
                 let _ = write!(out, "[\"direct\", {address}]");
             }
-            Node::Slot { object, offset } => {
+            Node::Slot { table, offset } => {
                 out.push_str("[\"slot\", ");
-                self.value(out, *object);
+                self.value(out, *table);
                 let _ = write!(out, ", {offset}]");
             }
             Node::Load {
@@ -380,36 +369,6 @@ impl Writer<'_> {
                 out.push_str(", ");
                 optional_number(out, *scale);
                 out.push(']');
-            }
-            Node::StackLoad {
-                object,
-                size,
-                index,
-                scale,
-            } => {
-                out.push_str("[\"stack_load\", ");
-                self.object(out, object);
-                let _ = write!(out, ", {size}, ");
-                self.optional(out, *index);
-                out.push_str(", ");
-                optional_number(out, *scale);
-                out.push(']');
-            }
-            Node::ArrayStore {
-                array,
-                array_size,
-                size,
-                index,
-                scale,
-                value,
-            } => {
-                out.push_str("[\"array_store\", ");
-                self.value(out, *array);
-                let _ = write!(out, ", {array_size}, {size}, ");
-                self.optional(out, *index);
-                out.push_str(", ");
-                optional_number(out, *scale);
-                self.rest(out, &[*value]);
             }
             Node::Op {
                 mnemonic,

@@ -3664,6 +3664,7 @@ dependencies = [
 name = "nw-sim-core"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "metrics",
  "nw-content",
  "nw-formats",

@@ -8,14 +8,21 @@
 //!   constructor alone ([`roots`]): of each member it builds, entries 2 to 5 of a state's
 //!   function table (its body, its condition and its two answers about other states), entry 2
 //!   of a sequence's or another member's table (its play function), and the function entry 1
-//!   of a plain member object's table runs (a sequence step names such an object).
-//! - The script constructor itself: the server builds the script object with it.
-//! - The Slayer runtime ([`runtime_roots`]): the entries of the script instance's table and its
-//!   constructors, and of each step class the sequences make, its table's entries and its
-//!   constructors.
+//!   of a plain member object's table runs (a sequence step names such an object). Entry 1 of
+//!   a state's, a sequence's or another member's table is its set-up: the member's register
+//!   call puts it on a list, and the template's set-up runs entry 1 of each member of the lists.
+//!   Another member's constructor puts a registrar of its own on a list itself
+//!   ([`SET_UP_LISTS`]); entry 1 of the registrar's table is a set-up too.
+//! - The classes that build the script object ([`TEMPLATE_CLASS_TABLES`]: the script module
+//!   with its builder, the script object, its base class) and the Slayer runtime
+//!   ([`runtime_roots`]: the script instance's class and each step class the sequences make):
+//!   of each class, its table's entries and its constructors.
 //! - Then every function of the read areas ([`READ_AREAS`]: the script's, the runtime's and the
 //!   step classes' code) that those call or jump to, to the end. A call out of the areas stays a
 //!   call of that address: the server has each one as a built-in.
+//! - The server builds the script object with the client's own code: every function the build
+//!   reaches ([`build_roots`]) is read wherever it lies, except the library the machine runs
+//!   itself ([`Library`]).
 //! - A function ends at the next function of the program's unwind table or the next known
 //!   function; a chained unwind entry is a part of the function its chain ends in.
 //!
@@ -36,10 +43,11 @@ use std::path::{Path, PathBuf};
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use nw_content::layout::write_atomic;
 use nw_content::player_script::{Function, Node, NodeId, Operation, PlayerScript};
+use nw_sim_core::slayer_script::Library;
 
 use crate::slayer_recipes::{
-    GAME_PROGRAM, MemberKind, ProgramImage, SCRIPT_CONSTRUCTOR, SlayerRecipesError, member_code,
-    placed_objects, script_constructor,
+    GAME_PROGRAM, MemberKind, ProgramImage, SlayerRecipesError, member_code, placed_objects,
+    script_constructor,
 };
 use program::Program;
 use values::Texts;
@@ -50,6 +58,20 @@ const SCRIPT_AREA: Range<u64> = 0x1_4180_0000..0x1_4260_0000;
 /// findings 2026-12-20 section 3.1). The code of its methods, constructors and helpers lies in
 /// [`RUNTIME_AREA`]; the code of the step classes' methods in [`STEP_AREA`].
 const RUNTIME_TABLE: u64 = 0x1_484B_B6D8;
+/// The tables of the classes that build the script template, so that the machine builds it with
+/// the client's own code: the script module's (its static initializer `FUN_1400b0b20` stores
+/// it; entry 1 is the builder, which allocates the template and runs its constructor and its
+/// entry 1), the template's own (the constructor stores it first) and its base class's
+/// (`SlayerScriptTemplate`; the base constructor `FUN_14029ad80` stores it).
+const MODULE_TABLE: u64 = 0x1_4805_0CD0;
+const TEMPLATE_TABLE: u64 = 0x1_4805_2118;
+const TEMPLATE_BASE_TABLE: u64 = 0x1_47EF_9768;
+const TEMPLATE_CLASS_TABLES: [u64; 3] = [MODULE_TABLE, TEMPLATE_TABLE, TEMPLATE_BASE_TABLE];
+/// The entry of the module's table that builds the template (`FUN_14180ebb0`), and the entries
+/// of the template's table its set-up runs: entry 1 (`FUN_146088b20`, the builder's last call)
+/// and the entries 2 to 6 it calls.
+const BUILDER_ENTRY: u64 = 1;
+const TEMPLATE_SET_UP_ENTRIES: Range<u64> = 1..7;
 const RUNTIME_AREA: Range<u64> = 0x1_4607_0000..0x1_460A_0000;
 const STEP_AREA: Range<u64> = 0x1_445D_0000..0x1_4463_0000;
 /// The areas whose functions the reader follows a call into; a call out of them is a built-in.
@@ -74,6 +96,13 @@ const LEA_BYTES: usize = 7;
 /// sequence's and another member's entry 2, a state's entries 2 to 5.
 const SEQUENCE_ENTRIES: Range<u64> = 2..3;
 const STATE_ENTRIES: Range<u64> = 2..6;
+/// The entry of a member's function table that sets the member up when the template is built.
+const MEMBER_SET_UP_ENTRY: u64 = 1;
+/// The heads of the lists of registrars the template's set-up walks (`DAT_14a3278f8`,
+/// `DAT_14a327908`, `DAT_14a327910`, `DAT_14a327918`; entries 3 to 6 of its table walk them and
+/// run entry 1 of each registrar's table). A member's register call puts it on one; another
+/// member's constructor puts a registrar of its own on one itself.
+const SET_UP_LISTS: [u64; 4] = [0x1_4A32_78F8, 0x1_4A32_7908, 0x1_4A32_7910, 0x1_4A32_7918];
 /// The entry of a plain member object's table that runs its function.
 const OBJECT_CALL_ENTRY: u64 = 1;
 /// Bytes of a function table entry.
@@ -144,13 +173,44 @@ pub fn build_player_script(
     let image = ProgramImage::parse(bytes)?;
     let mut program = Program::new(&image)?;
     let unwind = program.unwind_owners()?;
-    let mut roots = roots(&image)?;
+    let (mut roots, set_ups) = roots(&image)?;
+    roots.extend(&set_ups);
     let mut texts = Texts::default();
     let mut done = BTreeMap::new();
-    translate_all(&mut program, &mut texts, &roots, &unwind, &mut done)?;
+    translate_all(
+        &mut program,
+        &mut texts,
+        &roots,
+        &unwind,
+        &mut done,
+        in_read_area,
+    )?;
     let runtime = runtime_roots(&image, &unwind, &done)?;
-    translate_all(&mut program, &mut texts, &runtime, &unwind, &mut done)?;
+    translate_all(
+        &mut program,
+        &mut texts,
+        &runtime,
+        &unwind,
+        &mut done,
+        in_read_area,
+    )?;
     roots.extend(runtime);
+    let mut build = build_roots(&image, &unwind)?;
+    build.extend(set_ups);
+    loop {
+        let unread = unread_callees(&done, &build);
+        if unread.is_empty() {
+            break;
+        }
+        translate_all(
+            &mut program,
+            &mut texts,
+            &unread,
+            &unwind,
+            &mut done,
+            outside_library,
+        )?;
+    }
     let mut unread = Vec::new();
     let mut calls = BTreeSet::new();
     let mut functions = Vec::new();
@@ -273,9 +333,44 @@ fn object_table(code: &[Instruction]) -> Option<u64> {
         .next_back()
 }
 
-/// The script constructor (the server builds the script object with it, as the client does), and
-/// the functions the runtime calls on the script object.
-fn roots(image: &ProgramImage) -> Result<BTreeSet<u64>, PlayerScriptError> {
+/// The tables of the registrars a constructor puts on a set-up list itself ([`SET_UP_LISTS`]):
+/// for each store of a register into a list head, the last `lea reg, [rip + table]` stored at
+/// that register.
+fn registrar_tables(code: &[Instruction]) -> Vec<u64> {
+    code.iter()
+        .filter(|store| {
+            store.mnemonic() == Mnemonic::Mov
+                && store.op0_kind() == OpKind::Memory
+                && store.is_ip_rel_memory_operand()
+                && SET_UP_LISTS.contains(&store.ip_rel_memory_address())
+                && store.op1_kind() == OpKind::Register
+        })
+        .filter_map(|store| {
+            let registrar = store.op1_register();
+            code.windows(2)
+                .filter(|pair| {
+                    let [lea, table_store] = pair else {
+                        return false;
+                    };
+                    lea.mnemonic() == Mnemonic::Lea
+                        && lea.is_ip_rel_memory_operand()
+                        && table_store.mnemonic() == Mnemonic::Mov
+                        && table_store.op0_kind() == OpKind::Memory
+                        && table_store.memory_base() == registrar
+                        && table_store.memory_index() == Register::None
+                        && table_store.memory_displacement64() == 0
+                        && table_store.op1_kind() == OpKind::Register
+                        && table_store.op1_register() == lea.op0_register()
+                })
+                .map(|pair| pair[0].ip_rel_memory_address())
+                .next_back()
+        })
+        .collect()
+}
+
+/// The functions the runtime calls on the script object, and the members' set-ups, read from
+/// the script constructor.
+fn roots(image: &ProgramImage) -> Result<(BTreeSet<u64>, BTreeSet<u64>), PlayerScriptError> {
     let mut constructors: BTreeMap<u64, u64> = BTreeMap::new();
     for placed in placed_objects(&script_constructor(image)) {
         constructors
@@ -290,10 +385,15 @@ fn roots(image: &ProgramImage) -> Result<BTreeSet<u64>, PlayerScriptError> {
             ))
     };
     let mut functions = BTreeSet::new();
+    let mut set_ups = BTreeSet::new();
     let mut plain = BTreeSet::new();
     let constructors: BTreeSet<u64> = constructors.into_values().collect();
     for constructor in constructors {
-        let Some(member) = member_code(&until_return(image, constructor)) else {
+        let code = until_return(image, constructor);
+        for table in registrar_tables(&code) {
+            set_ups.insert(entry(table, MEMBER_SET_UP_ENTRY)?);
+        }
+        let Some(member) = member_code(&code) else {
             plain.insert(constructor);
             continue;
         };
@@ -304,6 +404,7 @@ fn roots(image: &ProgramImage) -> Result<BTreeSet<u64>, PlayerScriptError> {
         for number in entries {
             functions.insert(entry(member.table, number)?);
         }
+        set_ups.insert(entry(member.table, MEMBER_SET_UP_ENTRY)?);
     }
     for constructor in plain {
         let table =
@@ -322,8 +423,7 @@ fn roots(image: &ProgramImage) -> Result<BTreeSet<u64>, PlayerScriptError> {
             .next_back();
         functions.insert(jump.unwrap_or(wrapper));
     }
-    functions.insert(SCRIPT_CONSTRUCTOR.start);
-    Ok(functions)
+    Ok((functions, set_ups))
 }
 
 /// {function: end}: the next begin of another function's unwind entry or of a known function
@@ -396,14 +496,74 @@ fn decode_ranges(
     code
 }
 
-/// Adds to `done` (address: function as read) `functions` and every function of the
-/// [`READ_AREAS`] they reach.
+/// Whether the reader follows a call to `callee` of a script or runtime function: when it lies in
+/// the [`READ_AREAS`].
+fn in_read_area(callee: u64) -> bool {
+    READ_AREAS.iter().any(|area| area.contains(&callee))
+}
+
+/// Whether the reader follows a call to `callee` of the template's build: when the machine does
+/// not run it itself.
+fn outside_library(callee: u64) -> bool {
+    Library::at(callee).is_none()
+}
+
+/// The functions the template's build runs: the loaders of its classes' tables, the builder and
+/// the template's set-up (with the members' set-ups, from [`roots`]).
+fn build_roots(
+    image: &ProgramImage,
+    unwind: &(Vec<u64>, HashMap<u64, u64>),
+) -> Result<BTreeSet<u64>, PlayerScriptError> {
+    let loads = table_loads(image)?;
+    let entry = |table: u64, number: u64| {
+        image
+            .u64_at(table + number * TABLE_ENTRY_BYTES)
+            .ok_or(PlayerScriptError::Program(
+                "a template class table outside the program",
+            ))
+    };
+    let mut roots = BTreeSet::from([entry(MODULE_TABLE, BUILDER_ENTRY)?]);
+    for number in TEMPLATE_SET_UP_ENTRIES {
+        roots.insert(entry(TEMPLATE_TABLE, number)?);
+    }
+    for table in TEMPLATE_CLASS_TABLES {
+        roots.extend(loaders(&loads, unwind, table)?);
+    }
+    Ok(roots)
+}
+
+/// The functions not in `done` that the functions reached from `roots` call, except the
+/// machine's library.
+fn unread_callees(
+    done: &BTreeMap<u64, function::Translated>,
+    roots: &BTreeSet<u64>,
+) -> BTreeSet<u64> {
+    let mut reached = BTreeSet::new();
+    let mut unread = BTreeSet::new();
+    let mut todo: Vec<u64> = roots.iter().copied().collect();
+    while let Some(address) = todo.pop() {
+        if !outside_library(address) || !reached.insert(address) {
+            continue;
+        }
+        match done.get(&address) {
+            Some(translated) => todo.extend(translated.calls.iter().copied()),
+            None => {
+                unread.insert(address);
+            }
+        }
+    }
+    unread
+}
+
+/// Adds to `done` (address: function as read) `functions` and every function they reach that
+/// `follow` takes.
 fn translate_all(
     program: &mut Program<'_>,
     texts: &mut Texts,
     functions: &BTreeSet<u64>,
     unwind: &(Vec<u64>, HashMap<u64, u64>),
     done: &mut BTreeMap<u64, function::Translated>,
+    follow: fn(u64) -> bool,
 ) -> Result<(), PlayerScriptError> {
     let mut todo: BTreeSet<u64> = functions
         .iter()
@@ -421,9 +581,7 @@ fn translate_all(
         todo = todo
             .iter()
             .flat_map(|address| done[address].calls.iter().copied())
-            .filter(|callee| {
-                READ_AREAS.iter().any(|area| area.contains(callee)) && !done.contains_key(callee)
-            })
+            .filter(|callee| follow(*callee) && !done.contains_key(callee))
             .collect();
     }
     Ok(())
@@ -589,9 +747,10 @@ fn step_tables(
         .collect()
 }
 
-/// The Slayer runtime's functions: the entries of the script instance's table and its
-/// constructors, and of each step class the read functions make ([`step_types`]), its table's
-/// entries and its constructors.
+/// The functions of the template's classes ([`TEMPLATE_CLASS_TABLES`]) and of the Slayer
+/// runtime: of each class, its table's entries and its constructors; the classes are the
+/// template's, the script instance's and each step class the read functions make
+/// ([`step_types`]).
 fn runtime_roots(
     image: &ProgramImage,
     unwind: &(Vec<u64>, HashMap<u64, u64>),
@@ -602,7 +761,8 @@ fn runtime_roots(
         .ok_or(PlayerScriptError::Program("no code section"))?;
     let code = code_start..code_start + code_bytes.len() as u64;
     let loads = table_loads(image)?;
-    let mut tables = vec![RUNTIME_TABLE];
+    let mut tables = TEMPLATE_CLASS_TABLES.to_vec();
+    tables.push(RUNTIME_TABLE);
     tables.extend(step_tables(image, &code, &loads, &step_types(done)?)?.into_values());
     let mut roots = BTreeSet::new();
     for table in tables {

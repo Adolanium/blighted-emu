@@ -55,7 +55,7 @@ pub const GAME_PROGRAM: &str = "Bin64/NewWorld.exe";
 const ADB_PREFIX: &str = "animations/mannequin/adb/";
 
 /// The player script object's constructor (`FUN_1418cba00`) and the end of its code.
-pub const SCRIPT_CONSTRUCTOR: Range<u64> = 0x1_418c_ba00..0x1_4192_4800;
+const SCRIPT_CONSTRUCTOR: Range<u64> = 0x1_418c_ba00..0x1_4192_4800;
 /// What a member constructor calls to register a sequence (`FUN_14607e3b0`).
 const SEQUENCE_REGISTER: u64 = 0x1_4607_e3b0;
 /// What a member constructor calls to register a state (`FUN_14607e490`).

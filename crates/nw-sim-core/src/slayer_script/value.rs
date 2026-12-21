@@ -5,6 +5,7 @@
 use nw_content::player_script::{Condition, FlagKind, TextId};
 
 use super::MachineError;
+use super::library::Library;
 
 /// An object of the host (the script template, the script data, the context, ...).
 pub type ObjectId = u32;
@@ -60,6 +61,9 @@ pub enum Code {
     Function(u64),
     /// An imported function, by its text (`dll!function`).
     Import(TextId),
+    /// A function of the machine's library that has no address of the program (an entry of
+    /// the table of an object the library made).
+    Library(Library),
 }
 
 /// The flags an instruction left.
@@ -75,13 +79,23 @@ pub struct Flags {
     pub overflow: bool,
     /// An even count of set bits in the result's low byte (or an unordered float compare).
     pub parity: bool,
+    /// The flags of a compare of two values that have no order (addresses of two regions, or
+    /// code): only equal and not equal hold or fail.
+    pub equality_only: bool,
 }
 
 impl Flags {
     /// Whether `condition` holds.
-    #[must_use]
-    pub const fn holds(self, condition: Condition) -> bool {
-        match condition {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError::Unordered`] for a condition other than equal or not equal of
+    /// [`Flags::equality_only`] flags.
+    pub fn holds(self, condition: Condition) -> Result<bool, MachineError> {
+        if self.equality_only && !matches!(condition, Condition::E | Condition::Ne) {
+            return Err(MachineError::Unordered(condition));
+        }
+        Ok(match condition {
             Condition::E => self.zero,
             Condition::Ne => !self.zero,
             Condition::B => self.carry,
@@ -96,7 +110,7 @@ impl Flags {
             Condition::Ns => !self.sign,
             Condition::P => self.parity,
             Condition::Np => !self.parity,
-        }
+        })
     }
 
     /// The zero, sign and parity flags of `result` of `size` bytes; no carry, no overflow.
@@ -106,9 +120,26 @@ impl Flags {
         Self {
             zero: result == 0,
             sign: top_bit(result, size),
-            carry: false,
-            overflow: false,
             parity: (result & 0xff).count_ones().is_multiple_of(2),
+            ..Self::default()
+        }
+    }
+
+    /// The flags of a result that may be an address ([`Flags::of_result`] for bits): an
+    /// address is never 0 and lies in the low half, so its negative is negative.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError::NotBits`] for a result that is neither bits nor an address.
+    pub fn of_value(result: Value, size: u32) -> Result<Self, MachineError> {
+        match result.low_bytes(size)? {
+            Value::Address(_) | Value::Code(_) => Ok(Self::default()),
+            // The negative of an address: not 0, and negative.
+            Value::Negated(_) => Ok(Self {
+                sign: true,
+                ..Self::default()
+            }),
+            other => Ok(Self::of_result(other.bits()?, size)),
         }
     }
 }
@@ -126,6 +157,57 @@ pub enum Value {
     Flags(Flags),
     /// The caller's value of a register the function keeps (it only stores and restores it).
     Kept,
+    /// An argument register the caller never set: the callee may pass it on or keep it, any
+    /// other use fails.
+    Unset,
+    /// A vector whose two qword halves are not both bits (two pointers that one load, or a
+    /// `punpcklqdq`, put together).
+    Halves(Half, Half),
+    /// The negative of an address: a number less an address (`mov r14d, 8; sub r14, rdi`),
+    /// that an add of an address of its region turns into a number again.
+    Negated(Address),
+}
+
+/// A qword half of a [`Value::Halves`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Half {
+    /// 64 bits.
+    Bits(u64),
+    /// An address.
+    Address(Address),
+    /// Code.
+    Code(Code),
+    /// A kept value.
+    Kept,
+    /// An unset value.
+    Unset,
+}
+
+impl Half {
+    /// The half of a qword `value`.
+    fn of(value: Value) -> Result<Self, MachineError> {
+        Ok(match value {
+            Value::Bits(bits) => Self::Bits(bits as u64),
+            Value::Address(address) => Self::Address(address),
+            Value::Code(code) => Self::Code(code),
+            Value::Kept => Self::Kept,
+            Value::Unset => Self::Unset,
+            other @ (Value::Flags(_) | Value::Halves(..) | Value::Negated(_)) => {
+                return Err(MachineError::PartOfAddress(other));
+            }
+        })
+    }
+
+    /// The half as a value.
+    const fn value(self) -> Value {
+        match self {
+            Self::Bits(bits) => Value::Bits(bits as u128),
+            Self::Address(address) => Value::Address(address),
+            Self::Code(code) => Value::Code(code),
+            Self::Kept => Value::Kept,
+            Self::Unset => Value::Unset,
+        }
+    }
 }
 
 impl Value {
@@ -133,7 +215,7 @@ impl Value {
     ///
     /// # Errors
     ///
-    /// Returns [`MachineError::NotBits`] for an address, code, flags or a kept value.
+    /// Returns [`MachineError::NotBits`] for an address, code, flags, a kept or an unset value.
     pub fn bits(self) -> Result<u128, MachineError> {
         match self {
             Self::Bits(bits) => Ok(bits),
@@ -168,12 +250,15 @@ impl Value {
         Self::Bits(u128::from(value.to_bits()))
     }
 
-    /// `size` bytes of the value from byte `offset`.
+    /// `size` bytes of the value from byte `offset`. An address in a vector register has its
+    /// upper half 0 (`movq`): its first eight bytes and the vector's sixteen are the address.
     ///
     /// # Errors
     ///
     /// Returns [`MachineError::PartOfAddress`] for bytes of an address other than all eight.
     pub fn part(self, offset: i64, size: u32) -> Result<Self, MachineError> {
+        let qword = i64::from(QWORD);
+        let end = offset + i64::from(size);
         match self {
             Self::Bits(bits) => {
                 let shift = u32::try_from(offset).map_err(|_| MachineError::Offset(offset))?
@@ -182,18 +267,71 @@ impl Value {
                     bits.checked_shr(shift).unwrap_or(0) & mask(size),
                 ))
             }
-            whole @ (Self::Address(_) | Self::Code(_) | Self::Kept)
-                if offset == 0 && size >= QWORD =>
+            whole @ (Self::Address(_)
+            | Self::Code(_)
+            | Self::Kept
+            | Self::Unset
+            | Self::Negated(_))
+                if offset == 0 && (size == QWORD || size == VECTOR) =>
             {
                 Ok(whole)
             }
+            Self::Halves(..) if offset == 0 && size == VECTOR => Ok(self),
+            Self::Halves(low, _) if end <= qword => low.value().part(offset, size),
+            Self::Halves(_, high) if offset >= qword && end <= 2 * qword => {
+                high.value().part(offset - qword, size)
+            }
             other => Err(MachineError::PartOfAddress(other)),
         }
+    }
+
+    /// The value an instruction of `size` bytes reads: the low `size` bytes of a vector of two
+    /// halves, any other value as it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError::PartOfAddress`] when those bytes cut a half that is no bits.
+    pub fn low_bytes(self, size: u32) -> Result<Self, MachineError> {
+        match self {
+            Self::Halves(..) => self.part(0, size),
+            other => Ok(other),
+        }
+    }
+
+    /// Qword half `number` (0 the low, 1 the high) of a vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError::PartOfAddress`] for a value with no such half.
+    pub fn half(self, number: i64) -> Result<Self, MachineError> {
+        match self {
+            Self::Address(_) | Self::Code(_) | Self::Kept | Self::Unset if number == 1 => {
+                Ok(Self::Bits(0))
+            }
+            _ => self.part(number * i64::from(QWORD), QWORD),
+        }
+    }
+
+    /// The vector of the qword values `low` and `high`: bits when both are bits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError::PartOfAddress`] when a half is no qword value.
+    pub fn of_halves(low: Self, high: Self) -> Result<Self, MachineError> {
+        let (low, high) = (low.part(0, QWORD)?, high.part(0, QWORD)?);
+        Ok(match (low, high) {
+            (Self::Bits(low), Self::Bits(high)) => {
+                Self::Bits(low | high << (QWORD * BITS_PER_BYTE))
+            }
+            (low, high) => Self::Halves(Half::of(low)?, Half::of(high)?),
+        })
     }
 }
 
 /// The size of an address.
 pub const QWORD: u32 = 8;
+/// The size of a dword.
+pub const DWORD: u32 = 4;
 
 /// The mask of `size` bytes.
 #[must_use]
@@ -255,6 +393,7 @@ pub fn flags_of(
     second: Value,
     size: u32,
 ) -> Result<Flags, MachineError> {
+    let (first, second) = (first.low_bytes(size)?, second.low_bytes(size)?);
     match kind {
         FlagKind::Cmp => compare(first, second, size),
         FlagKind::Test => match (first, second) {
@@ -268,10 +407,9 @@ pub fn flags_of(
             let unordered = first.is_nan() || second.is_nan();
             Ok(Flags {
                 zero: unordered || first == second,
-                sign: false,
                 carry: unordered || first < second,
-                overflow: false,
                 parity: unordered,
+                ..Flags::default()
             })
         }
         FlagKind::Bit => {
@@ -304,10 +442,20 @@ fn compare(first: Value, second: Value, size: u32) -> Result<Flags, MachineError
         (Value::Address(first), Value::Address(second)) if first.region == second.region => {
             (first.offset as u64 as u128, second.offset as u64 as u128)
         }
-        (Value::Code(first), Value::Code(second)) => {
-            let zero = first == second;
+        // Addresses of two regions are never equal; they and code have no order.
+        (Value::Address(_), Value::Address(_)) | (Value::Code(_), Value::Code(_)) => {
             return Ok(Flags {
-                zero,
+                zero: first == second,
+                equality_only: true,
+                ..Flags::default()
+            });
+        }
+        // An address against a number other than 0 (a pointer step, `sub reg, 8`): never
+        // equal, and no order.
+        (Value::Address(_) | Value::Code(_), Value::Bits(_))
+        | (Value::Bits(_), Value::Address(_) | Value::Code(_)) => {
+            return Ok(Flags {
+                equality_only: true,
                 ..Flags::default()
             });
         }
@@ -408,6 +556,42 @@ pub enum Instruction {
     Shuffle,
     /// a shifted right by b bytes.
     ShiftBytesRight,
+    /// !a.
+    Not,
+    /// rdx of `cqo`: every bit the sign of a.
+    SignFill,
+    /// rax of `cdqe`: a's low half sign extended.
+    SignExtendHalf,
+    /// The quotient of the signed (c:a) / b.
+    DivideSigned,
+    /// The remainder of the signed (c:a) / b.
+    DivideSignedRemainder,
+    /// The number of a's lowest set bit.
+    LowestBit,
+    /// The number of a's highest set bit.
+    HighestBit,
+    /// Four floats 1 / a.
+    ReciprocalPacked,
+    /// Sixteen bytes a == b as byte masks.
+    EqualBytes,
+    /// The top bits of a's sixteen bytes.
+    ByteSignMask,
+    /// The low bytes of a and b, interleaved.
+    UnpackLowBytes,
+    /// The low 16-bit words of a and b, interleaved.
+    UnpackLowWords,
+    /// The low 64-bit halves of a and b.
+    UnpackLowHalves,
+    /// The high floats of a and b, interleaved.
+    UnpackHigh,
+    /// The high 64-bit halves of a and b.
+    UnpackHighHalves,
+    /// The low half of a, then the low half of b.
+    MoveLowToHigh,
+    /// The four 32-bit integers of a as the immediate b picks.
+    ShuffleIntegers,
+    /// Two 64-bit integers a + b.
+    AddHalves,
 }
 
 impl Instruction {
@@ -456,6 +640,24 @@ impl Instruction {
             "unpcklps" => Self::UnpackLow,
             "shufps" => Self::Shuffle,
             "psrldq" => Self::ShiftBytesRight,
+            "not" => Self::Not,
+            "cqo" => Self::SignFill,
+            "cdqe" => Self::SignExtendHalf,
+            "idiv" => Self::DivideSigned,
+            "idiv_high" => Self::DivideSignedRemainder,
+            "bsf" => Self::LowestBit,
+            "bsr" => Self::HighestBit,
+            "rcpps" => Self::ReciprocalPacked,
+            "pcmpeqb" => Self::EqualBytes,
+            "pmovmskb" => Self::ByteSignMask,
+            "punpcklbw" => Self::UnpackLowBytes,
+            "punpcklwd" => Self::UnpackLowWords,
+            "punpcklqdq" => Self::UnpackLowHalves,
+            "unpckhps" => Self::UnpackHigh,
+            "unpckhpd" => Self::UnpackHighHalves,
+            "movlhps" => Self::MoveLowToHigh,
+            "pshufd" => Self::ShuffleIntegers,
+            "paddq" => Self::AddHalves,
             _ => return None,
         })
     }
@@ -466,12 +668,52 @@ impl Instruction {
     ///
     /// Returns [`MachineError`] when an input is missing or of the wrong kind.
     pub fn apply(self, size: u32, inputs: [Option<Value>; 3]) -> Result<Value, MachineError> {
-        let input = |number: usize| inputs[number].ok_or(MachineError::MissingInput(self, number));
+        let input = |number: usize| {
+            inputs[number]
+                .ok_or(MachineError::MissingInput(self, number))?
+                .low_bytes(size)
+        };
         let bits = |number: usize| input(number)?.bits();
+        // A pointer stepped by one (`inc qword [vector + 8]`) stays a pointer.
+        if let (Self::Increment | Self::Decrement, Value::Address(address)) = (self, input(0)?) {
+            return Ok(Value::Address(address.at(if self == Self::Increment {
+                1
+            } else {
+                -1
+            })));
+        }
         // Address arithmetic: an address plus or minus a number stays an address; the
-        // difference of two addresses of one region is a number.
+        // difference of two addresses of one region is a number; a number less an address is
+        // the address's negative, and that plus an address of its region is a number.
         if matches!(self, Self::Add | Self::Sub) {
             match (input(0)?, input(1)?) {
+                (Value::Bits(by), Value::Address(address)) if self == Self::Sub => {
+                    return Ok(Value::Negated(
+                        address.at((signed(by, size) as i64).wrapping_neg()),
+                    ));
+                }
+                (Value::Negated(negated), Value::Bits(by)) => {
+                    let by = signed(by, size) as i64;
+                    let by = if self == Self::Sub {
+                        by
+                    } else {
+                        by.wrapping_neg()
+                    };
+                    return Ok(Value::Negated(negated.at(by)));
+                }
+                (Value::Bits(by), Value::Negated(negated)) if self == Self::Add => {
+                    return Ok(Value::Negated(
+                        negated.at((signed(by, size) as i64).wrapping_neg()),
+                    ));
+                }
+                (Value::Address(address), Value::Negated(negated))
+                | (Value::Negated(negated), Value::Address(address))
+                    if self == Self::Add && address.region == negated.region =>
+                {
+                    return Ok(Value::Bits(
+                        address.offset.wrapping_sub(negated.offset) as u128 & mask(size),
+                    ));
+                }
                 (Value::Address(first), Value::Address(second))
                     if self == Self::Sub && first.region == second.region =>
                 {
@@ -581,6 +823,91 @@ impl Instruction {
                 let count = (bits(1)? as u32).min(VECTOR) * BITS_PER_BYTE;
                 bits(0)?.checked_shr(count).unwrap_or(0)
             }
+            Self::Not => !bits(0)?,
+            Self::SignFill => {
+                if top_bit(bits(0)? & mask(size), size) {
+                    u128::MAX
+                } else {
+                    0
+                }
+            }
+            Self::SignExtendHalf => signed(bits(0)?, size / 2) as u128,
+            Self::DivideSigned | Self::DivideSignedRemainder => {
+                // The dividend is c (high) and a (low) of `size` bytes each; the processor
+                // faults on a divide by 0 or a quotient out of range.
+                let divisor = signed(bits(1)?, size);
+                let dividend = signed(bits(2)?, size) << width | (bits(0)? & mask(size)) as i128;
+                if divisor == 0 {
+                    return Err(MachineError::Undefined(self));
+                }
+                let quotient = dividend / divisor;
+                if signed(quotient as u128 & mask(size), size) != quotient {
+                    return Err(MachineError::Undefined(self));
+                }
+                if self == Self::DivideSigned {
+                    quotient as u128
+                } else {
+                    (dividend % divisor) as u128
+                }
+            }
+            // bsf and bsr leave no defined result for 0.
+            Self::LowestBit | Self::HighestBit => {
+                let value = bits(0)? & mask(size);
+                if value == 0 {
+                    return Err(MachineError::Undefined(self));
+                }
+                u128::from(if self == Self::LowestBit {
+                    value.trailing_zeros()
+                } else {
+                    u128::BITS - 1 - value.leading_zeros()
+                })
+            }
+            Self::ReciprocalPacked => of_lanes(lanes(bits(0)?).map(f32::recip)),
+            // The qword moves keep each half whole, so a pointer stays a pointer.
+            Self::UnpackLowHalves | Self::MoveLowToHigh | Self::UnpackHighHalves => {
+                let half = i64::from(self == Self::UnpackHighHalves);
+                return Value::of_halves(input(0)?.half(half)?, input(1)?.half(half)?);
+            }
+            Self::EqualBytes => {
+                let (first, second) = (bits(0)?.to_le_bytes(), bits(1)?.to_le_bytes());
+                u128::from_le_bytes(std::array::from_fn(|number| {
+                    if first[number] == second[number] {
+                        u8::MAX
+                    } else {
+                        0
+                    }
+                }))
+            }
+            Self::ByteSignMask => bits(0)?
+                .to_le_bytes()
+                .iter()
+                .enumerate()
+                .fold(0, |mask, (number, byte)| {
+                    mask | u128::from(byte >> (BITS_PER_BYTE - 1)) << number
+                }),
+            Self::UnpackLowBytes => interleave_low(bits(0)?, bits(1)?, 1),
+            Self::UnpackLowWords => interleave_low(bits(0)?, bits(1)?, 2),
+            Self::UnpackHigh => {
+                let (first, second) = (lanes(bits(0)?), lanes(bits(1)?));
+                of_lanes([first[2], second[2], first[3], second[3]])
+            }
+            Self::ShuffleIntegers => {
+                let (value, pick) = (bits(0)?, bits(1)? as u32);
+                let lane_width = FLOAT_BYTES * BITS_PER_BYTE;
+                (0..FLOAT_LANES as u32).fold(0, |result, number| {
+                    let picked = pick >> (2 * number) & 3;
+                    result
+                        | (value >> (picked * lane_width) & mask(FLOAT_BYTES))
+                            << (number * lane_width)
+                })
+            }
+            Self::AddHalves => {
+                let half = QWORD * BITS_PER_BYTE;
+                let (first, second) = (bits(0)?, bits(1)?);
+                let low = (first as u64).wrapping_add(second as u64);
+                let high = ((first >> half) as u64).wrapping_add((second >> half) as u64);
+                u128::from(low) | u128::from(high) << half
+            }
         };
         Ok(Value::Bits(result & mask(size)))
     }
@@ -597,6 +924,17 @@ fn float_to_integer(value: f32, size: u32) -> u128 {
     } else {
         truncated as i64 as u128 & mask(size)
     }
+}
+
+/// The low `size`-byte elements of `first` and `second`, interleaved (`punpckl*`).
+fn interleave_low(first: u128, second: u128, size: u32) -> u128 {
+    let width = size * BITS_PER_BYTE;
+    (0..VECTOR / size / 2).fold(0, |result, number| {
+        let element = |value: u128| value >> (number * width) & mask(size);
+        result
+            | element(first) << (2 * number * width)
+            | element(second) << ((2 * number + 1) * width)
+    })
 }
 
 fn scalar(first: u128, second: u128, operation: impl Fn(f32, f32) -> f32) -> u128 {
@@ -702,6 +1040,38 @@ mod tests {
                 .apply(8, [Some(Value::Address(base)), bits(1), None])
                 .is_err()
         );
+        assert_eq!(
+            Instruction::Increment
+                .apply(8, [Some(Value::Address(base)), None, None])
+                .unwrap(),
+            Value::Address(base.at(1))
+        );
+        assert_eq!(
+            Instruction::Decrement
+                .apply(8, [Some(Value::Address(base)), None, None])
+                .unwrap(),
+            Value::Address(base.at(-1))
+        );
+        // `8 - first`, then `last - 8` plus it: the distance from the first to the last.
+        let negated = Instruction::Sub
+            .apply(8, [bits(8), Some(Value::Address(base)), None])
+            .unwrap();
+        assert_eq!(negated, Value::Negated(base.at(-8)));
+        let last = Instruction::Sub
+            .apply(8, [Some(Value::Address(base.at(0x28))), bits(8), None])
+            .unwrap();
+        assert_eq!(
+            Instruction::Add
+                .apply(8, [Some(last), Some(negated), None])
+                .unwrap(),
+            Value::Bits(0x28)
+        );
+        assert!(
+            Flags::of_value(negated, 8)
+                .unwrap()
+                .holds(Condition::S)
+                .unwrap()
+        );
     }
 
     #[test]
@@ -750,15 +1120,168 @@ mod tests {
                 .unwrap(),
             Value::Bits(0b0101)
         );
+        let (first, second) = (floats([1.0, 2.0, 3.0, 4.0]), floats([5.0, 6.0, 7.0, 8.0]));
+        assert_eq!(
+            Instruction::UnpackHigh.apply(16, [first, second, None]),
+            Ok(floats([3.0, 7.0, 4.0, 8.0]).unwrap())
+        );
+        assert_eq!(
+            Instruction::ReciprocalPacked.apply(16, [floats([2.0, 4.0, 0.5, -1.0]), None, None]),
+            Ok(floats([0.5, 0.25, 2.0, -1.0]).unwrap())
+        );
+    }
+
+    #[test]
+    fn qword_moves_keep_pointers_whole() {
+        let pointer = Value::Address(Address {
+            region: Region::Heap(1),
+            offset: 8,
+        });
+        let both = Instruction::UnpackLowHalves
+            .apply(VECTOR, [Some(pointer), Some(pointer), None])
+            .unwrap();
+        assert_eq!(both.half(0).unwrap(), pointer);
+        assert_eq!(both.half(1).unwrap(), pointer);
+        let high = Instruction::UnpackHighHalves
+            .apply(VECTOR, [Some(both), Some(Value::Bits(5 << 64)), None])
+            .unwrap();
+        assert_eq!(high, Value::of_halves(pointer, Value::Bits(5)).unwrap());
+        assert!(both.part(4, QWORD).is_err());
+        assert!(both.bits().is_err());
+    }
+
+    #[test]
+    fn integer_and_byte_vector_instructions() {
+        let apply = |instruction: Instruction, size, inputs| instruction.apply(size, inputs);
+        assert_eq!(
+            apply(Instruction::Not, 1, [bits(0x0f), None, None]),
+            Ok(Value::Bits(0xf0))
+        );
+        assert_eq!(
+            apply(Instruction::SignFill, 8, [bits(1 << 63), None, None]),
+            Ok(Value::Bits(u64::MAX.into()))
+        );
+        assert_eq!(
+            apply(
+                Instruction::SignExtendHalf,
+                8,
+                [bits(0xffff_fffe), None, None]
+            ),
+            Ok(Value::Bits(u128::from(-2i64 as u64)))
+        );
+        // -7 / 2: quotient -3, remainder -1 (rounding to 0).
+        let minus_seven = [
+            bits(u128::from(-7i64 as u64)),
+            bits(2),
+            bits(u64::MAX.into()),
+        ];
+        assert_eq!(
+            apply(Instruction::DivideSigned, 8, minus_seven),
+            Ok(Value::Bits(u128::from(-3i64 as u64)))
+        );
+        assert_eq!(
+            apply(Instruction::DivideSignedRemainder, 8, minus_seven),
+            Ok(Value::Bits(u64::MAX.into()))
+        );
+        assert_eq!(
+            apply(Instruction::DivideSigned, 8, [bits(1), bits(0), bits(0)]),
+            Err(MachineError::Undefined(Instruction::DivideSigned))
+        );
+        assert_eq!(
+            apply(
+                Instruction::HighestBit,
+                8,
+                [bits(0x0fff_ffff_ffff_ffff), None, None]
+            ),
+            Ok(Value::Bits(59))
+        );
+        assert_eq!(
+            apply(Instruction::LowestBit, 4, [bits(0b1000), None, None]),
+            Ok(Value::Bits(3))
+        );
+        assert_eq!(
+            apply(Instruction::LowestBit, 4, [bits(0), None, None]),
+            Err(MachineError::Undefined(Instruction::LowestBit))
+        );
+        let equal = apply(
+            Instruction::EqualBytes,
+            16,
+            [bits(0x0102), bits(0x0302), None],
+        );
+        assert_eq!(equal, Ok(Value::Bits(!0xff00)));
+        assert_eq!(
+            apply(Instruction::ByteSignMask, 4, [equal.ok(), None, None]),
+            Ok(Value::Bits(0xfffd))
+        );
+        assert_eq!(
+            apply(
+                Instruction::UnpackLowBytes,
+                16,
+                [bits(0x2211), bits(0xbbaa), None]
+            ),
+            Ok(Value::Bits(0xbb22_aa11))
+        );
+        assert_eq!(
+            apply(
+                Instruction::UnpackLowWords,
+                16,
+                [bits(0x2211), bits(0xbbaa), None]
+            ),
+            Ok(Value::Bits(0xbbaa_2211))
+        );
+        assert_eq!(
+            apply(
+                Instruction::UnpackLowHalves,
+                16,
+                [bits(1 | 5 << 64), bits(2), None]
+            ),
+            Ok(Value::Bits(1 | 2 << 64))
+        );
+        assert_eq!(
+            apply(
+                Instruction::UnpackHighHalves,
+                16,
+                [bits(5 << 64), bits(6 << 64), None]
+            ),
+            Ok(Value::Bits(5 | 6 << 64))
+        );
+        assert_eq!(
+            apply(
+                Instruction::MoveLowToHigh,
+                16,
+                [bits(1 | 5 << 64), bits(2), None]
+            ),
+            Ok(Value::Bits(1 | 2 << 64))
+        );
+        assert_eq!(
+            apply(
+                Instruction::ShuffleIntegers,
+                16,
+                [bits(0x4433_2211), bits(0), None]
+            ),
+            Ok(Value::Bits(0x4433_2211_4433_2211_4433_2211_4433_2211))
+        );
+        assert_eq!(
+            apply(
+                Instruction::AddHalves,
+                16,
+                [bits(u64::MAX.into()), bits(1 | 1 << 64), None]
+            ),
+            Ok(Value::Bits(1 << 64))
+        );
     }
 
     #[test]
     fn flags_give_each_condition() {
         let less = flags_of(FlagKind::Cmp, Value::Bits(1), Value::Bits(2), 4).unwrap();
-        assert!(less.holds(Condition::B) && less.holds(Condition::L) && !less.holds(Condition::E));
+        assert!(
+            less.holds(Condition::B).unwrap()
+                && less.holds(Condition::L).unwrap()
+                && !less.holds(Condition::E).unwrap()
+        );
         let negative =
             flags_of(FlagKind::Cmp, Value::Bits(0xffff_ffff), Value::Bits(1), 4).unwrap();
-        assert!(negative.holds(Condition::L) && negative.holds(Condition::A));
+        assert!(negative.holds(Condition::L).unwrap() && negative.holds(Condition::A).unwrap());
         let float = flags_of(
             FlagKind::Comiss,
             Value::of_float(1.0),
@@ -766,7 +1289,7 @@ mod tests {
             4,
         )
         .unwrap();
-        assert!(float.holds(Condition::B) && float.holds(Condition::Np));
+        assert!(float.holds(Condition::B).unwrap() && float.holds(Condition::Np).unwrap());
         let not_a_number = flags_of(
             FlagKind::Ucomiss,
             Value::of_float(f32::NAN),
@@ -774,9 +1297,9 @@ mod tests {
             4,
         )
         .unwrap();
-        assert!(not_a_number.holds(Condition::P));
+        assert!(not_a_number.holds(Condition::P).unwrap());
         let bit = flags_of(FlagKind::Bit, Value::Bits(0b100), Value::Bits(34), 4).unwrap();
-        assert!(bit.holds(Condition::B));
+        assert!(bit.holds(Condition::B).unwrap());
         let pointer = Value::Address(Address {
             region: Region::Program,
             offset: 0x1_4000_0000,
@@ -785,12 +1308,26 @@ mod tests {
             flags_of(FlagKind::Test, pointer, pointer, 8)
                 .unwrap()
                 .holds(Condition::Ne)
+                .unwrap()
         );
         assert!(
             flags_of(FlagKind::Cmp, pointer, Value::Bits(0), 8)
                 .unwrap()
                 .holds(Condition::A)
+                .unwrap()
         );
-        assert!(flags_of(FlagKind::Cmp, pointer, Value::Bits(4), 8).is_err());
+        let stepped = flags_of(FlagKind::Cmp, pointer, Value::Bits(4), 8).unwrap();
+        assert!(stepped.holds(Condition::Ne).unwrap());
+        assert!(stepped.holds(Condition::A).is_err());
+        let elsewhere = Value::Address(Address {
+            region: Region::Heap(0),
+            offset: 0x1_4000_0000,
+        });
+        let apart = flags_of(FlagKind::Cmp, pointer, elsewhere, 8).unwrap();
+        assert!(apart.holds(Condition::Ne).unwrap());
+        assert!(apart.holds(Condition::B).is_err());
+        // The result of a sum on a pointer: not 0, and not negative.
+        let result = Flags::of_value(pointer, 8).unwrap();
+        assert!(result.holds(Condition::Ne).unwrap() && result.holds(Condition::Ns).unwrap());
     }
 }

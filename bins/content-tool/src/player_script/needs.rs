@@ -125,17 +125,11 @@ fn facts_of(function: &Function, table: &BTreeSet<u64>) -> Facts {
             match operation {
                 Operation::Let { key, value } => {
                     defined.insert(Reference::Temp(*key), references.of_all([*value]));
-                    match &function.nodes[*value as usize] {
-                        Node::Load { base, index, .. } => {
-                            references.of(*base, &mut direct);
-                            if let Some(index) = index {
-                                references.of(*index, &mut direct);
-                            }
+                    if let Node::Load { base, index, .. } = &function.nodes[*value as usize] {
+                        references.of(*base, &mut direct);
+                        if let Some(index) = index {
+                            references.of(*index, &mut direct);
                         }
-                        Node::StackLoad {
-                            index: Some(index), ..
-                        } => references.of(*index, &mut direct),
-                        _ => {}
                     }
                 }
                 Operation::Assign(pairs) => {
@@ -154,11 +148,17 @@ fn facts_of(function: &Function, table: &BTreeSet<u64>) -> Facts {
                 }
                 Operation::Copy {
                     target,
-                    source,
+                    source: value,
+                    count,
+                    ..
+                }
+                | Operation::Fill {
+                    target,
+                    value,
                     count,
                     ..
                 } => {
-                    for value in [target, source, count] {
+                    for value in [target, value, count] {
                         references.of(*value, &mut direct);
                     }
                 }

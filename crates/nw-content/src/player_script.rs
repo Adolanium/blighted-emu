@@ -5,8 +5,8 @@
 //!
 //! A function is blocks of operations over values. A value is a node of the function's node list
 //! ([`NodeId`]); nodes are shared, so a value the code uses twice is stored once. A value names
-//! no meaning: an argument stays its position ([`Node::Arg`]), a table call on an object stays
-//! the object and the offset ([`Node::Slot`]), and the runtime gives the meaning.
+//! no meaning: an argument stays its position ([`Node::Arg`]), a call through an object's table
+//! stays the table and the offset ([`Node::Slot`]), and the runtime gives the meaning.
 //!
 //! The file is a content container ([`crate::container`]): it names its client build, and
 //! [`PlayerScript::load`] refuses a file of another build.
@@ -24,7 +24,7 @@ use crate::layout::{ContentLayout, PLAYER_SCRIPT};
 pub const PLAYER_SCRIPT_CONTAINER: ContainerSpec = ContainerSpec {
     magic: *b"NWPS",
     format_version: 1,
-    schema_hash: 2,
+    schema_hash: 3,
 };
 
 /// A node of a function's node list.
@@ -233,13 +233,6 @@ pub enum Node {
     Result(u64),
     /// What the call at this address gave in xmm0.
     FloatResult(u64),
-    /// What the call at `call` wrote at a stack slot of a stack object it got a pointer to.
-    Out {
-        /// The call.
-        call: u64,
-        /// The slot: its offset from the stack pointer at entry.
-        slot: i64,
-    },
     /// The address base + offset + index * scale.
     Pointer {
         /// The base.
@@ -251,15 +244,10 @@ pub enum Node {
         /// The scale of the index.
         scale: Option<u8>,
     },
-    /// A stack address: its offset from the stack pointer at entry.
+    /// A stack address: its offset from the stack pointer at entry. A stack object whose
+    /// address the code takes (passes, stores, or reads at an index) is kept in the frame's
+    /// memory: each read and write of it is a load or a store through its address.
     StackPointer(i64),
-    /// A stack object passed by pointer, with what the function wrote into it before the call.
-    Object {
-        /// Its stack slot: the offset from the stack pointer at entry.
-        start: i64,
-        /// What the function wrote, by offset from `start`.
-        pieces: Vec<Piece>,
-    },
     /// Bytes of a value.
     Part {
         /// The value.
@@ -315,10 +303,11 @@ pub enum Node {
     },
     /// A direct callee.
     Direct(u64),
-    /// The function at `offset` of the table of `object`.
+    /// The function at `offset` of a function table (`call [table + offset]`, the table read
+    /// from its object before).
     Slot {
-        /// The object.
-        object: NodeId,
+        /// The table.
+        table: NodeId,
         /// The offset in its table.
         offset: i64,
     },
@@ -334,32 +323,6 @@ pub enum Node {
         index: Option<NodeId>,
         /// Its scale.
         scale: Option<u8>,
-    },
-    /// A read at index * scale into a stack object.
-    StackLoad {
-        /// The object.
-        object: Vec<Piece>,
-        /// The bytes read.
-        size: u32,
-        /// The index.
-        index: Option<NodeId>,
-        /// Its scale.
-        scale: Option<u8>,
-    },
-    /// A stack array with the element at index * scale set.
-    ArrayStore {
-        /// The array before.
-        array: NodeId,
-        /// Its size.
-        array_size: u32,
-        /// The element's size.
-        size: u32,
-        /// The index.
-        index: Option<NodeId>,
-        /// Its scale.
-        scale: Option<u8>,
-        /// The element.
-        value: NodeId,
     },
     /// An instruction's result from its inputs, to `size` bytes.
     Op {
@@ -442,7 +405,21 @@ pub enum Operation {
         /// The element size.
         size: u32,
     },
-    /// Sets path variables (every value is read before any is set).
+    /// Writes `count` elements of `size` bytes from `target` on, each the low `size` bytes of
+    /// `value`.
+    Fill {
+        /// Where to.
+        target: NodeId,
+        /// The value.
+        value: NodeId,
+        /// How many elements.
+        count: NodeId,
+        /// The element size.
+        size: u32,
+    },
+    /// Sets path variables on the way out of the block (every value is read before any is
+    /// set): the block's last operation, before a branch or a goto, whose test reads the
+    /// values from before it.
     Assign(Vec<(NodeId, NodeId)>),
 }
 
