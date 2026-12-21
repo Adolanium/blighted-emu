@@ -1142,18 +1142,8 @@ impl InputRecord {
     /// "LeftAnalog"`); `None` at rest.
     pub fn left_stick(&self) -> Option<[f32; 2]> {
         let [right, forward] = LEFT_STICK_BYTES.map(|index| self.slots.bytes[index]);
-        (right != STICK_AT_REST || forward != STICK_AT_REST).then(|| self.sticks()[0])
-    }
-
-    /// Both sticks of this record as the client reads them into its input state
-    /// (`FUN_142a2f9c0`: one byte each, `FUN_142a16a80`): the left stick, then the right, each
-    /// right and forward, -1 to 1; a stick at rest is 0.
-    pub fn sticks(&self) -> [[f32; 2]; 2] {
-        let axis = |index: usize| f32::from(self.slots.bytes[index]) / STICK_SCALE - 1.0;
-        [
-            LEFT_STICK_BYTES.map(axis),
-            LEFT_STICK_BYTES.map(|index| axis(index + LEFT_STICK_BYTES.len())),
-        ]
+        let axis = |byte: u8| f32::from(byte) / STICK_SCALE - 1.0;
+        (right != STICK_AT_REST || forward != STICK_AT_REST).then(|| [axis(right), axis(forward)])
     }
 
     /// The movement keys the player holds in this record.
@@ -1541,6 +1531,18 @@ impl ClientInputMsg {
         filled
     }
 
+    /// The records as the client sends them, newest first, each after the one before it on the
+    /// wire (the part of the body after the record count): what the client's record reader
+    /// `FUN_142a26d30` reads, one record after another.
+    pub fn records_bytes(&self) -> Result<Vec<u8>, MessageError> {
+        let mut writer = Writer::new();
+        let mut carried = Carried::default();
+        for record in &self.records {
+            record.write(&mut writer, &mut carried)?;
+        }
+        Ok(writer.finish())
+    }
+
     /// The newest position: that of the first record that has one. The client sends the newest
     /// record first (the counter after the mask falls by one per record in the live capture);
     /// the later records repeat older inputs.
@@ -1603,11 +1605,7 @@ impl BodyCodec for ClientInputMsg {
             count: u64::try_from(self.records.len()).unwrap_or(u64::MAX),
             limit: u64::from(u8::MAX),
         })?;
-        writer.u8(count);
-        let mut carried = Carried::default();
-        for record in &self.records {
-            record.write(&mut writer, &mut carried)?;
-        }
+        writer.u8(count).bytes(&self.records_bytes()?);
         Ok(writer.finish())
     }
 
@@ -3482,25 +3480,6 @@ mod tests {
             None,
             "the test client's keys leave the sticks at rest"
         );
-    }
-
-    #[test]
-    fn both_sticks_read_their_scaled_bytes_in_the_client_s_order() {
-        const FULL: u8 = 255;
-        const HALF_BACK: u8 = 64;
-        let record = InputRecord {
-            slots: InputSlots {
-                bytes: [STICK_AT_REST, FULL, HALF_BACK, 0],
-                ..InputSlots::default()
-            },
-            ..InputRecord::default()
-        };
-        assert_eq!(
-            record.sticks(),
-            [[0.0, 0.992_187_5], [-0.5, -1.0]],
-            "left, then right; each right, then forward"
-        );
-        assert_eq!(InputRecord::default().sticks(), [[0.0; 2]; 2]);
     }
 
     /// `record` with the mask `mask`: the fields of a filled record set beside a full one.

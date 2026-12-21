@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use nw_content::gameplay_config::KeyStack;
 use nw_content::player_script::PaperdollSlot;
 use nw_messages::SlotBits;
-use nw_messages::client_input::{Bit8, InputRecord};
+use nw_messages::client_input::ClientInputMsg;
 use nw_messages::paperdoll::SLOT_BITS_BYTES;
 
 use super::MachineError;
@@ -289,14 +289,36 @@ const OPTION_FIFTH_FLAG_ARGUMENT: u8 = 5;
 const STACK_CONFIG_FLAG: u64 = 0x1_4489_9de0;
 /// The argument of [`STACK_CONFIG_FLAG`] that names the variable.
 const STACK_CONFIG_NAME: usize = 1;
+/// The client's reader of a wide prefix-coded integer from a stream (`FUN_14087b910`, the
+/// record reader's for mask bit 0): (_, status, out, stream). It reads the first byte if the
+/// stream has one; the count of its leading 1 bits is the count of extra bytes, little-endian
+/// above the first byte's bits that are left (the format of
+/// [`nw_messages::wire::Reader::wide_prefixed`]). With all of them it writes the integer at
+/// `out`, sets the status's byte 1 and moves the stream's cursor past them; else it writes 1 to
+/// the status's word, with the cursor past the first byte when the stream had one. It gives the
+/// status. The host answers it: on a stream with no first byte the client's code tests a byte
+/// it never read, so the table leaves the function out.
+const WIDE_PREFIXED_READ: u64 = 0x1_4087_b910;
+const WIDE_READ_STATUS: usize = 1;
+const WIDE_READ_OUT: usize = 2;
+const WIDE_READ_STREAM: usize = 3;
+const WIDE_READ_DONE: i64 = 1;
+const WIDE_READ_FAILED: u128 = 1;
+const WIDE_PREFIXED_MOST_BYTES: i64 = 9;
 /// Whether the input record (the first argument) holds an input (the second): its bit in the
 /// record's words (`FUN_142a23f30`). The host runs the client's code for it.
 const INPUT_HELD: u64 = 0x1_42a2_3f30;
 /// The client functions the host runs on the machine: the table holds them.
-pub const HOST_RUNS: [u64; 1] = [INPUT_HELD];
+pub const HOST_RUNS: [u64; 5] = [
+    INPUT_HELD,
+    RECORD_CONSTRUCTOR,
+    RECORD_COPY,
+    RECORD_READER,
+    RECORD_DESTRUCTOR,
+];
 /// The client functions the host answers: the table leaves them out, so that the machine asks
 /// the host for them.
-pub const HOST_FUNCTIONS: [u64; 10] = [
+pub const HOST_FUNCTIONS: [u64; 11] = [
     STATUS_EFFECT_PUT_ON,
     STATUS_EFFECT_HELD,
     STATUS_EFFECT_CATEGORY_HELD,
@@ -307,6 +329,7 @@ pub const HOST_FUNCTIONS: [u64; 10] = [
     PAPERDOLL_SHEATHED,
     ITEM_DEFINITION,
     STACK_CONFIG_FLAG,
+    WIDE_PREFIXED_READ,
 ];
 
 /// Where the ALC holds its client facet: the facet maker `FUN_1448394e0` makes the
@@ -546,42 +569,34 @@ const NONE_INDEX: u128 = 0xffff_ffff;
 const CTX_CLEARED_BYTE: i64 = 0x1c8;
 const CTX_CLEARED_AFTER_BYTE: [i64; 2] = [0x1cc, 0x1d4];
 
-/// The input record's fields the ctx reads, where the client's record writer
-/// `FUN_142a26320` takes them from:
-/// - the flags (mask bit 0, a qword);
-const RECORD_FLAGS: i64 = 0x0;
+/// The client's input record (`0x490` bytes): its constructor `FUN_142a1e3a0`, its copy
+/// `FUN_142a21900(target, source)`, its reader `FUN_142a26d30(status, before, record, stream)`
+/// and its destructor `FUN_142a1f9a0`. The reader copies the record before into the record (the
+/// copy rule), then reads the fields the record's mask names from the stream, as the client's
+/// input reader `FUN_142a2f430` reads the records of an input one after another, the first after
+/// a new record. The host runs this code ([`HOST_RUNS`]), so the record holds each field where
+/// the client's own code puts it.
+const RECORD_CONSTRUCTOR: u64 = 0x1_42a1_e3a0;
+const RECORD_COPY: u64 = 0x1_42a2_1900;
+const RECORD_READER: u64 = 0x1_42a2_6d30;
+const RECORD_DESTRUCTOR: u64 = 0x1_42a1_f9a0;
+const RECORD_BYTES: u32 = 0x490;
+/// The reader's status: its byte 1 is set when the record was read whole.
+const READ_WHOLE: i64 = 1;
+/// The stream the record code reads (`FUN_1408787b0`): its end at `+0x8` and its cursor at
+/// `+0x10`.
+const STREAM_END: i64 = 0x8;
+const STREAM_CURSOR: i64 = 0x10;
+/// The input record's fields the server sets itself:
 /// - the control byte (mask bit 1);
 const RECORD_CONTROL: i64 = 0x8;
-/// - the input words: a vector of 32-bit words (start `+0x30`, end `+0x38`), which the slots
-///   writer `FUN_142a29250` writes two to a wide integer (the first in the low half) and
-///   `FUN_142a23f30` tests (bit `n % 32` of word `n / 32`);
+/// - and the record's input words it reads back for the input history: a vector of 32-bit words
+///   (start `+0x30`, end `+0x38`), which the slots reader `FUN_142a2f9c0` fills and
+///   `FUN_142a23f30` tests (bit `n % 32` of word `n / 32`).
 const RECORD_WORDS_START: i64 = 0x30;
 const RECORD_WORDS_END: i64 = 0x38;
 const WORD_BYTES: i64 = 4;
 const WORD_BITS: u32 = u32::BITS;
-/// - the interaction kinds (mask bit 8: bytes `+0x30` and `+0x31` of the interaction object at
-///   `+0x140`, [`nw_messages::client_input::Bit8::kinds`]); the record's constructor
-///   `FUN_142a1e3a0` builds that object with `FUN_142a1f1b0`, which sets both to 0, the value
-///   of an empty body;
-const RECORD_KINDS: i64 = 0x170;
-const NO_KINDS: [u8; 2] = [0, 0];
-/// - the emote id (row 15, a `u32`).
-const RECORD_EMOTE: i64 = 0x474;
-/// - the sticks: the left stick's right and forward axes at `+0xa8` and `+0xac`, the right
-///   stick's at `+0xb8` and `+0xbc` (the slots reader `FUN_142a2f9c0` reads them to the words'
-///   `+0x78`, `+0x7c`, `+0x88`, `+0x8c`; the `IfAnalogInput` test `FUN_142bf50e0` reads them
-///   through `FUN_142a27ab0`, stick 1 at `+0xa8`, stick 2 at `+0xb8`);
-const RECORD_STICKS: [i64; 2] = [0xa8, 0xb8];
-const AXIS_BYTES: i64 = 4;
-/// - the view rotation, a quaternion (x, y, z, w) from `+0xd0` (mask bit 6): the record
-///   reader's `FUN_14087b640` turns the record's view yaw and pitch into the yaw about z
-///   (`FUN_1413e8150`: `(0, 0, sin(yaw/2), cos(yaw/2))`) times the negated pitch about x
-///   (`FUN_1413e7c20`: `(sin(-pitch/2), 0, 0, cos(-pitch/2))`), and a record with no view
-///   into no rotation (`0x147f413a0`: `(0, 0, 0, 1)`). `IfAnalogInput` turns a stick by it
-///   for its character relative angle.
-const RECORD_VIEW_ROTATION: i64 = 0xd0;
-const NO_ROTATION: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
-const HALF: f32 = 0.5;
 /// The control byte of a player that no status effect holds back: bits 0 to 3 set (sprint,
 /// 1, navigate, dodge) and bits 4 and 5 (silenced, stunned) clear. The client's record builder
 /// `FUN_142a2e1a0` clears bits 0 to 3 while a status effect holds flag 1, 2, 3 or 5, and sets
@@ -907,6 +922,48 @@ impl Host for PlayerHost {
                 };
                 Ok(Returned::integer(Value::Bits(u128::from(set))))
             }
+            Target::Code(Code::Function(WIDE_PREFIXED_READ)) => {
+                let status = arguments.integers[WIDE_READ_STATUS];
+                let stream = arguments.integers[WIDE_READ_STREAM].address()?;
+                let cursor = machine.read(stream.at(STREAM_CURSOR), QWORD)?.address()?;
+                let end = machine.read(stream.at(STREAM_END), QWORD)?.address()?;
+                let bytes = (0..(end.offset - cursor.offset).min(WIDE_PREFIXED_MOST_BYTES))
+                    .map(|at| Ok(machine.read(cursor.at(at), BYTE)?.bits()? as u8))
+                    .collect::<Result<Vec<u8>, MachineError>>()?;
+                let mut reader = nw_messages::wire::Reader::new(&bytes);
+                match reader.wide_prefixed() {
+                    Ok(value) => {
+                        let read = bytes.len() - reader.remaining();
+                        let read = i64::try_from(read).map_err(|_| MachineError::Size(QWORD))?;
+                        machine.write(
+                            arguments.integers[WIDE_READ_OUT].address()?,
+                            QWORD,
+                            Value::Bits(u128::from(value)),
+                        )?;
+                        machine.write(
+                            status.address()?.at(WIDE_READ_DONE),
+                            BYTE,
+                            Value::Bits(1),
+                        )?;
+                        machine.write(
+                            stream.at(STREAM_CURSOR),
+                            QWORD,
+                            Value::Address(cursor.at(read)),
+                        )?;
+                    }
+                    Err(_) => {
+                        machine.write(status.address()?, WORD, Value::Bits(WIDE_READ_FAILED))?;
+                        if !bytes.is_empty() {
+                            machine.write(
+                                stream.at(STREAM_CURSOR),
+                                QWORD,
+                                Value::Address(cursor.at(1)),
+                            )?;
+                        }
+                    }
+                }
+                Ok(Returned::integer(status))
+            }
             Target::Code(Code::Function(INPUT_HELD_THROUGH_OPTION)) => {
                 let ctx = arguments.integers[0].address()?;
                 let alc = machine.read(ctx.at(CTX_ALC), QWORD)?.address()?;
@@ -1169,7 +1226,9 @@ pub fn make_player(
     set_builder(&mut machine.host, &objects, nw_messages::BUILDER_IDLE)?;
     set_body(&mut machine.host, &objects, body)?;
     set_gear(machine, &objects, gear)?;
-    set_input(machine, &objects, &InputRecord::default(), CONTROL_FREE)?;
+    construct_record(machine, objects.record)?;
+    set_control(machine, &objects, CONTROL_FREE)?;
+    record_history(machine, &objects, &[])?;
     Ok(objects)
 }
 
@@ -1746,105 +1805,157 @@ fn record_history(
     Ok(())
 }
 
-/// Fills the input record of `objects` with `record`, a record of the client's input whose
-/// left-out fields are filled ([`nw_messages::client_input::ClientInputMsg::filled_records`]),
-/// and with `control`, the control byte the server makes from its own status effects of the
-/// player ([`CONTROL_FREE`]; the client's own byte, mask bit 1, is the client's view of its
-/// effects, so the server does not take it). A field that is still `None` holds the value of
-/// the cleared record the client compares its first record with (the copy rule): 0 for the
-/// flags and the emote id, no view rotation, and an empty interaction (Observed: 118 first
-/// records that left bit 8 out held it empty in a later input).
+/// Fills the input record of `objects` with record `index` of `message` (newest first), as the
+/// client's own record reader makes it from the input's records ([`RECORD_READER`]), and with
+/// `control`, the control byte the server makes from its own status effects of the player
+/// ([`CONTROL_FREE`]; the client's own byte, mask bit 1, is the client's view of its effects, so
+/// the server does not take it). Then moves the input history on by the record's input words.
 ///
 /// # Errors
 ///
-/// Returns [`MachineError`] when an address is no host object's, or
-/// [`MachineError::NoField`] for an interaction body too short to hold its kinds.
+/// Returns [`MachineError::NoRecord`] when `message` has no record `index`,
+/// [`MachineError::Input`] when its records cannot be written, [`MachineError::RecordUnread`]
+/// when the client's reader stops in a record, and [`MachineError`] when the client's code
+/// fails.
 pub fn set_input(
     machine: &mut Machine<'_, PlayerHost>,
     objects: &PlayerObjects,
-    record: &InputRecord,
+    message: &ClientInputMsg,
+    index: usize,
     control: u8,
 ) -> Result<(), MachineError> {
-    let words: Vec<u32> = record
-        .slots
-        .values
-        .iter()
-        .flat_map(|value| [*value as u32, (*value >> WORD_BITS) as u32])
-        .take(usize::from(record.slots.count))
-        .collect();
-    record_history(machine, objects, &words)?;
-    let host = &mut machine.host;
-    let start = host.object();
-    for (number, word) in (0..).zip(&words) {
-        host.fill(
-            start.at(number * WORD_BYTES),
-            DWORD,
-            Value::Bits(u128::from(*word)),
+    if index >= message.records.len() {
+        return Err(MachineError::NoRecord(index));
+    }
+    let bytes = message
+        .records_bytes()
+        .map_err(|error| MachineError::Input(error.to_string()))?;
+    let buffer = machine.allocate();
+    write_bytes(machine, buffer, &bytes)?;
+    let stream = machine.allocate();
+    let end = i64::try_from(bytes.len()).map_err(|_| MachineError::NoRecord(index))?;
+    machine.write(stream.at(STREAM_END), QWORD, Value::Address(buffer.at(end)))?;
+    machine.write(stream.at(STREAM_CURSOR), QWORD, Value::Address(buffer))?;
+    let status = machine.allocate();
+    let before = new_record(machine)?;
+    let read = new_record(machine)?;
+    for number in 0..=index {
+        machine.run(
+            RECORD_READER,
+            &Arguments::integers(&[
+                Value::Address(status),
+                Value::Address(before),
+                Value::Address(read),
+                Value::Address(stream),
+            ]),
+        )?;
+        if machine.read(status.at(READ_WHOLE), BYTE)?.bits()? == 0 {
+            return Err(MachineError::RecordUnread(number));
+        }
+        copy_record(machine, before, read)?;
+    }
+    copy_record(machine, objects.record, read)?;
+    for record in [before, read] {
+        machine.run(
+            RECORD_DESTRUCTOR,
+            &Arguments::integers(&[Value::Address(record)]),
         )?;
     }
-    let end = start.at(i64::from(record.slots.count) * WORD_BYTES);
-    let at = objects.record;
-    let kinds = match &record.bit_8 {
-        None | Some(Bit8::Empty) => NO_KINDS,
-        Some(body) => body.kinds().ok_or(MachineError::NoField {
-            object: object_id(at),
-            offset: RECORD_KINDS,
-        })?,
-    };
-    host.fill(
-        at.at(RECORD_FLAGS),
-        QWORD,
-        Value::Bits(u128::from(record.bit_0.unwrap_or_default())),
-    )?;
-    host.fill(
-        at.at(RECORD_CONTROL),
+    for memory in [before, read, status, stream, buffer] {
+        machine.free(memory)?;
+    }
+    set_control(machine, objects, control)?;
+    let words = record_words(machine, objects.record)?;
+    record_history(machine, objects, &words)
+}
+
+/// Sets the control byte of the input record of `objects` to `control` ([`set_input`]).
+fn set_control(
+    machine: &mut Machine<'_, PlayerHost>,
+    objects: &PlayerObjects,
+    control: u8,
+) -> Result<(), MachineError> {
+    machine.write(
+        objects.record.at(RECORD_CONTROL),
         BYTE,
         Value::Bits(u128::from(control)),
-    )?;
-    for (stick, axes) in RECORD_STICKS.into_iter().zip(record.sticks()) {
-        for (axis, value) in (stick..).step_by(AXIS_BYTES as usize).zip(axes) {
-            host.fill(at.at(axis), DWORD, float_bits(value))?;
-        }
-    }
-    let rotation = record
-        .bit_6
-        .map_or(NO_ROTATION, |[yaw, pitch]| view_rotation(yaw, pitch));
-    for (axis, value) in (RECORD_VIEW_ROTATION..)
-        .step_by(AXIS_BYTES as usize)
-        .zip(rotation)
-    {
-        host.fill(at.at(axis), DWORD, float_bits(value))?;
-    }
-    host.fill(at.at(RECORD_WORDS_START), QWORD, Value::Address(start))?;
-    host.fill(at.at(RECORD_WORDS_END), QWORD, Value::Address(end))?;
-    for (offset, kind) in (RECORD_KINDS..).zip(kinds) {
-        host.fill(at.at(offset), BYTE, Value::Bits(u128::from(kind)))?;
-    }
-    host.fill(
-        at.at(RECORD_EMOTE),
-        DWORD,
-        Value::Bits(u128::from(record.row_15.unwrap_or_default())),
     )
 }
 
-/// The view rotation of a record's view `yaw` and `pitch` ([`RECORD_VIEW_ROTATION`]).
-fn view_rotation(yaw: f32, pitch: f32) -> [f32; 4] {
-    let (yaw_sin, yaw_cos) = (yaw * HALF).sin_cos();
-    let (pitch_sin, pitch_cos) = (-pitch * HALF).sin_cos();
-    let [ax, ay, az, aw] = [0.0, 0.0, yaw_sin, yaw_cos];
-    let [bx, by, bz, bw] = [pitch_sin, 0.0, 0.0, pitch_cos];
-    [
-        ay * bz - by * az + ax * bw + aw * bx,
-        az * bx - bz * ax + ay * bw + aw * by,
-        ax * by - bx * ay + az * bw + aw * bz,
-        -ay * by - bz * az - ax * bx + aw * bw,
-    ]
+/// A new input record on the heap ([`construct_record`]).
+fn new_record(machine: &mut Machine<'_, PlayerHost>) -> Result<Address, MachineError> {
+    let record = machine.allocate();
+    construct_record(machine, record)?;
+    Ok(record)
 }
 
-fn float_bits(value: f32) -> Value {
-    Value::Bits(u128::from(value.to_bits()))
+/// Makes the input record at `record` as the client makes a record before it reads one
+/// (`FUN_142a2f430`): its [`RECORD_BYTES`] cleared, then its constructor
+/// ([`RECORD_CONSTRUCTOR`]).
+fn construct_record(
+    machine: &mut Machine<'_, PlayerHost>,
+    record: Address,
+) -> Result<(), MachineError> {
+    machine.fill_bytes(record, 0, RECORD_BYTES)?;
+    machine.run(
+        RECORD_CONSTRUCTOR,
+        &Arguments::integers(&[Value::Address(record)]),
+    )?;
+    Ok(())
 }
 
+/// Copies the input record `source` to `target` with the client's own copy ([`RECORD_COPY`]).
+fn copy_record(
+    machine: &mut Machine<'_, PlayerHost>,
+    target: Address,
+    source: Address,
+) -> Result<(), MachineError> {
+    machine.run(
+        RECORD_COPY,
+        &Arguments::integers(&[Value::Address(target), Value::Address(source)]),
+    )?;
+    Ok(())
+}
+
+/// The input words of the input record at `record` ([`RECORD_WORDS_START`]).
+fn record_words(
+    machine: &mut Machine<'_, PlayerHost>,
+    record: Address,
+) -> Result<Vec<u32>, MachineError> {
+    let start = machine
+        .read(record.at(RECORD_WORDS_START), QWORD)?
+        .address()?;
+    let end = machine
+        .read(record.at(RECORD_WORDS_END), QWORD)?
+        .address()?;
+    (0..(end.offset - start.offset) / WORD_BYTES)
+        .map(|number| Ok(machine.read(start.at(number * WORD_BYTES), DWORD)?.bits()? as u32))
+        .collect()
+}
+
+/// Writes `bytes` to the memory at `target`, a qword at a time.
+fn write_bytes(
+    machine: &mut Machine<'_, PlayerHost>,
+    target: Address,
+    bytes: &[u8],
+) -> Result<(), MachineError> {
+    for (at, chunk) in (0..)
+        .step_by(QWORD as usize)
+        .zip(bytes.chunks(QWORD as usize))
+    {
+        let mut word = [0; QWORD as usize];
+        word[..chunk.len()].copy_from_slice(chunk);
+        let size = u32::try_from(chunk.len()).map_err(|_| MachineError::Size(QWORD))?;
+        machine.write(
+            target.at(at),
+            size,
+            Value::Bits(u128::from(u64::from_le_bytes(word))),
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn object_id(address: Address) -> ObjectId {
     match address.region {
         Region::Object(id) => id,
@@ -1905,10 +2016,14 @@ mod tests {
 
 #[cfg(all(test, feature = "local-data"))]
 mod local_data_tests {
+    use std::sync::OnceLock;
+
     use nw_content::layout::repo_layout;
     use nw_content::player_abilities::PlayerAbilities;
     use nw_content::player_script::PlayerScript;
+    use nw_messages::client_input::{Bit8, InputPosition, InputRecord};
     use nw_messages::client_keys::ATTACK_PRESS_INPUT;
+    use nw_messages::client_keys::{ClientControls, InputDevice};
 
     use super::*;
     use crate::slayer_script::build_template;
@@ -1952,21 +2067,31 @@ mod local_data_tests {
         yaw: 0.5,
     };
 
-    /// The player's machine on the install's script and inputs, with its template built and its
-    /// objects made.
-    fn player_machine(script: &PlayerScript) -> (Machine<'_, PlayerHost>, PlayerObjects) {
-        player_machine_with(script, KeyStack::default())
+    /// The install's script, read once for every test.
+    static SCRIPT: OnceLock<PlayerScript> = OnceLock::new();
+    /// A machine on the install's script and inputs whose template the client's code built,
+    /// once for every test: each test clones it, as the sim does per player.
+    static TEMPLATE: OnceLock<Machine<'static, PlayerHost>> = OnceLock::new();
+
+    /// The player's machine, a clone of the template with its objects made.
+    fn player_machine() -> (Machine<'static, PlayerHost>, PlayerObjects) {
+        player_machine_with(KeyStack::default())
     }
 
     /// A player's machine whose server's remote config layers are `stack_config`.
     fn player_machine_with(
-        script: &PlayerScript,
         stack_config: KeyStack,
-    ) -> (Machine<'_, PlayerHost>, PlayerObjects) {
-        let inputs = PlayerAbilities::load(&repo_layout()).unwrap().inputs;
-        let host = PlayerHost::new(PLAYER_ENTITY, &inputs, stack_config);
-        let mut machine = Machine::new(script, host).unwrap();
-        build_template(&mut machine).unwrap();
+    ) -> (Machine<'static, PlayerHost>, PlayerObjects) {
+        let template = TEMPLATE.get_or_init(|| {
+            let script = SCRIPT.get_or_init(|| PlayerScript::load(&repo_layout()).unwrap());
+            let inputs = PlayerAbilities::load(&repo_layout()).unwrap().inputs;
+            let host = PlayerHost::new(PLAYER_ENTITY, &inputs, KeyStack::default());
+            let mut machine = Machine::new(script, host).unwrap();
+            build_template(&mut machine).unwrap();
+            machine
+        });
+        let mut machine = template.clone();
+        machine.host.stack_config = stack_config;
         let objects = make_player(&mut machine, &BODY, &gear(MAIN_HAND_1)).unwrap();
         (machine, objects)
     }
@@ -2010,6 +2135,39 @@ mod local_data_tests {
         record
     }
 
+    /// Where the client's record reader puts the fields these tests read (`FUN_142a26d30`, its
+    /// writer `FUN_142a26320`): the record flags (mask bit 0), the counter after the mask, the frame time (mask bit 5), the
+    /// view rotation (bit 6: `FUN_14087b640`, a quaternion x, y, z, w of the yaw about z times
+    /// the negated pitch about x, none without a view), the sticks (the slots reader
+    /// `FUN_142a2f9c0`: the left stick's right and forward axes, then the right stick's) and the
+    /// emote id (row 15).
+    const RECORD_FLAGS: i64 = 0;
+    const RECORD_COUNTER: i64 = 0xa;
+    const RECORD_FRAME_TIME: i64 = 0xc0;
+    const RECORD_VIEW_ROTATION: i64 = 0xd0;
+    const NO_ROTATION: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+    const HALF: f32 = 0.5;
+    const RECORD_STICKS: [i64; 2] = [0xa8, 0xb8];
+    const AXIS_BYTES: i64 = 4;
+    const RECORD_EMOTE: i64 = 0x474;
+
+    /// Fills the input record of `objects` with `record`, the only record of an input as the
+    /// client writes it, and the control byte `control`.
+    fn give_record(
+        machine: &mut Machine<'_, PlayerHost>,
+        objects: &PlayerObjects,
+        record: InputRecord,
+        control: u8,
+    ) -> Result<(), MachineError> {
+        set_input(
+            machine,
+            objects,
+            &ClientInputMsg::history(vec![record]),
+            0,
+            control,
+        )
+    }
+
     /// Calls the entry `slot` of the table of `object` with `object` and `arguments`.
     fn object_slot(
         machine: &mut Machine<'_, PlayerHost>,
@@ -2046,8 +2204,7 @@ mod local_data_tests {
     /// the control byte, the emote id and the interaction kinds.
     #[test]
     fn the_ctx_reads_the_input_record_the_server_fills() {
-        let script = PlayerScript::load(&repo_layout()).unwrap();
-        let (mut machine, objects) = player_machine(&script);
+        let (mut machine, objects) = player_machine();
         let input = u128::from(ATTACK_PRESS_INPUT);
         let next = input + 1;
         assert_eq!(
@@ -2065,7 +2222,7 @@ mod local_data_tests {
         record.row_15 = Some(EMOTE);
         record.bit_8 =
             Some(Bit8::gather([0; nw_messages::RAW_ID_LEN], 1, 2, 3).expect("a gather body"));
-        set_input(&mut machine, &objects, &record, SPRINT_CONTROL).unwrap();
+        give_record(&mut machine, &objects, record, SPRINT_CONTROL).unwrap();
         assert_eq!(
             low_byte(ctx_slot(
                 &mut machine,
@@ -2152,8 +2309,7 @@ mod local_data_tests {
         const HELD_RECORDS: u128 = 3;
         const OFF_RECORDS: u128 = 2;
         const ATTACK_PRESS_NAME: &[u8] = b"attack_primary";
-        let script = PlayerScript::load(&repo_layout()).unwrap();
-        let (mut machine, objects) = player_machine(&script);
+        let (mut machine, objects) = player_machine();
         let input = Value::Bits(u128::from(ATTACK_PRESS_INPUT));
         let crc = Value::Bits(u128::from(name_crc(ATTACK_PRESS_NAME)));
         assert_eq!(
@@ -2177,19 +2333,19 @@ mod local_data_tests {
                 &[input, Value::Bits(records)],
             ))
         };
-        set_input(
+        give_record(
             &mut machine,
             &objects,
-            &record_of(&[ATTACK_PRESS_INPUT]),
+            record_of(&[ATTACK_PRESS_INPUT]),
             CONTROL_FREE,
         )
         .unwrap();
         assert_eq!(pressed_in_last(&mut machine, 0), ON);
         for _ in 1..HELD_RECORDS {
-            set_input(
+            give_record(
                 &mut machine,
                 &objects,
-                &record_of(&[ATTACK_PRESS_INPUT]),
+                record_of(&[ATTACK_PRESS_INPUT]),
                 CONTROL_FREE,
             )
             .unwrap();
@@ -2202,7 +2358,7 @@ mod local_data_tests {
         assert_eq!(pressed_in_last(&mut machine, HELD_RECORDS - 2), OFF);
         assert_eq!(pressed_in_last(&mut machine, HELD_RECORDS - 1), ON);
         for _ in 0..OFF_RECORDS {
-            set_input(&mut machine, &objects, &record_of(&[]), CONTROL_FREE).unwrap();
+            give_record(&mut machine, &objects, record_of(&[]), CONTROL_FREE).unwrap();
         }
         let since_press = HELD_RECORDS + OFF_RECORDS - 1;
         assert_eq!(
@@ -2235,8 +2391,7 @@ mod local_data_tests {
         const EXTRA_BIT_6: i64 = 0xe90;
         const EXTRA_BIT_7: i64 = 0xe98;
         const US_PER_MS: u64 = 1_000;
-        let script = PlayerScript::load(&repo_layout()).unwrap();
-        let (mut machine, objects) = player_machine(&script);
+        let (mut machine, objects) = player_machine();
         assert_eq!(
             ctx_slot(&mut machine, &objects, STATE_NUMBER, &[]),
             Value::Bits(u128::from(BODY.state_number))
@@ -2293,8 +2448,7 @@ mod local_data_tests {
     fn the_alc_s_local_velocity_turns_the_body_velocity_by_the_yaw() {
         const LOCAL_VELOCITY: i64 = 0x400;
         const CLOSE: f32 = 1e-5;
-        let script = PlayerScript::load(&repo_layout()).unwrap();
-        let (mut machine, objects) = player_machine(&script);
+        let (mut machine, objects) = player_machine();
         let interface = objects.alc.at(ALC_INTERFACE);
         let table = machine.read(interface, QWORD).unwrap().address().unwrap();
         let out = machine.host.object();
@@ -2334,8 +2488,7 @@ mod local_data_tests {
     fn the_paperdoll_s_equip_load_category_is_the_server_s() {
         const CATEGORY: i64 = 0xf8;
         const SLOW: u128 = 2;
-        let script = PlayerScript::load(&repo_layout()).unwrap();
-        let (mut machine, objects) = player_machine(&script);
+        let (mut machine, objects) = player_machine();
         let interface = objects.paperdoll.at(PAPERDOLL_INTERFACE);
         let table = machine.read(interface, QWORD).unwrap().address().unwrap();
         let category = machine
@@ -2388,8 +2541,7 @@ mod local_data_tests {
     #[test]
     fn the_paperdoll_s_entity_is_the_player_s_inventory() {
         const PAPERDOLL_ENTITY: i64 = 0x5a0;
-        let script = PlayerScript::load(&repo_layout()).unwrap();
-        let (mut machine, objects) = player_machine(&script);
+        let (mut machine, objects) = player_machine();
         let out = machine.host.object();
         ctx_slot(
             &mut machine,
@@ -2410,8 +2562,7 @@ mod local_data_tests {
     #[test]
     fn a_player_who_places_nothing_has_no_structure_in_a_valid_place() {
         const STRUCTURE_IN_VALID_PLACE: i64 = 0x13c8;
-        let script = PlayerScript::load(&repo_layout()).unwrap();
-        let (mut machine, objects) = player_machine(&script);
+        let (mut machine, objects) = player_machine();
         let valid = ctx_slot(&mut machine, &objects, STRUCTURE_IN_VALID_PLACE, &[]);
         assert_eq!(low_byte(valid), 0);
     }
@@ -2424,12 +2575,11 @@ mod local_data_tests {
         const STACK_CONFIG_FLAG_SLOT: i64 = 0x1498;
         const ROADS: &str = "javelin.enable-running-on-roads";
         const NOT_A_FLAG: &str = "javelin.not-a-flag";
-        let script = PlayerScript::load(&repo_layout()).unwrap();
         let layer = serde_json::json!({
             "javelin": { "enable-running-on-roads": true, "not-a-flag": 3 }
         });
         let stack = KeyStack::merge([layer.as_object().unwrap()]);
-        let (mut machine, objects) = player_machine_with(&script, stack);
+        let (mut machine, objects) = player_machine_with(stack);
         let roads = machine.host.text(ROADS).unwrap();
         assert_eq!(
             low_byte(ctx_slot(
@@ -2460,7 +2610,7 @@ mod local_data_tests {
             "{error:?}"
         );
 
-        let (mut machine, objects) = player_machine(&script);
+        let (mut machine, objects) = player_machine();
         let roads = machine.host.text(ROADS).unwrap();
         assert_eq!(
             low_byte(ctx_slot(
@@ -2481,8 +2631,7 @@ mod local_data_tests {
         const ADD: u128 = 1;
         const TAKE: u128 = 0;
         const SOURCE: u128 = 0;
-        let script = PlayerScript::load(&repo_layout()).unwrap();
-        let (mut machine, objects) = player_machine(&script);
+        let (mut machine, objects) = player_machine();
         assert_eq!(
             collision_ignores(&mut machine, &objects).unwrap(),
             CollisionIgnores::default()
@@ -2533,8 +2682,7 @@ mod local_data_tests {
         const BIT_SET_SET: i64 = 0x40;
         const BLOCKING: u32 = 76;
         const SCRIPT_MARKER: u32 = 0x74;
-        let script = PlayerScript::load(&repo_layout()).unwrap();
-        let (mut machine, objects) = player_machine(&script);
+        let (mut machine, objects) = player_machine();
         let state = machine
             .read(objects.instance.at(INSTANCE_PLAYER_STATE), QWORD)
             .unwrap()
@@ -2566,8 +2714,7 @@ mod local_data_tests {
     fn the_input_record_holds_the_sticks_and_the_view_rotation() {
         const YAW: f32 = std::f32::consts::FRAC_PI_2;
         const PITCH: f32 = std::f32::consts::FRAC_PI_3;
-        let script = PlayerScript::load(&repo_layout()).unwrap();
-        let (mut machine, objects) = player_machine(&script);
+        let (mut machine, objects) = player_machine();
         let floats = |machine: &mut Machine<'_, PlayerHost>, start: i64, count: usize| {
             (start..)
                 .step_by(AXIS_BYTES as usize)
@@ -2582,7 +2729,7 @@ mod local_data_tests {
         let mut record = record_of(&[]);
         record.slots.bytes = [64, 255, 128, 0];
         record.bit_6 = Some([YAW, PITCH]);
-        set_input(&mut machine, &objects, &record, CONTROL_FREE).unwrap();
+        give_record(&mut machine, &objects, record, CONTROL_FREE).unwrap();
         assert_eq!(
             floats(&mut machine, RECORD_STICKS[0], 2),
             [-0.5, 0.992_187_5]
@@ -2604,12 +2751,57 @@ mod local_data_tests {
         }
     }
 
+    /// The server's record is the record the client's reader makes of the one asked for: the
+    /// older record takes the fields it leaves out from the newer one, and a record past the
+    /// last is refused.
+    #[test]
+    fn the_input_record_is_the_one_the_client_s_reader_makes() {
+        const NEWER: u16 = 41;
+        const OLDER: u16 = 40;
+        const FRAME_S: f32 = 0.034;
+        let (mut machine, objects) = player_machine();
+        let controls = ClientControls {
+            device: InputDevice::Pad,
+            ..ClientControls::default()
+        };
+        let camera = InputPosition::from_metres(1.0, 2.0, 3.0).unwrap();
+        let record =
+            |counter| InputRecord::frame(counter, FRAME_S, [0.0; 2], camera, &controls, &controls);
+        let message = ClientInputMsg::history(vec![record(NEWER), record(OLDER)]);
+        assert_eq!(
+            message.records[1].bit_5, None,
+            "the older record leaves it out"
+        );
+        let read = |machine: &mut Machine<'_, PlayerHost>, at: i64, size: u32| {
+            machine
+                .read(objects.record.at(at), size)
+                .unwrap()
+                .bits()
+                .unwrap()
+        };
+        set_input(&mut machine, &objects, &message, 1, CONTROL_FREE).unwrap();
+        assert_eq!(read(&mut machine, RECORD_COUNTER, 2), u128::from(OLDER));
+        assert_eq!(
+            read(&mut machine, RECORD_FLAGS, QWORD),
+            u128::from(InputDevice::Pad.record_flags())
+        );
+        assert_eq!(
+            read(&mut machine, RECORD_FRAME_TIME, DWORD),
+            u128::from(FRAME_S.to_bits())
+        );
+        set_input(&mut machine, &objects, &message, 0, CONTROL_FREE).unwrap();
+        assert_eq!(read(&mut machine, RECORD_COUNTER, 2), u128::from(NEWER));
+        assert_eq!(
+            set_input(&mut machine, &objects, &message, 2, CONTROL_FREE),
+            Err(MachineError::NoRecord(2))
+        );
+    }
+
     /// The hand maps reader gives the paperdoll maps the server filled, and refuses a map with
     /// a bit past the slot ids.
     #[test]
     fn the_server_reads_the_script_s_hand_maps() {
-        let script = PlayerScript::load(&repo_layout()).unwrap();
-        let (mut machine, objects) = player_machine(&script);
+        let (mut machine, objects) = player_machine();
         let worn = gear(MAIN_HAND_1);
         assert_eq!(
             hand_maps(&mut machine, &objects).unwrap(),
@@ -2637,8 +2829,7 @@ mod local_data_tests {
     #[test]
     fn the_script_reads_the_server_s_builder_state() {
         const BUILDING: i64 = 0x13b8;
-        let script = PlayerScript::load(&repo_layout()).unwrap();
-        let (mut machine, objects) = player_machine(&script);
+        let (mut machine, objects) = player_machine();
         assert_eq!(low_byte(ctx_slot(&mut machine, &objects, BUILDING, &[])), 0);
         set_builder(&mut machine.host, &objects, nw_messages::BUILDER_BUILDING).unwrap();
         assert_eq!(low_byte(ctx_slot(&mut machine, &objects, BUILDING, &[])), 1);
@@ -2649,8 +2840,7 @@ mod local_data_tests {
     #[test]
     fn a_cloned_player_keeps_its_own_state() {
         const BUILDING: i64 = 0x13b8;
-        let script = PlayerScript::load(&repo_layout()).unwrap();
-        let (mut machine, objects) = player_machine(&script);
+        let (mut machine, objects) = player_machine();
         let mut clone = machine.clone();
         set_builder(&mut clone.host, &objects, nw_messages::BUILDER_BUILDING).unwrap();
         assert_eq!(low_byte(ctx_slot(&mut clone, &objects, BUILDING, &[])), 1);
@@ -2662,8 +2852,7 @@ mod local_data_tests {
     #[test]
     fn a_status_effect_the_script_puts_on_goes_to_the_server() {
         const PUT_ON: i64 = 0xb58;
-        let script = PlayerScript::load(&repo_layout()).unwrap();
-        let (mut machine, objects) = player_machine(&script);
+        let (mut machine, objects) = player_machine();
         named_ctx_slot(&mut machine, &objects, PUT_ON, HEAVY_EFFECT, &[]).unwrap();
         assert_eq!(machine.host.take_status_effects(), [HEAVY_EFFECT]);
         assert!(machine.host.take_status_effects().is_empty());
@@ -2676,8 +2865,7 @@ mod local_data_tests {
         const HELD: i64 = 0x1340;
         const CATEGORY_HELD: i64 = 0x1348;
         const OWN: Value = Value::Bits(1);
-        let script = PlayerScript::load(&repo_layout()).unwrap();
-        let (mut machine, objects) = player_machine(&script);
+        let (mut machine, objects) = player_machine();
         machine.host.set_status_effects(vec![HeldStatusEffect {
             id: MORTAR_EFFECT,
             categories: vec![STUN_CATEGORY],
@@ -2708,8 +2896,7 @@ mod local_data_tests {
     #[test]
     fn a_status_effect_end_the_script_asks_for_goes_to_the_server() {
         const END: i64 = 0xb60;
-        let script = PlayerScript::load(&repo_layout()).unwrap();
-        let (mut machine, objects) = player_machine(&script);
+        let (mut machine, objects) = player_machine();
         for one_stack in [true, false] {
             let more = [Value::Bits(0), Value::Bits(u128::from(one_stack))];
             named_ctx_slot(&mut machine, &objects, END, MORTAR_EFFECT, &more).unwrap();
@@ -2736,12 +2923,11 @@ mod local_data_tests {
     #[test]
     fn an_input_held_through_its_option_is_the_record_s_bit() {
         const HELD_THROUGH_OPTION: i64 = 0x788;
-        let script = PlayerScript::load(&repo_layout()).unwrap();
-        let (mut machine, objects) = player_machine(&script);
-        set_input(
+        let (mut machine, objects) = player_machine();
+        give_record(
             &mut machine,
             &objects,
-            &record_of(&[ATTACK_PRESS_INPUT]),
+            record_of(&[ATTACK_PRESS_INPUT]),
             CONTROL_FREE,
         )
         .unwrap();
@@ -2785,8 +2971,7 @@ mod local_data_tests {
         /// The extra network data byte of the body state, and its bit 5.
         const EXTRA_AT: i64 = 0x452;
         const BIT_5: u128 = 0x20;
-        let script = PlayerScript::load(&repo_layout()).unwrap();
-        let (mut machine, objects) = player_machine(&script);
+        let (mut machine, objects) = player_machine();
         assert_eq!(machine.host.shape(), CapsuleShape::Default);
         for (resize, shape, bit_6, bit_7, bit_5) in [
             (1, CapsuleShape::Crouch, ON, OFF, OFF),
@@ -2821,8 +3006,7 @@ mod local_data_tests {
         const SWORD: i64 = 0xbc8;
         const ACTIVE_WEAPON: u128 = 0x32;
         const OWN_MAP: u128 = 0;
-        let script = PlayerScript::load(&repo_layout()).unwrap();
-        let (mut machine, objects) = player_machine(&script);
+        let (mut machine, objects) = player_machine();
         for (drawn, sword, sheathed) in [(MAIN_HAND_1, ON, OFF), (MAIN_HAND_2, OFF, OFF)] {
             set_gear(&mut machine, &objects, &gear(drawn)).unwrap();
             let active = [Value::Bits(ACTIVE_WEAPON)];
