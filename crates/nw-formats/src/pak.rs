@@ -20,8 +20,8 @@ pub const MAX_ENTRY_SIZE: u64 = 1 << 30;
 pub const ASSETS_DIR: &str = "assets";
 /// File extension of pak archives.
 pub const PAK_EXTENSION: &str = "pak";
-/// The file name end of our own patched copy of an official pak: `scripts/patch-client-lua.py`
-/// writes `DataStrm-part3.blighted.pak` next to `DataStrm-part3.pak` (`docs/client-patch.md`).
+/// The file name end of our own patched copy of an official pak: older launchers and patch scripts
+/// wrote `DataStrm-part3.blighted.pak` next to `DataStrm-part3.pak`, and it can still be there.
 /// It holds the official pak's entries again, one of them changed by us, so it is not retail
 /// data: [`find_paks`] leaves it out (with it, every datasheet, map tile and action list of the
 /// official pak was read twice).

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Finds the paths the launch options need on this PC: the Steam install, its libraries, the
-//! patched game copy (or the official exe it is made from at play) and the installed Proton
-//! builds. The options window offers what it finds; the player can still type any path.
+//! patched game copy (or the official exe `scripts/patch-client.py` makes it from) and the
+//! installed Proton builds. The options window offers what it finds; the player can still type any
+//! path.
 
 use std::path::{Path, PathBuf};
 
-use crate::patch_client::{PATCHED_EXE_NAME, official_exe_for};
+use crate::patch_check::{PATCHED_EXE_NAME, official_exe_for};
 
 /// Steam's library list, under the Steam install.
 const LIBRARY_LIST: [&str; 2] = ["steamapps", "libraryfolders.vdf"];
@@ -69,8 +70,8 @@ pub struct ProtonBuild {
 pub struct Found {
     /// The first Steam install folder that has a library list.
     pub steam_install: Option<PathBuf>,
-    /// The patched game copy's path in a Steam library. The copy may not exist yet: the launcher
-    /// makes it at play from the official exe next to it.
+    /// The patched game copy's path in a Steam library. The copy may not exist yet:
+    /// `scripts/patch-client.py` makes it from the official exe next to it.
     pub game_exe: Option<PathBuf>,
     /// The Proton builds, by name.
     pub protons: Vec<ProtonBuild>,
@@ -176,17 +177,18 @@ pub fn game_exe_in(library: &Path) -> PathBuf {
         .join(PATCHED_EXE_NAME)
 }
 
-/// The patched copy's path in the first library that has the copy, else in the first library
-/// that has the official exe the launcher makes the copy from at play. None when no library has
-/// the game.
+/// The patched copy's path in the first library that has the game and the copy, else in the first
+/// library that has the game. None when no library has the game. `scripts/patch-client.py` picks
+/// the same one.
 pub fn game_exe_of(libraries: &[PathBuf]) -> Option<PathBuf> {
     let exes: Vec<PathBuf> = libraries
         .iter()
         .map(|library| game_exe_in(library))
+        .filter(|exe| official_exe_for(exe).is_file())
         .collect();
     exes.iter()
         .find(|exe| exe.is_file())
-        .or_else(|| exes.iter().find(|exe| official_exe_for(exe).is_file()))
+        .or(exes.first())
         .cloned()
 }
 
@@ -243,7 +245,7 @@ pub fn scan(lookup: impl Fn(&str) -> Option<String>) -> Found {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::patch_client::OFFICIAL_EXE_NAME;
+    use crate::patch_check::OFFICIAL_EXE_NAME;
 
     #[test]
     fn library_paths_are_read_from_the_library_list() {
@@ -281,7 +283,7 @@ mod tests {
             .expect("library list");
         let exe = game_exe_in(&library);
         std::fs::create_dir_all(exe.parent().expect("parent")).expect("game");
-        std::fs::write(&exe, "").expect("exe");
+        std::fs::write(official_exe_for(&exe), "").expect("exe");
         let ge = steam.join(COMPAT_TOOLS_DIR).join("GE-Proton10-12");
         let valve = library.join("steamapps/common/Proton 10.0");
         let runtime = library.join("steamapps/common/Proton EasyAntiCheat Runtime");
@@ -361,6 +363,19 @@ mod tests {
         assert_eq!(
             game_exe_of(&[official_only, patched.clone()]),
             Some(game_exe_in(&patched))
+        );
+    }
+
+    #[test]
+    fn a_copy_left_behind_without_the_game_does_not_count() {
+        let root = tempfile::tempdir().expect("dir");
+        let left_behind = root.path().join("First");
+        let installed = root.path().join("Second");
+        put_game_file(&left_behind, PATCHED_EXE_NAME);
+        put_game_file(&installed, OFFICIAL_EXE_NAME);
+        assert_eq!(
+            game_exe_of(&[left_behind, installed.clone()]),
+            Some(game_exe_in(&installed))
         );
     }
 

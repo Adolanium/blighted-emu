@@ -5,12 +5,11 @@ set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly PATCH_SCRIPT="$SCRIPT_DIR/patch-client.py"
-# The tests build a synthetic Bin64 directory and never set up an assets/ sibling
-# with the Lua pak, so every patch-client.py invocation runs the exe-only patch.
-# The full tool is covered end to end by scripts/patch-client-lua.test.sh.
+# --any-build: the synthetic executable is not the client build the tool asks for.
 run_patch() {
-    python3 "$PATCH_SCRIPT" --skip-lua "$@"
+    python3 "$PATCH_SCRIPT" --any-build "$@"
 }
+readonly RECORD_NAME="BlightedNewWorld.patch.json"
 # The verify-setter signature the tool searches for, and the six bytes it replaces.
 readonly SIGNATURE_HEX="8991580100004c898188010000c3"
 readonly NOPS_HEX="909090909090"
@@ -483,6 +482,163 @@ if run_patch "$no_proxy" >/dev/null; then
   pass "the base patch needs no AWS client set-ups"
 else
   fail "the base patch needs no AWS client set-ups"
+fi
+
+# Runs "$3..." and passes when it fails with the text $2 in its output.
+check_refused() {
+  local what="$1" text="$2" output
+  shift 2
+  if output="$("$@" 2>&1)"; then
+    fail "$what (it succeeded)"
+  elif [[ "$output" == *"$text"* && "$output" != *Traceback* ]]; then
+    pass "$what"
+  else
+    fail "$what (got: $output)"
+  fi
+}
+# Runs "$2..." and passes when it succeeds.
+check() {
+  local what="$1"
+  shift
+  if "$@" >/dev/null 2>&1; then pass "$what"; else fail "$what"; fi
+}
+
+# 9) Another client build is refused without --any-build, and nothing is written.
+other_build="$work_dir/other-build/Bin64"
+make_bin64 "$other_build" yes yes yes
+check_refused "another client build is refused" "game build 25810808" \
+  python3 "$PATCH_SCRIPT" "$other_build"
+if [[ "$(ls "$other_build")" == "NewWorld.exe" ]]; then
+  pass "a refused build leaves the folder as it was"
+else
+  fail "a refused build leaves the folder as it was"
+fi
+
+# 10) The record holds the revision, the system and the facts of both files.
+record_dir="$work_dir/record/Bin64"
+make_bin64 "$record_dir" yes yes yes
+record_is() {
+  python3 -I - "$record_dir" "$RECORD_NAME" "$1" <<'PY'
+import hashlib, json, os, sys
+folder, record_name, aws_proxy = sys.argv[1:]
+def facts(name):
+    path = os.path.join(folder, name)
+    with open(path, "rb") as handle:
+        digest = hashlib.sha256(handle.read()).hexdigest()
+    stat = os.stat(path)
+    return {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": digest}
+with open(os.path.join(folder, record_name), encoding="utf-8") as handle:
+    record = json.load(handle)
+assert record == {
+    "patch_revision": 3, "aws_proxy": aws_proxy == "yes",
+    "official": facts("NewWorld.exe"), "patched": facts("BlightedNewWorld.exe"),
+}, record
+PY
+}
+run_patch "$record_dir" --no-aws-proxy >/dev/null
+check "the record fits a copy for Linux" record_is no
+check_refused "--verify names a copy for the other system" "was made for Linux" \
+  run_patch "$record_dir" --verify --aws-proxy
+run_patch "$record_dir" --aws-proxy >/dev/null
+check "the record fits a copy for Windows" record_is yes
+check_refused "--verify names a copy for the other system, the other way" "was made for Windows" \
+  run_patch "$record_dir" --verify --no-aws-proxy
+echo '{' >"$record_dir/$RECORD_NAME"
+check_refused "--verify fails on a broken record" "$RECORD_NAME is missing" \
+  run_patch "$record_dir" --verify --aws-proxy
+run_patch "$record_dir" >/dev/null
+if [[ -z "$(find "$record_dir" -name '*.tmp')" ]]; then
+  pass "no temporary file stays"
+else
+  fail "no temporary file stays"
+fi
+# A run that is refused halfway through the checks keeps the good copy and its record.
+cp "$record_dir/$RECORD_NAME" "$work_dir/record.before"
+check_refused "a wrong build is refused over a good copy" "game build" \
+  python3 "$PATCH_SCRIPT" "$record_dir"
+check "a refused run keeps the record" cmp "$record_dir/$RECORD_NAME" "$work_dir/record.before"
+run_patch "$record_dir" --revert >/dev/null
+if [[ ! -e "$record_dir/$RECORD_NAME" ]]; then
+  pass "--revert removes the record"
+else
+  fail "--revert removes the record"
+fi
+
+# 11) The AWS proxy edits are the default on Windows only.
+check "Windows gets the AWS proxy edits, Linux does not" python3 -I - "$PATCH_SCRIPT" <<'PY'
+import runpy, sys
+needs_aws_proxy = runpy.run_path(sys.argv[1])["needs_aws_proxy"]
+assert needs_aws_proxy("win32")
+assert not needs_aws_proxy("linux")
+PY
+
+# Windows finds Steam by the registry (a stand-in here), then in the program folder.
+check "Windows reads the Steam folders from the registry" python3 -I - "$PATCH_SCRIPT" <<'PY'
+import contextlib, os, runpy, sys, types
+VALUES = {("user", "Software\\Valve\\Steam", "SteamPath"): "d:/steam"}
+winreg = types.ModuleType("winreg")
+winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE = "user", "machine"
+winreg.OpenKey = lambda root, key: contextlib.nullcontext((root, key))
+def query(handle, value):
+    if (*handle, value) not in VALUES:
+        raise FileNotFoundError(value)
+    return VALUES[(*handle, value)], 1
+winreg.QueryValueEx = query
+steam_folders = runpy.run_path(sys.argv[1])["steam_folders"]
+sys.modules["winreg"], sys.platform = winreg, "win32"
+os.environ["ProgramFiles(x86)"] = "C:/Program Files (x86)"
+assert steam_folders() == ["d:/steam", os.path.join("C:/Program Files (x86)", "Steam")]
+PY
+
+# 12) The folder search: a fake home with Steam, and a second library in the library list.
+home="$work_dir/home"
+steam="$home/.local/share/Steam"
+library="$work_dir/second library"
+first="$steam/steamapps/common/New World"
+second="$library/steamapps/common/New World"
+mkdir -p "$steam/steamapps"
+printf '"libraryfolders"\n{\n\t"0"\n\t{\n\t\t"path"\t\t"%s"\n\t}\n}\n' "$library" \
+  >"$steam/steamapps/libraryfolders.vdf"
+search() { HOME="$home" python3 "$PATCH_SCRIPT" --any-build --no-aws-proxy "$@"; }
+# Checks that the search uses the game in folder $2.
+check_found() {
+  local what="$1" folder="$2" output
+  if output="$(search 2>&1)" && [[ "$output" == *"Game folder: $folder/Bin64"$'\n'* ]]; then
+    pass "$what"
+  else
+    fail "$what (got: $output)"
+  fi
+}
+check_refused "no game in Steam gives a clear reason" "was not found in your Steam libraries" search
+check_refused "a folder without the game gives a clear reason" "there is no NewWorld.exe" \
+  search "$library"
+make_bin64 "$second/Bin64" yes yes yes
+check_found "the search reads the library list" "$second"
+make_bin64 "$first/Bin64" yes yes yes
+check_found "the search prefers the library with the copy" "$second"
+search --revert >/dev/null
+check_found "without a copy the first library wins" "$first"
+check "the game folder works as the folder" search "$second"
+check "the game folder has the copy" test -e "$second/Bin64/BlightedNewWorld.exe"
+
+# 13) The files of older launchers and scripts go; the official pak and its backup stay.
+mkdir -p "$first/assets"
+old_files=("$first/Bin64/.blighted.patched" "$first/Bin64/.blighted.shadow.patched"
+  "$first/assets/.blighted.lua-patched" "$first/assets/DataStrm-part3.blighted.pak")
+kept_files=("$first/assets/DataStrm-part3.pak" "$first/assets/DataStrm-part3.pak.orig")
+touch "${old_files[@]}" "${kept_files[@]}"
+output="$(search "$first")"
+left=0
+for file in "${old_files[@]}"; do [[ ! -e "$file" ]] || left=$((left + 1)); done
+if [[ "$left" -eq 0 && -e "${kept_files[0]}" && -e "${kept_files[1]}" ]]; then
+  pass "old files go, the official pak and its backup stay"
+else
+  fail "old files go, the official pak and its backup stay"
+fi
+if [[ "$output" == *"You can delete this old backup, nothing uses it: ${kept_files[1]}"* ]]; then
+  pass "the old pak backup is named"
+else
+  fail "the old pak backup is named (got: $output)"
 fi
 
 if [[ "$failures" -eq 0 ]]; then

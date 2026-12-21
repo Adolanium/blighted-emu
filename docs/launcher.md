@@ -1,85 +1,191 @@
-# The launcher: install, updates and releases
+# The launcher: build it, patch your game, play
 
-The player launcher is `bins/launcher`. Its window is a web page (`bins/launcher/ui`) in a Tauri
-shell. The Rust part logs in, starts the game and reads the news. The page only shows what Rust
-sends and calls Rust for each button. How the launcher starts the patched game is in
-[client-patch.md](client-patch.md).
+The player launcher is `bins/launcher`. You build it on your own PC from the source code. Its
+window is a web page (`bins/launcher/ui`) in a Tauri shell. The Rust part logs in, starts the
+game and reads the news. The page only shows what Rust sends and calls Rust for each button. How
+the launcher starts the patched game is in [client-patch.md](client-patch.md).
 
-## Install
+You need these to play:
 
-| System | File | What to do |
-|---|---|---|
-| Windows | `BlightedLauncher_<version>_x64-setup.exe` | Run it once. It installs for the current user only (no admin prompt). Windows 10 and 11 already have the web view it needs. |
-| Linux | `BlightedLauncher_<version>_amd64.AppImage` | Make it executable (`chmod +x`) and run it. |
+- Windows 10 or 11, or Linux.
+- Steam, with your own copy of New World installed.
+- Python 3, for the script that patches your copy of the game.
+- The domain name of the server you want to join.
+- A network connection for the build. It downloads Rust and the libraries of the launcher.
 
-The setup file has no paid code-signing certificate, so on the first install Windows shows
-"Windows protected your PC". Click "More info", then "Run anyway". Updates after that do not ask.
+The first build takes a while, because your PC compiles everything from the start.
 
-The launcher keeps its settings where older launchers kept them
-(`<user config folder>/blighted-launcher/settings.json`), so saved servers and logins stay.
+## Build it on Windows
 
-## Updates
+Do these steps in order.
 
-Each time the launcher starts, it reads `latest.json` from the newest GitHub Release of this
-repository. Login and Play never wait for this check.
+1. Get the source code. Use one of these two ways:
+   - Without Git: open <https://github.com/BlightedEmu/blighted-emu> in your browser. Click the
+     green **Code** button, then **Download ZIP**. Right-click the ZIP file and choose **Extract
+     All**.
+   - With Git: install [Git for Windows](https://git-scm.com/download/win), then run
+     `git clone https://github.com/BlightedEmu/blighted-emu.git`.
+2. Install the [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/).
+   In the installer, tick **Desktop development with C++**, then click **Install**.
+3. Install Rust: open <https://rustup.rs>, download `rustup-init.exe`, run it and keep the
+   default choices.
+4. Open the folder with the source code in File Explorer. It is the folder that holds
+   `Cargo.toml`. Click the address bar, type `powershell` and press Enter. A new window opens in
+   that folder.
+5. Install the build tool of the launcher. Rust downloads the right version of itself first,
+   which the file `rust-toolchain.toml` names.
 
-- If the release is newer, a pop-up says an update is available. "Update now" downloads the
-  update, checks its signature, installs it and opens the new launcher. "Later" closes the pop-up
-  until the next start; "Update ready" at the top right opens it again.
-- While the game runs, "Update now" is off and says "Close the game to update". On Windows the
-  game's network calls pass through the launcher, so a restart would cut them.
-- If GitHub cannot be reached, or the check fails, there is no pop-up. The top right then says
-  "Could not check for updates" and the launcher works as before.
-
-Every update is signed. The public key is in `bins/launcher/tauri.conf.json`. The private key
-and its password are GitHub secrets (`TAURI_SIGNING_PRIVATE_KEY`,
-`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`), and a copy is kept on the owner's PC outside git. If the
-private key is lost, installed launchers cannot update again: players must install a new setup
-file by hand.
-
-## Making a release
-
-Only launcher releases are made in this repository, and only by hand. Pushes never start one.
-
-1. Raise `version` in `bins/launcher/Cargo.toml` by one step (0.1.0, then 0.1.1, 0.1.2 and so on)
-   and commit it.
-2. Merge the change to `main`.
-3. Start the "launcher release" workflow on GitHub (Actions tab, "Run workflow", branch `main`),
-   or run:
-
-   ```bash
-   gh workflow run launcher-release.yml --ref main -f notes="- What changed"
+   ```powershell
+   cargo install tauri-cli --version 2.12.4 --locked
    ```
 
-   Write the notes as `- ` lines. The update pop-up shows each line as a list item.
+6. Build the launcher:
 
-The workflow (`.github/workflows/launcher-release.yml`) does this:
+   ```powershell
+   cd bins\launcher
+   cargo tauri build --no-bundle
+   ```
 
-1. It stops unless it runs on `main`, and stops if the tag `launcher-v<version>` or a release of it
-   already exists.
-2. It builds the Windows setup file on a Windows machine and the AppImage on Ubuntu 22.04, at the
-   same time. These two jobs make no tag and no release.
-3. Only when both builds pass, it writes `latest.json`
-   (`scripts/launcher-release-manifest.py`), makes the release as a draft with the five files
-   (setup file, AppImage, their two `.sig` files and `latest.json`), checks that all five are
-   there, and then makes it public.
+The launcher is now `target\release\BlightedLauncher.exe`, in the folder with the source code.
+Double-click it to start. You can copy that one file anywhere you like.
 
-If any step fails, the draft is deleted. A failed run leaves no tag and no public release.
+Windows 10 and 11 already have the web view that the launcher needs (WebView2).
 
-## Building on this PC
+## Build it on Linux
 
-The Linux build needs WebKitGTK 4.1 (`libwebkit2gtk-4.1-dev`) and the Tauri command
-(`cargo install tauri-cli --version 2.12.4 --locked`).
+Do these steps in order.
+
+1. Install the packages. They include the C compiler, the web view and `bwrap`, which the
+   launcher uses to start the game.
+
+   Debian, Ubuntu (22.04 or newer) and distributions based on them:
+
+   ```bash
+   sudo apt update && sudo apt install build-essential curl wget file git bubblewrap libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+   ```
+
+   Fedora:
+
+   ```bash
+   sudo dnf install webkit2gtk4.1-devel openssl-devel curl wget file git bubblewrap libappindicator-gtk3-devel librsvg2-devel libxdo-devel && sudo dnf group install c-development
+   ```
+
+   Arch:
+
+   ```bash
+   sudo pacman -S --needed webkit2gtk-4.1 base-devel curl wget file git bubblewrap openssl libappindicator-gtk3 librsvg xdotool
+   ```
+
+2. Install Rust, then open a new terminal:
+
+   ```bash
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+   ```
+
+3. Get the source code and go into its folder:
+
+   ```bash
+   git clone https://github.com/BlightedEmu/blighted-emu.git
+   ```
+
+   ```bash
+   cd blighted-emu
+   ```
+
+   Without Git, open <https://github.com/BlightedEmu/blighted-emu>, click **Code**, then
+   **Download ZIP**. Extract the ZIP file and open a terminal in the folder that holds
+   `Cargo.toml`.
+
+4. Install the build tool of the launcher. Rust downloads the right version of itself first,
+   which the file `rust-toolchain.toml` names.
+
+   ```bash
+   cargo install tauri-cli --version 2.12.4 --locked
+   ```
+
+5. Build the launcher:
+
+   ```bash
+   cd bins/launcher && cargo tauri build --no-bundle
+   ```
+
+The launcher is now `target/release/BlightedLauncher`, in the folder with the source code. Start
+it from that folder:
 
 ```bash
-cd bins/launcher && cargo tauri build --no-bundle
+./target/release/BlightedLauncher
 ```
 
-That makes the plain program with the page built in (`target/release/BlightedLauncher`). The
-AppImage needs the signing key in the environment:
+(If your terminal is still in `bins/launcher`, run `cd ../..` first.)
+
+To start the game, Linux also needs a Proton build from Steam. The launcher finds it.
+
+## Patch your game
+
+The game that Steam installs cannot join these servers. You make a patched copy of it with a Python
+script from the source code. The launcher does not do this for you. Your `NewWorld.exe` stays as it
+is, so you can still play the retail game. What the script changes is in
+[client-patch.md](client-patch.md).
+
+Close the game, then do these steps.
+
+On Windows:
+
+1. Install Python 3: open <https://www.python.org/downloads/>, download the Windows installer and
+   run it.
+2. Open the folder with the source code in File Explorer. Click the address bar, type `powershell`
+   and press Enter.
+3. Run the script:
+
+   ```powershell
+   py scripts\patch-client.py
+   ```
+
+On Linux:
+
+1. Open a terminal in the folder with the source code. Most distributions already have Python 3.
+2. Run the script:
+
+   ```bash
+   python3 scripts/patch-client.py
+   ```
+
+The script finds the game in your Steam libraries. It needs a few seconds and ends with `Done.`, or
+with `error:` and the reason. If it does not find the game, open the properties of New World in
+Steam, then **Installed Files**, then **Browse**. Put the path of that folder in quotes after the
+command:
 
 ```bash
-cd bins/launcher && cargo tauri build --bundles appimage
+python3 scripts/patch-client.py "/path/to/SteamLibrary/steamapps/common/New World"
 ```
 
-Release files always come from the workflow, not from this PC.
+Run the script again each time:
+
+- Steam updated or repaired the game.
+- The launcher says that the game is not patched, or that the patched copy is old or changed. The
+  message shows the command.
+
+When a game update brings a build that the emulator does not support yet, the script says so and
+changes nothing. Get the newest source code (see [Update](#update)) and try again.
+
+## Start the game
+
+1. Start Steam and log in. Steam must be online.
+2. Start the launcher. In **Options**, **Game** shows `patched`. If the path is empty or wrong,
+   press **Find Paths**. If it shows another word, see the table in
+   [client-patch.md](client-patch.md#launching-the-patched-client-no-eac). On Linux, also pick a
+   Proton build.
+3. Type the domain of the server and click **Connect**.
+4. Press **Log In** or **Make Account**. A server that uses Discord shows **Log In with Discord**.
+5. Press **PLAY**. The launcher checks the patched copy and starts it. If the copy is missing or
+   old, the launcher does not start the game and tells you what to run.
+
+The launcher keeps its settings in `<user config folder>/blighted-launcher/settings.json`, outside
+the source folder, so saved servers and logins stay when you build again.
+
+## Update
+
+Get the newer source code: run `git pull` in the source folder, or download the ZIP again. Then
+repeat the build step, and run the patch script again.
+
+The launcher may show "Could not check for updates" at the top right. You can ignore it.

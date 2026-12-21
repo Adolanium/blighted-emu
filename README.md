@@ -9,7 +9,7 @@ A preservation server emulator for New World: Aeternum. The official servers shu
 Design: the architecture spec is kept locally (not in git).
 Research: [docs/NEW_WORLD_EMULATOR_RESEARCH.md](docs/NEW_WORLD_EMULATOR_RESEARCH.md)
 Progress: [docs/progress.json](docs/progress.json) holds what is done, what is missing, and what comes next. [docs/progress.html](docs/progress.html) shows it: serve `docs/` with a web server (for example `python3 -m http.server -d docs`) and open the page.
-Client patch: [docs/client-patch.md](docs/client-patch.md) tells how to make `BlightedNewWorld.exe` (cert bypass) so that the real client can enter the emulator, and how to make it again after a game update.
+Client patch: you patch your own copy of the game with `scripts/patch-client.py`. It makes `BlightedNewWorld.exe`, which can enter the emulator, and leaves `NewWorld.exe` as it is. [docs/client-patch.md](docs/client-patch.md) tells what it changes and when to run it again.
 
 ## Licences
 
@@ -23,6 +23,8 @@ Client patch: [docs/client-patch.md](docs/client-patch.md) tells how to make `Bl
 Each crate states its licence in its `Cargo.toml`. `cargo deny check` enforces the policy in `deny.toml`.
 
 ## Requirements
+
+To play, you need the launcher and a patched copy of your own game. Follow [docs/launcher.md](docs/launcher.md). The list below is for people who run a server or change the code.
 
 - Rust (the version in `rust-toolchain.toml` is installed automatically by rustup)
 - Docker with Compose v2
@@ -124,7 +126,7 @@ To stop a server, press Ctrl-C or send it SIGTERM. A sim saves its players befor
 
 ### Play
 
-Players use the launcher (see "Login server and launcher" and [docs/launcher.md](docs/launcher.md)). It starts the patched game executable (see [docs/client-patch.md](docs/client-patch.md)).
+Players use the launcher, which they build from this source code: [docs/launcher.md](docs/launcher.md) has each step for Windows and Linux. They also patch their own copy of the game with one command, `scripts/patch-client.py` (see [docs/client-patch.md](docs/client-patch.md)).
 
 ## Commands
 
@@ -292,7 +294,7 @@ The server needs a domain name of your own with two host names that point to the
 - `login.<domain>`: the launcher API and the channel document that the game downloads first.
 - `game.<domain>`: the game routes. Every game request carries the game session key in its path (`/s/<session>/...`).
 
-Get one normal public certificate that covers both names (for example from Let's Encrypt with `certbot` or `lego`). The DNS challenge also works when the names point to a LAN address. Put the PEM files where `[tls]` points. The default ports are 443 (`https_listen`) and 80 (`ping_listen`). On Linux, give the program the right to use them once after each build: `sudo setcap 'cap_net_bind_service=+ep' target/debug/edge-http`. To use other ports, set `public_https_port` and `public_ping_port` in `config/edge.toml` to the ports that players reach. Players then type the HTTPS port after the domain in the launcher (`example.org:8443`), and need a client patched with `--aws-proxy`. See "Servers on other ports" in [docs/client-patch.md](docs/client-patch.md).
+Get one normal public certificate that covers both names (for example from Let's Encrypt with `certbot` or `lego`). The DNS challenge also works when the names point to a LAN address. Put the PEM files where `[tls]` points. The default ports are 443 (`https_listen`) and 80 (`ping_listen`). On Linux, give the program the right to use them once after each build: `sudo setcap 'cap_net_bind_service=+ep' target/debug/edge-http`. To use other ports, set `public_https_port` and `public_ping_port` in `config/edge.toml` to the ports that players reach. Players then type the HTTPS port after the domain in the launcher (`example.org:8443`). Linux players also need the Amazon names on ports 443 and 80. See "Servers on other ports" in [docs/client-patch.md](docs/client-patch.md).
 
 ### TLS certificate
 
@@ -395,7 +397,7 @@ Do this once in password mode and once in Discord mode (`[auth] mode`).
 
 1. Start the services (`just infra-up`), set the secrets, then run `edge-http migrate` and `edge-http serve`.
 2. Start Steam and log in, with Steam online (the game asks Steam for its login ticket). Start the launcher, type your domain, and log in (or make an account).
-3. Click Play. The launcher starts the patched game executable directly, never through the Steam launcher. On Linux it runs the game under Proton inside `bwrap`. On Windows it runs the game behind a loopback proxy. The game gets `-ChannelService https://login.<domain>`, `-LoginChannelOverride <game session key>`, `-AuthBackend nw` and `-CognitoPool <id>`. `-AuthBackend nw` makes the game call our `/steam` route with its Steam ticket, as retail does, so Steam must be online. In `Game.log`, `Persona failed to initialize!` or `Omni metadata is NOT present` means that the game took another auth path.
+3. Click Play. The launcher checks the patched copy (made before with `scripts/patch-client.py`) and starts the patched game executable directly, never through the Steam launcher. On Linux it runs the game under Proton inside `bwrap`. On Windows it runs the game behind a loopback proxy. The game gets `-ChannelService https://login.<domain>`, `-LoginChannelOverride <game session key>`, `-AuthBackend nw` and `-CognitoPool <id>`. `-AuthBackend nw` makes the game call our `/steam` route with its Steam ticket, as retail does, so Steam must be online. In `Game.log`, `Persona failed to initialize!` or `Omni metadata is NOT present` means that the game took another auth path.
 4. The game must reach the character select screen. Make a character.
 5. Close the game. Click Play again. The new character must be in the list.
 6. Save the `Game.log` lines of the login steps and the `edge-http` log lines of the run in a new note in `docs/re/` as evidence. Remove your account name, Steam ids and IP addresses first.
