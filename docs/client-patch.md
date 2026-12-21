@@ -550,7 +550,7 @@ the retail client.
 ### Windows live test
 
 You need a Windows PC with Steam and New World installed, and the project launcher built
-(`cargo build -p launcher --release`, which makes `BlightedLauncher.exe`).
+(see [launcher.md](launcher.md), which makes `BlightedLauncher.exe`).
 
 1. Make the patched copy with the proxy patch, then check it:
 
