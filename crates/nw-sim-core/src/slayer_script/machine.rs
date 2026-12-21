@@ -126,7 +126,9 @@ pub trait Host: Sized {
     ) -> Result<Returned, MachineError>;
 }
 
-/// The machine: the table, the host, and the memory it keeps.
+/// The machine: the table, the host, and the memory it keeps. A clone is a new machine with
+/// the same memory, so one machine made once (a template) can start many players.
+#[derive(Clone)]
 pub struct Machine<'s, H> {
     script: &'s PlayerScript,
     instructions: Vec<Option<Instruction>>,

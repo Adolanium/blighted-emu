@@ -23,6 +23,7 @@
 
 use std::collections::BTreeMap;
 
+use nw_content::gameplay_config::KeyStack;
 use nw_content::player_script::PaperdollSlot;
 use nw_messages::SlotBits;
 use nw_messages::client_input::{Bit8, InputRecord};
@@ -139,6 +140,17 @@ const BODY_ON_CHARACTER: i64 = 0x611;
 ///   `FUN_14483d440`) take x, y and z, and the reset `FUN_142a24260` clears all four lanes.
 const BODY_VELOCITY: i64 = 0x500;
 
+/// The ALC's collision ignore counts, one byte each, in [`CollisionIgnores`] order
+/// (`ActorToActor`, `PlayerToPlayer`, `Terrain`, `TraversalAbility`: the names the counter's
+/// log takes from `0x149f1f3c0`). The ALC's interface entry `0x320` (`FUN_14484a120`) adds one
+/// to or takes one from each count its flags name, through the entry `0x310`
+/// (`FUN_144849dd0`: a count stays in 0..=255 and logs past either end). The ALC maker
+/// `FUN_14482b130` clears them, and the local client's handler of the server's states
+/// `FUN_14486e790` sets them from the server's state.
+const ALC_COLLISION_IGNORES: i64 = 0xb25;
+/// The number of collision ignore counts.
+const COLLISION_IGNORE_KINDS: usize = 4;
+
 /// Whether the ALC divides by its `+0xb20`: `FUN_14483c950` gives one over that float while
 /// this byte is set, else one. The ALC maker `FUN_14482b130` clears it, and no client code sets
 /// it (the writers of the ALC's `+0xb24` to `+0xb2a`, and of its interface's `+0xa8c` to
@@ -252,6 +264,17 @@ const OPTION_THIRD_INPUT: usize = 2;
 const OPTION_FOURTH_FLAG: usize = 3;
 const OPTION_FIFTH_FLAG_ON_STACK: usize = 0;
 const OPTION_FIFTH_FLAG_ARGUMENT: u8 = 5;
+/// - the ctx's entry `0x1498` (`FUN_144899de0`): whether the stack config variable named by the
+///   second argument (a C string) is set. The client gets the global
+///   `Javelin::ActionListComponentStackConfigManager` by its type name and asks it for the
+///   variable (`FUN_1448afe30`). The manager asks the stack config's layers for the name (the
+///   remote config layers: `StackConfig::LayerRemote`, `FUN_14085e300`); a name no layer has
+///   gives the manager's `nonexistent_stack_var`, whose flag is clear. The host answers from the
+///   server's own layers ([`PlayerHost::new`]), the ones the client gets from this server: a name
+///   no layer has is false; a value other than true or false stops the run.
+const STACK_CONFIG_FLAG: u64 = 0x1_4489_9de0;
+/// The argument of [`STACK_CONFIG_FLAG`] that names the variable.
+const STACK_CONFIG_NAME: usize = 1;
 /// Whether the input record (the first argument) holds an input (the second): its bit in the
 /// record's words (`FUN_142a23f30`). The host runs the client's code for it.
 const INPUT_HELD: u64 = 0x1_42a2_3f30;
@@ -259,7 +282,7 @@ const INPUT_HELD: u64 = 0x1_42a2_3f30;
 pub const HOST_RUNS: [u64; 1] = [INPUT_HELD];
 /// The client functions the host answers: the table leaves them out, so that the machine asks
 /// the host for them.
-pub const HOST_FUNCTIONS: [u64; 9] = [
+pub const HOST_FUNCTIONS: [u64; 10] = [
     STATUS_EFFECT_PUT_ON,
     STATUS_EFFECT_HELD,
     STATUS_EFFECT_CATEGORY_HELD,
@@ -269,13 +292,21 @@ pub const HOST_FUNCTIONS: [u64; 9] = [
     PAPERDOLL_SLOT_ITEM,
     PAPERDOLL_SHEATHED,
     ITEM_DEFINITION,
+    STACK_CONFIG_FLAG,
 ];
 
 /// Where the ALC holds its client facet: the facet maker `FUN_1448394e0` makes the
 /// `ActionListComponentClientFacet` (`FUN_14482c2b0`) and stores it here. The ALC's entry
-/// `0x5c0` asks it for the character resize ([`FACET_RESIZE`]), which the host answers, so the
-/// facet has no field the client's code reads.
+/// `0x5c0` asks it for the character resize ([`FACET_RESIZE`]), which the host answers. The
+/// script reads one field of the facet: [`FACET_FLAG_1D75`].
 const ALC_CLIENT_FACET: i64 = 0x80;
+/// A flag of the ALC's client facet that the ALC's interface entry `0xd0` (`0x1448348e0`:
+/// the byte at `+0x1d75` of the facet the interface's `-0x18` holds) reads. The facet's
+/// constructor `FUN_14482c2b0` clears it (the word at `+0x1d74`), and no client code writes it
+/// on its own (Observed: the only instruction with the displacement `0x1d75` in the Ghidra
+/// project is that read; the decompiled code has no other write of `+0x1d74` or `+0x1d75`).
+/// So it is clear for the server (Inferred). The client gives it no name.
+const FACET_FLAG_1D75: i64 = 0x1d75;
 /// Where the ALC's component cache starts: the interface's entry `0x8f0` (`FUN_14483c1e0`:
 /// interface `+0xe68`) gives it. The ALC's activate (`FUN_144843310`, through `FUN_145bde1d0`)
 /// fills each of its fields with the component of the entity of one type id (research
@@ -525,7 +556,7 @@ const NO_KINDS: [u8; 2] = [0, 0];
 const RECORD_EMOTE: i64 = 0x474;
 
 /// A host object: the bytes the server filled or the client's code wrote, and where they are.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct Object {
     bytes: Pieces,
     filled: Spans,
@@ -563,7 +594,7 @@ impl InputState {
 }
 
 /// The server's objects of one player script.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PlayerHost {
     objects: Vec<Object>,
     entity: u64,
@@ -582,6 +613,8 @@ pub struct PlayerHost {
     held_status_effects: Vec<HeldStatusEffect>,
     /// The status effect ends the script asked for, in order, since the server last took them.
     status_effect_ends: Vec<StatusEffectEnd>,
+    /// The server's remote config layers, as one key stack ([`STACK_CONFIG_FLAG`]).
+    stack_config: KeyStack,
 }
 
 /// A status effect the player holds, as the client's `StatusEffectsComponent` knows it: the
@@ -616,9 +649,10 @@ impl PlayerHost {
     /// The host of the script of the player whose main entity's id is `entity` (`RootPlayer`, the
     /// ALC's entity, as the facets name it: [`nw_messages::facet`]), whose client's input
     /// actions are `inputs`, in input-number order
-    /// ([`nw_content::player_abilities::PlayerAbilities::inputs`]).
+    /// ([`nw_content::player_abilities::PlayerAbilities::inputs`]), and whose server's remote
+    /// config layers are `stack_config` (the layers the server gives the client).
     #[must_use]
-    pub fn new(entity: u64, inputs: &[String]) -> Self {
+    pub fn new(entity: u64, inputs: &[String], stack_config: KeyStack) -> Self {
         let mut empty_hold = Object::default();
         empty_hold.filled.add(HOLD_ITEM, HOLD_BYTES);
         Self {
@@ -634,6 +668,7 @@ impl PlayerHost {
             status_effects: Vec::new(),
             held_status_effects: Vec::new(),
             status_effect_ends: Vec::new(),
+            stack_config,
         }
     }
 
@@ -822,6 +857,17 @@ impl Host for PlayerHost {
                     .push(StatusEffectEnd { id, one_stack });
                 Ok(Returned::integer(Value::Bits(0)))
             }
+            Target::Code(Code::Function(STACK_CONFIG_FLAG)) => {
+                let name = arguments.integers[STACK_CONFIG_NAME].address()?;
+                let name = String::from_utf8_lossy(&machine.c_string(name)?).into_owned();
+                let set = match machine.host.stack_config.get(&name) {
+                    None => false,
+                    Some(value) => value
+                        .as_bool()
+                        .ok_or(MachineError::StackVariableNotFlag(name))?,
+                };
+                Ok(Returned::integer(Value::Bits(u128::from(set))))
+            }
             Target::Code(Code::Function(INPUT_HELD_THROUGH_OPTION)) => {
                 let ctx = arguments.integers[0].address()?;
                 let alc = machine.read(ctx.at(CTX_ALC), QWORD)?.address()?;
@@ -1006,6 +1052,7 @@ pub fn make_player(
     host.fill(alc.at(ALC_BODY_STATE), QWORD, Value::Address(body_state))?;
     let facet = host.object();
     host.fill(alc.at(ALC_CLIENT_FACET), QWORD, Value::Address(facet))?;
+    host.fill(facet.at(FACET_FLAG_1D75), BYTE, Value::Bits(0))?;
     let components = make_components(host, alc)?;
     host.fill(ctx, QWORD, program(CTX_TABLE))?;
     host.fill(
@@ -1034,6 +1081,7 @@ pub fn make_player(
     host.fill(alc.at(ALC_TRANSFORM), QWORD, Value::Address(transform))?;
     host.fill(alc.at(ALC_DIVIDES), BYTE, Value::Bits(0))?;
     host.fill(alc.at(ALC_SERVER_STATE_CAME), BYTE, Value::Bits(0))?;
+    host.fill(alc.at(ALC_COLLISION_IGNORES), DWORD, Value::Bits(0))?;
     host.fill(
         transform.at(TRANSFORM_INTERFACE),
         QWORD,
@@ -1076,6 +1124,43 @@ pub fn make_player(
     set_gear(machine, &objects, gear)?;
     set_input(machine, &objects, &InputRecord::default())?;
     Ok(objects)
+}
+
+/// The ALC's collision ignore counts ([`ALC_COLLISION_IGNORES`]): while a count is above 0,
+/// the body does not collide with that kind of thing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CollisionIgnores {
+    /// Other actors.
+    pub actor_to_actor: u8,
+    /// Other players.
+    pub player_to_player: u8,
+    /// The terrain.
+    pub terrain: u8,
+    /// Traversal abilities.
+    pub traversal_ability: u8,
+}
+
+/// The collision ignore counts the script holds on the ALC of `objects`.
+///
+/// # Errors
+///
+/// Returns [`MachineError`] when the counts are not numbers.
+pub fn collision_ignores(
+    machine: &mut Machine<'_, PlayerHost>,
+    objects: &PlayerObjects,
+) -> Result<CollisionIgnores, MachineError> {
+    let mut counts = [0u8; COLLISION_IGNORE_KINDS];
+    for (kind, count) in counts.iter_mut().enumerate() {
+        let at = objects.alc.at(ALC_COLLISION_IGNORES + kind as i64);
+        *count = machine.read(at, BYTE)?.bits()? as u8;
+    }
+    let [actor_to_actor, player_to_player, terrain, traversal_ability] = counts;
+    Ok(CollisionIgnores {
+        actor_to_actor,
+        player_to_player,
+        terrain,
+        traversal_ability,
+    })
 }
 
 /// Sets the builder state of `objects` to `state`, the server's `playerBuilderState`
@@ -1613,7 +1698,11 @@ mod tests {
     fn an_object_answers_only_what_was_filled_or_written() {
         const FIELD: i64 = 0x40;
         let script = nw_content::player_script::PlayerScript::default();
-        let mut machine = Machine::new(&script, PlayerHost::new(PLAYER_ENTITY, &[])).unwrap();
+        let mut machine = Machine::new(
+            &script,
+            PlayerHost::new(PLAYER_ENTITY, &[], KeyStack::default()),
+        )
+        .unwrap();
         let object = machine.host.object();
         let id = object_id(object);
         assert_eq!(
@@ -1694,8 +1783,17 @@ mod local_data_tests {
     /// The player's machine on the install's script and inputs, with its template built and its
     /// objects made.
     fn player_machine(script: &PlayerScript) -> (Machine<'_, PlayerHost>, PlayerObjects) {
+        player_machine_with(script, KeyStack::default())
+    }
+
+    /// A player's machine whose server's remote config layers are `stack_config`.
+    fn player_machine_with(
+        script: &PlayerScript,
+        stack_config: KeyStack,
+    ) -> (Machine<'_, PlayerHost>, PlayerObjects) {
         let inputs = PlayerAbilities::load(&repo_layout()).unwrap().inputs;
-        let mut machine = Machine::new(script, PlayerHost::new(PLAYER_ENTITY, &inputs)).unwrap();
+        let host = PlayerHost::new(PLAYER_ENTITY, &inputs, stack_config);
+        let mut machine = Machine::new(script, host).unwrap();
         build_template(&mut machine).unwrap();
         let objects = make_player(&mut machine, &BODY, &gear(MAIN_HAND_1)).unwrap();
         (machine, objects)
@@ -2135,6 +2233,115 @@ mod local_data_tests {
         assert_eq!(low_byte(valid), 0);
     }
 
+    /// The ctx's entry `0x1498` (`FUN_144899de0`) reads a stack config variable from the
+    /// server's layers: true where a layer sets it, false where no layer has it, and a value
+    /// that is not true or false stops the run.
+    #[test]
+    fn the_script_reads_the_server_s_stack_config() {
+        const STACK_CONFIG_FLAG_SLOT: i64 = 0x1498;
+        const ROADS: &str = "javelin.enable-running-on-roads";
+        const NOT_A_FLAG: &str = "javelin.not-a-flag";
+        let script = PlayerScript::load(&repo_layout()).unwrap();
+        let layer = serde_json::json!({
+            "javelin": { "enable-running-on-roads": true, "not-a-flag": 3 }
+        });
+        let stack = KeyStack::merge([layer.as_object().unwrap()]);
+        let (mut machine, objects) = player_machine_with(&script, stack);
+        let roads = machine.host.text(ROADS).unwrap();
+        assert_eq!(
+            low_byte(ctx_slot(
+                &mut machine,
+                &objects,
+                STACK_CONFIG_FLAG_SLOT,
+                &[roads]
+            )),
+            1
+        );
+        let not_a_flag = machine.host.text(NOT_A_FLAG).unwrap();
+        let table = machine.read(objects.ctx, QWORD).unwrap().address().unwrap();
+        let given = [Value::Address(objects.ctx), not_a_flag];
+        let mut error = machine
+            .call(
+                Target::Slot {
+                    table,
+                    slot: STACK_CONFIG_FLAG_SLOT,
+                },
+                &Arguments::integers(&given),
+            )
+            .unwrap_err();
+        while let MachineError::In { source, .. } = error {
+            error = *source;
+        }
+        assert!(
+            matches!(error, MachineError::StackVariableNotFlag(ref name) if name == NOT_A_FLAG),
+            "{error:?}"
+        );
+
+        let (mut machine, objects) = player_machine(&script);
+        let roads = machine.host.text(ROADS).unwrap();
+        assert_eq!(
+            low_byte(ctx_slot(
+                &mut machine,
+                &objects,
+                STACK_CONFIG_FLAG_SLOT,
+                &[roads]
+            )),
+            0
+        );
+    }
+
+    /// The ALC's interface entry `0x320` (`FUN_14484a120`) adds one to the collision ignore
+    /// counts its flags name and takes one away again: ActorToActor and Terrain here.
+    #[test]
+    fn the_script_counts_collision_ignores() {
+        const SET_COLLISION_IGNORES: i64 = 0x320;
+        const ADD: u128 = 1;
+        const TAKE: u128 = 0;
+        const SOURCE: u128 = 0;
+        let script = PlayerScript::load(&repo_layout()).unwrap();
+        let (mut machine, objects) = player_machine(&script);
+        assert_eq!(
+            collision_ignores(&mut machine, &objects).unwrap(),
+            CollisionIgnores::default()
+        );
+        let interface = objects.alc.at(ALC_INTERFACE);
+        let table = machine.read(interface, QWORD).unwrap().address().unwrap();
+        // The add flag, then one flag per kind: ActorToActor, Terrain (registers), and
+        // PlayerToPlayer, TraversalAbility and the log's source (the stack).
+        let count = |machine: &mut Machine<'_, PlayerHost>, add: u128| {
+            let mut arguments = Arguments::integers(&[
+                Value::Address(interface),
+                Value::Bits(add),
+                Value::Bits(TRUE),
+                Value::Bits(TRUE),
+            ]);
+            arguments.stack = vec![Value::Bits(0), Value::Bits(0), Value::Bits(SOURCE)];
+            machine
+                .call(
+                    Target::Slot {
+                        table,
+                        slot: SET_COLLISION_IGNORES,
+                    },
+                    &arguments,
+                )
+                .unwrap();
+        };
+        count(&mut machine, ADD);
+        assert_eq!(
+            collision_ignores(&mut machine, &objects).unwrap(),
+            CollisionIgnores {
+                actor_to_actor: 1,
+                terrain: 1,
+                ..CollisionIgnores::default()
+            }
+        );
+        count(&mut machine, TAKE);
+        assert_eq!(
+            collision_ignores(&mut machine, &objects).unwrap(),
+            CollisionIgnores::default()
+        );
+    }
+
     /// The ctx's entry `0x13b8` (`FUN_144899ae0`) reads the server's builder state: false for
     /// an idle builder, true for one who builds.
     #[test]
@@ -2145,6 +2352,19 @@ mod local_data_tests {
         assert_eq!(low_byte(ctx_slot(&mut machine, &objects, BUILDING, &[])), 0);
         set_builder(&mut machine.host, &objects, nw_messages::BUILDER_BUILDING).unwrap();
         assert_eq!(low_byte(ctx_slot(&mut machine, &objects, BUILDING, &[])), 1);
+    }
+
+    /// A clone of a made player is a player of its own: what the server sets on the clone does
+    /// not reach the first one.
+    #[test]
+    fn a_cloned_player_keeps_its_own_state() {
+        const BUILDING: i64 = 0x13b8;
+        let script = PlayerScript::load(&repo_layout()).unwrap();
+        let (mut machine, objects) = player_machine(&script);
+        let mut clone = machine.clone();
+        set_builder(&mut clone.host, &objects, nw_messages::BUILDER_BUILDING).unwrap();
+        assert_eq!(low_byte(ctx_slot(&mut clone, &objects, BUILDING, &[])), 1);
+        assert_eq!(low_byte(ctx_slot(&mut machine, &objects, BUILDING, &[])), 0);
     }
 
     /// A status effect the script puts on (the ctx's entry `0xb58`) goes to the server's status
