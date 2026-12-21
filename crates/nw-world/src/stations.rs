@@ -32,7 +32,7 @@ const TERRITORY_INTERFACE: [u8; UUID_LEN] = uuid(0xe1d7_8b60_b892_4d25_9e5e_5ac8
 /// `Javelin::BuildableGridComponent`: `m_gridHeightsData`.
 const BUILDABLE_GRID: [u8; UUID_LEN] = uuid(0xf25b_009b_5108_84df_4f5b_1019_4fc1_7c6a);
 /// The delayed event component (the station's ruin timer).
-pub(crate) const DELAYED_EVENT: [u8; UUID_LEN] = uuid(0xd353_f7e8_4266_f749_19a1_aa2c_3841_fbca);
+pub const DELAYED_EVENT: [u8; UUID_LEN] = uuid(0xd353_f7e8_4266_f749_19a1_aa2c_3841_fbca);
 /// The detector filter of a buildable's completion obstruction (the campfire slice has one, a
 /// town station's none; retail `hasCompletionObstruction` 1 and 0).
 const COMPLETION_OBSTRUCTION_FILTER: &str = "CompletionObstructionCast";

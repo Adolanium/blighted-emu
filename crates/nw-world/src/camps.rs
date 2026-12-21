@@ -33,17 +33,17 @@ use crate::travel_slices::{AXES, SliceEntities, TRANSLATION_AT, UUID_LEN, descen
 pub const CAMP_SLICE_FOLDER: &str = "slices/structures/camps/";
 
 /// `PositionInTheWorldComponent` (retail member 2, class 13).
-const POSITION: [u8; UUID_LEN] = uuid(0x6c2f_c842_f451_4b45_9d7d_a6ee_954d_f025);
+pub const POSITION: [u8; UUID_LEN] = uuid(0x6c2f_c842_f451_4b45_9d7d_a6ee_954d_f025);
 /// The interact component (retail member 6, class 2930; the slice has three, the group sends
 /// the first).
 pub(crate) const INTERACT: [u8; UUID_LEN] = uuid(0xb690_45a3_a129_4334_bdfb_069c_18cc_84a2);
 /// The vitals component of a PvP camp (retail member 7, class 15).
-const VITALS: [u8; UUID_LEN] = uuid(0x0c84_8755_1f41_4408_b2be_0a36_2767_4f50);
+pub const VITALS: [u8; UUID_LEN] = uuid(0x0c84_8755_1f41_4408_b2be_0a36_2767_4f50);
 /// The damage receiver of a PvP camp (retail member 8, class 1528).
-const DAMAGE_RECEIVER: [u8; UUID_LEN] = uuid(0x1bd9_d601_9de8_4a8b_b115_bb53_4eb6_020c);
+pub const DAMAGE_RECEIVER: [u8; UUID_LEN] = uuid(0x1bd9_d601_9de8_4a8b_b115_bb53_4eb6_020c);
 /// The name CRC of the vitals component's row text (`SiegeWeaponSmall` in the PvP camps: its
 /// lowercase CRC-32 is the retail `vitalsId` 514784115; the field's name is Unknown).
-const VITALS_ROW: u32 = 0x9304_da38;
+pub(crate) const VITALS_ROW: u32 = 0x9304_da38;
 /// The name of the entity whose transform is the camp's respawn point.
 const SPAWN_POINT: &str = "SpawnPoint";
 

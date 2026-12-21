@@ -27,6 +27,7 @@ pub mod map_tiles;
 pub mod metadata;
 pub mod outpost_rush_maps;
 pub mod position;
+pub mod prefab_slices;
 pub mod quest_volumes;
 pub mod quick_courses;
 pub mod random_encounters;
