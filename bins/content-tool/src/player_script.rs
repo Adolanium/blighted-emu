@@ -23,7 +23,7 @@
 //! - The server builds the script object with the client's own code: every function the build
 //!   reaches ([`build_roots`]) is read wherever it lies, except the library the machine runs
 //!   itself ([`Library`]) and the engine's functions the server's host answers
-//!   ([`HOST_FUNCTIONS`]).
+//!   ([`host_answers`]).
 //! - A function ends at the next function of the program's unwind table or the next known
 //!   function; a chained unwind entry is a part of the function its chain ends in.
 //! - The item classes the script's weapon tests name by bit number ([`enums`]): the server
@@ -52,6 +52,7 @@ use std::path::{Path, PathBuf};
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use nw_content::layout::write_atomic;
 use nw_content::player_script::{Function, ItemClass, Node, NodeId, Operation, PlayerScript};
+use nw_sim_core::slayer_script::steps::is_host_step;
 use nw_sim_core::slayer_script::{HOST_FUNCTIONS, HOST_RUNS, Library};
 
 use crate::slayer_recipes::{
@@ -108,23 +109,28 @@ const CTX_TABLE: u64 = 0x1_4839_0380;
 /// moves, `FUN_142a24260`), whether a server state with a new reset count came (0x798,
 /// `FUN_14483fd30`), the client facet's flag `+0x1d75` (0xd0, `0x1448348e0`), the collision
 /// ignore counts (0x320, `FUN_14484a120`, and the count of one kind it calls, 0x310,
-/// `FUN_144849dd0`), and 0x1d8, 0x210,
-/// 0x3f8 and 0x400. They are build roots, so that
-/// the machine runs them as client code on the ALC the server builds.
+/// `FUN_144849dd0`), and 0x1d8, 0x210, 0x3f8 and 0x400. The entries of the body motion: the asked velocity (0x330 to 0x340), the
+/// turn (0x350), the record's view rotation, move speed and flag (0x370, 0x3c8, 0x3d0), the
+/// body's place (0x450), the gravity (0x5a0 to 0x5b0, 0x5d0), the clip root's scale, share and
+/// layer (0x5f8 to 0x638) and the kept velocity and its brake (0x650 to 0x668). They are build
+/// roots, so that the machine runs them as client code on the ALC the server builds.
 const ALC_INTERFACE_TABLE: u64 = 0x1_4838_7B70;
-const ALC_INTERFACE_ENTRIES: [u64; 18] = [
-    0x50, 0x70, 0xD0, 0x190, 0x1D8, 0x210, 0x310, 0x320, 0x348, 0x3F8, 0x400, 0x410, 0x5C0, 0x640,
-    0x670, 0x798, 0x828, 0x8F0,
+const ALC_INTERFACE_ENTRIES: [u64; 43] = [
+    0x50, 0x70, 0xD0, 0x190, 0x1D8, 0x210, 0x310, 0x320, 0x330, 0x338, 0x340, 0x348, 0x350, 0x370,
+    0x3C8, 0x3D0, 0x3F8, 0x400, 0x410, 0x450, 0x5A0, 0x5A8, 0x5B0, 0x5C0, 0x5D0, 0x5F8, 0x600,
+    0x608, 0x610, 0x618, 0x620, 0x628, 0x630, 0x638, 0x640, 0x650, 0x658, 0x660, 0x668, 0x670,
+    0x798, 0x828, 0x8F0,
 ];
 /// The function table of the ALC's input history (the object the ALC's entry 0x410 gives; its
 /// constructor `FUN_1464d19a0` stores the table), and the entries of it the ctx's functions
 /// call: the number of an input's name CRC (0x20, through the ALC's entry 0x828), whether an
 /// input was pressed in the last records (0x30), the records an input has been held for (0x60),
-/// the records since an input was pressed (0x70), and the record index those take (0x108). They
+/// the records since an input was pressed (0x70), the setter that holds an input back until it is
+/// let go (0xa8), and the record index those take (0x108). They
 /// are build roots, so that the machine runs them as client code on the history the server
 /// keeps.
 const INPUT_HISTORY_TABLE: u64 = 0x1_4850_D240;
-const INPUT_HISTORY_ENTRIES: [u64; 5] = [0x20, 0x30, 0x60, 0x70, 0x108];
+const INPUT_HISTORY_ENTRIES: [u64; 6] = [0x20, 0x30, 0x60, 0x70, 0xA8, 0x108];
 /// The tables of the parts of the script's data (`PlayerState`, which the template's entry
 /// [`DATA_MAKER_ENTRY`] makes; findings 2026-12-20 section 7) that the script's functions call:
 /// the bit sets of the tags at its `+0xa8` and of the sequence markers at its `+0xc8`, and the
@@ -136,14 +142,15 @@ const DATA_PART_TABLES: [u64; 3] = [0x1_4805_9B08, 0x1_4805_9B88, 0x1_4805_9C18]
 /// call: the state's number (0x8), the place (0x20), the move velocity at the state's `+0x480`
 /// (0x30, which the ALC's kept velocity takes), the moved velocity (0x38), the velocity (0xa8), the water depth
 /// (0xb8), the ground distance (0xc0), the ground normal (0xc8), whether the ground is a
-/// character (0xd8), on the ground (0xe0), two bits of the extra network data (0x1c8, 0x1d8),
-/// the state's time (0x240), and the setters of three bits of the extra network data the ALC's
+/// character (0xd8), on the ground (0xe0), three bits of the extra network data (0x1c8, 0x1d8, 0x1e8),
+/// the state's time (0x240), the rotation and its turn
+/// (0x28, 0x48), the added and the asked velocity (0x70, 0x98, 0xa0), and the setters of three bits of the extra network data the ALC's
 /// character resize calls (0x1d0, 0x1e0, 0x1f0). They are build roots, so that the machine runs
 /// them as client code on the body state the server fills.
 const BODY_STATE_TABLE: u64 = 0x1_480F_F208;
-const BODY_STATE_ENTRIES: [u64; 16] = [
-    0x8, 0x20, 0x30, 0x38, 0xA8, 0xB8, 0xC0, 0xC8, 0xD8, 0xE0, 0x1C8, 0x1D0, 0x1D8, 0x1E0, 0x1F0,
-    0x240,
+const BODY_STATE_ENTRIES: [u64; 22] = [
+    0x8, 0x20, 0x28, 0x30, 0x38, 0x48, 0x70, 0x98, 0xA0, 0xA8, 0xB8, 0xC0, 0xC8, 0xD8, 0xE0, 0x1C8,
+    0x1D0, 0x1D8, 0x1E0, 0x1E8, 0x1F0, 0x240,
 ];
 /// The function table of the paperdoll component (its constructor `FUN_14670b4f0` stores it),
 /// and the entries of it the ctx's weapon tests call: the slot of a slot alias (0x118,
@@ -310,6 +317,7 @@ pub fn build_player_script(
     let unwind = program.unwind_owners()?;
     let (mut roots, set_ups) = roots(&image)?;
     roots.extend(&set_ups);
+    roots.retain(|root| !host_answers(*root));
     let mut texts = Texts::default();
     let mut done = BTreeMap::new();
     translate_all(
@@ -320,7 +328,8 @@ pub fn build_player_script(
         &mut done,
         in_read_area,
     )?;
-    let runtime = runtime_roots(&image, &unwind, &done)?;
+    let mut runtime = runtime_roots(&image, &unwind, &done)?;
+    runtime.retain(|root| !host_answers(*root));
     translate_all(
         &mut program,
         &mut texts,
@@ -683,7 +692,13 @@ fn in_read_area(callee: u64) -> bool {
 /// Whether the reader follows a call to `callee` of the template's build: when neither the
 /// machine nor the server's host runs it itself.
 fn outside_library(callee: u64) -> bool {
-    Library::at(callee).is_none() && !HOST_FUNCTIONS.contains(&callee)
+    Library::at(callee).is_none() && !host_answers(callee)
+}
+
+/// Whether the server's host answers `function`: one of the [`HOST_FUNCTIONS`] or an entry of a
+/// step the server does ([`is_host_step`]).
+fn host_answers(function: u64) -> bool {
+    HOST_FUNCTIONS.contains(&function) || is_host_step(function)
 }
 
 /// The functions the template's build runs: the loaders of its classes' tables, the builder,
@@ -692,7 +707,7 @@ fn outside_library(callee: u64) -> bool {
 /// loaders; the entries of the server's objects the script's code calls ([`OBJECT_ENTRIES`]);
 /// the entries of the script data's parts ([`DATA_PART_TABLES`]); and the runtime's container
 /// code ([`RUNTIME_CONTAINER_CODE`]); and the client functions the host runs
-/// ([`HOST_RUNS`]). The [`HOST_FUNCTIONS`] are none of them.
+/// ([`HOST_RUNS`]). What the server's host answers ([`host_answers`]) is none of them.
 fn build_roots(
     image: &ProgramImage,
     unwind: &(Vec<u64>, HashMap<u64, u64>),
@@ -733,7 +748,7 @@ fn build_roots(
     roots.extend(loaders(&loads, unwind, CTX_TABLE)?);
     roots.extend(RUNTIME_CONTAINER_CODE);
     roots.extend(HOST_RUNS);
-    roots.retain(|root| !HOST_FUNCTIONS.contains(root));
+    roots.retain(|root| !host_answers(*root));
     Ok(roots)
 }
 
@@ -1056,8 +1071,8 @@ mod tests {
     const TRANSITION_UPDATE: u64 = 0x1_4461_4c80;
     const TRANSITION_WINDOW_END: u64 = 0x1_4461_26d0;
     const MARKER_START: u64 = 0x1_4461_0340;
-    /// A step method that ends in a conditional jump to another function: `jne 0x1446053d0`.
-    const CONDITIONAL_TAIL: (u64, u64) = (0x1_4461_1820, 0x1_4460_53d0);
+    /// A ctx entry that ends in a conditional jump to another function: `jne 0x14304e590`.
+    const CONDITIONAL_TAIL: (u64, u64) = (0x1_4488_c600, 0x1_4304_e590);
     /// A function with a call that does not return (`std::_Xlength_error`, through its import
     /// thunk `0x147aa77f5`; an int3 after it).
     const NO_RETURN_CALL: (u64, &str) =
@@ -1075,12 +1090,13 @@ mod tests {
     /// The invoker and the manager of the function `FUN_14608c600` stores (its table in the
     /// program's data, `0x149f3e6d0`): callbacks of a script root.
     const STORED_LAMBDA: [u64; 2] = [0x1_4609_1ab0, 0x1_4609_1c90];
-    /// A step method that calls the import thunk of `asinf` (`0x147aae76d`, a jump through its
-    /// import table slot): `FUN_1446050d0`.
-    const THUNK_CALLER: (u64, u64) = (0x1_4460_50d0, 0x1_47aa_e76d);
-    const THUNK_IMPORT: &str = "api-ms-win-crt-math-l1-1-0.dll!asinf";
-    /// A runtime function that reads a field 0x80 bytes into a stack object a call filled.
-    const FAR_OBJECT_FIELD: u64 = 0x1_4460_d5e0;
+    /// An angle function that calls the import thunk of `fmodf` (`0x147aae78b`, a jump through its
+    /// import table slot): `FUN_1413e5480`.
+    const THUNK_CALLER: (u64, u64) = (0x1_413e_5480, 0x1_47aa_e78b);
+    const THUNK_IMPORT: &str = "api-ms-win-crt-math-l1-1-0.dll!fmodf";
+    const SUBTRACT_BORROW: &str = "sbb";
+    /// The start of the ranged attack step, which the server does itself ([`is_host_step`]).
+    const RANGED_ATTACK_START: u64 = 0x1_4460_d5e0;
     /// Functions the making of an instance reaches: one with a `lock cmpxchg`, one with a
     /// `comisd`, the environment's variable lookup the code wraps, and a callback whose address
     /// the code keeps (the bus context's thread-local getter).
@@ -1194,7 +1210,6 @@ mod tests {
             TRANSITION_UPDATE,
             TRANSITION_WINDOW_END,
             MARKER_START,
-            FAR_OBJECT_FIELD,
             COMPARE_EXCHANGE,
             DOUBLE_COMPARE,
             FIND_VARIABLE_WRAPPER,
@@ -1207,6 +1222,28 @@ mod tests {
         .chain(STORED_LAMBDA)
         {
             assert!(table.function(address).is_some(), "{address:#x}");
+        }
+        assert!(is_host_step(RANGED_ATTACK_START));
+        for function in &table.functions {
+            assert!(!host_answers(function.address), "{:#x}", function.address);
+        }
+        // `sbb r, r` reads only the carry, so no borrow has an input the reader cannot give.
+        for function in &table.functions {
+            for node in &function.nodes {
+                if let Node::Op {
+                    mnemonic, inputs, ..
+                } = node
+                    && table.text(*mnemonic) == SUBTRACT_BORROW
+                {
+                    let unread =
+                        |input: &NodeId| matches!(function.nodes[*input as usize], Node::Unread(_));
+                    assert!(
+                        !inputs.iter().flatten().any(unread),
+                        "{:#x}",
+                        function.address
+                    );
+                }
+            }
         }
         let (caller, thunk) = THUNK_CALLER;
         let caller = table.function(caller).unwrap();
@@ -1346,7 +1383,7 @@ mod tests {
         for entry in ctx_entries {
             assert_eq!(
                 table.function(entry).is_some(),
-                !HOST_FUNCTIONS.contains(&entry),
+                !host_answers(entry),
                 "{entry:#x}"
             );
         }

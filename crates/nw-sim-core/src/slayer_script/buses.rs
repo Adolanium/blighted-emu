@@ -13,11 +13,13 @@
 //!
 //! **Observed** (build 25810808) unless an item says otherwise.
 
+use std::collections::BTreeMap;
+
 use super::MachineError;
 use super::library::name_crc;
 use super::machine::{Arguments, Machine, Returned, Target};
 use super::player::PlayerHost;
-use super::value::{Address, Code, QWORD, Value};
+use super::value::{Address, BYTE, Code, QWORD, Value};
 use nw_messages::abilities::{ABILITY_HOLD_KEYS, ABILITY_KEYS, MAX_MAPPED_SLOTS};
 
 /// The ctx's `AbilityComponent` handler (bus `FUN_142150380`; the component's constructor
@@ -37,6 +39,11 @@ const ABILITY_HELD_RANK: (i64, u64) = (0x250, 0x1_4683_0670);
 const ABILITY_RANK: (i64, u64) = (0x258, 0x1_4683_06b0);
 /// Whether an ability is in the component's list of the abilities that are on (`+0x548`).
 const ABILITY_ON: (i64, u64) = (0x260, 0x1_467e_ad10);
+/// The hits in a row that an ability counts now: the count (`+0x40`) in the component's list at
+/// its `+0xb0`, for each of its active abilities with the id. The ctx's entry `0x1120` asks it;
+/// the script reloads a musket faster for more than 1 of
+/// `Passive_Musket_Sharpshooter_3HeadshotReload`, whose text says 2 headshots (Inferred).
+const ABILITY_HITS_IN_A_ROW: (i64, u64) = (0x1b0, 0x1_4682_5da0);
 /// The name of the heart rune's ability, which has no mapped slot, and the input action of its
 /// hold (the client's input action list).
 const RUNE_ABILITY: &str = "rune_ability";
@@ -92,6 +99,64 @@ const CONTROLLER_TOUCHES_CHARACTER: (i64, u64) = (0xa8, 0x1_4168_7600);
 /// The argument that holds what a handler is asked for, after the handler.
 const ASKED: usize = 1;
 
+/// The ctx's `InteractorComponent` handler (bus `FUN_1429fa820`; the constructor
+/// `FUN_14490c8e0` stores the table `0x148399098` at `+0x98`).
+const CTX_INTERACTOR: i64 = 0x110;
+/// The address of the replicated state (`0x144912c00`: the handler's `+0x68` for the client).
+const INTERACTOR_STATE: (i64, u64) = (0x8, 0x1_4491_2c00);
+/// The state in the handler, and in it the reference to the entity the player interacts with, a
+/// `RemoteServerGDERef`: its id (`+0x10`), all zeros for none (`FUN_141721060`), and its name.
+const INTERACTOR_STATE_AT: i64 = 0x68;
+const INTERACTOR_TARGET: i64 = 0x10;
+const INTERACTOR_TARGET_NAME: i64 = 0x20;
+const VECTOR: u32 = 16;
+/// `FUN_142c2f230`: (answer, entity, entry, target); asks the entity's storage handler (bus
+/// `FUN_14289b3f0`, `GlobalStorageComponent`) its entry `0x180` about the interaction's target,
+/// and says whether it has a handler. The ctx's entry `0x14d8` counts an interaction the player
+/// asks for only while this is false, so it says that the target is open as a storage
+/// (Inferred).
+pub(super) const STORAGE_IS_OPEN: u64 = 0x1_42c2_f230;
+/// The ctx's entry `0x12d0` (`FUN_1448a3d20`): (ctx, time step); looks for the target under the
+/// aim mark and marks it on the client's own screen (`Hud.LocalPlayer.HasReticleTarget`). The
+/// server has no screen, so it does nothing.
+pub(super) const AIM_MARK: u64 = 0x1_448a_3d20;
+
+/// The ctx's entries `0x908` (`FUN_1448ad540`: ctx, on, name, slot alias) and `0x1630`
+/// (`FUN_14489f6c0`: ctx, name, slot alias): turn a glow of the weapon in the slot
+/// (`power_charge`, `powder_charge`, `shot_charged`) on or off, and whether it is on. The script
+/// asks the second only before it turns the glow on. The server draws nothing, so the first
+/// does nothing and the second says no.
+pub(super) const WEAPON_GLOW: u64 = 0x1_448a_d540;
+pub(super) const WEAPON_GLOWS: u64 = 0x1_4489_f6c0;
+
+/// The ctx's entry `0x1688` (`FUN_144897390`): (ctx); whether the player may ride a mount where
+/// it is: not in a game mode the client's list bars mounts in (`FUN_145bf78e0`, the test of the
+/// summon's own check `FUN_1438ed4a0`), nor in a war or an invasion while the console variables
+/// for those are on.
+pub(super) const MOUNT_ALLOWED: u64 = 0x1_4489_7390;
+
+/// Where a component has the interface the ctx calls, and the `OwnershipMessageComponent`'s
+/// (its constructor `FUN_143b3de80` stores the table `0x148281bc8`).
+const COMPONENT_INTERFACE: i64 = 0x98;
+/// Whether a message with the name CRC at the second argument came from a thing the player owns
+/// (the pylon of the ice gauntlet: `pylon_spawn`) since the last step: the ALC's step
+/// `FUN_144838490` clears the messages (`FUN_143b3faa0`). The ctx's entry `0x1440`
+/// (`FUN_144899830`) asks it, the same read as `ActionConditionIfOwnershipMessageReceived`
+/// (`FUN_142c411b0`).
+const OWNERSHIP_MESSAGE_CAME: (i64, u64) = (0x8, 0x1_43b4_25b0);
+
+/// What a player interacts with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Interaction {
+    /// Nothing.
+    #[default]
+    None,
+    /// An entity.
+    Entity,
+    /// An entity whose storage it has open.
+    Storage,
+}
+
 /// A player's abilities, as the script asks for them. Each ability is the lowercase CRC-32 of
 /// its id.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -102,6 +167,8 @@ pub struct PlayerAbilities {
     pub learned: Vec<u32>,
     /// The abilities that are on, whatever gives them.
     pub on: Vec<u32>,
+    /// The hits in a row of each ability that counts them now.
+    pub hits_in_a_row: BTreeMap<u32, u8>,
     /// The ability mapped to each ability key of the held weapon's table.
     pub mapped: [Option<u32>; MAX_MAPPED_SLOTS],
 }
@@ -157,17 +224,28 @@ pub struct PlayerBuses {
     pub unstuck: bool,
     /// Its game modes.
     pub game_modes: PlayerGameModes,
+    /// It may not ride a mount where it is.
+    pub mount_barred: bool,
+    /// The name CRCs of the messages that came since the last record from the things it owns.
+    pub ownership_messages: Vec<u32>,
+    /// What it interacts with.
+    pub interaction: Interaction,
     /// Its body touches another character that its collision does not ignore.
     pub touches_character: bool,
 }
 
-/// Gives the ctx at `ctx` the handlers.
+/// Gives the ctx at `ctx` the handlers, and the `OwnershipMessageComponent` `messages` its
+/// interface.
 ///
 /// # Errors
 ///
 /// Returns [`MachineError`] when the ctx cannot be written.
-pub(super) fn make(host: &mut PlayerHost, ctx: Address) -> Result<(), MachineError> {
-    let handlers: [(i64, &[(i64, u64)]); 6] = [
+pub(super) fn make(
+    host: &mut PlayerHost,
+    ctx: Address,
+    messages: Address,
+) -> Result<(), MachineError> {
+    let handlers: [(i64, &[(i64, u64)]); 7] = [
         (
             CTX_ABILITIES,
             &[
@@ -176,6 +254,7 @@ pub(super) fn make(host: &mut PlayerHost, ctx: Address) -> Result<(), MachineErr
                 ABILITY_HELD_RANK,
                 ABILITY_RANK,
                 ABILITY_ON,
+                ABILITY_HITS_IN_A_ROW,
             ],
         ),
         (CTX_HOUSING, &[HOUSING_PLACING]),
@@ -183,24 +262,62 @@ pub(super) fn make(host: &mut PlayerHost, ctx: Address) -> Result<(), MachineErr
         (CTX_UNSTUCK, &[UNSTUCK_WAITS]),
         (CTX_GAME_MODES, &[GAME_MODE_IN, GAME_MODE_ANY]),
         (CTX_CONTROLLER, &[CONTROLLER_TOUCHES_CHARACTER]),
+        (CTX_INTERACTOR, &[INTERACTOR_STATE]),
     ];
     for (field, methods) in handlers {
         let handler = host.object();
         super::components::make_table(host, handler, methods)?;
         host.fill(ctx.at(field), QWORD, Value::Address(handler))?;
+        if field == CTX_INTERACTOR {
+            host.interactor = Some(handler);
+        }
     }
+    super::components::make_table(
+        host,
+        messages.at(COMPONENT_INTERFACE),
+        &[OWNERSHIP_MESSAGE_CAME],
+    )?;
+    let buses = std::mem::take(&mut host.buses);
+    set(host, buses)
+}
+
+/// Sets what the handlers say of the player.
+///
+/// # Errors
+///
+/// Returns [`MachineError`] when a handler cannot be written.
+pub(super) fn set(host: &mut PlayerHost, buses: PlayerBuses) -> Result<(), MachineError> {
+    if let Some(handler) = host.interactor {
+        let state = handler.at(INTERACTOR_STATE_AT);
+        let target = u128::from(buses.interaction != Interaction::None);
+        host.fill(state.at(INTERACTOR_TARGET), VECTOR, Value::Bits(target))?;
+        host.fill(state.at(INTERACTOR_TARGET_NAME), VECTOR, Value::Bits(0))?;
+    }
+    host.buses = buses;
     Ok(())
 }
 
 /// The answer to a call of a method [`make`] put in a table; `None` for any other call.
 pub(super) fn answer(
-    machine: &Machine<'_, PlayerHost>,
+    machine: &mut Machine<'_, PlayerHost>,
     target: Target,
     arguments: &Arguments,
 ) -> Option<Result<Returned, MachineError>> {
     let Target::Code(Code::Function(method)) = target else {
         return None;
     };
+    match method {
+        AIM_MARK | WEAPON_GLOW | WEAPON_GLOWS => {
+            return Some(Ok(Returned::integer(Value::Bits(0))));
+        }
+        STORAGE_IS_OPEN => return Some(storage_is_open(machine, arguments)),
+        _ if method == INTERACTOR_STATE.1 => {
+            let handler = arguments.integers[0].memory();
+            let state = handler.map(|handler| Value::Address(handler.at(INTERACTOR_STATE_AT)));
+            return Some(state.map(Returned::integer));
+        }
+        _ => {}
+    }
     let host = &machine.host;
     let buses = &host.buses;
     let abilities = &buses.abilities;
@@ -208,6 +325,7 @@ pub(super) fn answer(
     let flag = |holds: bool| Ok(u32::from(holds));
     let value = match method {
         ABILITY_DISABLED => flag(false),
+        MOUNT_ALLOWED => flag(!buses.mount_barred),
         _ if method == ABILITY_KEY.1 => asked().map(|id| abilities.key(id, ABILITY_KEYS)),
         _ if method == ABILITY_HOLD_KEY.1 => asked().map(|id| {
             if id == name_crc(RUNE_ABILITY.as_bytes()) {
@@ -224,6 +342,13 @@ pub(super) fn answer(
             asked().and_then(|id| flag(abilities.learned.contains(&id)))
         }
         _ if method == ABILITY_ON.1 => asked().and_then(|id| flag(abilities.on.contains(&id))),
+        _ if method == ABILITY_HITS_IN_A_ROW.1 => asked().map(|id| {
+            let hits = abilities.hits_in_a_row.get(&id);
+            hits.copied().map_or(0, u32::from)
+        }),
+        _ if method == OWNERSHIP_MESSAGE_CAME.1 => {
+            asked().and_then(|name| flag(buses.ownership_messages.contains(&name)))
+        }
         _ if method == HOUSING_PLACING.1 => flag(buses.placing_housing),
         _ if method == TRAVERSAL_AUTO.1 => flag(buses.auto_traverse),
         _ if method == UNSTUCK_WAITS.1 => flag(buses.unstuck),
@@ -239,6 +364,17 @@ pub(super) fn answer(
         _ => return None,
     };
     Some(value.map(|value| Returned::integer(Value::Bits(u128::from(value)))))
+}
+
+/// Runs [`STORAGE_IS_OPEN`].
+fn storage_is_open(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let open = machine.host.buses.interaction == Interaction::Storage;
+    let answer = arguments.integers[0].memory()?;
+    machine.write(answer, BYTE, Value::Bits(u128::from(open)))?;
+    Ok(Returned::integer(Value::Bits(1)))
 }
 
 /// Whether a player in `modes` is in the game mode whose name CRC is `asked`.

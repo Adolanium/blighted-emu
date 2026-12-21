@@ -15,7 +15,7 @@
 //!   by one record as the client's moves on before it makes each record;
 //! - the body state the ALC holds at [`ALC_BODY_STATE`] ([`set_body`]), filled from the
 //!   server's own state of the player's body;
-//! - the ALC's client facet at [`ALC_CLIENT_FACET`], whose character resize the server
+//! - the ALC's client facet at [`FACETED_FACET`], whose character resize the server
 //!   answers with the player's own character shape ([`PlayerHost::shape`]);
 //! - the components the ALC's cache holds at [`ALC_COMPONENTS`]: the character component and
 //!   the traversal component, filled with the player slice's character shapes, and the
@@ -75,12 +75,9 @@ const RING_VECTOR_BYTES: i64 = 0x20;
 const VECTOR_END: i64 = 0x8;
 const STATE: u32 = 2;
 /// - the held-back flags (start `+0x260`, end `+0x268`), one byte per input, which the
-///   constructor sets to 0: a held-back input reads as off. The client's record leaves out a
-///   held-back input (the record writer, the history's entry `0xe8`, `FUN_14651d440`), and its
-///   setter (the entry `0xa8`, `FUN_1465017d0`) has no caller the server can follow: Unknown
-///   (searched: every reader of the ALC's `+0x12d8` and of the interface's `+0x1240`, and
-///   every caller of the interface's entry `0x410`, `FUN_142a24660`, `FUN_14486d870` and
-///   `FUN_14486f2a0`; none calls it). The server holds them at the constructor's 0;
+///   constructor sets to 0: a held-back input reads as off. The script holds an input back
+///   through the history's entry `0xa8` (`FUN_1465017d0`: history, input number, held back),
+///   and the history's tick `FUN_14651c120` lets it go in the first record the input is off;
 const HISTORY_HELD_BACK_START: i64 = 0x260;
 const HISTORY_HELD_BACK_END: i64 = 0x268;
 /// - the number of records (`+0x280`) and the index of the current record (`+0x284`), which
@@ -88,6 +85,11 @@ const HISTORY_HELD_BACK_END: i64 = 0x268;
 const HISTORY_RECORDS_AT: i64 = 0x280;
 const HISTORY_INDEX: i64 = 0x284;
 const HISTORY_RECORDS: u32 = 60;
+/// The history's entry `0xe0` (`FUN_146516e40`): (history, input number, on); counts one more
+/// state of the input into the current record. The script turns inputs on and off with it (the
+/// ctx's `FUN_1448a6c80`). Its set of the inputs that are on (`+0x18`) is only for the client's
+/// own next record, so the host keeps none.
+const HISTORY_SET: u64 = 0x1_4651_6e40;
 /// The input map's table (its constructor `FUN_1464d2090` sets it), and its entry `0x30`
 /// (`FUN_1464fd630`), which the history asks for the number of an input's name CRC: the number
 /// the client's action map holds for the CRC (the input profile's actions, in input-number
@@ -221,6 +223,10 @@ const TRANSFORM_SCALED: i64 = 0x1e1;
 /// - `0x38` (`FUN_14483c990`): writes the ALC's entity id at its second argument and gives that
 ///   address;
 const ALC_ENTITY_ID: u64 = 0x1_4483_c990;
+/// - `0x48` (`0x1433b6dd0`, through `FUN_1416b00d0`): the address of the ALC's entity, whose id
+///   (`+0x20`) the ctx looks the entity's bus handlers up by; the server gives the ALC's own
+///   entity reference ([`FACETED_OWN_ENTITY`]), which holds the id at the same place;
+const ALC_ENTITY: u64 = 0x1_433b_6dd0;
 /// - `0x1c0` (`FUN_144841b90`): whether the ALC's entity is the local player (`FUN_14485c4d0`:
 ///   the player component of the entity is the local client's). The server runs each player's
 ///   script as that player's own client runs it, so it answers true.
@@ -333,7 +339,7 @@ pub const HOST_RUNS: [u64; 5] = [
 ];
 /// The client functions the host answers: the table leaves them out, so that the machine asks
 /// the host for them.
-pub const HOST_FUNCTIONS: [u64; 19] = [
+pub const HOST_FUNCTIONS: [u64; 24] = [
     STATUS_EFFECT_PUT_ON,
     STATUS_EFFECT_HELD,
     STATUS_EFFECT_CATEGORY_HELD,
@@ -349,6 +355,11 @@ pub const HOST_FUNCTIONS: [u64; 19] = [
     FISHING_STATE_IS,
     ENCUMBERED,
     super::buses::ABILITY_DISABLED,
+    super::buses::AIM_MARK,
+    super::buses::MOUNT_ALLOWED,
+    super::buses::STORAGE_IS_OPEN,
+    super::buses::WEAPON_GLOW,
+    super::buses::WEAPON_GLOWS,
     super::items::WEAPON_OF_HOLD,
     super::items::ITEM_EQUIPPABLE,
     super::components::STAT_MULTIPLIER,
@@ -385,12 +396,10 @@ const PLAYER_ENCUMBERED_ENTRY: i64 = 0x68;
 /// least positive float, and nothing else writes it. The ctx's entry `0x1020` asks it.
 const GROUND_HEIGHT: u64 = 0x1_4483_fc30;
 
-/// Where the ALC holds its client facet: the facet maker `FUN_1448394e0` makes the
-/// `ActionListComponentClientFacet` (`FUN_14482c2b0`) and stores it here. The ALC's entry
-/// `0x5c0` asks it for the character resize ([`FACET_RESIZE`]), which the host answers. The
-/// script reads one field of the facet: [`FACET_FLAG_1D75`].
-const ALC_CLIENT_FACET: i64 = 0x80;
-/// A flag of the ALC's client facet that the ALC's interface entry `0xd0` (`0x1448348e0`:
+/// A flag of the ALC's client facet (the facet maker `FUN_1448394e0` makes the
+/// `ActionListComponentClientFacet`, `FUN_14482c2b0`, and stores it at [`FACETED_FACET`]; the
+/// ALC's entry `0x5c0` asks it for the character resize, [`FACET_RESIZE`]). It is the one field
+/// of the facet the script reads: the ALC's interface entry `0xd0` (`0x1448348e0`:
 /// the byte at `+0x1d75` of the facet the interface's `-0x18` holds) reads. The facet's
 /// constructor `FUN_14482c2b0` clears it (the word at `+0x1d74`), and no client code writes it
 /// on its own (Observed: the only instruction with the displacement `0x1d75` in the Ghidra
@@ -420,6 +429,8 @@ const COMPONENT_TRAVERSAL: i64 = 0x40;
 const COMPONENT_CHARACTER: i64 = 0x48;
 /// - the `BuilderComponent` (`FUN_1406c1220`; type id getter `FUN_1428455c0`).
 const COMPONENT_BUILDER: i64 = 0xb8;
+/// - the `OwnershipMessageComponent` (`FUN_14394e540`; type id getter `0x143b476f0`).
+const COMPONENT_OWNERSHIP_MESSAGE: i64 = 0x150;
 /// A faceted component's reference to its own entity (a `LocalEntityRef`; the faceted base's
 /// constructor `FUN_141619050` puts its table here) and its client facet (`FUN_1447c9060`
 /// makes the `BuilderComponentClientFacet` and keeps it here). The ctx's entry `0x13c8`
@@ -672,14 +683,18 @@ struct InputState {
 }
 
 impl InputState {
-    /// The state after one more record, as the history's tick `FUN_14651c120` (and its entry
-    /// `0xe0`, `FUN_146516e40`, for the inputs the client adds) moves it on: an input that turns
-    /// on or off starts counting again, an input that is on counts one more record, and an input
-    /// that stays off keeps its state.
+    /// The state after one more record, as the history's tick `FUN_14651c120` moves it on: an
+    /// input that turns on or off starts counting again, an input that is on counts one more
+    /// record, and an input that stays off keeps its state.
     fn after(self, on: bool) -> Self {
         if !on && !self.on {
             return self;
         }
+        self.counted(on)
+    }
+
+    /// The state with one more record counted in it, also while it stays off (`FUN_146516e40`).
+    fn counted(self, on: bool) -> Self {
         let records = if on == self.on { self.records } else { 0 };
         Self {
             records: records.saturating_add(1).min(MOST_RECORDS),
@@ -726,6 +741,8 @@ pub struct PlayerHost {
     terrain_height_m: Option<f32>,
     /// The bus handlers the server answers ([`super::buses`]).
     pub(super) buses: super::buses::PlayerBuses,
+    /// The ctx's interactor handler, once the ctx is made.
+    pub(super) interactor: Option<Address>,
 }
 
 /// A status effect the player holds, as the client's `StatusEffectsComponent` knows it: the
@@ -785,12 +802,17 @@ impl PlayerHost {
             tag_lists: BTreeMap::new(),
             terrain_height_m: None,
             buses: super::buses::PlayerBuses::default(),
+            interactor: None,
         }
     }
 
     /// Sets what the ctx's bus handlers say of the player.
-    pub fn set_buses(&mut self, buses: super::buses::PlayerBuses) {
-        self.buses = buses;
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError`] when a handler cannot be written.
+    pub fn set_buses(&mut self, buses: super::buses::PlayerBuses) -> Result<(), MachineError> {
+        super::buses::set(self, buses)
     }
 
     /// The number of the input action whose name CRC is `name`.
@@ -950,6 +972,12 @@ impl Host for PlayerHost {
                 let entity = Value::Bits(u128::from(machine.host.entity));
                 machine.write(out.memory()?, QWORD, entity)?;
                 Ok(Returned::integer(out))
+            }
+            Target::Code(Code::Function(ALC_ENTITY)) => {
+                let alc = arguments.integers[0].memory()?.at(-ALC_INTERFACE);
+                Ok(Returned::integer(Value::Address(
+                    alc.at(FACETED_OWN_ENTITY),
+                )))
             }
             Target::Code(Code::Function(ALC_LOCAL_PLAYER)) => {
                 Ok(Returned::integer(Value::Bits(TRUE)))
@@ -1116,6 +1144,7 @@ impl Host for PlayerHost {
                     .ok_or(MachineError::NoShape(resize))?;
                 Ok(Returned::integer(Value::Bits(0)))
             }
+            Target::Code(Code::Function(HISTORY_SET)) => set_history_input(machine, arguments),
             Target::Code(Code::Function(PAPERDOLL_SLOT_ITEM)) => {
                 let slot = slot_argument(arguments)?;
                 let hold = u32::try_from(slot)
@@ -1287,8 +1316,7 @@ pub fn make_player(
     host.fill(alc.at(ALC_INPUT_RECORD), QWORD, Value::Address(record))?;
     host.fill(body_state, QWORD, program(BODY_TABLE))?;
     host.fill(alc.at(ALC_BODY_STATE), QWORD, Value::Address(body_state))?;
-    let facet = host.object();
-    host.fill(alc.at(ALC_CLIENT_FACET), QWORD, Value::Address(facet))?;
+    let facet = make_faceted(host, alc, host.entity, MAIN_ENTITY_NAME)?;
     host.fill(facet.at(FACET_FLAG_1D75), BYTE, Value::Bits(0))?;
     let components = make_components(host, alc)?;
     let component_objects = super::components::make(host, &components)?;
@@ -1322,7 +1350,8 @@ pub fn make_player(
             Value::Code(Code::Function(tags)),
         )?;
     }
-    super::buses::make(host, ctx)?;
+    let messages = components[cache_index(COMPONENT_OWNERSHIP_MESSAGE)].address()?;
+    super::buses::make(host, ctx, messages)?;
     let transform = components[cache_index(COMPONENT_TRANSFORM)].address()?;
     host.fill(alc.at(ALC_TRANSFORM), QWORD, Value::Address(transform))?;
     for clear in [ALC_DIVIDES, ALC_IGNORED_BY_AI, ALC_NOT_FIRST_TIME] {
@@ -1958,6 +1987,9 @@ fn record_history(
         .bits()?;
     let index = (index + 1) % u128::from(HISTORY_RECORDS);
     let index = i64::try_from(index).map_err(|_| MachineError::Size(DWORD))?;
+    let held_back = machine
+        .read(objects.history.at(HISTORY_HELD_BACK_START), QWORD)?
+        .address()?;
     let host = &mut machine.host;
     host.fill(
         objects.history.at(HISTORY_INDEX),
@@ -1976,10 +2008,37 @@ fn record_history(
             .rings
             .at(i64::from(number) * ring_bytes + index * i64::from(STATE));
         host.fill(at, STATE, Value::Bits(state.bits()))?;
+        if !state.on {
+            host.fill(held_back.at(i64::from(number)), BYTE, Value::Bits(0))?;
+        }
         moved.push(state);
     }
     host.states = moved;
     Ok(())
+}
+
+/// Runs [`HISTORY_SET`].
+fn set_history_input(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let [history, number, on, _] = arguments.integers;
+    let history = history.memory()?;
+    let number = number.bits()? as u32 as usize;
+    let on = on.bits()? & u128::from(u8::MAX) != 0;
+    if let Some(state) = machine.host.states.get_mut(number) {
+        *state = state.counted(on);
+        let bits = state.bits();
+        let vectors = machine
+            .read(history.at(HISTORY_RINGS_START), QWORD)?
+            .address()?;
+        let ring = machine
+            .read(vectors.at(number as i64 * RING_VECTOR_BYTES), QWORD)?
+            .address()?;
+        let index = machine.read(history.at(HISTORY_INDEX), DWORD)?.bits()? as i64;
+        machine.write(ring.at(index * i64::from(STATE)), STATE, Value::Bits(bits))?;
+    }
+    Ok(Returned::integer(Value::Bits(0)))
 }
 
 /// Fills the input record of `objects` with record `index` of `message` (newest first), as the
@@ -2862,22 +2921,29 @@ mod local_data_tests {
         assert_eq!(ask(&mut machine, HAS_ABILITY, HELD, &[OFF, OFF]), OFF);
         assert_eq!(ask(&mut machine, IN_GAME_MODE, "Any", &[]), OFF);
         assert_eq!(plain(&mut machine, TOUCHES, &[OFF, ON]), OFF);
-        machine.host.set_buses(PlayerBuses {
-            abilities: buses::PlayerAbilities {
-                held: vec![crc(HELD)],
-                learned: vec![crc(HELD), crc(OTHER)],
-                on: vec![crc(PASSIVE)],
-                mapped: [None, Some(crc(HELD)), Some(crc(OTHER))],
-            },
-            placing_housing: true,
-            auto_traverse: true,
-            unstuck: true,
-            game_modes: PlayerGameModes {
-                modes: vec!["OutpostRush".to_owned()],
-                warfare: Some(Warfare::Invasion),
-            },
-            touches_character: true,
-        });
+        machine
+            .host
+            .set_buses(PlayerBuses {
+                abilities: buses::PlayerAbilities {
+                    held: vec![crc(HELD)],
+                    hits_in_a_row: std::collections::BTreeMap::new(),
+                    learned: vec![crc(HELD), crc(OTHER)],
+                    on: vec![crc(PASSIVE)],
+                    mapped: [None, Some(crc(HELD)), Some(crc(OTHER))],
+                },
+                placing_housing: true,
+                auto_traverse: true,
+                unstuck: true,
+                ownership_messages: Vec::new(),
+                mount_barred: false,
+                interaction: buses::Interaction::Entity,
+                game_modes: PlayerGameModes {
+                    modes: vec!["OutpostRush".to_owned()],
+                    warfare: Some(Warfare::Invasion),
+                },
+                touches_character: true,
+            })
+            .unwrap();
         for (name, held, learned, on) in [
             (HELD, ON, ON, OFF),
             (OTHER, OFF, ON, OFF),

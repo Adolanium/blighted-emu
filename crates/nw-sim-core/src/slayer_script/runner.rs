@@ -159,7 +159,7 @@ impl PlayerRunner {
         set_state(&mut machine.host, &objects.components, facts.state)?;
         set_hit(&mut machine.host, &objects.components, facts.hit)?;
         set_cooldowns(&mut machine.host, facts.cooldowns);
-        machine.host.set_buses(facts.buses);
+        machine.host.set_buses(facts.buses)?;
         machine.host.set_status_effects(facts.status_effects);
         let input = ClientInputMsg::history(vec![record.clone()]);
         set_input(machine, objects, &input, NEWEST_RECORD, facts.control)?;
