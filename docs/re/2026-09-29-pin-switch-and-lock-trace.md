@@ -30,9 +30,9 @@ re-derived.
   patched byte. So the patched client is **cleared**: it is not the cause of either bug.
   **Later finding.** The patch is not an EAC or anti-tamper stub. `docs/client-patch.md` names
   its parts: the certificate-verify `NOP`, the Exit-to-desktop vtable pointer (the one `.rdata`
-  byte), the offline Steam ticket change (`FUN_145aa0d10`, which holds `0x145AA0D33`), and the
-  own-movement correction values. The current patch also writes at `0x140FEC21A`, below the
-  range above. That address is also outside the lock and journal functions.
+  byte), and, in that copy, an offline Steam ticket change (`FUN_145aa0d10`, which holds
+  `0x145AA0D33`) and changed own-movement correction values (at `0x140FEC21A`, also outside the
+  lock and journal functions). The patch tool no longer makes those last two changes.
 - **Ghidra project with the sweep's analysis:** `~/nw-re/ghidra-25810808/` (build
   25810808).
 - Labels follow the project rule: **Observed** (seen in the binary/sweep), **Inferred**,

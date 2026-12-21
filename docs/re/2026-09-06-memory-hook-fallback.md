@@ -1,4 +1,4 @@
-# In-memory client hook for world entry (now the primary path)
+# In-memory client hook for world entry (not built)
 
 Date: 2026-09-06.
 
