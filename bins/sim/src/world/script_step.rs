@@ -10,7 +10,8 @@ use bevy_ecs::entity::Entity;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::music::PerformanceStage;
 use nw_messages::paperdoll::{SlotBits, slot};
-use nw_messages::{BUILDER_IDLE, InputRecord, Shields};
+use nw_messages::{AlcPosture, BUILDER_IDLE, InputRecord, Shields};
+use nw_sim_core::Posture;
 use nw_sim_core::among::AmongCharacters;
 use nw_sim_core::movement::Ground;
 use nw_sim_core::slayer_script::MachineError;
@@ -44,6 +45,20 @@ const AIMS_BIT: u32 = 0x7;
 const STRAFES_BIT: u32 = 0xa0;
 const WALKS_BIT: u32 = 0xa1;
 const GATHER_IMPACT_BIT: u32 = 0xa3;
+/// The script's tag bits the server reads (the names are the CRC-32 of the bits' hashes,
+/// Observed): the posture the body has and the one it is asked for, the moves back, the mount.
+const CROUCH_BIT: u32 = 0x10;
+const CROUCH_DESIRED_BIT: u32 = 0x11;
+const PRONE_BIT: u32 = 0x12;
+const PRONE_DESIRED_BIT: u32 = 0x13;
+const BACK_NAV_BITS: [u32; 3] = [0x17, 0x1c, 0x1d];
+const MOUNT_BIT: u32 = 0x57;
+/// How many tags, from the first on, the own state carries as its slayer script flags. Observed
+/// (client C text): `FUN_142a2bc70` copies the field into the state's `+0x430`, and
+/// `FUN_142a2cbc0` copies that word into the script's tags 0 to 12. Retail's flags of a loaded
+/// musket shot (449 loads) are two of them: `0x400` is `GenericTagA` (Power Shot), `0x1000` is
+/// `GenericTagC` (Powder Burn).
+const WIRE_TAGS: u32 = 13;
 /// Microseconds in a millisecond of the input clock.
 const US_PER_MS: u64 = 1_000;
 
@@ -64,6 +79,67 @@ pub(super) struct WorldFacts {
     pub(super) in_tutorial: bool,
 }
 
+/// The tags of a player's script after a record, as far as the server reads them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct ScriptTags {
+    /// The first [`WIRE_TAGS`] tags, one bit each: the slayer script flags of the own state.
+    pub(super) wire: u64,
+    /// It moves back.
+    pub(super) back: bool,
+    crouch: bool,
+    crouch_desired: bool,
+    prone: bool,
+    prone_desired: bool,
+    mount: bool,
+}
+
+impl ScriptTags {
+    /// The tags that `tag` says are set.
+    fn read(mut tag: impl FnMut(u32) -> Result<bool, MachineError>) -> Result<Self, MachineError> {
+        let mut wire = 0;
+        for bit in 0..WIRE_TAGS {
+            wire |= u64::from(tag(bit)?) << bit;
+        }
+        let mut back = false;
+        for bit in BACK_NAV_BITS {
+            back |= tag(bit)?;
+        }
+        Ok(Self {
+            wire,
+            back,
+            crouch: tag(CROUCH_BIT)?,
+            crouch_desired: tag(CROUCH_DESIRED_BIT)?,
+            prone: tag(PRONE_BIT)?,
+            prone_desired: tag(PRONE_DESIRED_BIT)?,
+            mount: tag(MOUNT_BIT)?,
+        })
+    }
+
+    /// How the body holds itself, for the players who see it.
+    pub(super) const fn posture(self) -> AlcPosture {
+        if self.mount {
+            AlcPosture::Riding
+        } else if self.prone {
+            AlcPosture::Prone
+        } else if self.crouch {
+            AlcPosture::Crouch
+        } else {
+            AlcPosture::Stand
+        }
+    }
+
+    /// The posture the script asks the body for.
+    pub(super) const fn desired_posture(self) -> Posture {
+        if self.prone_desired {
+            Posture::Prone
+        } else if self.crouch_desired {
+            Posture::Crouch
+        } else {
+            Posture::Stand
+        }
+    }
+}
+
 /// A player's script and what the server keeps for it from record to record.
 #[derive(Default)]
 pub(super) struct PlayerScript {
@@ -73,6 +149,8 @@ pub(super) struct PlayerScript {
     pub(super) last: LastStep,
     /// The hit it took since the last record.
     pub(super) hit: Option<PlayerHit>,
+    /// Its tags after the newest record.
+    pub(super) tags: ScriptTags,
     /// The hits in a row its abilities count, by the CRC-32 of the ability's id.
     pub(super) hits_in_a_row: BTreeMap<u32, u8>,
     /// The immunities that are on, by the step that gave each: whether a hit shows the text.
@@ -327,6 +405,7 @@ pub(super) fn run_record(
         force_walking: runner.marker(WALKS_BIT)?,
     };
     let gather_impact = runner.marker(GATHER_IMPACT_BIT)?;
+    let tags = ScriptTags::read(|bit| runner.tag(bit))?;
     let RunnerStep {
         layers,
         motion,
@@ -337,6 +416,7 @@ pub(super) fn run_record(
         ignores,
         shape: _,
     } = step;
+    player.script.tags = tags;
     player.gather_impacts.note(gather_impact, now_ms);
     player.abilities.set_markers(markers);
     let events = player.script.note_immunity(events);
@@ -482,6 +562,47 @@ mod tests {
             hand_change(maps(SECOND, Some(SECOND)), maps(SECOND, None)),
             Some((1, false))
         );
+    }
+
+    /// A loaded Power Shot's tag is the flag retail sent for it, and a tag past the wire's word
+    /// is none of the flags.
+    #[test]
+    fn the_first_tags_are_the_flags_of_the_own_state() {
+        const GENERIC_TAG_A: u32 = 0xa;
+        const POWER_SHOT_FLAGS: u64 = 0x400;
+        let tags =
+            ScriptTags::read(|bit| Ok(bit == GENERIC_TAG_A || bit == WIRE_TAGS)).expect("the tags");
+        assert_eq!(tags.wire, POWER_SHOT_FLAGS);
+        assert!(!tags.back);
+    }
+
+    /// The posture is the one the body has, on a mount the rider's; the asked one is its own.
+    #[test]
+    fn the_tags_give_the_posture_and_the_asked_one() {
+        let of = |bits: &[u32]| ScriptTags::read(|bit| Ok(bits.contains(&bit))).expect("the tags");
+        let cases = [
+            (vec![], AlcPosture::Stand, Posture::Stand),
+            (vec![CROUCH_BIT], AlcPosture::Crouch, Posture::Stand),
+            (vec![CROUCH_DESIRED_BIT], AlcPosture::Stand, Posture::Crouch),
+            (
+                vec![PRONE_BIT, PRONE_DESIRED_BIT],
+                AlcPosture::Prone,
+                Posture::Prone,
+            ),
+            (
+                vec![MOUNT_BIT, CROUCH_BIT],
+                AlcPosture::Riding,
+                Posture::Stand,
+            ),
+        ];
+        for (bits, posture, desired) in cases {
+            let tags = of(&bits);
+            assert_eq!(tags.posture(), posture, "{bits:?}");
+            assert_eq!(tags.desired_posture(), desired, "{bits:?}");
+        }
+        for bit in BACK_NAV_BITS {
+            assert!(of(&[bit]).back);
+        }
     }
 
     /// Two steps that make the player immune count as two shields, and only the one with a text
