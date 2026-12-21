@@ -1552,6 +1552,30 @@ pub(super) struct PlayerSwing {
 }
 
 impl PlayerSwing {
+    /// The shot `attack` that the script of `attacker` fires along `aim` at `now_ms`.
+    pub(super) const fn of_script(
+        attacker: ConnectionRef,
+        aim: Aim,
+        attack: BasicAttack,
+        now_ms: u64,
+    ) -> Self {
+        Self {
+            attacker,
+            aim,
+            kind: None,
+            strike: None,
+            cut_ms: None,
+            attack,
+            started_ms: now_ms,
+            not_before_ms: now_ms,
+            hits: Vec::new(),
+            swept_ms: None,
+            start: None,
+        }
+    }
+}
+
+impl PlayerSwing {
     /// When it lands first: its damage window opens, its projectile or hit scan fires.
     fn due_ms(&self) -> u64 {
         let after_ms = match self.attack.hit {
@@ -1605,7 +1629,7 @@ enum RemoteBlow {
 }
 
 /// What a due swing did.
-enum Landing {
+pub(super) enum Landing {
     /// It landed or missed: its results.
     Done(Vec<Result<AttackOutcome, AttackRefusal>>),
     /// Its damage window is still open: the hits of this tick.
@@ -2892,7 +2916,7 @@ impl SimWorld {
     /// 4298 tells a healer of another player). Another consumable (food: live 2026-10-29, the
     /// light ration gave no buff from the quick slot) is used as from the bag
     /// ([`SimWorld::consume`]).
-    fn drink(&mut self, number: u64, quick_slot: u32, now_ms: u64, server_ms: u64) {
+    pub(super) fn drink(&mut self, number: u64, quick_slot: u32, now_ms: u64, server_ms: u64) {
         let Some(entity) = self.player_by_number(number) else {
             return;
         };
@@ -3669,7 +3693,7 @@ impl SimWorld {
         &mut self,
         now_ms: u64,
     ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
-        let mut results = Vec::new();
+        let mut results = self.script_batches_due(now_ms);
         let mut later = Vec::new();
         for mut swing in std::mem::take(&mut self.player_swings) {
             if swing.cut_before_due() {
@@ -3811,6 +3835,35 @@ impl SimWorld {
                 ))
             });
         }
+    }
+
+    /// The script of player `entity` fires `attack` with a spread-shot weapon: whether the shot
+    /// request of its client lands it. A blast makes that request the blast's
+    /// ([`Vitals::shrapnel_blast`]) until the next other shot, and a shot of an ability frees the
+    /// request from the primary fire's gap.
+    pub(super) fn expect_spread_shot(&mut self, entity: Entity, attack: &BasicAttack) -> bool {
+        let primary = self
+            .hand_stance(entity)
+            .is_some_and(|stance| stance.fired_shot(attack).is_some());
+        let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) else {
+            return false;
+        };
+        let blast = attack.action.eq_ignore_ascii_case(SHRAPNEL_BLAST_ACTION);
+        vitals.shrapnel_blast = match (&attack.hit, attack.ranged_attack) {
+            (
+                AttackHit::Projectile { range_m, .. } | AttackHit::HitScan { range_m, .. },
+                Some(config),
+            ) if blast => Some(ShrapnelBlast {
+                strike: 0,
+                range_m: *range_m,
+                config,
+            }),
+            _ => None,
+        };
+        if !primary {
+            vitals.last_shot_frame = None;
+        }
+        blast || matches!(attack.hit, AttackHit::HitScan { .. })
     }
 
     /// Whether `attack` is a shot of the stance of the spread-shot weapon in the hand of player
@@ -4222,7 +4275,7 @@ impl SimWorld {
     /// Lands `swing` at `now_ms`, when it is due. A melee attack sweeps its shapes from their
     /// poses of its last sweep to their poses now ([`SimWorld::sweep`]); it misses when its window
     /// closes without a hit. A shot flies, or hits at once, along the aim ([`SimWorld::cast`]).
-    fn land(&mut self, swing: &mut PlayerSwing, now_ms: u64) -> Landing {
+    pub(super) fn land(&mut self, swing: &mut PlayerSwing, now_ms: u64) -> Landing {
         let done = |refusal| Landing::Done(vec![Err(refusal)]);
         let Some(entity) = self.by_connection.get(&swing.attacker).copied() else {
             return done(AttackRefusal::NotInWorld);
@@ -10741,6 +10794,7 @@ mod tests {
             },
             flies: false,
             table: None,
+            channel_s: None,
         });
         world.combat.data = Arc::new(crate::combat::test_support::with_runner_tables(
             nw_content::combat::CombatData::build(

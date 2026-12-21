@@ -2342,6 +2342,7 @@ pub(super) mod tests {
             },
             flies: false,
             table: None,
+            channel_s: None,
         });
         let mut combat = crate::combat::tests::test_combat();
         combat.data = std::sync::Arc::new(crate::combat::test_support::with_runner_tables(

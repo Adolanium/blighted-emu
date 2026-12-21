@@ -143,13 +143,14 @@ impl ScriptHits {
     }
 
     /// The shapes of the melee hit with damage row `row` and damage key `key` (CRC-32 of the
-    /// lower-case ids) that are open `at_ms` into `played`; empty when no table has the hit.
+    /// lower-case ids) that are open in the span `span_ms` of the time of `played`; empty when
+    /// no table has the hit.
     #[must_use]
     pub fn melee(
         &self,
         played: PlayedSequence<'_>,
         (row, key): (u32, u32),
-        at_ms: u64,
+        [from_ms, to_ms]: [u64; 2],
     ) -> Vec<MeleeShape> {
         self.fitting(played, |attack| {
             let AttackHit::Melee { shapes, .. } = &attack.hit else {
@@ -162,7 +163,8 @@ impl ScriptHits {
                     let [opens, closes] = shape.window_ms;
                     lowercase_crc32(own) == row
                         && lowercase_crc32(&shape.damage_key) == key
-                        && (opens..=closes).contains(&at_ms)
+                        && opens <= to_ms
+                        && from_ms <= closes
                 })
                 .cloned()
                 .collect();
@@ -273,9 +275,11 @@ mod tests {
             tags: &tags,
         };
         let id = (lowercase_crc32(ROW), lowercase_crc32(KEY));
-        assert_eq!(hits.melee(played, id, WINDOW_MS[0]), [shape(AXE_M)]);
-        assert!(hits.melee(played, id, WINDOW_MS[0] - 1).is_empty());
-        assert!(hits.melee(played, (id.0, 0), WINDOW_MS[0]).is_empty());
+        let [opens, closes] = WINDOW_MS;
+        assert_eq!(hits.melee(played, id, [0, opens]), [shape(AXE_M)]);
+        assert_eq!(hits.melee(played, id, [closes, closes + 1]), [shape(AXE_M)]);
+        assert!(hits.melee(played, id, [0, opens - 1]).is_empty());
+        assert!(hits.melee(played, (id.0, 0), WINDOW_MS).is_empty());
     }
 
     /// A shot with row 0 is its weapon's own; another row than the table's finds none.

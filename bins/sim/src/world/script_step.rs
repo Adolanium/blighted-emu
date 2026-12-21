@@ -32,6 +32,7 @@ use super::attack::Vitals;
 use super::camps::CampBuild;
 use super::gathering::cage_gather;
 use super::gear::{Gear, HandMove};
+use super::script_events::ScriptHitsMade;
 use super::script_facts::{
     BodyClock, LastStep, Surroundings, control_byte, held_status_effects, mapped_abilities,
     script_abilities, script_body, script_gear, script_state,
@@ -163,6 +164,10 @@ pub(super) struct PlayerScript {
     pub(super) grit: bool,
     /// It takes no reaction to hits.
     pub(super) no_reaction: bool,
+    /// The melee hits it made lately.
+    pub(super) hits_made: ScriptHitsMade,
+    /// The quick slot its last quick slot key named (a paperdoll slot).
+    pub(super) quick_slot: Option<u32>,
 }
 
 impl PlayerScript {
@@ -438,6 +443,9 @@ pub(super) fn run_record(
         ..PlayerBuses::default()
     };
     let hit = player.script.hit.take();
+    if let Some(key) = facts.record.quick_slot_key() {
+        player.script.quick_slot = Some(slot::QUICK_SLOTS[key]);
+    }
     let before = HandMaps {
         active: gear.active,
         sheathed: gear.sheathed,

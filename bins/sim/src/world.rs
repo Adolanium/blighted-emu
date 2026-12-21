@@ -182,6 +182,7 @@ mod rolled_loot;
 mod run_plan;
 mod salvage;
 mod schedule_gate;
+mod script_events;
 mod script_facts;
 mod script_step;
 mod scripts;
@@ -1794,6 +1795,8 @@ pub struct SimWorld {
     swing_hits: HashMap<u64, swing_hits::SwingHits>,
     /// Player swings that have not hit yet.
     player_swings: Vec<PlayerSwing>,
+    /// What the players' scripts asked of the world and did not land yet.
+    script_batches: Vec<script_events::ScriptBatch>,
     /// The projectiles of ranged and magic attacks on their way to their mob.
     projectile_flights: Vec<projectile::ProjectileFlight>,
     /// The status effects of friendly ability projectiles on their way to their player.
@@ -2076,6 +2079,7 @@ impl SimWorld {
             open_swings: Vec::new(),
             swing_hits: HashMap::new(),
             player_swings: Vec::new(),
+            script_batches: Vec::new(),
             projectile_flights: Vec::new(),
             effect_flights: Vec::new(),
             spell_areas: Vec::new(),

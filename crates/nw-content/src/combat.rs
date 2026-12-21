@@ -62,6 +62,8 @@ fn spells_by_id(tables: &Tables) -> Vec<MobSpell> {
             ),
             flies: row.ranged_attack_profile.is_some(),
             table: row.damage_table.clone(),
+            // A time of some seconds.
+            channel_s: row.channel_time.map(|seconds| seconds as f32),
         })
         .collect()
 }
@@ -824,6 +826,8 @@ pub struct MobSpell {
     /// `DamageTable`: the unique id of the damage table its row is in, when it names one
     /// ([`CombatData::mob_spell_table`]).
     pub table: Option<String>,
+    /// `ChannelTime`, seconds: a cast of this long pays its mana over it.
+    pub channel_s: Option<f32>,
 }
 
 /// The row ids a creature's strike row `damage_id` is read as in its own damage table, in order:
@@ -1739,6 +1743,17 @@ impl CombatData {
         })
     }
 
+    /// The time, seconds, over which the spell `id` of a player's script (CRC-32 of its
+    /// lower-case id) takes its mana; `None` when it takes it at once. **Inferred**: the row's
+    /// field the client's cast step divides the cost by (`FUN_14460cc80`) is `ChannelTime`.
+    #[must_use]
+    pub fn script_channel_s(&self, id: u32) -> Option<f32> {
+        self.mob_spells
+            .get(self.spell_names.get(&id)?)?
+            .channel_s
+            .filter(|seconds| *seconds > 0.0)
+    }
+
     /// What the hits, shots and casts of the players' script are.
     #[must_use]
     pub const fn script_hits(&self) -> &ScriptHits {
@@ -2517,6 +2532,7 @@ mod tests {
             row: SpellRow::of_data(&row, None, None, [None, None], (None, Vec::new())),
             flies: row.ranged_attack_profile.is_some(),
             table: row.damage_table.clone(),
+            channel_s: None,
         }
     }
 
