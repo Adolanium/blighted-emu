@@ -13,6 +13,7 @@ use nw_messages::InputRecord;
 use nw_messages::client_input::ClientInputMsg;
 
 use super::MachineError;
+use super::abilities;
 use super::buses::PlayerBuses;
 use super::components::{
     ComponentTables, PlayerCooldowns, PlayerHit, PlayerState, set_cooldowns, set_hit, set_state,
@@ -83,6 +84,7 @@ impl RunnerTemplate {
         set_tables(&mut machine.host, Arc::clone(&self.tables));
         let objects = make_player(&mut machine, body, gear)?;
         motion::make(&mut machine.host, &objects)?;
+        abilities::make(&mut machine, &objects)?;
         Ok(PlayerRunner { machine, objects })
     }
 }
@@ -117,7 +119,7 @@ pub struct RunnerStep {
     pub layers: Vec<Layer>,
     /// How the script moves and turns the body.
     pub motion: ScriptMotion,
-    /// What the steps of the sequences asked of the server, in order.
+    /// What the script asked of the server, in order.
     pub events: Vec<StepEvent>,
     /// The CRC-32 of the id of each status effect the script put on, in order.
     pub status_effects: Vec<u32>,

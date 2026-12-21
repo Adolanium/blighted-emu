@@ -427,6 +427,8 @@ pub struct PlayerCooldowns {
     pub mapped: Vec<MappedAbility>,
     /// The cooldowns that were started.
     pub started: Vec<AbilityEnd>,
+    /// The abilities that have a free use left, which pays a cooldown.
+    pub free_uses: Vec<u32>,
     /// The end of each consumable's cooldown, µs of the body's clock, by the consumable's CRC.
     pub consumables: BTreeMap<u32, u64>,
 }
@@ -446,12 +448,12 @@ impl PlayerCooldowns {
 
     /// The end of the cooldown of `ability` in the map of `key`, where `table` holds the
     /// abilities of the cooldown table; `None` for an ability the map does not hold.
-    fn end_of(&self, ability: u32, key: usize, table: &[u32]) -> Option<u64> {
+    fn end_of(&self, ability: u32, key: usize, table: &BTreeMap<u32, f32>) -> Option<u64> {
         self.started
             .iter()
             .find(|started| started.ability == ability && started.key == key)
             .map(|started| started.end_us)
-            .or_else(|| table.contains(&ability).then_some(NO_COOLDOWN_US))
+            .or_else(|| table.contains_key(&ability).then_some(NO_COOLDOWN_US))
     }
 
     /// Whether a cooldown of the map of `key` runs.
@@ -467,8 +469,9 @@ impl PlayerCooldowns {
 pub struct ComponentTables {
     /// The mana of each cost (`ManaCosts_Player`), by the lowercase CRC-32 of its id.
     pub mana_costs: BTreeMap<u32, f32>,
-    /// The lowercase CRC-32 of each ability of the cooldown table.
-    pub cooldown_abilities: Vec<u32>,
+    /// The seconds of each ability's cooldown (`Cooldowns_Player`), by the lowercase CRC-32 of
+    /// its id.
+    pub cooldowns_s: BTreeMap<u32, f32>,
 }
 
 /// The server's values of a player's components that the script calls for.
@@ -590,6 +593,50 @@ pub fn set_tables(host: &mut PlayerHost, tables: Arc<ComponentTables>) {
 /// Sets the cooldowns the script reads.
 pub fn set_cooldowns(host: &mut PlayerHost, cooldowns: PlayerCooldowns) {
     host.components.cooldowns = cooldowns;
+}
+
+/// Whether the ability `ability` has a free use left.
+pub(super) fn has_free_use(host: &PlayerHost, ability: u32) -> bool {
+    host.components.cooldowns.free_uses.contains(&ability)
+}
+
+/// The seconds of the cooldown of `ability` on the key of `key_ability`; `None` when the key's
+/// ability is on no key ([`COOLDOWN_KEY_ANY_WEAPON`]) or the table has no such row.
+pub(super) fn cooldown_length(
+    host: &PlayerHost,
+    key_ability: u32,
+    ability: u32,
+    any_weapon: bool,
+) -> Option<f32> {
+    let Components {
+        cooldowns, tables, ..
+    } = &host.components;
+    cooldowns.key_of(key_ability, any_weapon)?;
+    tables.cooldowns_s.get(&ability).copied()
+}
+
+/// Lets the cooldown of an ability run to `end_us` in the map of its key (`None`: it is ready),
+/// for the rest of the record; the server sets the next record's ([`set_cooldowns`]). The call
+/// names the key's ability, the ability and whether any weapon counts. Whether the ability is
+/// on a key.
+pub(super) fn start_cooldown(
+    host: &mut PlayerHost,
+    (key_ability, ability, any_weapon): (u32, u32, bool),
+    end_us: Option<u64>,
+) -> bool {
+    let cooldowns = &mut host.components.cooldowns;
+    let Some(key) = cooldowns.key_of(key_ability, any_weapon) else {
+        return false;
+    };
+    cooldowns
+        .started
+        .retain(|started| (started.ability, started.key) != (ability, key));
+    cooldowns.started.extend(end_us.map(|end_us| AbilityEnd {
+        ability,
+        key,
+        end_us,
+    }));
+    true
 }
 
 /// Sets the state the script reads.
@@ -793,7 +840,7 @@ fn cooldown_end(
             crc(arguments.integers[COOLDOWN_KEY_ABILITY])?,
             is_set(any_weapon)?,
         )
-        .and_then(|key| cooldowns.end_of(ability, key, &tables.cooldown_abilities));
+        .and_then(|key| cooldowns.end_of(ability, key, &tables.cooldowns_s));
     if let Some(end_us) = end_us {
         let out = arguments.integers[COOLDOWN_OUT].memory()?;
         machine.write(out, QWORD, Value::Bits(u128::from(end_us)))?;
@@ -834,12 +881,12 @@ fn crc(value: Value) -> Result<u32, MachineError> {
 }
 
 /// Whether the byte argument `value` is set.
-fn is_set(value: Value) -> Result<bool, MachineError> {
+pub(super) fn is_set(value: Value) -> Result<bool, MachineError> {
     Ok(value.bits()? & u128::from(u8::MAX) != 0)
 }
 
 /// A float result (xmm0).
-fn float(value: f32) -> Returned {
+pub(super) fn float(value: f32) -> Returned {
     Returned {
         integer: Value::Bits(0),
         float: Value::of_float(value),
@@ -847,7 +894,7 @@ fn float(value: f32) -> Returned {
 }
 
 /// A bool result (al).
-fn flag(value: bool) -> Returned {
+pub(super) fn flag(value: bool) -> Returned {
     Returned::integer(Value::Bits(u128::from(value)))
 }
 
@@ -881,7 +928,7 @@ mod tests {
 }
 
 #[cfg(all(test, feature = "local-data"))]
-mod local_data_tests {
+pub(super) mod local_data_tests {
     use nw_messages::SlotBits;
 
     use super::*;
@@ -943,7 +990,7 @@ mod local_data_tests {
 
     /// Calls the ctx entry `slot` with the integers `integers` and the floats `floats` after the
     /// ctx, each at its argument number.
-    fn call(
+    pub(in crate::slayer_script) fn call(
         machine: &mut Machine<'_, PlayerHost>,
         ctx: Address,
         slot: i64,
@@ -1185,7 +1232,10 @@ mod local_data_tests {
     }
 
     /// Puts a sword in the player's hand.
-    fn draw_sword(machine: &mut Machine<'_, PlayerHost>, objects: &PlayerObjects) {
+    pub(in crate::slayer_script) fn draw_sword(
+        machine: &mut Machine<'_, PlayerHost>,
+        objects: &PlayerObjects,
+    ) {
         const MAIN_HAND_1: u32 = 0x18;
         let gear = PlayerGear {
             active: SlotBits::of([MAIN_HAND_1]),
@@ -1206,7 +1256,10 @@ mod local_data_tests {
     }
 
     /// A name of the CRC `crc`, as the script passes one.
-    fn name_of(machine: &mut Machine<'_, PlayerHost>, crc: u32) -> Value {
+    pub(in crate::slayer_script) fn name_of(
+        machine: &mut Machine<'_, PlayerHost>,
+        crc: u32,
+    ) -> Value {
         let name = machine.host.object();
         machine
             .host
@@ -1290,6 +1343,7 @@ mod local_data_tests {
         const NOT_IN_TABLE: u32 = 0x55;
         const NOT_MAPPED: u32 = 0x66;
         const NOW_US: u64 = 1_000_000;
+        const LENGTH_S: f32 = 20.0;
         let (mut machine, objects) = player();
         draw_sword(&mut machine, &objects);
         let mapped = |ability, key, in_hand| MappedAbility {
@@ -1305,7 +1359,9 @@ mod local_data_tests {
         set_tables(
             &mut machine.host,
             Arc::new(ComponentTables {
-                cooldown_abilities: vec![RUNS, ENDED, PUT_AWAY, ENDLESS, NOT_MAPPED],
+                cooldowns_s: [RUNS, ENDED, PUT_AWAY, ENDLESS, NOT_MAPPED]
+                    .map(|ability| (ability, LENGTH_S))
+                    .into(),
                 ..ComponentTables::default()
             }),
         );
@@ -1320,6 +1376,7 @@ mod local_data_tests {
                     mapped(NOT_IN_TABLE, 0, true),
                     mapped(PUT_AWAY, 0, false),
                 ],
+                free_uses: Vec::new(),
                 started: vec![
                     started(RUNS, 0, NOW_US + 1),
                     started(ENDED, 1, NOW_US),
