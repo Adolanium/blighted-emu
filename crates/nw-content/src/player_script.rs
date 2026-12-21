@@ -505,7 +505,7 @@ pub struct PlayerScript {
     pub texts: Vec<String>,
     /// The functions, by address.
     pub functions: Vec<Function>,
-    /// The program's data the functions name, by address, with no two runs touching.
+    /// The program's data sections, by address, with no two runs touching.
     pub data: Vec<DataBytes>,
     /// The program's thread-local data as each thread starts with it: the template of its TLS
     /// directory (its raw data, then its zero fill).

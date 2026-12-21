@@ -281,6 +281,15 @@ impl ProgramImage {
         Some((self.base + section.virtual_address, bytes))
     }
 
+    /// The virtual address of the section named `name` and its bytes as the loaded program holds
+    /// them: its raw data, then zeros to its virtual size.
+    pub fn loaded_section(&self, name: &str) -> Option<(u64, Vec<u8>)> {
+        let (start, raw) = self.section(name)?;
+        let section = self.section_of(start)?;
+        let count = usize::try_from(section.virtual_size).ok()?.max(raw.len());
+        Some((start, self.loaded_bytes(start, count)?))
+    }
+
     /// The virtual address and the size of data directory `index` of the optional header.
     pub fn directory(&self, index: usize) -> Option<(u64, u32)> {
         let at = self.pe + OPTIONAL_HEADER + DATA_DIRECTORIES + index * DATA_DIRECTORY_BYTES;

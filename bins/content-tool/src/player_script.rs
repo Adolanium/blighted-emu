@@ -122,8 +122,6 @@ const MEMBER_SET_UP_ENTRY: u64 = 1;
 const SET_UP_LISTS: [u64; 4] = [0x1_4A32_78F8, 0x1_4A32_7908, 0x1_4A32_7910, 0x1_4A32_7918];
 /// The entry of a plain member object's table that runs its function.
 const OBJECT_CALL_ENTRY: u64 = 1;
-/// Bytes of a function table entry.
-const TABLE_ENTRY_BYTES: u64 = 8;
 /// The TLS directory of the optional header, and its fields: the start of the template's raw
 /// data (at 0), its end, and the size of its zero fill.
 const TLS_DIRECTORY: usize = 9;
@@ -286,7 +284,7 @@ pub fn build_player_script(
     if !unread.is_empty() {
         return Err(PlayerScriptError::Unread(unread));
     }
-    let data = data::program_data(&image, &functions);
+    let data = data::program_data(&image)?;
     let thread_template = thread_template(&image)?;
     let report = PlayerScriptReport {
         left_out: left_out.into_iter().collect(),
@@ -438,7 +436,7 @@ fn roots(image: &ProgramImage) -> Result<(BTreeSet<u64>, BTreeSet<u64>), PlayerS
     }
     let entry = |table: u64, number: u64| {
         image
-            .u64_at(table + number * TABLE_ENTRY_BYTES)
+            .u64_at(table + number * program::ENTRY_BYTES)
             .ok_or(PlayerScriptError::Program(
                 "a member table outside the program",
             ))
@@ -582,7 +580,7 @@ fn build_roots(
     let loads = table_loads(image)?;
     let entry = |table: u64, number: u64| {
         image
-            .u64_at(table + number * TABLE_ENTRY_BYTES)
+            .u64_at(table + number * program::ENTRY_BYTES)
             .ok_or(PlayerScriptError::Program(
                 "a template class table outside the program",
             ))
@@ -759,7 +757,7 @@ fn table_entries(
 ) -> Vec<u64> {
     let mut entries = Vec::new();
     loop {
-        let at = table + TABLE_ENTRY_BYTES * entries.len() as u64;
+        let at = table + program::ENTRY_BYTES * entries.len() as u64;
         match image.u64_at(at) {
             Some(entry)
                 if code.contains(&entry) && (entries.is_empty() || !loads.contains_key(&at)) =>
