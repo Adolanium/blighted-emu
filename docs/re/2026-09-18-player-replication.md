@@ -86,6 +86,11 @@ would play another action's animation. Ways to learn it: the client's slayer scr
 run time (a probe started with the game, not attached to it), or a capture of each weapon's
 light, heavy and charged attacks and a dodge with the weapon named.
 
+**Later finding.** The player states and sequences come from the player's Slayer script, which is
+compiled code in the client (research repository,
+`notes/findings/2026-12-20-player-slayer-script.md`). CAGE runs mobs and NPCs in the client, not
+players.
+
 ### 2.2 The client names the actions it starts (third pass)
 
 Source: the retail newchar capture (`local-data/captures/own/newchar-linux-2026-09-12`),
