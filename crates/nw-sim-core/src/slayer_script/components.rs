@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use nw_content::generated::Tables;
 use nw_formats::objectstream::lowercase_crc32;
 
 use super::MachineError;
@@ -472,6 +473,29 @@ pub struct ComponentTables {
     /// The seconds of each ability's cooldown (`Cooldowns_Player`), by the lowercase CRC-32 of
     /// its id.
     pub cooldowns_s: BTreeMap<u32, f32>,
+}
+
+impl ComponentTables {
+    /// The rows of the game tables `tables`: every `ManaData` and `CooldownData` row.
+    #[must_use]
+    pub fn from_tables(tables: &Tables) -> Self {
+        // Costs and times of some tens.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+        Self {
+            mana_costs: tables
+                .mana_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .map(|row| (lowercase_crc32(&row.cost_id), row.mana_cost as f32))
+                .collect(),
+            cooldowns_s: tables
+                .cooldown_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .map(|row| (lowercase_crc32(&row.ability_id), row.time as f32))
+                .collect(),
+        }
+    }
 }
 
 /// The server's values of a player's components that the script calls for.
@@ -1063,6 +1087,49 @@ pub(super) mod local_data_tests {
             vitals,
             ..PlayerState::default()
         }
+    }
+
+    /// The game's own rows: a sword gives its tag, every shield the off hand's in one
+    /// of its two cells, a pick
+    /// gathers by mining and a potion has classes but no weapon row; the costs and the cooldowns
+    /// are there by their ids.
+    #[test]
+    fn the_game_s_tables_give_the_items_and_the_costs() {
+        use nw_content::ContentBundle;
+        use nw_content::layout::repo_layout;
+        use nw_content::player_items::PlayerItems;
+        let bundle = ContentBundle::load(&repo_layout()).unwrap();
+        let items = PlayerItems::from_tables(&bundle.tables);
+        let of_class = |class: &str| {
+            items
+                .iter()
+                .map(|(_, item)| item)
+                .find(|item| item.weapon && item.classes.iter().any(|own| own == class))
+                .unwrap()
+        };
+        let sword = of_class("Sword");
+        assert!(sword.tags.iter().any(|tag| tag == "Sword"), "{sword:?}");
+        let pick = of_class("PickAxe");
+        assert_eq!(pick.gathers, [lowercase_crc32("Mining")]);
+        let shields: Vec<_> = items
+            .iter()
+            .filter(|(id, item)| id.starts_with("1hshield") && item.weapon)
+            .collect();
+        assert!(!shields.is_empty());
+        for (id, item) in shields {
+            let mut tags = item.tags.iter().chain(&item.off_hand_tags);
+            assert!(tags.any(|tag| tag == "Shield_OH"), "{id}: {item:?}");
+        }
+        let potion = items.get("PotionHealthT1").unwrap();
+        assert!(!potion.weapon && !potion.classes.is_empty(), "{potion:?}");
+
+        let tables = ComponentTables::from_tables(&bundle.tables);
+        let row = &bundle.tables.cooldown_data[0].rows[0];
+        assert_eq!(
+            tables.cooldowns_s[&lowercase_crc32(&row.ability_id)],
+            row.time as f32
+        );
+        assert!(!tables.mana_costs.is_empty());
     }
 
     /// The client's own dead and death's door tests read the server's vitals.

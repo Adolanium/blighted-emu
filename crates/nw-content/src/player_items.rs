@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! What the player's Slayer script asks of an item's rows: its classes
+//! (`MasterItemDefinitions.ItemClass`) and, for an item with a weapon row (`ItemStatsRef`), the
+//! tags the item gives each hand and the gathering types of a tool.
+
+use std::collections::{BTreeMap, HashMap};
+
+use nw_formats::objectstream::lowercase_crc32;
+
+use crate::generated::{Tables, WeaponItemDefinitions};
+use crate::player_attacks::stance_tags;
+
+/// Between the names of an `ItemClass` cell and of a `GatheringTypes` cell
+/// (`DrumPlaying+MusicalPerformances`).
+const NAME_SEPARATOR: char = '+';
+
+/// One item as the script knows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlayerItem {
+    /// Its classes.
+    pub classes: Vec<String>,
+    /// It has a weapon row: a weapon, a shield or a tool.
+    pub weapon: bool,
+    /// The weapon row's `MannequinTag` tags.
+    pub tags: Vec<String>,
+    /// The weapon row's `OffHandMannequinTag` tags.
+    pub off_hand_tags: Vec<String>,
+    /// The CRC-32 of the lowercase name of each of the weapon row's `GatheringTypes`.
+    pub gathers: Vec<u32>,
+}
+
+/// The items by lowercase id.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlayerItems {
+    items: BTreeMap<String, PlayerItem>,
+}
+
+/// The names of a cell, trimmed, none empty.
+fn names(cell: Option<&str>) -> impl Iterator<Item = &str> {
+    cell.unwrap_or_default()
+        .split(NAME_SEPARATOR)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
+impl PlayerItems {
+    /// The items of `tables`.
+    #[must_use]
+    pub fn from_tables(tables: &Tables) -> Self {
+        let weapons: HashMap<String, &WeaponItemDefinitions> = tables
+            .weapon_item_definitions
+            .iter()
+            .flat_map(|table| &table.rows)
+            .map(|row| (row.weapon_id.to_lowercase(), row))
+            .collect();
+        let items = tables
+            .master_item_definitions
+            .iter()
+            .flat_map(|table| &table.rows)
+            .map(|row| {
+                let weapon = row
+                    .item_stats_ref
+                    .as_ref()
+                    .and_then(|stats| weapons.get(&stats.to_lowercase()));
+                let tags =
+                    |cell: Option<&String>| cell.map(|cell| stance_tags(cell)).unwrap_or_default();
+                let item = PlayerItem {
+                    classes: names(row.item_class.as_deref())
+                        .map(str::to_owned)
+                        .collect(),
+                    weapon: weapon.is_some(),
+                    tags: tags(weapon.and_then(|weapon| weapon.mannequin_tag.as_ref())),
+                    off_hand_tags: tags(
+                        weapon.and_then(|weapon| weapon.off_hand_mannequin_tag.as_ref()),
+                    ),
+                    gathers: names(weapon.and_then(|weapon| weapon.gathering_types.as_deref()))
+                        .map(lowercase_crc32)
+                        .collect(),
+                };
+                (row.item_id.to_lowercase(), item)
+            })
+            .collect();
+        Self { items }
+    }
+
+    /// Every item with its lowercase id.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &PlayerItem)> {
+        self.items.iter().map(|(id, item)| (id.as_str(), item))
+    }
+
+    /// The item `item_id` (any case); `None` for an id with no row.
+    #[must_use]
+    pub fn get(&self, item_id: &str) -> Option<&PlayerItem> {
+        self.items.get(&item_id.to_lowercase())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::table::Table;
+
+    fn table<T>(rows: Vec<T>) -> Table<T> {
+        Table {
+            source_path: String::new(),
+            unique_id: String::new(),
+            rows,
+        }
+    }
+
+    /// An item with a weapon row gives that row's tags and types; one with none gives its
+    /// classes alone. The case of an id does not matter.
+    #[test]
+    fn an_item_gives_its_classes_and_its_weapon_row() {
+        const PICK: &str = "PickT1";
+        const POTION: &str = "PotionT1";
+        let master = |id: &str, class: &str, stats: Option<&str>| {
+            serde_json::from_value(serde_json::json!({
+                "item_id": id, "item_class": class, "item_stats_ref": stats,
+            }))
+            .expect("item row")
+        };
+        let weapon = serde_json::from_value(serde_json::json!({
+            "weapon_id": "picks", "mannequin_tag": "2H_Melee, Pick",
+            "gathering_types": "Mining+Cutting",
+        }))
+        .expect("weapon row");
+        let items = PlayerItems::from_tables(&Tables {
+            master_item_definitions: vec![table(vec![
+                master(PICK, "EquippableTool+PickAxe", Some("Picks")),
+                master(POTION, "Consumable", None),
+            ])],
+            weapon_item_definitions: vec![table(vec![weapon])],
+            ..Tables::default()
+        });
+        let own = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+        assert_eq!(
+            items.get("pickt1"),
+            Some(&PlayerItem {
+                classes: own(&["EquippableTool", "PickAxe"]),
+                weapon: true,
+                tags: own(&["2H_Melee", "Pick"]),
+                off_hand_tags: Vec::new(),
+                gathers: vec![lowercase_crc32("mining"), lowercase_crc32("cutting")],
+            })
+        );
+        let potion = items.get(POTION).expect("the potion");
+        assert!(!potion.weapon && potion.classes == ["Consumable"]);
+        assert_eq!(items.get("none"), None);
+    }
+}

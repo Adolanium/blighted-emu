@@ -2751,6 +2751,14 @@ impl Character {
         matches!(self.vertical, Vertical::Grounded)
     }
 
+    /// Its velocity up, m/s: 0 on a floor and before a jump lifts.
+    pub const fn rise_mps(&self) -> f32 {
+        match self.vertical {
+            Vertical::Grounded | Vertical::WindUp { .. } => 0.0,
+            Vertical::Jumping(rise) | Vertical::Falling(rise) => rise,
+        }
+    }
+
     /// Whether it is off its floor: lifted in a jump (past a standing jump's wind-up) or falling.
     pub const fn is_lifted(&self) -> bool {
         matches!(self.vertical, Vertical::Jumping(_) | Vertical::Falling(_))
