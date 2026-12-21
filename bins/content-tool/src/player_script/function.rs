@@ -257,6 +257,66 @@ fn register_of(register: Machine) -> Option<Register> {
         .map(Register::General)
 }
 
+/// Whether the function at `address` of `code` (from `code_start`) is a copy of the one at
+/// `original`: instruction by instruction to its end (a return past every branch inside it),
+/// the same code, the same callees and the same bytes but for the
+/// displacements of `rip`-relative operands (the copy's own data).
+pub(super) fn is_copy_of(code_start: u64, code: &[u8], original: u64, address: u64) -> bool {
+    let decoder_at = |at: u64| {
+        let start = usize::try_from(at.checked_sub(code_start)?).ok()?;
+        Some((
+            start,
+            Decoder::with_ip(CODE_BITNESS, code.get(start..)?, at, DecoderOptions::NONE),
+        ))
+    };
+    let (Some((original_start, mut originals)), Some((copy_start, mut copies))) =
+        (decoder_at(original), decoder_at(address))
+    else {
+        return false;
+    };
+    let mut furthest = original;
+    for _ in 0..LEAF_MOST_INSTRUCTIONS {
+        let (first, second) = (originals.decode(), copies.decode());
+        if first.code() != second.code() || first.len() != second.len() {
+            return false;
+        }
+        if first.is_call_near() {
+            if first.near_branch_target() != second.near_branch_target() {
+                return false;
+            }
+        } else {
+            let bytes = |start: usize, base: u64, instruction: &Instruction| {
+                let at = start + usize::try_from(instruction.ip() - base).expect("an offset");
+                code[at..at + instruction.len()].to_vec()
+            };
+            let (mut left, mut right) = (
+                bytes(original_start, original, &first),
+                bytes(copy_start, address, &second),
+            );
+            if first.is_ip_rel_memory_operand() {
+                let offsets = originals.get_constant_offsets(&first);
+                let displacement = offsets.displacement_offset()
+                    ..offsets.displacement_offset() + offsets.displacement_size();
+                left[displacement.clone()].fill(0);
+                right[displacement].fill(0);
+            }
+            if left != right {
+                return false;
+            }
+        }
+        match first.flow_control() {
+            FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch => {
+                if let Some(target) = direct_target(&first) {
+                    furthest = furthest.max(target);
+                }
+            }
+            FlowControl::Return if first.next_ip() > furthest => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// The most instructions a leaf function is read for.
 const LEAF_MOST_INSTRUCTIONS: usize = 512;
 /// The bitness of the program's code.
@@ -543,6 +603,17 @@ fn jump_condition(instruction: &Instruction) -> Option<Condition> {
         .contains(&instruction.mnemonic())
         .then(|| Condition::from_name(&format!("{:?}", instruction.mnemonic()).to_lowercase()[1..]))
         .flatten()
+}
+
+/// Whether `instruction` is the compiler's full memory fence, a locked `or` of the stack top
+/// (`lock or dword ptr [rsp], 0`; `FUN_1405344c0` at `0x1405344c9` and `0x1405344de`): it
+/// leaves the memory as it is, and the machine runs one thread.
+fn is_fence(instruction: &Instruction) -> bool {
+    instruction.has_lock_prefix()
+        && instruction.op0_kind() == OpKind::Memory
+        && instruction.memory_base() == Machine::RSP
+        && instruction.memory_index() == Machine::None
+        && instruction.memory_displacement64() == 0
 }
 
 /// Whether `instruction` is a direct jump or call (its target).
@@ -1308,9 +1379,11 @@ impl Reader<'_, '_> {
         }
     }
 
-    /// The callee `target`, a function the reader reads next when it follows the call, or the
-    /// import an import thunk there jumps to.
+    /// The callee `target`, a function the reader reads next when it follows the call (or the
+    /// library function it is a copy of: [`Program::callee`]), or the import an import thunk
+    /// there jumps to.
     fn direct(&mut self, target: u64) -> NodeId {
+        let target = self.program.callee(target);
         if let Some(import) = self.program.thunk_import(target) {
             let import = self.texts.id(import);
             return self.add(Node::Import(import));
@@ -1581,6 +1654,7 @@ impl Reader<'_, '_> {
                     continue;
                 }
                 Mnemonic::Nop | Mnemonic::Int3 | Mnemonic::Endbr64 | Mnemonic::Pause => continue,
+                Mnemonic::Or if is_fence(&instruction) => continue,
                 _ => {}
             }
             if let Some(condition) = jump_condition(&instruction) {
@@ -2228,6 +2302,28 @@ mod tests {
 
     const START: u64 = 0x1_4141_ae90;
     const PARTS_VECTOR: u8 = 2;
+
+    #[test]
+    fn a_copy_differs_only_in_its_own_data() {
+        // From 0x1000, four functions of `inc dword ptr [rip + d]` (or `dec`), `call` and `ret`:
+        // the original, a copy with other data, one with another instruction and one with
+        // another callee.
+        const BASE: u64 = 0x1000;
+        let code = [
+            0xff, 0x05, 0x00, 0x01, 0x00, 0x00, 0xe8, 0xf5, 0x0f, 0x00, 0x00, 0xc3, 0xcc, 0xcc,
+            0xcc, 0xcc, //
+            0xff, 0x05, 0x00, 0x02, 0x00, 0x00, 0xe8, 0xe5, 0x0f, 0x00, 0x00, 0xc3, 0xcc, 0xcc,
+            0xcc, 0xcc, //
+            0xff, 0x0d, 0x00, 0x01, 0x00, 0x00, 0xe8, 0xd5, 0x0f, 0x00, 0x00, 0xc3, 0xcc, 0xcc,
+            0xcc, 0xcc, //
+            0xff, 0x05, 0x00, 0x02, 0x00, 0x00, 0xe8, 0xc5, 0x1f, 0x00, 0x00, 0xc3, 0xcc, 0xcc,
+            0xcc, 0xcc,
+        ];
+        let (copy, other_code, other_callee) = (0x1010, 0x1020, 0x1030);
+        assert!(is_copy_of(BASE, &code, BASE, copy));
+        assert!(!is_copy_of(BASE, &code, BASE, other_code));
+        assert!(!is_copy_of(BASE, &code, BASE, other_callee));
+    }
 
     #[test]
     fn a_leaf_writes_only_its_own_registers() {

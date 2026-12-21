@@ -5,11 +5,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use nw_content::player_script::Register;
+use nw_sim_core::slayer_script::Library;
 
 use crate::slayer_recipes::ProgramImage;
 
 use super::PlayerScriptError;
-use super::function::leaf_writes;
+use super::function::{is_copy_of, leaf_writes};
 
 /// The data directories read: the import table and the unwind table (the exception directory).
 const IMPORT_DIRECTORY: usize = 1;
@@ -81,6 +82,8 @@ pub(super) struct Program<'a> {
     folded: BTreeMap<u64, u32>,
     /// The registers each leaf function a call names writes ([`leaf_writes`]).
     leaves: HashMap<u64, Option<BTreeSet<Register>>>,
+    /// The function a call names, or the library function it is a copy of ([`Library::COPIED`]).
+    callees: HashMap<u64, u64>,
 }
 
 impl<'a> Program<'a> {
@@ -97,6 +100,7 @@ impl<'a> Program<'a> {
             statics: HashMap::new(),
             folded: BTreeMap::new(),
             leaves: HashMap::new(),
+            callees: HashMap::new(),
         })
     }
 
@@ -107,6 +111,18 @@ impl<'a> Program<'a> {
             .entry(address)
             .or_insert_with(|| leaf_writes(start, code, address))
             .clone()
+    }
+
+    /// The function a call of `address` runs: the library function the code there is a copy of
+    /// ([`Library::COPIED`], [`is_copy_of`]), else `address`.
+    pub(super) fn callee(&mut self, address: u64) -> u64 {
+        let (start, code) = self.code;
+        *self.callees.entry(address).or_insert_with(|| {
+            Library::COPIED
+                .into_iter()
+                .find(|original| is_copy_of(start, code, *original, address))
+                .unwrap_or(address)
+        })
     }
 
     /// The program.

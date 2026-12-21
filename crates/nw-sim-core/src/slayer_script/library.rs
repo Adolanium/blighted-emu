@@ -211,6 +211,12 @@ impl Library {
         }
     }
 
+    /// The library functions the compiler copies into each module: a copy has the same code
+    /// but for the place of a count of its own (the module's count of the holds it drops, as
+    /// in `FUN_140ff7980` and `FUN_140ff3a20`), which the machine does not keep. A call of a
+    /// copy is a call of the function.
+    pub const COPIED: [u64; 1] = [RELEASE_VARIABLE];
+
     /// The library function at `address` of the program.
     #[must_use]
     pub const fn at(address: u64) -> Option<Self> {
