@@ -98,6 +98,8 @@ The action lists are in `SharedDataStrm-part7.pak`. Encumbrance limits are in `S
 
 ## Server defaults
 
+**Later finding.** These are the proposals of that day, not the server's values. The values in use are in `config/sim.toml`.
+
 | Setting | Default | Reason |
 |---|---|---|
 | `run_speed_mps` | 3.25 | That is `ServerValidatedCanRun`. |
