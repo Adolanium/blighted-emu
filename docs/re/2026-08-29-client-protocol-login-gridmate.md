@@ -524,4 +524,6 @@ The queue reply the client parses is an object `LoginQueueResponse`. Queue posit
 
 The game-server path for `gridmate-udp` and `gridmate-udp-bsd` is given the embedded PEM and a cipher list of `ECDHE-RSA-AES256-GCM-SHA384`. No launch argument or config key in the endpoint note replaces that certificate. Over that carrier, each datagram starts with a 4-byte header (`0x80` uncompressed or `0x81` LZ4-compressed, `0x01`, big-endian `uint16` sequence) written by `FUN_140f8ab70` and read by `FUN_140f898e0`. In default `gateway` mode, the client sends `RegistrationRequestV3Msg` (`file index 19`) and expects `RegistrationResponseMsg` (`file index 3`) with status `uint32 == 0` at `+0x08`.
 
+**Later finding.** The project patches a copy of the client that checks no server certificate, so the emulator uses its own certificate. See [client-patch.md](../client-patch.md).
+
 `typeindex.json` from this install is the type-index table that both the message reader (`FUN_1461acfe0`) and the message writer (`FUN_1461673b0`) use. A preservation server that speaks this build's messages has to use that same index, with index 0 meaning a following 16-byte UUID.
