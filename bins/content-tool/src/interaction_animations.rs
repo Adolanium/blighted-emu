@@ -15,10 +15,10 @@ use std::path::PathBuf;
 use nw_content::layout::{ContentLayout, INTERACTION_ANIMATIONS, OPEN_WORLD_LEVEL};
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, AssetKey, SLICE_SUB_ID, paths_of};
 use nw_world::WorldFile;
+use nw_world::capitals::capital_asset;
 use nw_world::interaction_animations::{SliceAnimations, interaction_animations_of, slice_key};
 use nw_world::slice_data::SliceSpawners;
 
-use crate::collision::capital_asset;
 use crate::error::ToolError;
 use crate::source::GameSource;
 use crate::world::{

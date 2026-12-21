@@ -591,6 +591,17 @@ impl MemberState {
         }
     }
 
+    /// The state's body: the bytes after a member's component and class.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when a field cannot be encoded.
+    pub fn body(&self) -> Result<Vec<u8>, MessageError> {
+        let mut writer = Writer::new();
+        self.write(&mut writer)?;
+        Ok(writer.finish())
+    }
+
     pub(crate) fn write(&self, writer: &mut Writer) -> Result<(), MessageError> {
         match self {
             Self::Position(state) => state.write(writer),

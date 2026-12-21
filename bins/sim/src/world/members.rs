@@ -234,9 +234,14 @@ impl EntityKind {
         }
     }
 
-    /// A mob without a prefab in the table: its card carries a unique asset id derived from
-    /// `entity` (local-player-check note), which the client cannot find, so it shows nothing; an
-    /// all-zero id is not used, so the client's offline cache does not share one key across mobs.
+    /// A mob without a look: its card carries a unique asset id derived from `entity`
+    /// (local-player-check note), which the client cannot find, so it shows nothing; an all-zero
+    /// id is not used, so the client's offline cache does not share one key across mobs. Every
+    /// level spawn has a look (`every_spawn_kind_has_a_look`); a GM spawn names a vitals row
+    /// alone. Observed (data, build 25810808): 4,286 rows of the vitals tables have no look:
+    /// 4,243 that no slice of the paks names in a `CreatureVitals` component, 23 objects that show
+    /// only on their own slice, and 20 whose slices hold no ALC or position component (spell
+    /// and weapon slices such as `ice_pylon`), so no card comes from them.
     pub(super) fn mob(entity: u64) -> Self {
         Self {
             asset: AssetId {

@@ -365,6 +365,25 @@ impl SpawnerCreature {
             })
         })
     }
+
+    /// Every point spawner of the slice whose root element is `root`, each with the vitals row
+    /// of its own entity ([`Self::of`] of each entity); when no entity holds both, the one of
+    /// the whole slice. Observed: the world event slice
+    /// `worldevent_ai_edengrove_area01_yeticave_00_spawn01.dynamicslice` holds three point
+    /// spawner entities, each with its own row (`Wolf_Elemental_Ice_60`,
+    /// `Wolf_Elemental_Ice_65_ELITE`) beside its spawner.
+    pub fn all_of(root: &Element) -> Vec<Self> {
+        let all = descendants(root);
+        let by_entity: Vec<Self> = SliceEntities::of(&all)
+            .all()
+            .filter_map(|(_, entity)| Self::of(entity))
+            .collect();
+        if by_entity.is_empty() {
+            Self::of(root).into_iter().collect()
+        } else {
+            by_entity
+        }
+    }
 }
 
 /// A spawner's slice field.
@@ -458,6 +477,73 @@ mod tests {
             SpawnerCreature::of(&Element::with_children(0, vec![vitals])),
             None,
             "no point spawner component"
+        );
+    }
+
+    #[test]
+    fn each_point_spawner_of_a_slice_takes_the_row_of_its_own_entity() {
+        // `worldevent_ai_edengrove_area01_yeticave_00_spawn01.dynamicslice`: three spawner
+        // entities, each with its own row.
+        const ALIAS: &str = "sharedassets/genericassets/aliasassets/base_aliases/alias_base_wolf_elemental_ice.aliasasset";
+        const ROWS: [&str; 2] = ["Wolf_Elemental_Ice_60", "Wolf_Elemental_Ice_65_ELITE"];
+        let spawner_entity = |id: u64, row: &str| {
+            typed(
+                ENTITY,
+                vec![
+                    Element::with_children(
+                        lowercase_crc32("Id"),
+                        vec![named("Id", id.to_be_bytes().to_vec())],
+                    ),
+                    Element::with_children(
+                        0,
+                        vec![
+                            Element::with_value(
+                                VITALS_TABLE_FIELD,
+                                VITALS_TABLE.as_bytes().to_vec(),
+                            ),
+                            Element::with_value(VITALS_ROW_FIELD, row.as_bytes().to_vec()),
+                        ],
+                    ),
+                    typed(
+                        crate::level_script::POINT_SPAWNER_TYPE,
+                        vec![reference(ALIAS_ASSET_FIELD, [6; 16], ALIAS)],
+                    ),
+                ],
+            )
+        };
+        let root = Element::with_children(
+            0,
+            vec![spawner_entity(1, ROWS[0]), spawner_entity(2, ROWS[1])],
+        );
+        let rows: Vec<String> = SpawnerCreature::all_of(&root)
+            .into_iter()
+            .map(|found| found.vitals_id)
+            .collect();
+        assert_eq!(rows, ROWS.map(str::to_owned));
+        assert_eq!(
+            SpawnerCreature::of(&root).map(|found| found.vitals_id),
+            Some(ROWS[0].to_owned()),
+            "the whole slice gives only its first row"
+        );
+    }
+
+    #[test]
+    fn a_slice_whose_row_sits_beside_its_spawner_entity_gives_the_slice_row() {
+        let vitals = Element::with_children(
+            0,
+            vec![
+                Element::with_value(VITALS_TABLE_FIELD, VITALS_TABLE.as_bytes().to_vec()),
+                Element::with_value(VITALS_ROW_FIELD, b"Barbary_Lion_61".to_vec()),
+            ],
+        );
+        let spawner = typed(
+            crate::level_script::POINT_SPAWNER_TYPE,
+            vec![reference(ALIAS_ASSET_FIELD, [7; 16], "alias")],
+        );
+        let root = Element::with_children(0, vec![vitals, spawner]);
+        assert_eq!(
+            SpawnerCreature::all_of(&root),
+            SpawnerCreature::of(&root).into_iter().collect::<Vec<_>>()
         );
     }
 

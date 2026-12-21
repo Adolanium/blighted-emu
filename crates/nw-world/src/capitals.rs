@@ -9,6 +9,7 @@ use crate::height::{
     CLIENT_DEFAULT_GROUND_NOISE_SCALE, TerrainCookie,
 };
 use crate::records::Capital;
+use crate::slice_data::GUID_LEN;
 
 /// The slice name of a capital that is a plot, not a slice (`<PLOT>`). Observed: a plot often
 /// stands on the point of an object's own capital (497 of 576 open world chest points).
@@ -23,6 +24,8 @@ const GUID_HALF_DIGITS: usize = 16;
 const HEX_RADIX: u32 = 16;
 /// The GUID separator.
 const GUID_SEPARATOR: char = '-';
+/// The hex digits of one byte.
+const BYTE_DIGITS: usize = 2;
 
 /// The capitals of one file and the terrain cookies among them.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -142,6 +145,21 @@ pub fn parse_capitals_and_cookies(bytes: &[u8]) -> Result<CapitalsRead, serde_js
     Ok(read)
 }
 
+/// The asset id of a capitals `sliceAssetId` text `{GUID}:subIdHex`: the GUID's bytes and the
+/// sub id; `None` for the null GUID.
+pub fn capital_asset(text: &str) -> Option<([u8; GUID_LEN], u32)> {
+    let (guid, sub) = text.strip_prefix('{')?.split_once("}:")?;
+    let hex: String = guid.chars().filter(|c| *c != GUID_SEPARATOR).collect();
+    let bytes = (0..GUID_LEN)
+        .map(|index| {
+            let at = index * BYTE_DIGITS;
+            u8::from_str_radix(hex.get(at..at + BYTE_DIGITS)?, HEX_RADIX).ok()
+        })
+        .collect::<Option<Vec<u8>>>()?;
+    let guid: [u8; GUID_LEN] = bytes.try_into().ok()?;
+    (guid != [0; GUID_LEN]).then_some((guid, u32::from_str_radix(sub, HEX_RADIX).ok()?))
+}
+
 /// The entity id of the capital of GUID text `guid`: `(hi ^ lo) & !4 | 3`, the halves read
 /// big-endian (GDE id note, section 3; all 7,584 tag-3 ids of the captures).
 pub fn capital_id(guid: &str) -> Option<u64> {
@@ -167,6 +185,18 @@ pub const fn capital_of_facet(facet: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_capital_asset_text_is_a_guid_and_a_hex_sub_id() {
+        let key = capital_asset("{3D51B368-7E53-5FF9-AF51-58FD8602F34B}:709924").expect("asset id");
+        assert_eq!(key.0[0], 0x3d);
+        assert_eq!(key.0[15], 0x4b);
+        assert_eq!(key.1, 0x0070_9924);
+        assert_eq!(
+            capital_asset("{00000000-0000-0000-0000-000000000000}:0"),
+            None
+        );
+    }
 
     #[test]
     fn a_capital_id_is_the_xor_of_its_guid_halves_tagged_3() {

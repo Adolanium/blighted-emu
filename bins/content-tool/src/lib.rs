@@ -36,6 +36,7 @@ pub mod leaderboards;
 pub mod level_doors;
 pub mod map_tiles;
 pub mod melee_shapes;
+pub mod mob_prefab_slices;
 pub mod mob_prefabs;
 pub mod music_charts;
 #[cfg(all(test, feature = "own-replay"))]

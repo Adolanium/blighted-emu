@@ -1830,7 +1830,8 @@ impl AlcState {
 
     /// The same body with each of `values` in the place of the same slot-0 child; a child the
     /// body does not send stays out, and a body that does not walk stays as it is.
-    fn replacing(&self, values: &[(usize, Vec<u8>)]) -> Self {
+    #[must_use]
+    pub fn replacing(&self, values: &[(usize, Vec<u8>)]) -> Self {
         let Ok(walked) = walk(&mut Reader::new(&self.bytes)) else {
             return self.clone();
         };

@@ -507,6 +507,55 @@ pub(crate) mod tests {
         (config, level, world)
     }
 
+    /// Every vitals spawn the open world runs, and every spawn an instance sim of each game
+    /// mode's level stands, has a look: the mob prefab table holds a prefab for every creature
+    /// slice of the paks (made from the slice when no capture showed it), a spawn on a capital's
+    /// slice, or on a slice that it places inside it, shows that slice, and an object without a
+    /// slice of its own does not stand, so a client sees each mob. Before 2026-12-20 these
+    /// levels had 223,282 spawns of 288 kinds without one, sent with an asset id no client can
+    /// find.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn every_spawn_kind_has_a_look() {
+        use std::collections::BTreeSet;
+
+        use crate::config::SimRole;
+        use crate::run::{level_sim_spawns, level_spawn_looks, world_with_encounters};
+
+        let (config, level, _) = retail_config_and_world("looks");
+        let (_, combat, _) = world_parts(&config, &level).expect("parts");
+        let looks = &level.content.mob_looks;
+        let mut without = looks.without_look(combat.spawns.iter(), &level.content.spawn_looks);
+        let build = load_client_build(&config.client_build_config).expect("client build");
+        let layout = ContentLayout::open(nw_content::layout::repo_layout().content_dir(), &build)
+            .expect("layout");
+        let folders: BTreeSet<&str> = level
+            .content
+            .instances
+            .modes()
+            .map(|mode| mode.map.folder.as_str())
+            .filter(|folder| *folder != config.level)
+            .collect();
+        for folder in folders {
+            let Ok((world_file, encounters)) = world_with_encounters(&layout, folder) else {
+                continue;
+            };
+            let spawn_looks = level_spawn_looks(&layout, &world_file, encounters.as_ref(), looks);
+            let (spawns, _, _) = level_sim_spawns(
+                folder,
+                SimRole::Instance,
+                &world_file,
+                &spawn_looks,
+                &level.content,
+                &vec![None; world_file.vitals.len()],
+            );
+            for (vitals_id, (count, at)) in looks.without_look(spawns.iter(), &spawn_looks) {
+                without.entry(vitals_id).or_insert((0, at)).0 += count;
+            }
+        }
+        assert!(without.is_empty(), "kinds without a look: {without:?}");
+    }
+
     /// The quests of the 2026-12-11 recheck whose walk faults came from the walk, walked on the
     /// retail level as `quest-walk` walks them, each to its proven outcome (proof in
     /// `local-data/scratch-work/quest-recheck/groupG`): a faction rank quest stops at the

@@ -192,24 +192,7 @@ pub struct LoadedLevel {
 pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel, RunError> {
     let build = load_client_build(&config.client_build_config).map_err(RunError::ClientBuild)?;
     let layout = ContentLayout::open(content_dir, &build)?;
-    let mut world_file = WorldFile::load(&layout, &config.level)?;
-    let random_encounters = match RandomEncounters::load(&layout) {
-        Ok(encounters) => {
-            let added = encounters.add_unlisted_spawns(&mut world_file);
-            tracing::info!(
-                added_spawns = added,
-                "random encounters: the scene mobs the level does not list"
-            );
-            Some(encounters)
-        }
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                "no random encounters: such a master stands the mobs of all its listed scenes; make the file with `content-tool random-encounters`"
-            );
-            None
-        }
-    };
+    let (world_file, random_encounters) = world_with_encounters(&layout, &config.level)?;
     let world_file = Arc::new(world_file);
     let level_collision =
         LevelCollision::load(&layout, &config.level).map_err(RunError::Collision)?;
@@ -518,57 +501,12 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         objects = content.interaction_animations.len(),
         "interaction animations: the beds, chairs, rugs and pets a player can use"
     );
-    let mut spawn_looks = match AliasSpawners::load(&layout) {
-        Ok(spawners) => {
-            let mut looks = SpawnLooks::of(&spawners, &world_file.level.name, &world_file.vitals);
-            tracing::info!(
-                spawners = looks.merged(),
-                extra_spawns = looks.dropped(),
-                unmatched = looks.unmatched(),
-                "alias spawners: one mob each, of a look picked at each spawn"
-            );
-            let other_rows =
-                other_row_spawns(&spawners, &world_file.level.name, &world_file.vitals);
-            tracing::info!(
-                spawners = spawners.row_spawners.len(),
-                dropped_spawns = other_rows.len(),
-                "point spawners: another row the level lists beside a spawner's own row on its place does not stand"
-            );
-            looks.drop_spawns(other_rows);
-            looks
-        }
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                "no alias spawners: such a spawner spawns one mob per alias entry, all of one look; make the file with `content-tool alias-spawners`"
-            );
-            SpawnLooks::default()
-        }
-    };
-    if let Some(encounters) = &random_encounters {
-        let (masters, unmatched) =
-            EncounterSpawns::of(encounters, &world_file.level.name, &world_file.vitals);
-        let dropped = keep_picked_choices(&mut spawn_looks, &masters, day_seed());
-        tracing::info!(
-            masters = masters.len(),
-            dropped_spawns = dropped,
-            unmatched_choices = unmatched,
-            "random encounters: one scene each, picked by weight"
-        );
-        let held = encounters.held_spawns(&world_file.level.name, &world_file.vitals);
-        tracing::info!(
-            spawners = encounters.held.len(),
-            dropped_spawns = held.len(),
-            "spawners held at load (inactive, behind a schedule or of a random encounter scene): their mobs do not stand from the start"
-        );
-        spawn_looks.drop_spawns(held);
-        let on_master_places = master_place_spawns(&world_file, &masters);
-        tracing::info!(
-            dropped_spawns = on_master_places.len(),
-            "random encounter masters: the spawns the level lists on a master's own place do not stand"
-        );
-        spawn_looks.drop_spawns(on_master_places);
-    }
+    let spawn_looks = level_spawn_looks(
+        &layout,
+        &world_file,
+        random_encounters.as_ref(),
+        &content.mob_looks,
+    );
     content.spawn_looks = Arc::new(spawn_looks);
     content.seasonal_spawns = match nw_world::seasonal_spawns::SeasonalSpawns::load(&layout) {
         Ok(spawns) => {
@@ -987,46 +925,24 @@ pub type WorldParts = (WorldSettings, CombatSettings, Arc<[Option<SpawnAi>]>);
 pub fn world_parts(config: &SimConfig, level: &LoadedLevel) -> Result<WorldParts, RunError> {
     let world_file = level.ground.terrain();
     let spawn_looks = &level.content.spawn_looks;
-    let level_spawns = spawns_of_level(&config.level, &spawn_looks.kept(&world_file.vitals));
-    let scripted_at = if config.role == SimRole::OpenMap {
-        script_encounter_places(&level.content.dungeon_scripts, &config.level)
-    } else {
-        Vec::new()
-    };
-    let scripted =
-        config.role == SimRole::Instance && level.content.dungeon_scripts.has_level(&config.level);
-    let all_ai = spawn_looks.kept(&resolve_ai(world_file, &level.mob_ai)[..]);
-    let (script_spawns, script_ai) = if scripted {
-        without_script_mob_copies(
-            &level_spawns,
-            &all_ai,
-            level
-                .content
-                .dungeon_scripts
-                .game_modes
-                .values()
-                .filter(|script| script.level == config.level)
-                .flat_map(|script| &script.encounters),
-        )
-    } else {
-        (level_spawns.to_vec(), all_ai.to_vec())
-    };
-    let (spawns, spawn_ai) = sim_spawns(
-        &script_spawns,
-        &script_ai,
-        SpawnFilter {
-            scripted,
-            open_map: config.role == SimRole::OpenMap,
-            kill_types: &level.content.kill_types,
-            scripted_at: &scripted_at,
-        },
+    let (spawns, spawn_ai, level_spawns) = level_sim_spawns(
+        &config.level,
+        config.role,
+        world_file,
+        spawn_looks,
+        &level.content,
+        &resolve_ai(world_file, &level.mob_ai),
     );
     tracing::info!(
         spawns = spawns.len(),
-        left_out = level_spawns.len() - spawns.len(),
+        left_out = level_spawns - spawns.len(),
         "mob spawns; the encounter spawns the open map does not run are left out"
     );
-    for (vitals_id, (count, at)) in level.content.mob_looks.without_look(spawns.iter()) {
+    for (vitals_id, (count, at)) in level
+        .content
+        .mob_looks
+        .without_look(spawns.iter(), spawn_looks)
+    {
         tracing::info!(
             vitals_id,
             spawns = count,
@@ -1049,6 +965,172 @@ pub fn world_parts(config: &SimConfig, level: &LoadedLevel) -> Result<WorldParts
         config.combat_settings(Arc::clone(&level.combat), spawns, Arc::clone(&level.mob_ai));
     combat.world_mobs_respawn = config.world_mobs_respawn(&level.content.instances);
     Ok((world, combat, spawn_ai))
+}
+
+/// The world file of `level` with the random encounter scene mobs it does not list, and the
+/// random encounters (`None` when their file is missing).
+///
+/// # Errors
+///
+/// Returns [`RunError`] when the world file is missing or not valid.
+pub(crate) fn world_with_encounters(
+    layout: &ContentLayout,
+    level: &str,
+) -> Result<(WorldFile, Option<RandomEncounters>), RunError> {
+    let mut world_file = WorldFile::load(layout, level)?;
+    let random_encounters = match RandomEncounters::load(layout) {
+        Ok(encounters) => {
+            let added = encounters.add_unlisted_spawns(&mut world_file);
+            tracing::info!(
+                added_spawns = added,
+                "random encounters: the scene mobs the level does not list"
+            );
+            Some(encounters)
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "no random encounters: such a master stands the mobs of all its listed scenes; make the file with `content-tool random-encounters`"
+            );
+            None
+        }
+    };
+    Ok((world_file, random_encounters))
+}
+
+/// The looks of the vitals spawns of `world_file` and the spawns that do not stand: the alias
+/// spawners, the other rows on a spawner's place, the random encounter scenes not picked today
+/// (of `random_encounters`) and held at load, the slices placed on a spawn that `mob_looks`
+/// shows, and the objects that no slice of their own shows ([`MobLooks::is_lone_object`]).
+pub(crate) fn level_spawn_looks(
+    layout: &ContentLayout,
+    world_file: &WorldFile,
+    random_encounters: Option<&RandomEncounters>,
+    mob_looks: &MobLooks,
+) -> SpawnLooks {
+    let mut spawn_looks = match AliasSpawners::load(layout) {
+        Ok(spawners) => {
+            let mut looks = SpawnLooks::of(&spawners, &world_file.level.name, &world_file.vitals);
+            tracing::info!(
+                spawners = looks.merged(),
+                extra_spawns = looks.dropped(),
+                unmatched = looks.unmatched(),
+                "alias spawners: one mob each, of a look picked at each spawn"
+            );
+            let other_rows =
+                other_row_spawns(&spawners, &world_file.level.name, &world_file.vitals);
+            tracing::info!(
+                spawners = spawners.row_spawners.len(),
+                dropped_spawns = other_rows.len(),
+                "point spawners: another row the level lists beside a spawner's own row on its place does not stand"
+            );
+            looks.drop_spawns(other_rows);
+            looks
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "no alias spawners: such a spawner spawns one mob per alias entry, all of one look; make the file with `content-tool alias-spawners`"
+            );
+            SpawnLooks::default()
+        }
+    };
+    if let Some(encounters) = random_encounters {
+        let (masters, unmatched) =
+            EncounterSpawns::of(encounters, &world_file.level.name, &world_file.vitals);
+        let dropped = keep_picked_choices(&mut spawn_looks, &masters, day_seed());
+        tracing::info!(
+            masters = masters.len(),
+            dropped_spawns = dropped,
+            unmatched_choices = unmatched,
+            "random encounters: one scene each, picked by weight"
+        );
+        let held = encounters.held_spawns(&world_file.level.name, &world_file.vitals);
+        tracing::info!(
+            spawners = encounters.held.len(),
+            dropped_spawns = held.len(),
+            "spawners held at load (inactive, behind a schedule or of a random encounter scene): their mobs do not stand from the start"
+        );
+        spawn_looks.drop_spawns(held);
+        let on_master_places = master_place_spawns(world_file, &masters);
+        tracing::info!(
+            dropped_spawns = on_master_places.len(),
+            "random encounter masters: the spawns the level lists on a master's own place do not stand"
+        );
+        spawn_looks.drop_spawns(on_master_places);
+    }
+    let placed_looks = spawn_looks.add_placed_looks(
+        &world_file.vitals,
+        &world_file.capitals,
+        &world_file.child_slices,
+        |vitals_id, asset| mob_looks.shows(vitals_id, asset),
+    );
+    tracing::info!(
+        spawns = placed_looks,
+        "placed slices: a spawn on a capital's slice, or on a slice it places, shows that slice"
+    );
+    let lone_objects: Vec<usize> = world_file
+        .vitals
+        .iter()
+        .enumerate()
+        .filter(|(_, spawn)| mob_looks.is_lone_object(spawn, &spawn_looks))
+        .map(|(index, _)| index)
+        .collect();
+    tracing::info!(
+        dropped_spawns = lone_objects.len(),
+        "objects without a slice of their own: retail stands no such object"
+    );
+    spawn_looks.drop_spawns(lone_objects);
+    spawn_looks
+}
+
+/// The vitals spawns a sim stands, the AI of each, and the number of the level's spawns before
+/// the encounter spawns the sim leaves out ([`level_sim_spawns`]).
+pub(crate) type SimSpawns = (Arc<[VitalsSpawn]>, Arc<[Option<SpawnAi>]>, usize);
+
+/// The spawns that a sim of role `role` on level `level` stands ([`SimSpawns`]), of
+/// `world_file` laid over by `spawn_looks`, with `ai` one per vitals spawn of `world_file`.
+pub(crate) fn level_sim_spawns(
+    level: &str,
+    role: SimRole,
+    world_file: &WorldFile,
+    spawn_looks: &SpawnLooks,
+    content: &PlayerContent,
+    ai: &[Option<SpawnAi>],
+) -> SimSpawns {
+    let level_spawns = spawns_of_level(level, &spawn_looks.kept(&world_file.vitals));
+    let scripted_at = if role == SimRole::OpenMap {
+        script_encounter_places(&content.dungeon_scripts, level)
+    } else {
+        Vec::new()
+    };
+    let scripted = role == SimRole::Instance && content.dungeon_scripts.has_level(level);
+    let all_ai = spawn_looks.kept(ai);
+    let (script_spawns, script_ai) = if scripted {
+        without_script_mob_copies(
+            &level_spawns,
+            &all_ai,
+            content
+                .dungeon_scripts
+                .game_modes
+                .values()
+                .filter(|script| script.level == level)
+                .flat_map(|script| &script.encounters),
+        )
+    } else {
+        (level_spawns.to_vec(), all_ai)
+    };
+    let (spawns, spawn_ai) = sim_spawns(
+        &script_spawns,
+        &script_ai,
+        SpawnFilter {
+            scripted,
+            open_map: role == SimRole::OpenMap,
+            kill_types: &content.kill_types,
+            scripted_at: &scripted_at,
+        },
+    );
+    (spawns, spawn_ai, level_spawns.len())
 }
 
 /// The places of the encounters of every script on `level`: the level's own script (the open
