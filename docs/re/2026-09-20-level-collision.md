@@ -128,6 +128,10 @@ spawners without `m_spawnOnInitialize`, whose `m_sliceAsset` is in their server 
 with its slice id, its spawner's place and its bodies: those of every state, and apart from them
 those of its `Healthy` and its `Depleted` entity (5.2). (Observed)
 
+**Later finding.** The file format has changed since. The current schema is
+`COLLISION_SCHEMA_VERSION` in `crates/nw-world/src/collision.rs`; rebuild the files with
+`just collision` when the sim refuses them. The schema numbers in this note are of that day.
+
 ### 4.1 Variant capitals (Observed)
 
 A capital with a `variantName` (41,005 in the open world: `master_bush` 8,263,

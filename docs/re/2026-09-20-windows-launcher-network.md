@@ -111,6 +111,9 @@ needs no system change.
    with the Steam app-id environment and the server's arguments, and a check that refuses the
    retail `NewWorld.exe`. Wiring these into `app.rs::play()` (start the proxy, then the game, stop
    the proxy on exit) is left for the user, because `app.rs` is owned by another session.
+   **Later finding.** The launcher now does this: `Session::play`
+   (`bins/launcher/src/session.rs`) starts the proxy and then the game on Windows. The Windows
+   live test is still open.
 5. **Open.** A live test on Windows (`docs/client-patch.md`, Windows live test).
 6. **Done (2026-11-02).** The news client (`FUN_1430089b0`) is a fourth client of the same kind.
    `--aws-proxy` gives it a cave too, and the proxy accepts its two hosts
