@@ -12,7 +12,7 @@
 //! **Observed** (build 25810808) unless a constant says otherwise; the proof of each method is
 //! on its constant.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use nw_content::generated::Tables;
@@ -497,6 +497,9 @@ pub struct ComponentTables {
     /// The seconds of each ability's cooldown (`Cooldowns_Player`), by the lowercase CRC-32 of
     /// its id.
     pub cooldowns_s: BTreeMap<u32, f32>,
+    /// The game modes, by lower-case id, whose row bars the mounts: `AllowMounts` is not set
+    /// (`FUN_145bf78e0`).
+    pub modes_without_mounts: BTreeSet<String>,
     /// The rider's sequences of each mount type.
     pub rider_sequences: RiderSequences,
 }
@@ -526,6 +529,13 @@ impl ComponentTables {
                 .iter()
                 .flat_map(|table| &table.rows)
                 .map(|row| (lowercase_crc32(&row.ability_id), row.time as f32))
+                .collect(),
+            modes_without_mounts: tables
+                .game_mode_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter(|row| row.allow_mounts != Some(true))
+                .map(|row| row.game_mode_id.to_lowercase())
                 .collect(),
             rider_sequences: RiderSequences::from_rows(
                 tables.mount_type_data.iter().flat_map(|table| &table.rows),
@@ -1215,6 +1225,9 @@ pub(super) mod local_data_tests {
             row.time as f32
         );
         assert!(!tables.mana_costs.is_empty());
+        // Retail: 42 land dodges of 42 took 45.
+        assert_eq!(tables.stamina_costs[&lowercase_crc32("Dodge")], 45.0);
+        assert!(tables.modes_without_mounts.contains("duel"));
     }
 
     /// The client's own dead and death's door tests read the server's vitals.

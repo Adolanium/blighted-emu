@@ -177,7 +177,7 @@ const DAMAGE_ACTIVE: i64 = 0x169;
 const DAMAGE_PULSE_TIME: i64 = 0x178;
 const DAMAGE_INTERVAL_TIME: i64 = 0x17c;
 /// A pulse as long as this or longer never starts anew (`DAT_147efb378`).
-const PULSE_LIMIT_S: f32 = 1.0;
+const PULSE_LIMIT_S: f32 = 3.0;
 /// The slot aliases a hit's weapon comes from: the active main hand and the active offhand.
 const ACTIVE_MAIN_HAND: u32 = 0x34;
 const ACTIVE_OFFHAND: u32 = 0x37;

@@ -183,8 +183,7 @@ fn traversal_points(
     })
 }
 
-/// The vitals, gauges and windows of `player` at `now_ms`. The client tells the server of no
-/// transmog window (**Unknown**: no message of it was found), so that window is never open here.
+/// The vitals, gauges and windows of `player` at `now_ms`.
 pub(super) fn script_state(
     player: &Player,
     vitals: &Vitals,
@@ -235,7 +234,7 @@ pub(super) fn script_state(
             loadout: player.looking_through_loadout,
             store: player.in_store.unwrap_or_default(),
             mount_choice: player.mount.chooses_mount(),
-            transmog: false,
+            transmog: player.in_transmog,
         },
         reactions_in_a_row: vitals.reaction_count.count(),
         interaction: player.interaction.is_some(),

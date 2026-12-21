@@ -427,6 +427,13 @@ pub(super) fn run_record(
         game_modes: facts.world.game_modes.clone(),
         interaction: facts.world.interaction,
         touches_character: ground.touches(feet),
+        placing_housing: player.travel.fast_travel_channels(),
+        mount_barred: facts
+            .world
+            .game_modes
+            .modes
+            .iter()
+            .any(|mode| tables.modes_without_mounts.contains(&mode.to_lowercase())),
         in_housing_plot: player.travel.inside().is_some(),
         ..PlayerBuses::default()
     };

@@ -1186,6 +1186,8 @@ struct Player {
     loadout_looked: bool,
     /// Its store flag (`isInStore`), once its client set it since its login.
     in_store: Option<bool>,
+    /// Its transmog screen is open, as its client says.
+    in_transmog: bool,
     /// Its block and the weapon slot alias of it, as its client and the others have it.
     block: nw_messages::PlayerBlock,
     /// The `Enabled` of its interact state (whether it can be revived): retail keeps it as a
@@ -6742,6 +6744,7 @@ impl SimWorld {
                     loadout_change_due: false,
                     loadout_looked: false,
                     in_store: None,
+                    in_transmog: false,
                     block: nw_messages::PlayerBlock::default(),
                     interact_enabled: true,
                     prone_sent: false,

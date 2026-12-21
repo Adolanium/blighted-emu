@@ -479,8 +479,13 @@ impl SimWorld {
                 tracing::debug!(player = number, slot, hide, "skin hidden on slot");
                 Ok(Vec::new())
             }
-            TransmogClientMsg::TransmogScreenOpen { open, .. }
-            | TransmogClientMsg::TransmogStationScreenOpen { open, .. }
+            TransmogClientMsg::TransmogScreenOpen { open, .. } => {
+                if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+                    player.in_transmog = open;
+                }
+                Ok(Vec::new())
+            }
+            TransmogClientMsg::TransmogStationScreenOpen { open, .. }
             | TransmogClientMsg::ArmorDyeingOpen { open, .. } => {
                 tracing::trace!(player = number, open, "transmog screen");
                 Ok(Vec::new())
@@ -970,6 +975,24 @@ mod tests {
             );
             assert_eq!(inventories(&mut world, now_ms + 1), 0, "once");
             assert!(world.take_skin_jobs(now_ms + SCAN_INTERVAL_MS).is_empty());
+        }
+
+        /// The script reads the transmog screen the client opens and closes.
+        #[test]
+        fn the_script_sees_the_open_transmog_screen() {
+            let mut world = world();
+            let entity = world.by_connection[&connection(1)];
+            for open in [true, false] {
+                world.transmog_call(
+                    &connection(1),
+                    TransmogClientMsg::TransmogScreenOpen {
+                        header: header(),
+                        open,
+                    },
+                );
+                let player = world.world.get::<Player>(entity).expect("the player");
+                assert_eq!(player.in_transmog, open);
+            }
         }
 
         #[test]
