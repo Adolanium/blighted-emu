@@ -142,10 +142,12 @@ opt-level = 3
 opt-level = 3
 
 # The sim tests' build (`scripts/sim-tests.sh`). The libraries at opt-level 2: the level and AI
-# data reads and the collision index build took most of the test time unoptimised. The sim crates
-# at 0: they are the ones a movement change rebuilds. Measured 2026-12-15 (rebuild after a change
-# to nw-sim-core, then the fast group): this profile 51 s + 54 s; opt-level 0 everywhere
-# 56 s + 172 s; 1 everywhere 117 s + 34 s; 2 everywhere 160 s + 36 s.
+# data reads and the collision index build took most of the test time unoptimised. The sim crate
+# at 0: it is the one a movement change rebuilds. Measured 2026-12-15 (rebuild after a change
+# to nw-sim-core, then the fast group): the sim crates at 0 51 s + 54 s; opt-level 0 everywhere
+# 56 s + 172 s; 1 everywhere 117 s + 34 s; 2 everywhere 160 s + 36 s. nw-sim-core at 2 since
+# 2026-12-21: it runs the players' script, whose template took 41 s to build at 0 and takes 6 s
+# at 2, in each test process.
 [profile.sim-test]
 inherits = "test"
 opt-level = 2
@@ -157,4 +159,4 @@ debug = false
 opt-level = 0
 
 [profile.sim-test.package.nw-sim-core]
-opt-level = 0
+opt-level = 2
