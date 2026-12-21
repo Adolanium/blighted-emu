@@ -45,8 +45,9 @@ use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
 use nw_messages::generic_invite::{
     GENERIC_INVITE_STATE_KEY, GenericInviteState, InviteCall, InviteDetails, InviteExpiry,
-    InviteFailedMsg, InviteParticipant, NO_PLATFORM, end, invite_header,
+    InviteFailedMsg, InviteParticipant, end, invite_header,
 };
+use nw_messages::platform_account::platform_account;
 use nw_messages::social::players::{
     STREAMER_MODE_DUEL, STREAMER_MODE_LEN, STREAMER_MODE_TRADE, streamer_mode_blocks,
 };
@@ -241,11 +242,12 @@ impl SimWorld {
         if !self.within(entity, invitee, max_distance_m) {
             return Err(end::ELIGIBILITY_FAILED);
         }
-        let inviter_character = self
+        let (inviter_character, inviter_steam_id) = self
             .world
             .get::<Player>(entity)
-            .map(|player| player.character)
+            .map(|player| (player.character, player.steam_id))
             .ok_or(end::ELIGIBILITY_FAILED)?;
+        let (platform, platform_id) = platform_account(inviter_steam_id);
         let id = *Uuid::new_v4().as_bytes();
         let expires_ms = self.server_ms.saturating_add(duration_ms);
         self.economy.invites.pending.insert(
@@ -265,8 +267,8 @@ impl SimWorld {
                 forward,
                 participants: vec![InviteParticipant {
                     character: *inviter_character.as_bytes(),
-                    platform: NO_PLATFORM,
-                    platform_id: Vec::new(),
+                    platform,
+                    platform_id: platform_id.into_bytes(),
                 }],
                 expiry: InviteExpiry {
                     word: 0,
@@ -658,7 +660,11 @@ mod tests {
             .expect("player")
             .character;
         assert_eq!(details.participants[0].character, *inviter_id.as_bytes());
-        assert_eq!(details.participants[0].platform, NO_PLATFORM);
+        assert_eq!(
+            details.participants[0].platform,
+            nw_messages::platform_account::NO_PLATFORM_TYPE,
+            "a player with no Steam id"
+        );
         assert_eq!(
             details.expiry.since_2000_ns,
             (world.server_ms + TRADE_SECONDS_MS) * NS_PER_MS

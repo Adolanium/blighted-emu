@@ -17,7 +17,7 @@ use nw_messages::social::group_data::GROUP_SIZE;
 use nw_messages::social::group_finder::{
     GROUP_FINDER_ERROR_INVALID_REQUEST, GROUP_FINDER_ERROR_NOT_FOUND, GroupFinderCall,
     GroupFinderGroupDataState, GroupFinderGroupListEntry, GroupFinderGroupMetadata,
-    GroupFinderListEntryTail, GroupFinderMemberBlob, GroupFinderPush, NO_PLATFORM_ID_KIND,
+    GroupFinderListEntryTail, GroupFinderMemberBlob, GroupFinderPush,
 };
 use nw_messages::social::{CharacterRef, ICON_LEN, SocialPush};
 use uuid::Uuid;
@@ -919,10 +919,11 @@ impl SocialWorld {
                 (level, icon)
             })
             .unwrap_or((1, [0; ICON_LEN]));
+        let (platform_id_kind, platform_id) = self.platform_account_of(member.character);
         GroupFinderMemberBlob {
             character_id: member.character.hyphenated().to_string(),
-            platform_id_kind: NO_PLATFORM_ID_KIND,
-            platform_id: String::new(),
+            platform_id_kind,
+            platform_id,
             role: member.role,
             level,
             gear_score: member.gear_score,

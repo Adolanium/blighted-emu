@@ -26,8 +26,8 @@ use nw_messages::social::group_data::{
 };
 use nw_messages::social::group_finder::GroupFinderGroupDataState;
 use nw_messages::social::states::{
-    ChatState, GUILD_INVITE_KIND, GroupInviteData, GroupsState, GuildInviteData, GuildsState,
-    NO_GUILD_RANK, SocialState,
+    ChatState, GroupInviteData, GroupsState, GuildInviteData, GuildsState, NO_GUILD_RANK,
+    SocialState,
 };
 use nw_messages::social::{CharacterRef, crest_of_bytes, icon_of_bytes};
 use nw_messages::wire::{MessageError, Writer};
@@ -52,8 +52,6 @@ const NO_RAID: u64 = 0;
 /// The create source of the groups state after a players' raid (Observed: 0 with the zero raid
 /// fields, `Playthrough_Part_18` 6612.115 s, `WURM` 1379.165 s).
 const LEFT_RAID_CREATE_SOURCE: u8 = 0;
-/// The platform id text of an inviter: this server has no platform ids.
-const NO_PLATFORM_ID: &str = "";
 
 /// What the group of a player shows of it: health and mana in percent, and its life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -545,13 +543,14 @@ impl SocialWorld {
                     .get(&(company.record.id, character))
                     .copied()
                     .unwrap_or(now_ms);
+                let (inviter_platform, inviter_platform_id) = self.platform_account_of(*inviter);
                 Some(GuildInviteData {
                     guild: *company.record.id.as_bytes(),
                     name: company.record.name.clone(),
                     crest: crest_of_bytes(&company.record.crest),
                     inviter: text_of(inviter),
-                    kind: GUILD_INVITE_KIND,
-                    inviter_platform: NO_PLATFORM_ID.to_owned(),
+                    inviter_platform,
+                    inviter_platform_id,
                     created_ns: created_ms.saturating_mul(NANOS_PER_MS),
                 })
             })

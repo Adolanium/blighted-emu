@@ -38,9 +38,6 @@ pub const NO_GUILD_RANK: u16 = u16::MAX;
 pub const GROUP_INVITE_KIND: u8 = 0;
 /// The `GroupInviteData` byte after the 16-byte id near its end: 4 in every retail invite.
 pub const GROUP_INVITE_SOURCE: u8 = 4;
-/// The `GuildInviteData` `u32` after the inviter (1 in the retail invite of
-/// `ranks-rights-compagny`; meaning Unknown).
-pub const GUILD_INVITE_KIND: u32 = 1;
 
 /// Slot-byte bit of slot 0.
 const SLOT_0_BIT: u8 = 0b01;
@@ -609,10 +606,11 @@ pub struct GuildInviteData {
     pub crest: GuildCrest,
     /// The inviter's character id as UUID text.
     pub inviter: String,
-    /// [`GUILD_INVITE_KIND`].
-    pub kind: u32,
-    /// The inviter's platform id text (retail: a 17-digit Steam id; empty on this server).
-    pub inviter_platform: String,
+    /// The inviter's platform ([`crate::platform_account`]; retail `ranks-rights-compagny`:
+    /// 1 with its 17-digit Steam id).
+    pub inviter_platform: u32,
+    /// The inviter's platform id as decimal text (empty for none).
+    pub inviter_platform_id: String,
     /// Unix nanoseconds when the invite was made.
     pub created_ns: u64,
 }
@@ -624,8 +622,8 @@ impl GuildInviteData {
             name: read_text(reader)?,
             crest: GuildCrest::read(reader)?,
             inviter: read_text(reader)?,
-            kind: reader.u32()?,
-            inviter_platform: read_text(reader)?,
+            inviter_platform: reader.u32()?,
+            inviter_platform_id: read_text(reader)?,
             created_ns: reader.u64()?,
         })
     }
@@ -635,8 +633,8 @@ impl GuildInviteData {
         write_text(writer, &self.name)?;
         self.crest.write(writer);
         write_text(writer, &self.inviter)?;
-        writer.u32(self.kind);
-        write_text(writer, &self.inviter_platform)?;
+        writer.u32(self.inviter_platform);
+        write_text(writer, &self.inviter_platform_id)?;
         writer.u64(self.created_ns);
         Ok(())
     }
@@ -1141,7 +1139,7 @@ mod tests {
     #[test]
     fn a_retail_company_invite_reads_and_writes_back() {
         // ranks-rights-compagny: the invite list 3 s before the answer; ids, name, inviter and
-        // platform id replaced, crest and kind retail.
+        // platform id replaced (the id by an empty text), crest and platform retail.
         let body = concat!(
             "02808080020001ab2001",
             "a1a2a3a4a5a6a7a8a9aaabacadaeafb0",
@@ -1158,7 +1156,10 @@ mod tests {
         reader.finish().expect("whole body");
         let invite = &state.invites.as_ref().expect("invites").elements[0];
         assert_eq!(invite.name, "Company");
-        assert_eq!(invite.kind, GUILD_INVITE_KIND);
+        assert_eq!(
+            invite.inviter_platform,
+            u32::from(crate::platform_account::STEAM_PLATFORM_TYPE)
+        );
         let mut writer = Writer::new();
         state.write(&mut writer).expect("writes");
         assert_eq!(writer.finish(), bytes);

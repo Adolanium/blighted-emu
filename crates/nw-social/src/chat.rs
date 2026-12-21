@@ -23,9 +23,7 @@
 //! server sends it; 1886 is the client's one message for a server line of a key.
 
 use nw_messages::FacetHeader;
-use nw_messages::social::chat::{
-    MESSAGE_RESERVED, MESSAGE_TRAILER, MUTE_FOREVER, MuteNotice, SENDER_KIND,
-};
+use nw_messages::social::chat::{MESSAGE_RESERVED, MESSAGE_TRAILER, MuteNotice, SENDER_KIND};
 use nw_messages::social::players::STREAMER_MODE_CHAT;
 use nw_messages::social::{ChatCall, ChatChannel, ChatMessage, ChatPush, SocialPush};
 use uuid::Uuid;
@@ -36,13 +34,8 @@ use crate::reports::ChatLine;
 use crate::throttle::CHAT_LIMIT;
 use crate::world::{METRIC_CALLS, REFUSED, RESULT_LABEL, SocialWorld, TAKEN};
 
-/// The platform of a sender without platform data (the player data's `-1`): this server has
-/// no platform accounts.
-const NO_PLATFORM: u32 = u32::MAX;
 /// The flag of a player's line (699 of 701 retail player lines).
 const PLAYER_LINE_FLAG: bool = true;
-/// The mute flag of every retail 1866 and 1629.
-const MUTE_FLAG: u8 = 0;
 /// Metric: chat lines by `result`.
 const METRIC_LINES: &str = "social_chat_lines_total";
 /// The key of the line a whisper to a streamer gets (module doc).
@@ -139,10 +132,11 @@ impl SocialWorld {
                 }
             });
         }
+        let (platform, platform_id) = self.platform_account_of(target);
         let notice = MuteNotice {
             character: target.hyphenated().to_string(),
-            duration: MUTE_FOREVER,
-            flag: MUTE_FLAG,
+            platform,
+            platform_id,
             social_block: block,
         };
         let push = if on {
@@ -214,6 +208,7 @@ impl SocialWorld {
             })
             .collect();
         let filtered = self.filter.filter(&body).unwrap_or_default();
+        let (platform, platform_id) = self.platform_account_of(sender);
         let message = ChatMessage {
             sender_id: sender.hyphenated().to_string(),
             sender_name,
@@ -228,8 +223,8 @@ impl SocialWorld {
             filtered_body: filtered,
             reserved: MESSAGE_RESERVED,
             links,
-            platform: NO_PLATFORM,
-            platform_id: String::new(),
+            platform,
+            platform_id,
             flag: PLAYER_LINE_FLAG,
             trailer: MESSAGE_TRAILER,
         };
@@ -571,6 +566,81 @@ mod tests {
             NOW_MS,
         );
         assert_eq!(pushes(&cleared, CHAT_MUTE_CLEARED_TYPE_INDEX).len(), 1);
+    }
+
+    /// Retail chat lines, mute notices and player data carry a Steam player's platform 1 and
+    /// its id as decimal text; a player with none sends `ffffffff` and no id.
+    #[test]
+    fn a_steam_players_lines_mute_notice_and_data_carry_its_steam_id() {
+        /// A made-up Steam id (universe 0, which no real account has) and its text.
+        const STEAM_ID: u64 = 0x0010_0001_0000_0001;
+        const STEAM_ID_TEXT: &str = "4503603922337793";
+        let mut world = world();
+        world.input(
+            &crate::world::tests::sim("sim-a"),
+            nw_bus::SocialInput::Joined(nw_bus::SocialPlayer {
+                steam_id: Some(STEAM_ID),
+                ..crate::world::tests::player(1, "Ann", "sim-a")
+            }),
+            NOW_MS,
+        );
+        join(&mut world, 2, "Bob", "sim-a");
+        let said = |world: &mut crate::SocialWorld, number| {
+            let effects = call(
+                world,
+                number,
+                "sim-a",
+                SEND_CHAT_MESSAGE_TYPE_INDEX,
+                &line(ChatChannel::Global, "hello", ""),
+                NOW_MS,
+            );
+            let heard = lines(&effects, RECEIVE_BATCHED_CHAT_MESSAGES_TYPE_INDEX);
+            (heard[0].1.platform, heard[0].1.platform_id.clone())
+        };
+        assert_eq!(said(&mut world, 1), (1, STEAM_ID_TEXT.to_owned()));
+        assert_eq!(said(&mut world, 2), (u32::MAX, String::new()));
+        let muted = call(
+            &mut world,
+            2,
+            "sim-a",
+            SET_CHAT_MUTE_TYPE_INDEX,
+            &[text(&character(1).hyphenated().to_string()), vec![0]].concat(),
+            NOW_MS,
+        );
+        let SocialPush::Chat(ChatPush::MuteSet(notice)) =
+            &pushes(&muted, CHAT_MUTE_SET_TYPE_INDEX)[0].1
+        else {
+            panic!("a mute notice");
+        };
+        assert_eq!(
+            (notice.platform, notice.platform_id.as_str()),
+            (1, STEAM_ID_TEXT)
+        );
+        let ann = world.player_view(character(1)).expect("Ann");
+        assert_eq!(
+            (ann.presence, ann.platform, ann.platform_user.as_slice()),
+            (1, 1, STEAM_ID_TEXT.as_bytes())
+        );
+        let bob = world.player_view(character(2)).expect("Bob");
+        assert_eq!((bob.presence, bob.platform), (0, -1));
+        world.input(
+            &crate::world::tests::sim("sim-a"),
+            nw_bus::SocialInput::Left {
+                character: character(1),
+                reason: nw_bus::LeaveReason::Logout,
+            },
+            NOW_MS,
+        );
+        let offline = world.player_view(character(1)).expect("Ann");
+        assert_eq!(
+            (
+                offline.presence,
+                offline.platform,
+                offline.platform_user.len()
+            ),
+            (0, -1, 0),
+            "retail: an offline player has no platform data"
+        );
     }
 
     #[test]

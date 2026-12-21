@@ -120,9 +120,6 @@ pub const DECLINE_CONVERT_TO_GROUP_TYPE_INDEX: u64 = 4744;
 /// The `createSource` byte of `GroupsState` (`1994`) when a group was formed from Group Finder
 /// (Observed: `07-Tempests_Heart`, `09-The_Ennead`).
 pub const GROUP_FINDER_CREATE_SOURCE: u8 = 1;
-/// `platform_id_kind` when a member has no platform id (Observed: `0xffff_ffff` in
-/// `Playthrough_Part_01` 3032.841 s).
-pub const NO_PLATFORM_ID_KIND: u32 = u32::MAX;
 
 /// Maximum role sets in `3509` (`FUN_1434084c0`: `uVar3 < 6`).
 const MAX_ROLE_SETS: usize = 5;
@@ -256,7 +253,8 @@ impl GroupFinderGroupMetadata {
 pub struct GroupFinderMemberBlob {
     /// Character id text (hyphenated UUID).
     pub character_id: String,
-    /// Platform id kind (`NO_PLATFORM_ID_KIND` when absent).
+    /// The member's platform ([`crate::platform_account`]; `0xffff_ffff` without one,
+    /// `Playthrough_Part_01` 3032.841 s).
     pub platform_id_kind: u32,
     /// Platform id text (empty when absent).
     pub platform_id: String,
@@ -1279,7 +1277,7 @@ mod tests {
     fn sample_member() -> GroupFinderMemberBlob {
         GroupFinderMemberBlob {
             character_id: "00000000-0000-0000-0000-000000000002".to_owned(),
-            platform_id_kind: NO_PLATFORM_ID_KIND,
+            platform_id_kind: crate::platform_account::NO_PLATFORM_TYPE,
             platform_id: String::new(),
             role: 3,
             level: 65,

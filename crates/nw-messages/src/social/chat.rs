@@ -52,8 +52,6 @@ const MESSAGE_RESERVED_LEN: usize = 5;
 pub const MESSAGE_TRAILER: u8 = 3;
 /// `platform` of the retail system line (the 1886 of a war declaration).
 pub const SYSTEM_LINE_PLATFORM: u32 = 1;
-/// `duration` of every retail 1866 and 1629 (15 of 15): no end.
-pub const MUTE_FOREVER: u32 = u32::MAX;
 /// Bytes of one item link (all 8 retail links, in 4 messages).
 pub const ITEM_LINK_LEN: usize = 17;
 
@@ -382,10 +380,11 @@ impl ChatCall {
 pub struct MuteNotice {
     /// The muted or blocked character id as UUID text.
     pub character: String,
-    /// [`MUTE_FOREVER`] in every retail notice.
-    pub duration: u32,
-    /// 0 in every retail notice (meaning Unknown).
-    pub flag: u8,
+    /// Its platform ([`crate::platform_account`]). Retail 1866: `ffffffff` with no id in 3 of
+    /// 5 notices, 1 (Steam) and 14 with an id text in the other 2.
+    pub platform: u32,
+    /// Its platform id as decimal text (empty for none).
+    pub platform_id: String,
     /// Whether it is a social block (2799 and 2770 got 1) rather than a chat mute (1015 and 4124
     /// got 0).
     pub social_block: bool,
@@ -395,18 +394,17 @@ impl MuteNotice {
     fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
         Ok(Self {
             character: read_text(reader)?,
-            duration: reader.u32()?,
-            flag: reader.u8()?,
+            platform: reader.u32()?,
+            platform_id: read_text(reader)?,
             social_block: reader.boolean()?,
         })
     }
 
     fn write(&self, writer: &mut Writer) -> Result<(), MessageError> {
         write_text(writer, &self.character)?;
-        writer
-            .u32(self.duration)
-            .u8(self.flag)
-            .boolean(self.social_block);
+        writer.u32(self.platform);
+        write_text(writer, &self.platform_id)?;
+        writer.boolean(self.social_block);
         Ok(())
     }
 }
@@ -505,6 +503,7 @@ impl ChatPush {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform_account::{NO_PLATFORM_TYPE, platform_account};
     use crate::social::{SocialCall, SocialPush};
 
     fn hex(text: &str) -> Vec<u8> {
@@ -673,19 +672,46 @@ mod tests {
         }
     }
 
-    /// The retail 1866 of a social block (Hive Social): the id, `ffffffff`, 0, 1.
+    /// The retail 1866 of a social block (Hive Social): the id, `ffffffff`, an empty id text,
+    /// 1. A Steam player's notice has platform 1 and its id text (a made-up id here).
     #[test]
     fn a_mute_notice_has_the_retail_layout() {
+        /// A made-up Steam id (universe 0, which no real account has) and its text.
+        const MADE_UP_STEAM_ID: u64 = 0x0010_0001_0000_0001;
+        const STEAM_ID_TEXT: &str = "4503603922337793";
+        let (platform, platform_id) = platform_account(None);
         let notice = ChatPush::MuteSet(MuteNotice {
             character: SENDER.to_owned(),
-            duration: MUTE_FOREVER,
-            flag: 0,
+            platform,
+            platform_id,
             social_block: true,
         });
         let args = SocialPush::Chat(notice.clone())
             .encode_args()
             .expect("encode");
         assert_eq!(args, hex(&format!("24{}ffffffff0001", hex_of(SENDER))));
+        assert_eq!(
+            SocialPush::decode_args(CHAT_MUTE_SET_TYPE_INDEX, &args),
+            Some(Ok(SocialPush::Chat(notice)))
+        );
+        let (platform, platform_id) = platform_account(Some(MADE_UP_STEAM_ID));
+        let notice = ChatPush::MuteSet(MuteNotice {
+            character: SENDER.to_owned(),
+            platform,
+            platform_id,
+            social_block: false,
+        });
+        let args = SocialPush::Chat(notice.clone())
+            .encode_args()
+            .expect("encode");
+        assert_eq!(
+            args,
+            hex(&format!(
+                "24{}0000000110{}00",
+                hex_of(SENDER),
+                hex_of(STEAM_ID_TEXT)
+            ))
+        );
         assert_eq!(
             SocialPush::decode_args(CHAT_MUTE_SET_TYPE_INDEX, &args),
             Some(Ok(SocialPush::Chat(notice)))
@@ -713,8 +739,8 @@ mod tests {
             },
             ChatPush::MuteCleared(MuteNotice {
                 character: SENDER.to_owned(),
-                duration: MUTE_FOREVER,
-                flag: 0,
+                platform: NO_PLATFORM_TYPE,
+                platform_id: String::new(),
                 social_block: false,
             }),
         ];

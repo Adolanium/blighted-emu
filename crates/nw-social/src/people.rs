@@ -144,26 +144,29 @@ impl SocialWorld {
     /// The data of `character` as other players see it.
     pub(crate) fn player_view(&self, character: Uuid) -> Option<PlayerDataView> {
         let person = self.people.get(&character)?;
-        Some(PlayerDataView {
-            character: character.hyphenated().to_string().into_bytes(),
-            name: person.name.as_bytes().to_vec(),
-            pronoun: person.settings.pronoun,
-            icon: person
-                .settings
-                .icon
-                .as_ref()
-                .map(icon_of_bytes)
-                .unwrap_or_default(),
-            guild: person
-                .company
-                .map_or(NO_GUILD, |(company, _)| *company.as_bytes()),
-            level: person.settings.level,
-            faction: person.settings.faction,
-            world: self.rules.world_id.hyphenated().to_string().into_bytes(),
-            presence: NO_PLATFORM_PRESENCE,
-            platform: NO_PLATFORM,
-            platform_user: Vec::new(),
-        })
+        Some(
+            PlayerDataView {
+                character: character.hyphenated().to_string().into_bytes(),
+                name: person.name.as_bytes().to_vec(),
+                pronoun: person.settings.pronoun,
+                icon: person
+                    .settings
+                    .icon
+                    .as_ref()
+                    .map(icon_of_bytes)
+                    .unwrap_or_default(),
+                guild: person
+                    .company
+                    .map_or(NO_GUILD, |(company, _)| *company.as_bytes()),
+                level: person.settings.level,
+                faction: person.settings.faction,
+                world: self.rules.world_id.hyphenated().to_string().into_bytes(),
+                presence: NO_PLATFORM_PRESENCE,
+                platform: NO_PLATFORM,
+                platform_user: Vec::new(),
+            }
+            .with_steam_id(person.online.as_ref().and(person.steam_id)),
+        )
     }
 
     fn search(

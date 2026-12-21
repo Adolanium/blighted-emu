@@ -68,8 +68,8 @@ pub fn requested_characters(request: &PlayerDataRequest) -> Vec<Uuid> {
 }
 
 /// The data of character `character` named `name` with the look `look` at zero-based level
-/// `level`, in world `world`. Characters of this server have no guild, faction, pronoun choice
-/// or platform account.
+/// `level`, in world `world`, with no guild, faction, pronoun choice or platform data (an online
+/// player's Steam id goes on with [`PlayerDataView::with_steam_id`]).
 pub fn player_view(
     character: Uuid,
     name: &str,

@@ -13,6 +13,7 @@ use nw_db::{
     WarRequest,
 };
 use nw_messages::FacetHeader;
+use nw_messages::platform_account::platform_account;
 use nw_messages::social::group_data::{GroupMemberPings, GroupPlace, ROLE_NONE};
 use nw_messages::social::players::{ONLINE_STATE_OFFLINE, ONLINE_STATE_ONLINE};
 use nw_messages::social::{ICON_LEN, PlayerPush, SocialCall, SocialFacet, SocialPush};
@@ -112,6 +113,9 @@ pub(crate) struct Person {
     pub(crate) moved_ms: u64,
     /// Where it was at [`Self::moved_ms`], metres (east, north).
     pub(crate) moved_at: [f32; 2],
+    /// Its account's Steam id, from its sim ([`SocialPlayer::steam_id`]); kept for the service's
+    /// run, so its chat mutes and invites show it while it is offline.
+    pub(crate) steam_id: Option<u64>,
 }
 
 impl Person {
@@ -141,6 +145,7 @@ impl Person {
             raid: None,
             moved_ms: 0,
             moved_at: [0.0; 2],
+            steam_id: None,
         }
     }
 }
@@ -512,6 +517,7 @@ impl SocialWorld {
             return;
         };
         let came_online = person.online.is_none();
+        person.steam_id = player.steam_id.or(person.steam_id);
         let (east, north) = (
             player.position[0] - person.moved_at[0],
             player.position[1] - person.moved_at[1],
@@ -676,6 +682,16 @@ impl SocialWorld {
             .filter(|character| self.is_online(*character))
     }
 
+    /// The platform `u32` and id text that other players see of `character`
+    /// ([`nw_messages::platform_account`]).
+    pub(crate) fn platform_account_of(&self, character: Uuid) -> (u32, String) {
+        platform_account(
+            self.people
+                .get(&character)
+                .and_then(|person| person.steam_id),
+        )
+    }
+
     /// The character of UUID text `text` that the world has.
     pub(crate) fn known(&self, text: &str) -> Option<Uuid> {
         Uuid::parse_str(text)
@@ -803,6 +819,7 @@ pub(crate) mod tests {
             faction: 1,
             position: [100.0, 100.0],
             instanced: false,
+            steam_id: None,
         }
     }
 
