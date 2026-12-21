@@ -19,8 +19,8 @@ pub use library::{Environment, Library};
 pub use machine::{Arguments, Host, Machine, Returned, Target};
 pub use memory::Pieces;
 pub use player::{
-    HOST_FUNCTIONS, PlayerBody, PlayerGear, PlayerHost, PlayerObjects, WornItem, make_player,
-    set_body, set_gear, set_input,
+    HOST_FUNCTIONS, HOST_RUNS, HeldStatusEffect, PlayerBody, PlayerGear, PlayerHost, PlayerObjects,
+    StatusEffectEnd, WornItem, make_player, set_body, set_gear, set_input,
 };
 pub use template::{build_template, make_instance};
 pub use value::{Address, Code, Flags, Instruction, ObjectId, Region, Value};
@@ -140,6 +140,15 @@ pub enum MachineError {
     /// A call the host does not have.
     #[error("the host has no call {0:?}")]
     NoCall(Target),
+    /// A call of a function the host answers, with a true argument that asks for what the
+    /// server does not have.
+    #[error("the host does not answer {function:#x} with a true argument {argument}")]
+    Unanswered {
+        /// The function.
+        function: u64,
+        /// The argument, counted from 1.
+        argument: u8,
+    },
     /// An error inside a function of the table.
     #[error("in {function:#x} (block {block:#x}): {source}")]
     In {

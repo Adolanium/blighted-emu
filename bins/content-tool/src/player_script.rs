@@ -52,7 +52,7 @@ use std::path::{Path, PathBuf};
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use nw_content::layout::write_atomic;
 use nw_content::player_script::{Function, ItemClass, Node, NodeId, Operation, PlayerScript};
-use nw_sim_core::slayer_script::{HOST_FUNCTIONS, Library};
+use nw_sim_core::slayer_script::{HOST_FUNCTIONS, HOST_RUNS, Library};
 
 use crate::slayer_recipes::{
     GAME_PROGRAM, MemberKind, ProgramImage, SlayerRecipesError, member_code, placed_objects,
@@ -674,7 +674,8 @@ fn outside_library(callee: u64) -> bool {
 /// instance and of its owner; the ctx's class ([`CTX_TABLE`]): its table's entries and its
 /// loaders; the entries of the server's objects the script's code calls ([`OBJECT_ENTRIES`]);
 /// the entries of the script data's parts ([`DATA_PART_TABLES`]); and the runtime's container
-/// code ([`RUNTIME_CONTAINER_CODE`]). The [`HOST_FUNCTIONS`] are none of them.
+/// code ([`RUNTIME_CONTAINER_CODE`]); and the client functions the host runs
+/// ([`HOST_RUNS`]). The [`HOST_FUNCTIONS`] are none of them.
 fn build_roots(
     image: &ProgramImage,
     unwind: &(Vec<u64>, HashMap<u64, u64>),
@@ -714,6 +715,7 @@ fn build_roots(
     }
     roots.extend(loaders(&loads, unwind, CTX_TABLE)?);
     roots.extend(RUNTIME_CONTAINER_CODE);
+    roots.extend(HOST_RUNS);
     roots.retain(|root| !HOST_FUNCTIONS.contains(root));
     Ok(roots)
 }
@@ -1317,7 +1319,7 @@ mod tests {
         for function in HOST_FUNCTIONS {
             assert!(table.function(function).is_none(), "{function:#x}");
         }
-        for function in RUNTIME_CONTAINER_CODE {
+        for function in RUNTIME_CONTAINER_CODE.into_iter().chain(HOST_RUNS) {
             assert!(table.function(function).is_some(), "{function:#x}");
         }
         for entry in ctx_entries {

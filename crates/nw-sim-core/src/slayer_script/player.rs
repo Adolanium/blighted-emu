@@ -189,10 +189,73 @@ const FACET_RESIZE: u64 = 0x1_4486_4ac0;
 ///   ([`PlayerHost::take_status_effects`]).
 const STATUS_EFFECT_PUT_ON: u64 = 0x1_4488_bfe0;
 const STATUS_EFFECT_ID: i64 = 0x8;
+/// The argument that holds a status effect's name or a category's (its id CRC at
+/// [`STATUS_EFFECT_ID`]), and the one that asks for the entity's own effects.
+const STATUS_EFFECT_NAME: usize = 1;
+const STATUS_EFFECT_OWN: usize = 2;
+/// The argument number of [`STATUS_EFFECT_OWN`], counted from 1.
+const STATUS_EFFECT_OWN_ARGUMENT: u8 = 3;
+/// The CRC that names no category: [`STATUS_EFFECT_CATEGORY_HELD`] answers false for it.
+const NO_CATEGORY: u32 = 0;
+/// The argument of [`STATUS_EFFECT_END`] that asks for one stack.
+const STATUS_EFFECT_ONE_STACK: usize = 3;
+/// A flag argument is its low byte.
+const FLAG_BYTE: u128 = 0xff;
+/// - the ctx's entry `0x1340` (`FUN_1448983b0`): whether the player holds the status effect
+///   whose id CRC is at the second argument's `+8`. The entity's `StatusEffectsComponent` looks
+///   for it in the effects it predicts (`FUN_14402aaf0`) when the effect's data has the flag
+///   `IsClientPredicted` (flag `0x2c`, `FUN_1444becf0` from the loader `FUN_1444b5570`: bit
+///   `0x1000` of the flags' second word), else in the effects it holds (its table's entry
+///   `0x10`, `FUN_14402abf0`). The server holds both kinds (Inferred: the client predicts what
+///   the server puts on), so the host answers from the effects the server holds
+///   ([`PlayerHost::set_status_effects`]). A true third argument asks only for the effects the
+///   entity put on itself (the table's entry `0x18`, with the entity's id from
+///   `FUN_1417123f0`), which the server does not give: the host refuses it.
+const STATUS_EFFECT_HELD: u64 = 0x1_4489_83b0;
+/// - the ctx's entry `0x1348` (`FUN_1448984a0`): whether the player holds an effect of the
+///   category whose CRC is at the second argument's `+8` (0: none). The component goes through
+///   the effects it holds (its table's entry `0x20`, `FUN_14402ac70`) and asks each one's data
+///   for the category (`FUN_1444bce70`: the data's category CRCs, which the loader makes from
+///   `EffectCategories`, split at `+`, each with the lower-case CRC `FUN_1412f49b0` in
+///   `FUN_14178be60`). A true third argument asks the entity's own effects, as for
+///   [`STATUS_EFFECT_HELD`]: the host refuses it.
+const STATUS_EFFECT_CATEGORY_HELD: u64 = 0x1_4489_84a0;
+/// - the ctx's entry `0xb60` (`FUN_1448a2760`): ends the status effect whose id CRC is at the
+///   second argument's `+8`, while the entity is the local player (a false third argument) and
+///   the component's entity ref names an entity: one stack of it (a true fourth argument,
+///   `FUN_14403d230`) or all of it (`FUN_14403d0a0`). The component ends it only when its data
+///   is `IsClientPredicted` and the entity holds it (the table's entry `0x10`). The host keeps
+///   the end for the server's status effects ([`PlayerHost::take_status_effect_ends`]), which
+///   apply that rule.
+const STATUS_EFFECT_END: u64 = 0x1_448a_2760;
+/// - the ctx's entry `0x788` (`FUN_14489a220`): whether an input is held, through an option
+///   that turns a hold into a toggle (its sixth argument, the option's name: the script names
+///   only `Hud.LocalPlayer.Options.Accessibility.ToggleBlockAimDownSights`). The option's
+///   record (`FUN_14488bbc0`) takes the option's value (`FUN_1448a2460`); while it is off, the
+///   answer is the input record's bit of the input (`FUN_142a23f30`, [`INPUT_HELD`]): the third
+///   argument's input, or the second's when the fourth or the fifth argument is true. The server
+///   does not have the player's options: it takes each at its default, which the options'
+///   constructor `FUN_14457ccc0` sets (`m_toggleBlockAimDownSights`, `+0x2fc` of
+///   `SerializedOptionsData`, as its reflection `FUN_1445ae0e0` names it: off).
+const INPUT_HELD_THROUGH_OPTION: u64 = 0x1_4489_a220;
+const OPTION_SECOND_INPUT: usize = 1;
+const OPTION_THIRD_INPUT: usize = 2;
+const OPTION_FOURTH_FLAG: usize = 3;
+const OPTION_FIFTH_FLAG_ON_STACK: usize = 0;
+const OPTION_FIFTH_FLAG_ARGUMENT: u8 = 5;
+/// Whether the input record (the first argument) holds an input (the second): its bit in the
+/// record's words (`FUN_142a23f30`). The host runs the client's code for it.
+const INPUT_HELD: u64 = 0x1_42a2_3f30;
+/// The client functions the host runs on the machine: the table holds them.
+pub const HOST_RUNS: [u64; 1] = [INPUT_HELD];
 /// The client functions the host answers: the table leaves them out, so that the machine asks
 /// the host for them.
-pub const HOST_FUNCTIONS: [u64; 5] = [
+pub const HOST_FUNCTIONS: [u64; 9] = [
     STATUS_EFFECT_PUT_ON,
+    STATUS_EFFECT_HELD,
+    STATUS_EFFECT_CATEGORY_HELD,
+    STATUS_EFFECT_END,
+    INPUT_HELD_THROUGH_OPTION,
     FACET_RESIZE,
     PAPERDOLL_SLOT_ITEM,
     PAPERDOLL_SHEATHED,
@@ -285,6 +348,16 @@ const PAPERDOLL_ATTACHED: i64 = 0x1d8;
 /// equip-load status effects of the category. The server fills it with its own category
 /// ([`crate::EquipLoad`], in the client's order).
 const PAPERDOLL_EQUIP_LOAD: i64 = 0x2690;
+/// The entity id of the paperdoll's entity ref: the component base (`FUN_141619050`) holds a
+/// `LocalEntityRef` at `+0x38` (its table `0x147fc5f90`; `FUN_1417cd450` names its `+0x20`
+/// `entityId`, and `FUN_1417db510` finds the entity by it in the `MB::ClientContext`), unset
+/// `0x0000_0000_ffff_ffff`. The ctx's entry `0x5a0` (`FUN_144894ea0`) reads it, and the script
+/// binds its paperdoll handler to it (`FUN_141e4b7b0`), where the paperdoll's update sends its
+/// equip load changes (`FUN_146639b70`). The ref is the component's own entity, as the status
+/// effects' ref is the entity the ctx's entry `0xb58` puts effects on (Inferred): the paperdoll's
+/// is the prefab's child `Inventory`, whose id the client makes from the main entity's with
+/// [`nw_messages::facet::component::INVENTORY_CHILD`].
+const PAPERDOLL_ENTITY_ID: i64 = 0x58;
 /// The table's entry `0x130` (`FUN_146800290`): the address of the hold of the item in a slot
 /// below [`PAPERDOLL_SLOTS`] (the item, then its count's holder; `FUN_14682fd10` finds it in the
 /// paperdoll's item map), and for any other slot, and a slot with no item, the address of an
@@ -451,6 +524,30 @@ pub struct PlayerHost {
     /// The id CRCs of the status effects the script put on, in order, since the server last
     /// took them.
     status_effects: Vec<u32>,
+    /// The status effects the player holds ([`PlayerHost::set_status_effects`]).
+    held_status_effects: Vec<HeldStatusEffect>,
+    /// The status effect ends the script asked for, in order, since the server last took them.
+    status_effect_ends: Vec<StatusEffectEnd>,
+}
+
+/// A status effect the player holds, as the client's `StatusEffectsComponent` knows it: the
+/// lower-case CRC of its id and of each of its categories (`EffectCategories`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldStatusEffect {
+    /// The id's CRC.
+    pub id: u32,
+    /// The categories' CRCs.
+    pub categories: Vec<u32>,
+}
+
+/// An end of a status effect the script asks for ([`STATUS_EFFECT_END`]): the server ends it
+/// only when the effect is `IsClientPredicted` and the player holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusEffectEnd {
+    /// The id's CRC.
+    pub id: u32,
+    /// One stack of it (`FUN_14403d230`), else all of it (`FUN_14403d0a0`).
+    pub one_stack: bool,
 }
 
 /// The objects of the item in a paperdoll slot: its hold, the item and its definition.
@@ -462,7 +559,8 @@ struct WornObjects {
 }
 
 impl PlayerHost {
-    /// The host of the script of the player whose entity id is `entity`, whose client's input
+    /// The host of the script of the player whose main entity's id is `entity` (`RootPlayer`, the
+    /// ALC's entity, as the facets name it: [`nw_messages::facet`]), whose client's input
     /// actions are `inputs`, in input-number order
     /// ([`nw_content::player_abilities::PlayerAbilities::inputs`]).
     #[must_use]
@@ -480,6 +578,8 @@ impl PlayerHost {
             shape: CapsuleShape::Default,
             worn: BTreeMap::new(),
             status_effects: Vec::new(),
+            held_status_effects: Vec::new(),
+            status_effect_ends: Vec::new(),
         }
     }
 
@@ -487,6 +587,17 @@ impl PlayerHost {
     /// for the server's status effects to put on.
     pub fn take_status_effects(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.status_effects)
+    }
+
+    /// Sets the status effects the player holds, which the script asks about.
+    pub fn set_status_effects(&mut self, held: Vec<HeldStatusEffect>) {
+        self.held_status_effects = held;
+    }
+
+    /// Takes the status effect ends the script asked for since the last take, in order, for the
+    /// server's status effects to apply.
+    pub fn take_status_effect_ends(&mut self) -> Vec<StatusEffectEnd> {
+        std::mem::take(&mut self.status_effect_ends)
     }
 
     /// The shape of the player's character: standing until the script asks for another.
@@ -610,13 +721,58 @@ impl Host for PlayerHost {
                 Ok(Returned::integer(Value::Bits(number)))
             }
             Target::Code(Code::Function(STATUS_EFFECT_PUT_ON)) => {
-                let name = arguments.integers[1].address()?;
-                let id = machine.read(name.at(STATUS_EFFECT_ID), DWORD)?.bits()?;
+                let id = status_effect_crc(machine, arguments)?;
+                machine.host.status_effects.push(id);
+                Ok(Returned::integer(Value::Bits(0)))
+            }
+            Target::Code(Code::Function(STATUS_EFFECT_HELD)) => {
+                own_effects_unasked(STATUS_EFFECT_HELD, arguments)?;
+                let id = status_effect_crc(machine, arguments)?;
+                let held = machine
+                    .host
+                    .held_status_effects
+                    .iter()
+                    .any(|effect| effect.id == id);
+                Ok(Returned::integer(Value::Bits(u128::from(held))))
+            }
+            Target::Code(Code::Function(STATUS_EFFECT_CATEGORY_HELD)) => {
+                own_effects_unasked(STATUS_EFFECT_CATEGORY_HELD, arguments)?;
+                let category = status_effect_crc(machine, arguments)?;
+                let held = category != NO_CATEGORY
+                    && machine
+                        .host
+                        .held_status_effects
+                        .iter()
+                        .any(|effect| effect.categories.contains(&category));
+                Ok(Returned::integer(Value::Bits(u128::from(held))))
+            }
+            Target::Code(Code::Function(STATUS_EFFECT_END)) => {
+                let id = status_effect_crc(machine, arguments)?;
+                let one_stack = flag(arguments.integers[STATUS_EFFECT_ONE_STACK])?;
                 machine
                     .host
-                    .status_effects
-                    .push(u32::try_from(id).map_err(|_| MachineError::NotBits(Value::Bits(id)))?);
+                    .status_effect_ends
+                    .push(StatusEffectEnd { id, one_stack });
                 Ok(Returned::integer(Value::Bits(0)))
+            }
+            Target::Code(Code::Function(INPUT_HELD_THROUGH_OPTION)) => {
+                let ctx = arguments.integers[0].address()?;
+                let alc = machine.read(ctx.at(CTX_ALC), QWORD)?.address()?;
+                let record = machine.read(alc.at(ALC_INPUT_RECORD), QWORD)?;
+                let fifth = arguments
+                    .stack
+                    .get(OPTION_FIFTH_FLAG_ON_STACK)
+                    .copied()
+                    .ok_or(MachineError::NoArgument(OPTION_FIFTH_FLAG_ARGUMENT))?;
+                let input = if flag(arguments.integers[OPTION_FOURTH_FLAG])? || flag(fifth)? {
+                    arguments.integers[OPTION_SECOND_INPUT]
+                } else {
+                    arguments.integers[OPTION_THIRD_INPUT]
+                };
+                machine.call(
+                    Target::Code(Code::Function(INPUT_HELD)),
+                    &Arguments::integers(&[record, input, Value::Bits(0)]),
+                )
             }
             Target::Code(Code::Function(FACET_RESIZE)) => {
                 let resize = arguments.integers[1].bits()? & u128::from(u32::MAX);
@@ -820,6 +976,12 @@ pub fn make_player(
         paperdoll.at(PAPERDOLL_INTERFACE),
         QWORD,
         program(PAPERDOLL_INTERFACE_TABLE),
+    )?;
+    let inventory = host.entity ^ nw_messages::facet::component::INVENTORY_CHILD;
+    host.fill(
+        paperdoll.at(PAPERDOLL_ENTITY_ID),
+        QWORD,
+        Value::Bits(u128::from(inventory)),
     )?;
     make_slot_database(host, paperdoll, &script.paperdoll_slots)?;
     let (history, rings) = make_history(host)?;
@@ -1045,6 +1207,34 @@ fn slot_map(map: SlotBits) -> Value {
     let mut bytes = [0; QWORD as usize];
     bytes[..map.0.len()].copy_from_slice(&map.0);
     Value::Bits(u128::from(u64::from_le_bytes(bytes)))
+}
+
+/// The id CRC of the status effect or category a status effect function is called for: the
+/// `+8` of its second argument.
+fn status_effect_crc(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<u32, MachineError> {
+    let name = arguments.integers[STATUS_EFFECT_NAME].address()?;
+    let id = machine.read(name.at(STATUS_EFFECT_ID), DWORD)?.bits()?;
+    u32::try_from(id).map_err(|_| MachineError::NotBits(Value::Bits(id)))
+}
+
+/// Refuses a call of the status effect question `function` that asks only for the entity's own
+/// effects, which the server does not give.
+fn own_effects_unasked(function: u64, arguments: &Arguments) -> Result<(), MachineError> {
+    if flag(arguments.integers[STATUS_EFFECT_OWN])? {
+        return Err(MachineError::Unanswered {
+            function,
+            argument: STATUS_EFFECT_OWN_ARGUMENT,
+        });
+    }
+    Ok(())
+}
+
+/// Whether a flag argument is true: its low byte is not 0.
+fn flag(value: Value) -> Result<bool, MachineError> {
+    Ok(value.bits()? & FLAG_BYTE != 0)
 }
 
 /// The slot a paperdoll function is called for: its second argument, a 32-bit signed number.
@@ -1750,35 +1940,165 @@ mod local_data_tests {
         assert_eq!(category & u128::from(u8::MAX), SLOW);
     }
 
+    /// Calls the ctx's entry `slot` with a name object of the id CRC `crc`, then `more`.
+    fn named_ctx_slot(
+        machine: &mut Machine<'_, PlayerHost>,
+        objects: &PlayerObjects,
+        slot: i64,
+        crc: u32,
+        more: &[Value],
+    ) -> Result<Returned, MachineError> {
+        let table = machine.read(objects.ctx, QWORD).unwrap().address().unwrap();
+        let name = machine.host.object();
+        machine
+            .host
+            .fill(
+                name.at(STATUS_EFFECT_ID),
+                DWORD,
+                Value::Bits(u128::from(crc)),
+            )
+            .unwrap();
+        let mut given = vec![Value::Address(objects.ctx), Value::Address(name)];
+        given.extend(more);
+        machine.call(Target::Slot { table, slot }, &Arguments::integers(&given))
+    }
+
+    /// `equipload_ccdurreduction_heavy`.
+    const HEAVY_EFFECT: u32 = 0x1e00_b1a1;
+    /// `blunderbuss_mortarshotactivetimer`.
+    const MORTAR_EFFECT: u32 = 0x535a_8993;
+    /// The category `Stun`.
+    const STUN_CATEGORY: u32 = 0xf374_d10e;
+
+    /// The ctx's entry `0x5a0` (`FUN_144894ea0`) gives the entity id of the paperdoll's entity
+    /// ref: the player's `Inventory` child.
+    #[test]
+    fn the_paperdoll_s_entity_is_the_player_s_inventory() {
+        const PAPERDOLL_ENTITY: i64 = 0x5a0;
+        let script = PlayerScript::load(&repo_layout()).unwrap();
+        let (mut machine, objects) = player_machine(&script);
+        let out = machine.host.object();
+        ctx_slot(
+            &mut machine,
+            &objects,
+            PAPERDOLL_ENTITY,
+            &[Value::Address(out)],
+        );
+        assert_eq!(
+            machine.read(out, QWORD).unwrap(),
+            Value::Bits(u128::from(
+                PLAYER_ENTITY ^ nw_messages::facet::component::INVENTORY_CHILD
+            ))
+        );
+    }
+
     /// A status effect the script puts on (the ctx's entry `0xb58`) goes to the server's status
     /// effects by its id CRC.
     #[test]
     fn a_status_effect_the_script_puts_on_goes_to_the_server() {
         const PUT_ON: i64 = 0xb58;
-        /// `equipload_ccdurreduction_heavy`.
-        const EFFECT: u128 = 0x1e00_b1a1;
         let script = PlayerScript::load(&repo_layout()).unwrap();
         let (mut machine, objects) = player_machine(&script);
-        let table = machine.read(objects.ctx, QWORD).unwrap().address().unwrap();
-        let name = machine.host.object();
-        machine
-            .host
-            .fill(name.at(STATUS_EFFECT_ID), DWORD, Value::Bits(EFFECT))
-            .unwrap();
-        machine
-            .call(
-                Target::Slot {
-                    table,
-                    slot: PUT_ON,
-                },
-                &Arguments::integers(&[Value::Address(objects.ctx), Value::Address(name)]),
-            )
-            .unwrap();
-        assert_eq!(
-            machine.host.take_status_effects(),
-            [u32::try_from(EFFECT).unwrap()]
-        );
+        named_ctx_slot(&mut machine, &objects, PUT_ON, HEAVY_EFFECT, &[]).unwrap();
+        assert_eq!(machine.host.take_status_effects(), [HEAVY_EFFECT]);
         assert!(machine.host.take_status_effects().is_empty());
+    }
+
+    /// The script's status effect questions (the ctx's entries `0x1340` and `0x1348`) answer
+    /// from the effects the server holds, and refuse to answer for the entity's own effects.
+    #[test]
+    fn the_script_asks_the_server_s_held_status_effects() {
+        const HELD: i64 = 0x1340;
+        const CATEGORY_HELD: i64 = 0x1348;
+        const OWN: Value = Value::Bits(1);
+        let script = PlayerScript::load(&repo_layout()).unwrap();
+        let (mut machine, objects) = player_machine(&script);
+        machine.host.set_status_effects(vec![HeldStatusEffect {
+            id: MORTAR_EFFECT,
+            categories: vec![STUN_CATEGORY],
+        }]);
+        let mut ask = |slot, crc| {
+            low_byte(
+                named_ctx_slot(&mut machine, &objects, slot, crc, &[Value::Bits(0)])
+                    .unwrap()
+                    .integer,
+            )
+        };
+        assert_eq!(ask(HELD, MORTAR_EFFECT), ON);
+        assert_eq!(ask(HELD, HEAVY_EFFECT), OFF);
+        assert_eq!(ask(CATEGORY_HELD, STUN_CATEGORY), ON);
+        assert_eq!(ask(CATEGORY_HELD, HEAVY_EFFECT), OFF);
+        assert_eq!(ask(CATEGORY_HELD, NO_CATEGORY), OFF);
+        assert!(matches!(
+            named_ctx_slot(&mut machine, &objects, HELD, MORTAR_EFFECT, &[OWN]),
+            Err(MachineError::Unanswered {
+                function: STATUS_EFFECT_HELD,
+                argument: STATUS_EFFECT_OWN_ARGUMENT,
+            })
+        ));
+    }
+
+    /// A status effect end the script asks for (the ctx's entry `0xb60`) goes to the server's
+    /// status effects, of one stack or of all.
+    #[test]
+    fn a_status_effect_end_the_script_asks_for_goes_to_the_server() {
+        const END: i64 = 0xb60;
+        let script = PlayerScript::load(&repo_layout()).unwrap();
+        let (mut machine, objects) = player_machine(&script);
+        for one_stack in [true, false] {
+            let more = [Value::Bits(0), Value::Bits(u128::from(one_stack))];
+            named_ctx_slot(&mut machine, &objects, END, MORTAR_EFFECT, &more).unwrap();
+        }
+        assert_eq!(
+            machine.host.take_status_effect_ends(),
+            [
+                StatusEffectEnd {
+                    id: MORTAR_EFFECT,
+                    one_stack: true,
+                },
+                StatusEffectEnd {
+                    id: MORTAR_EFFECT,
+                    one_stack: false,
+                },
+            ]
+        );
+        assert!(machine.host.take_status_effect_ends().is_empty());
+    }
+
+    /// An input held through the toggle option (the ctx's entry `0x788`) is the input record's
+    /// bit of the third argument's input, or of the second's when the fourth argument is true:
+    /// the option is off, as the client's default has it.
+    #[test]
+    fn an_input_held_through_its_option_is_the_record_s_bit() {
+        const HELD_THROUGH_OPTION: i64 = 0x788;
+        let script = PlayerScript::load(&repo_layout()).unwrap();
+        let (mut machine, objects) = player_machine(&script);
+        set_input(&mut machine, &objects, &record_of(&[ATTACK_PRESS_INPUT])).unwrap();
+        let table = machine.read(objects.ctx, QWORD).unwrap().address().unwrap();
+        let held = u128::from(ATTACK_PRESS_INPUT);
+        let mut ask = |fourth: u128| {
+            let mut arguments = Arguments::integers(&[
+                Value::Address(objects.ctx),
+                Value::Bits(held + 1),
+                Value::Bits(held),
+                Value::Bits(fourth),
+            ]);
+            arguments.stack = vec![Value::Bits(0), Value::Bits(0)];
+            low_byte(
+                machine
+                    .call(
+                        Target::Slot {
+                            table,
+                            slot: HELD_THROUGH_OPTION,
+                        },
+                        &arguments,
+                    )
+                    .unwrap()
+                    .integer,
+            )
+        };
+        assert_eq!(ask(OFF), ON);
+        assert_eq!(ask(ON), OFF);
     }
 
     /// The script's character resize (the ctx's entry `0xaf0`, which the step of a sequence's
