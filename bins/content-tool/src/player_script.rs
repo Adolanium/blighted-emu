@@ -9,9 +9,13 @@
 //!   function table (its body, its condition and its two answers about other states), entry 2
 //!   of a sequence's or another member's table (its play function), and the function entry 1
 //!   of a plain member object's table runs (a sequence step names such an object).
-//! - Then every function of the compiled script area ([`SCRIPT_AREA`]) that those call or jump
-//!   to, to the end. A call out of the area stays a call of that address: the server has each
-//!   one as a built-in.
+//! - The script constructor itself: the server builds the script object with it.
+//! - The Slayer runtime ([`runtime_roots`]): the entries of the script instance's table and its
+//!   constructors, and of each step class the sequences make, its table's entries and its
+//!   constructors.
+//! - Then every function of the read areas ([`READ_AREAS`]: the script's, the runtime's and the
+//!   step classes' code) that those call or jump to, to the end. A call out of the areas stays a
+//!   call of that address: the server has each one as a built-in.
 //! - A function ends at the next function of the program's unwind table or the next known
 //!   function; a chained unwind entry is a part of the function its chain ends in.
 //!
@@ -31,7 +35,7 @@ use std::path::{Path, PathBuf};
 
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use nw_content::layout::write_atomic;
-use nw_content::player_script::{Function, Node, PlayerScript};
+use nw_content::player_script::{Function, Node, NodeId, Operation, PlayerScript};
 
 use crate::slayer_recipes::{
     GAME_PROGRAM, MemberKind, ProgramImage, SCRIPT_CONSTRUCTOR, SlayerRecipesError, member_code,
@@ -42,6 +46,30 @@ use values::Texts;
 
 /// The compiled script code: the state bodies, the step conditions and their helpers.
 const SCRIPT_AREA: Range<u64> = 0x1_4180_0000..0x1_4260_0000;
+/// The Slayer runtime: the script instance's function table (ctx slot 0x580 gives the instance;
+/// findings 2026-12-20 section 3.1). The code of its methods, constructors and helpers lies in
+/// [`RUNTIME_AREA`]; the code of the step classes' methods in [`STEP_AREA`].
+const RUNTIME_TABLE: u64 = 0x1_484B_B6D8;
+const RUNTIME_AREA: Range<u64> = 0x1_4607_0000..0x1_460A_0000;
+const STEP_AREA: Range<u64> = 0x1_445D_0000..0x1_4463_0000;
+/// The areas whose functions the reader follows a call into; a call out of them is a built-in.
+const READ_AREAS: [Range<u64>; 3] = [SCRIPT_AREA, RUNTIME_AREA, STEP_AREA];
+/// A sequence body makes each timed step with it: (the template, the type id of the step's
+/// class, from the class's type id getter).
+const STEP_MAKER: u64 = 0x1_4608_5050;
+/// The entry of a class table that asks whether the object is of a type: a step class's asks
+/// its own type id first (its first direct call, before its first return or jump and starting in
+/// its first [`TYPE_CHECK_BYTES`] bytes, calls its type id getter).
+const TYPE_CHECK_ENTRY: usize = 4;
+const TYPE_CHECK_BYTES: u64 = 0x40;
+/// `lea r64, [rip + disp32]`: a REX.W prefix (with or without REX.R), `8d`, and a ModRM byte of
+/// mod 0 and r/m 5, then the displacement.
+const LEA_PREFIXES: [u8; 2] = [0x48, 0x4C];
+const LEA_OPCODE: u8 = 0x8D;
+const LEA_MODRM_MASK: u8 = 0xC7;
+const LEA_RIP_MODRM: u8 = 0x05;
+const LEA_DISPLACEMENT: usize = 3;
+const LEA_BYTES: usize = 7;
 /// The entries of a member's function table the runtime calls, by the member's kind: a
 /// sequence's and another member's entry 2, a state's entries 2 to 5.
 const SEQUENCE_ENTRIES: Range<u64> = 2..3;
@@ -115,12 +143,18 @@ pub fn build_player_script(
     })?;
     let image = ProgramImage::parse(bytes)?;
     let mut program = Program::new(&image)?;
-    let roots = roots(&image)?;
+    let unwind = program.unwind_owners()?;
+    let mut roots = roots(&image)?;
     let mut texts = Texts::default();
+    let mut done = BTreeMap::new();
+    translate_all(&mut program, &mut texts, &roots, &unwind, &mut done)?;
+    let runtime = runtime_roots(&image, &unwind, &done)?;
+    translate_all(&mut program, &mut texts, &runtime, &unwind, &mut done)?;
+    roots.extend(runtime);
     let mut unread = Vec::new();
     let mut calls = BTreeSet::new();
     let mut functions = Vec::new();
-    for (address, translated) in translate_all(&mut program, &mut texts, &roots)? {
+    for (address, translated) in done {
         if let Some(first) = &translated.first_unread {
             unread.push(format!("{address:#x} {first}"));
         }
@@ -362,18 +396,23 @@ fn decode_ranges(
     code
 }
 
-/// {address: function as read} of `functions` and every function of [`SCRIPT_AREA`] they reach.
+/// Adds to `done` (address: function as read) `functions` and every function of the
+/// [`READ_AREAS`] they reach.
 fn translate_all(
     program: &mut Program<'_>,
     texts: &mut Texts,
     functions: &BTreeSet<u64>,
-) -> Result<BTreeMap<u64, function::Translated>, PlayerScriptError> {
-    let unwind = program.unwind_owners()?;
-    let mut done: BTreeMap<u64, function::Translated> = BTreeMap::new();
-    let mut todo = functions.clone();
+    unwind: &(Vec<u64>, HashMap<u64, u64>),
+    done: &mut BTreeMap<u64, function::Translated>,
+) -> Result<(), PlayerScriptError> {
+    let mut todo: BTreeSet<u64> = functions
+        .iter()
+        .filter(|function| !done.contains_key(function))
+        .copied()
+        .collect();
     while !todo.is_empty() {
         let known: BTreeSet<u64> = done.keys().chain(&todo).copied().collect();
-        let ends = function_ends(&todo, &known, &unwind)?;
+        let ends = function_ends(&todo, &known, unwind)?;
         let code = decode_ranges(program.image(), &ends);
         for address in &todo {
             let translated = function::translate(*address, &code[address], program, texts)?;
@@ -382,10 +421,195 @@ fn translate_all(
         todo = todo
             .iter()
             .flat_map(|address| done[address].calls.iter().copied())
-            .filter(|callee| SCRIPT_AREA.contains(callee) && !done.contains_key(callee))
+            .filter(|callee| {
+                READ_AREAS.iter().any(|area| area.contains(callee)) && !done.contains_key(callee)
+            })
             .collect();
     }
-    Ok(done)
+    Ok(())
+}
+
+/// The function tables of the program: {address of the read-only data that a `lea r64, [rip +
+/// x]` of the code loads: the code addresses of those loads}.
+fn table_loads(image: &ProgramImage) -> Result<HashMap<u64, Vec<u64>>, PlayerScriptError> {
+    let (code_start, code) = image
+        .section(program::CODE_SECTION)
+        .ok_or(PlayerScriptError::Program("no code section"))?;
+    let (data_start, data) = image
+        .section(program::READ_ONLY_SECTION)
+        .ok_or(PlayerScriptError::Program("no read-only data section"))?;
+    let data_range = data_start..data_start + data.len() as u64;
+    let mut loads: HashMap<u64, Vec<u64>> = HashMap::new();
+    for (offset, bytes) in code.windows(LEA_BYTES).enumerate() {
+        if LEA_PREFIXES.contains(&bytes[0])
+            && bytes[1] == LEA_OPCODE
+            && bytes[2] & LEA_MODRM_MASK == LEA_RIP_MODRM
+        {
+            let displacement = i32::from_le_bytes(
+                bytes[LEA_DISPLACEMENT..LEA_BYTES]
+                    .try_into()
+                    .expect("four bytes"),
+            );
+            let at = code_start + offset as u64;
+            let target = at
+                .wrapping_add(LEA_BYTES as u64)
+                .wrapping_add_signed(i64::from(displacement));
+            if data_range.contains(&target) {
+                loads.entry(target).or_default().push(at);
+            }
+        }
+    }
+    Ok(loads)
+}
+
+/// The code addresses of the function table at `table`: to the first entry that is no code
+/// address or the start of another table.
+fn table_entries(
+    image: &ProgramImage,
+    code: &Range<u64>,
+    loads: &HashMap<u64, Vec<u64>>,
+    table: u64,
+) -> Vec<u64> {
+    let mut entries = Vec::new();
+    loop {
+        let at = table + TABLE_ENTRY_BYTES * entries.len() as u64;
+        match image.u64_at(at) {
+            Some(entry)
+                if code.contains(&entry) && (entries.is_empty() || !loads.contains_key(&at)) =>
+            {
+                entries.push(entry);
+            }
+            _ => return entries,
+        }
+    }
+}
+
+/// The functions that load the address of `table`: its constructors and destructors.
+fn loaders(
+    loads: &HashMap<u64, Vec<u64>>,
+    (begins, owners): &(Vec<u64>, HashMap<u64, u64>),
+    table: u64,
+) -> Result<BTreeSet<u64>, PlayerScriptError> {
+    loads
+        .get(&table)
+        .ok_or(PlayerScriptError::Program("a table no code loads"))?
+        .iter()
+        .map(|at| {
+            let index = begins.partition_point(|begin| begin <= at);
+            index
+                .checked_sub(1)
+                .map(|index| owners[&begins[index]])
+                .ok_or(PlayerScriptError::Code {
+                    at: *at,
+                    what: "no unwind entry before a table load".to_owned(),
+                })
+        })
+        .collect()
+}
+
+/// The type id getters whose result the read functions pass to the [`STEP_MAKER`].
+fn step_types(
+    done: &BTreeMap<u64, function::Translated>,
+) -> Result<BTreeSet<u64>, PlayerScriptError> {
+    let mut getters = BTreeSet::new();
+    for translated in done.values() {
+        let calls: HashMap<u64, (NodeId, [NodeId; 4])> = translated
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter_map(|operation| match operation {
+                Operation::Call {
+                    at,
+                    callee,
+                    arguments,
+                    ..
+                } => Some((*at, (*callee, *arguments))),
+                _ => None,
+            })
+            .collect();
+        for (at, (callee, arguments)) in &calls {
+            if *translated.values.node(*callee) != Node::Direct(STEP_MAKER) {
+                continue;
+            }
+            let getter = match translated.values.node(arguments[1]) {
+                Node::Result(call) => {
+                    calls
+                        .get(call)
+                        .and_then(|(callee, _)| match translated.values.node(*callee) {
+                            Node::Direct(getter) => Some(*getter),
+                            _ => None,
+                        })
+                }
+                _ => None,
+            };
+            getters.insert(getter.ok_or(PlayerScriptError::Code {
+                at: *at,
+                what: "a step maker call with no type id getter".to_owned(),
+            })?);
+        }
+    }
+    Ok(getters)
+}
+
+/// {type id getter: the class table of its step class}: the table whose type check calls the
+/// getter first.
+fn step_tables(
+    image: &ProgramImage,
+    code: &Range<u64>,
+    loads: &HashMap<u64, Vec<u64>>,
+    getters: &BTreeSet<u64>,
+) -> Result<BTreeMap<u64, u64>, PlayerScriptError> {
+    let mut found: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for table in loads.keys() {
+        let entries = table_entries(image, code, loads, *table);
+        let Some(check) = entries.get(TYPE_CHECK_ENTRY).copied() else {
+            continue;
+        };
+        let first = until_return(image, check)
+            .into_iter()
+            .take_while(|instruction| instruction.ip() < check + TYPE_CHECK_BYTES)
+            .find(|instruction| {
+                instruction.mnemonic() == Mnemonic::Call
+                    && instruction.op0_kind() == OpKind::NearBranch64
+            })
+            .map(|instruction| instruction.near_branch_target());
+        if let Some(getter) = first.filter(|getter| getters.contains(getter)) {
+            found.entry(getter).or_default().push(*table);
+        }
+    }
+    getters
+        .iter()
+        .map(|getter| match found.get(getter).map(Vec::as_slice) {
+            Some([table]) => Ok((*getter, *table)),
+            tables => Err(PlayerScriptError::Code {
+                at: *getter,
+                what: format!("a step type with class tables {tables:x?}, not one"),
+            }),
+        })
+        .collect()
+}
+
+/// The Slayer runtime's functions: the entries of the script instance's table and its
+/// constructors, and of each step class the read functions make ([`step_types`]), its table's
+/// entries and its constructors.
+fn runtime_roots(
+    image: &ProgramImage,
+    unwind: &(Vec<u64>, HashMap<u64, u64>),
+    done: &BTreeMap<u64, function::Translated>,
+) -> Result<BTreeSet<u64>, PlayerScriptError> {
+    let (code_start, code_bytes) = image
+        .section(program::CODE_SECTION)
+        .ok_or(PlayerScriptError::Program("no code section"))?;
+    let code = code_start..code_start + code_bytes.len() as u64;
+    let loads = table_loads(image)?;
+    let mut tables = vec![RUNTIME_TABLE];
+    tables.extend(step_tables(image, &code, &loads, &step_types(done)?)?.into_values());
+    let mut roots = BTreeSet::new();
+    for table in tables {
+        roots.extend(table_entries(image, &code, &loads, table));
+        roots.extend(loaders(&loads, unwind, table)?);
+    }
+    Ok(roots)
 }
 
 #[cfg(all(test, feature = "local-data"))]
@@ -397,6 +621,28 @@ mod tests {
     const LIGHT_TO_CHARGE_CONDITION: u64 = 0x1_41e5_70e0;
     /// State 9's condition body (findings section 2).
     const STATE_9_CONDITION: u64 = 0x1_423e_9530;
+    /// The Transition step's update and window end (findings section 8), and the
+    /// `SequenceMarker` step's start.
+    const TRANSITION_UPDATE: u64 = 0x1_4461_4c80;
+    const TRANSITION_WINDOW_END: u64 = 0x1_4461_26d0;
+    const MARKER_START: u64 = 0x1_4461_0340;
+    /// A step method that ends in a conditional jump to another function: `jne 0x1446053d0`.
+    const CONDITIONAL_TAIL: (u64, u64) = (0x1_4461_1820, 0x1_4460_53d0);
+    /// A function with a call that does not return (`std::_Xlength_error`, an int3 after it).
+    const NO_RETURN_CALL: (u64, u64) = (0x1_4258_55e0, 0x1_47aa_77f5);
+    /// A runtime function that reads a field 0x80 bytes into a stack object a call filled.
+    const FAR_OBJECT_FIELD: u64 = 0x1_4460_d5e0;
+
+    /// Whether `function` has a block that starts at `start` (any, for `None`) and ends in a tail
+    /// call of `callee`.
+    fn tail_calls(table: &PlayerScript, function: u64, start: Option<u64>, callee: u64) -> bool {
+        let function = table.function(function).unwrap();
+        function.blocks.iter().any(|block| {
+            start.is_none_or(|start| block.start == start)
+                && matches!(block.end, nw_content::player_script::End::Tail { callee: node, .. }
+                    if function.nodes[node as usize] == Node::Direct(callee))
+        })
+    }
 
     #[test]
     fn the_install_s_script_reads_with_no_unread_value() {
@@ -414,6 +660,19 @@ mod tests {
                 .functions
                 .is_sorted_by_key(|function| function.address)
         );
+        for address in [
+            TRANSITION_UPDATE,
+            TRANSITION_WINDOW_END,
+            MARKER_START,
+            FAR_OBJECT_FIELD,
+        ] {
+            assert!(table.function(address).is_some(), "{address:#x}");
+        }
+        assert!(table.function(STEP_MAKER).is_some());
+        let (function, target) = CONDITIONAL_TAIL;
+        assert!(tail_calls(&table, function, Some(target), target));
+        let (function, callee) = NO_RETURN_CALL;
+        assert!(tail_calls(&table, function, None, callee));
         assert!(report.data_bytes > 0);
         for pair in table.data.windows(2) {
             assert!(pair[0].address + pair[0].bytes.len() as u64 <= pair[1].address);

@@ -55,8 +55,9 @@ const STACK_ARGUMENT_START: i64 = 0x28;
 /// Bytes of a stack slot, a dword and a vector register.
 const QWORD: u32 = 8;
 const DWORD: u32 = 4;
-/// Objects passed by pointer: the reader keeps what was written this far past the pointer.
-const OBJECT_SPAN: i64 = 0x40;
+/// The end of the frame: the stack slot of the return address (entry rsp). A stack object passed
+/// by pointer may reach this far, and no further.
+const FRAME_END: i64 = 0;
 /// The stack probe a large frame calls before it moves rsp by rax: it touches the new stack
 /// pages and keeps every register.
 const STACK_PROBE: u64 = 0x1_47AA_7EF0;
@@ -102,6 +103,10 @@ const SIGN_EXTEND_TO_RDX: [(&str, u32); 3] = [("cdq", 4), ("cqo", 8), ("cwd", 2)
 const SIGN_EXTEND_RAX: [(&str, u32); 3] = [("cdqe", 8), ("cwde", 4), ("cbw", 2)];
 /// Scalar float operations: the destination keeps its upper bytes.
 const SCALAR_SUFFIXES: [&str; 2] = ["ss", "sd"];
+/// `imul` with three operands (`imul dst, src, imm`) writes src * imm: its result comes from the
+/// sources only.
+const MULTIPLY: &str = "imul";
+const WRITE_ONLY_MULTIPLY_OPERANDS: usize = 3;
 /// The result comes from the sources only.
 const WRITE_ONLY: [&str; 18] = [
     "movmskps",
@@ -663,11 +668,11 @@ impl Reader<'_, '_> {
         self.unread(&format!("stack {}", signed_hex(slot)))
     }
 
-    /// The stack slots from `start` to [`OBJECT_SPAN`] past it.
+    /// The stack slots from `start` to the frame's end.
     fn snapshot(state: &State, start: i64) -> Vec<Piece> {
         state
             .stack
-            .range(start..start + OBJECT_SPAN)
+            .range(start..FRAME_END.max(start))
             .map(|(slot, (value, size))| Piece {
                 offset: slot - start,
                 size: *size,
@@ -704,8 +709,7 @@ impl Reader<'_, '_> {
     }
 
     /// A call got a pointer to the stack object at `start`: it may have written anything up to
-    /// [`OBJECT_SPAN`] past it, but not a saved register (no object holds one) nor the caller's
-    /// frame. The objects of one call are written back in argument order.
+    /// the frame's end, but not a saved register (no object holds one) nor the caller's frame. The objects of one call are written back in argument order.
     fn call_wrote(&mut self, state: &mut State, start: i64, call: u64) {
         let mut kept = HashSet::new();
         for (slot, (value, size)) in &state.stack {
@@ -714,12 +718,9 @@ impl Reader<'_, '_> {
             }
         }
         let mut offset = 0;
-        while offset < OBJECT_SPAN && start + offset < 0 {
+        while start + offset < FRAME_END {
             let mut run = 0;
-            while offset + run < OBJECT_SPAN
-                && start + offset + run < 0
-                && !kept.contains(&(start + offset + run))
-            {
+            while start + offset + run < FRAME_END && !kept.contains(&(start + offset + run)) {
                 run += 1;
             }
             if run > 0 {
@@ -1066,8 +1067,7 @@ impl Reader<'_, '_> {
         instruction: &Instruction,
     ) -> (NodeId, [NodeId; 4], [NodeId; 4], Vec<NodeId>, Vec<i64>) {
         let callee = if let Some(target) = direct_target(instruction) {
-            self.calls.insert(target);
-            self.add(Node::Direct(target))
+            self.direct(target)
         } else {
             let callee = self.read(state, &operand(instruction, 0));
             let loaded = match self.values.node(callee) {
@@ -1087,6 +1087,22 @@ impl Reader<'_, '_> {
                 _ => callee,
             }
         };
+        self.call_inputs(state, callee)
+    }
+
+    /// The callee `target`, a function the reader reads next when it lies in a read area.
+    fn direct(&mut self, target: u64) -> NodeId {
+        self.calls.insert(target);
+        self.add(Node::Direct(target))
+    }
+
+    /// A call of `callee` from `state`: the callee, the integer, float and stack arguments, and
+    /// the stack objects it gets a pointer to.
+    fn call_inputs(
+        &mut self,
+        state: &State,
+        callee: NodeId,
+    ) -> (NodeId, [NodeId; 4], [NodeId; 4], Vec<NodeId>, Vec<i64>) {
         let mut escaped = Vec::new();
         let arguments = ARGUMENT_REGISTERS.map(|register| {
             let value = self.full(state, register);
@@ -1190,9 +1206,8 @@ impl Reader<'_, '_> {
         Ok(())
     }
 
-    /// A store at index * scale into a stack array: the array (up to [`OBJECT_SPAN`] bytes, not
-    /// past a saved register or the caller's frame) becomes one value with that element
-    /// changed.
+    /// A store at index * scale into a stack array: the array (to the frame's end, not past a
+    /// saved register) becomes one value with that element changed.
     fn array_store(
         &mut self,
         state: &mut State,
@@ -1207,9 +1222,9 @@ impl Reader<'_, '_> {
             .iter()
             .filter(|(slot, (held, _))| **slot >= start && self.is_saved(*held))
             .map(|(slot, _)| *slot)
-            .chain([start + OBJECT_SPAN, 0])
+            .chain([FRAME_END])
             .min()
-            .expect("at least two ends");
+            .expect("the frame's end");
         let array_size = u32::try_from(end - start)
             .ok()
             .filter(|size| *size > 0)
@@ -1237,10 +1252,21 @@ impl Reader<'_, '_> {
     /// Reads the block at `start` from the state on the way in.
     fn run_block(&mut self, start: u64, mut state: State) -> Result<BlockRun, PlayerScriptError> {
         self.operations = Vec::new();
-        let first = *self
-            .index
-            .get(&start)
-            .ok_or_else(|| self.code_error(format!("block {start:#x} outside its function")))?;
+        let Some(first) = self.index.get(&start).copied() else {
+            // The taken path of a conditional jump out of the function: a tail call of its
+            // target.
+            self.at = start;
+            let callee = self.direct(start);
+            let (callee, arguments, floats, stack, _) = self.call_inputs(&state, callee);
+            let callee = self.use_value(callee, "tail");
+            let end = End::Tail {
+                callee,
+                arguments,
+                floats,
+                stack,
+            };
+            return Ok(self.finish(end, Vec::new()));
+        };
         for place in first..self.code.len() {
             let instruction = self.code[place];
             let address = instruction.ip();
@@ -1271,6 +1297,24 @@ impl Reader<'_, '_> {
                     return Ok(self.finish(end, Vec::new()));
                 }
                 Mnemonic::Call if direct_target(&instruction) == Some(STACK_PROBE) => continue,
+                Mnemonic::Call
+                    if self
+                        .code
+                        .get(place + 1)
+                        .is_some_and(|next| next.mnemonic() == Mnemonic::Int3) =>
+                {
+                    // A call the compiler marks as one that does not return (an int3 after it):
+                    // the path ends in it, as in a tail call.
+                    let (callee, arguments, floats, stack, _) = self.call(&state, &instruction);
+                    let callee = self.use_value(callee, "tail");
+                    let end = End::Tail {
+                        callee,
+                        arguments,
+                        floats,
+                        stack,
+                    };
+                    return Ok(self.finish(end, Vec::new()));
+                }
                 Mnemonic::Call => {
                     let (callee, arguments, floats, stack, escaped) =
                         self.call(&state, &instruction);
@@ -1507,7 +1551,10 @@ impl Reader<'_, '_> {
         }
         if destination.is_register() || destination.is_memory() {
             // Any other instruction: an operation on its operands, written to the first.
-            let skip = usize::from(WRITE_ONLY.contains(&name));
+            let skip = usize::from(
+                WRITE_ONLY.contains(&name)
+                    || (name == MULTIPLY && operands.len() == WRITE_ONLY_MULTIPLY_OPERANDS),
+            );
             let mut inputs: Vec<Option<NodeId>> = operands[skip..]
                 .iter()
                 .map(|operand| Some(self.read(state, operand)))

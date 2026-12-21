@@ -469,7 +469,9 @@ pub enum End {
     },
     /// Goes on at a block (`None`: the code runs past the function's end).
     Goto(Option<u64>),
-    /// Jumps to a callee, which returns to this function's caller.
+    /// Jumps to a callee, which returns to this function's caller: a jump out of the function;
+    /// also the taken path of a conditional jump out of it (a block that starts at its target),
+    /// and a call with an `int3` right after it, which does not return.
     Tail {
         /// The callee.
         callee: NodeId,

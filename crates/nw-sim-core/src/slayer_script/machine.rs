@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use nw_content::player_script::{
-    End, Function, Node, NodeId, Operation, Piece, PlayerScript, TempKey, VarKey,
+    Block, End, Function, Node, NodeId, Operation, Piece, PlayerScript, TempKey, VarKey,
 };
 
 use super::MachineError;
@@ -340,10 +340,7 @@ impl<'s, H: Host> Machine<'s, H> {
 
     fn blocks(&mut self, run: &mut Run<'_>) -> Result<Returned, MachineError> {
         let function = run.function;
-        let mut block = function
-            .blocks
-            .first()
-            .ok_or(MachineError::NoFunction(function.address))?;
+        let mut block = Self::block(function, function.address)?;
         loop {
             for operation in &block.operations {
                 self.operation(run, operation)?;
@@ -380,12 +377,18 @@ impl<'s, H: Host> Machine<'s, H> {
                     return self.call(target, &arguments);
                 }
             };
-            block = function
-                .blocks
-                .binary_search_by_key(&next, |block| block.start)
-                .map(|index| &function.blocks[index])
-                .map_err(|_| MachineError::NoBlock(next))?;
+            block = Self::block(function, next)?;
         }
+    }
+
+    /// The block of `function` that starts at `start` (a block of a conditional jump out of the
+    /// function starts at its target, which may lie before the function).
+    fn block(function: &Function, start: u64) -> Result<&Block, MachineError> {
+        function
+            .blocks
+            .binary_search_by_key(&start, |block| block.start)
+            .map(|index| &function.blocks[index])
+            .map_err(|_| MachineError::NoBlock(start))
     }
 
     fn operation(&mut self, run: &mut Run<'_>, operation: &Operation) -> Result<(), MachineError> {
