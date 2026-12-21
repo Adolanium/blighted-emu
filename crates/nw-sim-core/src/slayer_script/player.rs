@@ -97,9 +97,12 @@ const ALC_BODY_STATE: i64 = 0xcd0;
 /// The body state's table (its constructor `FUN_142a1e9c0` sets it), and the fields its entries
 /// the ctx calls read (findings 2026-12-10 and 2026-12-06 name the state's fields):
 const BODY_TABLE: i64 = 0x1_480f_f208;
+/// - the state's number (the entry `0x8`, `FUN_142a28250`): `idAbs` plus `idRel`, as the replica
+///   reader `FUN_142a2bc70` sets it (the field names: the ALC's constructor `FUN_142a36d50`);
+const BODY_STATE_NUMBER: i64 = 0x8;
 /// - the state's time (the entry `0x240`, `FUN_142a28240`: the anchor plus the offset times
-///   1000): the anchor, µs (`timeAnchor`), and the offset from it, ms (the replica reader
-///   `FUN_142a2bc70` sets both from the state's children);
+///   1000): the anchor, µs (`timeAnchor`), and the offset from it, ms (`timeOffsetAbs` plus
+///   `timeOffsetRel`; the replica reader `FUN_142a2bc70` sets both from the state's children);
 const BODY_TIME_ANCHOR: i64 = 0x20;
 const BODY_TIME_OFFSET: i64 = 0x28;
 const WORD: u32 = 2;
@@ -151,9 +154,20 @@ pub const HOST_FUNCTIONS: [u64; 1] = [FACET_RESIZE];
 /// facet has no field the client's code reads.
 const ALC_CLIENT_FACET: i64 = 0x80;
 /// Where the ALC's component cache starts: the interface's entry `0x8f0` (`FUN_14483c1e0`:
-/// interface `+0xe68`) gives it. Each field holds a component of the ALC's entity, as the
-/// type getters of the cache name them:
+/// interface `+0xe68`) gives it. The ALC's activate (`FUN_144843310`, through `FUN_145bde1d0`)
+/// fills each of its fields with the component of the entity of one type id (research
+/// findings 2026-12-20, the entity component cache), 0 when the entity has none. The player
+/// slice (`slices/player.dynamicslice`, build 25810808) has every one but four
+/// ([`ABSENT_COMPONENTS`]). The server gives the player an object for each one it has; the
+/// fields of a component that no entry here names are none the server has, so a read of one
+/// stops the run. The fields with values the script reads:
 const ALC_COMPONENTS: i64 = 0xf00;
+/// The cache's fields, one qword each.
+const CACHE_FIELDS: i64 = 0x1a8;
+/// The cache's components the player slice has none of: `BotComponent` (0x30),
+/// `GatherableControllerComponent` (0x90), `AITargetSelectorComponent` (0x178) and
+/// `BlackboardComponent` (0x188).
+const ABSENT_COMPONENTS: [i64; 4] = [0x30, 0x90, 0x178, 0x188];
 /// - the `TraversalComponent` (`FUN_14416f780`);
 const COMPONENT_TRAVERSAL: i64 = 0x40;
 /// - the `CharacterComponent` (`FUN_141798d90`).
@@ -180,6 +194,36 @@ const RESIZE_HALF_LINES: [(CapsuleShape, i64); 3] = [
     (CapsuleShape::Crouch, 0x8),
     (CapsuleShape::Prone, 0xc),
     (CapsuleShape::Mount, 0x10),
+];
+/// The ctx's fields its constructor `FUN_144889e30` sets to a component of the cache (the ctx
+/// field, the cache field): `PaperdollComponent`, `PlayerComponent`, `GritComponent`,
+/// `StatusEffectsComponent`, `StatMultiplierTableComponent`, `StaminaComponent`,
+/// `ManaComponent`, `CooldownTimersComponent`, `MagicComponent`, `GatheringComponent`,
+/// `InteractorComponent`, `CraftingComponent`, `MusicalPerformancePlayerComponent`,
+/// `EmoteControllerComponent`, `ActivateVirtualInputComponent`, `MountComponent`,
+/// `ChargeComponent`, `StealthInvisibilityComponent` and `PointsAccumulatorComponent`. It
+/// takes its other fields from `+0x60` to `+0x1a8` from the own entity's bus handlers and the
+/// ALC's entry `0x8a0`; the server fills none of them, so a read of one stops the run.
+const CTX_COMPONENTS: [(i64, i64); 19] = [
+    (0x60, 0x8),
+    (0x68, 0x0),
+    (0x70, 0xd8),
+    (0x78, 0xc8),
+    (0x88, 0x108),
+    (0x90, 0xd0),
+    (0x98, 0xe8),
+    (0xa0, 0xf8),
+    (0xa8, 0xf0),
+    (0xb8, 0x88),
+    (0xd0, 0x68),
+    (0xd8, 0x70),
+    (0xe0, 0x158),
+    (0xf0, 0xc0),
+    (0x120, 0x100),
+    (0x130, 0x170),
+    (0x140, 0x140),
+    (0x170, 0x190),
+    (0x178, 0x1a0),
 ];
 
 /// The ctx's tables and its ALC, as its constructor `FUN_144889e30` sets them: its table at
@@ -410,11 +454,14 @@ impl Host for PlayerHost {
 }
 
 /// The server's state of a player's body that the script reads: the values the server's own
-/// state sends the client in its ALC children (`timeAnchor` and the time offsets, the place,
+/// state sends the client in its ALC children (the state number, `timeAnchor` and the time
+/// offsets, the place,
 /// `dataBits`, `moreDataBits`, `combinedExtraNetworkData`, `waterDepth`, `distGround`), and the
 /// ground the client's probe finds under the feet, from the server's floor.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlayerBody {
+    /// The state's number.
+    pub state_number: u16,
     /// The state's time anchor, µs.
     pub time_anchor_us: u64,
     /// The state's time after its anchor, ms.
@@ -481,7 +528,7 @@ pub fn make_player(
     host.fill(alc.at(ALC_BODY_STATE), QWORD, Value::Address(body_state))?;
     let facet = host.object();
     host.fill(alc.at(ALC_CLIENT_FACET), QWORD, Value::Address(facet))?;
-    make_components(host, alc)?;
+    let components = make_components(host, alc)?;
     host.fill(ctx, QWORD, program(CTX_TABLE))?;
     host.fill(
         ctx.at(CTX_SECOND_TABLE_AT),
@@ -497,6 +544,9 @@ pub fn make_player(
         host.fill(ctx.at(offset), QWORD, Value::Bits(NONE_INDEX))?;
     }
     host.fill(ctx.at(CTX_CLEARED_BYTE), BYTE, Value::Bits(0))?;
+    for (field, cached) in CTX_COMPONENTS {
+        host.fill(ctx.at(field), QWORD, components[cache_index(cached)])?;
+    }
     let (history, rings) = make_history(host)?;
     host.fill(alc.at(ALC_INPUT_HISTORY), QWORD, Value::Address(history))?;
     let instance = make_instance(machine, ctx)?;
@@ -527,6 +577,11 @@ pub fn set_body(
     body: &PlayerBody,
 ) -> Result<(), MachineError> {
     let at = objects.body;
+    host.fill(
+        at.at(BODY_STATE_NUMBER),
+        WORD,
+        Value::Bits(u128::from(body.state_number)),
+    )?;
     let [x, y, z] = body.place;
     let [normal_x, normal_y, normal_z] = body.ground_normal;
     host.fill(
@@ -575,24 +630,25 @@ pub fn set_body(
     )
 }
 
-/// Makes the components the ALC's cache holds: the character component, whose shape is the
-/// player's standing capsule, and the traversal component, whose resize params hold the half
-/// lines of the other shapes.
-fn make_components(host: &mut PlayerHost, alc: Address) -> Result<(), MachineError> {
-    let character = host.object();
+/// Makes the components the ALC's cache holds and fills the cache with them, 0 for the ones
+/// the player has not ([`ABSENT_COMPONENTS`]). The character component's shape is the player's
+/// standing capsule; the traversal component's resize params hold the half lines of the other
+/// shapes. Gives the cache's values, by field.
+fn make_components(host: &mut PlayerHost, alc: Address) -> Result<Vec<Value>, MachineError> {
+    let mut cache = Vec::new();
+    for field in (0..CACHE_FIELDS).step_by(QWORD as usize) {
+        let value = if ABSENT_COMPONENTS.contains(&field) {
+            Value::Bits(0)
+        } else {
+            Value::Address(host.object())
+        };
+        host.fill(alc.at(ALC_COMPONENTS + field), QWORD, value)?;
+        cache.push(value);
+    }
+    let component = |field: i64| cache[cache_index(field)].address();
+    let character = component(COMPONENT_CHARACTER)?;
+    let traversal = component(COMPONENT_TRAVERSAL)?;
     let shape = host.object();
-    let traversal = host.object();
-    let components = alc.at(ALC_COMPONENTS);
-    host.fill(
-        components.at(COMPONENT_CHARACTER),
-        QWORD,
-        Value::Address(character),
-    )?;
-    host.fill(
-        components.at(COMPONENT_TRAVERSAL),
-        QWORD,
-        Value::Address(traversal),
-    )?;
     host.fill(character.at(CHARACTER_SHAPE), QWORD, Value::Address(shape))?;
     for offset in [CHARACTER_COLLIDERS_START, CHARACTER_COLLIDERS_END] {
         host.fill(character.at(offset), QWORD, Value::Bits(0))?;
@@ -606,7 +662,12 @@ fn make_components(host: &mut PlayerHost, alc: Address) -> Result<(), MachineErr
             float(resize.half_line_m()),
         )?;
     }
-    Ok(())
+    Ok(cache)
+}
+
+/// The index of the cache's field `field` in the values [`make_components`] gives.
+const fn cache_index(field: i64) -> usize {
+    (field / QWORD as i64) as usize
 }
 
 /// A float as its bits.
@@ -853,10 +914,11 @@ mod local_data_tests {
     /// record (findings section 6); the second takes the kind by address (`FUN_14489f2d0`).
     const CAN_SPRINT: i64 = 0x1188;
     const INTERACTION_KIND_IS: i64 = 0x1468;
-    /// The ctx's slot that gives the emote id to the emote controller (`FUN_14489c7d0`), and the
-    /// ctx field of the emote controller it reads first.
+    /// The ctx's slot that gives the emote id to the emote controller (`FUN_14489c7d0`), the ctx
+    /// field of the emote controller, and the controller's field the slot reads first.
     const EMOTE_ENABLED: i64 = 0x12e8;
     const CTX_EMOTE_CONTROLLER: i64 = 0xf0;
+    const EMOTE_CONTROLLER_FIELD: i64 = 0x98;
     /// Bit 0 of the control byte: can sprint.
     const SPRINT_CONTROL: u8 = 1;
     const EMOTE: u32 = 0x1234_5678;
@@ -870,6 +932,7 @@ mod local_data_tests {
     /// A body standing on the ground at the retail own spawn state's `dataBits` (`f3`, 211 with
     /// the throttle bit), with a set bit 7 of its extra network data.
     const BODY: PlayerBody = PlayerBody {
+        state_number: 0x0b2c,
         time_anchor_us: 0x2_9a3b_4c5d_6e7f,
         time_offset_ms: 9,
         place: [9_481.25, 2_715.5, 83.75],
@@ -993,6 +1056,11 @@ mod local_data_tests {
             Ok(Value::Bits(u128::from(EMOTE)))
         );
         let table = machine.read(objects.ctx, QWORD).unwrap().address().unwrap();
+        let controller = machine
+            .read(objects.ctx.at(CTX_EMOTE_CONTROLLER), QWORD)
+            .unwrap()
+            .address()
+            .unwrap();
         let emote = machine.call(
             Target::Slot {
                 table,
@@ -1004,12 +1072,12 @@ mod local_data_tests {
             matches!(
                 emote,
                 Err(MachineError::In { ref source, .. }) if **source == MachineError::NoField {
-                    object: object_id(objects.ctx),
-                    offset: CTX_EMOTE_CONTROLLER,
+                    object: object_id(controller),
+                    offset: EMOTE_CONTROLLER_FIELD,
                 }
             ),
-            "the emote test needs the emote controller, which the server does not give yet: \
-             {emote:?}"
+            "the emote test needs the emote controller's interface (its entry 0x18 tests the \
+             emote id), which the server does not give yet: {emote:?}"
         );
         let kind = machine.host.object();
         machine
@@ -1109,6 +1177,8 @@ mod local_data_tests {
         /// water depth (`FUN_1448952c0`); whether the ground is a character (`FUN_14489ee80`);
         /// bits 6 and 7 of the extra network data (`FUN_14489f0c0`, `FUN_14489f120`).
         const NOW: i64 = 0xa8;
+        /// The state's number (`FUN_144892e30`).
+        const STATE_NUMBER: i64 = 0xb0;
         const PLACE: i64 = 0x5c0;
         const GROUND_DISTANCE: i64 = 0x11f0;
         const WATER_DEPTH: i64 = 0x1018;
@@ -1118,6 +1188,10 @@ mod local_data_tests {
         const US_PER_MS: u64 = 1_000;
         let script = PlayerScript::load(&repo_layout()).unwrap();
         let (mut machine, objects) = player_machine(&script);
+        assert_eq!(
+            ctx_slot(&mut machine, &objects, STATE_NUMBER, &[]),
+            Value::Bits(u128::from(BODY.state_number))
+        );
         assert_eq!(
             ctx_slot(&mut machine, &objects, NOW, &[]),
             Value::Bits(u128::from(
