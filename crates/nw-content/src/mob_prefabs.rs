@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The mob prefab table (`mobs/mob-prefabs.json`, made by `content-tool mob-prefabs` from the
-//! retail captures; mob-cards note, sections 1 and 2).
+//! retail captures and, for each creature slice no capture showed, from the slice; mob-cards
+//! note, sections 1 and 2).
 //!
 //! A mob shows on the client only when its spawn card names the asset of its creature slice; the
 //! world file gives only the vitals id. The table maps a vitals id to that asset, the components
@@ -17,6 +18,12 @@
 //! boss's vitals, such as the siren's tornado `Dryad_Siren`, hazards, beams). No standing prefab
 //! has an ALC state, and 4 of 287 ever sent a second place. An object is no vitals id's default
 //! and no mob of a slice; it shows by its card alone.
+//!
+//! A prefab made from its slice has no retail sighting (`seen` 0): it ranks after every retail
+//! prefab of its vitals id, and of two such prefabs the one its vitals id's point spawners spawn
+//! (`spawned`) comes first. Retail never hurt it, so the content tool says whether it is an
+//! object (`object`): a standing slice without a damage receiver (Observed: 73 of 73 retail
+//! standing prefabs without one were never hurt).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -57,9 +64,10 @@ pub struct MobPrefab {
     pub death_members: Vec<PrefabMember>,
     /// The paperdoll states it sends right after a fresh spawn card (its draw).
     pub drawn_members: Vec<PrefabMember>,
-    /// Its entities whose health retail took down through their damage receiver (a hit or a
-    /// death); 0 in a table made before it was counted.
-    pub hurt: u32,
+    /// Whether it is an object, not a mob: it stands and retail never hurt it (its entities whose
+    /// health retail took down through their damage receiver, 0 in a table made before they
+    /// were counted), or, made from its slice, its slice has no damage receiver.
+    pub object: bool,
 }
 
 impl MobPrefab {
@@ -68,9 +76,9 @@ impl MobPrefab {
         matches!(self.place, PrefabPlace::Position(_))
     }
 
-    /// Whether it is an object: it stands and retail never hurt it.
+    /// Whether it is an object ([`MobPrefab::object`]).
     pub const fn is_object(&self) -> bool {
-        self.stands() && self.hurt == 0
+        self.object
     }
 }
 
@@ -138,11 +146,21 @@ struct PrefabRow {
     /// Absent in tables made before the draw was recorded.
     #[serde(default)]
     drawn_members: Vec<MemberRow>,
+    /// Retail first groups seen; 0 for a prefab made from its slice.
     seen: u32,
     /// Absent in tables made before retail's behaviour was counted.
     #[serde(default)]
     behaviour: BehaviourRow,
+    /// A prefab made from its slice: its vitals id's point spawners spawn its slice.
+    #[serde(default)]
+    spawned: bool,
+    /// A prefab made from its slice: it is an object.
+    #[serde(default)]
+    object: bool,
 }
+
+/// The `seen` of a prefab made from its slice: no retail first group.
+const SLICE_MADE_SEEN: u32 = 0;
 
 #[derive(Debug, Default, Deserialize)]
 struct BehaviourRow {
@@ -152,6 +170,10 @@ struct BehaviourRow {
 
 /// A vitals id and the slice asset of one of its prefabs.
 pub type PrefabKey = (u32, [u8; ASSET_ID_LEN]);
+
+/// How a prefab ranks as its vitals id's default: moving, then sightings, then a slice its
+/// spawners spawn.
+type DefaultRank = (bool, u32, bool);
 
 /// Every prefab in the table, by vitals id and asset.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -185,13 +207,14 @@ impl MobPrefabs {
         let mut by_key = HashMap::new();
         // A standing prefab of a vitals id that also moves is an object of that mob (the
         // tornado `Dryad_Siren` of the siren boss, `dryad_siren_spawn_tornado_phase2`), not its
-        // look: the default ranks moving before standing, then by sightings.
-        let mut most_seen: HashMap<u32, ((bool, u32), [u8; ASSET_ID_LEN])> = HashMap::new();
+        // look: the default ranks moving before standing, then by sightings, then a slice its
+        // spawners spawn.
+        let mut most_seen: HashMap<u32, (DefaultRank, [u8; ASSET_ID_LEN])> = HashMap::new();
         for row in rows {
             let vitals_id = row.vitals_id;
-            let seen = row.seen;
+            let (seen, spawned) = (row.seen, row.spawned);
             let prefab = prefab_of(row)?;
-            let rank = (!prefab.stands(), seen);
+            let rank: DefaultRank = (!prefab.stands(), seen, spawned);
             if !prefab.is_object()
                 && most_seen
                     .get(&vitals_id)
@@ -257,23 +280,30 @@ fn prefab_of(row: PrefabRow) -> Result<MobPrefab, MobPrefabsError> {
             })
             .collect::<Result<Vec<_>, MobPrefabsError>>()
     };
+    let place = match (row.alc_component, row.position_component) {
+        (Some(alc), _) => PrefabPlace::Alc(alc),
+        (None, Some(position)) => PrefabPlace::Position(position),
+        (None, None) => {
+            return Err(MobPrefabsError::NoPlace {
+                vitals_id: row.vitals_id,
+            });
+        }
+    };
+    let stands = matches!(place, PrefabPlace::Position(_));
+    let object = if row.seen == SLICE_MADE_SEEN {
+        row.object
+    } else {
+        stands && row.behaviour.hurt == 0
+    };
     Ok(MobPrefab {
         asset,
         sub_id: row.sub_id,
-        place: match (row.alc_component, row.position_component) {
-            (Some(alc), _) => PrefabPlace::Alc(alc),
-            (None, Some(position)) => PrefabPlace::Position(position),
-            (None, None) => {
-                return Err(MobPrefabsError::NoPlace {
-                    vitals_id: row.vitals_id,
-                });
-            }
-        },
+        place,
         vitals_component: row.vitals_component,
         first_members: members(row.first_members, "first_members")?,
         death_members: members(row.death_members, "death_members")?,
         drawn_members: members(row.drawn_members, "drawn_members")?,
-        hurt: row.behaviour.hurt,
+        object,
     })
 }
 
@@ -427,6 +457,45 @@ mod tests {
             }]
         );
         assert_eq!(table.prefab(1), None);
+    }
+
+    /// A prefab made from its slice (`seen` 0) ranks after every retail prefab of its vitals
+    /// id; of two made from slices, the one its spawners spawn is the default.
+    #[test]
+    fn a_retail_prefab_is_the_default_before_one_made_from_its_slice() {
+        let other = "00112233445566778899aabbccddeeff";
+        let made = |asset: &str, spawned: bool| {
+            row(asset, 0).replace(r#""seen":0"#, &format!(r#""seen":0,"spawned":{spawned}"#))
+        };
+        let with_retail = format!("[{},{}]", made(other, true), row(SAILOR_ASSET, 1));
+        let table = MobPrefabs::parse(&with_retail).expect("table");
+        assert_eq!(
+            hex::encode(table.prefab(SAILOR).expect("sailor").asset),
+            SAILOR_ASSET
+        );
+        let both_made = format!("[{},{}]", made(other, false), made(SAILOR_ASSET, true));
+        let table = MobPrefabs::parse(&both_made).expect("table");
+        assert_eq!(
+            hex::encode(table.prefab(SAILOR).expect("sailor").asset),
+            SAILOR_ASSET,
+            "the slice its spawners spawn"
+        );
+    }
+
+    /// A prefab made from its slice is an object as the content tool says, not by retail hurts,
+    /// which it has none of.
+    #[test]
+    fn a_prefab_made_from_its_slice_takes_its_object_flag() {
+        let standing = |object: bool| {
+            row(SAILOR_ASSET, 0)
+                .replace(r#""alc_component":5"#, r#""position_component":3"#)
+                .replace(r#""seen":0"#, &format!(r#""seen":0,"object":{object}"#))
+        };
+        let mob = MobPrefabs::parse(&format!("[{}]", standing(false))).expect("table");
+        assert!(!mob.prefab(SAILOR).expect("standing mob").is_object());
+        let object = MobPrefabs::parse(&format!("[{}]", standing(true))).expect("table");
+        assert_eq!(object.prefab(SAILOR), None);
+        assert!(object.iter().next().expect("kept").1.is_object());
     }
 
     #[test]
