@@ -44,6 +44,8 @@ const OWNER_IN_NODE: i64 = 0x10;
 const OWNER_NAME: i64 = 0x8;
 const OWNER_INSTANCE: i64 = 0x18;
 const OWNER_CTX: i64 = 0x20;
+/// Where the instance holds its owner.
+pub(super) const INSTANCE_OWNER: i64 = 0x10;
 
 /// Builds the template with the client's code on `machine`; gives its address.
 ///
@@ -108,7 +110,6 @@ mod tests {
     /// (`0x2a8` bytes each) and the script's data object (findings section 3.1).
     const RUNTIME_TABLE: u64 = 0x1_484b_b6d8;
     const INSTANCE_TEMPLATE: i64 = 0x8;
-    const INSTANCE_OWNER: i64 = 0x10;
     const INSTANCE_CTX: i64 = 0x18;
     const INSTANCE_LAYERS: i64 = 0x190;
     const INSTANCE_LAYER_BYTES: i64 = 0x2a8;
