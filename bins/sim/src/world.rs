@@ -183,6 +183,7 @@ mod run_plan;
 mod salvage;
 mod schedule_gate;
 mod script_facts;
+mod script_step;
 mod scripts;
 mod seasonal_spawns;
 mod seasons;
