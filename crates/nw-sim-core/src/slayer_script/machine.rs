@@ -8,7 +8,7 @@ use nw_content::player_script::{
 };
 
 use super::MachineError;
-use super::memory::Pieces;
+use super::memory::{Pieces, Spans};
 use super::value::{
     Address, Code, Flags, Instruction, ObjectId, QWORD, Region, Value, flags_of, mask,
 };
@@ -129,8 +129,10 @@ pub struct Machine<'s, H> {
     instructions: Vec<Option<Instruction>>,
     /// The host.
     pub host: H,
-    /// The program's data.
-    pub program: Pieces,
+    /// The program's data: the table's bytes, and what the code wrote.
+    program: Pieces,
+    /// The program bytes the machine holds.
+    program_held: Spans,
     /// The thread's data.
     pub thread: Pieces,
     heap: Vec<Pieces>,
@@ -164,11 +166,12 @@ impl<'s, H: Host> Machine<'s, H> {
             .iter()
             .map(|text| Instruction::of_mnemonic(text))
             .collect();
-        let machine = Self {
+        let mut machine = Self {
             script,
             instructions,
             host,
             program: Pieces::default(),
+            program_held: Spans::default(),
             thread: Pieces::default(),
             heap: Vec::new(),
             frames: HashMap::new(),
@@ -188,6 +191,12 @@ impl<'s, H: Host> Machine<'s, H> {
                     return Err(MachineError::Instruction(script.text(*mnemonic).to_owned()));
                 }
             }
+        }
+        for data in &script.data {
+            let start = data.address as i64;
+            machine.program.write_bytes(start, &data.bytes)?;
+            let count = u32::try_from(data.bytes.len()).map_err(|_| MachineError::Offset(start))?;
+            machine.program_held.add(start, count);
         }
         Ok(machine)
     }
@@ -226,6 +235,9 @@ impl<'s, H: Host> Machine<'s, H> {
                 }
                 Ok(Value::Bits(u128::from_le_bytes(wide) & mask(size)))
             }
+            Region::Program if !self.program_held.holds(address.offset, size) => {
+                Err(MachineError::NoProgramBytes(address.offset as u64))
+            }
             _ => self.pieces(address.region)?.read(address.offset, size),
         }
     }
@@ -239,7 +251,12 @@ impl<'s, H: Host> Machine<'s, H> {
         match address.region {
             Region::Object(object) => H::write(self, object, address.offset, size, value),
             Region::Text(_) => Err(MachineError::ReadOnly(address)),
-            region => self.pieces(region)?.write(address.offset, size, value),
+            region => {
+                if region == Region::Program {
+                    self.program_held.add(address.offset, size);
+                }
+                self.pieces(region)?.write(address.offset, size, value)
+            }
         }
     }
 
@@ -445,6 +462,11 @@ impl<'s, H: Host> Machine<'s, H> {
             }),
             _ => match self.value(run, callee)? {
                 Value::Code(code) => Ok(Target::Code(code)),
+                // An address of the program's code, taken as a value (a callback).
+                Value::Address(Address {
+                    region: Region::Program,
+                    offset,
+                }) => Ok(Target::Code(Code::Function(offset as u64))),
                 other => Err(MachineError::NotCode(other)),
             },
         }

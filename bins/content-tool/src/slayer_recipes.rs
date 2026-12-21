@@ -303,6 +303,23 @@ impl ProgramImage {
         self.bytes.get(start..end.min(self.bytes.len()))
     }
 
+    /// `count` bytes from virtual address `va` as the loaded program holds them: the file's
+    /// bytes, then 0 to the end of the section; `None` past the section's end.
+    pub fn loaded_bytes(&self, va: u64, count: usize) -> Option<Vec<u8>> {
+        let section = self.section_of(va)?;
+        let end =
+            self.base + section.virtual_address + section.virtual_size.max(section.raw_size as u64);
+        if va + count as u64 > end {
+            return None;
+        }
+        let mut loaded = vec![0; count];
+        if let Some(raw) = self.bytes_at(va) {
+            let kept = raw.len().min(count);
+            loaded[..kept].copy_from_slice(&raw[..kept]);
+        }
+        Some(loaded)
+    }
+
     /// The little-endian `u64` at virtual address `va`.
     pub fn u64_at(&self, va: u64) -> Option<u64> {
         read_le::<8>(self.bytes_at(va)?, 0).map(u64::from_le_bytes)

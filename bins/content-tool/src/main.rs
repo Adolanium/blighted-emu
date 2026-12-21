@@ -1698,10 +1698,11 @@ fn print_player_slayer(report: &PlayerSlayerReport, out: &Path) {
 
 fn print_player_script(report: &PlayerScriptReport, out: &Path) {
     println!(
-        "player-script: {} roots, {} functions, {} built-ins -> {}",
+        "player-script: {} roots, {} functions, {} built-ins, {} data bytes -> {}",
         report.roots,
         report.functions,
         report.built_ins,
+        report.data_bytes,
         out.display()
     );
 }

@@ -480,6 +480,7 @@ mod tests {
     fn a_function_lists_as_the_private_reader_writes_it() {
         let table = PlayerScript {
             texts: vec!["add".to_owned()],
+            data: Vec::new(),
             functions: vec![Function {
                 address: 0x10,
                 nodes: vec![

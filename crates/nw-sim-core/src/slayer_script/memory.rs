@@ -145,6 +145,42 @@ impl Pieces {
     }
 }
 
+/// Byte ranges, merged where they touch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Spans {
+    /// End by start.
+    spans: BTreeMap<i64, i64>,
+}
+
+impl Spans {
+    /// Adds `size` bytes from `offset`.
+    pub fn add(&mut self, offset: i64, size: u32) {
+        let (mut start, mut end) = (offset, offset + i64::from(size));
+        let touching: Vec<(i64, i64)> = self
+            .spans
+            .range(..=end)
+            .rev()
+            .take_while(|(_, held_end)| **held_end >= start)
+            .map(|(held_start, held_end)| (*held_start, *held_end))
+            .collect();
+        for (held_start, held_end) in touching {
+            self.spans.remove(&held_start);
+            start = start.min(held_start);
+            end = end.max(held_end);
+        }
+        self.spans.insert(start, end);
+    }
+
+    /// Whether every one of `size` bytes from `offset` is in a span.
+    #[must_use]
+    pub fn holds(&self, offset: i64, size: u32) -> bool {
+        self.spans
+            .range(..=offset)
+            .next_back()
+            .is_some_and(|(_, end)| *end >= offset + i64::from(size))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,6 +216,16 @@ mod tests {
         assert!(memory.read(12, 4).is_err());
         memory.write(12, 4, Value::Bits(7)).unwrap();
         assert_eq!(memory.read(8, 8).unwrap(), Value::Bits(7 << 32));
+    }
+
+    #[test]
+    fn spans_merge_where_they_touch() {
+        let mut spans = Spans::default();
+        spans.add(0, 4);
+        spans.add(8, 4);
+        assert!(!spans.holds(2, 8));
+        spans.add(4, 4);
+        assert!(spans.holds(2, 8) && spans.holds(0, 12) && !spans.holds(0, 13));
     }
 
     #[test]

@@ -49,6 +49,9 @@ pub enum MachineError {
     /// An offset out of range.
     #[error("offset {0}")]
     Offset(i64),
+    /// A read of program bytes the table does not hold.
+    #[error("the table holds no program bytes at {0:#x}")]
+    NoProgramBytes(u64),
     /// A write to read-only memory.
     #[error("{0:?} is read-only")]
     ReadOnly(Address),
@@ -125,8 +128,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use nw_content::player_script::{
-        Block, Condition, End, FlagKind, Function, Node, Operation, Piece, PlayerScript, TempKey,
-        VarKey,
+        Block, Condition, DataBytes, End, FlagKind, Function, Node, Operation, Piece, PlayerScript,
+        TempKey, VarKey,
     };
 
     use super::*;
@@ -138,6 +141,7 @@ mod tests {
     const CTX: ObjectId = 3;
     const INPUT_ON_SLOT: i64 = 0x770;
     const FIELD: i64 = 0x58;
+    const PROGRAM_DATA: u64 = 0x1_4a32_7900;
 
     /// A host with one object: field reads give the field's offset, a table call gives its
     /// second argument's bits plus the slot plus `bias`.
@@ -416,6 +420,10 @@ mod tests {
         );
         PlayerScript {
             texts: vec!["dec".to_owned(), "add".to_owned(), "add".to_owned()],
+            data: vec![DataBytes {
+                address: PROGRAM_DATA,
+                bytes: vec![0x11, 0x22, 0x33, 0x44],
+            }],
             functions: vec![entry, helper],
         }
     }
@@ -453,6 +461,26 @@ mod tests {
         let returned = machine.run(ENTRY, &Arguments::integers(&[ctx()])).unwrap();
         assert_eq!(returned.integer, Value::Bits(0));
         assert!(!machine.host.written.contains_key(&FIELD));
+    }
+
+    #[test]
+    fn program_bytes_are_the_table_s_and_what_the_code_wrote() {
+        let script = script();
+        let mut machine = Machine::new(&script, TestHost::default()).unwrap();
+        let data = Address {
+            region: Region::Program,
+            offset: PROGRAM_DATA as i64,
+        };
+        assert_eq!(machine.read(data.at(1), 2).unwrap(), Value::Bits(0x3322));
+        assert_eq!(
+            machine.read(data.at(2), 4),
+            Err(MachineError::NoProgramBytes(PROGRAM_DATA + 2))
+        );
+        machine.write(data.at(4), 2, Value::Bits(0x5566)).unwrap();
+        assert_eq!(
+            machine.read(data.at(2), 4).unwrap(),
+            Value::Bits(0x5566_4433)
+        );
     }
 
     #[test]

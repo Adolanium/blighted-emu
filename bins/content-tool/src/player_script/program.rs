@@ -42,7 +42,7 @@ const PRINTABLE: std::ops::Range<u8> = 0x20..0x7f;
 const IMPORT_NAME_MAX: usize = 128;
 /// The sections the reader names.
 pub(super) const READ_ONLY_SECTION: &str = ".rdata";
-const CODE_SECTION: &str = ".text";
+pub(super) const CODE_SECTION: &str = ".text";
 /// A static initializer that copies a read-only constant: `movdqa xmm0, [rip + source]`
 /// (`66 0f 6f 05`, then the 4-byte displacement) right before the store `movaps [rip +
 /// global], xmm0` (`0f 29 05`).

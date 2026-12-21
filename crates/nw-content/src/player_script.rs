@@ -24,7 +24,7 @@ use crate::layout::{ContentLayout, PLAYER_SCRIPT};
 pub const PLAYER_SCRIPT_CONTAINER: ContainerSpec = ContainerSpec {
     magic: *b"NWPS",
     format_version: 1,
-    schema_hash: 1,
+    schema_hash: 2,
 };
 
 /// A node of a function's node list.
@@ -504,6 +504,15 @@ pub struct Function {
     pub blocks: Vec<Block>,
 }
 
+/// Bytes of the program's data as the loaded program holds them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataBytes {
+    /// The first byte's address.
+    pub address: u64,
+    /// The bytes.
+    pub bytes: Vec<u8>,
+}
+
 /// The table.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlayerScript {
@@ -511,6 +520,8 @@ pub struct PlayerScript {
     pub texts: Vec<String>,
     /// The functions, by address.
     pub functions: Vec<Function>,
+    /// The program's data the functions name, by address, with no two runs touching.
+    pub data: Vec<DataBytes>,
 }
 
 /// A bad table file.
@@ -590,6 +601,10 @@ mod tests {
                     operations: Vec::new(),
                     end: End::Return { rax: 0, xmm0: 1 },
                 }],
+            }],
+            data: vec![DataBytes {
+                address: 0x1_4a32_7900,
+                bytes: vec![1, 2, 3],
             }],
         }
     }

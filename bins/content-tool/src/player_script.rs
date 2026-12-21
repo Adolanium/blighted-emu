@@ -18,6 +18,7 @@
 //! The run fails while a function uses a value the reader cannot give where it matters: in a
 //! branch, an address or a callee, also through a direct call ([`needs`]).
 
+mod data;
 mod function;
 mod listing;
 mod needs;
@@ -94,6 +95,8 @@ pub struct PlayerScriptReport {
     pub functions: usize,
     /// The functions they call that are not read (the server's built-ins).
     pub built_ins: usize,
+    /// The bytes of the program's data the table holds.
+    pub data_bytes: usize,
 }
 
 /// Reads the table out of the game program of the install at `game_dir`.
@@ -149,7 +152,9 @@ pub fn build_player_script(
     if !unread.is_empty() {
         return Err(PlayerScriptError::Unread(unread));
     }
+    let data = data::program_data(&image, &functions);
     let report = PlayerScriptReport {
+        data_bytes: data.iter().map(|run| run.bytes.len()).sum(),
         roots: roots.len(),
         functions: functions.len(),
         built_ins: calls
@@ -164,6 +169,7 @@ pub fn build_player_script(
     Ok((
         PlayerScript {
             texts: texts.into_list(),
+            data,
             functions,
         },
         report,
@@ -406,5 +412,9 @@ mod tests {
                 .functions
                 .is_sorted_by_key(|function| function.address)
         );
+        assert!(report.data_bytes > 0);
+        for pair in table.data.windows(2) {
+            assert!(pair[0].address + pair[0].bytes.len() as u64 <= pair[1].address);
+        }
     }
 }
