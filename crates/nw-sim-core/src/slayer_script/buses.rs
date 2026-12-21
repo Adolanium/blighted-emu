@@ -6,7 +6,7 @@
 //! the ALC's entity: a part of one of the player's components, with a function table of its own.
 //! The class of each handler is the class whose constructor connects that part to the bus. The
 //! server gives each handler a host object whose table's slots hold the client's own methods
-//! ([`PlayerHost::interface`]), as [`super::components`] does.
+//! ([`super::components::make_table`]).
 //!
 //! Only the slots that the script's calls of the ctx reach are here (tools repository
 //! `slayer-ctx/slots.tsv`). Any other slot fails the read ([`MachineError::NoField`]).
@@ -186,7 +186,7 @@ pub(super) fn make(host: &mut PlayerHost, ctx: Address) -> Result<(), MachineErr
     ];
     for (field, methods) in handlers {
         let handler = host.object();
-        host.interface(handler, methods)?;
+        super::components::make_table(host, handler, methods)?;
         host.fill(ctx.at(field), QWORD, Value::Address(handler))?;
     }
     Ok(())

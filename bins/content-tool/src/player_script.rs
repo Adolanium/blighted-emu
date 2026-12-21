@@ -147,10 +147,11 @@ const BODY_STATE_ENTRIES: [u64; 16] = [
 ];
 /// The function table of the paperdoll component (its constructor `FUN_14670b4f0` stores it),
 /// and the entries of it the ctx's weapon tests call: the slot of a slot alias (0x118,
-/// `FUN_14682f420`) and whether a slot is active (0x140, `FUN_14684ed80`). Its entries 0x130,
+/// `FUN_14682f420`), whether a slot is active (0x140, `FUN_14684ed80`) and whether it is
+/// sheathed (0x220, `FUN_14684eb40`, which asks the interface). Its entries 0x130,
 /// the item in a slot, and 0x200 to 0x218, the use tests of that item, the server answers.
 const PAPERDOLL_TABLE: u64 = 0x1_4853_A220;
-const PAPERDOLL_ENTRIES: [u64; 2] = [0x118, 0x140];
+const PAPERDOLL_ENTRIES: [u64; 3] = [0x118, 0x140, 0x220];
 /// The function table of the paperdoll's interface at its offset 0x98 (the constructor stores
 /// it), and the entries of it the ctx calls: the item of an alias's slot (0x48,
 /// `FUN_146800250`), the slot an alias holds now (0x78, `FUN_1467eb620`, from the active map),
@@ -674,9 +675,9 @@ fn decode_ranges(
 }
 
 /// Whether the reader follows a call to `callee` of a script or runtime function: when it lies in
-/// the [`READ_AREAS`].
+/// the [`READ_AREAS`] and neither the machine nor the server's host runs it itself.
 fn in_read_area(callee: u64) -> bool {
-    READ_AREAS.iter().any(|area| area.contains(&callee))
+    READ_AREAS.iter().any(|area| area.contains(&callee)) && outside_library(callee)
 }
 
 /// Whether the reader follows a call to `callee` of the template's build: when neither the
@@ -1068,6 +1069,9 @@ mod tests {
     /// A function that writes its fifth argument's slot on one path only (`FUN_14608c600`).
     const ONE_PATH_ARGUMENT_WRITE: u64 = 0x1_4608_c600;
     const FIRST_STACK_ARGUMENT_SLOT: i64 = 0x28;
+    /// The slot of a slot alias (`FUN_1467eb620`): it walks one of two lists it puts on its stack.
+    const STACK_LIST_WALK: u64 = 0x1_467e_b620;
+    const STACK_LISTS: usize = 2;
     /// The invoker and the manager of the function `FUN_14608c600` stores (its table in the
     /// program's data, `0x149f3e6d0`): callbacks of a script root.
     const STORED_LAMBDA: [u64; 2] = [0x1_4609_1ab0, 0x1_4609_1c90];
@@ -1089,10 +1093,8 @@ mod tests {
     /// `0x149e96370`).
     const DATA_BASE_CONSTRUCTOR: u64 = 0x1_4029_aa10;
     const STORED_FUNCTION_MANAGER: u64 = 0x1_424b_8690;
-    /// The ctx's constructor, and the function of the ctx's class the table leaves out: one an
-    /// entry reaches (`0x1448a3d20`, entry 0x12d0) that reads a stack slot its other path set.
+    /// The ctx's constructor.
     const CTX_CONSTRUCTOR: u64 = 0x1_4488_9e30;
-    const LEFT_OUT: [u64; 1] = [0x1_416a_fc90];
     /// The bytes of the program's thread-local template (its TLS directory: raw data
     /// `0x14977af00..0x14977e718`, no zero fill).
     const THREAD_TEMPLATE_BYTES: usize = 0x3818;
@@ -1234,12 +1236,16 @@ mod tests {
         assert_eq!(stack.len(), STACK_JUMP_ARGUMENTS);
         assert_eq!(stack[..2], [Node::StackArg(5), Node::StackArg(6)]);
         assert!(matches!(stack[2], Node::Join(_)));
+        let lists = table.function(STACK_LIST_WALK).unwrap();
+        let stores = lists.blocks.iter().flat_map(|block| &block.operations);
+        let stores = stores.filter(|operation| matches!(operation, Operation::Store { .. }));
+        assert_eq!(stores.count(), STACK_LISTS);
         assert!(own_stack_variables_set_on_every_edge(
             &table,
             ONE_PATH_ARGUMENT_WRITE
         ));
         assert!(report.data_bytes > 0);
-        assert_eq!(report.left_out, LEFT_OUT);
+        assert!(report.left_out.is_empty());
         /// The item classes of the program (research findings 2026-12-20: 162 names, from
         /// `eItemClass_INVALID` 0 to `eItemClass_UI_Charms` 0xb4), and some the ctx's weapon
         /// tests read: the sword test (ctx 0xbc8, `FUN_14489ddc0`) tests bit 0x73.
@@ -1340,7 +1346,7 @@ mod tests {
         for entry in ctx_entries {
             assert_eq!(
                 table.function(entry).is_some(),
-                !LEFT_OUT.contains(&entry) && !HOST_FUNCTIONS.contains(&entry),
+                !HOST_FUNCTIONS.contains(&entry),
                 "{entry:#x}"
             );
         }
