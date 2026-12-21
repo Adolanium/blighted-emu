@@ -60,7 +60,7 @@ pub const EXPECTED_SHA256: &str =
 pub const OFFICIAL_EXE_NAME: &str = "NewWorld.exe";
 /// The one-time backup of the official client.
 pub const BACKUP_EXE_NAME: &str = "NewWorld.exe.orig";
-/// The patched copy the launcher starts.
+/// The patched copy the launcher starts. The launcher never starts the retail exe.
 pub const PATCHED_EXE_NAME: &str = "BlightedNewWorld.exe";
 /// Marker next to the patched copy: it records the official and patched file
 /// facts at the last confirmed build, so an unchanged pair skips the rebuild.
@@ -960,13 +960,26 @@ pub enum PatchOutcome {
     Built,
 }
 
+/// The official exe next to the patched copy at `patched`: the file the copy is made from.
+pub fn official_exe_for(patched: &Path) -> PathBuf {
+    patched.with_file_name(OFFICIAL_EXE_NAME)
+}
+
+/// Whether `path` names the patched copy, so writing or starting it never touches the retail exe.
+pub fn is_patched_copy(path: &Path) -> bool {
+    path.file_name() == Some(std::ffi::OsStr::new(PATCHED_EXE_NAME))
+}
+
 /// Make sure the patched copy next to `patched` is current for its sibling
 /// `NewWorld.exe`. Builds or rebuilds it when missing or stale; skips the work
 /// when a marker shows both files are unchanged since the last build. On
 /// Windows the AWS loopback-proxy edits are included; on Linux they are not
 /// (the launcher's private hosts file carries those names there).
 pub fn ensure_patched(patched: &Path) -> Result<PatchOutcome, PatchError> {
-    let official = patched.with_file_name(OFFICIAL_EXE_NAME);
+    if !is_patched_copy(patched) {
+        return Err(PatchError::NotPatchedCopy(patched.to_path_buf()));
+    }
+    let official = official_exe_for(patched);
     if !official.is_file() {
         return Err(PatchError::MissingOfficial(official));
     }
@@ -1157,6 +1170,13 @@ pub enum PatchError {
         .0.display()
     )]
     MissingOfficial(PathBuf),
+    /// The Game option does not name the patched copy, so writing it would replace another file.
+    #[error(
+        "{} is not the patched {PATCHED_EXE_NAME}: set the Game option to \
+         <Bin64>/{PATCHED_EXE_NAME} (see docs/client-patch.md)",
+        .0.display()
+    )]
+    NotPatchedCopy(PathBuf),
     /// The official exe is not the build the signatures were derived from.
     #[error(
         "the client is not build {EXPECTED_BUILD}: its SHA-256 is {actual}, not the expected \
@@ -1697,6 +1717,30 @@ mod tests {
             None,
             "a marker of no revision"
         );
+    }
+
+    #[test]
+    fn ensure_patched_never_writes_over_another_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let official = dir.path().join(OFFICIAL_EXE_NAME);
+        fs::write(&official, b"retail").expect("official");
+        assert!(matches!(
+            ensure_patched(&official),
+            Err(PatchError::NotPatchedCopy(path)) if path == official
+        ));
+        assert_eq!(fs::read(&official).expect("read"), b"retail");
+        assert!(!dir.path().join(BACKUP_EXE_NAME).exists());
+    }
+
+    #[test]
+    fn the_official_exe_is_next_to_the_patched_copy() {
+        let patched = Path::new("/games/New World/Bin64").join(PATCHED_EXE_NAME);
+        assert_eq!(
+            official_exe_for(&patched),
+            Path::new("/games/New World/Bin64").join(OFFICIAL_EXE_NAME)
+        );
+        assert!(is_patched_copy(&patched));
+        assert!(!is_patched_copy(&official_exe_for(&patched)));
     }
 
     #[test]

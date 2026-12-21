@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
 use crate::mirror::{BWRAP_PROGRAM, NetworkFiles, bwrap_arguments};
+use crate::patch_client::{PATCHED_EXE_NAME, is_patched_copy};
 
 use nw_protocol::launcher_api::{SESSION_PLACEHOLDER, is_forbidden_host};
 use reqwest::Url;
@@ -350,18 +351,18 @@ pub fn append_override_config(mut arguments: Vec<String>, path: Option<&str>) ->
     arguments
 }
 
-/// The direct launch from the options, refused when it is missing or uses the retail prefix.
+/// The direct launch from the options, refused when it is missing, is not the patched copy or
+/// uses the retail prefix.
 pub fn checked_direct_launch(launch: Option<DirectLaunch>) -> Result<DirectLaunch, GameError> {
     let launch = launch.ok_or(GameError::NoDirectLaunch)?;
+    if !is_patched_copy(&launch.exe) {
+        return Err(GameError::NotPatchedExe(launch.exe));
+    }
     if is_retail_prefix(&launch.compat_data) {
         return Err(GameError::RetailPrefix(launch.compat_data));
     }
     Ok(launch)
 }
-
-/// The patched client copy (`scripts/patch-client.py`). The Windows launcher starts only this,
-/// never the retail `NewWorld.exe`.
-pub const PATCHED_EXE_NAME: &str = "BlightedNewWorld.exe";
 
 /// A native Windows launch: the patched game executable started directly, with no `bwrap`, no
 /// Proton and no Easy Anti-Cheat. The private network view there is the launcher's loopback proxy
@@ -378,7 +379,7 @@ pub struct WindowsLaunch {
 #[cfg(any(windows, test))]
 pub fn checked_windows_launch(launch: Option<WindowsLaunch>) -> Result<WindowsLaunch, GameError> {
     let launch = launch.ok_or(GameError::NoWindowsLaunch)?;
-    if launch.exe.file_name() != Some(std::ffi::OsStr::new(PATCHED_EXE_NAME)) {
+    if !is_patched_copy(&launch.exe) {
         return Err(GameError::NotPatchedExe(launch.exe));
     }
     Ok(launch)
@@ -683,6 +684,14 @@ mod tests {
         assert!(matches!(
             checked_direct_launch(None),
             Err(GameError::NoDirectLaunch)
+        ));
+        let retail_exe = DirectLaunch {
+            exe: PathBuf::from("/games/New World/Bin64/NewWorld.exe"),
+            ..launch(OWN_PREFIX)
+        };
+        assert!(matches!(
+            checked_direct_launch(Some(retail_exe)),
+            Err(GameError::NotPatchedExe(path)) if path == Path::new("/games/New World/Bin64/NewWorld.exe")
         ));
     }
 

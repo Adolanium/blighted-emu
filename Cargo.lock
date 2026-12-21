@@ -2969,6 +2969,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "windows-native-keyring-store",
+ "windows-registry",
 ]
 
 [[package]]

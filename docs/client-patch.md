@@ -483,10 +483,17 @@ Linux, `%APPDATA%` on Windows). The Settings section shows the exact file.
 | Extra environment | `NAME=value` lines for the game process; `#` starts a comment | yes | yes |
 
 At start, the launcher finds the Steam install, its libraries
-(`steamapps/libraryfolders.vdf`), the patched copy in `steamapps/common/New World/Bin64`, and
-the Proton builds in `compatibilitytools.d` and `steamapps/common`. It fills an empty Game or
-Steam option from what it finds. The Find paths button scans again. Each path shows a state
-word: `found`, `missing` or `not set`. The prefix shows `default`, `found`, `new` or `retail`.
+(`steamapps/libraryfolders.vdf`), the game in `steamapps/common/New World/Bin64`, and the
+Proton builds in `compatibilitytools.d` and `steamapps/common`. It fills an empty Game or Steam
+option from what it finds. The Find paths button scans again. The Game path is always
+`<Bin64>/BlightedNewWorld.exe`: of the first library that has the patched copy, else of the
+first library that has `NewWorld.exe`. So a first install gets its Game path before the copy
+exists; Play makes the copy.
+
+Each path shows a state word: `found`, `missing` or `not set`. Game also shows `made at play`
+when the copy is not made yet but `NewWorld.exe` is next to it, and `not patched` when the path
+does not end in `BlightedNewWorld.exe` (Play refuses it, and never writes over another file).
+The prefix shows `default`, `found`, `new` or `retail`.
 
 The older environment variables still fill an option that is empty: `NW_LAUNCHER_GAME_EXE`,
 `NW_LAUNCHER_PROTON`, `NW_LAUNCHER_STEAM_COMPAT_DATA`, `NW_LAUNCHER_STEAM_CLIENT_INSTALL` and
@@ -548,8 +555,12 @@ five AWS SDK clients there. The proxy checks the mirror certificate of the serve
 server.
 
 The launcher starts the patched exe directly (no Proton, no `bwrap`). It needs only the Game
-option: the path of `<Bin64>\BlightedNewWorld.exe`. When the copy exists, the launcher finds it
-in the Steam libraries. Windows does not show the Proton options.
+option: the path of `<Bin64>\BlightedNewWorld.exe`. The launcher finds it in the Steam
+libraries, also on a first install before the copy exists (from the `NewWorld.exe` next to it).
+It looks for the Steam install in the folder Steam wrote in the registry
+(`HKEY_CURRENT_USER\Software\Valve\Steam` `SteamPath`, then
+`HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Valve\Steam` `InstallPath`), then in
+`%ProgramFiles(x86)%\Steam`. Windows does not show the Proton options.
 
 Steam must run with a user logged in, as on Linux. Steam can be offline (see the offline Steam
 ticket change). The launcher sets `SteamAppId` and `SteamGameId` to `1063730` for the game
@@ -571,8 +582,9 @@ You need a Windows PC with Steam and New World installed, and the project launch
    Expect `patched copy: OK`. This writes `NewWorld.exe.orig` and `BlightedNewWorld.exe`. It
    never changes `NewWorld.exe`.
 2. Start Steam and log in.
-3. Start `BlightedLauncher.exe`. In Options, make sure that Game shows `found` for
-   `<Bin64>\BlightedNewWorld.exe`. If it does not, type the path or press Find paths.
+3. Start `BlightedLauncher.exe`. In Options, make sure that Game shows `found` (or
+   `made at play` before the first play) for `<Bin64>\BlightedNewWorld.exe`. If it does not,
+   type the path or press Find paths.
 4. Log in to the community server in the launcher and press play.
 5. Pass: the game gets to character select with the remote-config layers of the server (the
    same client-read values as on Linux: UI flags and feature toggles). Make sure that the

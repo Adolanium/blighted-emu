@@ -66,6 +66,8 @@ tauri-build = { version = "2.7.4" }
 tauri-plugin-updater = { version = "2.14.1" }
 # Windows launcher only: a message box for errors before its window opens (it has no console).
 rfd = { version = "0.18.0", default-features = false }
+# Windows launcher only: Steam's install folder from the registry (Find paths).
+windows-registry = { version = "0.6.1", default-features = false, features = ["std"] }
 proc-macro2 = { version = "1.0.107", default-features = false, features = ["proc-macro"] }
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 quick-xml = { version = "0.42.0", default-features = false, features = ["serialize"] }

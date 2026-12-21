@@ -16,9 +16,7 @@ use serde::Serialize;
 
 use crate::api::{ApiError, LauncherApi, discord_login_page};
 use crate::aws_proxy::AwsProxy;
-use crate::game::{
-    PATCHED_EXE_NAME, append_override_config, game_arguments, is_retail_prefix, open_outside,
-};
+use crate::game::{append_override_config, game_arguments, is_retail_prefix, open_outside};
 #[cfg(not(windows))]
 use crate::game::{checked_direct_launch, start_game};
 #[cfg(any(windows, test))]
@@ -26,7 +24,7 @@ use crate::game::{checked_windows_launch, start_game_windows};
 #[cfg(not(windows))]
 use crate::mirror::{NETWORK_DIR, write_network_files};
 use crate::options::{DEFAULT_PREFIX_DIR, LaunchOptions, ProtonSwitch};
-use crate::patch_client::ensure_patched;
+use crate::patch_client::{PATCHED_EXE_NAME, ensure_patched, is_patched_copy, official_exe_for};
 use crate::patch_lua::ensure_lua_patched;
 use crate::server::api_base_url;
 use crate::settings::{Settings, ThemeChoice, TokenVault, platform_vault, same_server};
@@ -97,9 +95,17 @@ impl Status {
     }
 }
 
+/// The Game state word when the patched copy is not made yet but the official exe is next to it:
+/// Play makes the copy.
+pub const GAME_MADE_AT_PLAY_WORD: &str = "made at play";
+/// The Game state word when the path does not name the patched copy (Play refuses it).
+pub const GAME_NOT_PATCHED_WORD: &str = "not patched";
+
 /// What a path option must point at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathCheck {
+    /// The patched game copy: found, or made at play from the official exe next to it.
+    GameExe,
     /// A file needed to play.
     RequiredFile,
     /// A folder needed to play.
@@ -121,9 +127,15 @@ pub fn path_state(value: &str, check: PathCheck) -> (Tone, &'static str) {
         PathCheck::Prefix => (Tone::Idle, "new"),
         PathCheck::OptionalFile if value.is_empty() => (Tone::Idle, "not set"),
         _ if value.is_empty() => (Tone::Fault, "not set"),
+        PathCheck::GameExe if !is_patched_copy(path) => (Tone::Fault, GAME_NOT_PATCHED_WORD),
         PathCheck::RequiredFolder if path.is_dir() => (Tone::Ready, "found"),
-        PathCheck::RequiredFile | PathCheck::OptionalFile if path.is_file() => {
+        PathCheck::GameExe | PathCheck::RequiredFile | PathCheck::OptionalFile
+            if path.is_file() =>
+        {
             (Tone::Ready, "found")
+        }
+        PathCheck::GameExe if official_exe_for(path).is_file() => {
+            (Tone::Ready, GAME_MADE_AT_PLAY_WORD)
         }
         _ => (Tone::Fault, "missing"),
     }
@@ -952,7 +964,7 @@ impl Session {
             "Game",
             &options.game_exe,
             PATCHED_EXE_NAME.to_owned(),
-            PathCheck::RequiredFile,
+            PathCheck::GameExe,
         )];
         if USES_PROTON {
             rows.push((
@@ -1400,6 +1412,29 @@ mod tests {
         for (value, check, state) in cases {
             assert_eq!(path_state(value, check), state, "{value:?} {check:?}");
         }
+    }
+
+    #[test]
+    fn the_game_row_knows_play_makes_the_copy() {
+        let dir = tempfile::tempdir().expect("dir");
+        let copy = dir.path().join(PATCHED_EXE_NAME);
+        let official = official_exe_for(&copy);
+        let state = |path: &Path| path_state(&path.display().to_string(), PathCheck::GameExe);
+        assert_eq!(state(&copy), (Tone::Fault, "missing"), "neither file");
+        std::fs::write(&official, "").expect("official");
+        assert_eq!(
+            state(&copy),
+            (Tone::Ready, GAME_MADE_AT_PLAY_WORD),
+            "official exe there, copy not made yet"
+        );
+        std::fs::write(&copy, "").expect("copy");
+        assert_eq!(state(&copy), (Tone::Ready, "found"), "copy made");
+        assert_eq!(
+            state(&official),
+            (Tone::Fault, GAME_NOT_PATCHED_WORD),
+            "the retail exe is never the game path"
+        );
+        assert_eq!(path_state("", PathCheck::GameExe), (Tone::Fault, "not set"));
     }
 
     #[test]

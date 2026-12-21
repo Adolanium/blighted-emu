@@ -39,6 +39,7 @@ tokio-rustls.workspace = true
 keyring-core.workspace = true
 rfd.workspace = true
 windows-native-keyring-store.workspace = true
+windows-registry.workspace = true
 
 [build-dependencies]
 tauri-build.workspace = true
