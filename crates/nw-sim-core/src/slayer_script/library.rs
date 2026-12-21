@@ -544,6 +544,7 @@ mod tests {
             data: Vec::new(),
             thread_template: Vec::new(),
             item_classes: Vec::new(),
+            paperdoll_slots: Vec::new(),
         }
     }
 

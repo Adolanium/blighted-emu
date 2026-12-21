@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The player's Slayer script as programs (`combat/player-script.bin`, written by `content-tool
 //! player-script`, read here): the client's compiled script functions, read out of the game
-//! program of the install, for the server to run as the client runs them.
+//! program of the install, for the server to run as the client runs them, with the game data
+//! those functions read that the server's objects hold for them: the program's item classes and
+//! the player's paperdoll slot data.
 //!
 //! A function is blocks of operations over values. A value is a node of the function's node list
 //! ([`NodeId`]); nodes are shared, so a value the code uses twice is stored once. A value names
@@ -24,7 +26,7 @@ use crate::layout::{ContentLayout, PLAYER_SCRIPT};
 pub const PLAYER_SCRIPT_CONTAINER: ContainerSpec = ContainerSpec {
     magic: *b"NWPS",
     format_version: 1,
-    schema_hash: 6,
+    schema_hash: 7,
 };
 
 /// A node of a function's node list.
@@ -516,6 +518,9 @@ pub struct PlayerScript {
     /// The program's item classes (`eItemClass_`), by number: the numbers of the bits of an item
     /// definition's class set.
     pub item_classes: Vec<ItemClass>,
+    /// The slot data of the player's paperdoll (the slot database the player slice's paperdoll
+    /// component names), in file order.
+    pub paperdoll_slots: Vec<PaperdollSlot>,
 }
 
 /// An item class of the program.
@@ -525,6 +530,22 @@ pub struct ItemClass {
     pub number: u32,
     /// Its name with no `eItemClass_`: the name the item tables' `ItemClass` cells use.
     pub name: String,
+}
+
+/// A paperdoll slot's data (`SlotData`, its fields as the client's reflection `FUN_1468f6390`
+/// names them).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaperdollSlot {
+    /// `Slot Type`: the slot.
+    pub slot: u32,
+    /// `Can Be Sheathed`.
+    pub can_be_sheathed: bool,
+    /// `Can Be Active`.
+    pub can_be_active: bool,
+    /// `Counts Toward Equip Load`.
+    pub counts_toward_equip_load: bool,
+    /// `Counts Toward Equip Load When Unsheathed`.
+    pub counts_toward_equip_load_when_unsheathed: bool,
 }
 
 /// A bad table file.
@@ -613,6 +634,13 @@ mod tests {
             item_classes: vec![ItemClass {
                 number: 0x6e,
                 name: "Bow".to_owned(),
+            }],
+            paperdoll_slots: vec![PaperdollSlot {
+                slot: 0x18,
+                can_be_sheathed: true,
+                can_be_active: true,
+                counts_toward_equip_load: false,
+                counts_toward_equip_load_when_unsheathed: false,
             }],
         }
     }

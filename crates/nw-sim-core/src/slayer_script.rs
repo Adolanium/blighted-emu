@@ -19,7 +19,8 @@ pub use library::{Environment, Library};
 pub use machine::{Arguments, Host, Machine, Returned, Target};
 pub use memory::Pieces;
 pub use player::{
-    HOST_FUNCTIONS, PlayerBody, PlayerHost, PlayerObjects, make_player, set_body, set_input,
+    HOST_FUNCTIONS, PlayerBody, PlayerGear, PlayerHost, PlayerObjects, WornItem, make_player,
+    set_body, set_gear, set_input,
 };
 pub use template::{build_template, make_instance};
 pub use value::{Address, Code, Flags, Instruction, ObjectId, Region, Value};
@@ -114,6 +115,12 @@ pub enum MachineError {
     /// A character shape the client's code asks for that the server's character has not.
     #[error("the client asks for character shape {0}, which the server's character has not")]
     NoShape(u128),
+    /// An item class of the server's item that the client's program has not.
+    #[error("the server's item class {0} is none of the client's")]
+    NoItemClass(String),
+    /// A paperdoll slot of the server's item that the client's paperdoll has not.
+    #[error("the server's item is in paperdoll slot {0}, which the client's paperdoll has not")]
+    NoSlot(u32),
     /// A lock another thread holds.
     #[error("{0:?} is held by another thread")]
     Locked(Address),
@@ -162,8 +169,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use nw_content::player_script::{
-        Block, Condition, DataBytes, End, FlagKind, Function, Node, Operation, Piece,
-        PlayerScript, Register, TempKey, VarKey,
+        Block, Condition, DataBytes, End, FlagKind, Function, Node, Operation, Piece, PlayerScript,
+        Register, TempKey, VarKey,
     };
 
     use super::*;
@@ -470,6 +477,7 @@ mod tests {
             }],
             thread_template: Vec::new(),
             item_classes: Vec::new(),
+            paperdoll_slots: Vec::new(),
             functions: vec![entry, helper],
         }
     }
@@ -571,6 +579,7 @@ mod tests {
             }
         ));
     }
+
     /// A function that jumps to another with its own stack arguments as they are
     /// (`own_stack`), or as a call that does not return passes them (only those it lists).
     fn jump_script(own_stack: bool) -> PlayerScript {

@@ -18,8 +18,13 @@
 //! - the ALC's client facet at [`ALC_CLIENT_FACET`], whose character resize the server
 //!   answers with the player's own character shape ([`PlayerHost::shape`]);
 //! - the components the ALC's cache holds at [`ALC_COMPONENTS`]: the character component and
-//!   the traversal component, filled with the player slice's character shapes.
+//!   the traversal component, filled with the player slice's character shapes, and the
+//!   paperdoll component ([`set_gear`]), filled with the server's slot maps and worn items.
 
+use std::collections::BTreeMap;
+
+use nw_content::player_script::PaperdollSlot;
+use nw_messages::SlotBits;
 use nw_messages::client_input::{Bit8, InputRecord};
 
 use super::MachineError;
@@ -144,9 +149,14 @@ const TRUE: u128 = 1;
 ///   type at its second argument (`CharacterControllerResizeTypes`), with the radius and half
 ///   line of that shape. The server's character takes that shape.
 const FACET_RESIZE: u64 = 0x1_4486_4ac0;
-/// The client functions the host answers that the client's code calls directly: the table
-/// leaves them out, so that the machine asks the host for them.
-pub const HOST_FUNCTIONS: [u64; 1] = [FACET_RESIZE];
+/// The client functions the host answers: the table leaves them out, so that the machine asks
+/// the host for them.
+pub const HOST_FUNCTIONS: [u64; 4] = [
+    FACET_RESIZE,
+    PAPERDOLL_SLOT_ITEM,
+    PAPERDOLL_SHEATHED,
+    ITEM_DEFINITION,
+];
 
 /// Where the ALC holds its client facet: the facet maker `FUN_1448394e0` makes the
 /// `ActionListComponentClientFacet` (`FUN_14482c2b0`) and stores it here. The ALC's entry
@@ -168,6 +178,8 @@ const CACHE_FIELDS: i64 = 0x1a8;
 /// `GatherableControllerComponent` (0x90), `AITargetSelectorComponent` (0x178) and
 /// `BlackboardComponent` (0x188).
 const ABSENT_COMPONENTS: [i64; 4] = [0x30, 0x90, 0x178, 0x188];
+/// - the `PaperdollComponent`;
+const COMPONENT_PAPERDOLL: i64 = 0x8;
 /// - the `TraversalComponent` (`FUN_14416f780`);
 const COMPONENT_TRAVERSAL: i64 = 0x40;
 /// - the `CharacterComponent` (`FUN_141798d90`).
@@ -195,6 +207,74 @@ const RESIZE_HALF_LINES: [(CapsuleShape, i64); 3] = [
     (CapsuleShape::Prone, 0xc),
     (CapsuleShape::Mount, 0x10),
 ];
+/// The paperdoll component's tables, as its constructor `FUN_14670b4f0` sets them: its table at
+/// `+0` and its interface's at `+0x98`. The script's weapon tests (the ctx's entries `0xba0`,
+/// `0xbc8` and the other item class tests) ask the table's entry `0x118` (`FUN_14682f420`) for
+/// the slot of a slot alias, which asks the interface's entry `0x78` (`FUN_1467eb620`): client
+/// code the machine runs, on the active map and the items in the slots.
+const PAPERDOLL_TABLE: i64 = 0x1_4853_a220;
+const PAPERDOLL_INTERFACE: i64 = 0x98;
+const PAPERDOLL_INTERFACE_TABLE: i64 = 0x1_4853_a6d8;
+/// The paperdoll's slot maps, one bit per slot id in a qword: the active map (`+0x1c8`), the
+/// sheathe map (`+0x1d0`) and the attached map (`+0x1d8`). The replica reader `FUN_146772d80`
+/// copies the replica's `activeMap` to the first; it compares the replica's `sheatheMap` and
+/// `itemSlotsAttachmentStatus` (the field names: the replica's constructor `FUN_14670e8e0`) with
+/// the other two and sets each bit that differs (the interface's entry `0xa8` and the table's
+/// entry `0x248`). The server fills them with the maps it sends the client.
+const PAPERDOLL_ACTIVE: i64 = 0x1c8;
+/// The paperdoll's slot database (its asset's data, which the constructor's `FUN_1469272f0`
+/// keeps), from the slot database the player slice names
+/// ([`nw_content::player_script::PlayerScript::paperdoll_slots`]): its list of slot data from
+/// `+0x50` to the end at `+0x58`, which `FUN_146841840` walks for a slot (the table's entry
+/// `0x118` asks it of a slot that is no alias). A slot's data is [`SLOT_DATA_BYTES`] bytes: its
+/// slot at `+0x8` and its four flags from `+0xc` (`SlotData`, `FUN_1468f6390`).
+const PAPERDOLL_SLOT_DATABASE: i64 = 0x25b0;
+const SLOT_DATABASE_FIRST: i64 = 0x50;
+const SLOT_DATABASE_END: i64 = 0x58;
+const SLOT_DATA_BYTES: i64 = 0x10;
+const SLOT_DATA_SLOT: i64 = 0x8;
+const SLOT_DATA_FLAGS: i64 = 0xc;
+const PAPERDOLL_SHEATHED_MAP: i64 = 0x1d0;
+const PAPERDOLL_ATTACHED: i64 = 0x1d8;
+/// The table's entry `0x130` (`FUN_146800290`): the address of the hold of the item in a slot
+/// below [`PAPERDOLL_SLOTS`] (the item, then its count's holder; `FUN_14682fd10` finds it in the
+/// paperdoll's item map), and for any other slot, and a slot with no item, the address of an
+/// empty hold (`FUN_14666c290`). The host answers it from the items the server's player wears.
+const PAPERDOLL_SLOT_ITEM: u64 = 0x1_4680_0290;
+const PAPERDOLL_SLOTS: u32 = 0x32;
+/// The interface's entry `0xa0` (`FUN_14684eb80`): whether a slot of at most [`LAST_SLOT`]
+/// (`FUN_145c6a7a0`) is sheathed, from the paperdoll's own sheathe map or, while the paperdoll's
+/// client facet predicts, from the replica's `sheatheMap` (the facet's `+0x500`, then `+0x7d0`).
+/// On the server both are the map the server sends, so the host answers from the paperdoll's
+/// sheathe map.
+const PAPERDOLL_SHEATHED: u64 = 0x1_4684_eb80;
+const LAST_SLOT: i32 = 0x31;
+/// An item's table's entry `0x140`, `FUN_145c48e50`, which the tables of the item classes hold
+/// there: the item's definition, the item database's record of the item's id (`+0x40`), from
+/// its `+0x2f8`. The table of the server's items holds this entry alone, and the host answers
+/// it.
+const ITEM_DEFINITION_ENTRY: i64 = 0x140;
+const ITEM_DEFINITION: u64 = 0x1_45c4_8e50;
+/// The definition's item classes, which `FUN_145c5f680` tests: a bit per class number
+/// ([`nw_content::player_script::PlayerScript::item_classes`]), in [`ITEM_CLASS_WORDS`] words
+/// from `+0x98`.
+const DEFINITION_CLASSES: i64 = 0x98;
+const ITEM_CLASS_WORDS: usize = 6;
+/// An item hold's fields: the item, then the holder of its count.
+const HOLD_ITEM: i64 = 0x0;
+const HOLD_BYTES: u32 = 2 * QWORD;
+/// The host's first objects, which [`PlayerHost::new`] makes: the hold of no item (both fields
+/// 0), and the table of the server's items, which [`make_player`] fills
+/// ([`ITEM_DEFINITION_ENTRY`]).
+const EMPTY_HOLD: Address = Address {
+    region: Region::Object(0),
+    offset: 0,
+};
+const ITEM_TABLE: Address = Address {
+    region: Region::Object(1),
+    offset: 0,
+};
+
 /// The ctx's fields its constructor `FUN_144889e30` sets to a component of the cache (the ctx
 /// field, the cache field): `PaperdollComponent`, `PlayerComponent`, `GritComponent`,
 /// `StatusEffectsComponent`, `StatMultiplierTableComponent`, `StaminaComponent`,
@@ -317,6 +397,16 @@ pub struct PlayerHost {
     states: Vec<InputState>,
     /// The shape of the player's character, as the script last asked for it.
     shape: CapsuleShape,
+    /// The objects of the item of each slot the player wore one in ([`set_gear`]).
+    worn: BTreeMap<u32, WornObjects>,
+}
+
+/// The objects of the item in a paperdoll slot: its hold, the item and its definition.
+#[derive(Debug, Clone, Copy)]
+struct WornObjects {
+    hold: Address,
+    item: Address,
+    definition: Address,
 }
 
 impl PlayerHost {
@@ -325,8 +415,10 @@ impl PlayerHost {
     /// ([`nw_content::player_abilities::PlayerAbilities::inputs`]).
     #[must_use]
     pub fn new(entity: u64, inputs: &[String]) -> Self {
+        let mut empty_hold = Object::default();
+        empty_hold.filled.add(HOLD_ITEM, HOLD_BYTES);
         Self {
-            objects: Vec::new(),
+            objects: vec![empty_hold, Object::default()],
             entity,
             inputs: inputs
                 .iter()
@@ -334,6 +426,7 @@ impl PlayerHost {
                 .collect(),
             states: vec![InputState::default(); inputs.len()],
             shape: CapsuleShape::Default,
+            worn: BTreeMap::new(),
         }
     }
 
@@ -375,6 +468,23 @@ impl PlayerHost {
         };
         self.object_mut(id, at.offset)?.filled.add(at.offset, size);
         Ok(())
+    }
+
+    /// The objects of the item in `slot`, made the first time: its hold, the item with the
+    /// table of the server's items, and its definition.
+    fn worn_objects(&mut self, slot: u32) -> Result<WornObjects, MachineError> {
+        if let Some(worn) = self.worn.get(&slot) {
+            return Ok(*worn);
+        }
+        let worn = WornObjects {
+            hold: self.object(),
+            item: self.object(),
+            definition: self.object(),
+        };
+        self.fill_zeros(worn.hold, HOLD_BYTES)?;
+        self.fill(worn.item, QWORD, Value::Address(ITEM_TABLE))?;
+        self.worn.insert(slot, worn);
+        Ok(worn)
     }
 
     fn object_mut(&mut self, id: ObjectId, offset: i64) -> Result<&mut Object, MachineError> {
@@ -448,6 +558,42 @@ impl Host for PlayerHost {
                     .ok_or(MachineError::NoShape(resize))?;
                 Ok(Returned::integer(Value::Bits(0)))
             }
+            Target::Code(Code::Function(PAPERDOLL_SLOT_ITEM)) => {
+                let slot = slot_argument(arguments)?;
+                let hold = u32::try_from(slot)
+                    .ok()
+                    .and_then(|slot| machine.host.worn.get(&slot))
+                    .map_or(EMPTY_HOLD, |worn| worn.hold);
+                Ok(Returned::integer(Value::Address(hold)))
+            }
+            Target::Code(Code::Function(PAPERDOLL_SHEATHED)) => {
+                let slot = slot_argument(arguments)?;
+                let interface = arguments.integers[0].address()?;
+                let map = interface.at(PAPERDOLL_SHEATHED_MAP - PAPERDOLL_INTERFACE);
+                let bit =
+                    u32::try_from(slot).map_err(|_| MachineError::NoSlot(slot.cast_unsigned()))?;
+                let sheathed =
+                    slot <= LAST_SLOT && machine.read(map, QWORD)?.bits()? >> bit & 1 == 1;
+                Ok(Returned::integer(Value::Bits(u128::from(sheathed))))
+            }
+            Target::Slot {
+                table: ITEM_TABLE,
+                slot,
+            } => match machine.read(ITEM_TABLE.at(slot), QWORD)? {
+                Value::Code(code) => machine.call(Target::Code(code), arguments),
+                other => Err(MachineError::NotCode(other)),
+            },
+            Target::Code(Code::Function(ITEM_DEFINITION)) => {
+                let item = arguments.integers[0].address()?;
+                let definition = machine
+                    .host
+                    .worn
+                    .values()
+                    .find(|worn| worn.item == item)
+                    .ok_or(MachineError::NotAddress(Value::Address(item)))?
+                    .definition;
+                Ok(Returned::integer(Value::Address(definition)))
+            }
             target => Err(MachineError::NoCall(target)),
         }
     }
@@ -484,8 +630,33 @@ pub struct PlayerBody {
     pub on_character: bool,
 }
 
+/// The server's paperdoll of a player that the script reads: the slot maps the server sends the
+/// client (`activeMap`, `sheatheMap`, `itemSlotsAttachmentStatus`) and the items the player
+/// wears.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlayerGear {
+    /// The active map.
+    pub active: SlotBits,
+    /// The sheathe map.
+    pub sheathed: SlotBits,
+    /// The attached map.
+    pub attached: SlotBits,
+    /// The worn items.
+    pub worn: Vec<WornItem>,
+}
+
+/// An item a player wears.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WornItem {
+    /// Its paperdoll slot.
+    pub slot: u32,
+    /// The item classes of its definition (`ItemClass`, split; the client's names with no
+    /// `eItemClass_`).
+    pub classes: Vec<String>,
+}
+
 /// The objects of a player's script: its ALC, its ctx, its input record, its input history, its
-/// body state and its script instance.
+/// body state, its paperdoll and its script instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlayerObjects {
     /// The ALC.
@@ -500,6 +671,8 @@ pub struct PlayerObjects {
     rings: Address,
     /// The body state.
     pub body: Address,
+    /// The paperdoll component.
+    pub paperdoll: Address,
     /// The script instance.
     pub instance: Address,
 }
@@ -507,8 +680,9 @@ pub struct PlayerObjects {
 /// Makes a player's objects on `machine`, whose template the client's code built
 /// ([`super::build_template`]): the ALC, the ctx its constructor sets up, the input history as
 /// its constructor sets it up, the input record of no input ([`set_input`] fills it and moves
-/// the history on), the body state of `body` ([`set_body`]) and the script instance the Slayer
-/// system makes for the ctx ([`make_instance`]), which the ALC holds as its script owner's.
+/// the history on), the body state of `body` ([`set_body`]), the paperdoll of `gear`
+/// ([`set_gear`]) and the script instance the Slayer system makes for the ctx
+/// ([`make_instance`]), which the ALC holds as its script owner's.
 ///
 /// # Errors
 ///
@@ -516,7 +690,9 @@ pub struct PlayerObjects {
 pub fn make_player(
     machine: &mut Machine<'_, PlayerHost>,
     body: &PlayerBody,
+    gear: &PlayerGear,
 ) -> Result<PlayerObjects, MachineError> {
+    let script = machine.script();
     let alc = machine.host.object();
     let record = machine.host.object();
     let ctx = machine.host.object();
@@ -547,6 +723,19 @@ pub fn make_player(
     for (field, cached) in CTX_COMPONENTS {
         host.fill(ctx.at(field), QWORD, components[cache_index(cached)])?;
     }
+    host.fill(
+        ITEM_TABLE.at(ITEM_DEFINITION_ENTRY),
+        QWORD,
+        Value::Code(Code::Function(ITEM_DEFINITION)),
+    )?;
+    let paperdoll = components[cache_index(COMPONENT_PAPERDOLL)].address()?;
+    host.fill(paperdoll, QWORD, program(PAPERDOLL_TABLE))?;
+    host.fill(
+        paperdoll.at(PAPERDOLL_INTERFACE),
+        QWORD,
+        program(PAPERDOLL_INTERFACE_TABLE),
+    )?;
+    make_slot_database(host, paperdoll, &script.paperdoll_slots)?;
     let (history, rings) = make_history(host)?;
     host.fill(alc.at(ALC_INPUT_HISTORY), QWORD, Value::Address(history))?;
     let instance = make_instance(machine, ctx)?;
@@ -559,9 +748,11 @@ pub fn make_player(
         history,
         rings,
         body: body_state,
+        paperdoll,
         instance,
     };
     set_body(&mut machine.host, &objects, body)?;
+    set_gear(machine, &objects, gear)?;
     set_input(machine, &objects, &InputRecord::default())?;
     Ok(objects)
 }
@@ -628,6 +819,122 @@ pub fn set_body(
         BYTE,
         Value::Bits(u128::from(body.on_character)),
     )
+}
+
+/// Fills the paperdoll of `objects` with `gear`: its slot maps, and for each worn item its hold,
+/// the item and the item's definition with the bits of its classes.
+///
+/// # Errors
+///
+/// Returns [`MachineError::NoItemClass`] for an item class the client's program has not, and
+/// [`MachineError::NoSlot`] for an item in a slot the client's paperdoll has not.
+pub fn set_gear(
+    machine: &mut Machine<'_, PlayerHost>,
+    objects: &PlayerObjects,
+    gear: &PlayerGear,
+) -> Result<(), MachineError> {
+    let classes = &machine.script().item_classes;
+    let worn: Vec<(u32, [u32; ITEM_CLASS_WORDS])> = gear
+        .worn
+        .iter()
+        .map(|item| {
+            let mut words = [0; ITEM_CLASS_WORDS];
+            for name in &item.classes {
+                let number = classes
+                    .iter()
+                    .find(|class| class.name == *name)
+                    .ok_or_else(|| MachineError::NoItemClass(name.clone()))?
+                    .number;
+                let word = words
+                    .get_mut((number / u32::BITS) as usize)
+                    .ok_or_else(|| MachineError::NoItemClass(name.clone()))?;
+                *word |= 1 << (number % u32::BITS);
+            }
+            Ok((item.slot, words))
+        })
+        .collect::<Result<_, MachineError>>()?;
+    let host = &mut machine.host;
+    for (field, map) in [
+        (PAPERDOLL_ACTIVE, gear.active),
+        (PAPERDOLL_SHEATHED_MAP, gear.sheathed),
+        (PAPERDOLL_ATTACHED, gear.attached),
+    ] {
+        host.fill(objects.paperdoll.at(field), QWORD, slot_map(map))?;
+    }
+    let held: Vec<Address> = host.worn.values().map(|worn| worn.hold).collect();
+    for hold in held {
+        host.fill(hold.at(HOLD_ITEM), QWORD, Value::Bits(0))?;
+    }
+    for (slot, words) in worn {
+        if slot >= PAPERDOLL_SLOTS {
+            return Err(MachineError::NoSlot(slot));
+        }
+        let worn = host.worn_objects(slot)?;
+        host.fill(worn.hold.at(HOLD_ITEM), QWORD, Value::Address(worn.item))?;
+        for (number, pair) in words.chunks(2).enumerate() {
+            let bits = u128::from(pair[0]) | u128::from(pair[1]) << u32::BITS;
+            host.fill(
+                worn.definition
+                    .at(DEFINITION_CLASSES + i64::from(QWORD) * number as i64),
+                QWORD,
+                Value::Bits(bits),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Makes the slot database of `paperdoll`, with the data of `slots`.
+fn make_slot_database(
+    host: &mut PlayerHost,
+    paperdoll: Address,
+    slots: &[PaperdollSlot],
+) -> Result<(), MachineError> {
+    let database = host.object();
+    let list = host.object();
+    for (number, slot) in (0..).zip(slots) {
+        let data = list.at(SLOT_DATA_BYTES * number);
+        host.fill(
+            data.at(SLOT_DATA_SLOT),
+            DWORD,
+            Value::Bits(u128::from(slot.slot)),
+        )?;
+        let flags = [
+            slot.can_be_sheathed,
+            slot.can_be_active,
+            slot.counts_toward_equip_load,
+            slot.counts_toward_equip_load_when_unsheathed,
+        ];
+        host.fill(
+            data.at(SLOT_DATA_FLAGS),
+            DWORD,
+            Value::Bits(u128::from(u32::from_le_bytes(flags.map(u8::from)))),
+        )?;
+    }
+    let end = list.at(SLOT_DATA_BYTES * i64::try_from(slots.len()).unwrap_or(i64::MAX));
+    host.fill(
+        database.at(SLOT_DATABASE_FIRST),
+        QWORD,
+        Value::Address(list),
+    )?;
+    host.fill(database.at(SLOT_DATABASE_END), QWORD, Value::Address(end))?;
+    host.fill(
+        paperdoll.at(PAPERDOLL_SLOT_DATABASE),
+        QWORD,
+        Value::Address(database),
+    )
+}
+
+/// A slot map as the qword the paperdoll holds it in.
+fn slot_map(map: SlotBits) -> Value {
+    let mut bytes = [0; QWORD as usize];
+    bytes[..map.0.len()].copy_from_slice(&map.0);
+    Value::Bits(u128::from(u64::from_le_bytes(bytes)))
+}
+
+/// The slot a paperdoll function is called for: its second argument, a 32-bit signed number.
+fn slot_argument(arguments: &Arguments) -> Result<i32, MachineError> {
+    Ok((arguments.integers[1].bits()? as u32).cast_signed())
 }
 
 /// Makes the components the ALC's cache holds and fills the cache with them, 0 for the ones
@@ -951,8 +1258,35 @@ mod local_data_tests {
         let inputs = PlayerAbilities::load(&repo_layout()).unwrap().inputs;
         let mut machine = Machine::new(script, PlayerHost::new(PLAYER_ENTITY, &inputs)).unwrap();
         build_template(&mut machine).unwrap();
-        let objects = make_player(&mut machine, &BODY).unwrap();
+        let objects = make_player(&mut machine, &BODY, &gear(MAIN_HAND_1)).unwrap();
         (machine, objects)
+    }
+
+    /// Main-hand options 1 and 2 and off-hand option 1.
+    const MAIN_HAND_1: u32 = 0x18;
+    const MAIN_HAND_2: u32 = 0x19;
+    const OFF_HAND_1: u32 = 0x1b;
+
+    /// A player with a sword in main-hand option 1 and a bow in option 2, with option `drawn`
+    /// selected and in the hand and the other weapon slots sheathed, as the server sends the
+    /// maps.
+    fn gear(drawn: u32) -> PlayerGear {
+        let classes = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+        PlayerGear {
+            active: SlotBits::of([drawn, OFF_HAND_1]),
+            sheathed: SlotBits::of((MAIN_HAND_1..=OFF_HAND_1).filter(|slot| *slot != drawn)),
+            attached: SlotBits::of([drawn]),
+            worn: vec![
+                WornItem {
+                    slot: MAIN_HAND_1,
+                    classes: classes(&["EquippableMainHand", "Sword", "Melee"]),
+                },
+                WornItem {
+                    slot: MAIN_HAND_2,
+                    classes: classes(&["EquippableTwoHand", "Bow", "Ranged"]),
+                },
+            ],
+        }
     }
 
     /// A record of the client whose input words hold `inputs` on.
@@ -988,13 +1322,7 @@ mod local_data_tests {
         slot: i64,
         arguments: &[Value],
     ) -> Value {
-        let mut given = vec![Value::Address(objects.ctx)];
-        given.extend(arguments);
-        let table = machine.read(objects.ctx, QWORD).unwrap().address().unwrap();
-        machine
-            .call(Target::Slot { table, slot }, &Arguments::integers(&given))
-            .unwrap()
-            .integer
+        object_slot(machine, objects.ctx, slot, arguments)
     }
 
     fn low_byte(value: Value) -> u128 {
@@ -1272,5 +1600,48 @@ mod local_data_tests {
             let extra = machine.read(objects.body.at(EXTRA_AT), BYTE).unwrap();
             assert_eq!(low_byte(extra) & BIT_5, bit_5);
         }
+    }
+
+    /// The script's weapon tests read the server's paperdoll as the client's read its own: the
+    /// active weapon alias (0x32) gives the selected main-hand option with an item in it (the
+    /// paperdoll's alias code on the active map), the item's classes come from its definition,
+    /// and the sheathe test reads the sheathe map.
+    #[test]
+    fn the_weapon_tests_read_the_server_s_paperdoll() {
+        /// The ctx's entries: whether a slot is sheathed (slot, then whether the facet
+        /// predicts), and whether the item in a slot is a sword.
+        const SHEATHED: i64 = 0xba0;
+        const SWORD: i64 = 0xbc8;
+        const ACTIVE_WEAPON: u128 = 0x32;
+        const OWN_MAP: u128 = 0;
+        let script = PlayerScript::load(&repo_layout()).unwrap();
+        let (mut machine, objects) = player_machine(&script);
+        for (drawn, sword, sheathed) in [(MAIN_HAND_1, ON, OFF), (MAIN_HAND_2, OFF, OFF)] {
+            set_gear(&mut machine, &objects, &gear(drawn)).unwrap();
+            let active = [Value::Bits(ACTIVE_WEAPON)];
+            assert_eq!(
+                low_byte(ctx_slot(&mut machine, &objects, SWORD, &active)),
+                sword
+            );
+            let asked = [Value::Bits(ACTIVE_WEAPON), Value::Bits(OWN_MAP)];
+            assert_eq!(
+                low_byte(ctx_slot(&mut machine, &objects, SHEATHED, &asked)),
+                sheathed
+            );
+        }
+        let mut all_sheathed = gear(MAIN_HAND_2);
+        all_sheathed.sheathed = SlotBits::of(MAIN_HAND_1..=OFF_HAND_1);
+        set_gear(&mut machine, &objects, &all_sheathed).unwrap();
+        let asked = [Value::Bits(ACTIVE_WEAPON), Value::Bits(OWN_MAP)];
+        assert_eq!(
+            low_byte(ctx_slot(&mut machine, &objects, SHEATHED, &asked)),
+            ON
+        );
+        let mut unknown = gear(MAIN_HAND_1);
+        unknown.worn[0].classes.push("Sabre".to_owned());
+        assert_eq!(
+            set_gear(&mut machine, &objects, &unknown),
+            Err(MachineError::NoItemClass("Sabre".to_owned()))
+        );
     }
 }

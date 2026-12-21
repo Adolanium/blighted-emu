@@ -28,6 +28,8 @@
 //!   function; a chained unwind entry is a part of the function its chain ends in.
 //! - The item classes the script's weapon tests name by bit number ([`enums`]): the server
 //!   gives an item the class set of its definition with these numbers.
+//! - The slot data of the player's paperdoll, from the game paks ([`paperdoll_slots`]): the
+//!   server's paperdoll holds it where the client's paperdoll holds its slot database.
 //!
 //! The run fails while a function the script's own roots reach uses a value the reader cannot
 //! give where it matters: in a branch, an address or a callee, also through a direct call
@@ -39,6 +41,7 @@ mod enums;
 mod function;
 mod listing;
 mod needs;
+mod paperdoll_slots;
 mod program;
 mod values;
 
@@ -55,6 +58,7 @@ use crate::slayer_recipes::{
     GAME_PROGRAM, MemberKind, ProgramImage, SlayerRecipesError, member_code, placed_objects,
     script_constructor,
 };
+use crate::source::GameSource;
 use program::Program;
 use values::Texts;
 
@@ -129,6 +133,27 @@ const DATA_BIT_SET_TABLES: [u64; 2] = [0x1_4805_9B08, 0x1_4805_9B88];
 const BODY_STATE_TABLE: u64 = 0x1_480F_F208;
 const BODY_STATE_ENTRIES: [u64; 13] = [
     0x8, 0x20, 0xB8, 0xC0, 0xC8, 0xD8, 0xE0, 0x1C8, 0x1D0, 0x1D8, 0x1E0, 0x1F0, 0x240,
+];
+/// The function table of the paperdoll component (its constructor `FUN_14670b4f0` stores it),
+/// and the entry of it the ctx's weapon tests call: the slot of a slot alias (0x118,
+/// `FUN_14682f420`). Its entry 0x130, the item in a slot, the server answers.
+const PAPERDOLL_TABLE: u64 = 0x1_4853_A220;
+const PAPERDOLL_ENTRIES: [u64; 1] = [0x118];
+/// The function table of the paperdoll's interface at its offset 0x98 (the constructor stores
+/// it), and the entry of it the alias's slot calls: the slot an alias holds now (0x78,
+/// `FUN_1467eb620`, from the active map). Its entry 0xa0, whether a slot is sheathed, the
+/// server answers.
+const PAPERDOLL_INTERFACE_TABLE: u64 = 0x1_4853_A6D8;
+const PAPERDOLL_INTERFACE_ENTRIES: [u64; 1] = [0x78];
+/// The client's objects the server builds, each as (its function table, the entries of it the
+/// script's code calls): build roots, so that the machine runs them as client code on the
+/// objects the server fills.
+const OBJECT_ENTRIES: [(u64, &[u64]); 5] = [
+    (ALC_INTERFACE_TABLE, &ALC_INTERFACE_ENTRIES),
+    (INPUT_HISTORY_TABLE, &INPUT_HISTORY_ENTRIES),
+    (BODY_STATE_TABLE, &BODY_STATE_ENTRIES),
+    (PAPERDOLL_TABLE, &PAPERDOLL_ENTRIES),
+    (PAPERDOLL_INTERFACE_TABLE, &PAPERDOLL_INTERFACE_ENTRIES),
 ];
 const RUNTIME_AREA: Range<u64> = 0x1_4607_0000..0x1_460A_0000;
 const STEP_AREA: Range<u64> = 0x1_445D_0000..0x1_4463_0000;
@@ -207,6 +232,12 @@ pub enum PlayerScriptError {
     /// The table cannot be written.
     #[error(transparent)]
     Table(#[from] nw_content::player_script::PlayerScriptError),
+    /// The game paks cannot be read.
+    #[error(transparent)]
+    Source(#[from] crate::source::SourceError),
+    /// The player's paperdoll slot data is missing or bad.
+    #[error("paperdoll slot data: {0}")]
+    PaperdollSlots(&'static str),
 }
 
 /// What [`build_player_script`] read.
@@ -226,12 +257,12 @@ pub struct PlayerScriptReport {
     pub data_bytes: usize,
 }
 
-/// Reads the table out of the game program of the install at `game_dir`.
+/// Reads the table out of the game program and the paks of the install at `game_dir`.
 ///
 /// # Errors
 ///
-/// Returns [`PlayerScriptError`] when the program cannot be read, or a function uses a value
-/// the reader cannot give.
+/// Returns [`PlayerScriptError`] when the program or the paks cannot be read, or a function
+/// uses a value the reader cannot give.
 pub fn build_player_script(
     game_dir: &Path,
 ) -> Result<(PlayerScript, PlayerScriptReport), PlayerScriptError> {
@@ -359,6 +390,7 @@ pub fn build_player_script(
             data,
             thread_template,
             item_classes,
+            paperdoll_slots: paperdoll_slots::paperdoll_slots(&GameSource::open(game_dir)?)?,
             functions,
         },
         report,
@@ -622,10 +654,8 @@ fn outside_library(callee: u64) -> bool {
 /// The functions the template's build runs: the loaders of its classes' tables, the builder,
 /// the template's set-up (with the members' set-ups, from [`roots`]) and the making of an
 /// instance and of its owner; the ctx's class ([`CTX_TABLE`]): its table's entries and its
-/// loaders; the entries of the ALC's interface the ctx calls ([`ALC_INTERFACE_ENTRIES`]); the
-/// entries of the input history the ctx calls ([`INPUT_HISTORY_ENTRIES`]); the entries of the
-/// script data's bit sets ([`DATA_BIT_SET_TABLES`]); and the entries of the body state the ctx
-/// calls ([`BODY_STATE_ENTRIES`]).
+/// loaders; the entries of the server's objects the script's code calls ([`OBJECT_ENTRIES`]);
+/// and the entries of the script data's bit sets ([`DATA_BIT_SET_TABLES`]).
 fn build_roots(
     image: &ProgramImage,
     unwind: &(Vec<u64>, HashMap<u64, u64>),
@@ -655,17 +685,13 @@ fn build_roots(
         roots.extend(loaders(&loads, unwind, table)?);
     }
     roots.extend(table_entries(image, &code, &loads, CTX_TABLE));
-    for offset in ALC_INTERFACE_ENTRIES {
-        roots.insert(entry(ALC_INTERFACE_TABLE, offset / program::ENTRY_BYTES)?);
-    }
-    for offset in INPUT_HISTORY_ENTRIES {
-        roots.insert(entry(INPUT_HISTORY_TABLE, offset / program::ENTRY_BYTES)?);
+    for (table, offsets) in OBJECT_ENTRIES {
+        for offset in offsets {
+            roots.insert(entry(table, offset / program::ENTRY_BYTES)?);
+        }
     }
     for table in DATA_BIT_SET_TABLES {
         roots.extend(table_entries(image, &code, &loads, table));
-    }
-    for offset in BODY_STATE_ENTRIES {
-        roots.insert(entry(BODY_STATE_TABLE, offset / program::ENTRY_BYTES)?);
     }
     roots.extend(loaders(&loads, unwind, CTX_TABLE)?);
     Ok(roots)
@@ -971,6 +997,7 @@ fn runtime_roots(
 #[cfg(all(test, feature = "local-data"))]
 mod tests {
     use super::*;
+    use nw_content::player_script::PaperdollSlot;
 
     /// The condition of sequence 462's buffered transition to the charge (findings
     /// `2026-12-20-player-slayer-script.md` section 8).
@@ -1119,6 +1146,36 @@ mod tests {
                 "{name}"
             );
         }
+        /// The player's paperdoll slot data (`sharedassets/genericassets/paperdoll.paperdolldb`):
+        /// 47 slots, slot 0x15 not among them, and some by (slot, can be sheathed, can be active,
+        /// counts toward the equip load).
+        const PAPERDOLL_SLOTS: usize = 47;
+        const NO_SLOT: u32 = 0x15;
+        const SLOTS: [(u32, bool, bool, bool); 4] = [
+            (0x9, true, false, false),
+            (0x18, true, true, false),
+            (0x1b, true, true, true),
+            (0x2d, false, true, false),
+        ];
+        assert_eq!(table.paperdoll_slots.len(), PAPERDOLL_SLOTS);
+        assert!(
+            table
+                .paperdoll_slots
+                .iter()
+                .all(|slot| slot.slot != NO_SLOT)
+        );
+        for (slot, can_be_sheathed, can_be_active, counts_toward_equip_load) in SLOTS {
+            assert!(
+                table.paperdoll_slots.contains(&PaperdollSlot {
+                    slot,
+                    can_be_sheathed,
+                    can_be_active,
+                    counts_toward_equip_load,
+                    counts_toward_equip_load_when_unsheathed: false,
+                }),
+                "{slot:#x}"
+            );
+        }
         /// The entries of the ALC's interface the ctx calls that ask the engine, not the ALC:
         /// the entity id (0x38), whether the entity is the local player (0x1c0) and the ground
         /// height under the body (0x938). The server answers them
@@ -1133,17 +1190,14 @@ mod tests {
         let code = code_start..code_start + code_bytes.len() as u64;
         let ctx_entries = table_entries(&image, &code, &table_loads(&image).unwrap(), CTX_TABLE);
         assert!(!ctx_entries.is_empty());
-        for offset in ALC_INTERFACE_ENTRIES {
-            let entry = image.u64_at(ALC_INTERFACE_TABLE + offset).unwrap();
-            assert!(table.function(entry).is_some(), "{offset:#x}");
-        }
-        for offset in INPUT_HISTORY_ENTRIES {
-            let entry = image.u64_at(INPUT_HISTORY_TABLE + offset).unwrap();
-            assert!(table.function(entry).is_some(), "{offset:#x}");
-        }
-        for offset in BODY_STATE_ENTRIES {
-            let entry = image.u64_at(BODY_STATE_TABLE + offset).unwrap();
-            assert!(table.function(entry).is_some(), "{offset:#x}");
+        for (object_table, offsets) in OBJECT_ENTRIES {
+            for offset in offsets {
+                let entry = image.u64_at(object_table + offset).unwrap();
+                assert!(
+                    table.function(entry).is_some(),
+                    "{object_table:#x} {offset:#x}"
+                );
+            }
         }
         let loads = table_loads(&image).unwrap();
         for bit_set in DATA_BIT_SET_TABLES {
@@ -1156,6 +1210,9 @@ mod tests {
         for offset in ALC_HOST_ENTRIES {
             let entry = image.u64_at(ALC_INTERFACE_TABLE + offset).unwrap();
             assert!(table.function(entry).is_none(), "{offset:#x}");
+        }
+        for function in HOST_FUNCTIONS {
+            assert!(table.function(function).is_none(), "{function:#x}");
         }
         for entry in ctx_entries {
             assert_eq!(
