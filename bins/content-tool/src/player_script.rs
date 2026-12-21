@@ -89,6 +89,17 @@ const OWNER_CONSTRUCTOR: u64 = 0x1_4612_6DD0;
 /// 3), and the script's functions call its entries through it. Its entries and its loaders are
 /// build roots, so that the machine runs the ctx's functions as client code.
 const CTX_TABLE: u64 = 0x1_4839_0380;
+/// The function table of the ALC's interface at its offset 0x98 (the ALC constructor
+/// `FUN_14482b130` stores it), which the ctx's functions reach through the ctx's ALC (its offset
+/// 0x58), and the entries of it they call: the script instance's owner (0x190), the input record
+/// (0x70), the object at the ALC's offset 0xcd0 (0x50), the component cache (0x8f0), the input
+/// history (0x410), the entity id (0x38), and 0x1c0, 0x1d8, 0x210, 0x3f8, 0x400 and 0x938.
+/// They are build roots, so that the machine runs them as client code on the ALC the server
+/// builds.
+const ALC_INTERFACE_TABLE: u64 = 0x1_4838_7B70;
+const ALC_INTERFACE_ENTRIES: [u64; 12] = [
+    0x38, 0x50, 0x70, 0x190, 0x1C0, 0x1D8, 0x210, 0x3F8, 0x400, 0x410, 0x8F0, 0x938,
+];
 const RUNTIME_AREA: Range<u64> = 0x1_4607_0000..0x1_460A_0000;
 const STEP_AREA: Range<u64> = 0x1_445D_0000..0x1_4463_0000;
 /// The areas whose functions the reader follows a call into; a call out of them is a built-in.
@@ -567,8 +578,8 @@ fn outside_library(callee: u64) -> bool {
 
 /// The functions the template's build runs: the loaders of its classes' tables, the builder,
 /// the template's set-up (with the members' set-ups, from [`roots`]) and the making of an
-/// instance and of its owner; and the ctx's class ([`CTX_TABLE`]): its table's entries and its
-/// loaders.
+/// instance and of its owner; the ctx's class ([`CTX_TABLE`]): its table's entries and its
+/// loaders; and the entries of the ALC's interface the ctx calls ([`ALC_INTERFACE_ENTRIES`]).
 fn build_roots(
     image: &ProgramImage,
     unwind: &(Vec<u64>, HashMap<u64, u64>),
@@ -598,6 +609,9 @@ fn build_roots(
         roots.extend(loaders(&loads, unwind, table)?);
     }
     roots.extend(table_entries(image, &code, &loads, CTX_TABLE));
+    for offset in ALC_INTERFACE_ENTRIES {
+        roots.insert(entry(ALC_INTERFACE_TABLE, offset / program::ENTRY_BYTES)?);
+    }
     roots.extend(loaders(&loads, unwind, CTX_TABLE)?);
     Ok(roots)
 }
@@ -999,6 +1013,10 @@ mod tests {
         let code = code_start..code_start + code_bytes.len() as u64;
         let ctx_entries = table_entries(&image, &code, &table_loads(&image).unwrap(), CTX_TABLE);
         assert!(!ctx_entries.is_empty());
+        for offset in ALC_INTERFACE_ENTRIES {
+            let entry = image.u64_at(ALC_INTERFACE_TABLE + offset).unwrap();
+            assert!(table.function(entry).is_some(), "{offset:#x}");
+        }
         for entry in ctx_entries {
             assert_eq!(
                 table.function(entry).is_some(),
