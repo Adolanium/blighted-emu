@@ -20,14 +20,14 @@ use nw_content::level_doors::{
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, AssetCatalogError, AssetKey, paths_of};
 use nw_formats::objectstream::{Element, lowercase_crc32};
 use nw_formats::pak::PakError;
-use nw_world::capitals::capital_id;
+use nw_world::capitals::{capital_asset, capital_id};
 use nw_world::level_script::{
     DELAYED_EVENT_TYPE, GATHERABLE_CONTROLLER_TYPE, PLACEMENT_OBSTRUCTION_TYPE, REPLICA_INDEX_NAME,
     TIMELINE_TYPE,
 };
 use nw_world::records::WorldFile;
 
-use crate::collision::{PakIndex, capital_asset};
+use crate::collision::PakIndex;
 use crate::world::{WorldBuildError, stream_of};
 
 /// `{0FF532C2-E078-4F5F-A559-3473A4AEB5B5}`: the door component (Observed: the entity

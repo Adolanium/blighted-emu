@@ -75,7 +75,7 @@ use nw_formats::objectstream::{Element, ObjectStreamError, lowercase_crc32, pars
 use nw_formats::pak::{PakArchive, PakEntry, PakError, find_paks};
 use nw_formats::rnr::{RNR_EXTENSION, RnrError, Shape, ShapeKind, parse_rnr};
 use nw_oodle::KrakenDecompressor;
-use nw_world::capitals::{capital_id, parse_capitals};
+use nw_world::capitals::{capital_asset, capital_id, parse_capitals};
 use nw_world::collision::{
     Affine, Body, BodyEntity, DeferredSlice, Geometry, IDENTITY_AFFINE, LevelCollision, NavMark,
     NavMarkKind, QuestVolume, SliceState, SolidFor, compose, hull_planes, invert, place_of,
@@ -1402,17 +1402,6 @@ fn stream_of(path: &str, bytes: &[u8]) -> Result<Element, CollisionError> {
         path: path.to_owned(),
         source,
     })
-}
-
-/// The asset id of a capitals `sliceAssetId` text `{GUID}:subIdHex`.
-pub(crate) fn capital_asset(text: &str) -> Option<AssetKey> {
-    let (guid, sub) = text.strip_prefix('{')?.split_once("}:")?;
-    let hex: String = guid.chars().filter(|c| *c != '-').collect();
-    let bytes = (0..GUID_LEN)
-        .map(|index| u8::from_str_radix(hex.get(index * 2..index * 2 + 2)?, 16).ok())
-        .collect::<Option<Vec<u8>>>()?;
-    let guid: [u8; GUID_LEN] = bytes.try_into().ok()?;
-    (guid != [0; GUID_LEN]).then_some((guid, u32::from_str_radix(sub, 16).ok()?))
 }
 
 /// The chunk lists of a level among the paths `files`: each region's `region.chunks` (the union
@@ -4258,18 +4247,6 @@ mod tests {
         let mut names: Vec<&str> = blocking.iter().map(String::as_str).collect();
         names.sort_unstable();
         assert_eq!(names, ["Static", "Structure"]);
-    }
-
-    #[test]
-    fn a_capital_asset_text_is_a_guid_and_a_hex_sub_id() {
-        let key = capital_asset("{3D51B368-7E53-5FF9-AF51-58FD8602F34B}:709924").expect("asset id");
-        assert_eq!(key.0[0], 0x3d);
-        assert_eq!(key.0[15], 0x4b);
-        assert_eq!(key.1, 0x0070_9924);
-        assert_eq!(
-            capital_asset("{00000000-0000-0000-0000-000000000000}:0"),
-            None
-        );
     }
 
     #[test]

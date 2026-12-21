@@ -13,11 +13,11 @@ use nw_content::layout::{ALIAS_SPAWNERS, ContentLayout, OPEN_WORLD_LEVEL};
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, AssetKey, paths_of};
 use nw_world::WorldFile;
 use nw_world::alias_spawners::{AliasSpawner, AliasSpawners, RowSpawner, SpawnLook};
+use nw_world::capitals::capital_asset;
 use nw_world::level_script::alias_slices;
 use nw_world::records::Capital;
 use nw_world::spawner_slices::SpawnerCreature;
 
-use crate::collision::capital_asset;
 use crate::creature_animations::read_entries;
 use crate::error::ToolError;
 use crate::source::GameSource;

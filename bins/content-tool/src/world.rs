@@ -18,7 +18,7 @@ use nw_formats::azcs::{AzcsError, decode_azcs, is_azcs};
 use nw_formats::heightmap::{HeightmapError, parse_heightmap};
 use nw_formats::objectstream::{Element, ObjectStreamError, lowercase_crc32, parse_object_stream};
 use nw_world::alias_spawners::SPAWN_ON_CAPITAL_M;
-use nw_world::capitals::parse_capitals_and_cookies;
+use nw_world::capitals::{capital_asset, parse_capitals_and_cookies};
 use nw_world::height::{TerrainCookie, VERIFIED_MOUNTAIN_HEIGHTS, rescaled_sample};
 use nw_world::instanced_loot::{InstancedGather, instanced_object};
 use nw_world::interact_tags::{InteractTagged, TagOwner, interact_tags_of};
@@ -36,7 +36,7 @@ use nw_world::travel_slices::{HousingPlot, TeleporterSlice, plot_house_type};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::collision::{AssetKey, CHUNKS_EXTENSION, capital_asset, chunk_lists, chunk_placements};
+use crate::collision::{AssetKey, CHUNKS_EXTENSION, chunk_lists, chunk_placements};
 use crate::distribution::{DISTRIBUTION_FILE, Distribution, DistributionError, parse_distribution};
 use crate::error::ToolError;
 use crate::plant_gatherables::{
