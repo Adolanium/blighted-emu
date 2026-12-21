@@ -27,6 +27,7 @@ use nw_content::gameplay_config::KeyStack;
 use nw_content::player_script::PaperdollSlot;
 use nw_messages::SlotBits;
 use nw_messages::client_input::{Bit8, InputRecord};
+use nw_messages::paperdoll::SLOT_BITS_BYTES;
 
 use super::MachineError;
 use super::library::name_crc;
@@ -139,6 +140,19 @@ const BODY_ON_CHARACTER: i64 = 0x611;
 ///   `FUN_142a29f70` sets it; its readers the script runs (the ALC's local velocity
 ///   `FUN_14483d440`) take x, y and z, and the reset `FUN_142a24260` clears all four lanes.
 const BODY_VELOCITY: i64 = 0x500;
+
+/// Where the script instance holds its script data, the `PlayerState` (main table
+/// `0x148059ac0`, whose name getter gives that name): the instance's init `FUN_146089100` stores
+/// there what its owner's slot `0x38` makes (`param_1[0x38]`).
+const INSTANCE_PLAYER_STATE: i64 = 0x1c0;
+/// The `PlayerState`'s tags, a bit set (part table `0x148059b08`, 155 bits; research findings
+/// 2026-12-20, section 7).
+const PLAYER_STATE_TAGS: i64 = 0xa8;
+/// The `PlayerState`'s sequence markers, a bit set (part table `0x148059b88`, 314 bits).
+const PLAYER_STATE_MARKERS: i64 = 0xc8;
+/// The bit sets' slot that tests one bit (`0x142152520` for the tags, `0x1421742d0` for the
+/// markers).
+const BIT_SET_TEST: i64 = 0x38;
 
 /// The ALC's collision ignore counts, one byte each, in [`CollisionIgnores`] order
 /// (`ActorToActor`, `PlayerToPlayer`, `Terrain`, `TraversalAbility`: the names the counter's
@@ -554,6 +568,26 @@ const RECORD_KINDS: i64 = 0x170;
 const NO_KINDS: [u8; 2] = [0, 0];
 /// - the emote id (row 15, a `u32`).
 const RECORD_EMOTE: i64 = 0x474;
+/// - the sticks: the left stick's right and forward axes at `+0xa8` and `+0xac`, the right
+///   stick's at `+0xb8` and `+0xbc` (the slots reader `FUN_142a2f9c0` reads them to the words'
+///   `+0x78`, `+0x7c`, `+0x88`, `+0x8c`; the `IfAnalogInput` test `FUN_142bf50e0` reads them
+///   through `FUN_142a27ab0`, stick 1 at `+0xa8`, stick 2 at `+0xb8`);
+const RECORD_STICKS: [i64; 2] = [0xa8, 0xb8];
+const AXIS_BYTES: i64 = 4;
+/// - the view rotation, a quaternion (x, y, z, w) from `+0xd0` (mask bit 6): the record
+///   reader's `FUN_14087b640` turns the record's view yaw and pitch into the yaw about z
+///   (`FUN_1413e8150`: `(0, 0, sin(yaw/2), cos(yaw/2))`) times the negated pitch about x
+///   (`FUN_1413e7c20`: `(sin(-pitch/2), 0, 0, cos(-pitch/2))`), and a record with no view
+///   into no rotation (`0x147f413a0`: `(0, 0, 0, 1)`). `IfAnalogInput` turns a stick by it
+///   for its character relative angle.
+const RECORD_VIEW_ROTATION: i64 = 0xd0;
+const NO_ROTATION: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+const HALF: f32 = 0.5;
+/// The control byte of a player that no status effect holds back: bits 0 to 3 set (sprint,
+/// 1, navigate, dodge) and bits 4 and 5 (silenced, stunned) clear. The client's record builder
+/// `FUN_142a2e1a0` clears bits 0 to 3 while a status effect holds flag 1, 2, 3 or 5, and sets
+/// bits 4 and 5 while one holds flag 6 or 7 (research findings 2026-12-20, section 6).
+pub const CONTROL_FREE: u8 = 0b1111;
 
 /// A host object: the bytes the server filled or the client's code wrote, and where they are.
 #[derive(Debug, Clone, Default)]
@@ -1122,7 +1156,7 @@ pub fn make_player(
     set_builder(&mut machine.host, &objects, nw_messages::BUILDER_IDLE)?;
     set_body(&mut machine.host, &objects, body)?;
     set_gear(machine, &objects, gear)?;
-    set_input(machine, &objects, &InputRecord::default())?;
+    set_input(machine, &objects, &InputRecord::default(), CONTROL_FREE)?;
     Ok(objects)
 }
 
@@ -1161,6 +1195,96 @@ pub fn collision_ignores(
         terrain,
         traversal_ability,
     })
+}
+
+/// The paperdoll's slot maps the script holds ([`PAPERDOLL_ACTIVE`], [`PAPERDOLL_SHEATHED_MAP`]):
+/// one bit per slot id. The server compares them with the maps it sent to find the hand changes
+/// the script made.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HandMaps {
+    /// The active map: the slots whose items are in use.
+    pub active: SlotBits,
+    /// The sheathe map: the slots whose items are sheathed.
+    pub sheathed: SlotBits,
+}
+
+/// The paperdoll's slot maps of `objects` as the script left them.
+///
+/// # Errors
+///
+/// Returns [`MachineError`] when a map is not a number.
+pub fn hand_maps(
+    machine: &mut Machine<'_, PlayerHost>,
+    objects: &PlayerObjects,
+) -> Result<HandMaps, MachineError> {
+    let map = |machine: &mut Machine<'_, PlayerHost>, offset: i64| {
+        let map = machine.read(objects.paperdoll.at(offset), QWORD)?.bits()? as u64;
+        let bytes = map.to_le_bytes();
+        let (slots, past) = bytes.split_at(SLOT_BITS_BYTES);
+        if past.iter().any(|byte| *byte != 0) {
+            return Err(MachineError::SlotPastLast(map));
+        }
+        let mut bits = [0; SLOT_BITS_BYTES];
+        bits.copy_from_slice(slots);
+        Ok(SlotBits(bits))
+    };
+    Ok(HandMaps {
+        active: map(machine, PAPERDOLL_ACTIVE)?,
+        sheathed: map(machine, PAPERDOLL_SHEATHED_MAP)?,
+    })
+}
+
+/// Whether the script's tag `bit` is set ([`PLAYER_STATE_TAGS`]), as the client's own bit test
+/// gives it.
+///
+/// # Errors
+///
+/// Returns [`MachineError`] when the client's code fails.
+pub fn tag(
+    machine: &mut Machine<'_, PlayerHost>,
+    objects: &PlayerObjects,
+    bit: u32,
+) -> Result<bool, MachineError> {
+    test_bit(machine, objects, PLAYER_STATE_TAGS, bit)
+}
+
+/// Whether the script's sequence marker `bit` is set ([`PLAYER_STATE_MARKERS`]), as the
+/// client's own bit test gives it.
+///
+/// # Errors
+///
+/// Returns [`MachineError`] when the client's code fails.
+pub fn marker(
+    machine: &mut Machine<'_, PlayerHost>,
+    objects: &PlayerObjects,
+    bit: u32,
+) -> Result<bool, MachineError> {
+    test_bit(machine, objects, PLAYER_STATE_MARKERS, bit)
+}
+
+/// Runs the [`BIT_SET_TEST`] of the `PlayerState`'s bit set at `part` on `bit`.
+fn test_bit(
+    machine: &mut Machine<'_, PlayerHost>,
+    objects: &PlayerObjects,
+    part: i64,
+    bit: u32,
+) -> Result<bool, MachineError> {
+    let state = machine
+        .read(objects.instance.at(INSTANCE_PLAYER_STATE), QWORD)?
+        .address()?;
+    let bits = state.at(part);
+    let table = machine.read(bits, QWORD)?.address()?;
+    let set = machine
+        .call(
+            Target::Slot {
+                table,
+                slot: BIT_SET_TEST,
+            },
+            &Arguments::integers(&[Value::Address(bits), Value::Bits(u128::from(bit))]),
+        )?
+        .integer
+        .bits()?;
+    Ok(set & 0xff != 0)
 }
 
 /// Sets the builder state of `objects` to `state`, the server's `playerBuilderState`
@@ -1610,11 +1734,13 @@ fn record_history(
 }
 
 /// Fills the input record of `objects` with `record`, a record of the client's input whose
-/// left-out fields are filled ([`nw_messages::client_input::ClientInputMsg::filled_records`]).
-/// A field that is still `None` holds the value of the cleared record the client compares its
-/// first record with (the copy rule): 0 for the flags, the control byte and the emote id, and
-/// an empty interaction (Observed: 118 first records that left bit 8 out held it empty in a
-/// later input).
+/// left-out fields are filled ([`nw_messages::client_input::ClientInputMsg::filled_records`]),
+/// and with `control`, the control byte the server makes from its own status effects of the
+/// player ([`CONTROL_FREE`]; the client's own byte, mask bit 1, is the client's view of its
+/// effects, so the server does not take it). A field that is still `None` holds the value of
+/// the cleared record the client compares its first record with (the copy rule): 0 for the
+/// flags and the emote id, no view rotation, and an empty interaction (Observed: 118 first
+/// records that left bit 8 out held it empty in a later input).
 ///
 /// # Errors
 ///
@@ -1624,6 +1750,7 @@ pub fn set_input(
     machine: &mut Machine<'_, PlayerHost>,
     objects: &PlayerObjects,
     record: &InputRecord,
+    control: u8,
 ) -> Result<(), MachineError> {
     let words: Vec<u32> = record
         .slots
@@ -1659,8 +1786,22 @@ pub fn set_input(
     host.fill(
         at.at(RECORD_CONTROL),
         BYTE,
-        Value::Bits(u128::from(record.bit_1.unwrap_or_default())),
+        Value::Bits(u128::from(control)),
     )?;
+    for (stick, axes) in RECORD_STICKS.into_iter().zip(record.sticks()) {
+        for (axis, value) in (stick..).step_by(AXIS_BYTES as usize).zip(axes) {
+            host.fill(at.at(axis), DWORD, float_bits(value))?;
+        }
+    }
+    let rotation = record
+        .bit_6
+        .map_or(NO_ROTATION, |[yaw, pitch]| view_rotation(yaw, pitch));
+    for (axis, value) in (RECORD_VIEW_ROTATION..)
+        .step_by(AXIS_BYTES as usize)
+        .zip(rotation)
+    {
+        host.fill(at.at(axis), DWORD, float_bits(value))?;
+    }
     host.fill(at.at(RECORD_WORDS_START), QWORD, Value::Address(start))?;
     host.fill(at.at(RECORD_WORDS_END), QWORD, Value::Address(end))?;
     for (offset, kind) in (RECORD_KINDS..).zip(kinds) {
@@ -1671,6 +1812,24 @@ pub fn set_input(
         DWORD,
         Value::Bits(u128::from(record.row_15.unwrap_or_default())),
     )
+}
+
+/// The view rotation of a record's view `yaw` and `pitch` ([`RECORD_VIEW_ROTATION`]).
+fn view_rotation(yaw: f32, pitch: f32) -> [f32; 4] {
+    let (yaw_sin, yaw_cos) = (yaw * HALF).sin_cos();
+    let (pitch_sin, pitch_cos) = (-pitch * HALF).sin_cos();
+    let [ax, ay, az, aw] = [0.0, 0.0, yaw_sin, yaw_cos];
+    let [bx, by, bz, bw] = [pitch_sin, 0.0, 0.0, pitch_cos];
+    [
+        ay * bz - by * az + ax * bw + aw * bx,
+        az * bx - bz * ax + ay * bw + aw * by,
+        ax * by - bx * ay + az * bw + aw * bz,
+        -ay * by - bz * az - ax * bx + aw * bw,
+    ]
+}
+
+fn float_bits(value: f32) -> Value {
+    Value::Bits(u128::from(value.to_bits()))
 }
 
 fn object_id(address: Address) -> ObjectId {
@@ -1890,11 +2049,10 @@ mod local_data_tests {
         );
 
         let mut record = record_of(&[ATTACK_PRESS_INPUT]);
-        record.bit_1 = Some(SPRINT_CONTROL);
         record.row_15 = Some(EMOTE);
         record.bit_8 =
             Some(Bit8::gather([0; nw_messages::RAW_ID_LEN], 1, 2, 3).expect("a gather body"));
-        set_input(&mut machine, &objects, &record).unwrap();
+        set_input(&mut machine, &objects, &record, SPRINT_CONTROL).unwrap();
         assert_eq!(
             low_byte(ctx_slot(
                 &mut machine,
@@ -2006,10 +2164,22 @@ mod local_data_tests {
                 &[input, Value::Bits(records)],
             ))
         };
-        set_input(&mut machine, &objects, &record_of(&[ATTACK_PRESS_INPUT])).unwrap();
+        set_input(
+            &mut machine,
+            &objects,
+            &record_of(&[ATTACK_PRESS_INPUT]),
+            CONTROL_FREE,
+        )
+        .unwrap();
         assert_eq!(pressed_in_last(&mut machine, 0), ON);
         for _ in 1..HELD_RECORDS {
-            set_input(&mut machine, &objects, &record_of(&[ATTACK_PRESS_INPUT])).unwrap();
+            set_input(
+                &mut machine,
+                &objects,
+                &record_of(&[ATTACK_PRESS_INPUT]),
+                CONTROL_FREE,
+            )
+            .unwrap();
         }
         assert_eq!(
             low_byte(object_slot(&mut machine, history, HELD_FOR, &[input])),
@@ -2019,7 +2189,7 @@ mod local_data_tests {
         assert_eq!(pressed_in_last(&mut machine, HELD_RECORDS - 2), OFF);
         assert_eq!(pressed_in_last(&mut machine, HELD_RECORDS - 1), ON);
         for _ in 0..OFF_RECORDS {
-            set_input(&mut machine, &objects, &record_of(&[])).unwrap();
+            set_input(&mut machine, &objects, &record_of(&[]), CONTROL_FREE).unwrap();
         }
         let since_press = HELD_RECORDS + OFF_RECORDS - 1;
         assert_eq!(
@@ -2342,6 +2512,113 @@ mod local_data_tests {
         );
     }
 
+    /// The tag and marker readers give the bits the client's own bit set code sets (slot
+    /// `0x40`, set a bit to a value): the tag `Blocking` (76) and the marker 0x74, the one
+    /// the script code sets.
+    #[test]
+    fn the_server_reads_the_script_s_tags_and_markers() {
+        const BIT_SET_SET: i64 = 0x40;
+        const BLOCKING: u32 = 76;
+        const SCRIPT_MARKER: u32 = 0x74;
+        let script = PlayerScript::load(&repo_layout()).unwrap();
+        let (mut machine, objects) = player_machine(&script);
+        let state = machine
+            .read(objects.instance.at(INSTANCE_PLAYER_STATE), QWORD)
+            .unwrap()
+            .address()
+            .unwrap();
+        for (part, bit, read) in [
+            (PLAYER_STATE_TAGS, BLOCKING, tag as BitReader),
+            (PLAYER_STATE_MARKERS, SCRIPT_MARKER, marker as BitReader),
+        ] {
+            assert!(!read(&mut machine, &objects, bit).unwrap());
+            let bits = state.at(part);
+            object_slot(
+                &mut machine,
+                bits,
+                BIT_SET_SET,
+                &[Value::Bits(u128::from(bit)), Value::Bits(TRUE)],
+            );
+            assert!(read(&mut machine, &objects, bit).unwrap());
+            assert!(!read(&mut machine, &objects, bit + 1).unwrap());
+        }
+    }
+
+    type BitReader =
+        fn(&mut Machine<'_, PlayerHost>, &PlayerObjects, u32) -> Result<bool, MachineError>;
+
+    /// The input record holds both sticks where the client's slots reader puts them, and the
+    /// view rotation the client's record reader makes of the view yaw and pitch.
+    #[test]
+    fn the_input_record_holds_the_sticks_and_the_view_rotation() {
+        const YAW: f32 = std::f32::consts::FRAC_PI_2;
+        const PITCH: f32 = std::f32::consts::FRAC_PI_3;
+        let script = PlayerScript::load(&repo_layout()).unwrap();
+        let (mut machine, objects) = player_machine(&script);
+        let floats = |machine: &mut Machine<'_, PlayerHost>, start: i64, count: usize| {
+            (start..)
+                .step_by(AXIS_BYTES as usize)
+                .take(count)
+                .map(|at| {
+                    let bits = machine.read(objects.record.at(at), DWORD).unwrap();
+                    f32::from_bits(bits.bits().unwrap() as u32)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(floats(&mut machine, RECORD_VIEW_ROTATION, 4), NO_ROTATION);
+        let mut record = record_of(&[]);
+        record.slots.bytes = [64, 255, 128, 0];
+        record.bit_6 = Some([YAW, PITCH]);
+        set_input(&mut machine, &objects, &record, CONTROL_FREE).unwrap();
+        assert_eq!(
+            floats(&mut machine, RECORD_STICKS[0], 2),
+            [-0.5, 0.992_187_5]
+        );
+        assert_eq!(floats(&mut machine, RECORD_STICKS[1], 2), [0.0, -1.0]);
+        let (yaw_sin, yaw_cos) = (YAW * HALF).sin_cos();
+        let (pitch_sin, pitch_cos) = (-PITCH * HALF).sin_cos();
+        let expected = [
+            yaw_cos * pitch_sin,
+            yaw_sin * pitch_sin,
+            yaw_sin * pitch_cos,
+            yaw_cos * pitch_cos,
+        ];
+        for (got, want) in floats(&mut machine, RECORD_VIEW_ROTATION, 4)
+            .into_iter()
+            .zip(expected)
+        {
+            assert!((got - want).abs() < 1e-6, "{got} against {want}");
+        }
+    }
+
+    /// The hand maps reader gives the paperdoll maps the server filled, and refuses a map with
+    /// a bit past the slot ids.
+    #[test]
+    fn the_server_reads_the_script_s_hand_maps() {
+        let script = PlayerScript::load(&repo_layout()).unwrap();
+        let (mut machine, objects) = player_machine(&script);
+        let worn = gear(MAIN_HAND_1);
+        assert_eq!(
+            hand_maps(&mut machine, &objects).unwrap(),
+            HandMaps {
+                active: worn.active,
+                sheathed: worn.sheathed,
+            }
+        );
+        let past_last = 1u64 << (SLOT_BITS_BYTES as u32 * u8::BITS);
+        machine
+            .write(
+                objects.paperdoll.at(PAPERDOLL_ACTIVE),
+                QWORD,
+                Value::Bits(u128::from(past_last)),
+            )
+            .unwrap();
+        assert_eq!(
+            hand_maps(&mut machine, &objects),
+            Err(MachineError::SlotPastLast(past_last))
+        );
+    }
+
     /// The ctx's entry `0x13b8` (`FUN_144899ae0`) reads the server's builder state: false for
     /// an idle builder, true for one who builds.
     #[test]
@@ -2448,7 +2725,13 @@ mod local_data_tests {
         const HELD_THROUGH_OPTION: i64 = 0x788;
         let script = PlayerScript::load(&repo_layout()).unwrap();
         let (mut machine, objects) = player_machine(&script);
-        set_input(&mut machine, &objects, &record_of(&[ATTACK_PRESS_INPUT])).unwrap();
+        set_input(
+            &mut machine,
+            &objects,
+            &record_of(&[ATTACK_PRESS_INPUT]),
+            CONTROL_FREE,
+        )
+        .unwrap();
         let table = machine.read(objects.ctx, QWORD).unwrap().address().unwrap();
         let held = u128::from(ATTACK_PRESS_INPUT);
         let mut ask = |fourth: u128| {
