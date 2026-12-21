@@ -885,6 +885,7 @@ mod local_data_tests {
     use nw_messages::SlotBits;
 
     use super::*;
+    use crate::slayer_script::items::ItemFacts;
     use crate::slayer_script::layers::call_method;
     use crate::slayer_script::layers::local_data_tests::player;
     use crate::slayer_script::{Address, PlayerGear, PlayerObjects, WornItem, set_gear};
@@ -1191,6 +1192,11 @@ mod local_data_tests {
             worn: vec![WornItem {
                 slot: MAIN_HAND_1,
                 classes: vec!["Sword".to_owned()],
+                facts: ItemFacts {
+                    weapon: true,
+                    ..ItemFacts::default()
+                },
+                loaded_ammo: 0,
             }],
             ..PlayerGear::default()
         };

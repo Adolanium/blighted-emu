@@ -145,7 +145,7 @@ pub(super) mod local_data_tests {
     /// A player's entity id.
     const PLAYER_ENTITY: u64 = 0x5489_ec38_c63e_125b;
     /// A body at rest on flat ground.
-    const BODY: PlayerBody = PlayerBody {
+    pub(in crate::slayer_script) const BODY: PlayerBody = PlayerBody {
         state_number: 1,
         time_anchor_us: 1_000_000,
         time_offset_ms: 0,
