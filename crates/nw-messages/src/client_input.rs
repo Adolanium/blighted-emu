@@ -1142,8 +1142,18 @@ impl InputRecord {
     /// "LeftAnalog"`); `None` at rest.
     pub fn left_stick(&self) -> Option<[f32; 2]> {
         let [right, forward] = LEFT_STICK_BYTES.map(|index| self.slots.bytes[index]);
-        let axis = |byte: u8| f32::from(byte) / STICK_SCALE - 1.0;
-        (right != STICK_AT_REST || forward != STICK_AT_REST).then(|| [axis(right), axis(forward)])
+        (right != STICK_AT_REST || forward != STICK_AT_REST).then(|| self.sticks()[0])
+    }
+
+    /// Both sticks of this record as the client reads them into its input state
+    /// (`FUN_142a2f9c0`: one byte each, `FUN_142a16a80`): the left stick, then the right, each
+    /// right and forward, -1 to 1; a stick at rest is 0.
+    pub fn sticks(&self) -> [[f32; 2]; 2] {
+        let axis = |index: usize| f32::from(self.slots.bytes[index]) / STICK_SCALE - 1.0;
+        [
+            LEFT_STICK_BYTES.map(axis),
+            LEFT_STICK_BYTES.map(|index| axis(index + LEFT_STICK_BYTES.len())),
+        ]
     }
 
     /// The movement keys the player holds in this record.
@@ -3472,6 +3482,25 @@ mod tests {
             None,
             "the test client's keys leave the sticks at rest"
         );
+    }
+
+    #[test]
+    fn both_sticks_read_their_scaled_bytes_in_the_client_s_order() {
+        const FULL: u8 = 255;
+        const HALF_BACK: u8 = 64;
+        let record = InputRecord {
+            slots: InputSlots {
+                bytes: [STICK_AT_REST, FULL, HALF_BACK, 0],
+                ..InputSlots::default()
+            },
+            ..InputRecord::default()
+        };
+        assert_eq!(
+            record.sticks(),
+            [[0.0, 0.992_187_5], [-0.5, -1.0]],
+            "left, then right; each right, then forward"
+        );
+        assert_eq!(InputRecord::default().sticks(), [[0.0; 2]; 2]);
     }
 
     /// `record` with the mask `mask`: the fields of a filled record set beside a full one.
