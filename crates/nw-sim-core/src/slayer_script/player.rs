@@ -146,6 +146,15 @@ const BODY_VELOCITY: i64 = 0x500;
 /// `+0xb28`).
 const ALC_DIVIDES: i64 = 0xb2a;
 
+/// Whether a server state with a new count at its `+0xd` came since the last step (the ALC's
+/// interface entry `0x798`, `FUN_14483fd30`, reads it). Only the local client's handler of the
+/// server's states `FUN_14486e790` sets it (`0x14486ea8c`, through the interface's `0x7a0`,
+/// `FUN_14484a650`); the ALC step `FUN_144838490` clears it (`0x144838a83`) and the ALC maker
+/// `FUN_14482b130` clears it (Observed: the only writers of the interface's `+0xe5a` in
+/// `0x144800000..0x1448c0000` and in the decompiled code). The server's script gets no
+/// server state of its own, so it is clear (Inferred).
+const ALC_SERVER_STATE_CAME: i64 = 0xef2;
+
 /// Where the ALC holds its game transform component: `FUN_144843310` sets it from the component
 /// cache's `GameTransformComponent` (cache field `0x118`, `FUN_1406e0330`).
 const ALC_TRANSFORM: i64 = 0xef8;
@@ -321,6 +330,18 @@ const MAIN_ENTITY_NAME: &str = "RootPlayer";
 const BUILDER_STRUCTURE_INTERFACE: i64 = 0x58;
 const BUILDER_STRUCTURE_TABLE: i64 = 0x1_4837_d0a8;
 const BUILDER_STRUCTURE: i64 = 0x80;
+/// The builder's state, `playerBuilderState` of its replicated state
+/// ([`nw_messages::BuilderState`]): the facet's `FUN_1447d2ac0` sets it (`0x1447d2b11`), and
+/// the ctx's entry `0x13b8` (`FUN_144899ae0`) asks whether it is 1 or 2 (`FUN_1447cc000`,
+/// `FUN_1447cc280`).
+const BUILDER_STATE: i64 = 0x98;
+/// Whether the player places a structure: the client sets it with its HUD value
+/// `Hud.LocalPlayer.BuildMode.IsPlacingStructure` when its own placement starts
+/// (`FUN_1447d0d70`) and ends (`FUN_1447c8460`), and the component's constructor
+/// `FUN_1447c5c70` clears it (Observed: the writers of the builder's `+0x9c` in
+/// `0x1447c0000..0x1447e0000`). The server learns of a placement only from its request, so
+/// the server's script has it clear (Inferred).
+const BUILDER_PLACING: i64 = 0x9c;
 /// The character component's shape (`m_shape`, its reflection `FUN_1417601d0`): the address of
 /// a shape configuration.
 const CHARACTER_SHAPE: i64 = 0x188;
@@ -954,6 +975,8 @@ pub struct PlayerObjects {
     pub transform: Address,
     /// The script instance.
     pub instance: Address,
+    /// The builder component.
+    pub builder: Address,
 }
 
 /// Makes a player's objects on `machine`, whose template the client's code built
@@ -1010,6 +1033,7 @@ pub fn make_player(
     let transform = components[cache_index(COMPONENT_TRANSFORM)].address()?;
     host.fill(alc.at(ALC_TRANSFORM), QWORD, Value::Address(transform))?;
     host.fill(alc.at(ALC_DIVIDES), BYTE, Value::Bits(0))?;
+    host.fill(alc.at(ALC_SERVER_STATE_CAME), BYTE, Value::Bits(0))?;
     host.fill(
         transform.at(TRANSFORM_INTERFACE),
         QWORD,
@@ -1045,11 +1069,31 @@ pub fn make_player(
         paperdoll,
         transform,
         instance,
+        builder: components[cache_index(COMPONENT_BUILDER)].address()?,
     };
+    set_builder(&mut machine.host, &objects, nw_messages::BUILDER_IDLE)?;
     set_body(&mut machine.host, &objects, body)?;
     set_gear(machine, &objects, gear)?;
     set_input(machine, &objects, &InputRecord::default())?;
     Ok(objects)
+}
+
+/// Sets the builder state of `objects` to `state`, the server's `playerBuilderState`
+/// ([`BUILDER_STATE`]).
+///
+/// # Errors
+///
+/// Returns [`MachineError`] when an address is no host object's.
+pub fn set_builder(
+    host: &mut PlayerHost,
+    objects: &PlayerObjects,
+    state: u8,
+) -> Result<(), MachineError> {
+    host.fill(
+        objects.builder.at(BUILDER_STATE),
+        DWORD,
+        Value::Bits(u128::from(state)),
+    )
 }
 
 /// Fills the body state of `objects` with `body`, and the world transform of its transform
@@ -1344,6 +1388,7 @@ fn make_builder(host: &mut PlayerHost, builder: Address) -> Result<(), MachineEr
         QWORD,
         program(BUILDER_STRUCTURE_TABLE),
     )?;
+    host.fill(builder.at(BUILDER_PLACING), BYTE, Value::Bits(0))?;
     let structure = facet.at(BUILDER_STRUCTURE);
     make_entity_ref(host, structure, Value::Bits(0), Value::Bits(0), NO_ENTITY)
 }
@@ -2088,6 +2133,18 @@ mod local_data_tests {
         let (mut machine, objects) = player_machine(&script);
         let valid = ctx_slot(&mut machine, &objects, STRUCTURE_IN_VALID_PLACE, &[]);
         assert_eq!(low_byte(valid), 0);
+    }
+
+    /// The ctx's entry `0x13b8` (`FUN_144899ae0`) reads the server's builder state: false for
+    /// an idle builder, true for one who builds.
+    #[test]
+    fn the_script_reads_the_server_s_builder_state() {
+        const BUILDING: i64 = 0x13b8;
+        let script = PlayerScript::load(&repo_layout()).unwrap();
+        let (mut machine, objects) = player_machine(&script);
+        assert_eq!(low_byte(ctx_slot(&mut machine, &objects, BUILDING, &[])), 0);
+        set_builder(&mut machine.host, &objects, nw_messages::BUILDER_BUILDING).unwrap();
+        assert_eq!(low_byte(ctx_slot(&mut machine, &objects, BUILDING, &[])), 1);
     }
 
     /// A status effect the script puts on (the ctx's entry `0xb58`) goes to the server's status
