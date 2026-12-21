@@ -31,6 +31,8 @@ const REVIVE_REACH_M: f32 = 25.0;
 const REVIVE_ACCEPTED: u8 = 1;
 /// The 3743 status of a refused one (the refusal of the other interactions).
 const REVIVE_REFUSED: u8 = 2;
+/// The object name of a revive answer: none.
+const NO_NAME: &[u8] = &[];
 
 /// Why a revive is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,13 +52,13 @@ pub(super) enum ReviveRefusal {
 impl SimWorld {
     /// Player `number` (`entity`) revives the dead player its interaction `request` names: the
     /// accept and the end of the interaction to the reviver, and the dead player alive at
-    /// [`REVIVED_HEALTH`]; a refusal gets the refused status alone.
+    /// [`REVIVED_HEALTH`]; a refusal gets the refused status alone. The answer names no object
+    /// (Observed, 1,267 retail ledgers: 134 of 134 revive answers had an empty name).
     pub(super) fn revive_player(
         &mut self,
         entity: Entity,
         number: u64,
         request: InteractionRequest,
-        name: &[u8],
     ) {
         let Some(connection) = self
             .world
@@ -69,7 +71,7 @@ impl SimWorld {
             Ok(target) => {
                 tracing::debug!(player = number, target, "player revived");
                 vec![
-                    gather_answer(number, request, REVIVE_ACCEPTED, name),
+                    gather_answer(number, request, REVIVE_ACCEPTED, NO_NAME),
                     ServerMessage::InteractionEnded(InteractionEndedMsg {
                         header: nw_messages::FacetHeader::of(
                             nw_messages::facet::component::INTERACTOR,
@@ -80,7 +82,7 @@ impl SimWorld {
             }
             Err(refusal) => {
                 tracing::debug!(player = number, ?refusal, "revive refused");
-                vec![gather_answer(number, request, REVIVE_REFUSED, name)]
+                vec![gather_answer(number, request, REVIVE_REFUSED, NO_NAME)]
             }
         };
         send_now(&mut self.combat_messages, &connection, &answers);
@@ -248,15 +250,15 @@ mod tests {
         world.apply_hit(DEAD, REVIVER, LETHAL, 0, 0);
         assert_eq!(health(&mut world, DEAD), 0);
         let _ = world.take_messages();
-        world.revive_player(reviver, REVIVER, revive_of(DEAD), &[]);
+        // The name the reviver's input gives is not echoed.
+        world.interact(&connection(REVIVER), revive_of(DEAD), b"name", NOW);
         assert_eq!(health(&mut world, DEAD), REVIVED_HEALTH);
-        let to_reviver = world
-            .take_messages()
-            .into_iter()
-            .filter(|out| out.connection == connection(REVIVER))
-            .flat_map(|out| out.envelopes)
-            .count();
-        assert_eq!(to_reviver, 2, "the accept and the end");
+        let to_reviver = crate::world::tests::messages_to(&world.take_messages(), REVIVER);
+        assert_eq!(to_reviver.len(), 2, "the accept and the end");
+        assert!(
+            matches!(&to_reviver[0], ServerMessage::InteractionValidated(answer) if answer.name.is_empty()),
+            "no name, as retail"
+        );
         assert_eq!(
             world.revive(reviver, &revive_of(DEAD)),
             Err(ReviveRefusal::NotDead)
@@ -378,6 +380,61 @@ mod tests {
         let revived = vitals_of(&mut world, DEAD);
         assert!(!revived.downed());
         assert_eq!(revived.health.current(), REVIVED_HEALTH);
+    }
+
+    /// The interact states (`Enabled`) the client of `who` got of player `number` at `now_ms`.
+    fn interact_sent(world: &mut SimWorld, now_ms: u64, who: u64, number: u64) -> Vec<bool> {
+        let outgoing = crate::world::tests::tick(world, now_ms);
+        crate::world::tests::states_of(world, &outgoing.messages, &connection(who), number)
+            .into_iter()
+            .filter_map(|state| match state {
+                nw_messages::MemberState::Interact(interact) => interact.enabled,
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Retail (`quest_18025-To-Face-the-End-1` own, `Barnacles` others): the first death's door
+    /// after a world entry sends no interact state, its end sends `Enabled` 0, and each later
+    /// door sends `Enabled` 1 with the incapacitated state; the players near get the same.
+    #[test]
+    fn the_interact_state_is_off_at_a_doors_end_and_on_from_the_second_door() {
+        /// A tick, after the own cards.
+        const STEP_MS: u64 = 33;
+        let mut world = door_world();
+        let mut at = NOW + crate::world::OWN_CARD_DELAY_MS;
+        for _ in 0..2 {
+            crate::world::tests::tick(&mut world, at);
+            at += STEP_MS;
+        }
+        world.apply_hit(DEAD, REVIVER, LETHAL, 0, at);
+        assert!(vitals_of(&mut world, DEAD).downed());
+        assert!(
+            interact_sent(&mut world, at, DEAD, DEAD).is_empty(),
+            "first door"
+        );
+        at += STEP_MS;
+        let reviver = world.player_by_number(REVIVER).expect("reviver");
+        assert_eq!(world.revive(reviver, &revive_of(DEAD)), Ok(DEAD));
+        let mut seen = Vec::new();
+        let own = interact_sent(&mut world, at, DEAD, DEAD);
+        assert_eq!(own, [false], "the door's end");
+        for _ in 0..2 {
+            at += STEP_MS;
+            seen.extend(interact_sent(&mut world, at, REVIVER, DEAD));
+        }
+        at += DELAY_MS;
+        world.apply_hit(DEAD, REVIVER, LETHAL, 0, at);
+        assert_eq!(
+            interact_sent(&mut world, at, DEAD, DEAD),
+            [true],
+            "second door"
+        );
+        for _ in 0..2 {
+            at += STEP_MS;
+            seen.extend(interact_sent(&mut world, at, REVIVER, DEAD));
+        }
+        assert!(seen.ends_with(&[true]), "the players near: {seen:?}");
     }
 
     #[test]

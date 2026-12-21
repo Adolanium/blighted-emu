@@ -93,7 +93,8 @@ impl SimWorld {
                     player.look.as_ref(),
                     level,
                     world,
-                );
+                )
+                .with_steam_id(player.steam_id);
                 (player.character, view)
             })
             .collect()

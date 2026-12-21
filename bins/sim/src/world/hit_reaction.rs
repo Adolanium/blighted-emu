@@ -100,6 +100,9 @@ mod effect {
 pub(super) struct Grit {
     value: f32,
     last_hit_ms: Option<u64>,
+    /// The hits that took it from above 0 to 0, counted round from 255 to 0 (the own and
+    /// remote states' `gritBrokenCounter`, `nw_messages::PlayerExtras::grit_breaks`).
+    breaks: u8,
 }
 
 /// `m_initMax`.
@@ -112,6 +115,7 @@ impl Grit {
     pub(super) const FULL: Self = Self {
         value: GRIT_MAX,
         last_hit_ms: None,
+        breaks: 0,
     };
 
     /// Its value at `now_ms`.
@@ -124,9 +128,18 @@ impl Grit {
 
     /// A hit of `stagger` at `now_ms` while grit is on: the value left.
     fn take(&mut self, stagger: f32, now_ms: u64) -> f32 {
-        self.value = (self.value_at(now_ms) - stagger).max(0.0);
+        let before = self.value_at(now_ms);
+        self.value = (before - stagger).max(0.0);
         self.last_hit_ms = Some(now_ms);
+        if before > 0.0 && self.value <= 0.0 {
+            self.breaks = self.breaks.wrapping_add(1);
+        }
         self.value
+    }
+
+    /// The hits that took it from above 0 to 0 ([`Grit`]).
+    pub(super) const fn breaks(self) -> u8 {
+        self.breaks
     }
 }
 
@@ -817,9 +830,13 @@ mod tests {
         let mut grit = Grit::FULL;
         assert!((grit.take(STAGGER, 0) - (GRIT_MAX - STAGGER)).abs() < f32::EPSILON);
         assert!(grit.take(STAGGER, 1_000) > 0.0);
+        assert_eq!(grit.breaks(), 0);
         assert!(grit.take(STAGGER, 2_000) <= 0.0, "the third breaks it");
+        assert_eq!(grit.breaks(), 1, "the break counts");
+        assert!(grit.take(STAGGER, 2_500) <= 0.0);
+        assert_eq!(grit.breaks(), 1, "a hit on broken grit breaks nothing more");
         assert!(
-            (grit.take(STAGGER, 2_000 + GRIT_REFILL_AFTER_MS) - (GRIT_MAX - STAGGER)).abs()
+            (grit.take(STAGGER, 2_500 + GRIT_REFILL_AFTER_MS) - (GRIT_MAX - STAGGER)).abs()
                 < f32::EPSILON,
             "whole again after the no-hit time"
         );

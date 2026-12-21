@@ -803,6 +803,11 @@ impl TrackedBody {
         self.character.capsule_shape()
     }
 
+    /// Turns its body to face `yaw` ([`Character::face`]).
+    pub const fn face(&mut self, yaw: f32) {
+        self.character.face(yaw);
+    }
+
     /// The server puts it at `at` (a spawn, a teleport, a push): it stands there.
     pub fn stand_at(&mut self, at: Position) {
         self.character.stand_at(at);

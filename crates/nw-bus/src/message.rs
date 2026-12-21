@@ -100,6 +100,14 @@ pub enum ReleaseReply {
     Saved,
     /// The sim had neither.
     NotHere,
+    /// The sim saved the session and keeps the body of the character, whose client left
+    /// (`playerConnected` 0, for the others near it): the login takes over its entity number,
+    /// so the others keep seeing it (Observed: 194 retail flips back to connected with no stop
+    /// and no new card).
+    Lingering {
+        /// The entity number of the body.
+        entity: u64,
+    },
 }
 
 /// Gateway to sim, after a join.
@@ -240,6 +248,11 @@ pub struct Admit {
     /// (`accountInProbation`).
     #[serde(default)]
     pub account_in_probation: bool,
+    /// The account's Steam id from its first checked Steam ticket (global migration 0016):
+    /// other players see it as retail sends it (`platformAccountId`, chat and player data);
+    /// `None` without one.
+    #[serde(default)]
+    pub steam_id: Option<u64>,
     /// The store entitlements the account holds (the game data's `UniqueTagID`s): the store
     /// mounts it got.
     #[serde(default)]
@@ -522,6 +535,9 @@ pub struct HandoffOffer {
     /// Whether the account is in probation, as in [`Admit::account_in_probation`].
     #[serde(default)]
     pub account_in_probation: bool,
+    /// The account's Steam id, as in [`Admit::steam_id`].
+    #[serde(default)]
+    pub steam_id: Option<u64>,
     /// The account's store entitlements, as in [`Admit::entitlements`].
     #[serde(default)]
     pub entitlements: Vec<String>,
@@ -1454,7 +1470,15 @@ pub const MOB_ENTITY_BASE: u64 = 1 << 34;
 /// visible item 7 bytes for its slot and index ([`GHOST_ITEM_BYTES`]) and 13 for its look: a
 /// 5-byte skin and two 4-byte dyes), its upper slayer slots ([`GHOST_UPPER_SLOTS_BYTES`]) and their sequence times
 /// (an optional float each), its public profile ([`GHOST_PROFILE_BYTES`]), its name tag (an
-/// optional `u32`) and its game mode team (an optional `u8`).
+/// optional `u32`), the public parts of its states ([`GHOST_PUBLIC_STATES_BYTES`]), its
+/// look's yaw apart from its facing (an optional float), its presence
+/// ([`GHOST_PRESENCE_BYTES`]), its block's weapon slot alias (an optional `u32`), its territory
+/// (an optional `u16`, at most a 3-byte varint), its remote effects (a 1-byte count and
+/// [`MAX_GHOST_REMOTE_EFFECTS`] entries), its loadout swap count (a `u8`) and whether it opened its
+/// inventory (a `bool`), its teleport number (a `u8`), its stance accuracy (a float), its grit
+/// breaks (a `u8`), whether it is encumbered (a `bool`), its two invulnerability counts (a `u8`
+/// each), whether it is downed (a `bool`), how long its death's door lasted (a `u64`) and its
+/// account's Steam id (an optional `u64`).
 pub const MAX_GHOST_BYTES: usize = 211
     + GHOST_VISIBLE_ITEMS * (GHOST_ITEM_BYTES + GHOST_ITEM_LOOK_BYTES)
     + GHOST_UPPER_SLOTS_BYTES
@@ -1465,28 +1489,61 @@ pub const MAX_GHOST_BYTES: usize = 211
     + OPTION_U64_PAIR_BYTES
     + GHOST_PROFILE_BYTES
     + OPTION_U32_BYTES
-    + OPTION_U8_BYTES;
+    + GHOST_PUBLIC_STATES_BYTES
+    + OPTION_F32_BYTES
+    + GHOST_PRESENCE_BYTES
+    + OPTION_U32_BYTES
+    + OPTION_TAG_BYTES
+    + U16_MAX_VARINT_BYTES
+    + U8_BYTES
+    + MAX_GHOST_REMOTE_EFFECTS * GHOST_REMOTE_EFFECT_BYTES
+    + U8_BYTES
+    + BOOL_BYTES
+    + U8_BYTES
+    + F32_BYTES
+    + U8_BYTES
+    + BOOL_BYTES
+    + U8_BYTES
+    + U8_BYTES
+    + BOOL_BYTES
+    + U64_BYTES
+    + OPTION_U64_BYTES;
+/// Most `postcard` bytes of a [`GhostPresence`]: a `bool` and an optional `bool`.
+const GHOST_PRESENCE_BYTES: usize = BOOL_BYTES + OPTION_TAG_BYTES + BOOL_BYTES;
+/// Most `postcard` bytes of a ghost's public states: their count, and per mirrored class its
+/// component and class (a `u64` each), its body's length (a 2-byte varint) and its body.
+const GHOST_PUBLIC_STATES_BYTES: usize = U8_BYTES
+    + nw_messages::public_states::MIRRORED_CLASS_COUNT
+        * (U64_BYTES
+            + U64_BYTES
+            + U16_VARINT_BYTES
+            + nw_messages::public_states::MAX_PUBLIC_BODY_BYTES);
+/// `postcard` bytes of the varint length of a body of at most
+/// [`nw_messages::public_states::MAX_PUBLIC_BODY_BYTES`].
+const U16_VARINT_BYTES: usize = 2;
 /// Most `postcard` bytes of a player ghost's public profile: the title and the chatting state (a
-/// `u32` each), the pronoun and the faction (a `u8` each, one byte) and the three
-/// [`GhostPvpFlags`] (one byte each).
+/// `u32` each), whether it typed (a `bool`), the pronoun and the faction (a `u8` each, one byte)
+/// and the [`GhostPvpFlags`] (one byte each).
 const GHOST_PROFILE_BYTES: usize =
-    U32_BYTES + U32_BYTES + U8_BYTES + U8_BYTES + GHOST_PVP_FLAGS * BOOL_BYTES;
+    U32_BYTES + U32_BYTES + BOOL_BYTES + U8_BYTES + U8_BYTES + GHOST_PVP_FLAGS * BOOL_BYTES;
 /// `postcard` bytes of a `u8`.
 const U8_BYTES: usize = 1;
+/// Most `postcard` bytes of a `u64`: a 10-byte varint.
+const U64_BYTES: usize = 10;
 /// `postcard` bytes of a `bool`.
 const BOOL_BYTES: usize = 1;
 /// The flags of a [`GhostPvpFlags`].
-const GHOST_PVP_FLAGS: usize = 3;
+const GHOST_PVP_FLAGS: usize = 4;
 /// Most `postcard` bytes of an optional pair of `u64`: the option tag and two 10-byte varints.
 const OPTION_U64_PAIR_BYTES: usize = 21;
 /// `postcard` bytes of an option's tag.
 const OPTION_TAG_BYTES: usize = 1;
 /// Most `postcard` bytes of an optional `u32`: the option tag and a 5-byte varint.
 const OPTION_U32_BYTES: usize = OPTION_TAG_BYTES + U32_BYTES;
-/// `postcard` bytes of an optional `u8`: the option tag and the byte.
-const OPTION_U8_BYTES: usize = OPTION_TAG_BYTES + U8_BYTES;
+/// `postcard` bytes of an `f32`.
+const F32_BYTES: usize = 4;
 /// Most `postcard` bytes of an optional `f32`: the option tag and 4 bytes.
-const OPTION_F32_BYTES: usize = 5;
+const OPTION_F32_BYTES: usize = OPTION_TAG_BYTES + F32_BYTES;
 /// Most bytes of a character name (the character name rule: 3 to 16 letters).
 pub const GHOST_NAME_BYTES: usize = 16;
 /// Most `postcard` bytes of a [`GhostName`]: its bytes and its length.
@@ -1565,12 +1622,15 @@ pub struct GhostPvpFlags {
     pub sanctuary: bool,
     /// `ffaFlag`.
     pub free_for_all: bool,
+    /// It was in a sanctuary, so its card holds `hasSanctuary` (0 after it left).
+    #[serde(default)]
+    pub sanctuary_set: bool,
 }
 
 /// What other players see of a player near a border (replication note): its look, health,
 /// stance, block, facing, clock and the items that show on it, so the players of the other sim
 /// see it move, turn, fight and change weapons, not a statue.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlayerGhost {
     /// The character.
     pub character: Uuid,
@@ -1596,8 +1656,12 @@ pub struct PlayerGhost {
     pub health: u32,
     /// Max health.
     pub max_health: u32,
-    /// Its facing (yaw, radians), when known.
+    /// Its body's facing (yaw, radians), when known.
     pub facing: Option<f32>,
+    /// The yaw of its view (radians), when known: apart from its body's facing, which with
+    /// freeform movement runs where the keys point.
+    #[serde(default)]
+    pub look_yaw: Option<f32>,
     /// The pitch of its view (radians, positive looks down), when known.
     pub pitch: Option<f32>,
     /// The entity it locks on or homes to (its newest input), when it has one.
@@ -1607,6 +1671,9 @@ pub struct PlayerGhost {
     pub state_number: Option<(u16, u64)>,
     /// It holds block.
     pub blocking: bool,
+    /// The weapon slot alias of its block (`blockWeaponSlotAlias`), once it blocked.
+    #[serde(default)]
+    pub block_alias: Option<u32>,
     /// The server time of its first own state (ms since 2000-01-01): its ALC clock.
     pub spawned_ms: u64,
     /// The version of its gear: a new one is a gear change.
@@ -1621,10 +1688,31 @@ pub struct PlayerGhost {
     pub off_hand: Option<u32>,
     /// It has its inventory open (`lookingThroughLoadout`).
     pub looking_through_loadout: bool,
-    /// Its team in its game mode (`lastTeamIndex` of its game mode participant state), once it
-    /// joined one.
+    /// Its account's Steam id, as in [`Admit::steam_id`]: its card's `platformAccountId`.
     #[serde(default)]
-    pub team: Option<u8>,
+    pub steam_id: Option<u64>,
+    /// Its loadout swaps (3183 `loadoutSwapIncrement`).
+    #[serde(default)]
+    pub loadout_swaps: u8,
+    /// It opened its inventory since it came, so its card holds `lookingThroughLoadout`.
+    #[serde(default)]
+    pub loadout_looked: bool,
+    /// Its client left while its body stays, and its store flag.
+    #[serde(default)]
+    pub presence: GhostPresence,
+    /// The claimed territory it stands in, whose running lifestyle buffs others see on it
+    /// (4236 `m_territoryStatusEffects`); each sim knows the buffs of every territory.
+    #[serde(default)]
+    pub territory: Option<u16>,
+    /// The effects others see on it (4236 `m_remoteEffectsMap`), by key, at most
+    /// [`MAX_GHOST_REMOTE_EFFECTS`].
+    #[serde(default)]
+    pub remote_effects: Vec<GhostRemoteEffect>,
+    /// The public parts of its own states that other players get
+    /// ([`nw_messages::public_states::PublicStates::bodies`]): its game mode team, group,
+    /// company, interaction target and the rest.
+    #[serde(default)]
+    pub public_states: Vec<GhostPublicState>,
     /// Its name tag's `replicatedHideLevel` (`nw_messages::player_components::name_tag_member`),
     /// which its card shows and its changes send; `None` before its name tag was first set since
     /// its login (its card then holds no name tag).
@@ -1639,6 +1727,9 @@ pub struct PlayerGhost {
     /// Its chatting state (2507; 0 when it does not type), which its card shows.
     #[serde(default)]
     pub chatting: u32,
+    /// It typed since it came, so its card shows the chatting state (0 after it stopped).
+    #[serde(default)]
+    pub chatted: bool,
     /// Its faction, which its card shows.
     #[serde(default)]
     pub faction: u8,
@@ -1671,6 +1762,64 @@ pub struct PlayerGhost {
     /// The weapon accuracy of its movement (ALC child 37).
     #[serde(default)]
     pub movement_accuracy: f32,
+    /// Its teleport and sim change number (ALC child 31,
+    /// `nw_messages::teleport_and_migration_id`).
+    #[serde(default)]
+    pub teleport_id: u8,
+    /// The weapon accuracy of its stance (ALC child 36).
+    #[serde(default)]
+    pub stance_accuracy: f32,
+    /// The grit breaks of its body (ALC child 45).
+    #[serde(default)]
+    pub grit_breaks: u8,
+    /// It carries more than its load allows (ALC child 53 at
+    /// `nw_messages::ENCUMBERED_QUANTIZATION`).
+    #[serde(default)]
+    pub encumbered: bool,
+    /// Its invulnerability sources (vitals `invulnerability`, `nw_messages::Shields`).
+    #[serde(default)]
+    pub shield_sources: u8,
+    /// Its invulnerability sources that show the immune text (vitals
+    /// `displayImmuneWhenInvulnerable`).
+    #[serde(default)]
+    pub shields_shown: u8,
+    /// It is at death's door: at 0 health, not dead yet.
+    #[serde(default)]
+    pub downed: bool,
+    /// How long its last death's door lasted, ms (its dead block's time).
+    #[serde(default)]
+    pub deaths_door_ms: u64,
+}
+
+/// One entry of a player ghost's remote effect map: its key, its stacks and whether its potency
+/// is above 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GhostRemoteEffect {
+    /// The key of the effect in the holder's maps.
+    pub key: u16,
+    /// Its stacks.
+    pub stacks: u8,
+    /// Its potency is above 0.
+    pub potent: bool,
+}
+
+/// The most remote effects a player ghost carries: far above the largest retail remote map of
+/// another player's card (8 entries in a sample of 6,000 class 4236 bodies of the capture
+/// index, `12a_msq_19_meetpercilla` 232,331 ms).
+pub const MAX_GHOST_REMOTE_EFFECTS: usize = 64;
+/// Most `postcard` bytes of a [`GhostRemoteEffect`]: a 3-byte varint key, a `u8` and a `bool`.
+const GHOST_REMOTE_EFFECT_BYTES: usize = U16_MAX_VARINT_BYTES + U8_BYTES + BOOL_BYTES;
+/// Most `postcard` bytes of a `u16` (a varint).
+const U16_MAX_VARINT_BYTES: usize = 3;
+
+/// The presence children of a player ghost's player component (3935 slot 2) past its
+/// inventory flag.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GhostPresence {
+    /// Its client left while its body stays in the world (`playerConnected` 0).
+    pub disconnected: bool,
+    /// It has the store open (`isInStore`), once it was set since its login.
+    pub in_store: Option<bool>,
 }
 
 /// How the body of a player ghost holds itself (ALC child 43).
@@ -1765,8 +1914,20 @@ pub struct MobGhost {
     pub asset: Option<[u8; GDE_ID_LEN]>,
 }
 
+/// The public part of one own state of a player ghost
+/// ([`nw_messages::public_states::PublicStates::bodies`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GhostPublicState {
+    /// The own player component of the state.
+    pub component: u64,
+    /// The state class type index.
+    pub class: u64,
+    /// Its public body.
+    pub body: Vec<u8>,
+}
+
 /// A read-only copy of an entity near a border.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Ghost {
     /// The entity number.
     pub entity: u64,
@@ -2032,6 +2193,9 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, BusError> {
 mod tests {
     use super::*;
 
+    /// A made-up Steam id (universe 0, which no real account has).
+    const MADE_UP_STEAM_ID: u64 = 0x0010_0001_0000_0001;
+
     #[test]
     fn a_ghost_name_keeps_a_whole_name_and_cuts_a_long_one_at_a_character() {
         assert_eq!(GhostName::of("Testplayer").as_str(), "Testplayer");
@@ -2109,6 +2273,7 @@ mod tests {
         });
         round_trip(ReleaseReply::Saved);
         round_trip(ReleaseReply::NotHere);
+        round_trip(ReleaseReply::Lingering { entity: u64::MAX });
         round_trip(SimInput::ClientMessage {
             connection: connection(),
             envelope: vec![1, 2, 3],
@@ -2442,6 +2607,7 @@ mod tests {
             progression: progression(),
             game_master: false,
             account_in_probation: true,
+            steam_id: Some(MADE_UP_STEAM_ID),
             entitlements: vec!["Ent_Mount_MTX_7_bear_Ronin".to_owned()],
             balances: AccountBalances {
                 marks: 13_000,
@@ -2505,6 +2671,7 @@ mod tests {
             game_master: true,
             god_mode: true,
             account_in_probation: true,
+            steam_id: Some(MADE_UP_STEAM_ID),
             entitlements: vec!["Ent_Mount_MTX_1_wolf".to_owned()],
             balances: AccountBalances {
                 marks: 500,
@@ -2774,10 +2941,21 @@ mod tests {
                 health: u32::MAX,
                 max_health: u32::MAX,
                 facing: Some(f32::MAX),
+                look_yaw: Some(f32::MAX),
                 pitch: Some(f32::MAX),
                 target: Some(u64::MAX),
                 state_number: Some((u16::MAX, u64::MAX)),
                 blocking: true,
+                block_alias: Some(u32::MAX),
+                territory: Some(u16::MAX),
+                remote_effects: vec![
+                    GhostRemoteEffect {
+                        key: u16::MAX,
+                        stacks: u8::MAX,
+                        potent: true,
+                    };
+                    MAX_GHOST_REMOTE_EFFECTS
+                ],
                 spawned_ms: u64::MAX,
                 gear_version: u64::MAX,
                 drawn: Some(u32::MAX),
@@ -2785,16 +2963,32 @@ mod tests {
                 attached: true,
                 off_hand: Some(u32::MAX),
                 looking_through_loadout: true,
-                team: Some(u8::MAX),
+                steam_id: Some(u64::MAX),
+                loadout_swaps: u8::MAX,
+                loadout_looked: true,
+                presence: GhostPresence {
+                    disconnected: true,
+                    in_store: Some(true),
+                },
+                public_states: vec![
+                    GhostPublicState {
+                        component: u64::MAX,
+                        class: u64::MAX,
+                        body: vec![u8::MAX; nw_messages::public_states::MAX_PUBLIC_BODY_BYTES],
+                    };
+                    nw_messages::public_states::MIRRORED_CLASS_COUNT
+                ],
                 name_tag: Some(u32::MAX),
                 title: u32::MAX,
                 pronoun: 2,
                 chatting: u32::MAX,
+                chatted: true,
                 faction: 3,
                 pvp_flags: GhostPvpFlags {
                     pvp: true,
                     sanctuary: false,
                     free_for_all: true,
+                    sanctuary_set: true,
                 },
                 mount: GhostMount {
                     mount_id: u32::MAX,
@@ -2822,6 +3016,14 @@ mod tests {
                 dodging: true,
                 stamina_segments: u8::MAX,
                 movement_accuracy: f32::MAX,
+                teleport_id: u8::MAX,
+                stance_accuracy: f32::MAX,
+                grit_breaks: u8::MAX,
+                encumbered: true,
+                shield_sources: u8::MAX,
+                shields_shown: u8::MAX,
+                downed: true,
+                deaths_door_ms: u64::MAX,
             }),
             ..ghost
         };

@@ -269,24 +269,36 @@ fn weapon_classes(data: &CombatData, gear: Option<&Gear>, item: Option<&str>) ->
         .collect()
 }
 
-/// The yaw (the camera yaw convention) that the script runner of `player` reads as its body's
-/// facing in `record`: its character-relative stick and key tests and its velocity direction
-/// tests read it. A game pad's record reads the server body's own yaw
-/// ([`nw_sim_core::TrackedBody::body_yaw`]), which the facing entries turn at their rates.
+/// The yaw (the camera yaw convention) that the script runner `runner` of `player` reads as its
+/// body's facing in `record`: its character-relative stick and key tests and its velocity
+/// direction tests read it. A game pad's record, and a keyboard's with freeform movement on
+/// (`LockedStrafeMovement` off), read the server body's own yaw (`Player::body_facing`), which
+/// the facing entries turn at their rates: with freeform movement the body runs where the keys
+/// point, half a turn off the camera on a run back (retail
+/// `arvaysa_running_back_freedom_movement`).
 /// Observed (sweep, `FUN_142bf50e0`, the `IfAnalogInput` test): with
 /// `UseCharacterRelativeAngle` (field `+0x3d`) the client turns the stick by the record's view
 /// rotation (state `+0xd0`) and measures it against the entity's own rotation (slot `0x50`, then
-/// slot `0x28`). The facing other players see ([`super::facing::Facing`]) takes a pad stick's
-/// way at once: read by the runner, every stick lay ahead of the body. Observed (VM 2026-12-14,
+/// slot `0x28`). A facing that took a pad stick's way at once put every stick ahead of the body
+/// when the runner read it. Observed (VM 2026-12-14,
 /// build e6d07e79, a pad player's records 18718 and 18719): the runner's body turn went from 173
 /// to 12 degrees in one record while the server body still ran the other way, and
 /// `Sprint_180_Turn` ran in none of 2,415 pad records with a tilted stick. A keyboard's record
-/// keeps the facing other players see (findings `2026-12-10-client-movement-combat-sweep.md`,
-/// pass 15: not changed for the keys).
-pub(super) fn runner_facing_yaw(player: &Player, record: &InputRecord) -> Option<f32> {
+/// with the strafe camera on reads the camera's yaw ([`super::facing::Facing`]): it agreed with
+/// the client in more records of a strafe camera live test than the body's yaw (findings
+/// `2026-12-10-client-movement-combat-sweep.md`, pass 15).
+pub(super) fn runner_facing_yaw(
+    runner: &CageRunner,
+    player: &Player,
+    record: &InputRecord,
+) -> Option<f32> {
     let pad = record.bit_0.unwrap_or_default() >> GAMEPAD_FLAG_BIT & 1 == 1;
-    if pad {
-        player.tracked.body_yaw().or(player.facing.yaw)
+    let strafe_camera = runner.setting_on(
+        player.slayer.settings(),
+        nw_sim_core::cage_runner::KEYS_STRAFE_SETTING,
+    );
+    if pad || !strafe_camera {
+        player.body_facing()
     } else {
         player.facing.yaw
     }
@@ -407,7 +419,7 @@ pub(super) fn step(
         },
         velocity: [f64::from(right), f64::from(forward), 0.0],
         // Before its first input it faces yaw 0, as its body turn reads it.
-        facing_yaw: runner_facing_yaw(player, record).unwrap_or_default(),
+        facing_yaw: runner_facing_yaw(runner, player, record).unwrap_or_default(),
         mount: health.mount,
         belong: health.belong,
         trading: health.trading,
@@ -448,7 +460,7 @@ pub(super) fn step(
         slot_id.saturating_sub(slot::MAIN_HAND_OPTION_1).min(2) as u8
     });
     let stats = holder.stats();
-    let (plays, markers, body_motion) = {
+    let (plays, markers, shields, body_motion) = {
         let engine = CageEngine {
             world: HolderWorld::of(&holder),
             run: &player.abilities,
@@ -482,6 +494,7 @@ pub(super) fn step(
         parts.input(InputPart::ActionRunner);
         let markers =
             MoveMarkers::read(|marker| runner.marker(player.slayer.cage_state(), &frame, marker));
+        let shields = runner.shields(player.slayer.cage_state(), &frame);
         player.gather_impacts.note(
             runner.marker(player.slayer.cage_state(), &frame, GATHER_IMPACT_MARKER),
             now_ms,
@@ -489,7 +502,7 @@ pub(super) fn step(
         // The body turns by the running actions' facing entries and rolls by their clip motion.
         let body_motion = runner.body_motion(player.slayer.cage_state(), &frame);
         parts.input(InputPart::ActionMarkers);
-        (plays, markers, body_motion)
+        (plays, markers, shields, body_motion)
     };
     player.tracked.set_action_motion(body_motion);
     let hand_move = player
@@ -519,6 +532,7 @@ pub(super) fn step(
     };
     player.abilities.apply(effects, runner, &ability_record);
     player.abilities.set_markers(markers);
+    player.action_shields = shields;
     let number = player.number;
     let rules = &content.status_effects;
     for change in player.slayer.take_cage_effects() {
@@ -557,7 +571,8 @@ mod tests {
     use super::super::attack::INPUT_RECORD_MS;
     use super::super::members::own_state_counter;
     use super::super::tests::{
-        NOW, TEST_OWN_STATE_LEAD, camera_record, connection, join, runner_world, tick,
+        NOW, TEST_OWN_STATE_LEAD, camera_record, connection, join, replace_combat_data,
+        runner_world, tick,
     };
     use super::super::{Body, gear};
     use super::*;
@@ -890,6 +905,68 @@ mod tests {
                 "{device:?}: the body goes back, away from the camera's forward: {body:?} to {after:?}"
             );
         }
+    }
+
+    /// The roll's `Invulnerability` clip holds the player from the press record until 0.5 s into
+    /// the roll (`player.adb`, build 25810808; retail ended it 449 to 482 ms in, p10 to p90, in
+    /// 188,288 dodges of 1,267 ledgers): its vitals count one source that shows the immune text,
+    /// and hits miss it. Before, a window of the stance table from the press made hits miss, and
+    /// the vitals counted nothing, for the own client or the others.
+    #[test]
+    fn a_roll_s_invulnerability_clip_holds_the_player_for_its_time() {
+        use nw_messages::Shields;
+
+        use crate::combat::test_support::{ROLL_SHIELD_END_MS, with_roll_shields};
+
+        /// Off the test map's edge at x = 0.
+        const JOIN_X: f32 = 5.0;
+        const PRESS: u16 = 2;
+        const RECORDS: u16 = 24;
+        const VIEW: LookDir = LookDir {
+            yaw: 0.0,
+            pitch: 0.0,
+        };
+        let mut world = runner_world();
+        let data = with_roll_shields(nw_content::combat::CombatData::clone(&world.combat.data));
+        replace_combat_data(&mut world, std::sync::Arc::new(data));
+        join(&mut world, 1, JOIN_X);
+        let entity = world.by_connection[&connection(1)];
+        world.world.get_mut::<Player>(entity).expect("player").gear = gear::tests::starter_gear();
+        tick(&mut world, NOW);
+        let body = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        let plain = ClientControls::new(InputDevice::Keys);
+        let mut before = plain.clone();
+        let mut shielded = Vec::new();
+        for counter in 1..=RECORDS {
+            let controls = if counter == PRESS {
+                plain.clone().with_keys(&[ClientKey::Dodge])
+            } else {
+                plain.clone()
+            };
+            let record = camera_record(counter, body, VIEW, [0.0; 2], &controls, &before);
+            before = controls;
+            let at = NOW + u64::from(counter) * u64::from(INPUT_RECORD_MS);
+            let _ = world.move_from_input(&connection(1), &[record], at);
+            let shields = world.world.get::<Player>(entity).expect("player").shields();
+            if shields != Shields::NONE {
+                assert_eq!(shields, Shields::one(true), "record {counter}");
+                shielded.push(counter);
+            }
+        }
+        // The runner reads the clips at a record's end: the press record ends one record into
+        // the roll, so the clip is on at the ends of the records that end before 0.5 s.
+        let records = u16::try_from(ROLL_SHIELD_END_MS.div_ceil(u64::from(INPUT_RECORD_MS)) - 1)
+            .expect("records");
+        assert_eq!(
+            shielded,
+            (PRESS..PRESS + records).collect::<Vec<_>>(),
+            "the press record and the next ones that end before 0.5 s"
+        );
     }
 
     /// A tester's report (live VM 2026-12-11, 15:11 UTC): with the fishing pole out, the attack

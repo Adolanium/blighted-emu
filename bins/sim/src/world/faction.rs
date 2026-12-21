@@ -216,6 +216,8 @@ pub(super) struct PvpFlagWait {
     ends_ms: Option<u64>,
     /// Whether the player is in a sanctuary (`hasSanctuary`); `None` before the first check.
     in_sanctuary: Option<bool>,
+    /// The player was in a sanctuary since it came, so `hasSanctuary` was set.
+    sanctuary_set: bool,
     /// What was left of the countdown on the sim the player came from (ms); the first check
     /// outside a sanctuary runs this rest, not a whole countdown.
     carried_left_ms: Option<u64>,
@@ -231,6 +233,7 @@ impl PvpFlagWait {
             pending: wanted,
             ends_ms: None,
             in_sanctuary: None,
+            sanctuary_set: false,
             carried_left_ms,
         }
     }
@@ -248,6 +251,11 @@ impl PvpFlagWait {
     /// Whether the player is in a sanctuary (`hasSanctuary`), as the last check saw it.
     pub(super) fn in_sanctuary(&self) -> bool {
         self.in_sanctuary == Some(true)
+    }
+
+    /// Whether `hasSanctuary` was set: the player was in a sanctuary since it came.
+    pub(super) const fn sanctuary_set(&self) -> bool {
+        self.sanctuary_set
     }
 }
 use crate::objectives::Event;
@@ -287,10 +295,11 @@ impl SimWorld {
     /// ([`FfaWatch::died`]); with the flag on, the dropped share of each cursed stack
     /// ([`ffa_dropped_share`]) leaves its bag and lies at its body as a free-for-all drop for
     /// any player ([`SimWorld::drop_cursed_bag`]), and then the rest of its cursed items become
-    /// their normal items, with no 6526 (retail: no 6526 at any of three deaths in the zone;
-    /// `FFA_KillNamedThenDie` found 6 more doubloons at sync 40 in the bag after a death in the
-    /// zone with 13 cursed doubloons, and the drop at its body held the other 7). A death
-    /// without the flag drops nothing.
+    /// their normal items, with no 6526 to it (retail: no 6526 at any of three deaths in the
+    /// zone; `FFA_KillNamedThenDie` found 6 more doubloons at sync 40 in the bag after a death in
+    /// the zone with 13 cursed doubloons, and the drop at its body held the other 7) but one to
+    /// each player that sees it (retail `FFA_KillPlayerAndLoot` 183,924 ms: the killer got the
+    /// dead player's 6526 17 ms after its death). A death without the flag drops nothing.
     pub(super) fn ffa_died(&mut self, entity: Entity, now_ms: u64) {
         let content = Arc::clone(&self.content);
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
@@ -301,15 +310,28 @@ impl SimWorld {
             return;
         };
         push_state(&mut player, &change);
-        let dropped = player
+        let number = player.number;
+        let (dropped, converted) = player
             .gear
             .as_mut()
             .map(|gear| {
                 let dropped = gear.take_share(&content.ffa_conversions, ffa_dropped_share);
-                gear.convert(&content.kits, &content.ffa_conversions);
-                dropped
+                (
+                    dropped,
+                    gear.convert(&content.kits, &content.ffa_conversions),
+                )
             })
             .unwrap_or_default();
+        if converted {
+            let message = ServerMessage::ItemsConverted(ItemsConvertedMsg::to(number));
+            for seer in self.seers_of(entity) {
+                send_now(
+                    &mut self.after_bundles,
+                    &seer,
+                    std::slice::from_ref(&message),
+                );
+            }
+        }
         self.drop_cursed_bag(entity, dropped, now_ms);
     }
 
@@ -377,6 +399,7 @@ impl SimWorld {
             let was = player.pvp_wait.in_sanctuary;
             if was != Some(inside) {
                 player.pvp_wait.in_sanctuary = Some(inside);
+                player.pvp_wait.sanctuary_set |= inside;
                 // Only the first check after a handoff runs the rest of a carried countdown.
                 let carried_left_ms = player.pvp_wait.carried_left_ms.take();
                 // A first check outside changes nothing the client shows (its default is 0).
@@ -473,6 +496,7 @@ impl Player {
             faction: self.faction.faction,
             pvp_flag: self.pvp_flagged || self.ffa.flagged(),
             sanctuary: self.pvp_wait.in_sanctuary(),
+            sanctuary_set: self.pvp_wait.sanctuary_set(),
             ffa_flag: self.ffa.flagged(),
         }
     }
@@ -687,6 +711,15 @@ mod tests {
         move_to(&mut world, entity, OUTSIDE_M);
         let left_ms = NOW + PVP_FLAG_DELAY_MS * 2;
         world.tick_pvp_flags(left_ms);
+        let public = world
+            .world
+            .get::<Player>(entity)
+            .expect("player")
+            .public_faction();
+        assert!(
+            !public.sanctuary && public.sanctuary_set,
+            "others' cards hold `hasSanctuary` 0 after it left (11,266 retail cards)"
+        );
         let end_ns = unix_ns(world.server_ms + PVP_FLAG_DELAY_MS);
         let mut left = vec![0x06, 0x04];
         left.extend(end_ns.to_be_bytes());
@@ -1153,7 +1186,8 @@ mod tests {
     /// player's ownership (its character and name, its faction, permission rule 1, the PvP flag
     /// on and the free-for-all flag off) and a container of the dropped stacks (sync reason 41,
     /// flags 1, list version 4). The dead player's flags go off with the death, it gets no
-    /// 6526, and no countdown starts while its body lies in the zone.
+    /// 6526 but the killer near it gets one with the dead player's header 17 ms later, and no
+    /// countdown starts while its body lies in the zone.
     #[test]
     fn a_flagged_death_drops_the_cursed_share_in_a_bag_of_the_retail_form() {
         let (mut world, entity) = zone_world(true);
@@ -1167,7 +1201,24 @@ mod tests {
             faction_bodies(&mut world, entity),
             [vec![0x04, 0x0a, 0x00, 0x00]]
         );
-        assert!(world.after_bundles.is_empty(), "no 6526 at a death");
+        let converted: Vec<_> = std::mem::take(&mut world.after_bundles)
+            .into_iter()
+            .map(|out| {
+                let envelope = nw_reflect::Envelope::decode(&out.envelopes[0]).expect("envelope");
+                let message = ServerMessage::from_envelope(&envelope)
+                    .expect("known")
+                    .expect("decoded");
+                (out.connection, message)
+            })
+            .collect();
+        assert_eq!(
+            converted,
+            [(
+                connection(LOOTER),
+                ServerMessage::ItemsConverted(ItemsConvertedMsg::to(PLAYER))
+            )],
+            "one 6526 to the killer, none to the dead player"
+        );
         let bags = bags_near(&world, entity);
         let members = bags.first().expect("a drop");
         let (character, name, faction) = {

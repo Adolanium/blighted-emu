@@ -43,14 +43,12 @@ pub const PLAYER_STAMINA_TICK_RATE: u16 = 0x5100;
 /// `HealthTickRate` and `ManaTickRate` on every captured local-player body.
 pub const PLAYER_TICK_RATE: u16 = 0;
 /// `healthChangeFlags` of a first state: no change (retail first player cards).
-const NO_HEALTH_CHANGE_FLAGS: u8 = 0;
+pub const NO_HEALTH_CHANGE_FLAGS: u8 = 0;
 /// The `vitalsData` head byte of a dead creature (mob-cards note, section 5).
 const DEAD_HEAD: u8 = 1;
 /// The `vitalsData` head byte of a player at death's door (status effects note 2026-10-31:
 /// `NH-MSQ-5.1` 523.141 s, with `invulnerability` 1, before the dead head).
 const DEATHS_DOOR_HEAD: u8 = 2;
-/// The `invulnerability` of a player at death's door.
-const DEATHS_DOOR_INVULNERABLE: u8 = 1;
 /// The `invulnerability` (and `displayImmuneWhenInvulnerable`) of a creature that takes hits.
 const TAKES_HITS: u8 = 0;
 /// The category id of a creature with no vitals category (the CRC-32 of the empty id). Retail
@@ -191,6 +189,47 @@ pub struct VitalsState {
     pub slot_1: Option<VitalsSlot1>,
 }
 
+/// The invulnerability sources of a player: `invulnerability` counts them,
+/// `displayImmuneWhenInvulnerable` those that show the immune text on a hit. Retail counts, not
+/// flags: two overlapping dodges send 2 and 2 (`The_Depths` 166,799 ms), death's door 1 and 0,
+/// death's door in a dodge 2 and 1; a source's end takes its count off.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Shields {
+    /// The running sources.
+    pub sources: u8,
+    /// The running sources that show the immune text.
+    pub shown: u8,
+}
+
+impl Shields {
+    /// No source runs.
+    pub const NONE: Self = Self {
+        sources: 0,
+        shown: 0,
+    };
+
+    /// One source, that shows the immune text when `shown`.
+    pub const fn one(shown: bool) -> Self {
+        Self {
+            sources: 1,
+            shown: shown as u8,
+        }
+    }
+
+    /// A source runs: hits miss.
+    pub const fn any(self) -> bool {
+        self.sources > 0
+    }
+
+    /// The sources of both.
+    pub const fn and(self, other: Self) -> Self {
+        Self {
+            sources: self.sources.saturating_add(other.sources),
+            shown: self.shown.saturating_add(other.shown),
+        }
+    }
+}
+
 impl VitalsState {
     /// The first vitals of a player with `health` of `health_max`, full stamina and mana: the
     /// children of a retail first local-player body (slot 0 children 0, 1, 4 to 8 and 13; slot 1
@@ -289,6 +328,17 @@ impl VitalsState {
         self
     }
 
+    /// This state with the `healthChangeFlags` `flags` in slot 0: retail cards of other players
+    /// hold the last flags their changes sent (first cards: 0 on 18,023, 3 on 14,639, 1 on
+    /// 9,974).
+    #[must_use]
+    pub fn with_health_change_flags(mut self, flags: u8) -> Self {
+        self.slot_0
+            .get_or_insert_with(VitalsSlot0::default)
+            .health_change_flags = Some(flags);
+        self
+    }
+
     /// This state with the max health `health_max` in slot 0 (`healthMax` and `maxHealth`).
     #[must_use]
     #[allow(clippy::cast_precision_loss, reason = "health stays far below 2^24")]
@@ -338,28 +388,37 @@ impl VitalsState {
                 health_amount: Some(health as f32),
                 health_change_flags: Some(FIRST_DAMAGE_FLAGS),
                 vitals_data: Some(data),
-                // Death's door holds the player invulnerable (retail 1 with its head; retail sent
-                // no change of it with the dead and the alive blocks after it).
-                invulnerability: data.is_at_deaths_door().then_some(DEATHS_DOOR_INVULNERABLE),
                 ..VitalsSlot0::default()
             }),
             slot_1: None,
         }
     }
 
-    /// A player's new `invulnerability` and `displayImmuneWhenInvulnerable` alone: both 1
-    /// while `invulnerable`, else both 0 (retail Lost Legacy, the cutscene shield: children
-    /// 11 and 12 only, 151.218 s both 1, 206.901 s both 0).
-    pub fn player_invulnerability(invulnerable: bool) -> Self {
-        let flag = u8::from(invulnerable);
-        Self {
+    /// A player's changed `invulnerability` (`sources`) and `displayImmuneWhenInvulnerable`
+    /// (`shown`) alone, each when it is given; `None` when neither is ([`Shields`]; retail Lost
+    /// Legacy, the cutscene shield: children 11 and 12 only, 151.218 s both 1, 206.901 s both 0;
+    /// death's door's end in `The_Depths` 816,674 ms: child 11 alone, `01 80 10 00`).
+    pub fn shields_change(sources: Option<u8>, shown: Option<u8>) -> Option<Self> {
+        (sources.is_some() || shown.is_some()).then_some(Self {
             slot_0: Some(VitalsSlot0 {
-                invulnerability: Some(flag),
-                display_immune: Some(flag),
+                invulnerability: sources,
+                display_immune: shown,
                 ..VitalsSlot0::default()
             }),
             slot_1: None,
+        })
+    }
+
+    /// The same state with the counts of `shields` when a source runs (retail cards of a player
+    /// in a dodge carry 1 and 1; the cards of a player with none carry neither child).
+    #[must_use]
+    pub fn with_shields(mut self, shields: Shields) -> Self {
+        if shields != Shields::NONE {
+            let slot = self.slot_0.get_or_insert_with(VitalsSlot0::default);
+            slot.invulnerability = Some(shields.sources);
+            slot.display_immune = Some(shields.shown);
         }
+        self
     }
 
     /// Takes the children `later` sends into this state: a child both send takes `later`'s
@@ -906,19 +965,43 @@ mod tests {
     }
 
     #[test]
-    fn death_s_door_has_its_head_and_invulnerability_then_the_dead_block_its_time() {
+    fn death_s_door_has_its_head_then_the_dead_block_its_time() {
         const SPAWNED_MS: u64 = 842_881_859_891;
         const DOOR_MS: u64 = 2_430;
         let door = VitalsState::player_life(0, VitalsData::player_at_deaths_door(SPAWNED_MS));
         let slot = door.slot_0.expect("slot 0");
         let data = slot.vitals_data.expect("data");
         assert!(data.is_at_deaths_door() && !data.is_dead());
-        assert_eq!(slot.invulnerability, Some(DEATHS_DOOR_INVULNERABLE));
+        // Its invulnerability is the death's door fragment's clip ([`Shields`]).
+        assert_eq!(slot.invulnerability, None);
         let dead = VitalsData::player_dead_after_door(SPAWNED_MS, DOOR_MS);
         assert!(dead.is_dead());
         assert_eq!((dead.a, dead.b), (data.a, DOOR_MS), "retail NH-MSQ-5.1");
-        let plain = VitalsState::player_life(0, VitalsData::player_dead(SPAWNED_MS));
-        assert_eq!(plain.slot_0.expect("slot 0").invulnerability, None);
+    }
+
+    /// A change sends only the counts given; a card carries both counts while a source runs and
+    /// neither while none does.
+    #[test]
+    fn a_shields_change_carries_the_changed_counts_and_a_card_the_running_ones() {
+        const HEALTH: u32 = 800;
+        assert_eq!(VitalsState::shields_change(None, None), None);
+        let door_end = VitalsState::shields_change(Some(0), None).expect("change");
+        let mut writer = Writer::new();
+        door_end.write(&mut writer).expect("write");
+        assert_eq!(
+            writer.finish(),
+            [0x01, 0x80, 0x10, 0x00],
+            "retail The_Depths"
+        );
+        let dodge = Shields::one(true);
+        let card = VitalsState::player(HEALTH, HEALTH).with_shields(dodge.and(Shields::one(false)));
+        let slot = card.slot_0.expect("slot 0");
+        assert_eq!(
+            (slot.invulnerability, slot.display_immune),
+            (Some(2), Some(1))
+        );
+        let plain = VitalsState::player(HEALTH, HEALTH).with_shields(Shields::NONE);
+        assert_eq!(plain, VitalsState::player(HEALTH, HEALTH));
     }
 
     #[test]

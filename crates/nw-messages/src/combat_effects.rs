@@ -5,10 +5,11 @@
 //!
 //! Every body starts with a facet header. After the header:
 //!
-//! - 2832 (hitscan effects, 77 bytes in every retail body): two positions (three big-endian
-//!   `f32` each), one `u32` id (meaning Unknown), 16 bytes (meaning Unknown), the shooter's
-//!   facet entity (`u64`), 8 bytes (meaning Unknown), a `u32` (0), a `u32` (`u32::MAX`), a
-//!   `u64` and one byte (0). See [`HitScanEffects`].
+//! - 2832 (hitscan effects, 81 bytes in every one of 5,794 retail bodies): two positions
+//!   (three big-endian `f32` each), 8 bytes (meanings Unknown), the `GdeRef` of the entity hit
+//!   (its raw id and facet entity; zeros and `0x0000_0000_ffff_ffff` for none), 8 bytes
+//!   (meaning Unknown), a `u32` (0), a `u32` (`u32::MAX`), a `u64` and one byte (0). See
+//!   [`HitScanEffects`].
 //! - 1924: one big-endian `u64`, the attacker (a facet entity in retail).
 //! - 2900, 38, 3034, 3031, 2863: the header alone.
 //! - 2909: a 16-byte id, a `u64`, a second 16-byte id and a `u64` (meanings Unknown).
@@ -56,7 +57,7 @@ pub const AUTHORITATIVE_PROJECTILE_FLAG: u8 = 1;
 const PROJECTILE_REF_LEN: usize = RAW_ID_LEN + size_of::<u64>();
 
 /// Bytes after the header of every retail 2832.
-const HITSCAN_PAYLOAD_LEN: usize = 77;
+const HITSCAN_PAYLOAD_LEN: usize = 81;
 /// The `u32` at offset 60 of every retail 2832.
 const HITSCAN_ZERO: u32 = 0;
 /// The `u32` at offset 64 of every retail 2832.
@@ -71,12 +72,14 @@ pub struct HitScanEffects {
     pub from: [f32; 3],
     /// Where the shot lands (metres).
     pub to: [f32; 3],
-    /// An id after the positions (meaning Unknown).
-    pub second_id: u32,
-    /// Sixteen bytes of Unknown meaning.
-    pub unknown_16: [u8; RAW_ID_LEN],
-    /// The shooter's facet entity.
-    pub shooter: u64,
+    /// Two `u32` after the positions (meanings Unknown: 7 values of the first and 13 of the
+    /// second over the retail bodies; one second value is the CRC-32 of the lowercase
+    /// `Spell_Shipwrecked_Lightning_Bolt`).
+    pub shot_ids: [u32; 2],
+    /// The raw id of the entity hit; zeros for none.
+    pub hit: [u8; RAW_ID_LEN],
+    /// The facet entity of the entity hit; `0x0000_0000_ffff_ffff` for none.
+    pub hit_entity: u64,
     /// Eight bytes of Unknown meaning.
     pub unknown_8: [u8; 8],
     /// The `u64` before the last byte (meaning Unknown).
@@ -84,28 +87,15 @@ pub struct HitScanEffects {
 }
 
 impl HitScanEffects {
-    /// The effects of a shot of `shooter` (a facet entity) from `from` to `to`, with the
-    /// unknown fields of the retail bodies.
-    pub fn shot(shooter: u64, from: [f32; 3], to: [f32; 3]) -> Self {
-        Self {
-            from,
-            to,
-            second_id: 0,
-            unknown_16: [0; RAW_ID_LEN],
-            shooter,
-            unknown_8: [0; 8],
-            unknown_u64: 0,
-        }
-    }
-
     fn write(&self, writer: &mut Writer) {
         for value in self.from.iter().chain(&self.to) {
             writer.f32(*value);
         }
         writer
-            .u32(self.second_id)
-            .bytes(&self.unknown_16)
-            .u64(self.shooter)
+            .u32(self.shot_ids[0])
+            .u32(self.shot_ids[1])
+            .bytes(&self.hit)
+            .u64(self.hit_entity)
             .bytes(&self.unknown_8)
             .u32(HITSCAN_ZERO)
             .u32(HITSCAN_MAX)
@@ -122,9 +112,9 @@ impl HitScanEffects {
         Ok(Self {
             from,
             to,
-            second_id: reader.u32()?,
-            unknown_16: reader.raw_id()?,
-            shooter: reader.u64()?,
+            shot_ids: [reader.u32()?, reader.u32()?],
+            hit: reader.raw_id()?,
+            hit_entity: reader.u64()?,
             unknown_8: reader.array()?,
             unknown_u64: {
                 reader.u32()?;
@@ -431,7 +421,9 @@ mod tests {
 
     /// Retail `HiveDynastiHealer`: a hitscan effect, an immune text, a projectile spawn and a
     /// damage-damageable, each with its header.
-    const HITSCAN: &str = "e2507c6d8633e1c4e20dadacacb6ac3645a714464583e680423592b94583d1e1423f37411923ca205af2839ccc74a944f3144ee35ec8a83366183964e34e14f344a974cc56c4c3331515667300000000ffffffff309079755300000000";
+    const HITSCAN: &str = "e2507c6d8633e1c4e20dadacacb6ac3645a714464583e680423592b945a628f24583d1e1423f37411923ca205af2839ccc74a944f3144ee35ec8a83366183964e34e14f344a974cc56c4c3331515667300000000ffffffff309079755300000000";
+    /// Retail `12a_msq_09_returnregent` 52.264 s: a shot that hit nothing.
+    const HITSCAN_NONE: &str = "b0a61f43edcdc984b0635083145093f645f4174a4562bf95433b91d145f7302a456346064345e717a244e0e0118314340000000000000000000000000000000000000000ffffffff000000000000000000000000fffffffffe6298287100000000";
     const IMMUNE: &str = "b01294861fa0348de34e14f344a974cc2ebceaedd57c7b16";
     const SPAWN: &str = "fcf79ce85d358f6057c6de6488f3b132";
     const DAMAGEABLE: &str = "ef5e51a5066ff189fa8cac518ff0018c";
@@ -456,6 +448,7 @@ mod tests {
     fn the_retail_bodies_read_and_write_back() {
         for (type_index, body) in [
             (PLAY_HITSCAN_EFFECTS_TYPE_INDEX, HITSCAN),
+            (PLAY_HITSCAN_EFFECTS_TYPE_INDEX, HITSCAN_NONE),
             (DISPLAY_IMMUNE_TEXT_TYPE_INDEX, IMMUNE),
             (PROJECTILE_SERVER_SPAWN_TYPE_INDEX, SPAWN),
             (DAMAGE_DAMAGEABLE_TYPE_INDEX, DAMAGEABLE),
@@ -479,32 +472,16 @@ mod tests {
         else {
             panic!("hitscan");
         };
-        assert_eq!(effects.shooter, 0xe34e_14f3_44a9_74cc);
-        assert!(effects.from[0] > 5_000.0 && effects.to[0] > 4_000.0);
+        assert_eq!(effects.hit_entity, 0xe34e_14f3_44a9_74cc);
+        assert_eq!(effects.shot_ids, [0x1923_ca20, 0x5af2_839c]);
+        assert!(effects.from[0] > 5_000.0 && effects.to[0] > 5_000.0);
+        assert!(effects.to[2] > 40.0, "the third value of the landing point");
         let CombatEffectMsg::SendEntityEvent { event, flag_b, .. } =
             CombatEffectMsg::decode(SEND_ENTITY_EVENT_TYPE_INDEX, &hex(EVENT)).expect("reads")
         else {
             panic!("event");
         };
         assert_eq!((event, flag_b), (0xfab6_c9fe, 1));
-    }
-
-    #[test]
-    fn a_shot_builds_a_retail_shaped_body() {
-        let header = FacetHeader {
-            target: 3,
-            entity: 4,
-        };
-        let push = CombatEffectMsg::HitScanEffects {
-            header,
-            effects: HitScanEffects::shot(4, [1.0, 2.0, 3.0], [4.0, 5.0, 6.0]),
-        };
-        let body = push.encode();
-        assert_eq!(body.len(), HITSCAN_BODY_LEN);
-        assert_eq!(
-            CombatEffectMsg::decode(PLAY_HITSCAN_EFFECTS_TYPE_INDEX, &body),
-            Ok(push)
-        );
     }
 
     #[test]

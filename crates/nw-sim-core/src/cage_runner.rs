@@ -54,13 +54,14 @@ use nw_content::player_attacks::{AttackHit, BasicAttack};
 use nw_content::player_cage::PlayerCage;
 use nw_content::player_slayer::PlayerSlayer;
 use nw_formats::mannequin::{
-    ActionPhase, AmmoLoad, AnalogTest, CageWorld, CastKind, Condition, CooldownActivity,
-    CooldownLength, CooldownStart, CooldownTest, EngineTest, GridRule, InputTest, ManaCompare,
-    MoveClear, ReactionRow, RuleTransition, ScopeBehavior, SlotTest, StateCase, StatusTest,
-    TagCase, TagChange, TagGroup, TimeTest, ValueCompare,
+    AccuracyBonus, ActionPhase, AmmoLoad, AnalogTest, CageWorld, CastKind, Condition,
+    CooldownActivity, CooldownLength, CooldownStart, CooldownTest, EngineTest, GridRule, InputTest,
+    ManaCompare, MoveClear, ReactionRow, RuleTransition, ScopeBehavior, SlotTest, StateCase,
+    StatusTest, TagCase, TagChange, TagGroup, TimeTest, ValueCompare,
 };
 use nw_formats::mannequin_motion::{AnalogStick, BodyMotion, KeyMotion};
 use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::Shields;
 use nw_messages::client_input::GAMEPAD_FLAG_BIT;
 
 use crate::cage_body::{CAN_SPRINT_TEST, Damage, REQUESTING_INTERACTION_TEST, SpellSpawnState};
@@ -563,6 +564,10 @@ pub const UNCHANGED_CLIENT_SETTINGS: u32 = 0x97c9;
 const PLAYER_SETTING_TEST: &str = "IfPlayerSetting";
 const SETTING_NAME_ATTRIBUTE: &str = "PlayerSettingName";
 const GAMEPAD_SETTING_ATTRIBUTE: &str = "PlayerSettingNameForGamepad";
+/// The keyboard's strafe camera setting (`g_PlayerSetting_StrafeCamera`, bit 8 of message 2515,
+/// on in an unchanged client; off is the option "Freeform Movement", `ui_strafeCamera`;
+/// findings `2026-12-03-player-settings.md`).
+pub const KEYS_STRAFE_SETTING: &str = "LockedStrafeMovement";
 /// The game pad's strafe camera setting (`g_PlayerSetting_StrafeCamera_Alternate`, bit 17 of
 /// message 2515, off in an unchanged client; findings `2026-12-03-player-settings.md`).
 pub const GAMEPAD_STRAFE_SETTING: &str = "LockedStrafeMovement_Alternate";
@@ -1448,6 +1453,10 @@ pub struct RunnerState {
     emote_ended: Option<u32>,
     /// The records read.
     records: u64,
+    /// The weapon accuracy bonus the running actions' `SetWeaponAccuracyBonus` activities left
+    /// ([`CageRunner::note_weapon_accuracy`]).
+    #[serde(default)]
+    weapon_accuracy: AccuracyBonus,
     /// The active ability move.
     active_move: Option<ActiveMove>,
     /// The ability effects of the actions since the last drain, in order. A handoff carries
@@ -1762,6 +1771,14 @@ impl RunnerState {
     #[must_use]
     pub fn tags(&self) -> &[String] {
         &self.tags
+    }
+
+    /// The weapon accuracy bonus of the running actions ([`CageRunner::note_weapon_accuracy`]):
+    /// the stance bonus the newest activity left (`None` before one ran) and the movement bonus
+    /// of the newest one (`None` when it names none).
+    #[must_use]
+    pub const fn weapon_accuracy(&self) -> AccuracyBonus {
+        self.weapon_accuracy
     }
 
     /// The status effect changes of the actions since the last drain, in order.
@@ -2336,6 +2353,18 @@ impl CageRunner {
             .marker(marker)
     }
 
+    /// The `Invulnerability` clips that are on in the running actions' fragments in `state`
+    /// after the record `frame`, one source each ([`nw_content::player_abilities::FragmentShield`]):
+    /// a clip ends at its own end or when its fragment stops. Inferred from the client data:
+    /// the clip is a procedural clip of its fragment (`FUN_14461b090` reflects the class with
+    /// `m_showImmuneOnHit` and `m_immuneText`), and retail counts one per running source.
+    #[must_use]
+    pub fn shields(&self, state: &RunnerState, frame: &CageFrame<'_>) -> Shields {
+        RunnerWorld::of(self, state, frame)
+            .with_clips_now()
+            .shields()
+    }
+
     /// What the running actions in `state` after the record `frame` give the body
     /// ([`ActionMotion`]): the facing entry of the last started running action whose facing
     /// activity holds ([`CageRunner::facing_of`]), and the clip motion in the record of the last
@@ -2372,6 +2401,7 @@ impl CageRunner {
                 .find_map(|index| self.key_motion(state, frame, index))
                 .and_then(moving_keys),
             hip_fire_keys: self.hip_fire_keys(state, frame),
+            layer_turn: latest_first().find_map(|index| self.layer_turn_of(state, frame, index)),
         }
     }
 
@@ -2526,7 +2556,8 @@ impl CageRunner {
     /// while not idle; content table 25810808), and with the inventory open the client kept its
     /// forward key and ran (local live 2026-12-10 15:26:29 UTC, client trace counters 15057 to
     /// 15117). Ours stood the body for that entry, and the client was pulled back after the
-    /// close (live 2026-12-12 19:44:23 UTC mounted, 19:44:43 UTC on foot).
+    /// close (live 2026-12-12 19:44:23 UTC mounted, 19:44:43 UTC on foot). That clip's root
+    /// turns the body instead ([`Self::layer_turn_of`]).
     fn driven_step_of(
         &self,
         state: &RunnerState,
@@ -2537,7 +2568,7 @@ impl CageRunner {
             BodyMotion::Driven(row) => Some(*row),
             _ => None,
         })?;
-        if row.layer != i32::from(BODY_LAYER) {
+        if row.reads_other_layer() {
             return None;
         }
         let keys = self
@@ -2555,8 +2586,8 @@ impl CageRunner {
         let running = &state.running[index];
         let tags = self.tag_state(&state.tags, &state.frame_tags_out, frame);
         let fragment = self.row(running.entry, &running.fragment, &tags, running.row)?;
-        // A fragment entry with no root in the table has a clip whose root does not move (or a
-        // hit, whose attack moves the body: [`crate::tracking::TrackedBody`]): a root-only
+        // A fragment entry with no root in the table has a clip whose root neither moves nor
+        // turns (or a hit, whose attack moves the body: [`crate::tracking::TrackedBody`]): a root-only
         // action stands the body, any other leaves it to the keys. The jump's sprint landings
         // leave it to the keys too ([`SPRINT_LANDING_FRAGMENTS`]).
         let Some(root) = self
@@ -2577,13 +2608,7 @@ impl CageRunner {
         };
         let root = &self.cage.fragment_roots[*root];
         let motion = &root.motion;
-        let since_ms = |clock_us: u64| {
-            // A fragment's time is a few seconds.
-            #[allow(clippy::cast_precision_loss)]
-            let elapsed_us = clock_us.saturating_sub(running.fragment_us) as f32;
-            elapsed_us / US_PER_MS_F32
-        };
-        let (from_ms, to_ms) = (since_ms(state.record_start_us), since_ms(state.clock_us));
+        let (from_ms, to_ms) = record_span_ms(state, running);
         let turning = TURNING_CLIP_FRAGMENTS
             .iter()
             .any(|name| fragment.name.eq_ignore_ascii_case(name));
@@ -2601,15 +2626,8 @@ impl CageRunner {
         }
         let from = motion.offset_at(from_ms);
         let to = motion.offset_at(to_ms);
-        // Inferred: the root's yaw turns the body times the entry's `RotationMultiplier`, as its
-        // place moves it times its `MotionMultiplier`.
-        let turn = (turning && !root.yaws_rad.is_empty()).then(|| {
-            let from_rad = root.yaw_at(from_ms) * row.rotation_multiplier;
-            ClipTurn {
-                from_rad,
-                by_rad: root.yaw_at(to_ms) * row.rotation_multiplier - from_rad,
-            }
-        });
+        let turn = (turning && !root.yaws_rad.is_empty())
+            .then(|| clip_turn(root, row.rotation_multiplier, (from_ms, to_ms)));
         Some(DrivenStep {
             local_m: [
                 (to[0] - from[0]) * row.motion_multiplier,
@@ -2622,6 +2640,42 @@ impl CageRunner {
             fragment_start_us: running.fragment_us,
             kept,
             turn,
+        })
+    }
+
+    /// How the clip of another layer than the full body's turns the body in the record `frame`
+    /// ([`ActionMotion::layer_turn`]): the root yaw of running action `index`'s fragment entry
+    /// ([`PlayerCage::fragment_roots`]) from the record's start to its end, times the
+    /// `RotationMultiplier` of its `AnimationDrivenMotion` entry with another `UseLayer`; `None`
+    /// with no such entry, or a root that does not turn. Observed (the entry: content table
+    /// 25810808, `Inventory_UpperBody`, `UseLayer` 4 and `RotationMultiplier` 1 while idle;
+    /// 1,267 retail ledgers): another player who opened its inventory standing (3,077 opens of
+    /// 1.5 s or more) faced the look it had before the open by 100 ms (median 1 degree off),
+    /// turned round from 200 to 700 ms (median 175 degrees off at 700 ms), and faced that look
+    /// again 450 ms after the close (median 1 degree, 3,296 opens).
+    fn layer_turn_of(
+        &self,
+        state: &RunnerState,
+        frame: &CageFrame<'_>,
+        index: usize,
+    ) -> Option<ClipTurn> {
+        let (_, row) = self.motion_entry(state, frame, index, |entry| match entry {
+            BodyMotion::Driven(row) if row.turns_by_other_layer() => Some(*row),
+            _ => None,
+        })?;
+        let running = &state.running[index];
+        let tags = self.tag_state(&state.tags, &state.frame_tags_out, frame);
+        let fragment = self.row(running.entry, &running.fragment, &tags, running.row)?;
+        let root = self
+            .fragment_roots
+            .get(&(fragment.name.to_ascii_lowercase(), fragment.tags.clone()))?;
+        let root = &self.cage.fragment_roots[*root];
+        (!root.yaws_rad.is_empty()).then(|| {
+            clip_turn(
+                root,
+                row.rotation_multiplier,
+                record_span_ms(state, running),
+            )
         })
     }
 
@@ -4885,6 +4939,36 @@ impl CageRunner {
         for index in 0..state.running.len() {
             self.activities_of(state, frame, index);
         }
+        self.note_weapon_accuracy(state, frame);
+    }
+
+    /// The weapon accuracy bonus after an activities pass: the entry of the newest running
+    /// `SetWeaponAccuracyBonus` activity whose branches hold, picked in the pass's tag state (the
+    /// first `<Conditional>` that holds, else its `<Default>`); with none, the bonus stays.
+    /// Observed (retail, child 36 of 1,267 ledgers): `12.25` in the idle, nav and sprint
+    /// actions, `25.0` from an aim's start to its shot with the body action kept (own ledger
+    /// `20261002-184508-050` at 3,302,416 and 3,302,617 ms), `13.0` in a rifle aim, `12.0` with a
+    /// blunderbuss drawn, `12.5` crouched, `12.75` prone, and `0` with `37` at `25.0` or `75.0`
+    /// in the blunderbuss abilities. Inferred: the client picks the entry again as the tags
+    /// change, not only as the activity starts (the aim changes the value while the body action
+    /// runs on). An entry without a stance bonus leaves the stance bonus as it was; the movement
+    /// bonus is the newest entry's own ([`AccuracyBonus`]).
+    fn note_weapon_accuracy(&self, state: &mut RunnerState, frame: &CageFrame<'_>) {
+        let newest = (0..state.running.len()).rev().find_map(|index| {
+            let world = RunnerWorld::of(self, state, frame).of_running(index);
+            self.action(state.running[index].entry)
+                .accuracy_activities
+                .iter()
+                .rev()
+                .filter(|activity| activity.condition.holds_in(&world))
+                .find_map(|activity| activity.case_in(&world).copied())
+        });
+        if let Some(bonus) = newest {
+            state.weapon_accuracy = AccuracyBonus {
+                stance: bonus.stance.or(state.weapon_accuracy.stance),
+                movement: bonus.movement,
+            };
+        }
     }
 
     /// The activities pass ([`CageRunner::activities`]) of the running action at `index`.
@@ -6234,6 +6318,20 @@ impl<'r> RunnerWorld<'r> {
         since.is_some_and(|since| time.is_none_or(|time| time.holds(span_ms(since, now))))
     }
 
+    /// The `Invulnerability` clips on in the running fragments ([`CageRunner::shields`]).
+    fn shields(&self) -> Shields {
+        self.rows()
+            .filter_map(|(running, row)| Some((running.fragment_elapsed_ms(self.clips_us), row?)))
+            .flat_map(|(elapsed, row)| {
+                row.shields
+                    .iter()
+                    .filter(move |shield| shield.on_at(elapsed))
+            })
+            .fold(Shields::NONE, |sum, shield| {
+                sum.and(Shields::one(shield.shows_immune))
+            })
+    }
+
     fn rows(&self) -> impl Iterator<Item = (&'r Running, Option<&'r FragmentRow>)> + '_ {
         let tags = self
             .runner
@@ -6561,11 +6659,38 @@ impl CageWorld for RunnerWorld<'_> {
     }
 }
 
+/// The times of the record of `state` from the start of the fragment of `running`, ms: when
+/// the record starts and when it ends.
+fn record_span_ms(state: &RunnerState, running: &Running) -> (f32, f32) {
+    let since_ms = |clock_us: u64| {
+        // A fragment's time is a few seconds.
+        #[allow(clippy::cast_precision_loss)]
+        let elapsed_us = clock_us.saturating_sub(running.fragment_us) as f32;
+        elapsed_us / US_PER_MS_F32
+    };
+    (since_ms(state.record_start_us), since_ms(state.clock_us))
+}
+
+/// How the root `root` turns the body from `from_ms` to `to_ms` after its fragment starts
+/// ([`ClipTurn`]). Inferred: the root's yaw turns the body times the entry's
+/// `RotationMultiplier`, as its place moves it times its `MotionMultiplier`.
+fn clip_turn(
+    root: &nw_content::player_cage::FragmentRoot,
+    rotation_multiplier: f32,
+    (from_ms, to_ms): (f32, f32),
+) -> ClipTurn {
+    let from_rad = root.yaw_at(from_ms) * rotation_multiplier;
+    ClipTurn {
+        from_rad,
+        by_rad: root.yaw_at(to_ms) * rotation_multiplier - from_rad,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use nw_content::fragment_states::FragmentState;
     use nw_content::player_abilities::{
-        AbilityCast, AbilityList, FragmentMarker, FragmentTransition,
+        AbilityCast, AbilityList, FragmentMarker, FragmentShield, FragmentTransition,
     };
     use nw_content::player_cage::{CageAction, CageList};
     use nw_content::player_slayer::{SlayerFragment, SlayerRecipe, SlayerTable};
@@ -6639,6 +6764,7 @@ mod tests {
             fragment_cases: Vec::new(),
             state_activities: Vec::new(),
             motion_activities: Vec::new(),
+            accuracy_activities: Vec::new(),
         }
     }
 
@@ -6654,6 +6780,7 @@ mod tests {
             hit: None,
             casts: Vec::new(),
             mana_pays: Vec::new(),
+            shields: Vec::new(),
         }
     }
 
@@ -7659,6 +7786,71 @@ mod tests {
             "a switch that plays the fragment again starts it in the switch record"
         );
         assert_ne!(state.record_start_us, other_start_us);
+    }
+
+    /// The weapon accuracy follows the running actions' `SetWeaponAccuracyBonus` activities
+    /// ([`CageRunner::note_weapon_accuracy`]): the idle's `<Default>` 12.25, its `AimStand` case
+    /// 25.0 as the aim tag comes on while the idle runs on, and an ability's stance 0 with its
+    /// movement bonus 75.0 (`playeractions_idle.actionlist`,
+    /// `playeractions_ability_blunderbuss.actionlist`).
+    #[test]
+    fn the_weapon_accuracy_follows_the_newest_activity_and_the_tags() {
+        use nw_formats::mannequin::AccuracyActivity;
+        const IDLE: &str = "Idle";
+        const AIM_TAG: &str = "Aim";
+        const CLAW: &str = "Ability_Blunderbuss_ClawShot";
+        const CLAW_KEY: &str = "ability1";
+        const DEFAULT_STANCE: f32 = 12.25;
+        const AIM_STANCE: f32 = 25.0;
+        const CLAW_MOVEMENT: f32 = 75.0;
+        let stance = |bonus: f32| AccuracyBonus {
+            stance: Some(bonus),
+            movement: None,
+        };
+        let idle = ListAction {
+            accuracy_activities: vec![AccuracyActivity {
+                condition: Condition::True,
+                resets: true,
+                cases: vec![(Condition::Tag(AIM_TAG.to_owned()), stance(AIM_STANCE))],
+                default: Some(stance(DEFAULT_STANCE)),
+            }],
+            ..action(IDLE, IDLE, Condition::True)
+        };
+        let claw = ListAction {
+            accuracy_activities: vec![AccuracyActivity {
+                condition: Condition::True,
+                resets: true,
+                cases: Vec::new(),
+                default: Some(AccuracyBonus {
+                    stance: Some(0.0),
+                    movement: Some(CLAW_MOVEMENT),
+                }),
+            }],
+            ..action(CLAW, CLAW, Condition::Input(InputTest::named(CLAW_KEY)))
+        };
+        let runner = runner_of(one_list(
+            vec![idle, claw],
+            &[IDLE, CLAW],
+            vec![row(IDLE, ATTACK_MS, true), row(CLAW, ATTACK_MS, false)],
+            Vec::new(),
+        ));
+        let mut state = RunnerState::default();
+        let engine = NoEngine;
+        assert_eq!(state.weapon_accuracy(), AccuracyBonus::default());
+        runner.step(&mut state, &frame(&[], &[], &engine));
+        assert_eq!(state.weapon_accuracy(), stance(DEFAULT_STANCE));
+        state.tags.push(AIM_TAG.to_owned());
+        runner.step(&mut state, &frame(&[], &[], &engine));
+        assert_eq!(running_names(&runner, &state), [IDLE]);
+        assert_eq!(state.weapon_accuracy(), stance(AIM_STANCE));
+        runner.step(&mut state, &frame(&[CLAW_KEY], &[], &engine));
+        assert_eq!(
+            state.weapon_accuracy(),
+            AccuracyBonus {
+                stance: Some(0.0),
+                movement: Some(CLAW_MOVEMENT),
+            }
+        );
     }
 
     /// A walk that started an action is followed by one more in the record ([`RECORD_WALKS`]):
@@ -12055,6 +12247,64 @@ mod tests {
     /// records after its start record. Observed (patched client trace, live play 2026-12-08):
     /// the client left `Land_Sprint_Diagonal` on its 100 ms `CanTransition` marker one record
     /// after the server in 5 of 5 landings.
+    /// Each `Invulnerability` clip on in a running fragment is one source; one with the immune
+    /// text counts in the shown sources too. A roll's clip (0 to 0.5 s, the text on) and a clip
+    /// with no end and no text (`r_DeathsDoor`'s form): 2 and 1 from the press, 1 and 0 after
+    /// the roll's clip. Before, only the roll held a window (from
+    /// the press, by the stance table), and no other fragment held its player invulnerable.
+    #[test]
+    fn each_running_invulnerability_clip_is_one_source() {
+        const ROLL: &str = "Roll";
+        const LONG_MS: u64 = 2_000;
+        const ROLL_SHIELD_MS: u64 = 500;
+        let rolled = FragmentRow {
+            shields: vec![
+                FragmentShield {
+                    start_ms: 0,
+                    end_ms: Some(ROLL_SHIELD_MS),
+                    shows_immune: true,
+                },
+                FragmentShield {
+                    start_ms: 0,
+                    end_ms: None,
+                    shows_immune: false,
+                },
+            ],
+            ..row(ROLL, LONG_MS, false)
+        };
+        let cage = one_list(
+            vec![action(
+                ROLL,
+                ROLL,
+                Condition::Input(InputTest::named(GO_KEY)),
+            )],
+            &[ROLL],
+            vec![rolled],
+            Vec::new(),
+        );
+        let runner = runner_of(cage);
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        assert_eq!(
+            runner.shields(&state, &frame(&[], &[], &engine)),
+            Shields::NONE
+        );
+        runner.step(&mut state, &frame(&[GO_KEY], &[], &engine));
+        assert_eq!(
+            runner.shields(&state, &frame(&[GO_KEY], &[], &engine)),
+            Shields::one(true).and(Shields::one(false))
+        );
+        let past_roll_records = ROLL_SHIELD_MS / FRAME_MS + 1;
+        for _ in 0..past_roll_records {
+            runner.step(&mut state, &frame(&[GO_KEY], &[], &engine));
+        }
+        assert_eq!(running_names(&runner, &state), [ROLL]);
+        assert_eq!(
+            runner.shields(&state, &frame(&[GO_KEY], &[], &engine)),
+            Shields::one(false)
+        );
+    }
+
     #[test]
     fn a_marker_starts_its_action_one_record_after_a_transition_of_its_time() {
         const SHOOT: &str = "Shoot";
@@ -12796,6 +13046,7 @@ mod tests {
                     ],
                     default: Some(driven(1.0)),
                 }],
+                accuracy_activities: Vec::new(),
                 ..action(
                     EMOTE,
                     OWN_FRAGMENT,

@@ -50,8 +50,6 @@ pub fn invite_header(entity_number: u64) -> FacetHeader {
 }
 /// The own player component of the invite state (Observed: member key 58).
 pub const GENERIC_INVITE_STATE_KEY: u64 = 58;
-/// The platform `u32` of a participant without platform data (as `PlayerDataView`).
-pub const NO_PLATFORM: u32 = u32::MAX;
 
 /// The reasons of 2454: `eGenericInviteEnd` (Observed: `FUN_1433be9f0` registers each name
 /// with a value function that returns its number). Retail sent 1 to an accept that failed, 6 to an inviter about one
@@ -295,7 +293,7 @@ impl InviteFailedMsg {
 pub struct InviteParticipant {
     /// The character id.
     pub character: [u8; RAW_ID_LEN],
-    /// The platform (retail 1 with a 17-digit platform id; [`NO_PLATFORM`] without one).
+    /// The platform (retail 1 with a 17-digit platform id; [`crate::platform_account::NO_PLATFORM_TYPE`] without one).
     pub platform: u32,
     /// The platform id text.
     pub platform_id: Vec<u8>,

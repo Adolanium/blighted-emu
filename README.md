@@ -394,7 +394,7 @@ The launcher keeps a list of saved servers (the same on Windows and Linux). Type
 Do this once in password mode and once in Discord mode (`[auth] mode`).
 
 1. Start the services (`just infra-up`), set the secrets, then run `edge-http migrate` and `edge-http serve`.
-2. Start Steam. Start the launcher, type your domain, and log in (or make an account).
+2. Start Steam and log in, with Steam online (the game asks Steam for its login ticket). Start the launcher, type your domain, and log in (or make an account).
 3. Click Play. The launcher starts the patched game executable directly, never through the Steam launcher. On Linux it runs the game under Proton inside `bwrap`. On Windows it runs the game behind a loopback proxy. The game gets `-ChannelService https://login.<domain>`, `-LoginChannelOverride <game session key>`, `-AuthBackend nw` and `-CognitoPool <id>`. `-AuthBackend nw` makes the game call our `/steam` route. The patched client sends an empty ticket, so Steam may be offline, but a Steam user must be logged in. In `Game.log`, `Persona failed to initialize!` or `Omni metadata is NOT present` means that the game took another auth path.
 4. The game must reach the character select screen. Make a character.
 5. Close the game. Click Play again. The new character must be in the list.

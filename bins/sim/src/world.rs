@@ -43,18 +43,20 @@ use nw_messages::client_input::{
 use nw_messages::entity_ids::IdHolder;
 use nw_messages::items::{FIRST_VERSION, FullList};
 use nw_messages::paperdoll::slot::QUICK_SLOT_1;
+use nw_messages::public_states::PublicStates;
 use nw_messages::{
     ABILITY_COMPONENT, ATTRIBUTE_COMPONENT, Adopted, BundleGroup, BundleMember, ClientFacetMsg,
     ClientInputMsg, ConsumableCooldown, CooldownChange, CooldownMap, CooldownsState, CurrencyState,
     DisableCollisionMsg, GatheringInterruptedMsg, Hands, HealthChange, InputRecord,
     InteractionEndedMsg, InteractionRequest, InteractionValidatedMsg, LOGIN_CLIENT_CONTEXT,
-    LevelSpec, LookDir, LookupRequest, MeleeHitMsg, MemberState, MessageError, OwnMigration,
-    PlayerIdentity, PlayerLook, PlayerSeenByAiMsg, PlayerStates, ProgressionState, RemoteMoveFlags,
+    LevelSpec, LookDir, LookupRequest, MeleeHitMsg, MemberState, MessageError,
+    OWN_MIGRATION_EXTRAS, OWN_SPAWN_EXTRAS, OwnMigration, OwnTurn, PlayerExtras, PlayerIdentity,
+    PlayerLook, PlayerSeenByAiMsg, PlayerStates, ProgressionState, RemoteMoveFlags,
     SelectedAsTargetMsg, ServerMessage, ShownItem, TUTORIAL_LEVEL, TargetMsg, TeleportStep,
     TimeSynchMsg, UnselectedAsTargetMsg, VitalsData, WorldPosition, facet_entity,
     put_looking_through_loadout, put_member, teleport_and_migration_id,
 };
-use nw_messages::{SyncExecuteEntitiesMsg, TriggerAddress};
+use nw_messages::{PLAYER_VITALS_COMPONENT, Shields, SyncExecuteEntitiesMsg, TriggerAddress};
 use nw_sim_core::cage_runner::CageRunner;
 use nw_sim_core::equip_load::EQUIP_LOAD_SLOTS;
 use nw_sim_core::{
@@ -280,6 +282,17 @@ use nw_protocol::store_api::StoreTable;
 
 /// Degrees in a full turn.
 const FULL_TURN_DEG: f32 = 360.0;
+/// How long the body of a player whose client left stays in the world, flagged as not connected
+/// (Observed: 129 retail removals in 60 open-world ledgers came 59,918 to 60,070 ms after the
+/// first `04 08 00`, median 60,016 ms; game modes kept bodies longer, their time is Unknown).
+pub(crate) const LINGER_MS: u64 = 60_000;
+
+/// The status effects of the dagger stealth (`Ability_Dagger_Stealth`): a player that holds
+/// one is stealthed (retail own, `WEAPON-CODEX` and the dagger capture).
+pub(crate) const STEALTH_EFFECTS: [&str; 2] = [
+    "Status_Dagger_Stealth_OOC",
+    "Status_Dagger_Stealth_InCombat",
+];
 
 /// How far a player's input clock may fall behind the sim's clock, ms (our choice, near retail's
 /// stamp age: in the 2026-11-18 timing study of 398 ledgers retail stamped another player's
@@ -328,6 +341,10 @@ fn input_clock_after(clock: Option<u64>, frame_s: f32, now_ms: u64) -> u64 {
 const STOP_SYNC_MOVED_M: f32 = 0.05;
 /// The input records a body stands at one place before it is at rest.
 const STOP_SYNC_REST_RECORDS: u8 = 3;
+/// The own states that carry a change of the invulnerability counts ([`replica::ShieldsEcho`]):
+/// retail sent a change of the own player in 4 states in 36,314 of 63,946 changes (1,267
+/// ledgers).
+const OWN_SHIELDS_STATES: u8 = 4;
 
 /// When the server gives a client its body's place again: once each time the body comes to rest
 /// after it moved. Own rule (the rollback of a server that alone places the body, for a client
@@ -907,6 +924,7 @@ struct StateSnapshot {
     flags: RemoteMoveFlags,
     stamina_segments: u8,
     movement_accuracy: f32,
+    stance_accuracy: f32,
 }
 
 impl Player {
@@ -925,12 +943,55 @@ impl Player {
         self.slayer.jump_holds_floor() || (!self.tracked.is_lifted() && !self.tracked.is_swimming())
     }
 
+    /// Where its body faces, as its own client and every other player sees it: the yaw the
+    /// facing entries of its script runner turned the body to ([`nw_sim_core::TrackedBody::body_yaw`]),
+    /// else, before its first record, [`facing::Facing`]. Observed (1,267 retail ledgers):
+    /// another player's `rotation` lay within 30 degrees of its move in 172,820 moving states
+    /// whose `lookDir` was 120 to 180 degrees off it (freeform runners running toward their
+    /// camera), and it kept that facing at the stop; with the inventory open it turned round
+    /// with the inventory's clip ([`nw_sim_core::cage_runner::CageRunner::body_motion`]).
+    /// Retail sends the same `rotation` to the player's own client ([`nw_messages::OwnTurn`]),
+    /// which holds it while the inventory camera is held ([`Player::turn_change`]).
+    fn body_facing(&self) -> Option<f32> {
+        self.tracked.body_yaw().or(self.facing.yaw)
+    }
+
+    /// Whether its client camera is the inventory's at `now_ms` ([`Player::camera_held_until_ms`]).
+    fn camera_held(&self, now_ms: u64) -> bool {
+        self.camera_held_until_ms
+            .is_some_and(|until| now_ms < until)
+    }
+
+    /// The turn its next own state at `now_ms` carries back ([`OwnTurn`]): the body's facing
+    /// when its `rotation` changed since the last own state, and the camera's look when it
+    /// changed; neither while the camera is held (the inventory, run 17: the inventory camera's
+    /// turn closed the client's inventory). The facing is the body's, not the camera's: with
+    /// freeform movement on, the camera's yaw in the state after a stop, or after the inventory
+    /// turned the body to its camera, turned the client's body back to the camera's way (a
+    /// Discord chat report).
+    fn turn_change(&self, now_ms: u64) -> OwnTurn {
+        let held = self.camera_held(now_ms);
+        let sent = self.facing_sent.map(nw_messages::alc::rotation_bytes);
+        OwnTurn {
+            facing: self
+                .body_facing()
+                .filter(|yaw| !held && Some(nw_messages::alc::rotation_bytes(*yaw)) != sent),
+            look: self.view.filter(|view| Some(*view) != self.view_sent),
+        }
+    }
+
+    /// Notes the turn `turn` an own state carried back ([`Player::turn_change`]).
+    fn turn_sent(&mut self, turn: OwnTurn) {
+        self.facing_sent = turn.facing.or(self.facing_sent);
+        self.view_sent = turn.look.or(self.view_sent);
+    }
+
     /// Snapshots the live ALC fields at `place` for the current `state_number`.
     fn snapshot_state(&self, place: Position) -> StateSnapshot {
         StateSnapshot {
             place,
             view: self.view,
-            facing: self.facing.yaw,
+            facing: self.body_facing(),
             sequence: self.slayer.remote_sequence(),
             upper_sequence: self.slayer.remote_upper_seconds(),
             movement: self.slayer.card_movement(),
@@ -943,7 +1004,31 @@ impl Player {
             },
             stamina_segments: self.stamina.segments(),
             movement_accuracy: self.slayer.remote_movement_accuracy(),
+            stance_accuracy: self.slayer.stance_accuracy(),
         }
+    }
+
+    /// Its state children that go only when they change, every one of them
+    /// ([`replica::player_extras`]): its teleport number, its stance accuracy
+    /// `stance_accuracy`, its grit breaks `grit_breaks`, and the quantization of its load.
+    /// Its invulnerability sources: the clips of its running actions and its cutscene, which
+    /// shows the immune text (retail Lost Legacy 151.218 s: 1 and 1).
+    fn shields(&self) -> Shields {
+        let cutscene = if self.cutscene_shielded {
+            Shields::one(true)
+        } else {
+            Shields::NONE
+        };
+        self.action_shields.and(cutscene)
+    }
+
+    fn extras(&self, grit_breaks: u8, stance_accuracy: f32) -> PlayerExtras {
+        replica::player_extras(
+            teleport_and_migration_id(self.teleports, self.migrations),
+            stance_accuracy,
+            grit_breaks,
+            self.encumbered,
+        )
     }
 }
 
@@ -1019,8 +1104,8 @@ struct Player {
     state_snapshot: Option<StateSnapshot>,
     /// The view angles of its newest input: where other players see it look.
     view: Option<LookDir>,
-    /// Where other players see it face: the camera yaw, a game pad's run direction, or the way
-    /// its attack lunges ([`facing::Facing::after`]).
+    /// The camera's yaw or the way its attack lunges ([`facing::Facing`]): what the script
+    /// runner reads for a keyboard record with the strafe camera on.
     facing: facing::Facing,
     /// The camera point of its newest input.
     camera: Option<Position>,
@@ -1029,6 +1114,8 @@ struct Player {
     aim: Option<(Position, u64)>,
     /// The view angles the newest own state carried back to its client.
     view_sent: Option<LookDir>,
+    /// The body facing the newest own state carried back to its client ([`Player::turn_change`]).
+    facing_sent: Option<f32>,
     /// Its slayer state: the action its client started, then the server's follow-up, or its
     /// movement ([`slayer`]).
     slayer: slayer::SlayerTrack,
@@ -1090,15 +1177,46 @@ struct Player {
     /// The change of [`Player::looking_through_loadout`] is not sent yet
     /// ([`put_looking_through_loadout`]).
     loadout_change_due: bool,
-    /// Its team in its game mode, the `lastTeamIndex` of its last game mode participant state
-    /// ([`game_mode_entity`]): other players see it too.
-    last_team: Option<u8>,
+    /// It opened its inventory since it came: its card holds `lookingThroughLoadout` from then
+    /// on.
+    loadout_looked: bool,
+    /// Its store flag (`isInStore`), once its client set it since its login.
+    in_store: Option<bool>,
+    /// Its block and the weapon slot alias of it, as its client and the others have it.
+    block: nw_messages::PlayerBlock,
+    /// The `Enabled` of its interact state (whether it can be revived): retail keeps it as a
+    /// value that starts on and is not on the card, so the first death's door after a world
+    /// entry sends none and each later one sends it on ([`SimWorld::step_interact`]).
+    interact_enabled: bool,
+    /// Its client and the others last got its body as prone in the align-to-terrain state.
+    prone_sent: bool,
+    /// Its client and the others last got it as stealthed.
+    stealthed_sent: bool,
+    /// When its client left (server ms): its body stays [`LINGER_MS`] for the others, flagged
+    /// as not connected.
+    left_ms: Option<u64>,
+    /// The public parts of its own states, which the other players near it get
+    /// ([`PublicStates`]): taken from each own bundle.
+    public_states: PublicStates,
     /// Server time of the first own state, the start of the own clock.
     own_spawned_ms: Option<u64>,
     /// Moves of the player by the server so far.
     teleports: u8,
     /// Sim changes of the player since its first own state.
     migrations: u8,
+    /// Its bag weighs more than its load allows ([`SimWorld::encumbered`]), as of its last input
+    /// record.
+    encumbered: bool,
+    /// The state children that go only when they change as its own client has them
+    /// ([`replica::ExtrasEcho`]).
+    own_extras: replica::ExtrasEcho,
+    /// The `Invulnerability` clips on in its running actions' fragments after its last input
+    /// record ([`CageRunner::shields`]): hits miss it while one runs.
+    action_shields: Shields,
+    /// Its cutscene shields it ([`cutscene_shield`]).
+    cutscene_shielded: bool,
+    /// The invulnerability counts as its own client has them ([`replica::ShieldsEcho`]).
+    own_shields: replica::ShieldsEcho,
     /// The quest tracker of its tutorial or active quest.
     quest: Option<QuestTracker>,
     /// The objectives it finished.
@@ -1143,6 +1261,8 @@ struct Player {
     chatting: u32,
     chatting_until_ms: u64,
     chatting_changed: bool,
+    /// It typed since it came: its card shows the chatting state from then on.
+    chatted: bool,
     /// The barber change of its look that its client was not sent yet, and the change flag its
     /// look has now ([`barber`]; Inferred: a new sim starts it again from the first body's).
     look_change: Option<nw_messages::PlayerAppearanceState>,
@@ -1155,6 +1275,8 @@ struct Player {
     game_master: bool,
     /// Whether its account is in probation: its client blocks global and trade chat.
     account_in_probation: bool,
+    /// Its account's Steam id ([`nw_bus::Admit::steam_id`]).
+    steam_id: Option<u64>,
     /// Its account.
     account: Uuid,
     /// The store entitlements its account holds (the store mounts it got).
@@ -1453,7 +1575,7 @@ struct ReceivedGhosts {
 }
 
 /// One entity of another sim.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ReceivedGhost {
     entity: u64,
     position: Position,
@@ -1576,6 +1698,9 @@ pub struct SimWorld {
     puzzle_runs: HashMap<(u64, &'static str), puzzles::PuzzleRun>,
     /// The time of the last tick, for the quest runs that a save takes between ticks.
     last_now_ms: u64,
+    /// The connections whose client left while their player's body stays ([`LINGER_MS`]):
+    /// nothing goes to them any more.
+    left_connections: HashSet<ConnectionRef>,
     /// The input throttle window of this sim's players ([`input_throttle`]).
     throttle_window: input_throttle::ThrottleWindow,
     /// The players' hits on each mob that credit them for its kill.
@@ -1826,6 +1951,8 @@ struct Arrival {
     god_mode: bool,
     /// Whether its account is in probation.
     account_in_probation: bool,
+    /// Its account's Steam id.
+    steam_id: Option<u64>,
     /// Its account.
     account: Uuid,
     /// The store entitlements its account holds.
@@ -1892,6 +2019,7 @@ impl SimWorld {
             quests: HashMap::new(),
             puzzle_runs: HashMap::new(),
             last_now_ms: 0,
+            left_connections: HashSet::new(),
             throttle_window: input_throttle::ThrottleWindow::default(),
             kill_credits: kill_rewards::KillCredits::default(),
             kill_credits_out: Vec::new(),
@@ -2056,6 +2184,10 @@ impl SimWorld {
         now_ms: u64,
         server_time: u64,
     ) -> Result<Option<Outgoing>, WorldError> {
+        // A login of a character whose body stays takes it over: with the same entity number
+        // (the director's release, [`Self::lingering_number`]) the viewers keep it and get
+        // `playerConnected` 1 (Observed: 194 retail flips back with no stop and no new card).
+        self.end_lingering(Some((admit.character, admit.entity)), now_ms);
         let here = self
             .by_connection
             .get(&admit.connection)
@@ -2139,6 +2271,7 @@ impl SimWorld {
             game_master: admit.game_master,
             god_mode: false,
             account_in_probation: admit.account_in_probation,
+            steam_id: admit.steam_id,
             account: admit.account,
             entitlements: admit.entitlements.iter().cloned().collect(),
             balances: admit.balances.clone(),
@@ -2306,6 +2439,7 @@ impl SimWorld {
             game_master: offer.game_master,
             god_mode: offer.god_mode,
             account_in_probation: offer.account_in_probation,
+            steam_id: offer.steam_id,
             account: offer.account,
             entitlements: offer.entitlements.iter().cloned().collect(),
             balances: offer.balances.clone(),
@@ -2728,6 +2862,7 @@ impl SimWorld {
         // A field borrow: the facts hold the open gather while the player is changed below.
         let open_gathers = &self.open_gathers;
         let encumbrance = self.encumbrance_share(entity);
+        let encumbered = self.encumbered(entity);
         let health = self
             .world
             .get::<Vitals>(entity)
@@ -2763,6 +2898,7 @@ impl SimWorld {
         // The key whose input holds the block or aim pace ([`crate::camera::RightClick::of`]).
         let right_click = crate::camera::RightClick::of(self.hand_stance(entity));
         let mut player = self.world.get_mut::<Player>(entity)?;
+        player.encumbered = encumbered;
         let with_solids = player
             .solids
             .clone()
@@ -2777,9 +2913,7 @@ impl SimWorld {
             characters: &characters,
             player_height_m: player.tracked.capsule_shape().height_m(),
         };
-        let held = player
-            .camera_held_until_ms
-            .is_some_and(|until| now_ms < until);
+        let held = player.camera_held(now_ms);
         // The weapon in the hand and whether it is out ([`HandWeapon`]): the runner's tags and
         // the body read them.
         let mut weapon = player
@@ -2922,7 +3056,7 @@ impl SimWorld {
             }
             // The runner reads the tick's input before the body moves (eliminating the
             // one-record lag between body speed/state and ActionList transitions).
-            let body_turn_deg = cage::runner_facing_yaw(&player, record)
+            let body_turn_deg = cage::runner_facing_yaw(&self.cage_runner, &player, record)
                 .zip(seen.view)
                 .map_or(0.0, |(facing, view)| {
                     (view.yaw - facing).to_degrees().rem_euclid(FULL_TURN_DEG)
@@ -3102,9 +3236,7 @@ impl SimWorld {
             // facing and the camera.
             if !held {
                 player.view = seen.view;
-                player.facing = player.facing.after(
-                    input.character.intent,
-                    input.character.yaw,
+                player.facing = facing::Facing::after(
                     seen.view.map(|view| view.yaw),
                     player.tracked.attack_yaw(),
                 );
@@ -3317,6 +3449,12 @@ impl SimWorld {
                     player.last_grounded = None;
                 }
             }
+            // The move's own state names the facing ([`OwnTeleport`]): the client's body turns
+            // there, and so does the server's.
+            if let Some(yaw) = facing {
+                player.tracked.face(yaw);
+                player.facing_sent = Some(yaw);
+            }
         }
         self.note_placement(entity, now_ms);
         // The social service hears the new place at once, before the client's next voice call:
@@ -3349,15 +3487,65 @@ impl SimWorld {
         self.expedition_went_offline(entity);
         self.keep_held_credits(entity);
         let departure = self.departure(entity);
-        self.remove_player(connection, entity);
+        self.end_session(connection, entity);
+        self.left_connections.insert(connection.clone());
+        let now_ms = self.last_now_ms;
+        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            player.left_ms = Some(now_ms);
+        }
         departure
+    }
+
+    /// Whether `connection`'s client left while its player's body stays: nothing goes to it.
+    pub fn is_left(&self, connection: &ConnectionRef) -> bool {
+        self.left_connections.contains(connection)
+    }
+
+    /// The entity number of the body of `character` whose client left, while it stays: a login
+    /// of the character takes it over.
+    pub fn lingering_number(&mut self, character: Uuid) -> Option<u64> {
+        self.world
+            .query::<&Player>()
+            .iter(&self.world)
+            .find(|player| player.character == character && player.left_ms.is_some())
+            .map(|player| player.number)
+    }
+
+    /// Takes the staying bodies out of the world: those of the character or the entity number
+    /// of `arrival` (its login takes it over) or, with none, those whose [`LINGER_MS`] ran out at
+    /// `now_ms`.
+    fn end_lingering(&mut self, arrival: Option<(Uuid, u64)>, now_ms: u64) {
+        let ended: Vec<(ConnectionRef, Entity)> = self
+            .world
+            .query::<(Entity, &Player)>()
+            .iter(&self.world)
+            .filter(|(_, player)| {
+                player.left_ms.is_some_and(|left_ms| match arrival {
+                    Some((character, number)) => {
+                        player.character == character || player.number == number
+                    }
+                    None => now_ms.saturating_sub(left_ms) >= LINGER_MS,
+                })
+            })
+            .map(|(entity, player)| (player.connection.clone(), entity))
+            .collect();
+        for (connection, entity) in ended {
+            self.left_connections.remove(&connection);
+            self.despawn_player(entity);
+        }
     }
 
     /// Takes the player `entity` of `connection` out of this world, with its tutorial.
     fn remove_player(&mut self, connection: &ConnectionRef, entity: Entity) {
+        self.end_session(connection, entity);
+        self.despawn_player(entity);
+    }
+
+    /// Ends what the player `entity` of `connection` runs here: its connection, quests, trades,
+    /// tutorial, queue, arena, expedition, camp and houses. Its body stays.
+    fn end_session(&mut self, connection: &ConnectionRef, entity: Entity) {
         self.by_connection.remove(connection);
         if let Some(number) = self.world.get::<Player>(entity).map(|player| player.number) {
-            nw_messages::release_raw_id(self.raw_ids, number);
             self.quests.remove(&number);
             self.economy_left(number);
             if let Some(tutorial) = self.tutorials.remove(&number) {
@@ -3369,6 +3557,13 @@ impl SimWorld {
         self.expedition_left_sim(entity);
         self.despawn_camp(entity);
         self.despawn_houses(entity);
+    }
+
+    /// Takes the body of player `entity` out of this world, with its raw id.
+    fn despawn_player(&mut self, entity: Entity) {
+        if let Some(number) = self.world.get::<Player>(entity).map(|player| player.number) {
+            nw_messages::release_raw_id(self.raw_ids, number);
+        }
         self.world.despawn(entity);
     }
 
@@ -3639,13 +3834,13 @@ impl SimWorld {
     }
 
     /// The ghost `entity` and the sim it belongs to.
-    fn ghost(&self, entity: u64) -> Option<(&BusId, ReceivedGhost)> {
+    fn ghost(&self, entity: u64) -> Option<(&BusId, &ReceivedGhost)> {
         self.ghosts.iter().find_map(|(owner, ghosts)| {
             ghosts
                 .entities
                 .iter()
                 .find(|ghost| ghost.entity == entity)
-                .map(|ghost| (owner, *ghost))
+                .map(|ghost| (owner, ghost))
         })
     }
 
@@ -3738,7 +3933,8 @@ impl SimWorld {
         let mut query = self.world.query::<(&mut Player, &Body)>();
         query
             .iter_mut(&mut self.world)
-            .filter(|(player, _)| picked(player.character))
+            // A body whose client left was saved at the leave: the next session saves itself.
+            .filter(|(player, _)| player.left_ms.is_none() && picked(player.character))
             .map(|(mut player, body)| {
                 let items = player
                     .gear
@@ -3775,6 +3971,7 @@ impl SimWorld {
             .retain(|_, ghosts| now_ms.saturating_sub(ghosts.received_ms) <= ttl);
         self.release_ghost_ids();
         self.answer_slow_activations(now_ms);
+        self.end_lingering(None, now_ms);
         let handoffs = self.start_handoffs(now_ms);
         let ghosts = self.ghosts_out();
         let ghost_seconds = ghosts_started.elapsed().as_secs_f64();
@@ -5198,7 +5395,7 @@ impl SimWorld {
             }
             WATER_GATHER_KIND => self.gather_water(number, request, now_ms),
             LOOT_KIND => self.take_loot_bag(entity, number, request, now_ms),
-            REVIVE_PLAYER_KIND => self.revive_player(entity, number, request, name),
+            REVIVE_PLAYER_KIND => self.revive_player(entity, number, request),
             item_calls::OPEN_STORAGE_KIND => {
                 if !self.open_outpost_rush_shed(entity, number, request, name) {
                     self.open_storage(entity, number, request, name);
@@ -5460,6 +5657,7 @@ impl SimWorld {
                     if changed {
                         player.loadout_change_due = true;
                     }
+                    player.loadout_looked |= *looking;
                     // The camera glides back once, from the close: the client repeats the close
                     // for 1.8 s, and a glide started again at each repeat held the view of the
                     // open for 2.5 s (live 2026-12-13 01:01:12 UTC: the lists read a 205 degree
@@ -5476,6 +5674,14 @@ impl SimWorld {
             _ => {}
         }
         let tutorial = self.is_tutorial();
+        // The players that see it get its time answer too, with its header (Observed, 1,267
+        // retail ledgers: another player's 4246 and 4247 together in 429 windows, at that
+        // player's world entry, 1 to 4 s after it came into view).
+        let time_seers = if matches!(message, ClientFacetMsg::TimeSyncRequest { .. }) {
+            self.seers_of(entity)
+        } else {
+            Vec::new()
+        };
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return Ok(());
         };
@@ -5575,6 +5781,9 @@ impl SimWorld {
             }
         };
         send_now(&mut self.combat_messages, connection, &answers);
+        for seer in &time_seers {
+            send_now(&mut self.combat_messages, seer, &answers);
+        }
         if let Some(fail) = equip_fail {
             send_now(&mut self.combat_messages, connection, &[fail]);
         }
@@ -5825,6 +6034,83 @@ impl SimWorld {
         }
     }
 
+    /// The block of `player` moves on to this tick: its client gets each change, with the
+    /// weapon slot alias when that changed (retail: 28,765 own changes with the alias, 14,667
+    /// with the block alone), and so do the others ([`replica`]).
+    fn step_block(player: &mut Player, vitals: &Vitals) {
+        let shield = player
+            .gear
+            .as_ref()
+            .is_some_and(|gear| gear.hands().off_hand.is_some());
+        let block = player.block.next(
+            vitals.blocking(),
+            shield,
+            player.slayer.in_attack_or_ability(),
+        );
+        if let Some(change) = block.change_from(player.block) {
+            player.extra_members.push(BundleMember {
+                component: replica::DAMAGE_RECEIVER_COMPONENT,
+                state: MemberState::DamageReceiver(change),
+            });
+        }
+        player.block = block;
+    }
+
+    /// The align-to-terrain state of `player` follows the posture of its body (child 43): mode
+    /// 2 while prone, 0 out of it, in the tick of the state that shows the new posture (retail:
+    /// 0 to 32 ms after it, own 27 and others 228 changes). The name tag goes with it
+    /// ([`nw_messages::player_components::NAME_TAG_PRONE`]); a gather's name tag stays first.
+    fn step_prone(player: &mut Player) {
+        let prone = player.slayer.remote_posture() == nw_messages::AlcPosture::Prone;
+        if prone != player.prone_sent {
+            player
+                .extra_members
+                .push(nw_messages::align_to_terrain_member(if prone {
+                    nw_messages::ALIGN_TO_TERRAIN_PRONE
+                } else {
+                    nw_messages::ALIGN_TO_TERRAIN_NONE
+                }));
+            player.prone_sent = prone;
+            if player.name_tag_gather.is_none() {
+                player.name_tag_set = true;
+                if let Some(hide_level) = player.name_tag() {
+                    player
+                        .extra_members
+                        .push(nw_messages::player_components::name_tag_member(hide_level));
+                }
+            }
+        }
+    }
+
+    /// The stealth state of `player` follows its dagger stealth effects: on with the first of
+    /// them, off when the last goes (retail own: each on 49 to 101 ms before its
+    /// `+Status_Dagger_Stealth_*`, each off 64 to 82 ms before its `-`).
+    fn step_stealth(player: &mut Player) {
+        let stealthed = STEALTH_EFFECTS.iter().any(|id| {
+            player
+                .status_effects
+                .holds(nw_formats::objectstream::lowercase_crc32(id))
+        });
+        if stealthed != player.stealthed_sent {
+            player
+                .extra_members
+                .push(nw_messages::stealth_member(stealthed));
+            player.stealthed_sent = stealthed;
+        }
+    }
+
+    /// The interact state of `player` with a change of its death's door `at_door`: on at the
+    /// door unless it is on already, off at the door's end (retail: every incapacitated change
+    /// to 0 had an interact 0 with it, others 3,852 of 3,852, own 2,334 of 2,334).
+    fn step_interact(player: &mut Player, at_door: bool) {
+        if !at_door || !player.interact_enabled {
+            player
+                .extra_members
+                .push(nw_messages::interact_member(at_door));
+        }
+        player.interact_enabled = at_door;
+    }
+
     const fn alc_clock(player: &Player, server_ms: u64) -> OwnClock {
         let spawn_ms = match player.own_spawned_ms {
             Some(spawned) => spawned,
@@ -5838,15 +6124,19 @@ impl SimWorld {
         player: &Player,
         vitals: &Vitals,
         server_ms: u64,
-        progression: &Progression,
-        status_effects: &nw_content::status_effects::StatusEffectRules,
+        content: &PlayerContent,
     ) -> ReplicaSource {
         let clock = Self::alc_clock(player, server_ms);
-        let (items, hands, gear_version) = player.gear.as_ref().map_or_else(
-            || (Vec::new(), Hands::default(), 0),
+        let (items, hands, gear_version, loadout_swaps) = player.gear.as_ref().map_or_else(
+            || (Vec::new(), Hands::default(), 0, 0),
             |gear| {
                 let shown = gear.visible_items().iter().map(ShownItem::of).collect();
-                (shown, gear.hands(), gear.shown_version())
+                (
+                    shown,
+                    gear.hands(),
+                    gear.shown_version(),
+                    gear.loadout_swaps(),
+                )
             },
         );
         let fallback;
@@ -5864,7 +6154,7 @@ impl SimWorld {
         ReplicaSource {
             character: *player.character.as_bytes(),
             name: GhostName::of(&player.name),
-            level: progression.level_of(player.experience),
+            level: content.progression.level_of(player.experience),
             sequence: snap.sequence,
             upper_sequence: snap.upper_sequence,
             movement: snap.movement,
@@ -5880,20 +6170,35 @@ impl SimWorld {
             flags: snap.flags,
             stamina_segments: snap.stamina_segments,
             movement_accuracy: snap.movement_accuracy,
-            blocking: vitals.blocking(),
+            extras: player.extras(vitals.grit.breaks(), snap.stance_accuracy),
+            shields: player.shields(),
+            downed: vitals.downed(),
+            deaths_door_ms: vitals.deaths_door_ms.unwrap_or_default(),
+            block: player.block,
             spawned_ms: clock.spawn_ms,
             gear_version,
             items,
             hands,
+            loadout_swaps,
             in_combat: player.combat.in_combat(),
             target: vitals.lock_target(),
             looking_through_loadout: player.looking_through_loadout,
-            team: player.last_team,
+            loadout_looked: player.loadout_looked,
+            steam_id: player.steam_id,
+            presence: nw_bus::GhostPresence {
+                disconnected: player.left_ms.is_some(),
+                in_store: player.in_store,
+            },
+            public: player.public_states.clone(),
             mount: player.mount.remote(),
             name_tag: player.name_tag(),
             social: player.shown_social(),
             faction: player.public_faction(),
-            remote_effects: player.status_effects.remote_entries(status_effects),
+            remote_effects: player
+                .status_effects
+                .remote_entries(&content.status_effects),
+            territory: governance::claim_of(&player.territories, &content.charting),
+            territory_effects: player.status_effects.territory_effects().map(<[_]>::to_vec),
         }
     }
 
@@ -5908,21 +6213,15 @@ impl SimWorld {
                 .filter(|(_, _, vitals)| !vitals.health.is_dead())
             {
                 let position = body.motion.position();
-                let ghost = Self::replica_source(
-                    player,
-                    vitals,
-                    self.server_ms,
-                    &self.content.progression,
-                    &self.content.status_effects,
-                )
-                .ghost();
+                let ghost =
+                    Self::replica_source(player, vitals, self.server_ms, &self.content).ghost();
                 for owner in cells.owners.others_within(cells.me, position, radius) {
                     if let Some(sim) = cells.sims.get(usize::from(owner)) {
                         lists.entry(sim.id.clone()).or_default().push(Ghost {
                             entity: player.number,
                             position: Point::from(position),
                             mob: None,
-                            player: Some(ghost),
+                            player: Some(ghost.clone()),
                         });
                     }
                 }
@@ -5991,9 +6290,9 @@ impl SimWorld {
         // The state numbers and the actions move on to this tick: the own state and the players
         // who see it get the same, and the half tick sends that state again ([`remote_now`]).
         let lead = self.settings.own_state_lead;
-        for (mut player, body) in self
+        for (mut player, body, vitals) in self
             .world
-            .query::<(&mut Player, &Body)>()
+            .query::<(&mut Player, &Body, &Vitals)>()
             .iter_mut(&mut self.world)
         {
             Self::step_state(
@@ -6002,6 +6301,9 @@ impl SimWorld {
                 (now_ms, server_time),
                 lead,
             );
+            Self::step_block(&mut player, vitals);
+            Self::step_prone(&mut player);
+            Self::step_stealth(&mut player);
         }
         // Every player as the players who see it get it this tick: ours at the place of their
         // state's number ([`Player::state_place`]), then the ghosts' at theirs.
@@ -6012,13 +6314,7 @@ impl SimWorld {
             .map(|(player, vitals)| {
                 (
                     player.number,
-                    Self::replica_source(
-                        player,
-                        vitals,
-                        server_time,
-                        &self.content.progression,
-                        &self.content.status_effects,
-                    ),
+                    Self::replica_source(player, vitals, server_time, &self.content),
                     player.state_place(),
                 )
             })
@@ -6027,7 +6323,15 @@ impl SimWorld {
             if ghost.mob.is_none() && !own.contains(&ghost.entity) {
                 everyone.push((ghost.entity, ghost.position));
                 if let Some(player) = &ghost.player {
-                    sources.push((ghost.entity, ReplicaSource::of_ghost(player), None));
+                    let mut source = ReplicaSource::of_ghost(player);
+                    // The buffs of its territory as this sim knows them (the same projects).
+                    source.territory_effects = source.territory.map(|territory| {
+                        self.territories
+                            .dominion()
+                            .projects()
+                            .running_buffs(territory, gear::unix_ns(server_time))
+                    });
+                    sources.push((ghost.entity, source, None));
                 }
             }
         }
@@ -6252,9 +6556,12 @@ impl SimWorld {
             server_time,
             input_throttled,
         };
+        // A body whose client left is seen, but sees nothing: no bundle goes to it.
         let mut query = self.world.query::<(&mut Player, &Body, &Vitals)>();
-        let mut players: Vec<(Mut<Player>, &Body, &Vitals)> =
-            query.iter_mut(&mut self.world).collect();
+        let mut players: Vec<(Mut<Player>, &Body, &Vitals)> = query
+            .iter_mut(&mut self.world)
+            .filter(|(player, _, _)| player.left_ms.is_none())
+            .collect();
         let threads = self
             .settings
             .tick_threads
@@ -6408,6 +6715,7 @@ impl SimWorld {
                     camera: None,
                     aim: None,
                     view_sent: None,
+                    facing_sent: None,
                     slayer: slayer::SlayerTrack::default(),
                     remote_plan: replica::RemotePlan::default(),
                     throttle: input_throttle::OwnThrottle::default(),
@@ -6433,10 +6741,25 @@ impl SimWorld {
                     camera_held_until_ms: None,
                     looking_through_loadout: false,
                     loadout_change_due: false,
-                    last_team: None,
+                    loadout_looked: false,
+                    in_store: None,
+                    block: nw_messages::PlayerBlock::default(),
+                    interact_enabled: true,
+                    prone_sent: false,
+                    stealthed_sent: false,
+                    left_ms: None,
+                    public_states: PublicStates::of_new_player().unwrap_or_else(|error| {
+                        tracing::warn!(%error, "first public states do not read");
+                        PublicStates::default()
+                    }),
                     own_spawned_ms: None,
                     teleports: 0,
                     migrations: 0,
+                    encumbered: false,
+                    own_extras: replica::ExtrasEcho::default(),
+                    action_shields: Shields::NONE,
+                    cutscene_shielded: false,
+                    own_shields: replica::ShieldsEcho::default(),
                     quest: None,
                     done_quests: arrival.quests.done.clone(),
                     quest_cooldowns: arrival.quests.cooldowns.clone(),
@@ -6489,12 +6812,14 @@ impl SimWorld {
                     chatting: nw_messages::NOT_CHATTING,
                     chatting_until_ms: 0,
                     chatting_changed: false,
+                    chatted: false,
                     look_change: None,
                     look_flag: nw_messages::appearance::LOOK_UNCHANGED,
                     afk: afk::AfkWatch::default(),
                     level_sent: None,
                     game_master: arrival.game_master,
                     account_in_probation: arrival.account_in_probation,
+                    steam_id: arrival.steam_id,
                     account: arrival.account,
                     entitlements: arrival.entitlements.clone(),
                     balances: arrival.balances.clone(),
@@ -7150,7 +7475,10 @@ impl Neighbourhood<'_> {
                 (true, None) => OwnCard::Spawn,
                 (true, Some(_)) => OwnCard::Migrated(OwnMigration {
                     teleport_id: teleport_and_migration_id(player.teleports, player.migrations),
-                    view: player.view,
+                    turn: OwnTurn {
+                        facing: player.tracked.body_yaw(),
+                        look: player.view,
+                    },
                     posture: player.slayer.remote_posture(),
                     ground_distance: player.footing.ground_distance,
                     water_depth: player.footing.water.wire(),
@@ -7159,13 +7487,17 @@ impl Neighbourhood<'_> {
             if first_card {
                 player.own_card_sent = true;
                 player.life_ms = self.server_time;
+                // A first state carries no count: the counts go as their own change.
+                player.own_shields = replica::ShieldsEcho::after_card(Shields::NONE);
                 if let OwnCard::Migrated(migration) = own_card {
-                    player.view_sent = migration.view;
+                    player.turn_sent(migration.turn);
                     player.footing_sent = player.footing;
                     player.slayer.migrated();
+                    player.own_extras = replica::ExtrasEcho::after_card(OWN_MIGRATION_EXTRAS);
                 } else {
                     player.own_spawned_ms = Some(self.server_time);
                     player.slayer.spawned();
+                    player.own_extras = replica::ExtrasEcho::after_card(OWN_SPAWN_EXTRAS);
                 }
             }
             let own_sent = first_card || vitals.spawned;
@@ -7473,27 +7805,27 @@ impl Neighbourhood<'_> {
                     // A player that comes in dead (a saved death, or a dead one handed over):
                     // its client shows the death screen and asks for a respawn.
                     None if health == 0 => Some(VitalsData::player_dead(player.life_ms)),
-                    Some(sent) if sent > 0 && health == 0 => {
-                        player.deaths_door_sent = vitals.downed();
-                        Some(if vitals.downed() {
-                            VitalsData::player_at_deaths_door(player.life_ms)
-                        } else {
-                            VitalsData::player_dead(player.life_ms)
-                        })
+                    None => None,
+                    Some(sent) => {
+                        let (life, at_door) = replica::life_change(
+                            replica::LifeSeen {
+                                health: sent,
+                                at_door: player.deaths_door_sent,
+                                life_ms: player.life_ms,
+                            },
+                            replica::LifeNow {
+                                health,
+                                downed: vitals.downed(),
+                                deaths_door_ms: vitals.deaths_door_ms.unwrap_or_default(),
+                            },
+                            self.server_time,
+                        );
+                        player.deaths_door_sent = at_door;
+                        if sent == 0 && health > 0 {
+                            player.life_ms = self.server_time;
+                        }
+                        life
                     }
-                    Some(0) if health == 0 && player.deaths_door_sent && !vitals.downed() => {
-                        player.deaths_door_sent = false;
-                        Some(VitalsData::player_dead_after_door(
-                            player.life_ms,
-                            vitals.deaths_door_ms.unwrap_or_default(),
-                        ))
-                    }
-                    Some(0) if health > 0 => {
-                        player.deaths_door_sent = false;
-                        player.life_ms = self.server_time;
-                        Some(VitalsData::player_alive(self.server_time))
-                    }
-                    _ => None,
                 };
                 // A new max goes as its own vitals change too (retail: `healthMax` alone after a
                 // level up or a Constitution spend).
@@ -7516,11 +7848,24 @@ impl Neighbourhood<'_> {
                     incapacitated: (was_at_door != player.deaths_door_sent)
                         .then_some(player.deaths_door_sent),
                 });
+                if let Some(at_door) = health_change.and_then(|change| change.incapacitated) {
+                    SimWorld::step_interact(player, at_door);
+                }
                 player.health_sent = Some(health);
                 player.health_max_sent = Some(health_max);
                 let stamina = player.stamina.take_change();
                 if let Some(percent) = player.abilities.charge.take_change() {
                     player.extra_members.push(abilities::charge_member(percent));
+                }
+                let (shields_had, shields_change) = player
+                    .own_shields
+                    .send(player.shields(), OWN_SHIELDS_STATES);
+                player.own_shields = shields_had;
+                if let Some(vitals) = shields_change {
+                    player.extra_members.push(BundleMember {
+                        component: PLAYER_VITALS_COMPONENT,
+                        state: MemberState::Vitals(vitals),
+                    });
                 }
                 player.combat.tick(self.now_ms);
                 let combat_status = player.combat.take_change(self.now_ms, self.server_time);
@@ -7545,6 +7890,7 @@ impl Neighbourhood<'_> {
                     identity: card_name.as_deref().map(|name| PlayerIdentity {
                         name,
                         home_world: *self.world_id.as_bytes(),
+                        steam_id: player.steam_id,
                         life,
                         social,
                     }),
@@ -7589,6 +7935,18 @@ impl Neighbourhood<'_> {
                         .throttle
                         .data_bits(plain_tick, self.input_throttled, self.now_ms);
                 let on_floor = player.stands_on_floor();
+                // The own client's teleport number goes with its own teleport states.
+                let extras = if plain_tick {
+                    let now = PlayerExtras {
+                        teleport_id: None,
+                        ..player.extras(vitals.grit.breaks(), player.slayer.stance_accuracy())
+                    };
+                    let (had, sent) = player.own_extras.send(now);
+                    player.own_extras = had;
+                    sent
+                } else {
+                    PlayerExtras::NONE
+                };
                 let tick = OwnTick {
                     clock,
                     with_position: player.refused_since_ms.is_none() || player.push.is_some(),
@@ -7598,17 +7956,16 @@ impl Neighbourhood<'_> {
                     slayer,
                     // Retail sent `rotation` and `lookDir` in most own states; the lock holds
                     // only while the client has a current look (lock-on note, section 15.2).
-                    view: player.view.filter(|view| Some(*view) != player.view_sent),
+                    turn: player.turn_change(self.now_ms),
                     // Retail's server moves carry no slot 1: a change waits for a plain state.
                     footing: if plain_tick {
                         player.footing.change_since(player.footing_sent)
                     } else {
                         (None, None)
                     },
+                    extras,
                 };
-                if tick.view.is_some() {
-                    player.view_sent = tick.view;
-                }
+                player.turn_sent(tick.turn);
                 let plain_step = own_card == OwnCard::Without && teleport.is_none();
                 if let Some(mut group) = own_group(
                     own,
@@ -7693,6 +8050,16 @@ impl Neighbourhood<'_> {
                         let version = player.list_version;
                         if let Some(member) = player.game_events.take_member(version) {
                             put_member(&mut group.members, member);
+                        }
+                    }
+                    for member in &group.members {
+                        if let Err(error) = player.public_states.note(member, first) {
+                            tracing::warn!(
+                                player = player.number,
+                                class = member.state.type_index(),
+                                %error,
+                                "own state not shown to other players"
+                            );
                         }
                     }
                     groups.push(group);
@@ -8111,6 +8478,7 @@ fn handoff_offer(
         game_master: player.game_master,
         god_mode,
         account_in_probation: player.account_in_probation,
+        steam_id: player.steam_id,
         account: player.account,
         entitlements: player.entitlements.iter().cloned().collect(),
         balances: player.balances.clone(),
@@ -8583,6 +8951,9 @@ mod tests {
         format!("Player{number}")
     }
 
+    /// A made-up Steam id (universe 0, which no real account has).
+    pub(super) const MADE_UP_STEAM_ID: u64 = 0x0010_0001_0000_0001;
+
     pub(super) fn admit_at(number: u64, x: f32, login: bool) -> Admit {
         Admit {
             connection: connection(number),
@@ -8606,6 +8977,7 @@ mod tests {
             progression: PlayerProgression::default(),
             game_master: false,
             account_in_probation: false,
+            steam_id: None,
             entitlements: Vec::new(),
             balances: nw_bus::AccountBalances::default(),
             holds: nw_bus::StaffHolds::default(),
@@ -8989,6 +9361,7 @@ mod tests {
             player_ids.push(nw_messages::raw_id_of_entity(number));
             world.leave(&connection(number));
         }
+        tick(&mut world, NOW + CYCLES + LINGER_MS);
         for id in &player_ids {
             assert_eq!(
                 nw_messages::entity_of_raw_id(id),
@@ -9028,7 +9401,7 @@ mod tests {
             player: None,
         };
         world.adopt_ghost_ids(&[(GHOST, id)]);
-        world.set_ghosts(&slot("sim-b").id, vec![ghost], NOW);
+        world.set_ghosts(&slot("sim-b").id, vec![ghost.clone()], NOW);
         let first = tick(&mut world, NOW);
         assert_eq!(nw_messages::entity_of_raw_id(&id), Some(GHOST));
         let seen = seen_by(&world, &first.messages, &who);
@@ -9219,10 +9592,17 @@ mod tests {
         // (1739), as in the retail spawn group (wars study 2026-11-12: 1739 goes in the same
         // group as 3780 and 3086); the arrival's arena state takes the place of the card's own.
         const SLOT_2_SPAWN_MEMBERS: u64 = 5;
+        // The public states on every card of another player: its music.
+        let every_card_public_states = nw_messages::public_states::PublicStates::of_new_player()
+            .expect("first public states")
+            .card_members()
+            .len() as u64;
         assert_eq!(
             tick(&mut world, NOW + OWN_CARD_DELAY_MS).bundle_members,
             PLAYERS * (2 + PLAYER_EMPTY_COMPONENTS.len() as u64)
-                + PLAYERS * (PLAYERS - 1) * (2 + REMOTE_PLAYER_CARD_CLASSES.len() as u64)
+                + PLAYERS
+                    * (PLAYERS - 1)
+                    * (2 + REMOTE_PLAYER_CARD_CLASSES.len() as u64 + every_card_public_states)
                 + PLAYERS * SLOT_2_SPAWN_MEMBERS,
             "3 bundles of 3 groups: the own player's card, its empty player components and its \
              position, each other player's card, the states retail shows of it and its \
@@ -9298,6 +9678,12 @@ mod tests {
         world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
         join(&mut world, VIEWER, CELL_M / 2.0);
         join(&mut world, OTHER, CELL_M / 2.0 + APART_M);
+        let other = world.player_by_number(OTHER).expect("other");
+        world
+            .world
+            .get_mut::<Player>(other)
+            .expect("player")
+            .steam_id = Some(MADE_UP_STEAM_ID);
         let viewer = connection(VIEWER);
         let mut cards: Vec<BTreeSet<u64>> = Vec::new();
         let mut first_states: Vec<nw_messages::AlcState> = Vec::new();
@@ -9336,10 +9722,16 @@ mod tests {
             1,
             "one card while the other player stays in view, as on retail (general-other-01)"
         );
-        let retail: BTreeSet<u64> = [GDE_METADATA_TYPE_INDEX, ALC_TYPE_INDEX]
-            .into_iter()
-            .chain(REMOTE_PLAYER_CARD_CLASSES)
-            .collect();
+        // Retail: the musical performance on 42,355 of 42,636 cards of other players (all
+        // retail ledgers, 2026-12-20).
+        let retail: BTreeSet<u64> = [
+            GDE_METADATA_TYPE_INDEX,
+            ALC_TYPE_INDEX,
+            nw_messages::music::PERFORMANCE_PLAYER_TYPE_INDEX,
+        ]
+        .into_iter()
+        .chain(REMOTE_PLAYER_CARD_CLASSES)
+        .collect();
         assert_eq!(
             cards[0], retail,
             "the states retail shows of another player, never its coins, bags or progression \
@@ -9367,7 +9759,15 @@ mod tests {
             "its name (retail: every other player's first card)"
         );
         assert_eq!(player.home_world_id, Some(*TEST_WORLD_ID.as_bytes()));
-        assert_eq!(player.looking_through_loadout, Some(false));
+        assert_eq!(
+            (player.platform_account_id, player.platform_type),
+            (Some(MADE_UP_STEAM_ID), Some(1)),
+            "its Steam id (retail: 42,667 of 42,667 other players' cards)"
+        );
+        assert_eq!(
+            player.looking_through_loadout, None,
+            "a player that never opened its inventory (14,296 of 42,636 retail cards)"
+        );
         assert!(
             card_states.iter().any(|state| matches!(
                 state,
@@ -9746,21 +10146,26 @@ mod tests {
         );
     }
 
+    /// Retail (`Amrine_Excavation` 53,907 ms: the own player's dodge `1/1` in four own states,
+    /// then `0/0` at its end): a change of the invulnerability counts goes in the next own state
+    /// and the three after it, the counts alone when the health did not change. Ours sent no
+    /// count but the cutscene shield's, once.
     #[test]
-    fn the_own_state_carries_back_a_new_view_once() {
-        /// The own `rotation` and `lookDir` children (retail sends them back in own states).
-        const ROTATION_CHILD: usize = 11;
-        const LOOK_DIR_CHILD: usize = 12;
+    fn a_change_of_the_invulnerability_counts_goes_in_four_own_states() {
         let mut world = world_with_spawns(Vec::new());
         world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
         world
             .admit(&admit_at(1, CELL_M / 2.0, true), NOW, SERVER_TIME)
             .expect("admit");
         let entity = world.player_by_number(1).expect("player");
+        world
+            .world
+            .get_mut::<Vitals>(entity)
+            .expect("vitals")
+            .spawned = true;
         let card_at = NOW + OWN_CARD_DELAY_MS;
         tick(&mut world, card_at);
-        world.heard_from(&connection(1));
-        let own_children = |world: &mut SimWorld, now: u64| {
+        let counts = |world: &mut SimWorld, now: u64| {
             let messages = tick(world, now).messages;
             bundle_of(&messages, &connection(1))
                 .map(|bundle| SlotRead::of(&bundle).expect("read").updates)
@@ -9769,28 +10174,127 @@ mod tests {
                 .filter(SlotUpdate::is_local_player)
                 .flat_map(|update| update.members)
                 .filter_map(|member| match member.state {
-                    MemberState::Alc(alc) => alc.slot0_children().ok(),
+                    MemberState::Vitals(vitals) => vitals.slot_0.map(|slot| {
+                        (
+                            slot.invulnerability,
+                            slot.display_immune,
+                            slot.health_amount,
+                        )
+                    }),
                     _ => None,
                 })
-                .flatten()
-                .map(|(child, _)| child)
                 .collect::<Vec<_>>()
         };
-        own_children(&mut world, card_at + 33);
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .action_shields = Shields::one(true);
+        let mut sent = Vec::new();
+        for state in 1..=u64::from(OWN_SHIELDS_STATES) + 1 {
+            sent.push(counts(&mut world, card_at + state * 33));
+        }
+        let dodge = vec![(Some(1), Some(1), None)];
+        assert_eq!(
+            sent,
+            [
+                dodge.clone(),
+                dodge.clone(),
+                dodge.clone(),
+                dodge,
+                Vec::new()
+            ]
+        );
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .action_shields = Shields::NONE;
+        assert_eq!(
+            counts(&mut world, card_at + 200),
+            [(Some(0), Some(0), None)],
+            "the end"
+        );
+    }
+
+    #[test]
+    fn a_camera_turn_alone_sends_the_look_and_keeps_the_body_facing() {
+        // A Discord chat report: with freeform movement on, the body that ran back kept facing
+        // back after the stop on retail, and snapped to the camera's way on ours. Retail's own
+        // `rotation` is the body's facing and comes only when the body turns; `lookDir` is the
+        // camera's (`OwnTurn`, `arvaysa_running_back_freedom_movement`).
+        /// The own `rotation` and `lookDir` children.
+        const ROTATION_CHILD: usize = 11;
+        const LOOK_DIR_CHILD: usize = 12;
+        const FRAME_MS: u64 = 33;
+        let mut world = world();
+        join(&mut world, 1, 0.0);
+        let a = connection(1);
+        let entity = world.by_connection[&a];
+        let card_at = NOW + OWN_CARD_DELAY_MS;
+        tick(&mut world, card_at);
+        let at = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        let own_turn = |world: &mut SimWorld, now: u64| {
+            let outgoing = tick(world, now);
+            let children = alc_children(&states_of(world, &outgoing.messages, &a, 1));
+            let child = |index: usize| {
+                children
+                    .iter()
+                    .find(|(found, _)| *found == index)
+                    .map(|(_, bytes)| bytes.clone())
+            };
+            (child(ROTATION_CHILD), child(LOOK_DIR_CHILD))
+        };
         let view = LookDir {
             yaw: 0.5,
             pitch: 0.1,
         };
-        world.world.get_mut::<Player>(entity).expect("player").view = Some(view);
-        let first = own_children(&mut world, card_at + 66);
-        assert!(
-            first.contains(&ROTATION_CHILD) && first.contains(&LOOK_DIR_CHILD),
-            "the new view goes back: {first:?}"
+        let _ = world.move_from_input(
+            &a,
+            &[camera_record(
+                1,
+                at,
+                view,
+                [0.0; 2],
+                &standing(),
+                &standing(),
+            )],
+            card_at,
         );
-        let next = own_children(&mut world, card_at + 99);
-        assert!(
-            !next.contains(&ROTATION_CHILD) && !next.contains(&LOOK_DIR_CHILD),
-            "an unchanged view is not sent again: {next:?}"
+        let body_yaw = world
+            .world
+            .get::<Player>(entity)
+            .expect("player")
+            .tracked
+            .body_yaw()
+            .expect("a body yaw");
+        assert_eq!(
+            own_turn(&mut world, card_at + FRAME_MS),
+            (
+                Some(nw_messages::alc::rotation_bytes(body_yaw)),
+                Some(view.bytes())
+            ),
+            "the body's facing and the new look go back"
+        );
+        assert_eq!(
+            own_turn(&mut world, card_at + 2 * FRAME_MS),
+            (None, None),
+            "an unchanged turn is not sent again"
+        );
+        let turned = LookDir {
+            yaw: view.yaw + std::f32::consts::PI,
+            ..view
+        };
+        world.world.get_mut::<Player>(entity).expect("player").view = Some(turned);
+        assert_eq!(
+            own_turn(&mut world, card_at + 3 * FRAME_MS),
+            (None, Some(turned.bytes())),
+            "the camera turned alone: the body keeps its facing"
         );
     }
 
@@ -12540,6 +13044,7 @@ mod tests {
         world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
         let mut admit = admit_at(1, CELL_M / 2.0, true);
         admit.look = Some(SAVED_LOOK);
+        admit.steam_id = Some(MADE_UP_STEAM_ID);
         world.admit(&admit, NOW, SERVER_TIME).expect("admit");
         let max = world.combat.data.player_base_health();
         let messages = tick(&mut world, NOW + OWN_CARD_DELAY_MS).messages;
@@ -12586,6 +13091,11 @@ mod tests {
             "its name (retail: the own card)"
         );
         assert_eq!(player.home_world_id, Some(*TEST_WORLD_ID.as_bytes()));
+        assert_eq!(
+            (player.platform_account_id, player.platform_type),
+            (Some(MADE_UP_STEAM_ID), Some(1)),
+            "its Steam id (retail: 13,062 of 13,069 own cards)"
+        );
     }
 
     /// The states that `who` got of entity `entity` in every replication bundle of `outgoing`.
@@ -12625,6 +13135,119 @@ mod tests {
         join(&mut world, 2, 5.0);
         tick(&mut world, NOW);
         world
+    }
+
+    /// The `playerConnected` and `isInStore` children of player `entity` in the bundle of
+    /// `who`.
+    fn presence_seen(
+        world: &SimWorld,
+        outgoing: &[Outgoing],
+        who: &ConnectionRef,
+        entity: u64,
+    ) -> Vec<(Option<bool>, Option<bool>)> {
+        states_of(world, outgoing, who, entity)
+            .into_iter()
+            .filter_map(|state| match state {
+                MemberState::PlayerComponent(state) => {
+                    Some((state.player_connected, state.is_in_store))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Retail: the body of a player whose client left stays 60 s, flagged `playerConnected` 0
+    /// for every viewer, and then stops (129 open-world removals at 59,918 to 60,070 ms).
+    #[test]
+    fn the_body_of_a_player_whose_client_left_stays_a_minute_flagged() {
+        const TICK_MS: u64 = 33;
+        let mut world = two_players();
+        let viewer = connection(1);
+        tick(&mut world, NOW + OWN_CARD_DELAY_MS);
+        let left_at = NOW + OWN_CARD_DELAY_MS + TICK_MS;
+        tick(&mut world, left_at);
+        assert!(world.leave(&connection(2)).is_some(), "it is saved");
+        let flagged = tick(&mut world, left_at + TICK_MS);
+        assert!(
+            presence_seen(&world, &flagged.messages, &viewer, 2).contains(&(Some(false), None)),
+            "the viewer sees it leave"
+        );
+        assert!(stops_of(&flagged.messages, &viewer).is_empty());
+        assert!(world.is_left(&connection(2)), "nothing goes to its client");
+        let before = tick(&mut world, left_at + LINGER_MS - TICK_MS);
+        assert!(
+            stops_of(&before.messages, &viewer).is_empty(),
+            "still there"
+        );
+        let gone = tick(&mut world, left_at + LINGER_MS);
+        assert_eq!(stops_of(&gone.messages, &viewer).len(), 1, "it stops");
+        assert_eq!(world.player_by_number(2), None);
+        assert!(!world.is_left(&connection(2)));
+    }
+
+    /// Retail: a login of the character in time takes over the same entity; the viewers get
+    /// `playerConnected` 1, no stop and no new card (194 flips back).
+    #[test]
+    fn a_login_in_time_takes_over_the_staying_body() {
+        const TICK_MS: u64 = 33;
+        const NEW_CONNECTION: u64 = 7;
+        let mut world = world();
+        join(&mut world, 1, 0.0);
+        let first = admit_at(2, 5.0, true);
+        world.admit(&first, NOW, SERVER_TIME).expect("admit");
+        tick(&mut world, NOW);
+        tick(&mut world, NOW + OWN_CARD_DELAY_MS);
+        world.leave(&connection(2)).expect("left");
+        let back_at = NOW + OWN_CARD_DELAY_MS + TICK_MS;
+        tick(&mut world, back_at);
+        assert_eq!(world.lingering_number(first.character), Some(2));
+        let again = Admit {
+            connection: connection(NEW_CONNECTION),
+            ..first
+        };
+        world
+            .admit(&again, back_at + TICK_MS, SERVER_TIME)
+            .expect("the login is admitted");
+        let back = tick(&mut world, back_at + 2 * TICK_MS);
+        let viewer = connection(1);
+        assert!(
+            presence_seen(&world, &back.messages, &viewer, 2).contains(&(Some(true), None)),
+            "the viewer sees it come back"
+        );
+        assert!(stops_of(&back.messages, &viewer).is_empty(), "no stop");
+        assert_eq!(world.lingering_number(again.character), None);
+        assert!(!world.is_left(&connection(2)));
+    }
+
+    /// Retail answers a 4908 only when the flag changes; the viewers get the change too (349
+    /// changes of other players).
+    #[test]
+    fn the_store_flag_goes_to_the_owner_and_its_viewers_on_a_change_only() {
+        let mut world = two_players();
+        tick(&mut world, NOW + OWN_CARD_DELAY_MS);
+        let store = |in_store| {
+            nw_messages::economy::EconomyCall::Store(nw_messages::store::StoreCall::SetIsInStore {
+                header: nw_messages::FacetHeader::of(nw_messages::PLAYER_COMPONENT_COMPONENT, 1),
+                in_store,
+            })
+        };
+        world.economy_call(&connection(1), store(false));
+        let quiet = tick(&mut world, NOW + OWN_CARD_DELAY_MS + 33);
+        assert!(
+            presence_seen(&world, &quiet.messages, &connection(1), 1)
+                .iter()
+                .all(|(_, in_store)| in_store.is_none()),
+            "a 0 while closed changes nothing"
+        );
+        world.economy_call(&connection(1), store(true));
+        let open = tick(&mut world, NOW + OWN_CARD_DELAY_MS + 66);
+        assert!(
+            presence_seen(&world, &open.messages, &connection(1), 1).contains(&(None, Some(true)))
+        );
+        assert!(
+            presence_seen(&world, &open.messages, &connection(2), 1).contains(&(None, Some(true))),
+            "the viewer sees it"
+        );
     }
 
     /// Input record `counter` of a `device` player that presses block, with no camera.
@@ -12726,13 +13349,22 @@ mod tests {
             Some(VIEW.bytes()),
             "where it looks, with the pitch"
         );
-        assert!(
-            seen.iter().any(|state| matches!(
-                state,
-                MemberState::DamageReceiver(receiver) if receiver.is_block_active == Some(true)
-            )),
-            "the block: {seen:?}"
-        );
+        // Retail: a block without a shield goes up with the main hand's weapon slot alias, for
+        // the own client and the others alike.
+        let main_hand_block = |states: &[MemberState]| {
+            states.iter().any(|state| {
+                matches!(
+                    state,
+                    MemberState::DamageReceiver(receiver)
+                        if receiver.is_block_active == Some(true)
+                            && receiver.block_weapon_slot_alias
+                                == Some(nw_messages::ACTIVE_MAIN_HAND_WEAPON_ALIAS)
+                )
+            })
+        };
+        assert!(main_hand_block(&seen), "the block: {seen:?}");
+        let own = states_of(&world, &outgoing.messages, &a, 1);
+        assert!(main_hand_block(&own), "the own block: {own:?}");
     }
 
     /// Live 2026-11-17: a controller player turned round on its own screen and ran; the others
@@ -14940,7 +15572,7 @@ mod tests {
                 ..replica::tests::source().ghost()
             }),
         };
-        world.set_ghosts(&slot("sim-b").id, vec![ghost], NOW);
+        world.set_ghosts(&slot("sim-b").id, vec![ghost.clone()], NOW);
         let card = tick(&mut world, NOW);
         let carded = states_of(&world, &card.messages, &connection(1), GHOST);
         assert!(
@@ -14962,12 +15594,16 @@ mod tests {
     #[test]
     fn a_crowd_goes_out_by_priority_within_the_budget() {
         const CROWD: u64 = 80;
+        const LOGIN_CHANGE_TICK_MS: u64 = 33;
         let mut world = world_of("sim-a", settings(MANY, CROWD as u32));
         for number in 1..=CROWD {
             #[allow(clippy::cast_precision_loss, reason = "a small crowd")]
             join(&mut world, number, number as f32 * 0.2);
         }
         tick(&mut world, NOW);
+        // The own login states (the empty game mode queue) change everyone's public states once:
+        // every viewer gets that change in the next tick, whatever the budget.
+        tick(&mut world, NOW + LOGIN_CHANGE_TICK_MS);
         // Past the cards: the viewer gets at most the budget of others in one tick, the ones it
         // waited longest for next.
         let viewer = connection(1);
@@ -14982,8 +15618,8 @@ mod tests {
                 .collect()
         };
         let mut seen = HashSet::new();
-        for step in 1..=4_u64 {
-            let outgoing = tick(&mut world, NOW + 33 * step).messages;
+        for step in 2..=5_u64 {
+            let outgoing = tick(&mut world, NOW + LOGIN_CHANGE_TICK_MS * step).messages;
             let others = others_in(&world, &outgoing);
             assert!(
                 others.len() <= replica::REMOTE_GROUPS_PER_TICK,
@@ -17701,6 +18337,7 @@ mod tests {
 
     #[test]
     fn a_mob_that_returns_to_view_gets_a_new_spawn_card() {
+        const TICK_MS: u64 = 33;
         let x = CELL_M / 2.0;
         let mut combat = test_combat();
         combat.spawns = vec![test_spawn(x)].into();
@@ -17720,16 +18357,13 @@ mod tests {
             next_classes_of(&mut world, NOW, &connection(1), mob).is_empty(),
             "the nearer player takes the one place"
         );
+        // The body of a player whose client left still takes the place until its linger ends.
+        // Ticks of the same step parity as the ones before (33 ms apart).
+        let linger_ms = LINGER_MS.next_multiple_of(TICK_MS);
         world.leave(&connection(2));
+        assert!(next_classes_of(&mut world, NOW + TICK_MS, &connection(1), mob).is_empty());
         assert_eq!(
-            next_classes_of(&mut world, NOW + 33, &connection(1), mob),
-            CARD_CLASSES
-        );
-        join(&mut world, 2, x + 4.0);
-        assert!(next_classes_of(&mut world, NOW + 66, &connection(1), mob).is_empty());
-        world.leave(&connection(2));
-        assert_eq!(
-            next_classes_of(&mut world, NOW + 99, &connection(1), mob),
+            next_classes_of(&mut world, NOW + linger_ms, &connection(1), mob),
             CARD_CLASSES,
             "a new card after it was out of view"
         );
@@ -17759,7 +18393,7 @@ mod tests {
             }),
             player: None,
         };
-        world.set_ghosts(&slot("sim-b").id, vec![ghost], NOW);
+        world.set_ghosts(&slot("sim-b").id, vec![ghost.clone()], NOW);
         assert_eq!(
             next_classes_of(&mut world, NOW, &connection(1), mob),
             CARD_CLASSES
@@ -19385,7 +20019,7 @@ mod tests {
     }
 
     #[test]
-    fn a_player_who_leaves_is_gone_from_the_next_bundles() {
+    fn a_player_who_leaves_is_gone_from_the_bundles_after_its_linger() {
         let mut world = world();
         let (a, b) = (connection(1), connection(2));
         let admit = admit_at(2, 10.0, true);
@@ -19396,9 +20030,9 @@ mod tests {
         assert_eq!(departure.character, admit.character);
         assert_eq!(departure.position, at(10.0));
         assert_eq!(departure.moved_at_ms, NOW);
-        let outgoing = tick(&mut world, NOW).messages;
-        assert_eq!(seen_by(&world, &outgoing, &a), vec![1]);
         assert_eq!(world.leave(&b), None);
+        let outgoing = tick(&mut world, NOW + LINGER_MS).messages;
+        assert_eq!(seen_by(&world, &outgoing, &a), vec![1]);
     }
 
     #[test]
@@ -19528,7 +20162,11 @@ mod tests {
         gone.sort_unstable();
         assert_eq!(gone, vec![1, 2]);
         assert_eq!(world.players(), 0);
-        assert_eq!(world.positions(), Vec::new());
+        assert_eq!(
+            world.positions(),
+            Vec::new(),
+            "the bodies were saved at the leave"
+        );
     }
 
     #[test]
@@ -19858,9 +20496,9 @@ mod tests {
         join(&mut world, 1, BORDER_X - 50.0);
         assert_eq!(tick(&mut world, NOW).ghosts.len(), 1);
         world.leave(&connection(1));
-        let cleared = tick(&mut world, NOW + 1).ghosts;
+        let cleared = tick(&mut world, NOW + LINGER_MS).ghosts;
         assert_eq!(cleared, vec![(slot("sim-b").id, Vec::new())]);
-        assert!(tick(&mut world, NOW + 2).ghosts.is_empty());
+        assert!(tick(&mut world, NOW + LINGER_MS + 1).ghosts.is_empty());
     }
 
     #[test]
@@ -19905,6 +20543,321 @@ mod tests {
         assert_eq!(world.set_table(&wrong), Err(TableError::WrongSize));
         join(&mut world, 1, BORDER_X + 50.0);
         assert!(tick(&mut world, NOW).handoffs.is_empty());
+    }
+
+    /// The inventory key's record (`toggleInventoryWindow`), then each record of the open
+    /// screen: the inputs the client records hold (live record 21238).
+    #[cfg(feature = "local-data")]
+    pub(super) const INVENTORY_KEY_INPUTS: [&str; 1] = ["toggleInventoryWindow"];
+    #[cfg(feature = "local-data")]
+    pub(super) const INVENTORY_OPEN_INPUTS: [&str; 2] =
+        ["PlayerActionMapDisabled", "Player_LoadoutOpen"];
+
+    /// The input numbers of the input names `names` in the installed tables.
+    #[cfg(feature = "local-data")]
+    pub(super) fn input_numbers(names: &[&str]) -> Vec<u32> {
+        let table =
+            nw_content::player_abilities::PlayerAbilities::load(&nw_content::layout::repo_layout())
+                .expect("abilities");
+        names
+            .iter()
+            .map(|name| {
+                table
+                    .input_number(name)
+                    .unwrap_or_else(|| panic!("no input {name}"))
+            })
+            .collect()
+    }
+
+    /// What [`a_watched_run`] gave: the turn of the runner's body from the camera at the end
+    /// (degrees), and each `rotation` the runner's own client and the watching player were sent,
+    /// with its record and the body's facing then.
+    #[cfg(feature = "local-data")]
+    struct WatchedRun {
+        turned_deg: f32,
+        own: Vec<(u16, Vec<u8>, f32)>,
+        seen: Vec<(u16, Vec<u8>, f32)>,
+    }
+
+    /// The camera of [`a_watched_run`].
+    #[cfg(feature = "local-data")]
+    const WATCHED_VIEW: LookDir = LookDir {
+        yaw: -0.8,
+        pitch: 0.2,
+    };
+
+    /// A player with the settings mask `settings` that stands, runs with the controls
+    /// `moving` from record [`WATCHED_MOVE_FROM`] to [`WATCHED_STOP`], stops, moves its camera a
+    /// little from [`WATCHED_NUDGE_FROM`], and opens its inventory over the records `inventory`,
+    /// through the sim's own input path with the installed tables; a second player stands 5 m
+    /// away and watches it.
+    #[cfg(feature = "local-data")]
+    fn a_watched_run(
+        settings: u32,
+        moving: &ClientControls,
+        inventory: Option<std::ops::Range<u16>>,
+    ) -> WatchedRun {
+        /// The `rotation` child.
+        const ROTATION_CHILD: usize = 11;
+        const WATCHER_X: f32 = 5.0;
+        let mut world = runner_world();
+        join(&mut world, 1, 0.0);
+        join(&mut world, 2, WATCHER_X);
+        let (a, b) = (connection(1), connection(2));
+        let entity = world.by_connection[&a];
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .slayer
+            .set_settings(settings);
+        let card_at = NOW + OWN_CARD_DELAY_MS;
+        tick(&mut world, card_at);
+        let at_rest = ClientControls::new(moving.device);
+        let (key_inputs, open_inputs) = (
+            input_numbers(&INVENTORY_KEY_INPUTS),
+            input_numbers(&INVENTORY_OPEN_INPUTS),
+        );
+        let mut before = at_rest.clone();
+        let (mut own, mut seen) = (Vec::new(), Vec::new());
+        for counter in 1..=WATCHED_LAST {
+            let now = card_at + u64::from(counter) * u64::from(attack::INPUT_RECORD_MS);
+            if let Some(open) = &inventory {
+                for (looking, at) in [(true, open.start), (false, open.end)] {
+                    if counter == at {
+                        world
+                            .facet_message(
+                                &a,
+                                ClientFacetMsg::LookingThroughLoadout {
+                                    header: nw_messages::FacetHeader::of(
+                                        nw_messages::facet::component::PLAYER,
+                                        1,
+                                    ),
+                                    looking,
+                                },
+                                now,
+                            )
+                            .expect("loadout");
+                    }
+                }
+            }
+            let mut controls = if (WATCHED_MOVE_FROM..WATCHED_STOP).contains(&counter) {
+                moving.clone()
+            } else {
+                at_rest.clone()
+            };
+            if let Some(open) = &inventory {
+                if counter == open.start {
+                    controls = controls.with_recorded(&key_inputs);
+                } else if open.contains(&counter) {
+                    controls = controls.with_recorded(&open_inputs);
+                }
+            }
+            let at = world
+                .world
+                .get::<Body>(entity)
+                .expect("body")
+                .motion
+                .position();
+            let view = if counter < WATCHED_NUDGE_FROM {
+                WATCHED_VIEW
+            } else {
+                LookDir {
+                    yaw: WATCHED_VIEW.yaw + WATCHED_NUDGE_RAD,
+                    ..WATCHED_VIEW
+                }
+            };
+            let record = camera_record(counter, at, view, [0.0; 2], &controls, &before);
+            before = controls;
+            let _ = world.move_from_input(&a, &[record], now);
+            let outgoing = tick(&mut world, now);
+            let body_yaw = world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .tracked
+                .body_yaw()
+                .expect("a body yaw");
+            for (who, sent) in [(&a, &mut own), (&b, &mut seen)] {
+                sent.extend(
+                    alc_children(&states_of(&world, &outgoing.messages, who, 1))
+                        .into_iter()
+                        .filter(|(child, _)| *child == ROTATION_CHILD)
+                        .map(|(_, bytes)| (counter, bytes, body_yaw)),
+                );
+            }
+        }
+        let body_yaw = world
+            .world
+            .get::<Player>(entity)
+            .expect("player")
+            .tracked
+            .body_yaw()
+            .expect("a body yaw");
+        let turned = (body_yaw - WATCHED_VIEW.yaw - WATCHED_NUDGE_RAD)
+            .to_degrees()
+            .rem_euclid(FULL_TURN_DEG);
+        WatchedRun {
+            turned_deg: turned.min(FULL_TURN_DEG - turned),
+            own,
+            seen,
+        }
+    }
+
+    /// The records of [`a_watched_run`]: the run, the stop, the camera's turn and the last.
+    #[cfg(feature = "local-data")]
+    const WATCHED_MOVE_FROM: u16 = 10;
+    #[cfg(feature = "local-data")]
+    const WATCHED_STOP: u16 = 55;
+    #[cfg(feature = "local-data")]
+    const WATCHED_NUDGE_FROM: u16 = 80;
+    /// The camera's small turn from [`WATCHED_NUDGE_FROM`], radians.
+    #[cfg(feature = "local-data")]
+    const WATCHED_NUDGE_RAD: f32 = 0.05;
+    #[cfg(feature = "local-data")]
+    const WATCHED_LAST: u16 = 170;
+    /// Freeform movement on (retail mask `0x96c9`, bit 8 `LockedStrafeMovement` off) and off
+    /// (`0x97c9`, the unchanged client).
+    #[cfg(feature = "local-data")]
+    const FREEFORM_SETTINGS: u32 = 0x96c9;
+    #[cfg(feature = "local-data")]
+    const LOCKED_STRAFE_SETTINGS: u32 = 0x97c9;
+    /// The least turn from the camera of a body that runs back, and the most of one that faces
+    /// the camera, degrees.
+    #[cfg(feature = "local-data")]
+    const BACK_DEG: f32 = 170.0;
+    #[cfg(feature = "local-data")]
+    const CAMERA_DEG: f32 = 5.0;
+
+    /// Each `rotation` of `sent` is the body's facing of its record.
+    #[cfg(feature = "local-data")]
+    fn assert_body_facing(what: &str, sent: &[(u16, Vec<u8>, f32)]) {
+        assert!(!sent.is_empty(), "{what}: a rotation went");
+        for (counter, bytes, body_yaw) in sent {
+            assert_eq!(
+                *bytes,
+                nw_messages::alc::rotation_bytes(*body_yaw),
+                "{what}: record {counter} sends the body's facing"
+            );
+        }
+    }
+
+    /// Freeform movement on: the back key turns the body to run back, and after the stop and a
+    /// small camera turn it keeps facing back; each `rotation` its own client and a watching
+    /// player get is the body's facing, never the camera's. Observed (retail
+    /// `arvaysa_running_back_freedom_movement`): the own `rotation` went to 180 degrees off the
+    /// camera in the run and no other came after the stop; over 1,267 retail ledgers, other
+    /// players' `rotation` lay within 30 degrees of their move in 172,820 moving states whose
+    /// `lookDir` was 120 to 180 degrees off it, and 70,903 states at a stop faced 165 degrees or
+    /// more off the look. With freeform off (the unchanged client) the body runs back facing
+    /// the camera (`arvaysa_running_back_no_freedom`: the own `rotation` stayed on the camera).
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_freeform_run_back_keeps_facing_back_after_the_stop() {
+        let back = standing().with_keys(&[ClientKey::Back]);
+        let run = a_watched_run(FREEFORM_SETTINGS, &back, None);
+        assert!(
+            run.turned_deg >= BACK_DEG,
+            "freeform: {:.1} deg off the camera",
+            run.turned_deg
+        );
+        assert_body_facing("freeform own", &run.own);
+        assert_body_facing("freeform seen", &run.seen);
+        let run = a_watched_run(LOCKED_STRAFE_SETTINGS, &back, None);
+        assert!(
+            run.turned_deg <= CAMERA_DEG,
+            "locked strafe: {:.1} deg off the camera",
+            run.turned_deg
+        );
+        assert_body_facing("locked strafe seen", &run.seen);
+    }
+
+    /// A game pad's stick pulled back runs the body back with freeform movement on or off (its
+    /// strafe camera, bit 17, is off in both masks): the watching player sees the body's facing
+    /// along the run, and the same facing after the stop.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn another_player_sees_a_pad_run_back_face_its_run_after_the_stop() {
+        /// The left stick pulled all the way back (right, forward).
+        const STICK_BACK: [f32; 2] = [0.0, -1.0];
+        let pulled = ClientControls::new(InputDevice::Pad).with_stick(STICK_BACK);
+        for settings in [FREEFORM_SETTINGS, LOCKED_STRAFE_SETTINGS] {
+            let run = a_watched_run(settings, &pulled, None);
+            assert!(
+                run.turned_deg >= BACK_DEG,
+                "{settings:x}: {:.1} deg off the camera",
+                run.turned_deg
+            );
+            assert_body_facing("pad seen", &run.seen);
+        }
+    }
+
+    /// A freeform runner that runs back, stops and opens its inventory for 1.5 s. Observed
+    /// (1,267 retail ledgers): another player who opened its inventory standing faced the look it
+    /// had before the open by 100 ms, turned round from 200 to 700 ms with the inventory's clip
+    /// (`Inventory_UpperBody_Turn`, its root 180 degrees by 800 ms), and faced that look again
+    /// 450 ms after the close (`Inventory_UpperBody_Exit`). The watching player sees each turn
+    /// as the body makes it; the own client gets no `rotation` while the inventory camera is
+    /// held (retail newchar 2026-09-18: the first own states after an open kept the rotation),
+    /// and the body's facing after.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn another_player_sees_a_freeform_runner_turn_round_with_its_inventory() {
+        /// The inventory's open and close records.
+        const OPEN: u16 = 85;
+        const CLOSE: u16 = 130;
+        /// The records the turn round takes (800 ms), and the turn back (450 ms).
+        const TURNED_ROUND: u16 = 25;
+        const TURNED_BACK: u16 = 14;
+        /// The least turn off the look of the body that faces the inventory camera, and the most
+        /// of one that faces the look, degrees.
+        const ROUND_DEG: f32 = 150.0;
+        const BACK_DEG: f32 = 30.0;
+        let back = standing().with_keys(&[ClientKey::Back]);
+        let run = a_watched_run(FREEFORM_SETTINGS, &back, Some(OPEN..CLOSE));
+        assert_body_facing("seen", &run.seen);
+        let look_gap_deg = |at: u16| {
+            let (_, _, yaw) = run
+                .seen
+                .iter()
+                .rev()
+                .find(|(counter, _, _)| *counter <= at)
+                .expect("a facing seen");
+            let gap = (yaw - WATCHED_VIEW.yaw - WATCHED_NUDGE_RAD)
+                .to_degrees()
+                .rem_euclid(FULL_TURN_DEG);
+            gap.min(FULL_TURN_DEG - gap)
+        };
+        let round = look_gap_deg(OPEN + TURNED_ROUND);
+        assert!(
+            round >= ROUND_DEG,
+            "turned round with the inventory: {round:.1} deg"
+        );
+        let again = look_gap_deg(CLOSE + TURNED_BACK);
+        assert!(
+            again <= BACK_DEG,
+            "turned back after the close: {again:.1} deg"
+        );
+        let settled = CLOSE
+            + u16::try_from(LOADOUT_CAMERA_SETTLE_MS.div_ceil(u64::from(attack::INPUT_RECORD_MS)))
+                .expect("a record count");
+        let own_held: Vec<u16> = run
+            .own
+            .iter()
+            .map(|(counter, _, _)| *counter)
+            .filter(|counter| (OPEN..settled).contains(counter))
+            .collect();
+        assert!(
+            own_held.is_empty(),
+            "own: rotations while held: {own_held:?}"
+        );
+        let own_after: Vec<_> = run
+            .own
+            .iter()
+            .filter(|(counter, _, _)| *counter >= settled)
+            .cloned()
+            .collect();
+        assert_body_facing("own", &own_after);
     }
 
     /// The turns a record, degrees (positive to the left), of a back roll's path through the sim's

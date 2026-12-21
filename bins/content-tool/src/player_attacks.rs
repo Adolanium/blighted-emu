@@ -108,8 +108,7 @@ const PLAYER_ATTACH_PREFIX: &str = "animations/mannequin/adb/playermaleanims_";
 /// of that fragment; their full-body fragment (heavy at 0.167 s) is the crouched one
 /// (`Attack_Start_Charge` wants no `UseUpperBodyAttacks`, the upper-body action wants it).
 const CHARGE_ACTIONS: [&str; 2] = ["Attack_Start_Charge_Upperbody", "Attack_Start_Charge"];
-/// The dodge action and the item use of quick slot 1.
-const DODGE_ACTION: &str = "Dodge";
+/// The item use of quick slot 1.
 const USE_ACTION: &str = "Use_QuickSlot_1";
 /// The sheathe action of main-hand option 1 (`playeractions_sheathe.actionlist`).
 const SHEATHE_ACTION: &str = "Sheathe_MainHand_1_UB";
@@ -153,7 +152,8 @@ const ANIMATION_SEPARATOR: &str = "+";
 /// A root path that moves less than this, m, is no motion ([`ReactionEntry::motion`],
 /// [`root_motion`]).
 const STILL_ROOT_M: f32 = 0.001;
-const INVULNERABILITY_CLIP: &str = "Invulnerability";
+/// The clip that holds its player invulnerable while it plays.
+pub(crate) const INVULNERABILITY_CLIP: &str = "Invulnerability";
 const USE_CLIP: &str = "UsePaperdollItem";
 const CONDITION: &str = "Condition";
 /// The damage clip parameter of a clip that strikes allies only.
@@ -1416,25 +1416,27 @@ fn attack_motion(
 }
 
 /// The motion of the root path `(step_s, path)` ([`root_path`]) with no multiplier and no kept
-/// velocity: its offsets, one per step; `None` for a path that never moves [`STILL_ROOT_M`] from
-/// its start.
+/// velocity: its offsets, one per step ([`path_motion`]); `None` for a path that never moves
+/// [`STILL_ROOT_M`] from its start.
 pub(crate) fn root_motion((step_s, path): (f64, RootPath)) -> Option<AttackMotion> {
-    if !path
-        .iter()
+    path.iter()
         .any(|(_, offset)| offset[0].hypot(offset[1]) >= STILL_ROOT_M)
-    {
-        return None;
-    }
+        .then(|| path_motion((step_s, path)))
+}
+
+/// The motion of the root path `(step_s, path)` with no multiplier and no kept velocity, also
+/// for a root that stays: its offsets, one per step.
+pub(crate) fn path_motion((step_s, path): (f64, RootPath)) -> AttackMotion {
     // A frame time is a few tens of milliseconds.
     #[allow(clippy::cast_possible_truncation)]
     let step_ms = (step_s * MS_PER_SECOND) as f32;
-    Some(AttackMotion {
+    AttackMotion {
         step_ms,
         offsets: path.into_iter().map(|(_, offset)| offset).collect(),
         inherit_velocity: false,
         inherit_max_mps: None,
         decel_mps2: [0.0; 2],
-    })
+    }
 }
 
 /// The root motion of the main clip of fragment entry `fragment` over its first `length_s`
@@ -1825,11 +1827,6 @@ fn stance_of(
             charge_motion,
         });
     }
-    let dodge = sources
-        .fragment_of(DODGE_ACTION)
-        .and_then(|fragment| sources.player_fragment_any_case(fragment, &tags))
-        .and_then(|fragment| fragment.clips_of(INVULNERABILITY_CLIP).next())
-        .and_then(|clip| Some([ms(clip.start_s), ms(clip.end_s?)]));
     let uses = sources
         .fragment_of(USE_ACTION)
         .map(|fragment| {
@@ -1871,7 +1868,6 @@ fn stance_of(
         charged: first.as_ref().and_then(|step| step.charged.clone()),
         charge_motion: first.and_then(|step| step.charge_motion),
         light_when_not_held: lights_when_not_held(&light_conditions),
-        dodge_invulnerable_ms: dodge,
         sheathe_ms,
         uses,
         combo: steps.collect(),
@@ -2690,7 +2686,6 @@ mod tests {
             sword.light_when_not_held,
             "both steps take their light on Attack_Heavy_NotHeld"
         );
-        assert_eq!(sword.dodge_invulnerable_ms, Some([0, 500]));
         assert_eq!(
             sword.sheathe_ms,
             Some(400),

@@ -686,7 +686,7 @@ impl SimWorld {
             let player = self
                 .world
                 .get::<Player>(duelist.entity)
-                .filter(|player| player.number == duelist.number);
+                .filter(|player| player.number == duelist.number && player.left_ms.is_none());
             let Some(player) = player else {
                 self.duels.running[index].duelists[at].left = true;
                 let duel = &self.duels.running[index];

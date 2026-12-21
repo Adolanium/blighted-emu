@@ -50,6 +50,10 @@ pub mod slot {
     pub const OFF_HAND_OPTION_1: u32 = 27;
     /// `OFF_HAND_OPTION_3`.
     pub const OFF_HAND_OPTION_3: u32 = 29;
+    /// `MOUNT_ATTACHMENT_1`.
+    pub const MOUNT_ATTACHMENT_1: u32 = 48;
+    /// `MOUNT_ATTACHMENT_2`.
+    pub const MOUNT_ATTACHMENT_2: u32 = 49;
 }
 
 /// Slot byte bit of slot 1 (owner).

@@ -82,6 +82,10 @@ pub struct SocialPlayer {
     /// The player is in an instance (a dungeon, a trial, the tutorial), not the open world: its
     /// positional voice channels are the instance's own.
     pub instanced: bool,
+    /// Its account's Steam id ([`crate::Admit::steam_id`]): the platform account that chat
+    /// lines, player data and invites show of it.
+    #[serde(default)]
+    pub steam_id: Option<u64>,
 }
 
 /// Why a player left a sim.
@@ -562,6 +566,7 @@ mod tests {
                     faction: 1,
                     position: [10.0, 20.0],
                     instanced: true,
+                    steam_id: Some(0x0010_0001_0000_0001),
                 }),
                 SocialInput::Call {
                     character,

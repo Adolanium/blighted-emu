@@ -19,8 +19,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use nw_content::generated::{SpellData, Tables};
 use nw_content::player_abilities::{
-    AbilityCast, AbilityList, FragmentCast, FragmentMarker, FragmentRow, FragmentTransition,
-    ListAction, ManaPay, PlayerAbilities, SpellProjectile, SpellRow, TransitionTo,
+    AbilityCast, AbilityList, FragmentCast, FragmentMarker, FragmentRow, FragmentShield,
+    FragmentTransition, ListAction, ManaPay, PlayerAbilities, SpellProjectile, SpellRow,
+    TransitionTo,
 };
 use nw_content::player_attacks::{AttackHit, AttackMotion, Flight, stance_tags};
 use nw_formats::input_profile::input_actions;
@@ -29,10 +30,11 @@ use nw_formats::mannequin::{
     shared_condition,
 };
 
-use crate::melee_shapes::{WeaponBody, ends_in_loop, ms, root_yaws};
+use crate::melee_shapes::{WeaponBody, ends_in_loop, ms, root_path, root_yaws};
 use crate::player_attacks::{
-    AnimationSources, BundleRows, CAST_CLIP, ClipPlay, NAMED_CLIP, NAMED_CLIP_NAME, SPELL_NAME,
-    WeaponStance, fragment_attack, fragment_root, weapon_body,
+    AnimationSources, BundleRows, CAST_CLIP, ClipPlay, INVULNERABILITY_CLIP, NAMED_CLIP,
+    NAMED_CLIP_NAME, SPELL_NAME, WeaponStance, fragment_attack, path_motion, root_motion,
+    weapon_body,
 };
 
 /// Milliseconds per second.
@@ -60,6 +62,8 @@ const ALWAYS_ON_INPUT: &str = "Test_AlwaysTrue";
 /// The clip that makes the player pay a mana cost, and its cost id.
 const PAY_MANA_CLIP: &str = "CAGE-PayManaCost";
 const PAY_MANA_COST_ID: &str = "CostID";
+/// The `Invulnerability` clip's flag that shows its immune text on a hit.
+const SHOW_IMMUNE_ON_HIT: &str = "ShowImmuneOnHit";
 
 /// What the build made and left out.
 #[derive(Debug, Default)]
@@ -405,6 +409,23 @@ fn mana_pays_of(
     pays
 }
 
+/// The `Invulnerability` clips of `fragments`, by start ([`FragmentShield`]).
+fn shields_of(fragments: &[&Fragment]) -> Vec<FragmentShield> {
+    let mut shields: Vec<FragmentShield> = fragments
+        .iter()
+        .flat_map(|fragment| fragment.clips_of(INVULNERABILITY_CLIP))
+        .map(|clip| FragmentShield {
+            start_ms: ms(clip.start_s),
+            end_ms: clip.end_s.map(ms),
+            shows_immune: clip
+                .param(SHOW_IMMUNE_ON_HIT)
+                .is_some_and(|flag| flag.eq_ignore_ascii_case(FLAG_ON)),
+        })
+        .collect();
+    shields.sort_by_key(|shield| shield.start_ms);
+    shields
+}
+
 /// The start (ms) of the `CAGE-TransitionBuffered` clip of `fragment` that keeps a press for the
 /// instant clip `instant`: on its layer, to the same place, the last that starts before it.
 fn buffer_start_of(fragment: &Fragment, instant: &ProcClip) -> Option<u64> {
@@ -666,10 +687,12 @@ fn root_scope_entry<'a>(
 }
 
 /// The root motion of fragment row `row` over its whole fragment: the main clip of its player
-/// database entry on its root scope ([`root_scope_entry`], [`fragment_root`]), with the yaw its
+/// database entry on its root scope ([`root_scope_entry`], [`root_path`]), with the yaw its
 /// root turns per offset ([`root_yaws`]; empty for a root that does not turn
-/// [`STILL_ROOT_YAW_RAD`]); `None` for a row with no such entry, no main clip or a root that does
-/// not move.
+/// [`STILL_ROOT_YAW_RAD`]); `None` for a row with no such entry, no main clip or a root that
+/// neither moves ([`root_motion`]) nor turns. A root that turns in place keeps its still path:
+/// the inventory's `Inventory_UpperBody_Turn` turns the body round with no step
+/// (`playeractions_inventory.actionlist`, `RotationMultiplier` 1).
 ///
 /// # Errors
 ///
@@ -686,15 +709,18 @@ pub(crate) fn row_root(
     let Some(length_s) = sources.bodies.fragment_length_s(fragment) else {
         return Err("an animation clip file is missing".to_owned());
     };
-    let Some(motion) = fragment_root(sources, fragment, length_s)? else {
+    let Some(clip) = fragment.main_animation() else {
         return Ok(None);
     };
-    let yaws_rad = fragment
-        .main_animation()
-        .map(|clip| root_yaws(&sources.bodies, clip, length_s))
-        .transpose()?
+    let path = root_path(&sources.bodies, clip, length_s)?;
+    let yaws_rad = Some(root_yaws(&sources.bodies, clip, length_s)?)
         .filter(|yaws| yaws.iter().any(|yaw| yaw.abs() >= STILL_ROOT_YAW_RAD))
         .unwrap_or_default();
+    let motion = match root_motion(path.clone()) {
+        Some(motion) => motion,
+        None if !yaws_rad.is_empty() => path_motion(path),
+        None => return Ok(None),
+    };
     Ok(Some((motion, yaws_rad)))
 }
 
@@ -783,6 +809,7 @@ fn fragment_row(
         hit,
         casts: casts_of((sources, data), &found, entry, skipped),
         mana_pays: mana_pays_of(data, &found, skipped),
+        shields: shields_of(&found),
     })
 }
 
@@ -913,6 +940,7 @@ pub(crate) fn list_of(
             fragment_cases: action.fragment_cases.clone(),
             state_activities: action.state_activities.clone(),
             motion_activities: action.motion_activities.clone(),
+            accuracy_activities: action.accuracy_activities.clone(),
             casts: action
                 .casts
                 .iter()
@@ -1246,6 +1274,44 @@ mod tests {
         assert!(skipped.is_empty(), "{skipped:?}");
     }
 
+    /// A dodge entry and the death's door entry, cut (`player.adb`, build 25810808): each
+    /// `Invulnerability` clip goes into the row with its window and its immune text flag; the
+    /// last clip of its layer has no end. Before, the rows held no such clip, and no fragment but
+    /// the dodge roll held its player invulnerable.
+    #[test]
+    fn a_fragment_keeps_its_invulnerability_clips() {
+        use nw_formats::mannequin::AnimDatabase;
+
+        const ADB: &str = r#"<AnimDB><FragmentList>
+ <Dodge_Roll><Fragment Tags="">
+  <ProcLayer><Blend ExitTime="0"/><Procedural type="Invulnerability"><ProceduralParams><ShowImmuneOnHit value="true"/><ImmuneText value="@Attack_Dodged"/></ProceduralParams></Procedural><Blend ExitTime="0.5"/><Procedural type=""/></ProcLayer>
+ </Fragment></Dodge_Roll>
+ <r_DeathsDoor><Fragment Tags="">
+  <ProcLayer><Blend ExitTime="0"/><Procedural type="Invulnerability"><ProceduralParams><ShowImmuneOnHit value="false"/><ImmuneText value=""/></ProceduralParams></Procedural></ProcLayer>
+ </Fragment></r_DeathsDoor>
+</FragmentList></AnimDB>"#;
+        const DODGE_END_MS: u64 = 500;
+        let adb = AnimDatabase::parse(ADB).expect("adb");
+        let dodge = adb.best("Dodge_Roll", &[]).expect("dodge");
+        let door = adb.best("r_DeathsDoor", &[]).expect("door");
+        assert_eq!(
+            shields_of(&[dodge]),
+            [FragmentShield {
+                start_ms: 0,
+                end_ms: Some(DODGE_END_MS),
+                shows_immune: true,
+            }]
+        );
+        assert_eq!(
+            shields_of(&[door]),
+            [FragmentShield {
+                start_ms: 0,
+                end_ms: None,
+                shows_immune: false,
+            }]
+        );
+    }
+
     /// The fire staff's Burn Out loop, cut (`player_magicstaff_fire.adb`, build 25810808): its
     /// clip loops from 0 s, `BlockDisabled` is the last clip of its layer, and the transition
     /// to `Ability_Fire_Staff_Speed_Stop` from 0.867 s too; a marker with a clip after it ends
@@ -1444,6 +1510,7 @@ mod tests {
                 fragment_cases: Vec::new(),
                 state_activities: Vec::new(),
                 motion_activities: Vec::new(),
+                accuracy_activities: Vec::new(),
             })
             .collect();
         let tags = TagDefinition::parse(TAGS).expect("tags");

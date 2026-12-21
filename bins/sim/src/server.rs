@@ -937,6 +937,9 @@ impl Loop {
         if self.world.connection_of(entity).as_ref() == Some(login) {
             return false;
         }
+        if self.world.lingering_number(character) == Some(entity) {
+            return false;
+        }
         tracing::info!(%character, "a login takes over the character's session");
         self.remove_player(entity, Removal::Kick);
         self.social_left(character);
@@ -952,7 +955,10 @@ impl Loop {
             connection,
         } = &release.message;
         let ended = self.end_session_for_login(*character, connection);
-        if ended || self.saves_waiting(*character) {
+        if ended
+            || self.saves_waiting(*character)
+            || self.world.lingering_number(*character).is_some()
+        {
             self.releases.push(release);
             self.answer_releases();
         } else {
@@ -968,7 +974,11 @@ impl Loop {
         self.releases = waiting;
         for release in done {
             tracing::info!(character = %release.message.character, "the old session is saved; the login goes on");
-            self.reply(release, ReleaseReply::Saved);
+            let reply = match self.world.lingering_number(release.message.character) {
+                Some(entity) => ReleaseReply::Lingering { entity },
+                None => ReleaseReply::Saved,
+            };
+            self.reply(release, reply);
         }
     }
 
@@ -2082,6 +2092,9 @@ impl Loop {
     }
 
     fn send(&mut self, outgoing: Outgoing) {
+        if self.world.is_left(&outgoing.connection) {
+            return;
+        }
         for envelope in &outgoing.envelopes {
             if let Some(index) = Envelope::type_index_of(envelope) {
                 WIRE_COUNTS.count(Way::Sent, index);
@@ -4172,6 +4185,7 @@ mod tests {
             progression: PlayerProgression::default(),
             game_master: false,
             account_in_probation: false,
+            steam_id: None,
             entitlements: Vec::new(),
             balances: nw_bus::AccountBalances::default(),
             holds: nw_bus::StaffHolds::default(),
@@ -4704,9 +4718,13 @@ mod tests {
                 character: ada.1,
                 connection: gateway.connection(CONNECTION + 1),
             };
+            let body = ReleaseReply::Lingering {
+                entity: first.entity,
+            };
             assert_eq!(
                 release(&bus, world_id, sim.id(), &login).await,
-                ReleaseReply::Saved
+                body,
+                "the body stays for the login to take over"
             );
             let saved = character_position(db, ada.1)
                 .await
@@ -4722,8 +4740,8 @@ mod tests {
             assert_eq!(closed, CONNECTION, "the old session closes");
             assert_eq!(
                 release(&bus, world_id, sim.id(), &login).await,
-                ReleaseReply::NotHere,
-                "nothing of the character is left here"
+                body,
+                "only its body is left here"
             );
             sim.stop().await;
         })
@@ -5603,6 +5621,7 @@ mod tests {
             game_master: false,
             god_mode: false,
             account_in_probation: false,
+            steam_id: None,
             entitlements: Vec::new(),
             balances: nw_bus::AccountBalances::default(),
             quests: PlayerQuests::default(),

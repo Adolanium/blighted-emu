@@ -951,8 +951,13 @@ impl SlayerTrack {
     /// the same one again.
     fn start(&mut self, state: SlayerState) -> Option<SlayerState> {
         let played = state.state.or(self.played_state);
-        if let Some(accuracy) =
-            played.and_then(|played| accuracy_of(played, self.cage.state.tags()))
+        // A state that names no movement accuracy of its own takes the movement bonus of the
+        // runner's newest `SetWeaponAccuracyBonus` (Observed, 1,267 retail ledgers: child 37 at
+        // 25.0 or 75.0 in the blunderbuss abilities, `13=08`, whose actions set
+        // `MovementBonus` 25 and 75; ledger `Amrine_Excavation` remote 55 at 230,463 ms).
+        if let Some(accuracy) = played
+            .and_then(|played| accuracy_of(played, self.cage.state.tags()))
+            .or(self.cage.state.weapon_accuracy().movement)
         {
             self.accuracy = accuracy;
         }
@@ -1026,6 +1031,15 @@ impl SlayerTrack {
         self.played_state == Some(body_state::DODGE) && self.since_start_s() < DODGE_FLAG_S
     }
 
+    /// Whether its body plays an attack or an ability now: a block that goes up there keeps its
+    /// weapon slot alias when it goes down ([`nw_messages::PlayerBlock`]).
+    pub(super) fn in_attack_or_ability(&self) -> bool {
+        matches!(
+            self.card_movement().0,
+            body_state::ATTACK | body_state::ABILITY
+        )
+    }
+
     /// How its body holds itself now, for the players who see this one, by the runner's tags
     /// ([`posture_of`]). A gather crouches by its `SetCrouch` marker, which sets `Crouch`
     /// (`playeractions_gather.actionlist`; Observed, 2026-11-19 study: child 43's crouch bit `40`
@@ -1058,6 +1072,18 @@ impl SlayerTrack {
     /// The weapon accuracy of its movement, for the players who see this one ([`RUN_ACCURACY`]).
     pub(super) const fn remote_movement_accuracy(&self) -> f32 {
         self.accuracy
+    }
+
+    /// The weapon accuracy of its stance, for its own client and the players who see this one:
+    /// the stance bonus of its runner's `SetWeaponAccuracyBonus` activities
+    /// ([`nw_sim_core::cage_runner::RunnerState::weapon_accuracy`]), the first states' value
+    /// before one ran.
+    pub(super) fn stance_accuracy(&self) -> f32 {
+        self.cage
+            .state
+            .weapon_accuracy()
+            .stance
+            .unwrap_or(nw_messages::SPAWN_STANCE_ACCURACY)
     }
 
     /// The first-slot state its newest start plays in and the seconds into that state's

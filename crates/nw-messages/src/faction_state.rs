@@ -194,9 +194,10 @@ impl FactionStateChange {
 ///
 /// **Observed**: the card of another player holds `pvpFlag` and `ffaFlag` always and the
 /// faction of a player that has one (`04 0a 00 00` for no faction, the public part of both
-/// retail new characters; `04 0b <faction> 00 00` in `general-other-01`). Inferred:
-/// `hasSanctuary` goes with the card only when it is set (one retail card of a player in the
-/// free-for-all zone held it as 0, `04 0f 02 01 00 01`; the card of a new character does not).
+/// retail new characters; `04 0b <faction> 00 00` in `general-other-01`). `hasSanctuary` goes
+/// with the card once the player was in a sanctuary: 1 inside, 0 after it left (Observed: 11,266
+/// retail cards of other players held it as 0, `04 0f 02 01 00 01` among them; the card of a new
+/// character does not hold it).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PublicFaction {
     /// `faction`.
@@ -205,6 +206,8 @@ pub struct PublicFaction {
     pub pvp_flag: bool,
     /// `hasSanctuary`.
     pub sanctuary: bool,
+    /// The player was in a sanctuary, so `hasSanctuary` was set once.
+    pub sanctuary_set: bool,
     /// `ffaFlag`.
     pub ffa_flag: bool,
 }
@@ -215,7 +218,7 @@ impl PublicFaction {
         FactionStateChange {
             faction: (self.faction != NO_FACTION).then_some(self.faction),
             pvp_flag: Some(self.pvp_flag),
-            has_sanctuary: self.sanctuary.then_some(true),
+            has_sanctuary: (self.sanctuary || self.sanctuary_set).then_some(self.sanctuary),
             ffa_flag: Some(self.ffa_flag),
             ..FactionStateChange::default()
         }
@@ -424,6 +427,7 @@ mod tests {
             faction: 2,
             pvp_flag: true,
             sanctuary: false,
+            sanctuary_set: false,
             ffa_flag: true,
         };
         assert_eq!(
@@ -443,6 +447,22 @@ mod tests {
             [0x04, 0x0a, 0x01, 0x01]
         );
         assert_eq!(flagged.change_from(&flagged), None);
+    }
+
+    #[test]
+    fn a_card_holds_has_sanctuary_0_after_the_player_left_one() {
+        let left = PublicFaction {
+            faction: 2,
+            pvp_flag: true,
+            sanctuary_set: true,
+            ffa_flag: true,
+            ..PublicFaction::default()
+        };
+        // The retail card `04 0f 02 01 00 01`.
+        assert_eq!(
+            left.card().body().expect("card"),
+            [0x04, 0x0f, 0x02, 0x01, 0x00, 0x01]
+        );
     }
 
     #[test]

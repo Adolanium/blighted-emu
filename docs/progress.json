@@ -132,8 +132,12 @@
           "proof": "live",
           "checks": [
             {
-              "check": "Cert bypass, Steam offline login.",
+              "check": "Cert bypass.",
               "proof": "live"
+            },
+            {
+              "check": "The patched copy asks Steam for a real login ticket, like retail (tests only, 2026-12-20): the offline Steam ticket change (an empty ticket) is gone from `scripts/patch-client.py` and the launcher. The launcher's patch set revision is 3, so the next Play rebuilds every player's copy. Steam must run online. An empty or unsigned ticket still logs in, with no Steam id. Not yet played live.",
+              "proof": "tests"
             },
             {
               "check": "The patch markers hold an edit set revision: a new revision, or an old marker of none, rebuilds the patched exe or pak once.",
@@ -198,7 +202,7 @@
               "proof": "tests"
             },
             {
-              "check": "The launcher makes the patched client copy itself before each play, with no Python (tests only, 2026-12-11): it applies the same exe changes as `scripts/patch-client.py` (the certificate bypass, exit to desktop, offline Steam ticket, typed chat and the Amazon account link changes, and the AWS proxy on Windows) from the official `NewWorld.exe`. It first checks the exe's SHA-256 against build 25810808 and refuses a client of another build with a clear message. On the real client its copy is byte for byte the copy that the Python tool makes. Not yet played live from a copy that the launcher made.",
+              "check": "The launcher makes the patched client copy itself before each play, with no Python (tests only, 2026-12-11): it applies the same exe changes as `scripts/patch-client.py` (the certificate bypass, exit to desktop, typed chat, the Amazon account link changes and the paste filter, and the AWS proxy on Windows) from the official `NewWorld.exe`. It first checks the exe's SHA-256 against build 25810808 and refuses a client of another build with a clear message. On the real client its copy is byte for byte the copy that the Python tool makes. Not yet played live from a copy that the launcher made.",
               "proof": "tests"
             },
             {
@@ -1918,6 +1922,42 @@
             },
             {
               "check": "Autorun (2026-12-19, tests only): a record with the forward navigation bit and no forward key gives the action lists the `AutoRun` tag, so their `ForwardNav` holds, as in the retail autorun capture `brim_runtoggle_spam`. Before, the server never set the tag. A record with the left stick moved is no autorun, so game pad moves stay as they were.",
+              "proof": "tests"
+            },
+            {
+              "check": "The own state's rotation is the body's facing, sent when it turns, and lookDir the camera's: with freeform movement on, a run back keeps facing back after the stop and after the inventory closes (retail arvaysa_running_back_freedom_movement)",
+              "proof": "tests"
+            },
+            {
+              "check": "Other players see the body's facing too (2026-12-20, tests only): a freeform or pad run back faces back after the stop; the keys with freeform off face the camera; the inventory turns the body round with its clip and back after the close; a server area hand-off keeps the look apart from the facing. Retail ledgers: 1,267 files, 3,077 standing inventory opens. The player-cage table must be built again for the inventory turn.",
+              "proof": "tests"
+            },
+            {
+              "check": "Other players get the public part of a player's own states as retail sends it (2026-12-20, tests only; all 1,267 retail ledgers, 42,636 cards of other players): the group, company, game mode, interaction target, downed state, temporary sides, objectives grace time, invite, builder state and music (slot 0 of each), on the card from the first change on and as each change; the level up; the visual scripts of used potions and items",
+              "proof": "tests"
+            },
+            {
+              "check": "Other players get the rest of a player's state as retail sends it (2026-12-20, tests only; 1,267 retail ledgers): the last card values, the stance and teleport children of the action state, the interact, align-to-terrain, swim and stealth children, and the grit, rest, stance and block children. Sims and the director must run the same build (the ghost format changed).",
+              "proof": "tests"
+            },
+            {
+              "check": "Invulnerability counts like retail (2026-12-20, tests only): the player script runner reads the invulnerability clips of the game data (a dodge is 0 to 0.5 s and shows the immune text on a hit), other players get the counts and death's door, and a hit in a shown clip shows the target its immune text (1924). The player-cage table must be built again for the dodge clips.",
+              "proof": "tests"
+            },
+            {
+              "check": "Other players get a player's world calls (2026-12-20, tests only): the mount enable (2749), the time answers and day phase changes, the converted items of a flagged death (6526), the company data changes (5429), and area and emote chat lines on the sender's header; instant status effect scripts and potion scripts (608) go to the holder and the players that see it; the hit scan codec (2832) reads the retail 97-byte body.",
+              "proof": "tests"
+            },
+            {
+              "check": "A revive answer names no object (2026-12-20, tests only; retail 134 of 134 empty), and every arena player, the dead one too, gets the death recap (4977).",
+              "proof": "tests"
+            },
+            {
+              "check": "A tether held by what its shot hit ties it to its caster for every player near (2909, 2026-12-20, tests only): the Claw Shot tether; retail 1,462 calls in 1,267 ledgers, the second id the caster in 996 of 996 calls with a known spell. The Draining Tether (no shot) sends none: what it ties to is Unknown.",
+              "proof": "tests"
+            },
+            {
+              "check": "A player's Steam id (2026-12-20, tests only): `edge-http` checks the client's Steam ticket at `/steam` and in the queue request against Valve's public key, app 1063730 and the expiry, and takes the id only from the signed part. Each account keeps its first Steam id (global migration 0016); a ticket of another id is refused and logged, and no ticket ever stops a login. Other players get the id as retail sends it (1,267 retail ledgers): the 3935 `platformAccountId` and `platformType` on every card, the chat lines, the player data of an online player, the mute notice, group finder members, company invites, generic invites, and the queue token's `SteamUserId`. Copies made with the old offline Steam ticket change send an empty ticket and get no id; the patched copy now sends the real ticket. Not proved on a real ticket: no capture or log holds one.",
               "proof": "tests"
             }
           ]

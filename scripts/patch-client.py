@@ -3,8 +3,8 @@
 """Make the patched copy of the New World client that the emulator needs.
 
 This tool writes a patched copy, ``BlightedNewWorld.exe``, next to the official
-``NewWorld.exe`` (which it never modifies). The copy has seven changes, and an
-eighth one with ``--aws-proxy``:
+``NewWorld.exe`` (which it never modifies). The copy has six changes, and a
+seventh one with ``--aws-proxy``:
 
 1. Certificate bypass. The real client refuses the emulator's self-signed
    game-server certificate. The tool finds OpenSSL ``SSL_CTX_set_verify`` by a
@@ -20,22 +20,14 @@ eighth one with ``--aws-proxy``:
    are found by byte signatures; the vtable slot is the single pointer to the
    Steam function.
 
-3. Offline Steam ticket. The Steam auth manager asks the Steam client for a
-   web API auth ticket and waits for a Steam callback. While the Steam client is
-   offline that callback never comes, and the game stays at "press any button".
-   Our ``/steam`` route does not read the ticket. The tool replaces the request
-   in ``GetTicket`` with a direct call of the ticket handler with an empty ticket
-   (handle 0, result OK, length 0), so the login goes on at once whether Steam is
-   online or not. Both functions are found by byte signatures.
-
-4. Typed chat. The client holds typed chat back until a privacy check (the
+3. Typed chat. The client holds typed chat back until a privacy check (the
    console variable ``javelin.social.enable-vpc-restrictions``, default on)
    gets an answer from a platform service the emulator setup does not have, so
    nothing typed is ever sent. The settings function creates that variable
    with ``MOV R8B,1`` as its default; the tool makes the immediate 0. The site
    is found by the variable's name and the shape of its creation.
 
-5. Amazon account link. At character select the client opens the Amazon Games
+4. Amazon account link. At character select the client opens the Amazon Games
    iD link pop-up for a shadow account: a platform account that Amazon's token
    service knows with no Amazon Games iD linked (the client still asks that
    service for its session). The Omni auth backend's shadow account check
@@ -43,7 +35,7 @@ eighth one with ``--aws-proxy``:
    tool makes that ``MOV AL,1`` a ``MOV AL,0``, so no account is a shadow
    account. The check is found by a byte signature.
 
-6. Amazon account link gates. The character-select Lua also reads three
+5. Amazon account link gates. The character-select Lua also reads three
    console variables that the server can reach: ``javelin.enable-agid-account-
    linking`` (a bool that must be true for the pop-up to fire),
    ``javelin.agid-link-modal-cooldown-secs`` (the between-shows cooldown)
@@ -56,14 +48,14 @@ eighth one with ``--aws-proxy``:
    the same as the typed-chat one, with the name's single occurrence in
    .rdata as the anchor.
 
-7. Paste filter. A paste (Ctrl+V) into a text field goes in only when the whole
+6. Paste filter. A paste (Ctrl+V) into a text field goes in only when the whole
    clipboard text matches ``[a-zA-Z0-9_ .+=()[\\]~-]+``, so one comma, quote or
    slash drops all of it. The tool writes ``[^\\x00-\\x1f\\x7f]+`` (any text
    without control characters) over that pattern and fills the rest of its 24
    bytes with NUL. The site is the pattern's one copy, NUL on each side. The
    server's own chat text checks stay as they are.
 
-8. AWS proxy (``--aws-proxy``, for Windows only: Wine's WinHTTP cannot use the
+7. AWS proxy (``--aws-proxy``, for Windows only: Wine's WinHTTP cannot use the
    proxy, so a Linux client reaches these names through the launcher's private
    hosts file instead; docs/client-patch.md). The remote-config (S3), analytics
    (Kinesis), analytics-credentials (STS) and news (CMS) clients call fixed
@@ -123,83 +115,6 @@ STEAM_END_SESSION = re.compile(
     + re.escape(bytes.fromhex("488b8b28020000" "4885c9" "7407" "488b01" "ff5030")),
     re.DOTALL,
 )
-
-# Offline Steam ticket patch. Four wildcard bytes are a RIP-relative or call offset.
-REL32 = b".{4}"
-# The Steam auth manager's ticket handle (HAuthTicket) and ticket length fields.
-TICKET_HANDLE_FIELD = 0x2F0
-TICKET_LENGTH_FIELD = 0x388
-# The response the patched GetTicket hands to the handler at once (steam_api.h):
-# k_HAuthTicketInvalid, k_EResultOK and an empty ticket. Our /steam route does not read the ticket.
-NO_TICKET_HANDLE = 0
-STEAM_RESULT_OK = 1
-EMPTY_TICKET_LENGTH = 0
-# GetTicket's epilogue: ADD RSP,0x20 / POP RBX / RET.
-GET_TICKET_EPILOGUE = bytes.fromhex("4883c420" "5b" "c3")
-# Steam auth manager GetTicket (build 25810808: FUN_145aa0d10). After it logs "Getting steam auth
-# session ticket." (the request group) it cancels the old ticket (ISteamUser vtable +0x88,
-# CancelAuthTicket), clears the old ticket, calls ISteamUser::GetAuthTicketForWebApi(NULL) (vtable
-# +0x70) and stores the handle. The ticket comes later in a Steam callback, and only while the
-# Steam client is connected to Steam.
-STEAM_GET_TICKET = re.compile(
-    re.escape(bytes.fromhex("4053" "4883ec20" "488bd9" "c681e802000001" "488d0d"))
-    + REL32
-    + re.escape(bytes.fromhex("488d15"))
-    + REL32
-    + b"\xe8"
-    + REL32
-    + b"(?P<request>"
-    + re.escape(bytes.fromhex("83bb") + struct.pack("<I", TICKET_HANDLE_FIELD) + bytes.fromhex("00" "743d" "488d0d"))
-    + REL32
-    + re.escape(bytes.fromhex("ff15"))
-    + REL32
-    + re.escape(
-        bytes.fromhex("8b93") + struct.pack("<I", TICKET_HANDLE_FIELD)
-        + bytes.fromhex("488b08" "488b01" "ff9088000000" "488d8b8c030000" "33d2" "41b8000a0000" "e8")
-    )
-    + REL32
-    + re.escape(bytes.fromhex("c783") + struct.pack("<II", TICKET_LENGTH_FIELD, EMPTY_TICKET_LENGTH) + bytes.fromhex("488d0d"))
-    + REL32
-    + re.escape(bytes.fromhex("ff15"))
-    + REL32
-    + re.escape(
-        bytes.fromhex("33d2" "488b08" "488b01" "ff5070" "8983") + struct.pack("<I", TICKET_HANDLE_FIELD)
-        + GET_TICKET_EPILOGUE
-    )
-    + b")",
-    re.DOTALL,
-)
-# The Steam auth manager's GetTicketForWebApiResponse_t handler (build 25810808: FUN_145a94820,
-# "OnAuthSessionTicket"; the Steam callback object at this+0x1A8 enters it through the thunk at
-# 0x145A9F750). RCX is the manager, RDX the response. It reads the handle (+0), the result (+4)
-# and the ticket length (+8), and copies that many ticket bytes from +12. A handle other than the
-# stored one is ignored; a result other than OK reports a Steam error; then it calls our /steam
-# route with the hex ticket.
-ON_AUTH_SESSION_TICKET = re.compile(
-    re.escape(
-        bytes.fromhex(
-            "48895c2410" "4889742418" "48897c2420" "55" "4154" "4155" "4156" "4157"
-            "488dac2450faffff" "4881ecb0060000" "488bf2" "488bd9" "4533ff" "4489bde0050000"
-            "448b32" "8b7a04" "4488bde0050000" "488d05"
-        )
-    )
-    + REL32
-    + re.escape(bytes.fromhex("4889442440" "44897c2448" "0f28442440" "660f7f442450" "4c8d05"))
-    + REL32
-    + re.escape(bytes.fromhex("488d542450" "488d8de0050000" "e8"))
-    + REL32
-    + re.escape(bytes.fromhex("b802000000" "4438bde0050000" "0f45f8" "488d0d"))
-    + REL32
-    + re.escape(bytes.fromhex("443bb3") + struct.pack("<I", TICKET_HANDLE_FIELD) + bytes.fromhex("7411")),
-    re.DOTALL,
-)
-# The response goes in GetTicket's home space: after PUSH RBX / SUB RSP,0x20 it is [RSP+0x30], which
-# the handler (it saves registers in its own home space, [RSP+0x08] to [RSP+0x20] here) never uses.
-TICKET_RESPONSE_STACK = 0x30
-MOV_DWORD_RBX = bytes.fromhex("c783")
-MOV_DWORD_RSP8 = bytes.fromhex("c74424")
-LEA_RDX_RSP8 = bytes.fromhex("488d5424")
-MOV_RCX_RBX = bytes.fromhex("488bcb")
 
 # Typed chat patch. The settings function (build 25810808: FUN_14616d7b0) creates each console
 # variable as LEA RDX,[name] / LEA RCX,[RBP+var] / CALL / MOV R8B,<default> / LEA RDX,[RBP+var].
@@ -294,7 +209,6 @@ CONFIG_CONSTRUCTOR = re.compile(
     + re.escape(bytes.fromhex("90" "c7472001000000")),
     re.DOTALL,
 )
-CALL_OPCODE = 0xE8
 JUMP_OPCODE = b"\xe9"
 NOP = b"\x90"
 CALL_LEN = 5
@@ -491,26 +405,6 @@ def plan_aws_proxy(data: bytes) -> "list[tuple[str, int, bytes]]":
     return edits
 
 
-def plan_offline_ticket(data: bytes) -> "list[tuple[str, int, bytes]]":
-    """The edit that makes GetTicket hand an empty ticket to its handler at once, instead of
-    asking the Steam client and waiting for a callback that never comes while Steam is offline."""
-    request = find_unique_match(data, STEAM_GET_TICKET, "Steam GetTicket")
-    handler = virtual_address(data, find_unique(data, ON_AUTH_SESSION_TICKET, "Steam OnAuthSessionTicket"))
-    site = request.start("request")
-    length = request.end("request") - site
-    code = MOV_DWORD_RBX + struct.pack("<II", TICKET_HANDLE_FIELD, NO_TICKET_HANDLE)
-    response = (NO_TICKET_HANDLE, STEAM_RESULT_OK, EMPTY_TICKET_LENGTH)
-    for index, value in enumerate(response):
-        code += MOV_DWORD_RSP8 + bytes([TICKET_RESPONSE_STACK + index * DWORD_LEN])
-        code += struct.pack("<I", value)
-    code += LEA_RDX_RSP8 + bytes([TICKET_RESPONSE_STACK]) + MOV_RCX_RBX
-    call = virtual_address(data, site) + len(code)
-    code += bytes([CALL_OPCODE]) + rel32(call, CALL_LEN, handler) + GET_TICKET_EPILOGUE
-    if len(code) > length:
-        fail("the offline Steam ticket code is larger than the request it replaces")
-    return [("offline Steam ticket", site, code + bytes([INT3]) * (length - len(code)))]
-
-
 def default_site(data: bytes, variable: bytes, creation: "re.Pattern[bytes]", what: str) -> int:
     """File offset of the default immediate of the one `creation` of the variable named `variable`:
     the match whose first instruction, a RIP-relative LEA, loads the name; or exit with an error."""
@@ -584,7 +478,6 @@ def plan_patches(data: bytes, aws_proxy: bool) -> "list[tuple[str, int, bytes]]"
     edits = [
         ("certificate bypass", verify_site, NOPS),
         ("exit to desktop", slot, struct.pack("<Q", sonic)),
-        *plan_offline_ticket(data),
         *plan_typed_chat(data),
         *plan_account_link(data),
         *plan_account_link_gates(data),

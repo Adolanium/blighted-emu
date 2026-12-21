@@ -1644,8 +1644,13 @@ impl SimWorld {
 
     fn store_call(&mut self, entity: Entity, call: &StoreCall) {
         match call {
+            // Retail answers only a change: a 4908 of 0 while the flag is 0 gets nothing (354
+            // calls of 0, 23 changes).
             StoreCall::SetIsInStore { in_store, .. } => {
-                if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+                if let Some(mut player) = self.world.get_mut::<Player>(entity)
+                    && player.in_store.unwrap_or_default() != *in_store
+                {
+                    player.in_store = Some(*in_store);
                     put_is_in_store(&mut player.extra_members, *in_store);
                 }
                 count_call("store_flag", true);

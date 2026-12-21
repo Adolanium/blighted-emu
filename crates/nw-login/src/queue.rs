@@ -153,11 +153,14 @@ pub trait QueueStore: Clone + Send + Sync + 'static {
 
 /// The reply body for a queue status. A waiting reply has no `Token`, so the client waits and
 /// refreshes after `RefreshInterval` (protocol note 1.3). An admitted reply carries the signed
-/// `Token` with the `RepAddress` of the world's own `rep-gateway`.
+/// `Token` with the `RepAddress` of the world's own `rep-gateway`, and the account's Steam id
+/// `steam_id` as `SteamUserId` decimal text (retail: 6 of 6 unmasked tokens carried the
+/// player's own Steam id; none sends no `SteamUserId`).
 pub fn queue_reply(
     status: &QueueStatus,
     world: &WorldConfig,
     key: &SigningKey,
+    steam_id: Option<u64>,
     now: i64,
 ) -> LoginQueueReply {
     let refresh_interval = i64::try_from(world.refresh_interval_seconds).unwrap_or(i64::MAX);
@@ -193,6 +196,7 @@ pub fn queue_reply(
                     world_id: Some(record.world_id.to_string()),
                     character_id: Some(record.character_id.to_string()),
                     persona_id: Some(record.account_id.to_string()),
+                    steam_user_id: steam_id.map(|steam_id| steam_id.to_string()),
                     generate_time: Some(now),
                     issue_time: Some(now),
                     ..LoginQueueToken::default()
@@ -215,6 +219,8 @@ mod tests {
     const KEY_HEX: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
     const NOW: i64 = 1_760_400_000;
     const POSITION: u64 = 3;
+    /// A made-up Steam id (universe 0, which no real account has).
+    const STEAM_ID: u64 = 0x0010_0001_0000_0001;
 
     fn record() -> EntryRecord {
         EntryRecord {
@@ -252,7 +258,7 @@ mod tests {
             ticket_id: "ticket-1".to_owned(),
             position: POSITION,
         };
-        let reply = queue_reply(&status, &config.worlds[0], &key, NOW);
+        let reply = queue_reply(&status, &config.worlds[0], &key, None, NOW);
         let response = reply.login_queue_response;
         let refresh = i64::try_from(config.worlds[0].refresh_interval_seconds).expect("small");
         assert_eq!(
@@ -269,10 +275,14 @@ mod tests {
         let config = valid();
         let key = SigningKey::from_hex(KEY_HEX).expect("key");
         let status = QueueStatus::Admitted(record());
-        let reply = queue_reply(&status, &config.worlds[0], &key, NOW);
+        let reply = queue_reply(&status, &config.worlds[0], &key, Some(STEAM_ID), NOW);
         let token = reply.login_queue_response.token.expect("token");
         assert_eq!(token.rep_address.as_deref(), Some("127.0.0.1:33435"));
         assert_eq!(token.persona_id, Some(Uuid::from_u128(1).to_string()));
+        assert_eq!(token.steam_user_id.as_deref(), Some("4503603922337793"));
+        let no_steam = queue_reply(&status, &config.worlds[0], &key, None, NOW);
+        let token_of_none = no_steam.login_queue_response.token.expect("token");
+        assert_eq!(token_of_none.steam_user_id, None);
         assert_eq!(token.generate_time, Some(NOW as f64));
         let signature = token.signature.expect("signature");
         assert!(verify_entry(&key, &record().claims(), &signature));

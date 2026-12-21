@@ -423,7 +423,7 @@ impl StatusEffects {
 
     /// The effects applied since the last call, one per application, oldest first: the
     /// `OnStatusEffectApplied` events of the holder's passives
-    /// ([`SimWorld::run_applied_passives`]).
+    /// ([`SimWorld::run_applied_effects`]).
     pub(super) fn take_applied(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.applied)
     }
@@ -1192,6 +1192,12 @@ impl StatusEffects {
 
     /// The running lifestyle buffs of the territory the holder is in are `buffs` (`None`
     /// outside every territory); the next state carries them when they changed.
+    /// The running lifestyle buffs of the territory the holder is in; `None` outside every
+    /// territory.
+    pub(super) fn territory_effects(&self) -> Option<&[(u32, u64)]> {
+        self.territory_effects.as_deref()
+    }
+
     pub(super) fn set_territory_effects(&mut self, buffs: Option<Vec<(u32, u64)>>) {
         if self.territory_effects != buffs {
             self.territory_effects = buffs;
@@ -1780,7 +1786,7 @@ impl SimWorld {
                 self.player_vitals_tick(entity, number, tick, now_ms);
             }
         }
-        self.run_applied_passives(now_ms);
+        self.run_applied_effects(now_ms);
         self.tick_mob_effects(now_ms);
         self.refresh_carry_bonuses();
     }
@@ -2196,6 +2202,59 @@ mod tests {
         );
     }
 
+    /// Retail (1,267 ledgers): the 608 of an instant effect on another player
+    /// (`Rapier_BonusStamOnHit` 16,180 times), with that player's header; none for a timed one.
+    /// The holder and each player that sees it get one per application; ours sent none.
+    #[test]
+    fn an_instant_effect_plays_its_script_for_its_holder_and_the_players_that_see_it() {
+        use nw_messages::AdjustFxScriptsMsg;
+
+        use crate::world::tests::{NOW, join, messages_to, world_with_spawns};
+        const HOLDER: u64 = 41;
+        const SEER: u64 = 42;
+        const INSTANT: &str = "Rapier_BonusStamOnHit";
+        let mut world = world_with_spawns(Vec::new());
+        Arc::make_mut(&mut world.content).status_effects =
+            StatusEffectRules::build(StatusEffectSource {
+                effects: vec![
+                    EffectSourceRow {
+                        base_duration_s: Some(0.0),
+                        ..row(INSTANT)
+                    },
+                    EffectSourceRow {
+                        base_duration_s: Some(10.0),
+                        ..row(BLEED)
+                    },
+                ],
+                ..StatusEffectSource::default()
+            });
+        join(&mut world, HOLDER, 0.0);
+        join(&mut world, SEER, 1.0);
+        let entity = world.player_by_number(HOLDER).expect("holder");
+        let rules = world.content.status_effects.clone();
+        world.take_messages();
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("holder");
+            for id in [INSTANT, BLEED] {
+                assert!(player.status_effects.add_by_id(&rules, id, 1.0, SEER, NOW));
+            }
+        }
+        world.run_applied_effects(NOW);
+        let sent = world.take_messages();
+        let scripts = |number: u64| -> Vec<AdjustFxScriptsMsg> {
+            messages_to(&sent, number)
+                .into_iter()
+                .filter_map(|message| match message {
+                    ServerMessage::AdjustFxScripts(script) => Some(script),
+                    _ => None,
+                })
+                .collect()
+        };
+        let played = [AdjustFxScriptsMsg::on(HOLDER, crc(&rules, INSTANT))];
+        assert_eq!(scripts(HOLDER), played);
+        assert_eq!(scripts(SEER), played);
+    }
+
     #[test]
     fn the_sprint_delay_holds_for_its_time() {
         const DELAY_MS: u64 = 850;
@@ -2207,6 +2266,52 @@ mod tests {
         assert!(held.holds(sprint));
         held.tick(&rules, START_MS + DELAY_MS, MAX_HEALTH);
         assert!(!held.holds(sprint), "gone at its end");
+    }
+
+    /// Retail (`WEAPON-CODEX` own): `m_isStealthed` goes on with the first dagger stealth
+    /// effect and off when the last one goes; the players near get it with the own change.
+    #[test]
+    fn a_stealth_effect_sets_is_stealthed_and_the_last_ones_end_clears_it() {
+        const STEALTH_S: f64 = 10.0;
+        let rules = StatusEffectRules::build(StatusEffectSource {
+            effects: crate::world::STEALTH_EFFECTS
+                .iter()
+                .map(|id| EffectSourceRow {
+                    base_duration_s: Some(STEALTH_S),
+                    ..row(id)
+                })
+                .collect(),
+            ..StatusEffectSource::default()
+        });
+        let mut world = crate::world::tests::world();
+        crate::world::tests::join(&mut world, PLAYER, 0.0);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        let mut stealth_sent = |change: &dyn Fn(&mut StatusEffects)| {
+            change(&mut player.status_effects);
+            player.extra_members.clear();
+            SimWorld::step_stealth(&mut player);
+            std::mem::take(&mut player.extra_members)
+        };
+        let [ooc, in_combat] = crate::world::STEALTH_EFFECTS;
+        let rules = &rules;
+        let add = |id: &'static str| {
+            move |held: &mut StatusEffects| {
+                assert!(held.add_by_id(rules, id, 1.0, PLAYER, START_MS));
+            }
+        };
+        let remove = |id: &'static str| {
+            move |held: &mut StatusEffects| {
+                held.remove(nw_formats::objectstream::lowercase_crc32(id))
+            }
+        };
+        assert_eq!(stealth_sent(&add(ooc)), [nw_messages::stealth_member(true)]);
+        assert!(stealth_sent(&add(in_combat)).is_empty(), "on already");
+        assert!(stealth_sent(&remove(ooc)).is_empty(), "one is left");
+        assert_eq!(
+            stealth_sent(&remove(in_combat)),
+            [nw_messages::stealth_member(false)]
+        );
     }
 
     /// `Status_Ability_Lifestaff_LightsEmbrace` (build 25810808): `BaseDuration` 1,

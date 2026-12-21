@@ -8,7 +8,7 @@ use std::sync::Arc;
 use nw_db::{
     Account, AccountConsumable, AccountEntitlement, AccountTotp, AnalyticsRecord, BanKey, BanKind,
     BoardEntry, BoardOrder, BoardPage, Character, DbError, DiscordProfile, NewCharacter, PgPool,
-    PrivacySetting, Sealed, StatValues, Wallet, account_by_id, account_consumables,
+    PrivacySetting, Sealed, StatValues, SteamIdBind, Wallet, account_by_id, account_consumables,
     account_entitlements, privacy_settings, set_privacy_settings, wallet,
 };
 use uuid::Uuid;
@@ -130,6 +130,19 @@ impl CharacterStore for PgCharacters {
         nw_db::account_login_refused(&self.global, account, address)
             .await
             .map_err(store_error)
+    }
+
+    async fn bind_steam_id(&self, account: Uuid, steam_id: u64) -> Result<SteamIdBind, StoreError> {
+        nw_db::bind_steam_id(&self.global, account, steam_id)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn account_steam_id(&self, account: Uuid) -> Result<Option<u64>, StoreError> {
+        Ok(nw_db::account_by_id(&self.global, account)
+            .await
+            .map_err(store_error)?
+            .and_then(|found| found.steam_id))
     }
 
     /// Runs in its own task, so a dropped request cannot stop between the name reservation and

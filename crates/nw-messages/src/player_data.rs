@@ -15,6 +15,8 @@
 use crate::appearance::PlayerIconData;
 use crate::combat::{read_string, write_string};
 use crate::facet::FacetHeader;
+use crate::platform_account::platform_account;
+use crate::social::players::ONLINE_STATE_ONLINE;
 use crate::wire::{BodyCodec, MessageError, RAW_ID_LEN, Reader, Writer};
 
 /// `SocialComponentServerFacet_RequestGetPlayers`.
@@ -135,6 +137,26 @@ pub struct PlayerDataView {
 }
 
 impl PlayerDataView {
+    /// This entry with the platform data of a player online on the viewer's world with the Steam
+    /// id `steam_id`: presence [`ONLINE_STATE_ONLINE`], platform 1 and the id as decimal text.
+    /// Retail sends platform data only with a presence of 1 or 2 (the 4128 online state; 21,394
+    /// of 21,497 entries with presence 0 have none), and the client drops the platform of a
+    /// presence 0 (`UpdatePlayerCacheIsOnline`, `FUN_143f019d0`). `None` (a player offline or
+    /// with no Steam id) keeps the entry without platform data.
+    #[must_use]
+    pub fn with_steam_id(self, steam_id: Option<u64>) -> Self {
+        if steam_id.is_none() {
+            return self;
+        }
+        let (platform, platform_user) = platform_account(steam_id);
+        Self {
+            presence: ONLINE_STATE_ONLINE,
+            platform: i32::from_be_bytes(platform.to_be_bytes()),
+            platform_user: platform_user.into_bytes(),
+            ..self
+        }
+    }
+
     fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
         let character = read_string(reader)?;
         let name = read_string(reader)?;
@@ -315,6 +337,30 @@ mod tests {
         let tail = hex("0000000000ffffffff00010000000000000000");
         assert!(body.ends_with(&tail));
         assert_eq!(PlayerDataResponseMsg::decode(&body), Ok(answer));
+    }
+
+    #[test]
+    fn an_online_steam_player_has_presence_platform_1_and_its_decimal_id() {
+        /// A made-up Steam id (universe 0, which no real account has).
+        const STEAM_ID: u64 = 0x0010_0001_0000_0001;
+        let answer = PlayerDataResponseMsg::decode(&hex(ANSWER)).expect("decodes");
+        let player = answer.players[0].clone();
+        let none = PlayerDataView {
+            presence: NO_PLATFORM_PRESENCE,
+            platform: NO_PLATFORM,
+            platform_user: Vec::new(),
+            ..player
+        };
+        assert_eq!(none.clone().with_steam_id(None), none);
+        let steam = none.with_steam_id(Some(STEAM_ID));
+        assert_eq!(
+            (
+                steam.presence,
+                steam.platform,
+                steam.platform_user.as_slice()
+            ),
+            (1, 1, &b"4503603922337793"[..])
+        );
     }
 
     #[test]

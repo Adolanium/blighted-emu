@@ -1025,7 +1025,7 @@ impl SimWorld {
 
     /// Whether the bag of `entity` weighs more than the player's encumbrance limit
     /// (`eCanFastTravelToSettlementResults_IsEncumbered`).
-    fn encumbered(&self, entity: Entity) -> bool {
+    pub(super) fn encumbered(&self, entity: Entity) -> bool {
         self.encumbrance_share(entity) > FULL_ENCUMBRANCE
     }
 
@@ -5708,12 +5708,12 @@ mod tests {
 
         #[test]
         fn a_camp_left_unbuilt_is_not_saved() {
-            let (mut world, entity) = camp_world(true, 0);
+            let (mut world, _) = camp_world(true, 0);
             place(&mut world, NOW);
             let departure = world.leave(&connection(CAMPER)).expect("departure");
             let travel = departure.progression.expect("saved").travel;
             assert!(travel.placed_camp.is_none());
-            assert!(world.world.get::<Player>(entity).is_none());
+            assert!(world.is_left(&connection(CAMPER)), "only its body stays");
         }
 
         /// The members of the camp `camp`'s group as a new viewer gets them.

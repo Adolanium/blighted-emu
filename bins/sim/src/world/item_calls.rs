@@ -592,7 +592,6 @@ impl SimWorld {
         for effect in &consumable.effects {
             player.item_effects.start(effect, server_ms);
         }
-        let connection = player.connection.clone();
         let instant: Vec<&VitalsEffect> = consumable
             .effects
             .iter()
@@ -608,30 +607,26 @@ impl SimWorld {
             (Trigger::UsedConsumable, EventCause::used(&item_id)),
             now_ms,
         );
-        let mut played: Vec<u32> = consumable
+        // A potion's effect has no end (-1) and a visual script: its use plays it, for the user
+        // and the players that see it (Observed: the 10 potion effects of the 68 scripts in
+        // retail 608s, `PotionHealT5` 5,234 times). An instant effect plays its own at its
+        // application ([`SimWorld::run_applied_effects`]).
+        let scripts: Vec<ServerMessage> = consumable
             .effects
             .iter()
             .filter(|effect| effect.has_fx)
             .map(|effect| lowercase_crc32(&effect.status_id))
-            .collect();
-        let texts: Vec<u32> = consumable
-            .status_effects
-            .iter()
-            .copied()
             .filter(|crc| {
-                !played.contains(crc)
-                    && content
-                        .status_effects
-                        .get(*crc)
-                        .is_some_and(|rule| rule.shows_damage_text)
+                !content
+                    .status_effects
+                    .get(*crc)
+                    .is_some_and(|rule| rule.instant || rule.duration_ms.is_some())
             })
-            .collect();
-        played.extend(texts);
-        let scripts: Vec<ServerMessage> = played
-            .into_iter()
             .map(|script| ServerMessage::AdjustFxScripts(AdjustFxScriptsMsg::on(number, script)))
             .collect();
-        send_now(&mut self.combat_messages, &connection, &scripts);
+        if !scripts.is_empty() {
+            self.send_with_seers(entity, &scripts);
+        }
         self.quest_event(number, Event::ItemUsed(&item_id), now_ms);
         tracing::debug!(player = number, item = %item_id, "used");
     }
@@ -1755,6 +1750,34 @@ mod tests {
                 &[],
                 end_us
             ));
+        }
+
+        #[test]
+        fn a_used_potions_visual_script_goes_to_the_players_who_see_it() {
+            const SEER: u64 = 2;
+            const FAR: u64 = 3;
+            const NEAR_M: f32 = 5.0;
+            let mut world = world();
+            join(&mut world, SEER, NEAR_M);
+            let far_m = world.settings.interest_radius_m * 2.0;
+            join(&mut world, FAR, far_m);
+            let _ = tick(&mut world, NOW);
+            world.item_call(
+                &connection(1),
+                ItemCallMsg::UseItem {
+                    header: header(),
+                    bag_slot: 0,
+                },
+                NOW,
+            );
+            let messages = tick(&mut world, NOW).messages;
+            let scripted = |number| {
+                messages_to(&messages, number)
+                    .iter()
+                    .any(|message| matches!(message, ServerMessage::AdjustFxScripts(_)))
+            };
+            assert!(scripted(1) && scripted(SEER), "the user and its seer");
+            assert!(!scripted(FAR), "no player out of sight");
         }
 
         #[test]

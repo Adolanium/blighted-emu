@@ -25,8 +25,8 @@ use nw_messages::{
     BundlePayload, CardPlace, DAMAGE_RECEIVER_TYPE_INDEX, DEPLETED_GATHERABLE,
     DYNAMIC_SLICE_SUB_ID, DamageReceiverState, EffectMap, GATHERABLE_CONTROLLER_TYPE_INDEX,
     GDE_METADATA_COMPONENT, GatherableControllerState, GdeMetadataReplicatedState, InputPosition,
-    LOCAL_PLAYER_INTEREST, LookDir, LookTargetingState, MAX_BUNDLE_INDEXES, MemberState,
-    MessageError, MobStep, OwnMigration, PLAYER_SLICE_ASSET, POS3_LEN, PlayerStates,
+    LOCAL_PLAYER_INTEREST, LookTargetingState, MAX_BUNDLE_INDEXES, MemberState, MessageError,
+    MobStep, OwnMigration, OwnTurn, PLAYER_SLICE_ASSET, POS3_LEN, PlayerExtras, PlayerStates,
     PositionInTheWorldReplicatedState, RemoteEffect, RemoteMoveFlags, ReplicatedStateBundle,
     SPAWN_MOVEMENT, SPAWN_STATE_ID, SPAWN_STATE_MS, STATUS_EFFECTS_TYPE_INDEX, ServerMessage,
     StatusEffectsState, StepPlace, TeleportStep, VitalsData, VitalsSlot0, VitalsState,
@@ -991,12 +991,15 @@ pub(super) struct OwnTick {
     pub(super) data_bits: Option<u8>,
     /// The slayer state and sequence time that go with this state ([`super::slayer`]).
     pub(super) slayer: SlayerDue,
-    /// The facing and look direction of the client's newest input, when they changed since the
-    /// last own state (retail sends them back in the own state; lock-on note).
-    pub(super) view: Option<LookDir>,
+    /// The body's facing and the look direction of the client's newest input, each when it
+    /// changed since the last own state (retail sends them back in the own state; lock-on note).
+    pub(super) turn: OwnTurn,
     /// The `distGround` and `waterDepth` bytes of the ground and water under the player, each
     /// when it changed since its client got it ([`nw_sim_core::Footing::change_since`]).
     pub(super) footing: (Option<u8>, Option<u8>),
+    /// The state children that go only when they change that this state carries
+    /// ([`super::replica::ExtrasEcho`]).
+    pub(super) extras: PlayerExtras,
 }
 
 impl OwnTeleport {
@@ -1100,11 +1103,12 @@ pub(super) fn own_group(
                 tick.data_bits,
                 tick.clock.anchored(),
                 tick.slayer.state,
-                tick.view,
+                tick.turn,
                 tick.slayer.time,
             )?
             .with_upper_slots(tick.slayer.slots.unwrap_or_default())?
             .with_upper_times(tick.slayer.upper_times)?
+            .with_extras(tick.extras)?
             .with_footing(ground_distance, water_depth),
         );
     }
@@ -1417,8 +1421,12 @@ mod tests {
             slots: None,
             upper_times: nw_messages::UpperSequenceTimes([None; nw_messages::UPPER_SLOTS]),
         },
-        view: None,
+        turn: OwnTurn {
+            facing: None,
+            look: None,
+        },
         footing: (None, None),
+        extras: PlayerExtras::NONE,
     };
     const REFUSED: OwnTick = OwnTick {
         with_position: false,
@@ -1527,8 +1535,16 @@ mod tests {
         };
         assert_eq!(
             refused,
-            AlcState::own_step(SPAWN_CLOCK.stamp(), None, None, true, None, None, None)
-                .expect("step")
+            AlcState::own_step(
+                SPAWN_CLOCK.stamp(),
+                None,
+                None,
+                true,
+                None,
+                OwnTurn::default(),
+                None
+            )
+            .expect("step")
         );
         let MemberState::Alc(spawn) = alc_of(OwnCard::Spawn, REFUSED) else {
             panic!("an ALC");
@@ -1550,7 +1566,7 @@ mod tests {
                     Some(nw_messages::DATA_BITS_ACTIVE),
                     true,
                     None,
-                    None,
+                    OwnTurn::default(),
                     None
                 )
                 .expect("step")
@@ -1597,7 +1613,7 @@ mod tests {
                 None,
                 true,
                 None,
-                None,
+                OwnTurn::default(),
                 None,
             )
             .expect("step"),
@@ -1606,14 +1622,20 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_own_state_carries_the_changed_footing_and_a_teleport_does_not() {
+    fn a_plain_own_state_carries_the_changed_footing_and_extras_and_a_teleport_does_not() {
         // The fall into the tutorial sea: `distGround` 193 and `waterDepth` 2 (retail newchar
         // 2026-09-18, run-15 movement study).
         const SWIM_FOOTING: (Option<u8>, Option<u8>) = (Some(193), Some(2));
         /// The slot byte's bit of slot 1.
         const SLOT_1_BIT: u8 = 0b10;
+        // The four layers again after a sim change ([`super::super::replica::ExtrasEcho`]).
+        let extras = PlayerExtras {
+            slayer_layers: Some(nw_messages::CARRIED_SLAYER_LAYERS),
+            ..PlayerExtras::NONE
+        };
         let swimming = OwnTick {
             footing: SWIM_FOOTING,
+            extras,
             ..REFUSED
         };
         let alc = |teleport: Option<OwnTeleport>| {
@@ -1633,11 +1655,22 @@ mod tests {
             };
             alc
         };
-        let plain = AlcState::own_step(SPAWN_CLOCK.stamp(), None, None, true, None, None, None)
-            .expect("step");
+        let plain = AlcState::own_step(
+            SPAWN_CLOCK.stamp(),
+            None,
+            None,
+            true,
+            None,
+            OwnTurn::default(),
+            None,
+        )
+        .expect("step");
         assert_eq!(
             alc(None),
-            plain.with_footing(SWIM_FOOTING.0, SWIM_FOOTING.1)
+            plain
+                .with_extras(extras)
+                .expect("extras")
+                .with_footing(SWIM_FOOTING.0, SWIM_FOOTING.1)
         );
         let teleport = OwnTeleport::of((1, 0), SPAWN_CLOCK, None, TeleportStep::Place);
         let moved = alc(Some(teleport));

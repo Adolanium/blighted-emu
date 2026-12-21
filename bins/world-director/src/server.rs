@@ -277,11 +277,13 @@ impl JoinTask {
             };
         };
         let placed = async {
+            let mut lingering = None;
             if join.resume.is_none() {
                 let released = release_old_session(&self.context, &self.sims, join).await;
                 if !released.saved.is_empty() {
                     tracing::info!(%character, sims = ?released.saved, "the old session was saved before the login");
                 }
+                lingering = released.lingering;
             }
             place_join(
                 &self.context,
@@ -289,6 +291,7 @@ impl JoinTask {
                 &self.instances,
                 self.tutorial.as_ref(),
                 join,
+                lingering,
             )
             .await
         };
@@ -653,6 +656,8 @@ mod tests {
         Saves { db: PgPool, position: SavedPosition },
         /// It never answers (a stuck or stopped sim).
         Never,
+        /// It keeps the body of the character with entity number `entity`, whose client left.
+        Lingering { entity: u64 },
     }
 
     /// A sim that beats, answers every admit and every release as `releasing` says; it records
@@ -703,6 +708,9 @@ mod tests {
                             ReleaseReply::Saved
                         }
                         Releasing::Never => continue,
+                        Releasing::Lingering { entity } => {
+                            ReleaseReply::Lingering { entity: *entity }
+                        }
                     };
                     answerer.reply(&release, &reply).await.expect("reply");
                 }
@@ -1014,6 +1022,37 @@ mod tests {
             };
             assert_eq!(west.releases(), vec![release.clone()]);
             assert_eq!(east.releases(), vec![release], "every live sim is asked");
+            director.stop().await;
+        })
+        .await;
+    }
+
+    /// Retail: a login of a character whose body still stays takes over the same entity, so the
+    /// players near it see it come back (194 flips back to connected with no new card).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_login_takes_over_the_entity_number_of_the_staying_body() {
+        /// The entity number of the body that stays.
+        const BODY: u64 = 4_242;
+        with_test_schema(async |db| {
+            WORLD_MIGRATOR.run(db).await.expect("migrate");
+            let mut director = run(db).await;
+            let (account, character) = character(db, "Staya").await;
+            let sim = FakeSim::releasing(
+                &director.bus,
+                director.world_id,
+                "sim-a",
+                1,
+                Releasing::Lingering { entity: BODY },
+            )
+            .await;
+            director.table_with(&[&sim.id]).await;
+            let reply = director.join(&join(account, character, None)).await;
+            let JoinReply::Joined { entity, .. } = reply else {
+                panic!("expected joined, got {reply:?}");
+            };
+            assert_eq!(entity, BODY);
+            assert_eq!(sim.admits()[0].entity, BODY);
+            assert!(sim.admits()[0].login, "a login, not a resume");
             director.stop().await;
         })
         .await;

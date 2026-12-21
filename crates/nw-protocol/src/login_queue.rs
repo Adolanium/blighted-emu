@@ -137,7 +137,7 @@ pub struct LoginQueueRequest {
     /// Steam application id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub steam_app_id: Option<i64>,
-    /// Steam auth ticket text. The server never trusts or stores it.
+    /// Steam auth ticket text. The server stores only the Steam id that Valve signed in it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub steam_auth_ticket: Option<String>,
     /// World id.

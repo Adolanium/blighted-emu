@@ -132,8 +132,6 @@ fn rent_share(share: f64, scale: f64, category: DamageCategory) -> f64 {
     armor / (armor + 1.0)
 }
 
-/// The visual script of a heal: crc32 of `potionheal` (retail 608 after the potion).
-const HEAL_SCRIPT: u32 = 0xf7e1_e0d6;
 /// Microseconds per millisecond.
 const US_PER_MS: u64 = 1000;
 /// When a mount food takes effect after its quick slot press (its `MannequinTag` `MountItem` is
@@ -251,8 +249,6 @@ pub(super) struct Vitals {
     dodge_waiting: Option<u64>,
     /// The quick slot key (0 to 3) the player pressed in the newest input record.
     quick_slot_held: Option<usize>,
-    /// The invulnerability of its dodge roll, from and until: mob hits miss.
-    invulnerable_ms: Option<(u64, u64)>,
     /// It went down to death's door then ([`nw_content::deaths_door`]): at 0 health, not dead
     /// yet.
     pub(super) deaths_door_since_ms: Option<u64>,
@@ -302,7 +298,6 @@ impl Vitals {
             dodge_held: false,
             dodge_waiting: None,
             quick_slot_held: None,
-            invulnerable_ms: None,
             deaths_door_since_ms: None,
             deaths_door_ms: None,
             reaction: None,
@@ -2022,11 +2017,11 @@ impl SimWorld {
         // The attacker's passives the hit fires add to the sum of its modifiers (a crit fires
         // its own); the target's passives that a hit taken fires lower it.
         let row_key = RowKey::of(&row.table, &row.damage_id);
-        // A backstab from behind the foe's facing crits and fires its passives, as on a mob.
+        // A backstab from behind the foe's body crits and fires its passives, as on a mob.
         let facing = self
             .world
             .get::<Player>(target_entity)
-            .and_then(|player| player.facing.yaw);
+            .and_then(Player::body_facing);
         let aim = HitAim {
             headshot: false,
             behind: row.backstab && self.stands_behind(entity, facing, at),
@@ -2790,14 +2785,8 @@ impl SimWorld {
             damage: lowercase_crc32(&row.damage_id),
             config,
         });
-        let viewers: Vec<ConnectionRef> = self
-            .players_within(position, self.settings.interest_radius_m)
-            .into_iter()
-            .filter_map(|viewer| Some(self.world.get::<Player>(viewer)?.connection.clone()))
-            .filter(|connection| connection != shooter)
-            .collect();
         self.send_reliable(shooter.clone(), &processed);
-        for viewer in viewers {
+        for viewer in self.seers_of(entity) {
             self.send_reliable(viewer, &processed);
         }
         let mut results =
@@ -2957,7 +2946,6 @@ impl SimWorld {
         }
         gear.use_one(quick_slot, ItemReason::Use);
         player.cooldowns_changed = true;
-        let connection = player.connection.clone();
         // The held `HealMod`s and `ConsumableHealMod`s scale the potion (disease: less).
         let heal_scale = player
             .status_effects
@@ -2970,10 +2958,10 @@ impl SimWorld {
         let amount = ((heal.health + heal.health_share * max) * heal_scale).round() as u32;
         let healed = vitals.health.heal(amount);
         tracing::debug!(player = number, item, amount, healed, "drink");
-        self.send_reliable(
-            connection,
-            &ServerMessage::AdjustFxScripts(AdjustFxScriptsMsg::on(number, HEAL_SCRIPT)),
-        );
+        // The players who see it get the potion's visual script too (Observed: retail sent
+        // other players 59,527 608s on another player's entity in 212 ledgers).
+        let script = AdjustFxScriptsMsg::on(number, heal.script);
+        self.send_with_seers(entity, &[ServerMessage::AdjustFxScripts(script)]);
         self.run_own_passives(
             entity,
             (Trigger::UsedConsumable, EventCause::used(&item)),
@@ -4029,17 +4017,6 @@ impl SimWorld {
             if let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) {
                 vitals.drop_attack_keys();
             }
-        }
-        if dodged
-            && kind == Dodge::Roll
-            && let Some([from_ms, until_ms]) =
-                stance.and_then(|stance| stance.dodge_invulnerable_ms)
-            && let Some(mut vitals) = self.world.get_mut::<Vitals>(entity)
-        {
-            vitals.invulnerable_ms = Some((
-                now_ms.saturating_add(from_ms),
-                now_ms.saturating_add(until_ms),
-            ));
         }
     }
 
@@ -5176,7 +5153,7 @@ impl SimWorld {
                 }
                 None => self
                     .ghost(number)
-                    .and_then(|(_, ghost)| ghost.player)
+                    .and_then(|(_, ghost)| ghost.player.as_ref())
                     .map(|player| {
                         player
                             .items
@@ -5350,11 +5327,30 @@ impl SimWorld {
         if !vitals.spawned {
             return None;
         }
-        if vitals
-            .invulnerable_ms
-            .is_some_and(|(from, until)| from <= now_ms && now_ms < until)
-        {
-            tracing::debug!(attacker, target, "hit on a player missed: dodge");
+        // The `Invulnerability` clips of its running fragments: the dodge rolls, Rapier
+        // Evasion, Entombed, death's door and the rise from it ([`Player::action_shields`]).
+        // A clip with `ShowImmuneOnHit` (the dodges, Evasion, the rise) shows the player its
+        // Immune text, naming the attacker (Observed, 1,267 retail ledgers: 1924 on the own
+        // damage receiver with another player at 16 in 382 calls, a mob in 306; never on
+        // another player's).
+        let shields = self
+            .world
+            .get::<Player>(entity)
+            .map(|player| (player.action_shields, player.connection.clone()));
+        if let Some((shields, connection)) = shields.filter(|(shields, _)| shields.any()) {
+            tracing::debug!(attacker, target, "hit on a player missed: invulnerable");
+            if shields.shown > 0 {
+                self.send_reliable(
+                    connection,
+                    &ServerMessage::CombatEffect(CombatEffectMsg::DisplayImmuneText {
+                        header: FacetHeader::of(
+                            nw_messages::facet::component::DAMAGE_RECEIVER,
+                            target,
+                        ),
+                        attacker: facet_entity(attacker),
+                    }),
+                );
+            }
             self.run_passives(
                 (entity, attacker),
                 &[Trigger::HitTakenWhileInvulnerable],
@@ -10848,14 +10844,13 @@ mod tests {
     /// the dodge's invulnerable time took fires it.
     #[test]
     fn a_hit_in_the_dodge_s_invulnerable_time_fires_the_dodge_success_passives() {
-        const INVULNERABLE_MS: u64 = 500;
         let (plain, with) = stamina_after("on_hit_taken_while_invulnerable", |world| {
             let entity = world.player_by_number(1).expect("player");
             world
                 .world
-                .get_mut::<Vitals>(entity)
-                .expect("vitals")
-                .invulnerable_ms = Some((NOW, NOW + INVULNERABLE_MS));
+                .get_mut::<Player>(entity)
+                .expect("player")
+                .action_shields = nw_messages::Shields::one(true);
             assert_eq!(
                 world.defend(entity, (1, mob()), (SWORD_HIT, None), blow(0.0, false), NOW),
                 None,
@@ -10865,6 +10860,39 @@ mod tests {
         #[allow(clippy::cast_precision_loss, reason = "ten points")]
         let back = STAMINA_POINTS as f32;
         assert!((with - plain - back).abs() < 1e-3, "{plain} then {with}");
+    }
+
+    /// Retail (1,267 ledgers): 1924 on the own damage receiver naming the attacker, 382 times
+    /// for a player's hit and 306 for a mob's, never on another player's. A hit in a clip that
+    /// shows it (`ShowImmuneOnHit`: the dodge) sends the immune player its Immune text and
+    /// the attacker nothing; a clip without it (death's door) sends none. Ours sent none.
+    #[test]
+    fn a_hit_in_a_shown_invulnerable_clip_shows_the_player_its_immune_text() {
+        let immune_texts = |shields: nw_messages::Shields| {
+            let mut world = fight();
+            let entity = world.player_by_number(1).expect("player");
+            world
+                .world
+                .get_mut::<Player>(entity)
+                .expect("player")
+                .action_shields = shields;
+            world.take_messages();
+            assert_eq!(
+                world.defend(entity, (1, mob()), (SWORD_HIT, None), blow(0.0, false), NOW),
+                None
+            );
+            messages_to(&world.take_messages(), 1)
+        };
+        assert_eq!(
+            immune_texts(nw_messages::Shields::one(true)),
+            [ServerMessage::CombatEffect(
+                CombatEffectMsg::DisplayImmuneText {
+                    header: FacetHeader::of(nw_messages::facet::component::DAMAGE_RECEIVER, 1),
+                    attacker: nw_messages::facet_entity(mob()),
+                }
+            )]
+        );
+        assert!(immune_texts(nw_messages::Shields::one(false)).is_empty());
     }
 
     /// `AbilityData.OnContributedKill` (`Foc_Bonus_250_1`): another player's kill of a mob
@@ -11231,7 +11259,7 @@ mod tests {
                         .status_effects
                         .add_by_id(&rules, applied, 1.0, 1, NOW)
                 );
-                world.run_applied_passives(NOW);
+                world.run_applied_effects(NOW);
             })
         };
         #[allow(clippy::cast_precision_loss, reason = "ten points")]
@@ -12565,38 +12593,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_swing_into_a_dodge_roll_misses() {
-        let mut world = fight();
-        let dodge = dodge_record(Key::Press);
-        let mut now = NOW;
-        assert!(
-            world
-                .attack_input(&connection(1), std::slice::from_ref(&dodge), now)
-                .is_empty()
-        );
-        let [_, invulnerable_until] = sword().dodge_invulnerable_ms.expect("a roll");
-        while now < NOW + invulnerable_until {
-            let output = tick(&mut world, now);
-            assert!(output.mob_hits.is_empty(), "a hit landed in the roll");
-            assert!(
-                messages_to(&output.messages, 1)
-                    .iter()
-                    .all(|message| !matches!(message, ServerMessage::MeleeHit(_)))
-            );
-            now += TICK_MS;
-        }
-        // Holding the key does not roll again; only a new press does.
-        assert!(world.attack_input(&connection(1), &[dodge], now).is_empty());
-        while now < NOW + LONG_AFTER_MS {
-            if !tick(&mut world, now).mob_hits.is_empty() {
-                return;
-            }
-            now += TICK_MS;
-        }
-        panic!("the mob never hit after the roll");
-    }
-
     /// Retail's sword light attack (`player_sword.adb`, `1H_Melee+Sword` `Attack_Primary`):
     /// `CanDodgeCancel` 0-200 ms and from 500 ms, `CanDodgeBuffer` between.
     fn sword_light_playing(started_ms: u64) -> PlayingAttack {
@@ -13757,27 +13753,92 @@ mod tests {
     /// (`playeractions_sheathe.actionlist`, build 25810808), when the stand-up's transition
     /// lets the upper body go (client trace 2026-12-03 01:11:01 UTC: ours kept the flail drawn,
     /// so its standing sprint `2615` played on the crawling body).
+    /// The record `counter` of the prone key in `phase`, one frame long.
+    fn prone_record(counter: u16, phase: Key) -> Vec<InputRecord> {
+        const FRAME_S: f32 = 1.0 / 30.0;
+        let mut records = held_message(
+            InputDevice::Keys,
+            (ClientKey::Prone, &[]),
+            counter,
+            &[phase],
+        );
+        records[0].bit_5 = Some(FRAME_S);
+        records
+    }
+
+    /// Past the prone change's marker, after which the body takes the next toggle.
+    const PRONE_SETTLE_RECORDS: u16 = 60;
+
+    /// The time of the input record `counter`.
+    fn record_at(counter: u16) -> u64 {
+        NOW + u64::from(counter) * u64::from(INPUT_RECORD_MS)
+    }
+
+    /// Retail: the align-to-terrain state goes to 2 with a prone body and back to 0 when it
+    /// stands up (`RS_offensive_war` own 725,226 ms `010102`, 32 ms after child 43 prone).
+    #[test]
+    fn prone_sends_align_to_terrain_2_and_standing_sends_0() {
+        let (mut world, entity, _) = drawn_sword();
+        let align_sent = |world: &mut SimWorld| {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.extra_members.clear();
+            SimWorld::step_prone(&mut player);
+            std::mem::take(&mut player.extra_members)
+        };
+        assert!(align_sent(&mut world).is_empty(), "standing: nothing");
+        let _ = world.move_from_input(&connection(1), &prone_record(1, Key::Press), record_at(1));
+        use nw_messages::player_components::{NAME_TAG_IDLE, NAME_TAG_PRONE, name_tag_member};
+        assert_eq!(
+            align_sent(&mut world),
+            [
+                nw_messages::align_to_terrain_member(nw_messages::ALIGN_TO_TERRAIN_PRONE),
+                name_tag_member(NAME_TAG_PRONE)
+            ],
+            "retail: the name tag's hide level 2 in the same tick"
+        );
+        assert!(align_sent(&mut world).is_empty(), "a change only");
+        for counter in 2..PRONE_SETTLE_RECORDS {
+            let phase = if counter == 2 {
+                Key::Release
+            } else {
+                Key::Hold
+            };
+            let _ = world.move_from_input(
+                &connection(1),
+                &prone_record(counter, phase),
+                record_at(counter),
+            );
+        }
+        let _ = world.move_from_input(
+            &connection(1),
+            &prone_record(PRONE_SETTLE_RECORDS, Key::Press),
+            record_at(PRONE_SETTLE_RECORDS),
+        );
+        let stood = (PRONE_SETTLE_RECORDS + 1..PRONE_SETTLE_RECORDS * 2).any(|counter| {
+            let _ = world.move_from_input(
+                &connection(1),
+                &prone_record(counter, Key::Hold),
+                record_at(counter),
+            );
+            align_sent(&mut world)
+                == [
+                    nw_messages::align_to_terrain_member(nw_messages::ALIGN_TO_TERRAIN_NONE),
+                    name_tag_member(NAME_TAG_IDLE),
+                ]
+        });
+        assert!(stood, "the stand-up sends 0 and the name tag 0");
+    }
+
     #[test]
     fn a_change_to_prone_puts_the_weapon_away_and_standing_up_draws_it_again() {
         const SHEATHE_STATE: u64 = 44;
-        const FRAME_S: f32 = 1.0 / 30.0;
-        /// Past the change's marker, after which the body takes the next toggle.
-        const SETTLE_RECORDS: u16 = 60;
+        const SETTLE_RECORDS: u16 = PRONE_SETTLE_RECORDS;
         /// The records the draw may take after the stand-up: within the stand-up's transition.
         const DRAW_RECORDS: u16 = 30;
         const DRAW_ACTION: &str = "Unsheathe_MainHand_1_UB";
         let (mut world, entity, _) = drawn_sword();
-        let record = |counter: u16, phase: Key| {
-            let mut records = held_message(
-                InputDevice::Keys,
-                (ClientKey::Prone, &[]),
-                counter,
-                &[phase],
-            );
-            records[0].bit_5 = Some(FRAME_S);
-            records
-        };
-        let at = |counter: u16| NOW + u64::from(counter) * u64::from(INPUT_RECORD_MS);
+        let record = prone_record;
+        let at = record_at;
         let posture = |world: &SimWorld| {
             world
                 .world
@@ -15003,7 +15064,7 @@ mod tests {
         let mut remote = None;
         for tick_number in 0..window_ticks {
             let now = NOW + tick_number * TICK_MS;
-            world.set_ghosts(&sim_b(), vec![player], now);
+            world.set_ghosts(&sim_b(), vec![player.clone()], now);
             remote = tick(&mut world, now)
                 .mob_hits
                 .into_iter()

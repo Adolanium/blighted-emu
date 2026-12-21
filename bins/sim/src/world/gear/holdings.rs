@@ -116,6 +116,8 @@ pub(super) struct Holdings {
     hidden_skins: BTreeMap<u32, bool>,
     /// What the second container shows; `None` before anything was opened.
     opened: Option<Opened>,
+    /// The loadout swaps, which others see (3183 `loadoutSwapIncrement`).
+    loadout_swaps: u8,
 }
 
 /// Puts `stack` into the first free slot of `slots`, a new slot when none is free and the
@@ -457,6 +459,7 @@ impl Gear {
             .collect();
         GearExtras {
             bag_carry_bonus: self.carry_bonus,
+            loadout_swaps: self.holdings.loadout_swaps,
             listed,
             loadouts,
             loadout_panel_open: self.holdings.panel_open,
@@ -1516,11 +1519,21 @@ impl Gear {
             });
             all &= equipped;
         }
+        // Each switch counts, and the paperdoll goes out with the new count (Observed:
+        // `Hiveloadouts`, the switches at 47775 and 99839 ms gave `loadoutSwapIncrement` 1 and 2
+        // about 50 ms later).
+        self.holdings.loadout_swaps = self.holdings.loadout_swaps.wrapping_add(1);
+        self.changed = true;
         if all {
             loadout_status::CHANGE_SUCCESS
         } else {
             loadout_status::CHANGE_FAILURE_GENERIC
         }
+    }
+
+    /// The loadout swaps so far ([`Holdings::loadout_swaps`]).
+    pub(in crate::world) const fn loadout_swaps(&self) -> u8 {
+        self.holdings.loadout_swaps
     }
 }
 
@@ -1925,6 +1938,47 @@ mod tests {
             Some(loadout_status::UNEQUIP_ALL_UPDATE_LINKED)
         );
         assert_eq!(gear.clear_loadout(0), None, "loadout 0 is the worn items");
+    }
+
+    #[test]
+    fn each_loadout_switch_counts_and_the_paperdoll_sends_the_count() {
+        let mut gear = gear();
+        let staff = bag_instance(&gear, STAFF);
+        gear.add_to_loadouts(LOCATION_BAG, 0, staff, slot::MAIN_HAND_OPTION_1, &[LOADOUT]);
+        let swaps_sent = |gear: &Gear| {
+            gear.states()
+                .paperdoll
+                .public
+                .and_then(|public| public.loadout_swaps)
+        };
+        assert_eq!(
+            swaps_sent(&gear),
+            None,
+            "retail cards send no count before a swap"
+        );
+        let _ = gear.take_change();
+        gear.switch_loadout(LOADOUT, none_disabled);
+        assert_eq!(gear.loadout_swaps(), 1);
+        assert_eq!(
+            gear.take_change()
+                .and_then(|change| change.paperdoll.public)
+                .and_then(|public| public.loadout_swaps),
+            Some(1)
+        );
+        // The same loadout again moves no item and still counts (Inferred: the client's
+        // switch sends the call each time).
+        gear.switch_loadout(LOADOUT, none_disabled);
+        assert_eq!(
+            gear.take_change()
+                .and_then(|change| change.paperdoll.public)
+                .and_then(|public| public.loadout_swaps),
+            Some(2)
+        );
+        assert_eq!(
+            gear.switch_loadout(LOADOUT + 1, none_disabled),
+            loadout_status::CHANGE_FAILURE_INDEX
+        );
+        assert_eq!(gear.loadout_swaps(), 2, "a missing loadout is no swap");
     }
 
     #[test]

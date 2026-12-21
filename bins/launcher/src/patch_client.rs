@@ -5,7 +5,7 @@
 //! copy is always current for the installed client.
 //!
 //! This is the Rust port of the exe-side patches of `scripts/patch-client.py`.
-//! It applies the same seven changes, and an eighth (the AWS loopback proxy) on
+//! It applies the same six changes, and a seventh (the AWS loopback proxy) on
 //! Windows only:
 //!
 //! 1. Certificate bypass. OpenSSL `SSL_CTX_set_verify`'s `verify_mode` write
@@ -13,21 +13,18 @@
 //!    (`SSL_VERIFY_NONE`) and checks no certificate.
 //! 2. Exit to desktop. The Steam auth manager's `EndSession` vtable slot is
 //!    pointed at the Sonic `EndSession`, which runs the quit callback at once.
-//! 3. Offline Steam ticket. `GetTicket` calls its ticket handler with an empty
-//!    ticket (handle 0, result OK, length 0) instead of waiting for a Steam
-//!    callback that never arrives while Steam is offline.
-//! 4. Typed chat. The `javelin.social.enable-vpc-restrictions` console
+//! 3. Typed chat. The `javelin.social.enable-vpc-restrictions` console
 //!    variable's creation default becomes 0, so the privacy gate is off.
-//! 5. Amazon account link. The Omni shadow-account check's `MOV AL,1` becomes
+//! 4. Amazon account link. The Omni shadow-account check's `MOV AL,1` becomes
 //!    `MOV AL,0`, so no account is a shadow account and the Amazon Games iD
 //!    pop-up does not open.
-//! 6. Amazon account-link gates. The `javelin.enable-agid-account-linking`
+//! 5. Amazon account-link gates. The `javelin.enable-agid-account-linking`
 //!    bool default becomes 0, and the two cooldown defaults become
 //!    `0x7FFFFFFF` seconds, so the Lua gate stays closed as defense in depth.
-//! 7. Paste filter. The text fields' paste pattern `[a-zA-Z0-9_ .+=()[\]~-]+`
+//! 6. Paste filter. The text fields' paste pattern `[a-zA-Z0-9_ .+=()[\]~-]+`
 //!    becomes `[^\x00-\x1f\x7f]+` (NUL to its length), so a paste may hold any
 //!    text without control characters.
-//! 8. AWS proxy (Windows only). The remote-config (S3), analytics (Kinesis),
+//! 7. AWS proxy (Windows only). The remote-config (S3), analytics (Kinesis),
 //!    analytics-credentials (STS) and news (CMS) clients and the region pinger
 //!    are routed through the launcher's loopback proxy with `verifySSL` off.
 //!
@@ -67,7 +64,7 @@ pub const PATCHED_EXE_NAME: &str = "BlightedNewWorld.exe";
 pub const PATCH_MARKER_NAME: &str = ".blighted.patched";
 /// The revision of the edit set [`plan_patches`] makes. Raise it when an edit is added, removed
 /// or changed: a marker of another revision (or of none) rebuilds the copy once.
-pub const PATCH_SET_REVISION: u32 = 2;
+pub const PATCH_SET_REVISION: u32 = 3;
 
 /// A CALL rel32 (opcode plus four offset bytes).
 const CALL_LEN: usize = 5;
@@ -120,25 +117,6 @@ const SONIC_END_SESSION: &str = concat!(
 const STEAM_END_SESSION_HEAD: &str = "48895c24084889542410574883ec20488bfa488bd94883c130";
 /// Steam auth manager EndSession tail (after the build-specific CALL offset).
 const STEAM_END_SESSION_TAIL: &str = "488b8b280200004885c97407488b01ff5030";
-
-/// The Steam auth manager's ticket handle (HAuthTicket) field.
-const TICKET_HANDLE_FIELD: u32 = 0x2F0;
-/// The Steam auth manager's ticket length field.
-const TICKET_LENGTH_FIELD: u32 = 0x388;
-/// k_HAuthTicketInvalid handed to the handler.
-const NO_TICKET_HANDLE: u32 = 0;
-/// k_EResultOK handed to the handler.
-const STEAM_RESULT_OK: u32 = 1;
-/// The empty ticket length handed to the handler.
-const EMPTY_TICKET_LENGTH: u32 = 0;
-/// The response in GetTicket's home space after PUSH RBX / SUB RSP,0x20.
-const TICKET_RESPONSE_STACK: u8 = 0x30;
-/// GetTicket's epilogue: ADD RSP,0x20 / POP RBX / RET.
-const GET_TICKET_EPILOGUE: &str = "4883c4205bc3";
-const MOV_DWORD_RBX: &str = "c783";
-const MOV_DWORD_RSP8: &str = "c74424";
-const LEA_RDX_RSP8: &str = "488d5424";
-const MOV_RCX_RBX: &str = "488bcb";
 
 /// Typed chat / AGID console-variable creation: LEA RDX,[name] / LEA RCX,[RBP+var]
 /// / CALL / MOV R8B,<default> or MOV R8D,<default> / LEA RDX,[RBP+var].
@@ -267,16 +245,13 @@ enum Tok {
     Cap(&'static str, usize),
     /// A run equal in length and value to an earlier capture of this name.
     Back(&'static str),
-    /// A zero-width position recorded under a name.
-    Mark(&'static str),
 }
 
-/// A pattern match: its span plus its captures and marks (all file offsets).
+/// A pattern match: its span plus its captures (all file offsets).
 #[derive(Debug, Clone)]
 struct Found {
     start: usize,
     caps: HashMap<&'static str, (usize, usize)>,
-    marks: HashMap<&'static str, usize>,
 }
 
 impl Found {
@@ -289,7 +264,6 @@ impl Found {
 fn match_at(data: &[u8], toks: &[Tok], start: usize) -> Option<Found> {
     let mut cursor = start;
     let mut caps: HashMap<&'static str, (usize, usize)> = HashMap::new();
-    let mut marks: HashMap<&'static str, usize> = HashMap::new();
     for tok in toks {
         match tok {
             Tok::Bytes(bytes) => {
@@ -321,12 +295,9 @@ fn match_at(data: &[u8], toks: &[Tok], start: usize) -> Option<Found> {
                 }
                 cursor = end;
             }
-            Tok::Mark(name) => {
-                marks.insert(name, cursor);
-            }
         }
     }
-    Some(Found { start, caps, marks })
+    Some(Found { start, caps })
 }
 
 /// Every match of `toks` in `data`. Patterns begin with a `Bytes` token, which
@@ -583,127 +554,6 @@ fn plan_exit_to_desktop(data: &[u8]) -> Result<Edit, PatchError> {
     })
 }
 
-/// The GetTicket pattern, marking the request region the patch replaces.
-fn get_ticket_pattern() -> Vec<Tok> {
-    let handle = TICKET_HANDLE_FIELD.to_le_bytes();
-    let mut body = Vec::new();
-    body.push(Tok::Mark("request_start"));
-    let mut after_log = hx("83bb");
-    after_log.extend_from_slice(&handle);
-    after_log.extend_from_slice(&hx("00743d488d0d"));
-    body.push(Tok::Bytes(after_log));
-    body.push(Tok::Wild(4));
-    body.push(Tok::Bytes(hx("ff15")));
-    body.push(Tok::Wild(4));
-    let mut read_handle = hx("8b93");
-    read_handle.extend_from_slice(&handle);
-    read_handle.extend_from_slice(&hx(
-        "488b08488b01ff9088000000488d8b8c03000033d241b8000a0000e8",
-    ));
-    body.push(Tok::Bytes(read_handle));
-    body.push(Tok::Wild(4));
-    let mut clear_length = hx("c783");
-    clear_length.extend_from_slice(&TICKET_LENGTH_FIELD.to_le_bytes());
-    clear_length.extend_from_slice(&EMPTY_TICKET_LENGTH.to_le_bytes());
-    clear_length.extend_from_slice(&hx("488d0d"));
-    body.push(Tok::Bytes(clear_length));
-    body.push(Tok::Wild(4));
-    body.push(Tok::Bytes(hx("ff15")));
-    body.push(Tok::Wild(4));
-    let mut tail = hx("33d2488b08488b01ff50708983");
-    tail.extend_from_slice(&handle);
-    tail.extend_from_slice(&hx(GET_TICKET_EPILOGUE));
-    body.push(Tok::Bytes(tail));
-    body.push(Tok::Mark("request_end"));
-
-    let mut toks = vec![
-        Tok::Bytes(hx("40534883ec20488bd9c681e802000001488d0d")),
-        Tok::Wild(4),
-        Tok::Bytes(hx("488d15")),
-        Tok::Wild(4),
-        Tok::Bytes(vec![CALL_OPCODE]),
-        Tok::Wild(4),
-    ];
-    toks.extend(body);
-    toks
-}
-
-/// The OnAuthSessionTicket handler pattern (its start is the handler address).
-fn on_auth_pattern() -> Vec<Tok> {
-    let mut tail = hx("443bb3");
-    tail.extend_from_slice(&TICKET_HANDLE_FIELD.to_le_bytes());
-    tail.extend_from_slice(&hx("7411"));
-    vec![
-        Tok::Bytes(hx(concat!(
-            "48895c2410",
-            "4889742418",
-            "48897c2420",
-            "55",
-            "4154",
-            "4155",
-            "4156",
-            "4157",
-            "488dac2450faffff",
-            "4881ecb0060000",
-            "488bf2",
-            "488bd9",
-            "4533ff",
-            "4489bde0050000",
-            "448b32",
-            "8b7a04",
-            "4488bde0050000",
-            "488d05",
-        ))),
-        Tok::Wild(4),
-        Tok::Bytes(hx("488944244044897c24480f28442440660f7f4424504c8d05")),
-        Tok::Wild(4),
-        Tok::Bytes(hx("488d542450488d8de0050000e8")),
-        Tok::Wild(4),
-        Tok::Bytes(hx("b8020000004438bde00500000f45f8488d0d")),
-        Tok::Wild(4),
-        Tok::Bytes(tail),
-    ]
-}
-
-/// The offline Steam ticket edit: GetTicket hands an empty ticket to its handler.
-fn plan_offline_ticket(data: &[u8]) -> Result<Edit, PatchError> {
-    let request = find_unique(data, &get_ticket_pattern(), "Steam GetTicket")?;
-    let handler = virtual_address(
-        data,
-        find_unique(data, &on_auth_pattern(), "Steam OnAuthSessionTicket")?.start,
-    )?;
-    let site = request.marks["request_start"];
-    let length = request.marks["request_end"] - site;
-
-    let mut code = hx(MOV_DWORD_RBX);
-    code.extend_from_slice(&TICKET_HANDLE_FIELD.to_le_bytes());
-    code.extend_from_slice(&NO_TICKET_HANDLE.to_le_bytes());
-    for (index, value) in [NO_TICKET_HANDLE, STEAM_RESULT_OK, EMPTY_TICKET_LENGTH]
-        .into_iter()
-        .enumerate()
-    {
-        code.extend_from_slice(&hx(MOV_DWORD_RSP8));
-        code.push(TICKET_RESPONSE_STACK + (index * DWORD_LEN) as u8);
-        code.extend_from_slice(&value.to_le_bytes());
-    }
-    code.extend_from_slice(&hx(LEA_RDX_RSP8));
-    code.push(TICKET_RESPONSE_STACK);
-    code.extend_from_slice(&hx(MOV_RCX_RBX));
-    let call = virtual_address(data, site)? + code.len() as u64;
-    code.push(CALL_OPCODE);
-    code.extend_from_slice(&rel32(call, CALL_LEN, handler));
-    code.extend_from_slice(&hx(GET_TICKET_EPILOGUE));
-    if code.len() > length {
-        return Err(PatchError::CodeTooLarge("offline Steam ticket"));
-    }
-    code.resize(length, INT3);
-    Ok(Edit {
-        name: "offline Steam ticket".to_owned(),
-        offset: site,
-        bytes: code,
-    })
-}
-
 /// The typed-chat edit: the privacy variable's default becomes 0.
 fn plan_typed_chat(data: &[u8]) -> Result<Edit, PatchError> {
     let site = default_site(data, CHAT_RESTRICTION_VARIABLE, false, "chat restriction")?;
@@ -904,7 +754,6 @@ fn plan_patches(data: &[u8], aws_proxy: bool) -> Result<Vec<Edit>, PatchError> {
     let mut edits = vec![
         plan_certificate(data)?,
         plan_exit_to_desktop(data)?,
-        plan_offline_ticket(data)?,
         plan_typed_chat(data)?,
         plan_account_link(data)?,
     ];
@@ -1262,8 +1111,6 @@ mod tests {
     const NEWS_OFFSET: usize = 0x480;
     const PING_OFFSET: usize = 0x4C0;
     const CAVE_OFFSET: usize = 0x500;
-    const HANDLER_OFFSET: usize = 0x6A0;
-    const GET_TICKET_OFFSET: usize = 0x750;
     const AGID_ENABLE_SITE: usize = 0x900;
     const AGID_SECS_SITE: usize = 0x940;
     const AGID_BUTTON_SITE: usize = 0x980;
@@ -1312,7 +1159,7 @@ mod tests {
     }
 
     /// Build the fixture. With `proxy`, the INT3 cave region and the AWS client
-    /// set-ups are filled; the Steam GetTicket and handler are always present.
+    /// set-ups are filled.
     fn fixture(proxy: bool) -> Vec<u8> {
         let mut image = vec![0u8; IMAGE_LEN];
         image[0] = b'M';
@@ -1449,9 +1296,6 @@ mod tests {
             }
             put(&mut image, S3_VERIFY_OFFSET, &hx(S3_VERIFY_SSL_WRITE));
         }
-
-        put(&mut image, HANDLER_OFFSET, &handler_bytes());
-        put(&mut image, GET_TICKET_OFFSET, &get_ticket_bytes());
         image
     }
 
@@ -1463,75 +1307,8 @@ mod tests {
         bytes
     }
 
-    fn handler_bytes() -> Vec<u8> {
-        let mut bytes = hx(concat!(
-            "48895c2410",
-            "4889742418",
-            "48897c2420",
-            "55",
-            "4154",
-            "4155",
-            "4156",
-            "4157",
-            "488dac2450faffff",
-            "4881ecb0060000",
-            "488bf2",
-            "488bd9",
-            "4533ff",
-            "4489bde0050000",
-            "448b32",
-            "8b7a04",
-            "4488bde0050000",
-            "488d05",
-        ));
-        bytes.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
-        bytes.extend_from_slice(&hx("488944244044897c24480f28442440660f7f4424504c8d05"));
-        bytes.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
-        bytes.extend_from_slice(&hx("488d542450488d8de0050000e8"));
-        bytes.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
-        bytes.extend_from_slice(&hx("b8020000004438bde00500000f45f8488d0d"));
-        bytes.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
-        bytes.extend_from_slice(&hx("443bb3"));
-        bytes.extend_from_slice(&TICKET_HANDLE_FIELD.to_le_bytes());
-        bytes.extend_from_slice(&hx("7411"));
-        bytes
-    }
-
-    fn get_ticket_bytes() -> Vec<u8> {
-        let handle = TICKET_HANDLE_FIELD.to_le_bytes();
-        let mut bytes = hx("40534883ec20488bd9c681e802000001488d0d");
-        bytes.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
-        bytes.extend_from_slice(&hx("488d15"));
-        bytes.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
-        bytes.push(CALL_OPCODE);
-        bytes.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
-        bytes.extend_from_slice(&hx("83bb"));
-        bytes.extend_from_slice(&handle);
-        bytes.extend_from_slice(&hx("00743d488d0d"));
-        bytes.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
-        bytes.extend_from_slice(&hx("ff15"));
-        bytes.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
-        bytes.extend_from_slice(&hx("8b93"));
-        bytes.extend_from_slice(&handle);
-        bytes.extend_from_slice(&hx(
-            "488b08488b01ff9088000000488d8b8c03000033d241b8000a0000e8",
-        ));
-        bytes.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
-        bytes.extend_from_slice(&hx("c783"));
-        bytes.extend_from_slice(&TICKET_LENGTH_FIELD.to_le_bytes());
-        bytes.extend_from_slice(&EMPTY_TICKET_LENGTH.to_le_bytes());
-        bytes.extend_from_slice(&hx("488d0d"));
-        bytes.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
-        bytes.extend_from_slice(&hx("ff15"));
-        bytes.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
-        bytes.extend_from_slice(&hx("33d2488b08488b01ff50708983"));
-        bytes.extend_from_slice(&handle);
-        bytes.extend_from_slice(&hx(GET_TICKET_EPILOGUE));
-        bytes
-    }
-
     #[test]
-    fn plans_the_seven_base_patches() {
+    fn plans_the_six_base_patches() {
         let image = fixture(false);
         let edits = plan_patches(&image, false).expect("plan");
         let patched = apply_edits(&image, &edits);
@@ -1565,12 +1342,6 @@ mod tests {
             &patched[button_default..button_default + 4],
             &COOLDOWN_FOREVER.to_le_bytes()
         );
-        // The offline ticket code: it starts at the request and ends with a
-        // call plus epilogue, and the request bytes are gone.
-        let request = find_unique(&image, &get_ticket_pattern(), "req").expect("ticket");
-        let site = request.marks["request_start"];
-        assert_eq!(patched[site], 0xC7); // MOV_DWORD_RBX opcode
-        assert_ne!(&patched[site..site + 2], &image[site..site + 2]);
         // The paste filter: the wide pattern, NUL to the old length, then the old NUL.
         let filter = &patched[PASTE_FILTER_OFFSET..=PASTE_FILTER_OFFSET + PASTE_FILTER.len()];
         assert!(filter.starts_with(WIDE_PASTE_FILTER));
@@ -1666,11 +1437,10 @@ mod tests {
 
     /// The edit names of [`plan_patches`] at [`PATCH_SET_REVISION`].
     const EDITS_AT_REVISION: (u32, &[&str]) = (
-        2,
+        3,
         &[
             "certificate bypass",
             "exit to desktop",
-            "offline Steam ticket",
             "typed chat",
             "account link",
             "account link enable",
@@ -1779,12 +1549,5 @@ mod tests {
             apply_edits(&original, &edits) == reference,
             "the port differs from the Python copy"
         );
-    }
-
-    #[test]
-    fn ticket_field_constants_match_the_signatures() {
-        // The handle and length field immediates appear inside the signatures.
-        assert_eq!(TICKET_HANDLE_FIELD.to_le_bytes(), [0xF0, 0x02, 0x00, 0x00]);
-        assert_eq!(TICKET_LENGTH_FIELD.to_le_bytes(), [0x88, 0x03, 0x00, 0x00]);
     }
 }

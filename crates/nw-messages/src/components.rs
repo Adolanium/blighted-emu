@@ -301,6 +301,95 @@ impl LookTargetingState {
     }
 }
 
+/// `Javelin::PaperdollSlotAlias` `ACTIVE_MAIN_HAND_WEAPON`: the main-hand weapon blocks
+/// (client enum `FUN_145cac380`, Observed).
+pub const ACTIVE_MAIN_HAND_WEAPON_ALIAS: u32 = 0x34;
+/// `Javelin::PaperdollSlotAlias` `ACTIVE_OFF_HAND_WEAPON`: the shield blocks (client enum
+/// `FUN_145cac380`, Observed).
+pub const ACTIVE_OFF_HAND_WEAPON_ALIAS: u32 = 0x37;
+
+/// A player's block as its client and the others get it (damage receiver slot 0), with the
+/// retail rule of its weapon slot alias (all 1,267 retail ledgers, own and other players):
+/// a block goes up with the shield's alias when a shield is drawn with the weapon, else the
+/// main hand's (10,163 of 10,170); it goes down with the shield's alias unless it went up in an
+/// attack or ability (8,555 of 8,694); the alias goes in a change only when it changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlayerBlock {
+    /// `isBlockActive`.
+    pub active: bool,
+    /// `blockWeaponSlotAlias`.
+    pub alias: u32,
+    /// The block went up in an attack or ability.
+    in_action: bool,
+}
+
+impl Default for PlayerBlock {
+    /// A new player: no block, the card's alias.
+    fn default() -> Self {
+        Self {
+            active: false,
+            alias: PLAYER_BLOCK_WEAPON_SLOT_ALIAS,
+            in_action: false,
+        }
+    }
+}
+
+impl PlayerBlock {
+    /// The block `active` with the alias `alias`, as a sim next door sent it.
+    pub const fn of(active: bool, alias: u32) -> Self {
+        Self {
+            active,
+            alias,
+            in_action: false,
+        }
+    }
+
+    /// The block after a tick where it is `active`, with a shield drawn with the weapon
+    /// (`shield`), in an attack or ability (`in_action`).
+    #[must_use]
+    pub const fn next(self, active: bool, shield: bool, in_action: bool) -> Self {
+        match (self.active, active) {
+            (false, true) => Self {
+                active,
+                alias: if shield {
+                    ACTIVE_OFF_HAND_WEAPON_ALIAS
+                } else {
+                    ACTIVE_MAIN_HAND_WEAPON_ALIAS
+                },
+                in_action,
+            },
+            (true, false) => Self {
+                active,
+                alias: if self.in_action {
+                    self.alias
+                } else {
+                    ACTIVE_OFF_HAND_WEAPON_ALIAS
+                },
+                in_action: false,
+            },
+            _ => self,
+        }
+    }
+
+    /// The whole state, for a card.
+    pub const fn state(self) -> DamageReceiverState {
+        DamageReceiverState {
+            is_block_active: Some(self.active),
+            block_weapon_slot_alias: Some(self.alias),
+            debug_crit_chance: None,
+        }
+    }
+
+    /// The change from `seen`: the block, and the alias when it changed; `None` for none.
+    pub fn change_from(self, seen: Self) -> Option<DamageReceiverState> {
+        (self.active != seen.active).then_some(DamageReceiverState {
+            is_block_active: Some(self.active),
+            block_weapon_slot_alias: (self.alias != seen.alias).then_some(self.alias),
+            debug_crit_chance: None,
+        })
+    }
+}
+
 /// `MB::DamageReceiverComponentReplicatedState`: whether a block is up and with which weapon slot.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DamageReceiverState {
@@ -774,6 +863,65 @@ mod tests {
     #[test]
     fn a_combat_flag_above_one_is_refused() {
         assert!(CombatStatusState::read(&mut Reader::new(&[0x01, 0b01, 2])).is_err());
+    }
+
+    /// The bytes of the change of `block` from `seen`.
+    fn block_change_bytes(block: PlayerBlock, seen: PlayerBlock) -> Option<Vec<u8>> {
+        block.change_from(seen).map(|change| {
+            let mut writer = Writer::new();
+            change.write(&mut writer);
+            writer.finish()
+        })
+    }
+
+    /// Retail own and other players (all ledgers): a block without a shield goes up with
+    /// `01 03 01 00000034` and down with `01 03 00 00000037`; the next one up sends the main
+    /// hand again.
+    #[test]
+    fn a_block_without_a_shield_toggles_the_main_and_off_hand_aliases() {
+        let card = PlayerBlock::default();
+        let up = card.next(true, false, false);
+        assert_eq!(
+            block_change_bytes(up, card),
+            Some(vec![0x01, 0x03, 0x01, 0x00, 0x00, 0x00, 0x34])
+        );
+        let down = up.next(false, false, false);
+        assert_eq!(
+            block_change_bytes(down, up),
+            Some(vec![0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x37])
+        );
+        let again = down.next(true, false, false);
+        assert_eq!(again.alias, ACTIVE_MAIN_HAND_WEAPON_ALIAS);
+        assert_eq!(block_change_bytes(down, down), None, "no change, nothing");
+    }
+
+    /// Retail: with a shield drawn the alias is the off hand's; once sent, the block goes alone
+    /// (`01 01 01`, `01 01 00`).
+    #[test]
+    fn a_shield_block_sends_the_off_hand_alias_once() {
+        let card = PlayerBlock::default();
+        let up = card.next(true, true, false);
+        assert_eq!(
+            block_change_bytes(up, card),
+            Some(vec![0x01, 0x03, 0x01, 0x00, 0x00, 0x00, 0x37])
+        );
+        let down = up.next(false, true, false);
+        assert_eq!(block_change_bytes(down, up), Some(vec![0x01, 0x01, 0x00]));
+        let again = down.next(true, true, false);
+        assert_eq!(
+            block_change_bytes(again, down),
+            Some(vec![0x01, 0x01, 0x01])
+        );
+    }
+
+    /// Retail: a block that went up in an attack or ability goes down with the block alone
+    /// (1,879 + 420 of them).
+    #[test]
+    fn a_block_from_an_attack_keeps_its_alias() {
+        let up = PlayerBlock::default().next(true, false, true);
+        let down = up.next(false, false, false);
+        assert_eq!(block_change_bytes(down, up), Some(vec![0x01, 0x01, 0x00]));
+        assert_eq!(down.alias, ACTIVE_MAIN_HAND_WEAPON_ALIAS);
     }
 
     #[test]

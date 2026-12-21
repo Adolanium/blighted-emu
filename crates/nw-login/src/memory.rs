@@ -2,6 +2,7 @@
 //! In-memory stores for tests. They follow the same contract as the PostgreSQL and Valkey
 //! stores; [`contract`] checks both.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -9,7 +10,7 @@ use std::time::{Duration, Instant};
 use nw_db::{
     Account, AccountConsumable, AccountEntitlement, AccountTotp, AnalyticsRecord, BanKey, BanKind,
     BoardEntry, BoardOrder, BoardPage, Character, DiscordProfile, NewCharacter, PrivacySetting,
-    Sealed, StatValues, Wallet,
+    Sealed, StatValues, SteamIdBind, Wallet,
 };
 use nw_protocol::launcher_api::LauncherSession;
 use uuid::Uuid;
@@ -108,6 +109,7 @@ fn new_account(accounts: &mut Accounts, display_name: &str) -> Account {
         display_name: display_name.to_owned(),
         created_at_unix: unix_seconds(),
         banned: false,
+        steam_id: None,
     };
     accounts.accounts.insert(account.id, account.clone());
     account
@@ -390,6 +392,7 @@ struct Characters {
     names: HashMap<String, Uuid>,
     banned: HashSet<Uuid>,
     banned_addresses: HashSet<BanKey>,
+    steam_ids: HashMap<Uuid, u64>,
 }
 
 /// Characters and names in memory.
@@ -458,6 +461,21 @@ impl CharacterStore for MemoryCharacters {
     async fn login_refused(&self, account: Uuid, address: &BanKey) -> Result<bool, StoreError> {
         let characters = lock(&self.0);
         Ok(characters.banned.contains(&account) || characters.banned_addresses.contains(address))
+    }
+
+    async fn bind_steam_id(&self, account: Uuid, steam_id: u64) -> Result<SteamIdBind, StoreError> {
+        Ok(match lock(&self.0).steam_ids.entry(account) {
+            Entry::Vacant(vacant) => {
+                vacant.insert(steam_id);
+                SteamIdBind::First
+            }
+            Entry::Occupied(kept) if *kept.get() == steam_id => SteamIdBind::Same,
+            Entry::Occupied(_) => SteamIdBind::Refused,
+        })
+    }
+
+    async fn account_steam_id(&self, account: Uuid) -> Result<Option<u64>, StoreError> {
+        Ok(lock(&self.0).steam_ids.get(&account).copied())
     }
 
     async fn create(&self, world_id: Uuid, new: &NewCharacter) -> Result<Character, StoreError> {

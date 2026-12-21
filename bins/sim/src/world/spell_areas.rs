@@ -32,8 +32,9 @@ use nw_messages::buildables::{NO_OWNER_KIND, OwnerIdentification};
 use nw_messages::spell_state::{NO_ATTACHMENT, SPELL_REF_LEN, SpellState};
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
-    AssetId, BundleMember, DYNAMIC_SLICE_SUB_ID, GdeMetadataReplicatedState, MemberState,
-    PositionInTheWorldReplicatedState, Rotation, WorldPosition, raw_id_of_entity,
+    AssetId, BundleMember, CombatEffectMsg, DYNAMIC_SLICE_SUB_ID, FacetHeader,
+    GdeMetadataReplicatedState, MemberState, PositionInTheWorldReplicatedState, Rotation,
+    ServerMessage, WorldPosition, facet_entity, facet_of_raw_id, raw_id_of_entity,
 };
 use nw_sim_core::{Position, mob_hit};
 
@@ -52,6 +53,23 @@ const POINT_RADIUS_M: f32 = 1.0;
 const SPELL_ENTITY_MIN_MS: u64 = 1_000;
 /// Names the ids this server makes for spell entities.
 const SPELL_ENTITY_NAMESPACE: u64 = 0x7370_656c_6c65_6e74;
+/// The slices of the siphon spells: the tethers (`VoidGauntlet_DrainingTether` and
+/// `Blunderbuss_ClawShot_Tether` on the first, a spell of CRC 2430201633 on the second).
+/// Observed (1,267 retail ledgers): each of the 1,419 2909s whose spell entity's card came was
+/// on an entity of one of these two slices, one 2909 per entity.
+const SIPHON_SLICES: [[u8; ASSET_ID_LEN]; 2] = [
+    [
+        0x57, 0x20, 0xf3, 0x10, 0x7c, 0x61, 0x4f, 0x0d, 0xbd, 0x68, 0xb3, 0x41, 0xea, 0xb5, 0x08,
+        0xb2,
+    ],
+    [
+        0x07, 0xc3, 0x6f, 0x01, 0x3d, 0x5d, 0x5e, 0x11, 0x84, 0x5e, 0x89, 0x27, 0xff, 0xb9, 0xbb,
+        0xc6,
+    ],
+];
+/// `SpellComponent`: a call on a spell entity's spell names the entity plus this (Observed:
+/// the header of each of the 1,462 retail 2909s).
+const SPELL_COMPONENT: u64 = 0xe325_5d37_32b3_dce2;
 /// Retail: `m_aoeRadiusScaling` 1 and permission rule 1 in the spell groups read.
 const RADIUS_SCALE: f32 = 1.0;
 pub(super) const PERMISSION_RULE: u8 = 1;
@@ -845,8 +863,50 @@ impl SimWorld {
             .ends_ms
             .max(area.starts_ms.saturating_add(SPELL_ENTITY_MIN_MS));
         self.spell_entities.push((number, until_ms));
+        if SIPHON_SLICES.contains(&slice.asset) {
+            self.spawn_siphon(area, facet_of_raw_id(&raw_id));
+        }
         let evicted = self.track_ability_instance(&area.caster, &slice.asset, (number, raw_id));
         Some(SpawnedEntity { number, evicted })
+    }
+
+    /// Tells each player near the siphon entity (facet entity `facet`) of `area` that it ties
+    /// what its shot stuck to and its caster (2909, after the entity's card). Observed (1,267
+    /// retail ledgers): the second `GdeRef` was the caster of the entity's spell state in each
+    /// of the 996 calls whose card was read, the first the player or mob it was tied to; the
+    /// call came a median 85 ms after the card (p10 55, p90 117). An area that is not held by
+    /// what its shot hit ties nothing and sends none.
+    fn spawn_siphon(&mut self, area: &SpellArea, facet: u64) {
+        let tied = match area.holder {
+            AreaHolder::Target(number) => Some(number),
+            AreaHolder::Friend(bits) => self
+                .world
+                .get::<Player>(Entity::from_bits(bits))
+                .map(|player| player.number),
+            AreaHolder::Caster | AreaHolder::Level => None,
+        };
+        let Some(tied) = tied else {
+            return;
+        };
+        let siphon = ServerMessage::CombatEffect(CombatEffectMsg::ClientSpawnSiphon {
+            header: FacetHeader {
+                target: facet.wrapping_add(SPELL_COMPONENT),
+                entity: facet,
+            },
+            first_id: raw_id_of_entity(tied),
+            first: facet_entity(tied),
+            second_id: raw_id_of_entity(area.source),
+            second: facet_entity(area.source),
+        });
+        for seer in self.players_within(area.centre, self.settings.interest_radius_m) {
+            if let Some(connection) = self.world.get::<Player>(seer).map(|p| p.connection.clone()) {
+                super::send_now(
+                    &mut self.after_bundles,
+                    &connection,
+                    std::slice::from_ref(&siphon),
+                );
+            }
+        }
     }
 
     /// One pass of `area` at `now_ms`: the enemies first in it take its damage row; the targets
@@ -1326,6 +1386,93 @@ mod tests {
         world.tick_spell_areas(NOW + 1);
         let xs: Vec<f32> = world.spell_areas.iter().map(|area| area.centre.x).collect();
         assert_eq!(xs, [MOVED_X, stick.x], "{xs:?}");
+    }
+
+    /// Retail (1,267 ledgers, 1,462 2909s): a tether's entity (`VoidGauntlet_DrainingTether`)
+    /// comes with a 2909 to each player near that ties what its shot stuck to (first) and its
+    /// caster (second). Before, the server sent none and others saw no tether.
+    #[test]
+    fn a_tether_held_by_what_its_shot_hit_ties_it_to_its_caster() {
+        use std::sync::Arc;
+
+        use crate::mobs::mob_entity;
+        use crate::world::tests::{join, messages_to, table, test_spawn, world_with_spawns};
+        const PLAYER: u64 = 1;
+        const PLAYER_X: f32 = 5.0;
+        const TETHER: &str = "VoidGauntlet_DrainingTether";
+        const SLICES: &str = r#"{"spells": [{
+            "spell": 1053025101,
+            "asset": "5720f3107c614f0dbd68b341eab508b2",
+            "spell_component": 1,
+            "ownership_component": null,
+            "position_component": null,
+            "members": [],
+            "unfilled": [],
+            "cards": 1
+        }]}"#;
+        let mut world = world_with_spawns(vec![test_spawn(MOB_AT.x)]);
+        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        join(&mut world, PLAYER, PLAYER_X);
+        Arc::make_mut(&mut world.content).spell_slices =
+            nw_content::spell_slices::SpellSlices::parse(SLICES).expect("slices");
+        let mob = mob_entity(0);
+        world.mobs.wake(mob);
+        let stick = world.mobs.get(mob).expect("mob").position;
+        let tether = SpellRow {
+            id: TETHER.to_owned(),
+            duration_ms: Some(i64::try_from(10 * NOW).expect("ms")),
+            ..bomb("Enemy")
+        };
+        for holder in [AreaHolder::Target(mob), AreaHolder::Level] {
+            world.open_spell_area(
+                SpellArea::of(
+                    AreaCaster::GameMode,
+                    PLAYER,
+                    &tether,
+                    (stick, 0.0),
+                    NOW,
+                    0.0,
+                )
+                .held_by(holder),
+            );
+        }
+        world.after_bundles.clear();
+        world.tick_spell_areas(NOW);
+        assert_eq!(world.spell_entities.len(), 2, "both entities");
+        // After the bundle that carries the entity's card.
+        let sent = std::mem::take(&mut world.after_bundles);
+        let siphons: Vec<ServerMessage> = messages_to(&sent, PLAYER)
+            .into_iter()
+            .filter(|message| {
+                matches!(
+                    message,
+                    ServerMessage::CombatEffect(CombatEffectMsg::ClientSpawnSiphon { .. })
+                )
+            })
+            .collect();
+        let [
+            ServerMessage::CombatEffect(CombatEffectMsg::ClientSpawnSiphon {
+                header,
+                first_id,
+                first,
+                second_id,
+                second,
+            }),
+        ] = siphons.as_slice()
+        else {
+            panic!("one 2909, for the held tether only: {siphons:?}");
+        };
+        assert_eq!(header.target.wrapping_sub(header.entity), SPELL_COMPONENT);
+        assert_eq!(
+            (*first_id, *first),
+            (raw_id_of_entity(mob), facet_entity(mob)),
+            "what its shot hit"
+        );
+        assert_eq!(
+            (*second_id, *second),
+            (raw_id_of_entity(PLAYER), facet_entity(PLAYER)),
+            "its caster"
+        );
     }
 
     /// Client data (`greataxe_gravitywell_vortex`): Gravity Well's vortex pulls each mob in its

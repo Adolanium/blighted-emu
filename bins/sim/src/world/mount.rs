@@ -453,10 +453,12 @@ impl PlayerMount {
         }
     }
 
-    /// What other players see: the mount it rides (0 on foot), the dash and stamina flags and
-    /// the mount's dye.
+    /// What other players see: the chosen mount on foot too (else the one it rides, 0 for
+    /// none), the dash and stamina flags and that mount's dye (retail: every card names a mount,
+    /// expedition cards too; 37 `m_mountId` changes against 66,910 flag changes in all ledgers,
+    /// so a mount-up does not change it).
     pub(super) fn remote(&self) -> GhostMount {
-        let mount_id = self.riding().unwrap_or_default();
+        let mount_id = self.selected.or(self.riding()).unwrap_or_default();
         GhostMount {
             mount_id,
             flags: RemoteFlags::of(
@@ -800,6 +802,7 @@ impl SimWorld {
     }
 
     fn tick_mount(&mut self, entity: Entity, now_ms: u64) {
+        let mut enabled = None;
         let due = {
             let rules = &self.achievement_rules;
             let mounts = &self.content.mounts;
@@ -813,15 +816,7 @@ impl SimWorld {
                 && Self::rides(mounts, rules, player)
             {
                 player.mount.enabled_sent = true;
-                let enable = MountServerMsg::EnableMounts {
-                    header: FacetHeader::of(MOUNT_FACET, player.number),
-                    enabled: true,
-                };
-                push_mount_message(
-                    &mut self.combat_messages,
-                    player.connection.clone(),
-                    &enable,
-                );
+                enabled = Some((player.connection.clone(), player.number));
             }
             let dt_s = player.mount.last_tick_ms.map_or(0.0, |last| {
                 now_ms.saturating_sub(last) as f32 / MS_PER_SECOND
@@ -875,6 +870,18 @@ impl SimWorld {
                 Phase::Idle | Phase::Summoning { .. } | Phase::Mounted { .. } => Due::Nothing,
             }
         };
+        // The players that see it get its 2749 too, with its header (Observed, 1,267 retail
+        // ledgers: 260 calls with another player's mount facet in 99 ledgers, the last byte 1 in
+        // every one).
+        if let Some((owner, number)) = enabled {
+            let enable = MountServerMsg::EnableMounts {
+                header: FacetHeader::of(MOUNT_FACET, number),
+                enabled: true,
+            };
+            for connection in std::iter::once(owner).chain(self.seers_of(entity)) {
+                push_mount_message(&mut self.combat_messages, connection, &enable);
+            }
+        }
         match due {
             Due::Cancel(reason) => self.cancel_summon(entity, reason, now_ms),
             Due::Dismount(reason) => self.dismount(entity, reason, true, now_ms),
@@ -1732,6 +1739,33 @@ mod tests {
     }
 
     #[test]
+    fn others_get_the_chosen_mount_on_a_card_of_a_player_on_foot() {
+        const DYE: [u8; MOUNT_DYE_LEN] = [0x18; MOUNT_DYE_LEN];
+        let mut mount = PlayerMount::of(&PlayerMounts::default(), 0, 0);
+        mount.select(LION_BASIC);
+        mount.customize(LION_BASIC, |customized| customized.dye = DYE);
+        let on_foot = mount.remote();
+        assert_eq!(on_foot.mount_id, LION_BASIC);
+        assert_eq!(on_foot.dye, DYE);
+        let card = state_of(&remote_member(None, on_foot).expect("card"));
+        assert_eq!(card.mount_id, Some(LION_BASIC));
+        assert_eq!(card.remote_dye, Some(DYE));
+    }
+
+    #[test]
+    fn a_mount_up_sends_no_new_mount() {
+        let mut mount = PlayerMount::of(&PlayerMounts::default(), 0, 0);
+        mount.select(LION_BASIC);
+        let on_foot = mount.remote();
+        mount.mount_up(LION_BASIC, riding_stamina(), 10.0);
+        assert!(
+            remote_member(Some(on_foot), mount.remote())
+                .is_none_or(|up| state_of(&up).mount_id.is_none()),
+            "the chosen mount did not change"
+        );
+    }
+
+    #[test]
     fn other_players_get_slots_2_and_3_for_a_new_mount_and_slot_3_for_new_flags() {
         let riding = GhostMount {
             mount_id: LION_BASIC,
@@ -2197,7 +2231,6 @@ mod tests {
                     status_id: FOOD_EFFECT.to_owned(),
                     categories: Some("MountFoodUtility+Food".to_owned()),
                     game_event: Some(FOOD_EVENT.to_owned()),
-                    shows_damage_text: true,
                     ..EffectSourceRow::default()
                 }],
                 ..StatusEffectSource::default()
@@ -2311,6 +2344,7 @@ mod tests {
                 world.drink_due(at_ms + MOUNT_FOOD_USE_MS - 1, SERVER_TIME);
                 assert_eq!(left(world), before, "nothing before the use time");
                 world.drink_due(at_ms + MOUNT_FOOD_USE_MS, SERVER_TIME);
+                world.run_applied_effects(at_ms + MOUNT_FOOD_USE_MS);
             };
             feed(&mut world, 1, NOW);
             assert_eq!(
@@ -2473,6 +2507,42 @@ mod tests {
                 now_ms,
             );
             ticked(world, now_ms)
+        }
+
+        /// Retail (1,267 ledgers): 260 2749 calls with another player's mount facet in 99
+        /// ledgers. The players that see a player with mounts get its 2749 with its header when
+        /// its own client does; ours sent it to the owner only.
+        #[test]
+        fn the_players_that_see_it_get_its_enable_mounts() {
+            const SEER: u64 = PLAYER + 1;
+            let mut world = world_with(vec![UNLOCK_BIT, GIFT_BIT]);
+            world
+                .admit(&admit_at(SEER, 1.0, false), NOW, SERVER_TIME)
+                .expect("admit");
+            let mut seen = Vec::new();
+            for tick in 0..2 {
+                let messages = world
+                    .tick(NOW + tick * TICK_MS, SERVER_TIME)
+                    .expect("tick")
+                    .messages;
+                seen.extend(
+                    messages
+                        .iter()
+                        .filter(|out| out.connection == connection(SEER))
+                        .flat_map(|out| &out.envelopes)
+                        .filter_map(|bytes| {
+                            let envelope = Envelope::decode(bytes).ok()?;
+                            MountServerMsg::decode(envelope.type_index()?, &envelope.body)?.ok()
+                        })
+                        .filter_map(|message| match message {
+                            MountServerMsg::EnableMounts { header, enabled } => {
+                                Some((header, enabled))
+                            }
+                            _ => None,
+                        }),
+                );
+            }
+            assert_eq!(seen, [(FacetHeader::of(MOUNT_FACET, PLAYER), true)]);
         }
 
         #[test]
@@ -3311,23 +3381,7 @@ mod tests {
             /// How much slower than its pace the horse may step, as a share of it.
             const PACE_SHARE: f32 = 0.1;
             const INVENTORY_TURN: &str = "Inventory_UpperBody";
-            /// The inventory key's record, then the records of the open screen.
-            const KEY: [&str; 1] = ["toggleInventoryWindow"];
-            const OPEN: [&str; 2] = ["PlayerActionMapDisabled", "Player_LoadoutOpen"];
-            let table = nw_content::player_abilities::PlayerAbilities::load(
-                &nw_content::layout::repo_layout(),
-            )
-            .expect("abilities");
-            let numbers = |names: &[&str]| -> Vec<u32> {
-                names
-                    .iter()
-                    .map(|name| {
-                        table
-                            .input_number(name)
-                            .unwrap_or_else(|| panic!("no input {name}"))
-                    })
-                    .collect()
-            };
+            use crate::world::tests::{INVENTORY_KEY_INPUTS, INVENTORY_OPEN_INPUTS, input_numbers};
             let feet = |rider: &Rider| {
                 rider
                     .world
@@ -3360,9 +3414,11 @@ mod tests {
                 let pace_m = ground_m(before, feet(&rider));
                 assert!(pace_m > 0.0, "{what}: the horse runs");
                 let mut steps = Vec::new();
-                for inputs in std::iter::once(&KEY[..]).chain([&OPEN[..]; OPEN_RECORDS]) {
+                for inputs in std::iter::once(&INVENTORY_KEY_INPUTS[..])
+                    .chain([&INVENTORY_OPEN_INPUTS[..]; OPEN_RECORDS])
+                {
                     let from = feet(&rider);
-                    rider.record(ahead.clone().with_recorded(&numbers(inputs)));
+                    rider.record(ahead.clone().with_recorded(&input_numbers(inputs)));
                     steps.push(ground_m(from, feet(&rider)));
                 }
                 let player = rider

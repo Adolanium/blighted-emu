@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Starting New World (M2 spec section 6): the game executable runs directly under Proton,
-//! inside `bwrap` with the private network files of [`crate::mirror`]. Steam must run with a user logged
-//! in (online or offline), because the game starts the Steam API. The launcher never starts the game through Steam's own
+//! inside `bwrap` with the private network files of [`crate::mirror`]. Steam must run online with a user
+//! logged in: the game starts the Steam API and asks Steam for the login ticket. The launcher never starts the game through Steam's own
 //! launcher: that path runs the retail executable in Steam's retail prefix, and there the game
 //! would call Amazon's remote-config, analytics and STS hosts.
 

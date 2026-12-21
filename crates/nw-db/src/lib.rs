@@ -67,9 +67,9 @@ mod world_map;
 pub mod test_db;
 
 pub use account::{
-    DiscordLogin, account_by_discord, account_by_id, account_by_login_name,
-    create_password_account, discord_account, discord_login, link_discord_login, password_login,
-    set_banned,
+    DiscordLogin, SteamIdBind, account_by_discord, account_by_id, account_by_login_name,
+    bind_steam_id, create_password_account, discord_account, discord_login, link_discord_login,
+    password_login, set_banned,
 };
 pub use account_delete::{
     RemovedFromWorld, WORLD_ACCOUNT_TABLES, delete_account_from_global, delete_account_from_world,
@@ -257,6 +257,8 @@ pub struct Account {
     pub created_at_unix: i64,
     /// A banned account (for good, or until its temporary ban ends) cannot log in or play.
     pub banned: bool,
+    /// Its Steam id from the first checked Steam ticket ([`bind_steam_id`]); `None` before one.
+    pub steam_id: Option<u64>,
 }
 
 /// A character row in one world database.

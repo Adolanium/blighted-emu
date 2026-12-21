@@ -30,7 +30,7 @@ use nw_formats::mannequin::{
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::paperdoll::slot;
 use nw_messages::player_components::{CHARGE_COMPONENT, CHARGE_TYPE_INDEX};
-use nw_messages::{AbilityCooldown, BundleMember, LookDir, MemberState};
+use nw_messages::{AbilityCooldown, BundleMember, LookDir, MemberState, ServerMessage};
 use nw_sim_core::cage_runner::{AbilityEffect, ActionRef, CageRunner, hit_start_ms};
 use nw_sim_core::cage_sources::{self, MAIN_HAND_OPTIONS, SlotTags};
 use nw_sim_core::{Ground, Position, weapon_damage_scale};
@@ -1752,6 +1752,37 @@ impl SimWorld {
             .collect()
     }
 
+    /// The connections of the players who see player `entity`: the other players within the
+    /// interest radius of it.
+    pub(super) fn seers_of(&mut self, entity: Entity) -> Vec<ConnectionRef> {
+        let Some(position) = self
+            .world
+            .get::<super::Body>(entity)
+            .map(|body| body.motion.position())
+        else {
+            return Vec::new();
+        };
+        self.players_within(position, self.settings.interest_radius_m)
+            .into_iter()
+            .filter(|seer| *seer != entity)
+            .filter_map(|seer| Some(self.world.get::<Player>(seer)?.connection.clone()))
+            .collect()
+    }
+
+    /// Sends `messages` to player `entity` and to the players that see it.
+    pub(super) fn send_with_seers(&mut self, entity: Entity, messages: &[ServerMessage]) {
+        let Some(owner) = self
+            .world
+            .get::<Player>(entity)
+            .map(|player| player.connection.clone())
+        else {
+            return;
+        };
+        for connection in std::iter::once(owner).chain(self.seers_of(entity)) {
+            super::send_now(&mut self.combat_messages, &connection, messages);
+        }
+    }
+
     /// Puts the spell `effects` of player `source`, whose spell hits for `hit_amount`, on player
     /// `entity`; with `keep_held`, an effect it holds stays as it is. An effect that scales with
     /// its healer (`UseHealScalingValue`) takes `hit_amount` times the healer's scaling
@@ -2166,6 +2197,7 @@ mod tests {
             fragment_cases: Vec::new(),
             state_activities: Vec::new(),
             motion_activities: Vec::new(),
+            accuracy_activities: Vec::new(),
         }
     }
 
@@ -4817,6 +4849,7 @@ mod tests {
                 hit: None,
                 casts: Vec::new(),
                 mana_pays: Vec::new(),
+                shields: Vec::new(),
             }
         }
 
@@ -6931,10 +6964,6 @@ mod tests {
                 const ROAD_BOOST: &str = "Traversal_Road_Sprint_Speed_Boost";
                 const INVENTORY: &str = "Inventory_UI";
                 const INVENTORY_TURN: &str = "Inventory_UpperBody";
-                /// The record of the key (live record 21237).
-                const TOGGLE: &str = "toggleInventoryWindow";
-                /// The record after the key (live record 21238): the screen is open.
-                const SCREEN_OPEN: [&str; 2] = ["PlayerActionMapDisabled", "Player_LoadoutOpen"];
                 /// The inputs that are on in every live record of a standing player.
                 const STANDING: [&str; 3] = [
                     "Stop_Committed_Interaction",
@@ -6947,19 +6976,10 @@ mod tests {
                 /// 0.4 s before each key).
                 const STAND_RECORDS: usize = 6;
                 const FORWARD_STICK: [f32; 2] = [0.0, 1.0];
-                let table =
-                    PlayerAbilities::load(&nw_content::layout::repo_layout()).expect("abilities");
-                let numbers = |names: &[&str]| -> Vec<u32> {
-                    names
-                        .iter()
-                        .chain(STANDING.iter())
-                        .map(|name| {
-                            table
-                                .input_number(name)
-                                .unwrap_or_else(|| panic!("no input {name}"))
-                        })
-                        .collect()
+                use crate::world::tests::{
+                    INVENTORY_KEY_INPUTS, INVENTORY_OPEN_INPUTS, input_numbers,
                 };
+                let numbers = |names: &[&str]| input_numbers(&[names, &STANDING[..]].concat());
                 for device in [InputDevice::Keys, InputDevice::Pad] {
                     let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
                     let feet = driven
@@ -6988,14 +7008,14 @@ mod tests {
                         "{device:?}: {:?}",
                         driven.running()
                     );
-                    driven.raw_step(&numbers(&[TOGGLE]), TICK_MS);
+                    driven.raw_step(&numbers(&INVENTORY_KEY_INPUTS), TICK_MS);
                     assert!(driven.runs(INVENTORY), "{device:?}: {:?}", driven.running());
                     assert!(
                         driven.runs(INVENTORY_TURN),
                         "{device:?}: {:?}",
                         driven.running()
                     );
-                    driven.raw_step(&numbers(&SCREEN_OPEN), TICK_MS);
+                    driven.raw_step(&numbers(&INVENTORY_OPEN_INPUTS), TICK_MS);
                     assert!(driven.runs(INVENTORY), "{device:?}: {:?}", driven.running());
                 }
             }
@@ -7186,9 +7206,6 @@ mod tests {
             #[test]
             fn an_open_inventory_keeps_a_running_body_at_its_pace_with_keyboard_and_controller() {
                 const INVENTORY_TURN: &str = "Inventory_UpperBody";
-                /// The inventory key's record, then the records of the open screen.
-                const KEY: [&str; 1] = ["toggleInventoryWindow"];
-                const OPEN: [&str; 2] = ["PlayerActionMapDisabled", "Player_LoadoutOpen"];
                 /// Past the run's start to its full pace.
                 const RUN_RECORDS: usize = 60;
                 /// The screen is open 0.46 s (live: 14 records).
@@ -7196,17 +7213,8 @@ mod tests {
                 const FORWARD_STICK: [f32; 2] = [0.0, 1.0];
                 /// How much slower than its pace the body may step, as a share of it.
                 const PACE_SHARE: f32 = 0.1;
-                let table =
-                    PlayerAbilities::load(&nw_content::layout::repo_layout()).expect("abilities");
-                let numbers = |names: &[&str]| -> Vec<u32> {
-                    names
-                        .iter()
-                        .map(|name| {
-                            table
-                                .input_number(name)
-                                .unwrap_or_else(|| panic!("no input {name}"))
-                        })
-                        .collect()
+                use crate::world::tests::{
+                    INVENTORY_KEY_INPUTS, INVENTORY_OPEN_INPUTS, input_numbers,
                 };
                 let feet = |driven: &Driven| {
                     driven
@@ -7233,9 +7241,11 @@ mod tests {
                     let pace_m = ground_m(before, feet(&driven));
                     assert!(pace_m > 0.0, "{device:?}: it runs");
                     let mut steps = Vec::new();
-                    for inputs in std::iter::once(&KEY[..]).chain([&OPEN[..]; OPEN_RECORDS]) {
+                    for inputs in std::iter::once(&INVENTORY_KEY_INPUTS[..])
+                        .chain([&INVENTORY_OPEN_INPUTS[..]; OPEN_RECORDS])
+                    {
                         let from = feet(&driven);
-                        driven.read_with(&numbers(inputs));
+                        driven.read_with(&input_numbers(inputs));
                         steps.push(ground_m(from, feet(&driven)));
                     }
                     assert!(

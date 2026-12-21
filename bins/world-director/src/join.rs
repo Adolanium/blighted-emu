@@ -205,6 +205,9 @@ pub struct Released {
     pub saved: Vec<BusId>,
     /// The sims that did not answer within the takeover timeout (stopped or stuck).
     pub silent: Vec<BusId>,
+    /// The entity number of the character's body that a sim keeps after its client left: the
+    /// login takes it over ([`ReleaseReply::Lingering`]).
+    pub lingering: Option<u64>,
 }
 
 /// Before the login `join`: each of `sims` ends a session of the character on another connection
@@ -240,6 +243,10 @@ pub async fn release_old_session(context: &JoinContext, sims: &[BusId], join: &J
         };
         match answer {
             Ok(ReleaseReply::Saved) => released.saved.push(sim),
+            Ok(ReleaseReply::Lingering { entity }) => {
+                released.saved.push(sim);
+                released.lingering = Some(entity);
+            }
             Ok(ReleaseReply::NotHere) => {}
             Err(error) => {
                 tracing::warn!(%sim, %error, character = %join.character, "the sim did not end the old session in time; the login goes on");
@@ -253,7 +260,8 @@ pub async fn release_old_session(context: &JoinContext, sims: &[BusId], join: &J
 /// Places `join`: a new player to the tutorial sim `tutorial` (when one is live) at the tutorial
 /// start, a player with an instance stay back into its open instance (`instances`) or to its
 /// return spot, every other player to the owner of its cell in `assignment`. Returns the sim and
-/// the admit for it, with the entity number (a new one, or the resumed one).
+/// the admit for it, with the entity number (the resumed one, the one of the character's body
+/// that a sim keeps (`lingering`), or a new one).
 ///
 /// # Errors
 ///
@@ -264,6 +272,7 @@ pub async fn place_join(
     instances: &InstanceTable,
     tutorial: Option<&SimSlot>,
     join: &Join,
+    lingering: Option<u64>,
 ) -> Result<(SimSlot, Admit), JoinRefusal> {
     let database = |error: nw_db::DbError| JoinRefusal::Database(error.to_string());
     let character = character_by_id(&context.db, join.character)
@@ -283,7 +292,10 @@ pub async fn place_join(
             resume.bundles_sent,
         ),
         None => (
-            player_entity(next_entity_number(&context.db).await.map_err(database)?)?,
+            player_entity(match lingering {
+                Some(entity) => entity,
+                None => next_entity_number(&context.db).await.map_err(database)?,
+            })?,
             NEW_PLAYER_COUNT,
             NEW_PLAYER_COUNT,
         ),
@@ -398,6 +410,7 @@ pub async fn place_join(
         progression,
         game_master,
         account_in_probation: standing.in_probation,
+        steam_id: standing.steam_id,
         entitlements: standing.entitlements,
         balances: standing.balances,
         holds: standing.holds,
@@ -438,6 +451,8 @@ struct Standing {
     game_master: bool,
     /// It is in probation ([`in_probation`]).
     in_probation: bool,
+    /// Its Steam id from its first checked Steam ticket.
+    steam_id: Option<u64>,
     /// The store entitlements it holds.
     entitlements: Vec<String>,
     /// Its store currency and consumables.
@@ -518,6 +533,7 @@ fn standing_of(
     }
     Ok(Standing {
         game_master: rank.is_some_and(|rank| rank >= AdminRank::GameMaster),
+        steam_id: found.as_ref().and_then(|found| found.steam_id),
         in_probation: in_probation(
             rank,
             found.map(|found| found.created_at_unix),
@@ -1041,11 +1057,14 @@ mod tests {
     #[test]
     fn a_banned_account_is_refused_and_another_gets_its_standing() {
         const NOW: i64 = 1_800_000_000;
+        /// A made-up Steam id (universe 0, which no real account has).
+        const STEAM_ID: u64 = 0x0010_0001_0000_0001;
         let account = |banned| nw_db::Account {
             id: Uuid::from_u128(1),
             display_name: "Ann".to_owned(),
             created_at_unix: NOW,
             banned,
+            steam_id: None,
         };
         assert_eq!(
             standing_of(
@@ -1061,7 +1080,10 @@ mod tests {
         assert_eq!(JoinRefusal::Banned.label(), "banned");
         let standing = standing_of(
             Some(AdminRank::GameMaster),
-            Some(account(false)),
+            Some(nw_db::Account {
+                steam_id: Some(STEAM_ID),
+                ..account(false)
+            }),
             StoreHoldings::default(),
             nw_db::AccountHolds::default(),
             RETAIL_PROBATION_HOURS,
@@ -1070,6 +1092,11 @@ mod tests {
         .expect("not banned");
         assert!(standing.game_master && !standing.in_probation);
         assert_eq!(standing.balances, AccountBalances::default());
+        assert_eq!(
+            standing.steam_id,
+            Some(STEAM_ID),
+            "the sim gets its Steam id"
+        );
     }
 
     #[test]
@@ -1169,6 +1196,7 @@ mod tests {
                 display_name: "Ann".to_owned(),
                 created_at_unix: NOW,
                 banned: false,
+                steam_id: None,
             }),
             StoreHoldings::default(),
             nw_db::AccountHolds::default(),

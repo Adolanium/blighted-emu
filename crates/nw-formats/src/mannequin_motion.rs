@@ -590,6 +590,10 @@ impl SlopeMotion {
     }
 }
 
+/// The Slayer layer of the full body: the `UseLayer` of an `AnimationDrivenMotion` entry that
+/// names none (constructor 0).
+pub const FULL_BODY_LAYER: i32 = 0;
+
 /// One `AnimationDrivenMotion` entry (reader `FUN_142a896a0`, constructor inline in
 /// `FUN_142a81eb0`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -631,9 +635,22 @@ impl AnimationMotion {
             inherit_max_mps: entry.number("InheritVelocityMaxSpeed", NO_INHERIT_CAP)?,
             reduce_initial_inherited_xy_mps: entry
                 .number("ReduceInitialInheritedXYVelocity", 0.0)?,
-            layer: entry.whole("UseLayer", 0)?,
+            layer: entry.whole("UseLayer", FULL_BODY_LAYER)?,
             decel_mps2: entry.vector("Decel", [DRIVEN_DECEL_DEFAULT_MPS2; VECTOR_PARTS])?,
         })
+    }
+
+    /// It reads the clip of another layer than the full body's (`UseLayer`).
+    #[must_use]
+    pub fn reads_other_layer(&self) -> bool {
+        self.layer != FULL_BODY_LAYER
+    }
+
+    /// It turns the body by the root of the clip of another layer than the full body's
+    /// (`UseLayer`, `RotationMultiplier` not 0): the inventory's `Inventory_UpperBody` (layer 4).
+    #[must_use]
+    pub fn turns_by_other_layer(&self) -> bool {
+        self.reads_other_layer() && self.rotation_multiplier != 0.0
     }
 }
 

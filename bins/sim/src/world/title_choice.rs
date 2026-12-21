@@ -30,6 +30,7 @@ impl Player {
             title: self.title.unwrap_or(NO_TITLE),
             pronoun: self.pronoun,
             chatting: self.chatting,
+            chatted: self.chatted,
         }
     }
 }
@@ -98,6 +99,7 @@ impl SimWorld {
             player.chatting = request.state;
             player.chatting_changed = true;
         }
+        player.chatted |= request.state != NOT_CHATTING;
         player.chatting_until_ms = now_ms.saturating_add(CHATTING_SHOWN_MS);
     }
 

@@ -712,8 +712,6 @@ pub struct Stance {
     /// sword's first step).
     #[serde(default)]
     pub light_when_not_held: bool,
-    /// The `Invulnerability` window of its dodge roll, ms after the roll starts.
-    pub dodge_invulnerable_ms: Option<[u64; 2]>,
     /// When its sheathe action puts the weapon away, ms after the action starts: the marker of
     /// the sheathe fragment's entry for a standing character ([`crate::sheathe`]); `None` when
     /// no entry has the marker.
@@ -1299,7 +1297,6 @@ mod tests {
             charged: Some(melee("Attack_Heavy_Charged")),
             charge_motion: None,
             light_when_not_held: false,
-            dodge_invulnerable_ms: Some([0, 500]),
             sheathe_ms: Some(833),
             uses: vec![ItemUse {
                 tag: "Potion".to_owned(),
