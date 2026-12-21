@@ -34,7 +34,7 @@ use super::library::name_crc;
 use super::machine::{Arguments, Host, Machine, Returned, Target};
 use super::memory::{Pieces, Spans};
 use super::template::make_instance;
-use super::value::{Address, Code, DWORD, ObjectId, QWORD, Region, VECTOR, Value};
+use super::value::{Address, BYTE, Code, DWORD, ObjectId, QWORD, Region, VECTOR, Value};
 use crate::EquipLoad;
 use crate::character::{CapsuleShape, PLAYER_CAPSULE_LINE_M, PLAYER_RADIUS_M};
 
@@ -568,7 +568,6 @@ const NONE_INDEX: u128 = 0xffff_ffff;
 /// after it (`+0x1cc`, `+0x1d4`).
 const CTX_CLEARED_BYTE: i64 = 0x1c8;
 const CTX_CLEARED_AFTER_BYTE: [i64; 2] = [0x1cc, 0x1d4];
-const BYTE: u32 = 1;
 
 /// The client's input record (`0x490` bytes): its constructor `FUN_142a1e3a0`, its copy
 /// `FUN_142a21900(target, source)`, its reader `FUN_142a26d30(status, before, record, stream)`
@@ -664,6 +663,8 @@ pub struct PlayerHost {
     status_effect_ends: Vec<StatusEffectEnd>,
     /// The server's remote config layers, as one key stack ([`STACK_CONFIG_FLAG`]).
     stack_config: KeyStack,
+    /// The component interfaces the server answers ([`super::components`]).
+    pub(super) components: super::components::Components,
 }
 
 /// A status effect the player holds, as the client's `StatusEffectsComponent` knows it: the
@@ -718,6 +719,7 @@ impl PlayerHost {
             held_status_effects: Vec::new(),
             status_effect_ends: Vec::new(),
             stack_config,
+            components: super::components::Components::default(),
         }
     }
 
@@ -851,6 +853,9 @@ impl Host for PlayerHost {
         target: Target,
         arguments: &Arguments,
     ) -> Result<Returned, MachineError> {
+        if let Some(answered) = super::components::answer(machine, target, arguments) {
+            return answered;
+        }
         match target {
             Target::Code(Code::Function(ALC_ENTITY_ID)) => {
                 let [_, out, ..] = arguments.integers;
@@ -1005,9 +1010,13 @@ impl Host for PlayerHost {
                 Ok(Returned::integer(Value::Bits(u128::from(sheathed))))
             }
             Target::Slot {
-                table: ITEM_TABLE,
+                table:
+                    table @ Address {
+                        region: Region::Object(_),
+                        ..
+                    },
                 slot,
-            } => match machine.read(ITEM_TABLE.at(slot), QWORD)? {
+            } => match machine.read(table.at(slot), QWORD)? {
                 Value::Code(code) => machine.call(Target::Code(code), arguments),
                 other => Err(MachineError::NotCode(other)),
             },
@@ -1114,6 +1123,8 @@ pub struct PlayerObjects {
     pub instance: Address,
     /// The builder component.
     pub builder: Address,
+    /// The components the server writes its values to ([`super::components`]).
+    pub components: super::components::ComponentObjects,
 }
 
 /// Makes a player's objects on `machine`, whose template the client's code built
@@ -1145,6 +1156,7 @@ pub fn make_player(
     host.fill(alc.at(ALC_CLIENT_FACET), QWORD, Value::Address(facet))?;
     host.fill(facet.at(FACET_FLAG_1D75), BYTE, Value::Bits(0))?;
     let components = make_components(host, alc)?;
+    let component_objects = super::components::make(host, &components)?;
     host.fill(ctx, QWORD, program(CTX_TABLE))?;
     host.fill(
         ctx.at(CTX_SECOND_TABLE_AT),
@@ -1209,6 +1221,7 @@ pub fn make_player(
         transform,
         instance,
         builder: components[cache_index(COMPONENT_BUILDER)].address()?,
+        components: component_objects,
     };
     set_builder(&mut machine.host, &objects, nw_messages::BUILDER_IDLE)?;
     set_body(&mut machine.host, &objects, body)?;

@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The layers of a player's script instance, read with the client's own getters: what each
+//! layer plays after an update, as the server's own state sends it (ALC children 13/15 and
+//! 16/18: state and sequence per layer).
+//!
+//! **Observed** (build 25810808; research repository
+//! `notes/findings/2026-12-20-player-slayer-script.md` section 3.1 and tools repository
+//! `slayer-ctx/slots.tsv`): the instance keeps its layers in a vector at [`LAYERS_START`],
+//! [`LAYER_BYTES`] each. The ctx answers for a layer through the instance (ctx slot `0x580`):
+//! [`LAYER_STATE`] its state record (`FUN_143163c70`, layer `+0x1f8`, the number at `+0`),
+//! [`LAYER_SEQUENCE`] the number of the sequence it plays (`FUN_143163950`, layer `+0x58`
+//! definition `+0xb0` `+0x18`; -1 at rest) and [`LAYER_TIME`] its sequence time
+//! (`FUN_143163b00`, layer `+0x24`, seconds).
+
+use super::MachineError;
+use super::machine::{Arguments, Host, Machine, Returned, Target};
+use super::value::{Address, DWORD, QWORD, Value, signed};
+
+/// The instance's layer vector: its first and its end pointer.
+const LAYERS_START: i64 = 0x190;
+const LAYERS_END: i64 = 0x198;
+/// The bytes of one layer of the vector.
+const LAYER_BYTES: i64 = 0x2a8;
+/// The instance's update (`FUN_14608b2b0`: (instance, dt in seconds as a float, xmm1)): it runs
+/// each layer's update `FUN_14608d970(layer, dt)` (the layer's state code and the steps of its
+/// sequence), then the instance's own end steps.
+const INSTANCE_UPDATE: u64 = 0x1_4608_b2b0;
+/// The float argument that carries the update's dt.
+const DT_ARGUMENT: usize = 1;
+/// The ctx slot that gives the state record of layer (arg) (`FUN_143163c70`).
+const LAYER_STATE: i64 = 0x78;
+/// The ctx slot that gives the sequence number layer (arg) plays, -1 at rest
+/// (`FUN_143163950`).
+const LAYER_SEQUENCE: i64 = 0x1f8;
+/// The ctx slot that gives the sequence time of layer (arg), seconds (`FUN_143163b00`).
+const LAYER_TIME: i64 = 0x188;
+/// The state number in a state record.
+const STATE_NUMBER: i64 = 0x0;
+/// The sequence number of a layer at rest.
+const AT_REST: i128 = -1;
+
+/// What one layer plays.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Layer {
+    /// The layer's place in the instance (0 is the full body).
+    pub layer: u8,
+    /// Its state number, counted from 0 (the wire number is one more); `None` with no state.
+    pub state: Option<u32>,
+    /// Its sequence number, counted from 0 (the wire number is one more); `None` at rest.
+    pub sequence: Option<u32>,
+    /// The sequence's time, seconds.
+    pub time_s: f32,
+}
+
+/// Calls slot `slot` of the function table of `object` with `object` and `arguments`, as the
+/// client's code calls a method.
+///
+/// # Errors
+///
+/// Returns [`MachineError`] when the object has no table or the slot's code fails.
+pub fn call_method<H: Host>(
+    machine: &mut Machine<'_, H>,
+    object: Address,
+    slot: i64,
+    arguments: &[Value],
+) -> Result<Returned, MachineError> {
+    let table = machine.read(object, QWORD)?.address()?;
+    let mut given = vec![Value::Address(object)];
+    given.extend_from_slice(arguments);
+    machine.call(Target::Slot { table, slot }, &Arguments::integers(&given))
+}
+
+/// Runs the update of the script instance `instance` for a record of `frame_s` seconds, as the
+/// client runs it once per input record.
+///
+/// # Errors
+///
+/// Returns [`MachineError`] when the client's code or the host fails.
+pub fn update<H: Host>(
+    machine: &mut Machine<'_, H>,
+    instance: Address,
+    frame_s: f32,
+) -> Result<(), MachineError> {
+    let mut arguments = Arguments::integers(&[Value::Address(instance)]);
+    arguments.floats[DT_ARGUMENT] = Value::of_float(frame_s);
+    machine.run(INSTANCE_UPDATE, &arguments).map(drop)
+}
+
+/// The layers of the script instance `instance` whose ctx is `ctx`, in layer order.
+///
+/// # Errors
+///
+/// Returns [`MachineError`] when a getter of the client fails or the instance has no layers.
+pub fn layers<H: Host>(
+    machine: &mut Machine<'_, H>,
+    instance: Address,
+    ctx: Address,
+) -> Result<Vec<Layer>, MachineError> {
+    let start = machine.read(instance.at(LAYERS_START), QWORD)?.address()?;
+    let end = machine.read(instance.at(LAYERS_END), QWORD)?.address()?;
+    let count = (end.offset - start.offset) / LAYER_BYTES;
+    (0..count)
+        .map(|layer| {
+            let number = Value::Bits(layer as u128);
+            let record = call_method(machine, ctx, LAYER_STATE, &[number])?.integer;
+            let state = match record {
+                Value::Address(record) => Some(
+                    u32::try_from(machine.read(record.at(STATE_NUMBER), DWORD)?.bits()?)
+                        .map_err(|_| MachineError::Size(DWORD))?,
+                ),
+                _ => None,
+            };
+            let sequence_value = call_method(machine, ctx, LAYER_SEQUENCE, &[number])?.integer;
+            let sequence = signed(sequence_value.bits()?, DWORD);
+            let time_s = call_method(machine, ctx, LAYER_TIME, &[number])?
+                .float
+                .float()?;
+            Ok(Layer {
+                layer: u8::try_from(layer).map_err(|_| MachineError::Offset(layer))?,
+                state,
+                sequence: (sequence != AT_REST)
+                    .then(|| u32::try_from(sequence))
+                    .transpose()
+                    .map_err(|_| MachineError::NotBits(sequence_value))?,
+                time_s,
+            })
+        })
+        .collect()
+}
+
+#[cfg(all(test, feature = "local-data"))]
+pub(super) mod local_data_tests {
+    use std::sync::OnceLock;
+
+    use nw_content::gameplay_config::KeyStack;
+    use nw_content::layout::repo_layout;
+    use nw_content::player_abilities::PlayerAbilities;
+    use nw_content::player_script::PlayerScript;
+
+    use super::*;
+    use crate::slayer_script::{
+        PlayerBody, PlayerGear, PlayerHost, PlayerObjects, build_template, make_player,
+    };
+
+    /// A player's entity id.
+    const PLAYER_ENTITY: u64 = 0x5489_ec38_c63e_125b;
+    /// A body at rest on flat ground.
+    const BODY: PlayerBody = PlayerBody {
+        state_number: 1,
+        time_anchor_us: 1_000_000,
+        time_offset_ms: 0,
+        place: [0.0, 0.0, 0.0],
+        data_bits: 0,
+        more_data_bits: 0,
+        extra_network_data: 0,
+        water_depth: 0,
+        ground_distance_m: 0.0,
+        ground_normal: [0.0, 0.0, 1.0],
+        on_character: false,
+        velocity: [0.0, 0.0, 0.0],
+        yaw: 0.0,
+    };
+
+    /// The layers of the player script's template (Observed: the instance's set-up
+    /// `FUN_146089100` makes one per layer of the template, and the template the client's code
+    /// builds holds 4).
+    const PLAYER_LAYERS: usize = 4;
+
+    /// The player script, loaded once for every test.
+    static SCRIPT: OnceLock<PlayerScript> = OnceLock::new();
+    /// A machine whose template the client's code built, once for every test: each test
+    /// clones it, as the sim does per player.
+    static TEMPLATE: OnceLock<Machine<'static, PlayerHost>> = OnceLock::new();
+
+    /// A player with no gear and no remote config, at rest, made on a clone of the template.
+    pub(in crate::slayer_script) fn player() -> (Machine<'static, PlayerHost>, PlayerObjects) {
+        let template = TEMPLATE.get_or_init(|| {
+            let script = SCRIPT.get_or_init(|| PlayerScript::load(&repo_layout()).unwrap());
+            let inputs = PlayerAbilities::load(&repo_layout()).unwrap().inputs;
+            let host = PlayerHost::new(PLAYER_ENTITY, &inputs, KeyStack::default());
+            let mut machine = Machine::new(script, host).unwrap();
+            build_template(&mut machine).unwrap();
+            machine
+        });
+        let mut machine = template.clone();
+        let objects = make_player(&mut machine, &BODY, &PlayerGear::default()).unwrap();
+        (machine, objects)
+    }
+
+    /// Before its first update no layer of a new instance has a state or a sequence: the
+    /// instance's set-up only makes the layers.
+    #[test]
+    fn a_new_instance_has_its_template_s_layers_at_rest() {
+        let (mut machine, objects) = player();
+        let read = layers(&mut machine, objects.instance, objects.ctx).unwrap();
+        assert_eq!(read.len(), PLAYER_LAYERS);
+        for (number, layer) in (0..).zip(&read) {
+            assert_eq!(
+                *layer,
+                Layer {
+                    layer: number,
+                    state: None,
+                    sequence: None,
+                    time_s: 0.0,
+                }
+            );
+        }
+    }
+}

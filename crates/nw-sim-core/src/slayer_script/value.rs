@@ -531,6 +531,8 @@ fn alignment_of(mask: u128) -> Option<i64> {
 pub const QWORD: u32 = 8;
 /// The size of a dword.
 pub const DWORD: u32 = 4;
+/// The size of a byte.
+pub const BYTE: u32 = 1;
 
 /// The mask of `size` bytes.
 #[must_use]

@@ -8,6 +8,8 @@
 //! Facts: research repository `notes/findings/2026-12-20-player-slayer-script.md` (the script,
 //! its context and data). The table's one reader is `content-tool player-script`.
 
+pub mod components;
+pub mod layers;
 mod library;
 mod machine;
 mod memory;
