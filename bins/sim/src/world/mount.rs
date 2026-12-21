@@ -369,6 +369,19 @@ impl PlayerMount {
         }
     }
 
+    /// Whether the player rides, and the mount's stamina, for its script.
+    pub(super) const fn script_ride(&self) -> (bool, f32) {
+        (
+            matches!(self.phase, Phase::Mounted { .. }),
+            self.dash.stamina,
+        )
+    }
+
+    /// Whether the player chooses another mount.
+    pub(super) const fn chooses_mount(&self) -> bool {
+        self.changing_mount
+    }
+
     /// The mount phase in one word: `foot`, `summoning` or `riding`.
     pub(super) const fn phase_word(&self) -> &'static str {
         match self.phase {

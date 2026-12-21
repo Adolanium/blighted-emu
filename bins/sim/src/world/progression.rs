@@ -148,6 +148,25 @@ impl Masteries {
             .map(|point| point.id.as_str())
     }
 
+    /// The abilities (CRC-32 of their lowercase ids) with a point in the weapon tree of pool
+    /// `pool` (the CRC of its ability table).
+    pub(super) fn learned_in(&self, pool: u32) -> impl Iterator<Item = u32> + '_ {
+        self.points
+            .iter()
+            .filter(move |point| point.level > 0 && point.pool == pool)
+            .map(|point| point.crc)
+    }
+
+    /// The ability in each mapped slot of each weapon tree, with the tree's pool.
+    pub(super) fn mapped(&self) -> impl Iterator<Item = (u32, [Option<u32>; MAX_MAPPED_SLOTS])> {
+        self.slots.iter().map(|(pool, slots)| {
+            (
+                *pool,
+                slots.map(|ability| (ability != 0).then_some(ability)),
+            )
+        })
+    }
+
     /// The abilities mapped to ability key `key` (0, 1 or 2) over every weapon tree, as CRC-32
     /// of their lowercase ids; empty slots left out.
     pub(super) fn mapped_to(&self, key: usize) -> impl Iterator<Item = u32> + '_ {

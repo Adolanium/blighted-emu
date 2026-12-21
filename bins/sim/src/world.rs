@@ -182,6 +182,7 @@ mod rolled_loot;
 mod run_plan;
 mod salvage;
 mod schedule_gate;
+mod script_facts;
 mod scripts;
 mod seasonal_spawns;
 mod seasons;

@@ -33,6 +33,7 @@ use nw_messages::player_components::{CHARGE_COMPONENT, CHARGE_TYPE_INDEX};
 use nw_messages::{AbilityCooldown, BundleMember, LookDir, MemberState, ServerMessage};
 use nw_sim_core::cage_runner::{AbilityEffect, ActionRef, CageRunner, hit_start_ms};
 use nw_sim_core::cage_sources::{self, MAIN_HAND_OPTIONS, SlotTags};
+use nw_sim_core::slayer_script::components::{AbilityEnd, MappedAbility, PlayerCooldowns};
 use nw_sim_core::{Ground, Position, weapon_damage_scale};
 
 use super::ability_instances::AbilityInstances;
@@ -218,7 +219,7 @@ pub(super) struct AbilityRecord {
 
 /// The most heart rune charge, in points: a point is a percent of the client's `chrgPcnt` (the
 /// rune list tests `IfChargeAmount Equal 100`, a full charge).
-const MAX_CHARGE: f32 = 100.0;
+pub(super) const MAX_CHARGE: f32 = 100.0;
 
 /// A player's heart rune charge (`MB::ChargeComponentReplicatedState`, own component 48): the
 /// damage rows' `AttackRuneCharge` and `HitRuneCharge` points fill it (Observed: player attack
@@ -876,6 +877,35 @@ impl AbilityRun {
                 end_us: cooldown.end_us,
             })
             .collect()
+    }
+
+    /// The cooldowns as the player's script reads them at server ms `server_ms`: on the
+    /// client's clock, `mapped` the abilities on the keys of its weapons and `free_uses` the
+    /// abilities with a free use left.
+    pub(super) fn script_cooldowns(
+        &self,
+        server_ms: u64,
+        (mapped, free_uses): (Vec<MappedAbility>, Vec<u32>),
+    ) -> PlayerCooldowns {
+        PlayerCooldowns {
+            now_us: server_ms.saturating_mul(US_PER_MS),
+            mapped,
+            started: self
+                .cooldowns
+                .iter()
+                .map(|cooldown| AbilityEnd {
+                    ability: cooldown.ability,
+                    key: cooldown.key,
+                    end_us: if cooldown.end_us == ENDLESS_END {
+                        u64::MAX
+                    } else {
+                        cooldown.end_us
+                    },
+                })
+                .collect(),
+            free_uses,
+            ..PlayerCooldowns::default()
+        }
     }
 
     /// Runs again the saved cooldowns `saved` that have not ended at sim ms `now_ms` (server
