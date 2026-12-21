@@ -7,8 +7,9 @@
 //! position, a call through an object's table stays the table and the offset. Where two paths
 //! into a block hold different values, the block reads a path variable that each path sets on
 //! its way in ([`Operation::Assign`]). A stack object whose address the code takes (passes on,
-//! stores, or reads and writes at an index) is kept in the frame's memory instead: each read
-//! and write of it is a load or a store, so a write through any copy of its address is seen.
+//! stores, reads and writes at an index, or gives a path variable) is kept in the frame's
+//! memory instead: each read and write of it is a load or a store, so a write through any copy
+//! of its address is seen.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -2203,6 +2204,8 @@ impl Reader<'_, '_> {
                     _ => state.held(key),
                 };
                 if let Some(value) = value {
+                    // the block may walk the object from here (`FUN_1467eb620`)
+                    self.taken(state, value);
                     sets.push((variable, value));
                 }
             }
