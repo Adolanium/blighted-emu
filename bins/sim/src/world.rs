@@ -1121,6 +1121,8 @@ struct Player {
     /// Its slayer state: the action its client started, then the server's follow-up, or its
     /// movement ([`slayer`]).
     slayer: slayer::SlayerTrack,
+    /// Its Slayer script.
+    script: script_step::PlayerScript,
     /// Which other players it got in which bundle step ([`replica::RemotePlan`]).
     remote_plan: replica::RemotePlan,
     /// Its input throttle bit: what its own states sent and its client reported
@@ -6702,6 +6704,7 @@ impl SimWorld {
                     input_counter: None,
                     input_time: InputTime::default(),
                     stop_sync: StopSync::default(),
+                    script: script_step::PlayerScript::default(),
                     input_clock_ms: None,
                     state_number: None,
                     state_snapshot: None,

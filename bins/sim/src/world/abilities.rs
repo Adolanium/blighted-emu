@@ -406,11 +406,11 @@ pub(super) fn held_abilities<'a>(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct MoveMarkers {
     /// A fragment shows the ability's aim view ([`ABILITY_AIM_MARKER`]).
-    aiming: bool,
+    pub(super) aiming: bool,
     /// A fragment holds the body's moves in the strafe ([`FORCE_STRAFE_MARKER`]).
-    strafing: bool,
+    pub(super) strafing: bool,
     /// A fragment holds the walk ([`FORCE_WALK_MARKER`]).
-    force_walking: bool,
+    pub(super) force_walking: bool,
 }
 
 impl MoveMarkers {

@@ -661,6 +661,22 @@ impl StatusEffects {
         }
     }
 
+    /// Adds effect `crc` of a potency that the holder (its number) applies to itself, at server
+    /// time `now_ms` ([`Self::add`]); `false` for an id the data does not have.
+    pub(super) fn add_own(
+        &mut self,
+        rules: &StatusEffectRules,
+        crc: u32,
+        (potency, holder): (f64, u64),
+        now_ms: u64,
+    ) -> bool {
+        let application = Application {
+            potency,
+            ..Application::plain(holder)
+        };
+        rules.get(crc).is_some() && self.add(rules, crc, application, now_ms)
+    }
+
     /// Takes held effect `crc` off `holder` at server time `now_ms` as an action's
     /// `ModifyStatusEffects` removal asks: with `one_stack` (`OnlyRemoveOneStack`) one stack
     /// comes off and the effect stays while it has stacks left; with `owned_only`

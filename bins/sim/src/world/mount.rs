@@ -397,6 +397,11 @@ impl PlayerMount {
         })
     }
 
+    /// Whether the rider holds its mount to the slow walk.
+    pub(super) const fn walks_slowly(&self) -> bool {
+        self.slow_walk
+    }
+
     /// Whether the player chooses another mount.
     pub(super) const fn chooses_mount(&self) -> bool {
         self.changing_mount

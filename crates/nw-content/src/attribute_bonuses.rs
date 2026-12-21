@@ -156,12 +156,21 @@ impl AttributeBonuses {
         abilities: impl IntoIterator<Item = &'a str>,
         cooldown: &str,
     ) -> u32 {
-        abilities
-            .into_iter()
-            .filter_map(|ability| self.free_cooldowns.get(&ability.to_lowercase()))
+        self.free_cooldowns_of(abilities)
             .filter(|(id, _)| id.eq_ignore_ascii_case(cooldown))
             .map(|(_, count)| count)
             .sum()
+    }
+
+    /// Each cooldown id that one of `abilities` (any case) gives free uses of, with their count.
+    pub fn free_cooldowns_of<'a>(
+        &self,
+        abilities: impl IntoIterator<Item = &'a str>,
+    ) -> impl Iterator<Item = (&str, u32)> {
+        abilities
+            .into_iter()
+            .filter_map(|ability| self.free_cooldowns.get(&ability.to_lowercase()))
+            .map(|(id, count)| (id.as_str(), *count))
     }
 
     /// These bonuses with the `OnEquipStatusEffect` of their threshold abilities among

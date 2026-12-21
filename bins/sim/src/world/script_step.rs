@@ -1,14 +1,51 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The world's side of a player's script ([`super::script_facts`] has the player's own): what the
 //! script asks of the wars, the game modes, the gathers and the performances around the player,
-//! read before its input records run.
+//! read before its input records run, and the run of one record with all it changes on the
+//! player ([`run_record`]).
+
+use std::collections::BTreeMap;
 
 use bevy_ecs::entity::Entity;
+use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::music::PerformanceStage;
-use nw_sim_core::slayer_script::buses::{Interaction, PlayerGameModes, Warfare};
+use nw_messages::paperdoll::{SlotBits, slot};
+use nw_messages::{BUILDER_IDLE, InputRecord, Shields};
+use nw_sim_core::among::AmongCharacters;
+use nw_sim_core::movement::Ground;
+use nw_sim_core::slayer_script::MachineError;
+use nw_sim_core::slayer_script::buses::{Interaction, PlayerBuses, PlayerGameModes, Warfare};
+use nw_sim_core::slayer_script::components::{ComponentTables, PlayerHit};
+use nw_sim_core::slayer_script::layers::Layer;
+use nw_sim_core::slayer_script::motion::ScriptMotion;
+use nw_sim_core::slayer_script::runner::{PlayerRunner, RunnerFacts, RunnerStep, RunnerTemplate};
+use nw_sim_core::slayer_script::steps::{StepAction, StepEvent};
+use nw_sim_core::slayer_script::{CollisionIgnores, HandMaps};
+use nw_sim_core::traversal::TraversalFacts;
 
+use crate::player_content::PlayerContent;
+use nw_content::combat::CombatData;
+
+use super::abilities::{AbilityRecord, MoveMarkers, OWN_EFFECT_POTENCY, held_abilities};
+use super::attack::Vitals;
+use super::camps::CampBuild;
 use super::gathering::cage_gather;
-use super::{Player, SimWorld, duel};
+use super::gear::{Gear, HandMove};
+use super::script_facts::{
+    BodyClock, LastStep, Surroundings, control_byte, held_status_effects, mapped_abilities,
+    script_abilities, script_body, script_gear, script_state,
+};
+use super::{Player, SimWorld, duel, unix_ns};
+
+/// The script's marker bits the server reads (the names are the CRC-32 of the bits' hashes,
+/// Observed): the ability's aim view (`AimDownSightsAbility`), the strafe (`ForceStrafeNav`), the
+/// walk (`ForceWalk`) and the tool's impact (`GatherMomentOfImpact`).
+const AIMS_BIT: u32 = 0x7;
+const STRAFES_BIT: u32 = 0xa0;
+const WALKS_BIT: u32 = 0xa1;
+const GATHER_IMPACT_BIT: u32 = 0xa3;
+/// Microseconds in a millisecond of the input clock.
+const US_PER_MS: u64 = 1_000;
 
 /// What the script asks of the world around a player.
 #[derive(Debug, Clone, PartialEq)]
@@ -25,6 +62,319 @@ pub(super) struct WorldFacts {
     pub(super) performance: PerformanceStage,
     /// It is in the tutorial.
     pub(super) in_tutorial: bool,
+}
+
+/// A player's script and what the server keeps for it from record to record.
+#[derive(Default)]
+pub(super) struct PlayerScript {
+    /// The runner, made at the first input record.
+    runner: Option<PlayerRunner>,
+    /// The body's last step.
+    pub(super) last: LastStep,
+    /// The hit it took since the last record.
+    pub(super) hit: Option<PlayerHit>,
+    /// The hits in a row its abilities count, by the CRC-32 of the ability's id.
+    pub(super) hits_in_a_row: BTreeMap<u32, u8>,
+    /// The immunities that are on, by the step that gave each: whether a hit shows the text.
+    immune: BTreeMap<Option<u32>, bool>,
+}
+
+impl PlayerScript {
+    /// The immunities that are on as the shields of the player.
+    fn shields(&self) -> Shields {
+        self.immune
+            .values()
+            .fold(Shields::NONE, |sum, shown| sum.and(Shields::one(*shown)))
+    }
+
+    /// Takes the immunities out of `events` and gives back the others, in order.
+    fn note_immunity(&mut self, events: Vec<StepEvent>) -> Vec<StepEvent> {
+        let mut others = Vec::new();
+        for event in events {
+            match event.action {
+                StepAction::Immune(true, text) => {
+                    self.immune.insert(event.step, text.is_some());
+                }
+                StepAction::Immune(false, _) => {
+                    self.immune.remove(&event.step);
+                }
+                _ => others.push(event),
+            }
+        }
+        others
+    }
+}
+
+/// What the server reads for one input record next to the player itself.
+#[derive(Clone, Copy)]
+pub(super) struct RecordFacts<'a> {
+    /// The record.
+    pub(super) record: &'a InputRecord,
+    /// Its own state number ([`super::members::own_state_counter`]).
+    pub(super) counter: u16,
+    /// Its frame time, s.
+    pub(super) frame_s: f32,
+    /// Its time on the client's clock, ms.
+    pub(super) clock_ms: u64,
+    /// The sim time, ms, and the server time, ms since 2000-01-01.
+    pub(super) at_ms: (u64, u64),
+    /// The player's vitals.
+    pub(super) vitals: &'a Vitals,
+    /// The world around it.
+    pub(super) world: &'a WorldFacts,
+    /// The height of the sea, m.
+    pub(super) sea_level_m: f32,
+}
+
+/// What the run of one record left for the body and the world.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct RecordRun {
+    /// What each layer plays.
+    pub(super) layers: Vec<Layer>,
+    /// How the script moves and turns the body.
+    pub(super) motion: ScriptMotion,
+    /// What it asks of the world: its hits, shots, casts and uses, in order.
+    pub(super) events: Vec<StepEvent>,
+    /// What the record did to the hands.
+    pub(super) hand_move: HandMove,
+    /// What the body does not collide with.
+    pub(super) ignores: CollisionIgnores,
+}
+
+/// The main-hand option and whether it is drawn that the script's maps `now` leave, where the
+/// server gave it `before`; `None` when it changed neither map.
+fn hand_change(before: HandMaps, now: HandMaps) -> Option<(u32, bool)> {
+    if now == before {
+        return None;
+    }
+    let has = |bits: &SlotBits, slot_id: u32| {
+        bits.0
+            .get((slot_id / u8::BITS) as usize)
+            .is_some_and(|byte| byte >> (slot_id % u8::BITS) & 1 == 1)
+    };
+    let picked = (slot::MAIN_HAND_OPTION_1..=slot::MAIN_HAND_OPTION_3)
+        .find(|slot_id| has(&now.active, *slot_id))?;
+    Some((
+        picked - slot::MAIN_HAND_OPTION_1,
+        !has(&now.sheathed, picked),
+    ))
+}
+
+/// The pool of the weapon tree of item `item`.
+fn tree_of(content: &PlayerContent, item: &str) -> Option<u32> {
+    let mastery = content.kill_rewards.weapon_mastery(item)?;
+    Some(content.progression.mastery(mastery)?.crc)
+}
+
+/// The emote `record` asks for, when the emote is on and is free or the account of `player` has
+/// an entitlement for it.
+fn emote_allowed(content: &PlayerContent, player: &Player, record: &InputRecord) -> Option<u32> {
+    record.emote_id().filter(|id| {
+        content
+            .emotes
+            .fragment_for(*id, |needed| {
+                player
+                    .entitlements
+                    .iter()
+                    .any(|held| held.eq_ignore_ascii_case(needed))
+            })
+            .is_some()
+    })
+}
+
+/// Runs one input record of `player` on its script, made of `template` at its first one, over
+/// the level and the characters of `ground`: the server's facts go in, and what the script did
+/// to the player's own state (mana, cooldowns, status effects, immunity, move markers, hands)
+/// is applied. The body's step and the world's part come back.
+///
+/// # Errors
+///
+/// Returns the [`MachineError`] that stopped the client's code; the player is as before.
+pub(super) fn run_record(
+    (template, tables): (&RunnerTemplate, &ComponentTables),
+    (data, content): (&CombatData, &PlayerContent),
+    player: &mut Player,
+    ground: &AmongCharacters<'_, dyn Ground + '_>,
+    facts: RecordFacts<'_>,
+) -> Result<RecordRun, MachineError> {
+    let (now_ms, server_ms) = facts.at_ms;
+    let rules = &content.status_effects;
+    let abilities_on = held_abilities(
+        (
+            &player.masteries,
+            player.gear.as_ref(),
+            &player.attributes,
+            &player.status_effects,
+        ),
+        content,
+    );
+    let stats = content
+        .attribute_bonuses
+        .stats_of(abilities_on.iter().copied());
+    let held = player
+        .gear
+        .as_ref()
+        .and_then(Gear::main_weapon)
+        .and_then(|(item, _)| tree_of(content, item));
+    let trees: Vec<u32> = player
+        .gear
+        .iter()
+        .flat_map(|gear| {
+            (slot::MAIN_HAND_OPTION_1..=slot::MAIN_HAND_OPTION_3)
+                .filter_map(|slot_id| tree_of(content, gear.worn_item(slot_id)?))
+        })
+        .collect();
+    let mapped = mapped_abilities(&player.masteries, held, &trees);
+    let mut free: BTreeMap<u32, u32> = BTreeMap::new();
+    for (id, count) in content
+        .attribute_bonuses
+        .free_cooldowns_of(abilities_on.iter().copied())
+    {
+        *free.entry(lowercase_crc32(id)).or_default() += count;
+    }
+    let free_uses = free
+        .into_iter()
+        .filter(|(ability, given)| player.abilities.free_use_left(*ability, *given))
+        .map(|(ability, _)| ability)
+        .collect();
+    let mut cooldowns = player
+        .abilities
+        .script_cooldowns(server_ms, (mapped.clone(), free_uses));
+    cooldowns.consumables = player
+        .cooldowns
+        .iter()
+        .map(|cooldown| (cooldown.consumable, cooldown.end_us))
+        .collect();
+    let gear = player
+        .gear
+        .as_ref()
+        .map(|gear| script_gear(data.player_items(), gear, player.tracked.equip_load()))
+        .unwrap_or_default();
+    let feet = player.tracked.position();
+    let body = script_body(
+        &player.tracked,
+        (ground.ground, facts.sea_level_m),
+        BodyClock {
+            number: facts.counter,
+            time_us: facts.clock_ms.saturating_mul(US_PER_MS),
+        },
+        player.script.last,
+    );
+    let state = script_state(
+        player,
+        facts.vitals,
+        Surroundings {
+            encumbrance: facts.world.encumbrance,
+            gathering_item_valid: facts.world.gathering_item_valid,
+            obstacles: TraversalFacts::ahead(ground.ground, feet, player.tracked.traversal_way()),
+            mount: player.mount.script_mount(
+                &content.mounts,
+                player.tracked.mount_now(),
+                player.mount.walks_slowly(),
+            ),
+            performance: facts.world.performance,
+            emote_allowed: emote_allowed(content, player, facts.record),
+            in_tutorial: facts.world.in_tutorial,
+        },
+        now_ms,
+    );
+    let buses = PlayerBuses {
+        abilities: script_abilities(
+            &player.masteries,
+            held,
+            &abilities_on,
+            player.script.hits_in_a_row.clone(),
+        ),
+        auto_traverse: player.slayer.auto_traverse(),
+        unstuck: player.travel.unstuck_due(),
+        game_modes: facts.world.game_modes.clone(),
+        interaction: facts.world.interaction,
+        touches_character: ground.touches(feet),
+        ..PlayerBuses::default()
+    };
+    let hit = player.script.hit.take();
+    let before = HandMaps {
+        active: gear.active,
+        sheathed: gear.sheathed,
+    };
+    let runner = match &mut player.script.runner {
+        Some(runner) => runner,
+        none => none.insert(template.player(player.number, &body, &gear)?),
+    };
+    let step = runner.step(
+        facts.record,
+        facts.frame_s,
+        RunnerFacts {
+            control: control_byte(player.status_effects.control(rules)),
+            body,
+            gear: &gear,
+            state,
+            cooldowns,
+            buses,
+            status_effects: held_status_effects(&player.status_effects, rules),
+            hit: hit.as_ref(),
+            builder: player
+                .travel
+                .camp_build
+                .as_ref()
+                .map_or(BUILDER_IDLE, CampBuild::builder_state),
+        },
+    )?;
+    let markers = MoveMarkers {
+        aiming: runner.marker(AIMS_BIT)?,
+        strafing: runner.marker(STRAFES_BIT)?,
+        force_walking: runner.marker(WALKS_BIT)?,
+    };
+    let gather_impact = runner.marker(GATHER_IMPACT_BIT)?;
+    let RunnerStep {
+        layers,
+        motion,
+        events,
+        status_effects,
+        status_effect_ends,
+        hands,
+        ignores,
+        shape: _,
+    } = step;
+    player.gather_impacts.note(gather_impact, now_ms);
+    player.abilities.set_markers(markers);
+    let events = player.script.note_immunity(events);
+    player.action_shields = player.script.shields();
+    let number = player.number;
+    let events = player.abilities.apply_script(
+        events,
+        (&mapped, tables),
+        &AbilityRecord {
+            player: number,
+            stats,
+            key: 0,
+            counter: facts.counter,
+            now_ms,
+            server_ms,
+        },
+    );
+    for id in status_effects {
+        player
+            .status_effects
+            .add_own(rules, id, (OWN_EFFECT_POTENCY, number), server_ms);
+    }
+    for end in status_effect_ends {
+        player
+            .status_effects
+            .take_off(rules, end.id, number, (end.one_stack, false), server_ms);
+    }
+    let hand_move = hand_change(before, hands)
+        .zip(player.gear.as_mut())
+        .map_or(HandMove::Kept, |(change, gear)| {
+            gear.take_hands(change, now_ms, unix_ns(server_ms))
+        });
+    Ok(RecordRun {
+        layers,
+        motion,
+        events,
+        hand_move,
+        ignores,
+    })
 }
 
 impl SimWorld {
@@ -71,6 +421,8 @@ impl SimWorld {
 
 #[cfg(test)]
 mod tests {
+    use nw_messages::gear::Hands;
+
     use super::super::tests::{connection, join, runner_world};
     use super::*;
 
@@ -101,5 +453,122 @@ mod tests {
             .open_interaction = Some((TARGET, Vec::new()));
         let open = world.script_world(entity).expect("the player");
         assert_eq!(open.interaction, Interaction::Entity);
+    }
+
+    /// The script's maps give the option it selects and whether it is out; maps it left as they
+    /// were change nothing.
+    #[test]
+    fn the_changed_hand_maps_name_the_option_and_the_draw() {
+        const SECOND: u32 = slot::MAIN_HAND_OPTION_2;
+        let maps = |active: u32, drawn: Option<u32>| {
+            let hands = Hands {
+                active: Some(active),
+                drawn,
+                ..Hands::default()
+            };
+            HandMaps {
+                active: hands.active(),
+                sheathed: hands.sheathed(),
+            }
+        };
+        let sheathed = maps(slot::MAIN_HAND_OPTION_1, None);
+        assert_eq!(hand_change(sheathed, sheathed), None);
+        assert_eq!(
+            hand_change(sheathed, maps(SECOND, Some(SECOND))),
+            Some((1, true))
+        );
+        assert_eq!(
+            hand_change(maps(SECOND, Some(SECOND)), maps(SECOND, None)),
+            Some((1, false))
+        );
+    }
+
+    /// Two steps that make the player immune count as two shields, and only the one with a text
+    /// shows it; each ends alone.
+    #[test]
+    fn each_immunity_ends_with_its_own_step() {
+        const DODGE: Option<u32> = Some(1);
+        const DOOR: Option<u32> = Some(2);
+        let event = |step, action| StepEvent { step, action };
+        let mut script = PlayerScript::default();
+        let kept = script.note_immunity(vec![
+            event(DODGE, StepAction::Immune(true, Some("Immune".to_owned()))),
+            event(DOOR, StepAction::Immune(true, None)),
+            event(DOOR, StepAction::UseItem),
+        ]);
+        assert_eq!(kept, [event(DOOR, StepAction::UseItem)]);
+        assert_eq!(
+            script.shields(),
+            Shields {
+                sources: 2,
+                shown: 1
+            }
+        );
+        script.note_immunity(vec![event(DODGE, StepAction::Immune(false, None))]);
+        assert_eq!(
+            script.shields(),
+            Shields {
+                sources: 1,
+                shown: 0
+            }
+        );
+    }
+}
+
+#[cfg(all(test, feature = "local-data"))]
+mod local_data_tests {
+    use std::sync::Arc;
+
+    use nw_messages::client_keys::{ClientControls, InputDevice};
+    use nw_sim_core::slayer_script::components::ComponentTables;
+
+    use super::super::tests::{NOW, connection, join, runner_world};
+    use super::*;
+    use crate::combat::test_support::test_scripts;
+
+    const FRAME_S: f32 = 1.0 / 30.0;
+    const SEA_M: f32 = -100.0;
+
+    /// A player of the world that presses no key runs its first record on the installed script:
+    /// its body layer plays a sequence, and it asks nothing of the world.
+    #[test]
+    fn a_player_of_the_world_runs_its_first_record() {
+        const COUNTER: u16 = 1;
+        let mut world = runner_world();
+        join(&mut world, 1, 0.0);
+        let entity = world.by_connection[&connection(1)];
+        let around = world.script_world(entity).expect("the player");
+        let vitals = *world.world.get::<Vitals>(entity).expect("its vitals");
+        let (data, content) = (Arc::clone(&world.combat.data), Arc::clone(&world.content));
+        let ground = Arc::clone(&world.ground);
+        let mut player = world.world.get_mut::<Player>(entity).expect("the player");
+        let among = AmongCharacters {
+            ground: &*ground as &dyn Ground,
+            characters: &[],
+            player_height_m: player.tracked.capsule_shape().height_m(),
+        };
+        let rest = ClientControls::new(InputDevice::Keys);
+        let run = run_record(
+            (
+                test_scripts().template().expect("the template"),
+                &ComponentTables::default(),
+            ),
+            (&data, &content),
+            &mut player,
+            &among,
+            RecordFacts {
+                record: &InputRecord::of_controls(COUNTER, &rest, &rest),
+                counter: COUNTER,
+                frame_s: FRAME_S,
+                clock_ms: NOW,
+                at_ms: (NOW, NOW),
+                vitals: &vitals,
+                world: &around,
+                sea_level_m: SEA_M,
+            },
+        )
+        .unwrap_or_else(|error| panic!("the record: {error}"));
+        assert!(run.layers[0].sequence.is_some(), "{:?}", run.layers[0]);
+        assert_eq!(run.hand_move, HandMove::Kept);
     }
 }
