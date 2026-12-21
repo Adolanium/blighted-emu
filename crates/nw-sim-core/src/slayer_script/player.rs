@@ -30,6 +30,7 @@ use nw_messages::client_input::ClientInputMsg;
 use nw_messages::paperdoll::SLOT_BITS_BYTES;
 
 use super::MachineError;
+use super::items::ItemFacts;
 use super::library::name_crc;
 use super::machine::{Arguments, Host, Machine, Returned, Target};
 use super::memory::{Pieces, Spans};
@@ -136,6 +137,12 @@ const BODY_GROUND_NORMAL: i64 = 0x600;
 ///   probe sets it when the body it hits is of the type `Character`
 ///   (`{962E37A1-3401-4672-B896-0A6157CFAC97}`, `FUN_140d62930`).
 const BODY_ON_CHARACTER: i64 = 0x611;
+/// - the output velocity, m/s (the entry `0x30`, `0x142a281c0`, gives its address): the
+///   integrate `FUN_142a29f70` stores there the velocity it moves the body by, along the ground;
+const BODY_OUTPUT_VELOCITY: i64 = 0x480;
+/// - the moved velocity, m/s (the entry `0x38`, `0x142a27a90`, gives its address): the physics
+///   update `FUN_142a256a0` stores there how far the body went in the step, over its time;
+const BODY_MOVED_VELOCITY: i64 = 0x5d0;
 /// - the velocity, m/s (the entry `0xa8`, `FUN_142a27d90`, copies its 16 bytes): the integrate
 ///   `FUN_142a29f70` sets it; its readers the script runs (the ALC's local velocity
 ///   `FUN_14483d440`) take x, y and z, and the reset `FUN_142a24260` clears all four lanes.
@@ -184,6 +191,14 @@ const ALC_SERVER_STATE_CAME: i64 = 0xef2;
 /// Where the ALC holds its game transform component: `FUN_144843310` sets it from the component
 /// cache's `GameTransformComponent` (cache field `0x118`, `FUN_1406e0330`).
 const ALC_TRANSFORM: i64 = 0xef8;
+/// Whether the AI ignores the ALC's entity (the interface's entry `0x1d8`, which the ctx's
+/// entry `0x1250` asks): the ALC's constructor clears it, and only the debug toggle
+/// `g_toggleIgnoredByAI` (`FUN_14484a330`) sets it, so it is clear for a player.
+const ALC_IGNORED_BY_AI: i64 = 0x1576;
+/// A byte the interface's entry `0x210` (`FUN_144841600`, which the ctx's entry `0x1698` asks:
+/// in the first time user experience) tests first. The ALC's constructor clears it with the
+/// byte before (`0x14482c14e`), and nothing else writes it.
+const ALC_NOT_FIRST_TIME: i64 = 0x17f1;
 const COMPONENT_TRANSFORM: i64 = 0x118;
 /// The transform component's transform interface (its constructor `FUN_14161c520` stores the
 /// table at its `+0x98`): its entry `0x48` (`FUN_140ca34a0`) gives the address of the world
@@ -318,7 +333,7 @@ pub const HOST_RUNS: [u64; 5] = [
 ];
 /// The client functions the host answers: the table leaves them out, so that the machine asks
 /// the host for them.
-pub const HOST_FUNCTIONS: [u64; 11] = [
+pub const HOST_FUNCTIONS: [u64; 17] = [
     STATUS_EFFECT_PUT_ON,
     STATUS_EFFECT_HELD,
     STATUS_EFFECT_CATEGORY_HELD,
@@ -330,7 +345,43 @@ pub const HOST_FUNCTIONS: [u64; 11] = [
     ITEM_DEFINITION,
     STACK_CONFIG_FLAG,
     WIDE_PREFIXED_READ,
+    GAME_EVENT,
+    FISHING_STATE_IS,
+    ENCUMBERED,
+    super::buses::ABILITY_DISABLED,
+    super::items::WEAPON_OF_HOLD,
+    super::items::ITEM_EQUIPPABLE,
 ];
+
+/// The ctx's entry `0x8f0` (`FUN_1448a4810`): (ctx, event, number, parameter); sends the event
+/// (`CAGE.OutOfStamina`) to the client's own screens. The server has none, so it does nothing.
+const GAME_EVENT: u64 = 0x1_448a_4810;
+/// The ctx's entry `0x1518` (`FUN_144897bc0`): (ctx, state); whether the fishing state of the
+/// current input record ([`RECORD_FISHING`]) is the one asked for. With the console variable
+/// `javelin.fishing.enable-fishing` off it is true for state 0 whatever the record holds; the
+/// record of a player who cannot fish holds 0, so the host needs no variable.
+const FISHING_STATE_IS: u64 = 0x1_4489_7bc0;
+/// The input record's fishing state, a byte.
+const RECORD_FISHING: i64 = 0x470;
+/// The ctx's entry `0x1330` (`FUN_144897990`): (ctx, share, immobilized, most); asks the
+/// `PlayerComponent`'s interface (entry `0x68`) whether the bag weighs more than a share of its
+/// limit: the second argument, a float, or with the third [`IMMOBILIZED_SCALE`] (the
+/// `PlayerDataManager`'s entry `0x618`: the same read as `IfEncumbered`, `FUN_142c0faf0`). The
+/// fourth takes the manager's entry `0x620`, which the server does not know: it stops the run.
+const ENCUMBERED: u64 = 0x1_4489_7990;
+/// `Encumbrance Immobilization Modifier` (`playerbaseattributes.pbadb`).
+const IMMOBILIZED_SCALE: f32 = 1.5;
+const ENCUMBERED_SHARE: usize = 1;
+const ENCUMBERED_IMMOBILIZED: usize = 2;
+const ENCUMBERED_MOST: usize = 3;
+const ENCUMBERED_MOST_ARGUMENT: u8 = 4;
+const CTX_PLAYER_COMPONENT: i64 = 0x68;
+const PLAYER_COMPONENT_INTERFACE: i64 = 0x98;
+const PLAYER_ENCUMBERED_ENTRY: i64 = 0x68;
+/// The ALC interface's entry `0x938` (`FUN_14483fc30`), a float: the terrain height at the
+/// body, at least the ALC's `+0x18b8`. The ALC's constructor `FUN_14482b130` sets that to the
+/// least positive float, and nothing else writes it. The ctx's entry `0x1020` asks it.
+const GROUND_HEIGHT: u64 = 0x1_4483_fc30;
 
 /// Where the ALC holds its client facet: the facet maker `FUN_1448394e0` makes the
 /// `ActionListComponentClientFacet` (`FUN_14482c2b0`) and stores it here. The ALC's entry
@@ -390,6 +441,8 @@ const ENTITY_REF_ID: i64 = 0x20;
 const NO_ENTITY: u128 = 0xffff_ffff;
 /// The name of the player prefab's main entity.
 const MAIN_ENTITY_NAME: &str = "RootPlayer";
+/// The name of the prefab's child that has the paperdoll.
+const INVENTORY_ENTITY_NAME: &str = "Inventory";
 /// The builder's client facet's structure interface and its table (the facet's constructor
 /// `FUN_1447c5d20`), and the reference to the structure the player places (`+0x80`, the same
 /// constructor: no entity, no name, id [`NO_ENTITY`]). The interface's entry `0x70`
@@ -470,16 +523,14 @@ const PAPERDOLL_ATTACHED: i64 = 0x1d8;
 /// equip-load status effects of the category. The server fills it with its own category
 /// ([`crate::EquipLoad`], in the client's order).
 const PAPERDOLL_EQUIP_LOAD: i64 = 0x2690;
-/// The entity id of the paperdoll's entity ref: the component base (`FUN_141619050`) holds a
-/// `LocalEntityRef` at `+0x38` (its table `0x147fc5f90`; `FUN_1417cd450` names its `+0x20`
-/// `entityId`, and `FUN_1417db510` finds the entity by it in the `MB::ClientContext`), unset
-/// `0x0000_0000_ffff_ffff`. The ctx's entry `0x5a0` (`FUN_144894ea0`) reads it, and the script
-/// binds its paperdoll handler to it (`FUN_141e4b7b0`), where the paperdoll's update sends its
-/// equip load changes (`FUN_146639b70`). The ref is the component's own entity, as the status
-/// effects' ref is the entity the ctx's entry `0xb58` puts effects on (Inferred): the paperdoll's
-/// is the prefab's child `Inventory`, whose id the client makes from the main entity's with
-/// [`nw_messages::facet::component::INVENTORY_CHILD`].
-const PAPERDOLL_ENTITY_ID: i64 = 0x58;
+/// The paperdoll's weapon states, one for each of [`AMMO_SLOTS`] (`0x1485175a8`): the loaded
+/// ammo is the byte at a state's `+0x10` (the interface's entry `0x338`, `0x146801950`, gives
+/// it for the slot, which the ctx's entry `0x10a8` asks; `FUN_1467ad0e0` takes the ammo of a
+/// shot from it, and `FUN_1468394a0` sets it from the server's state).
+const PAPERDOLL_WEAPON_STATES: i64 = 0x2850;
+const WEAPON_STATE_BYTES: i64 = 0x60;
+const WEAPON_STATE_AMMO: i64 = 0x10;
+const AMMO_SLOTS: std::ops::RangeInclusive<u32> = 0x18..=0x1a;
 /// The table's entry `0x130` (`FUN_146800290`): the address of the hold of the item in a slot
 /// below [`PAPERDOLL_SLOTS`] (the item, then its count's holder; `FUN_14682fd10` finds it in the
 /// paperdoll's item map), and for any other slot, and a slot with no item, the address of an
@@ -654,6 +705,8 @@ pub struct PlayerHost {
     shape: CapsuleShape,
     /// The objects of the item of each slot the player wore one in ([`set_gear`]).
     worn: BTreeMap<u32, WornObjects>,
+    /// What the script asks of each worn item past its classes, by slot.
+    pub(super) item_facts: BTreeMap<u32, ItemFacts>,
     /// The id CRCs of the status effects the script put on, in order, since the server last
     /// took them.
     status_effects: Vec<u32>,
@@ -665,6 +718,10 @@ pub struct PlayerHost {
     stack_config: KeyStack,
     /// The component interfaces the server answers ([`super::components`]).
     pub(super) components: super::components::Components,
+    /// The terrain's height at the body, none where the server has no terrain.
+    terrain_height_m: Option<f32>,
+    /// The bus handlers the server answers ([`super::buses`]).
+    pub(super) buses: super::buses::PlayerBuses,
 }
 
 /// A status effect the player holds, as the client's `StatusEffectsComponent` knows it: the
@@ -720,7 +777,35 @@ impl PlayerHost {
             status_effect_ends: Vec::new(),
             stack_config,
             components: super::components::Components::default(),
+            item_facts: BTreeMap::new(),
+            terrain_height_m: None,
+            buses: super::buses::PlayerBuses::default(),
         }
+    }
+
+    /// Sets what the ctx's bus handlers say of the player.
+    pub fn set_buses(&mut self, buses: super::buses::PlayerBuses) {
+        self.buses = buses;
+    }
+
+    /// The number of the input action whose name CRC is `name`.
+    pub(super) fn input_number(&self, name: u32) -> Option<u32> {
+        let number = self.inputs.iter().position(|input| *input == name)?;
+        u32::try_from(number).ok()
+    }
+
+    /// Gives the interface at `interface` a table of its own that holds `methods`: each the
+    /// slot of a client method and the method.
+    pub(super) fn interface(
+        &mut self,
+        interface: Address,
+        methods: &[(i64, u64)],
+    ) -> Result<(), MachineError> {
+        let table = self.object();
+        for (slot, method) in methods {
+            self.fill(table.at(*slot), QWORD, Value::Code(Code::Function(*method)))?;
+        }
+        self.fill(interface, QWORD, Value::Address(table))
     }
 
     /// Takes the id CRCs of the status effects the script put on since the last take, in order,
@@ -793,6 +878,15 @@ impl PlayerHost {
         Ok(())
     }
 
+    /// What the script asks of the worn item at `item`.
+    pub(super) fn facts_of(&self, item: Address) -> Result<&ItemFacts, MachineError> {
+        self.worn
+            .iter()
+            .find(|(_, worn)| worn.item == item)
+            .and_then(|(slot, _)| self.item_facts.get(slot))
+            .ok_or(MachineError::NotAddress(Value::Address(item)))
+    }
+
     /// The objects of the item in `slot`, made the first time: its hold, the item with the
     /// table of the server's items, and its definition.
     fn worn_objects(&mut self, slot: u32) -> Result<WornObjects, MachineError> {
@@ -853,7 +947,10 @@ impl Host for PlayerHost {
         target: Target,
         arguments: &Arguments,
     ) -> Result<Returned, MachineError> {
-        if let Some(answered) = super::components::answer(machine, target, arguments) {
+        if let Some(answered) = super::components::answer(machine, target, arguments)
+            .or_else(|| super::buses::answer(machine, target, arguments))
+            .or_else(|| super::items::answer(machine, target, arguments))
+        {
             return answered;
         }
         match target {
@@ -867,13 +964,8 @@ impl Host for PlayerHost {
                 Ok(Returned::integer(Value::Bits(TRUE)))
             }
             Target::Code(Code::Function(INPUT_MAP_NUMBER)) => {
-                let crc = arguments.integers[1].bits()? & u128::from(u32::MAX);
-                let number = machine
-                    .host
-                    .inputs
-                    .iter()
-                    .position(|input| u128::from(*input) == crc)
-                    .map_or(NO_INPUT, |number| number as u128);
+                let crc = (arguments.integers[1].bits()? & u128::from(u32::MAX)) as u32;
+                let number = machine.host.input_number(crc).map_or(NO_INPUT, u128::from);
                 Ok(Returned::integer(Value::Bits(number)))
             }
             Target::Code(Code::Function(STATUS_EFFECT_PUT_ON)) => {
@@ -983,6 +1075,48 @@ impl Host for PlayerHost {
                     &Arguments::integers(&[record, input, Value::Bits(0)]),
                 )
             }
+            Target::Code(Code::Function(GAME_EVENT)) => Ok(Returned::integer(Value::Bits(0))),
+            Target::Code(Code::Function(FISHING_STATE_IS)) => {
+                let ctx = arguments.integers[0].address()?;
+                let alc = machine.read(ctx.at(CTX_ALC), QWORD)?.address()?;
+                let record = machine.read(alc.at(ALC_INPUT_RECORD), QWORD)?.address()?;
+                let state = machine.read(record.at(RECORD_FISHING), BYTE)?.bits()?;
+                let asked = arguments.integers[1].bits()? & u128::from(u8::MAX);
+                Ok(Returned::integer(Value::Bits(u128::from(state == asked))))
+            }
+            Target::Code(Code::Function(ENCUMBERED)) => {
+                if flag(arguments.integers[ENCUMBERED_MOST])? {
+                    return Err(MachineError::Unanswered {
+                        function: ENCUMBERED,
+                        argument: ENCUMBERED_MOST_ARGUMENT,
+                    });
+                }
+                let share = if flag(arguments.integers[ENCUMBERED_IMMOBILIZED])? {
+                    float(IMMOBILIZED_SCALE)
+                } else {
+                    arguments.floats[ENCUMBERED_SHARE]
+                };
+                let ctx = arguments.integers[0].address()?;
+                let player = machine.read(ctx.at(CTX_PLAYER_COMPONENT), QWORD)?;
+                let interface = player.address()?.at(PLAYER_COMPONENT_INTERFACE);
+                let table = machine.read(interface, QWORD)?.address()?;
+                let mut asked = Arguments::integers(&[Value::Address(interface)]);
+                asked.floats[ENCUMBERED_SHARE] = share;
+                machine.call(
+                    Target::Slot {
+                        table,
+                        slot: PLAYER_ENCUMBERED_ENTRY,
+                    },
+                    &asked,
+                )
+            }
+            Target::Code(Code::Function(GROUND_HEIGHT)) => {
+                let terrain = machine.host.terrain_height_m.unwrap_or(f32::MIN_POSITIVE);
+                Ok(Returned {
+                    integer: Value::Bits(0),
+                    float: float(terrain.max(f32::MIN_POSITIVE)),
+                })
+            }
             Target::Code(Code::Function(FACET_RESIZE)) => {
                 let resize = arguments.integers[1].bits()? & u128::from(u32::MAX);
                 machine.host.shape = usize::try_from(resize)
@@ -1067,6 +1201,12 @@ pub struct PlayerBody {
     pub on_character: bool,
     /// The velocity, m/s.
     pub velocity: [f32; 3],
+    /// The velocity the last step moved the body by, along the ground, m/s.
+    pub output_velocity: [f32; 3],
+    /// How far the body went in the last step, over its time, m/s.
+    pub moved_velocity: [f32; 3],
+    /// The terrain's height at the body, none where there is no terrain.
+    pub terrain_height_m: Option<f32>,
     /// The yaw of the way the body faces, radians, in the camera's yaw frame
     /// ([`crate::character::yaw_axes`]).
     pub yaw: f32,
@@ -1090,13 +1230,17 @@ pub struct PlayerGear {
 }
 
 /// An item a player wears.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WornItem {
     /// Its paperdoll slot.
     pub slot: u32,
     /// The item classes of its definition (`ItemClass`, split; the client's names with no
     /// `eItemClass_`).
     pub classes: Vec<String>,
+    /// What else the script asks of it.
+    pub facts: ItemFacts,
+    /// The ammo loaded in it.
+    pub loaded_ammo: u8,
 }
 
 /// The objects of a player's script: its ALC, its ctx, its input record, its input history, its
@@ -1180,9 +1324,12 @@ pub fn make_player(
         QWORD,
         Value::Code(Code::Function(ITEM_DEFINITION)),
     )?;
+    super::buses::make(host, ctx)?;
     let transform = components[cache_index(COMPONENT_TRANSFORM)].address()?;
     host.fill(alc.at(ALC_TRANSFORM), QWORD, Value::Address(transform))?;
-    host.fill(alc.at(ALC_DIVIDES), BYTE, Value::Bits(0))?;
+    for clear in [ALC_DIVIDES, ALC_IGNORED_BY_AI, ALC_NOT_FIRST_TIME] {
+        host.fill(alc.at(clear), BYTE, Value::Bits(0))?;
+    }
     host.fill(alc.at(ALC_SERVER_STATE_CAME), BYTE, Value::Bits(0))?;
     host.fill(alc.at(ALC_COLLISION_IGNORES), DWORD, Value::Bits(0))?;
     host.fill(
@@ -1198,12 +1345,13 @@ pub fn make_player(
         QWORD,
         program(PAPERDOLL_INTERFACE_TABLE),
     )?;
+    // The ctx's entry `0x5a0` (`FUN_144894ea0`) reads the id of the paperdoll's own entity, and
+    // the script binds its paperdoll handler to it (`FUN_141e4b7b0`), where the paperdoll's
+    // update sends its equip load changes (`FUN_146639b70`): the prefab's child `Inventory`,
+    // whose id the client makes from the main entity's (Inferred).
     let inventory = host.entity ^ nw_messages::facet::component::INVENTORY_CHILD;
-    host.fill(
-        paperdoll.at(PAPERDOLL_ENTITY_ID),
-        QWORD,
-        Value::Bits(u128::from(inventory)),
-    )?;
+    let paperdoll_facet = make_faceted(host, paperdoll, inventory, INVENTORY_ENTITY_NAME)?;
+    host.interface(paperdoll_facet, &[super::items::KEEPS_OLD_STATE])?;
     make_slot_database(host, paperdoll, &script.paperdoll_slots)?;
     let (history, rings) = make_history(host)?;
     host.fill(alc.at(ALC_INPUT_HISTORY), QWORD, Value::Address(history))?;
@@ -1440,12 +1588,14 @@ pub fn set_body(
         BYTE,
         Value::Bits(u128::from(body.on_character)),
     )?;
-    let [velocity_x, velocity_y, velocity_z] = body.velocity;
-    host.fill(
-        at.at(BODY_VELOCITY),
-        VECTOR,
-        floats([velocity_x, velocity_y, velocity_z, 0.0]),
-    )?;
+    for (field, [x, y, z]) in [
+        (BODY_VELOCITY, body.velocity),
+        (BODY_OUTPUT_VELOCITY, body.output_velocity),
+        (BODY_MOVED_VELOCITY, body.moved_velocity),
+    ] {
+        host.fill(at.at(field), VECTOR, floats([x, y, z, 0.0]))?;
+    }
+    host.terrain_height_m = body.terrain_height_m;
     let ([forward_x, forward_y], [right_x, right_y]) = crate::character::yaw_axes(body.yaw);
     let rows = [
         [right_x, forward_x, 0.0, x],
@@ -1509,9 +1659,27 @@ pub fn set_gear(
         BYTE,
         Value::Bits(u128::from(gear.equip_load as u8)),
     )?;
+    host.item_facts = gear
+        .worn
+        .iter()
+        .map(|item| (item.slot, item.facts.clone()))
+        .collect();
     let held: Vec<Address> = host.worn.values().map(|worn| worn.hold).collect();
     for hold in held {
         host.fill(hold.at(HOLD_ITEM), QWORD, Value::Bits(0))?;
+    }
+    for (state, slot) in (0..).zip(AMMO_SLOTS) {
+        let loaded = gear
+            .worn
+            .iter()
+            .find(|item| item.slot == slot)
+            .map_or(0, |item| item.loaded_ammo);
+        let at = PAPERDOLL_WEAPON_STATES + state * WEAPON_STATE_BYTES + WEAPON_STATE_AMMO;
+        host.fill(
+            objects.paperdoll.at(at),
+            BYTE,
+            Value::Bits(u128::from(loaded)),
+        )?;
     }
     for (slot, words) in worn {
         if slot >= PAPERDOLL_SLOTS {
@@ -1609,7 +1777,7 @@ fn flag(value: Value) -> Result<bool, MachineError> {
 }
 
 /// The slot a paperdoll function is called for: its second argument, a 32-bit signed number.
-fn slot_argument(arguments: &Arguments) -> Result<i32, MachineError> {
+pub(super) fn slot_argument(arguments: &Arguments) -> Result<i32, MachineError> {
     Ok((arguments.integers[1].bits()? as u32).cast_signed())
 }
 
@@ -1652,18 +1820,7 @@ fn make_components(host: &mut PlayerHost, alc: Address) -> Result<Vec<Value>, Ma
 /// Fills the `BuilderComponent` `builder`: its reference to the main entity, named, and its
 /// client facet with no structure to place ([`FACETED_OWN_ENTITY`], [`BUILDER_STRUCTURE`]).
 fn make_builder(host: &mut PlayerHost, builder: Address) -> Result<(), MachineError> {
-    let entity = host.object();
-    let name = host.text(MAIN_ENTITY_NAME)?;
-    let own = builder.at(FACETED_OWN_ENTITY);
-    make_entity_ref(
-        host,
-        own,
-        Value::Address(entity),
-        name,
-        u128::from(host.entity),
-    )?;
-    let facet = host.object();
-    host.fill(builder.at(FACETED_FACET), QWORD, Value::Address(facet))?;
+    let facet = make_faceted(host, builder, host.entity, MAIN_ENTITY_NAME)?;
     host.fill(
         facet.at(BUILDER_STRUCTURE_INTERFACE),
         QWORD,
@@ -1672,6 +1829,28 @@ fn make_builder(host: &mut PlayerHost, builder: Address) -> Result<(), MachineEr
     host.fill(builder.at(BUILDER_PLACING), BYTE, Value::Bits(0))?;
     let structure = facet.at(BUILDER_STRUCTURE);
     make_entity_ref(host, structure, Value::Bits(0), Value::Bits(0), NO_ENTITY)
+}
+
+/// Fills the reference of `component` to its own entity, the one of the id `entity` and `name`, and
+/// gives it a client facet ([`FACETED_OWN_ENTITY`], [`FACETED_FACET`]). Gives the facet.
+fn make_faceted(
+    host: &mut PlayerHost,
+    component: Address,
+    entity: u64,
+    name: &str,
+) -> Result<Address, MachineError> {
+    let own = host.object();
+    let name = host.text(name)?;
+    make_entity_ref(
+        host,
+        component.at(FACETED_OWN_ENTITY),
+        Value::Address(own),
+        name,
+        u128::from(entity),
+    )?;
+    let facet = host.object();
+    host.fill(component.at(FACETED_FACET), QWORD, Value::Address(facet))?;
+    Ok(facet)
 }
 
 /// Fills the `LocalEntityRef` at `at` with `entity`, `name` and the id `id`, its name held by
@@ -2027,6 +2206,8 @@ mod local_data_tests {
 
     use super::*;
     use crate::slayer_script::build_template;
+    use crate::slayer_script::buses::{self, PlayerBuses, PlayerGameModes, Warfare};
+    use crate::slayer_script::items::ItemUse;
 
     /// The ctx's slot that tests an input of the current input record (`FUN_144898c50`).
     const INPUT_ON: i64 = 0x770;
@@ -2064,6 +2245,9 @@ mod local_data_tests {
         ground_normal: [0.0, 0.6, 0.8],
         on_character: false,
         velocity: [1.5, -2.0, 0.0],
+        output_velocity: [1.25, -1.75, 0.5],
+        moved_velocity: [1.0, -1.5, 0.25],
+        terrain_height_m: Some(83.5),
         yaw: 0.5,
     };
 
@@ -2100,6 +2284,19 @@ mod local_data_tests {
     const MAIN_HAND_1: u32 = 0x18;
     const MAIN_HAND_2: u32 = 0x19;
     const OFF_HAND_1: u32 = 0x1b;
+    const LOADED_ARROWS: u8 = 3;
+    /// A weapon the player may have in the hand, which is nothing to use.
+    const HELD_WEAPON: ItemFacts = ItemFacts {
+        weapon: true,
+        equippable: true,
+        usable: ItemUse {
+            now: false,
+            combat: true,
+            mount: true,
+            loot_limit: true,
+        },
+        gathers: Vec::new(),
+    };
 
     /// A player with a sword in main-hand option 1 and a bow in option 2, with option `drawn`
     /// selected and in the hand and the other weapon slots sheathed, as the server sends the
@@ -2114,10 +2311,14 @@ mod local_data_tests {
                 WornItem {
                     slot: MAIN_HAND_1,
                     classes: classes(&["EquippableMainHand", "Sword", "Melee"]),
+                    facts: HELD_WEAPON,
+                    loaded_ammo: 0,
                 },
                 WornItem {
                     slot: MAIN_HAND_2,
                     classes: classes(&["EquippableTwoHand", "Bow", "Ranged"]),
+                    facts: HELD_WEAPON,
+                    loaded_ammo: LOADED_ARROWS,
                 },
             ],
             equip_load: EquipLoad::Slow,
@@ -2168,6 +2369,14 @@ mod local_data_tests {
         )
     }
 
+    /// `given` as the client passes integers: the first in registers, the others on the stack.
+    fn windows_arguments(given: &[Value]) -> Arguments {
+        const REGISTERS: usize = 4;
+        let mut arguments = Arguments::integers(&given[..given.len().min(REGISTERS)]);
+        arguments.stack = given.iter().skip(REGISTERS).copied().collect();
+        arguments
+    }
+
     /// Calls the entry `slot` of the table of `object` with `object` and `arguments`.
     fn object_slot(
         machine: &mut Machine<'_, PlayerHost>,
@@ -2179,7 +2388,7 @@ mod local_data_tests {
         given.extend(arguments);
         let table = machine.read(object, QWORD).unwrap().address().unwrap();
         machine
-            .call(Target::Slot { table, slot }, &Arguments::integers(&given))
+            .call(Target::Slot { table, slot }, &windows_arguments(&given))
             .unwrap()
             .integer
     }
@@ -2526,7 +2735,7 @@ mod local_data_tests {
             .unwrap();
         let mut given = vec![Value::Address(objects.ctx), Value::Address(name)];
         given.extend(more);
-        machine.call(Target::Slot { table, slot }, &Arguments::integers(&given))
+        machine.call(Target::Slot { table, slot }, &windows_arguments(&given))
     }
 
     /// `equipload_ccdurreduction_heavy`.
@@ -2621,6 +2830,197 @@ mod local_data_tests {
             )),
             0
         );
+    }
+
+    /// The ctx's entries that call its bus handlers give the server's values of the player: its
+    /// abilities (`0x10f0`: learned for the held weapon, learned, on), the ability keys
+    /// (`0x1100`), the game modes (`0x15b0`), a touched character (`0x13c0`), the auto traverse
+    /// option (`0x1400`), a housing placement (`0x1410`) and an unstuck (`0x1428`).
+    #[test]
+    fn the_script_reads_the_bus_handlers() {
+        const HAS_ABILITY: i64 = 0x10f0;
+        const ABILITY_INPUT: i64 = 0x1100;
+        const IN_GAME_MODE: i64 = 0x15b0;
+        const TOUCHES: i64 = 0x13c0;
+        const AUTO_TRAVERSE: i64 = 0x1400;
+        const PLACING_HOUSING: i64 = 0x1410;
+        const UNSTUCK: i64 = 0x1428;
+        const HELD: &str = "Ability_Sword_Whirlwind";
+        const OTHER: &str = "Ability_Bow_Multishot";
+        const PASSIVE: &str = "Passive_Sword_Bleed";
+        let crc = |name: &str| name_crc(name.as_bytes());
+        let (mut machine, objects) = player_machine();
+        let ask = |machine: &mut Machine<'_, PlayerHost>, slot, name: &str, rest: &[u128]| {
+            let more: Vec<Value> = rest.iter().map(|value| Value::Bits(*value)).collect();
+            let answer = named_ctx_slot(machine, &objects, slot, crc(name), &more).unwrap();
+            low_byte(answer.integer)
+        };
+        let plain = |machine: &mut Machine<'_, PlayerHost>, slot, rest: &[u128]| {
+            let arguments: Vec<Value> = rest.iter().map(|value| Value::Bits(*value)).collect();
+            low_byte(ctx_slot(machine, &objects, slot, &arguments))
+        };
+        assert_eq!(ask(&mut machine, HAS_ABILITY, HELD, &[OFF, OFF]), OFF);
+        assert_eq!(ask(&mut machine, IN_GAME_MODE, "Any", &[]), OFF);
+        assert_eq!(plain(&mut machine, TOUCHES, &[OFF, ON]), OFF);
+        machine.host.set_buses(PlayerBuses {
+            abilities: buses::PlayerAbilities {
+                held: vec![crc(HELD)],
+                learned: vec![crc(HELD), crc(OTHER)],
+                on: vec![crc(PASSIVE)],
+                mapped: [None, Some(crc(HELD)), Some(crc(OTHER))],
+            },
+            placing_housing: true,
+            auto_traverse: true,
+            unstuck: true,
+            game_modes: PlayerGameModes {
+                modes: vec!["OutpostRush".to_owned()],
+                warfare: Some(Warfare::Invasion),
+            },
+            touches_character: true,
+        });
+        for (name, held, learned, on) in [
+            (HELD, ON, ON, OFF),
+            (OTHER, OFF, ON, OFF),
+            (PASSIVE, OFF, OFF, ON),
+        ] {
+            assert_eq!(
+                ask(&mut machine, HAS_ABILITY, name, &[OFF, OFF]),
+                held,
+                "{name}"
+            );
+            assert_eq!(
+                ask(&mut machine, HAS_ABILITY, name, &[ON, OFF]),
+                learned,
+                "{name}"
+            );
+            assert_eq!(
+                ask(&mut machine, HAS_ABILITY, name, &[OFF, ON]),
+                on,
+                "{name}"
+            );
+        }
+        for (mode, inside) in [
+            ("Any", ON),
+            ("OutpostRush", ON),
+            ("Invasion", ON),
+            ("War", OFF),
+        ] {
+            assert_eq!(ask(&mut machine, IN_GAME_MODE, mode, &[]), inside, "{mode}");
+        }
+        assert_eq!(plain(&mut machine, TOUCHES, &[OFF, ON]), ON);
+        assert_eq!(plain(&mut machine, AUTO_TRAVERSE, &[]), ON);
+        assert_eq!(plain(&mut machine, PLACING_HOUSING, &[]), ON);
+        assert_eq!(plain(&mut machine, UNSTUCK, &[]), ON);
+        let pressed = record_of(&[nw_messages::abilities::ABILITY_KEYS[1]]);
+        give_record(&mut machine, &objects, pressed, CONTROL_FREE).unwrap();
+        assert_eq!(ask(&mut machine, ABILITY_INPUT, HELD, &[OFF, OFF, OFF]), ON);
+        assert_eq!(
+            ask(&mut machine, ABILITY_INPUT, OTHER, &[OFF, OFF, OFF]),
+            OFF
+        );
+    }
+
+    /// The ctx's entries read what the server's body, items and record hold: the output and the
+    /// moved velocity (`0x5c8`, `0x5d0`), the ground's height and the body's height above it
+    /// (`0x1020`, `0x1028`), the angle of the ground (`0xa50`), the loaded ammo (`0x10a8`),
+    /// the use tests of an item (`0x1398`), a gathering tool (`0xe48`), a weapon that may be in the hand (`0x1430`) and the
+    /// fishing state (`0x1518`); and the client flags no player has are clear (`0x1250`,
+    /// `0x1698`).
+    #[test]
+    fn the_script_reads_the_body_and_the_items() {
+        const OUTPUT_VELOCITY: i64 = 0x5c8;
+        const MOVED_VELOCITY: i64 = 0x5d0;
+        const GROUND: i64 = 0x1020;
+        const GROUND_BELOW: i64 = 0x1028;
+        const STEEPER_THAN: i64 = 0xa50;
+        const HAS_LOADED: i64 = 0x10a8;
+        const USABLE: i64 = 0x1398;
+        const HAND_EQUIPPABLE: i64 = 0x1430;
+        const FISHING_STATE: i64 = 0x1518;
+        const KEEPS_OLD_GEAR: i64 = 0x1438;
+        const HAS_TOOL: i64 = 0xe48;
+        const IGNORED_BY_AI: i64 = 0x1250;
+        const GROUND_ANGLE_DEGREES: f32 = 36.87;
+        let (mut machine, objects) = player_machine();
+        for (slot, velocity) in [
+            (OUTPUT_VELOCITY, BODY.output_velocity),
+            (MOVED_VELOCITY, BODY.moved_velocity),
+        ] {
+            let out = machine.host.object();
+            ctx_slot(
+                &mut machine,
+                &objects,
+                slot,
+                &[Value::Address(out), Value::Bits(OFF)],
+            );
+            let [x, y, z] = velocity;
+            let read = machine.read(out, VECTOR).unwrap();
+            assert_eq!(read, floats([x, y, z, 0.0]), "{slot:#x}");
+        }
+        let number = |machine: &mut Machine<'_, PlayerHost>, slot| {
+            let table = Value::Address(objects.ctx);
+            let at = machine.read(objects.ctx, QWORD).unwrap().address().unwrap();
+            let target = Target::Slot { table: at, slot };
+            let answer = machine.call(target, &Arguments::integers(&[table]));
+            answer.unwrap().float.float().unwrap()
+        };
+        let terrain = BODY.terrain_height_m.unwrap();
+        assert_eq!(number(&mut machine, GROUND), terrain);
+        assert_eq!(
+            number(&mut machine, GROUND_BELOW),
+            terrain - (BODY.place[2] - BODY.ground_distance_m)
+        );
+        for (degrees, steeper) in [
+            (GROUND_ANGLE_DEGREES - 1.0, ON),
+            (GROUND_ANGLE_DEGREES + 1.0, OFF),
+        ] {
+            let mut arguments = Arguments::integers(&[Value::Address(objects.ctx)]);
+            arguments.floats[1] = float(degrees);
+            let table = machine.read(objects.ctx, QWORD).unwrap().address().unwrap();
+            let target = Target::Slot {
+                table,
+                slot: STEEPER_THAN,
+            };
+            let answer = machine.call(target, &arguments).unwrap();
+            assert_eq!(low_byte(answer.integer), steeper, "{degrees}");
+        }
+        let ask = |machine: &mut Machine<'_, PlayerHost>, slot, rest: &[u128]| {
+            let given: Vec<Value> = rest.iter().map(|value| Value::Bits(*value)).collect();
+            low_byte(ctx_slot(machine, &objects, slot, &given))
+        };
+        assert_eq!(ask(&mut machine, IGNORED_BY_AI, &[]), OFF);
+        assert_eq!(ask(&mut machine, FISHING_STATE, &[OFF]), ON);
+        assert_eq!(ask(&mut machine, FISHING_STATE, &[ON]), OFF);
+        assert_eq!(ask(&mut machine, HAS_LOADED, &[]), OFF);
+        set_gear(&mut machine, &objects, &gear(MAIN_HAND_2)).unwrap();
+        assert_eq!(
+            ask(&mut machine, HAS_LOADED, &[]),
+            u128::from(LOADED_ARROWS)
+        );
+        let bow = u128::from(MAIN_HAND_2);
+        assert_eq!(ask(&mut machine, HAND_EQUIPPABLE, &[bow]), ON);
+        assert_eq!(ask(&mut machine, KEEPS_OLD_GEAR, &[]), OFF);
+        assert_eq!(ask(&mut machine, USABLE, &[bow, OFF, OFF, OFF]), OFF);
+        let skinning = name_crc(b"Skinning");
+        let has_tool = |machine: &mut Machine<'_, PlayerHost>| {
+            let answer = named_ctx_slot(machine, &objects, HAS_TOOL, skinning, &[]);
+            low_byte(answer.unwrap().integer)
+        };
+        assert_eq!(has_tool(&mut machine), OFF);
+        let mut usable = gear(MAIN_HAND_2);
+        usable.worn[0].facts.gathers = vec![skinning];
+        usable.worn[1].facts.usable = ItemUse {
+            now: true,
+            combat: false,
+            mount: true,
+            loot_limit: true,
+        };
+        usable.worn[1].facts.equippable = false;
+        set_gear(&mut machine, &objects, &usable).unwrap();
+        assert_eq!(has_tool(&mut machine), ON);
+        assert_eq!(ask(&mut machine, USABLE, &[bow, OFF, ON, ON]), ON);
+        assert_eq!(ask(&mut machine, USABLE, &[bow, ON, OFF, OFF]), OFF);
+        assert_eq!(ask(&mut machine, HAND_EQUIPPABLE, &[bow]), OFF);
     }
 
     /// The ALC's interface entry `0x320` (`FUN_14484a120`) adds one to the collision ignore

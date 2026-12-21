@@ -105,6 +105,8 @@ const MEMORY_MOVE: &str = "VCRUNTIME140.dll!memmove";
 const NETWORK_TO_HOST_SHORT: &str = "WS2_32.dll!#15";
 /// `ntohl`, export 14 of `WS2_32.dll`: the same for a 32-bit integer.
 const NETWORK_TO_HOST_LONG: &str = "WS2_32.dll!#14";
+/// The arc cosine of a single.
+const ARC_COSINE: &str = "api-ms-win-crt-math-l1-1-0.dll!acosf";
 /// A slim reader/writer lock: a pointer-size word, 0 when free.
 const LOCK_FREE: u128 = 0;
 const LOCK_HELD: u128 = 1;
@@ -187,6 +189,8 @@ pub enum Library {
     MemoryCopy,
     /// [`SINE_COSINE`]: (x, a float argument); gives sin x and cos x.
     SineCosine,
+    /// [`ARC_COSINE`]: (x, a float argument).
+    ArcCosine,
     /// [`NETWORK_TO_HOST_SHORT`]: (a 16-bit integer); its two bytes swapped.
     NetworkToHostShort,
     /// [`NETWORK_TO_HOST_LONG`]: (a 32-bit integer); its four bytes in reverse order.
@@ -207,9 +211,11 @@ impl Library {
     #[must_use]
     pub const fn integer_arguments(self) -> u8 {
         match self {
-            Self::Environment | Self::InvalidParameter | Self::ReportFailure | Self::SineCosine => {
-                0
-            }
+            Self::Environment
+            | Self::InvalidParameter
+            | Self::ReportFailure
+            | Self::SineCosine
+            | Self::ArcCosine => 0,
             Self::AtExit
             | Self::NameCrc
             | Self::AllocatorOf
@@ -279,6 +285,7 @@ impl Library {
             LENGTH_ERROR => Self::LengthError,
             MEMORY_SET => Self::MemorySet,
             MEMORY_COPY | MEMORY_MOVE => Self::MemoryCopy,
+            ARC_COSINE => Self::ArcCosine,
             NETWORK_TO_HOST_SHORT => Self::NetworkToHostShort,
             NETWORK_TO_HOST_LONG => Self::NetworkToHostLong,
             _ => return None,
@@ -431,6 +438,13 @@ impl Library {
                 Ok(Returned::integer(Value::Bits(u128::from(
                     long.swap_bytes(),
                 ))))
+            }
+            Self::ArcCosine => {
+                let x = arguments.floats[0].float()?;
+                Ok(Returned {
+                    integer: Value::Bits(0),
+                    float: Value::Bits(u128::from(x.acos().to_bits())),
+                })
             }
             Self::SineCosine => {
                 let x = f64::from(f32::from_bits(
