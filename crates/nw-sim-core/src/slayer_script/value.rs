@@ -393,6 +393,20 @@ fn of_lanes(values: [f32; FLOAT_LANES]) -> u128 {
     })
 }
 
+/// The four 32-bit integers of a vector.
+fn integer_lanes(bits: u128) -> [u32; FLOAT_LANES] {
+    let lane_width = FLOAT_BYTES * BITS_PER_BYTE;
+    std::array::from_fn(|number| (bits >> (number as u32 * lane_width)) as u32)
+}
+
+/// The vector of four 32-bit integers.
+fn of_integer_lanes(values: [u32; FLOAT_LANES]) -> u128 {
+    let lane_width = FLOAT_BYTES * BITS_PER_BYTE;
+    (0..FLOAT_LANES).fold(0, |bits, number| {
+        bits | u128::from(values[number]) << (number as u32 * lane_width)
+    })
+}
+
 fn of_masks(values: [bool; FLOAT_LANES]) -> u128 {
     of_lanes(values.map(|on| f32::from_bits(if on { u32::MAX } else { 0 })))
 }
@@ -633,6 +647,52 @@ pub enum Instruction {
     ShiftLanesRight,
     /// a shifted left by b bytes.
     ShiftBytesLeft,
+    /// Four 32-bit integers a + b.
+    AddLanes,
+    /// Four 32-bit integers a * b, the low 32 bits of each.
+    MultiplyLanes,
+    /// The 32-bit integers 0 and 2 of a and b multiplied into two 64-bit integers.
+    MultiplyEvenLanes,
+    /// a with the 32-bit integer c of it set to b.
+    InsertLane,
+    /// The 32-bit integer b of a.
+    ExtractLane,
+    /// Two 64-bit integers of a shifted left by b bits.
+    ShiftHalvesLeft,
+    /// Two 64-bit integers of a shifted right by b bits.
+    ShiftHalvesRight,
+    /// The integer of the low double of a, truncated.
+    DoubleToInteger,
+    /// a with its low double a - b.
+    SubtractDouble,
+    /// a with its low double the smaller of a and b.
+    MinimumDouble,
+    /// a with its low double the low float of b.
+    FloatToDouble,
+    /// a with its low float the low double of b.
+    DoubleToFloat,
+    /// The two low floats of a as doubles.
+    FloatsToDoubles,
+    /// The two doubles of a as the two low floats, the upper bytes 0.
+    DoublesToFloats,
+    /// The sign bits of the two doubles of a.
+    DoubleSignMask,
+    /// a with its low float 1 / sqrt of the low float of b.
+    ReciprocalSquareRootScalar,
+    /// The smaller of each float of a and b.
+    MinimumPacked,
+    /// The larger of each float of a and b.
+    MaximumPacked,
+    /// Each float of a == b as masks.
+    EqualPacked,
+    /// Each float of a != b as masks (also when either is not a number).
+    NotEqualPacked,
+    /// Each float of a <= b as masks.
+    LessEqualPacked,
+    /// Each float of a not <= b as masks (also when either is not a number).
+    NotLessEqualPacked,
+    /// Each float of b where the float of c has its sign bit, else of a.
+    Blend,
 }
 
 impl Instruction {
@@ -643,7 +703,7 @@ impl Instruction {
             "add" => Self::Add,
             "sub" => Self::Sub,
             "sbb" => Self::SubtractBorrow,
-            "or" | "orps" => Self::Or,
+            "or" | "orps" | "por" => Self::Or,
             "andnps" => Self::AndNot,
             "addsd" => Self::AddDouble,
             "mulsd" => Self::MultiplyDouble,
@@ -654,8 +714,8 @@ impl Instruction {
             "pslld" => Self::ShiftLanesLeft,
             "psrld" => Self::ShiftLanesRight,
             "pslldq" => Self::ShiftBytesLeft,
-            "and" | "andps" => Self::And,
-            "xor" | "xorps" => Self::Xor,
+            "and" | "andps" | "pand" => Self::And,
+            "xor" | "xorps" | "pxor" => Self::Xor,
             "inc" => Self::Increment,
             "dec" => Self::Decrement,
             "neg" => Self::Negate,
@@ -688,11 +748,11 @@ impl Instruction {
             "movmskps" => Self::SignMask,
             "cvttss2si" => Self::FloatToInteger,
             "cvtsi2ss" => Self::IntegerToFloat,
-            "unpcklps" => Self::UnpackLow,
+            "unpcklps" | "punpckldq" => Self::UnpackLow,
             "shufps" => Self::Shuffle,
             "psrldq" => Self::ShiftBytesRight,
             "not" => Self::Not,
-            "cqo" => Self::SignFill,
+            "cqo" | "cdq" => Self::SignFill,
             "cdqe" => Self::SignExtendHalf,
             "idiv" => Self::DivideSigned,
             "idiv_high" => Self::DivideSignedRemainder,
@@ -705,12 +765,35 @@ impl Instruction {
             "pmovmskb" => Self::ByteSignMask,
             "punpcklbw" => Self::UnpackLowBytes,
             "punpcklwd" => Self::UnpackLowWords,
-            "punpcklqdq" => Self::UnpackLowHalves,
+            "punpcklqdq" | "unpcklpd" => Self::UnpackLowHalves,
             "unpckhps" => Self::UnpackHigh,
             "unpckhpd" => Self::UnpackHighHalves,
             "movlhps" => Self::MoveLowToHigh,
             "pshufd" => Self::ShuffleIntegers,
             "paddq" => Self::AddHalves,
+            "paddd" => Self::AddLanes,
+            "pmulld" => Self::MultiplyLanes,
+            "pmuludq" => Self::MultiplyEvenLanes,
+            "pinsrd" => Self::InsertLane,
+            "pextrd" => Self::ExtractLane,
+            "psllq" => Self::ShiftHalvesLeft,
+            "psrlq" => Self::ShiftHalvesRight,
+            "cvttsd2si" => Self::DoubleToInteger,
+            "subsd" => Self::SubtractDouble,
+            "minsd" => Self::MinimumDouble,
+            "cvtss2sd" => Self::FloatToDouble,
+            "cvtsd2ss" => Self::DoubleToFloat,
+            "cvtps2pd" => Self::FloatsToDoubles,
+            "cvtpd2ps" => Self::DoublesToFloats,
+            "movmskpd" => Self::DoubleSignMask,
+            "rsqrtss" => Self::ReciprocalSquareRootScalar,
+            "minps" => Self::MinimumPacked,
+            "maxps" => Self::MaximumPacked,
+            "cmpeqps" => Self::EqualPacked,
+            "cmpneqps" => Self::NotEqualPacked,
+            "cmpleps" => Self::LessEqualPacked,
+            "cmpnleps" => Self::NotLessEqualPacked,
+            "blendvps" => Self::Blend,
             _ => return None,
         })
     }
@@ -854,7 +937,7 @@ impl Instruction {
                 .fold(0, |mask, (number, value)| {
                     mask | u128::from(value.to_bits() >> SIGN_BIT_32) << number
                 }),
-            Self::FloatToInteger => float_to_integer(lane(bits(0)?, 0), size),
+            Self::FloatToInteger => float_to_integer(f64::from(lane(bits(0)?, 0)), size),
             Self::IntegerToFloat => {
                 let integer = signed(bits(1)?, bits(2)? as u32);
                 with_low_float(bits(0)?, (integer as f32).to_bits())
@@ -1023,6 +1106,113 @@ impl Instruction {
                 let count = (bits(1)? as u32).min(VECTOR) * BITS_PER_BYTE;
                 bits(0)?.checked_shl(count).unwrap_or(0)
             }
+            Self::AddLanes | Self::MultiplyLanes => {
+                let (first, second) = (integer_lanes(bits(0)?), integer_lanes(bits(1)?));
+                of_integer_lanes(std::array::from_fn(|number| {
+                    if self == Self::AddLanes {
+                        first[number].wrapping_add(second[number])
+                    } else {
+                        first[number].wrapping_mul(second[number])
+                    }
+                }))
+            }
+            Self::MultiplyEvenLanes => {
+                let (first, second) = (integer_lanes(bits(0)?), integer_lanes(bits(1)?));
+                let product = |number: usize| u64::from(first[number]) * u64::from(second[number]);
+                u128::from(product(0)) | u128::from(product(2)) << (QWORD * BITS_PER_BYTE)
+            }
+            Self::InsertLane => {
+                let mut integers = integer_lanes(bits(0)?);
+                integers[bits(2)? as usize % FLOAT_LANES] = bits(1)? as u32;
+                of_integer_lanes(integers)
+            }
+            Self::ExtractLane => {
+                u128::from(integer_lanes(bits(0)?)[bits(1)? as usize % FLOAT_LANES])
+            }
+            Self::ShiftHalvesLeft | Self::ShiftHalvesRight => {
+                let (value, count) = (bits(0)?, bits(1)? as u64);
+                let half_width = QWORD * BITS_PER_BYTE;
+                let shift = |half: u64| -> u64 {
+                    // A count past the half clears it.
+                    match u32::try_from(count) {
+                        Ok(count) if count < half_width => {
+                            if self == Self::ShiftHalvesLeft {
+                                half << count
+                            } else {
+                                half >> count
+                            }
+                        }
+                        _ => 0,
+                    }
+                };
+                u128::from(shift(value as u64))
+                    | u128::from(shift((value >> half_width) as u64)) << half_width
+            }
+            Self::DoubleToInteger => float_to_integer(f64::from_bits(bits(0)? as u64), size),
+            Self::SubtractDouble => scalar_double(bits(0)?, bits(1)?, |a, b| a - b),
+            // minsd gives the second value when either is not a number or both are 0.
+            Self::MinimumDouble => {
+                scalar_double(bits(0)?, bits(1)?, |a, b| if a < b { a } else { b })
+            }
+            Self::FloatToDouble => {
+                with_low_double(bits(0)?, f64::from(lane(bits(1)?, 0)).to_bits())
+            }
+            Self::DoubleToFloat => {
+                with_low_float(bits(0)?, (f64::from_bits(bits(1)? as u64) as f32).to_bits())
+            }
+            Self::FloatsToDoubles => {
+                let value = bits(0)?;
+                u128::from(f64::from(lane(value, 0)).to_bits())
+                    | u128::from(f64::from(lane(value, 1)).to_bits()) << (QWORD * BITS_PER_BYTE)
+            }
+            Self::DoublesToFloats => {
+                let value = bits(0)?;
+                let float = |half: u32| {
+                    u128::from((f64::from_bits((value >> half) as u64) as f32).to_bits())
+                };
+                float(0) | float(QWORD * BITS_PER_BYTE) << (FLOAT_BYTES * BITS_PER_BYTE)
+            }
+            Self::DoubleSignMask => {
+                let value = bits(0)?;
+                let half_width = QWORD * BITS_PER_BYTE;
+                (value >> (half_width - 1) & 1) | (value >> (2 * half_width - 1) & 1) << 1
+            }
+            Self::ReciprocalSquareRootScalar => scalar(bits(0)?, bits(1)?, |_, b| b.sqrt().recip()),
+            // minps and maxps give the second value when either is not a number or both are 0.
+            Self::MinimumPacked => packed(bits(0)?, bits(1)?, |a, b| if a < b { a } else { b }),
+            Self::MaximumPacked => packed(bits(0)?, bits(1)?, |a, b| if a > b { a } else { b }),
+            Self::EqualPacked
+            | Self::NotEqualPacked
+            | Self::LessEqualPacked
+            | Self::NotLessEqualPacked => {
+                let (first, second) = (lanes(bits(0)?), lanes(bits(1)?));
+                of_masks(std::array::from_fn(|number| {
+                    let (a, b) = (first[number], second[number]);
+                    match self {
+                        Self::EqualPacked => a == b,
+                        Self::NotEqualPacked => a != b,
+                        Self::LessEqualPacked => a <= b,
+                        _ => !matches!(
+                            a.partial_cmp(&b),
+                            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+                        ),
+                    }
+                }))
+            }
+            Self::Blend => {
+                let (first, second, mask) = (
+                    integer_lanes(bits(0)?),
+                    integer_lanes(bits(1)?),
+                    integer_lanes(bits(2)?),
+                );
+                of_integer_lanes(std::array::from_fn(|number| {
+                    if mask[number] >> SIGN_BIT_32 == 1 {
+                        second[number]
+                    } else {
+                        first[number]
+                    }
+                }))
+            }
         };
         Ok(Value::Bits(result & mask(size)))
     }
@@ -1030,10 +1220,10 @@ impl Instruction {
 
 /// The integer of a float, truncated; out of range gives the "integer indefinite" (the lowest
 /// value of the size), as the processor does.
-fn float_to_integer(value: f32, size: u32) -> u128 {
+fn float_to_integer(value: f64, size: u32) -> u128 {
     let width = size.clamp(1, QWORD) * BITS_PER_BYTE;
     let limit = 2f64.powi(i32::try_from(width).unwrap_or(64) - 1);
-    let truncated = f64::from(value).trunc();
+    let truncated = value.trunc();
     if truncated.is_nan() || truncated >= limit || truncated < -limit {
         1u128 << (width - 1)
     } else {
@@ -1282,6 +1472,145 @@ mod tests {
     }
 
     #[test]
+    fn double_and_conversion_instructions() {
+        let double = |value: f64| u128::from(value.to_bits());
+        let high = 7u128 << 64;
+        let apply = |instruction: Instruction, size, inputs| instruction.apply(size, inputs);
+        assert_eq!(
+            apply(
+                Instruction::SubtractDouble,
+                16,
+                [bits(high | double(5.0)), bits(double(1.5)), None]
+            ),
+            Ok(Value::Bits(high | double(3.5)))
+        );
+        assert_eq!(
+            apply(
+                Instruction::MinimumDouble,
+                16,
+                [bits(double(f64::NAN)), bits(double(2.0)), None]
+            ),
+            Ok(Value::Bits(double(2.0)))
+        );
+        assert_eq!(
+            apply(
+                Instruction::DoubleToInteger,
+                8,
+                [bits(double(-2.7)), None, None]
+            ),
+            Ok(Value::Bits(u128::from(u64::MAX - 1)))
+        );
+        assert_eq!(
+            apply(
+                Instruction::DoubleToInteger,
+                4,
+                [bits(double(3e9)), None, None]
+            ),
+            Ok(Value::Bits(0x8000_0000))
+        );
+        assert_eq!(
+            apply(
+                Instruction::FloatToDouble,
+                16,
+                [bits(high), floats([0.5, 9.0, 0.0, 0.0]), None]
+            ),
+            Ok(Value::Bits(high | double(0.5)))
+        );
+        let to_float = apply(
+            Instruction::DoubleToFloat,
+            16,
+            [floats([0.0, 9.0, 0.0, 0.0]), bits(double(0.25)), None],
+        )
+        .unwrap();
+        assert_eq!(lanes(to_float.bits().unwrap())[..2], [0.25, 9.0]);
+        assert_eq!(
+            apply(
+                Instruction::FloatsToDoubles,
+                16,
+                [floats([1.5, -2.0, 7.0, 7.0]), None, None]
+            ),
+            Ok(Value::Bits(double(1.5) | double(-2.0) << 64))
+        );
+        assert_eq!(
+            apply(
+                Instruction::DoublesToFloats,
+                16,
+                [bits(double(1.5) | double(-2.0) << 64), None, None]
+            ),
+            Ok(floats([1.5, -2.0, 0.0, 0.0]).unwrap())
+        );
+        assert_eq!(
+            apply(
+                Instruction::DoubleSignMask,
+                4,
+                [bits(double(1.0) | double(-1.0) << 64), None, None]
+            ),
+            Ok(Value::Bits(0b10))
+        );
+        let root = apply(
+            Instruction::ReciprocalSquareRootScalar,
+            16,
+            [
+                floats([0.0, 3.0, 0.0, 0.0]),
+                floats([4.0, 0.0, 0.0, 0.0]),
+                None,
+            ],
+        )
+        .unwrap();
+        assert_eq!(lanes(root.bits().unwrap())[..2], [0.5, 3.0]);
+    }
+
+    #[test]
+    fn packed_compares_and_the_blend() {
+        let apply = |instruction: Instruction| {
+            instruction.apply(
+                16,
+                [
+                    floats([1.0, 2.0, f32::NAN, 4.0]),
+                    floats([1.0, 1.0, 0.0, 5.0]),
+                    None,
+                ],
+            )
+        };
+        let masks = |on: [bool; FLOAT_LANES]| Ok(Value::Bits(of_masks(on)));
+        assert_eq!(
+            apply(Instruction::EqualPacked),
+            masks([true, false, false, false])
+        );
+        assert_eq!(
+            apply(Instruction::NotEqualPacked),
+            masks([false, true, true, true])
+        );
+        assert_eq!(
+            apply(Instruction::LessEqualPacked),
+            masks([true, false, false, true])
+        );
+        assert_eq!(
+            apply(Instruction::NotLessEqualPacked),
+            masks([false, true, true, false])
+        );
+        assert_eq!(
+            apply(Instruction::MinimumPacked),
+            Ok(floats([1.0, 1.0, 0.0, 4.0]).unwrap())
+        );
+        assert_eq!(
+            apply(Instruction::MaximumPacked),
+            Ok(floats([1.0, 2.0, 0.0, 5.0]).unwrap())
+        );
+        assert_eq!(
+            Instruction::Blend.apply(
+                16,
+                [
+                    floats([1.0, 2.0, 3.0, 4.0]),
+                    floats([5.0, 6.0, 7.0, 8.0]),
+                    floats([-1.0, 1.0, -0.0, 0.0]),
+                ]
+            ),
+            Ok(floats([5.0, 2.0, 7.0, 4.0]).unwrap())
+        );
+    }
+
+    #[test]
     fn qword_moves_keep_pointers_whole() {
         let pointer = Value::Address(Address {
             region: Region::Heap(1),
@@ -1298,6 +1627,69 @@ mod tests {
         assert_eq!(high, Value::of_halves(pointer, Value::Bits(5)).unwrap());
         assert!(both.part(4, QWORD).is_err());
         assert!(both.bits().is_err());
+    }
+
+    #[test]
+    fn integer_lane_instructions() {
+        let apply = |instruction: Instruction, size, inputs| instruction.apply(size, inputs);
+        let integers = |values: [u32; FLOAT_LANES]| bits(of_integer_lanes(values));
+        assert_eq!(
+            apply(
+                Instruction::AddLanes,
+                16,
+                [integers([u32::MAX, 1, 2, 3]), integers([2, 1, 1, 1]), None]
+            ),
+            Ok(integers([1, 2, 3, 4]).unwrap())
+        );
+        assert_eq!(
+            apply(
+                Instruction::MultiplyLanes,
+                16,
+                [
+                    integers([0x1_0000, 3, 2, 1]),
+                    integers([0x1_0000, 3, 2, 1]),
+                    None
+                ]
+            ),
+            Ok(integers([0, 9, 4, 1]).unwrap())
+        );
+        assert_eq!(
+            apply(
+                Instruction::MultiplyEvenLanes,
+                16,
+                [integers([u32::MAX, 9, 3, 9]), integers([2, 9, 5, 9]), None]
+            ),
+            Ok(Value::Bits(u128::from(u64::from(u32::MAX) * 2) | 15 << 64))
+        );
+        assert_eq!(
+            apply(
+                Instruction::InsertLane,
+                16,
+                [integers([1, 2, 3, 4]), bits(9), bits(2)]
+            ),
+            Ok(integers([1, 2, 9, 4]).unwrap())
+        );
+        assert_eq!(
+            apply(
+                Instruction::ExtractLane,
+                4,
+                [integers([1, 2, 3, 4]), bits(3), None]
+            ),
+            Ok(Value::Bits(4))
+        );
+        let halves = bits(1 | 2 << 64);
+        assert_eq!(
+            apply(Instruction::ShiftHalvesLeft, 16, [halves, bits(63), None]),
+            Ok(Value::Bits(1 << 63))
+        );
+        assert_eq!(
+            apply(Instruction::ShiftHalvesRight, 16, [halves, bits(1), None]),
+            Ok(Value::Bits(1 << 64))
+        );
+        assert_eq!(
+            apply(Instruction::ShiftHalvesLeft, 16, [halves, bits(64), None]),
+            Ok(Value::Bits(0))
+        );
     }
 
     #[test]
