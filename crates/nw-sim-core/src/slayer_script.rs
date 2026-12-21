@@ -13,6 +13,7 @@ pub mod buses;
 pub mod components;
 mod extras;
 pub mod facets;
+pub mod homing;
 pub mod items;
 pub mod layers;
 mod library;
