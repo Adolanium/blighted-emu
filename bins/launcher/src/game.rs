@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
 use crate::mirror::{BWRAP_PROGRAM, NetworkFiles, bwrap_arguments};
-use crate::patch_client::{PATCHED_EXE_NAME, is_patched_copy};
+use crate::patch_check::{PATCHED_EXE_NAME, is_patched_copy};
 
 use nw_protocol::launcher_api::{SESSION_PLACEHOLDER, is_forbidden_host};
 use reqwest::Url;
