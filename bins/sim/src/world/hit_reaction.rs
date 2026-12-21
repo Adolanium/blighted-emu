@@ -421,7 +421,7 @@ impl SimWorld {
                 blocked: hit.blocked,
                 depleted_stamina: hit.depleted,
                 deflected: false,
-                no_reaction: hit.grit_holds,
+                no_reaction: hit.grit_holds || player.script.no_reaction,
                 critical: blow.critical,
                 ranged: blow.ranged,
                 forced: blow.forced,

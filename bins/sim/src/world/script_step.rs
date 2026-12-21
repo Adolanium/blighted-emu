@@ -159,6 +159,10 @@ pub(super) struct PlayerScript {
     pub(super) hits_in_a_row: BTreeMap<u32, u8>,
     /// The immunities that are on, by the step that gave each: whether a hit shows the text.
     immune: BTreeMap<Option<u32>, bool>,
+    /// Its grit is on.
+    pub(super) grit: bool,
+    /// It takes no reaction to hits.
+    pub(super) no_reaction: bool,
 }
 
 impl PlayerScript {
@@ -179,8 +183,9 @@ impl PlayerScript {
             .fold(Shields::NONE, |sum, shown| sum.and(Shields::one(*shown)))
     }
 
-    /// Takes the immunities out of `events` and gives back the others, in order.
-    fn note_immunity(&mut self, events: Vec<StepEvent>) -> Vec<StepEvent> {
+    /// Takes the immunities, the grit and the reaction switch out of `events` and gives back the
+    /// others, in order.
+    fn note_states(&mut self, events: Vec<StepEvent>) -> Vec<StepEvent> {
         let mut others = Vec::new();
         for event in events {
             match event.action {
@@ -190,6 +195,8 @@ impl PlayerScript {
                 StepAction::Immune(false, _) => {
                     self.immune.remove(&event.step);
                 }
+                StepAction::Grit(on, _) => self.grit = on,
+                StepAction::NoReaction(on) => self.no_reaction = on,
                 _ => others.push(event),
             }
         }
@@ -470,7 +477,7 @@ pub(super) fn run_record(
     } = step;
     player.gather_impacts.note(gather_impact, now_ms);
     player.abilities.set_markers(markers);
-    let events = player.script.note_immunity(events);
+    let events = player.script.note_states(events);
     player.action_shields = player.script.shields();
     let number = player.number;
     let events = player.abilities.apply_script(
@@ -711,6 +718,25 @@ mod tests {
         assert!((player.stamina.current() - left).abs() < f32::EPSILON);
     }
 
+    /// Grit and the reaction switch each keep their last state.
+    #[test]
+    fn the_script_turns_grit_and_the_reactions_on_and_off() {
+        const ROW: u32 = 5;
+        let event = |action| StepEvent { step: None, action };
+        let mut script = PlayerScript::default();
+        assert!(
+            script
+                .note_states(vec![
+                    event(StepAction::Grit(true, ROW)),
+                    event(StepAction::NoReaction(true)),
+                ])
+                .is_empty()
+        );
+        assert!(script.grit && script.no_reaction);
+        script.note_states(vec![event(StepAction::Grit(false, ROW))]);
+        assert!(!script.grit && script.no_reaction);
+    }
+
     /// Two steps that make the player immune count as two shields, and only the one with a text
     /// shows it; each ends alone.
     #[test]
@@ -719,7 +745,7 @@ mod tests {
         const DOOR: Option<u32> = Some(2);
         let event = |step, action| StepEvent { step, action };
         let mut script = PlayerScript::default();
-        let kept = script.note_immunity(vec![
+        let kept = script.note_states(vec![
             event(DODGE, StepAction::Immune(true, Some("Immune".to_owned()))),
             event(DOOR, StepAction::Immune(true, None)),
             event(DOOR, StepAction::UseItem),
@@ -732,7 +758,7 @@ mod tests {
                 shown: 1
             }
         );
-        script.note_immunity(vec![event(DODGE, StepAction::Immune(false, None))]);
+        script.note_states(vec![event(DODGE, StepAction::Immune(false, None))]);
         assert_eq!(
             script.shields(),
             Shields {

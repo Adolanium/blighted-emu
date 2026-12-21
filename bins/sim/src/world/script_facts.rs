@@ -211,10 +211,7 @@ pub(super) fn script_state(
             now: vitals.grit.value_at(now_ms),
             most: GRIT_MAX,
         },
-        grit_active: player
-            .attack_playing
-            .as_ref()
-            .is_some_and(|playing| playing.grit_on(now_ms)),
+        grit_active: player.script.grit,
         charge: Gauge {
             now: player.abilities.charge.points(),
             most: MAX_CHARGE,
