@@ -100,6 +100,20 @@ const ALC_INTERFACE_TABLE: u64 = 0x1_4838_7B70;
 const ALC_INTERFACE_ENTRIES: [u64; 10] = [
     0x50, 0x70, 0x190, 0x1D8, 0x210, 0x3F8, 0x400, 0x410, 0x828, 0x8F0,
 ];
+/// The function table of the ALC's input history (the object the ALC's entry 0x410 gives; its
+/// constructor `FUN_1464d19a0` stores the table), and the entries of it the ctx's functions
+/// call: the number of an input's name CRC (0x20, through the ALC's entry 0x828), whether an
+/// input was pressed in the last records (0x30), the records an input has been held for (0x60),
+/// the records since an input was pressed (0x70), and the record index those take (0x108). They
+/// are build roots, so that the machine runs them as client code on the history the server
+/// keeps.
+const INPUT_HISTORY_TABLE: u64 = 0x1_4850_D240;
+const INPUT_HISTORY_ENTRIES: [u64; 5] = [0x20, 0x30, 0x60, 0x70, 0x108];
+/// The tables of the two bit sets of the script's data (`PlayerState`, which the template's
+/// entry [`DATA_MAKER_ENTRY`] makes; findings 2026-12-20 section 7): the tags at its `+0xa8`
+/// and the sequence markers at its `+0xc8`. The script's functions test and set their bits
+/// through these tables, so their entries are build roots.
+const DATA_BIT_SET_TABLES: [u64; 2] = [0x1_4805_9B08, 0x1_4805_9B88];
 const RUNTIME_AREA: Range<u64> = 0x1_4607_0000..0x1_460A_0000;
 const STEP_AREA: Range<u64> = 0x1_445D_0000..0x1_4463_0000;
 /// The areas whose functions the reader follows a call into; a call out of them is a built-in.
@@ -579,7 +593,9 @@ fn outside_library(callee: u64) -> bool {
 /// The functions the template's build runs: the loaders of its classes' tables, the builder,
 /// the template's set-up (with the members' set-ups, from [`roots`]) and the making of an
 /// instance and of its owner; the ctx's class ([`CTX_TABLE`]): its table's entries and its
-/// loaders; and the entries of the ALC's interface the ctx calls ([`ALC_INTERFACE_ENTRIES`]).
+/// loaders; the entries of the ALC's interface the ctx calls ([`ALC_INTERFACE_ENTRIES`]); the
+/// entries of the input history the ctx calls ([`INPUT_HISTORY_ENTRIES`]); and the entries of
+/// the script data's bit sets ([`DATA_BIT_SET_TABLES`]).
 fn build_roots(
     image: &ProgramImage,
     unwind: &(Vec<u64>, HashMap<u64, u64>),
@@ -611,6 +627,12 @@ fn build_roots(
     roots.extend(table_entries(image, &code, &loads, CTX_TABLE));
     for offset in ALC_INTERFACE_ENTRIES {
         roots.insert(entry(ALC_INTERFACE_TABLE, offset / program::ENTRY_BYTES)?);
+    }
+    for offset in INPUT_HISTORY_ENTRIES {
+        roots.insert(entry(INPUT_HISTORY_TABLE, offset / program::ENTRY_BYTES)?);
+    }
+    for table in DATA_BIT_SET_TABLES {
+        roots.extend(table_entries(image, &code, &loads, table));
     }
     roots.extend(loaders(&loads, unwind, CTX_TABLE)?);
     Ok(roots)
@@ -1021,6 +1043,18 @@ mod tests {
         for offset in ALC_INTERFACE_ENTRIES {
             let entry = image.u64_at(ALC_INTERFACE_TABLE + offset).unwrap();
             assert!(table.function(entry).is_some(), "{offset:#x}");
+        }
+        for offset in INPUT_HISTORY_ENTRIES {
+            let entry = image.u64_at(INPUT_HISTORY_TABLE + offset).unwrap();
+            assert!(table.function(entry).is_some(), "{offset:#x}");
+        }
+        let loads = table_loads(&image).unwrap();
+        for bit_set in DATA_BIT_SET_TABLES {
+            let entries = table_entries(&image, &code, &loads, bit_set);
+            assert!(!entries.is_empty());
+            for entry in entries {
+                assert!(table.function(entry).is_some(), "{entry:#x}");
+            }
         }
         for offset in ALC_HOST_ENTRIES {
             let entry = image.u64_at(ALC_INTERFACE_TABLE + offset).unwrap();
