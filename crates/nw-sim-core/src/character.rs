@@ -45,7 +45,7 @@
 
 use nw_world::collision_index::{FLOOR_SEARCH_ABOVE_M, MAX_WALKABLE_SLOPE_DEG};
 
-use nw_content::mounts::{MountMovement, MountSurface, SurfaceSpeeds, TurnRates};
+use nw_content::mounts::{MountMovement, MountSlope, MountSurface, SurfaceSpeeds, TurnRates};
 use nw_content::status_effects::{JumpKind, JumpModifier};
 use nw_formats::mannequin_motion::Traversal;
 
@@ -826,6 +826,8 @@ impl Pace {
 pub struct MountPace {
     /// The run, m/s.
     pub run_mps: f32,
+    /// The slowest speed the keys ask for, m/s.
+    pub min_mps: f32,
     /// With the walk key, m/s.
     pub walk_mps: f32,
     /// With the walk key and the slow walk setting (6271), m/s.
@@ -909,6 +911,12 @@ pub struct MountPaces {
     pub dash_speed_scale: f32,
     /// `DashAccelScaler`: the dash's share of the acceleration.
     pub dash_acceleration_scale: f32,
+    /// `GravityMod`.
+    pub gravity: f32,
+    /// Up a slope.
+    pub uphill: MountSlope,
+    /// Down a slope.
+    pub downhill: MountSlope,
 }
 
 impl MountPace {
@@ -920,6 +928,7 @@ impl MountPace {
     pub const fn of(speeds: SurfaceSpeeds) -> Self {
         Self {
             run_mps: speeds.max_speed as f32,
+            min_mps: speeds.min_speed as f32,
             walk_mps: speeds.walk_speed as f32,
             slow_walk_mps: speeds.slow_walk_speed as f32,
             acceleration_mps2: speeds.acceleration as f32,
@@ -943,6 +952,7 @@ impl MountPace {
         };
         Self {
             run_mps: blend(self.run_mps, to.run_mps),
+            min_mps: blend(self.min_mps, to.min_mps),
             walk_mps: blend(self.walk_mps, to.walk_mps),
             slow_walk_mps: blend(self.slow_walk_mps, to.slow_walk_mps),
             acceleration_mps2: blend(self.acceleration_mps2, to.acceleration_mps2),
@@ -1018,8 +1028,26 @@ impl MountPaces {
             deep_water: MountPace::of(movement.on(MountSurface::InDeepWater)),
             dash_speed_scale: movement.dash_speed_scale as f32,
             dash_acceleration_scale: movement.dash_acceleration_scale as f32,
+            gravity: movement.gravity as f32,
+            uphill: movement.uphill,
+            downhill: movement.downhill,
         }
     }
+}
+
+/// What a mount does under its rider now, for the player's script.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MountNow {
+    /// The mount's speeds.
+    pub paces: MountPaces,
+    /// Its speeds on the surface under it, eased from the one it left.
+    pub pace: MountPace,
+    /// The surface under it.
+    pub surface: MountSurface,
+    /// It dashes.
+    pub dashing: bool,
+    /// The walk key gives the slow walk.
+    pub slow_walk: bool,
 }
 
 /// A body on a mount: the mount's speeds, the surface under it, and the rider's dash and slow
@@ -2657,6 +2685,17 @@ impl Character {
     /// It gets off its mount.
     pub const fn dismount(&mut self) {
         self.mount = None;
+    }
+
+    /// The mount under it.
+    pub fn mount_now(&self) -> Option<MountNow> {
+        self.mount.map(|mounted| MountNow {
+            paces: mounted.paces,
+            pace: mounted.pace,
+            surface: mounted.surface,
+            dashing: mounted.dashing,
+            slow_walk: mounted.slow_walk,
+        })
     }
 
     /// Whether it rides a mount.
@@ -8662,6 +8701,7 @@ mod tests {
     fn riding_paces() -> MountPaces {
         let pace = |run_mps, walk_mps| MountPace {
             run_mps,
+            min_mps: 0.0,
             walk_mps,
             slow_walk_mps: 2.0,
             acceleration_mps2: 13.5,
@@ -8686,6 +8726,7 @@ mod tests {
             deep_water: pace(4.8, 2.5),
             dash_speed_scale: 1.12,
             dash_acceleration_scale: 1.15,
+            ..MountPaces::default()
         }
     }
 

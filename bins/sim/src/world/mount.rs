@@ -33,7 +33,8 @@ use nw_messages::{
     PaperdollState, RemoteFlags, SummonAuthorization, SummonCancelReason, put_is_changing_mount,
 };
 use nw_sim_core::cage_body::MountFacts;
-use nw_sim_core::character::SPRINT_SPEED_MPS;
+use nw_sim_core::character::{MountNow, SPRINT_SPEED_MPS};
+use nw_sim_core::slayer_script::mounts::RiddenMount;
 use nw_sim_core::{MountPaces, MoveLimits};
 
 use super::attack::{Vitals, counter_is_newer};
@@ -369,12 +370,31 @@ impl PlayerMount {
         }
     }
 
-    /// Whether the player rides, and the mount's stamina, for its script.
-    pub(super) const fn script_ride(&self) -> (bool, f32) {
-        (
-            matches!(self.phase, Phase::Mounted { .. }),
-            self.dash.stamina,
-        )
+    /// Whether the player rides.
+    pub(super) const fn rides(&self) -> bool {
+        matches!(self.phase, Phase::Mounted { .. })
+    }
+
+    /// The mount the player rides or summons, for its script: the ridden one moves as `now`
+    /// says, and `walking` when its rider holds the walk key.
+    pub(super) fn script_mount(
+        &self,
+        rules: &MountRules,
+        now: Option<MountNow>,
+        walking: bool,
+    ) -> Option<RiddenMount> {
+        let id = match self.phase {
+            Phase::Idle => return None,
+            Phase::Summoning { mount_id, .. } | Phase::Mounted { mount_id } => mount_id,
+        };
+        Some(RiddenMount {
+            id,
+            kind: lowercase_crc32(&rules.mount(id)?.mount_type),
+            now,
+            walking,
+            auto_dash: self.dash.auto_dash,
+            stamina: self.dash.stamina,
+        })
     }
 
     /// Whether the player chooses another mount.
@@ -1552,6 +1572,39 @@ mod tests {
         mount
     }
 
+    /// The script reads the mount under the player, and none on foot.
+    #[test]
+    fn the_script_reads_the_ridden_mount_and_none_on_foot() {
+        const MOUNT: &str = "TestLion";
+        const TYPE: &str = "Lion";
+        let rules = MountRules::build(
+            [MountRule {
+                id: MOUNT.to_owned(),
+                crc: LION_BASIC,
+                mount_type: TYPE.to_owned(),
+                required_achievement: None,
+                entitlement: false,
+                sorted_order: 1,
+                disabled_dye_channels: [false; MOUNT_DYE_LEN],
+            }],
+            [],
+            [],
+            std::collections::HashMap::new(),
+            [],
+        );
+        let foot = PlayerMount::of(&PlayerMounts::default(), 0, 0);
+        assert!(!foot.rides());
+        assert_eq!(foot.script_mount(&rules, None, true), None);
+        let mut mount = rider();
+        assert!(mount.rides());
+        mount.dash.auto_dash = true;
+        let ridden = mount.script_mount(&rules, None, true).expect("the mount");
+        assert_eq!(ridden.id, LION_BASIC);
+        assert_eq!(ridden.kind, lowercase_crc32(TYPE));
+        assert!(ridden.walking && ridden.auto_dash);
+        assert_eq!(ridden.stamina, mount.dash.stamina);
+    }
+
     fn state_of(member: &BundleMember) -> MountState {
         assert_eq!(member.component, nw_messages::MOUNT_COMPONENT);
         let MemberState::Mount(state) = &member.state else {
@@ -1925,6 +1978,7 @@ mod tests {
                 dash_speed_scale: DASH_SCALE,
                 dash_acceleration_scale: 1.15,
                 stamina: riding_stamina(),
+                ..MountMovement::default()
             }
         }
 

@@ -33,7 +33,8 @@ use nw_content::player_attacks::AttackMotion;
 
 use crate::among::CharacterBody;
 use crate::character::{
-    CapsuleShape, Character, CharacterInput, Intent, MountPaces, Posture, ScriptedStep, yaw_axes,
+    CapsuleShape, Character, CharacterInput, Intent, MountNow, MountPaces, Posture, ScriptedStep,
+    yaw_axes,
 };
 use crate::equip_load::EquipLoad;
 use crate::movement::{Ground, Position};
@@ -754,6 +755,11 @@ impl TrackedBody {
     /// It gets off its mount ([`Character::dismount`]).
     pub const fn dismount(&mut self) {
         self.character.dismount();
+    }
+
+    /// The mount under it.
+    pub fn mount_now(&self) -> Option<MountNow> {
+        self.character.mount_now()
     }
 
     /// Whether it rides a mount.

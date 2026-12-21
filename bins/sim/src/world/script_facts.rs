@@ -6,6 +6,7 @@
 use nw_content::player_items::PlayerItems;
 use nw_content::status_effects::{Control, StatusEffectRules};
 use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::music::PerformanceStage;
 use nw_messages::paperdoll::slot;
 use nw_messages::{DATA_BITS_ACTIVE, MAX_MAPPED_SLOTS, with_floor_bit};
 use nw_sim_core::character::PLAYER_RADIUS_M;
@@ -15,10 +16,13 @@ use nw_sim_core::slayer_script::buses::PlayerAbilities;
 use nw_sim_core::slayer_script::components::{
     Gauge, MappedAbility, PlayerState, PlayerVitals, PlayerWindows, SpellPlace,
 };
+use nw_sim_core::slayer_script::facets::{TRAVERSAL_KINDS, TraversalPoint};
 use nw_sim_core::slayer_script::items::{ItemFacts, ItemUse};
+use nw_sim_core::slayer_script::mounts::RiddenMount;
 use nw_sim_core::slayer_script::{
     CONTROL_FREE, HeldStatusEffect, PlayerBody, PlayerGear, WornItem,
 };
+use nw_sim_core::traversal::TraversalFacts;
 use nw_sim_core::{EquipLoad, Footing, TrackedBody};
 
 use super::Player;
@@ -39,6 +43,12 @@ const MAY_DODGE: u8 = 1 << 3;
 const SILENCED: u8 = 1 << 4;
 const STUNNED: u8 = 1 << 5;
 const _: () = assert!(CONTROL_FREE == MAY_SPRINT | MAY_RUN | MAY_NAVIGATE | MAY_DODGE);
+
+/// What a player's stat multipliers make of a mana cost. The client takes it from its
+/// `StatMultiplierTable` (message 1525), which retail sent empty in every capture (1,032,
+/// research repository `notes/findings/2026-11-05-open-world-capture-coverage.md`), as this
+/// server does.
+const MANA_COST_SCALE: f32 = 1.0;
 
 /// The control byte of a player whose status effects hold it so.
 pub(super) const fn control_byte(control: Control) -> u8 {
@@ -131,12 +141,43 @@ pub(super) fn held_status_effects(
 }
 
 /// What the script reads of a player's surroundings that the player itself does not hold.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Surroundings {
     /// The weight of its bag as a share of its encumbrance limit.
     pub(super) encumbrance: f32,
     /// It wears the tool of the object it gathers, or the object needs none.
     pub(super) gathering_item_valid: bool,
+    /// The obstacles ahead of its body.
+    pub(super) obstacles: TraversalFacts,
+    /// The mount it rides or summons ([`super::mount::PlayerMount::script_mount`]).
+    pub(super) mount: Option<RiddenMount>,
+    /// The stage of the performance it plays in.
+    pub(super) performance: PerformanceStage,
+    /// The emote its record asks for, when it may play it.
+    pub(super) emote_allowed: Option<u32>,
+    /// It is in the tutorial.
+    pub(super) in_tutorial: bool,
+}
+
+/// The places where the body of `tracked` meets the obstacles ahead, in the script's order. The
+/// place is as far as the detection's sphere travels to the face, at the height of the top
+/// (Inferred: the client compares it with the test's `MaxXYRange` and its heights).
+fn traversal_points(
+    tracked: &TrackedBody,
+    obstacles: TraversalFacts,
+) -> [Option<TraversalPoint>; TRAVERSAL_KINDS] {
+    let feet = tracked.position();
+    let [way_x, way_y] = tracked.traversal_way();
+    [obstacles.step_up, obstacles.vault, obstacles.mantle].map(|ledge| {
+        ledge.map(|ledge| TraversalPoint {
+            place: [
+                way_x.mul_add(ledge.reach_m(), feet.x),
+                way_y.mul_add(ledge.reach_m(), feet.y),
+                feet.z + ledge.rise_m,
+            ],
+            length_m: ledge.length_m.unwrap_or_default(),
+        })
+    })
 }
 
 /// The vitals, gauges and windows of `player` at `now_ms`. The client tells the server of no
@@ -147,7 +188,6 @@ pub(super) fn script_state(
     around: Surroundings,
     now_ms: u64,
 ) -> PlayerState {
-    let (riding, mount_stamina) = player.mount.script_ride();
     // Points up to some ten thousands.
     #[allow(clippy::cast_precision_loss)]
     let points = |value: u32| value as f32;
@@ -163,6 +203,7 @@ pub(super) fn script_state(
             most: MAX_STAMINA,
         },
         mana: player.abilities.mana.current,
+        mana_cost_scale: MANA_COST_SCALE,
         grit: Gauge {
             now: vitals.grit.value_at(now_ms),
             most: GRIT_MAX,
@@ -180,8 +221,15 @@ pub(super) fn script_state(
         } else {
             SpellPlace::None
         },
-        riding,
-        mount_stamina,
+        riding: player.mount.rides(),
+        mount: around.mount,
+        points: traversal_points(&player.tracked, around.obstacles),
+        settings: player.slayer.settings(),
+        fast_travel: player.travel.fast_travel_channels(),
+        performance_stage: around.performance as u8,
+        emote_allowed: around.emote_allowed,
+        stealthed: player.stealthed_sent,
+        in_tutorial: around.in_tutorial,
         encumbrance: around.encumbrance,
         windows: PlayerWindows {
             loadout: player.looking_through_loadout,
@@ -192,7 +240,6 @@ pub(super) fn script_state(
         reactions_in_a_row: vitals.reaction_count.count(),
         interaction: player.interaction.is_some(),
         gathering_item_valid: around.gathering_item_valid,
-        ..PlayerState::default()
     }
 }
 
@@ -317,6 +364,7 @@ mod tests {
     use nw_content::generated::Tables;
     use nw_content::table::Table;
     use nw_messages::SlotBits;
+    use nw_sim_core::traversal::Ledge;
 
     use super::*;
 
@@ -434,6 +482,42 @@ mod tests {
         assert_eq!(gathers(&gear), [lowercase_crc32(TYPE)]);
         assert!(gear.wear_slot(weapon_slot, u32::MAX));
         assert!(gathers(&gear).is_empty());
+    }
+
+    /// Each obstacle ahead is a place on the body's way, short of its face by the detection's
+    /// sphere and at the height of its top.
+    #[test]
+    fn an_obstacle_ahead_is_a_place_on_the_body_s_way() {
+        const RISE_M: f32 = 1.0;
+        const LENGTH_M: f32 = 0.5;
+        let ledge = Ledge {
+            face_m: 0.6,
+            rise_m: RISE_M,
+            length_m: Some(LENGTH_M),
+        };
+        let feet = nw_sim_core::Position {
+            x: 10.0,
+            y: 20.0,
+            z: 30.0,
+        };
+        let tracked = TrackedBody::new(feet);
+        let [way_x, way_y] = tracked.traversal_way();
+        let obstacles = TraversalFacts {
+            vault: Some(ledge),
+            ..TraversalFacts::default()
+        };
+        let [step_up, vault, mantle] = traversal_points(&tracked, obstacles);
+        assert_eq!((step_up, mantle), (None, None));
+        let vault = vault.expect("the vault");
+        assert_eq!(
+            vault.place,
+            [
+                way_x.mul_add(ledge.reach_m(), feet.x),
+                way_y.mul_add(ledge.reach_m(), feet.y),
+                feet.z + RISE_M
+            ]
+        );
+        assert_eq!(vault.length_m, LENGTH_M);
     }
 
     /// A slope up to the north: its normal leans south and has length 1.

@@ -507,6 +507,8 @@ pub enum StepAction {
     },
     /// The ability is ready: its cooldown is over at once.
     CooldownReady(u32),
+    /// This emote starts, or the emote that plays ends.
+    Emote(Option<u32>),
     /// A free use of the ability pays its cooldown.
     TakeFreeUse(u32),
     /// The free uses of the ability count from 0 again.
@@ -522,11 +524,11 @@ pub struct StepEvent {
     pub action: StepAction,
 }
 
-/// Whether the server answers the client function `address` as a step's entry: the table leaves
-/// it out.
+/// Whether the server answers the client function `address` itself, a step's entry or the start
+/// or the end of an emote: the table leaves it out.
 #[must_use]
 pub fn is_host_step(address: u64) -> bool {
-    entry(address).is_some()
+    entry(address).is_some() || super::facets::is_host_entry(address)
 }
 
 fn entry(address: u64) -> Option<(Class, Part)> {

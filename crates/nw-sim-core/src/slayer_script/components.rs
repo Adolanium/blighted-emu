@@ -19,13 +19,18 @@ use nw_content::generated::Tables;
 use nw_formats::objectstream::lowercase_crc32;
 
 use super::MachineError;
+use super::facets::{self, FacetObjects, TRAVERSAL_KINDS, TraversalPoint};
 use super::machine::{Arguments, Machine, Returned, Target};
+use super::mounts::{self, MountRows, RiddenMount, RiderSequences};
 use super::player::PlayerHost;
 use super::steps::StepEvent;
 use super::value::{Address, BYTE, Code, DWORD, QWORD, Value};
 
 /// The bytes of a pointer.
 const POINTER_BYTES: i64 = 8;
+
+/// The ALC's component cache (`FUN_14483c1e0`).
+pub(super) const ALC_COMPONENTS: i64 = 0xf00;
 
 /// The cache field of the `VitalsComponent` (`FUN_1408759f0` reads it at cache `+0x28`).
 const CACHE_VITALS: i64 = 0x28;
@@ -167,12 +172,8 @@ const MAGIC_SPELL_PLACE: (i64, u64) = (0x128, 0x1_4683_0290);
 
 /// The cache field of the `MountComponent` (ctor `FUN_1438d6570`), and its interface at
 /// `+0x118` (table `0x148239668`).
-const CACHE_MOUNT: i64 = 0x170;
-const MOUNT_INTERFACE: i64 = 0x118;
-/// Slot `0x10` of the interface: it rides (ctx `0x1580` `FUN_14489ee20`).
-const MOUNT_RIDING: (i64, u64) = (0x10, 0x1_40ca_6c90);
-/// Slot `0x1b8` of the interface: the mount's stamina, a float (ctx `0x1640` `FUN_144894b30`).
-const MOUNT_STAMINA: (i64, u64) = (0x1b8, 0x1_406e_2590);
+pub(super) const CACHE_MOUNT: i64 = 0x170;
+pub(super) const MOUNT_INTERFACE: i64 = 0x118;
 
 /// The cache field of the `PlayerComponent` (ctor `FUN_146711a30`), and its interface at `+0x98`
 /// (table `0x148538298`).
@@ -360,8 +361,22 @@ pub struct PlayerState {
     pub spell_place: SpellPlace,
     /// It rides a mount.
     pub riding: bool,
-    /// The mount's stamina.
-    pub mount_stamina: f32,
+    /// The mount it rides or summons.
+    pub mount: Option<RiddenMount>,
+    /// The places ahead to step up, vault and mantle at.
+    pub points: [Option<TraversalPoint>; TRAVERSAL_KINDS],
+    /// Its settings, a bit for each (message 2515).
+    pub settings: u32,
+    /// A fast travel channels.
+    pub fast_travel: bool,
+    /// The stage of the performance it plays in (`MusicalPerformanceState`), 0 for none.
+    pub performance_stage: u8,
+    /// The emote it asks for and may play: the CRC of its id.
+    pub emote_allowed: Option<u32>,
+    /// It is stealthed.
+    pub stealthed: bool,
+    /// It is in the tutorial.
+    pub in_tutorial: bool,
     /// The bag's weight as a share of the encumbrance limit; 0 with no limit.
     pub encumbrance: f32,
     /// The open windows.
@@ -387,7 +402,14 @@ impl Default for PlayerState {
             charge: Gauge::default(),
             spell_place: SpellPlace::None,
             riding: false,
-            mount_stamina: 0.0,
+            mount: None,
+            points: [None; TRAVERSAL_KINDS],
+            settings: 0,
+            fast_travel: false,
+            performance_stage: 0,
+            emote_allowed: None,
+            stealthed: false,
+            in_tutorial: false,
             encumbrance: 0.0,
             windows: PlayerWindows::default(),
             reactions_in_a_row: 0,
@@ -473,6 +495,8 @@ pub struct ComponentTables {
     /// The seconds of each ability's cooldown (`Cooldowns_Player`), by the lowercase CRC-32 of
     /// its id.
     pub cooldowns_s: BTreeMap<u32, f32>,
+    /// The rider's sequences of each mount type.
+    pub rider_sequences: RiderSequences,
 }
 
 impl ComponentTables {
@@ -494,6 +518,9 @@ impl ComponentTables {
                 .flat_map(|table| &table.rows)
                 .map(|row| (lowercase_crc32(&row.ability_id), row.time as f32))
                 .collect(),
+            rider_sequences: RiderSequences::from_rows(
+                tables.mount_type_data.iter().flat_map(|table| &table.rows),
+            ),
         }
     }
 }
@@ -502,11 +529,13 @@ impl ComponentTables {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Components {
     /// The state ([`set_state`]).
-    state: PlayerState,
+    pub(super) state: PlayerState,
+    /// The rows of its mount.
+    pub(super) mount_rows: MountRows,
     /// The cooldowns ([`set_cooldowns`]).
     cooldowns: PlayerCooldowns,
     /// The table rows ([`set_tables`]).
-    tables: Arc<ComponentTables>,
+    pub(super) tables: Arc<ComponentTables>,
     /// What the steps asked of the server ([`super::steps::take_steps`]).
     steps: Vec<StepEvent>,
 }
@@ -524,6 +553,8 @@ pub struct ComponentObjects {
     player: Address,
     /// The `GatheringComponent`.
     gathering: Address,
+    /// The parts [`facets`] fills.
+    facets: FacetObjects,
 }
 
 /// The slots of a function table the server answers, with the client's method of each.
@@ -552,14 +583,34 @@ const INTERFACES: &[(i64, i64, Methods)] = &[
     (CACHE_GRIT, 0, &[GRIT_NOW, GRIT_MOST]),
     (CACHE_CHARGE, CHARGE_INTERFACE, &[CHARGE_NOW, CHARGE_MOST]),
     (CACHE_MAGIC, 0, &[MAGIC_SPELL_PLACE]),
-    (CACHE_MOUNT, MOUNT_INTERFACE, &[MOUNT_RIDING, MOUNT_STAMINA]),
+    (CACHE_MOUNT, MOUNT_INTERFACE, mounts::METHODS),
     (
         CACHE_PLAYER,
         PLAYER_INTERFACE,
-        &[PLAYER_ENCUMBERED, PLAYER_LOGGED_ON, PLAYER_LOADOUT_OPEN],
+        &[
+            PLAYER_ENCUMBERED,
+            PLAYER_LOGGED_ON,
+            PLAYER_LOADOUT_OPEN,
+            facets::IN_TUTORIAL,
+        ],
     ),
     (CACHE_COOLDOWNS, 0, &[COOLDOWN_END, COOLDOWN_KEY_RUNS]),
     (CACHE_COOLDOWNS, CONSUMABLE_INTERFACE, &[CONSUMABLE_LEFT]),
+    (
+        facets::CACHE_SETTINGS,
+        facets::SETTINGS_INTERFACE,
+        &[facets::SETTING_INDEX, facets::SETTING_ON],
+    ),
+    (
+        facets::CACHE_EMOTES,
+        facets::EMOTES_INTERFACE,
+        &[facets::EMOTE_ALLOWED],
+    ),
+    (
+        facets::CACHE_STEALTH,
+        facets::STEALTH_INTERFACE,
+        &[facets::STEALTHED],
+    ),
 ];
 
 /// Fills the components of the ALC's component cache `cache` (the cache's values, one per
@@ -590,6 +641,7 @@ pub(super) fn make(
         grit: component(CACHE_GRIT)?,
         player: component(CACHE_PLAYER)?,
         gathering: component(CACHE_GATHERING)?,
+        facets: facets::make(host, component)?,
     };
     set_hit(host, &objects, None)?;
     set_state(host, &objects, PlayerState::default())?;
@@ -695,7 +747,8 @@ pub fn set_state(
     ] {
         write_flag(host, at, flag)?;
     }
-    Ok(())
+    mounts::set(host, state.mount.as_ref())?;
+    facets::set(host, objects.facets)
 }
 
 /// Sets the hit the player takes in the next update; `None` for none. The client puts a hit
@@ -749,7 +802,11 @@ fn write_hit(
 }
 
 /// Writes the byte `flag` at `at`.
-fn write_flag(host: &mut PlayerHost, at: Address, flag: bool) -> Result<(), MachineError> {
+pub(super) fn write_flag(
+    host: &mut PlayerHost,
+    at: Address,
+    flag: bool,
+) -> Result<(), MachineError> {
     host.fill(at, BYTE, Value::Bits(u128::from(flag)))
 }
 
@@ -763,7 +820,7 @@ pub(super) fn answer(
     let Target::Code(Code::Function(method)) = target else {
         return None;
     };
-    let state = machine.host.components.state;
+    let state = &machine.host.components.state;
     let returned = match method {
         _ if method == VITALS_HEALTH.1 => float(state.vitals.health),
         _ if method == VITALS_MAX_HEALTH.1 => float(state.vitals.max_health),
@@ -781,8 +838,6 @@ pub(super) fn answer(
         _ if method == MAGIC_SPELL_PLACE.1 => Returned::integer(Value::Bits(u128::from(
             (state.spell_place as i32).cast_unsigned(),
         ))),
-        _ if method == MOUNT_RIDING.1 => flag(state.riding),
-        _ if method == MOUNT_STAMINA.1 => float(state.mount_stamina),
         _ if method == PLAYER_ENCUMBERED.1 => {
             return Some(
                 arguments.floats[ENCUMBERED_SHARE]
@@ -796,7 +851,11 @@ pub(super) fn answer(
         _ if method == COOLDOWN_END.1 => return Some(cooldown_end(machine, arguments)),
         _ if method == COOLDOWN_KEY_RUNS.1 => return Some(cooldown_key_runs(machine, arguments)),
         _ if method == CONSUMABLE_LEFT.1 => return Some(consumable_left(machine, arguments)),
-        _ => return super::steps::answer(machine, method, arguments),
+        _ => {
+            return mounts::answer(machine, method, arguments)
+                .or_else(|| facets::answer(machine, method, arguments))
+                .or_else(|| super::steps::answer(machine, method, arguments));
+        }
     };
     Some(Ok(returned))
 }
@@ -995,14 +1054,14 @@ pub(super) mod local_data_tests {
     /// The bit of the input record's flag word that says it rides.
     const RECORD_RIDES: u128 = 1 << 22;
     /// Where a name the script passes holds its CRC.
-    const NAME_CRC: i64 = 8;
+    pub(in crate::slayer_script) const NAME_CRC: i64 = 8;
     /// Where it holds its text.
     const NAME_TEXT: i64 = 0xc;
     /// The paperdoll slot alias of the main-hand weapon in the hand, as the script passes it.
     const ACTIVE_MAIN_HAND: u128 = 0x34;
 
     /// Whether the ctx entry `slot` of `objects` is true, with `arguments` after the ctx.
-    fn holds(
+    pub(in crate::slayer_script) fn holds(
         machine: &mut Machine<'_, PlayerHost>,
         objects: &PlayerObjects,
         slot: i64,
@@ -1060,8 +1119,24 @@ pub(super) mod local_data_tests {
             .unwrap()
     }
 
+    /// A mount its rider still summons.
+    pub(in crate::slayer_script) const fn mount() -> RiddenMount {
+        RiddenMount {
+            id: 0x11,
+            kind: 0x22,
+            now: None,
+            walking: false,
+            auto_dash: false,
+            stamina: 0.0,
+        }
+    }
+
     /// Sets the state `state` on the player.
-    fn give(machine: &mut Machine<'_, PlayerHost>, objects: &PlayerObjects, state: PlayerState) {
+    pub(in crate::slayer_script) fn give(
+        machine: &mut Machine<'_, PlayerHost>,
+        objects: &PlayerObjects,
+        state: PlayerState,
+    ) {
         set_state(&mut machine.host, &objects.components, state).unwrap();
     }
 
@@ -1182,7 +1257,10 @@ pub(super) mod local_data_tests {
             grit: gauge(500.0),
             grit_active: true,
             charge: gauge(750.0),
-            mount_stamina: 30.0,
+            mount: Some(RiddenMount {
+                stamina: 30.0,
+                ..mount()
+            }),
             ..PlayerState::default()
         };
         give(&mut machine, &objects, state);

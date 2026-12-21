@@ -11,12 +11,14 @@
 mod abilities;
 pub mod buses;
 pub mod components;
+pub mod facets;
 pub mod items;
 pub mod layers;
 mod library;
 mod machine;
 mod memory;
 pub mod motion;
+pub mod mounts;
 mod player;
 pub mod runner;
 pub mod steps;

@@ -2244,6 +2244,7 @@ mod tests {
         let tables = ComponentTables {
             mana_costs: BTreeMap::from([(COST, COST_MANA)]),
             cooldowns_s: BTreeMap::from([(ABILITY, SECONDS), (NO_KEY, SECONDS)]),
+            ..ComponentTables::default()
         };
         let mapped = [ABILITY, LOADED_SHOT].map(|ability| MappedAbility {
             ability,

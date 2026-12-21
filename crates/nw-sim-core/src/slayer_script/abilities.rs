@@ -50,7 +50,7 @@ const COOLDOWN_STARTS: (i64, u64) = (0x120, 0x1_4692_4c20);
 /// `FUN_142ca0870`): the component's reference to its entity (the entity, the name, the name's
 /// holds, the id) and its client facet. The server has no camera, so there is no facet and the
 /// client's code tells nobody.
-const ALC_CAMERA_LOCK: i64 = 0xf00 + 0x10;
+const ALC_CAMERA_LOCK: i64 = components::ALC_COMPONENTS + 0x10;
 const CAMERA_LOCK_NONE: [i64; 4] = [0x40, 0x48, 0x50, 0x80];
 const CAMERA_LOCK_ENTITY_ID: i64 = 0x58;
 const NO_ENTITY: u128 = 0xffff_ffff;
@@ -66,7 +66,8 @@ const COOLDOWN_LENGTH_AT: usize = 1;
 const NO_END: u64 = u64::MAX;
 
 /// Gives the player's ability handler and its cooldown component the slots of this module, and
-/// leaves its camera lock without a client facet.
+/// leaves its camera lock without a client facet. Then connects the parts of
+/// [`super::facets`] to the player's ALC.
 ///
 /// # Errors
 ///
@@ -112,7 +113,8 @@ pub(super) fn make(
         camera_lock.at(CAMERA_LOCK_ENTITY_ID),
         QWORD,
         Value::Bits(NO_ENTITY),
-    )
+    )?;
+    super::facets::connect(machine, objects)
 }
 
 /// The answer to a call of this module; `None` for any other function.
