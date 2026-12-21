@@ -91,14 +91,14 @@ const OWNER_CONSTRUCTOR: u64 = 0x1_4612_6DD0;
 const CTX_TABLE: u64 = 0x1_4839_0380;
 /// The function table of the ALC's interface at its offset 0x98 (the ALC constructor
 /// `FUN_14482b130` stores it), which the ctx's functions reach through the ctx's ALC (its offset
-/// 0x58), and the entries of it they call: the script instance's owner (0x190), the input record
-/// (0x70), the object at the ALC's offset 0xcd0 (0x50), the component cache (0x8f0), the input
-/// history (0x410), the entity id (0x38), and 0x1c0, 0x1d8, 0x210, 0x3f8, 0x400 and 0x938.
-/// They are build roots, so that the machine runs them as client code on the ALC the server
-/// builds.
+/// 0x58), and the entries of it they call that read the ALC: the script instance's owner
+/// (0x190), the input record (0x70), the object at the ALC's offset 0xcd0 (0x50), the component
+/// cache (0x8f0), the input history (0x410), the number of an input's name (0x828), and 0x1d8,
+/// 0x210, 0x3f8 and 0x400. They are build roots, so that the machine runs them as client code
+/// on the ALC the server builds.
 const ALC_INTERFACE_TABLE: u64 = 0x1_4838_7B70;
-const ALC_INTERFACE_ENTRIES: [u64; 12] = [
-    0x38, 0x50, 0x70, 0x190, 0x1C0, 0x1D8, 0x210, 0x3F8, 0x400, 0x410, 0x8F0, 0x938,
+const ALC_INTERFACE_ENTRIES: [u64; 10] = [
+    0x50, 0x70, 0x190, 0x1D8, 0x210, 0x3F8, 0x400, 0x410, 0x828, 0x8F0,
 ];
 const RUNTIME_AREA: Range<u64> = 0x1_4607_0000..0x1_460A_0000;
 const STEP_AREA: Range<u64> = 0x1_445D_0000..0x1_4463_0000;
@@ -1004,6 +1004,11 @@ mod tests {
         assert!(tail_calls(&table, function, None, callee));
         assert!(report.data_bytes > 0);
         assert_eq!(report.left_out, LEFT_OUT);
+        /// The entries of the ALC's interface the ctx calls that ask the engine, not the ALC:
+        /// the entity id (0x38), whether the entity is the local player (0x1c0) and the ground
+        /// height under the body (0x938). The server answers them
+        /// (`nw_sim_core::slayer_script::PlayerHost`), so the table holds none of them.
+        const ALC_HOST_ENTRIES: [u64; 3] = [0x38, 0x1C0, 0x938];
         assert!(table.function(CTX_CONSTRUCTOR).is_some());
         let image = ProgramImage::parse(
             std::fs::read(nw_formats::local_data::game_dir().join(GAME_PROGRAM)).unwrap(),
@@ -1016,6 +1021,10 @@ mod tests {
         for offset in ALC_INTERFACE_ENTRIES {
             let entry = image.u64_at(ALC_INTERFACE_TABLE + offset).unwrap();
             assert!(table.function(entry).is_some(), "{offset:#x}");
+        }
+        for offset in ALC_HOST_ENTRIES {
+            let entry = image.u64_at(ALC_INTERFACE_TABLE + offset).unwrap();
+            assert!(table.function(entry).is_none(), "{offset:#x}");
         }
         for entry in ctx_entries {
             assert_eq!(
