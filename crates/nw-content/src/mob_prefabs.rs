@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The mob prefab table (`mobs/mob-prefabs.json`, made by `content-tool mob-prefabs` from the
-//! retail captures and, for each creature slice no capture showed, from the slice; mob-cards
-//! note, sections 1 and 2).
+//! retail captures and, for each kind of a creature slice that no capture showed, from the
+//! slice; mob-cards note, sections 1 and 2).
 //!
 //! A mob shows on the client only when its spawn card names the asset of its creature slice; the
 //! world file gives only the vitals id. The table maps a vitals id to that asset, the components
@@ -160,7 +160,7 @@ struct PrefabRow {
 }
 
 /// The `seen` of a prefab made from its slice: no retail first group.
-const SLICE_MADE_SEEN: u32 = 0;
+pub const SLICE_MADE_SEEN: u32 = 0;
 
 #[derive(Debug, Default, Deserialize)]
 struct BehaviourRow {

@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The slice part of `mob-prefabs`: a prefab for every creature slice of the paks that no
-//! capture showed ([`nw_world::prefab_slices`]), so that each kind a server can spawn has a look.
-//! Before 2026-12-20 such a kind had no prefab, its card named an asset the client cannot find,
-//! and the client showed nothing (1,245 open world spawns of 128 kinds).
+//! The slice part of `mob-prefabs`: a prefab for each kind of each creature slice of the paks
+//! that no retail prefab shows ([`nw_world::prefab_slices`]), so that each kind a server can
+//! spawn has a look. Before 2026-12-20 such a kind had no prefab, its card named an asset the
+//! client cannot find, and the client showed nothing (on the open world and the game mode levels,
+//! 223,282 spawns of 288 kinds).
 //!
 //! A slice prefab is keyed by the vitals row its vitals component names and by each vitals id
 //! whose point spawners spawn the slice, alone or as an entry of an alias
 //! ([`SpawnerSlices::every_row`]); a key a capture showed keeps the retail prefab, and so does a
 //! row of a captured slice that the sim already shows with that slice's retail prefab
-//! ([`SpawnerSlices::by_vitals`]). Its card
-//! names the slice's asset in the asset catalog. Its members are the slice's replicated
-//! components at their `m_replicationIndex`, with the bodies retail sends for them (Observed on
-//! the capture-made table of 2026-12-20; [`check`] compares every captured kind):
+//! ([`SpawnerSlices::by_vitals`]). Its card names the slice's asset in the asset catalog. Its
+//! members are the slice's replicated components at their `m_replicationIndex`, with the bodies
+//! retail sends for them (Observed on the capture-made table of 2026-12-20; [`check`] compares
+//! every captured kind):
 //!
 //! - the ALC: the most common retail first ALC state of a mob, at the origin and time 0
 //!   ([`alc_template`]); the sim writes each mob's place and time over it;
@@ -19,18 +20,19 @@
 //!   26,740 retail members; the others had already started);
 //! - the damage receiver: not blocking and the slice's `blockWeaponSlotAlias`;
 //! - the gatherable controller: the slice's `gatherableState`;
-//! - `AlignToTerrain` and the projectile spawner: their one retail body;
+//! - `AlignToTerrain` and the projectile spawner: their most common retail body;
 //! - the paperdoll: the slice's items by client item index, both hands sheathed (a mouth
 //!   weapon active), then drawn right after the card ([`paperdoll_first`], [`paperdoll_drawn`]).
 //!
 //! The vitals state is the sim's own (`VitalsState::creature`). At death the delayed events of
-//! the slice's [`nw_world::prefab_slices::ON_DEATH_ENTITY`] start with their delay. A replicated component of another
-//! class sends nothing at spawn: retail sends it only once it holds a state (the status effects
-//! on 787 of 3,681 retail kinds that have them), or its first body holds a state that no slice
-//! field gives (the timeline, the boss phase, the ownership).
+//! the slice's [`nw_world::prefab_slices::ON_DEATH_ENTITY`] start with their delay. A replicated
+//! component of another class sends nothing at spawn: retail sends it only once it holds a state
+//! (the status effects on 787 of 3,681 retail kinds that have them), or its first body holds a
+//! state that no slice field gives (the timeline, the boss phase, the ownership).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use nw_content::mob_prefabs::SLICE_MADE_SEEN;
 use nw_content::starter::StarterKits;
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, slice_assets_in};
 use nw_formats::objectstream::lowercase_crc32;
@@ -57,9 +59,10 @@ use crate::source::GameSource;
 const SLICE_FOLDER: &str = "slices/";
 /// The extension of a dynamic slice in the paks.
 const DYNAMIC_SLICE_SUFFIX: &str = ".dynamicslice";
-/// `AlignToTerrain`'s one retail first body of a creature (812 of 812 members).
+/// `AlignToTerrain`'s retail first body of a creature (819 of 819 members).
 const ALIGN_TO_TERRAIN_FIRST: [u8; 3] = [0x01, 0x01, 0x01];
-/// The projectile spawner's one retail first body (43 of 43 members).
+/// The projectile spawner's most common retail first body (74 of 84 members; why the other 10
+/// differ is Unknown).
 const PROJECTILE_SPAWNER_FIRST: [u8; 5] = [0x01, 0x03, 0xff, 0xff, 0x00];
 /// A delayed event that has not started: no delay yet, not completed.
 const NOT_STARTED_DELAY_S: f32 = 0.0;
@@ -68,8 +71,8 @@ const NOT_STARTED_DELAY_S: f32 = 0.0;
 const HIDDEN_SLOTS: std::ops::RangeInclusive<u32> = 12..=17;
 /// The client item index of a paperdoll item without an item row.
 const NO_ITEM_INDEX: u32 = 0;
-/// The `seen` of a prefab made from its slice: no retail first group.
-pub const SLICE_MADE_SEEN: u32 = 0;
+/// A visible paperdoll item: its slot and its client item index.
+pub type PaperdollItem = (u32, u32);
 /// The list version of a fresh creature's paperdoll lists (Observed: the most common version
 /// of the visible slots on the retail first paperdolls, 685 of the mouth kinds and 550 of the
 /// main-hand kinds).
@@ -196,7 +199,7 @@ fn alc_at_origin(state: &AlcState) -> Option<AlcState> {
 
 /// The visible items (slot, client item index) of the paperdoll body `body`; `None` for a body
 /// that is no paperdoll with full lists.
-fn paperdoll_items_of(body: &[u8]) -> Option<Vec<(u32, u32)>> {
+fn paperdoll_items_of(body: &[u8]) -> Option<Vec<PaperdollItem>> {
     let Ok(MemberState::Paperdoll(state)) = MemberState::decode(PAPERDOLL_TYPE_INDEX, body) else {
         return None;
     };
@@ -245,6 +248,7 @@ fn body(state: &MemberState) -> Result<Vec<u8>, MobPrefabsError> {
     Ok(state.body()?)
 }
 
+/// The member of component `component` of class `class` with body `body`.
 fn member(component: u8, class: u64, body: &[u8]) -> MemberEntry {
     MemberEntry {
         component: u64::from(component),
@@ -330,9 +334,9 @@ pub fn first_members(
 }
 
 /// The death members of `slice`: each delayed event of its
-/// [`nw_world::prefab_slices::ON_DEATH_ENTITY`] starts with its
-/// delay (Observed: `01 01` and the delay as a binary16 on the retail death groups; an event
-/// with a short delay was often already completed when retail sent the group, `01 02 01`).
+/// [`nw_world::prefab_slices::ON_DEATH_ENTITY`] starts with its delay (Observed: `01 01` and the
+/// delay as a binary16 on the retail death groups; an event with a short delay was often already
+/// completed when retail sent the group, `01 02 01`).
 ///
 /// # Errors
 ///
@@ -391,7 +395,7 @@ pub fn drawn_members(
 /// the captured kinds hold items in [`HIDDEN_SLOTS`] (`Arrow_AI`, `Spell_Ball`, `ShotT2`,
 /// `AI_Swamp_Archer_Trap`); the `Damned_Axeman` slices name the off-hand item `None`, and
 /// retail shows that slot with item index 0.
-fn visible_items(slice: &PrefabSlice, kits: &StarterKits) -> (Vec<(u32, u32)>, Vec<String>) {
+fn visible_items(slice: &PrefabSlice, kits: &StarterKits) -> (Vec<PaperdollItem>, Vec<String>) {
     let mut visible = Vec::new();
     let mut unindexed = Vec::new();
     for (slot, item) in &slice.paperdoll_items {
@@ -413,7 +417,7 @@ fn visible_items(slice: &PrefabSlice, kits: &StarterKits) -> (Vec<(u32, u32)>, V
 /// Whether `items` hold a main-hand weapon, and an off-hand item; a slot of item index
 /// [`NO_ITEM_INDEX`] holds none (Observed: the `Damned_Axeman` kinds, off hand `None`, draw as
 /// a main hand only on 928 of 928 retail draws).
-fn hands(items: &[(u32, u32)]) -> (bool, bool) {
+fn hands(items: &[PaperdollItem]) -> (bool, bool) {
     let holds = |hand: u32| {
         items
             .iter()
@@ -426,7 +430,7 @@ fn hands(items: &[(u32, u32)]) -> (bool, bool) {
 /// visible; with a main-hand weapon both hands sheathed and active (Observed: 550 retail kinds
 /// with the main hand only and 172 with both hands, the off-hand bit set in both cases), else
 /// its other items active and none sheathed (a mouth weapon: 685 kinds).
-pub fn paperdoll_first(items: &[(u32, u32)]) -> PaperdollState {
+pub fn paperdoll_first(items: &[PaperdollItem]) -> PaperdollState {
     let (main_hand, _) = hands(items);
     let slots: Vec<u32> = items.iter().map(|(slot, _)| *slot).collect();
     let (sheathed, active) = if main_hand {
@@ -461,7 +465,7 @@ pub fn paperdoll_first(items: &[(u32, u32)]) -> PaperdollState {
 /// after its card: the main hand attached and the off hand still sheathed, or both attached when
 /// it holds an off-hand item (Observed: 1,169 and 331 retail draws); `None` without a main-hand
 /// weapon (a mouth weapon is never sheathed).
-pub fn paperdoll_drawn(items: &[(u32, u32)]) -> Option<PaperdollState> {
+pub fn paperdoll_drawn(items: &[PaperdollItem]) -> Option<PaperdollState> {
     let (main_hand, off_hand) = hands(items);
     if !main_hand {
         return None;
@@ -549,7 +553,7 @@ struct RetailKeys {
 }
 
 impl RetailKeys {
-    fn of(captured: &[PrefabEntry], borrowed: &HashSet<(u32, AssetId)>) -> Self {
+    fn of(captured: &[PrefabEntry], borrowed: HashSet<(u32, AssetId)>) -> Self {
         let keys: HashSet<(u32, AssetId)> = captured
             .iter()
             .filter_map(|entry| Some((entry.vitals_id, asset_of(&entry.asset)?)))
@@ -557,7 +561,7 @@ impl RetailKeys {
         Self {
             assets: keys.iter().map(|(_, asset)| *asset).collect(),
             keys,
-            borrowed: borrowed.clone(),
+            borrowed,
         }
     }
 
@@ -607,8 +611,8 @@ pub struct SliceReport {
     pub check: SliceCheck,
 }
 
-/// The prefabs of the creature slices of `source` that no entry of `captured` shows, and what
-/// the part did. `tables` gives the item indexes.
+/// The prefabs of the kinds of the creature slices of `source` that no retail prefab of
+/// `captured` shows ([`rows_to_make`]), and what the part did. `tables` gives the item indexes.
 ///
 /// # Errors
 ///
@@ -635,7 +639,7 @@ pub fn slice_entries(
         alc_template: &template,
         kits: &kits,
     };
-    let retail = RetailKeys::of(captured, &borrowed);
+    let retail = RetailKeys::of(captured, borrowed);
     let captured_assets: HashSet<&str> =
         captured.iter().map(|entry| entry.asset.as_str()).collect();
     let captured_vitals: HashSet<u32> = captured.iter().map(|entry| entry.vitals_id).collect();
@@ -670,9 +674,6 @@ pub fn slice_entries(
     report.check = check(captured, &creatures, &spawned, &rules)?;
     Ok((entries, report))
 }
-
-/// A visible paperdoll item: its slot and its client item index.
-pub type PaperdollItem = (u32, u32);
 
 /// How the slice path compares with the captures, kind by kind.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -929,8 +930,8 @@ mod tests {
     use super::*;
 
     /// Retail first bodies (the capture-made table of 2026-12-20): the delayed event of 26,126
-    /// members, the damage receiver of 3,785 (alias `0x20`), the gatherable controller of
-    /// 3,570.
+    /// members, the damage receiver of 3,879 (here with alias `0x20`), the gatherable
+    /// controller of 3,570.
     const DELAYED_EVENT_FIRST: &str = "0103000000";
     const DAMAGE_RECEIVER_FIRST: &str = "01030000000020";
     const GATHERABLE_FIRST: &str = "010104";
@@ -943,20 +944,22 @@ mod tests {
     /// `Wolf_Grey_15`) and a priest with a main-hand weapon only.
     const WOLF_PAPERDOLL: &str = "041f0000000000000000000000000000000020000000000001020100000015000102017c000000000000000000";
     const PRIEST_PAPERDOLL: &str = "041f00000009000000000000000000000000000900000000010201000000180001020125000000000000000000";
-    /// Retail draws: the main hand only (1,169 kinds) and both hands (331 kinds).
+    /// Retail draws: the main hand only (1,169 draws) and both hands (331 draws).
     const DRAW_MAIN_HAND: &str = "04030000000800000000000001000000";
     const DRAW_BOTH_HANDS: &str = "04030000000000000000000009000000";
     const MOUTH_SLOT: u32 = 21;
     const ALC_INDEX: u8 = 4;
+    const VITALS_INDEX: u8 = 5;
     const DAMAGE_INDEX: u8 = 6;
     const GATHERABLE_INDEX: u8 = 7;
     const ALIVE_EVENT_INDEX: u8 = 8;
     const DEATH_EVENT_INDEX: u8 = 9;
     const ALIGN_INDEX: u8 = 11;
+    const UNKNOWN_INDEX: u8 = 12;
     const UNKNOWN_CLASS: [u8; 16] = [0xee; 16];
 
     /// The visible items of a retail first paperdoll body: (slot, client item index).
-    fn items_of(body: &str) -> Vec<(u32, u32)> {
+    fn items_of(body: &str) -> Vec<PaperdollItem> {
         paperdoll_items_of(&hex::decode(body).expect("hex")).expect("paperdoll")
     }
 
@@ -1004,11 +1007,15 @@ mod tests {
         };
         PrefabSlice {
             vitals_row: "Wolf_Grey_20".to_owned(),
-            vitals_component: 5,
+            vitals_component: VITALS_INDEX,
             place: SlicePlace::Alc(ALC_INDEX),
             components: vec![
                 component(ALC_INDEX, ALC, SliceValue::None),
-                component(5, nw_world::prefab_slices::VITALS, SliceValue::None),
+                component(
+                    VITALS_INDEX,
+                    nw_world::prefab_slices::VITALS,
+                    SliceValue::None,
+                ),
                 component(
                     DAMAGE_INDEX,
                     DAMAGE_RECEIVER,
@@ -1038,7 +1045,7 @@ mod tests {
                     },
                 ),
                 component(ALIGN_INDEX, ALIGN_TO_TERRAIN, SliceValue::None),
-                component(12, UNKNOWN_CLASS, SliceValue::None),
+                component(UNKNOWN_INDEX, UNKNOWN_CLASS, SliceValue::None),
             ],
             paperdoll_items: Vec::new(),
         }
@@ -1127,7 +1134,7 @@ mod tests {
         assert_eq!(entry.sub_id, nw_formats::asset_catalog::SLICE_SUB_ID);
         assert_eq!(
             (entry.alc_component, entry.position_component),
-            (Some(4), None)
+            (Some(u64::from(ALC_INDEX)), None)
         );
         assert_eq!(
             (entry.seen, entry.spawned, entry.object),
@@ -1142,7 +1149,7 @@ mod tests {
         let object = slice_entry(&standing, "Wolf_Grey_20", false, &rules).expect("entry");
         assert_eq!(
             (object.alc_component, object.position_component),
-            (None, Some(4))
+            (None, Some(u64::from(ALC_INDEX)))
         );
         assert!(object.object);
     }
@@ -1174,12 +1181,12 @@ mod tests {
         };
         let captured_entry = slice_entry(&creature, OWN, false, &rules).expect("entry");
         let borrowed = HashSet::from([(lowercase_crc32(BORROWED_ROW), RIFLEMAN)]);
-        let retail = RetailKeys::of(std::slice::from_ref(&captured_entry), &borrowed);
+        let retail = RetailKeys::of(std::slice::from_ref(&captured_entry), borrowed.clone());
         assert_eq!(
             rows_to_make(&creature, &spawned, &retail),
             [(ALIAS_ROW, true)]
         );
-        let unseen = RetailKeys::of(&[], &borrowed);
+        let unseen = RetailKeys::of(&[], borrowed);
         assert_eq!(
             rows_to_make(&creature, &spawned, &unseen),
             [(OWN, false), (ALIAS_ROW, true), (BORROWED_ROW, true)],
