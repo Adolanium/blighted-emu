@@ -2,6 +2,9 @@
 
 Date: 2026-09-06.
 
+**Status.** The TCP route was dropped. The project uses the on-disk client patch
+([docs/client-patch.md](../client-patch.md)).
+
 ## Scope
 
 Read-only Ghidra inspection of the existing project:
