@@ -14,6 +14,17 @@ Conventions in this document:
 - This document describes anti-cheat and certificate trust. It does not give bypass
   steps.
 
+Status in this repository (2026-12-21): the research below is kept as written. Three points
+are answered since:
+
+- The client reads no loose `ClientOverride.json`, so section 3.1 item 5 is closed
+  ([note](../re/2026-08-31-client-endpoint-configuration.md)).
+- The launcher starts a patched copy of the client that does not check the server
+  certificate, and it does not start Easy Anti-Cheat
+  ([client-patch.md](../client-patch.md)). This answers both blockers in section 3.4.
+- The server in this repository implements the login and game layers. See the
+  [README](../../README.md).
+
 ---
 
 ## 1. Summary

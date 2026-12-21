@@ -2,6 +2,11 @@
 
 Research date: 2026-08-29. Every claim has a source URL. Items that we could not verify are marked **Unknown** or "unconfirmed". This document gives facts only. It is not legal advice.
 
+Status in this repository (2026-12-21): the research below is kept as written. Section 5 is
+the advice of that day. The project does not use the stock client: the launcher patches a copy
+of it ([client-patch.md](../client-patch.md)). The game gateway listens on UDP 33435 by
+default (`config/rep-gateway.toml`), and the database is PostgreSQL.
+
 ---
 
 ## 1. Summary
