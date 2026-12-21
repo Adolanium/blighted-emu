@@ -33,7 +33,7 @@ use nw_content::player_attacks::AttackMotion;
 
 use crate::among::CharacterBody;
 use crate::character::{
-    CapsuleShape, Character, CharacterInput, Intent, MountPaces, Posture, yaw_axes,
+    CapsuleShape, Character, CharacterInput, Intent, MountPaces, Posture, ScriptedStep, yaw_axes,
 };
 use crate::equip_load::EquipLoad;
 use crate::movement::{Ground, Position};
@@ -865,6 +865,27 @@ impl TrackedBody {
                 self.character.step(character_input, ground, sea_level_m);
             }
         }
+        self.tracked()
+    }
+
+    /// Moves it by one input record of a player whose script ran it
+    /// ([`Character::step_scripted`]).
+    pub fn record_scripted(
+        &mut self,
+        input: TrackInput,
+        step: ScriptedStep,
+        ground: &(impl Ground + ?Sized),
+        sea_level_m: f32,
+    ) -> Tracked {
+        if input.action_started {
+            self.character.enter_combat();
+        }
+        self.character
+            .step_scripted(input.character, step, ground, sea_level_m);
+        self.tracked()
+    }
+
+    fn tracked(&self) -> Tracked {
         Tracked {
             position: self.character.position(),
             on_floor: self.character.is_grounded(),
