@@ -149,6 +149,12 @@ pub trait Ground {
     fn closed_by_walk_map_sized(&self, feet: Position, _radius_m: f32) -> bool {
         self.closed_by_walk_map(feet)
     }
+
+    /// The solids in the ground-plane box from `_min` to `_max` changed: a level entity's state
+    /// changed which of its bodies stand ([`nw_world::collision_index::EntityStates`]). A ground
+    /// that keeps answers about places there forgets them ([`crate::walk_map::WalkMapGround`]);
+    /// nothing where the implementation keeps none.
+    fn solids_changed(&self, _min: [f32; 2], _max: [f32; 2]) {}
 }
 
 /// The ground a reference names.
@@ -222,6 +228,10 @@ impl<T: Ground + ?Sized> Ground for &T {
     fn closed_by_walk_map_sized(&self, feet: Position, radius_m: f32) -> bool {
         (**self).closed_by_walk_map_sized(feet, radius_m)
     }
+
+    fn solids_changed(&self, min: [f32; 2], max: [f32; 2]) {
+        (**self).solids_changed(min, max);
+    }
 }
 
 /// The ground a shared value holds.
@@ -294,6 +304,10 @@ impl<T: Ground + ?Sized> Ground for std::sync::Arc<T> {
 
     fn closed_by_walk_map_sized(&self, feet: Position, radius_m: f32) -> bool {
         (**self).closed_by_walk_map_sized(feet, radius_m)
+    }
+
+    fn solids_changed(&self, min: [f32; 2], max: [f32; 2]) {
+        (**self).solids_changed(min, max);
     }
 }
 
@@ -460,7 +474,9 @@ impl MoveLimits {
     /// `position` standing where an arriving player starts on `ground`, with the sea at
     /// `sea_level_m`: on the floor under it (the terrain, or a structure's floor), or at the
     /// swim height where water is over that floor; from the terrain when it is under the
-    /// terrain or too far above it. Unchanged where the level has no height data.
+    /// terrain or too far above it. A place inside a solid (a saved spot in a wall that stood
+    /// again) gives the nearest place where the body stands
+    /// ([`crate::character::out_of_solid`]). Unchanged where the level has no height data.
     ///
     /// Observed (2026-11-07): retail's first own position at a login is 0.00 to 0.08 m over the
     /// floor (`general-other-01` at 501 ms, a store-horse capture at 4302 ms on a structure 9.7 m
@@ -486,7 +502,8 @@ impl MoveLimits {
             .unwrap_or(terrain);
         let z = crate::character::swim_floor_at(ground, position.x, position.y, sea_level_m)
             .map_or(floor, |swim| swim.max(floor));
-        Position { z, ..position }
+        let arrived = Position { z, ..position };
+        crate::character::out_of_solid(ground, arrived, sea_level_m).unwrap_or(arrived)
     }
 }
 
@@ -965,6 +982,37 @@ mod tests {
         fn water_surface(&self, x: f32, _y: f32, sea_level_m: f32) -> Option<f32> {
             (x >= SEA_FROM_X).then_some(sea_level_m)
         }
+    }
+
+    #[test]
+    fn an_arrival_in_a_solid_stands_beside_it() {
+        use nw_world::collision::{Body, Geometry, IDENTITY_AFFINE, LevelCollision};
+        use nw_world::collision_index::CollisionIndex;
+        /// A rock wider than a body and too high to land on, round the saved spot.
+        const ROCK_HALF_M: f32 = 2.0;
+        const ROCK_HALF_HEIGHT_M: f32 = 4.0;
+        let saved = at(10.0, GROUND_HEIGHT);
+        let mut place = IDENTITY_AFFINE;
+        place[0][3] = saved.x;
+        place[1][3] = saved.y;
+        place[2][3] = GROUND_HEIGHT + ROCK_HALF_HEIGHT_M;
+        let rock = CollisionIndex::new(LevelCollision {
+            geometries: vec![Geometry::Box {
+                half_extents: [ROCK_HALF_M, ROCK_HALF_M, ROCK_HALF_HEIGHT_M],
+            }],
+            bodies: vec![Body { geometry: 0, place }],
+            ..LevelCollision::default()
+        });
+        let ground = crate::LevelGround::new(Flat, std::sync::Arc::new(rock));
+        let arrived = limits().onto_ground(&ground, saved, GROUND_HEIGHT - SEA_DEPTH_M);
+        assert!(
+            arrived.horizontal_distance(saved) > ROCK_HALF_M,
+            "out of the rock: {arrived:?}"
+        );
+        assert!(
+            (arrived.z - GROUND_HEIGHT).abs() < TOLERANCE,
+            "on the ground"
+        );
     }
 
     #[test]

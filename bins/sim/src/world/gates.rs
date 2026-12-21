@@ -36,6 +36,7 @@
 
 use std::sync::Arc;
 
+use bevy_ecs::entity::Entity;
 use nw_content::dungeon_gates::{
     Entry, Gate, GateAction, GateLevel, GateRule, LevelRules, TimelineRole, Trigger,
 };
@@ -731,15 +732,22 @@ impl SimWorld {
         let bodies = gates.standing_bodies(&self.content.slice_solids);
         gates.solids.show(&self.content.slice_solids, bodies);
         let shown = gates.solids.index();
-        let mut query = self.world.query::<&mut Player>();
-        for mut player in query.iter_mut(&mut self.world) {
+        let mut newly_shown = Vec::new();
+        let mut query = self.world.query::<(Entity, &mut Player)>();
+        for (entity, mut player) in query.iter_mut(&mut self.world) {
             let same = match (&player.solids, shown) {
                 (Some(held), Some(shown)) => Arc::ptr_eq(held, shown),
                 (held, shown) => held.is_none() && shown.is_none(),
             };
             if !same {
                 player.solids = shown.cloned();
+                newly_shown.push(entity);
             }
+        }
+        // A gate that closes on a player does not hold it ([`SimWorld::free_player`]).
+        let now_ms = self.last_now_ms;
+        for entity in newly_shown {
+            self.free_player(entity, now_ms);
         }
     }
 

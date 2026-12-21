@@ -197,6 +197,7 @@ mod soul_trials;
 mod spell_areas;
 mod staff;
 mod stamina;
+mod stated_solids;
 mod statics;
 mod status_effects;
 mod storage_search;
@@ -1745,6 +1746,9 @@ pub struct SimWorld {
     look_targets: HashMap<u64, u64>,
     /// The open world's gather nodes that left their default state.
     nodes: Nodes,
+    /// What the timelines of harvested level entities still have to do to the solids
+    /// ([`stated_solids`]).
+    timeline_steps: stated_solids::TimelineSteps,
     /// The level's crafting stations.
     stations: crafting::Stations,
     /// The trade skill runs of the players ([`trade_plan`]).
@@ -1994,6 +1998,12 @@ impl SimWorld {
         );
         stations.add_level(dungeon_entrances::stations(&content.entrance_entities));
         level_doors::add_to(&mut stations, &content.level_doors);
+        // No player and no walk map cell is there yet: only the level collision takes it.
+        for capital in level_doors::depleted_capitals(&content.level_doors) {
+            content
+                .entity_states
+                .set(capital, nw_world::collision::SliceState::Depleted);
+        }
         let mut mobs = Mobs::new(Arc::clone(&combat.spawns), &combat);
         mobs.set_structure_boxes(&content.structure_boxes);
         mobs.set_spawn_looks(Arc::clone(&content.spawn_looks));
@@ -2041,6 +2051,7 @@ impl SimWorld {
             mob_effects_shown: HashMap::new(),
             look_targets: HashMap::new(),
             nodes: Nodes::default(),
+            timeline_steps: stated_solids::TimelineSteps::default(),
             stations,
             trade_runs: trade_plan::TradeRuns::default(),
             claim_entities,
@@ -3394,6 +3405,17 @@ impl SimWorld {
         look: impl FnOnce(&dyn Ground, Position, f32) -> T,
     ) -> Option<T> {
         let at = self.world.get::<Body>(entity)?.motion.position();
+        self.over_player_ground_at(entity, at, look)
+    }
+
+    /// `look` at `at` over player `entity`'s ground with the solids shown to it, with the sea
+    /// level.
+    fn over_player_ground_at<T>(
+        &self,
+        entity: Entity,
+        at: Position,
+        look: impl FnOnce(&dyn Ground, Position, f32) -> T,
+    ) -> Option<T> {
         let solids = self.world.get::<Player>(entity)?.solids.clone();
         let sea_level_m = self.settings.ocean_level_m;
         Some(match solids {
@@ -3404,8 +3426,10 @@ impl SimWorld {
 
     /// The server puts player `entity` at `to` at `now_ms`, facing `facing` when given: its
     /// next own state moves its client there ([`OwnTeleport`]), a push on it ends, and its body
-    /// lands as `placement` says. The last grounded place is the new one when it stands there,
-    /// none when it drops: a later move back never goes to where it stood before (live
+    /// lands as `placement` says. A drop into a solid (a respawn point or a script's place in a
+    /// rock) goes to the nearest place where the body stands instead
+    /// ([`nw_sim_core::out_of_solid`]). The last grounded place is the new one when it stands
+    /// there, none when it drops: a later move back never goes to where it stood before (live
     /// 2026-11-07: refused moves after a fast travel put the player back at the shrine it left).
     /// Each placement is a pull of the client: one debug line names it, its gap and the code
     /// that asked for it.
@@ -3418,6 +3442,15 @@ impl SimWorld {
         placement: Placement,
         now_ms: u64,
     ) {
+        let to = match placement {
+            Placement::Stand => to,
+            Placement::Drop => self
+                .over_player_ground_at(entity, to, |ground, at, sea_level_m| {
+                    nw_sim_core::out_of_solid(ground, at, sea_level_m)
+                })
+                .flatten()
+                .unwrap_or(to),
+        };
         if let Some(player) = self.world.get::<Player>(entity) {
             let from = player.tracked.position();
             tracing::debug!(
@@ -19133,7 +19166,6 @@ mod tests {
                 healthy: Vec::new(),
                 depleted: Vec::new(),
             }],
-            volumes: Vec::new(),
             ..LevelCollision::default()
         };
         let mut content = PlayerContent::default();

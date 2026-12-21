@@ -205,14 +205,14 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
     let mob_only_bodies = level_collision.ai_bodies.len();
     let player_only_bodies = level_collision.player_only.len();
     let mob_bodies = (mob_only_bodies + player_only_bodies > 0)
-        .then(|| level_collision.bodies_for(QueryFilter::Ai));
+        .then(|| level_collision.stated_bodies_for(QueryFilter::Ai));
     let nav_marks = level_collision.nav_marks.clone();
     let collision = Arc::new(CollisionIndex::new(LevelCollision {
         deferred: Vec::new(),
         ..level_collision
     }));
     let mob_collision = match mob_bodies {
-        Some(bodies) => Arc::new(collision.with_bodies(bodies)),
+        Some(bodies) => Arc::new(collision.with_stated_bodies(bodies)),
         None => Arc::clone(&collision),
     };
     let marks = Arc::new(NavMarkIndex::of(&collision, &nav_marks));
@@ -440,6 +440,7 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
     content.asset_solids =
         AssetSolids::of(&deferred_level, &collision, &content.tutorial_level.assets);
     content.slice_solids = SliceSolids::of(&deferred_level, &collision);
+    content.entity_states = Arc::clone(collision.entity_states());
     content.trading_post = config.trading_post.clone();
     content.store = store_table(&bundle.tables, &bundle.text);
     content.shop = load_shop(&config.edge_config)?;

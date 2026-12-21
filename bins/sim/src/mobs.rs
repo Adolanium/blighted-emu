@@ -7005,7 +7005,7 @@ mod retail_tests {
                 let world = WorldFile::load(&layout, OPEN_WORLD_LEVEL).expect("world file");
                 let collision =
                     LevelCollision::load(&layout, OPEN_WORLD_LEVEL).expect("collision file");
-                let mob_bodies = collision.bodies_for(nw_world::collision::QueryFilter::Ai);
+                let mob_bodies = collision.stated_bodies_for(nw_world::collision::QueryFilter::Ai);
                 let nav_marks = collision.nav_marks.clone();
                 let index = Arc::new(CollisionIndex::new(LevelCollision {
                     deferred: Vec::new(),
@@ -7014,8 +7014,11 @@ mod retail_tests {
                 let marks = Arc::new(nw_world::collision_index::NavMarkIndex::of(
                     &index, &nav_marks,
                 ));
-                LevelGround::new(Arc::new(world), Arc::new(index.with_bodies(mob_bodies)))
-                    .with_marks(marks)
+                LevelGround::new(
+                    Arc::new(world),
+                    Arc::new(index.with_stated_bodies(mob_bodies)),
+                )
+                .with_marks(marks)
             })
             .clone()
     }

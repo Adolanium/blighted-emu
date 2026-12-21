@@ -225,7 +225,6 @@ mod tests {
                 healthy: Vec::new(),
                 depleted: Vec::new(),
             }],
-            volumes: Vec::new(),
             ..LevelCollision::default()
         }
     }

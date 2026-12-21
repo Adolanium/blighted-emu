@@ -334,8 +334,23 @@ pub const TIMELINE_LAYERS_NAME: u32 = 0xe688_ed50;
 pub const TIMELINE_CLIPS_NAME: u32 = 0xc875_1be4;
 /// The name CRC of a clip's start, `starttime` (seconds on the timeline, a big-endian `f32`).
 pub const CLIP_START_NAME: u32 = 0x2e94_9e19;
-/// How many levels under its clip entry a clip's start lies (the clip, its base, the start).
-const CLIP_START_DEPTH: usize = 3;
+/// The name CRC of a clip's end, `endtime` (seconds on the timeline, a big-endian `f32`;
+/// Observed: every one of the 1,364,256 clips of the build's timelines has both).
+pub const CLIP_END_NAME: u32 = 0x547e_44c2;
+/// How many levels under its clip entry a clip's start and end lie (the clip, its base, the
+/// time).
+const CLIP_TIME_DEPTH: usize = 3;
+/// `{754C1847-63DA-47EA-942A-A1F0C8655086}` `ActivateEntity`: a clip that turns the entity its
+/// layer binds on while it plays (the class's reflection `FUN_145b15b90`; the timeline's step
+/// `FUN_145ce3bd0` tests a clip for it).
+pub const ACTIVATE_CLIP_TYPE: [u8; UUID_SIZE] = [
+    0x75, 0x4c, 0x18, 0x47, 0x63, 0xda, 0x47, 0xea, 0x94, 0x2a, 0xa1, 0xf0, 0xc8, 0x65, 0x50, 0x86,
+];
+/// `{ADC0760A-6D9B-4329-AFC4-9CA11703434B}` `DeactivateEntity`: a clip that turns the entity
+/// its layer binds off while it plays (the class's reflection `FUN_145b175b0`).
+pub const DEACTIVATE_CLIP_TYPE: [u8; UUID_SIZE] = [
+    0xad, 0xc0, 0x76, 0x0a, 0x6d, 0x9b, 0x43, 0x29, 0xaf, 0xc4, 0x9c, 0xa1, 0x17, 0x03, 0x43, 0x4b,
+];
 /// Objective classes (`m_objectives` entries).
 pub mod objective_type {
     use super::UUID_SIZE;
@@ -1865,19 +1880,50 @@ fn timeline_layers(
     Ok(layers)
 }
 
-/// One timeline layer's clip starts: its layer id and the seconds on the timeline at which its
-/// clips start, in order.
-pub type LayerClipStarts = ([u8; UUID_SIZE], Vec<f32>);
+/// What a timeline clip does to the entity its layer binds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipAction {
+    /// [`ACTIVATE_CLIP_TYPE`]: the entity is on while the clip plays.
+    Activate,
+    /// [`DEACTIVATE_CLIP_TYPE`]: the entity is off while the clip plays.
+    Deactivate,
+    /// Any other clip (an animation, an effect, an event).
+    Other,
+}
 
-/// The clip starts of each layer of the timeline asset whose ObjectStream root is `root`:
-/// (layer id, the seconds on the timeline at which its clips start, in order). Observed in
-/// `libs/timeline/io/diskatumshield_ai_spawns.timeline`: four layers `Spawn1` to `Spawn4` of two
-/// clips each, started 3.172 and 15.403 s (`Spawn1`) to 10.108 and 16.989 s (`Spawn4`).
+/// One clip of a timeline layer: seconds on the timeline from its start to its end, and what it
+/// does.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimelineClip {
+    /// Its start, seconds on the timeline (`starttime`).
+    pub start_s: f32,
+    /// Its end, seconds on the timeline (`endtime`).
+    pub end_s: f32,
+    /// What it does.
+    pub action: ClipAction,
+}
+
+/// One layer of a timeline asset: its id (the `layerId` a timeline component binds to an
+/// entity) and its clips by start.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimelineLayer {
+    /// Its id.
+    pub id: [u8; UUID_SIZE],
+    /// Its clips, by start.
+    pub clips: Vec<TimelineClip>,
+}
+
+/// The layers of the timeline asset whose ObjectStream root is `root`, each with its clips in
+/// order of start. Observed in `libs/timeline/io/diskatumshield_ai_spawns.timeline`: four layers
+/// `Spawn1` to `Spawn4` of two clips each, started 3.172 and 15.403 s (`Spawn1`) to 10.108 and
+/// 16.989 s (`Spawn4`); in `timelines/gimmicks/cannon_destruction/gimmick_breakingwallscannon_01`
+/// the layer `Debris_Collision` deactivates its entity from 2.45 to 29.8 s and activates it
+/// from 29.8 to 30 s.
 ///
 /// # Errors
 ///
-/// Returns [`LevelScriptError`] when a clip start is not a number.
-pub fn timeline_clip_starts(root: &Element) -> Result<Vec<LayerClipStarts>, LevelScriptError> {
+/// Returns [`LevelScriptError`] when a clip time is not a number.
+pub fn timeline_asset_layers(root: &Element) -> Result<Vec<TimelineLayer>, LevelScriptError> {
     let names = Names::new();
     let mut layers = Vec::new();
     let Some(list) = find(root, TIMELINE_LAYERS_NAME, FIELD_DEPTH) else {
@@ -1887,18 +1933,29 @@ pub fn timeline_clip_starts(root: &Element) -> Result<Vec<LayerClipStarts>, Leve
         let Some(id) = layer.child(names.id).and_then(uuid) else {
             continue;
         };
-        let mut starts = Vec::new();
+        let mut clips = Vec::new();
         for clip in layer
             .child(TIMELINE_CLIPS_NAME)
             .map(|clips| clips.children.as_slice())
             .unwrap_or_default()
         {
-            if let Some(start) = find(clip, CLIP_START_NAME, CLIP_START_DEPTH) {
-                starts.push(start.as_f32()?);
-            }
+            let time = |name: u32| find(clip, name, CLIP_TIME_DEPTH).map(Element::as_f32);
+            let (Some(start), Some(end)) = (time(CLIP_START_NAME), time(CLIP_END_NAME)) else {
+                continue;
+            };
+            let action = match clip.children.first().map(|kind| kind.type_id) {
+                Some(ACTIVATE_CLIP_TYPE) => ClipAction::Activate,
+                Some(DEACTIVATE_CLIP_TYPE) => ClipAction::Deactivate,
+                _ => ClipAction::Other,
+            };
+            clips.push(TimelineClip {
+                start_s: start?,
+                end_s: end?,
+                action,
+            });
         }
-        starts.sort_by(f32::total_cmp);
-        layers.push((id, starts));
+        clips.sort_by(|one, other| one.start_s.total_cmp(&other.start_s));
+        layers.push(TimelineLayer { id, clips });
     }
     Ok(layers)
 }
@@ -3624,29 +3681,33 @@ pub(crate) mod tests {
                 .map(|entity| entity.timeline_layers.clone()),
             Some(vec![(LAYER, SPAWN)])
         );
-        let clip = |start: f32| {
-            named(
+        // Each clip lasts a second: its kind's element holds its base, which holds its times.
+        let clip = |start: f32, kind: [u8; UUID_SIZE]| {
+            let mut action = named(
                 "element",
                 vec![named(
-                    "element",
-                    vec![named(
-                        "BaseClass1",
-                        vec![Element::with_value(
-                            CLIP_START_NAME,
-                            start.to_be_bytes().to_vec(),
-                        )],
-                    )],
+                    "BaseClass1",
+                    vec![
+                        Element::with_value(CLIP_START_NAME, start.to_be_bytes().to_vec()),
+                        Element::with_value(CLIP_END_NAME, (start + 1.0).to_be_bytes().to_vec()),
+                    ],
                 )],
-            )
+            );
+            action.type_id = kind;
+            named("element", vec![action])
         };
-        let layer = |id: [u8; UUID_SIZE], starts: &[f32]| {
+        let layer = |id: [u8; UUID_SIZE], clips: &[(f32, [u8; UUID_SIZE])]| {
             named(
                 "element",
                 vec![
                     Element::with_value(lowercase_crc32("Id"), id.to_vec()),
                     Element::with_children(
                         TIMELINE_CLIPS_NAME,
-                        starts.iter().rev().map(|start| clip(*start)).collect(),
+                        clips
+                            .iter()
+                            .rev()
+                            .map(|(start, kind)| clip(*start, *kind))
+                            .collect(),
                     ),
                 ],
             )
@@ -3655,13 +3716,39 @@ pub(crate) mod tests {
             "root",
             vec![Element::with_children(
                 TIMELINE_LAYERS_NAME,
-                vec![layer(LAYER, &STARTS), layer(OTHER_LAYER, &[OTHER_START])],
+                vec![
+                    layer(
+                        LAYER,
+                        &[
+                            (STARTS[0], DEACTIVATE_CLIP_TYPE),
+                            (STARTS[1], ACTIVATE_CLIP_TYPE),
+                        ],
+                    ),
+                    layer(OTHER_LAYER, &[(OTHER_START, [0; UUID_SIZE])]),
+                ],
             )],
         );
+        let clip_of = |start: f32, action| TimelineClip {
+            start_s: start,
+            end_s: start + 1.0,
+            action,
+        };
         assert_eq!(
-            timeline_clip_starts(&asset).expect("clips"),
-            vec![(LAYER, STARTS.to_vec()), (OTHER_LAYER, vec![OTHER_START])],
-            "each layer's clip starts, in order"
+            timeline_asset_layers(&asset).expect("clips"),
+            vec![
+                TimelineLayer {
+                    id: LAYER,
+                    clips: vec![
+                        clip_of(STARTS[0], ClipAction::Deactivate),
+                        clip_of(STARTS[1], ClipAction::Activate),
+                    ],
+                },
+                TimelineLayer {
+                    id: OTHER_LAYER,
+                    clips: vec![clip_of(OTHER_START, ClipAction::Other)],
+                },
+            ],
+            "each layer's clips, in order, with what they do"
         );
         for (crc, name) in [
             (LAYER_ASSIGNMENTS_NAME, "LayerEntityAssignments"),
@@ -3669,6 +3756,7 @@ pub(crate) mod tests {
             (TIMELINE_LAYERS_NAME, "Layers"),
             (TIMELINE_CLIPS_NAME, "Clips"),
             (CLIP_START_NAME, "starttime"),
+            (CLIP_END_NAME, "endtime"),
         ] {
             assert_eq!(crc, lowercase_crc32(name), "{name}");
         }

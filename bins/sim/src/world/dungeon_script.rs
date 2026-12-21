@@ -3133,7 +3133,7 @@ fn shares_refill_point(mob: &EncounterMob, other: &EncounterMob) -> bool {
 }
 
 /// Whole milliseconds of `seconds` (0 for a negative time).
-fn seconds_to_ms(seconds: f32) -> u64 {
+pub(super) fn seconds_to_ms(seconds: f32) -> u64 {
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
