@@ -133,6 +133,30 @@ const BODY_GROUND_NORMAL: i64 = 0x600;
 ///   probe sets it when the body it hits is of the type `Character`
 ///   (`{962E37A1-3401-4672-B896-0A6157CFAC97}`, `FUN_140d62930`).
 const BODY_ON_CHARACTER: i64 = 0x611;
+/// - the velocity, m/s (the entry `0xa8`, `FUN_142a27d90`, copies its 16 bytes): the integrate
+///   `FUN_142a29f70` sets it; its readers the script runs (the ALC's local velocity
+///   `FUN_14483d440`) take x, y and z, and the reset `FUN_142a24260` clears all four lanes.
+const BODY_VELOCITY: i64 = 0x500;
+
+/// Where the ALC holds its game transform component: `FUN_144843310` sets it from the component
+/// cache's `GameTransformComponent` (cache field `0x118`, `FUN_1406e0330`).
+const ALC_TRANSFORM: i64 = 0xef8;
+const COMPONENT_TRANSFORM: i64 = 0x118;
+/// The transform component's transform interface (its constructor `FUN_14161c520` stores the
+/// table at its `+0x98`): its entry `0x48` (`FUN_140ca34a0`) gives the address of the world
+/// transform.
+const TRANSFORM_INTERFACE: i64 = 0x98;
+const TRANSFORM_INTERFACE_TABLE: i64 = 0x1_4803_53a8;
+/// The world transform (`m_worldTM`): three rows of four floats, the rotation in the first three
+/// columns and the place in the last (`FUN_1413fa720` takes the length of a column of the first
+/// three as that axis's scale).
+const TRANSFORM_WORLD: i64 = 0x140;
+const TRANSFORM_ROW_BYTES: i64 = 0x10;
+/// Whether the transform has a scale other than one (`FUN_14483d440` then takes the scale out of
+/// the rotation first): the constructor clears it, and only `FUN_141787180` sets it, for a scale
+/// more than 0.0001 from one in an axis. The player slice's (`slices/player.dynamicslice`, build
+/// 25810808) world and local transforms have a scale of one.
+const TRANSFORM_SCALED: i64 = 0x1e1;
 
 /// The entries of the ALC's interface that ask the engine, which the server answers (the table
 /// holds none of them):
@@ -628,6 +652,11 @@ pub struct PlayerBody {
     pub ground_normal: [f32; 3],
     /// Whether the ground under the feet is a character.
     pub on_character: bool,
+    /// The velocity, m/s.
+    pub velocity: [f32; 3],
+    /// The yaw of the way the body faces, radians, in the camera's yaw frame
+    /// ([`crate::character::yaw_axes`]).
+    pub yaw: f32,
 }
 
 /// The server's paperdoll of a player that the script reads: the slot maps the server sends the
@@ -673,6 +702,8 @@ pub struct PlayerObjects {
     pub body: Address,
     /// The paperdoll component.
     pub paperdoll: Address,
+    /// The game transform component.
+    pub transform: Address,
     /// The script instance.
     pub instance: Address,
 }
@@ -728,6 +759,14 @@ pub fn make_player(
         QWORD,
         Value::Code(Code::Function(ITEM_DEFINITION)),
     )?;
+    let transform = components[cache_index(COMPONENT_TRANSFORM)].address()?;
+    host.fill(alc.at(ALC_TRANSFORM), QWORD, Value::Address(transform))?;
+    host.fill(
+        transform.at(TRANSFORM_INTERFACE),
+        QWORD,
+        program(TRANSFORM_INTERFACE_TABLE),
+    )?;
+    host.fill(transform.at(TRANSFORM_SCALED), BYTE, Value::Bits(0))?;
     let paperdoll = components[cache_index(COMPONENT_PAPERDOLL)].address()?;
     host.fill(paperdoll, QWORD, program(PAPERDOLL_TABLE))?;
     host.fill(
@@ -749,6 +788,7 @@ pub fn make_player(
         rings,
         body: body_state,
         paperdoll,
+        transform,
         instance,
     };
     set_body(&mut machine.host, &objects, body)?;
@@ -757,7 +797,8 @@ pub fn make_player(
     Ok(objects)
 }
 
-/// Fills the body state of `objects` with `body`.
+/// Fills the body state of `objects` with `body`, and the world transform of its transform
+/// component with the body's place and yaw.
 ///
 /// # Errors
 ///
@@ -818,7 +859,29 @@ pub fn set_body(
         at.at(BODY_ON_CHARACTER),
         BYTE,
         Value::Bits(u128::from(body.on_character)),
-    )
+    )?;
+    let [velocity_x, velocity_y, velocity_z] = body.velocity;
+    host.fill(
+        at.at(BODY_VELOCITY),
+        VECTOR,
+        floats([velocity_x, velocity_y, velocity_z, 0.0]),
+    )?;
+    let ([forward_x, forward_y], [right_x, right_y]) = crate::character::yaw_axes(body.yaw);
+    let rows = [
+        [right_x, forward_x, 0.0, x],
+        [right_y, forward_y, 0.0, y],
+        [0.0, 0.0, 1.0, z],
+    ];
+    for (row, values) in (0..).zip(rows) {
+        host.fill(
+            objects
+                .transform
+                .at(TRANSFORM_WORLD + row * TRANSFORM_ROW_BYTES),
+            VECTOR,
+            floats(values),
+        )?;
+    }
+    Ok(())
 }
 
 /// Fills the paperdoll of `objects` with `gear`: its slot maps, and for each worn item its hold,
@@ -1250,6 +1313,8 @@ mod local_data_tests {
         ground_distance_m: 0.25,
         ground_normal: [0.0, 0.6, 0.8],
         on_character: false,
+        velocity: [1.5, -2.0, 0.0],
+        yaw: 0.5,
     };
 
     /// The player's machine on the install's script and inputs, with its template built and its
@@ -1563,6 +1628,48 @@ mod local_data_tests {
             low_byte(ctx_slot(&mut machine, &objects, EXTRA_BIT_7, &[])),
             ON
         );
+    }
+
+    /// The ALC's local velocity (its interface's entry `0x400`, `FUN_14483d440`) turns the body
+    /// state's velocity into the frame of the transform the server fills from the yaw: x to the
+    /// right, y forward.
+    #[test]
+    fn the_alc_s_local_velocity_turns_the_body_velocity_by_the_yaw() {
+        const LOCAL_VELOCITY: i64 = 0x400;
+        const CLOSE: f32 = 1e-5;
+        let script = PlayerScript::load(&repo_layout()).unwrap();
+        let (mut machine, objects) = player_machine(&script);
+        let interface = objects.alc.at(ALC_INTERFACE);
+        let table = machine.read(interface, QWORD).unwrap().address().unwrap();
+        let out = machine.host.object();
+        machine
+            .call(
+                Target::Slot {
+                    table,
+                    slot: LOCAL_VELOCITY,
+                },
+                &Arguments::integers(&[Value::Address(interface), Value::Address(out)]),
+            )
+            .unwrap();
+        let ([forward_x, forward_y], [right_x, right_y]) = crate::character::yaw_axes(BODY.yaw);
+        let [velocity_x, velocity_y, velocity_z] = BODY.velocity;
+        let wanted = [
+            velocity_x * right_x + velocity_y * right_y,
+            velocity_x * forward_x + velocity_y * forward_y,
+            velocity_z,
+        ];
+        for (lane, wanted) in (0..).zip(wanted) {
+            let got = machine
+                .read(out.at(lane * 4), DWORD)
+                .unwrap()
+                .bits()
+                .unwrap();
+            let got = f32::from_bits(u32::try_from(got).unwrap());
+            assert!(
+                (got - wanted).abs() < CLOSE,
+                "lane {lane}: {got} for {wanted}"
+            );
+        }
     }
 
     /// The script's character resize (the ctx's entry `0xaf0`, which the step of a sequence's

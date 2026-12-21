@@ -124,15 +124,15 @@ const INPUT_HISTORY_ENTRIES: [u64; 5] = [0x20, 0x30, 0x60, 0x70, 0x108];
 const DATA_BIT_SET_TABLES: [u64; 2] = [0x1_4805_9B08, 0x1_4805_9B88];
 /// The function table of the ALC's body state (the actor state the ALC's entry 0x50 gives; its
 /// constructor `FUN_142a1e9c0` stores the table), and the entries of it the ctx's functions
-/// call: the state's number (0x8), the place (0x20), the water depth (0xb8), the ground
-/// distance (0xc0), the ground normal (0xc8), whether the ground is a character (0xd8), on the
-/// ground (0xe0), two bits of the extra network data (0x1c8, 0x1d8), the state's time (0x240),
-/// and the setters of three bits of the extra network data the ALC's character resize calls
-/// (0x1d0, 0x1e0, 0x1f0). They are build roots, so that the machine runs them as client code on
-/// the body state the server fills.
+/// call: the state's number (0x8), the place (0x20), the velocity (0xa8), the water depth
+/// (0xb8), the ground distance (0xc0), the ground normal (0xc8), whether the ground is a
+/// character (0xd8), on the ground (0xe0), two bits of the extra network data (0x1c8, 0x1d8),
+/// the state's time (0x240), and the setters of three bits of the extra network data the ALC's
+/// character resize calls (0x1d0, 0x1e0, 0x1f0). They are build roots, so that the machine runs
+/// them as client code on the body state the server fills.
 const BODY_STATE_TABLE: u64 = 0x1_480F_F208;
-const BODY_STATE_ENTRIES: [u64; 13] = [
-    0x8, 0x20, 0xB8, 0xC0, 0xC8, 0xD8, 0xE0, 0x1C8, 0x1D0, 0x1D8, 0x1E0, 0x1F0, 0x240,
+const BODY_STATE_ENTRIES: [u64; 14] = [
+    0x8, 0x20, 0xA8, 0xB8, 0xC0, 0xC8, 0xD8, 0xE0, 0x1C8, 0x1D0, 0x1D8, 0x1E0, 0x1F0, 0x240,
 ];
 /// The function table of the paperdoll component (its constructor `FUN_14670b4f0` stores it),
 /// and the entry of it the ctx's weapon tests call: the slot of a slot alias (0x118,
@@ -145,15 +145,21 @@ const PAPERDOLL_ENTRIES: [u64; 1] = [0x118];
 /// server answers.
 const PAPERDOLL_INTERFACE_TABLE: u64 = 0x1_4853_A6D8;
 const PAPERDOLL_INTERFACE_ENTRIES: [u64; 1] = [0x78];
+/// The function table of the game transform component's transform interface at its offset 0x98
+/// (the constructor `FUN_14161c520` stores it), and the entry of it the ALC's local velocity
+/// `FUN_14483d440` calls: the address of the world transform (0x48, `FUN_140ca34a0`).
+const TRANSFORM_INTERFACE_TABLE: u64 = 0x1_4803_53A8;
+const TRANSFORM_INTERFACE_ENTRIES: [u64; 1] = [0x48];
 /// The client's objects the server builds, each as (its function table, the entries of it the
 /// script's code calls): build roots, so that the machine runs them as client code on the
 /// objects the server fills.
-const OBJECT_ENTRIES: [(u64, &[u64]); 5] = [
+const OBJECT_ENTRIES: [(u64, &[u64]); 6] = [
     (ALC_INTERFACE_TABLE, &ALC_INTERFACE_ENTRIES),
     (INPUT_HISTORY_TABLE, &INPUT_HISTORY_ENTRIES),
     (BODY_STATE_TABLE, &BODY_STATE_ENTRIES),
     (PAPERDOLL_TABLE, &PAPERDOLL_ENTRIES),
     (PAPERDOLL_INTERFACE_TABLE, &PAPERDOLL_INTERFACE_ENTRIES),
+    (TRANSFORM_INTERFACE_TABLE, &TRANSFORM_INTERFACE_ENTRIES),
 ];
 const RUNTIME_AREA: Range<u64> = 0x1_4607_0000..0x1_460A_0000;
 const STEP_AREA: Range<u64> = 0x1_445D_0000..0x1_4463_0000;
