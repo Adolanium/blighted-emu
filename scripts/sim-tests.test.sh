@@ -138,6 +138,18 @@ SIM_TESTS_BUILD_LIMIT_S="$SHORT_LIMIT_S" CARGO_LOW_CARGO="$hung_cargo" run fast 
 expect "a build past its time limit is stopped" \
   "$([[ "$actual" -eq "$EXIT_TIMEOUT" ]] && echo yes)"
 
+# Another build holds the lock past the run's limit; the run waits for it, then passes.
+lock_hold_s=$((SHORT_LIMIT_S + 2))
+flock "$work_dir/lock" sleep "$lock_hold_s" &
+holder=$!
+while flock -n "$work_dir/lock" true; do sleep 0.1; done
+actual=0
+SIM_TESTS_LIMIT_S="$SHORT_LIMIT_S" SIM_TESTS_BUILD_LIMIT_S="$SHORT_LIMIT_S" \
+  CARGO_LOW_CARGO="$fake_cargo" run fast >/dev/null 2>&1 || actual=$?
+wait "$holder"
+expect "the time limits do not count the wait for the build lock" \
+  "$([[ "$actual" -eq 0 ]] && echo yes)"
+
 if [[ "$failures" -ne 0 ]]; then
   echo "$failures failed"
   exit 1

@@ -14,9 +14,11 @@
 # Usage: scripts/sim-tests.sh fast|slow [filterset], for example
 #   scripts/sim-tests.sh fast 'test(/rail_jump/)'
 # A filterset narrows the group to the tests it also matches.
-# The test build runs first, under its own time limit; then the tests run under the limit of
-# their group. The owner's limits (2026-12-15): the fast group runs in at most 2 minutes, the
-# slow group in at most 15 minutes for each walk map mode.
+# The script first waits for the shared build lock and holds it to its end, so no other build
+# runs next to the tests and the time limits count none of that wait. The test build runs first,
+# under its own time limit; then the tests run under the limit of their group. The owner's limits
+# (2026-12-15): the fast group runs in at most 2 minutes, the slow group in at most 15 minutes for
+# each walk map mode.
 # Environment:
 #   SIM_TESTS_BUILD_LIMIT_S  the most seconds the test build may take (default 900)
 #   SIM_TESTS_LIMIT_S        the most seconds one test run may take, the build not included
@@ -39,6 +41,8 @@ readonly NEXTEST_PROFILE="sim"
 readonly SLOW_GROUP="group(sim-slow)"
 readonly WALK_MAP_VARIABLE="NW_TEST_WALK_MAP"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/build-lock.sh
+source "$SCRIPT_DIR/build-lock.sh"
 
 usage() {
   echo "usage: scripts/sim-tests.sh fast|slow [filterset]" >&2
@@ -58,6 +62,14 @@ esac
 export CARGO_LOW_MEMORY_HIGH="${CARGO_LOW_MEMORY_HIGH:-$MEMORY_HIGH}"
 export CARGO_LOW_MEMORY_MAX="${CARGO_LOW_MEMORY_MAX:-$MEMORY_MAX}"
 export CARGO_LOW_SWAP_MAX="${CARGO_LOW_SWAP_MAX:-$SWAP_MAX}"
+
+# Take the shared build lock before any time limit starts, and hold it to the end of the run.
+lock="$(build_lock_path)"
+mkdir -p "$(dirname "$lock")"
+exec {lock_fd}>>"$lock"
+echo "sim-tests: waiting for the build lock $lock" >&2
+flock -w "$BUILD_LOCK_WAIT_S" "$lock_fd"
+export CARGO_LOW_LOCK_FD="$lock_fd"
 
 # Runs `nextest run` on the sim tests with the extra arguments, stopped after `seconds`.
 nextest_run() {

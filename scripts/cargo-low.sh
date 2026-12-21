@@ -15,11 +15,13 @@
 #   CARGO_LOW_SWAP_MAX     the most swap the build's group may use (default 4G)
 #   CARGO_LOW_SCOPE        0: no memory group (for a machine without a user systemd)
 #   CARGO_LOW_LOCK         the lock file (default target/.cargo-build.lock)
+#   CARGO_LOW_LOCK_FD      an open file descriptor of the lock file that a caller already holds
+#                          the lock on (sim-tests.sh); the command runs under it, not under a
+#                          lock of its own
 #   CARGO_LOW_CARGO        the cargo program (default cargo; the tests use a stand-in)
 set -euo pipefail
 
 readonly EXIT_USAGE=2
-readonly LOCK_WAIT_S=3600
 readonly LOWEST_NICE=19
 readonly IDLE_IO_CLASS=3
 readonly LOW_WEIGHT=20
@@ -27,19 +29,29 @@ readonly DEFAULT_MEMORY_HIGH="16G"
 readonly DEFAULT_MEMORY_MAX="24G"
 readonly DEFAULT_SWAP_MAX="4G"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly REPO_DIR="$(dirname "$SCRIPT_DIR")"
+# shellcheck source=scripts/build-lock.sh
+source "$SCRIPT_DIR/build-lock.sh"
 
 if [[ $# -eq 0 ]]; then
   echo "usage: scripts/cargo-low.sh <cargo arguments>" >&2
   exit "$EXIT_USAGE"
 fi
 
-lock="${CARGO_LOW_LOCK:-$REPO_DIR/target/.cargo-build.lock}"
 cargo_program="${CARGO_LOW_CARGO:-cargo}"
 memory_high="${CARGO_LOW_MEMORY_HIGH:-$DEFAULT_MEMORY_HIGH}"
 memory_max="${CARGO_LOW_MEMORY_MAX:-$DEFAULT_MEMORY_MAX}"
 swap_max="${CARGO_LOW_SWAP_MAX:-$DEFAULT_SWAP_MAX}"
-mkdir -p "$(dirname "$lock")"
+
+# The lock the command runs under: the caller's held descriptor (flock on it again returns at
+# once), or the lock file, taken for this command alone.
+if [[ -n "${CARGO_LOW_LOCK_FD:-}" ]]; then
+  flock -w "$BUILD_LOCK_WAIT_S" "$CARGO_LOW_LOCK_FD"
+  locked=()
+else
+  lock="$(build_lock_path)"
+  mkdir -p "$(dirname "$lock")"
+  locked=(flock -w "$BUILD_LOCK_WAIT_S" "$lock")
+fi
 
 low=(nice -n "$LOWEST_NICE" ionice -c "$IDLE_IO_CLASS" "$cargo_program" "$@")
 
@@ -50,9 +62,9 @@ use_scope() {
 }
 
 if use_scope; then
-  exec flock -w "$LOCK_WAIT_S" "$lock" systemd-run --user --scope --quiet \
+  exec "${locked[@]}" systemd-run --user --scope --quiet \
     -p MemoryHigh="$memory_high" -p MemoryMax="$memory_max" -p MemorySwapMax="$swap_max" \
     -p CPUWeight="$LOW_WEIGHT" -p IOWeight="$LOW_WEIGHT" \
     "${low[@]}"
 fi
-exec flock -w "$LOCK_WAIT_S" "$lock" "${low[@]}"
+exec "${locked[@]}" "${low[@]}"
