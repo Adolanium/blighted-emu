@@ -72,6 +72,10 @@ const TEMPLATE_CLASS_TABLES: [u64; 3] = [MODULE_TABLE, TEMPLATE_TABLE, TEMPLATE_
 /// and the entries 2 to 6 it calls.
 const BUILDER_ENTRY: u64 = 1;
 const TEMPLATE_SET_UP_ENTRIES: Range<u64> = 1..7;
+/// The entry of the module's table that makes a script instance of the template
+/// (`FUN_14180ecd0`; its last call `FUN_1460858a0` allocates the instance and runs its
+/// constructor and set-up).
+const INSTANCE_ENTRY: u64 = 6;
 const RUNTIME_AREA: Range<u64> = 0x1_4607_0000..0x1_460A_0000;
 const STEP_AREA: Range<u64> = 0x1_445D_0000..0x1_4463_0000;
 /// The areas whose functions the reader follows a call into; a call out of them is a built-in.
@@ -107,6 +111,11 @@ const SET_UP_LISTS: [u64; 4] = [0x1_4A32_78F8, 0x1_4A32_7908, 0x1_4A32_7910, 0x1
 const OBJECT_CALL_ENTRY: u64 = 1;
 /// Bytes of a function table entry.
 const TABLE_ENTRY_BYTES: u64 = 8;
+/// The TLS directory of the optional header, and its fields: the start of the template's raw
+/// data (at 0), its end, and the size of its zero fill.
+const TLS_DIRECTORY: usize = 9;
+const TLS_END: u64 = 8;
+const TLS_ZERO_FILL: u64 = 0x20;
 /// Functions closer than this are read in one run of the decoder.
 const BLOCK_GAP: u64 = 0x10_0000;
 
@@ -198,7 +207,7 @@ pub fn build_player_script(
     let mut build = build_roots(&image, &unwind)?;
     build.extend(set_ups);
     loop {
-        let unread = unread_callees(&done, &build);
+        let unread = unread_callees(&image, &done, &build);
         if unread.is_empty() {
             break;
         }
@@ -226,7 +235,9 @@ pub fn build_player_script(
             blocks,
         });
     }
-    for (address, needed) in needs::needed_unread(&functions) {
+    for (address, needed) in needs::needed_unread(&functions, |address| {
+        Library::at(address).map(Library::integer_arguments)
+    }) {
         if unread
             .iter()
             .any(|line| line.starts_with(&format!("{address:#x} ")))
@@ -247,6 +258,7 @@ pub fn build_player_script(
         return Err(PlayerScriptError::Unread(unread));
     }
     let data = data::program_data(&image, &functions);
+    let thread_template = thread_template(&image)?;
     let report = PlayerScriptReport {
         data_bytes: data.iter().map(|run| run.bytes.len()).sum(),
         roots: roots.len(),
@@ -264,10 +276,27 @@ pub fn build_player_script(
         PlayerScript {
             texts: texts.into_list(),
             data,
+            thread_template,
             functions,
         },
         report,
     ))
+}
+
+/// The program's thread-local template ([`PlayerScript::thread_template`]): from its TLS
+/// directory, the bytes from the start to the end of its raw data, then its zero fill.
+fn thread_template(image: &ProgramImage) -> Result<Vec<u8>, PlayerScriptError> {
+    let no_template = || PlayerScriptError::Program("a thread-local template outside the program");
+    let (directory, _) = image.directory(TLS_DIRECTORY).ok_or_else(no_template)?;
+    let start = image.u64_at(directory).ok_or_else(no_template)?;
+    let end = image.u64_at(directory + TLS_END).ok_or_else(no_template)?;
+    let zero_fill = image
+        .u32_at(directory + TLS_ZERO_FILL)
+        .ok_or_else(no_template)?;
+    let count = usize::try_from(end - start).map_err(|_| no_template())?;
+    let mut template = image.loaded_bytes(start, count).ok_or_else(no_template)?;
+    template.resize(count + zero_fill as usize, 0);
+    Ok(template)
 }
 
 /// Writes the listing of `table` ([`listing::listing`]: every value in full) at `path`.
@@ -508,8 +537,9 @@ fn outside_library(callee: u64) -> bool {
     Library::at(callee).is_none()
 }
 
-/// The functions the template's build runs: the loaders of its classes' tables, the builder and
-/// the template's set-up (with the members' set-ups, from [`roots`]).
+/// The functions the template's build runs: the loaders of its classes' tables, the builder,
+/// the template's set-up (with the members' set-ups, from [`roots`]) and the making of an
+/// instance.
 fn build_roots(
     image: &ProgramImage,
     unwind: &(Vec<u64>, HashMap<u64, u64>),
@@ -522,7 +552,10 @@ fn build_roots(
                 "a template class table outside the program",
             ))
     };
-    let mut roots = BTreeSet::from([entry(MODULE_TABLE, BUILDER_ENTRY)?]);
+    let mut roots = BTreeSet::from([
+        entry(MODULE_TABLE, BUILDER_ENTRY)?,
+        entry(MODULE_TABLE, INSTANCE_ENTRY)?,
+    ]);
     for number in TEMPLATE_SET_UP_ENTRIES {
         roots.insert(entry(TEMPLATE_TABLE, number)?);
     }
@@ -533,8 +566,10 @@ fn build_roots(
 }
 
 /// The functions not in `done` that the functions reached from `roots` call, except the
-/// machine's library.
+/// machine's library: their callees, and the functions whose address they take (a callback the
+/// code keeps and calls later).
 fn unread_callees(
+    image: &ProgramImage,
     done: &BTreeMap<u64, function::Translated>,
     roots: &BTreeSet<u64>,
 ) -> BTreeSet<u64> {
@@ -546,7 +581,23 @@ fn unread_callees(
             continue;
         }
         match done.get(&address) {
-            Some(translated) => todo.extend(translated.calls.iter().copied()),
+            Some(translated) => {
+                todo.extend(translated.calls.iter().copied());
+                todo.extend(
+                    translated
+                        .values
+                        .nodes()
+                        .iter()
+                        .filter_map(|node| match node {
+                            Node::Address(address)
+                                if image.section_name(*address) == Some(program::CODE_SECTION) =>
+                            {
+                                Some(*address)
+                            }
+                            _ => None,
+                        }),
+                );
+            }
             None => {
                 unread.insert(address);
             }
@@ -792,6 +843,16 @@ mod tests {
     const NO_RETURN_CALL: (u64, u64) = (0x1_4258_55e0, 0x1_47aa_77f5);
     /// A runtime function that reads a field 0x80 bytes into a stack object a call filled.
     const FAR_OBJECT_FIELD: u64 = 0x1_4460_d5e0;
+    /// Functions the making of an instance reaches: one with a `lock cmpxchg`, one with a
+    /// `comisd`, the environment's variable lookup the code wraps, and a callback whose address
+    /// the code keeps (the bus context's thread-local getter).
+    const COMPARE_EXCHANGE: u64 = 0x1_4144_a930;
+    const DOUBLE_COMPARE: u64 = 0x1_4129_5480;
+    const FIND_VARIABLE_WRAPPER: u64 = 0x1_4141_4ca0;
+    const KEPT_CALLBACK: u64 = 0x1_4141_31a0;
+    /// The bytes of the program's thread-local template (its TLS directory: raw data
+    /// `0x14977af00..0x14977e718`, no zero fill).
+    const THREAD_TEMPLATE_BYTES: usize = 0x3818;
 
     /// Whether `function` has a block that starts at `start` (any, for `None`) and ends in a tail
     /// call of `callee`.
@@ -825,9 +886,14 @@ mod tests {
             TRANSITION_WINDOW_END,
             MARKER_START,
             FAR_OBJECT_FIELD,
+            COMPARE_EXCHANGE,
+            DOUBLE_COMPARE,
+            FIND_VARIABLE_WRAPPER,
+            KEPT_CALLBACK,
         ] {
             assert!(table.function(address).is_some(), "{address:#x}");
         }
+        assert_eq!(table.thread_template.len(), THREAD_TEMPLATE_BYTES);
         assert!(table.function(STEP_MAKER).is_some());
         let (function, target) = CONDITIONAL_TAIL;
         assert!(tail_calls(&table, function, Some(target), target));

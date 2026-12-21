@@ -104,7 +104,9 @@ const CONDITION_JUMPS: [Mnemonic; 14] = [
     Mnemonic::Jnp,
 ];
 /// Instructions that set the flags from two inputs and write nothing.
-const SET_FLAGS: [&str; 4] = ["test", "cmp", "comiss", "ucomiss"];
+/// The compare and exchange (`lock cmpxchg`: the lock changes nothing for one thread).
+const COMPARE_EXCHANGE: &str = "cmpxchg";
+const SET_FLAGS: [&str; 6] = ["test", "cmp", "comiss", "ucomiss", "comisd", "ucomisd"];
 const BIT_TEST: &str = "bt";
 const MOVES: [&str; 11] = [
     "mov", "movabs", "movzx", "movss", "movsd", "movaps", "movups", "movd", "movq", "movdqa",
@@ -128,7 +130,7 @@ const SCALAR_SUFFIXES: [&str; 2] = ["ss", "sd"];
 const MULTIPLY: &str = "imul";
 const WRITE_ONLY_MULTIPLY_OPERANDS: usize = 3;
 /// The result comes from the sources only.
-const WRITE_ONLY: [&str; 18] = [
+const WRITE_ONLY: [&str; 19] = [
     "movmskps",
     "movmskpd",
     "pmovmskb",
@@ -137,6 +139,7 @@ const WRITE_ONLY: [&str; 18] = [
     "rcpps",
     "pshufd",
     "cvtdq2ps",
+    "cvtdq2pd",
     "cvttps2dq",
     "cvtps2dq",
     "bsf",
@@ -200,7 +203,9 @@ const SIZE_WORDS: [(u32, &str); 5] = [
 fn gives(form: Option<FlagKind>, condition: Condition) -> bool {
     match form {
         Some(FlagKind::Test | FlagKind::Cmp) => true,
-        Some(FlagKind::Comiss | FlagKind::Ucomiss) => FLOAT_COMPARE.contains(&condition),
+        Some(FlagKind::Comiss | FlagKind::Ucomiss | FlagKind::Comisd | FlagKind::Ucomisd) => {
+            FLOAT_COMPARE.contains(&condition)
+        }
         Some(FlagKind::Bit) => CARRY.contains(&condition),
         None => ZERO_SIGN.contains(&condition),
     }
@@ -1412,6 +1417,63 @@ impl Reader<'_, '_> {
     }
 
     /// Reads one instruction that is not a jump, a call or a return.
+    /// `cmpxchg destination, source` on one thread: the flags compare the accumulator with the
+    /// destination; when they are equal the destination gets the source, else the accumulator
+    /// gets the destination (a dword load clears the upper half of rax, which a store keeps).
+    fn compare_exchange(
+        &mut self,
+        state: &mut State,
+        destination: &Operand,
+        source: &Operand,
+    ) -> Result<(), PlayerScriptError> {
+        let size = destination.size();
+        let accumulator = Operand::Register(match size {
+            1 => Machine::AL,
+            2 => Machine::AX,
+            DWORD => Machine::EAX,
+            _ => Machine::RAX,
+        });
+        let old = self.read(state, destination);
+        let first = self.read(state, &accumulator);
+        let flags = self.add(Node::Flags {
+            kind: FlagKind::Cmp,
+            first,
+            second: old,
+            size,
+        });
+        state.registers.insert(VarKey::Flags, flags);
+        let flags = self.condition(state, Condition::E);
+        let chosen = self.read(state, source);
+        let stored = self.bind(
+            Node::Select {
+                condition: Condition::E,
+                flags,
+                chosen,
+                kept: old,
+                size,
+            },
+            false,
+        );
+        self.write(state, destination, stored)?;
+        let before = self.full(state, RAX);
+        self.write(state, &accumulator, old)?;
+        if size == DWORD {
+            let loaded = self.full(state, RAX);
+            let kept = self.bind(
+                Node::Select {
+                    condition: Condition::E,
+                    flags,
+                    chosen: before,
+                    kept: loaded,
+                    size: QWORD,
+                },
+                false,
+            );
+            state.registers.insert(VarKey::Register(RAX), kept);
+        }
+        Ok(())
+    }
+
     fn instruction(
         &mut self,
         state: &mut State,
@@ -1450,6 +1512,9 @@ impl Reader<'_, '_> {
             state.registers.insert(VarKey::Flags, flags);
             return self.write(state, &source, old);
         }
+        if name == COMPARE_EXCHANGE {
+            return self.compare_exchange(state, &destination, &source);
+        }
         if name == "push" {
             let value = self.read(state, &destination);
             state.depth -= i64::from(QWORD);
@@ -1478,6 +1543,8 @@ impl Reader<'_, '_> {
                 "cmp" => FlagKind::Cmp,
                 "comiss" => FlagKind::Comiss,
                 "ucomiss" => FlagKind::Ucomiss,
+                "comisd" => FlagKind::Comisd,
+                "ucomisd" => FlagKind::Ucomisd,
                 _ => FlagKind::Bit,
             };
             let first = self.read(state, &destination);

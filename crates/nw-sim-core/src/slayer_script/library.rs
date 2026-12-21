@@ -4,16 +4,18 @@
 //! spin lock) that the machine runs itself. Each one does what the client's code at its address
 //! does; the proof is named at each.
 //!
-//! The engine's environment holds its allocators by name: the code finds one with the CRC of
-//! its name ([`NAME_CRC`], [`FIND_VARIABLE`]), keeps the variable's holder, and calls the
-//! allocator in it through its table. The machine's environment holds the allocators the code
-//! asks for ([`ALLOCATOR_NAMES`]); their memory is the machine's heap.
+//! The engine's environment holds its variables by name CRC: the code gets the environment
+//! object ([`ENVIRONMENT`]) and finds a variable through its table ([`FIND_VARIABLE`]), or adds
+//! one ([`ADD_VARIABLE`]); it keeps the variable's holder. An allocator is a variable: the code
+//! calls the allocator in its holder through its table. The machine's environment holds the
+//! allocators the code asks for ([`ALLOCATOR_NAMES`]) and the variables the code adds; their
+//! memory is the machine's heap.
 
 use std::collections::BTreeMap;
 
 use super::MachineError;
 use super::machine::{Arguments, Host, Machine, Returned};
-use super::value::{Address, Code, DWORD, QWORD, Value};
+use super::value::{Address, Code, DWORD, QWORD, Region, Value};
 
 /// `atexit` (`0x147aa7ebc`, the C runtime's): registers a function to run when the program
 /// ends. The machine keeps the list; the server never ends a template's program.
@@ -21,11 +23,35 @@ const AT_EXIT: u64 = 0x1_47aa_7ebc;
 /// The CRC-32 of a C string with `A` to `Z` made lowercase (`FUN_1413f9730`; table
 /// `DAT_147fe7770`): the engine's name CRC. Gives 0 for no string.
 const NAME_CRC: u64 = 0x1_413f_9730;
-/// Finds a variable of the engine's environment (`FUN_141414ca0`): (out, name CRC); writes
-/// the kind of answer (a dword) and the variable's holder at `out` and gives `out`.
-const FIND_VARIABLE: u64 = 0x1_4141_4ca0;
-/// The kind of answer of [`FIND_VARIABLE`] for a variable it found (the callers test for 2).
+/// The environment object (`FUN_141400bf0`): (); made the first time (it keeps it in
+/// `DAT_14a3104d8`), with its table `PTR_147fef498`, its lock at [`ENVIRONMENT_LOCK`] and its
+/// allocator, the program's `DAT_149e8c168`, at [`ENVIRONMENT_ALLOCATOR`].
+const ENVIRONMENT: u64 = 0x1_4140_0bf0;
+/// Entry 0x40 of the environment's table (`FUN_141414b80`): (environment, out, name CRC);
+/// writes the kind of answer (a dword) and the variable's holder at `out` and gives `out`.
+const FIND_VARIABLE: u64 = 0x1_4141_4b80;
+const FIND_VARIABLE_ENTRY: i64 = 0x40;
+/// Entry 0x30 of the environment's table (`FUN_1413784a0`): (environment, out, name CRC, size,
+/// alignment, lock out); a variable it has is found as by [`FIND_VARIABLE`]; else it allocates
+/// a holder of `size` bytes, adds it, and writes [`VARIABLE_ADDED`] and the holder at `out`.
+/// With a lock out it keeps the environment's lock held and writes the lock there (the caller
+/// sets up the holder, then drops the lock); else it drops the lock.
+const ADD_VARIABLE: u64 = 0x1_4137_84a0;
+const ADD_VARIABLE_ENTRY: i64 = 0x30;
+/// Entry 0x58 of the environment's table (`FUN_140ecc450`): (environment); gives its allocator.
+const ALLOCATOR_OF: u64 = 0x1_40ec_c450;
+const ALLOCATOR_OF_ENTRY: i64 = 0x58;
+/// The environment's lock: the owner thread's id (a dword), the count of its holds (a dword) and
+/// a slim reader/writer lock.
+const ENVIRONMENT_LOCK: i64 = 0xa0;
+const LOCK_SLIM: i64 = 8;
+const ENVIRONMENT_ALLOCATOR: i64 = 0xc0;
+/// The program's allocator the environment allocates with (`DAT_149e8c168`).
+const PROGRAM_ALLOCATOR: i64 = 0x1_49e8_c168;
+/// The kinds of answer of [`FIND_VARIABLE`] and [`ADD_VARIABLE`] (the callers test for each).
+const VARIABLE_ADDED: u128 = 0;
 const VARIABLE_FOUND: u128 = 2;
+const VARIABLE_NOT_FOUND: u128 = 3;
 /// The engine's recursive spin lock (`FUN_1402b2820`): (lock); the lock is the owner thread's
 /// id (a dword) and the count of its holds (a dword). Its release is inlined at each caller.
 const SPIN_LOCK: u64 = 0x1_402b_2820;
@@ -51,6 +77,7 @@ const OPERATOR_NEW: u64 = 0x1_47aa_7c50;
 const INITIALIZE_LOCK: &str = "KERNEL32.dll!InitializeSRWLock";
 const ACQUIRE_LOCK: &str = "KERNEL32.dll!AcquireSRWLockExclusive";
 const RELEASE_LOCK: &str = "KERNEL32.dll!ReleaseSRWLockExclusive";
+const WAKE_ALL: &str = "KERNEL32.dll!WakeAllConditionVariable";
 const ALIGNED_ALLOCATE: &str = "api-ms-win-crt-heap-l1-1-0.dll!_aligned_malloc";
 const COMPARE_CASELESS: &str = "api-ms-win-crt-string-l1-1-0.dll!_stricmp";
 const INVALID_PARAMETER: &str =
@@ -87,8 +114,14 @@ pub enum Library {
     AtExit,
     /// [`NAME_CRC`].
     NameCrc,
+    /// [`ENVIRONMENT`].
+    Environment,
     /// [`FIND_VARIABLE`].
     FindVariable,
+    /// [`ADD_VARIABLE`].
+    AddVariable,
+    /// [`ALLOCATOR_OF`].
+    AllocatorOf,
     /// [`SPIN_LOCK`].
     SpinLock,
     /// [`RELEASE_VARIABLE`].
@@ -111,6 +144,9 @@ pub enum Library {
     AcquireLock,
     /// [`RELEASE_LOCK`]: (lock).
     ReleaseLock,
+    /// [`WAKE_ALL`]: (condition variable); the machine runs one thread, so no thread waits on
+    /// it.
+    WakeAll,
     /// [`ALIGNED_ALLOCATE`]: (size, alignment).
     AlignedAllocate,
     /// [`COMPARE_CASELESS`]: (first, second); the difference of the first bytes that differ
@@ -129,20 +165,52 @@ pub enum Library {
     MemoryCopy,
 }
 
-/// The environment's variables, by name CRC: the holder of each.
+/// The environment: its object, made the first time the code asks for it, and its variables,
+/// by name CRC: the holder of each.
 #[derive(Debug, Default)]
 pub struct Environment {
+    object: Option<Address>,
     holders: BTreeMap<u32, Address>,
 }
 
 impl Library {
+    /// The integer arguments the function reads (as its address's doc gives them): the
+    /// argument registers past them hold nothing it takes.
+    #[must_use]
+    pub const fn integer_arguments(self) -> u8 {
+        match self {
+            Self::Environment | Self::InvalidParameter | Self::ReportFailure => 0,
+            Self::AtExit
+            | Self::NameCrc
+            | Self::AllocatorOf
+            | Self::SpinLock
+            | Self::ReleaseVariable
+            | Self::OperatorNew
+            | Self::InitializeLock
+            | Self::AcquireLock
+            | Self::ReleaseLock
+            | Self::WakeAll
+            | Self::LengthError => 1,
+            Self::AlignedAllocate | Self::CompareCaseless => 2,
+            Self::FindVariable | Self::SystemResize | Self::MemorySet | Self::MemoryCopy => 3,
+            Self::AddVariable
+            | Self::SystemAllocate
+            | Self::SystemFree
+            | Self::Allocate
+            | Self::Free => 4,
+        }
+    }
+
     /// The library function at `address` of the program.
     #[must_use]
     pub const fn at(address: u64) -> Option<Self> {
         Some(match address {
             AT_EXIT => Self::AtExit,
             NAME_CRC => Self::NameCrc,
+            ENVIRONMENT => Self::Environment,
             FIND_VARIABLE => Self::FindVariable,
+            ADD_VARIABLE => Self::AddVariable,
+            ALLOCATOR_OF => Self::AllocatorOf,
             SPIN_LOCK => Self::SpinLock,
             RELEASE_VARIABLE => Self::ReleaseVariable,
             SYSTEM_ALLOCATE => Self::SystemAllocate,
@@ -160,6 +228,7 @@ impl Library {
             INITIALIZE_LOCK => Self::InitializeLock,
             ACQUIRE_LOCK => Self::AcquireLock,
             RELEASE_LOCK => Self::ReleaseLock,
+            WAKE_ALL => Self::WakeAll,
             ALIGNED_ALLOCATE => Self::AlignedAllocate,
             COMPARE_CASELESS => Self::CompareCaseless,
             INVALID_PARAMETER => Self::InvalidParameter,
@@ -175,8 +244,7 @@ impl Library {
     ///
     /// # Errors
     ///
-    /// Returns [`MachineError`] when the arguments are not what the function takes, or the code
-    /// asks for a variable the environment does not have.
+    /// Returns [`MachineError`] when the arguments are not what the function takes.
     pub fn run<H: Host>(
         self,
         machine: &mut Machine<'_, H>,
@@ -196,14 +264,36 @@ impl Library {
                 let name = machine.c_string(argument(0).address()?)?;
                 Ok(Returned::integer(Value::Bits(u128::from(name_crc(&name)))))
             }
+            Self::Environment => Ok(Returned::integer(Value::Address(environment(machine)?))),
             Self::FindVariable => {
-                let out = argument(0).address()?;
-                let crc = u32::try_from(argument(1).bits()? & u128::from(u32::MAX))
-                    .map_err(|_| MachineError::Size(DWORD))?;
-                let holder = holder(machine, crc)?;
-                machine.write(out, DWORD, Value::Bits(VARIABLE_FOUND))?;
-                machine.write(out.at(i64::from(QWORD)), QWORD, Value::Address(holder))?;
-                Ok(Returned::integer(Value::Address(out)))
+                let out = argument(1).address()?;
+                let answer = match holder(machine, name(argument(2))?)? {
+                    Some(holder) => (VARIABLE_FOUND, Value::Address(holder)),
+                    None => (VARIABLE_NOT_FOUND, Value::Bits(0)),
+                };
+                answer_at(machine, out, answer)
+            }
+            Self::AddVariable => {
+                let out = argument(1).address()?;
+                let crc = name(argument(2))?;
+                if let Some(holder) = holder(machine, crc)? {
+                    return answer_at(machine, out, (VARIABLE_FOUND, Value::Address(holder)));
+                }
+                let holder = machine.allocate();
+                machine.environment.holders.insert(crc, holder);
+                let lock_out = arguments.stack.get(1).copied().unwrap_or(Value::Bits(0));
+                if lock_out != Value::Bits(0) {
+                    let lock = argument(0).address()?.at(ENVIRONMENT_LOCK);
+                    machine.write(lock, DWORD, Value::Bits(machine.thread_id()))?;
+                    machine.write(lock.at(LOCK_COUNT), DWORD, Value::Bits(1))?;
+                    machine.write(lock.at(LOCK_SLIM), QWORD, Value::Bits(LOCK_HELD))?;
+                    machine.write(lock_out.address()?, QWORD, Value::Address(lock))?;
+                }
+                answer_at(machine, out, (VARIABLE_ADDED, Value::Address(holder)))
+            }
+            Self::AllocatorOf => {
+                let allocator = argument(0).address()?.at(ENVIRONMENT_ALLOCATOR);
+                Ok(Returned::integer(machine.read(allocator, QWORD)?))
             }
             Self::SpinLock => {
                 let lock = argument(0).address()?;
@@ -232,6 +322,7 @@ impl Library {
                 Ok(Returned::integer(Value::Address(machine.allocate())))
             }
             Self::SystemResize => Ok(Returned::integer(Value::Bits(NOT_RESIZED))),
+            Self::WakeAll => Ok(done),
             Self::SystemFree | Self::Free => {
                 machine.free(argument(1).address()?)?;
                 Ok(done)
@@ -294,18 +385,68 @@ fn name_crc(name: &[u8]) -> u32 {
     crc32fast::hash(&name.to_ascii_lowercase())
 }
 
-/// The holder of the environment's variable `crc`, made the first time the code asks for it:
-/// an allocator of [`ALLOCATOR_NAMES`] whose table gives [`Library::Allocate`] and
-/// [`Library::Free`].
-fn holder<H: Host>(machine: &mut Machine<'_, H>, crc: u32) -> Result<Address, MachineError> {
+/// A name CRC argument (a dword).
+fn name(value: Value) -> Result<u32, MachineError> {
+    u32::try_from(value.bits()? & u128::from(u32::MAX)).map_err(|_| MachineError::Size(DWORD))
+}
+
+/// Writes the kind of answer and the holder at `out` and gives `out`.
+fn answer_at<H: Host>(
+    machine: &mut Machine<'_, H>,
+    out: Address,
+    (kind, holder): (u128, Value),
+) -> Result<Returned, MachineError> {
+    machine.write(out, DWORD, Value::Bits(kind))?;
+    machine.write(out.at(i64::from(QWORD)), QWORD, holder)?;
+    Ok(Returned::integer(Value::Address(out)))
+}
+
+/// The environment object, made the first time the code asks for it: its table gives
+/// [`Library::FindVariable`], [`Library::AddVariable`] and [`Library::AllocatorOf`], its lock is
+/// free and its allocator is the program's.
+fn environment<H: Host>(machine: &mut Machine<'_, H>) -> Result<Address, MachineError> {
+    if let Some(object) = machine.environment.object {
+        return Ok(object);
+    }
+    let (object, table) = (machine.allocate(), machine.allocate());
+    machine.write(object, QWORD, Value::Address(table))?;
+    for (entry, function) in [
+        (FIND_VARIABLE_ENTRY, Library::FindVariable),
+        (ADD_VARIABLE_ENTRY, Library::AddVariable),
+        (ALLOCATOR_OF_ENTRY, Library::AllocatorOf),
+    ] {
+        machine.write(table.at(entry), QWORD, Value::Code(Code::Library(function)))?;
+    }
+    let lock = object.at(ENVIRONMENT_LOCK);
+    machine.write(lock, QWORD, Value::Bits(0))?;
+    machine.write(lock.at(LOCK_SLIM), QWORD, Value::Bits(LOCK_FREE))?;
+    machine.write(
+        object.at(ENVIRONMENT_ALLOCATOR),
+        QWORD,
+        Value::Address(Address {
+            region: Region::Program,
+            offset: PROGRAM_ALLOCATOR,
+        }),
+    )?;
+    machine.environment.object = Some(object);
+    Ok(object)
+}
+
+/// The holder of the environment's variable `crc`: one the code added, or an allocator of
+/// [`ALLOCATOR_NAMES`], made the first time the code asks for it, whose table gives
+/// [`Library::Allocate`] and [`Library::Free`]; none for another name.
+fn holder<H: Host>(
+    machine: &mut Machine<'_, H>,
+    crc: u32,
+) -> Result<Option<Address>, MachineError> {
     if let Some(holder) = machine.environment.holders.get(&crc) {
-        return Ok(*holder);
+        return Ok(Some(*holder));
     }
     if !ALLOCATOR_NAMES
         .iter()
         .any(|name| name_crc(name.as_bytes()) == crc)
     {
-        return Err(MachineError::NoEnvironmentVariable(crc));
+        return Ok(None);
     }
     let (holder, table) = (machine.allocate(), machine.allocate());
     machine.write(holder.at(HOLDER_CRC), DWORD, Value::Bits(u128::from(crc)))?;
@@ -323,5 +464,172 @@ fn holder<H: Host>(machine: &mut Machine<'_, H>, crc: u32) -> Result<Address, Ma
         machine.write(table.at(entry), QWORD, Value::Code(Code::Library(function)))?;
     }
     machine.environment.holders.insert(crc, holder);
-    Ok(holder)
+    Ok(Some(holder))
+}
+
+#[cfg(test)]
+mod tests {
+    use nw_content::player_script::PlayerScript;
+
+    use super::*;
+    use crate::slayer_script::{ObjectId, Target};
+
+    const ADDED: u32 = 0x1234_5678;
+    const HOLDER_BYTES: u128 = 0xd8;
+    const HOLDER_ALIGNMENT: u128 = 8;
+
+    /// A host with no objects and no calls.
+    struct NoHost;
+
+    impl Host for NoHost {
+        fn read(
+            _: &mut Machine<'_, Self>,
+            object: ObjectId,
+            offset: i64,
+            _: u32,
+        ) -> Result<Value, MachineError> {
+            Err(MachineError::NoField { object, offset })
+        }
+
+        fn write(
+            _: &mut Machine<'_, Self>,
+            object: ObjectId,
+            offset: i64,
+            _: u32,
+            _: Value,
+        ) -> Result<(), MachineError> {
+            Err(MachineError::NoField { object, offset })
+        }
+
+        fn call(
+            _: &mut Machine<'_, Self>,
+            target: Target,
+            _: &Arguments,
+        ) -> Result<Returned, MachineError> {
+            Err(MachineError::NoCall(target))
+        }
+    }
+
+    fn empty_script() -> PlayerScript {
+        PlayerScript {
+            texts: Vec::new(),
+            functions: Vec::new(),
+            data: Vec::new(),
+            thread_template: Vec::new(),
+        }
+    }
+
+    fn answer(machine: &mut Machine<'_, NoHost>, out: Address) -> (Value, Value) {
+        (
+            machine.read(out, DWORD).unwrap(),
+            machine.read(out.at(i64::from(QWORD)), QWORD).unwrap(),
+        )
+    }
+
+    fn call(
+        machine: &mut Machine<'_, NoHost>,
+        function: Library,
+        integers: &[Value],
+        stack: Vec<Value>,
+    ) -> Value {
+        let mut arguments = Arguments::integers(integers);
+        arguments.stack = stack;
+        function.run(machine, &arguments).unwrap().integer
+    }
+
+    #[test]
+    fn the_environment_adds_a_variable_once_and_finds_it() {
+        let script = empty_script();
+        let mut machine = Machine::new(&script, NoHost).unwrap();
+        let environment = call(&mut machine, Library::Environment, &[], Vec::new());
+        assert_eq!(
+            call(&mut machine, Library::Environment, &[], Vec::new()),
+            environment
+        );
+        let (out, lock_out) = (machine.allocate(), machine.allocate());
+        let crc = Value::Bits(u128::from(ADDED));
+        let size = Value::Bits(HOLDER_BYTES);
+        call(
+            &mut machine,
+            Library::AddVariable,
+            &[environment, Value::Address(out), crc, size],
+            vec![Value::Bits(HOLDER_ALIGNMENT), Value::Address(lock_out)],
+        );
+        let (kind, holder) = answer(&mut machine, out);
+        assert_eq!(kind, Value::Bits(VARIABLE_ADDED));
+        let lock = environment.address().unwrap().at(ENVIRONMENT_LOCK);
+        assert_eq!(machine.read(lock_out, QWORD), Ok(Value::Address(lock)));
+        assert_eq!(
+            machine.read(lock, DWORD),
+            Ok(Value::Bits(machine.thread_id()))
+        );
+        assert_eq!(machine.read(lock.at(LOCK_COUNT), DWORD), Ok(Value::Bits(1)));
+        call(
+            &mut machine,
+            Library::AddVariable,
+            &[environment, Value::Address(out), crc, size],
+            vec![Value::Bits(HOLDER_ALIGNMENT), Value::Bits(0)],
+        );
+        assert_eq!(
+            answer(&mut machine, out),
+            (Value::Bits(VARIABLE_FOUND), holder)
+        );
+        call(
+            &mut machine,
+            Library::FindVariable,
+            &[environment, Value::Address(out), crc],
+            Vec::new(),
+        );
+        assert_eq!(
+            answer(&mut machine, out),
+            (Value::Bits(VARIABLE_FOUND), holder)
+        );
+    }
+
+    #[test]
+    fn the_environment_finds_its_allocators_and_no_other_name() {
+        let script = empty_script();
+        let mut machine = Machine::new(&script, NoHost).unwrap();
+        let environment = call(&mut machine, Library::Environment, &[], Vec::new());
+        let out = Value::Address(machine.allocate());
+        let system = Value::Bits(u128::from(name_crc(b"SystemAllocator")));
+        call(
+            &mut machine,
+            Library::FindVariable,
+            &[environment, out, system],
+            Vec::new(),
+        );
+        let (kind, holder) = answer(&mut machine, out.address().unwrap());
+        assert_eq!(kind, Value::Bits(VARIABLE_FOUND));
+        let table = machine
+            .read(holder.address().unwrap().at(HOLDER_VALUE), QWORD)
+            .unwrap();
+        assert_eq!(
+            machine.read(table.address().unwrap().at(ALLOCATE_ENTRY), QWORD),
+            Ok(Value::Code(Code::Library(Library::Allocate)))
+        );
+        let other = Value::Bits(u128::from(ADDED));
+        call(
+            &mut machine,
+            Library::FindVariable,
+            &[environment, out, other],
+            Vec::new(),
+        );
+        assert_eq!(
+            answer(&mut machine, out.address().unwrap()),
+            (Value::Bits(VARIABLE_NOT_FOUND), Value::Bits(0))
+        );
+        assert_eq!(
+            call(
+                &mut machine,
+                Library::AllocatorOf,
+                &[environment],
+                Vec::new()
+            ),
+            Value::Address(Address {
+                region: Region::Program,
+                offset: PROGRAM_ALLOCATOR,
+            })
+        );
+    }
 }

@@ -24,7 +24,7 @@ use crate::layout::{ContentLayout, PLAYER_SCRIPT};
 pub const PLAYER_SCRIPT_CONTAINER: ContainerSpec = ContainerSpec {
     magic: *b"NWPS",
     format_version: 1,
-    schema_hash: 3,
+    schema_hash: 4,
 };
 
 /// A node of a function's node list.
@@ -176,6 +176,10 @@ pub enum FlagKind {
     Comiss,
     /// `ucomiss a, b`.
     Ucomiss,
+    /// `comisd a, b`.
+    Comisd,
+    /// `ucomisd a, b`.
+    Ucomisd,
     /// `bt a, b` (also `bts`, `btr`, `btc`): the carry is bit b of a.
     Bit,
 }
@@ -189,6 +193,8 @@ impl FlagKind {
             Self::Cmp => "cmp",
             Self::Comiss => "comiss",
             Self::Ucomiss => "ucomiss",
+            Self::Comisd => "comisd",
+            Self::Ucomisd => "ucomisd",
             Self::Bit => "bit",
         }
     }
@@ -501,6 +507,9 @@ pub struct PlayerScript {
     pub functions: Vec<Function>,
     /// The program's data the functions name, by address, with no two runs touching.
     pub data: Vec<DataBytes>,
+    /// The program's thread-local data as each thread starts with it: the template of its TLS
+    /// directory (its raw data, then its zero fill).
+    pub thread_template: Vec<u8>,
 }
 
 /// A bad table file.
@@ -585,6 +594,7 @@ mod tests {
                 address: 0x1_4a32_7900,
                 bytes: vec![1, 2, 3],
             }],
+            thread_template: vec![4, 5],
         }
     }
 

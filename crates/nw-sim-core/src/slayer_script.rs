@@ -107,9 +107,6 @@ pub enum MachineError {
         /// The field.
         offset: i64,
     },
-    /// A variable of the engine's environment the machine does not have, by name CRC.
-    #[error("the environment has no variable {0:#x}")]
-    NoEnvironmentVariable(u32),
     /// A lock another thread holds.
     #[error("{0:?} is held by another thread")]
     Locked(Address),
@@ -460,6 +457,7 @@ mod tests {
                 address: PROGRAM_DATA,
                 bytes: vec![0x11, 0x22, 0x33, 0x44],
             }],
+            thread_template: Vec::new(),
             functions: vec![entry, helper],
         }
     }
@@ -517,6 +515,19 @@ mod tests {
             machine.read(data.at(2), 4).unwrap(),
             Value::Bits(0x5566_4433)
         );
+    }
+
+    #[test]
+    fn the_thread_starts_with_the_program_s_thread_local_template() {
+        let mut script = script();
+        script.thread_template = vec![0x11, 0x22];
+        let mut machine = Machine::new(&script, TestHost::default()).unwrap();
+        let array = Address {
+            region: Region::Thread,
+            offset: 0,
+        };
+        let block = machine.read(array, 8).unwrap().address().unwrap();
+        assert_eq!(machine.read(block, 2), Ok(Value::Bits(0x2211)));
     }
 
     #[test]

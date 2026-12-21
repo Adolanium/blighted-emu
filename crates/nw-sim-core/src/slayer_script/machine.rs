@@ -134,8 +134,8 @@ pub struct Machine<'s, H> {
     program: Pieces,
     /// The program bytes the machine holds.
     program_held: Spans,
-    /// The thread's data.
-    pub thread: Pieces,
+    /// The thread's array of thread-local blocks.
+    thread: Pieces,
     /// The heap: each allocation, `None` once freed.
     heap: Vec<Option<Pieces>>,
     frames: HashMap<u32, Pieces>,
@@ -206,6 +206,13 @@ impl<'s, H: Host> Machine<'s, H> {
             let count = u32::try_from(data.bytes.len()).map_err(|_| MachineError::Offset(start))?;
             machine.program_held.add(start, count);
         }
+        // The loader gives the program, the first module with thread-local data, index 0 of
+        // the array (its `_tls_index` stays 0), and the thread a block made from the template.
+        let block = machine.allocate();
+        machine
+            .pieces(block.region)?
+            .write_bytes(0, &script.thread_template)?;
+        machine.thread.write(0, QWORD, Value::Address(block))?;
         Ok(machine)
     }
 
@@ -415,13 +422,8 @@ impl<'s, H: Host> Machine<'s, H> {
                 library.run(self, arguments)
             }
             Target::Slot { table, slot } if !matches!(table.region, Region::Object(_)) => {
-                match self.read(table.at(slot), QWORD)? {
-                    Value::Code(code) => self.call(Target::Code(code), arguments),
-                    Value::Bits(address) => {
-                        self.call(Target::Code(Code::Function(address as u64)), arguments)
-                    }
-                    other => Err(MachineError::NotCode(other)),
-                }
+                let code = code_of(self.read(table.at(slot), QWORD)?)?;
+                self.call(Target::Code(code), arguments)
             }
             target => H::call(self, target, arguments),
         }
@@ -548,7 +550,7 @@ impl<'s, H: Host> Machine<'s, H> {
                 scale,
                 value,
             } => {
-                let address = self.place(run, *base, *offset, *index, *scale)?.address()?;
+                let address = memory_address(self.place(run, *base, *offset, *index, *scale)?)?;
                 let value = self.value(run, *value)?;
                 self.write(address, *size, value)?;
             }
@@ -623,18 +625,10 @@ impl<'s, H: Host> Machine<'s, H> {
     fn target(&mut self, run: &mut Run<'_>, callee: NodeId) -> Result<Target, MachineError> {
         match &run.function.nodes[callee as usize] {
             Node::Slot { table, offset } => Ok(Target::Slot {
-                table: self.value(run, *table)?.address()?,
+                table: memory_address(self.value(run, *table)?)?,
                 slot: *offset,
             }),
-            _ => match self.value(run, callee)? {
-                Value::Code(code) => Ok(Target::Code(code)),
-                // An address of the program's code, taken as a value (a callback).
-                Value::Address(Address {
-                    region: Region::Program,
-                    offset,
-                }) => Ok(Target::Code(Code::Function(offset as u64))),
-                other => Err(MachineError::NotCode(other)),
-            },
+            _ => Ok(Target::Code(code_of(self.value(run, callee)?)?)),
         }
     }
 
@@ -830,7 +824,7 @@ impl<'s, H: Host> Machine<'s, H> {
                 index,
                 scale,
             } => {
-                let address = self.place(run, *base, *offset, *index, *scale)?.address()?;
+                let address = memory_address(self.place(run, *base, *offset, *index, *scale)?)?;
                 self.read(address, *size)?
             }
             Node::Op {
@@ -872,5 +866,69 @@ impl<'s, H: Host> Machine<'s, H> {
                 self.value(run, *picked)?.part(0, *size)?
             }
         })
+    }
+}
+
+/// The code `value` names: code, or an address of the program's code, taken as a value (a
+/// callback) or held as a number in the program's data.
+fn code_of(value: Value) -> Result<Code, MachineError> {
+    match value {
+        Value::Code(code) => Ok(code),
+        Value::Address(Address {
+            region: Region::Program,
+            offset,
+        }) => Ok(Code::Function(offset as u64)),
+        Value::Bits(address) => Ok(Code::Function(address as u64)),
+        other => Err(MachineError::NotCode(other)),
+    }
+}
+
+/// The memory `value` points at. A number is an address of the program: the program's data
+/// holds its pointers as numbers (the file's absolute addresses, at its preferred base).
+fn memory_address(value: Value) -> Result<Address, MachineError> {
+    match value {
+        Value::Bits(address) => Ok(Address {
+            region: Region::Program,
+            offset: i64::try_from(address).map_err(|_| MachineError::NotAddress(value))?,
+        }),
+        other => other.address(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FUNCTION: u64 = 0x1_4141_31a0;
+
+    #[test]
+    fn a_callee_is_code_a_program_address_or_a_number() {
+        let program = Value::Address(Address {
+            region: Region::Program,
+            offset: FUNCTION as i64,
+        });
+        for value in [
+            Value::Code(Code::Function(FUNCTION)),
+            program,
+            Value::Bits(u128::from(FUNCTION)),
+        ] {
+            assert_eq!(code_of(value), Ok(Code::Function(FUNCTION)));
+        }
+        let heap = Value::Address(Address {
+            region: Region::Heap(0),
+            offset: 0,
+        });
+        assert_eq!(code_of(heap), Err(MachineError::NotCode(heap)));
+    }
+
+    #[test]
+    fn a_number_used_as_an_address_is_the_program_s() {
+        assert_eq!(
+            memory_address(Value::Bits(u128::from(FUNCTION))),
+            Ok(Address {
+                region: Region::Program,
+                offset: FUNCTION as i64,
+            })
+        );
     }
 }

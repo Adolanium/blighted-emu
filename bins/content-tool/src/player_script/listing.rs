@@ -440,6 +440,7 @@ mod tests {
         let table = PlayerScript {
             texts: vec!["add".to_owned()],
             data: Vec::new(),
+            thread_template: Vec::new(),
             functions: vec![Function {
                 address: 0x10,
                 nodes: vec![

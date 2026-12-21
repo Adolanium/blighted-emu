@@ -125,6 +125,18 @@ impl Flags {
         }
     }
 
+    /// The flags of a float compare (`comiss`, `comisd`): equal, below, or unordered (a NaN
+    /// sets all three).
+    fn of_float_compare<F: PartialOrd + Copy>(first: F, second: F) -> Self {
+        let unordered = first.partial_cmp(&second).is_none();
+        Self {
+            zero: unordered || first == second,
+            carry: unordered || first < second,
+            parity: unordered,
+            ..Self::default()
+        }
+    }
+
     /// The flags of a result that may be an address ([`Flags::of_result`] for bits): an
     /// address is never 0 and lies in the low half, so its negative is negative.
     ///
@@ -242,6 +254,15 @@ impl Value {
     /// Returns [`MachineError::NotBits`] when the value holds no bits.
     pub fn float(self) -> Result<f32, MachineError> {
         Ok(lane(self.bits()?, 0))
+    }
+
+    /// The low double of the value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError::NotBits`] when the value holds no bits.
+    pub fn double(self) -> Result<f64, MachineError> {
+        Ok(f64::from_bits(self.bits()? as u64))
     }
 
     /// A float as a value.
@@ -403,14 +424,10 @@ pub fn flags_of(
             _ => Err(MachineError::Compare(first, second)),
         },
         FlagKind::Comiss | FlagKind::Ucomiss => {
-            let (first, second) = (first.float()?, second.float()?);
-            let unordered = first.is_nan() || second.is_nan();
-            Ok(Flags {
-                zero: unordered || first == second,
-                carry: unordered || first < second,
-                parity: unordered,
-                ..Flags::default()
-            })
+            Ok(Flags::of_float_compare(first.float()?, second.float()?))
+        }
+        FlagKind::Comisd | FlagKind::Ucomisd => {
+            Ok(Flags::of_float_compare(first.double()?, second.double()?))
         }
         FlagKind::Bit => {
             let bit = first_bits_bit(second.bits()?, size);
@@ -592,6 +609,26 @@ pub enum Instruction {
     ShuffleIntegers,
     /// Two 64-bit integers a + b.
     AddHalves,
+    /// !a & b.
+    AndNot,
+    /// a with its low double a + b.
+    AddDouble,
+    /// a with its low double a * b.
+    MultiplyDouble,
+    /// a with its low double a / b.
+    DivideDouble,
+    /// a with its low double the integer b of c bytes.
+    IntegerToDouble,
+    /// The two low 32-bit integers of a as doubles.
+    IntegersToDoubles,
+    /// Sixteen signed bytes a > b as byte masks.
+    GreaterBytes,
+    /// Four 32-bit integers of a shifted left by b bits.
+    ShiftLanesLeft,
+    /// Four 32-bit integers of a shifted right by b bits.
+    ShiftLanesRight,
+    /// a shifted left by b bytes.
+    ShiftBytesLeft,
 }
 
 impl Instruction {
@@ -602,7 +639,17 @@ impl Instruction {
             "add" => Self::Add,
             "sub" => Self::Sub,
             "sbb" => Self::SubtractBorrow,
-            "or" => Self::Or,
+            "or" | "orps" => Self::Or,
+            "andnps" => Self::AndNot,
+            "addsd" => Self::AddDouble,
+            "mulsd" => Self::MultiplyDouble,
+            "divsd" => Self::DivideDouble,
+            "cvtsi2sd" => Self::IntegerToDouble,
+            "cvtdq2pd" => Self::IntegersToDoubles,
+            "pcmpgtb" => Self::GreaterBytes,
+            "pslld" => Self::ShiftLanesLeft,
+            "psrld" => Self::ShiftLanesRight,
+            "pslldq" => Self::ShiftBytesLeft,
             "and" | "andps" => Self::And,
             "xor" | "xorps" => Self::Xor,
             "inc" => Self::Increment,
@@ -908,6 +955,55 @@ impl Instruction {
                 let high = ((first >> half) as u64).wrapping_add((second >> half) as u64);
                 u128::from(low) | u128::from(high) << half
             }
+            Self::AndNot => !bits(0)? & bits(1)?,
+            Self::AddDouble => scalar_double(bits(0)?, bits(1)?, |a, b| a + b),
+            Self::MultiplyDouble => scalar_double(bits(0)?, bits(1)?, |a, b| a * b),
+            Self::DivideDouble => scalar_double(bits(0)?, bits(1)?, |a, b| a / b),
+            Self::IntegerToDouble => {
+                let integer = signed(bits(1)?, bits(2)? as u32);
+                with_low_double(bits(0)?, (integer as f64).to_bits())
+            }
+            Self::IntegersToDoubles => {
+                let value = bits(0)?;
+                let double = |number: u32| {
+                    let integer = (value >> (number * FLOAT_BYTES * BITS_PER_BYTE)) as u32 as i32;
+                    u128::from(f64::from(integer).to_bits())
+                };
+                double(0) | double(1) << (QWORD * BITS_PER_BYTE)
+            }
+            Self::GreaterBytes => {
+                let (first, second) = (bits(0)?.to_le_bytes(), bits(1)?.to_le_bytes());
+                u128::from_le_bytes(std::array::from_fn(|number| {
+                    if first[number] as i8 > second[number] as i8 {
+                        u8::MAX
+                    } else {
+                        0
+                    }
+                }))
+            }
+            Self::ShiftLanesLeft | Self::ShiftLanesRight => {
+                let (value, count) = (bits(0)?, bits(1)?);
+                let lane_width = FLOAT_BYTES * BITS_PER_BYTE;
+                (0..FLOAT_LANES as u32).fold(0, |result, number| {
+                    let integer = (value >> (number * lane_width)) as u32;
+                    // A count past the lane clears it.
+                    let shifted = match u32::try_from(count) {
+                        Ok(count) if count < lane_width => {
+                            if self == Self::ShiftLanesLeft {
+                                integer << count
+                            } else {
+                                integer >> count
+                            }
+                        }
+                        _ => 0,
+                    };
+                    result | u128::from(shifted) << (number * lane_width)
+                })
+            }
+            Self::ShiftBytesLeft => {
+                let count = (bits(1)? as u32).min(VECTOR) * BITS_PER_BYTE;
+                bits(0)?.checked_shl(count).unwrap_or(0)
+            }
         };
         Ok(Value::Bits(result & mask(size)))
     }
@@ -935,6 +1031,15 @@ fn interleave_low(first: u128, second: u128, size: u32) -> u128 {
             | element(first) << (2 * number * width)
             | element(second) << ((2 * number + 1) * width)
     })
+}
+
+fn with_low_double(old: u128, low: u64) -> u128 {
+    old & !mask(QWORD) | u128::from(low)
+}
+
+fn scalar_double(first: u128, second: u128, operation: impl Fn(f64, f64) -> f64) -> u128 {
+    let double = |value: u128| f64::from_bits(value as u64);
+    with_low_double(first, operation(double(first), double(second)).to_bits())
 }
 
 fn scalar(first: u128, second: u128, operation: impl Fn(f32, f32) -> f32) -> u128 {
@@ -1076,6 +1181,32 @@ mod tests {
 
     #[test]
     fn float_instructions_work_per_lane() {
+        let double = |value: f64| u128::from(value.to_bits());
+        let high = 7u128 << 64;
+        assert_eq!(
+            Instruction::AddDouble
+                .apply(16, [bits(high | double(1.5)), bits(double(2.0)), None])
+                .unwrap(),
+            Value::Bits(high | double(3.5))
+        );
+        assert_eq!(
+            Instruction::DivideDouble
+                .apply(16, [bits(double(9.0)), bits(double(2.0)), None])
+                .unwrap(),
+            Value::Bits(double(4.5))
+        );
+        assert_eq!(
+            Instruction::IntegerToDouble
+                .apply(16, [bits(high), bits(u128::from(u32::MAX)), bits(4)])
+                .unwrap(),
+            Value::Bits(high | double(-1.0))
+        );
+        assert_eq!(
+            Instruction::IntegersToDoubles
+                .apply(16, [bits(u128::from(u32::MAX) | 3 << 32), None, None])
+                .unwrap(),
+            Value::Bits(double(-1.0) | double(3.0) << 64)
+        );
         let low = Instruction::AddScalar
             .apply(
                 VECTOR,
@@ -1153,6 +1284,38 @@ mod tests {
     #[test]
     fn integer_and_byte_vector_instructions() {
         let apply = |instruction: Instruction, size, inputs| instruction.apply(size, inputs);
+        assert_eq!(
+            apply(Instruction::AndNot, 16, [bits(0b1100), bits(0b1010), None]),
+            Ok(Value::Bits(!0b1100 & 0b1010))
+        );
+        let greater = apply(
+            Instruction::GreaterBytes,
+            16,
+            [bits(0x01_80), bits(0x00_7f), None],
+        );
+        // 0x01 > 0x00; 0x80 (-128) is not above 0x7f (127); the zero bytes are equal.
+        assert_eq!(greater, Ok(Value::Bits(0xff_00)));
+        let lanes_of = |low: u32, next: u32| u128::from(low) | u128::from(next) << 32;
+        assert_eq!(
+            apply(
+                Instruction::ShiftLanesLeft,
+                16,
+                [bits(lanes_of(0x8000_0001, 1)), bits(1), None]
+            ),
+            Ok(Value::Bits(lanes_of(2, 2)))
+        );
+        assert_eq!(
+            apply(
+                Instruction::ShiftLanesRight,
+                16,
+                [bits(lanes_of(4, 8)), bits(40), None]
+            ),
+            Ok(Value::Bits(0))
+        );
+        assert_eq!(
+            apply(Instruction::ShiftBytesLeft, 16, [bits(0xab), bits(2), None]),
+            Ok(Value::Bits(0xab_0000))
+        );
         assert_eq!(
             apply(Instruction::Not, 1, [bits(0x0f), None, None]),
             Ok(Value::Bits(0xf0))
@@ -1298,6 +1461,11 @@ mod tests {
         )
         .unwrap();
         assert!(not_a_number.holds(Condition::P).unwrap());
+        let double = |value: f64| Value::Bits(u128::from(value.to_bits()));
+        let above = flags_of(FlagKind::Comisd, double(3.5), double(2.0), 16).unwrap();
+        assert!(above.holds(Condition::A).unwrap() && !above.holds(Condition::Be).unwrap());
+        let not_a_double = flags_of(FlagKind::Ucomisd, double(f64::NAN), double(2.0), 16).unwrap();
+        assert!(not_a_double.holds(Condition::P).unwrap());
         let bit = flags_of(FlagKind::Bit, Value::Bits(0b100), Value::Bits(34), 4).unwrap();
         assert!(bit.holds(Condition::B).unwrap());
         let pointer = Value::Address(Address {
