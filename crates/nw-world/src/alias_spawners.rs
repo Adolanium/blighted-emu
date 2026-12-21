@@ -37,7 +37,8 @@ use nw_content::layout::{ALIAS_SPAWNERS, ContentLayout, write_atomic};
 use nw_formats::objectstream::lowercase_crc32;
 use serde::{Deserialize, Serialize};
 
-use crate::records::{Position, VitalsSpawn};
+use crate::capitals::capital_asset;
+use crate::records::{Capital, Position, VitalsSpawn};
 
 /// The largest difference on each axis between a spawner capital and the level's vitals spawns
 /// of it, m (Observed: 0 on the beach's graze and patrol spawners and on every alias spawner of
@@ -149,6 +150,10 @@ pub(crate) fn cell_of(position: &Position) -> [i32; 2] {
     [position[0].floor() as i32, position[1].floor() as i32]
 }
 
+/// The weight of the one look a capital gives the spawn on its place
+/// ([`SpawnLooks::add_capital_looks`]).
+const CAPITAL_LOOK_PERCENT: u32 = 100;
+
 /// The squares next to a square, and itself: a place within [`SPAWN_ON_CAPITAL_M`] of a spawn
 /// may lie in the next square.
 pub(crate) const NEXT_CELLS: [i32; 3] = [-1, 0, 1];
@@ -209,6 +214,58 @@ impl SpawnLooks {
                 .insert(key_of(&vitals[kept]), spawner.looks.clone());
         }
         looks
+    }
+
+    /// Gives each spawn of `vitals` that stays without a look of its own the slice of a capital
+    /// of `capitals` it stands on ([`SPAWN_ON_CAPITAL_M`]), when `has_prefab` holds for the
+    /// spawn's vitals id and that slice's asset; returns the spawns that got one. The level
+    /// lists a slice placed with its own vitals row (a hazard, a beam, a creature without a
+    /// spawner) as a vitals spawn on its capital, and the vitals id alone does not say which
+    /// slice: the open world lists `Structure_LaserBeam` 2,221 times, and the mob prefab table
+    /// holds it with several slices of its own.
+    pub fn add_capital_looks(
+        &mut self,
+        vitals: &[VitalsSpawn],
+        capitals: &[Capital],
+        has_prefab: impl Fn(u32, [u8; 16]) -> bool,
+    ) -> usize {
+        let mut by_cell: HashMap<[i32; 2], Vec<(&Capital, [u8; 16])>> = HashMap::new();
+        for capital in capitals {
+            if let Some((asset, _)) = capital_asset(&capital.slice_asset_id) {
+                by_cell
+                    .entry(cell_of(&capital.position))
+                    .or_default()
+                    .push((capital, asset));
+            }
+        }
+        let mut added = 0;
+        for (index, spawn) in vitals.iter().enumerate() {
+            if self.dropped.contains(&index) || self.by_spawn.contains_key(&key_of(spawn)) {
+                continue;
+            }
+            let [x, y] = cell_of(&spawn.position);
+            let found = NEXT_CELLS
+                .iter()
+                .flat_map(|dx| NEXT_CELLS.iter().map(move |dy| [x + dx, y + dy]))
+                .filter_map(|cell| by_cell.get(&cell))
+                .flatten()
+                .find(|(capital, asset)| {
+                    on_place(&spawn.position, &capital.position)
+                        && has_prefab(spawn.vitals_id, *asset)
+                });
+            if let Some((capital, asset)) = found {
+                self.by_spawn.insert(
+                    key_of(spawn),
+                    vec![SpawnLook {
+                        slice: capital.slice_name.clone(),
+                        asset: *asset,
+                        percent: CAPITAL_LOOK_PERCENT,
+                    }],
+                );
+                added += 1;
+            }
+        }
+        added
     }
 
     /// Drops the vitals spawns of `indexes` too (the unpicked choices of the random encounter
@@ -328,6 +385,57 @@ mod tests {
             asset: [asset; 16],
             percent: 100,
         }
+    }
+
+    /// The capitals text of a slice asset whose GUID bytes are all `byte`.
+    fn asset_text(byte: u8) -> String {
+        let digits: String = [byte; 16]
+            .iter()
+            .map(|byte| format!("{byte:02X}"))
+            .collect();
+        format!("{{{digits}}}:2")
+    }
+
+    #[test]
+    fn a_spawn_on_a_capital_of_a_slice_with_its_prefab_shows_that_slice() {
+        const BEAM: &str = "Structure_LaserBeam";
+        const BEAM_ASSET: u8 = 0x0f;
+        const OTHER_ASSET: u8 = 0x18;
+        let capital = |asset: u8, position: Position| Capital {
+            position,
+            slice_name: format!("slices/beam_{asset}.dynamicslice"),
+            slice_asset_id: asset_text(asset),
+            ..Capital::default()
+        };
+        let far: Position = [PLACE[0] + 5.0, PLACE[1], PLACE[2]];
+        let vitals = vec![spawn(BEAM, PLACE), spawn(BEAM, far), spawn(ROW, PLACE)];
+        let capitals = vec![capital(OTHER_ASSET, far), capital(BEAM_ASSET, PLACE)];
+        let mut looks = SpawnLooks::default();
+        let added = looks.add_capital_looks(&vitals, &capitals, |vitals_id, asset| {
+            vitals_id == lowercase_crc32(BEAM) && asset == [BEAM_ASSET; 16]
+        });
+        assert_eq!(added, 1, "the far beam's slice has no prefab of the row");
+        assert_eq!(
+            looks.looks(&vitals[0]),
+            Some(&[look("slices/beam_15.dynamicslice", BEAM_ASSET)][..])
+        );
+        assert_eq!(looks.looks(&vitals[1]), None);
+        assert_eq!(looks.looks(&vitals[2]), None, "another row on the place");
+    }
+
+    #[test]
+    fn a_capital_look_leaves_an_alias_look_as_it_is() {
+        let spawners = axe_throwers();
+        let vitals = vec![spawn(ROW, PLACE), spawn(ROW, PLACE)];
+        let mut looks = SpawnLooks::of(&spawners, LEVEL, &vitals);
+        let before = looks.looks(&vitals[0]).map(<[SpawnLook]>::to_vec);
+        let capital = Capital {
+            position: PLACE,
+            slice_asset_id: asset_text(9),
+            ..Capital::default()
+        };
+        assert_eq!(looks.add_capital_looks(&vitals, &[capital], |_, _| true), 0);
+        assert_eq!(looks.looks(&vitals[0]).map(<[SpawnLook]>::to_vec), before);
     }
 
     fn axe_throwers() -> AliasSpawners {
