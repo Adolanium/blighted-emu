@@ -91,7 +91,13 @@ pub(super) fn script_gear(items: &PlayerItems, gear: &Gear, equip_load: EquipLoa
                     },
                     tags: item.tags.clone(),
                     off_hand_tags: item.off_hand_tags.clone(),
-                    gathers: item.gathers.clone(),
+                    // The client's tool search leaves out an item whose method 0x180 holds
+                    // (`FUN_146988ff0`, Observed); that it means no durability left is Inferred.
+                    gathers: if gear.worn_broken(slot_id) {
+                        Vec::new()
+                    } else {
+                        item.gathers.clone()
+                    },
                 },
                 loaded_ammo,
             })
@@ -308,9 +314,19 @@ pub(super) fn script_body(
 
 #[cfg(test)]
 mod tests {
+    use nw_content::generated::Tables;
+    use nw_content::table::Table;
     use nw_messages::SlotBits;
 
     use super::*;
+
+    fn table<T>(row: T) -> Table<T> {
+        Table {
+            source_path: String::new(),
+            unique_id: String::new(),
+            rows: vec![row],
+        }
+    }
 
     /// Each status effect flag moves its own bit of the control byte: the first four are
     /// cleared, the last two set.
@@ -384,6 +400,40 @@ mod tests {
         );
         assert_eq!(drawn.active, hands.active());
         assert!(drawn.worn.is_empty(), "no rows, no items");
+    }
+
+    /// A tool gathers its types until it has no durability left.
+    #[test]
+    fn a_broken_tool_gathers_nothing() {
+        const TYPE: &str = "Mining";
+        let weapon_slot = slot::MAIN_HAND_OPTION_1;
+        let mut gear = super::super::gear::tests::starter_gear().expect("gear");
+        let item_id = gear.worn_item(weapon_slot).expect("a worn item").to_owned();
+        let master = serde_json::from_value(serde_json::json!({
+            "item_id": item_id, "item_stats_ref": "tool",
+        }))
+        .expect("item row");
+        let tool = serde_json::from_value(serde_json::json!({
+            "weapon_id": "tool", "gathering_types": TYPE,
+        }))
+        .expect("weapon row");
+        let items = PlayerItems::from_tables(&Tables {
+            master_item_definitions: vec![table(master)],
+            weapon_item_definitions: vec![table(tool)],
+            ..Tables::default()
+        });
+        let gathers = |gear: &Gear| {
+            script_gear(&items, gear, EquipLoad::default())
+                .worn
+                .into_iter()
+                .find(|worn| worn.slot == weapon_slot)
+                .expect("the tool")
+                .facts
+                .gathers
+        };
+        assert_eq!(gathers(&gear), [lowercase_crc32(TYPE)]);
+        assert!(gear.wear_slot(weapon_slot, u32::MAX));
+        assert!(gathers(&gear).is_empty());
     }
 
     /// A slope up to the north: its normal leans south and has length 1.
