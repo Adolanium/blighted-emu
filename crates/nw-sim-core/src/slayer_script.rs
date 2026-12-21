@@ -117,6 +117,10 @@ pub enum MachineError {
     /// The code tests an order of two values that have no order.
     #[error("the code orders two values that have no order ({0:?})")]
     Unordered(nw_content::player_script::Condition),
+    /// A character past ASCII given to a case function of the C runtime: its case is the
+    /// locale's.
+    #[error("the case of character {0:#x} is the locale's")]
+    LocaleCharacter(u32),
     /// The code called a function that ends the program.
     #[error("the code called {0:?}, which ends the program")]
     Ended(Library),

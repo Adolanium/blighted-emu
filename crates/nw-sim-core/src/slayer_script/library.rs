@@ -80,6 +80,10 @@ const RELEASE_LOCK: &str = "KERNEL32.dll!ReleaseSRWLockExclusive";
 const WAKE_ALL: &str = "KERNEL32.dll!WakeAllConditionVariable";
 const ALIGNED_ALLOCATE: &str = "api-ms-win-crt-heap-l1-1-0.dll!_aligned_malloc";
 const COMPARE_CASELESS: &str = "api-ms-win-crt-string-l1-1-0.dll!_stricmp";
+const TO_UPPER: &str = "api-ms-win-crt-string-l1-1-0.dll!toupper";
+const TO_LOWER: &str = "api-ms-win-crt-string-l1-1-0.dll!tolower";
+/// The characters whose case every locale of the C runtime gives the same: ASCII.
+const LAST_ASCII: u32 = 0x7f;
 const INVALID_PARAMETER: &str =
     "api-ms-win-crt-runtime-l1-1-0.dll!_invalid_parameter_noinfo_noreturn";
 const REPORT_FAILURE: &str = "api-ms-win-crt-runtime-l1-1-0.dll!_invoke_watson";
@@ -152,6 +156,10 @@ pub enum Library {
     /// [`COMPARE_CASELESS`]: (first, second); the difference of the first bytes that differ
     /// with `A` to `Z` made lowercase, as an int.
     CompareCaseless,
+    /// [`TO_UPPER`]: (character); `a` to `z` made uppercase.
+    ToUpper,
+    /// [`TO_LOWER`]: (character); `A` to `Z` made lowercase.
+    ToLower,
     /// [`INVALID_PARAMETER`]: the C runtime's report of a bad argument; it ends the program.
     InvalidParameter,
     /// [`REPORT_FAILURE`]: the C runtime's report of a failed check; it ends the program.
@@ -190,7 +198,9 @@ impl Library {
             | Self::AcquireLock
             | Self::ReleaseLock
             | Self::WakeAll
-            | Self::LengthError => 1,
+            | Self::LengthError
+            | Self::ToUpper
+            | Self::ToLower => 1,
             Self::AlignedAllocate | Self::CompareCaseless => 2,
             Self::FindVariable | Self::SystemResize | Self::MemorySet | Self::MemoryCopy => 3,
             Self::AddVariable
@@ -231,6 +241,8 @@ impl Library {
             WAKE_ALL => Self::WakeAll,
             ALIGNED_ALLOCATE => Self::AlignedAllocate,
             COMPARE_CASELESS => Self::CompareCaseless,
+            TO_UPPER => Self::ToUpper,
+            TO_LOWER => Self::ToLower,
             INVALID_PARAMETER => Self::InvalidParameter,
             REPORT_FAILURE => Self::ReportFailure,
             LENGTH_ERROR => Self::LengthError,
@@ -356,6 +368,21 @@ impl Library {
                 Ok(Returned::integer(Value::Bits(u128::from(
                     difference as u32,
                 ))))
+            }
+            Self::ToUpper | Self::ToLower => {
+                // Past ASCII the case is the locale's, which the program may set (`setlocale`,
+                // called at `0x147966c5b`): the machine refuses it.
+                let character = (argument(0).bits()? & u128::from(u32::MAX)) as u32;
+                let ascii = u8::try_from(character)
+                    .ok()
+                    .filter(|_| character <= LAST_ASCII)
+                    .ok_or(MachineError::LocaleCharacter(character))?;
+                let changed = if self == Self::ToUpper {
+                    ascii.to_ascii_uppercase()
+                } else {
+                    ascii.to_ascii_lowercase()
+                };
+                Ok(Returned::integer(Value::Bits(u128::from(changed))))
             }
             Self::InvalidParameter | Self::ReportFailure | Self::LengthError => {
                 Err(MachineError::Ended(self))
@@ -535,6 +562,30 @@ mod tests {
         let mut arguments = Arguments::integers(integers);
         arguments.stack = stack;
         function.run(machine, &arguments).unwrap().integer
+    }
+
+    #[test]
+    fn the_case_of_ascii_changes_and_no_other_character_is_given() {
+        let script = empty_script();
+        let mut machine = Machine::new(&script, NoHost).unwrap();
+        let character = |letter: u8| [Value::Bits(u128::from(letter))];
+        assert_eq!(
+            call(&mut machine, Library::ToUpper, &character(b'f'), Vec::new()),
+            Value::Bits(u128::from(b'F'))
+        );
+        assert_eq!(
+            call(&mut machine, Library::ToLower, &character(b'F'), Vec::new()),
+            Value::Bits(u128::from(b'f'))
+        );
+        assert_eq!(
+            call(&mut machine, Library::ToUpper, &character(b'7'), Vec::new()),
+            Value::Bits(u128::from(b'7'))
+        );
+        let past_ascii = Arguments::integers(&character(0xe9));
+        assert_eq!(
+            Library::ToUpper.run(&mut machine, &past_ascii),
+            Err(MachineError::LocaleCharacter(0xe9))
+        );
     }
 
     #[test]
