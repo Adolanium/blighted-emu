@@ -3,12 +3,13 @@
 //! vitals component and a place component (an ALC, or a position for a kind that stands) is a
 //! kind a server can spawn, and its replicated components are the members of its spawn group.
 //!
-//! Observed (the capture-made table of 2026-12-20 against the slices of its 999 creature assets
-//! that have a Mannequin): every member component number of 3,977 retail first groups is the
-//! `m_replicationIndex` of a slice component, and each component class has one member class
-//! (the delayed event 3139 on 25,456 members, the ALC 11 and the vitals 15 on 3,688, the damage
-//! receiver 1528 on 3,660, the paperdoll 3183 on 3,613, the gatherable controller 12 on 3,546).
-//! The values below are those the retail first and death bodies carry.
+//! Observed (the capture-made table of 2026-12-20 against the creature slices of its 3,977
+//! retail prefabs, `content-tool mob-prefabs` check): the place and vitals components of 3,972
+//! prefabs are the `m_replicationIndex` of the slice's ALC or position and vitals components,
+//! and each member of the classes below stands at the replica number of a slice component of
+//! one component class (the delayed event 3139 on 26,740 members, the ALC 11 on 3,690, the
+//! damage receiver 1528 on 3,883, the paperdoll 3183 on 3,621, the gatherable controller 12 on
+//! 3,573). The values below are those the retail first and death bodies carry.
 
 use nw_formats::objectstream::{Element, lowercase_crc32};
 
@@ -19,39 +20,40 @@ use crate::camps::VITALS_ROW;
 use crate::stations::replication_index;
 use crate::travel_slices::{SliceEntities, UUID_LEN, descendants, uuid};
 
-/// `ALCReplicatedState`'s component (member class 11 on 3,688 of 3,688 retail first groups).
+/// `ALCReplicatedState`'s component (member class 11).
 pub const ALC: [u8; UUID_LEN] = uuid(0x30ed_0ace_51dd_48b9_ba41_2fa6_775c_d106);
 /// The gatherable controller (member class 12, the creature's skinnable remains).
 pub const GATHERABLE_CONTROLLER: [u8; UUID_LEN] = uuid(0x0b38_2af4_7946_4698_9223_206d_1187_b612);
 /// The paperdoll (member class 3183).
 pub const PAPERDOLL: [u8; UUID_LEN] = uuid(0xba93_b9ff_7a7e_4028_889e_12d4_18a1_1c71);
-/// `AlignToTerrain` (member class 2850, retail body `01 01 01` on 812 of 812 members).
+/// `AlignToTerrain` (member class 2850, retail body `01 01 01` on 819 of 819 members).
 pub const ALIGN_TO_TERRAIN: [u8; UUID_LEN] = uuid(0x1154_125c_dc3e_479f_b336_41b7_6e19_63e7);
-/// The projectile spawner (member class 57, retail body `01 03 ffff 00` on 43 of 43 members).
+/// The projectile spawner (member class 57, retail body `01 03 ffff 00` on 74 of 84 members).
 pub const PROJECTILE_SPAWNER: [u8; UUID_LEN] = uuid(0x8067_684d_6238_4cf7_b7ef_3300_73f1_56cc);
 /// The slice component of a slice's own wrapper entity: it holds the slice's entities, so a
 /// search under it finds their replica numbers.
 const SLICE_COMPONENT: [u8; UUID_LEN] = uuid(0xafd3_04e4_1773_47c8_855a_8b62_2398_934f);
 
 /// The name of the entity whose delayed events start when the creature dies (Observed: the
-/// retail death group of 2,301 of 2,415 dying kinds sets exactly the delayed events of the slice
-/// entity of this name; the other 114 groups came late, with some events already done).
+/// retail death group of 2,321 of 2,515 dying kinds sets exactly the delayed events of the slice
+/// entity of this name; the other 194 groups came late, with some events already done).
 pub const ON_DEATH_ENTITY: &str = "OnDeathEvent";
 /// A delayed event's delay, seconds (`f32`; name Unknown, CRC Observed: the retail death bodies
 /// carry it as `totalDelayDuration`, 1.0 as `3c00`, 0.1 as `2e66`, 2.0 as `4000`).
 const DELAY_FIELD: u32 = 0x63bf_7cb0;
 /// A damage receiver's `blockWeaponSlotAlias` at spawn (`u32`; name Unknown, CRC Observed: the
-/// retail first body `01 03 00` + this value on 3,656 of 3,660 members; the other 4 blocked).
+/// retail first body `01 03 00` + this value on 3,879 of 3,883 members; the other 4 blocked).
 const BLOCK_ALIAS_FIELD: u32 = 0x3d9b_8e03;
 /// A gatherable controller's `gatherableState` at spawn (a byte enum; name Unknown, CRC
-/// Observed: the retail first body `01 01` + this value on 3,544 of 3,546 members).
+/// Observed: the retail first body `01 01` + this value on 3,570 of 3,573 members).
 const GATHERABLE_STATE_FIELD: u32 = 0x818c_0be2;
 /// The item name field of a paperdoll item.
 pub const ITEM_NAME_FIELD: &str = "m_itemname";
 /// The paperdoll slot field of a paperdoll item (name Unknown, CRC Observed).
 pub const ITEM_SLOT_FIELD_CRC: u32 = 0x5cdb_aa46;
-/// The name of an entity and of its component list.
+/// The name field of an entity.
 const ENTITY_NAME_FIELD: &str = "Name";
+/// The component list field of an entity.
 const COMPONENTS_FIELD: &str = "Components";
 
 /// What a replicated component of a slice holds for its member.
