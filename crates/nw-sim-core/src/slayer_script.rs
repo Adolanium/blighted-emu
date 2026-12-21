@@ -1,0 +1,487 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The player's Slayer script, run as the client runs it: the machine runs the client's compiled
+//! script functions of `combat/player-script.bin` ([`nw_content::player_script`]) on values, and
+//! asks the [`Host`] for everything outside the table (the script template, the script data,
+//! the context, the other host objects, and library code).
+//!
+//! Facts: research repository `notes/findings/2026-12-20-player-slayer-script.md` (the script,
+//! its context and data) and the tools repository `slayer-ctx/` (the reader that checks the
+//! table).
+
+mod machine;
+mod memory;
+mod value;
+
+pub use machine::{Arguments, Host, Machine, Returned, Target};
+pub use memory::Pieces;
+pub use value::{Address, Code, Flags, Instruction, ObjectId, Region, Value};
+
+/// A run of the script that cannot go on.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum MachineError {
+    /// The table names an instruction the machine does not run.
+    #[error("the table names instruction {0}, which the machine does not run")]
+    Instruction(String),
+    /// A value that should be bits is not.
+    #[error("{0:?} is not bits")]
+    NotBits(Value),
+    /// A value that should be an address is not.
+    #[error("{0:?} is not an address")]
+    NotAddress(Value),
+    /// A value that should be code is not.
+    #[error("{0:?} is not code")]
+    NotCode(Value),
+    /// A value that should be flags is not.
+    #[error("{0:?} is not flags")]
+    NotFlags(Value),
+    /// Part of an address (or other value that is not bits) was read.
+    #[error("part of {0:?} was read")]
+    PartOfAddress(Value),
+    /// Two values that cannot be compared.
+    #[error("{0:?} and {1:?} cannot be compared")]
+    Compare(Value, Value),
+    /// An instruction lacks an input.
+    #[error("{0:?} lacks input {1}")]
+    MissingInput(Instruction, usize),
+    /// A size the machine does not keep.
+    #[error("size {0}")]
+    Size(u32),
+    /// An offset out of range.
+    #[error("offset {0}")]
+    Offset(i64),
+    /// A write to read-only memory.
+    #[error("{0:?} is read-only")]
+    ReadOnly(Address),
+    /// Memory that is gone (a function's stack after it returned) or never was.
+    #[error("{0:?} does not exist")]
+    Gone(Region),
+    /// The table has no function at the address.
+    #[error("the table has no function {0:#x}")]
+    NoFunction(u64),
+    /// A function has no block at the address.
+    #[error("no block {0:#x}")]
+    NoBlock(u64),
+    /// A block runs past its function's end.
+    #[error("block {0:#x} runs past the function's end")]
+    PastEnd(u64),
+    /// Calls deeper than the machine runs.
+    #[error("calls too deep at {0:#x}")]
+    TooDeep(u64),
+    /// An argument the call did not pass.
+    #[error("no argument {0}")]
+    NoArgument(u8),
+    /// A temporary used before its `let`.
+    #[error("temporary {0:#x} is not set")]
+    NoTemp(u64),
+    /// A call's result used before the call.
+    #[error("the call at {0:#x} did not run")]
+    NoResult(u64),
+    /// A path variable no path set.
+    #[error("a path variable of block {0:#x} is not set")]
+    NoVariable(u64),
+    /// An assign to a node that is no path variable.
+    #[error("node {0} is no path variable")]
+    NotVariable(u32),
+    /// A table slot used as a value.
+    #[error("table slot node {0} used as a value")]
+    SlotAsValue(u32),
+    /// A value the table's reader could not give.
+    #[error("unread value: {0}")]
+    Unread(String),
+    /// A field of a host object the host does not have.
+    #[error("host object {object} has no field {offset:#x}")]
+    NoField {
+        /// The object.
+        object: ObjectId,
+        /// The field.
+        offset: i64,
+    },
+    /// A call the host does not have.
+    #[error("the host has no call {0:?}")]
+    NoCall(Target),
+    /// An error inside a function of the table.
+    #[error("in {function:#x}: {source}")]
+    In {
+        /// The function.
+        function: u64,
+        /// The error.
+        source: Box<MachineError>,
+    },
+}
+
+impl MachineError {
+    /// The error as one inside `function`.
+    #[must_use]
+    pub fn within(self, function: u64) -> Self {
+        Self::In {
+            function,
+            source: Box::new(self),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use nw_content::player_script::{
+        Block, Condition, End, FlagKind, Function, Node, Operation, Piece, PlayerScript, TempKey,
+        VarKey,
+    };
+
+    use super::*;
+
+    const ENTRY: u64 = 0x1418_0000;
+    const HELPER: u64 = 0x1418_1000;
+    const LOOP: u64 = 0x1418_0010;
+    const DONE: u64 = 0x1418_0020;
+    const CTX: ObjectId = 3;
+    const INPUT_ON_SLOT: i64 = 0x770;
+    const FIELD: i64 = 0x58;
+
+    /// A host with one object: field reads give the field's offset, a table call gives its
+    /// second argument's bits plus the slot plus `bias`.
+    #[derive(Default)]
+    struct TestHost {
+        written: BTreeMap<i64, Value>,
+        calls: Vec<i64>,
+        bias: u128,
+    }
+
+    impl Host for TestHost {
+        fn read(
+            machine: &mut Machine<'_, Self>,
+            object: ObjectId,
+            offset: i64,
+            _: u32,
+        ) -> Result<Value, MachineError> {
+            if object != CTX {
+                return Err(MachineError::NoField { object, offset });
+            }
+            Ok(machine
+                .host
+                .written
+                .get(&offset)
+                .copied()
+                .unwrap_or(Value::Bits(offset as u128)))
+        }
+
+        fn write(
+            machine: &mut Machine<'_, Self>,
+            object: ObjectId,
+            offset: i64,
+            _: u32,
+            value: Value,
+        ) -> Result<(), MachineError> {
+            if object != CTX {
+                return Err(MachineError::NoField { object, offset });
+            }
+            machine.host.written.insert(offset, value);
+            Ok(())
+        }
+
+        fn call(
+            machine: &mut Machine<'_, Self>,
+            target: Target,
+            arguments: &Arguments,
+        ) -> Result<Returned, MachineError> {
+            let Target::Slot { slot, .. } = target else {
+                return Err(MachineError::NoCall(target));
+            };
+            machine.host.calls.push(slot);
+            let input = arguments.integers[1].bits()?;
+            Ok(Returned::integer(Value::Bits(
+                input + slot as u128 + machine.host.bias,
+            )))
+        }
+    }
+
+    fn ctx() -> Value {
+        Value::Address(Address {
+            region: Region::Object(CTX),
+            offset: 0,
+        })
+    }
+
+    fn temp(at: u64) -> TempKey {
+        TempKey { at, high: false }
+    }
+
+    fn function(address: u64, nodes: Vec<Node>, blocks: Vec<Block>) -> Function {
+        Function {
+            address,
+            nodes,
+            blocks,
+        }
+    }
+
+    /// The entry: `if ctx.slot_0x770(ctx, 5) != 0x775 { return 0 }`; else it loops a counter
+    /// from the ctx field 0x58 down to 0 and returns the helper's result on the count of
+    /// loops.
+    fn script() -> PlayerScript {
+        let entry = function(
+            ENTRY,
+            vec![
+                /* 0 */ Node::Arg(1),
+                /* 1 */ Node::Const(5),
+                /* 2 */
+                Node::Slot {
+                    object: 0,
+                    offset: INPUT_ON_SLOT,
+                },
+                /* 3 */ Node::Result(ENTRY),
+                /* 4 */ Node::Const(0x775),
+                /* 5 */
+                Node::Flags {
+                    kind: FlagKind::Cmp,
+                    first: 3,
+                    second: 4,
+                    size: 4,
+                },
+                /* 6 */ Node::Const(0),
+                /* 7 */
+                Node::Load {
+                    base: 0,
+                    offset: FIELD,
+                    size: 4,
+                    index: None,
+                    scale: None,
+                },
+                /* 8 */ Node::Temp(temp(ENTRY + 1)),
+                /* 9 */
+                Node::Var {
+                    block: LOOP,
+                    key: VarKey::Register(nw_content::player_script::Register::General(0)),
+                },
+                /* 10 */
+                Node::Var {
+                    block: LOOP,
+                    key: VarKey::Register(nw_content::player_script::Register::General(1)),
+                },
+                /* 11 */
+                Node::Op {
+                    mnemonic: 0,
+                    size: 4,
+                    inputs: [Some(9), None, None],
+                },
+                /* 12 */ Node::Temp(temp(LOOP)),
+                /* 13 */ Node::Const(1),
+                /* 14 */
+                Node::Op {
+                    mnemonic: 1,
+                    size: 4,
+                    inputs: [Some(10), Some(13), None],
+                },
+                /* 15 */ Node::Temp(temp(LOOP + 1)),
+                /* 16 */
+                Node::SignFlags {
+                    result: 12,
+                    size: 4,
+                },
+                /* 17 */ Node::Direct(HELPER),
+                /* 18 */ Node::Result(DONE),
+                /* 19 */ Node::Unset,
+                /* 20 */
+                Node::Object {
+                    start: -0x20,
+                    pieces: vec![Piece {
+                        offset: 0,
+                        size: 4,
+                        value: 15,
+                    }],
+                },
+                /* 21 */
+                Node::Out {
+                    call: DONE,
+                    slot: -0x20,
+                },
+                /* 22 */ Node::StackPointer(-0x20),
+            ],
+            vec![
+                Block {
+                    start: ENTRY,
+                    operations: vec![
+                        Operation::Call {
+                            at: ENTRY,
+                            callee: 2,
+                            arguments: [0, 1, 6, 6],
+                            floats: [19; 4],
+                            stack: Vec::new(),
+                        },
+                        Operation::Let {
+                            key: temp(ENTRY + 1),
+                            value: 7,
+                        },
+                    ],
+                    end: End::Branch {
+                        condition: Condition::Ne,
+                        flags: 5,
+                        taken: 0x1418_0030,
+                        next: 0x1418_0008,
+                    },
+                },
+                Block {
+                    start: 0x1418_0008,
+                    operations: vec![Operation::Assign(vec![(9, 8), (10, 6)])],
+                    end: End::Goto(Some(LOOP)),
+                },
+                Block {
+                    start: LOOP,
+                    operations: vec![
+                        Operation::Let {
+                            key: temp(LOOP),
+                            value: 11,
+                        },
+                        Operation::Let {
+                            key: temp(LOOP + 1),
+                            value: 14,
+                        },
+                        Operation::Assign(vec![(9, 12), (10, 15)]),
+                    ],
+                    end: End::Branch {
+                        condition: Condition::Ne,
+                        flags: 16,
+                        taken: LOOP,
+                        next: DONE,
+                    },
+                },
+                Block {
+                    start: DONE,
+                    operations: vec![
+                        Operation::Call {
+                            at: DONE,
+                            callee: 17,
+                            arguments: [20, 6, 6, 6],
+                            floats: [19; 4],
+                            stack: Vec::new(),
+                        },
+                        Operation::Store {
+                            base: 0,
+                            offset: FIELD,
+                            size: 8,
+                            index: None,
+                            scale: None,
+                            value: 22,
+                        },
+                    ],
+                    end: End::Return { rax: 21, xmm0: 19 },
+                },
+                Block {
+                    start: 0x1418_0030,
+                    operations: Vec::new(),
+                    end: End::Return { rax: 6, xmm0: 19 },
+                },
+            ],
+        );
+        // The helper doubles the 4 bytes its argument points at, in place, and returns 0.
+        let helper = function(
+            HELPER,
+            vec![
+                /* 0 */ Node::Arg(1),
+                /* 1 */
+                Node::Load {
+                    base: 0,
+                    offset: 0,
+                    size: 4,
+                    index: None,
+                    scale: None,
+                },
+                /* 2 */ Node::Temp(temp(HELPER)),
+                /* 3 */
+                Node::Op {
+                    mnemonic: 2,
+                    size: 4,
+                    inputs: [Some(2), Some(2), None],
+                },
+                /* 4 */ Node::Const(0),
+            ],
+            vec![Block {
+                start: HELPER,
+                operations: vec![
+                    Operation::Let {
+                        key: temp(HELPER),
+                        value: 1,
+                    },
+                    Operation::Store {
+                        base: 0,
+                        offset: 0,
+                        size: 4,
+                        index: None,
+                        scale: None,
+                        value: 3,
+                    },
+                ],
+                end: End::Return { rax: 4, xmm0: 4 },
+            }],
+        );
+        PlayerScript {
+            texts: vec!["dec".to_owned(), "add".to_owned(), "add".to_owned()],
+            functions: vec![entry, helper],
+        }
+    }
+
+    #[test]
+    fn a_function_runs_its_blocks_calls_and_loops() {
+        let script = script();
+        let mut machine = Machine::new(&script, TestHost::default()).unwrap();
+        let returned = machine.run(ENTRY, &Arguments::integers(&[ctx()])).unwrap();
+        // The loop counts the ctx field (0x58) down to 0, so it runs 0x58 times; the helper
+        // doubles the count in the stack object it got.
+        assert_eq!(returned.integer, Value::Bits(0x58 * 2));
+        assert_eq!(machine.host.calls, vec![INPUT_ON_SLOT]);
+        // The store wrote the function's own stack address into the ctx.
+        assert!(matches!(
+            machine.host.written[&FIELD],
+            Value::Address(Address {
+                region: Region::Frame(_),
+                offset: -0x20
+            })
+        ));
+    }
+
+    #[test]
+    fn a_false_branch_returns_early() {
+        let script = script();
+        let mut machine = Machine::new(
+            &script,
+            TestHost {
+                bias: 1,
+                ..TestHost::default()
+            },
+        )
+        .unwrap();
+        let returned = machine.run(ENTRY, &Arguments::integers(&[ctx()])).unwrap();
+        assert_eq!(returned.integer, Value::Bits(0));
+        assert!(!machine.host.written.contains_key(&FIELD));
+    }
+
+    #[test]
+    fn an_unknown_instruction_refuses_the_table() {
+        let mut script = script();
+        script.texts[0] = "vfmadd231ps".to_owned();
+        assert!(matches!(
+            Machine::new(&script, TestHost::default()),
+            Err(MachineError::Instruction(_))
+        ));
+    }
+
+    #[test]
+    fn a_host_error_names_the_function() {
+        let script = script();
+        let mut machine = Machine::new(&script, TestHost::default()).unwrap();
+        let other_object = Value::Address(Address {
+            region: Region::Object(CTX + 1),
+            offset: 0,
+        });
+        let error = machine
+            .run(ENTRY, &Arguments::integers(&[other_object]))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            MachineError::In {
+                function: ENTRY,
+                ..
+            }
+        ));
+    }
+}

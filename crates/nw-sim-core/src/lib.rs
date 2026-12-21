@@ -21,6 +21,7 @@ pub mod level_ground;
 pub mod movement;
 pub mod new_player;
 mod round_bottom;
+pub mod slayer_script;
 pub mod steering;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_support;
