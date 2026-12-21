@@ -354,6 +354,8 @@ content_files! {
     SLAYER_RECIPES: BuildFile = "slayer-recipes", Combat, "slayer-recipes.json", Scope::Build, Install;
     /// The player's Slayer sequence of each fragment and tag state.
     PLAYER_SLAYER: BuildFile = "player-slayer", Combat, "player-slayer.json", Scope::Build, Install;
+    /// The player Slayer script as programs (`content-tool player-script`).
+    PLAYER_SCRIPT: BuildFile = "player-script", Combat, "player-script.bin", Scope::Build, Install;
     /// The Slayer layer and state of each player fragment, measured in the retail captures.
     FRAGMENT_STATES: BuildFile = "fragment-states", Combat, "fragment-states.json", Scope::Build, Pack;
     /// Every action list of the player grid, its aliases and its transition rules.
@@ -491,6 +493,8 @@ pub enum Step {
     SlayerRecipes,
     /// `player-slayer`.
     PlayerSlayer,
+    /// `player-script`.
+    PlayerScript,
     /// `player-cage`.
     PlayerCage,
     /// `dungeon-gates`.
@@ -621,7 +625,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 36] = [
+pub const STEPS: [StepSpec; 37] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -726,6 +730,13 @@ pub const STEPS: [StepSpec; 36] = [
         StepLevels::None,
         &[StepFile::Build(PLAYER_SLAYER)],
         &[StepFile::Build(BUNDLE), StepFile::Build(SLAYER_RECIPES)],
+    ),
+    install_step(
+        Step::PlayerScript,
+        "player-script",
+        StepLevels::None,
+        &[StepFile::Build(PLAYER_SCRIPT)],
+        &[],
     ),
     install_step(
         Step::PlayerCage,

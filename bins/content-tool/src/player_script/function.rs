@@ -1,0 +1,1797 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Reads one compiled function into blocks of operations over values.
+//!
+//! The reader follows the machine code (Windows x64: integer arguments in rcx, rdx, r8, r9,
+//! float arguments in xmm0 to xmm3, then on the stack from entry +0x28) and keeps what each
+//! register and stack slot holds as a value. It gives no value a meaning: an argument stays its
+//! position, a table call on an object stays the object and the offset. Where two paths into a
+//! block hold different values, the block reads a path variable that each path sets on its way
+//! in ([`Operation::Assign`]).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+
+use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register as Machine};
+use nw_content::player_script::{
+    Block, Condition, End, FlagKind, Node, NodeId, Operation, Piece, Register, TempKey, VarKey,
+};
+
+use super::PlayerScriptError;
+use super::listing::value_text;
+use super::program::{Program, READ_ONLY_SECTION};
+use super::values::{Texts, Values};
+
+/// The integer and float argument registers, in order: rcx, rdx, r8, r9 and xmm0 to xmm3.
+const ARGUMENT_REGISTERS: [Register; 4] = [
+    Register::General(1),
+    Register::General(2),
+    Register::General(8),
+    Register::General(9),
+];
+const FLOAT_ARGUMENTS: [Register; 4] = [
+    Register::Vector(0),
+    Register::Vector(1),
+    Register::Vector(2),
+    Register::Vector(3),
+];
+/// The registers a call may change: rax, rcx, rdx, r8 to r11 and xmm0 to xmm5.
+const VOLATILE_GENERAL: [u8; 7] = [0, 1, 2, 8, 9, 10, 11];
+const VOLATILE_VECTORS: u8 = 6;
+/// The registers a function keeps for its caller: rbx, rbp, rdi, rsi, r12 to r15 and xmm6 to
+/// xmm15. At entry they hold the caller's values.
+const NON_VOLATILE_GENERAL: [u8; 8] = [3, 5, 7, 6, 12, 13, 14, 15];
+const NON_VOLATILE_VECTORS: std::ops::Range<u8> = 6..16;
+/// rax and rdx: the results of a call and of a wide multiply or divide.
+const RAX: Register = Register::General(0);
+const RDX: Register = Register::General(2);
+const RCX: Register = Register::General(1);
+const RSI: Register = Register::General(6);
+const RDI: Register = Register::General(7);
+const XMM0: Register = Register::Vector(0);
+/// The caller's stack arguments start this far above the stack pointer at entry; below it is
+/// the caller's spill area.
+const STACK_ARGUMENT_START: i64 = 0x28;
+/// Bytes of a stack slot, a dword and a vector register.
+const QWORD: u32 = 8;
+const DWORD: u32 = 4;
+/// Objects passed by pointer: the reader keeps what was written this far past the pointer.
+const OBJECT_SPAN: i64 = 0x40;
+/// The stack probe a large frame calls before it moves rsp by rax: it touches the new stack
+/// pages and keeps every register.
+const STACK_PROBE: u64 = 0x1_47AA_7EF0;
+/// The thread block's array of thread-local blocks (`gs:0x58`), read by a function-local
+/// static's first-use guard, and the thread's id (`gs:0x48`), read by a lock that the owning
+/// thread may enter again.
+const THREAD_ARRAY_OFFSET: u64 = 0x58;
+const THREAD_ID_OFFSET: u64 = 0x48;
+/// The conditions of the conditional jumps, `set` and `cmov` the reader knows.
+const CONDITION_JUMPS: [Mnemonic; 14] = [
+    Mnemonic::Je,
+    Mnemonic::Jne,
+    Mnemonic::Jb,
+    Mnemonic::Jbe,
+    Mnemonic::Ja,
+    Mnemonic::Jae,
+    Mnemonic::Jl,
+    Mnemonic::Jle,
+    Mnemonic::Jg,
+    Mnemonic::Jge,
+    Mnemonic::Js,
+    Mnemonic::Jns,
+    Mnemonic::Jp,
+    Mnemonic::Jnp,
+];
+/// Instructions that set the flags from two inputs and write nothing.
+const SET_FLAGS: [&str; 4] = ["test", "cmp", "comiss", "ucomiss"];
+const BIT_TEST: &str = "bt";
+const MOVES: [&str; 11] = [
+    "mov", "movabs", "movzx", "movss", "movsd", "movaps", "movups", "movd", "movq", "movdqa",
+    "movdqu",
+];
+const SIGN_EXTEND_MOVES: [&str; 2] = ["movsx", "movsxd"];
+const SIGN_EXTEND_MOVE: &str = "movsx";
+/// A scalar move between vector registers keeps the destination's upper bytes.
+const SCALAR_MOVES: [(&str, u32); 2] = [("movss", 4), ("movsd", 8)];
+const ZERO_IDIOMS: [&str; 3] = ["xor", "xorps", "pxor"];
+/// One operand: rax (and rdx for a divide) by the operand, into rax and rdx.
+const WIDE_ARITHMETIC: [&str; 4] = ["mul", "imul", "div", "idiv"];
+const DIVIDES: [&str; 2] = ["div", "idiv"];
+const HIGH_SUFFIX: &str = "_high";
+const SIGN_EXTEND_TO_RDX: [(&str, u32); 3] = [("cdq", 4), ("cqo", 8), ("cwd", 2)];
+const SIGN_EXTEND_RAX: [(&str, u32); 3] = [("cdqe", 8), ("cwde", 4), ("cbw", 2)];
+/// Scalar float operations: the destination keeps its upper bytes.
+const SCALAR_SUFFIXES: [&str; 2] = ["ss", "sd"];
+/// The result comes from the sources only.
+const WRITE_ONLY: [&str; 18] = [
+    "movmskps",
+    "movmskpd",
+    "pmovmskb",
+    "sqrtps",
+    "rsqrtps",
+    "rcpps",
+    "pshufd",
+    "cvtdq2ps",
+    "cvttps2dq",
+    "cvtps2dq",
+    "bsf",
+    "bsr",
+    "popcnt",
+    "lzcnt",
+    "tzcnt",
+    "cvttss2si",
+    "cvtss2si",
+    "cvttsd2si",
+];
+/// The flags each instruction leaves: sub as a compare, neg as a compare of 0 with the input;
+/// logic as a test of the result; the sign group gives only zero and sign; the bit group only
+/// the carry (the tested bit).
+const LOGIC: [&str; 3] = ["and", "or", "xor"];
+const SIGN_ONLY_FLAGS: [&str; 8] = ["add", "inc", "dec", "shl", "shr", "sar", "sbb", "adc"];
+const BIT_SETTERS: [&str; 3] = ["bts", "btr", "btc"];
+/// Integer results that leave the flags as they were.
+const FLAGS_KEPT: [&str; 7] = [
+    "movmskps",
+    "movmskpd",
+    "pmovmskb",
+    "cvttss2si",
+    "cvtss2si",
+    "cvttsd2si",
+    "not",
+];
+const CARRY_READERS: [&str; 2] = ["sbb", "adc"];
+/// Integer to float: the result needs the integer's size (its sign bit).
+const INTEGER_TO_FLOAT: [&str; 2] = ["cvtsi2ss", "cvtsi2sd"];
+const SUBTRACT: &str = "sub";
+const NEGATE: &str = "neg";
+const ADD: &str = "add";
+/// The conditions each flags form gives.
+const ZERO_SIGN: [Condition; 4] = [Condition::E, Condition::Ne, Condition::S, Condition::Ns];
+const CARRY: [Condition; 2] = [Condition::B, Condition::Ae];
+const FLOAT_COMPARE: [Condition; 8] = [
+    Condition::E,
+    Condition::Ne,
+    Condition::B,
+    Condition::Be,
+    Condition::A,
+    Condition::Ae,
+    Condition::P,
+    Condition::Np,
+];
+/// The predicates of `cmpss`, `cmpps`, `cmpsd` and `cmppd`, by their immediate, as the
+/// instruction names them (`cmpless`).
+const COMPARE_PREDICATES: [&str; 8] = ["eq", "lt", "le", "unord", "neq", "nlt", "nle", "ord"];
+/// The size words of memory operands, by bytes.
+const SIZE_WORDS: [(u32, &str); 5] = [
+    (1, "BYTE"),
+    (2, "WORD"),
+    (4, "DWORD"),
+    (8, "QWORD"),
+    (16, "XMMWORD"),
+];
+
+/// Whether `condition` can be read from flags of `form` (`None`: the zero and sign flags of a
+/// result).
+fn gives(form: Option<FlagKind>, condition: Condition) -> bool {
+    match form {
+        Some(FlagKind::Test | FlagKind::Cmp) => true,
+        Some(FlagKind::Comiss | FlagKind::Ucomiss) => FLOAT_COMPARE.contains(&condition),
+        Some(FlagKind::Bit) => CARRY.contains(&condition),
+        None => ZERO_SIGN.contains(&condition),
+    }
+}
+
+/// A number as hex with its sign (`-0x28`).
+pub(super) fn signed_hex(value: i64) -> String {
+    if value < 0 {
+        format!("-{:#x}", value.unsigned_abs())
+    } else {
+        format!("{value:#x}")
+    }
+}
+
+/// The reader's register of a machine register; `None` for a high byte register (`ah`) or a
+/// register that is neither general nor a vector register.
+fn register_of(register: Machine) -> Option<Register> {
+    if register.is_xmm() {
+        return u8::try_from(register as u32 - Machine::XMM0 as u32)
+            .ok()
+            .map(Register::Vector);
+    }
+    if !register.is_gpr()
+        || matches!(
+            register,
+            Machine::AH | Machine::CH | Machine::DH | Machine::BH
+        )
+    {
+        return None;
+    }
+    u8::try_from(register.full_register() as u32 - Machine::RAX as u32)
+        .ok()
+        .map(Register::General)
+}
+
+/// The name of a machine register as written (`r8d`).
+fn register_text(register: Machine) -> String {
+    format!("{register:?}").to_lowercase()
+}
+
+/// A memory operand `[base + index * scale + offset]`.
+#[derive(Debug, Clone, Copy)]
+struct Memory {
+    size: u32,
+    base: Option<Machine>,
+    index: Option<Machine>,
+    scale: u8,
+    offset: i64,
+}
+
+/// An instruction operand.
+#[derive(Debug, Clone)]
+enum Operand {
+    Register(Machine),
+    Immediate(u128),
+    Branch(u64),
+    /// A `rip`-relative memory operand: its address.
+    Absolute {
+        address: u64,
+        size: u32,
+    },
+    Memory(Memory),
+    ThreadArray,
+    ThreadId,
+    /// A form the reader does not read, as written.
+    Other(String),
+}
+
+impl Operand {
+    /// The operand's size in bytes: a register's, or a memory operand's (8 when it names
+    /// none).
+    fn size(&self) -> u32 {
+        match self {
+            Self::Register(register) => {
+                u32::try_from(register.size()).expect("a register is small")
+            }
+            Self::Absolute { size, .. } => *size,
+            Self::Memory(memory) => memory.size,
+            _ => QWORD,
+        }
+    }
+
+    /// Whether the operand is a general (not a high byte) or vector register.
+    fn is_register(&self) -> bool {
+        matches!(self, Self::Register(register) if register_of(*register).is_some())
+    }
+
+    fn is_vector(&self) -> bool {
+        matches!(self, Self::Register(register) if register.is_xmm())
+    }
+
+    fn is_memory(&self) -> bool {
+        matches!(self, Self::Absolute { .. } | Self::Memory(_))
+    }
+
+    fn is_stack_pointer(&self) -> bool {
+        matches!(self, Self::Register(Machine::RSP))
+    }
+}
+
+/// The size of a memory operand of `instruction`: its size word's bytes, or 8 for none.
+fn memory_size(instruction: &Instruction) -> u32 {
+    let size = u32::try_from(instruction.memory_size().size()).unwrap_or(0);
+    if SIZE_WORDS.iter().any(|(bytes, _)| *bytes == size) {
+        size
+    } else {
+        QWORD
+    }
+}
+
+/// The size word of `size` bytes.
+fn size_word(size: u32) -> &'static str {
+    SIZE_WORDS
+        .iter()
+        .find(|(bytes, _)| *bytes == size)
+        .map_or("QWORD", |(_, word)| word)
+}
+
+/// Operand `number` of `instruction`.
+fn operand(instruction: &Instruction, number: u32) -> Operand {
+    match instruction.op_kind(number) {
+        OpKind::Register => Operand::Register(instruction.op_register(number)),
+        OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
+            Operand::Branch(instruction.near_branch_target())
+        }
+        OpKind::Immediate8 => Operand::Immediate(u128::from(instruction.immediate8())),
+        OpKind::Immediate8to16 => {
+            Operand::Immediate(u128::from(instruction.immediate8to16().cast_unsigned()))
+        }
+        OpKind::Immediate8to32 => {
+            Operand::Immediate(u128::from(instruction.immediate8to32().cast_unsigned()))
+        }
+        OpKind::Immediate16
+        | OpKind::Immediate32
+        | OpKind::Immediate64
+        | OpKind::Immediate8to64
+        | OpKind::Immediate32to64 => Operand::Immediate(u128::from(instruction.immediate(number))),
+        OpKind::Memory => memory_operand(instruction),
+        kind => Operand::Other(format!("{kind:?}")),
+    }
+}
+
+/// The memory operand of `instruction`.
+fn memory_operand(instruction: &Instruction) -> Operand {
+    let size = memory_size(instruction);
+    if instruction.is_ip_rel_memory_operand() {
+        return Operand::Absolute {
+            address: instruction.ip_rel_memory_address(),
+            size,
+        };
+    }
+    let base = Some(instruction.memory_base()).filter(|base| *base != Machine::None);
+    let index = Some(instruction.memory_index()).filter(|index| *index != Machine::None);
+    let displacement = instruction.memory_displacement64();
+    if matches!(instruction.segment_prefix(), Machine::FS | Machine::GS) {
+        let segment = register_text(instruction.segment_prefix());
+        if base.is_none() && index.is_none() && instruction.segment_prefix() == Machine::GS {
+            if displacement == THREAD_ARRAY_OFFSET && size == QWORD {
+                return Operand::ThreadArray;
+            }
+            if displacement == THREAD_ID_OFFSET && size == DWORD {
+                return Operand::ThreadId;
+            }
+        }
+        return Operand::Other(format!(
+            "{} PTR {segment}:{displacement:#x}",
+            size_word(size)
+        ));
+    }
+    if base.is_none() && index.is_none() {
+        return Operand::Other(format!("{} PTR ds:{displacement:#x}", size_word(size)));
+    }
+    Operand::Memory(Memory {
+        size,
+        base,
+        index,
+        scale: u8::try_from(instruction.memory_index_scale()).unwrap_or(1),
+        offset: displacement.cast_signed(),
+    })
+}
+
+/// The instruction's name as the reader reads it, and its operands: a compare with a predicate
+/// immediate is named by it (`cmpless`) and has two operands; a string copy is `movs`.
+fn decoded(instruction: &Instruction) -> (String, Vec<Operand>) {
+    let predicate_suffix = match instruction.code() {
+        Code::Cmpss_xmm_xmmm32_imm8 => Some("ss"),
+        Code::Cmpsd_xmm_xmmm64_imm8 => Some("sd"),
+        Code::Cmpps_xmm_xmmm128_imm8 => Some("ps"),
+        Code::Cmppd_xmm_xmmm128_imm8 => Some("pd"),
+        _ => None,
+    };
+    if let Some(suffix) = predicate_suffix
+        && let Some(predicate) = COMPARE_PREDICATES.get(usize::from(instruction.immediate8()))
+    {
+        return (
+            format!("cmp{predicate}{suffix}"),
+            vec![operand(instruction, 0), operand(instruction, 1)],
+        );
+    }
+    let name = if copy_element(instruction).is_some() {
+        "movs".to_owned()
+    } else {
+        format!("{:?}", instruction.mnemonic()).to_lowercase()
+    };
+    let operands = (0..instruction.op_count())
+        .map(|number| operand(instruction, number))
+        .collect();
+    (name, operands)
+}
+
+/// The element size of a string copy (`movs`).
+fn copy_element(instruction: &Instruction) -> Option<u32> {
+    match instruction.code() {
+        Code::Movsb_m8_m8 => Some(1),
+        Code::Movsw_m16_m16 => Some(2),
+        Code::Movsd_m32_m32 => Some(4),
+        Code::Movsq_m64_m64 => Some(8),
+        _ => None,
+    }
+}
+
+/// The condition of a conditional jump.
+fn jump_condition(instruction: &Instruction) -> Option<Condition> {
+    CONDITION_JUMPS
+        .contains(&instruction.mnemonic())
+        .then(|| Condition::from_name(&format!("{:?}", instruction.mnemonic()).to_lowercase()[1..]))
+        .flatten()
+}
+
+/// Whether `instruction` is a direct jump or call (its target).
+fn direct_target(instruction: &Instruction) -> Option<u64> {
+    matches!(
+        instruction.op0_kind(),
+        OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+    )
+    .then(|| instruction.near_branch_target())
+}
+
+/// Where a memory operand points: a stack slot, or memory at a value.
+enum Place {
+    Stack {
+        slot: i64,
+        size: u32,
+    },
+    Memory {
+        base: NodeId,
+        offset: i64,
+        size: u32,
+        index: Option<NodeId>,
+        scale: Option<u8>,
+    },
+}
+
+/// What each register and stack slot holds, and the stack depth from entry.
+#[derive(Debug, Clone)]
+struct State {
+    registers: HashMap<VarKey, NodeId>,
+    /// Each written stack slot: its value and its size.
+    stack: BTreeMap<i64, (NodeId, u32)>,
+    depth: i64,
+    /// Stack slots written since the last call: the next call's stack arguments.
+    fresh: BTreeSet<i64>,
+}
+
+impl State {
+    fn held(&self, key: VarKey) -> Option<NodeId> {
+        match key {
+            VarKey::Stack(slot) => self.stack.get(&slot).map(|(value, _)| *value),
+            _ => self.registers.get(&key).copied(),
+        }
+    }
+}
+
+/// A function as read.
+pub(super) struct Translated {
+    pub(super) values: Values,
+    /// Its blocks, by address.
+    pub(super) blocks: Vec<Block>,
+    /// The functions it calls directly.
+    pub(super) calls: BTreeSet<u64>,
+    /// Its first use of a value the reader cannot give.
+    pub(super) first_unread: Option<String>,
+}
+
+/// Reads the function at `address` from `code` (its instructions to its end).
+pub(super) fn translate(
+    address: u64,
+    code: &[Instruction],
+    program: &mut Program<'_>,
+    texts: &mut Texts,
+) -> Result<Translated, PlayerScriptError> {
+    let mut reader = Reader {
+        program,
+        texts,
+        code,
+        index: code
+            .iter()
+            .enumerate()
+            .map(|(place, instruction)| (instruction.ip(), place))
+            .collect(),
+        values: Values::default(),
+        calls: BTreeSet::new(),
+        first_unread: None,
+        starts: HashSet::new(),
+        operations: Vec::new(),
+        lets: HashMap::new(),
+        flag_uses: Vec::new(),
+        at: address,
+    };
+    let blocks = reader.translate(address)?;
+    Ok(Translated {
+        values: reader.values,
+        blocks,
+        calls: reader.calls,
+        first_unread: reader.first_unread,
+    })
+}
+
+/// How a block ends, and the blocks it goes on to with the state on the way in.
+struct BlockRun {
+    operations: Vec<Operation>,
+    end: End,
+    following: Vec<(u64, State)>,
+}
+
+struct Reader<'r, 'p> {
+    program: &'r mut Program<'p>,
+    texts: &'r mut Texts,
+    code: &'r [Instruction],
+    index: HashMap<u64, usize>,
+    values: Values,
+    calls: BTreeSet<u64>,
+    first_unread: Option<String>,
+    starts: HashSet<u64>,
+    /// The operations of the block being read.
+    operations: Vec<Operation>,
+    /// The last value each temporary was bound to.
+    lets: HashMap<TempKey, NodeId>,
+    /// (path variable of flags, condition, instruction) of each condition read from one.
+    flag_uses: Vec<(NodeId, Condition, u64)>,
+    /// The instruction being read.
+    at: u64,
+}
+
+impl Reader<'_, '_> {
+    fn code_error(&self, what: impl Into<String>) -> PlayerScriptError {
+        PlayerScriptError::Code {
+            at: self.at,
+            what: what.into(),
+        }
+    }
+
+    // Values ---------------------------------------------------------------------------------
+
+    fn add(&mut self, node: Node) -> NodeId {
+        self.values.add(node)
+    }
+
+    fn unread(&mut self, text: &str) -> NodeId {
+        let text = self.texts.id(text);
+        self.add(Node::Unread(text))
+    }
+
+    fn constant(&mut self, value: u128) -> NodeId {
+        self.add(Node::Const(value))
+    }
+
+    fn is_unread(&self, value: NodeId) -> bool {
+        matches!(self.values.node(value), Node::Unread(_))
+    }
+
+    fn is_saved(&self, value: NodeId) -> bool {
+        matches!(
+            self.values.node(value),
+            Node::Saved(_) | Node::SavedSpill(_)
+        )
+    }
+
+    fn stack_pointer_of(&self, value: NodeId) -> Option<i64> {
+        match self.values.node(value) {
+            Node::StackPointer(slot) => Some(*slot),
+            _ => None,
+        }
+    }
+
+    /// Records the first use of a value the reader cannot give.
+    fn use_value(&mut self, value: NodeId, place: &str) -> NodeId {
+        if self.first_unread.is_none() && self.values.has_unread(value) {
+            self.first_unread = Some(format!(
+                "{:#x} {place}: {}",
+                self.at,
+                value_text(self.values.nodes(), self.texts.list(), value)
+            ));
+        }
+        value
+    }
+
+    /// Emits `value` as a temporary computed here, and gives the temporary.
+    fn bind(&mut self, value: Node, high: bool) -> NodeId {
+        let key = TempKey { at: self.at, high };
+        let value = self.add(value);
+        self.operations.push(Operation::Let { key, value });
+        self.lets.insert(key, value);
+        self.add(Node::Temp(key))
+    }
+
+    fn operation(
+        &mut self,
+        mnemonic: &str,
+        size: u32,
+        inputs: &[Option<NodeId>],
+        high: bool,
+    ) -> NodeId {
+        let mut all = [None; 3];
+        all[..inputs.len()].copy_from_slice(inputs);
+        let mnemonic = self.texts.id(mnemonic);
+        self.bind(
+            Node::Op {
+                mnemonic,
+                size,
+                inputs: all,
+            },
+            high,
+        )
+    }
+
+    /// `size` bytes of the value of a stack slot: a whole write, a part of a larger one, smaller
+    /// writes joined, the caller's spill area, or unread.
+    fn stack_read(&mut self, state: &State, slot: i64, size: u32) -> NodeId {
+        if let Some((value, held)) = state.stack.get(&slot).copied()
+            && held >= size
+        {
+            return if held > size {
+                self.values.piece(value, 0, size)
+            } else {
+                value
+            };
+        }
+        let end = slot + i64::from(size);
+        if let Some((start, (value, _))) = state
+            .stack
+            .range(..slot)
+            .rev()
+            .find(|(start, (_, held))| end <= **start + i64::from(*held))
+        {
+            let (start, value) = (*start, *value);
+            return self.values.piece(value, slot - start, size);
+        }
+        let inside: Vec<(i64, NodeId, u32)> = state
+            .stack
+            .range(slot..end)
+            .map(|(start, (value, held))| (*start, *value, *held))
+            .collect();
+        if !inside.is_empty() {
+            let unset = self.add(Node::Unset);
+            let mut pieces = Vec::new();
+            let mut at = slot;
+            for (start, value, held) in inside {
+                if start > at {
+                    pieces.push(Piece {
+                        offset: at - slot,
+                        size: u32::try_from(start - at).expect("a gap inside a read"),
+                        value: unset,
+                    });
+                }
+                pieces.push(Piece {
+                    offset: start - slot,
+                    size: held,
+                    value,
+                });
+                at = start + i64::from(held);
+            }
+            if at < end {
+                pieces.push(Piece {
+                    offset: at - slot,
+                    size: u32::try_from(end - at).expect("a gap inside a read"),
+                    value: unset,
+                });
+            }
+            return self.add(Node::Join(pieces));
+        }
+        if 0 < slot && slot < STACK_ARGUMENT_START {
+            return self.add(Node::SavedSpill(slot));
+        }
+        self.unread(&format!("stack {}", signed_hex(slot)))
+    }
+
+    /// The stack slots from `start` to [`OBJECT_SPAN`] past it.
+    fn snapshot(state: &State, start: i64) -> Vec<Piece> {
+        state
+            .stack
+            .range(start..start + OBJECT_SPAN)
+            .map(|(slot, (value, size))| Piece {
+                offset: slot - start,
+                size: *size,
+                value: *value,
+            })
+            .collect()
+    }
+
+    /// Writes `value`; a write it overlaps keeps only its bytes outside.
+    fn stack_write(&mut self, state: &mut State, slot: i64, size: u32, value: NodeId) {
+        let end = slot + i64::from(size);
+        let overlapped: Vec<i64> = state
+            .stack
+            .iter()
+            .filter(|(start, (_, held))| **start < end && **start + i64::from(*held) > slot)
+            .map(|(start, _)| *start)
+            .collect();
+        for start in overlapped {
+            let (held, held_size) = state.stack.remove(&start).expect("an overlapped slot");
+            let held_end = start + i64::from(held_size);
+            if start < slot {
+                let size = u32::try_from(slot - start).expect("inside a slot");
+                let piece = self.values.piece(held, 0, size);
+                state.stack.insert(start, (piece, size));
+            }
+            if held_end > end {
+                let size = u32::try_from(held_end - end).expect("inside a slot");
+                let piece = self.values.piece(held, end - start, size);
+                state.stack.insert(end, (piece, size));
+            }
+        }
+        state.stack.insert(slot, (value, size));
+        state.fresh.insert(slot);
+    }
+
+    /// A call got a pointer to the stack object at `start`: it may have written anything up to
+    /// [`OBJECT_SPAN`] past it, but not a saved register (no object holds one) nor the caller's
+    /// frame. The objects of one call are written back in argument order.
+    fn call_wrote(&mut self, state: &mut State, start: i64, call: u64) {
+        let mut kept = HashSet::new();
+        for (slot, (value, size)) in &state.stack {
+            if self.is_saved(*value) {
+                kept.extend(*slot..*slot + i64::from(*size));
+            }
+        }
+        let mut offset = 0;
+        while offset < OBJECT_SPAN && start + offset < 0 {
+            let mut run = 0;
+            while offset + run < OBJECT_SPAN
+                && start + offset + run < 0
+                && !kept.contains(&(start + offset + run))
+            {
+                run += 1;
+            }
+            if run > 0 {
+                let out = self.add(Node::Out {
+                    call,
+                    slot: start + offset,
+                });
+                let size = u32::try_from(run).expect("inside an object");
+                self.stack_write(state, start + offset, size, out);
+                state.fresh.remove(&(start + offset));
+            }
+            offset += run.max(1);
+        }
+    }
+
+    /// Merges `other` into `entry` (the state on the way into `block`): what both paths agree
+    /// on stays; a value they disagree on becomes the block's path variable. Returns whether
+    /// anything changed.
+    fn merge(
+        &mut self,
+        entry: &mut State,
+        other: &State,
+        block: u64,
+    ) -> Result<bool, PlayerScriptError> {
+        if entry.depth != other.depth {
+            return Err(self.code_error(format!(
+                "block {block:#x}: stack depth differs between paths"
+            )));
+        }
+        let mut changed = false;
+        let keys: Vec<VarKey> = entry.registers.keys().copied().collect();
+        for key in keys {
+            let variable = self.add(Node::Var { block, key });
+            let held = entry.registers[&key];
+            if held != variable && other.held(key) != Some(held) {
+                entry.registers.insert(key, variable);
+                changed = true;
+            }
+        }
+        let slots: Vec<i64> = entry.stack.keys().copied().collect();
+        for slot in slots {
+            let key = VarKey::Stack(slot);
+            let variable = self.add(Node::Var { block, key });
+            let (held, size) = entry.stack[&slot];
+            if held != variable && other.held(key) != Some(held) {
+                entry.stack.insert(slot, (variable, size));
+                changed = true;
+            }
+        }
+        if !entry.fresh.is_subset(&other.fresh) {
+            entry.fresh.retain(|slot| other.fresh.contains(slot));
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    fn memory(&mut self, state: &State, memory: &Memory) -> Place {
+        let size = memory.size;
+        let offset = memory.offset;
+        let held = match memory.base {
+            Some(base) => register_of(base)
+                .and_then(|register| state.registers.get(&VarKey::Register(register)).copied()),
+            None => Some(self.constant(0)),
+        };
+        let mut base_slot = (memory.base == Some(Machine::RSP)).then_some(state.depth);
+        if base_slot.is_none() {
+            base_slot = held.and_then(|held| self.stack_pointer_of(held));
+        }
+        if let Some(slot) = base_slot
+            && memory.index.is_none()
+        {
+            return Place::Stack {
+                slot: slot + offset,
+                size,
+            };
+        }
+        let base = match (base_slot, held) {
+            (Some(slot), _) => self.add(Node::StackPointer(slot)),
+            (None, Some(held)) => held,
+            (None, None) => {
+                let text = register_text(memory.base.expect("a base register"));
+                self.unread(&text)
+            }
+        };
+        let index = memory
+            .index
+            .map(|index| self.read(state, &Operand::Register(index)));
+        Place::Memory {
+            base,
+            offset,
+            size,
+            index,
+            scale: index.map(|_| memory.scale),
+        }
+    }
+
+    /// A register operand's value, to the operand's size.
+    fn register(&mut self, state: &State, register: Machine) -> NodeId {
+        let held = register_of(register)
+            .and_then(|key| state.registers.get(&VarKey::Register(key)).copied());
+        let held = match held {
+            Some(held) => held,
+            None => self.unread(&register_text(register)),
+        };
+        let size = u32::try_from(register.size()).expect("a register is small");
+        if size >= QWORD || self.is_unread(held) {
+            held
+        } else {
+            self.values.piece(held, 0, size)
+        }
+    }
+
+    /// The value of the full register `register` (`rax`).
+    fn full(&mut self, state: &State, register: Register) -> NodeId {
+        match state.registers.get(&VarKey::Register(register)) {
+            Some(held) => *held,
+            None => self.unread(&register.name()),
+        }
+    }
+
+    fn read(&mut self, state: &State, operand: &Operand) -> NodeId {
+        match operand {
+            Operand::Register(Machine::RSP) => self.add(Node::StackPointer(state.depth)),
+            Operand::Register(register) if register_of(*register).is_some() => {
+                self.register(state, *register)
+            }
+            Operand::Register(register) => self.unread(&register_text(*register)),
+            Operand::Immediate(value) => self.constant(*value),
+            Operand::Branch(target) => self.constant(u128::from(*target)),
+            Operand::ThreadArray => self.add(Node::ThreadArray),
+            Operand::ThreadId => self.add(Node::ThreadId),
+            Operand::Absolute { address, size } => self.read_absolute(*address, *size),
+            Operand::Memory(memory) => match self.memory(state, memory) {
+                Place::Stack { slot, size } => {
+                    if slot >= STACK_ARGUMENT_START && !state.stack.contains_key(&slot) {
+                        let number = (slot - STACK_ARGUMENT_START) / i64::from(QWORD)
+                            + ARGUMENT_REGISTERS.len() as i64
+                            + 1;
+                        self.add(Node::StackArg(
+                            u8::try_from(number).expect("a stack argument number"),
+                        ))
+                    } else {
+                        self.stack_read(state, slot, size)
+                    }
+                }
+                Place::Memory {
+                    base,
+                    offset,
+                    size,
+                    index,
+                    scale,
+                } => {
+                    if let Some(slot) = self.stack_pointer_of(base) {
+                        let object = Self::snapshot(state, slot + offset);
+                        self.bind(
+                            Node::StackLoad {
+                                object,
+                                size,
+                                index,
+                                scale,
+                            },
+                            false,
+                        )
+                    } else {
+                        self.bind(
+                            Node::Load {
+                                base,
+                                offset,
+                                size,
+                                index,
+                                scale,
+                            },
+                            false,
+                        )
+                    }
+                }
+            },
+            Operand::Other(text) => self.unread(text),
+        }
+    }
+
+    /// A `rip`-relative read: an imported function, a read-only constant, a static constant,
+    /// or a read of the program data the interpreter keeps.
+    fn read_absolute(&mut self, address: u64, size: u32) -> NodeId {
+        if let Some(import) = self.program.import(address) {
+            let import = self.texts.id(import);
+            return self.add(Node::Import(import));
+        }
+        if self.program.section_name(address) != Some(READ_ONLY_SECTION) {
+            return match self.program.static_constant(address, size) {
+                Some(value) => self.constant(value),
+                None => {
+                    let base = self.add(Node::Address(address));
+                    self.bind(
+                        Node::Load {
+                            base,
+                            offset: 0,
+                            size,
+                            index: None,
+                            scale: None,
+                        },
+                        false,
+                    )
+                }
+            };
+        }
+        match self.program.value_at(address, size) {
+            Some(value) => self.constant(value),
+            None => self.unread(&format!("constant {address:#x}")),
+        }
+    }
+
+    fn address_of(
+        &mut self,
+        state: &State,
+        operand: &Operand,
+    ) -> Result<NodeId, PlayerScriptError> {
+        match operand {
+            Operand::Absolute { address, .. } => Ok(match self.program.text_at(*address) {
+                Some(text) => {
+                    let text = self.texts.id(&text);
+                    self.add(Node::Text(text))
+                }
+                None => self.add(Node::Address(*address)),
+            }),
+            Operand::Memory(memory) => Ok(match self.memory(state, memory) {
+                Place::Stack { slot, .. } => self.add(Node::StackPointer(slot)),
+                Place::Memory {
+                    base,
+                    offset,
+                    index,
+                    scale,
+                    ..
+                } => self.add(Node::Pointer {
+                    base,
+                    offset,
+                    index,
+                    scale,
+                }),
+            }),
+            _ => Err(self.code_error("an address of no memory operand")),
+        }
+    }
+
+    /// A stack pointer argument becomes the object written past it.
+    fn argument(&mut self, state: &State, value: NodeId, escaped: &mut Vec<i64>) -> NodeId {
+        if let Some(start) = self.stack_pointer_of(value) {
+            if !escaped.contains(&start) {
+                escaped.push(start);
+            }
+            let object = Self::snapshot(state, start);
+            return self.add(Node::Object {
+                start,
+                pieces: object,
+            });
+        }
+        if let Node::Pointer { base, .. } = self.values.node(value)
+            && self.stack_pointer_of(*base).is_some()
+        {
+            return self.unread("pointer into a stack object");
+        }
+        value
+    }
+
+    fn flags(&mut self, state: &State) -> NodeId {
+        match state.registers.get(&VarKey::Flags) {
+            Some(flags) => *flags,
+            None => self.unread("flags"),
+        }
+    }
+
+    /// The form of flags `value`: `Some(Some(kind))` for a two-input instruction's,
+    /// `Some(None)` for a result's zero and sign, `None` when `value` is no flags.
+    fn flag_form(&self, value: NodeId) -> Option<Option<FlagKind>> {
+        match self.values.node(value) {
+            Node::Flags { kind, .. } => Some(Some(*kind)),
+            Node::SignFlags { .. } => Some(None),
+            _ => None,
+        }
+    }
+
+    /// The flags, where they give `condition`.
+    fn condition(&mut self, state: &State, condition: Condition) -> NodeId {
+        let flags = self.flags(state);
+        if matches!(self.values.node(flags), Node::Var { .. }) {
+            // Flags that differ by path: checked against every path's flags after the pass.
+            self.flag_uses.push((flags, condition, self.at));
+        } else if let Some(form) = self.flag_form(flags)
+            && !gives(form, condition)
+        {
+            let name = form.map_or("sign", FlagKind::name);
+            return self.unread(&format!("{} of {name} flags", condition.name()));
+        }
+        flags
+    }
+
+    /// Each path variable of flags a condition reads: every path's flags give the condition.
+    fn check_flag_paths(&mut self, blocks: &[Block]) {
+        let mut assigned: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+        for block in blocks {
+            for operation in &block.operations {
+                if let Operation::Assign(pairs) = operation {
+                    for (variable, value) in pairs {
+                        assigned.entry(*variable).or_default().push(*value);
+                    }
+                }
+            }
+        }
+        let mut todo = std::mem::take(&mut self.flag_uses);
+        let mut seen = HashSet::new();
+        while let Some((variable, condition, at)) = todo.pop() {
+            if !seen.insert((variable, condition)) {
+                continue;
+            }
+            for value in assigned.get(&variable).into_iter().flatten() {
+                if matches!(self.values.node(*value), Node::Var { .. }) {
+                    todo.push((*value, condition, at));
+                    continue;
+                }
+                let form = self.flag_form(*value);
+                let gives_it = form.is_some_and(|form| gives(form, condition));
+                if !gives_it && self.first_unread.is_none() {
+                    let name = match form {
+                        Some(Some(kind)) => kind.name().to_owned(),
+                        Some(None) => "sign".to_owned(),
+                        None => "?".to_owned(),
+                    };
+                    self.first_unread = Some(format!(
+                        "{at:#x} condition: {} of {name} flags on a path",
+                        condition.name()
+                    ));
+                }
+            }
+        }
+    }
+
+    // Code -----------------------------------------------------------------------------------
+
+    /// The callee and the inputs of a call or a tail jump, and the stack objects it got
+    /// pointers to.
+    fn call(
+        &mut self,
+        state: &State,
+        instruction: &Instruction,
+    ) -> (NodeId, [NodeId; 4], [NodeId; 4], Vec<NodeId>, Vec<i64>) {
+        let callee = if let Some(target) = direct_target(instruction) {
+            self.calls.insert(target);
+            self.add(Node::Direct(target))
+        } else {
+            let callee = self.read(state, &operand(instruction, 0));
+            let loaded = match self.values.node(callee) {
+                Node::Temp(key) => self.lets.get(key).copied(),
+                _ => None,
+            };
+            match loaded.map(|loaded| self.values.node(loaded).clone()) {
+                Some(Node::Load {
+                    base,
+                    offset,
+                    index: None,
+                    ..
+                }) => self.add(Node::Slot {
+                    object: base,
+                    offset,
+                }),
+                _ => callee,
+            }
+        };
+        let mut escaped = Vec::new();
+        let arguments = ARGUMENT_REGISTERS.map(|register| {
+            let value = self.full(state, register);
+            self.argument(state, value, &mut escaped)
+        });
+        let floats = FLOAT_ARGUMENTS.map(|register| self.full(state, register));
+        let mut stack = Vec::new();
+        let mut slot = state.depth + STACK_ARGUMENT_START;
+        while state.fresh.contains(&slot) {
+            let value = self.stack_read(state, slot, QWORD);
+            stack.push(self.argument(state, value, &mut escaped));
+            slot += i64::from(QWORD);
+        }
+        (callee, arguments, floats, stack, escaped)
+    }
+
+    fn after_call(&mut self, state: &mut State, at: u64, escaped: &[i64]) {
+        for number in VOLATILE_GENERAL {
+            state
+                .registers
+                .remove(&VarKey::Register(Register::General(number)));
+        }
+        for number in 0..VOLATILE_VECTORS {
+            state
+                .registers
+                .remove(&VarKey::Register(Register::Vector(number)));
+        }
+        let result = self.add(Node::Result(at));
+        state.registers.insert(VarKey::Register(RAX), result);
+        let float = self.add(Node::FloatResult(at));
+        state.registers.insert(VarKey::Register(XMM0), float);
+        for start in escaped {
+            self.call_wrote(state, *start, at);
+        }
+        state.fresh.clear();
+    }
+
+    /// Writes a register (a byte or word write keeps the rest; a wider write sets the whole
+    /// register, as the value has its size) or memory.
+    fn write(
+        &mut self,
+        state: &mut State,
+        destination: &Operand,
+        value: NodeId,
+    ) -> Result<(), PlayerScriptError> {
+        match destination {
+            Operand::Absolute { address, size } => {
+                let base = self.add(Node::Address(*address));
+                self.operations.push(Operation::Store {
+                    base,
+                    offset: 0,
+                    size: *size,
+                    index: None,
+                    scale: None,
+                    value,
+                });
+            }
+            Operand::Register(register) if register_of(*register).is_some() => {
+                let key = VarKey::Register(register_of(*register).expect("a register"));
+                let size = destination.size();
+                let mut value = value;
+                if size < DWORD {
+                    let old = match state.registers.get(&key) {
+                        Some(old) if !self.is_unread(*old) => *old,
+                        _ => self.add(Node::Unset),
+                    };
+                    value = self.add(Node::Merge {
+                        old,
+                        new: value,
+                        size,
+                    });
+                }
+                state.registers.insert(key, value);
+            }
+            Operand::Memory(memory) => match self.memory(state, memory) {
+                Place::Stack { slot, size } => self.stack_write(state, slot, size, value),
+                Place::Memory {
+                    base,
+                    offset,
+                    size,
+                    index,
+                    scale,
+                } => {
+                    if let Some(slot) = self.stack_pointer_of(base) {
+                        self.array_store(state, slot + offset, size, index, scale, value)?;
+                    } else {
+                        let base = self.use_value(base, "store");
+                        self.operations.push(Operation::Store {
+                            base,
+                            offset,
+                            size,
+                            index,
+                            scale,
+                            value,
+                        });
+                    }
+                }
+            },
+            _ => return Err(self.code_error("a write to no register or memory")),
+        }
+        Ok(())
+    }
+
+    /// A store at index * scale into a stack array: the array (up to [`OBJECT_SPAN`] bytes, not
+    /// past a saved register or the caller's frame) becomes one value with that element
+    /// changed.
+    fn array_store(
+        &mut self,
+        state: &mut State,
+        start: i64,
+        size: u32,
+        index: Option<NodeId>,
+        scale: Option<u8>,
+        value: NodeId,
+    ) -> Result<(), PlayerScriptError> {
+        let end = state
+            .stack
+            .iter()
+            .filter(|(slot, (held, _))| **slot >= start && self.is_saved(*held))
+            .map(|(slot, _)| *slot)
+            .chain([start + OBJECT_SPAN, 0])
+            .min()
+            .expect("at least two ends");
+        let array_size = u32::try_from(end - start)
+            .ok()
+            .filter(|size| *size > 0)
+            .ok_or_else(|| self.code_error("a stack array store past the frame"))?;
+        let mut array = self.stack_read(state, start, array_size);
+        if self.is_unread(array) {
+            array = self.add(Node::Unset);
+        }
+        let value = self.use_value(value, "store");
+        let stored = self.bind(
+            Node::ArrayStore {
+                array,
+                array_size,
+                size,
+                index,
+                scale,
+                value,
+            },
+            false,
+        );
+        self.stack_write(state, start, array_size, stored);
+        Ok(())
+    }
+
+    /// Reads the block at `start` from the state on the way in.
+    fn run_block(&mut self, start: u64, mut state: State) -> Result<BlockRun, PlayerScriptError> {
+        self.operations = Vec::new();
+        let first = *self
+            .index
+            .get(&start)
+            .ok_or_else(|| self.code_error(format!("block {start:#x} outside its function")))?;
+        for place in first..self.code.len() {
+            let instruction = self.code[place];
+            let address = instruction.ip();
+            self.at = address;
+            if address != start && self.starts.contains(&address) {
+                return Ok(self.finish(End::Goto(Some(address)), vec![(address, state)]));
+            }
+            match instruction.mnemonic() {
+                Mnemonic::Ret => {
+                    let rax = self.full(&state, RAX);
+                    let xmm0 = self.full(&state, XMM0);
+                    return Ok(self.finish(End::Return { rax, xmm0 }, Vec::new()));
+                }
+                Mnemonic::Jmp => {
+                    if let Some(target) = direct_target(&instruction)
+                        && self.index.contains_key(&target)
+                    {
+                        return Ok(self.finish(End::Goto(Some(target)), vec![(target, state)]));
+                    }
+                    let (callee, arguments, floats, stack, _) = self.call(&state, &instruction);
+                    let callee = self.use_value(callee, "tail");
+                    let end = End::Tail {
+                        callee,
+                        arguments,
+                        floats,
+                        stack,
+                    };
+                    return Ok(self.finish(end, Vec::new()));
+                }
+                Mnemonic::Call if direct_target(&instruction) == Some(STACK_PROBE) => continue,
+                Mnemonic::Call => {
+                    let (callee, arguments, floats, stack, escaped) =
+                        self.call(&state, &instruction);
+                    let callee = self.use_value(callee, "call");
+                    self.operations.push(Operation::Call {
+                        at: address,
+                        callee,
+                        arguments,
+                        floats,
+                        stack,
+                    });
+                    self.after_call(&mut state, address, &escaped);
+                    continue;
+                }
+                Mnemonic::Nop | Mnemonic::Int3 | Mnemonic::Endbr64 => continue,
+                _ => {}
+            }
+            if let Some(condition) = jump_condition(&instruction) {
+                let taken = direct_target(&instruction).expect("a direct conditional jump");
+                let next = self
+                    .code
+                    .get(place + 1)
+                    .ok_or_else(|| self.code_error("a conditional jump at the function's end"))?
+                    .ip();
+                let flags = self.condition(&state, condition);
+                let flags = self.use_value(flags, "branch");
+                let end = End::Branch {
+                    condition,
+                    flags,
+                    taken,
+                    next,
+                };
+                return Ok(self.finish(end, vec![(taken, state.clone()), (next, state)]));
+            }
+            self.instruction(&mut state, &instruction)?;
+        }
+        Ok(self.finish(End::Goto(None), Vec::new()))
+    }
+
+    fn finish(&mut self, end: End, following: Vec<(u64, State)>) -> BlockRun {
+        BlockRun {
+            operations: std::mem::take(&mut self.operations),
+            end,
+            following,
+        }
+    }
+
+    /// Reads one instruction that is not a jump, a call or a return.
+    fn instruction(
+        &mut self,
+        state: &mut State,
+        instruction: &Instruction,
+    ) -> Result<(), PlayerScriptError> {
+        let (name, operands) = decoded(instruction);
+        let name = name.as_str();
+        let destination = operands
+            .first()
+            .cloned()
+            .unwrap_or(Operand::Other(String::new()));
+        let source = match operands.len() {
+            2 => operands[1].clone(),
+            0 | 1 => Operand::Other(String::new()),
+            _ => Operand::Other("operands".to_owned()),
+        };
+        if let Some(element) = copy_element(instruction)
+            && instruction.has_rep_prefix()
+        {
+            return self.repeat_copy(state, element);
+        }
+        if name == "xadd" {
+            let size = destination.size();
+            let old = self.read(state, &destination);
+            let added = self.read(state, &source);
+            let sum = self.operation(ADD, size, &[Some(old), Some(added)], false);
+            self.write(state, &destination, sum)?;
+            let result = self.read(state, &destination);
+            let flags = self.add(Node::SignFlags { result, size });
+            state.registers.insert(VarKey::Flags, flags);
+            return self.write(state, &source, old);
+        }
+        if name == "push" {
+            let value = self.read(state, &destination);
+            state.depth -= i64::from(QWORD);
+            self.stack_write(state, state.depth, QWORD, value);
+            state.fresh.remove(&state.depth);
+            return Ok(());
+        }
+        if name == "pop" {
+            let Operand::Register(register) = destination else {
+                return Err(self.code_error("a pop to no register"));
+            };
+            let key =
+                register_of(register).ok_or_else(|| self.code_error("a pop to no register"))?;
+            let value = self.stack_read(state, state.depth, QWORD);
+            state.registers.insert(VarKey::Register(key), value);
+            state.depth += i64::from(QWORD);
+            return Ok(());
+        }
+        if destination.is_stack_pointer() {
+            state.depth = self.stack_pointer_after(state, name, &source)?;
+            return Ok(());
+        }
+        if SET_FLAGS.contains(&name) || name == BIT_TEST {
+            let kind = match name {
+                "test" => FlagKind::Test,
+                "cmp" => FlagKind::Cmp,
+                "comiss" => FlagKind::Comiss,
+                "ucomiss" => FlagKind::Ucomiss,
+                _ => FlagKind::Bit,
+            };
+            let first = self.read(state, &destination);
+            let second = self.read(state, &source);
+            let flags = self.add(Node::Flags {
+                kind,
+                first,
+                second,
+                size: destination.size(),
+            });
+            state.registers.insert(VarKey::Flags, flags);
+            return Ok(());
+        }
+        if let Some(condition) = name.strip_prefix("set").and_then(Condition::from_name) {
+            let flags = self.condition(state, condition);
+            let predicate = self.bind(Node::Predicate { condition, flags }, false);
+            return self.write(state, &destination, predicate);
+        }
+        if let Some(condition) = name.strip_prefix("cmov").and_then(Condition::from_name) {
+            // The source is read on both outcomes; on the one that keeps the register it may
+            // be bytes never written.
+            let mut chosen = self.read(state, &source);
+            if self.is_unread(chosen) {
+                chosen = self.add(Node::Unset);
+            }
+            let flags = self.condition(state, condition);
+            let Operand::Register(register) = destination else {
+                return Err(self.code_error("a cmov to no register"));
+            };
+            let kept = self.register(state, register);
+            let selected = self.bind(
+                Node::Select {
+                    condition,
+                    flags,
+                    chosen,
+                    kept,
+                    size: destination.size(),
+                },
+                false,
+            );
+            return self.write(state, &destination, selected);
+        }
+        if WIDE_ARITHMETIC.contains(&name) && operands.len() == 1 {
+            let size = destination.size();
+            let factor = self.read(state, &destination);
+            let low = self.full(state, RAX);
+            let high = DIVIDES.contains(&name).then(|| self.full(state, RDX));
+            let inputs = [Some(low), Some(factor), high];
+            let result = self.operation(name, size, &inputs, false);
+            state.registers.insert(VarKey::Register(RAX), result);
+            let upper = self.operation(&format!("{name}{HIGH_SUFFIX}"), size, &inputs, true);
+            state.registers.insert(VarKey::Register(RDX), upper);
+            let flags = self.unread(&format!("flags of {name}"));
+            state.registers.insert(VarKey::Flags, flags);
+            return Ok(());
+        }
+        if let Some((_, size)) = SIGN_EXTEND_TO_RDX.iter().find(|(known, _)| *known == name) {
+            let low = self.full(state, RAX);
+            let value = self.operation(name, *size, &[Some(low)], false);
+            state.registers.insert(VarKey::Register(RDX), value);
+            return Ok(());
+        }
+        if let Some((_, size)) = SIGN_EXTEND_RAX.iter().find(|(known, _)| *known == name) {
+            let low = self.full(state, RAX);
+            let value = self.operation(name, *size, &[Some(low)], false);
+            state.registers.insert(VarKey::Register(RAX), value);
+            return Ok(());
+        }
+        if ZERO_IDIOMS.contains(&name)
+            && let (Operand::Register(first), Operand::Register(second)) = (&destination, &source)
+            && first == second
+            && let Some(key) = register_of(*first)
+        {
+            let zero = self.constant(0);
+            state.registers.insert(VarKey::Register(key), zero);
+            if !first.is_xmm() {
+                let flags = self.add(Node::Flags {
+                    kind: FlagKind::Test,
+                    first: zero,
+                    second: zero,
+                    size: destination.size(),
+                });
+                state.registers.insert(VarKey::Flags, flags);
+            }
+            return Ok(());
+        }
+        if instruction.mnemonic() == Mnemonic::Lea {
+            let Operand::Register(register) = destination else {
+                return Err(self.code_error("a lea to no register"));
+            };
+            let key =
+                register_of(register).ok_or_else(|| self.code_error("a lea to no register"))?;
+            let address = self.address_of(state, &source)?;
+            state.registers.insert(VarKey::Register(key), address);
+            return Ok(());
+        }
+        if SIGN_EXTEND_MOVES.contains(&name) {
+            let value = self.read(state, &source);
+            let source_size = self.constant(u128::from(source.size()));
+            let extended = self.operation(
+                SIGN_EXTEND_MOVE,
+                destination.size(),
+                &[Some(value), Some(source_size)],
+                false,
+            );
+            return self.write(state, &destination, extended);
+        }
+        if let Some((_, size)) = SCALAR_MOVES.iter().find(|(known, _)| *known == name)
+            && destination.is_vector()
+            && source.is_vector()
+            && let Operand::Register(register) = destination
+        {
+            let old = self.register(state, register);
+            let value = self.read(state, &source);
+            let new = self.values.piece(value, 0, *size);
+            let merged = self.add(Node::Merge {
+                old,
+                new,
+                size: *size,
+            });
+            return self.write(state, &destination, merged);
+        }
+        if MOVES.contains(&name) {
+            let value = self.read(state, &source);
+            return self.write(state, &destination, value);
+        }
+        if destination.is_register() || destination.is_memory() {
+            // Any other instruction: an operation on its operands, written to the first.
+            let skip = usize::from(WRITE_ONLY.contains(&name));
+            let mut inputs: Vec<Option<NodeId>> = operands[skip..]
+                .iter()
+                .map(|operand| Some(self.read(state, operand)))
+                .collect();
+            if SCALAR_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
+                && destination.is_vector()
+                && inputs
+                    .first()
+                    .copied()
+                    .flatten()
+                    .is_some_and(|first| self.is_unread(first))
+            {
+                // An instruction that keeps part of its destination (a scalar float operation)
+                // on a register the code never set: those bytes are not used.
+                inputs[0] = Some(self.add(Node::Unset));
+            }
+            if CARRY_READERS.contains(&name) {
+                let carry = self.condition(state, Condition::B);
+                inputs.push(Some(self.use_value(carry, "carry")));
+            }
+            if INTEGER_TO_FLOAT.contains(&name) {
+                inputs.push(Some(self.constant(u128::from(source.size()))));
+            }
+            if inputs.len() > 3 {
+                self.unsupported(name);
+                return Ok(());
+            }
+            let size = destination.size();
+            let value = self.operation(name, size, &inputs, false);
+            self.write(state, &destination, value)?;
+            self.set_flags(state, name, &destination, &inputs, value, size);
+            return Ok(());
+        }
+        self.unsupported(name);
+        Ok(())
+    }
+
+    /// Records an instruction the reader cannot read.
+    fn unsupported(&mut self, name: &str) {
+        let text = format!("{name} at {:#x}", self.at);
+        let value = self.unread(&text);
+        self.use_value(value, "instruction");
+    }
+
+    fn repeat_copy(&mut self, state: &mut State, element: u32) -> Result<(), PlayerScriptError> {
+        let target = self.full(state, RDI);
+        let source = self.full(state, RSI);
+        let count = self.full(state, RCX);
+        if self.stack_pointer_of(target).is_some() || self.stack_pointer_of(source).is_some() {
+            self.unsupported("rep movs on the stack");
+            return Ok(());
+        }
+        let target = self.use_value(target, "copy");
+        let source = self.use_value(source, "copy");
+        let count = self.use_value(count, "copy");
+        self.operations.push(Operation::Copy {
+            target,
+            source,
+            count,
+            size: element,
+        });
+        let scale = Some(u8::try_from(element).expect("an element size"));
+        let after_target = self.add(Node::Pointer {
+            base: target,
+            offset: 0,
+            index: Some(count),
+            scale,
+        });
+        let after_source = self.add(Node::Pointer {
+            base: source,
+            offset: 0,
+            index: Some(count),
+            scale,
+        });
+        let zero = self.constant(0);
+        state.registers.insert(VarKey::Register(RDI), after_target);
+        state.registers.insert(VarKey::Register(RSI), after_source);
+        state.registers.insert(VarKey::Register(RCX), zero);
+        Ok(())
+    }
+
+    /// The stack depth after an instruction that writes rsp.
+    fn stack_pointer_after(
+        &mut self,
+        state: &State,
+        name: &str,
+        source: &Operand,
+    ) -> Result<i64, PlayerScriptError> {
+        let amount = self.read(state, source);
+        if (name == SUBTRACT || name == ADD)
+            && let Node::Const(amount) = *self.values.node(amount)
+        {
+            let amount =
+                i64::try_from(amount).map_err(|_| self.code_error("a stack move too large"))?;
+            return Ok(if name == SUBTRACT {
+                state.depth - amount
+            } else {
+                state.depth + amount
+            });
+        }
+        let value = if name == "lea" {
+            self.address_of(state, source)?
+        } else {
+            self.read(state, source)
+        };
+        match self.stack_pointer_of(value) {
+            Some(slot) if name == "mov" || name == "lea" => Ok(slot),
+            _ => Err(self.code_error(format!("stack pointer set by {name}"))),
+        }
+    }
+
+    fn set_flags(
+        &mut self,
+        state: &mut State,
+        name: &str,
+        destination: &Operand,
+        inputs: &[Option<NodeId>],
+        value: NodeId,
+        size: u32,
+    ) {
+        if destination.is_vector() || FLAGS_KEPT.contains(&name) {
+            return;
+        }
+        let input = |number: usize| inputs[number].expect("an input");
+        let flags = if name == SUBTRACT {
+            Node::Flags {
+                kind: FlagKind::Cmp,
+                first: input(0),
+                second: input(1),
+                size,
+            }
+        } else if name == NEGATE {
+            Node::Flags {
+                kind: FlagKind::Cmp,
+                first: self.constant(0),
+                second: input(0),
+                size,
+            }
+        } else if LOGIC.contains(&name) {
+            Node::Flags {
+                kind: FlagKind::Test,
+                first: value,
+                second: value,
+                size,
+            }
+        } else if SIGN_ONLY_FLAGS.contains(&name) {
+            Node::SignFlags {
+                result: value,
+                size,
+            }
+        } else if BIT_SETTERS.contains(&name) {
+            Node::Flags {
+                kind: FlagKind::Bit,
+                first: input(0),
+                second: input(1),
+                size,
+            }
+        } else {
+            let text = self.texts.id(&format!("flags of {name}"));
+            Node::Unread(text)
+        };
+        let flags = self.add(flags);
+        state.registers.insert(VarKey::Flags, flags);
+    }
+
+    /// The path variable sets on the way into each next block, sorted by the variable's
+    /// listing.
+    fn assigns(
+        &mut self,
+        following: &[(u64, State)],
+        entry: &HashMap<u64, State>,
+    ) -> Vec<Operation> {
+        let mut sets = Vec::new();
+        for (target, state) in following {
+            let at_entry = &entry[target];
+            let keys = at_entry
+                .registers
+                .iter()
+                .map(|(key, held)| (*key, *held))
+                .chain(
+                    at_entry
+                        .stack
+                        .iter()
+                        .map(|(slot, (held, _))| (VarKey::Stack(*slot), *held)),
+                )
+                .collect::<Vec<_>>();
+            for (key, held) in keys {
+                // A path that never set the key leaves the variable as it is: the code reads it
+                // only on the paths that set it. An unread value here is checked where it is
+                // used.
+                let variable = self.add(Node::Var {
+                    block: *target,
+                    key,
+                });
+                if held == variable
+                    && let Some(value) = state.held(key)
+                {
+                    sets.push((variable, value));
+                }
+            }
+        }
+        let text = |variable: NodeId| value_text(self.values.nodes(), self.texts.list(), variable);
+        sets.sort_by_cached_key(|(variable, _)| text(*variable));
+        if sets.is_empty() {
+            Vec::new()
+        } else {
+            vec![Operation::Assign(sets)]
+        }
+    }
+
+    fn translate(&mut self, first: u64) -> Result<Vec<Block>, PlayerScriptError> {
+        self.starts.insert(first);
+        for (place, instruction) in self.code.iter().enumerate() {
+            let jump =
+                jump_condition(instruction).is_some() || instruction.mnemonic() == Mnemonic::Jmp;
+            if jump
+                && let Some(target) = direct_target(instruction)
+                && self.index.contains_key(&target)
+            {
+                self.starts.insert(target);
+            }
+            if (jump || instruction.mnemonic() == Mnemonic::Ret)
+                && let Some(next) = self.code.get(place + 1)
+            {
+                self.starts.insert(next.ip());
+            }
+        }
+        let initial = self.entry_state();
+        let mut entry: HashMap<u64, State> = HashMap::from([(first, initial)]);
+        let mut todo = VecDeque::from([first]);
+        let mut reached = BTreeSet::new();
+        while let Some(start) = todo.pop_front() {
+            reached.insert(start);
+            let run = self.run_block(start, entry[&start].clone())?;
+            for (target, state) in run.following {
+                if let Some(known) = entry.get_mut(&target) {
+                    let mut known_state = known.clone();
+                    let changed = self.merge(&mut known_state, &state, target)?;
+                    entry.insert(target, known_state);
+                    if changed && reached.contains(&target) {
+                        todo.push_back(target);
+                    }
+                } else {
+                    entry.insert(target, state);
+                    todo.push_back(target);
+                }
+            }
+        }
+        // The blocks again with every path known: only now are the uses checked.
+        self.first_unread = None;
+        self.flag_uses.clear();
+        let mut blocks = Vec::new();
+        for start in reached {
+            let run = self.run_block(start, entry[&start].clone())?;
+            let mut operations = run.operations;
+            operations.extend(self.assigns(&run.following, &entry));
+            blocks.push(Block {
+                start,
+                operations,
+                end: run.end,
+            });
+        }
+        self.check_flag_paths(&blocks);
+        Ok(blocks)
+    }
+
+    fn entry_state(&mut self) -> State {
+        let mut registers = HashMap::new();
+        for (number, register) in (1_u8..).zip(ARGUMENT_REGISTERS) {
+            registers.insert(VarKey::Register(register), self.add(Node::Arg(number)));
+        }
+        for (number, register) in (1_u8..).zip(FLOAT_ARGUMENTS) {
+            registers.insert(VarKey::Register(register), self.add(Node::FloatArg(number)));
+        }
+        let saved = NON_VOLATILE_GENERAL
+            .map(Register::General)
+            .into_iter()
+            .chain(NON_VOLATILE_VECTORS.map(Register::Vector));
+        for register in saved {
+            registers.insert(VarKey::Register(register), self.add(Node::Saved(register)));
+        }
+        State {
+            registers,
+            stack: BTreeMap::new(),
+            depth: 0,
+            fresh: BTreeSet::new(),
+        }
+    }
+}

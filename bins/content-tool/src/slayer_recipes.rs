@@ -118,6 +118,10 @@ const OPTIONAL_SIZE_FIELD: usize = 20;
 const OPTIONAL_HEADER: usize = 24;
 const IMAGE_BASE_FIELD: usize = 24;
 const SECTION_HEADER_BYTES: usize = 40;
+const SECTION_NAME_BYTES: usize = 8;
+/// The data directories of a PE32+ optional header: where they start, and the bytes of one.
+const DATA_DIRECTORIES: usize = 112;
+const DATA_DIRECTORY_BYTES: usize = 8;
 const SECTION_VIRTUAL_SIZE: usize = 8;
 const SECTION_VIRTUAL_ADDRESS: usize = 12;
 const SECTION_RAW_SIZE: usize = 16;
@@ -173,6 +177,7 @@ pub enum SlayerRecipesError {
 /// One section of the program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Section {
+    name: [u8; SECTION_NAME_BYTES],
     virtual_address: u64,
     virtual_size: u64,
     raw_offset: usize,
@@ -183,6 +188,7 @@ struct Section {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgramImage {
     base: u64,
+    pe: usize,
     sections: Vec<Section>,
     bytes: Vec<u8>,
 }
@@ -224,7 +230,10 @@ impl ProgramImage {
                         .map(u32::from_le_bytes)
                         .ok_or(SlayerRecipesError::NotPe("short section header"))
                 };
+                let name = read_le::<SECTION_NAME_BYTES>(&bytes, at)
+                    .ok_or(SlayerRecipesError::NotPe("short section header"))?;
                 Ok(Section {
+                    name,
                     virtual_address: u64::from(field(SECTION_VIRTUAL_ADDRESS)?),
                     virtual_size: u64::from(field(SECTION_VIRTUAL_SIZE)?),
                     raw_offset: field(SECTION_RAW_OFFSET)? as usize,
@@ -234,19 +243,57 @@ impl ProgramImage {
             .collect::<Result<Vec<_>, SlayerRecipesError>>()?;
         Ok(Self {
             base,
+            pe,
             sections,
             bytes,
         })
+    }
+
+    /// The section that holds virtual address `va`.
+    fn section_of(&self, va: u64) -> Option<&Section> {
+        let relative = va.checked_sub(self.base)?;
+        self.sections.iter().find(|section| {
+            let span = section.virtual_size.max(section.raw_size as u64);
+            (section.virtual_address..section.virtual_address + span).contains(&relative)
+        })
+    }
+
+    /// The name of the section that holds virtual address `va` (`.text`, `.rdata`).
+    pub fn section_name(&self, va: u64) -> Option<&str> {
+        let name = &self.section_of(va)?.name;
+        let end = name
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(name.len());
+        std::str::from_utf8(&name[..end]).ok()
+    }
+
+    /// The virtual address and the raw bytes of the section named `name`.
+    pub fn section(&self, name: &str) -> Option<(u64, &[u8])> {
+        let section = self.sections.iter().find(|section| {
+            section.name.starts_with(name.as_bytes())
+                && section.name[name.len()..].iter().all(|byte| *byte == 0)
+        })?;
+        let end = section.raw_offset.checked_add(section.raw_size)?;
+        let bytes = self
+            .bytes
+            .get(section.raw_offset..end.min(self.bytes.len()))?;
+        Some((self.base + section.virtual_address, bytes))
+    }
+
+    /// The virtual address and the size of data directory `index` of the optional header.
+    pub fn directory(&self, index: usize) -> Option<(u64, u32)> {
+        let at = self.pe + OPTIONAL_HEADER + DATA_DIRECTORIES + index * DATA_DIRECTORY_BYTES;
+        let address = read_le::<4>(&self.bytes, at).map(u32::from_le_bytes)?;
+        let size = read_le::<4>(&self.bytes, at + 4).map(u32::from_le_bytes)?;
+        Some((self.base + u64::from(address), size))
     }
 
     /// The file's bytes from virtual address `va` to the end of its section's raw data; `None`
     /// for an address in no section or past its raw data.
     pub fn bytes_at(&self, va: u64) -> Option<&[u8]> {
         let relative = va.checked_sub(self.base)?;
-        let section = self.sections.iter().find(|section| {
-            let span = section.virtual_size.max(section.raw_size as u64);
-            (section.virtual_address..section.virtual_address + span).contains(&relative)
-        })?;
+        let section = self.section_of(va)?;
         let inside = usize::try_from(relative - section.virtual_address).ok()?;
         if inside >= section.raw_size {
             return None;
@@ -261,9 +308,19 @@ impl ProgramImage {
         read_le::<8>(self.bytes_at(va)?, 0).map(u64::from_le_bytes)
     }
 
+    /// The little-endian `u32` at virtual address `va`.
+    pub fn u32_at(&self, va: u64) -> Option<u32> {
+        read_le::<4>(self.bytes_at(va)?, 0).map(u32::from_le_bytes)
+    }
+
+    /// The image base.
+    pub const fn base(&self) -> u64 {
+        self.base
+    }
+
     /// The instructions from `va` on, as long as `go_on` says (it sees each instruction before
     /// it is kept).
-    fn code(
+    pub fn code(
         &self,
         va: u64,
         mut go_on: impl FnMut(&Instruction, usize) -> bool,
@@ -349,16 +406,31 @@ pub fn member_code(code: &[Instruction]) -> Option<MemberCode> {
     })
 }
 
-/// The members the script constructor `constructor` places, in its order: each `add rax,
-/// <offset>` and the next call, when the call's target is a member constructor
-/// ([`member_code`]); `member_at` reads the code of a call target.
-pub fn placed_members(
-    constructor: &[Instruction],
-    mut member_at: impl FnMut(u64) -> Option<MemberCode>,
-) -> Vec<Member> {
+/// An object the script constructor builds in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlacedObject {
+    /// Its place in the script object.
+    pub offset: u64,
+    /// The constructor called on it.
+    pub constructor: u64,
+}
+
+/// The objects the script constructor `constructor` places, in its order: each `add rax,
+/// <offset>` and the next call, when the object's place is its first argument (`mov rcx, rax`
+/// right before the call).
+pub fn placed_objects(constructor: &[Instruction]) -> Vec<PlacedObject> {
     let mut placed = Vec::new();
     let mut offset = None;
+    let mut previous: Option<&Instruction> = None;
     for instruction in constructor {
+        let this_in_rcx = previous.is_some_and(|previous| {
+            previous.mnemonic() == Mnemonic::Mov
+                && previous.op0_kind() == OpKind::Register
+                && previous.op0_register() == Register::RCX
+                && previous.op1_kind() == OpKind::Register
+                && previous.op1_register() == Register::RAX
+        });
+        previous = Some(instruction);
         if instruction.mnemonic() == Mnemonic::Add
             && instruction.op0_kind() == OpKind::Register
             && instruction.op0_register() == Register::RAX
@@ -370,12 +442,51 @@ pub fn placed_members(
         if instruction.mnemonic() == Mnemonic::Call
             && instruction.op0_kind() == OpKind::NearBranch64
             && let Some(at) = offset.take()
-            && let Some(code) = member_at(instruction.near_branch_target())
+            && this_in_rcx
         {
-            placed.push(Member { offset: at, code });
+            placed.push(PlacedObject {
+                offset: at,
+                constructor: instruction.near_branch_target(),
+            });
         }
     }
     placed
+}
+
+/// The members the script constructor `constructor` places, in its order: the placed objects
+/// ([`placed_objects`]) whose constructor is a member constructor ([`member_code`]);
+/// `member_at` reads the code of a constructor.
+pub fn placed_members(
+    constructor: &[Instruction],
+    mut member_at: impl FnMut(u64) -> Option<MemberCode>,
+) -> Vec<Member> {
+    placed_objects(constructor)
+        .into_iter()
+        .filter_map(|placed| {
+            Some(Member {
+                offset: placed.offset,
+                code: member_at(placed.constructor)?,
+            })
+        })
+        .collect()
+}
+
+/// The code of the player script object's constructor in `image`.
+pub fn script_constructor(image: &ProgramImage) -> Vec<Instruction> {
+    image.code(SCRIPT_CONSTRUCTOR.start, |instruction, _| {
+        SCRIPT_CONSTRUCTOR.contains(&instruction.ip())
+    })
+}
+
+/// The facts of the member constructor at `target` of `image` ([`member_code`]); `None` when
+/// it is no member constructor.
+pub fn member_code_at(image: &ProgramImage, target: u64) -> Option<MemberCode> {
+    let mut bytes = 0;
+    let code = image.code(target, |instruction, _| {
+        bytes += instruction.len();
+        bytes <= MEMBER_MAX_BYTES && instruction.mnemonic() != Mnemonic::Int3
+    });
+    member_code(&code)
 }
 
 /// Whether `kind` is an immediate operand.
@@ -868,19 +979,12 @@ fn recipes_of(
     facts: &PakFacts,
     tag_order: &[String],
 ) -> Result<(Vec<RecipeRow>, SlayerRecipesReport), SlayerRecipesError> {
-    let constructor = image.code(SCRIPT_CONSTRUCTOR.start, |instruction, _| {
-        SCRIPT_CONSTRUCTOR.contains(&instruction.ip())
-    });
+    let constructor = script_constructor(image);
     let mut cache: HashMap<u64, Option<MemberCode>> = HashMap::new();
     let members = placed_members(&constructor, |target| {
-        *cache.entry(target).or_insert_with(|| {
-            let mut bytes = 0;
-            let code = image.code(target, |instruction, _| {
-                bytes += instruction.len();
-                bytes <= MEMBER_MAX_BYTES && instruction.mnemonic() != Mnemonic::Int3
-            });
-            member_code(&code)
-        })
+        *cache
+            .entry(target)
+            .or_insert_with(|| member_code_at(image, target))
     });
     let sequences: Vec<&Member> = members
         .iter()
