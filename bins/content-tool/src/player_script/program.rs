@@ -24,6 +24,11 @@ const ORDINAL_FLAG: u64 = 1 << 63;
 const ORDINAL_MASK: u64 = 0xFFFF;
 /// The hint before an imported name.
 const IMPORT_HINT_BYTES: u64 = 2;
+/// An import thunk: `jmp [rip + disp32]` (`ff 25`) through an import table slot, the
+/// displacement after the opcode, and the thunk's length.
+const THUNK_OPCODE: [u8; 2] = [0xFF, 0x25];
+const THUNK_DISPLACEMENT: usize = 2;
+const THUNK_BYTES: usize = 6;
 /// Bytes of a table entry (an address).
 pub(super) const ENTRY_BYTES: u64 = 8;
 /// Bytes of a `u32` field.
@@ -112,6 +117,18 @@ impl<'a> Program<'a> {
     /// The imported function whose import table slot is `address` (`dll!function`).
     pub(super) fn import(&self, address: u64) -> Option<&str> {
         self.imports.get(&address).map(String::as_str)
+    }
+
+    /// The imported function the import thunk at `address` jumps to (`dll!function`), when the
+    /// code there is one: a call of it is a call of the import.
+    pub(super) fn thunk_import(&self, address: u64) -> Option<&str> {
+        let bytes = self.image.bytes_at(address)?.get(..THUNK_BYTES)?;
+        if bytes[..THUNK_DISPLACEMENT] != THUNK_OPCODE {
+            return None;
+        }
+        let displacement = i32::from_le_bytes(bytes[THUNK_DISPLACEMENT..].try_into().ok()?);
+        let slot = (address + THUNK_BYTES as u64).wrapping_add_signed(i64::from(displacement));
+        self.import(slot)
     }
 
     /// The name of the section that holds `address`.

@@ -299,7 +299,8 @@ pub fn build_player_script(
     let mut build = build_roots(&image, &unwind)?;
     build.extend(set_ups);
     loop {
-        let unread = unread_callees(&image, &done, &build);
+        let mut unread = unread_callees(&image, &done, &build, outside_library);
+        unread.extend(unread_callees(&image, &done, &roots, in_read_area));
         if unread.is_empty() {
             break;
         }
@@ -711,15 +712,16 @@ fn reach(roots: &BTreeSet<u64>, callees: &BTreeMap<u64, BTreeSet<u64>>) -> BTree
 }
 
 /// The functions not in `done` that the functions reached from `roots` call, except the
-/// machine's library: their callees, the functions whose address they take (a callback the
-/// code keeps and calls later), and the entries of a function table of the program's data
-/// they name (a table the code calls through, such as the manager of a stored function; it
-/// ends where the next address a function names starts). A class table of the read-only data
-/// is not followed: its methods run only through an object.
+/// machine's library: their callees that `follow` takes, the functions whose address they take
+/// (a callback the code keeps and calls later), and the entries of a function table of the
+/// program's data they name (a table the code calls through, such as the manager of a stored
+/// function; it ends where the next address a function names starts). A class table of the
+/// read-only data is not followed: its methods run only through an object.
 fn unread_callees(
     image: &ProgramImage,
     done: &BTreeMap<u64, function::Translated>,
     roots: &BTreeSet<u64>,
+    follow: fn(u64) -> bool,
 ) -> BTreeSet<u64> {
     let named: BTreeSet<u64> = done
         .values()
@@ -738,7 +740,13 @@ fn unread_callees(
         }
         match done.get(&address) {
             Some(translated) => {
-                todo.extend(translated.calls.iter().copied());
+                todo.extend(
+                    translated
+                        .calls
+                        .iter()
+                        .copied()
+                        .filter(|callee| follow(*callee)),
+                );
                 todo.extend(
                     translated
                         .values
@@ -1011,12 +1019,24 @@ mod tests {
     const MARKER_START: u64 = 0x1_4461_0340;
     /// A step method that ends in a conditional jump to another function: `jne 0x1446053d0`.
     const CONDITIONAL_TAIL: (u64, u64) = (0x1_4461_1820, 0x1_4460_53d0);
-    /// A function with a call that does not return (`std::_Xlength_error`, an int3 after it).
-    const NO_RETURN_CALL: (u64, u64) = (0x1_4258_55e0, 0x1_47aa_77f5);
+    /// A function with a call that does not return (`std::_Xlength_error`, through its import
+    /// thunk `0x147aa77f5`; an int3 after it).
+    const NO_RETURN_CALL: (u64, &str) =
+        (0x1_4258_55e0, "MSVCP140.dll!?_Xlength_error@std@@YAXPEBD@Z");
     /// A ctx entry that jumps to another function with its own stack arguments, the seventh
     /// (`rsp+0x80`) rewritten as a byte: `FUN_14316a770`.
     const STACK_JUMP: u64 = 0x1_4316_a770;
     const STACK_JUMP_ARGUMENTS: usize = 3;
+    /// A function that writes its fifth argument's slot on one path only (`FUN_14608c600`).
+    const ONE_PATH_ARGUMENT_WRITE: u64 = 0x1_4608_c600;
+    const FIRST_STACK_ARGUMENT_SLOT: i64 = 0x28;
+    /// The invoker and the manager of the function `FUN_14608c600` stores (its table in the
+    /// program's data, `0x149f3e6d0`): callbacks of a script root.
+    const STORED_LAMBDA: [u64; 2] = [0x1_4609_1ab0, 0x1_4609_1c90];
+    /// A step method that calls the import thunk of `asinf` (`0x147aae76d`, a jump through its
+    /// import table slot): `FUN_1446050d0`.
+    const THUNK_CALLER: (u64, u64) = (0x1_4460_50d0, 0x1_47aa_e76d);
+    const THUNK_IMPORT: &str = "api-ms-win-crt-math-l1-1-0.dll!asinf";
     /// A runtime function that reads a field 0x80 bytes into a stack object a call filled.
     const FAR_OBJECT_FIELD: u64 = 0x1_4460_d5e0;
     /// Functions the making of an instance reaches: one with a `lock cmpxchg`, one with a
@@ -1040,8 +1060,42 @@ mod tests {
     /// `0x14977af00..0x14977e718`, no zero fill).
     const THREAD_TEMPLATE_BYTES: usize = 0x3818;
 
-    /// Whether `function` has a block that starts at `start` (any, for `None`) and ends in a tail
-    /// call of `callee`.
+    /// Whether every edge into a block of `function` sets each variable of the function's own
+    /// stack arguments that any edge into it sets.
+    fn own_stack_variables_set_on_every_edge(table: &PlayerScript, function: u64) -> bool {
+        use nw_content::player_script::{End, VarKey};
+        let function = table.function(function).unwrap();
+        let mut set: BTreeMap<u64, Vec<BTreeSet<i64>>> = BTreeMap::new();
+        for block in &function.blocks {
+            let targets = match block.end {
+                End::Branch { taken, next, .. } => vec![taken, next],
+                End::Goto(Some(next)) => vec![next],
+                _ => Vec::new(),
+            };
+            for target in targets {
+                let keys = block
+                    .operations
+                    .iter()
+                    .filter_map(|operation| match operation {
+                        Operation::Assign(pairs) => Some(pairs),
+                        _ => None,
+                    })
+                    .flatten()
+                    .filter_map(|(variable, _)| match function.nodes[*variable as usize] {
+                        Node::Var {
+                            block,
+                            key: VarKey::Stack(slot),
+                        } if block == target && slot >= FIRST_STACK_ARGUMENT_SLOT => Some(slot),
+                        _ => None,
+                    })
+                    .collect();
+                set.entry(target).or_default().push(keys);
+            }
+        }
+        set.values()
+            .all(|edges| edges.iter().all(|keys| *keys == edges[0]))
+    }
+
     /// The stack arguments of the tail ends of `function`, with whether each passes the
     /// function's own stack arguments on.
     fn tail_stacks(table: &PlayerScript, function: u64) -> Vec<(Vec<Node>, bool)> {
@@ -1064,13 +1118,21 @@ mod tests {
             .collect()
     }
 
-    fn tail_calls(table: &PlayerScript, function: u64, start: Option<u64>, callee: u64) -> bool {
+    /// Whether `function` has a block that starts at `start` (any, for `None`) and ends in a tail
+    /// call of `callee`.
+    fn tail_calls(table: &PlayerScript, function: u64, start: Option<u64>, callee: &Node) -> bool {
         let function = table.function(function).unwrap();
         function.blocks.iter().any(|block| {
             start.is_none_or(|start| block.start == start)
                 && matches!(block.end, nw_content::player_script::End::Tail { callee: node, .. }
-                    if function.nodes[node as usize] == Node::Direct(callee))
+                    if function.nodes[node as usize] == *callee)
         })
+    }
+
+    /// The node of a call of the import `name` (`dll!function`).
+    fn import_node(table: &PlayerScript, name: &str) -> Node {
+        let text = table.texts.iter().position(|text| text == name).unwrap();
+        Node::Import(u32::try_from(text).unwrap())
     }
 
     #[test]
@@ -1101,15 +1163,32 @@ mod tests {
             OWNER_CONSTRUCTOR,
             DATA_BASE_CONSTRUCTOR,
             STORED_FUNCTION_MANAGER,
-        ] {
+        ]
+        .into_iter()
+        .chain(STORED_LAMBDA)
+        {
             assert!(table.function(address).is_some(), "{address:#x}");
         }
+        let (caller, thunk) = THUNK_CALLER;
+        let caller = table.function(caller).unwrap();
+        assert!(!caller.nodes.contains(&Node::Direct(thunk)));
+        assert!(caller.nodes.contains(&import_node(&table, THUNK_IMPORT)));
         assert_eq!(table.thread_template.len(), THREAD_TEMPLATE_BYTES);
         assert!(table.function(STEP_MAKER).is_some());
         let (function, target) = CONDITIONAL_TAIL;
-        assert!(tail_calls(&table, function, Some(target), target));
-        let (function, callee) = NO_RETURN_CALL;
-        assert!(tail_calls(&table, function, None, callee));
+        assert!(tail_calls(
+            &table,
+            function,
+            Some(target),
+            &Node::Direct(target)
+        ));
+        let (function, import) = NO_RETURN_CALL;
+        assert!(tail_calls(
+            &table,
+            function,
+            None,
+            &import_node(&table, import)
+        ));
         assert!(tail_stacks(&table, function).iter().all(|(_, own)| !own));
         let jumps = tail_stacks(&table, STACK_JUMP);
         let [(stack, true)] = jumps.as_slice() else {
@@ -1118,6 +1197,10 @@ mod tests {
         assert_eq!(stack.len(), STACK_JUMP_ARGUMENTS);
         assert_eq!(stack[..2], [Node::StackArg(5), Node::StackArg(6)]);
         assert!(matches!(stack[2], Node::Join(_)));
+        assert!(own_stack_variables_set_on_every_edge(
+            &table,
+            ONE_PATH_ARGUMENT_WRITE
+        ));
         assert!(report.data_bytes > 0);
         assert_eq!(report.left_out, LEFT_OUT);
         /// The item classes of the program (research findings 2026-12-20: 162 names, from

@@ -1089,12 +1089,7 @@ impl Reader<'_, '_> {
             Operand::Memory(memory) => match self.memory(state, memory) {
                 Place::Stack { slot, size } => {
                     if slot >= STACK_ARGUMENT_START && !state.stack.contains_key(&slot) {
-                        let number = (slot - STACK_ARGUMENT_START) / i64::from(QWORD)
-                            + ARGUMENT_REGISTERS.len() as i64
-                            + 1;
-                        self.add(Node::StackArg(
-                            u8::try_from(number).expect("a stack argument number"),
-                        ))
+                        self.caller_stack_argument(slot)
                     } else {
                         self.stack_read(state, slot, size)
                     }
@@ -1313,8 +1308,13 @@ impl Reader<'_, '_> {
         }
     }
 
-    /// The callee `target`, a function the reader reads next when it follows the call.
+    /// The callee `target`, a function the reader reads next when it follows the call, or the
+    /// import an import thunk there jumps to.
     fn direct(&mut self, target: u64) -> NodeId {
+        if let Some(import) = self.program.thunk_import(target) {
+            let import = self.texts.id(import);
+            return self.add(Node::Import(import));
+        }
         self.calls.insert(target);
         self.add(Node::Direct(target))
     }
@@ -1362,14 +1362,19 @@ impl Reader<'_, '_> {
         (callee, arguments, floats, stack)
     }
 
+    /// The caller's stack argument that holds `slot` (at or past [`STACK_ARGUMENT_START`]).
+    fn caller_stack_argument(&mut self, slot: i64) -> NodeId {
+        let number =
+            (slot - STACK_ARGUMENT_START) / i64::from(QWORD) + ARGUMENT_REGISTERS.len() as i64 + 1;
+        self.add(Node::StackArg(
+            u8::try_from(number).expect("a stack argument number"),
+        ))
+    }
+
     /// The function's own stack argument at `slot` as it is now: the caller's, with the bytes the
     /// function wrote over it.
     fn own_stack_argument(&mut self, state: &State, slot: i64) -> NodeId {
-        let number =
-            (slot - STACK_ARGUMENT_START) / i64::from(QWORD) + ARGUMENT_REGISTERS.len() as i64 + 1;
-        let own = self.add(Node::StackArg(
-            u8::try_from(number).expect("a stack argument number"),
-        ));
+        let own = self.caller_stack_argument(slot);
         let end = slot + i64::from(QWORD);
         let inside: Vec<(i64, NodeId, u32)> = state
             .stack
@@ -2095,10 +2100,10 @@ impl Reader<'_, '_> {
                 )
                 .collect::<Vec<_>>();
             for (key, held, size) in keys {
-                // A path that never set the key leaves the variable as it is: the code reads it
-                // only on the paths that set it. An unread value here is checked where it is
-                // used. A stack slot is read as the path holds it: in a wider write (a call's
-                // output) or from smaller writes.
+                // A path that never set a register or a slot of the frame leaves the variable
+                // as it is: the code reads it only on the paths that set it. An unread value here
+                // is checked where it is used. A stack slot is read as the path holds it: in a
+                // wider write (a call's output) or from smaller writes.
                 let variable = self.add(Node::Var {
                     block: *target,
                     key,
@@ -2107,9 +2112,20 @@ impl Reader<'_, '_> {
                     continue;
                 }
                 let value = match key {
-                    VarKey::Stack(slot) => state
-                        .touches(slot, size)
-                        .then(|| self.stack_read(state, slot, size)),
+                    VarKey::Stack(slot) if state.touches(slot, size) => {
+                        Some(self.stack_read(state, slot, size))
+                    }
+                    // A path that never wrote the function's own stack argument holds the
+                    // caller's (`FUN_14608c600` clears its fifth argument on one path only).
+                    VarKey::Stack(slot) if slot >= STACK_ARGUMENT_START => {
+                        let argument = self.caller_stack_argument(slot);
+                        let within = (slot - STACK_ARGUMENT_START) % i64::from(QWORD);
+                        Some(if within == 0 && size == QWORD {
+                            argument
+                        } else {
+                            self.values.piece(argument, within, size)
+                        })
+                    }
                     _ => state.held(key),
                 };
                 if let Some(value) = value {
