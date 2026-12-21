@@ -1947,6 +1947,10 @@
             {
               "check": "A tether held by what its shot hit ties it to its caster for every player near (2909, 2026-12-20, tests only): the Claw Shot tether; retail 1,462 calls in 1,267 ledgers, the second id the caster in 996 of 996 calls with a known spell. The Draining Tether (no shot) sends none: what it ties to is Unknown.",
               "proof": "tests"
+            },
+            {
+              "check": "A player's Steam id (2026-12-20, tests only): `edge-http` checks the client's Steam ticket at `/steam` and in the queue request against Valve's public key, app 1063730 and the expiry, and takes the id only from the signed part. Each account keeps its first Steam id (global migration 0016); a ticket of another id is refused and logged, and no ticket ever stops a login. Other players get the id as retail sends it (1,267 retail ledgers): the 3935 `platformAccountId` and `platformType` on every card, the chat lines, the player data of an online player, the mute notice, group finder members, company invites, generic invites, and the queue token's `SteamUserId`. Clients patched with the offline Steam ticket change send an empty ticket, so no id arrives from them. Not proved on a real ticket: no capture or log holds one.",
+              "proof": "tests"
             }
           ]
         },
