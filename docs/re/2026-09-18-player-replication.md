@@ -1,5 +1,8 @@
 # Player replication: what other players see
 
+This note is a record of 2026-09-18. What it says about our server (what the server sends and
+which source files do it) is of that day.
+
 Date: 2026-09-18. Build: Steam `25810808`. Labels: **Observed**, **Inferred**, **Unknown**.
 
 Sources: retail ledgers `duel_capture`, `3v3_arena_group`, `arvaysa_ES_attacker_war_45vs45`,
