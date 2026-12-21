@@ -543,6 +543,7 @@ mod tests {
             functions: Vec::new(),
             data: Vec::new(),
             thread_template: Vec::new(),
+            item_classes: Vec::new(),
         }
     }
 

@@ -441,6 +441,7 @@ mod tests {
             texts: vec!["add".to_owned()],
             data: Vec::new(),
             thread_template: Vec::new(),
+            item_classes: Vec::new(),
             functions: vec![Function {
                 address: 0x10,
                 nodes: vec![

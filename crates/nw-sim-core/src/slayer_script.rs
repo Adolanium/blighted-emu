@@ -6,8 +6,7 @@
 //! ([`Library`]) and asks the [`Host`] for the context and the other objects of the server.
 //!
 //! Facts: research repository `notes/findings/2026-12-20-player-slayer-script.md` (the script,
-//! its context and data) and the tools repository `slayer-ctx/` (the reader that checks the
-//! table).
+//! its context and data). The table's one reader is `content-tool player-script`.
 
 mod library;
 mod machine;
@@ -470,6 +469,7 @@ mod tests {
                 bytes: vec![0x11, 0x22, 0x33, 0x44],
             }],
             thread_template: Vec::new(),
+            item_classes: Vec::new(),
             functions: vec![entry, helper],
         }
     }

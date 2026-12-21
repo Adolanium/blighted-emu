@@ -26,6 +26,8 @@
 //!   ([`HOST_FUNCTIONS`]).
 //! - A function ends at the next function of the program's unwind table or the next known
 //!   function; a chained unwind entry is a part of the function its chain ends in.
+//! - The item classes the script's weapon tests name by bit number ([`enums`]): the server
+//!   gives an item the class set of its definition with these numbers.
 //!
 //! The run fails while a function the script's own roots reach uses a value the reader cannot
 //! give where it matters: in a branch, an address or a callee, also through a direct call
@@ -33,6 +35,7 @@
 //! ([`PlayerScriptReport::left_out`]): the machine refuses a call to it.
 
 mod data;
+mod enums;
 mod function;
 mod listing;
 mod needs;
@@ -45,7 +48,7 @@ use std::path::{Path, PathBuf};
 
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use nw_content::layout::write_atomic;
-use nw_content::player_script::{Function, Node, NodeId, Operation, PlayerScript};
+use nw_content::player_script::{Function, ItemClass, Node, NodeId, Operation, PlayerScript};
 use nw_sim_core::slayer_script::{HOST_FUNCTIONS, Library};
 
 use crate::slayer_recipes::{
@@ -139,6 +142,8 @@ const STEP_MAKER: u64 = 0x1_4608_5050;
 /// its first [`TYPE_CHECK_BYTES`] bytes, calls its type id getter).
 const TYPE_CHECK_ENTRY: usize = 4;
 const TYPE_CHECK_BYTES: u64 = 0x40;
+/// The prefix of the client's item class names ([`PlayerScript::item_classes`]).
+const ITEM_CLASS_PREFIX: &str = "eItemClass_";
 /// `lea r64, [rip + disp32]`: a REX.W prefix (with or without REX.R), `8d`, and a ModRM byte of
 /// mod 0 and r/m 5, then the displacement.
 const LEA_PREFIXES: [u8; 2] = [0x48, 0x4C];
@@ -196,6 +201,9 @@ pub enum PlayerScriptError {
     /// Functions use values the reader cannot give.
     #[error("{} functions with an unread use:\n{}", .0.len(), .0.join("\n"))]
     Unread(Vec<String>),
+    /// Enum names whose number the reader cannot find.
+    #[error("enum names with no number: {}", .0.join(", "))]
+    Enum(Vec<String>),
     /// The table cannot be written.
     #[error(transparent)]
     Table(#[from] nw_content::player_script::PlayerScriptError),
@@ -324,6 +332,13 @@ pub fn build_player_script(
     }
     let data = data::program_data(&image)?;
     let thread_template = thread_template(&image)?;
+    let item_classes = enums::enum_values(&image, &table_loads(&image)?, ITEM_CLASS_PREFIX)?
+        .into_iter()
+        .map(|(number, name)| ItemClass {
+            number,
+            name: name[ITEM_CLASS_PREFIX.len()..].to_owned(),
+        })
+        .collect();
     let report = PlayerScriptReport {
         left_out: left_out.into_iter().collect(),
         data_bytes: data.iter().map(|run| run.bytes.len()).sum(),
@@ -343,6 +358,7 @@ pub fn build_player_script(
             texts: texts.into_list(),
             data,
             thread_template,
+            item_classes,
             functions,
         },
         report,
@@ -1043,6 +1059,32 @@ mod tests {
         assert!(tail_calls(&table, function, None, callee));
         assert!(report.data_bytes > 0);
         assert_eq!(report.left_out, LEFT_OUT);
+        /// The item classes of the program (research findings 2026-12-20: 162 names, from
+        /// `eItemClass_INVALID` 0 to `eItemClass_UI_Charms` 0xb4), and some the ctx's weapon
+        /// tests read: the sword test (ctx 0xbc8, `FUN_14489ddc0`) tests bit 0x73.
+        const ITEM_CLASSES: usize = 162;
+        const NAMED: [(&str, u32); 9] = [
+            ("INVALID", 0),
+            ("EquippableTwoHand", 8),
+            ("EquippableMainHand", 9),
+            ("Bow", 0x6e),
+            ("Sword", 0x73),
+            ("Rapier", 0x91),
+            ("GreatSword", 0x95),
+            ("Flail", 0x97),
+            ("UI_Charms", 0xb4),
+        ];
+        assert_eq!(table.item_classes.len(), ITEM_CLASSES);
+        assert!(table.item_classes.is_sorted_by_key(|class| class.number));
+        for (name, number) in NAMED {
+            assert!(
+                table
+                    .item_classes
+                    .iter()
+                    .any(|class| class.name == name && class.number == number),
+                "{name}"
+            );
+        }
         /// The entries of the ALC's interface the ctx calls that ask the engine, not the ALC:
         /// the entity id (0x38), whether the entity is the local player (0x1c0) and the ground
         /// height under the body (0x938). The server answers them

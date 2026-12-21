@@ -24,7 +24,7 @@ use crate::layout::{ContentLayout, PLAYER_SCRIPT};
 pub const PLAYER_SCRIPT_CONTAINER: ContainerSpec = ContainerSpec {
     magic: *b"NWPS",
     format_version: 1,
-    schema_hash: 4,
+    schema_hash: 5,
 };
 
 /// A node of a function's node list.
@@ -510,6 +510,18 @@ pub struct PlayerScript {
     /// The program's thread-local data as each thread starts with it: the template of its TLS
     /// directory (its raw data, then its zero fill).
     pub thread_template: Vec<u8>,
+    /// The program's item classes (`eItemClass_`), by number: the numbers of the bits of an item
+    /// definition's class set.
+    pub item_classes: Vec<ItemClass>,
+}
+
+/// An item class of the program.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemClass {
+    /// Its number.
+    pub number: u32,
+    /// Its name with no `eItemClass_`: the name the item tables' `ItemClass` cells use.
+    pub name: String,
 }
 
 /// A bad table file.
@@ -595,6 +607,10 @@ mod tests {
                 bytes: vec![1, 2, 3],
             }],
             thread_template: vec![4, 5],
+            item_classes: vec![ItemClass {
+                number: 0x6e,
+                name: "Bow".to_owned(),
+            }],
         }
     }
 
