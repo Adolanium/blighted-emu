@@ -12,11 +12,14 @@
 //! **Observed** (build 25810808) unless a constant says otherwise; the proof of each method is
 //! on its constant.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use nw_formats::objectstream::lowercase_crc32;
+
 use super::MachineError;
 use super::machine::{Arguments, Machine, Returned, Target};
 use super::player::PlayerHost;
-use nw_formats::objectstream::lowercase_crc32;
-
 use super::value::{Address, BYTE, Code, DWORD, QWORD, Value};
 
 /// The bytes of a pointer.
@@ -103,6 +106,156 @@ const CACHE_INTERACTOR: i64 = 0x68;
 /// `ActionConditionIfHasValidInteraction` (`FUN_142c1e050`).
 const INTERACTOR_VALID: i64 = 0xb0;
 
+/// The cache field of the `StaminaComponent` (ctor `FUN_14671b180`), and its interface at
+/// `+0x150` (table `0x1485440f8`; ctx `0x1000` `FUN_144895110`, `0x1008` `FUN_144895130`).
+const CACHE_STAMINA: i64 = 0xd0;
+const STAMINA_INTERFACE: i64 = 0x150;
+/// Slot `0x8` of the interface: the stamina, a float (component `+0xb0`).
+const STAMINA_NOW: (i64, u64) = (0x8, 0x1_467f_5840);
+/// Slot `0x10` of the interface: the most stamina, a float (component `+0xb4` times `+0xc0`).
+const STAMINA_MOST: (i64, u64) = (0x10, 0x1_467f_5870);
+
+/// The cache field of the `ManaComponent` (ctor `FUN_146709950`), and its interface at `+0x140`
+/// (table `0x1485435b0`; ctx `0xfe8` `FUN_144893560`).
+const CACHE_MANA: i64 = 0xe8;
+const MANA_INTERFACE: i64 = 0x140;
+/// Slot `0x18` of the interface: the mana, a float (component `+0xb0`).
+const MANA_NOW: (i64, u64) = (0x18, 0x1_467f_5690);
+/// Slot `0x108` of the component's own table `0x1485431a8`: (component, cost id, item tag,
+/// float out); the cost row of the id (`FUN_146802700`, table `ManaCosts_Player`), and whether
+/// there is one. It does not read the item tag.
+const MANA_COST: (i64, u64) = (0x108, 0x1_4680_2990);
+/// The mana cost's float out argument (r9).
+const MANA_COST_OUT: usize = 3;
+/// `FUN_142574620`: (float in and out, entity id, method, stat): a stat's multiplier of an
+/// entity. Its one use in the ctx is the mana cost (`FUN_144894680`, ctx `0xff0`), with the
+/// entity id of the `VitalsComponent` (`+0x58`) and the stat [`STAT_MANA_COST`].
+const STAT_MULTIPLIER: u64 = 0x1_4257_4620;
+/// The stat number of the mana cost (`FUN_144894680`).
+const STAT_MANA_COST: u128 = 0x33;
+/// The multiplier's stat argument, the address of a byte (r9).
+const STAT_ARGUMENT: usize = 3;
+
+/// The cache field of the `GritComponent` (ctor `FUN_146701230`, own table `0x14855ebe0`; ctx
+/// `0x1098` `FUN_144893b40`, `0x10a0` `FUN_144898280`).
+const CACHE_GRIT: i64 = 0xd8;
+/// Slot `0x128` of its table: the grit, a float (`+0xd8`).
+const GRIT_NOW: (i64, u64) = (0x128, 0x1_467f_5620);
+/// Slot `0x130` of its table: the most grit, a float (`+0xe4` times `+0xdc`).
+const GRIT_MOST: (i64, u64) = (0x130, 0x1_467f_5650);
+/// Its byte that says the grit is on: the test `FUN_142c1daf0` needs it for
+/// `RequireGritActive`.
+const GRIT_ACTIVE: i64 = 0x258;
+
+/// The cache field of the `ChargeComponent` (ctor `FUN_1466f2360`), and its interface at
+/// `+0x1b0` (table `0x14855d9d8`; ctx `0x10b0` `FUN_1448934d0`).
+const CACHE_CHARGE: i64 = 0x140;
+const CHARGE_INTERFACE: i64 = 0x1b0;
+/// Slot `0x18` of the interface: the heart rune charge, a float.
+const CHARGE_NOW: (i64, u64) = (0x18, 0x1_467f_5520);
+/// Slot `0x20` of the interface: the most charge, a float.
+const CHARGE_MOST: (i64, u64) = (0x20, 0x1_467f_5560);
+
+/// The cache field of the `MagicComponent` (ctor `FUN_146707920`, own table `0x148541ec8`).
+const CACHE_MAGIC: i64 = 0xf0;
+/// Slot `0x128` of its table: the raycast state of the spell's place, a [`SpellPlace`] (ctx
+/// `0x10e0` `FUN_14488b9f0`; the same call as `ActionConditionSpellSpawnLocationState`
+/// `FUN_142c8aee0`).
+const MAGIC_SPELL_PLACE: (i64, u64) = (0x128, 0x1_4683_0290);
+
+/// The cache field of the `MountComponent` (ctor `FUN_1438d6570`), and its interface at
+/// `+0x118` (table `0x148239668`).
+const CACHE_MOUNT: i64 = 0x170;
+const MOUNT_INTERFACE: i64 = 0x118;
+/// Slot `0x10` of the interface: it rides (ctx `0x1580` `FUN_14489ee20`).
+const MOUNT_RIDING: (i64, u64) = (0x10, 0x1_40ca_6c90);
+/// Slot `0x1b8` of the interface: the mount's stamina, a float (ctx `0x1640` `FUN_144894b30`).
+const MOUNT_STAMINA: (i64, u64) = (0x1b8, 0x1_406e_2590);
+
+/// The cache field of the `PlayerComponent` (ctor `FUN_146711a30`), and its interface at `+0x98`
+/// (table `0x148538298`).
+const CACHE_PLAYER: i64 = 0x0;
+const PLAYER_INTERFACE: i64 = 0x98;
+/// Slot `0x68` of the interface: (interface, share): whether the bag's weight is above that
+/// share of the encumbrance limit (ctx `0x1330` `FUN_144897990`).
+const PLAYER_ENCUMBERED: (i64, u64) = (0x68, 0x1_4684_e520);
+/// The share's float argument (xmm1).
+const ENCUMBERED_SHARE: usize = 1;
+/// Slot `0xd8` of the interface: when it is false, the player is logged off unless slot `0x48`
+/// gives 2 (ctx `0x13d8` `FUN_144899900`, `ActionConditionIfPlayerIsLoggedOff`). The server
+/// runs the script only for a player in the world, so it is true.
+const PLAYER_LOGGED_ON: (i64, u64) = (0xd8, 0x1_4684_e510);
+/// Slot `0x170` of the interface: the inventory is open (ctx `0x14d0` `FUN_144898f40`,
+/// `ActionConditionIfIsLoadoutOpen`).
+const PLAYER_LOADOUT_OPEN: (i64, u64) = (0x170, 0x1_4684_e270);
+/// Its bytes of the open windows: the store (ctx `0x15d8` `FUN_14489cc80`), the mount choice
+/// (ctx `0x1598` `FUN_1448992f0`) and the transmog window (ctx `0x15e0` `FUN_14489a410`).
+const PLAYER_IN_STORE: i64 = 0x27d;
+const PLAYER_MOUNT_CHOICE: i64 = 0x27e;
+const PLAYER_TRANSMOG: i64 = 0x280;
+
+/// The cache field of the `GatheringComponent` (ctor `FUN_1448f85a0`), and its byte that says
+/// the item is valid for the gathering (ctx `0x1238` `FUN_144898ca0`,
+/// `ActionConditionIsItemValidForGathering`).
+const CACHE_GATHERING: i64 = 0x88;
+const GATHERING_ITEM_VALID: i64 = 0x98;
+
+/// The ALC interface's entry `0x58` (`FUN_14483d550`): the actor state the server sent, which
+/// the ALC's client facet holds at `+0x430`, of the class of its own actor state at `+0xae0`
+/// (its constructor `FUN_14482c2b0` builds both with `FUN_142a1e9c0`). The server's body is
+/// that state, so it answers with the body of [`ALC_OWN_STATE_ENTRY`].
+const ALC_SERVER_STATE: u64 = 0x1_4483_d550;
+/// The ALC interface's entry of its own actor state.
+const ALC_OWN_STATE_ENTRY: i64 = 0x50;
+
+/// The float of the `ReactionTrackingComponent` that counts the reactions in a row (ctx
+/// `0x14b0` `FUN_144896b20`, `ActionConditionIfCanBreakReaction` `FUN_142bfc6b0`).
+const REACTION_COUNT: i64 = 0xf0;
+
+/// The cache field of the `CooldownTimersComponent` (ctor `FUN_1466f4550`, own table
+/// `0x148540418`; ctx `0x11c0` `FUN_144897120`). It holds one map of cooldown ends per ability
+/// key (`cdmap1` to `cdmap3`, [`nw_messages::cooldowns`]).
+const CACHE_COOLDOWNS: i64 = 0xf8;
+/// Slot `0x128` of its table: (component, ability, ability of the end, end out, any weapon):
+/// the end of the second ability's cooldown in the map of the first ability's key, and whether
+/// there is one. The key is the ability's on the weapon in the hand (`FUN_146802d60`), or with
+/// the last argument on any weapon (`FUN_146802b40`).
+const COOLDOWN_END: (i64, u64) = (0x128, 0x1_467f_4d90);
+/// Slot `0x140` of its table (`FUN_14676d670`): (component, ability, any weapon): a cooldown of
+/// the map of the ability's key runs.
+const COOLDOWN_KEY_RUNS: (i64, u64) = (0x140, 0x1_4676_d670);
+/// The interface at its `+0x3b0` (table `0x148540850`; ctx `0x11d0` `FUN_144896f40`).
+const CONSUMABLE_INTERFACE: i64 = 0x3b0;
+/// Slot `0x48` of the interface: (interface, consumable): the seconds left of a consumable's
+/// cooldown, a float; 0 with none.
+const CONSUMABLE_LEFT: (i64, u64) = (0x48, 0x1_467f_4370);
+/// The arguments of the cooldown calls.
+const COOLDOWN_KEY_ABILITY: usize = 1;
+const COOLDOWN_ABILITY: usize = 2;
+const COOLDOWN_OUT: usize = 3;
+const COOLDOWN_KEY_ANY_WEAPON: usize = 2;
+/// The end of an ability no cooldown ran for: retail fills each key's map with every ability of
+/// the cooldown table at this end (Observed: `general-other-01`, 98 abilities).
+const NO_COOLDOWN_US: u64 = 1;
+/// The microseconds of a second.
+const US_PER_S: f64 = 1_000_000.0;
+
+/// The raycast state of the spell's place of the newest ability (the client enum of
+/// `ActionConditionSpellSpawnLocationState`, registered by `FUN_142c6aed0`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(i32)]
+pub enum SpellPlace {
+    /// The raycast found no place (`RaycastFailed`).
+    Failed = -1,
+    /// No raycast (`RaycastNone`).
+    #[default]
+    None = 0,
+    /// The raycast runs (`RaycastPending`).
+    Pending = 1,
+    /// The raycast found the place (`RaycastPassed`).
+    Passed = 2,
+}
+
 /// The server's vitals of a player that the script reads.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct PlayerVitals {
@@ -161,21 +314,223 @@ impl PlayerHit {
     }
 }
 
-/// The server's values of a player's components that the script calls for.
+/// A value and its most.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Gauge {
+    /// The value now.
+    pub now: f32,
+    /// The most it can be.
+    pub most: f32,
+}
+
+/// The windows a player's client has open.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlayerWindows {
+    /// The inventory.
+    pub loadout: bool,
+    /// The store.
+    pub store: bool,
+    /// The choice of a mount.
+    pub mount_choice: bool,
+    /// The transmog window.
+    pub transmog: bool,
+}
+
+/// The server's state of a player that the script reads from the player's components, but for
+/// its hits ([`set_hit`]) and cooldowns ([`set_cooldowns`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerState {
+    /// The vitals.
+    pub vitals: PlayerVitals,
+    /// The stamina.
+    pub stamina: Gauge,
+    /// The mana.
+    pub mana: f32,
+    /// What its effects multiply a mana cost by.
+    pub mana_cost_scale: f32,
+    /// The grit.
+    pub grit: Gauge,
+    /// The grit is on.
+    pub grit_active: bool,
+    /// The heart rune charge.
+    pub charge: Gauge,
+    /// The place of the newest ability's spell.
+    pub spell_place: SpellPlace,
+    /// It rides a mount.
+    pub riding: bool,
+    /// The mount's stamina.
+    pub mount_stamina: f32,
+    /// The bag's weight as a share of the encumbrance limit; 0 with no limit.
+    pub encumbrance: f32,
+    /// The open windows.
+    pub windows: PlayerWindows,
+    /// Its hit reactions in a row.
+    pub reactions_in_a_row: u8,
+    /// It has a valid interaction.
+    pub interaction: bool,
+    /// Its item is valid for the thing it gathers.
+    pub gathering_item_valid: bool,
+}
+
+impl Default for PlayerState {
+    /// A player of no values and no effects, with no window open.
+    fn default() -> Self {
+        Self {
+            vitals: PlayerVitals::default(),
+            stamina: Gauge::default(),
+            mana: 0.0,
+            mana_cost_scale: 1.0,
+            grit: Gauge::default(),
+            grit_active: false,
+            charge: Gauge::default(),
+            spell_place: SpellPlace::None,
+            riding: false,
+            mount_stamina: 0.0,
+            encumbrance: 0.0,
+            windows: PlayerWindows::default(),
+            reactions_in_a_row: 0,
+            interaction: false,
+            gathering_item_valid: false,
+        }
+    }
+}
+
+/// An ability on a key of a weapon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MappedAbility {
+    /// The lowercase CRC-32 of its id.
+    pub ability: u32,
+    /// Its key: 0, 1 or 2.
+    pub key: usize,
+    /// It is on the weapon in the hand.
+    pub in_hand: bool,
+}
+
+/// The end of a cooldown an ability started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AbilityEnd {
+    /// The lowercase CRC-32 of the ability's id.
+    pub ability: u32,
+    /// The key (0, 1 or 2) of the press that started it.
+    pub key: usize,
+    /// When it ends, µs of the body's clock ([`super::PlayerBody`]); `u64::MAX`: no end.
+    pub end_us: u64,
+}
+
+/// A player's cooldowns.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlayerCooldowns {
+    /// The body's clock now, µs.
+    pub now_us: u64,
+    /// The abilities on the keys of its weapons.
+    pub mapped: Vec<MappedAbility>,
+    /// The cooldowns that were started.
+    pub started: Vec<AbilityEnd>,
+    /// The end of each consumable's cooldown, µs of the body's clock, by the consumable's CRC.
+    pub consumables: BTreeMap<u32, u64>,
+}
+
+impl PlayerCooldowns {
+    /// The key of `ability`: on the weapon in the hand first, then with `any_weapon` on
+    /// another.
+    fn key_of(&self, ability: u32, any_weapon: bool) -> Option<usize> {
+        let on = |in_hand| {
+            self.mapped
+                .iter()
+                .find(|mapped| mapped.ability == ability && mapped.in_hand == in_hand)
+                .map(|mapped| mapped.key)
+        };
+        on(true).or_else(|| on(false).filter(|_| any_weapon))
+    }
+
+    /// The end of the cooldown of `ability` in the map of `key`, where `table` holds the
+    /// abilities of the cooldown table; `None` for an ability the map does not hold.
+    fn end_of(&self, ability: u32, key: usize, table: &[u32]) -> Option<u64> {
+        self.started
+            .iter()
+            .find(|started| started.ability == ability && started.key == key)
+            .map(|started| started.end_us)
+            .or_else(|| table.contains(&ability).then_some(NO_COOLDOWN_US))
+    }
+
+    /// Whether a cooldown of the map of `key` runs.
+    fn key_runs(&self, key: usize) -> bool {
+        self.started
+            .iter()
+            .any(|started| started.key == key && started.end_us > self.now_us)
+    }
+}
+
+/// The rows of the client's tables that the components look up.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ComponentTables {
+    /// The mana of each cost (`ManaCosts_Player`), by the lowercase CRC-32 of its id.
+    pub mana_costs: BTreeMap<u32, f32>,
+    /// The lowercase CRC-32 of each ability of the cooldown table.
+    pub cooldown_abilities: Vec<u32>,
+}
+
+/// The server's values of a player's components that the script calls for.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Components {
-    /// The vitals ([`set_vitals`]).
-    vitals: PlayerVitals,
+    /// The state ([`set_state`]).
+    state: PlayerState,
+    /// The cooldowns ([`set_cooldowns`]).
+    cooldowns: PlayerCooldowns,
+    /// The table rows ([`set_tables`]).
+    tables: Arc<ComponentTables>,
 }
 
 /// The components of a player the server writes its values to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComponentObjects {
-    /// The live hit record of the `ReactionTrackingComponent`.
-    hit_record: Address,
+    /// The `ReactionTrackingComponent`.
+    reactions: Address,
     /// The `InteractorComponent`.
     interactor: Address,
+    /// The `GritComponent`.
+    grit: Address,
+    /// The `PlayerComponent`.
+    player: Address,
+    /// The `GatheringComponent`.
+    gathering: Address,
 }
+
+/// The slots of a function table the server answers, with the client's method of each.
+type Methods = &'static [(i64, u64)];
+
+/// Each component interface the script calls: the component's cache field, the interface's
+/// field in the component (0 for the component's own table) and its slots.
+const INTERFACES: &[(i64, i64, Methods)] = &[
+    (
+        CACHE_VITALS,
+        VITALS_INTERFACE,
+        &[
+            VITALS_HEALTH,
+            VITALS_MAX_HEALTH,
+            VITALS_DEAD,
+            VITALS_DEATHS_DOOR,
+        ],
+    ),
+    (
+        CACHE_STAMINA,
+        STAMINA_INTERFACE,
+        &[STAMINA_NOW, STAMINA_MOST],
+    ),
+    (CACHE_MANA, 0, &[MANA_COST]),
+    (CACHE_MANA, MANA_INTERFACE, &[MANA_NOW]),
+    (CACHE_GRIT, 0, &[GRIT_NOW, GRIT_MOST]),
+    (CACHE_CHARGE, CHARGE_INTERFACE, &[CHARGE_NOW, CHARGE_MOST]),
+    (CACHE_MAGIC, 0, &[MAGIC_SPELL_PLACE]),
+    (CACHE_MOUNT, MOUNT_INTERFACE, &[MOUNT_RIDING, MOUNT_STAMINA]),
+    (
+        CACHE_PLAYER,
+        PLAYER_INTERFACE,
+        &[PLAYER_ENCUMBERED, PLAYER_LOGGED_ON, PLAYER_LOADOUT_OPEN],
+    ),
+    (CACHE_COOLDOWNS, 0, &[COOLDOWN_END, COOLDOWN_KEY_RUNS]),
+    (CACHE_COOLDOWNS, CONSUMABLE_INTERFACE, &[CONSUMABLE_LEFT]),
+];
 
 /// Fills the components of the ALC's component cache `cache` (the cache's values, one per
 /// pointer field) with no hit and no interaction, and gives each component interface the
@@ -196,29 +551,77 @@ pub(super) fn make(
             .ok_or(MachineError::Offset(field))?
             .address()
     };
-    let vitals = component(CACHE_VITALS)?;
-    let table = host.object();
-    for (slot, method) in [
-        VITALS_HEALTH,
-        VITALS_MAX_HEALTH,
-        VITALS_DEAD,
-        VITALS_DEATHS_DOOR,
-    ] {
-        host.fill(table.at(slot), QWORD, Value::Code(Code::Function(method)))?;
+    for (cached, interface, methods) in INTERFACES {
+        make_table(host, component(*cached)?.at(*interface), methods)?;
     }
-    host.fill(vitals.at(VITALS_INTERFACE), QWORD, Value::Address(table))?;
     let objects = ComponentObjects {
-        hit_record: component(CACHE_REACTION_TRACKING)?.at(REACTION_LIVE_RECORD),
+        reactions: component(CACHE_REACTION_TRACKING)?,
         interactor: component(CACHE_INTERACTOR)?,
+        grit: component(CACHE_GRIT)?,
+        player: component(CACHE_PLAYER)?,
+        gathering: component(CACHE_GATHERING)?,
     };
     set_hit(host, &objects, None)?;
-    set_interaction(host, &objects, false)?;
+    set_state(host, &objects, PlayerState::default())?;
     Ok(objects)
 }
 
-/// Sets the vitals the script reads.
-pub const fn set_vitals(host: &mut PlayerHost, vitals: PlayerVitals) {
-    host.components.vitals = vitals;
+/// Gives the interface at `at` a table of the methods `methods`.
+fn make_table(
+    host: &mut PlayerHost,
+    at: Address,
+    methods: &[(i64, u64)],
+) -> Result<(), MachineError> {
+    let table = host.object();
+    for (slot, method) in methods {
+        host.fill(table.at(*slot), QWORD, Value::Code(Code::Function(*method)))?;
+    }
+    host.fill(at, QWORD, Value::Address(table))
+}
+
+/// Sets the table rows the components look up.
+pub fn set_tables(host: &mut PlayerHost, tables: Arc<ComponentTables>) {
+    host.components.tables = tables;
+}
+
+/// Sets the cooldowns the script reads.
+pub fn set_cooldowns(host: &mut PlayerHost, cooldowns: PlayerCooldowns) {
+    host.components.cooldowns = cooldowns;
+}
+
+/// Sets the state the script reads.
+///
+/// # Errors
+///
+/// Returns [`MachineError`] when a component cannot be written.
+pub fn set_state(
+    host: &mut PlayerHost,
+    objects: &ComponentObjects,
+    state: PlayerState,
+) -> Result<(), MachineError> {
+    host.components.state = state;
+    host.fill(
+        objects.reactions.at(REACTION_COUNT),
+        DWORD,
+        Value::of_float(f32::from(state.reactions_in_a_row)),
+    )?;
+    for (at, flag) in [
+        (objects.interactor.at(INTERACTOR_VALID), state.interaction),
+        (objects.grit.at(GRIT_ACTIVE), state.grit_active),
+        (objects.player.at(PLAYER_IN_STORE), state.windows.store),
+        (
+            objects.player.at(PLAYER_MOUNT_CHOICE),
+            state.windows.mount_choice,
+        ),
+        (objects.player.at(PLAYER_TRANSMOG), state.windows.transmog),
+        (
+            objects.gathering.at(GATHERING_ITEM_VALID),
+            state.gathering_item_valid,
+        ),
+    ] {
+        write_flag(host, at, flag)?;
+    }
+    Ok(())
 }
 
 /// Sets the hit the player takes in the next update; `None` for none. The client puts a hit
@@ -233,20 +636,7 @@ pub fn set_hit(
     objects: &ComponentObjects,
     hit: Option<&PlayerHit>,
 ) -> Result<(), MachineError> {
-    write_hit(host, objects.hit_record, hit)
-}
-
-/// Sets whether the player has a valid interaction.
-///
-/// # Errors
-///
-/// Returns [`MachineError`] when the component cannot be written.
-pub fn set_interaction(
-    host: &mut PlayerHost,
-    objects: &ComponentObjects,
-    valid: bool,
-) -> Result<(), MachineError> {
-    write_flag(host, objects.interactor.at(INTERACTOR_VALID), valid)
+    write_hit(host, objects.reactions.at(REACTION_LIVE_RECORD), hit)
 }
 
 /// Writes `hit` to the hit record `record`: a window of the hit open, or closed with no hit.
@@ -289,24 +679,155 @@ fn write_flag(host: &mut PlayerHost, at: Address, flag: bool) -> Result<(), Mach
     host.fill(at, BYTE, Value::Bits(u128::from(flag)))
 }
 
-/// The answer to a call of a method [`make`] put in a table; `None` for any other call.
+/// The answer to a call of a method [`make`] put in a table, or of a function that reads a
+/// component; `None` for any other call.
 pub(super) fn answer(
-    machine: &Machine<'_, PlayerHost>,
+    machine: &mut Machine<'_, PlayerHost>,
     target: Target,
-    _arguments: &Arguments,
+    arguments: &Arguments,
 ) -> Option<Result<Returned, MachineError>> {
     let Target::Code(Code::Function(method)) = target else {
         return None;
     };
-    let vitals = machine.host.components.vitals;
+    let state = machine.host.components.state;
     let returned = match method {
-        _ if method == VITALS_HEALTH.1 => float(vitals.health),
-        _ if method == VITALS_MAX_HEALTH.1 => float(vitals.max_health),
-        _ if method == VITALS_DEAD.1 => flag(vitals.dead),
-        _ if method == VITALS_DEATHS_DOOR.1 => flag(vitals.deaths_door),
+        _ if method == VITALS_HEALTH.1 => float(state.vitals.health),
+        _ if method == VITALS_MAX_HEALTH.1 => float(state.vitals.max_health),
+        _ if method == VITALS_DEAD.1 => flag(state.vitals.dead),
+        _ if method == VITALS_DEATHS_DOOR.1 => flag(state.vitals.deaths_door),
+        _ if method == STAMINA_NOW.1 => float(state.stamina.now),
+        _ if method == STAMINA_MOST.1 => float(state.stamina.most),
+        _ if method == MANA_NOW.1 => float(state.mana),
+        _ if method == MANA_COST.1 => return Some(mana_cost(machine, arguments)),
+        STAT_MULTIPLIER => return Some(stat_multiplier(machine, arguments)),
+        _ if method == GRIT_NOW.1 => float(state.grit.now),
+        _ if method == GRIT_MOST.1 => float(state.grit.most),
+        _ if method == CHARGE_NOW.1 => float(state.charge.now),
+        _ if method == CHARGE_MOST.1 => float(state.charge.most),
+        _ if method == MAGIC_SPELL_PLACE.1 => Returned::integer(Value::Bits(u128::from(
+            (state.spell_place as i32).cast_unsigned(),
+        ))),
+        _ if method == MOUNT_RIDING.1 => flag(state.riding),
+        _ if method == MOUNT_STAMINA.1 => float(state.mount_stamina),
+        _ if method == PLAYER_ENCUMBERED.1 => {
+            return Some(
+                arguments.floats[ENCUMBERED_SHARE]
+                    .float()
+                    .map(|share| flag(share >= 0.0 && state.encumbrance > share)),
+            );
+        }
+        _ if method == PLAYER_LOGGED_ON.1 => flag(true),
+        _ if method == PLAYER_LOADOUT_OPEN.1 => flag(state.windows.loadout),
+        ALC_SERVER_STATE => return Some(own_state(machine, arguments)),
+        _ if method == COOLDOWN_END.1 => return Some(cooldown_end(machine, arguments)),
+        _ if method == COOLDOWN_KEY_RUNS.1 => return Some(cooldown_key_runs(machine, arguments)),
+        _ if method == CONSUMABLE_LEFT.1 => return Some(consumable_left(machine, arguments)),
         _ => return None,
     };
     Some(Ok(returned))
+}
+
+/// Answers [`ALC_SERVER_STATE`].
+fn own_state(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let table = machine
+        .read(arguments.integers[0].memory()?, QWORD)?
+        .address()?;
+    let slot = ALC_OWN_STATE_ENTRY;
+    machine.call(Target::Slot { table, slot }, arguments)
+}
+
+/// Answers [`MANA_COST`].
+fn mana_cost(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let id = machine.read(arguments.integers[1].memory()?, DWORD)?;
+    let costs = &machine.host.components.tables.mana_costs;
+    let cost = costs.get(&crc(id)?).copied();
+    if let Some(cost) = cost {
+        let out = arguments.integers[MANA_COST_OUT].memory()?;
+        machine.write(out, DWORD, Value::of_float(cost))?;
+    }
+    Ok(flag(cost.is_some()))
+}
+
+/// Answers [`STAT_MULTIPLIER`] for the mana cost.
+fn stat_multiplier(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let stat = machine.read(arguments.integers[STAT_ARGUMENT].memory()?, BYTE)?;
+    if stat.bits()? != STAT_MANA_COST {
+        return Err(MachineError::NoCall(Target::Code(Code::Function(
+            STAT_MULTIPLIER,
+        ))));
+    }
+    let scale = Value::of_float(machine.host.components.state.mana_cost_scale);
+    machine.write(arguments.integers[0].memory()?, DWORD, scale)?;
+    Ok(flag(true))
+}
+
+/// Answers [`COOLDOWN_END`].
+fn cooldown_end(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let any_weapon = arguments.stack.first().copied().unwrap_or(Value::Bits(0));
+    let Components {
+        cooldowns, tables, ..
+    } = &machine.host.components;
+    let ability = crc(arguments.integers[COOLDOWN_ABILITY])?;
+    let end_us = cooldowns
+        .key_of(
+            crc(arguments.integers[COOLDOWN_KEY_ABILITY])?,
+            is_set(any_weapon)?,
+        )
+        .and_then(|key| cooldowns.end_of(ability, key, &tables.cooldown_abilities));
+    if let Some(end_us) = end_us {
+        let out = arguments.integers[COOLDOWN_OUT].memory()?;
+        machine.write(out, QWORD, Value::Bits(u128::from(end_us)))?;
+    }
+    Ok(flag(end_us.is_some()))
+}
+
+/// Answers [`COOLDOWN_KEY_RUNS`].
+fn cooldown_key_runs(
+    machine: &Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let cooldowns = &machine.host.components.cooldowns;
+    let key = cooldowns.key_of(
+        crc(arguments.integers[COOLDOWN_KEY_ABILITY])?,
+        is_set(arguments.integers[COOLDOWN_KEY_ANY_WEAPON])?,
+    );
+    Ok(flag(key.is_some_and(|key| cooldowns.key_runs(key))))
+}
+
+/// Answers [`CONSUMABLE_LEFT`].
+fn consumable_left(
+    machine: &Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let cooldowns = &machine.host.components.cooldowns;
+    let end_us = cooldowns.consumables.get(&crc(arguments.integers[1])?);
+    let left_us = end_us.map_or(0, |end_us| end_us.saturating_sub(cooldowns.now_us));
+    // A cooldown of some minutes.
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    let left_s = (left_us as f64 / US_PER_S) as f32;
+    Ok(float(left_s))
+}
+
+/// The CRC in the low 32 bits of `value`.
+fn crc(value: Value) -> Result<u32, MachineError> {
+    u32::try_from(value.bits()? & u128::from(u32::MAX)).map_err(|_| MachineError::NotBits(value))
+}
+
+/// Whether the byte argument `value` is set.
+fn is_set(value: Value) -> Result<bool, MachineError> {
+    Ok(value.bits()? & u128::from(u8::MAX) != 0)
 }
 
 /// A float result (xmm0).
@@ -353,10 +874,12 @@ mod tests {
 
 #[cfg(all(test, feature = "local-data"))]
 mod local_data_tests {
+    use nw_messages::SlotBits;
+
     use super::*;
     use crate::slayer_script::layers::call_method;
     use crate::slayer_script::layers::local_data_tests::player;
-    use crate::slayer_script::{Address, PlayerObjects};
+    use crate::slayer_script::{Address, PlayerGear, PlayerObjects, WornItem, set_gear};
 
     /// The ctx entries the tests call (tools repository `slayer-ctx/slots.tsv`).
     const CTX_DEAD: i64 = 0x1320;
@@ -364,12 +887,39 @@ mod local_data_tests {
     const CTX_HEALTH_SHARE: i64 = 0x1370;
     const CTX_HIT_FORCED: i64 = 0x11a0;
     const CTX_VALID_INTERACTION: i64 = 0x1248;
-    /// The compare kinds of ctx `0x1370`: below and above.
+    const CTX_STAMINA: i64 = 0x1000;
+    const CTX_STAMINA_SHARE: i64 = 0x1008;
+    const CTX_MANA: i64 = 0xfe8;
+    const CTX_MANA_COST: i64 = 0xff8;
+    const CTX_GRIT: i64 = 0x1098;
+    const CTX_CHARGE: i64 = 0x10b0;
+    const CTX_SPELL_PLACE: i64 = 0x10e0;
+    const CTX_COOLDOWN: i64 = 0x11c0;
+    const CTX_GATHERING_ITEM: i64 = 0x1238;
+    const CTX_ENCUMBERED: i64 = 0x1330;
+    const CTX_LOGGED_OFF: i64 = 0x13d8;
+    const CTX_REACTIONS: i64 = 0x14b0;
+    const CTX_LOADOUT: i64 = 0x14d0;
+    const CTX_MOUNTED: i64 = 0x1580;
+    const CTX_MOUNT_CHOICE: i64 = 0x1598;
+    const CTX_IN_STORE: i64 = 0x15d8;
+    const CTX_TRANSMOG: i64 = 0x15e0;
+    const CTX_MOUNT_STAMINA: i64 = 0x1640;
+    /// The compare kinds of the ctx's number tests: below, above and at least.
     const BELOW: u128 = 1;
     const ABOVE: u128 = 3;
+    const AT_LEAST: u128 = 4;
     /// The float argument register of the health share's number (xmm2).
     const NUMBER_ARGUMENT: usize = 2;
-    const FULL_HEALTH: f32 = 1000.0;
+    const FULL: f32 = 1000.0;
+    /// The bit of the input record's flag word that says it rides.
+    const RECORD_RIDES: u128 = 1 << 22;
+    /// Where a name the script passes holds its CRC.
+    const NAME_CRC: i64 = 8;
+    /// Where it holds its text.
+    const NAME_TEXT: i64 = 0xc;
+    /// The paperdoll slot alias of the main-hand weapon in the hand, as the script passes it.
+    const ACTIVE_MAIN_HAND: u128 = 0x34;
 
     /// Whether the ctx entry `slot` of `objects` is true, with `arguments` after the ctx.
     fn holds(
@@ -382,6 +932,59 @@ mod local_data_tests {
         returned.integer.bits().unwrap() & 0xff != 0
     }
 
+    /// Calls the ctx entry `slot` with the integers `integers` and the floats `floats` after the
+    /// ctx, each at its argument number.
+    fn call(
+        machine: &mut Machine<'_, PlayerHost>,
+        ctx: Address,
+        slot: i64,
+        integers: &[(usize, Value)],
+        floats: &[(usize, f32)],
+    ) -> Returned {
+        let mut arguments = Arguments::integers(&[Value::Address(ctx)]);
+        for (number, value) in integers {
+            match number.checked_sub(arguments.integers.len()) {
+                None => arguments.integers[*number] = *value,
+                Some(stacked) => {
+                    arguments
+                        .stack
+                        .resize(arguments.stack.len().max(stacked + 1), Value::Bits(0));
+                    arguments.stack[stacked] = *value;
+                }
+            }
+        }
+        for (number, value) in floats {
+            arguments.floats[*number] = Value::of_float(*value);
+        }
+        let table = machine.read(ctx, QWORD).unwrap().address().unwrap();
+        machine
+            .call(Target::Slot { table, slot }, &arguments)
+            .unwrap()
+    }
+
+    /// Whether a call's al is set.
+    fn is_true(returned: Returned) -> bool {
+        returned.integer.bits().unwrap() & 0xff != 0
+    }
+
+    /// The float the ctx entry `slot` gives.
+    fn number(
+        machine: &mut Machine<'_, PlayerHost>,
+        ctx: Address,
+        slot: i64,
+        integers: &[(usize, Value)],
+    ) -> f32 {
+        call(machine, ctx, slot, integers, &[])
+            .float
+            .float()
+            .unwrap()
+    }
+
+    /// Sets the state `state` on the player.
+    fn give(machine: &mut Machine<'_, PlayerHost>, objects: &PlayerObjects, state: PlayerState) {
+        set_state(&mut machine.host, &objects.components, state).unwrap();
+    }
+
     /// Whether the health share compares with `number` as `compare` says (ctx `0x1370`).
     fn health_share(
         machine: &mut Machine<'_, PlayerHost>,
@@ -389,21 +992,21 @@ mod local_data_tests {
         compare: u128,
         number: f32,
     ) -> bool {
-        let mut arguments = Arguments::integers(&[Value::Address(ctx), Value::Bits(compare)]);
-        arguments.floats[NUMBER_ARGUMENT] = Value::of_float(number);
-        let table = machine.read(ctx, QWORD).unwrap().address().unwrap();
-        let target = Target::Slot {
-            table,
-            slot: CTX_HEALTH_SHARE,
-        };
-        machine
-            .call(target, &arguments)
-            .unwrap()
-            .integer
-            .bits()
-            .unwrap()
-            & 0xff
-            != 0
+        is_true(call(
+            machine,
+            ctx,
+            CTX_HEALTH_SHARE,
+            &[(1, Value::Bits(compare))],
+            &[(NUMBER_ARGUMENT, number)],
+        ))
+    }
+
+    /// A player of the vitals `vitals`.
+    fn of_vitals(vitals: PlayerVitals) -> PlayerState {
+        PlayerState {
+            vitals,
+            ..PlayerState::default()
+        }
     }
 
     /// The client's own dead and death's door tests read the server's vitals.
@@ -413,22 +1016,18 @@ mod local_data_tests {
         let alive = [Value::Bits(0)];
         assert!(!holds(&mut machine, &objects, CTX_DEAD, &alive));
         assert!(!holds(&mut machine, &objects, CTX_DEATHS_DOOR, &alive));
-        set_vitals(
-            &mut machine.host,
-            PlayerVitals {
-                deaths_door: true,
-                ..PlayerVitals::default()
-            },
-        );
+        let deaths_door = PlayerVitals {
+            deaths_door: true,
+            ..PlayerVitals::default()
+        };
+        give(&mut machine, &objects, of_vitals(deaths_door));
         assert!(!holds(&mut machine, &objects, CTX_DEAD, &alive));
         assert!(holds(&mut machine, &objects, CTX_DEATHS_DOOR, &alive));
-        set_vitals(
-            &mut machine.host,
-            PlayerVitals {
-                dead: true,
-                ..PlayerVitals::default()
-            },
-        );
+        let dead = PlayerVitals {
+            dead: true,
+            ..PlayerVitals::default()
+        };
+        give(&mut machine, &objects, of_vitals(dead));
         assert!(holds(&mut machine, &objects, CTX_DEAD, &alive));
     }
 
@@ -436,18 +1035,299 @@ mod local_data_tests {
     #[test]
     fn the_script_reads_the_health_share_from_the_vitals() {
         let (mut machine, objects) = player();
-        set_vitals(
-            &mut machine.host,
-            PlayerVitals {
-                health: FULL_HEALTH / 4.0,
-                max_health: FULL_HEALTH,
-                ..PlayerVitals::default()
-            },
-        );
+        let quarter = PlayerVitals {
+            health: FULL / 4.0,
+            max_health: FULL,
+            ..PlayerVitals::default()
+        };
+        give(&mut machine, &objects, of_vitals(quarter));
         assert!(health_share(&mut machine, objects.ctx, BELOW, 0.3));
         assert!(!health_share(&mut machine, objects.ctx, BELOW, 0.2));
         assert!(health_share(&mut machine, objects.ctx, ABOVE, 0.2));
         assert!(!health_share(&mut machine, objects.ctx, ABOVE, 0.3));
+    }
+
+    /// The client's own stamina, mana, grit, charge and mount stamina reads give the server's
+    /// numbers, and their shares.
+    #[test]
+    fn the_script_reads_the_server_s_gauges() {
+        let (mut machine, objects) = player();
+        let gauge = |now| Gauge { now, most: FULL };
+        let state = PlayerState {
+            stamina: gauge(250.0),
+            mana: 40.0,
+            grit: gauge(500.0),
+            grit_active: true,
+            charge: gauge(750.0),
+            mount_stamina: 30.0,
+            ..PlayerState::default()
+        };
+        give(&mut machine, &objects, state);
+        let ctx = objects.ctx;
+        let on = Value::Bits(1);
+        let mut read =
+            |slot, integers: &[(usize, Value)]| number(&mut machine, ctx, slot, integers);
+        assert_eq!(read(CTX_STAMINA, &[]), 250.0);
+        assert_eq!(read(CTX_STAMINA_SHARE, &[]), 0.25);
+        assert_eq!(read(CTX_MANA, &[]), 40.0);
+        assert_eq!(read(CTX_GRIT, &[(1, on)]), 500.0);
+        assert_eq!(read(CTX_GRIT, &[(1, on), (2, on)]), 0.5);
+        assert_eq!(read(CTX_CHARGE, &[]), 750.0);
+        assert_eq!(read(CTX_CHARGE, &[(1, on)]), 75.0);
+        assert_eq!(read(CTX_MOUNT_STAMINA, &[]), 30.0);
+        let off = PlayerState {
+            grit_active: false,
+            ..state
+        };
+        give(&mut machine, &objects, off);
+        assert_eq!(number(&mut machine, ctx, CTX_GRIT, &[(1, on)]), 0.0);
+        assert_eq!(number(&mut machine, ctx, CTX_GRIT, &[]), 500.0);
+    }
+
+    /// Each window, spell place and gathering test of the client reads its own
+    /// value of the server's state.
+    #[test]
+    fn each_of_the_script_s_state_tests_reads_its_own_value() {
+        type Change = fn(&mut PlayerState);
+        let passed = Value::Bits(u128::from((SpellPlace::Passed as i32).cast_unsigned()));
+        let failed = Value::Bits(u128::from((SpellPlace::Failed as i32).cast_unsigned()));
+        let tests: [(i64, Option<Value>, Change); 8] = [
+            (CTX_IN_STORE, None, |state| state.windows.store = true),
+            (CTX_MOUNT_CHOICE, None, |state| {
+                state.windows.mount_choice = true;
+            }),
+            (CTX_TRANSMOG, None, |state| state.windows.transmog = true),
+            (CTX_LOADOUT, None, |state| state.windows.loadout = true),
+            (CTX_SPELL_PLACE, Some(passed), |state| {
+                state.spell_place = SpellPlace::Passed;
+            }),
+            (CTX_SPELL_PLACE, Some(failed), |state| {
+                state.spell_place = SpellPlace::Failed;
+            }),
+            (CTX_GATHERING_ITEM, None, |state| {
+                state.gathering_item_valid = true;
+            }),
+            (CTX_VALID_INTERACTION, None, |state| {
+                state.interaction = true
+            }),
+        ];
+        let (mut machine, objects) = player();
+        for (changed, (_, _, change)) in tests.iter().enumerate() {
+            let mut state = PlayerState::default();
+            change(&mut state);
+            give(&mut machine, &objects, state);
+            for (asked, (slot, argument, _)) in tests.iter().enumerate() {
+                assert_eq!(
+                    holds(&mut machine, &objects, *slot, argument.as_slice()),
+                    asked == changed,
+                    "ctx {slot:#x} with the state of test {changed}"
+                );
+            }
+        }
+        assert!(!holds(&mut machine, &objects, CTX_LOGGED_OFF, &[]));
+    }
+
+    /// The bag's weight is above a share of the limit, and the reactions in a row reach a count,
+    /// as the client's own tests ask.
+    #[test]
+    fn the_script_reads_the_encumbrance_and_the_reactions_in_a_row() {
+        let (mut machine, objects) = player();
+        let state = PlayerState {
+            encumbrance: 0.8,
+            reactions_in_a_row: 2,
+            ..PlayerState::default()
+        };
+        give(&mut machine, &objects, state);
+        let mut above = |share| {
+            is_true(call(
+                &mut machine,
+                objects.ctx,
+                CTX_ENCUMBERED,
+                &[],
+                &[(1, share)],
+            ))
+        };
+        assert!(above(0.7));
+        assert!(!above(0.8));
+        assert!(!above(1.0));
+        let mut reached =
+            |count| holds(&mut machine, &objects, CTX_REACTIONS, &[Value::Bits(count)]);
+        assert!(reached(2));
+        assert!(!reached(3));
+    }
+
+    /// The client's mounted test needs the ride of the input record and of the server.
+    #[test]
+    fn the_script_reads_the_ride_from_the_record_and_the_server() {
+        let (mut machine, objects) = player();
+        let riding = PlayerState {
+            riding: true,
+            ..PlayerState::default()
+        };
+        give(&mut machine, &objects, riding);
+        assert!(!holds(&mut machine, &objects, CTX_MOUNTED, &[]));
+        machine
+            .host
+            .fill(objects.record, DWORD, Value::Bits(RECORD_RIDES))
+            .unwrap();
+        assert!(holds(&mut machine, &objects, CTX_MOUNTED, &[]));
+        give(&mut machine, &objects, PlayerState::default());
+        assert!(!holds(&mut machine, &objects, CTX_MOUNTED, &[]));
+    }
+
+    /// Puts a sword in the player's hand.
+    fn draw_sword(machine: &mut Machine<'_, PlayerHost>, objects: &PlayerObjects) {
+        const MAIN_HAND_1: u32 = 0x18;
+        let gear = PlayerGear {
+            active: SlotBits::of([MAIN_HAND_1]),
+            worn: vec![WornItem {
+                slot: MAIN_HAND_1,
+                classes: vec!["Sword".to_owned()],
+            }],
+            ..PlayerGear::default()
+        };
+        set_gear(machine, objects, &gear).unwrap();
+    }
+
+    /// A name of the CRC `crc`, as the script passes one.
+    fn name_of(machine: &mut Machine<'_, PlayerHost>, crc: u32) -> Value {
+        let name = machine.host.object();
+        machine
+            .host
+            .fill(name.at(NAME_CRC), DWORD, Value::Bits(u128::from(crc)))
+            .unwrap();
+        machine
+            .host
+            .fill(name.at(NAME_TEXT), BYTE, Value::Bits(0))
+            .unwrap();
+        Value::Address(name)
+    }
+
+    /// The client's mana test compares the server's mana with the cost row times the player's
+    /// cost multiplier, and is false for a cost the table does not hold.
+    #[test]
+    fn the_script_compares_the_mana_with_the_cost_row() {
+        const COST: u32 = 0x77;
+        const NO_COST: u32 = 0x88;
+        let (mut machine, objects) = player();
+        draw_sword(&mut machine, &objects);
+        set_tables(
+            &mut machine.host,
+            Arc::new(ComponentTables {
+                mana_costs: BTreeMap::from([(COST, 50.0)]),
+                ..ComponentTables::default()
+            }),
+        );
+        let mut pays = |cost, mana_cost_scale| {
+            let state = PlayerState {
+                mana: 40.0,
+                mana_cost_scale,
+                ..PlayerState::default()
+            };
+            give(&mut machine, &objects, state);
+            let name = name_of(&mut machine, cost);
+            holds(
+                &mut machine,
+                &objects,
+                CTX_MANA_COST,
+                &[name, Value::Bits(AT_LEAST), Value::Bits(ACTIVE_MAIN_HAND)],
+            )
+        };
+        assert!(!pays(COST, 1.0));
+        assert!(pays(COST, 0.5));
+        assert!(!pays(NO_COST, 1.0));
+    }
+
+    /// Whether the client's cooldown test of `ability` holds: its end compares above now, for
+    /// the weapon slot in the hand (ctx `0x11c0` as the script calls it).
+    fn cools(
+        machine: &mut Machine<'_, PlayerHost>,
+        ctx: Address,
+        ability: u32,
+        any_weapon: bool,
+        endless: bool,
+    ) -> bool {
+        let name = name_of(machine, ability);
+        is_true(call(
+            machine,
+            ctx,
+            CTX_COOLDOWN,
+            &[
+                (1, name),
+                (2, Value::Bits(ACTIVE_MAIN_HAND)),
+                (3, Value::Bits(u128::from(endless))),
+                (4, Value::Bits(u128::from(any_weapon))),
+                (5, Value::Bits(ABOVE)),
+            ],
+            &[],
+        ))
+    }
+
+    /// The client's cooldown test reads the end of the ability in the map of its key: on the
+    /// weapon in the hand, or on any weapon when asked.
+    #[test]
+    fn the_script_reads_a_cooldown_of_the_ability_s_key() {
+        const RUNS: u32 = 0x11;
+        const ENDED: u32 = 0x22;
+        const PUT_AWAY: u32 = 0x33;
+        const ENDLESS: u32 = 0x44;
+        const NOT_IN_TABLE: u32 = 0x55;
+        const NOT_MAPPED: u32 = 0x66;
+        const NOW_US: u64 = 1_000_000;
+        let (mut machine, objects) = player();
+        draw_sword(&mut machine, &objects);
+        let mapped = |ability, key, in_hand| MappedAbility {
+            ability,
+            key,
+            in_hand,
+        };
+        let started = |ability, key, end_us| AbilityEnd {
+            ability,
+            key,
+            end_us,
+        };
+        set_tables(
+            &mut machine.host,
+            Arc::new(ComponentTables {
+                cooldown_abilities: vec![RUNS, ENDED, PUT_AWAY, ENDLESS, NOT_MAPPED],
+                ..ComponentTables::default()
+            }),
+        );
+        set_cooldowns(
+            &mut machine.host,
+            PlayerCooldowns {
+                now_us: NOW_US,
+                mapped: vec![
+                    mapped(RUNS, 0, true),
+                    mapped(ENDED, 1, true),
+                    mapped(ENDLESS, 2, true),
+                    mapped(NOT_IN_TABLE, 0, true),
+                    mapped(PUT_AWAY, 0, false),
+                ],
+                started: vec![
+                    started(RUNS, 0, NOW_US + 1),
+                    started(ENDED, 1, NOW_US),
+                    started(PUT_AWAY, 0, NOW_US + 1),
+                    started(ENDLESS, 2, u64::MAX),
+                    started(NOT_MAPPED, 1, NOW_US + 1),
+                ],
+                consumables: BTreeMap::new(),
+            },
+        );
+        let mut cools =
+            |ability, any, endless| cools(&mut machine, objects.ctx, ability, any, endless);
+        assert!(cools(RUNS, false, false));
+        assert!(!cools(ENDED, false, false));
+        assert!(cools(ENDLESS, false, false));
+        assert!(cools(ENDLESS, false, true));
+        assert!(!cools(RUNS, false, true));
+        assert!(!cools(PUT_AWAY, false, false));
+        assert!(cools(PUT_AWAY, true, false));
+        assert!(!cools(NOT_MAPPED, true, false));
+        assert!(
+            cools(NOT_IN_TABLE, false, false),
+            "a cooldown of its key runs"
+        );
     }
 
     /// A hit opens the window the client's own hit reads need, for one update, and closes
@@ -472,14 +1352,5 @@ mod local_data_tests {
         set_hit(&mut machine.host, &objects.components, Some(&forced)).unwrap();
         set_hit(&mut machine.host, &objects.components, None).unwrap();
         assert!(!holds(&mut machine, &objects, CTX_HIT_FORCED, &[]));
-    }
-
-    /// The client's own interaction read gives the server's value.
-    #[test]
-    fn the_script_reads_a_valid_interaction() {
-        let (mut machine, objects) = player();
-        assert!(!holds(&mut machine, &objects, CTX_VALID_INTERACTION, &[]));
-        set_interaction(&mut machine.host, &objects.components, true).unwrap();
-        assert!(holds(&mut machine, &objects, CTX_VALID_INTERACTION, &[]));
     }
 }
