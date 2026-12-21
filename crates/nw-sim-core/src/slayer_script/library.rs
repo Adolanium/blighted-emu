@@ -175,7 +175,7 @@ pub enum Library {
 
 /// The environment: its object, made the first time the code asks for it, and its variables,
 /// by name CRC: the holder of each.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Environment {
     object: Option<Address>,
     holders: BTreeMap<u32, Address>,

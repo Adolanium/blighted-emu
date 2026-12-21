@@ -556,7 +556,7 @@ const NO_KINDS: [u8; 2] = [0, 0];
 const RECORD_EMOTE: i64 = 0x474;
 
 /// A host object: the bytes the server filled or the client's code wrote, and where they are.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct Object {
     bytes: Pieces,
     filled: Spans,
@@ -594,7 +594,7 @@ impl InputState {
 }
 
 /// The server's objects of one player script.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PlayerHost {
     objects: Vec<Object>,
     entity: u64,
@@ -2352,6 +2352,19 @@ mod local_data_tests {
         assert_eq!(low_byte(ctx_slot(&mut machine, &objects, BUILDING, &[])), 0);
         set_builder(&mut machine.host, &objects, nw_messages::BUILDER_BUILDING).unwrap();
         assert_eq!(low_byte(ctx_slot(&mut machine, &objects, BUILDING, &[])), 1);
+    }
+
+    /// A clone of a made player is a player of its own: what the server sets on the clone does
+    /// not reach the first one.
+    #[test]
+    fn a_cloned_player_keeps_its_own_state() {
+        const BUILDING: i64 = 0x13b8;
+        let script = PlayerScript::load(&repo_layout()).unwrap();
+        let (mut machine, objects) = player_machine(&script);
+        let mut clone = machine.clone();
+        set_builder(&mut clone.host, &objects, nw_messages::BUILDER_BUILDING).unwrap();
+        assert_eq!(low_byte(ctx_slot(&mut clone, &objects, BUILDING, &[])), 1);
+        assert_eq!(low_byte(ctx_slot(&mut machine, &objects, BUILDING, &[])), 0);
     }
 
     /// A status effect the script puts on (the ctx's entry `0xb58`) goes to the server's status
