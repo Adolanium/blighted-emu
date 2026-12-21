@@ -3453,7 +3453,11 @@
               "proof": "bots"
             },
             {
-              "check": "Spawns whose creature no source names still get a bare card: mostly objects and encounters the open map does not run. Unknown for the rest.",
+              "check": "Spawns whose creature no capture showed get a look made from their creature slice (2026-12-20, tests): the mob prefab table now holds a prefab for every creature slice of the game data, keyed by the slice's own row and every row a spawner gives it (alone or as one entry of an alias, world event and encounter slices too). A spawn that stands on a placed slice shows that slice. On the open world and the game mode levels, spawns without a look fell from 223,282 of 288 kinds to 370 of 12 kinds.",
+              "proof": "tests"
+            },
+            {
+              "check": "12 kinds still get no look (370 spawns): hazards, beams, a piston and boss objects that stand inside a larger placed slice (no placed slice stands on their spawn), and two rows whose level spawners name no creature slice with their row.",
               "proof": "none"
             },
             {
@@ -7131,6 +7135,7 @@
     }
   ],
   "nextSteps": [
+    "**Live check of mob looks from slices (2026-12-20):** rebuild `content-tool mob-prefabs` (with the captures) and `content-tool creature-animations` in the main content folder, then restart the PC stack. Mobs that showed as nothing before should show: for example `Corruption_Heavy_DT5` and `DamnedHound_DT6` (Darkness events), the Edengrove yeti cave wolves, the Reekwater powder keg sailors and the Season 2 sulfur elemental waves.",
     "**Live test of a death in an open world trial (2026-12-19):** enter the Lost Legacy trial and die there. Respawn: the player should stand at the trial's start, by the door inside the trial, not at a camp outside. Then leave the trial by its menu: the player should stand on the ground at the door outside.",
     "**Live test of the Lost Legacy trial boss (2026-12-19):** rebuild the content with `content-tool dungeon-scripts` and `content-tool ai-data` first. Live 2026-12-20: the intro, skip, hits, kill and task worked; the life bar did not show. Next run (with the no-category card fix): the boss should show his life bar. Other expedition mobs should keep theirs. Send the server log and a client trace of the run.",
     "**Admin panel stages 2 to 4 (2026-12-19):** replay in Captures (and the Live 3D tab goes), Apply on every stack with the restart setting, Records fix, Creatures (the Studio mob page) redesign, mob behaviour from retail, and To-do as Issues and coverage. Plan: the shared notes folder, admin-tabs-review-2026-12-19.md.",
@@ -7279,6 +7284,7 @@
     "**Fountain climb (open, 2026-12-17):** a climb onto a town water fountain looks wrong on our server. Record the same climb on retail with the capture app and a client trace, then on our server, and compare the two before any fix."
   ],
   "done": [
+    "**Mob looks from slices (2026-12-20):** a mob kind that no capture showed now gets its spawn card and members from its creature slice in the game data, so the client can show it. The rule matches retail cards on most captured kinds. Tests only; not seen live yet.",
     "**Trial game mode (2026-12-20):** soul trials and raid trials now get the same hidden game mode object retail sends: the trial's objective, its timers and the player's trial flags (no durability loss, revive on exit). A player who leaves a trial dead now comes back to life, so the exit no longer waits for a respawn. Expeditions now name their objective from their own object, as the client expects. Tests only; not played live yet.",
     "**Trial steps and boss fight (2026-12-20):** the soul trial and raid trial tracker now shows its steps and moves like retail: walking into the right place, an encounter or stage ending, the Lost Legacy crown and the boss kill each tick off their step. A daily run ends every step but the exit at the boss kill; a story run ends up to the boss step. The boss fight flag now comes on when the boss starts its fight and goes at a wipe reset or a daily kill, as in the retail recordings.",
     "**Cutscene shield (2026-12-20):** a player in a cutscene now takes no damage, and the client shows it, as in the retail recordings: on in the open world, the expeditions, the catacombs and most trials; off in the tutorial and the four trials whose cutscenes never shielded. Asena (The Wolf's Den) no longer shows Immune; she takes no hits in her intro, her two channels and the Morgaine scene.",
@@ -7677,5 +7683,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-20",
-  "lastCommit": "074302d2"
+  "lastCommit": "35f5c68c"
 }
