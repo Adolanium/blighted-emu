@@ -199,10 +199,10 @@ const PRONE_DESIRED_TAG: &str = "Prone_Desired";
 /// the wire, `r_R3_F`; the player's reaction table (`playerreactiontableharness.actionlist`) plays
 /// `r_R3_F` for a hit of power level 3 from the front, and the server-started `Reaction` takes a
 /// hit of power level 1 to 3 that no block met (`playeractions_reaction.actionlist`).
-const PULL_POWER_LEVEL: u32 = 3;
+pub(super) const PULL_POWER_LEVEL: u32 = 3;
 /// The side of the pull's hit, degrees clockwise of the facing: straight ahead (the reaction
 /// table's `damaged_front`, the `F` of `r_R3_F`).
-const PULL_ANGLE_DEG: f32 = 0.0;
+pub(super) const PULL_ANGLE_DEG: f32 = 0.0;
 
 /// The player's script runner ([`super::cage`]): its state, what it played after the newest
 /// record, and what the own states sent of it.

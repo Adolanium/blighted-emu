@@ -40,6 +40,7 @@ use nw_content::status_effects::StatusEffectRules;
 use nw_formats::mannequin::{CageWorld, EngineTest, StatusTest};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_sim_core::cage_body::{BodyFacts, Damage, GritLevel};
+use nw_sim_core::slayer_script::components::PlayerHit;
 use nw_sim_core::{EquipLoad, yaw_gap, yaw_toward};
 
 use super::attack::{Blow, INPUT_RECORD_MS, Vitals};
@@ -158,9 +159,9 @@ impl ReactionCount {
     /// No hit since the last dodge.
     pub(super) const NONE: Self = Self(0.0);
 
-    /// A full-body reaction of a hit of `increment` started.
-    fn add(&mut self, increment: f32) {
-        self.0 += increment;
+    /// The count with a full-body reaction of a hit of `increment`.
+    fn with(self, increment: f32) -> Self {
+        Self(self.0 + increment)
     }
 
     /// Whether a dodge breaks the reaction out (`StunToBreakout=2`).
@@ -404,6 +405,9 @@ impl SimWorld {
             reacting,
         };
         let action = hit.action(blow.power_level);
+        // The hits of the reaction, this one with a full-body reaction of its own.
+        let increment = action.as_ref().map_or(0.0, |_| blow.breakout);
+        let reactions = vitals.reaction_count.with(increment).count().max(1);
         // The row of the reaction table: the first whose power level and tests hold, each test
         // with the runner's answer ([`HitAnswers`]).
         let row = {
@@ -411,6 +415,19 @@ impl SimWorld {
                 return;
             };
             player.slayer.cage_hit(damage.clone());
+            player.script.hit = Some(PlayerHit {
+                reactions,
+                power_level: blow.power_level.try_into().unwrap_or(i32::MAX),
+                blocked: hit.blocked,
+                depleted_stamina: hit.depleted,
+                deflected: false,
+                no_reaction: hit.grit_holds,
+                critical: blow.critical,
+                ranged: blow.ranged,
+                forced: blow.forced,
+                hit_volume: None,
+                angle_deg,
+            });
             if action.is_none() && !hit.upper_body(blow.power_level) {
                 return;
             }
@@ -473,7 +490,7 @@ impl SimWorld {
         vitals.reaction = Some(PlayerReaction {
             free_ms: now_ms.saturating_add(free_after_ms),
         });
-        vitals.reaction_count.add(blow.breakout);
+        vitals.reaction_count = vitals.reaction_count.with(blow.breakout);
         // `ClearInput`: the attack key's charge and buffered step, a waiting dodge.
         vitals.drop_attack_keys();
         tracing::debug!(
@@ -661,10 +678,10 @@ mod tests {
     #[test]
     fn the_reaction_count_lets_the_dodge_break_out_from_two() {
         let mut count = ReactionCount::NONE;
-        count.add(1.0);
-        count.add(0.5);
+        count = count.with(1.0);
+        count = count.with(0.5);
         assert!(!count.dodge_breaks_out());
-        count.add(0.5);
+        count = count.with(0.5);
         assert!(count.dodge_breaks_out());
     }
 

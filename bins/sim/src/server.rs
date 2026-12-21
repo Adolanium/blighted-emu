@@ -1488,6 +1488,7 @@ impl Loop {
                     hit_stun: hit.hit_stun,
                     stagger: hit.stagger(),
                     breakout: hit.breakout(),
+                    forced: hit.forced,
                     // A mob's hit from another sim: a mob's hit never rolls a crit.
                     critical: false,
                 },

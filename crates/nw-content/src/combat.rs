@@ -687,6 +687,8 @@ pub struct AttackRow {
     /// 0.25, 0.5 and 1); 0 for an empty cell. A creature's hit takes the base column, as the
     /// power level.
     pub stun_breakout: f64,
+    /// `ForceAttackToHit`: its hit is forced.
+    pub forced: bool,
     /// How far its hit pulls its target toward the attacker ([`PullRow`]).
     pub pull: PullRow,
 }
@@ -1189,6 +1191,7 @@ impl CombatSource {
                         .unwrap_or(0),
                     creature_hit_stun: creature_hit_stun(row.hit_stun_ai, row.hit_stun),
                     stun_breakout: row.stun_breakout_increment.unwrap_or(0.0),
+                    forced: row.force_attack_to_hit.unwrap_or(false),
                     pull: PullRow::of_cells(
                         row.impact_distance_y,
                         row.block_impact_distance_y,
@@ -2030,6 +2033,7 @@ mod tests {
         let row = AttackRow {
             stagger_mod: 0.5,
             stun_breakout: 0.0,
+            forced: false,
             ..source().attacks[0].clone()
         };
         let weapon = WeaponRow {
@@ -2583,6 +2587,7 @@ mod tests {
                     creature_hit_stun: 0,
                     stagger_mod: 0.0,
                     stun_breakout: 0.0,
+                    forced: false,
                     pull: PullRow::default(),
                 })
                 .to_vec(),

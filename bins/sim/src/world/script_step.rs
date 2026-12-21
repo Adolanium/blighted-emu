@@ -36,6 +36,7 @@ use super::script_facts::{
     BodyClock, LastStep, Surroundings, control_byte, held_status_effects, mapped_abilities,
     script_abilities, script_body, script_gear, script_state,
 };
+use super::slayer::{PULL_ANGLE_DEG, PULL_POWER_LEVEL};
 use super::{Player, SimWorld, duel, unix_ns};
 
 /// The script's marker bits the server reads (the names are the CRC-32 of the bits' hashes,
@@ -161,6 +162,16 @@ pub(super) struct PlayerScript {
 }
 
 impl PlayerScript {
+    /// A mob pulls the player: a hit of power level [`PULL_POWER_LEVEL`] from the front.
+    pub(super) fn pulled(&mut self) {
+        self.hit = Some(PlayerHit {
+            reactions: 1,
+            power_level: PULL_POWER_LEVEL as i32,
+            angle_deg: PULL_ANGLE_DEG,
+            ..PlayerHit::default()
+        });
+    }
+
     /// The immunities that are on as the shields of the player.
     fn shields(&self) -> Shields {
         self.immune
@@ -608,6 +619,18 @@ mod tests {
         for bit in BACK_NAV_BITS {
             assert!(of(&[bit]).back);
         }
+    }
+
+    /// A pull reaches the script as retail's grab: power level 3 from the front, no block.
+    #[test]
+    fn a_pull_is_a_front_hit_of_power_level_three_to_the_script() {
+        const LEVEL: i32 = 3;
+        let mut script = PlayerScript::default();
+        script.pulled();
+        let hit = script.hit.expect("the hit");
+        assert_eq!((hit.power_level, hit.reactions), (LEVEL, 1));
+        assert!(hit.angle_deg.abs() < f32::EPSILON);
+        assert!(!hit.blocked && !hit.no_reaction);
     }
 
     /// Two steps that make the player immune count as two shields, and only the one with a text

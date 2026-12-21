@@ -11740,6 +11740,7 @@ mod tests {
                     hit_stun: 18,
                     stagger: 0.0,
                     breakout: 0.0,
+                    forced: false,
                     critical: false,
                 };
                 /// Long after the stagger and the ability's cooldown step.

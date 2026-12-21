@@ -1392,6 +1392,8 @@ pub(super) struct MobHitStyle {
     stagger: f32,
     /// What it adds to the reaction count of a player it shakes ([`AttackRow::stun_breakout`]).
     breakout: f32,
+    /// It is forced ([`AttackRow::forced`]).
+    forced: bool,
 }
 
 /// What a block does with a mob's hit on a player ([`SimWorld::defend`]), and how it shakes the
@@ -1412,6 +1414,8 @@ pub struct Blow {
     pub stagger: f32,
     /// What it adds to the reaction count ([`MobHitStyle::breakout`]).
     pub breakout: f32,
+    /// It is forced ([`AttackRow::forced`]).
+    pub forced: bool,
     /// It was a critical hit: a player's hit that rolled a crit (a mob's hit never rolls one).
     pub critical: bool,
 }
@@ -1432,6 +1436,7 @@ impl MobHitStyle {
         hit_stun: 0,
         stagger: 0.0,
         breakout: 0.0,
+        forced: false,
     };
 
     /// The hit of a siege area of row `row` (a barrel's `FireBarrelDropper_DoT`): its row's
@@ -1459,6 +1464,7 @@ impl MobHitStyle {
             hit_stun: self.hit_stun,
             stagger: self.stagger,
             breakout: self.breakout,
+            forced: self.forced,
             critical: false,
         }
     }
@@ -2108,6 +2114,7 @@ impl SimWorld {
             hit_stun: row.hit_stun,
             stagger: row.stagger(&weapon) as f32,
             breakout: row.stun_breakout as f32,
+            forced: row.forced,
         };
         let Some((amount, guard)) = self.defend(
             target_entity,
@@ -4533,6 +4540,7 @@ impl SimWorld {
                 hit_stun: mob_blow.map_or(0, |blow| blow.hit_stun),
                 stagger_milli: Hit::milli_of(mob_blow.map_or(player_stagger, |blow| blow.stagger)),
                 breakout_milli: mob_blow.map_or(0, |blow| Hit::milli_of(blow.breakout)),
+                forced: mob_blow.is_some_and(|blow| blow.forced),
             },
         }
     }
@@ -5235,6 +5243,7 @@ impl SimWorld {
                 stagger: weapon.map_or(0.0, |weapon| row.stagger(weapon) as f32),
                 // A count of a few hits.
                 breakout: row.stun_breakout as f32,
+                forced: row.forced,
             };
         }
         let mob = intent.mob;
@@ -5272,6 +5281,7 @@ impl SimWorld {
             stagger: row.stagger(weapon) as f32,
             // A count of a few hits.
             breakout: row.stun_breakout as f32,
+            forced: row.forced,
         }
     }
 
@@ -8880,6 +8890,7 @@ mod tests {
             hit_stun: 0,
             stagger_milli: Hit::milli_of(stagger),
             breakout_milli: 0,
+            forced: false,
         };
         // The world's mobs think with the AI of its combat settings.
         let hit_bar = |ai, remote: bool| {
@@ -11599,6 +11610,7 @@ mod tests {
             hit_stun: 0,
             stagger: 0.0,
             breakout: 0.0,
+            forced: false,
             critical: false,
         }
     }
@@ -11741,6 +11753,34 @@ mod tests {
             Some(1_667 - 2 * u64::from(INPUT_RECORD_MS)),
             "a knockdown holds to its marker"
         );
+    }
+
+    /// Each hit reaches the player's script with its guard, its side and its reaction count, for
+    /// the next record.
+    #[test]
+    fn a_hit_reaches_the_script_as_the_server_took_it() {
+        const LEVEL: u32 = 2;
+        let mut world = reacting_fight();
+        let entity = world.player_by_number(1).expect("player");
+        let mut struck = |blow: Blow, guard: Option<Guard>| {
+            world.react_to_hit(entity, mob(), blow, guard, NOW);
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.script.hit.take().expect("the hit")
+        };
+        let held = struck(shaking(LEVEL, 18), Some(Guard::Held));
+        assert!(held.blocked && !held.depleted_stamina && !held.forced);
+        assert_eq!((held.power_level, held.reactions), (2, 1));
+        let broken = struck(shaking(LEVEL, 18), Some(Guard::Broken));
+        assert!(broken.blocked && broken.depleted_stamina);
+        let breaking = Blow {
+            breakout: 1.0,
+            forced: true,
+            ..shaking(LEVEL, 18)
+        };
+        let first = struck(breaking, None);
+        assert!(!first.blocked && first.forced);
+        assert_eq!(first.reactions, 1);
+        assert_eq!(struck(breaking, None).reactions, 2, "the second in a row");
     }
 
     /// [`reacting_fight`] with player 1's starter weapon a great sword (`2H_Melee,Greatsword`) in
@@ -12950,6 +12990,7 @@ mod tests {
                 creature_hit_stun: 0,
                 stagger_mod: 0.0,
                 stun_breakout: 0.0,
+                forced: false,
                 pull: nw_content::combat::PullRow::default(),
             });
         }

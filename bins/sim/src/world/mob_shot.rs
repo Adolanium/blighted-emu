@@ -898,6 +898,7 @@ mod tests {
             creature_hit_stun: 0,
             stagger_mod: 0.0,
             stun_breakout: 0.0,
+            forced: false,
             pull: nw_content::combat::PullRow::default(),
         }
     }

@@ -1968,6 +1968,9 @@ pub struct Hit {
     /// thousandths ([`Hit::block_stamina_milli`]'s unit); 0 for a hit on a mob.
     #[serde(default)]
     pub breakout_milli: u32,
+    /// A hit on a player: its damage row forces it.
+    #[serde(default)]
+    pub forced: bool,
 }
 
 /// A kill of a mob that credits a player of another sim (the mob's sim gives each credited
@@ -3044,6 +3047,7 @@ mod tests {
             hit_stun: 0,
             stagger_milli: 0,
             breakout_milli: 0,
+            forced: false,
         });
         round_trip(Hit {
             target: CONNECTION,
@@ -3058,6 +3062,7 @@ mod tests {
             hit_stun: 18,
             stagger_milli: 50_000,
             breakout_milli: 0,
+            forced: true,
         });
     }
 

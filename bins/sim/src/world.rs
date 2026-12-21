@@ -4960,6 +4960,7 @@ impl SimWorld {
                 {
                     if matches!(shove, Shove::To(_)) {
                         player.slayer.pulled();
+                        player.script.pulled();
                     }
                     player.push = Some(Push {
                         from,
