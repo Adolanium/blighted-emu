@@ -7512,7 +7512,12 @@ mod retail_tests {
         let config = crate::config::tests::committed();
         let data =
             Arc::new(CombatData::from_tables(&bundle.tables, &config.combat.rows()).expect("rows"));
-        let combat = config.combat_settings(data, spawns.clone().into(), ai);
+        let combat = config.combat_settings(
+            data,
+            spawns.clone().into(),
+            ai,
+            crate::combat::test_support::test_scripts(),
+        );
         let mut mobs = Mobs::new(spawns.clone().into(), &combat);
         mobs.set_ai(design);
         mobs.set_cells(every);

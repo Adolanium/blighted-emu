@@ -8827,6 +8827,7 @@ mod tests {
                 Arc::new(test_data_of(source)),
                 Arc::from([]),
                 crate::combat::tests::test_mob_ai(),
+                crate::combat::test_support::test_scripts(),
             ),
         );
         world.mobs.set_guard(mob(), knight);
@@ -8882,7 +8883,12 @@ mod tests {
         };
         // The world's mobs think with the AI of its combat settings.
         let hit_bar = |ai, remote: bool| {
-            let mut combat = committed().combat_settings(Arc::clone(&data), Arc::from([]), ai);
+            let mut combat = committed().combat_settings(
+                Arc::clone(&data),
+                Arc::from([]),
+                ai,
+                crate::combat::test_support::test_scripts(),
+            );
             combat.spawns = vec![test_spawn(MOB_X)].into();
             let mut world = fight_in(
                 SimWorld::new(
@@ -8976,6 +8982,7 @@ mod tests {
                 Arc::new(test_data_of(source)),
                 Arc::from([]),
                 crate::combat::tests::test_mob_ai(),
+                crate::combat::test_support::test_scripts(),
             ),
         );
         world.mobs.set_guard(mob(), PISTOLEER_GUARD);
@@ -9201,6 +9208,7 @@ mod tests {
                 Arc::new(data),
                 Arc::from([]),
                 crate::combat::tests::test_mob_ai(),
+                crate::combat::test_support::test_scripts(),
             ),
         );
         let entity = world.by_connection[&connection(1)];
@@ -9240,6 +9248,7 @@ mod tests {
                 Arc::new(data),
                 Arc::from([]),
                 crate::combat::tests::test_mob_ai(),
+                crate::combat::test_support::test_scripts(),
             ),
         );
         let entity = world.by_connection[&connection(1)];
@@ -9508,6 +9517,9 @@ mod tests {
         source
             .item_classes
             .push((gear::tests::SWORD.to_owned(), weapon.item_class.to_owned()));
+        source
+            .weapon_tags
+            .push((CASTER.to_owned(), tags.to_owned()));
         let data = crate::combat::test_support::with_runner_tables(
             test_data_of(source).with_player_sequences(sequences),
         );
@@ -9518,6 +9530,7 @@ mod tests {
                 Arc::new(data),
                 Arc::from([]),
                 crate::combat::tests::test_mob_ai(),
+                crate::combat::test_support::test_scripts(),
             ),
         );
         let entity = world.by_connection[&connection(1)];
@@ -9662,6 +9675,7 @@ mod tests {
                 Arc::new(data),
                 Arc::from([]),
                 crate::combat::tests::test_mob_ai(),
+                crate::combat::test_support::test_scripts(),
             ),
         );
         let entity = world.by_connection[&connection(1)];
@@ -11552,6 +11566,7 @@ mod tests {
                 Arc::new(test_data_of(source)),
                 Arc::from([]),
                 crate::combat::tests::test_mob_ai(),
+                crate::combat::test_support::test_scripts(),
             ),
         );
         assert_eq!(
@@ -12112,6 +12127,7 @@ mod tests {
                 Arc::new(test_data_of(source)),
                 Arc::from([]),
                 crate::combat::tests::test_mob_ai(),
+                crate::combat::test_support::test_scripts(),
             ),
         );
         let entity = world.by_connection[&connection(1)];
@@ -12168,6 +12184,7 @@ mod tests {
                 Arc::new(test_data_of(source)),
                 Arc::from([]),
                 crate::combat::tests::test_mob_ai(),
+                crate::combat::test_support::test_scripts(),
             ),
         );
         let kits = gear::tests::kits_with(&[(SHIELD, "Weapon+EquippableOffHand+Shield")]);
@@ -12943,6 +12960,7 @@ mod tests {
                 Arc::new(test_data_of(source)),
                 Arc::from([]),
                 crate::combat::tests::test_mob_ai(),
+                crate::combat::test_support::test_scripts(),
             ),
         );
         world
@@ -12975,6 +12993,7 @@ mod tests {
                     Arc::new(test_data_of(source)),
                     Arc::from([]),
                     crate::combat::tests::test_mob_ai(),
+                    crate::combat::test_support::test_scripts(),
                 ),
             );
             world
@@ -14209,6 +14228,7 @@ mod tests {
                     Arc::new(test_data_of(source)),
                     Arc::from([]),
                     crate::combat::tests::test_mob_ai(),
+                    crate::combat::test_support::test_scripts(),
                 ),
             );
             join(&mut world, PLAYER_2, MOB_X + 5.0);
@@ -15348,6 +15368,7 @@ mod tests {
                 Arc::new(test_data_of(source)),
                 Arc::from([]),
                 crate::combat::tests::test_mob_ai(),
+                crate::combat::test_support::test_scripts(),
             ),
         );
         if disabled {

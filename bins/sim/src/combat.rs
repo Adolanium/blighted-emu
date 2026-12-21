@@ -8,6 +8,7 @@ use nw_content::combat::CombatData;
 
 use crate::mob_ai::MobAi;
 use crate::mobs::VitalsSpawn;
+use crate::player_scripts::PlayerScripts;
 
 /// Why an attack did not happen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -155,6 +156,8 @@ pub struct CombatSettings {
     pub spawns: Arc<[VitalsSpawn]>,
     /// The mob AI: the trees and slices of the game's own data.
     pub ai: Arc<MobAi>,
+    /// The script of every player.
+    pub scripts: Arc<PlayerScripts>,
     /// A player this near wakes a mob.
     pub wake_radius_m: f32,
     /// An awake mob without a target and with no player near for this long falls asleep.
@@ -199,12 +202,14 @@ pub mod test_support {
         WeaponRow,
     };
     use nw_content::fragment_states::FragmentStates;
+    use nw_content::gameplay_config::KeyStack;
     use nw_content::player_abilities::{FragmentShield, PlayerAbilities};
     use nw_content::player_attacks::{AttackKind, PlayerAttacks, stance_key};
     use nw_content::player_cage::PlayerCage;
     use nw_content::player_slayer::PlayerSlayer;
 
     use crate::player_content::TUTORIAL_SWORD;
+    use crate::player_scripts::{PlayerScripts, ScriptSource};
 
     /// The vitals id of the test mob type.
     pub const TEST_MOB: &str = "Test_Boar";
@@ -264,6 +269,20 @@ pub mod test_support {
                 slayer: Arc::new(PlayerSlayer::load(&layout).expect("player slayer")),
             }
         })
+    }
+
+    /// The players' script of the installed table, shared by all tests of a process: with the
+    /// input names of the retail ability table, no remote config and no component rows.
+    pub fn test_scripts() -> Arc<PlayerScripts> {
+        static SCRIPTS: OnceLock<Arc<PlayerScripts>> = OnceLock::new();
+        Arc::clone(SCRIPTS.get_or_init(|| {
+            Arc::new(PlayerScripts::new(ScriptSource {
+                layout: nw_content::layout::repo_layout(),
+                inputs: runner_tables().abilities.inputs.clone(),
+                stack_config: KeyStack::default(),
+                tables: Arc::default(),
+            }))
+        }))
     }
 
     /// `data` with the installed runner tables ([`runner_tables`]): its players play the game's
@@ -368,6 +387,7 @@ pub mod test_support {
                 (TUTORIAL_SWORD.to_owned(), rows.weapon_id.clone()),
             ],
             item_classes: vec![(TUTORIAL_SWORD.to_owned(), SWORD.item_class.to_owned())],
+            weapon_tags: vec![(rows.weapon_id.clone(), TEST_SWORD_STANCE.to_owned())],
             ranged_profiles: vec![(
                 TEST_RANGED_WEAPON.to_owned(),
                 crate::mob_ai::test_support::TEST_RANGED_PROFILE.to_owned(),
@@ -622,7 +642,12 @@ pub(crate) mod tests {
 
     /// The committed config's combat settings on the test rows.
     pub(crate) fn test_combat() -> CombatSettings {
-        committed().combat_settings(Arc::new(test_data()), Arc::from([]), test_mob_ai())
+        committed().combat_settings(
+            Arc::new(test_data()),
+            Arc::from([]),
+            test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
+        )
     }
 
     /// The test AI: the test mob type runs the test tree (`mob_ai::test_support`).

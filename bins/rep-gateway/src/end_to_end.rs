@@ -425,6 +425,7 @@ async fn start_sim(
             Arc::new(test_data()),
             Arc::from([]),
             Arc::new(sim::mob_ai::MobAi::empty()),
+            sim::combat::test_support::test_scripts(),
         ),
         content: Arc::default(),
         snapshot_interval: None,

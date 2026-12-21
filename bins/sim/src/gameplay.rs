@@ -69,6 +69,15 @@ pub fn load_shop(edge_config: &Path) -> Result<ShopConfig, GameplayError> {
 /// The gameplay values of world `world` in the config sets that the `edge-http` config at
 /// `edge_config` names.
 pub fn load_gameplay(edge_config: &Path, world: Uuid) -> Result<GameplayConfig, GameplayError> {
+    Ok(GameplayConfig::from_stack(&load_key_stack(
+        edge_config,
+        world,
+    )?)?)
+}
+
+/// The keys of world `world` in the config sets that the `edge-http` config at `edge_config`
+/// names, as the client stacks them.
+pub fn load_key_stack(edge_config: &Path, world: Uuid) -> Result<KeyStack, GameplayError> {
     let config = edge_config_at(edge_config)?;
     if config.world(world).is_none() {
         return Err(GameplayError::UnknownWorld {
@@ -99,7 +108,7 @@ pub fn load_gameplay(edge_config: &Path, world: Uuid) -> Result<GameplayConfig, 
             objects.push(object);
         }
     }
-    Ok(GameplayConfig::from_stack(&KeyStack::merge(&objects))?)
+    Ok(KeyStack::merge(&objects))
 }
 
 #[cfg(test)]

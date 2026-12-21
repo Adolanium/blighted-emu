@@ -1171,10 +1171,11 @@ pub(super) mod local_data_tests {
     #[test]
     fn the_game_s_tables_give_the_items_and_the_costs() {
         use nw_content::ContentBundle;
+        use nw_content::combat::CombatSource;
         use nw_content::layout::repo_layout;
         use nw_content::player_items::PlayerItems;
         let bundle = ContentBundle::load(&repo_layout()).unwrap();
-        let items = PlayerItems::from_tables(&bundle.tables);
+        let items = PlayerItems::of(&CombatSource::from_tables(&bundle.tables));
         let of_class = |class: &str| {
             items
                 .iter()

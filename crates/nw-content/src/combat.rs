@@ -21,6 +21,7 @@ use crate::generated::{SpellData, VitalsBaseData};
 use crate::player_abilities::{PlayerAbilities, SpellRow};
 use crate::player_attacks::{PlayerAttacks, Stance, stance_key, stance_tags};
 use crate::player_cage::PlayerCage;
+use crate::player_items::PlayerItems;
 use crate::player_sequences::PlayerSequences;
 use crate::status_effects::{DAMAGE_TYPE_COLUMNS, RowKey};
 
@@ -851,6 +852,10 @@ pub struct CombatSource {
     /// `WeaponItemDefinitions`: (id, `OffHandMannequinTag`) of the weapons that give the
     /// Mannequin tags in the off hand.
     pub off_hand_tags: Vec<(String, String)>,
+    /// `WeaponItemDefinitions`: (id, `MannequinTag`) of the weapons that have tags.
+    pub weapon_tags: Vec<(String, String)>,
+    /// `WeaponItemDefinitions`: (id, `GatheringTypes`) of the tools.
+    pub gathering_types: Vec<(String, String)>,
     /// `MasterItemDefinitions`: (item id, `ItemStatsRef`) of the items that have stats.
     pub item_stats: Vec<(String, String)>,
     /// `WeaponItemDefinitions`: (id, `EquipAbility`) of the rows that grant an ability while
@@ -1042,6 +1047,18 @@ impl CombatSource {
                     (!stance_tags(cell).is_empty())
                         .then(|| (row.weapon_id.clone(), cell.to_owned()))
                 })
+                .collect(),
+            weapon_tags: tables
+                .weapon_item_definitions
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter_map(|row| Some((row.weapon_id.clone(), row.mannequin_tag.clone()?)))
+                .collect(),
+            gathering_types: tables
+                .weapon_item_definitions
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter_map(|row| Some((row.weapon_id.clone(), row.gathering_types.clone()?)))
                 .collect(),
             consumables: tables
                 .consumable_item_definitions
@@ -1319,6 +1336,8 @@ pub struct CombatData {
     fragment_states: Arc<FragmentStates>,
     /// The item classes of each weapon item (`ItemClass`, split), by lower-case item id.
     item_weapon_classes: HashMap<String, Vec<String>>,
+    /// What the players' script asks of each item.
+    player_items: PlayerItems,
     /// The slayer sequences the server starts for each weapon stance.
     player_sequences: PlayerSequences,
     vision_offsets: HashMap<String, f32>,
@@ -1343,6 +1362,7 @@ impl CombatData {
     ///
     /// Returns [`CombatDataError`] when a config row is missing.
     pub fn build(source: CombatSource, rows: &CombatRows) -> Result<Self, CombatDataError> {
+        let player_items = PlayerItems::of(&source);
         let player_base_health = source
             .player_health
             .iter()
@@ -1575,6 +1595,7 @@ impl CombatData {
             player_cage: Arc::default(),
             fragment_states: Arc::default(),
             item_weapon_classes,
+            player_items,
             player_sequences: PlayerSequences::default(),
             vision_offsets: source.vision_offsets.into_iter().collect(),
             player_base_health,
@@ -1776,6 +1797,12 @@ impl CombatData {
         self.item_weapon_classes
             .get(&item_id.to_lowercase())
             .map_or(&[], Vec::as_slice)
+    }
+
+    /// What the players' script asks of each item.
+    #[must_use]
+    pub const fn player_items(&self) -> &PlayerItems {
+        &self.player_items
     }
 
     /// The ability item `item_id` (any case) grants while worn (a heart rune's).

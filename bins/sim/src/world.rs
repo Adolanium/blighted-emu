@@ -12086,6 +12086,7 @@ mod tests {
                 Arc::new(shooting),
                 Arc::from([]),
                 crate::combat::tests::test_mob_ai(),
+                crate::combat::test_support::test_scripts(),
             ),
             Arc::new(PlayerContent {
                 kits: gear::tests::kits_with(&[(TREASURE, "Resource")]),
@@ -14957,6 +14958,7 @@ mod tests {
             Arc::new(crate::combat::test_support::with_runner_tables(data)),
             Arc::from([]),
             crate::combat::tests::test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
         );
         world_with_combat(settings(MANY, MAX_PLAYERS), combat)
     }

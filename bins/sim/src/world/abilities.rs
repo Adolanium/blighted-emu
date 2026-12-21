@@ -4675,9 +4675,10 @@ mod tests {
             fn build(lists: Option<Vec<AbilityList>>, loadout: &[Armed], mob: bool) -> Self {
                 let mut source = crate::combat::test_support::test_source();
                 let base_row = source.weapons[0].1;
-                let mut wear = |item: &str, row: WeaponRow, item_class: &str| {
+                let mut wear = |item: &str, row: WeaponRow, item_class: &str, tags: &str| {
                     let row_id = format!("{item}Row");
                     source.weapons.push((row_id.clone(), row));
+                    source.weapon_tags.push((row_id.clone(), tags.to_owned()));
                     source.item_stats.push((item.to_owned(), row_id));
                     source
                         .item_classes
@@ -4692,7 +4693,7 @@ mod tests {
                         spread_shot: weapon.spread_shot,
                         ..base_row
                     };
-                    wear(item, row, weapon.item_class);
+                    wear(item, row, weapon.item_class, &weapon.tags.join(","));
                 }
                 let shield = loadout.first().and_then(|armed| armed.shield);
                 if let Some(item_class) = shield {
@@ -4700,7 +4701,7 @@ mod tests {
                         stance: stance_key(SHIELD_STANCE),
                         ..base_row
                     };
-                    wear(SHIELD_ITEM, row, item_class);
+                    wear(SHIELD_ITEM, row, item_class, SHIELD_STANCE);
                 }
                 let data =
                     crate::combat::test_support::with_runner_tables(
@@ -4732,6 +4733,7 @@ mod tests {
                     Arc::new(data),
                     Arc::from([]),
                     crate::combat::tests::test_mob_ai(),
+                    crate::combat::test_support::test_scripts(),
                 );
                 combat.spawns = mob.then(|| test_spawn(MOB_X)).into_iter().collect();
                 let mut world = world_with_combat(settings(MANY, MAX_PLAYERS), combat);

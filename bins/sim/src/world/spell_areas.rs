@@ -1523,6 +1523,7 @@ mod tests {
                 Arc::new(test_data_of(source)),
                 Arc::from([]),
                 crate::combat::tests::test_mob_ai(),
+                crate::combat::test_support::test_scripts(),
             ),
         );
         world.set_table(&table(&["sim-a", "sim-b"])).expect("table");

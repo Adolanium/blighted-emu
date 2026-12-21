@@ -976,7 +976,12 @@ mod tests {
                 .with_player_attacks(test_player_attacks()),
         );
         let ai = Arc::new(test_ai_with(data, &[TEST_MOB]));
-        let mut combat = committed().combat_settings(Arc::new(combat_data), Arc::from([]), ai);
+        let mut combat = committed().combat_settings(
+            Arc::new(combat_data),
+            Arc::from([]),
+            ai,
+            crate::combat::test_support::test_scripts(),
+        );
         combat.spawns = vec![test_spawn(MOB_X)].into();
         let mut world = world_with_combat(settings(MANY, MAX_PLAYERS), combat);
         world.set_table(&table(&["sim-a", "sim-b"])).expect("table");

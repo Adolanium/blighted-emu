@@ -3,11 +3,11 @@
 //! (`MasterItemDefinitions.ItemClass`) and, for an item with a weapon row (`ItemStatsRef`), the
 //! tags the item gives each hand and the gathering types of a tool.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use nw_formats::objectstream::lowercase_crc32;
 
-use crate::generated::{Tables, WeaponItemDefinitions};
+use crate::combat::CombatSource;
 use crate::player_attacks::stance_tags;
 
 /// Between the names of an `ItemClass` cell and of a `GatheringTypes` cell
@@ -36,50 +36,55 @@ pub struct PlayerItems {
 }
 
 /// The names of a cell, trimmed, none empty.
-fn names(cell: Option<&str>) -> impl Iterator<Item = &str> {
-    cell.unwrap_or_default()
-        .split(NAME_SEPARATOR)
+fn names(cell: &str) -> impl Iterator<Item = &str> {
+    cell.split(NAME_SEPARATOR)
         .map(str::trim)
         .filter(|name| !name.is_empty())
 }
 
 impl PlayerItems {
-    /// The items of `tables`.
+    /// The items of `source`.
     #[must_use]
-    pub fn from_tables(tables: &Tables) -> Self {
-        let weapons: HashMap<String, &WeaponItemDefinitions> = tables
-            .weapon_item_definitions
+    pub fn of(source: &CombatSource) -> Self {
+        let by_weapon = |cells: &[(String, String)]| -> HashMap<String, String> {
+            cells
+                .iter()
+                .map(|(weapon, cell)| (weapon.to_lowercase(), cell.clone()))
+                .collect()
+        };
+        let weapons: HashSet<String> = source
+            .weapons
             .iter()
-            .flat_map(|table| &table.rows)
-            .map(|row| (row.weapon_id.to_lowercase(), row))
+            .map(|(id, _)| id.to_lowercase())
             .collect();
-        let items = tables
-            .master_item_definitions
-            .iter()
-            .flat_map(|table| &table.rows)
-            .map(|row| {
-                let weapon = row
-                    .item_stats_ref
-                    .as_ref()
-                    .and_then(|stats| weapons.get(&stats.to_lowercase()));
-                let tags =
-                    |cell: Option<&String>| cell.map(|cell| stance_tags(cell)).unwrap_or_default();
-                let item = PlayerItem {
-                    classes: names(row.item_class.as_deref())
-                        .map(str::to_owned)
-                        .collect(),
-                    weapon: weapon.is_some(),
-                    tags: tags(weapon.and_then(|weapon| weapon.mannequin_tag.as_ref())),
-                    off_hand_tags: tags(
-                        weapon.and_then(|weapon| weapon.off_hand_mannequin_tag.as_ref()),
-                    ),
-                    gathers: names(weapon.and_then(|weapon| weapon.gathering_types.as_deref()))
-                        .map(lowercase_crc32)
-                        .collect(),
-                };
-                (row.item_id.to_lowercase(), item)
-            })
-            .collect();
+        let tags = by_weapon(&source.weapon_tags);
+        let off_hand_tags = by_weapon(&source.off_hand_tags);
+        let gathers = by_weapon(&source.gathering_types);
+        let mut items: BTreeMap<String, PlayerItem> = BTreeMap::new();
+        for (id, classes) in &source.item_classes {
+            items.entry(id.to_lowercase()).or_default().classes =
+                names(classes).map(str::to_owned).collect();
+        }
+        for (id, stats) in &source.item_stats {
+            let weapon = stats.to_lowercase();
+            let item = items.entry(id.to_lowercase()).or_default();
+            if !weapons.contains(&weapon) {
+                continue;
+            }
+            let tags_of = |cells: &HashMap<String, String>| {
+                cells
+                    .get(&weapon)
+                    .map(|cell| stance_tags(cell))
+                    .unwrap_or_default()
+            };
+            item.weapon = true;
+            item.tags = tags_of(&tags);
+            item.off_hand_tags = tags_of(&off_hand_tags);
+            item.gathers = gathers
+                .get(&weapon)
+                .map(|cell| names(cell).map(lowercase_crc32).collect())
+                .unwrap_or_default();
+        }
         Self { items }
     }
 
@@ -98,6 +103,7 @@ impl PlayerItems {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::generated::Tables;
     use crate::table::Table;
 
     fn table<T>(rows: Vec<T>) -> Table<T> {
@@ -125,14 +131,14 @@ mod tests {
             "gathering_types": "Mining+Cutting",
         }))
         .expect("weapon row");
-        let items = PlayerItems::from_tables(&Tables {
+        let items = PlayerItems::of(&CombatSource::from_tables(&Tables {
             master_item_definitions: vec![table(vec![
                 master(PICK, "EquippableTool+PickAxe", Some("Picks")),
                 master(POTION, "Consumable", None),
             ])],
             weapon_item_definitions: vec![table(vec![weapon])],
             ..Tables::default()
-        });
+        }));
         let own = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
         assert_eq!(
             items.get("pickt1"),

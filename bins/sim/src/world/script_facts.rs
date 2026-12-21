@@ -3,6 +3,8 @@
 //! part of [`RunnerFacts`](nw_sim_core::slayer_script::runner::RunnerFacts) made from the
 //! server's own state of the player. The client's word goes in only as its input record.
 
+use std::collections::BTreeMap;
+
 use nw_content::player_items::PlayerItems;
 use nw_content::status_effects::{Control, StatusEffectRules};
 use nw_formats::objectstream::lowercase_crc32;
@@ -244,11 +246,12 @@ pub(super) fn script_state(
 }
 
 /// The abilities of a player whose weapon in the hand is of the tree of pool `held`, with those
-/// that are `on` (ids).
+/// that are `on` (ids) and the hits in a row that they count (`hits`, by id CRC).
 pub(super) fn script_abilities(
     masteries: &Masteries,
     held: Option<u32>,
     on: &[&str],
+    hits: BTreeMap<u32, u8>,
 ) -> PlayerAbilities {
     PlayerAbilities {
         held: held
@@ -256,6 +259,7 @@ pub(super) fn script_abilities(
             .unwrap_or_default(),
         learned: masteries.spent_points().map(lowercase_crc32).collect(),
         on: on.iter().map(|ability| lowercase_crc32(ability)).collect(),
+        hits_in_a_row: hits,
         mapped: masteries
             .mapped()
             .find(|(pool, _)| Some(*pool) == held)
@@ -361,6 +365,7 @@ pub(super) fn script_body(
 
 #[cfg(test)]
 mod tests {
+    use nw_content::combat::CombatSource;
     use nw_content::generated::Tables;
     use nw_content::table::Table;
     use nw_messages::SlotBits;
@@ -465,11 +470,11 @@ mod tests {
             "weapon_id": "tool", "gathering_types": TYPE,
         }))
         .expect("weapon row");
-        let items = PlayerItems::from_tables(&Tables {
+        let items = PlayerItems::of(&CombatSource::from_tables(&Tables {
             master_item_definitions: vec![table(master)],
             weapon_item_definitions: vec![table(tool)],
             ..Tables::default()
-        });
+        }));
         let gathers = |gear: &Gear| {
             script_gear(&items, gear, EquipLoad::default())
                 .worn

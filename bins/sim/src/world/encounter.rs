@@ -1647,6 +1647,7 @@ pub(crate) mod tests {
             Arc::new(data),
             Arc::from([]),
             crate::combat::tests::test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
         )
     }
 
