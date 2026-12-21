@@ -22,7 +22,8 @@
 //!   call of that address: the server has each one as a built-in.
 //! - The server builds the script object with the client's own code: every function the build
 //!   reaches ([`build_roots`]) is read wherever it lies, except the library the machine runs
-//!   itself ([`Library`]).
+//!   itself ([`Library`]) and the engine's functions the server's host answers
+//!   ([`HOST_FUNCTIONS`]).
 //! - A function ends at the next function of the program's unwind table or the next known
 //!   function; a chained unwind entry is a part of the function its chain ends in.
 //!
@@ -45,7 +46,7 @@ use std::path::{Path, PathBuf};
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use nw_content::layout::write_atomic;
 use nw_content::player_script::{Function, Node, NodeId, Operation, PlayerScript};
-use nw_sim_core::slayer_script::Library;
+use nw_sim_core::slayer_script::{HOST_FUNCTIONS, Library};
 
 use crate::slayer_recipes::{
     GAME_PROGRAM, MemberKind, ProgramImage, SlayerRecipesError, member_code, placed_objects,
@@ -93,12 +94,12 @@ const CTX_TABLE: u64 = 0x1_4839_0380;
 /// `FUN_14482b130` stores it), which the ctx's functions reach through the ctx's ALC (its offset
 /// 0x58), and the entries of it they call that read the ALC: the script instance's owner
 /// (0x190), the input record (0x70), the object at the ALC's offset 0xcd0 (0x50), the component
-/// cache (0x8f0), the input history (0x410), the number of an input's name (0x828), and 0x1d8,
-/// 0x210, 0x3f8 and 0x400. They are build roots, so that the machine runs them as client code
-/// on the ALC the server builds.
+/// cache (0x8f0), the input history (0x410), the number of an input's name (0x828), the
+/// character resize (0x5c0), and 0x1d8, 0x210, 0x3f8 and 0x400. They are build roots, so that
+/// the machine runs them as client code on the ALC the server builds.
 const ALC_INTERFACE_TABLE: u64 = 0x1_4838_7B70;
-const ALC_INTERFACE_ENTRIES: [u64; 10] = [
-    0x50, 0x70, 0x190, 0x1D8, 0x210, 0x3F8, 0x400, 0x410, 0x828, 0x8F0,
+const ALC_INTERFACE_ENTRIES: [u64; 11] = [
+    0x50, 0x70, 0x190, 0x1D8, 0x210, 0x3F8, 0x400, 0x410, 0x5C0, 0x828, 0x8F0,
 ];
 /// The function table of the ALC's input history (the object the ALC's entry 0x410 gives; its
 /// constructor `FUN_1464d19a0` stores the table), and the entries of it the ctx's functions
@@ -118,10 +119,14 @@ const DATA_BIT_SET_TABLES: [u64; 2] = [0x1_4805_9B08, 0x1_4805_9B88];
 /// constructor `FUN_142a1e9c0` stores the table), and the entries of it the ctx's functions
 /// call: the place (0x20), the water depth (0xb8), the ground distance (0xc0), the ground
 /// normal (0xc8), whether the ground is a character (0xd8), on the ground (0xe0), two bits of
-/// the extra network data (0x1c8, 0x1d8) and the state's time (0x240). They are build roots,
-/// so that the machine runs them as client code on the body state the server fills.
+/// the extra network data (0x1c8, 0x1d8), the state's time (0x240), and the setters of three
+/// bits of the extra network data the ALC's character resize calls (0x1d0, 0x1e0, 0x1f0). They
+/// are build roots, so that the machine runs them as client code on the body state the server
+/// fills.
 const BODY_STATE_TABLE: u64 = 0x1_480F_F208;
-const BODY_STATE_ENTRIES: [u64; 9] = [0x20, 0xB8, 0xC0, 0xC8, 0xD8, 0xE0, 0x1C8, 0x1D8, 0x240];
+const BODY_STATE_ENTRIES: [u64; 12] = [
+    0x20, 0xB8, 0xC0, 0xC8, 0xD8, 0xE0, 0x1C8, 0x1D0, 0x1D8, 0x1E0, 0x1F0, 0x240,
+];
 const RUNTIME_AREA: Range<u64> = 0x1_4607_0000..0x1_460A_0000;
 const STEP_AREA: Range<u64> = 0x1_445D_0000..0x1_4463_0000;
 /// The areas whose functions the reader follows a call into; a call out of them is a built-in.
@@ -592,10 +597,10 @@ fn in_read_area(callee: u64) -> bool {
     READ_AREAS.iter().any(|area| area.contains(&callee))
 }
 
-/// Whether the reader follows a call to `callee` of the template's build: when the machine does
-/// not run it itself.
+/// Whether the reader follows a call to `callee` of the template's build: when neither the
+/// machine nor the server's host runs it itself.
 fn outside_library(callee: u64) -> bool {
-    Library::at(callee).is_none()
+    Library::at(callee).is_none() && !HOST_FUNCTIONS.contains(&callee)
 }
 
 /// The functions the template's build runs: the loaders of its classes' tables, the builder,
