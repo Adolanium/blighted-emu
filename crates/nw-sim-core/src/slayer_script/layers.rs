@@ -34,6 +34,9 @@ const LAYER_SEQUENCE: i64 = 0x58;
 const SEQUENCE_NUMBER: i64 = 0x0;
 /// The ctx slot that gives the sequence time of layer (arg), seconds (`FUN_143163b00`).
 const LAYER_TIME: i64 = 0x188;
+/// The number of the layer's run of a sequence: the start of any sequence (`FUN_14608c600`)
+/// adds one, and nothing else writes it (`0x1460887f0` reads it for the ctx's slot `0x1a8`).
+const LAYER_RUN: i64 = 0x2a0;
 /// The state number of a layer with no state.
 const NO_STATE: i128 = -1;
 
@@ -48,6 +51,9 @@ pub struct Layer {
     pub sequence: Option<u32>,
     /// The sequence's time, seconds.
     pub time_s: f32,
+    /// The number of its run of a sequence: another number is another start, of the same
+    /// sequence too. A loop goes on in its run.
+    pub run: u32,
 }
 
 /// Calls slot `slot` of the function table of `object` with `object` and `arguments`, as the
@@ -119,6 +125,7 @@ pub fn layers<H: Host>(
                     .map_err(|_| MachineError::NotBits(state))?,
                 sequence,
                 time_s,
+                run: number_at(machine, start.at(layer * LAYER_BYTES + LAYER_RUN))?,
             })
         })
         .collect()
@@ -206,6 +213,7 @@ pub(super) mod local_data_tests {
                     state: None,
                     sequence: None,
                     time_s: 0.0,
+                    run: 0,
                 }
             );
         }

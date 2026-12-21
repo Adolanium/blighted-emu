@@ -530,11 +530,11 @@ mod local_data_tests {
     const FRAME_S: f32 = 1.0 / 30.0;
     const SEA_M: f32 = -100.0;
 
-    /// A player of the world that presses no key runs its first record on the installed script:
-    /// its body layer plays a sequence, and it asks nothing of the world.
+    /// A player of the world that presses no key runs its records on the installed script: its
+    /// body layer goes on in one run of its idle, and it asks nothing of the hands.
     #[test]
-    fn a_player_of_the_world_runs_its_first_record() {
-        const COUNTER: u16 = 1;
+    fn a_player_of_the_world_stands_in_one_run_of_its_idle() {
+        const RECORDS: u16 = 5;
         let mut world = runner_world();
         join(&mut world, 1, 0.0);
         let entity = world.by_connection[&connection(1)];
@@ -549,27 +549,36 @@ mod local_data_tests {
             player_height_m: player.tracked.capsule_shape().height_m(),
         };
         let rest = ClientControls::new(InputDevice::Keys);
-        let run = run_record(
-            (
-                test_scripts().template().expect("the template"),
-                &ComponentTables::default(),
-            ),
-            (&data, &content),
-            &mut player,
-            &among,
-            RecordFacts {
-                record: &InputRecord::of_controls(COUNTER, &rest, &rest),
-                counter: COUNTER,
-                frame_s: FRAME_S,
-                clock_ms: NOW,
-                at_ms: (NOW, NOW),
-                vitals: &vitals,
-                world: &around,
-                sea_level_m: SEA_M,
-            },
-        )
-        .unwrap_or_else(|error| panic!("the record: {error}"));
-        assert!(run.layers[0].sequence.is_some(), "{:?}", run.layers[0]);
-        assert_eq!(run.hand_move, HandMove::Kept);
+        let runs: Vec<RecordRun> = (1..=RECORDS)
+            .map(|counter| {
+                run_record(
+                    (
+                        test_scripts().template().expect("the template"),
+                        &ComponentTables::default(),
+                    ),
+                    (&data, &content),
+                    &mut player,
+                    &among,
+                    RecordFacts {
+                        record: &InputRecord::of_controls(counter, &rest, &rest),
+                        counter,
+                        frame_s: FRAME_S,
+                        clock_ms: NOW,
+                        at_ms: (NOW, NOW),
+                        vitals: &vitals,
+                        world: &around,
+                        sea_level_m: SEA_M,
+                    },
+                )
+                .unwrap_or_else(|error| panic!("record {counter}: {error}"))
+            })
+            .collect();
+        let first = runs[0].layers[0];
+        assert!(first.sequence.is_some(), "{first:?}");
+        for run in &runs {
+            assert_eq!(run.layers[0].sequence, first.sequence);
+            assert_eq!(run.layers[0].run, first.run);
+            assert_eq!(run.hand_move, HandMove::Kept);
+        }
     }
 }
