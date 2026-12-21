@@ -50,7 +50,7 @@ const OWNERSHIP_EXPIRES_AT: usize = 36;
 /// Why a ticket gives no Steam id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TicketRefusal {
-    /// The ticket is empty (the patched client sends none).
+    /// The ticket is empty (a client copy made with the old empty-ticket patch sends none).
     #[error("no ticket")]
     Empty,
     /// The text is no hex, or longer than a client ticket.
@@ -389,7 +389,7 @@ mod tests {
         assert_eq!(
             signer.key.steam_id(TICKET_TEXT_PREFIX, BEFORE_EXPIRY_UNIX),
             Err(TicketRefusal::Empty),
-            "the patched client sends `steam|` and no bytes"
+            "an old patched copy sends `steam|` and no bytes"
         );
         assert_eq!(
             signer.key.steam_id("zz", BEFORE_EXPIRY_UNIX),

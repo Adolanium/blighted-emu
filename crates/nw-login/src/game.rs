@@ -335,7 +335,7 @@ async fn take_steam_ticket<G, C: CharacterStore, R, Q>(
     };
     let steam_id = match state.ticket_key.steam_id(ticket, unix_seconds()) {
         Ok(steam_id) => steam_id,
-        // Every client with the offline ticket patch sends no ticket.
+        // A copy made with the old empty-ticket patch sends no ticket.
         Err(TicketRefusal::Empty) => return,
         Err(refusal) => {
             tracing::warn!(%account, %refusal, "steam ticket gives no steam id");
@@ -1170,7 +1170,7 @@ pub(crate) mod tests {
             &format!("{AUTH_STACK_STAGE}{STEAM_AUTH_PATH}"),
         );
         let (status, _) = post(&app, &steam, &steam_body("steam|")).await;
-        assert_eq!(status, StatusCode::OK, "the patched client's empty ticket");
+        assert_eq!(status, StatusCode::OK, "an old patched copy's empty ticket");
         let (status, _) = post(&app, &steam, &steam_body("not a ticket")).await;
         assert_eq!(status, StatusCode::OK, "a bad ticket never stops the login");
         let (status, _) = post(&app, &steam, "").await;

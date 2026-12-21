@@ -30,11 +30,6 @@ readonly S3_VERIFY_HEX="c684240802000001c744247001000000"
 # The Steam GetTicket function and the start of its ticket handler (stand-in RIP and call offsets).
 readonly GET_TICKET_HEX="40534883ec20488bd9c681e802000001488d0d11111111488d1511111111e811111111""83bbf002000000743d488d0d11111111ff15111111118b93f0020000488b08488b01ff9088000000""488d8b8c03000033d241b8000a0000e811111111c7838803000000000000488d0d11111111""ff151111111133d2488b08488b01ff50708983f00200004883c4205bc3"
 readonly HANDLER_HEX="48895c2410488974241848897c2420554154415541564157488dac2450faffff4881ecb0060000""488bf2488bd94533ff4489bde0050000448b328b7a044488bde0050000488d0511111111""488944244044897c24480f28442440660f7f4424504c8d0511111111488d542450""488d8de0050000e811111111b8020000004438bde00500000f45f8488d0d11111111""443bb3f00200007411"
-# The patched ticket request (from the CMP after the log call): store handle 0, build the response
-# (handle 0, result OK, length 0) at [RSP+0x30], call the handler at VA 0x1400014A0, return, and
-# INT3 to the end of the replaced bytes.
-readonly OFFLINE_TICKET_HEX="c783f002000000000000c744243000000000c744243401000000c744243800000000""488d542430488bcbe8fefeffff4883c4205bc3"
-readonly OFFLINE_TICKET_FILL=53
 # The typed chat site: the name of the chat restriction variable in .rdata, and its creation in
 # .text (LEA RDX,[name] / LEA RCX,[RBP+0x95D8] / CALL / MOV R8B,1 / LEA RDX,[RBP+0x95D8]).
 readonly CHAT_NAME="javelin.social.enable-vpc-restrictions"
@@ -90,7 +85,6 @@ readonly PING_OFFSET=$((0x4c0))
 # The ticket handler and GetTicket sit past the INT3 run the caves use.
 readonly HANDLER_OFFSET=$((0x6a0))
 readonly GET_TICKET_OFFSET=$((0x750))
-readonly TICKET_REQUEST_OFFSET=$((GET_TICKET_OFFSET + 0x23))
 # INT3 padding (0x500..0x6A0, room for five caves): the first cave is at file 0x500, VA
 # 0x140001300.
 readonly CAVE_OFFSET=$((0x500))
@@ -297,11 +291,7 @@ else
   fail "patched copy keeps the Steam function body (got $got)"
 fi
 
-check_bytes "patched GetTicket calls the ticket handler with an empty ticket" \
-  "$TICKET_REQUEST_OFFSET" "$OFFLINE_TICKET_HEX"
-check_bytes "patched GetTicket fills the rest of the request with INT3" \
-  $((TICKET_REQUEST_OFFSET + ${#OFFLINE_TICKET_HEX} / 2)) "$(printf 'cc%.0s' $(seq "$OFFLINE_TICKET_FILL"))"
-check_bytes "patched GetTicket keeps the flag write and the log call" "$GET_TICKET_OFFSET" "${GET_TICKET_HEX:0:70}"
+check_bytes "GetTicket still asks Steam for a ticket" "$GET_TICKET_OFFSET" "$GET_TICKET_HEX"
 check_bytes "the ticket handler is unchanged" "$HANDLER_OFFSET" "$HANDLER_HEX"
 check_bytes "the chat restriction variable starts off" "$((CHAT_FLAG_OFFSET - 2))" "41b000488d95d8950000"
 check_bytes "the shadow account check answers 0" "$((SHADOW_YES_OFFSET - 1))" "b0004883c4205bc3"
@@ -423,10 +413,10 @@ fi
 
 no_ticket="$work_dir/no-ticket/Bin64"
 make_bin64 "$no_ticket" yes yes yes no
-if run_patch "$no_ticket" >/dev/null 2>&1 || [[ -e "$no_ticket/BlightedNewWorld.exe" ]]; then
-  fail "missing Steam GetTicket signature is refused"
+if run_patch "$no_ticket" >/dev/null && run_patch "$no_ticket" --verify >/dev/null; then
+  pass "the patch needs no Steam GetTicket signature"
 else
-  pass "missing Steam GetTicket signature is refused"
+  fail "the patch needs no Steam GetTicket signature"
 fi
 
 # 5) Re-running is idempotent: a second patch rebuilds the same copy from the official.

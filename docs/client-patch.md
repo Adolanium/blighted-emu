@@ -22,7 +22,7 @@ We never change the official `NewWorld.exe`. We make a separate patched copy,
 - Our launcher runs `BlightedNewWorld.exe` directly. `NewWorldLauncher.exe` starts Easy
   Anti-Cheat, so Easy Anti-Cheat never runs.
 
-The copy has seven changes. An eighth change is added with `--aws-proxy`. No change alters the
+The copy has six changes. A seventh change is added with `--aws-proxy`. No change alters the
 file length. The tool then runs `scripts/patch-client-lua.py` on the client's `assets/` folder
 (next to `Bin64/`) for the [Lua pop-up patch](#lua-pop-up-patch); `--skip-lua` leaves it out.
 
@@ -79,12 +79,14 @@ reasoning and the addresses are in
 
 "Exit to main menu" is a different path. This patch does not change it.
 
-## Third change: offline Steam ticket
+## Steam ticket (no change)
 
-Without this change, the game cannot log in while the Steam client is offline (for example,
-after the PC slept and Steam lost its connection). `Game.log` stops at
-`[SteamAuth] Getting steam auth session ticket.`, and the game stays at "press any button".
-With Steam online, the ticket comes in about 1 s. The log then goes on with
+The patched copy asks Steam for its login ticket, as retail does. Up to 2026-12-20 the tool had
+a third change, "offline Steam ticket", that sent an empty ticket. It was removed so that the
+server can read the player's Steam id from the ticket. So Steam must run online with a user
+logged in. While Steam is offline, `Game.log` stops at
+`[SteamAuth] Getting steam auth session ticket.` and the game stays at "press any button", as
+in retail. With Steam online, the ticket comes in about 1 s. The log then goes on with
 `OnAuthSessionTicket: Authenticating using steam auth session ticket handle: ...` and
 `OnAuthSessionTicket: Calling Auth stack!`.
 
@@ -103,41 +105,22 @@ result, length, 2,560 ticket bytes). The Steam callback object at manager `+0x1A
 handler through the thunk at `0x145A9F750` (`ADD RCX,-0x1A8` / `JMP 0x145A94820`). So the
 handler gets the manager in `RCX` and the response in `RDX`. The handler ignores a response
 whose handle is not the stored one. For a result other than OK, it reports a Steam error. Then
-it copies the ticket to `this+0x38C`, and in the `nw` backend it posts
-`{"steamAuthTicket":"<hex>","steamAppId":"...","branch":"..."}` to our `/steam` route. While
-the Steam client is offline, Steam never sends the callback.
+it copies the ticket to `this+0x38C` and its length to `this+0x388`. It makes the ticket text
+two times with `FUN_145a882d0` (lower-case hex): with the prefix `steam|` and without it. It logs
+`Current ticket handle: %d, ticket: %s, ticketNoPrefix: 0x%s`. In the `nw` backend
+(`FUN_145a89f70`) it posts `{"steamAuthTicket":"<hex>","steamAppId":"...","branch":"..."}` to
+our `/steam` route.
 
-Our `/steam` route (`crates/nw-login/src/game.rs`, `steam_auth`) does not read the body. The
-account comes from the launcher session in the path. So the ticket has no use for us. The patch
-replaces the request with a direct call of the handler. The request is 106 bytes, from the
-`CMP` after the log call to the `RET`:
+Our `/steam` route and the login queue (`crates/nw-login/src/game.rs`, `take_steam_ticket`)
+check the ticket with Valve's key (`crates/nw-login/src/steam_ticket.rs`). The account keeps the
+Steam id of its first good ticket. A ticket with no id (empty, as from a copy made with the old
+change, or not signed) never stops the login: that account gets no Steam id.
 
-```text
-MOV  dword ptr [RBX+0x2F0], 0     ; handle 0 (k_HAuthTicketInvalid)
-MOV  dword ptr [RSP+0x30], 0      ; response.handle = 0
-MOV  dword ptr [RSP+0x34], 1      ; response.result = k_EResultOK
-MOV  dword ptr [RSP+0x38], 0      ; response.ticket length = 0
-LEA  RDX, [RSP+0x30]
-MOV  RCX, RBX
-CALL OnAuthSessionTicket          ; FUN_145a94820
-ADD  RSP, 0x20 / POP RBX / RET
-INT3 ...                          ; to the end of the replaced bytes
-```
+The game calls `SteamAPI_Init` at start and shows "Steam must be running to play this game."
+when that call fails. It also asks Steam for the app ID (`ISteamUtils`, local) for the `/steam`
+body.
 
-The response is in the home space of `GetTicket`. The handler saves registers only in its own
-home space, below it. With length 0, the handler copies no bytes and sends the ticket `""` (the
-log shows `ticket: steam|`). The game no longer asks Steam for a ticket, so the login is the
-same when Steam is online or offline.
-
-Limit: the Steam client must still run with a user logged in (online or offline). The game
-calls `SteamAPI_Init` at start and shows "Steam must be running to play this game." when that
-call fails. It also asks Steam for the app ID (`ISteamUtils`, local) for the `/steam` body.
-This patch does not change that.
-
-The tool finds `GetTicket` and the handler by byte signatures, with wildcards for the
-RIP-relative and call offsets. Then it writes the address of the handler into the `CALL`.
-
-## Fourth change: typed chat
+## Third change: typed chat
 
 The client holds typed chat back until a privacy check answers. The check is the console
 variable `javelin.social.enable-vpc-restrictions` (default on). Its answer comes from a
@@ -156,7 +139,7 @@ The patch leaves the client's account-age chat restriction on. The server answer
 of `config/world-director.toml`. The default 0 puts no account in probation, so every account can
 chat at once.
 
-## Fifth change: Amazon account link
+## Fourth change: Amazon account link
 
 At character select the client opens the "Link Account" pop-up (link the platform account to an
 Amazon Games iD, with a QR code). The emulator uses no Amazon account, so the pop-up must not
@@ -199,7 +182,7 @@ The tool finds the check by its byte signature (`SHADOW_ACCOUNT_CHECK`) and chan
 is a shadow account then, and the pop-up does not open. The only code reference to the check is
 its vtable slot; Unknown: which other scripts ask `GetIsShadowAccount`.
 
-## Sixth change: Amazon account link gates
+## Fifth change: Amazon account link gates
 
 The landing screen script also reads three console variables that the server can reach:
 `javelin.enable-agid-account-linking` (a bool that must be true for the pop-up to open),
@@ -207,14 +190,14 @@ The landing screen script also reads three console variables that the server can
 `javelin.agid-link-modal-button-cooldown` (the cooldown of the Later button). The tool changes
 the bool's creation default to 0 and the two cooldown defaults to the largest signed 32-bit
 integer (`0x7FFFFFFF` seconds, about 68 years). The pop-up is then off by default and never
-leaves its cooldown, also if the shadow account answer of the fifth change does not hold. The
+leaves its cooldown, also if the shadow account answer of the fourth change does not hold. The
 tool finds each site by its variable creation shape (`LEA RDX,[name]` / `LEA RCX,[RBP+var]` /
 `CALL` / `MOV R8B,imm8` or `MOV R8D,imm32` / `LEA RDX,[RBP+var]`), with the name's one copy in
 `.rdata` as the anchor, as for the typed chat.
 
 The launcher makes the patched copy itself before each play, on Windows and on Linux
 (`bins/launcher/src/patch_client.rs`, `ensure_patched`), with no Python. It applies the same
-seven exe-side changes, and the eighth (AWS proxy) on Windows only, from the official
+six exe-side changes, and the seventh (AWS proxy) on Windows only, from the official
 `NewWorld.exe` next to the Game option. Before it patches, it checks the official exe's SHA-256
 against build `25810808` and refuses with a clear message when they do not match. It skips the
 rebuild when a marker next to the copy shows the official and patched files are unchanged. Keep
@@ -222,7 +205,7 @@ the signatures and offsets in `patch_client.rs` the same as in `scripts/patch-cl
 Python tool stays the source of truth for the signatures and still makes the copy by hand.
 After the exe copy, the launcher also makes the [Lua pop-up patch](#lua-pop-up-patch) itself.
 
-## Seventh change: paste filter
+## Sixth change: paste filter
 
 A paste (Ctrl+V) into a game text field goes in only when the whole clipboard text matches the
 pattern `[a-zA-Z0-9_ .+=()[\]~-]+` (research findings `2026-12-20-paste-filter.md`: the paste
@@ -258,7 +241,7 @@ new central directory and the end record, and checks the written copy. A marker
 (`assets/.blighted.lua-patched`) skips the rebuild while both paks are unchanged. Keep the target
 and the signature strings in `patch_lua.rs` the same as in `scripts/patch-client-lua.py`.
 
-## Eighth change: AWS proxy (`--aws-proxy`)
+## Seventh change: AWS proxy (`--aws-proxy`)
 
 This change is for Windows only. Windows has no `bwrap` sandbox to give the game process a
 private hosts file and trust file.
@@ -437,13 +420,6 @@ the one that its constructor stores (build 25810808: `FUN_145a80510` stores `0x1
 slot `+0x130`. In the Sonic vtable, slot `+0x130` is the function that calls the callback
 first. Update `SONIC_END_SESSION` and `STEAM_END_SESSION` in `scripts/patch-client.py`.
 
-For the offline ticket patch, find the function that logs
-`Getting steam auth session ticket.` (build 25810808: `FUN_145aa0d10`) and the handler that
-logs `OnAuthSessionTicket: Authenticating using steam auth session ticket handle: %d`
-(`FUN_145a94820`). Update `STEAM_GET_TICKET` and `ON_AUTH_SESSION_TICKET` in
-`scripts/patch-client.py`. If the handle (`+0x2F0`) or the length (`+0x388`) moved, also update
-`TICKET_HANDLE_FIELD` and `TICKET_LENGTH_FIELD`.
-
 For the typed chat patch, find the settings function that creates
 `javelin.social.enable-vpc-restrictions` (build 25810808: `FUN_14616d7b0`). If the shape of a
 variable creation changed, update `VARIABLE_CREATION` in `scripts/patch-client.py`.
@@ -507,6 +483,10 @@ the Game, Proton and Steam options, the launcher does not start the game. The St
 ran the stock client in the retail prefix, where it called the remote-config, analytics and STS
 hosts of Amazon.
 
+Steam must run online with a user logged in: the game asks Steam for its login ticket (see
+[Steam ticket](#steam-ticket-no-change)). While Steam is offline, the game stays at "press any
+button".
+
 ## Servers on other ports
 
 `config/edge.toml` sets the ports that players reach the server on: `public_https_port` (default
@@ -533,7 +513,7 @@ When `public_https_port` is not 443:
 When `public_ping_port` is not 80, the launcher's proxy sends the region ping to it.
 
 The launcher runs the loopback proxy on Windows and on Linux, but only a Windows client can use
-it (eighth change). A Linux client uses the private hosts file, which leads to ports 443 and 80
+it (seventh change). A Linux client uses the private hosts file, which leads to ports 443 and 80
 only, so point 3 above is needed for Linux players.
 
 Unknown: the game client reads a link with a port (`game.example.org:8443/s/<session>`). The
@@ -551,8 +531,8 @@ The launcher starts the patched exe directly (no Proton, no `bwrap`). It needs o
 option: the path of `<Bin64>\BlightedNewWorld.exe`. When the copy exists, the launcher finds it
 in the Steam libraries. Windows does not show the Proton options.
 
-Steam must run with a user logged in, as on Linux. Steam can be offline (see the offline Steam
-ticket change). The launcher sets `SteamAppId` and `SteamGameId` to `1063730` for the game
+Steam must run online with a user logged in, as on Linux (see [Steam ticket](#steam-ticket-no-change)).
+The launcher sets `SteamAppId` and `SteamGameId` to `1063730` for the game
 process. It refuses any exe whose file name is not `BlightedNewWorld.exe`, so it never starts
 the retail client.
 
@@ -582,6 +562,9 @@ You need a Windows PC with Steam and New World installed, and the project launch
    - The game asks the real Amazon bucket (the config layers are missing). The client was not
      patched with `--aws-proxy`, or the proxy did not start. Run `--verify --aws-proxy` and
      make sure that port `47443` is listening.
+   - The game stays at "press any button", and `Game.log` stops at
+     `Getting steam auth session ticket.`. Steam is offline: put Steam online and press play
+     again.
    - The game cannot connect at all. Steam is not running, or the server address or the mirror
      certificate is wrong. The launcher refuses a mirror that is not exactly one certificate,
      that is a CA, that is not valid now for each mirror name, or that has a name that is not
@@ -599,7 +582,7 @@ You need a Windows PC with Steam and New World installed, and the project launch
 - `scripts/patch-client-lua.py`: makes, checks and reverts the Lua pop-up patch of the client's
   pak; `scripts/patch-client-lua.test.sh` tests it on a synthetic pak (`just test-scripts`).
 - `bins/launcher/src/patch_client.rs`: makes the patched copy in the launcher before each play
-  (all seven exe-side changes, plus the AWS proxy on Windows), with a build-25810808 SHA-256 check.
+  (all six exe-side changes, plus the AWS proxy on Windows), with a build-25810808 SHA-256 check.
 - `bins/launcher/src/patch_lua.rs`: makes the Lua-patched pak copy in the launcher before each
   play, on Windows and on Linux.
 - `bins/launcher/src/aws_proxy.rs`: the loopback proxy (Windows, and Linux with a client patched
