@@ -134,27 +134,31 @@ const DATA_PART_TABLES: [u64; 3] = [0x1_4805_9B08, 0x1_4805_9B88, 0x1_4805_9C18]
 /// The function table of the ALC's body state (the actor state the ALC's entry 0x50 gives; its
 /// constructor `FUN_142a1e9c0` stores the table), and the entries of it the ctx's functions
 /// call: the state's number (0x8), the place (0x20), the move velocity at the state's `+0x480`
-/// (0x30, which the ALC's kept velocity takes), the velocity (0xa8), the water depth
+/// (0x30, which the ALC's kept velocity takes), the moved velocity (0x38), the velocity (0xa8), the water depth
 /// (0xb8), the ground distance (0xc0), the ground normal (0xc8), whether the ground is a
 /// character (0xd8), on the ground (0xe0), two bits of the extra network data (0x1c8, 0x1d8),
 /// the state's time (0x240), and the setters of three bits of the extra network data the ALC's
 /// character resize calls (0x1d0, 0x1e0, 0x1f0). They are build roots, so that the machine runs
 /// them as client code on the body state the server fills.
 const BODY_STATE_TABLE: u64 = 0x1_480F_F208;
-const BODY_STATE_ENTRIES: [u64; 15] = [
-    0x8, 0x20, 0x30, 0xA8, 0xB8, 0xC0, 0xC8, 0xD8, 0xE0, 0x1C8, 0x1D0, 0x1D8, 0x1E0, 0x1F0, 0x240,
+const BODY_STATE_ENTRIES: [u64; 16] = [
+    0x8, 0x20, 0x30, 0x38, 0xA8, 0xB8, 0xC0, 0xC8, 0xD8, 0xE0, 0x1C8, 0x1D0, 0x1D8, 0x1E0, 0x1F0,
+    0x240,
 ];
 /// The function table of the paperdoll component (its constructor `FUN_14670b4f0` stores it),
-/// and the entry of it the ctx's weapon tests call: the slot of a slot alias (0x118,
-/// `FUN_14682f420`). Its entry 0x130, the item in a slot, the server answers.
+/// and the entries of it the ctx's weapon tests call: the slot of a slot alias (0x118,
+/// `FUN_14682f420`) and whether a slot is active (0x140, `FUN_14684ed80`). Its entries 0x130,
+/// the item in a slot, and 0x200 to 0x218, the use tests of that item, the server answers.
 const PAPERDOLL_TABLE: u64 = 0x1_4853_A220;
-const PAPERDOLL_ENTRIES: [u64; 1] = [0x118];
+const PAPERDOLL_ENTRIES: [u64; 2] = [0x118, 0x140];
 /// The function table of the paperdoll's interface at its offset 0x98 (the constructor stores
-/// it), and the entries of it the ctx calls: the slot an alias holds now (0x78,
-/// `FUN_1467eb620`, from the active map) and the equip load category (0xf8, `FUN_1467f7d90`,
-/// the ctx's entry 0x1090). Its entry 0xa0, whether a slot is sheathed, the server answers.
+/// it), and the entries of it the ctx calls: the item of an alias's slot (0x48,
+/// `FUN_146800250`), the slot an alias holds now (0x78, `FUN_1467eb620`, from the active map),
+/// the equip load category (0xf8, `FUN_1467f7d90`, the ctx's entry 0x1090) and the loaded
+/// ammo of a slot's weapon (0x338, `0x146801950`). Its entries 0xa0, whether a slot is
+/// sheathed, and 0x328, the slot of a gathering tool, the server answers.
 const PAPERDOLL_INTERFACE_TABLE: u64 = 0x1_4853_A6D8;
-const PAPERDOLL_INTERFACE_ENTRIES: [u64; 2] = [0x78, 0xF8];
+const PAPERDOLL_INTERFACE_ENTRIES: [u64; 4] = [0x48, 0x78, 0xF8, 0x338];
 /// The function table of the game transform component's transform interface at its offset 0x98
 /// (the constructor `FUN_14161c520` stores it), and the entry of it the ALC's local velocity
 /// `FUN_14483d440` calls: the address of the world transform (0x48, `FUN_140ca34a0`).

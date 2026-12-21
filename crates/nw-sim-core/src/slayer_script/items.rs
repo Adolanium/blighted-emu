@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! What the script asks of the items a player wears, past their classes, answered from the
+//! server's items.
+//!
+//! The client's functions behind these answers read its item tables, its console variables and
+//! its other components; the machine's table leaves them out ([`super::HOST_FUNCTIONS`]) or
+//! never had them.
+//!
+//! **Observed** (build 25810808) unless an item says otherwise.
+
+use super::MachineError;
+use super::machine::{Arguments, Machine, Returned, Target};
+use super::player::{PlayerHost, slot_argument};
+use super::value::{Code, DWORD, QWORD, Value};
+
+/// `FUN_142542600`: (out, hold); the hold's item as a `Weapon`
+/// (`{6936C818-0292-A815-1863-8AD0E5421E4B}`, `FUN_14254d0a0`) and its holder, or no item. The
+/// ctx's cooldown test `0x11c0` (`FUN_144897120`) asks it.
+pub(super) const WEAPON_OF_HOLD: u64 = 0x1_4254_2600;
+/// Where a hold has the holder of its count.
+const HOLD_HOLDER: i64 = QWORD as i64;
+/// `FUN_145c68500`: (item); whether the item may be in the hand: its item row's test, and not
+/// broken where the broken test is on (the ctx's entry `0x1430`, the same read as
+/// `ActionConditionIfItemInSlotEquippable`, `FUN_142c35dd0`).
+pub(super) const ITEM_EQUIPPABLE: u64 = 0x1_45c6_8500;
+/// The paperdoll's entries `0x200` to `0x218`: (paperdoll, slot); false for an empty slot. The
+/// ctx's entry `0x1398` (`FUN_14488e8f0`) asks the first, and each other one it is told to.
+/// `FUN_145c054d0`: the item may be used now, every test of its row held.
+const USABLE: u64 = 0x1_4679_ed00;
+/// `FUN_145c60620`: not in combat, or the item's consumable row has no `DisableUseInCombat`.
+const USABLE_IN_COMBAT: u64 = 0x1_4684_f550;
+/// `FUN_145c60790`: the third flag of the consumable row, `IsMountConsumable`, is clear, or the
+/// player's mount allows it.
+const USABLE_FOR_MOUNT: u64 = 0x1_4684_f6b0;
+/// `FUN_145c606e0`: the row's `RequiredInactiveLootLimitId` is not active.
+const USABLE_FOR_LOOT_LIMIT: u64 = 0x1_4684_f600;
+/// The entry `0x150` of the paperdoll's client facet (table `0x14853b750`): its flag `+0x464`,
+/// which the client sets while its own gear change keeps the server's state back
+/// (`FUN_1468ab810`) and clears after (`FUN_1468aab20`). The ctx's entry `0x1438`
+/// (`FUN_14489f1d0`) asks it. The server's gear has no change of the client's own, so it is
+/// clear (Inferred).
+pub(super) const KEEPS_OLD_STATE: (i64, u64) = (0x150, 0x1_4684_e680);
+
+/// `PaperdollComponent::FindFirstGatheringTool` (the paperdoll interface's entry `0x328`,
+/// `FUN_1467e9870`): (interface, address of a gathering type's name CRC); the slot of the first
+/// worn tool, by slot, that is not broken and gathers the type (`FUN_146988ff0`), or
+/// [`NO_SLOT`]. The ctx's entry `0xe48` (`FUN_1448956b0`) asks it.
+const FIRST_GATHERING_TOOL: u64 = 0x1_467e_9870;
+/// The slot number of no slot.
+const NO_SLOT: u32 = 0x33;
+
+/// Which use tests of the client an item passes now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ItemUse {
+    /// Every test: the player may use it.
+    pub now: bool,
+    /// The combat test.
+    pub combat: bool,
+    /// The mount test.
+    pub mount: bool,
+    /// The loot limit test.
+    pub loot_limit: bool,
+}
+
+/// What the script asks of a worn item, past its classes. The default is an empty slot's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ItemFacts {
+    /// It is a weapon (the client's class `Weapon`).
+    pub weapon: bool,
+    /// The player may have it in the hand.
+    pub equippable: bool,
+    /// The use tests it passes.
+    pub usable: ItemUse,
+    /// The name CRCs of the gathering types of a tool that is not broken.
+    pub gathers: Vec<u32>,
+}
+
+/// The answer to a call of a function above; `None` for any other call.
+pub(super) fn answer(
+    machine: &mut Machine<'_, PlayerHost>,
+    target: Target,
+    arguments: &Arguments,
+) -> Option<Result<Returned, MachineError>> {
+    let Target::Code(Code::Function(function)) = target else {
+        return None;
+    };
+    let test: fn(ItemUse) -> bool = match function {
+        _ if function == KEEPS_OLD_STATE.1 => return Some(Ok(truth(false))),
+        WEAPON_OF_HOLD => return Some(weapon_of_hold(machine, arguments)),
+        ITEM_EQUIPPABLE => {
+            let equippable = arguments.integers[0]
+                .address()
+                .and_then(|item| machine.host.facts_of(item))
+                .map(|facts| truth(facts.equippable));
+            return Some(equippable);
+        }
+        FIRST_GATHERING_TOOL => return Some(first_gathering_tool(machine, arguments)),
+        USABLE => |usable| usable.now,
+        USABLE_IN_COMBAT => |usable| usable.combat,
+        USABLE_FOR_MOUNT => |usable| usable.mount,
+        USABLE_FOR_LOOT_LIMIT => |usable| usable.loot_limit,
+        _ => return None,
+    };
+    Some(slot_argument(arguments).map(|slot| {
+        let facts = u32::try_from(slot)
+            .ok()
+            .and_then(|slot| machine.host.item_facts.get(&slot));
+        truth(facts.is_some_and(|facts| test(facts.usable)))
+    }))
+}
+
+/// Runs [`WEAPON_OF_HOLD`].
+fn weapon_of_hold(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let [out, hold, ..] = arguments.integers;
+    let (out, hold) = (out.memory()?, hold.address()?);
+    let item = machine.read(hold, QWORD)?;
+    let holder = machine.read(hold.at(HOLD_HOLDER), QWORD)?;
+    let weapon = match item {
+        Value::Address(at) => machine.host.facts_of(at)?.weapon,
+        _ => false,
+    };
+    let (item, holder) = if weapon {
+        (item, holder)
+    } else {
+        (Value::Bits(0), Value::Bits(0))
+    };
+    machine.write(out, QWORD, item)?;
+    machine.write(out.at(HOLD_HOLDER), QWORD, holder)?;
+    Ok(Returned::integer(Value::Address(out)))
+}
+
+/// Runs [`FIRST_GATHERING_TOOL`].
+fn first_gathering_tool(
+    machine: &mut Machine<'_, PlayerHost>,
+    arguments: &Arguments,
+) -> Result<Returned, MachineError> {
+    let asked = machine
+        .read(arguments.integers[1].memory()?, DWORD)?
+        .bits()?;
+    let slot = machine
+        .host
+        .item_facts
+        .iter()
+        .find(|(_, facts)| {
+            let mut gathers = facts.gathers.iter();
+            gathers.any(|gathers| u128::from(*gathers) == asked)
+        })
+        .map_or(NO_SLOT, |(slot, _)| *slot);
+    Ok(Returned::integer(Value::Bits(u128::from(slot))))
+}
+
+/// A true or false answer.
+fn truth(holds: bool) -> Returned {
+    Returned::integer(Value::Bits(u128::from(holds)))
+}

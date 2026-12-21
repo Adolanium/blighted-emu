@@ -158,6 +158,9 @@ pub(super) mod local_data_tests {
         ground_normal: [0.0, 0.0, 1.0],
         on_character: false,
         velocity: [0.0, 0.0, 0.0],
+        output_velocity: [0.0, 0.0, 0.0],
+        moved_velocity: [0.0, 0.0, 0.0],
+        terrain_height_m: Some(0.0),
         yaw: 0.0,
     };
 
