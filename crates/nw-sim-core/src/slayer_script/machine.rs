@@ -750,15 +750,19 @@ impl<'s, H: Host> Machine<'s, H> {
         })
     }
 
-    /// Bytes of `pieces` as one value.
-    /// The bytes of `pieces`. The rest of an address (see `address_rest`) is gone from them, as
-    /// the rest of an address a write covers in part is gone from the machine's memory
-    /// ([`Pieces::write`]).
+    /// The bytes of `pieces`. The rest of an address (see `unless_address_rest`) is gone from
+    /// them, as the rest of an address a write covers in part is gone from the machine's memory
+    /// ([`Pieces::write`]), and so is a piece of fewer than eight bytes that holds an unset
+    /// value: `FUN_1423f22d0` passes the eight bytes at `rsp+0x20` as a stack argument after a
+    /// byte store there, where one path left a float at `rsp+0x24` and another nothing, and its
+    /// callee reads the byte.
     fn joined(&mut self, run: &mut Run<'_>, pieces: &[Piece]) -> Result<Pieces, MachineError> {
         let mut joined = Pieces::default();
         for piece in pieces {
-            if let Some(value) = self.unless_address_rest(run, piece.value, Self::value)? {
-                joined.write(piece.offset, piece.size, value)?;
+            match self.unless_address_rest(run, piece.value, Self::value)? {
+                Some(Value::Unset) if piece.size < QWORD => {}
+                Some(value) => joined.write(piece.offset, piece.size, value)?,
+                None => {}
             }
         }
         Ok(joined)
@@ -858,14 +862,7 @@ impl<'s, H: Host> Machine<'s, H> {
                 }
             },
             Node::Merge { old, new, size } => {
-                let new = self.value(run, *new)?.bits()?;
-                let old = match self.value(run, *old)? {
-                    Value::Bits(bits) => bits,
-                    // A byte or word write to a register that held an address leaves no
-                    // address.
-                    _ => 0,
-                };
-                Value::Bits(old & !mask(*size) | new & mask(*size))
+                Value::merged(self.value(run, *old)?, self.value(run, *new)?, *size)?
             }
             Node::Unset => Value::Bits(0),
             Node::Var { block, key } => *run

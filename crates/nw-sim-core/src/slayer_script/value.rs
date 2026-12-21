@@ -172,9 +172,9 @@ pub enum Value {
     /// An argument register the caller never set, or a part of an address a path variable
     /// holds: the code may pass it on or keep it, any other use fails.
     Unset,
-    /// A vector whose two qword halves are not both bits (two pointers that one load, or a
-    /// `punpcklqdq`, put together).
-    Halves(Half, Half),
+    /// A vector whose four 32-bit lanes are not all bits: two pointers that one load, or a
+    /// `punpcklqdq`, put together, or a pointer whose halves a `shufps` moves.
+    Lanes(Lanes),
     /// The negative of an address: a number less an address (`mov r14d, 8; sub r14, rdi`),
     /// that an add of an address of its region turns into a number again.
     Negated(Address),
@@ -183,11 +183,31 @@ pub enum Value {
     Difference(Address, Address),
 }
 
-/// A qword half of a [`Value::Halves`].
+/// The lanes of a [`Value::Lanes`]: each is bits or a half of one of at most two qword values
+/// that hold no bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Half {
-    /// 64 bits.
-    Bits(u64),
+pub struct Lanes {
+    wholes: [Whole; WHOLES],
+    lanes: [Lane; FLOAT_LANES],
+}
+
+/// The most qword values that hold no bits a [`Value::Lanes`] holds halves of.
+const WHOLES: usize = 2;
+
+/// A 32-bit lane of a [`Value::Lanes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Lane {
+    /// 32 bits.
+    Bits(u32),
+    /// The low half of a whole, by its number.
+    Low(u8),
+    /// The high half of a whole, by its number.
+    High(u8),
+}
+
+/// A qword value that holds no bits, whose halves the lanes of a vector hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Whole {
     /// An address.
     Address(Address),
     /// Code.
@@ -198,28 +218,19 @@ pub enum Half {
     Unset,
 }
 
-impl Half {
-    /// The half of a qword `value`.
-    fn of(value: Value) -> Result<Self, MachineError> {
-        Ok(match value {
-            Value::Bits(bits) => Self::Bits(bits as u64),
-            Value::Address(address) => Self::Address(address),
-            Value::Code(code) => Self::Code(code),
-            Value::Kept => Self::Kept,
-            Value::Unset => Self::Unset,
-            other @ (Value::Flags(_)
-            | Value::Halves(..)
-            | Value::Negated(_)
-            | Value::Difference(..)) => {
-                return Err(MachineError::PartOfAddress(other));
-            }
-        })
+impl Whole {
+    const fn of(value: Value) -> Option<Self> {
+        match value {
+            Value::Address(address) => Some(Self::Address(address)),
+            Value::Code(code) => Some(Self::Code(code)),
+            Value::Kept => Some(Self::Kept),
+            Value::Unset => Some(Self::Unset),
+            _ => None,
+        }
     }
 
-    /// The half as a value.
     const fn value(self) -> Value {
         match self {
-            Self::Bits(bits) => Value::Bits(bits as u128),
             Self::Address(address) => Value::Address(address),
             Self::Code(code) => Value::Code(code),
             Self::Kept => Value::Kept,
@@ -227,6 +238,16 @@ impl Half {
         }
     }
 }
+
+/// A lane with its whole: what the machine computes lanes as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaneOf {
+    Bits(u32),
+    Low(Whole),
+    High(Whole),
+}
+
+const NO_LANES: [LaneOf; FLOAT_LANES] = [LaneOf::Bits(0); FLOAT_LANES];
 
 impl Value {
     /// The bits of the value.
@@ -300,7 +321,6 @@ impl Value {
     ///
     /// Returns [`MachineError::PartOfAddress`] for bytes of an address other than all eight.
     pub fn part(self, offset: i64, size: u32) -> Result<Self, MachineError> {
-        let qword = i64::from(QWORD);
         let end = offset + i64::from(size);
         match self {
             Self::Bits(bits) => {
@@ -320,10 +340,28 @@ impl Value {
             {
                 Ok(whole)
             }
-            Self::Halves(..) if offset == 0 && size == VECTOR => Ok(self),
-            Self::Halves(low, _) if end <= qword => low.value().part(offset, size),
-            Self::Halves(_, high) if offset >= qword && end <= 2 * qword => {
-                high.value().part(offset - qword, size)
+            Self::Lanes(_) if offset >= 0 && end <= i64::from(VECTOR) && size > 0 => {
+                let lanes = self.vector_lanes()?;
+                let lane = i64::from(FLOAT_BYTES);
+                let covered = &lanes[(offset / lane) as usize..=((end - 1) / lane) as usize];
+                if covered.iter().all(|lane| matches!(lane, LaneOf::Bits(_))) {
+                    let bits = lanes.map(|lane| match lane {
+                        LaneOf::Bits(bits) => bits,
+                        LaneOf::Low(_) | LaneOf::High(_) => 0,
+                    });
+                    return Self::Bits(of_integer_lanes(bits)).part(offset, size);
+                }
+                let mut picked = NO_LANES;
+                picked[..covered.len()].copy_from_slice(covered);
+                match Self::of_vector_lanes(picked)? {
+                    whole
+                        if offset.rem_euclid(lane) == 0
+                            && (size == VECTOR || !matches!(whole, Self::Lanes(_))) =>
+                    {
+                        Ok(whole)
+                    }
+                    _ => Err(MachineError::PartOfAddress(self)),
+                }
             }
             other => Err(MachineError::PartOfAddress(other)),
         }
@@ -337,7 +375,7 @@ impl Value {
     /// Returns [`MachineError::PartOfAddress`] when those bytes cut a half that is no bits.
     pub fn low_bytes(self, size: u32) -> Result<Self, MachineError> {
         match self {
-            Self::Halves(..) => self.part(0, size),
+            Self::Lanes(_) => self.part(0, size),
             other => Ok(other),
         }
     }
@@ -364,17 +402,115 @@ impl Value {
     ///
     /// Returns [`MachineError::PartOfAddress`] when a half is no qword value.
     pub fn of_halves(low: Self, high: Self) -> Result<Self, MachineError> {
-        let (low, high) = (low.part(0, QWORD)?, high.part(0, QWORD)?);
-        Ok(match (low, high) {
-            (Self::Bits(low), Self::Bits(high)) => {
-                Self::Bits(low | high << (QWORD * BITS_PER_BYTE))
-            }
-            (
-                whole @ (Self::Address(_) | Self::Code(_) | Self::Kept | Self::Unset),
-                Self::Bits(0),
-            ) => whole,
-            (low, high) => Self::Halves(Half::of(low)?, Half::of(high)?),
-        })
+        let low = low.part(0, QWORD)?.vector_lanes()?;
+        let high = high.part(0, QWORD)?.vector_lanes()?;
+        Self::of_vector_lanes([low[0], low[1], high[0], high[1]])
+    }
+
+    /// The four 32-bit lanes of the value as a vector register holds it: an address, code, a
+    /// kept or an unset value fills the low two and 0 the high two.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError::PartOfAddress`] for flags, a negated address or a difference.
+    fn vector_lanes(self) -> Result<[LaneOf; FLOAT_LANES], MachineError> {
+        if let Some(whole) = Whole::of(self) {
+            return Ok([
+                LaneOf::Low(whole),
+                LaneOf::High(whole),
+                LaneOf::Bits(0),
+                LaneOf::Bits(0),
+            ]);
+        }
+        match self {
+            Self::Bits(bits) => Ok(integer_lanes(bits).map(LaneOf::Bits)),
+            Self::Lanes(Lanes { wholes, lanes }) => Ok(lanes.map(|lane| match lane {
+                Lane::Bits(bits) => LaneOf::Bits(bits),
+                Lane::Low(number) => LaneOf::Low(wholes[usize::from(number)]),
+                Lane::High(number) => LaneOf::High(wholes[usize::from(number)]),
+            })),
+            other => Err(MachineError::PartOfAddress(other)),
+        }
+    }
+
+    /// The vector of `lanes`: bits when all are bits, and an address, code, a kept or an unset
+    /// value when the low two lanes are its halves in order and the high two are 0.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError::PartOfAddress`] when the lanes hold halves of more than
+    /// [`WHOLES`] values.
+    fn of_vector_lanes(lanes: [LaneOf; FLOAT_LANES]) -> Result<Self, MachineError> {
+        match lanes {
+            [
+                LaneOf::Bits(a),
+                LaneOf::Bits(b),
+                LaneOf::Bits(c),
+                LaneOf::Bits(d),
+            ] => return Ok(Self::Bits(of_integer_lanes([a, b, c, d]))),
+            [
+                LaneOf::Low(low),
+                LaneOf::High(high),
+                LaneOf::Bits(0),
+                LaneOf::Bits(0),
+            ] if low == high => return Ok(low.value()),
+            _ => {}
+        }
+        let mut wholes: Vec<Whole> = Vec::with_capacity(WHOLES);
+        let mut number_of = |whole: Whole| -> Result<u8, MachineError> {
+            let number = wholes
+                .iter()
+                .position(|known| *known == whole)
+                .unwrap_or_else(|| {
+                    wholes.push(whole);
+                    wholes.len() - 1
+                });
+            u8::try_from(number)
+                .ok()
+                .filter(|number| usize::from(*number) < WHOLES)
+                .ok_or(MachineError::PartOfAddress(whole.value()))
+        };
+        let mut stored = [Lane::Bits(0); FLOAT_LANES];
+        for (lane, of) in stored.iter_mut().zip(lanes) {
+            *lane = match of {
+                LaneOf::Bits(bits) => Lane::Bits(bits),
+                LaneOf::Low(whole) => Lane::Low(number_of(whole)?),
+                LaneOf::High(whole) => Lane::High(number_of(whole)?),
+            };
+        }
+        let first = wholes[0];
+        Ok(Self::Lanes(Lanes {
+            wholes: [first, wholes.get(1).copied().unwrap_or(first)],
+            lanes: stored,
+        }))
+    }
+
+    /// `old` with its low `size` bytes from `new`, as a scalar move or operation on a vector
+    /// register, or a byte or word write to a general register, leaves it: a write of whole
+    /// lanes keeps the halves of a pointer in the other lanes, and a write of part of a lane
+    /// to a register that held an address leaves no address.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MachineError::NotBits`] when a write of part of a lane writes no bits, and
+    /// [`MachineError::PartOfAddress`] when a value holds no lanes.
+    pub fn merged(old: Self, new: Self, size: u32) -> Result<Self, MachineError> {
+        let old = if matches!(old, Self::Kept | Self::Unset) {
+            Self::Bits(0)
+        } else {
+            old
+        };
+        if !size.is_multiple_of(FLOAT_BYTES)
+            || size > VECTOR
+            || matches!((old, new), (Self::Bits(_), Self::Bits(_)))
+        {
+            let old = if let Self::Bits(bits) = old { bits } else { 0 };
+            return Ok(Self::Bits(old & !mask(size) | new.bits()? & mask(size)));
+        }
+        let mut lanes = old.vector_lanes()?;
+        let count = (size / FLOAT_BYTES) as usize;
+        lanes[..count].copy_from_slice(&new.vector_lanes()?[..count]);
+        Self::of_vector_lanes(lanes)
     }
 }
 
@@ -464,7 +600,7 @@ pub fn flags_of(
             (Value::Bits(first), Value::Bits(second)) => Ok(Flags::of_result(first & second, size)),
             // An address is never 0 and lies in the low half.
             (Value::Address(_) | Value::Code(_), same) if same == first => Ok(Flags::default()),
-            _ => Err(MachineError::Compare(first, second)),
+            _ => Err(MachineError::Compare(Box::new((first, second)))),
         },
         FlagKind::Comiss | FlagKind::Ucomiss => {
             Ok(Flags::of_float_compare(first.float()?, second.float()?))
@@ -519,7 +655,7 @@ fn compare(first: Value, second: Value, size: u32) -> Result<Flags, MachineError
                 ..Flags::default()
             });
         }
-        _ => return Err(MachineError::Compare(first, second)),
+        _ => return Err(MachineError::Compare(Box::new((first, second)))),
     };
     let (first, second) = (first_bits & mask(size), second_bits & mask(size));
     let result = first.wrapping_sub(second) & mask(size);
@@ -833,6 +969,52 @@ impl Instruction {
         })
     }
 
+    /// The value a byte shift by whole lanes or a lane shuffle gives when an input holds the
+    /// halves of a pointer: it moves them as it moves bits, so the pointer stays a pointer.
+    /// `None` when the inputs are bits, the shift cuts a lane, or it is another instruction.
+    fn moved_lanes(
+        self,
+        input: &impl Fn(usize) -> Result<Value, MachineError>,
+        bits: &impl Fn(usize) -> Result<u128, MachineError>,
+    ) -> Result<Option<Value>, MachineError> {
+        let lane = u128::from(FLOAT_BYTES);
+        let (first, second, pick) = match self {
+            Self::Shuffle => (input(0)?, input(1)?, bits(2)?),
+            Self::ShuffleIntegers => (input(0)?, input(0)?, bits(1)?),
+            Self::ShiftBytesLeft | Self::ShiftBytesRight => {
+                let (vector, count) = (input(0)?, bits(1)?);
+                if matches!(vector, Value::Bits(_)) || !count.is_multiple_of(lane) {
+                    return Ok(None);
+                }
+                let lanes = vector.vector_lanes()?;
+                let by = usize::try_from(count / lane).unwrap_or(FLOAT_LANES);
+                let moved = std::array::from_fn(|number| {
+                    let from = if self == Self::ShiftBytesRight {
+                        number.checked_add(by)
+                    } else {
+                        number.checked_sub(by)
+                    };
+                    from.and_then(|from| lanes.get(from).copied())
+                        .unwrap_or(LaneOf::Bits(0))
+                });
+                return Value::of_vector_lanes(moved).map(Some);
+            }
+            _ => return Ok(None),
+        };
+        if matches!((first, second), (Value::Bits(_), Value::Bits(_))) {
+            return Ok(None);
+        }
+        let (first, second) = (first.vector_lanes()?, second.vector_lanes()?);
+        let picked = |number: u32| (pick >> (2 * number) & 3) as usize;
+        Value::of_vector_lanes([
+            first[picked(0)],
+            first[picked(1)],
+            second[picked(2)],
+            second[picked(3)],
+        ])
+        .map(Some)
+    }
+
     /// The result of `size` bytes from `inputs`.
     ///
     /// # Errors
@@ -918,23 +1100,10 @@ impl Instruction {
                 _ => {}
             }
         }
-        // A byte shift of a vector of two halves by a whole half moves the half whole, so a
-        // pointer stays a pointer.
-        if let (Self::ShiftBytesLeft | Self::ShiftBytesRight, vector @ Value::Halves(..)) =
-            (self, input(0)?)
-        {
-            let count = bits(1)?;
-            let qword = u128::from(QWORD);
-            if count == 0 {
-                return Ok(vector);
-            }
-            if count == qword {
-                return if self == Self::ShiftBytesRight {
-                    Value::of_halves(vector.half(1)?, Value::Bits(0))
-                } else {
-                    Value::of_halves(Value::Bits(0), vector.half(0)?)
-                };
-            }
+        // A byte shift by whole lanes, or a lane shuffle, of a vector that holds the halves of
+        // a pointer moves them as it moves bits, so the pointer stays a pointer.
+        if let Some(moved) = self.moved_lanes(&input, &bits)? {
+            return Ok(moved);
         }
         let shift_count = |number: usize| -> Result<u32, MachineError> {
             let wide = size >= QWORD;
@@ -1820,10 +1989,47 @@ mod tests {
             Instruction::ShiftBytesLeft.apply(VECTOR, [Some(vector), bits(8), None]),
             Value::of_halves(Value::Bits(0), Value::Bits(2))
         );
+        let by_a_lane = Instruction::ShiftBytesRight
+            .apply(VECTOR, [Some(vector), bits(4), None])
+            .unwrap();
+        assert!(by_a_lane.part(0, QWORD).is_err());
         assert!(
             Instruction::ShiftBytesRight
-                .apply(VECTOR, [Some(vector), bits(4), None])
+                .apply(VECTOR, [Some(vector), bits(3), None])
                 .is_err()
+        );
+    }
+
+    /// `FUN_14608c600` at `0x14608ccee` puts its object pointer and two floats in one vector:
+    /// `movaps xmm1, [rsp+0x70]` (the pointer stored there), `shufps xmm1, xmm1, 0xd2`,
+    /// `movss xmm1, xmm6`, `shufps 0x27`, `movss xmm1, xmm10`, `shufps 0x39`; the pointer's
+    /// halves end where they began.
+    #[test]
+    fn a_lane_shuffle_keeps_the_halves_of_a_pointer() {
+        let pointer = Value::Address(Address {
+            region: Region::Heap(1),
+            offset: 8,
+        });
+        let (first, second) = (Value::of_float(1.0), Value::of_float(2.0));
+        let shuffle = |vector, pick| {
+            Instruction::Shuffle
+                .apply(VECTOR, [Some(vector), Some(vector), bits(pick)])
+                .unwrap()
+        };
+        let vector = shuffle(pointer, 0xd2);
+        assert!(vector.bits().is_err());
+        let vector = Value::merged(vector, first, FLOAT_BYTES).unwrap();
+        let vector = shuffle(vector, 0x27);
+        let vector = Value::merged(vector, second, FLOAT_BYTES).unwrap();
+        let vector = shuffle(vector, 0x39);
+        assert_eq!(vector.half(0), Ok(pointer));
+        assert_eq!(
+            vector.half(1).unwrap().bits().map(lanes),
+            Ok([1.0, 2.0, 0.0, 0.0])
+        );
+        assert_eq!(
+            Value::merged(pointer, Value::Bits(7), 2),
+            Ok(Value::Bits(7))
         );
     }
 

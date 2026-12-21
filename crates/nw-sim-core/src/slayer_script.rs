@@ -46,9 +46,9 @@ pub enum MachineError {
     /// Part of an address (or other value that is not bits) was read.
     #[error("part of {0:?} was read")]
     PartOfAddress(Value),
-    /// Two values that cannot be compared.
-    #[error("{0:?} and {1:?} cannot be compared")]
-    Compare(Value, Value),
+    /// Two values that cannot be compared (boxed: a pair of values is the error's largest).
+    #[error("{:?} and {:?} cannot be compared", .0.0, .0.1)]
+    Compare(Box<(Value, Value)>),
     /// An instruction with inputs the processor faults on or gives no defined result for (a
     /// divide by 0, `bsf` of 0).
     #[error("{0:?} has no defined result for its inputs")]
@@ -691,5 +691,67 @@ mod tests {
         let returned = machine.run(REST, &Arguments::integers(&[ctx()])).unwrap();
         assert_eq!(returned.integer, Value::Bits(LOW));
         assert_eq!(returned.float, Value::Unset);
+    }
+
+    /// A piece of fewer than eight bytes that holds an unset value (the rest of an address a
+    /// path left in a stack slot) is gone from the bytes it joins, as `FUN_1423f22d0` passes a
+    /// byte with such a piece beside it.
+    #[test]
+    fn an_unset_piece_is_gone_from_the_bytes_it_joins() {
+        const BYTE_JOIN: u64 = 0x1418_5000;
+        const NEXT: u64 = 0x1418_5010;
+        const LOW: u128 = 0x41;
+        let byte_join = function(
+            BYTE_JOIN,
+            vec![
+                /* 0 */ Node::Arg(1),
+                /* 1 */
+                Node::Part {
+                    value: 0,
+                    offset: 4,
+                    size: 4,
+                },
+                /* 2 */ Node::Const(LOW),
+                /* 3 */
+                Node::Var {
+                    block: NEXT,
+                    key: VarKey::Register(Register::General(0)),
+                },
+                /* 4 */
+                Node::Join(vec![
+                    Piece {
+                        offset: 0,
+                        size: 1,
+                        value: 2,
+                    },
+                    Piece {
+                        offset: 4,
+                        size: 4,
+                        value: 3,
+                    },
+                ]),
+            ],
+            vec![
+                Block {
+                    start: BYTE_JOIN,
+                    operations: vec![Operation::Assign(vec![(3, 1)])],
+                    end: End::Goto(Some(NEXT)),
+                },
+                Block {
+                    start: NEXT,
+                    operations: Vec::new(),
+                    end: End::Return { rax: 4, xmm0: 2 },
+                },
+            ],
+        );
+        let script = PlayerScript {
+            functions: vec![byte_join],
+            ..PlayerScript::default()
+        };
+        let mut machine = Machine::new(&script, TestHost::default()).unwrap();
+        let returned = machine
+            .run(BYTE_JOIN, &Arguments::integers(&[ctx()]))
+            .unwrap();
+        assert_eq!(returned.integer, Value::Bits(LOW));
     }
 }
