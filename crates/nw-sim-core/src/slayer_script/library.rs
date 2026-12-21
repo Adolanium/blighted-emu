@@ -105,8 +105,20 @@ const MEMORY_MOVE: &str = "VCRUNTIME140.dll!memmove";
 const NETWORK_TO_HOST_SHORT: &str = "WS2_32.dll!#15";
 /// `ntohl`, export 14 of `WS2_32.dll`: the same for a 32-bit integer.
 const NETWORK_TO_HOST_LONG: &str = "WS2_32.dll!#14";
-/// The arc cosine of a single.
+/// The runtime's float functions the script calls: the arc cosine, the common logarithm, the
+/// natural logarithm, the sine and the cosine of a single, and the nearest whole double (halves
+/// away from 0).
 const ARC_COSINE: &str = "api-ms-win-crt-math-l1-1-0.dll!acosf";
+const COMMON_LOGARITHM: &str = "api-ms-win-crt-math-l1-1-0.dll!log10f";
+const LOGARITHM: &str = "api-ms-win-crt-math-l1-1-0.dll!logf";
+const SINE: &str = "api-ms-win-crt-math-l1-1-0.dll!sinf";
+const COSINE: &str = "api-ms-win-crt-math-l1-1-0.dll!cosf";
+const ROUND: &str = "api-ms-win-crt-math-l1-1-0.dll!round";
+/// Its float functions of two singles: the angle of (y, x), the rest of x / y with the sign of
+/// x, and x to the power y.
+const ARC_TANGENT_OF_TWO: &str = "api-ms-win-crt-math-l1-1-0.dll!atan2f";
+const FLOAT_REST: &str = "api-ms-win-crt-math-l1-1-0.dll!fmodf";
+const POWER: &str = "api-ms-win-crt-math-l1-1-0.dll!powf";
 /// A slim reader/writer lock: a pointer-size word, 0 when free.
 const LOCK_FREE: u128 = 0;
 const LOCK_HELD: u128 = 1;
@@ -189,12 +201,65 @@ pub enum Library {
     MemoryCopy,
     /// [`SINE_COSINE`]: (x, a float argument); gives sin x and cos x.
     SineCosine,
-    /// [`ARC_COSINE`]: (x, a float argument).
-    ArcCosine,
+    /// [`ARC_COSINE`], [`COMMON_LOGARITHM`], [`LOGARITHM`], [`SINE`] and [`COSINE`]: (x, a float
+    /// argument).
+    OfSingle(OfSingle),
+    /// [`ARC_TANGENT_OF_TWO`], [`FLOAT_REST`] and [`POWER`]: (two float arguments).
+    OfTwoSingles(OfTwoSingles),
+    /// [`ROUND`]: (x, a double argument).
+    Round,
     /// [`NETWORK_TO_HOST_SHORT`]: (a 16-bit integer); its two bytes swapped.
     NetworkToHostShort,
     /// [`NETWORK_TO_HOST_LONG`]: (a 32-bit integer); its four bytes in reverse order.
     NetworkToHostLong,
+}
+
+/// A runtime function of one single.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OfSingle {
+    /// [`ARC_COSINE`].
+    ArcCosine,
+    /// [`COMMON_LOGARITHM`].
+    CommonLogarithm,
+    /// [`LOGARITHM`].
+    Logarithm,
+    /// [`SINE`].
+    Sine,
+    /// [`COSINE`].
+    Cosine,
+}
+
+impl OfSingle {
+    fn of(self, x: f32) -> f32 {
+        match self {
+            Self::ArcCosine => x.acos(),
+            Self::CommonLogarithm => x.log10(),
+            Self::Logarithm => x.ln(),
+            Self::Sine => x.sin(),
+            Self::Cosine => x.cos(),
+        }
+    }
+}
+
+/// A runtime function of two singles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OfTwoSingles {
+    /// [`ARC_TANGENT_OF_TWO`].
+    Angle,
+    /// [`FLOAT_REST`].
+    Rest,
+    /// [`POWER`].
+    Power,
+}
+
+impl OfTwoSingles {
+    fn of(self, x: f32, y: f32) -> f32 {
+        match self {
+            Self::Angle => x.atan2(y),
+            Self::Rest => x % y,
+            Self::Power => x.powf(y),
+        }
+    }
 }
 
 /// The environment: its object, made the first time the code asks for it, and its variables,
@@ -215,7 +280,9 @@ impl Library {
             | Self::InvalidParameter
             | Self::ReportFailure
             | Self::SineCosine
-            | Self::ArcCosine => 0,
+            | Self::OfSingle(_)
+            | Self::OfTwoSingles(_)
+            | Self::Round => 0,
             Self::AtExit
             | Self::NameCrc
             | Self::AllocatorOf
@@ -285,7 +352,15 @@ impl Library {
             LENGTH_ERROR => Self::LengthError,
             MEMORY_SET => Self::MemorySet,
             MEMORY_COPY | MEMORY_MOVE => Self::MemoryCopy,
-            ARC_COSINE => Self::ArcCosine,
+            ARC_COSINE => Self::OfSingle(OfSingle::ArcCosine),
+            COMMON_LOGARITHM => Self::OfSingle(OfSingle::CommonLogarithm),
+            LOGARITHM => Self::OfSingle(OfSingle::Logarithm),
+            SINE => Self::OfSingle(OfSingle::Sine),
+            COSINE => Self::OfSingle(OfSingle::Cosine),
+            ROUND => Self::Round,
+            ARC_TANGENT_OF_TWO => Self::OfTwoSingles(OfTwoSingles::Angle),
+            FLOAT_REST => Self::OfTwoSingles(OfTwoSingles::Rest),
+            POWER => Self::OfTwoSingles(OfTwoSingles::Power),
             NETWORK_TO_HOST_SHORT => Self::NetworkToHostShort,
             NETWORK_TO_HOST_LONG => Self::NetworkToHostLong,
             _ => return None,
@@ -439,11 +514,22 @@ impl Library {
                     long.swap_bytes(),
                 ))))
             }
-            Self::ArcCosine => {
-                let x = arguments.floats[0].float()?;
+            Self::OfSingle(function) => Ok(Returned {
+                integer: Value::Bits(0),
+                float: Value::of_float(function.of(arguments.floats[0].float()?)),
+            }),
+            Self::OfTwoSingles(function) => Ok(Returned {
+                integer: Value::Bits(0),
+                float: Value::of_float(
+                    function.of(arguments.floats[0].float()?, arguments.floats[1].float()?),
+                ),
+            }),
+            Self::Round => {
+                let bits = arguments.floats[0].part(0, QWORD)?.bits()?;
+                let x = f64::from_bits((bits & u128::from(u64::MAX)) as u64);
                 Ok(Returned {
                     integer: Value::Bits(0),
-                    float: Value::Bits(u128::from(x.acos().to_bits())),
+                    float: Value::Bits(u128::from(x.round().to_bits())),
                 })
             }
             Self::SineCosine => {
@@ -683,6 +769,36 @@ mod tests {
             ),
             Value::Bits(0xbc9a_7856)
         );
+    }
+
+    #[test]
+    fn the_imported_float_functions_give_their_values() {
+        let script = empty_script();
+        let mut machine = Machine::new(&script, NoHost).unwrap();
+        let mut run = |name: &str, x: u64, y: f32| {
+            let mut arguments = Arguments::integers(&[]);
+            arguments.floats[0] = Value::Bits(u128::from(x));
+            arguments.floats[1] = Value::of_float(y);
+            let function = Library::import(name).unwrap();
+            let returned = function.run(&mut machine, &arguments).unwrap();
+            returned.float.bits().unwrap() as u64
+        };
+        for (name, x, y, result) in [
+            (ARC_COSINE, 1.0, 0.0, 0.0),
+            (COMMON_LOGARITHM, 100.0, 0.0, 2.0),
+            (LOGARITHM, 1.0, 0.0, 0.0),
+            (SINE, 0.0, 0.0, 0.0),
+            (COSINE, 0.0, 0.0, 1.0),
+            (ARC_TANGENT_OF_TWO, 1.0, 0.0, std::f32::consts::FRAC_PI_2),
+            (FLOAT_REST, -5.5, 2.0, -1.5),
+            (POWER, 2.0, 3.0, 8.0),
+        ] {
+            let given = f32::from_bits(run(name, u64::from(f32::to_bits(x)), y) as u32);
+            assert!((given - result).abs() <= f32::EPSILON, "{name}: {given}");
+        }
+        for (x, result) in [(2.5, 3.0), (-2.5, -3.0), (2.4, 2.0)] {
+            assert_eq!(f64::from_bits(run(ROUND, f64::to_bits(x), 0.0)), result);
+        }
     }
 
     #[test]

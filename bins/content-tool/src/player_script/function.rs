@@ -125,6 +125,8 @@ const SIGN_EXTEND_MOVE: &str = "movsx";
 /// A scalar move between vector registers keeps the destination's upper bytes.
 const SCALAR_MOVES: [(&str, u32); 2] = [("movss", 4), ("movsd", 8)];
 const ZERO_IDIOMS: [&str; 3] = ["xor", "xorps", "pxor"];
+/// `sbb r, r` is 0 less the carry, whatever `r` holds.
+const SUBTRACT_BORROW: &str = "sbb";
 /// One operand: rax (and rdx for a divide) by the operand, into rax and rdx.
 const WIDE_ARITHMETIC: [&str; 4] = ["mul", "imul", "div", "idiv"];
 const DIVIDES: [&str; 2] = ["div", "idiv"];
@@ -1955,9 +1957,17 @@ impl Reader<'_, '_> {
                 WRITE_ONLY.contains(&name)
                     || (name == MULTIPLY && operands.len() == WRITE_ONLY_MULTIPLY_OPERANDS),
             );
+            let carry_only = name == SUBTRACT_BORROW
+                && matches!((&destination, &source), (Operand::Register(first), Operand::Register(second)) if first == second);
             let mut inputs: Vec<Option<NodeId>> = operands[skip..]
                 .iter()
-                .map(|operand| Some(self.read(state, operand)))
+                .map(|operand| {
+                    Some(if carry_only {
+                        self.constant(0)
+                    } else {
+                        self.read(state, operand)
+                    })
+                })
                 .collect();
             if SCALAR_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
                 && destination.is_vector()
